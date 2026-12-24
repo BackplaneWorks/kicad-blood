@@ -23,6 +23,17 @@ pub struct Leg {
     pub points: Vec<XY>,
 }
 
+/// A via that does not go all the way through, with the layers at its ends and its own size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub ends: [String; 2],
+    /// Drilled by a laser. Otherwise it is blind or buried by where it ends.
+    #[serde(default)]
+    pub micro: bool,
+    pub size: f64,
+    pub drill: f64,
+}
+
 /// One trace of a pair: its runs and the vias between them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Half {
@@ -210,6 +221,9 @@ pub enum Edit {
     Route {
         legs: Vec<Leg>,
         vias: Vec<XY>,
+        /// For each via that does not go all the way through what it is; `None` for the others.
+        #[serde(default)]
+        spans: Vec<Option<Span>>,
         width: f64,
         via_size: f64,
         via_drill: f64,
@@ -226,6 +240,16 @@ pub enum Edit {
         at: XY,
         #[serde(default)]
         grid: Option<XY>,
+    },
+    /// Wires, buses or drawn lines in two: one at the place on it nearest to `at`, several each
+    /// at the middle. That place on the first is moved to `to`, on the others as far. Both halves
+    /// go along, or with `slice` only the one from the start. Sheets only.
+    BreakWires {
+        ids: Vec<u64>,
+        at: XY,
+        to: XY,
+        #[serde(default)]
+        slice: bool,
     },
     /// Where these lines, or tracks, end in the same place. Boards only.
     CutCorners { ids: Vec<u64>, how: Corner },
@@ -359,6 +383,8 @@ pub struct Start {
     pub width: Option<f64>,
     pub via_size: Option<f64>,
     pub via_drill: Option<f64>,
+    /// Size and hole of a micro via.
+    pub micro: Option<(f64, f64)>,
 }
 
 /// A track that gives way to the one being drawn.
@@ -403,7 +429,8 @@ pub trait Picker {
     fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
         PairLead::default()
     }
-    fn via_fits(&mut self, _tools: &Tools, _at: XY) -> bool {
+    /// `span`: one that does not go all the way through.
+    fn via_fits(&mut self, _tools: &Tools, _at: XY, _span: Option<&Span>) -> bool {
         true
     }
     /// Tell the person why nothing happened.
@@ -427,6 +454,8 @@ pub struct RouteRules {
     pub width: f64,
     pub via_size: f64,
     pub via_drill: f64,
+    /// Micro vias have the size of the net's class, whatever is chosen for the others, as in KiCad.
+    pub micro: (f64, f64),
     /// Each trace of a differential pair, and the space between them.
     pub pair_width: f64,
     pub pair_gap: f64,
@@ -435,7 +464,7 @@ pub struct RouteRules {
 }
 impl Default for RouteRules {
     fn default() -> Self {
-        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
+        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, micro: (0.3, 0.1), pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
     }
 }
 
@@ -451,9 +480,11 @@ enum Phase {
     Shape { grip: Grip, from: XY, to: Option<XY> },
     /// What is on the clipboard follows the cursor, held by `from`.
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
+    /// Where wires come apart follows the cursor.
+    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool },
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
-    Routing { legs: Vec<Leg>, vias: Vec<XY> },
+    Routing { legs: Vec<Leg>, vias: Vec<XY>, spans: Vec<Option<Span>> },
     /// The last leg is being drawn; `drawn` has the traces of the ones before, `vias` what is between.
     Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
 }
@@ -490,6 +521,17 @@ pub struct Tools {
     cursor: XY,
     /// The mouse has been here, so `cursor` is real.
     seen: bool,
+    /// What is still to be carried, one after another, and where each is now.
+    each: Option<Each>,
+    /// The selection in the order in which it was chosen, as of the last press.
+    chosen_in: Vec<u64>,
+}
+
+/// Things that are carried one after another, each with its position and its name.
+struct Each {
+    items: Vec<(u64, XY, String)>,
+    /// The one after the one that is carried now.
+    next: usize,
 }
 
 impl Default for Tools {
@@ -517,6 +559,8 @@ impl Default for Tools {
             straight_first: true,
             cursor: [0.; 2],
             seen: false,
+            each: None,
+            chosen_in: vec![],
         }
     }
 }
@@ -545,6 +589,53 @@ pub fn elbow90(a: XY, b: XY, horizontal_first: bool) -> Vec<XY> {
         }
     }
     out
+}
+
+/// For `Edit::BreakWires`: where each line comes apart, and its two halves then.
+pub fn parted(lines: &[[XY; 2]], at: XY, to: XY, slice: bool) -> Vec<(XY, [[XY; 2]; 2])> {
+    let place = |&[a, b]: &[XY; 2]| {
+        let (v, w) = (sub(b, a), sub(at, a));
+        let whole = v[0] * v[0] + v[1] * v[1];
+        let t = if lines.len() > 1 || whole == 0. { 0.5 } else { ((v[0] * w[0] + v[1] * w[1]) / whole).clamp(0., 1.) };
+        // To the nanometre, which is what a file holds.
+        [0, 1].map(|i| ((a[i] + v[i] * t) * 1e6).round() / 1e6)
+    };
+    let by = lines.first().map_or([0.; 2], |l| sub(to, place(l)));
+    lines
+        .iter()
+        .map(|l| {
+            let was = place(l);
+            let now = [was[0] + by[0], was[1] + by[1]];
+            (was, [[l[0], now], [if slice { was } else { now }, l[1]]])
+        })
+        .collect()
+}
+
+/// `text` with its last number one higher, as many digits wide, as KiCad counts labels on.
+pub fn counted_on(text: &str) -> String {
+    let digits = |c: char| c.is_ascii_digit();
+    let Some(end) = text.rfind(digits).map(|i| i + 1) else { return text.into() };
+    let start = text[..end].rfind(|c| !digits(c)).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+    match text[start..end].parse::<u64>().ok().and_then(|n| n.checked_add(1)) {
+        Some(n) => format!("{}{n:0width$}{}", &text[..start], &text[end..], width = end - start),
+        None => text.into(),
+    }
+}
+
+/// What Repeat Last Item does after this one on a sheet: the same 100 mil further down, with the
+/// next number in a label.
+pub fn repeated(edit: &Edit) -> Option<Edit> {
+    let down = |p: &XY| [p[0], p[1] + 2.54];
+    Some(match edit {
+        Edit::Wire { points, bus } => Edit::Wire { points: points.iter().map(down).collect(), bus: *bus },
+        Edit::Junction { at } => Edit::Junction { at: down(at) },
+        Edit::NoConnect { at } => Edit::NoConnect { at: down(at) },
+        Edit::Label { at, text, kind } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind },
+        Edit::Text { layer, at, text, height } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height },
+        // This one follows the cursor.
+        Edit::PlaceSymbol { .. } => edit.clone(),
+        _ => return None,
+    })
 }
 
 /// The vertices after `a` that reach `b` with one straight and one 45-degree run.
@@ -613,6 +704,7 @@ impl Tools {
         self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. })
     }
     pub fn set_mode(&mut self, mode: Mode) {
+        self.each = None;
         self.phase = Phase::Idle;
         self.lead = None;
         self.pair_lead = None;
@@ -622,6 +714,7 @@ impl Tools {
 
     /// Escape: drop the operation, then the tool, then the selection, one per press.
     pub fn cancel(&mut self) {
+        self.each = None;
         if self.busy() {
             self.phase = Phase::Idle;
         } else if self.mode != Mode::Select {
@@ -659,10 +752,54 @@ impl Tools {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
     }
+    /// Ctrl+M: these follow the cursor one after another, each by its own position.
+    pub fn carry_each(&mut self, items: Vec<(u64, XY, String)>) {
+        self.set_mode(Mode::Select);
+        self.each = Some(Each { items, next: 0 });
+        self.carry_next();
+    }
+    fn carry_next(&mut self) {
+        let Some(each) = &mut self.each else { return };
+        let Some(&(id, from, _)) = each.items.get(each.next) else { return self.each = None };
+        each.next += 1;
+        {
+            self.selection = [id].into_iter().collect();
+            // It comes to the cursor, wherever that is first seen.
+            self.seen = true;
+            self.phase = Phase::Carry { from, to: self.cursor, drag: false, picked: true, copy: false };
+        }
+    }
+    /// Tab: this one stays where it was, and the next is carried. False when nothing waits in line.
+    pub fn skip(&mut self) -> bool {
+        let waits = self.each.is_some();
+        if waits {
+            self.phase = Phase::Idle;
+            self.carry_next();
+        }
+        waits
+    }
+    /// What is carried now when things are carried one after another: its name, which it is, of how many.
+    pub fn in_line(&self) -> Option<(&str, usize, usize)> {
+        self.each.as_ref().and_then(|e| Some((e.items.get(e.next.checked_sub(1)?)?.2.as_str(), e.next, e.items.len())))
+    }
+    /// The selection, first chosen first. What one marquee took in is in no special order.
+    pub fn in_order(&mut self) -> Vec<u64> {
+        let Self { chosen_in, selection, .. } = self;
+        chosen_in.retain(|id| selection.contains(id));
+        let new: Vec<_> = selection.iter().filter(|id| !chosen_in.contains(id)).copied().collect();
+        chosen_in.extend(new);
+        chosen_in.clone()
+    }
     /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
         self.set_mode(Mode::Select);
         self.phase = Phase::Paste { text: text.into(), shapes: shapes.into(), from };
+    }
+    /// These wires come apart; the place follows the cursor until a click.
+    pub fn part(&mut self, ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool) {
+        self.set_mode(Mode::Select);
+        self.selection = ids.iter().copied().collect();
+        self.phase = Phase::Part { ids, wires, at, slice };
     }
     fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
@@ -730,12 +867,13 @@ impl Tools {
                     None => self.phase = Phase::Idle,
                 }
             }
-            Phase::Routing { legs, vias } => {
+            Phase::Routing { legs, vias, spans } => {
                 let leg = legs.last_mut().expect("a route has a leg");
                 leg.points.pop();
                 if leg.points.is_empty() {
                     legs.pop();
                     vias.pop();
+                    spans.pop();
                 }
                 match legs.last() {
                     Some(leg) => self.layer = leg.layer.clone(),
@@ -913,7 +1051,14 @@ impl Tools {
     }
     /// Carry on on another layer: through a via while routing.
     pub fn go_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+        self.go_through(next, None, raw, doc);
+    }
+    /// The same through a via that only spans some layers.
+    pub fn go_through(&mut self, next: String, span: Option<Span>, raw: XY, doc: &mut dyn Picker) {
         if matches!(self.phase, Phase::Pairing { .. }) && self.leg_layer() != next {
+            if span.is_some() {
+                return doc.refuse("A pair changes layers through vias that go all the way");
+            }
             return self.pair_to(next, raw, doc);
         }
         if !matches!(self.phase, Phase::Routing { .. }) {
@@ -930,19 +1075,24 @@ impl Tools {
         if self.way != Way::Free && !lead.clear {
             return doc.refuse("The track cannot get here");
         }
-        if self.way != Way::Free && !doc.via_fits(self, at) {
+        if self.way != Way::Free && !doc.via_fits(self, at, span.as_ref()) {
             return doc.refuse("A via does not fit here");
         }
-        if let Phase::Routing { legs, vias } = &mut self.phase {
+        if let Phase::Routing { legs, vias, spans } = &mut self.phase {
             legs.last_mut().expect("a route has a leg").points.extend(lead.points);
             legs.push(Leg { layer: next.clone(), points: vec![at] });
             vias.push(at);
+            spans.push(span);
         }
         self.layer = next;
         self.guide(raw, doc);
     }
+    /// Where the cursor is on the grid.
+    pub fn spot(&self) -> XY {
+        self.cursor
+    }
 
-    fn point(&mut self, at: XY) {
+    pub fn point(&mut self, at: XY) {
         self.cursor = at;
         if !std::mem::replace(&mut self.seen, true) {
             // Picked up by key before the mouse came: carried from where it first appears.
@@ -975,11 +1125,22 @@ impl Tools {
     /// Left button down. `raw` is the pointer for picking, `at` the same point on the grid.
     pub fn down(&mut self, raw: XY, at: XY, clicks: usize, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
         self.point(at);
+        self.in_order();
         if let Phase::Carry { picked: true, .. } = self.phase {
+            // The first click of the two put the one before down and took this one up.
+            if clicks > 1 && self.each.as_ref().is_some_and(|e| e.next > 1) {
+                self.cancel();
+                return vec![];
+            }
             return self.drop_carried();
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
             let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, taken: None };
+            self.phase = Phase::Idle;
+            return vec![edit];
+        }
+        if let Phase::Part { ids, at: from, slice, .. } = &self.phase {
+            let edit = Edit::BreakWires { ids: ids.clone(), at: *from, to: at, slice: *slice };
             self.phase = Phase::Idle;
             return vec![edit];
         }
@@ -1053,10 +1214,11 @@ impl Tools {
                         r.via_size = start.via_size.unwrap_or(r.via_size);
                         r.via_drill = start.via_drill.unwrap_or(r.via_drill);
                     }
+                    self.rules.micro = start.micro.unwrap_or(self.rules.micro);
                     self.net = start.net;
                     self.layer = start.layer.clone();
                     let leg = Leg { layer: start.layer, points: vec![start.at] };
-                    self.phase = Phase::Routing { legs: vec![leg], vias: vec![] };
+                    self.phase = Phase::Routing { legs: vec![leg], vias: vec![], spans: vec![] };
                     self.guide(raw, doc);
                 }
                 vec![]
@@ -1129,7 +1291,7 @@ impl Tools {
                 };
                 vec![]
             }
-            Mode::Via if !doc.via_fits(self, at) && self.way != Way::Free => {
+            Mode::Via if !doc.via_fits(self, at, None) && self.way != Way::Free => {
                 doc.refuse("A via does not fit here");
                 vec![]
             }
@@ -1137,6 +1299,7 @@ impl Tools {
                 shove: false,
                 legs: vec![],
                 vias: vec![at],
+                spans: vec![],
                 width: self.rules.width,
                 via_size: self.rules.via_size,
                 via_drill: self.rules.via_drill,
@@ -1234,6 +1397,7 @@ impl Tools {
             return vec![];
         };
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
+        self.carry_next();
         if same(delta, [0.; 2]) && !copy {
             return vec![];
         }
@@ -1261,6 +1425,10 @@ impl Tools {
 
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
+        if self.each.is_some() {
+            self.cancel();
+            return vec![];
+        }
         match (std::mem::replace(&mut self.phase, Phase::Idle), &self.mode) {
             (Phase::Path { points }, Mode::Wire { bus }) => {
                 let points = simplify(&points);
@@ -1297,7 +1465,7 @@ impl Tools {
                 let r = &self.rules;
                 vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, shove: self.way == Way::Shove }]
             }
-            (Phase::Routing { mut legs, vias }, _) => {
+            (Phase::Routing { mut legs, vias, spans }, _) => {
                 for leg in &mut legs {
                     leg.points = simplify(&leg.points);
                 }
@@ -1309,6 +1477,7 @@ impl Tools {
                     shove: self.way == Way::Shove,
                     legs,
                     vias,
+                    spans: if spans.iter().any(Option::is_some) { spans } else { vec![] },
                     width: self.rules.width,
                     via_size: self.rules.via_size,
                     via_drill: self.rules.via_drill,
@@ -1404,6 +1573,13 @@ impl Tools {
                 let d = sub(self.cursor, *from);
                 shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
             }
+            Phase::Part { wires, at, slice, .. } => {
+                let halves = parted(wires, *at, self.cursor, *slice);
+                let mut out: Vec<Item> = halves.iter().flat_map(|p| &p.1).flat_map(|half| run(half, 1.5 * hair, 0xffe14dff)).collect();
+                // The wire is still drawn whole under this, so its new ends are marked.
+                out.extend(halves.iter().flat_map(|p| [p.1[0][1], p.1[1][0]]).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
+                out
+            }
             Phase::Pairing { legs, drawn, vias, .. } => {
                 let last = legs.last().expect("a pair has a leg");
                 let width = self.rules.pair_width;
@@ -1426,7 +1602,7 @@ impl Tools {
                 }
                 out
             }
-            Phase::Routing { legs, vias } => {
+            Phase::Routing { legs, vias, spans } => {
                 let last = legs.last().expect("a route has a leg");
                 let mut out = Vec::new();
                 for leg in legs {
@@ -1438,9 +1614,16 @@ impl Tools {
                 let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
                 out.extend(run(&tail, self.rules.width, shade));
                 out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
-                for &at in vias {
-                    out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
-                    out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
+                for (&at, span) in vias.iter().zip(spans) {
+                    let (size, drill) = span.as_ref().map_or((self.rules.via_size, self.rules.via_drill), |s| (s.size, s.drill));
+                    out.push(item(0xe3b72eff, Shape::Circle(at, size / 2., 0.)));
+                    // A ring in the colour of either end tells which layers it joins.
+                    if let Some(s) = span {
+                        let ring = (size - drill) / 6.;
+                        out.push(item(color(&s.ends[0]), Shape::Circle(at, size / 2. - ring / 2., ring)));
+                        out.push(item(color(&s.ends[1]), Shape::Circle(at, drill / 2. + ring / 2., ring)));
+                    }
+                    out.push(item(0x10161eff, Shape::Circle(at, drill / 2., 0.)));
                 }
                 out
             }
@@ -1527,6 +1710,19 @@ mod tests {
 
     /// Item 1 at the origin, item 2 at (10, 0); wires and tracks connect at x = 20.
     struct Fake;
+    #[test]
+    fn wires_come_apart_and_labels_count_on() {
+        let one = [[[0., 0.], [10., 0.]]];
+        assert_eq!(parted(&one, [4., 1.], [4., 0.], false), [([4., 0.], [[[0., 0.], [4., 0.]], [[4., 0.], [10., 0.]]])]);
+        assert_eq!(parted(&one, [4., 0.], [5., 3.], false)[0].1, [[[0., 0.], [5., 3.]], [[5., 3.], [10., 0.]]]);
+        assert_eq!(parted(&one, [4., 0.], [2., 0.], true)[0].1, [[[0., 0.], [2., 0.]], [[4., 0.], [10., 0.]]]);
+        // Several come apart in the middle and move alike.
+        let two = [one[0], [[0., 5.], [20., 5.]]];
+        assert_eq!(parted(&two, [9., 9.], [5., 1.], false)[1], ([10., 5.], [[[0., 5.], [10., 6.]], [[10., 6.], [20., 5.]]]));
+        for (was, now) in [("D0", "D1"), ("BUS09_N", "BUS10_N"), ("A099", "A100"), ("9", "10"), ("CLK", "CLK"), ("µ7é", "µ8é")] {
+            assert_eq!(counted_on(was), now);
+        }
+    }
     impl Picker for Fake {
         fn hit(&mut self, at: XY) -> Option<u64> {
             [(1, [0., 0.]), (2, [10., 0.])].into_iter().find(|(_, p)| dist(*p, at) < 1.).map(|(id, _)| id)
@@ -1576,6 +1772,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn items_are_carried_one_after_another() {
+        let (mut t, mut doc, none) = (Tools::default(), Fake, Mods::default());
+        t.point([3., 3.]);
+        let two = || vec![(1, [0., 0.], "R1".to_string()), (2, [10., 0.], "R2".to_string())];
+        t.carry_each(two());
+        assert_eq!((t.ids(), t.carried(), t.in_line()), (vec![1], Some([3., 3.]), Some(("R1", 1, 2))));
+        assert_eq!(t.down([4., 0.], [4., 0.], 1, none, &mut doc), [Edit::Move { ids: vec![1], delta: [4., 0.] }]);
+        // Where it is already it stays, and the next one is not left out.
+        assert_eq!((t.ids(), t.carried()), (vec![2], Some([-6., 0.])));
+        assert!(t.down([10., 0.], [10., 0.], 1, none, &mut doc).is_empty());
+        assert!(!t.busy());
+        // Esc leaves this one and the rest.
+        t.carry_each(two());
+        t.cancel();
+        assert!(!t.busy() && t.down([4., 9.], [4., 9.], 1, none, &mut doc).is_empty() && t.carried().is_none());
+        // A double click puts one down and stops there, whatever was taken up in between.
+        t.carry_each(two());
+        assert_eq!(t.down([4., 0.], [4., 0.], 1, none, &mut doc).len(), 1);
+        assert!(t.down([4., 0.], [4., 0.], 2, none, &mut doc).is_empty() && !t.busy() && t.in_line().is_none());
+        // Tab leaves the first where it was; after the last there is nothing to skip.
+        t.carry_each(two());
+        assert!(t.skip() && t.in_line() == Some(("R2", 2, 2)));
+        assert!(t.skip() && !t.busy() && !t.skip());
+        t.carry_each(two());
+        assert!(t.finish().is_empty() && !t.busy() && t.in_line().is_none());
+    }
+    #[test]
+    fn the_order_of_choosing_is_kept() {
+        let mut t = Tools::default();
+        for id in [7, 3, 5] {
+            t.selection.insert(id);
+            t.in_order();
+        }
+        assert_eq!(t.in_order(), [7, 3, 5]);
+        t.selection.remove(&3);
+        t.in_order();
+        t.selection.extend([9, 3]);
+        assert_eq!(t.in_order(), [7, 5, 3, 9]);
+    }
     #[test]
     fn dragging_moves_and_a_click_does_not() {
         let mut t = Tools::default();
@@ -1727,6 +1963,24 @@ mod tests {
         assert_eq!(halves[0].legs[0].points.last().unwrap()[0], 5.);
     }
 
+    #[test]
+    fn a_route_goes_through_a_via_between_some_layers() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.moved([10., 4.], 0.1);
+        let span = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1 };
+        t.go_through("In1.Cu".into(), Some(span.clone()), [10., 4.], &mut Fake);
+        assert_eq!(t.leg_layer(), "In1.Cu");
+        t.moved([10., 9.], 0.1);
+        t.go_to("B.Cu".into(), [10., 9.], &mut Fake);
+        // Backspace takes the last via away with what it is.
+        t.step_back();
+        t.moved([20., 4.], 0.1);
+        let made = click(&mut t, [20., 4.], 1, NONE);
+        let [Edit::Route { vias, spans, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!((vias.len(), &spans[..]), (1, &[Some(span)][..]));
+    }
     #[test]
     fn route_changes_layer_at_a_via() {
         let mut t = Tools::default();

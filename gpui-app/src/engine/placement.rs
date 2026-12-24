@@ -62,6 +62,7 @@ impl Doc {
         &mut self,
         legs: &[Leg],
         vias: &[XY],
+        spans: &[Option<crate::editors::tools::Span>],
         width: f64,
         size: f64,
         drill: f64,
@@ -139,8 +140,20 @@ impl Doc {
                 }
             }
         }
-        for &v in vias {
-            add(v, v, size, mask)?;
+        if spans.len() > vias.len() {
+            return Err("More kinds of via than vias".into());
+        }
+        let mut partial = vec![];
+        for (i, &v) in vias.iter().enumerate() {
+            match spans.get(i).and_then(Option::as_ref) {
+                Some(span) => partial.push((v, span)),
+                None => add(v, v, size, mask)?,
+            }
+        }
+        // They stand in the route as copper on their layers. What they are is written below.
+        let whole = path.len();
+        for (at, span) in &partial {
+            path.push(self.span_copper(*at, span)?);
         }
         if path.is_empty() {
             return Err("Empty route".into());
@@ -161,16 +174,16 @@ impl Doc {
         {
             return Err("Blood found an obstacle on this route".into());
         }
-        let ids: Vec<_> = path.iter().map(|_| uuid().text()).collect();
+        let ids: Vec<_> = path[..whole].iter().map(|_| uuid().text()).collect();
         let additions = preview(
             "route.additions",
-            &json!({"world":[],"path":path,"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
+            &json!({"world":[],"path":path[..whole],"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
         )?;
         let records = additions
             .as_array()
             .filter(|a| a.len() == ids.len())
             .ok_or("Blood rejected route additions")?;
-        let nodes = records
+        let mut nodes = records
             .iter()
             .zip(ids)
             .map(|(r, id)| {
@@ -184,6 +197,9 @@ impl Doc {
                 Ok(s)
             })
             .collect::<R<Vec<_>>>()?;
+        for (at, span) in partial {
+            nodes.push(self.span_node(&net, at, span)?);
+        }
         Ok((net, path, nodes))
     }
 
@@ -258,6 +274,16 @@ impl Doc {
             keys.push(pair);
         }
         let label = nodes[0].key();
+        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::PlaceSymbol { .. }) {
+            let (mut put, mut its) = (nodes.clone(), keys.clone());
+            if let Some((def, key)) = &definition {
+                put.push(def.clone());
+                its.push(*key);
+            }
+            self.joints(Doing::Write(&put, &its, vec![]))?
+        } else {
+            Default::default()
+        };
         let mut tx = 0;
         status("begin insertion", unsafe {
             api().kb_tx_begin(
@@ -269,6 +295,10 @@ impl Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for (node, &(hi, lo)) in definition
             .iter()
             .map(|(n, k)| (n, k))
@@ -693,6 +723,7 @@ fn insert_and_reopen() {
             &Edit::Route {
                 legs: vec![leg],
                 vias: vec![],
+                spans: vec![],
                 width,
                 via_size: 0.6,
                 via_drill: 0.3,

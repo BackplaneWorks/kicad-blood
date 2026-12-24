@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "via_spans.rs"]
+mod via_spans;
 #[path = "pair.rs"]
 mod pair;
 #[path = "nets.rs"]
@@ -69,6 +71,9 @@ pub use ratsnest::{Loose, Unrouted};
 mod board_text;
 #[path = "look.rs"]
 pub(crate) mod look;
+#[path = "joints.rs"]
+mod joints;
+use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]
@@ -947,6 +952,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
+        Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
             Corner::Chamfer { .. } => "Chamfer",
@@ -1051,6 +1057,9 @@ impl Session for Doc {
     }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
+    }
+    fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> R<bool> {
+        self.span_fits(net, at, span)
     }
     fn start_fill(&mut self) -> R<Fill> {
         Doc::start_fill(self)
@@ -1446,6 +1455,9 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn wires(&mut self, ids: &[u64]) -> R<Vec<[XY; 2]>> {
+        Ok(self.lines_of(ids)?.into_iter().map(|l| l.1).collect())
+    }
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
         Ok(self.cut_corners(ids, how)?.1)
     }
@@ -1457,6 +1469,9 @@ impl Session for Doc {
     }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)
+    }
+    fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::nearest_open(self, ids)
     }
     fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::facing(self, ids)
@@ -1590,14 +1605,14 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
-        if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
-            let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
+        if let (Edit::Route { legs, vias, spans, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let (net, path, nodes) = self.route(legs, vias, spans, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
                 self.shove(&[(&net, &path)], *via_drill, nodes)?
             } else {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
-            self.split_at_joints(&net, legs, vias, &mut batch)?;
+            self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
@@ -1660,7 +1675,8 @@ impl Session for Doc {
             }
             return self.commit_update(actor, update);
         }
-        if let Some(batch) = self.rewrite(edit)? {
+        if let Some(mut batch) = self.rewrite(edit)? {
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -1686,6 +1702,13 @@ impl Session for Doc {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
+        let doing = match edit {
+            Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
+            Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
+            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?)),
+            _ => None,
+        };
+        let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1698,6 +1721,10 @@ impl Session for Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;

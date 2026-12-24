@@ -43,6 +43,7 @@ mod change_symbol;
 mod clipboard;
 #[path = "pane/routing.rs"]
 mod routing;
+pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
@@ -214,13 +215,13 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn via_fits(&mut self, tools: &Tools, at: XY) -> bool {
+    fn via_fits(&mut self, tools: &Tools, at: XY, span: Option<&super::tools::Span>) -> bool {
         // A via dropped alone is checked where it lands.
         if tools.net.is_empty() || !tools.busy() {
             return true;
         }
         let r = &tools.rules;
-        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill]);
+        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill], span);
         self.ok(fits)
     }
     fn reach(&self) -> f64 {
@@ -647,6 +648,8 @@ enum Ask {
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
+    /// The layer a via goes to, from where the cursor was: as pointed at, and on the grid.
+    ViaTo { sort: routing::Sort, raw: XY, at: XY },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
 }
@@ -748,6 +751,8 @@ pub struct KicadBloodPane {
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
     corners: reshape::Last,
+    /// For Repeat Last Item: what was last drawn on a sheet.
+    last_made: Option<Edit>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -891,6 +896,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
         Edit::BreakTrack { .. } => "break_track",
+        Edit::BreakWires { .. } => "break_wires",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
@@ -982,6 +988,7 @@ impl KicadBloodPane {
             plan_hand: None,
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
+            last_made: None,
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -1531,18 +1538,22 @@ impl KicadBloodPane {
             return Ok(vec![]);
         }
         let edits = &*self.numbered(edits)?;
-        let sheet = self.sheet()?;
+        let mode = self.mode();
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let (mut changed, mut failed, mut displaced) = (vec![], None, None);
         for edit in edits {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
                         // What could not be cut stays selected too.
                         sheet.tools.selection.extend(made.iter().copied());
+                    }
+                    if mode == EditorMode::Schematic && super::tools::repeated(edit).is_some() {
+                        self.last_made = Some(edit.clone());
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
@@ -1558,7 +1569,6 @@ impl KicadBloodPane {
         if let Some(actor) = displaced {
             self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
         }
-        let mode = self.mode();
         // Even after a failure, show what the document now holds.
         let refreshed = self.refresh(mode);
         failed.map_or(refreshed.map(|_| changed), Err)
@@ -1725,6 +1735,9 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.show_plan();
         }
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            self.ui.status_bar.show_grid_of(mode == EditorMode::Schematic);
+        }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
         }
@@ -1828,6 +1841,10 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None if sheet.tools.in_line().is_some() => {
+                    let (name, at, of) = sheet.tools.in_line().expect("just looked");
+                    format!("Click to place {name} ({at} of {of}) · Tab skip, Enter or double-click stop, Esc leave the rest")
+                }
                 None if sheet.tools.tuned().is_some() => {
                     let t = sheet.tools.tuned().expect("just looked");
                     let mm = |v| ui::format_coord(v, status.use_mils);
@@ -2175,6 +2192,7 @@ impl KicadBloodPane {
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
+            Ask::ViaTo { .. } => self.other_copper(),
             Ask::PlanSplit { id } => self.plan_nets(id),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
             _ => vec![],
@@ -2255,6 +2273,10 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
             Ask::Mend(how) => {
                 let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
+            Ask::ViaTo { sort, raw, at } => {
+                let result = self.via_answer(sort, raw, at, &value);
                 return self.say(result);
             }
             Ask::Corner(corner) => {
@@ -2560,12 +2582,7 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::ToggleUnits);
             }
             GridNext => self.ui.status_bar.cycle_grid(),
-            GridPrevious => {
-                // The steps wrap, so one back is all but one forward.
-                for _ in 1..ui::status_bar::GRID_STEPS_MM.len() {
-                    self.ui.status_bar.cycle_grid();
-                }
-            }
+            GridPrevious => self.ui.status_bar.step_grid(false),
             Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
@@ -2583,6 +2600,9 @@ impl KicadBloodPane {
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
+            RepeatLast => self.repeat_last()?,
+            GrabUnconnected => self.grab_unconnected()?,
+            MoveEach => self.move_each()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -2603,6 +2623,10 @@ impl KicadBloodPane {
             WidthNext | WidthPrevious => self.step_size(false, command == WidthNext)?,
             ViaNext | ViaPrevious => self.step_size(true, command == ViaNext)?,
             LayerNext | LayerPrevious => self.step_layer(command == LayerNext)?,
+            // Ctrl+V is the micro via while a track is drawn, as in KiCad.
+            Paste | MicroVia if self.sheet()?.tools.routing() => self.via_by(routing::Sort::Micro, None)?,
+            MicroVia | BlindVia => self.via_by(if command == BlindVia { routing::Sort::Blind } else { routing::Sort::Micro }, None)?,
+            ViaTo(sort) => self.ask_via(sort)?,
             Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
@@ -2713,6 +2737,7 @@ impl KicadBloodPane {
             Cancel => tools.cancel(),
             Finish => edits = tools.finish(),
             StepBack => tools.step_back(),
+            Skip => _ = tools.skip(),
             Delete => edits = tools.delete(&mut pick),
             Move => tools.pick_up(false, false, &mut pick),
             Drag => tools.pick_up(true, false, &mut pick),
@@ -2734,6 +2759,9 @@ impl KicadBloodPane {
                 tools.guide(cursor, &mut pick);
             }
             Via => tools.via(cursor, &mut pick),
+            // While a track is drawn the key puts a via and goes on, as in KiCad.
+            LayerToggle if tools.routing() => tools.via(cursor, &mut pick),
+            LayerToggle => tools.layer = if tools.layer == FRONT { BACK } else { FRONT }.into(),
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
@@ -3719,11 +3747,21 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "edit.repeat" => Command::RepeatLast,
+        "select.grab" => Command::GrabUnconnected,
+        "tool.move_each" => Command::MoveEach,
+        "layer.toggle" => Command::LayerToggle,
+        "via.blind" => Command::BlindVia,
+        "via.micro" => Command::MicroVia,
+        "via.to" => Command::ViaTo(routing::Sort::Through),
+        "via.blind_to" => Command::ViaTo(routing::Sort::Blind),
+        "via.micro_to" => Command::ViaTo(routing::Sort::Micro),
         "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
         "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "wire.slice" => return Some(Reshape(reshape::Act::Slice)),
         "shape.to_polygon" => return Some(Reshape(reshape::Act::Convert(reshape::To::Polygon))),
         "shape.to_outline" => return Some(Reshape(reshape::Act::Convert(reshape::To::Outline))),
         "shape.to_zone" => return Some(Reshape(reshape::Act::Convert(reshape::To::Zone))),
@@ -4021,6 +4059,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
@@ -4657,12 +4696,21 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    fn via_keys_are_those_of_kicad() {
+        let on = |key, cmd, shift, alt| keymap::command(Kind::Pcb, key, cmd, shift, alt);
+        assert_eq!(on("v", false, true, true), Some(Command::BlindVia));
+        for (key, shift) in [("<", false), ("<", true), (",", true)] {
+            assert_eq!(on(key, false, shift, false), Some(Command::ViaTo(ViaSort::Through)));
+            assert_eq!(on(key, false, shift, true), Some(Command::ViaTo(ViaSort::Blind)));
+        }
+    }
+    #[test]
     fn every_palette_command_is_wired() {
         for command in ui::default_commands() {
             let entry = palette(&command.id);
             assert!(entry.is_some(), "{} does nothing", command.id);
             // A page's key must open that page.
-            if let Some(key) = command.shortcut.strip_prefix("Alt+") {
+            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.")) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
                     panic!("{} is not a page", command.id)
                 };

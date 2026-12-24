@@ -60,14 +60,13 @@ priv fn between(x: i64, a: i64, b: i64) -> bool {
     (a <= x && x <= b) || (b <= x && x <= a)
 }
 
-// Compute round(x*n/d) by long division. Avoid the 96-bit intermediate.
-// n in [0,d], board span <= 1e9 nm on either axis.
-priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
-    if x < 0 { return -scaled(-x, n, d) }
+// x*n/d and what is left over, by long division. Avoid the 96-bit intermediate.
+// x >= 0, n in [0,d], board span <= 1e9 nm on either axis.
+priv fn divided(x: i64, n: i64, d: i64) -> (i64, i64) {
     // Local crossings usually fit in one native multiply. Keep the long
     // division for board-spanning segments where the product needs 96 bits.
-    if n == 0 { return 0 }
-    if x <= (std.i64.MAX - d / 2) / n { return (x * n + d / 2) / d }
+    if n == 0 { return (0, 0) }
+    if x <= std.i64.MAX / n { return (x * n / d, x * n % d) }
     let q: i64 = 0
     let r: i64 = 0
     let bit: i64 = 1073741824
@@ -77,11 +76,75 @@ priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
         r %= d
         bit /= 2
     }
-    q + (if r * 2 >= d { 1 } else { 0 })
+    (q, r)
 }
 
+/// The place n/d of the way from a to b; a half goes to the even number.
 priv fn interpolate(a: i64, b: i64, n: i64, d: i64) -> i64 {
-    if a <= b { a + scaled(b - a, n, d) } else { b + scaled(a - b, d - n, d) }
+    let (q, r) = if a <= b { divided(b - a, n, d) } else { divided(a - b, d - n, d) }
+    let at = std.num.min(a, b) + q
+    if r > d - r || (r == d - r && at % 2 != 0) { at + 1 } else { at }
+}
+
+/// std::nearbyint: a half goes to the even number.
+priv fn even(v: f64) -> i64 {
+    let f = std.f64.floor(v)
+    let n = f.to_i64()
+    if v - f > 0.5 || (v - f == 0.5 && n % 2 != 0) { n + 1 } else { n }
+}
+
+/// `v` as Clipper has it, unless edges next to parallel carry it off from the exact `safe`.
+priv fn close(v: f64, safe: i64) -> i64 {
+    let n = even(v)
+    if n - safe > 1 || safe - n > 1 { safe } else { n }
+}
+
+/// The ends of an edge, the lower on the board first, of a level one the left.
+priv fn upward(e: Edge) -> (Point, Point) {
+    if e.b.y > e.a.y || (e.b.y == e.a.y && e.b.x < e.a.x) { (e.b, e.a) } else { (e.a, e.b) }
+}
+
+/// Is `p` within half a nanometre of the line through `a` and `b`?
+priv fn beside_line(p: Point, a: Point, b: Point, len: f64) -> bool { cross(sub(b, a), sub(p, a)).to_f64().abs() <= 0.5 * len }
+
+/// Clipper's place for the crossing of two edges whose exact one rounds to `safe`. Exact halves are common where tracks
+/// run at 45 degrees, and there its floating point decides.
+priv fn crossing(e: Edge, f: Edge, safe: Point) -> Point {
+    let (ea, eb) = upward(e)
+    let (fa, fb) = upward(f)
+    // A level edge is met by the other's place at that height.
+    if ea.y == eb.y { return point(close(fa.x.to_f64() + even((fb.x - fa.x).to_f64() / (fb.y - fa.y).to_f64() * (ea.y - fa.y).to_f64()).to_f64(), safe.x), ea.y) }
+    if fa.y == fb.y { return point(close(ea.x.to_f64() + even((eb.x - ea.x).to_f64() / (eb.y - ea.y).to_f64() * (fa.y - ea.y).to_f64()).to_f64(), safe.x), fa.y) }
+    // The edge on the left below the crossing comes first.
+    let first = cross(sub(eb, ea), sub(fb, fa)) < 0
+    let (a, b, c, d) = if first { (ea, eb, fa, fb) } else { (fa, fb, ea, eb) }
+    let dx1 = (b.x - a.x).to_f64()
+    let dy1 = (b.y - a.y).to_f64()
+    let dx2 = (d.x - c.x).to_f64()
+    let dy2 = (d.y - c.y).to_f64()
+    let det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0 { return safe }
+    let t = ((a.x - c.x).to_f64() * dy2 - (a.y - c.y).to_f64() * dx2) / det
+    if t <= 0.0 || t >= 1.0 { return safe }
+    let p = point(close(a.x.to_f64() + t * dx1, safe.x), close(a.y.to_f64() + t * dy1, safe.y))
+    // An end that lies on the other line as nearly as can be is the crossing.
+    let best = p
+    let least: i64 = 3
+    for k in 0..4u64 {
+        let q = [a, b, c, d][k]
+        let dx = (q.x - p.x).abs()
+        let dy = (q.y - p.y).abs()
+        let sum = dx + dy
+        if dx > 1 || dy > 1 || sum >= least { continue }
+        let one = std.f64.hypot(dx1, dy1)
+        let two = std.f64.hypot(dx2, dy2)
+        if one < 8.0 || two < 8.0 { break }
+        if if k < 2 { beside_line(q, c, d, two) } else { beside_line(q, a, b, one) } {
+            best = q
+            least = sum
+        }
+    }
+    best
 }
 
 priv fn pt_lt(a: Point, b: Point) -> bool {
@@ -144,13 +207,11 @@ priv fn split_pair(e: Edge, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mu
     }
     // Proper interior crossing: compute one canonical snapped point so both edges share it.
     let sign: i64 = if d < 0 { -1 } else { 1 }
-    let p = if edge_lt(e, f) {
-        point(interpolate(e.a.x, e.b.x, n * sign, d * sign),
-              interpolate(e.a.y, e.b.y, n * sign, d * sign))
+    let p = crossing(e, f, if edge_lt(e, f) {
+        point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign))
     } else {
-        point(interpolate(f.a.x, f.b.x, m * sign, d * sign),
-              interpolate(f.a.y, f.b.y, m * sign, d * sign))
-    }
+        point(interpolate(f.a.x, f.b.x, m * sign, d * sign), interpolate(f.a.y, f.b.y, m * sign, d * sign))
+    })
     if p != e.a && p != e.b { add_cut(mut head, mut pts, mut next, idx, p) }
     if p != f.a && p != f.b { add_cut(mut head, mut pts, mut next, j, p) }
     true
@@ -645,7 +706,7 @@ priv fn snap_round(edges: Vec<Edge>, dirty: [bool]) -> Vec<Edge> {
             let m = cross(w, u)
             if !between(n, 0, d) || !between(m, 0, d) { continue }
             let sign: i64 = if d < 0 { -1 } else { 1 }
-            marks.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign)))
+            marks.push(crossing(e, f, point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign))))
         }
     }
     marks.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
@@ -1060,7 +1121,8 @@ pub fn capsule_outside(a: Point, b: Point, radius: i64, half_steps: u64) -> Vec<
     ring
 }
 
-priv fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
+/// The ring without its doubled points and those in the middle of a straight side.
+pub fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
     let n = ring.len()
     if n < 3 { return ring.clone() }
     let out: Vec<Point> = []
@@ -1317,12 +1379,16 @@ priv fn oval_ring(a: Point, b: Point, radius: i64, far: i64, n: u64) -> Vec<Poin
     }
     let u = sub(b, a)
     let from = std.f64.atan2(u.y.to_f64(), u.x.to_f64()) - 1.5707963267948966
-    ring.push(radial(b, radius, from))
+    // With the error outside the first and last points of an arc lie on the sides already.
+    let ends = far <= radius
+    if ends { ring.push(radial(b, radius, from)) }
     for i in 0..n / 2 { ring.push(radial(b, far, from + (i.to_f64() + 0.5) * delta)) }
-    ring.push(radial(b, radius, from + 3.141592653589793))
-    ring.push(radial(a, radius, from + 3.141592653589793))
+    if ends {
+        ring.push(radial(b, radius, from + 3.141592653589793))
+        ring.push(radial(a, radius, from + 3.141592653589793))
+    }
     for i in 0..n / 2 { ring.push(radial(a, far, from + 3.141592653589793 + (i.to_f64() + 0.5) * delta)) }
-    ring.push(radial(a, radius, from))
+    if ends { ring.push(radial(a, radius, from)) }
     ring
 }
 
@@ -1532,6 +1598,97 @@ pub fn rounded_outline(corners: Vec<Point>, radius: i64, max_error: i64) -> Vec<
         out.push(beside(p, r, -along, from + turn))
     }
     out
+}
+
+/// CornerListToPolygon with corners of their own radius, each given where its sides would meet, `grow` further
+/// out. Step for step, whole numbers and all: whether a chord crosses the side can hang on a nanometre.
+pub fn soft_outline(corners: Vec<(Point, i64)>, grow: i64, max_error: i64) -> Vec<Point> {
+    let ring: Vec<(Point, i64)> = []
+    for i in 0..corners.len() { if corners[i].0 != corners[(i + corners.len() - 1) % corners.len()].0 { ring.push(corners[i]) } }
+    let turns = 0.017453292519943295
+    let out: Vec<Point> = []
+    for i in 0..ring.len() {
+        let (p, own) = ring[i]
+        let u = sub(p, ring[(i + ring.len() - 1) % ring.len()].0)
+        let v = sub(ring[(i + 1) % ring.len()].0, p)
+        let radius = own + grow
+        if radius <= 0 {
+            push_new(mut out, p)
+            continue
+        }
+        let square = (u.x == 0 && v.y == 0) || (u.y == 0 && v.x == 0)
+        let turn = if square { 1.5707963267948966 } else { std.f64.acos((u.x.to_f64() * v.x.to_f64() + u.y.to_f64() * v.y.to_f64()) / (length_of(u) * length_of(v))) }
+        let half = if square { 1.0 } else { std.f64.tan((3.141592653589793 - turn) / 2.0) }
+        let end = if square { 90.0 } else { turn / turns }
+        let side = point(-u.y, u.x)
+        let tip = p
+        if grow > 0 { tip = add(add(p, stretched(u, (grow.to_f64() / half).to_i64())), stretched(side, -grow)) }
+        let n = std.num.max(circle_segments(radius, max_error), 16)
+        let delta = 360.0 / n.to_f64()
+        let rest = end
+        while rest > delta { rest -= delta }
+        let pos = if rest == 0.0 { delta } else { (delta + rest) / 2.0 }
+        let first = sub(tip, stretched(u, (radius.to_f64() / half).to_i64()))
+        let hub = add(first, stretched(side, radius))
+        first = add(first, stretched(side, -corner_reach(radius, n.to_f64())))
+        let arm = sub(first, hub)
+        let before = first
+        let last = tip
+        while pos < end {
+            let q = add(hub, swung(arm, pos))
+            pos += delta
+            if cross(u, sub(q, sub(tip, u))) > 0 {
+                let w = sub(before, q)
+                let d = cross(u, w).to_f64()
+                // Where the chord meets the side, reckoned along the chord as SEG::Intersect does.
+                let k = cross(u, sub(tip, q)).to_f64() / d
+                let hit = point(q.x + std.f64.round(w.x.to_f64() * k).to_i64(), q.y + std.f64.round(w.y.to_f64() * k).to_i64())
+                push_new(mut out, hit)
+                push_new(mut out, q)
+                let m = sub(hub, tip)
+                let far = m.x.to_f64() * m.x.to_f64() + m.y.to_f64() * m.y.to_f64()
+                let along = (m.x.to_f64() * (hit.x - tip.x).to_f64() + m.y.to_f64() * (hit.y - tip.y).to_f64()) / far
+                let foot = point(tip.x + std.f64.round(along * m.x.to_f64()).to_i64(), tip.y + std.f64.round(along * m.y.to_f64()).to_i64())
+                last = point(2 * foot.x - hit.x, 2 * foot.y - hit.y)
+                break
+            }
+            end -= delta
+            before = q
+        }
+        while pos < end {
+            push_new(mut out, add(hub, swung(arm, pos)))
+            pos += delta
+        }
+        push_new(mut out, last)
+    }
+    out
+}
+
+priv fn push_new(mut out: Vec<Point>, p: Point) { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+
+priv fn add(a: Point, b: Point) -> Point { point(a.x + b.x, a.y + b.y) }
+
+/// RotatePoint by minus `degrees`.
+priv fn swung(p: Point, degrees: f64) -> Point {
+    if degrees == 90.0 { return point(-p.y, p.x) }
+    let s = std.f64.sin(degrees * 0.017453292519943295)
+    let c = std.f64.cos(degrees * 0.017453292519943295)
+    point(std.f64.round(p.x.to_f64() * c - p.y.to_f64() * s).to_i64(), std.f64.round(p.y.to_f64() * c + p.x.to_f64() * s).to_i64())
+}
+
+/// VECTOR2I::Resize.
+priv fn stretched(v: Point, length: i64) -> Point {
+    let x = v.x.abs().to_f64()
+    let y = v.y.abs().to_f64()
+    if x == 0.0 && y == 0.0 { return v }
+    let l = length.to_f64()
+    let sq = x * x + y * y
+    let a = if x == y { std.f64.abs(l) * 0.7071067811865476 } else { std.f64.sqrt(std.f64.round(l * l * x * x / sq)) }
+    let b = if x == y { a } else { std.f64.sqrt(std.f64.round(l * l * y * y / sq)) }
+    let back = length < 0
+    let dx = std.f64.round(a).to_i64()
+    let dy = std.f64.round(b).to_i64()
+    point(if (v.x < 0) != back { -dx } else { dx }, if (v.y < 0) != back { -dy } else { dy })
 }
 
 /// VECTOR2I::EuclideanNorm, which is a whole number.

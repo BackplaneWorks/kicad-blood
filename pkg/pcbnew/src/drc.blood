@@ -44,6 +44,7 @@ pub struct State {
     fill_index: Map<u64, u64>
     width_index: Vec<WidthLayer> = []
     surface_rows: Vec<Vec<Violation>> = []
+    surface_sight: Vec<u8> = []
     fill_tips: Vec<Vec<pcbnew.geom.P>>
     /// Layers on which a pad or via has its copper.
     pub flash: Vec<u64>
@@ -3043,7 +3044,7 @@ pub fn translate_route_parallel(mut s: State, mut b: pcbnew.board.Board, i: u64,
             for k in 0..layers.len() { s.width_index[layers[k]].nets[net].hits = updates[k].clone() }
         }
     }
-    if !s.surface_rows.is_empty() {
+    if !s.surface_rows.is_empty() && !(change.contacts_unchanged && isolated_trace(s,b,i,change.area)) {
         // Moving a via can also change a neighbour's conditional rings.
         let layers = if b.items[i].kind == .Via { pcbnew.board.ALL_CU } else { b.items[i].layers }
         refresh_surface(mut s,b,layers)
@@ -3151,6 +3152,9 @@ priv fn fixed_contact(s: State, b: pcbnew.board.Board, i: u64, j: u64, lost: boo
     } else { return false }
     let conditional = it.layers & b.items[j].layers & pcbnew.board.ALL_CU & ~keep
     if conditional == 0 { return true }
+    // A straight trace controls only its own layer. Recompute the
+    // contacted via after publishing the edge, unless its ring is indexed.
+    if it.kind == .Via && b.items[j].kind == .Track && s.width_index.is_empty() { return true }
     if it.kind != .Via || b.items[j].kind != .Via { return false }
     if lost { return conditional & s.flash[i] == 0 }
     for l in 0..b.copper {
@@ -3164,7 +3168,7 @@ priv fn fixed_contact(s: State, b: pcbnew.board.Board, i: u64, j: u64, lost: boo
 // Mixed copper can propagate net assignments independently of pour
 // contacts, so it requires a rebuild. Check every changed edge first.
 priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>) -> bool {
-    if s.mixed_copper || !s.turned.is_empty() || b.items[i].net == 0 || i >= s.links.root.len() { return false }
+    if s.mixed_copper || !s.turned.is_empty() || i >= s.links.root.len() { return false }
     let changed: Vec<u64> = []
     for k in s.links.near[i] { if !now.contains(k) { changed.push(k) } }
     let lost = changed.len()
@@ -3172,13 +3176,23 @@ priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>
     if changed.is_empty() { return false }
     for pos in 0..changed.len() {
         let j = changed[pos]
-        if j >= b.items.len() || j >= s.links.root.len() || b.items[j].net != b.items[i].net { return false }
+        if j >= s.links.root.len() || j >= s.links.near.len() { return false }
+        if j >= b.items.len() {
+            let f = j - b.items.len()
+            if f >= s.fills.len() || b.items[s.fills[f].item].net != b.items[i].net { return false }
+            // Only redundant pour contacts are eligible. Never let a
+            // detached fill enter the item-only component traversal.
+            if changed.len() != 1 || s.links.root[i] != s.links.root[j] { return false }
+            continue
+        }
+        if b.items[j].net != b.items[i].net { return false }
         if !fixed_contact(s,b,i,j,pos < lost) || !fixed_contact(s,b,j,i,pos < lost) { return false }
     }
     // A single redundant edge can be proven safe even in a large plane.
     let j = changed[0]
     let redundant = changed.len() == 1 && s.links.root[i] == s.links.root[j] &&
         (lost == 0 || bypass_contact(s,b.items.len(),i,j))
+    if !redundant && j >= b.items.len() { return false }
     if !redundant && !route_components(mut s,b,i,now,changed[0..lost]) { return false }
     for pos in 0..lost {
         let k = changed[pos]
@@ -3188,6 +3202,11 @@ priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>
     }
     for pos in lost..changed.len() { s.links.near[changed[pos]].push(i) }
     s.links.near[i] = now.clone()
+    if b.items[i].kind == .Track {
+        for k in changed {
+            if k < b.items.len() && b.items[k].kind == .Via { settle_item(mut s,b,k) }
+        }
+    }
     true
 }
 

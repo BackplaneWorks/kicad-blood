@@ -2,6 +2,7 @@
 //! ones, and for locking. What a key steps through is KiCad's: the net class first, then the sizes
 //! from Board Setup.
 use super::*;
+use crate::editors::tools::Span;
 use crate::engine::Reach;
 use std::collections::BTreeSet;
 
@@ -144,6 +145,46 @@ impl KicadBloodPane {
         let n = found.len();
         sheet.tools.selection.extend(found);
         self.message = Some(if n == 0 { "No other part is at the end of its open connections".into() } else { format!("{} more to connect to", many(n, "part")) });
+        Ok(())
+    }
+    /// Shift+O: for each pad of the selection the nearest part that it is still to be connected to.
+    /// They are carried one after another.
+    pub(super) fn grab_unconnected(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let (sheet, filter) = self.board()?;
+        let (mut found, mut held) = (vec![], 0);
+        for id in sheet.doc.nearest_open(&ids)? {
+            let (kind, locked) = sheet.doc.kind(id)?;
+            if filter.allows_kind(&kind, locked) { found.push(id) } else { held += 1 }
+        }
+        if found.is_empty() {
+            return Err(if held > 0 { "The parts at its open connections are locked, or the selection filter keeps them out" } else { "No other part is at the end of its open connections" }.into());
+        }
+        self.carry(found)
+    }
+    /// Ctrl+M: the selected items one after another.
+    pub(super) fn move_each(&mut self) -> Result<(), String> {
+        self.at_hand()?;
+        self.leave_locked()?;
+        let ids = self.sheet()?.tools.in_order();
+        self.carry(ids)
+    }
+    fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let mut spots = sheet.doc.spots(&ids, false)?;
+        spots.sort_by_key(|s| ids.iter().position(|id| *id == s.id));
+        if spots.is_empty() {
+            return Err("Nothing here can be moved by itself".into());
+        }
+        let mut line = vec![];
+        for s in spots {
+            let name = match s.reference.filter(|r| !r.is_empty()) {
+                Some(name) => name,
+                None => format!("the {}", sheet.doc.kind(s.id)?.0),
+            };
+            line.push((s.id, s.at, name));
+        }
+        sheet.tools.carry_each(line);
         Ok(())
     }
     /// All tracks and vias on the nets of the selection, in or out of it.
@@ -335,6 +376,58 @@ impl KicadBloodPane {
         }
         pick.error.take().map_or(Ok(()), Err)
     }
+    /// The copper layers from the front to the back.
+    fn copper(&self) -> Vec<String> {
+        let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else { return vec![] };
+        let mut copper: Vec<_> = sheet.layers.iter().filter(|l| l.copper).collect();
+        copper.sort_by_key(|l| (l.name == BACK, l.name != FRONT, l.id));
+        copper.into_iter().map(|l| l.name.clone()).collect()
+    }
+    pub(super) fn other_copper(&self) -> Vec<String> {
+        let now = self.sheets.get(&EditorMode::Pcb).map(|s| s.tools.leg_layer().to_owned());
+        self.copper().into_iter().filter(|l| Some(l) != now.as_ref()).collect()
+    }
+    /// `<`: ask which layer the track goes on to.
+    pub(super) fn ask_via(&mut self, sort: Sort) -> Result<(), String> {
+        let (sheet, _) = self.board()?;
+        if !sheet.tools.routing() {
+            return Err(NO_TRACK.into());
+        }
+        let (raw, at) = (sheet.view.cursor.unwrap_or_default(), sheet.tools.spot());
+        self.ask(Ask::ViaTo { sort, raw, at }, "");
+        Ok(())
+    }
+    /// The via comes where the cursor was when the question was asked.
+    pub(super) fn via_answer(&mut self, sort: Sort, raw: XY, at: XY, layer: &str) -> Result<(), String> {
+        let layer = self.other_copper().into_iter().find(|l| l.eq_ignore_ascii_case(layer)).ok_or(format!("{layer} is not another copper layer"))?;
+        self.board()?.0.tools.point(at);
+        self.via_from(sort, Some(&layer), raw)
+    }
+    /// A via of this sort at the end of the track being drawn, which goes on at its other end.
+    pub(super) fn via_by(&mut self, sort: Sort, to: Option<&str>) -> Result<(), String> {
+        let raw = self.board()?.0.view.cursor.unwrap_or_default();
+        self.via_from(sort, to, raw)
+    }
+    fn via_from(&mut self, sort: Sort, to: Option<&str>, raw: XY) -> Result<(), String> {
+        let copper = self.copper();
+        let (sheet, filter) = self.picked()?;
+        if !sheet.tools.routing() {
+            return Err(NO_TRACK.into());
+        }
+        let now = sheet.tools.leg_layer().to_owned();
+        let next = match to {
+            Some(to) => to.to_owned(),
+            None => onward(&copper, &now, &sheet.tools.rules.pair, sort).ok_or("There is no other copper layer")?,
+        };
+        let r = &sheet.tools.rules;
+        let (size, drill) = if sort == Sort::Micro { r.micro } else { (r.via_size, r.via_drill) };
+        let whole = |a: &str, b: &str| copper.first().is_some_and(|f| f == a) && copper.last().is_some_and(|l| l == b);
+        let span = (sort != Sort::Through && !whole(&now, &next) && !whole(&next, &now))
+            .then(|| Span { ends: [now, next.clone()], micro: sort == Sort::Micro, size, drill });
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.go_through(next, span, raw, &mut pick);
+        pick.error.take().map_or(Ok(()), Err)
+    }
     /// `+` and `-`: the next copper layer that shows. A track being drawn goes there by a via.
     pub(super) fn step_layer(&mut self, forward: bool) -> Result<(), String> {
         let panel = &self.ui.layers;
@@ -356,9 +449,54 @@ impl KicadBloodPane {
     }
 }
 
+const NO_TRACK: &str = "Draw a track first. The via comes at its end";
+
+/// The sorts of via that a track can go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    Through,
+    /// Or buried, when neither end is on the outside.
+    Blind,
+    Micro,
+}
+impl Sort {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Through => "Through via",
+            Self::Blind => "Blind or buried via",
+            Self::Micro => "Micro via",
+        }
+    }
+}
+
+/// Where a via leads when nobody says: to the other layer of the pair, a micro via one layer that way.
+fn onward(copper: &[String], now: &str, pair: &[String; 2], sort: Sort) -> Option<String> {
+    let other = if now == pair[0] { &pair[1] } else { &pair[0] };
+    if sort != Sort::Micro {
+        return (other != now).then(|| other.clone());
+    }
+    let place = |name: &str| copper.iter().position(|l| l == name);
+    let (from, to) = (place(now)?, place(other)?);
+    match from.cmp(&to) {
+        std::cmp::Ordering::Less => copper.get(from + 1).cloned(),
+        std::cmp::Ordering::Greater => copper.get(from - 1).cloned(),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{beside, step, turn};
+    use super::{beside, onward, step, turn, Sort};
+
+    #[test]
+    fn a_via_leads_where_it_does_in_kicad() {
+        let copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(String::from);
+        let pair = ["F.Cu", "B.Cu"].map(String::from);
+        let to = |now, sort| onward(&copper, now, &pair, sort).unwrap();
+        assert_eq!(["F.Cu", "In1.Cu", "B.Cu"].map(|l| to(l, Sort::Micro)), ["In1.Cu", "F.Cu", "In2.Cu"]);
+        assert_eq!(["F.Cu", "In1.Cu", "B.Cu"].map(|l| to(l, Sort::Blind)), ["B.Cu", "F.Cu", "F.Cu"]);
+        assert_eq!(onward(&copper, "F.Cu", &["F.Cu", "F.Cu"].map(String::from), Sort::Micro), None);
+    }
 
     #[test]
     fn sizes_step_as_in_kicad() {

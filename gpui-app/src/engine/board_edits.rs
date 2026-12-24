@@ -15,6 +15,8 @@ pub(super) struct Batch {
     pub gone: Vec<Raw>,
     /// Which of `put` the person should end up holding; all of them when empty.
     pub made: Vec<usize>,
+    /// Sheets only: what is written may need junctions, or leave some without a purpose.
+    pub join: bool,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -698,6 +700,7 @@ impl Doc {
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
+            Edit::BreakWires { ids, at, to, slice } if !board => batch = self.break_wires(ids, *at, *to, *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
             Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
@@ -758,6 +761,37 @@ impl Doc {
         }
         Ok(Some(batch))
     }
+    /// The straight wires, buses and drawn lines of a sheet.
+    pub(super) fn lines_of(&self, ids: &[u64]) -> R<Vec<(Sexpr, [XY; 2])>> {
+        let one = |t| {
+            let n = self.expression(t)?;
+            let at: Vec<XY> = n.get("pts").into_iter().flat_map(|p| p.all("xy")).filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect();
+            match (n.key(), &at[..]) {
+                ("wire" | "bus" | "polyline", &[a, b]) if a != b => Ok((n, [a, b])),
+                _ => Err("Select only wires, buses or straight lines".into()),
+            }
+        };
+        self.owners(ids)?.into_iter().map(one).collect()
+    }
+    fn break_wires(&self, ids: &[u64], at: XY, to: XY, slice: bool) -> R<Batch> {
+        let (nodes, lines): (Vec<_>, Vec<_>) = self.lines_of(ids)?.into_iter().unzip();
+        let mut batch = Batch::default();
+        for (n, (whole, (place, [one, two]))) in nodes.into_iter().zip(lines.iter().zip(crate::editors::tools::parted(&lines, at, to, slice))) {
+            if same(place, whole[0]) || same(place, whole[1]) {
+                return Err("Point at the wire between its ends".into());
+            }
+            if same(one[0], one[1]) || same(two[0], two[1]) || slice && same(one[1], two[0]) {
+                return Err("Nothing would be left between the ends there".into());
+            }
+            let mut rest = n.clone();
+            rest.set(fresh());
+            for (mut n, ends) in [(n, one), (rest, two)] {
+                n.set(points(&ends)?);
+                batch.put.push(n);
+            }
+        }
+        Ok(batch)
+    }
     fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
         if ids.is_empty() {
             return Err("No items selected".into());
@@ -782,11 +816,17 @@ impl Doc {
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        let (dots, spare) = if batch.join {
+            self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect()))?
+        } else {
+            Default::default()
+        };
         let mut tx = 0;
         status("begin", unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
         })?;
         let staged = (|| {
+            self.stage_joints(tx, &dots, &spare)?;
             for t in &batch.gone {
                 status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
             }

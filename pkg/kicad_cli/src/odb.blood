@@ -234,6 +234,14 @@ priv fn push_orient(mut out: std.bytes.Bytes, angle_mdeg: i64) {
     kicad_cli.model.push_nm_mm(mut out, m * 1000, 3)
 }
 
+// Unplated mounting holes can have a copper land larger than the drill.
+// Keep the copper feature and the net's FID indices in lockstep.
+priv fn bare_npth(pad: kicad_cli.model.Pad) -> bool {
+    if pad.kind != "np_thru_hole" || pad.offset_x != 0 || pad.offset_y != 0 { return false }
+    let dy = if pad.drill_y_nm > 0 { pad.drill_y_nm } else { pad.drill_nm }
+    (pad.shape == "circle" || pad.shape == "oval") && pad.sx <= pad.drill_nm && pad.sy <= dy
+}
+
 priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
     for l in pad.layers {
         let cl = canon_layer(l)
@@ -276,31 +284,16 @@ priv fn xform_rot(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_
 
 /// Compute center (cx, cy) and CW flag in ODB++ Y-up coordinates for a 3-point arc (start, mid, end in KiCad Y-down).
 priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> Option<(i64, i64, bool)> {
-    // Work in ODB++ Y-up: (x1, -y1), (mx, -my), (x2, -y2)
-    let ax = x1.to_f64(); let ay = (-y1).to_f64()
-    let bx = mx.to_f64(); let by = (-my).to_f64()
-    let cx = x2.to_f64(); let cy = (-y2).to_f64()
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if d > -1.0 && d < 1.0 { return .None }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
-    let d_e = a_e - a_s
-    while d_e < 0.0 { d_e += two_pi }
-    while d_e >= two_pi { d_e -= two_pi }
-    let d_m = a_m - a_s
-    while d_m < 0.0 { d_m += two_pi }
-    while d_m >= two_pi { d_m -= two_pi }
-    // If d_m <= d_e, sweep is CCW (positive angle in Y-up) -> cw = false; else CW -> cw = true
-    let cw = d_m > d_e
-    let rcx = if ux >= 0.0 { (ux + 0.5).to_i64() } else { (ux - 0.5).to_i64() }
-    let rcy = if uy >= 0.0 { (uy + 0.5).to_i64() } else { (uy - 0.5).to_i64() }
+    // Work in board coordinates until the final Y inversion. KiCad snaps
+    // the centre to an equally distant grid point for near-circular arcs.
+    let turn = (mx-x1).to_f64()*(y2-y1).to_f64() - (my-y1).to_f64()*(x2-x1).to_f64()
+    if turn == 0.0 { return .None }
+    let c = kicad_plot.whole_center(kicad_plot.P { x:x1, y:y1 },
+                                    kicad_plot.P { x:mx, y:my },
+                                    kicad_plot.P { x:x2, y:y2 })
+    let rcx = kicad_plot.near(c.x)
+    let rcy = -kicad_plot.near(c.y)
+    let cw = turn > 0.0
     .Some((rcx, rcy, cw))
 }
 
@@ -418,10 +411,69 @@ priv fn split_lines_nonempty(s: str) -> Vec<str> {
     out
 }
 
+// Form the negative of the ink in the label's own axes. Fracture holes
+// before writing islands so ODB consumers retain the counters of letters.
+priv fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_plot.PolySet {
+    let ink = kicad_plot.PolySet.new()
+    if !t.outlines.is_empty() {
+        for path in t.outlines {
+            let ring: Vec<kicad_plot.P> = []
+            for p in path { ring.push(kicad_plot.P { x:p.x, y:p.y }) }
+            ink.add(ring)
+        }
+    } else {
+        let style = kicad_scene.TextStyle {
+            width:t.size_x_nm, height:t.size_y_nm, thick:t.thickness_nm,
+            angle:t.angle_mdeg*1000, spacing:1000000, flags:t.flags,
+        }
+        let strokes = kicad_scene.stroke_text(txt, kicad_scene.Pt { x:t.x, y:t.y }, style)
+        for run in strokes.runs {
+            for j in 1..run.count.to_u64() {
+                let a = strokes.points[run.first.to_u64()+j-1]
+                let b = strokes.points[run.first.to_u64()+j]
+                ink.oval(kicad_plot.P { x:a.x, y:a.y }, kicad_plot.P { x:b.x, y:b.y }, t.thickness_nm, error, 0)
+            }
+        }
+    }
+    ink = ink.simplified()
+    let bb = kicad_cli.model.bbox_empty()
+    let at = kicad_plot.P { x:t.x, y:t.y }
+    let angle = t.angle_mdeg.to_f64()/1000.0
+    for poly in ink.polys { for path in poly { for p in path {
+        let q = kicad_plot.spin_about(p, at, -angle)
+        bb = kicad_cli.model.bbox_include(bb,q.x,q.y)
+    } } }
+    let box = kicad_plot.PolySet.new()
+    if !bb.valid { return box }
+    let gap = std.num.max((t.thickness_nm+1)/2,(t.size_y_nm+4)/9)
+    let l = bb.min_x-gap; let r = bb.max_x+gap
+    let u = bb.min_y-gap; let v = bb.max_y+gap
+    let frame: Vec<kicad_plot.P> = []
+    for p in [kicad_plot.P{x:l,y:u}, kicad_plot.P{x:r,y:u}, kicad_plot.P{x:r,y:v}, kicad_plot.P{x:l,y:v}] {
+        frame.push(kicad_plot.spin_about(p,at,angle))
+    }
+    box.add(frame)
+    box.with(.Subtract, ink).fractured()
+}
+
 priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
-                        fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, text_key: u64) {
-    let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
+                        fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, text_key: u64, revision: str, error: i64) {
+    let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val).replace(r#"${REVISION}"#, revision)
+    // KiCad omits the final newline terminator when aligning multiline
+    // ODB text. Keep internal blank rows and horizontal spacing intact.
+    if txt.ends_with("\n") { txt = txt[0..txt.len() - 1].clone() }
     if txt.is_empty() { return }
+    if t.knockout {
+        let idx = sym_intern(mut strings, sanitize_odb_str(txt))
+        for poly in knockout_text(t, txt, error).polys {
+            let path: Vec<kicad_cli.model.Pt> = []
+            for p in poly[0] { path.push(kicad_cli.model.Pt { x:p.x, y:p.y }) }
+            if path.len() < 3 { continue }
+            push_surface_attrs(mut body, path, true, ";${text_key}=$idx")
+            feat_count += 1
+        }
+        return
+    }
     let lines = split_lines_nonempty(txt)
     if lines.is_empty() { return }
     if !t.outlines.is_empty() {
@@ -605,7 +657,7 @@ priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
             feat_count += 1
         }
         if !p.fill || p.width_nm > 0 {
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(p.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(p.width_nm)}")
             for i in 0..pts.len() {
                 let a = pts[i]
                 let b = pts[(i + 1) % pts.len()]
@@ -628,8 +680,9 @@ priv fn emit_rect_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
         body.push_str("P "); push_mm(mut body, cx); body.push_str(" "); push_mm(mut body, -cy)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;;\n")
         feat_count += 1
-    } else {
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(r.width_nm, 10000))}")
+    }
+    if r.width_nm > 0 {
+        let sym = sym_intern(mut syms, "r${fmt_um(r.width_nm)}")
         push_line_rec(mut body, x0, y0, x1, y0, sym, ";;")
         push_line_rec(mut body, x1, y0, x1, y1, sym, ";;")
         push_line_rec(mut body, x1, y1, x0, y1, sym, ";;")
@@ -643,10 +696,8 @@ priv fn emit_circle_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut f
     let rad_nm = (std.f64.sqrt(dx * dx + dy * dy) + 0.5).to_i64()
     if rad_nm <= 0 { return }
     let diam = rad_nm * 2
-    let w = std.num.max(c.width_nm, 1000)
-    let sym = if c.fill {
-        sym_intern(mut syms, "r${fmt_um(diam)}")
-    } else if diam <= w {
+    let w = c.width_nm
+    let sym = if c.fill || diam <= w {
         sym_intern(mut syms, "r${fmt_um(diam + w)}")
     } else {
         let od = diam + w
@@ -686,17 +737,36 @@ priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) ->
     nets
 }
 
+priv fn emit_curve(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64,
+                   curve: kicad_cli.model.GrCurve, error: i64) {
+    let pts = curve.pts
+    if pts.len() != 4 { return }
+    let sym = sym_intern(mut syms, "r${fmt_um(curve.width_nm)}")
+    let path = pcbnew.bezier.points(pcbnew.geom.pt(pts[0].x, pts[0].y), pcbnew.geom.pt(pts[1].x, pts[1].y),
+                                   pcbnew.geom.pt(pts[2].x, pts[2].y), pcbnew.geom.pt(pts[3].x, pts[3].y), error.to_f64())
+    for index in 1..path.len() {
+        let a = path[index-1]
+        let b = path[index]
+        if a.x == b.x && a.y == b.y { continue }
+        push_line_rec(mut body, a.x, a.y, b.x, b.y, sym, ";;")
+        feat_count += 1
+    }
+}
+
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                             board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
+        let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
         push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
         feat_count += 1
     }
+    for c in board.gr_curves {
+        if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
+    }
     for a in board.gr_arcs {
         if canon_layer(a.layer) != lay { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+        let sym = sym_intern(mut syms, "r${fmt_um(a.width_nm)}")
         push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
         feat_count += 1
     }
@@ -714,7 +784,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     }
     for t in board.gr_texts {
         if canon_layer(t.layer) != lay { continue }
-        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
+        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
     }
     // Dimension labels are text features. The extension lines, arrows and
     // frames use the dimension pen and have no .string attribute.
@@ -722,7 +792,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for dim in board.dimensions {
         let t = dim.1
         if canon_layer(t.layer) != lay { continue }
-        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
+        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
         let label = kicad_plot.Label {
             text: t.text.clone(), at: kicad_plot.P { x: t.x, y: t.y }, angle: t.angle_mdeg.to_f64()/1000.0,
             w: t.size_x_nm, h: t.size_y_nm,
@@ -750,13 +820,16 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for fp in board.footprints {
         for l in fp.lines {
             if canon_layer(l.layer) != lay { continue }
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
             push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
             feat_count += 1
         }
+        for c in fp.curves {
+            if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
+        }
         for a in fp.arcs {
             if canon_layer(a.layer) != lay { continue }
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(a.width_nm)}")
             push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
             feat_count += 1
         }
@@ -778,7 +851,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         }
         for t in fp.texts {
             if canon_layer(t.layer) != lay { continue }
-            emit_text_lines(mut body, mut syms, mut strings, mut feat_count, fp.refdes, fp.value, t, text_key)
+            emit_text_lines(mut body, mut syms, mut strings, mut feat_count, fp.refdes, fp.value, t, text_key, board.revision, error)
         }
     }
 }
@@ -826,7 +899,7 @@ priv fn push_track_arc(mut body: std.bytes.Bytes, arc: kicad_cli.model.TrackArc,
     }
 }
 
-priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>) -> str {
+priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
@@ -854,7 +927,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     }
     for fp in board.footprints {
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" || !pad_on_layer(pad, lay_name) { continue }
+            if bare_npth(pad) || !pad_on_layer(pad, lay_name) { continue }
             if pad.shape == "custom" || pad.shape == "trapezoid" {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
@@ -879,7 +952,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     }
     // Copper graphics follow the net-bearing features. Their indices are
     // recorded after the last zone in the shortf writer below.
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3, error)
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n@4 .tear_drop\n", strings, body)
 }
 
@@ -911,13 +984,13 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .string\n", strings, body)
 }
 
-priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str) -> str {
+priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
     let feat_count: u64 = 0
     let ties: Vec<Tie> = []
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 0)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 0, error)
     finalize_with_strings(syms, feat_count, "@0 .string\n", strings, body)
 }
 
@@ -1142,34 +1215,80 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
     (finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body), open_chain)
 }
 
-priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill_r: i64) -> bool {
+// Compute custom copper once per drill span. A custom pad's anchor alone
+// misses vias that land on a protruding polygon.
+priv struct ViaLand {
+    center: kicad_cli.model.Pt
+    angle_mdeg: i64
+    sx: i64
+    sy: i64
+    shape: str
+    rratio_ppb: i64
+    paths: Vec<Vec<pcbnew.polygon.Point>>
+}
+
+priv fn via_lands(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> Vec<ViaLand> {
+    let out: Vec<ViaLand> = []
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" { continue }
-            if !pad_on_layer(pad, "F.Cu") && !pad_on_layer(pad, "B.Cu") { continue }
-            let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.x, vy - pad.y)
-            let hw = pad.sx / 2
-            let hh = pad.sy / 2
-            let dx = abs_i64(lp.x).to_f64()
-            let dy = abs_i64(lp.y).to_f64()
-            let r = drill_r.to_f64()
-            if pad.shape == "circle" {
-                let lim = hw.to_f64() + r
-                if dx * dx + dy * dy <= lim * lim { return true }
-            } else if pad.shape == "roundrect" || pad.shape == "oval" {
-                // An oval is a capsule with semicircular ends. A hole can
-                // intersect its bounding box while missing both end caps.
-                let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
-                    else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
-                let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
-                let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
-                let lim = cr + r
-                if ix * ix + iy * iy <= lim * lim { return true }
-            } else {
-                let ix = std.f64.max(dx - hw.to_f64(), 0.0)
-                let iy = std.f64.max(dy - hh.to_f64(), 0.0)
-                if ix * ix + iy * iy <= r * r { return true }
-            }
+            if !(layer.first == 1 && pad_on_layer(pad, "F.Cu")) &&
+               !(layer.last == board.copper_layers && pad_on_layer(pad, "B.Cu")) { continue }
+            let paths = if pad.shape == "custom" { kicad_cli.ipc2581.custom_pad_paths(pad, 0) } else { [] }
+            out.push(ViaLand { center:kicad_cli.model.land_center(pad), angle_mdeg:pad.angle_mdeg,
+                sx:pad.sx, sy:pad.sy, shape:pad.shape.clone(), rratio_ppb:pad.rratio_ppb, paths:move paths })
+        }
+    }
+    move out
+}
+
+priv fn touches_land(paths: Vec<Vec<pcbnew.polygon.Point>>, x: i64, y: i64, r: f64) -> bool {
+    if pcbnew.polygon.contains(paths, pcbnew.polygon.point(x,y)) { return true }
+    for ring in paths {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i+1)%ring.len()]
+            let dx = (b.x-a.x).to_f64()
+            let dy = (b.y-a.y).to_f64()
+            let px = (x-a.x).to_f64()
+            let py = (y-a.y).to_f64()
+            let t = std.f64.min(1.0, std.f64.max(0.0, (px*dx+py*dy)/std.f64.max(1.0,dx*dx+dy*dy)))
+            let ex = px-t*dx
+            let ey = py-t*dy
+            if ex*ex+ey*ey <= r*r { return true }
+        }
+    }
+    false
+}
+
+priv fn is_via_in_pad(lands: [ViaLand], vx: i64, vy: i64, drill_r: i64) -> bool {
+    for pad in lands {
+        let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.center.x, vy - pad.center.y)
+        if pad.shape == "custom" {
+            if touches_land(pad.paths, lp.x, lp.y, drill_r.to_f64()) { return true }
+            continue
+        }
+        let hw = pad.sx / 2
+        let hh = pad.sy / 2
+        let dx = abs_i64(lp.x).to_f64()
+        let dy = abs_i64(lp.y).to_f64()
+        let r = drill_r.to_f64()
+        if pad.shape == "circle" {
+            let lim = hw.to_f64() + r
+            if dx * dx + dy * dy <= lim * lim { return true }
+        } else if pad.shape == "roundrect" || pad.shape == "oval" {
+            // An oval is a capsule with semicircular ends. A hole can
+            // intersect its bounding box while missing both end caps.
+            let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
+                else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
+            let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
+            let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
+            let lim = cr + r
+            if ix * ix + iy * iy <= lim * lim { return true }
+        } else {
+            let ix = std.f64.max(dx - hw.to_f64(), 0.0)
+            let iy = std.f64.max(dy - hh.to_f64(), 0.0)
+            if ix * ix + iy * iy <= r * r { return true }
         }
     }
     false
@@ -1239,6 +1358,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
             }
         }
     }
+    let lands = via_lands(board, layer)
     for via in board.vias {
         let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
         if lo != layer.first || hi != layer.last { continue }
@@ -1248,7 +1368,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser)) }
         let top_type = via_protection(via, lo == 1 && via.tent_front)
         let bottom_type = via_protection(via, hi == board.copper_layers && via.tent_back)
-        let vip = is_via_in_pad(board, via.x, via.y, via.drill_nm / 2)
+        let vip = is_via_in_pad(lands, via.x, via.y, via.drill_nm / 2)
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
         if !top_type.is_empty() { body.push_str(",1="); body.push_u64(sym_intern(mut via_geoms, top_type)) }
@@ -1319,26 +1439,24 @@ priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (u64, str, s
 priv fn stack_entry(board: kicad_cli.model.BoardModel, layer_name: str) -> Option<kicad_cli.model.StackMaterial> {
     let want = odb_layer_name(layer_name)
     for sm in board.stack {
-        if odb_layer_name(sm.layer) == want { return .Some(sm.clone()) }
+        let name = odb_layer_name(sm.layer)
+        if name == want { return .Some(sm.clone()) }
+        for i in 0..sm.sheets.len() {
+            if want == "${name}_${i+2}" { return .Some(sm.sheets[i].clone()) }
+        }
     }
     .None
 }
 
-priv fn fmt_decimal_min(s: str, min_dec: u64) -> str {
-    let dot: i64 = -1
-    for i in 0..s.len() { if s.byte(i) == '.' { dot = i.to_i64(); break } }
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    if dot < 0 {
-        b.push_byte('.')
-        for _ in 0..min_dec { b.push_byte('0') }
-    } else {
-        let have = s.len() - (dot.to_u64() + 1)
-        if have < min_dec {
-            for _ in have..min_dec { b.push_byte('0') }
-        }
+// Matrix rows, material definitions and physical layers share the same
+// ordering. The first sheet always keeps the original dielectric name.
+priv fn dielectric_names(board: kicad_cli.model.BoardModel, index: u64) -> Vec<str> {
+    let name = "dielectric_$index"
+    let names: Vec<str> = [name.clone()]
+    if stack_entry(board, name) is .Some(sm) {
+        for i in 0..sm.sheets.len() { names.push("${name}_${i+2}") }
     }
-    b.to_str() ?? s.clone()
+    move names
 }
 
 /// KiCad FormatTrimmedDecimal(value, 6): keep one trailing '0' after the last
@@ -1378,11 +1496,11 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
         let mat = "not_specified"
         if stack_entry(board, odb_name) is .Some(sm) {
             th = sm.thickness
-            if !sm.epsilon.is_empty() { eps = sm.epsilon.clone() }
+            if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { eps = sm.epsilon.clone() }
             if !sm.material.is_empty() { mat = to_lower_ascii(sm.material) }
         }
         if th > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(th)); b.push_str("\n") }
-        b.push_str(".dielectric_constant="); b.push_str(fmt_decimal_min(eps, 2)); b.push_str("\n")
+        b.push_str(".dielectric_constant="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(eps))); b.push_str("\n")
         b.push_str("material="); b.push_str(mat); b.push_str("\n")
     } else if is_silk {
         let mat = "not_specified"
@@ -1393,8 +1511,8 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
     } else if is_diel {
         if stack_entry(board, odb_name) is .Some(sm) {
             if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\n") }
-            if !sm.epsilon.is_empty() { b.push_str(".dielectric_constant="); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\n") }
-            if !sm.loss.is_empty() { b.push_str(".loss_tangent="); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\n") }
+            if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { b.push_str(".dielectric_constant="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.epsilon))); b.push_str("\n") }
+            if kicad_cli.model.mm_to_nm(sm.loss) > 0 { b.push_str(".loss_tangent="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.loss))); b.push_str("\n") }
             if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
         } else {
             let bth = if board.thickness_nm > 90000 { board.thickness_nm } else { 1600000 }
@@ -1622,7 +1740,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     let fm_mat = ""
     if stack_entry(board, "F.Mask") is .Some(sm) {
         fm_th = sm.thickness
-        if !sm.epsilon.is_empty() { fm_eps = sm.epsilon.clone() }
+        if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { fm_eps = sm.epsilon.clone() }
         fm_mat = sm.material.clone()
     }
     b.push_str("        <Material MaterialName=\"f.mask\">\n")
@@ -1630,7 +1748,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     if !fm_mat.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(fm_mat); b.push_str("\"") }
     b.push_str(">\n")
     b.push_str("            <Properties PropertyName=\"default\">\n              <Property DielectricConstant_Dk=\"")
-    b.push_str(fmt_decimal_min(fm_eps, 2)); b.push_str("\"/>\n            </Properties>\n")
+    b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(fm_eps))); b.push_str("\"/>\n            </Properties>\n")
     b.push_str("          </Dielectric>\n")
     if fm_th > 0 {
         b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(fm_th)); b.push_str("\" Units=\"MM\"/>\n")
@@ -1646,34 +1764,35 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n")
         b.push_str("        </Material>\n")
         if ci + 1 < cu_layers.len() {
-            let dname = "dielectric_${ci + 1}"
-            if stack_entry(board, dname) is .Some(sm) {
-                let dtype = if sm.kind == "core" { "CORE" } else { "PREPREG" }
-                let dmat = if !sm.material.is_empty() { sm.material.clone() } else { "FR4" }
-                b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
-                b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\""); b.push_str(dmat); b.push_str("\">\n")
-                if !sm.epsilon.is_empty() || !sm.loss.is_empty() {
-                    b.push_str("            <Properties PropertyName=\"default\">\n              <Property")
-                    if !sm.loss.is_empty() && sm.spec_freq != "0" { b.push_str(" FrequencyVal=\"1.0\" Units=\"GHz\"") }
-                    if !sm.epsilon.is_empty() { b.push_str(" DielectricConstant_Dk=\""); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"") }
-                    if !sm.loss.is_empty() { b.push_str(" LossTangent_Df=\""); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\"") }
-                    b.push_str("/>\n            </Properties>\n")
+            for dname in dielectric_names(board, ci+1) {
+                if stack_entry(board, dname) is .Some(sm) {
+                    let dtype = if sm.kind == "core" { "CORE" } else { "PREPREG" }
+                    let dmat = if !sm.material.is_empty() { sm.material.clone() } else { "FR4" }
+                    b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
+                    b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\""); b.push_str(dmat); b.push_str("\">\n")
+                    if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 || kicad_cli.model.mm_to_nm(sm.loss) > 0 {
+                        b.push_str("            <Properties PropertyName=\"default\">\n              <Property")
+                        if kicad_cli.model.mm_to_nm(sm.loss) > 0 && sm.spec_freq != "0" { b.push_str(" FrequencyVal=\"1.0\" Units=\"GHz\"") }
+                        if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { b.push_str(" DielectricConstant_Dk=\""); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.epsilon))); b.push_str("\"") }
+                        if kicad_cli.model.mm_to_nm(sm.loss) > 0 { b.push_str(" LossTangent_Df=\""); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.loss))); b.push_str("\"") }
+                        b.push_str("/>\n            </Properties>\n")
+                    }
+                    b.push_str("          </Dielectric>\n")
+                    if sm.thickness > 0 {
+                        b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\" Units=\"MM\"/>\n")
+                    }
+                    b.push_str("        </Material>\n")
+                } else {
+                    let dtype = if cu_layers.len() == 2 { "CORE" } else { "PREPREG" }
+                    let bth = if board.thickness_nm > 90000 { board.thickness_nm } else { 1600000 }
+                    let dth = bth - 90000
+                    b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
+                    b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\"FR4\">\n")
+                    b.push_str("            <Properties PropertyName=\"default\">\n              <Property FrequencyVal=\"1.0\" Units=\"GHz\" DielectricConstant_Dk=\"4.50\" LossTangent_Df=\"0.020\"/>\n            </Properties>\n")
+                    b.push_str("          </Dielectric>\n")
+                    b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(dth)); b.push_str("\" Units=\"MM\"/>\n")
+                    b.push_str("        </Material>\n")
                 }
-                b.push_str("          </Dielectric>\n")
-                if sm.thickness > 0 {
-                    b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\" Units=\"MM\"/>\n")
-                }
-                b.push_str("        </Material>\n")
-            } else {
-                let dtype = if cu_layers.len() == 2 { "CORE" } else { "PREPREG" }
-                let bth = if board.thickness_nm > 90000 { board.thickness_nm } else { 1600000 }
-                let dth = bth - 90000
-                b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
-                b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\"FR4\">\n")
-                b.push_str("            <Properties PropertyName=\"default\">\n              <Property FrequencyVal=\"1.0\" Units=\"GHz\" DielectricConstant_Dk=\"4.50\" LossTangent_Df=\"0.020\"/>\n            </Properties>\n")
-                b.push_str("          </Dielectric>\n")
-                b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(dth)); b.push_str("\" Units=\"MM\"/>\n")
-                b.push_str("        </Material>\n")
             }
         }
     }
@@ -1683,7 +1802,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     let bm_mat = ""
     if stack_entry(board, "B.Mask") is .Some(sm) {
         bm_th = sm.thickness
-        if !sm.epsilon.is_empty() { bm_eps = sm.epsilon.clone() }
+        if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { bm_eps = sm.epsilon.clone() }
         bm_mat = sm.material.clone()
     }
     b.push_str("        <Material MaterialName=\"b.mask\">\n")
@@ -1691,7 +1810,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     if !bm_mat.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(bm_mat); b.push_str("\"") }
     b.push_str(">\n")
     b.push_str("            <Properties PropertyName=\"default\">\n              <Property DielectricConstant_Dk=\"")
-    b.push_str(fmt_decimal_min(bm_eps, 2)); b.push_str("\"/>\n            </Properties>\n")
+    b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(bm_eps))); b.push_str("\"/>\n            </Properties>\n")
     b.push_str("          </Dielectric>\n")
     if bm_th > 0 {
         b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(bm_th)); b.push_str("\" Units=\"MM\"/>\n")
@@ -1721,10 +1840,11 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         b.push_str("        <Layer LayerName=\""); b.push_str(lname); b.push_str("\" LayerType=\"${copper_kind(board, cu_layers[ci])}\" Side=\""); b.push_str(side)
         b.push_str("\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\""); b.push_str(lname); b.push_str("\"/>\n          </SpecRef>\n        </Layer>\n")
         if ci + 1 < cu_layers.len() {
-            let dname = "dielectric_${ci + 1}"
-            b.push_str("        <Layer LayerName=\""); b.push_str(dname)
-            b.push_str("\" LayerType=\"DIELECTRIC\" Side=\"INNER\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"")
-            b.push_str(dname); b.push_str("\"/>\n          </SpecRef>\n        </Layer>\n")
+            for dname in dielectric_names(board, ci+1) {
+                b.push_str("        <Layer LayerName=\""); b.push_str(dname)
+                b.push_str("\" LayerType=\"DIELECTRIC\" Side=\"INNER\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"")
+                b.push_str(dname); b.push_str("\"/>\n          </SpecRef>\n        </Layer>\n")
+            }
         }
     }
     b.push_str("        <Layer LayerName=\"b.mask\" LayerType=\"SOLDER_MASK\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"b.mask\"/>\n          </SpecRef>\n        </Layer>\n")
@@ -2150,15 +2270,11 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         let side_ch = if is_bot { "B" } else { "T" }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" {
-                net_lines[0].push("SNT TOP $side_ch $cmp_i $pin_i\n")
-                pin_i += 1
-                continue
-            }
-            let nid = net_id.lookup(pad.net) ?? 0
+            let npth = pad.kind == "np_thru_hole"
+            let nid = if npth { 0 } else { net_id.lookup(pad.net) ?? 0 }
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
-                if pad_on_layer(pad, c) {
+                if !bare_npth(pad) && pad_on_layer(pad, c) {
                     let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
                     let n_feats: u64 = if pad.shape == "custom" {
                         let cnt: u64 = 0
@@ -2173,7 +2289,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
                     }
                 }
             }
-            if pad.drill_nm > 0 {
+            if !npth && pad.drill_nm > 0 {
                 let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[0].name)
                 net_lines[nid].push("FID H $li $hole\n")
                 hole += 1
@@ -2279,6 +2395,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     let pkg_tbl = sym_new()
     let count: u64 = 0
     let mir = if is_bot { "M" } else { "N" }
+    let used: Map<str, u64> = Map.new()
     for fp in board.footprints {
         let pidx = sym_intern(mut pkg_tbl, package_key(fp))
         if !included_component(fp) { continue }
@@ -2296,7 +2413,16 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         push_mm(mut cbuf, fp.x); cbuf.push_str(" "); push_mm(mut cbuf, -fp.y)
         cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, rot * 1000, 3)
         cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
-        cbuf.push_str(fp.refdes); cbuf.push_str(" "); cbuf.push_str(pname)
+        // Component names must be unique even for unannotated logos.
+        let name = fp.refdes.clone()
+        if used.lookup(name) is .Some(n) {
+            let i = n
+            while used.lookup("${name}_$i") is .Some(_) { i += 1 }
+            used.insert(name.clone(), i+1)
+            name = "${name}_$i"
+        }
+        used.insert(name.clone(), 1)
+        cbuf.push_str(name); cbuf.push_str(" "); cbuf.push_str(pname)
         cbuf.push_str(" ;0="); cbuf.push_u64(mtype)
         if fp.dnp { cbuf.push_str(",1") }
         let height = heights.lookup(fp.uuid) ?? 0
@@ -2513,7 +2639,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2527,27 +2653,30 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname, mut ties)) { return false }
+        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname, mut ties, error)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, cname, true, false, false, false)) { return false }
 
         if ci + 1 < cu_layers.len() {
-            let dname = "dielectric_${ci + 1}"
-            let dtype = if cu_layers.len() == 2 { "CORE" } else { "PREPREG" }
-            let dmat = "FR4"
-            if stack_entry(board, dname) is .Some(sm) {
-                dtype = if sm.kind == "core" { "CORE" } else { "PREPREG" }
-                if !sm.material.is_empty() { dmat = sm.material.clone() }
+            let sheets = dielectric_names(board, ci+1)
+            // Each sheet of a core refers to the same two copper IDs.
+            let cu_top_id = row
+            let cu_bot_id = row + sheets.len() + 1
+            for dname in sheets {
+                let dtype = if cu_layers.len() == 2 { "CORE" } else { "PREPREG" }
+                let dmat = "FR4"
+                if stack_entry(board, dname) is .Some(sm) {
+                    dtype = if sm.kind == "core" { "CORE" } else { "PREPREG" }
+                    if !sm.material.is_empty() { dmat = sm.material.clone() }
+                }
+                let extra = "    DIELECTRIC_TYPE=$dtype\n    DIELECTRIC_NAME=$dmat\n"
+                if dtype == "CORE" {
+                    extra = "${extra}    CU_TOP=$cu_top_id\n    CU_BOTTOM=$cu_bot_id\n"
+                }
+                push_matrix_layer(mut matrix, row, "BOARD", "DIELECTRIC", dname, extra)
+                row += 1
+                let al = build_layer_attrlist(board, dname, false, false, false, true)
+                if !write_empty_layer(layers_dir, dname, al) { return false }
             }
-            let extra = "    DIELECTRIC_TYPE=$dtype\n    DIELECTRIC_NAME=$dmat\n"
-            if dtype == "CORE" {
-                let cu_top_id = row
-                let cu_bot_id = row + 2
-                extra = "${extra}    CU_TOP=$cu_top_id\n    CU_BOTTOM=$cu_bot_id\n"
-            }
-            push_matrix_layer(mut matrix, row, "BOARD", "DIELECTRIC", dname, extra)
-            row += 1
-            let al = build_layer_attrlist(board, dname, false, false, false, true)
-            if !write_empty_layer(layers_dir, dname, al) { return false }
         }
     }
     // 4. Back mask, paste, silk
@@ -2557,7 +2686,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2610,7 +2739,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         let lname = layer_export_name(board, lay)
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay)) { return false }
+        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay, error)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), "UNITS=MM\n") { return false }
         push_matrix_layer(mut matrix, row, "MISC", "DOCUMENT", lname, "")
         row += 1
@@ -3418,5 +3547,29 @@ test "ODB uses custom non-copper layer labels, omits empty drill layers, and def
         assert fsilk.contains("material=not_specified")
         let stackup = std.sys.Fs.read_text("/out/matrix/stackup.xml")?
         assert stackup.contains("DielectricConstant_Dk=\"3.30\"") && !stackup.contains("drill_plated_") && !stackup.contains("drill_non-plated_")
+    }
+}
+
+test "ODB core sheets keep distinct properties and share adjacent copper IDs" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+          (setup (stackup
+            (layer "F.Cu" (type "copper") (thickness 0.035))
+            (layer "dielectric 1" (type "core")
+              (thickness 0.11) (material "First") (epsilon_r 3.96) (loss_tangent 0.02)
+              addsublayer (thickness 0.18) (material "Second") (epsilon_r 4.2) (loss_tangent 0))
+            (layer "B.Cu" (type "copper") (thickness 0.035))))
+          (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#
+        let board = kicad_cli.model.parse_board(src, "Sheets")
+        assert export_odb_dir(board, "/out")
+        let matrix = std.sys.Fs.read_text("/out/matrix/matrix")?
+        assert matrix.contains("NAME=dielectric_1_2\n")
+        assert matrix.split("CU_TOP=5\n    CU_BOTTOM=8").len() == 3
+        let one = std.sys.Fs.read_text("/out/steps/pcb/layers/dielectric_1/attrlist")?
+        let two = std.sys.Fs.read_text("/out/steps/pcb/layers/dielectric_1_2/attrlist")?
+        assert one.contains(".dielectric_constant=3.960") && one.contains(".loss_tangent=0.020")
+        assert two.contains("material=second") && two.contains(".layer_dielectric=0.180")
+        assert !two.contains(".loss_tangent")
     }
 }

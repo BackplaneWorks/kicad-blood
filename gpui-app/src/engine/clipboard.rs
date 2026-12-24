@@ -513,7 +513,7 @@ impl Doc {
             .collect();
         renew(&mut clip.items);
         clip.items.iter_mut().for_each(|n| board_edits::shift(n, delta));
-        let mut batch = Batch::default();
+        let mut batch = Batch { join: !board, ..Batch::default() };
         let mut keys = vec![];
         if board {
             self.fit_board(&mut clip.items)?;

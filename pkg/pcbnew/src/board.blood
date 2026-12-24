@@ -56,6 +56,12 @@ pub struct LayerShape {
     pub offset: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
     /// Corner radius of a round rectangle, else -1.
     pub corner: i64 = -1
+    /// A pad's shape on these layers.
+    pub form: PadShape = .Circle
+    /// Of a pad with cut corners which those are, how much is cut, and the radius of the others.
+    pub cuts: [bool; 4] = [false, false, false, false]
+    pub cut: i64 = 0
+    pub rest: i64 = 0
     /// The same copper of a turned custom pad about the origin before it turns, which is how KiCad joins its parts.
     pub unturned: pcbnew.geom.Span = pcbnew.geom.Span {}
 }
@@ -116,6 +122,10 @@ pub struct Pad {
     pub drill: pcbnew.geom.P
     /// The drill is written as oval, whatever its two axes measure.
     pub oblong: bool = false
+    /// A rounded pad's corner radius, and what is cut off which of a chamfered one's corners.
+    pub corner: i64 = 0
+    pub cut: i64 = 0
+    pub cuts: [bool; 4] = [false, false, false, false]
     pub die_length: i64 = 0
     pub die_delay: i64 = 0 // attoseconds
     pub pin_function: str = ""
@@ -1119,6 +1129,33 @@ priv fn pad_offset(d: Doc, node: u64) -> pcbnew.geom.P {
     off
 }
 
+/// Which corners of a pad are cut, the radius of the others and how much is cut.
+priv fn corner_cuts(d: Doc, node: u64, size: pcbnew.geom.P) -> ([bool; 4], i64, i64) {
+    let corner = kid(d, node, "chamfer")
+    let small = pad_size(d, node)
+    let side = std.num.min(size.x, size.y).to_f64()
+    let round = std.num.min(small.x, small.y).to_f64()
+    let rr = num_at(d, kid_arg(d, node, "roundrect_rratio"))
+    let flags: [bool; 4] = [
+        flag(d, corner_node(corner), "top_left") && corner != NONE
+        flag(d, corner_node(corner), "top_right") && corner != NONE
+        flag(d, corner_node(corner), "bottom_right") && corner != NONE
+        flag(d, corner_node(corner), "bottom_left") && corner != NONE
+    ]
+    (flags, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * num_at(d, kid_arg(d, node, "chamfer_ratio"))))
+}
+
+priv fn cut_corners(q: LayerShape, d: Doc, node: u64, g: Growth) -> LayerShape {
+    if q.form != .RoundRect || q.corner >= 0 { return q }
+    let out = q
+    let (cuts, rest, cut) = corner_cuts(d, node, pad_box(d, node, q.form, g))
+    out.form = .Chamfered
+    out.cuts = cuts
+    out.cut = cut
+    out.rest = rest
+    out
+}
+
 /// Builds the copper of one pad layer from `node`, which holds size, offset and the rest.
 priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.geom.P, deg: f64, g: Growth) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
@@ -1163,17 +1200,9 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
         }
         let _ = b.geo.seal(f, 0, true, true)
     } else {
-        let side = std.num.min(size.x, size.y).to_f64()
-        let round = std.num.min(small.x, small.y).to_f64()
-        let rr = num_at(d, kid_arg(d, node, "roundrect_rratio"))
-        let flags: [bool; 4] = [
-            flag(d, corner_node(corner), "top_left") && corner != NONE
-            flag(d, corner_node(corner), "top_right") && corner != NONE
-            flag(d, corner_node(corner), "bottom_right") && corner != NONE
-            flag(d, corner_node(corner), "bottom_left") && corner != NONE
-        ]
+        let (flags, rest, cut) = corner_cuts(d, node, size)
         let start = b.geo.pts.len()
-        for p in soft_box(size.x, size.y, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * ratio), flags, b.setup.max_error) {
+        for p in soft_box(size.x, size.y, rest, cut, flags, b.setup.max_error) {
             b.geo.pts.push(pcbnew.geom.add(c, pcbnew.geom.rotate(p, deg)))
         }
         let _ = b.geo.seal(start, 0, true, true)
@@ -1263,7 +1292,16 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill, oblong: dr != NONE && flag(d, dr, "oval") }
     if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
-    if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
+    if form == .RoundRect {
+        let small = pad_size(d, i)
+        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * num_at(d, kid_arg(d, i, "roundrect_rratio")))
+    }
+    let cut = kid(d, i, "chamfer")
+    if cut != NONE {
+        p.shape = .Chamfered
+        p.cut = pcbnew.geom.round(std.num.min(size.x, size.y).to_f64() * num_at(d, kid_arg(d, i, "chamfer_ratio")))
+        p.cuts = [flag(d, cut, "top_left"), flag(d, cut, "top_right"), flag(d, cut, "bottom_right"), flag(d, cut, "bottom_left")]
+    }
     p.die_length = length(d, i, "die_length")
     p.die_delay = length(d, i, "die_delay")
     p.pin_function = string(d, i, "pinfunction")
@@ -1321,7 +1359,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
                     let lf = pad_shape(string(d, j, "shape"))
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
                     let unturned = custom_copper(mut b, d, j, lf, it.deg, g)
-                    it.shapes.push(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), unturned })
+                    it.shapes.push(cut_corners(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), form: lf, unturned }, d, j, g))
                     rest &= ~m
                 }
             }
@@ -1331,7 +1369,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
     let unturned = custom_copper(mut b, d, i, form, it.deg, g)
     // Technical layers of a pad follow the front copper shape.
-    it.shapes.push(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), unturned })
+    it.shapes.push(cut_corners(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), form, unturned }, d, i, g))
     it.sub = b.pads.len()
     b.pads.push(move p)
     let _ = put(mut b, move it)

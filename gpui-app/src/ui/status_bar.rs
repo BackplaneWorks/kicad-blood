@@ -31,7 +31,9 @@ impl GridStyle {
 }
 
 /// Standard KiCad grid steps in mm.
-pub const GRID_STEPS_MM: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 1.27, 2.54];
+const GRID_STEPS_MM: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 1.27, 2.54];
+/// KiCad's own for schematics: 10, 25, 50 and 100 mil. Pins stand on the 50 mil one.
+const SHEET_GRIDS_MM: &[f64] = &[0.254, 0.635, 1.27, 2.54];
 
 /// Monotonic startup timing breakdown (all in milliseconds since `t_main`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -111,6 +113,9 @@ pub struct StatusBarState {
     pub cursor_mm: [f64; 2],
     pub origin_mm: [f64; 2],
     pub grid_mm: f64,
+    /// The grid of the other kind of page, and whether the one on screen is a schematic.
+    other_grid_mm: f64,
+    schematic: bool,
     pub grid_style: GridStyle,
     pub use_mils: bool,
     pub zoom_pct: f64,
@@ -133,6 +138,8 @@ impl Default for StatusBarState {
             cursor_mm: [0.0, 0.0],
             origin_mm: [0.0, 0.0],
             grid_mm: 0.25,
+            other_grid_mm: 1.27,
+            schematic: false,
             grid_style: GridStyle::Dots,
             use_mils: false,
             zoom_pct: 100.0,
@@ -157,13 +164,24 @@ impl StatusBarState {
         ]
     }
 
+    /// Schematics and boards each keep their own grid.
+    pub fn show_grid_of(&mut self, schematic: bool) {
+        if self.schematic != schematic {
+            self.schematic = schematic;
+            std::mem::swap(&mut self.grid_mm, &mut self.other_grid_mm);
+        }
+    }
+
     pub fn cycle_grid(&mut self) {
-        let next = GRID_STEPS_MM
-            .iter()
-            .position(|&g| (g - self.grid_mm).abs() < 1e-6)
-            .map(|i| GRID_STEPS_MM[(i + 1) % GRID_STEPS_MM.len()])
-            .unwrap_or(0.25);
-        self.grid_mm = next;
+        self.step_grid(true);
+    }
+
+    /// To the next size, or the one before.
+    pub fn step_grid(&mut self, on: bool) {
+        let all = if self.schematic { SHEET_GRIDS_MM } else { GRID_STEPS_MM };
+        let at = all.iter().position(|&g| (g - self.grid_mm).abs() < 1e-6);
+        let step = if on { 1 } else { all.len() - 1 };
+        self.grid_mm = at.map_or(if self.schematic { 1.27 } else { 0.25 }, |i| all[(i + step) % all.len()]);
     }
 }
 
@@ -496,6 +514,12 @@ mod tests {
         assert!((sb.grid_mm - 0.25).abs() < 1e-6);
         sb.cycle_grid();
         assert!((sb.grid_mm - 0.5).abs() < 1e-6);
+        sb.show_grid_of(true);
+        assert_eq!(sb.grid_mm, 1.27);
+        sb.step_grid(false);
+        assert_eq!(sb.grid_mm, 0.635);
+        sb.show_grid_of(false);
+        assert_eq!(sb.grid_mm, 0.5);
 
         sb.timings = StartupTimings {
             t_window_ms: Some(40.0),
