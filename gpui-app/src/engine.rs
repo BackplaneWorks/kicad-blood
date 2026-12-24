@@ -358,6 +358,8 @@ trait Session {
         base_seq: u64,
         replacements: &[Value],
     ) -> Result<(), String>;
+    fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
+    fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
     fn revision(&self) -> u64;
@@ -737,7 +739,7 @@ impl Document {
 pub mod agents;
 mod annotate;
 mod blood;
-pub use blood::{Child, FILL_STALE, Fill, Filled, Reader, length};
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length};
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;

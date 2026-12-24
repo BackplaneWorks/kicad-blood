@@ -4,6 +4,12 @@ namespace kicad_cli.drill;
 pub struct DrillOptions {
     pub inches: bool = false
     pub split_pth_npth: bool = false
+    pub plot_origin: bool = false
+    pub mirror: bool = false
+    pub minimal: bool = false
+    pub route: bool = false
+    // Decimal, suppress leading, suppress trailing, keep.
+    pub zeros: u64 = 0
     pub x2: bool = true
 }
 
@@ -35,38 +41,39 @@ priv struct DrillTool {
     diam_nm: i64
 }
 
-priv fn push_coord(mut out: std.bytes.Bytes, nm: i64, inches: bool) {
-    if inches {
-        // 1 inch = 25_400_000 nm; format to 4 decimal places (0.0001 in)
-        let scaled = (nm.to_f64() / 25400000.0 * 10000.0)
-        let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-        // Reuse push_nm_mm by scaling 1e-4 -> 1e-6 (*100)
-        kicad_cli.model.push_nm_mm(mut out, rounded * 100, 4)
-    } else {
-        // Metric mm, trim trailing zeros after decimal like kicad-cli (keep at least 1 decimal digit)
-        let tmp = std.bytes.Bytes.new()
-        kicad_cli.model.push_nm_mm(mut tmp, nm, 4)
-        let s = try { tmp.to_str()? } catch { std.Malformed { .. } => "0.0" }
-        let end = s.len()
-        while end > 2 && s.byte(end - 1) == 48 && s.byte(end - 2) != 46 {
-            end = end - 1
-        }
-        let i: u64 = 0
-        while i < end {
-            out.push_byte(s.byte(i))
-            i = i + 1
-        }
+priv fn units(nm: i64, inches: bool) -> f64 {
+    nm.to_f64() * (if inches { 0.001 / 25400.0 } else { 1.0 / 1000000.0 })
+}
+
+priv fn push_coord(mut out: std.bytes.Bytes, nm: i64, opts: DrillOptions) {
+    let v = units(nm,opts.inches)
+    let digits: u64 = if opts.inches { 4 } else { 3 }
+    if opts.zeros == 0 {
+        let text = kicad_plot.fixed_text(v,digits)
+        let end = text.len()
+        while end > 2 && text.byte(end-1) == 48 && text.byte(end-2) != 46 { end -= 1 }
+        for i in 0..end { out.push_byte(text.byte(i)) }
+        return
+    }
+    let scaled = if v < 0.0 { -v } else { v }
+    for _ in 0..digits { scaled *= 10.0 }
+    let n = (scaled+0.5).to_u64()
+    if v < 0.0 && n != 0 { out.push_byte(45) }
+    let place: u64 = 1
+    while place <= n/10 { place *= 10 }
+    if opts.zeros != 1 && place < 100000 { place = 100000 }
+    while place > 0 {
+        out.push_byte(48 + (n/place%10).to_u8())
+        if opts.zeros == 2 && n%place == 0 { break }
+        place /= 10
     }
 }
 
-priv fn push_diam(mut out: std.bytes.Bytes, nm: i64, inches: bool) {
-    if inches {
-        let scaled = (nm.to_f64() / 25400000.0 * 10000.0)
-        let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
-        kicad_cli.model.push_nm_mm(mut out, rounded * 100, 4)
-    } else {
-        kicad_cli.model.push_nm_mm(mut out, nm, 3)
-    }
+priv fn xy(mut out: std.bytes.Bytes,x:i64,y:i64,opts:DrillOptions) {
+    out.push_byte(88)
+    push_coord(mut out,x,opts)
+    out.push_byte(89)
+    push_coord(mut out,if opts.mirror { y } else { -y },opts)
 }
 
 priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
@@ -141,33 +148,7 @@ priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
     hits
 }
 
-priv fn sort_tools(mut tools: Vec<DrillTool>) {
-    // Insertion sort by (kind, diam_nm)
-    let i: u64 = 1
-    while i < tools.len() {
-        let key = tools[i]
-        let j = i
-        while j > 0 {
-            let prev = tools[j - 1]
-            let greater = prev.kind > key.kind || (prev.kind == key.kind && prev.diam_nm > key.diam_nm)
-            if greater {
-                tools[j] = prev
-                j = j - 1
-            } else {
-                break
-            }
-        }
-        tools[j] = key
-        i = i + 1
-    }
-}
-
-priv fn render_excellon(
-    hits: [DrillHit],
-    copper_layers: i64,
-    file_func: str,
-    opts: DrillOptions,
-) -> (str, u64) {
+priv fn tool_list(hits:[DrillHit]) -> Vec<DrillTool> {
     let tools: Vec<DrillTool> = []
     let i: u64 = 0
     while i < hits.len() {
@@ -186,36 +167,117 @@ priv fn render_excellon(
         }
         i = i + 1
     }
-    sort_tools(mut tools)
+    tools.sort_by { a,b =>
+        if a.kind == 2 && b.kind != 2 || b.kind == 2 && a.kind != 2 || a.diam_nm == b.diam_nm {
+            a.kind.cmp(b.kind)
+        } else { a.diam_nm.cmp(b.diam_nm) }
+    }
 
+    move tools
+}
+
+pub fn report(board:kicad_cli.model.BoardModel, split:bool) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let local = std.time.Timestamp { ns:now.ns+offset*1000000000 }
+    let date = std.time.format_rfc3339(local)[0..19].clone()
+    let hits = collect_hits(board)
+    let tools = tool_list(hits)
+    let out = std.bytes.Bytes.new()
+    let rule = "    =============================================================\n"
+    out.push_str("Drill report for ${board.name}.kicad_pcb\nCreated on $date\n\nCopper Layer Stackup:\n")
+    out.push_str(rule)
+    let layer:u64 = 0
+    for l in board.layers {
+        if !l.name.ends_with(".Cu") { continue }
+        layer += 1
+        let side = if l.name == "F.Cu" { "front" } else if l.name == "B.Cu" { "back" } else { "in${layer-1}" }
+        out.push_str("    L$layer")
+        if layer < 10 { out.push_byte(32) }
+        out.push_str(":  ${l.name}")
+        for _ in l.name.len()..26 { out.push_byte(32) }
+        out.push_str("$side\n")
+    }
+    let number:u64 = 0
+    for npth in [false,true] {
+        if split { number = 0 }
+        let prefix = if npth { "unplated" } else { "plated" }
+        if npth && !split {
+            out.push_str("\n\nNot plated through holes are merged with plated holes\n")
+        } else {
+            let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
+            out.push_str("\n\nDrill file '${board.name}${suffix}.drl' contains\n")
+        }
+        out.push_str("    $prefix through holes:\n")
+        out.push_str(rule)
+        let total:u64 = 0
+        for tool in tools {
+            if (tool.kind == 2) != npth { continue }
+            number += 1
+            let count:u64 = 0
+            let slots:u64 = 0
+            for h in hits {
+                if h.kind == tool.kind && h.diam_nm == tool.diam_nm {
+                    count += 1
+                    if h.is_slot { slots += 1 }
+                }
+            }
+            total += count
+            out.push_str("    T$number  ")
+            kicad_plot.push_fixed(mut out,tool.diam_nm.to_f64()/1000000.0,3)
+            out.push_str("mm  ")
+            kicad_plot.push_fixed(mut out,tool.diam_nm.to_f64()/25400000.0,4)
+            out.push_str("\"  ($count hole")
+            // KiCad prints an extra ')' for multiple holes without slots.
+            if count > 1 { out.push_str("s)") }
+            if slots > 0 {
+                if count == 1 { out.push_byte(41) }
+                out.push_str("  (with $slots slot")
+                if slots > 1 { out.push_byte(115) }
+            }
+            out.push_str(")\n")
+        }
+        out.push_str("\n    Total $prefix holes count $total\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_excellon(
+    hits: [DrillHit],
+    copper_layers: i64,
+    file_func: str,
+    opts: DrillOptions,
+) -> (str, u64) {
+    let tools = tool_list(hits)
     let out = std.bytes.Bytes.new()
     out.push_str("M48\n")
-    out.push_str("; DRILL file blood-kicad-cli 10.99.0-bp.17.4\n")
-    if opts.inches {
-        out.push_str("; FORMAT={-:-/ absolute / inch / decimal}\n")
-    } else {
-        out.push_str("; FORMAT={-:-/ absolute / metric / decimal}\n")
+    if !opts.minimal {
+        out.push_str("; DRILL file blood-kicad-cli 10.99.0-bp.17.4\n; FORMAT={")
+        out.push_str(if opts.zeros == 0 { "-:-" } else if opts.inches { "2:4" } else { "3:3" })
+        out.push_str(if opts.inches { "/ absolute / inch / " } else { "/ absolute / metric / " })
+        out.push_str(if opts.zeros == 1 { "suppress leading zeros" } else if opts.zeros == 2 {
+            "suppress trailing zeros" } else if opts.zeros == 3 { "keep zeros" } else { "decimal" })
+        out.push_str("}\n")
+        if opts.x2 {
+            out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.99.0-bp.17.4\n; #@! TF.FileFunction,")
+            out.push_str(file_func)
+            out.push_str(",1,")
+            out.push_i64(if copper_layers > 0 { copper_layers } else { 2 })
+            if file_func == "Plated" { out.push_str(",PTH") }
+            if file_func == "NonPlated" { out.push_str(",NPTH") }
+            out.push_byte(10)
+        }
+        out.push_str("FMAT,2\n")
     }
-    if opts.x2 {
-        out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.99.0-bp.17.4\n")
-        let cu = if copper_layers > 0 { copper_layers } else { 2 }
-        out.push_str("; #@! TF.FileFunction,")
-        out.push_str(file_func)
-        out.push_str(",1,")
-        out.push_i64(cu)
-        out.push_str("\n")
-    }
-    out.push_str("FMAT,2\n")
-    if opts.inches {
-        out.push_str("INCH\n")
-    } else {
-        out.push_str("METRIC\n")
-    }
+    out.push_str(if opts.inches { "INCH" } else { "METRIC" })
+    if opts.zeros == 1 { out.push_str(",TZ") }
+    if opts.zeros == 2 { out.push_str(",LZ") }
+    out.push_byte(10)
 
     let ti: u64 = 0
     while ti < tools.len() {
         let tool = tools[ti]
-        if opts.x2 {
+        if opts.x2 && !opts.minimal {
             if tool.kind == 0 {
                 out.push_str("; #@! TA.AperFunction,Plated,PTH,ViaDrill\n")
             } else if tool.kind == 1 {
@@ -227,53 +289,58 @@ priv fn render_excellon(
         out.push_byte(84) // 'T'
         out.push_u64(ti + 1)
         out.push_byte(67) // 'C'
-        push_diam(mut out, tool.diam_nm, opts.inches)
+        kicad_plot.push_fixed(mut out,units(tool.diam_nm,opts.inches),if opts.inches { 4 } else { 3 })
         out.push_byte(10)
         ti = ti + 1
     }
 
     out.push_str("%\nG90\nG05\n")
 
-    ti = 0
-    while ti < tools.len() {
-        let tool = tools[ti]
-        out.push_byte(84) // 'T'
-        out.push_u64(ti + 1)
-        out.push_byte(10)
-        let hi: u64 = 0
-        while hi < hits.len() {
-            let h = hits[hi]
-            if h.kind == tool.kind && h.diam_nm == tool.diam_nm {
-                if h.is_slot {
-                    out.push_byte(88) // 'X'
-                    push_coord(mut out, h.x1_nm, opts.inches)
-                    out.push_byte(89) // 'Y'
-                    push_coord(mut out, -h.y1_nm, opts.inches)
-                    out.push_str("G85X")
-                    push_coord(mut out, h.x2_nm, opts.inches)
-                    out.push_byte(89) // 'Y'
-                    push_coord(mut out, -h.y2_nm, opts.inches)
-                    out.push_str("\nG05\n")
-                } else {
-                    out.push_byte(88) // 'X'
-                    push_coord(mut out, h.x1_nm, opts.inches)
-                    out.push_byte(89) // 'Y'
-                    push_coord(mut out, -h.y1_nm, opts.inches)
+    for slot in [false,true] {
+        for t in 0..tools.len() {
+            let tool = tools[t]
+            let selected = false
+            for h in hits {
+                if h.is_slot != slot || h.kind != tool.kind || h.diam_nm != tool.diam_nm { continue }
+                if !selected {
+                    out.push_byte(84)
+                    out.push_u64(t+1)
                     out.push_byte(10)
+                    selected = true
                 }
+                if slot && opts.route { out.push_str("G00") }
+                xy(mut out,h.x1_nm,h.y1_nm,opts)
+                if slot {
+                    out.push_str(if opts.route { "\nM15\nG01" } else { "G85" })
+                    xy(mut out,h.x2_nm,h.y2_nm,opts)
+                    if opts.route { out.push_str("\nM16") }
+                    out.push_str("\nG05")
+                }
+                out.push_byte(10)
             }
-            hi = hi + 1
         }
-        ti = ti + 1
     }
-
-    out.push_str("T0\nM30\n")
+    out.push_str("M30\n")
     let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
     (text, tools.len())
 }
 
 pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> DrillOutput {
     let all_hits = collect_hits(board)
+    // Sort unmirrored centres, even for slots with reversed endpoints.
+    all_hits.sort_by { a,b =>
+        let ax = a.x1_nm+a.x2_nm
+        let bx = b.x1_nm+b.x2_nm
+        if ax == bx { (a.y1_nm+a.y2_nm).cmp(b.y1_nm+b.y2_nm) } else { ax.cmp(bx) }
+    }
+    if opts.plot_origin {
+        for j in 0..all_hits.len() {
+            all_hits[j].x1_nm -= board.aux_x
+            all_hits[j].x2_nm -= board.aux_x
+            all_hits[j].y1_nm -= board.aux_y
+            all_hits[j].y2_nm -= board.aux_y
+        }
+    }
     let pth_hits: Vec<DrillHit> = []
     let npth_hits: Vec<DrillHit> = []
     let i: u64 = 0
@@ -291,8 +358,8 @@ pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) ->
     let pth_text = ""
     let npth_text = ""
     if opts.split_pth_npth {
-        let (pt, _) = render_excellon(pth_hits, board.copper_layers, "Plated,PTH", opts)
-        let (nt, _) = render_excellon(npth_hits, board.copper_layers, "NonPlated,NPTH", opts)
+        let (pt, _) = render_excellon(pth_hits, board.copper_layers, "Plated", opts)
+        let (nt, _) = render_excellon(npth_hits, board.copper_layers, "NonPlated", opts)
         pth_text = pt
         npth_text = nt
     }
@@ -341,6 +408,6 @@ test "excellon drill vias pth npth and oval slot" {
     assert out.merged.contains("X10.5Y-20.25\n")
     assert out.merged.contains("G85")
     assert out.merged.contains("M30\n")
-    assert out.pth.contains("TF.FileFunction,Plated,PTH,1,2")
-    assert out.npth.contains("TF.FileFunction,NonPlated,NPTH,1,2")
+    assert out.pth.contains("TF.FileFunction,Plated,1,2,PTH")
+    assert out.npth.contains("TF.FileFunction,NonPlated,1,2,NPTH")
 }

@@ -234,7 +234,7 @@ fn flip_pad(pad: &mut Sexpr) {
 }
 
 /// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
-fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
+pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
     if let Some(odd) = fp.items().iter().find(|c| matches!(c.key(), "barcode" | "table" | "dimension" | "image")) {
         return Err(format!("Footprints with a {} cannot be flipped yet", odd.key()));
     }
@@ -532,14 +532,14 @@ fn yes(value: &str) -> R<bool> {
 }
 
 impl Doc {
-    fn copper(&self) -> usize {
+    pub(super) fn copper(&self) -> usize {
         self.layers.iter().filter(|l| l.copper).count()
     }
     fn known_layer(&self, name: &str) -> R<()> {
         self.layers.iter().any(|l| l.name == name).then_some(()).ok_or_else(|| format!("The board has no layer {name}"))
     }
     /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.
-    fn named_nets(&self) -> R<()> {
+    pub(super) fn named_nets(&self) -> R<()> {
         let Some(t) = self.items.iter().find(|t| t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE))
         else {
             return Ok(());
