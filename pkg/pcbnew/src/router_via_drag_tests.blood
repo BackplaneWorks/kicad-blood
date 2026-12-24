@@ -156,9 +156,9 @@ test "via drag keeps unsplit taps in station order and commits only the trunk an
 
 priv fn partial_via(kind: str,extra: str) -> str {
     let span = if kind == "buried" { r#""In1.Cu" "In2.Cu""# } else { r#""F.Cu" "In1.Cu""# }
-    via_fixture("OTHER").replace("(2 \"B.Cu\" signal)",r#"(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#)
+    via_fixture(extra).replace("(2 \"B.Cu\" signal)",r#"(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#)
         .replace("(via (at","(via $kind (at").replace(r#""F.Cu" "B.Cu""#,span)
-        .replace("(free yes)","(filling yes)").replace("OTHER",extra)
+        .replace("(free yes)","(filling yes)")
 }
 
 test "via drag applies disallow by source type and preserves the layer pair" {
@@ -205,4 +205,45 @@ test "unassigned microvia can move by less than a drill radius without colliding
     let snap = snapshot(move b)
     let .Some(plan) = preview_via_drag(mut snap,0,pt(1050000,1000000),"","",false) else { assert false; return }
     assert plan.via.net_id == 0 && plan.tracks.changed.is_empty()
+}
+
+priv fn stack_via_fixture(extra: str) -> str {
+    via_fixture("EXTRA").replace("(2 \"B.Cu\" signal)",r#"(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#)
+        .replace("(free yes)",r#"(free yes) (padstack (mode front_inner_back)
+            (layer "Inner" (size 0.5)) (layer "B.Cu" (size 1)))"#).replace("EXTRA",extra)
+}
+
+test "via drag checks actual front inner and back radii and reserves the widest copper" {
+    let p = pt(3000000,1000000)
+    let rule = "(version 1) (rule gap (constraint clearance (min 0.3mm)))"
+    let line = r#"(segment (start 3.675 0) (end 3.675 2) (width 0.2) (layer "In1.Cu") (net "B") (uuid "line"))"#
+    for layer in ["F.Cu","In1.Cu","In2.Cu","B.Cu"] {
+        let b = pcbnew.board.parse(stack_via_fixture(line.replace("In1.Cu",layer)))?
+        let snap = snapshot(move b)
+        let result = preview_via_drag(mut snap,0,p,"",rule,false)
+        assert result.is_some() == layer.starts_with("In")
+    }
+    let src = stack_via_fixture(line.replace("3.675","3.75").replace("In1.Cu","F.Cu"))
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(delta) = drag_lone_via(mut snap,0,p,"",rule,"bot",0,reg) else { assert false; return }
+    assert delta.dirty_bbox.min_x == 500000 && delta.dirty_bbox.max_x == 3500000
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    assert kicad_doc.render(doc)? == src.replace("(at 1 1)","(at 3.000000 1.000000)")
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "via drag enforces inner diameter minimum and rejects zero copper on a layer" {
+    let rule = r#"(version 1) (rule "inner" (layer "In2.Cu") (constraint via_diameter (min 0.55mm)))"#
+    let b = pcbnew.board.parse(stack_via_fixture(""))?
+    let snap = snapshot(move b)
+    let p = pt(3000000,1000000)
+    assert preview_via_drag(mut snap,0,p,"",rule,false).is_none()
+    assert preview_via_drag(mut snap,0,p,"",rule.replace("In2.Cu","F.Cu"),false).is_some()
+    let invalid = pcbnew.board.parse(stack_via_fixture("").replace("(size 1)","(size 0)"))?
+    let other = snapshot(move invalid)
+    assert preview_via_drag(mut other,0,p,"","",false).is_none()
 }
