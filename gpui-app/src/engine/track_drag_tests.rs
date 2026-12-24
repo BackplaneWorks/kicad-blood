@@ -137,11 +137,6 @@ fn drags_on_a_real_board() {
         first.push(began.elapsed().as_secs_f64() * 1e3);
         if first[first.len() - 1] > 1500. {
             println!("slow: {uuid} {} ms, of these {} to take hold", began.elapsed().as_millis(), taken.as_millis());
-            let clock = std::time::Instant::now();
-            let copper = doc.copper_of(&held.net).unwrap();
-            let read = clock.elapsed();
-            let (pieces, _) = doc.pieces(&copper, &held.runs.first().map_or("F.Cu".into(), |r| r.layer.clone()));
-            println!("  {} tracks, {} pads and vias read in {} ms, {} pieces in {} ms", copper.tracks.len(), copper.lands.len(), read.as_millis(), pieces.len(), (clock.elapsed() - read).as_millis());
         }
         // The mouse moves on: the board is read already.
         let clock = std::time::Instant::now();
