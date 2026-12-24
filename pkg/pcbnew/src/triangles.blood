@@ -1,0 +1,805 @@
+namespace pcbnew.triangles
+
+// KiCad's own cutting of a filled outline into triangles, triangle for triangle. DRC puts the marker of a
+// clearance against a filled zone on one triangle's edge, so which triangles there are shows in its reports.
+//
+// The ear clipping follows Mapbox's earcut (c) 2016, ISC licence, in the form KiCad gives it.
+
+const NONE: u64 = 18446744073709551615
+
+/// Points nearer than this in nanometres are taken together, and smaller doubled areas are left alone.
+const LEVEL: f64 = 50.0
+const LEAST: f64 = 1000.0
+
+/// The ring being cut. Corners keep their number in `spots`; a corner out of the ring has no neighbours.
+struct Cutter {
+    x0: f64, y0: f64, w: f64, h: f64
+    id: Vec<u64> = []
+    x: Vec<f64> = []
+    y: Vec<f64> = []
+    prev: Vec<u64> = []
+    next: Vec<u64> = []
+    // Morton order, for finding the corners near an ear.
+    z: Vec<u64> = []
+    down: Vec<u64> = []
+    up: Vec<u64> = []
+    guard: Vec<u64> = []
+    given: u64 = 0
+    spots: Vec<pcbnew.geom.P> = []
+    out: Vec<u64> = []
+}
+
+fn Cutter.insert(mut s: Cutter, i: u64, p: pcbnew.geom.P, last: u64) -> u64 {
+    let k = s.id.len()
+    s.id.push(i)
+    s.x.push(p.x.to_f64())
+    s.y.push(p.y.to_f64())
+    s.z.push(0)
+    s.down.push(NONE)
+    s.up.push(NONE)
+    s.guard.push(NONE)
+    if last == NONE {
+        s.prev.push(k)
+        s.next.push(k)
+    } else {
+        let n = s.next[last]
+        s.prev.push(last)
+        s.next.push(n)
+        s.prev[n] = k
+        s.next[last] = k
+    }
+    k
+}
+
+fn Cutter.remove(mut s: Cutter, k: u64) {
+    let n = s.next[k]
+    let p = s.prev[k]
+    s.prev[n] = p
+    s.next[p] = n
+    let u = s.up[k]
+    let d = s.down[k]
+    if d != NONE { s.up[d] = u }
+    if u != NONE { s.down[u] = d }
+    s.next[k] = NONE
+    s.prev[k] = NONE
+    s.up[k] = NONE
+    s.down[k] = NONE
+}
+
+fn Cutter.same(s: Cutter, a: u64, b: u64) -> bool { s.x[a] == s.x[b] && s.y[a] == s.y[b] }
+
+/// Twice the area of three corners, below zero for an outward corner.
+fn Cutter.turn(s: Cutter, p: u64, q: u64, r: u64) -> f64 {
+    (s.y[q] - s.y[p]) * (s.x[r] - s.x[q]) - (s.x[q] - s.x[p]) * (s.y[r] - s.y[q])
+}
+
+priv fn spread(v: u64) -> u64 {
+    let x = v
+    x = (x | (x << 8)) & 0x00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F
+    x = (x | (x << 2)) & 0x33333333
+    (x | (x << 1)) & 0x55555555
+}
+
+fn Cutter.morton(s: Cutter, x: f64, y: f64) -> u64 {
+    let u = std.f64.min(std.f64.max((x - s.x0) / s.w, 0.0), 1.0)
+    let v = std.f64.min(std.f64.max((y - s.y0) / s.h, 0.0), 1.0)
+    spread((u * 32767.0).to_u64()) | (spread((v * 32767.0).to_u64()) << 1)
+}
+
+fn Cutter.rank(mut s: Cutter, k: u64) { if s.z[k] == 0 { s.z[k] = s.morton(s.x[k], s.y[k]) } }
+
+/// Drop doubled corners of the ring and thread it in Morton order.
+fn Cutter.thread(mut s: Cutter, at: u64) {
+    let p = s.next[at]
+    while p != at {
+        if s.same(p, s.next[p]) {
+            p = s.prev[p]
+            s.remove(s.next[p])
+            if p == s.next[p] { break }
+        }
+        s.rank(p)
+        p = s.next[p]
+    }
+    s.rank(at)
+    let order: Vec<(u64, f64, f64, u64, u64)> = [(s.z[at], s.x[at], s.y[at], s.id[at], at)]
+    p = s.next[at]
+    while p != at {
+        order.push((s.z[p], s.x[p], s.y[p], s.id[p], p))
+        p = s.next[p]
+    }
+    order.sort_by { a, b => a.0.cmp(b.0).then(a.1.to_i64().cmp(b.1.to_i64())).then(a.2.to_i64().cmp(b.2.to_i64())).then(a.3.cmp(b.3)) }
+    let before = NONE
+    for o in order {
+        let k = o.4
+        s.guard[k] = NONE
+        if before != NONE { s.up[before] = k }
+        s.down[k] = before
+        before = k
+    }
+    s.up[before] = NONE
+}
+
+/// Is `p` in the triangle or on its rim?
+fn Cutter.inside(s: Cutter, p: u64, a: u64, b: u64, c: u64) -> bool {
+    let x = s.x[p]
+    let y = s.y[p]
+    (s.x[c] - x) * (s.y[a] - y) - (s.x[a] - x) * (s.y[c] - y) >= 0.0
+        && (s.x[a] - x) * (s.y[b] - y) - (s.x[b] - x) * (s.y[a] - y) >= 0.0
+        && (s.x[b] - x) * (s.y[c] - y) - (s.x[c] - x) * (s.y[b] - y) >= 0.0
+}
+
+fn Cutter.blocks(s: Cutter, p: u64, a: u64, b: u64, c: u64) -> bool {
+    p != a && p != c && s.inside(p, a, b, c) && s.turn(s.prev[p], p, s.next[p]) >= 0.0
+}
+
+fn Cutter.ear(mut s: Cutter, b: u64) -> bool {
+    let a = s.prev[b]
+    let c = s.next[b]
+    if s.turn(a, b, c) >= 0.0 { return false }
+    let g = s.guard[b]
+    if g != NONE && s.next[g] != NONE && s.blocks(g, a, b, c) { return false }
+    let lo = s.morton(std.f64.min(s.x[a], std.f64.min(s.x[b], s.x[c])), std.f64.min(s.y[a], std.f64.min(s.y[b], s.y[c])))
+    let hi = s.morton(std.f64.max(s.x[a], std.f64.max(s.x[b], s.x[c])), std.f64.max(s.y[a], std.f64.max(s.y[b], s.y[c])))
+    let p = s.up[b]
+    while p != NONE && s.z[p] <= hi {
+        if s.blocks(p, a, b, c) {
+            s.guard[b] = p
+            return false
+        }
+        p = s.up[p]
+    }
+    p = s.down[b]
+    while p != NONE && s.z[p] >= lo {
+        if s.blocks(p, a, b, c) {
+            s.guard[b] = p
+            return false
+        }
+        p = s.down[p]
+    }
+    true
+}
+
+/// The area enclosed by the ring from `at`, or by the part of it up to `end`.
+fn Cutter.area(s: Cutter, at: u64, end: u64 = NONE) -> f64 {
+    let p = at
+    let a = 0.0
+    loop {
+        let n = s.next[p]
+        a += (s.x[p] + s.x[n]) * (s.y[n] - s.y[p])
+        p = n
+        if p == at || p == end { break }
+    }
+    if p != at { a += (s.x[p] + s.x[at]) * (s.y[at] - s.y[p]) }
+    a / 2.0
+}
+
+/// Take a chain of points in. `hole` turns it the other way round.
+fn Cutter.take(mut s: Cutter, pts: [pcbnew.geom.P], base: u64, hole: bool = false) -> u64 {
+    let sum = 0.0
+    let n = pts.len()
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[if i + 1 == n { 0 } else { i + 1 }]
+        sum += (q.x.to_f64() - p.x.to_f64()) * (q.y.to_f64() + p.y.to_f64())
+    }
+    let back = if hole { !(sum > 0.0) } else { sum > 0.0 }
+    let tail = NONE
+    let last = pcbnew.geom.pt(0, 0)
+    for k in 0..n {
+        let i = if back { n - 1 - k } else { k }
+        let p = pts[i]
+        let dx = p.x - last.x
+        let dy = p.y - last.y
+        if tail == NONE || dx * dx + dy * dy > 2500 {
+            tail = s.insert(base + i, p, tail)
+            last = p
+        }
+    }
+    if tail != NONE && s.next[tail] != tail && s.same(tail, s.next[tail]) { s.remove(s.next[tail]) }
+    tail
+}
+
+/// Drop corners very near to the one before. The new start, or `NONE` when all stay.
+fn Cutter.thin(mut s: Cutter, from: u64) -> u64 {
+    if from == NONE || s.next[from] == s.prev[from] { return from }
+    let p = from
+    let next = s.next[p]
+    let start = from
+    let count: u64 = 0
+    loop {
+        let dx = s.x[next] - s.x[p]
+        let dy = s.y[next] - s.y[p]
+        if dx * dx + dy * dy < LEVEL * LEVEL {
+            count += 1
+            start = p
+            if next == from {
+                s.remove(from)
+                break
+            }
+            next = s.next[next]
+            s.remove(s.next[p])
+        } else {
+            p = next
+            next = s.next[next]
+        }
+        if p == from || next == NONE { break }
+    }
+    if count > 0 { start } else { NONE }
+}
+
+/// Is `p` beside the chord from `a` to `b`, within the simplification level?
+fn Cutter.beside(s: Cutter, p: u64, a: u64, b: u64) -> bool {
+    let dx = s.x[b] - s.x[a]
+    let dy = s.y[b] - s.y[a]
+    let vx = s.x[p] - s.x[a]
+    let vy = s.y[p] - s.y[a]
+    let sq = dx * dx + dy * dy
+    let dot = dx * vx + dy * vy
+    if sq <= 0.0 { return vx * vx + vy * vy <= LEVEL * LEVEL }
+    if dot < 0.0 || dot > sq { return false }
+    let across = dx * vy - dy * vx
+    across * across <= LEVEL * LEVEL * sq
+}
+
+fn Cutter.empty(s: Cutter, from: u64, b: u64, to: u64) -> bool {
+    let turned = s.turn(from, b, to) > 0.0
+    let a = if turned { to } else { from }
+    let c = if turned { from } else { to }
+    let lo = s.morton(std.f64.min(s.x[a], std.f64.min(s.x[b], s.x[c])), std.f64.min(s.y[a], std.f64.min(s.y[b], s.y[c])))
+    let hi = s.morton(std.f64.max(s.x[a], std.f64.max(s.x[b], s.x[c])), std.f64.max(s.y[a], std.f64.max(s.y[b], s.y[c])))
+    let p = s.up[b]
+    while p != NONE && s.z[p] <= hi {
+        if p != a && p != c && s.inside(p, a, b, c) { return false }
+        p = s.up[p]
+    }
+    p = s.down[b]
+    while p != NONE && s.z[p] >= lo {
+        if p != a && p != c && s.inside(p, a, b, c) { return false }
+        p = s.down[p]
+    }
+    true
+}
+
+/// Put a single chord in place of nearly straight runs. The new start, or `NONE` when all stay.
+fn Cutter.straighten(mut s: Cutter, from: u64) -> u64 {
+    if from == NONE || s.next[from] == s.prev[from] { return NONE }
+    let size = 1u64
+    let start = from
+    let v = s.next[from]
+    while v != from {
+        size += 1
+        if s.x[v] > s.x[start] || (s.x[v] == s.x[start] && s.y[v] > s.y[start]) { start = v }
+        v = s.next[v]
+    }
+    if size < 8 { return NONE }
+    let budget = std.f64.min(s.area(start).abs() * 2.0e-4, 2.5e8)
+    let used = 0.0
+    let gone: Vec<u64> = []
+    let removed = 0u64
+    let anchor = start
+    loop {
+        let end = s.next[anchor]
+        gone.clear()
+        while end != start && gone.len() < 256 && size - removed >= 4 {
+            let to = s.next[end]
+            if s.same(anchor, to) || !s.empty(anchor, end, to) { break }
+            let delta = 0.5 * s.turn(anchor, end, to)
+            if (used + delta).abs() > budget { break }
+            let ok = s.beside(end, anchor, to)
+            for g in gone {
+                if !ok { break }
+                ok = s.beside(g, anchor, to)
+            }
+            if !ok { break }
+            used += delta
+            gone.push(end)
+            s.remove(end)
+            removed += 1
+            end = to
+        }
+        anchor = end
+        if anchor == start { break }
+    }
+    if removed > 0 { start } else { NONE }
+}
+
+/// Twice the area of the corner at `p` against the middle of its neighbours, which rounding keeps off zero.
+fn Cutter.flat(s: Cutter, p: u64) -> bool {
+    let a = s.prev[p]
+    let b = s.next[p]
+    let x = 0.5 * (s.x[a] + s.x[b])
+    let y = 0.5 * (s.y[a] + s.y[b])
+    let least = 4.0 * ((y - s.y[a]) * (s.x[b] - x) - (x - s.x[a]) * (s.y[b] - y)).abs()
+    s.turn(a, p, b).abs() <= least
+}
+
+fn Cutter.flatten(mut s: Cutter, from: u64) -> u64 {
+    let start = from
+    let found = s.thin(from)
+    if found != NONE { start = found }
+    let p = s.next[start]
+    while p != start && s.next[p] != NONE && s.prev[p] != NONE {
+        if s.same(p, s.next[p]) || s.flat(p) {
+            if s.same(s.next[p], s.prev[p]) { s.remove(s.next[p]) }
+            p = s.prev[p]
+            s.remove(s.next[p])
+            found = p
+            if p == s.next[p] { break }
+            if s.next[start] == NONE { start = s.prev[p] }
+            continue
+        }
+        p = s.next[p]
+    }
+    if s.next[p] == NONE || s.next[p] == p || s.next[p] == s.prev[p] { return p }
+    if s.flat(p) {
+        found = s.next[p]
+        s.remove(p)
+    }
+    found
+}
+
+fn Cutter.small(s: Cutter, b: u64) -> bool {
+    let a = s.prev[b]
+    let c = s.next[b]
+    let p = (s.x[a] - s.x[b]) * (s.x[a] - s.x[b]) + (s.y[a] - s.y[b]) * (s.y[a] - s.y[b])
+    let q = (s.x[c] - s.x[b]) * (s.x[c] - s.x[b]) + (s.y[c] - s.y[b]) * (s.y[c] - s.y[b])
+    let r = (s.x[c] - s.x[a]) * (s.x[c] - s.x[a]) + (s.y[c] - s.y[a]) * (s.y[c] - s.y[a])
+    p < LEAST || q < LEAST || r < LEAST
+}
+
+fn Cutter.score(s: Cutter, b: u64) -> f64 {
+    let a = s.prev[b]
+    let c = s.next[b]
+    let p = (s.x[a] - s.x[b]) * (s.x[a] - s.x[b]) + (s.y[a] - s.y[b]) * (s.y[a] - s.y[b])
+    let q = (s.x[b] - s.x[c]) * (s.x[b] - s.x[c]) + (s.y[b] - s.y[c]) * (s.y[b] - s.y[c])
+    let r = (s.x[c] - s.x[a]) * (s.x[c] - s.x[a]) + (s.y[c] - s.y[a]) * (s.y[c] - s.y[a])
+    let norm = p + q + r
+    if norm <= 0.0 { 0.0 } else { s.turn(a, b, c).abs() / norm }
+}
+
+priv fn sign(v: f64) -> i64 { if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 } }
+
+fn Cutter.between(s: Cutter, p: u64, q: u64, r: u64) -> bool {
+    s.x[q] <= std.f64.max(s.x[p], s.x[r]) && s.x[q] >= std.f64.min(s.x[p], s.x[r])
+        && s.y[q] <= std.f64.max(s.y[p], s.y[r]) && s.y[q] >= std.f64.min(s.y[p], s.y[r])
+}
+
+fn Cutter.cross(s: Cutter, p: u64, q: u64, u: u64, v: u64) -> bool {
+    let a = sign(s.turn(p, q, u))
+    let b = sign(s.turn(p, q, v))
+    let c = sign(s.turn(u, v, p))
+    let d = sign(s.turn(u, v, q))
+    if a != b && c != d { return true }
+    (a == 0 && s.between(p, u, q)) || (b == 0 && s.between(p, v, q)) || (c == 0 && s.between(u, p, v)) || (d == 0 && s.between(u, q, v))
+}
+
+/// The neighbours round the outline, past the bridge to a hole that starts here.
+fn Cutter.after(s: Cutter, k: u64) -> u64 {
+    let n = s.next[k]
+    for o in [s.up[k], s.down[k]] {
+        if o != NONE && s.same(k, o) && s.same(n, s.prev[o]) && s.y[k] == s.y[n] { return s.next[o] }
+    }
+    n
+}
+
+fn Cutter.before(s: Cutter, k: u64) -> u64 {
+    let p = s.prev[k]
+    for o in [s.up[k], s.down[k]] {
+        if o != NONE && s.same(k, o) && s.y[k] == s.y[p] { return s.prev[o] }
+    }
+    p
+}
+
+/// Does the line from `a` to `b` start out inside the ring?
+fn Cutter.inward(s: Cutter, a: u64, b: u64) -> bool {
+    let n = s.after(a)
+    let p = s.before(a)
+    if s.turn(p, a, n) < 0.0 { s.turn(a, b, n) >= 0.0 && s.turn(a, p, b) >= 0.0 } else { s.turn(a, b, p) < 0.0 || s.turn(a, n, b) < 0.0 }
+}
+
+fn Cutter.middle(s: Cutter, a: u64, b: u64) -> bool {
+    let x = (s.x[a] + s.x[b]) / 2.0
+    let y = (s.y[a] + s.y[b]) / 2.0
+    let odd = false
+    let p = a
+    loop {
+        let n = s.next[p]
+        if (s.y[p] > y) != (s.y[n] > y) && x < (s.x[n] - s.x[p]) * (y - s.y[p]) / (s.y[n] - s.y[p]) + s.x[p] { odd = !odd }
+        p = n
+        if p == a { break }
+    }
+    odd
+}
+
+fn Cutter.crosses(s: Cutter, a: u64, b: u64) -> bool {
+    for p in 0..s.given {
+        let q = (p + 1) % s.given
+        let i = s.id[p]
+        let j = s.id[q]
+        if i == s.id[a] || i == s.id[b] || j == s.id[a] || j == s.id[b] { continue }
+        if s.cross(p, q, a, b) { return true }
+    }
+    false
+}
+
+fn Cutter.doubled(s: Cutter, k: u64) -> bool {
+    (s.up[k] != NONE && s.same(k, s.up[k])) || (s.down[k] != NONE && s.same(k, s.down[k]))
+}
+
+/// Can the ring be cut in two from `a` to `b`?
+fn Cutter.cuttable(s: Cutter, a: u64, b: u64) -> bool {
+    if s.id[s.next[a]] == s.id[b] || s.id[s.prev[a]] == s.id[b] || s.doubled(a) || s.doubled(b) { return false }
+    if !s.inward(a, b) || !s.inward(b, a) { return false }
+    let apart = s.turn(s.prev[a], a, s.prev[b]) != 0.0 || s.turn(a, s.prev[b], b) != 0.0
+    if !apart && !(s.same(a, b) && s.turn(s.prev[a], a, s.next[a]) > 0.0 && s.turn(s.prev[b], b, s.next[b]) > 0.0) { return false }
+    s.area(a, b) > 0.0 && s.area(b, a) > 0.0 && s.middle(a, b) && !s.crosses(a, b)
+}
+
+/// Cut the ring in two; the other half starts at the corner returned.
+fn Cutter.split(mut s: Cutter, a: u64, b: u64) -> u64 {
+    let c = s.insert(s.id[a], pcbnew.geom.pt(s.x[a].to_i64(), s.y[a].to_i64()), NONE)
+    let d = s.insert(s.id[b], pcbnew.geom.pt(s.x[b].to_i64(), s.y[b].to_i64()), NONE)
+    let n = s.next[a]
+    let p = s.prev[b]
+    s.next[a] = b
+    s.prev[b] = a
+    s.next[c] = n
+    s.prev[n] = c
+    s.next[d] = c
+    s.prev[c] = d
+    s.next[p] = d
+    s.prev[d] = p
+    d
+}
+
+/// Put points into the longer sides, the longest first. Of sides of one length only the first counts.
+fn Cutter.divide(mut s: Cutter, at: u64, pass: u64) {
+    let sides: Vec<(f64, u64)> = []
+    let sum = 0.0
+    let p = at
+    loop {
+        let n = s.next[p]
+        let len = (s.x[p] - s.x[n]) * (s.x[p] - s.x[n]) + (s.y[p] - s.y[n]) * (s.y[p] - s.y[n])
+        sides.push((len, sides.len()))
+        sum += len
+        p = n
+        if p == at { break }
+    }
+    let ring: Vec<u64> = []
+    loop {
+        ring.push(p)
+        p = s.next[p]
+        if p == at { break }
+    }
+    sides.sort_by { a, b => b.0.to_i64().cmp(a.0.to_i64()).then(a.1.cmp(b.1)) }
+    let kept: Vec<(f64, u64)> = []
+    for q in sides { if kept.is_empty() || kept[kept.len() - 1].0 != q.0 { kept.push(q) } }
+    let mean = sum / kept.len().to_f64()
+    for q in kept {
+        if !(q.0 > mean * 1.1) { break }
+        let a = ring[q.1]
+        let b = s.next[a]
+        let last = a
+        let parts = (mean / q.0 + 2.0 + pass.to_f64()).to_u64()
+        let step = 1.0 / parts.to_f64()
+        for i in 1..parts {
+            let t = step * i.to_f64()
+            let v = pcbnew.geom.pt((s.x[a] * (1.0 - t) + s.x[b] * t).to_i64(), (s.y[a] * (1.0 - t) + s.y[b] * t).to_i64())
+            s.spots.push(v)
+            last = s.insert(s.spots.len() - 1, v, last)
+        }
+    }
+    s.thread(at)
+}
+
+fn Cutter.add(mut s: Cutter, a: u64, b: u64, c: u64) {
+    s.out.push(s.id[a])
+    s.out.push(s.id[b])
+    s.out.push(s.id[c])
+}
+
+/// Cut a ring no ear comes off of in two, and go on with both parts.
+fn Cutter.halve(mut s: Cutter, start: u64, pass: u64) -> bool {
+    if start == NONE || s.next[start] == NONE || s.next[start] == s.prev[start] || s.next[s.next[start]] == s.prev[start] { return true }
+    let from = start
+    loop {
+        let z = from
+        while s.down[z] != NONE && s.same(s.down[z], from) { z = s.down[z] }
+        let over: Vec<u64> = [z]
+        while s.up[z] != NONE && s.same(s.up[z], from) {
+            z = s.up[z]
+            over.push(z)
+        }
+        if over.len() == 2 && s.next[over[0]] != over[1] && s.prev[over[0]] != over[1]
+            && !(s.area(over[0], over[1]) < 0.0 || s.area(over[1], over[0]) < 0.0) {
+            let a = over[0]
+            let b = over[1]
+            let n = s.next[a]
+            s.next[a] = s.next[b]
+            s.next[b] = n
+            s.prev[s.next[a]] = a
+            s.prev[n] = b
+            s.thread(a)
+            s.thread(b)
+            return s.clip(a, pass) && s.clip(b, pass)
+        }
+        from = s.next[from]
+        if from == start { break }
+    }
+    loop {
+        let m = s.next[s.next[from]]
+        while m != s.prev[from] {
+            if s.id[from] != s.id[m] && s.cuttable(from, m) {
+                let other = s.split(from, m)
+                s.thread(from)
+                s.thread(other)
+                return s.clip(from, pass) && s.clip(other, pass)
+            }
+            m = s.next[m]
+        }
+        from = s.next[from]
+        if from == start { break }
+    }
+    let p = start
+    let stop = start
+    while s.prev[p] != s.next[p] {
+        if s.ear(p) {
+            let n = s.next[p]
+            s.add(s.prev[p], p, n)
+            s.remove(p)
+            p = n
+            stop = n
+            continue
+        }
+        p = s.next[p]
+        if p == stop { return false }
+    }
+    true
+}
+
+/// Take ears off the ring until nothing is left.
+fn Cutter.clip(mut s: Cutter, from: u64, pass: u64) -> bool {
+    if pass >= 64 { return false }
+    if from == NONE { return true }
+    let at = from
+    let stop = from
+    let round = 1u64
+    while s.prev[at] != s.next[at] {
+        let best = NONE
+        let score = -1.0
+        let c = at
+        for _ in 0..2 {
+            if s.ear(c) && !s.small(c) {
+                let v = s.score(c)
+                if best == NONE || v > score {
+                    best = c
+                    score = v
+                }
+            }
+            c = s.next[c]
+        }
+        if best != NONE {
+            let n = s.next[best]
+            s.add(s.prev[best], best, n)
+            s.remove(best)
+            at = s.next[n]
+            stop = at
+            continue
+        }
+        let p = s.prev[at]
+        let n = s.next[at]
+        let far = s.next[n]
+        if !s.same(p, far) && s.cross(p, at, n, far) && s.inward(p, far) && s.inward(far, p) {
+            s.add(p, at, far)
+            s.remove(n)
+            s.remove(at)
+            at = far
+            stop = far
+            continue
+        }
+        at = n
+        if at == stop && s.prev[at] != s.next[at] {
+            if round == 2 {
+                let v = s.flatten(at)
+                if v != NONE {
+                    if s.next[v] == s.prev[v] { break }
+                    at = v
+                    stop = v
+                    continue
+                }
+            }
+            round += 1
+            if round < 4 {
+                s.divide(at, round)
+                continue
+            }
+            if !s.halve(at, pass + 1) { return false }
+            break
+        }
+    }
+    if s.next[at] != NONE && s.prev[at] == s.next[s.next[at]] && s.turn(s.prev[at], at, s.next[at]) >= 0.0 { return true }
+    if s.prev[at] != s.next[at] { return s.area(at).abs() > LEAST }
+    true
+}
+
+/// The exact sign of the side `c` is on of the line from `a` to `b`.
+priv fn side(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> i64 {
+    let v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+/// Is `p` on or outside the circle round `a`, `b` and `c`? Exact up to half a metre, as KiCad's is up to 1.5 metres.
+priv fn legal(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, p: pcbnew.geom.P) -> bool {
+    let u = pcbnew.geom.sub(a, p)
+    let v = pcbnew.geom.sub(b, p)
+    let w = pcbnew.geom.sub(c, p)
+    let parts = [(sq_len(u), v.x * w.y - v.y * w.x), (sq_len(v), w.x * u.y - w.y * u.x), (sq_len(w), u.x * v.y - u.y * v.x)]
+    let most = 536870912i64
+    for q in [u, v, w] {
+        if q.x.abs() > most || q.y.abs() > most {
+            let sum = 0.0
+            let all = 0.0
+            for t in parts {
+                sum += t.0.to_f64() * t.1.to_f64()
+                all += t.0.to_f64()
+            }
+            return sum <= 1.0e-13 * all * all
+        }
+    }
+    let base = 1073741824i64
+    let hi = 0i64
+    let mid = 0i64
+    let lo = 0i64
+    for t in parts {
+        let h = t.0 / base
+        let l = t.0 % base
+        let ch = t.1.div_floor(base)
+        let cl = t.1 - ch * base
+        hi += h * ch
+        mid += h * cl + l * ch
+        lo += l * cl
+    }
+    mid += lo.div_floor(base)
+    lo -= lo.div_floor(base) * base
+    hi += mid.div_floor(base)
+    mid -= mid.div_floor(base) * base
+    hi < 0 || (hi == 0 && mid == 0 && lo == 0)
+}
+
+priv fn sq_len(a: pcbnew.geom.P) -> i64 { a.x * a.x + a.y * a.y }
+
+priv fn sliver(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> i64 {
+    let p = sq_len(pcbnew.geom.sub(b, a))
+    let q = sq_len(pcbnew.geom.sub(c, b))
+    let r = sq_len(pcbnew.geom.sub(a, c))
+    let least = std.num.min(p, std.num.min(q, r))
+    if least > 0 && std.num.max(p, std.num.max(q, r)) / 100 >= least && std.num.max(p, std.num.max(q, r)) > 100 * least { 1 } else { 0 }
+}
+
+priv fn along(e: u64) -> u64 { if e % 3 == 2 { e - 2 } else { e + 1 } }
+
+/// Swap the diagonals of neighbouring triangles where that leaves fewer slivers, or wider angles.
+priv fn refine(p: [pcbnew.geom.P], mut t: Vec<u64>) {
+    let n = t.len()
+    if n < 6 { return }
+    let size = 1u64
+    while size < n * 2 { size = size << 1 }
+    let slots: Vec<u64> = []
+    let shut: Vec<bool> = []
+    for _ in 0..size {
+        slots.push(NONE)
+        shut.push(false)
+    }
+    let twin: Vec<u64> = []
+    let queued: Vec<bool> = []
+    for _ in 0..n {
+        twin.push(NONE)
+        queued.push(false)
+    }
+    let todo: Vec<u64> = []
+    for e in 0..n {
+        let u = std.num.min(t[e], t[along(e)])
+        let v = std.num.max(t[e], t[along(e)])
+        let k = (((u * 0x9e3779b1) & 0xffffffff) ^ ((v * 0x85ebca6b) & 0xffffffff)) & (size - 1)
+        let done = false
+        while slots[k] != NONE {
+            let o = slots[k]
+            if std.num.min(t[o], t[along(o)]) == u && std.num.max(t[o], t[along(o)]) == v {
+                done = true
+                if shut[k] { break }
+                if twin[o] == NONE {
+                    twin[e] = o
+                    twin[o] = e
+                    queued[o] = true
+                    todo.push(o)
+                } else {
+                    // A side of three triangles stays as it is.
+                    twin[twin[o]] = NONE
+                    twin[o] = NONE
+                    shut[k] = true
+                }
+                break
+            }
+            k = (k + 1) & (size - 1)
+        }
+        if !done { slots[k] = e }
+    }
+    while !todo.is_empty() {
+        let e = todo.pop() ?? 0
+        queued[e] = false
+        let f = twin[e]
+        if f == NONE { continue }
+        let b = along(e)
+        let a = along(b)
+        let c = along(f)
+        let d = along(c)
+        let pa = p[t[a]]
+        let pe = p[t[e]]
+        let pb = p[t[b]]
+        let pd = p[t[d]]
+        if side(pa, pe, pd) <= 0 || side(pa, pd, pb) <= 0 { continue }
+        let fine = legal(pa, pe, pb, pd)
+        let now = sliver(pa, pe, pb) + sliver(pd, pb, pe)
+        if fine && now == 0 { continue }
+        let then = sliver(pa, pe, pd) + sliver(pa, pd, pb)
+        if then > now || (then == now && fine) { continue }
+        t[e] = t[d]
+        t[f] = t[a]
+        twin[e] = twin[d]
+        if twin[e] != NONE { twin[twin[e]] = e }
+        twin[f] = twin[a]
+        if twin[f] != NONE { twin[twin[f]] = f }
+        twin[a] = d
+        twin[d] = a
+        for o in [e, f, b, c] {
+            if twin[o] != NONE && !queued[o] {
+                queued[o] = true
+                todo.push(o)
+            }
+        }
+    }
+}
+
+/// Triangles as corners into `spots`.
+pub struct Mesh { pub spots: Vec<pcbnew.geom.P>, pub corners: Vec<u64> }
+
+priv fn cutter(rings: [Vec<pcbnew.geom.P>]) -> Cutter {
+    let bb = pcbnew.geom.box_empty()
+    let spots: Vec<pcbnew.geom.P> = []
+    for r in rings { for p in r {
+        bb = pcbnew.geom.box_add(bb, p, 0)
+        spots.push(p)
+    } }
+    Cutter { x0: bb.x0.to_f64(), y0: bb.y0.to_f64(), w: (bb.x1 - bb.x0).to_f64(), h: (bb.y1 - bb.y0).to_f64(), spots: move spots }
+}
+
+/// Cut one outline without holes. `NONE` when KiCad gives up on it.
+pub fn cut(ring: Vec<pcbnew.geom.P>) -> Option<Mesh> {
+    let s = cutter([ring.clone()])
+    if s.w <= 0.0 || s.h <= 0.0 { return .Some(Mesh { spots: [], corners: [] }) }
+    let start = s.take(ring, 0)
+    if start == NONE || s.prev[start] == s.next[start] { return .Some(Mesh { spots: s.spots.clone(), corners: [] }) }
+    s.given = s.id.len()
+    let v = s.thin(start)
+    if v != NONE { start = v }
+    s.thread(start)
+    v = s.straighten(start)
+    if v != NONE { start = v }
+    if !s.clip(start, 0) { return .None }
+    let corners = s.out.clone()
+    refine(s.spots, mut corners)
+    .Some(Mesh { spots: s.spots.clone(), corners })
+}
+
+/// A zone's fill on one layer.
+pub fn cut_fill(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Vec<Mesh> {
+    let out: Vec<Mesh> = []
+    for k in 0..x.len {
+        let q = g.prims[x.first + k]
+        let ring: Vec<pcbnew.geom.P> = []
+        for e in 0..q.len { ring.push(g.pts[q.first + e]) }
+        if cut(ring) is .Some(m) { out.push(m) }
+    }
+    move out
+}

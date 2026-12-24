@@ -36,6 +36,11 @@ priv fn bend_body(q: Curve) -> Body {
     Body { make: .Bend, a: q.a, z: q.z, w: q.width, q }
 }
 
+/// Halves of a nanometre go away from zero.
+pub fn halfway(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    pcbnew.geom.pt(pcbnew.geom.round((a.x + b.x).to_f64() / 2.0), pcbnew.geom.round((a.y + b.y).to_f64() / 2.0))
+}
+
 priv fn root(v: i64) -> i64 {
     let r = v.to_f64().sqrt().to_i64()
     while r * r > v { r -= 1 }
@@ -261,7 +266,7 @@ fn Span2.offer(mut s: Span2, x: pcbnew.geom.P, y: pcbnew.geom.P) {
 }
 
 fn Span2.touch(s: Span2, reach: i64) -> Option<Touch> {
-    if near_enough(s.sq, reach) { .Some(Touch { d: pcbnew.geom.round(s.sq.to_f64().sqrt()), at: pcbnew.geom.pt(pcbnew.geom.round((s.x.x+s.y.x).to_f64()/2.0), pcbnew.geom.round((s.x.y+s.y.y).to_f64()/2.0)) }) } else { .None }
+    if near_enough(s.sq, reach) { .Some(Touch { d: pcbnew.geom.round(s.sq.to_f64().sqrt()), at: halfway(s.x, s.y) }) } else { .None }
 }
 
 /// SHAPE_ARC::NearestPoints with a segment.
@@ -377,7 +382,7 @@ priv fn collide(p: Body, o: Body, reach: i64) -> Option<Touch> {
         (.Disc, .Disc) => {
             let sq = square(pcbnew.geom.sub(o.a, p.a))
             if !near_enough(sq, reach + p.w + o.w) { return .None }
-            .Some(Touch { d: std.num.max(0, root(sq) - p.w - o.w), at: pcbnew.geom.mid(p.a, o.a) })
+            .Some(Touch { d: std.num.max(0, root(sq) - p.w - o.w), at: halfway(p.a, o.a) })
         }
         (.Disc, .Ring) => {
             if within_ring(o.pts, p.a) { return .Some(Touch { d: 0, at: p.a }) }
@@ -420,11 +425,12 @@ priv fn curve_from(q: pcbnew.geom.Bow, width: i64) -> Curve {
     Curve { a: q.a, m: q.mid ?? across_, z: q.z, c: q.c, r: q.r, width }
 }
 
-/// The shapes KiCad makes of item `i`, whose copper or hole is `span`.
-priv fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span) -> Vec<Body> {
+/// The shapes KiCad makes of item `i`, whose copper is `span`, or whose hole it is when `bore` is set. On layers
+/// without copper of its own a via still counts as a disc of its hole's size, and a pad as the hole.
+priv fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> Vec<Body> {
     let out: Vec<Body> = []
     let it = b.items[i]
-    let hole = span.first == it.hole.first && span.len == it.hole.len || (it.machined_hole != NONE && span.first == it.machined_hole)
+    let hole = bore || it.kind != .Via && (span.first == it.hole.first && span.len == it.hole.len || (it.machined_hole != NONE && span.first == it.machined_hole))
     if it.kind == .Track { return [stroke_body(it.at, it.end, it.width)] }
     for k in 0..span.len {
         let q = b.geo.prims[span.first + k]
@@ -508,13 +514,96 @@ priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim
     }
 }
 
-/// Where SHAPE::Collide says items `i` and `j` meet, given their copper or holes and the clearance between them.
-/// The order of the two matters.
-pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64) -> Option<pcbnew.geom.P> {
+/// The triangles of a zone's fill on one layer, in the order KiCad's search tree gives them out.
+pub struct Fill { rings: Vec<Vec<pcbnew.geom.P>>, boxes: Vec<pcbnew.geom.Box2> }
+
+pub fn fill(meshes: [pcbnew.triangles.Mesh]) -> Fill {
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    for m in meshes {
+        let k: u64 = 0
+        while k < m.corners.len() {
+            let ring = [m.spots[m.corners[k]], m.spots[m.corners[k + 1]], m.spots[m.corners[k + 2]]].to_vec()
+            let bb = pcbnew.geom.box_empty()
+            for p in ring { bb = pcbnew.geom.box_add(bb, p, 0) }
+            boxes.push(bb)
+            rings.push(move ring)
+            k += 3
+        }
+    }
+    let out = Fill { rings: [], boxes: [] }
+    for i in pcbnew.drc.packed(boxes) {
+        out.boxes.push(boxes[i])
+        out.rings.push(rings[i].clone())
+    }
+    out
+}
+
+/// Where KiCad says item `i` comes too close to a fill: at the first of the nearest triangles.
+pub fn fill_marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, bore: bool, f: Fill, reach: i64) -> Option<pcbnew.geom.P> {
+    let own = bodies(b, i, x, bore)
+    let near = pcbnew.geom.box_grow(b.items[i].bb, reach)
     let best = NEVER
     let at: Option<pcbnew.geom.P> = .None
-    let others = bodies(b, j, y)
-    for p in bodies(b, i, x) { for q in others {
+    for k in 0..f.rings.len() {
+        if !pcbnew.geom.box_hits(near, f.boxes[k]) { continue }
+        let q = ring_body(f.rings[k].clone())
+        for p in own {
+            if collide(p, q, reach) is .Some(h) { if h.d < best {
+                best = h.d
+                at = .Some(h.at)
+            } }
+            if best == 0 { return at }
+        }
+    }
+    at
+}
+
+/// Where KiCad says two fills come too close: at the first side of the first within `reach` of any of the second.
+pub fn fills_marker(b: pcbnew.board.Board, x: pcbnew.geom.Span, y: pcbnew.geom.Span, reach: i64) -> Option<pcbnew.geom.P> {
+    let left = fill_sides(b, x)
+    let right = fill_sides(b, y)
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let whole = pcbnew.geom.box_empty()
+    for s in right {
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), s.0, 0), s.1, 0)
+        whole = pcbnew.geom.box_add(pcbnew.geom.box_add(whole, s.0, 0), s.1, 0)
+        boxes.push(bb)
+    }
+    let order = pcbnew.drc.packed(boxes)
+    for s in left {
+        let bb = pcbnew.geom.box_grow(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), s.0, 0), s.1, 0), reach)
+        if !pcbnew.geom.box_hits(bb, whole) { continue }
+        for k in order {
+            if !pcbnew.geom.box_hits(bb, boxes[k]) { continue }
+            let h = nearest(s.0, s.1, right[k].0, right[k].1)
+            if pcbnew.geom.round(h.0.to_f64().sqrt()) < reach { return .Some(h.1) }
+        }
+    }
+    .None
+}
+
+/// The sides of a fill, each from left to right.
+priv fn fill_sides(b: pcbnew.board.Board, x: pcbnew.geom.Span) -> Vec<(pcbnew.geom.P, pcbnew.geom.P)> {
+    let out: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    for k in 0..x.len {
+        let q = b.geo.prims[x.first + k]
+        for e in 0..q.len {
+            let u = b.geo.pts[q.first + e]
+            let v = b.geo.pts[q.first + (e + 1) % q.len]
+            out.push(if u.x > v.x { (v, u) } else { (u, v) })
+        }
+    }
+    move out
+}
+
+/// Where SHAPE::Collide says items `i` and `j` meet, given their copper or holes and the clearance between them.
+/// The order of the two matters. `bore` says that `y` is the hole of `j`.
+pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool = false) -> Option<pcbnew.geom.P> {
+    let best = NEVER
+    let at: Option<pcbnew.geom.P> = .None
+    let others = bodies(b, j, y, bore)
+    for p in bodies(b, i, x, false) { for q in others {
         if collide(p, q, reach) is .Some(h) { if h.d < best {
             best = h.d
             at = .Some(h.at)

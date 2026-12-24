@@ -1315,6 +1315,7 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
         add(mut found, b, s, Violation { kind: "net_chain_tuning_profiles", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Net chain $chain nets have multiple tuning profiles assigned" })
     }
+    settle(mut found, s, b)
     let skipped = unchecked_inputs(s,b)
     Report { found: move found, skipped: move skipped }
 }
@@ -1601,8 +1602,8 @@ priv fn hit(h: pcbnew.geom.Hit, clearance: i64) -> bool {
 }
 
 /// The point KiCad marks where `i` and `j` come closer than `clearance`, given their copper or holes.
-priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit) -> pcbnew.geom.P {
-    pcbnew.parts.marker(b, i, x, j, y, std.num.max(0i64, clearance - EPS)) ?? h.at
+priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit, bore: bool = false) -> pcbnew.geom.P {
+    pcbnew.parts.marker(b, i, x, j, y, std.num.max(0i64, clearance - EPS), bore) ?? h.at
 }
 
 /// Net tie pads let their own net run up to the pad.
@@ -1780,7 +1781,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         let own = if turn == 0 { sx } else { sy }
         let h = pcbnew.geom.gap(b.geo, own, physical_bore(b,q,layer), c)
         if h.d < pcbnew.geom.FAR && hit(h, c) {
-            let v = both("hole_clearance", p, q, marked(b, p, own, q, physical_bore(b,q,layer), c, h), layer)
+            let v = both("hole_clearance", p, q, marked(b, p, own, q, physical_bore(b,q,layer), c, h, true), layer)
             v.actual = h.d.to_i64()
             v.limit = c
             v.rule = f.rule
@@ -1871,7 +1872,7 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     }
     if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
-        let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a) }
+        let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a, true) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a, true) }
         let v = both("hole_clearance", i, j, at, layer)
         v.actual = a.d.to_i64()
         v.limit = c
@@ -1916,8 +1917,8 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                 let h = pcbnew.geom.gap(b.geo, shape(s, b, i, layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
                     let short = cut_out && h.d == 0.0 && net != NONE
-                    let at = marked(b, i, shape(s, b, i, layer), z, fill, c, h)
-                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, at, layer)
+                    // `settle` has the last word on where the marker goes.
+                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, h.at, layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -1931,7 +1932,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             if f.severity != .Ignore && c > 0 {
                 let h = pcbnew.geom.gap(b.geo, physical_bore(b,i,layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
-                    let v = both("hole_clearance", i, z, marked(b, i, physical_bore(b,i,layer), z, fill, c, h), layer)
+                    let v = both("hole_clearance", i, z, h.at, layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -2003,6 +2004,13 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
     }
 }
 
+/// Is zone `i` before zone `j` in KiCad's list? Those of footprints come last.
+priv fn stacked(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
+    let x = b.items[i].fp != NONE
+    let y = b.items[j].fp != NONE
+    if x != y { y } else { i < j }
+}
+
 priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     for z in on {
         let zi = b.items[z]
@@ -2022,9 +2030,8 @@ priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             for y in others {
                 let peer = copper(b, y, pcbnew.board.bit(layer))
                 if !pcbnew.geom.box_hits(bb, pcbnew.geom.span_box(b.geo,peer)) { continue }
-                // Either fill may start an incremental query. gap() can
-                // return a different endpoint when its inputs are reversed.
-                let pair = pair_order(run,b,z,y)
+                // Either fill may start an incremental query, but the one earlier on the board leads.
+                let pair = if stacked(b, z, y) { (z, y) } else { (y, z) }
                 let a = pair.0
                 let d = pair.1
                 let f = pcbnew.rules.find(s.rules, b, .Clearance, a, d, layer)
