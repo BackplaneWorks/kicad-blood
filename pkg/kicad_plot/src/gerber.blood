@@ -612,16 +612,52 @@ pub fn BoardPlot.show_on_fab(mut b: BoardPlot, pads: bool, numbers: bool, hide: 
     b.o.cross_dnp = cross
 }
 
+/// Strips top-level `(zone ...)` subtrees for net settlement (zone contacts never propagate nets),
+/// returning the stripped board text (empty when no zones were skipped) and `(stripped_node_boundary, skipped_node_count)` offsets.
+pub fn without_top_zones_from(text: str, nodes: [kicad_sexpr.Node]) -> (str, Vec<(u64, u64)>) {
+    let skipped: Vec<(u64, u64)> = []
+    if nodes.is_empty() || !nodes[0].list { return ("", skipped) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let removed: u64 = 0
+    let cur: u64 = 2
+    while cur < nodes[0].after {
+        if nodes[cur].list && cur + 1 < nodes[cur].after && text[nodes[cur + 1].start..nodes[cur + 1].end] == "zone" {
+            if skipped.is_empty() { out = std.bytes.Bytes.with_capacity(text.len() / 4 + 4096) }
+            out.push_str(text[from..nodes[cur].start])
+            from = nodes[cur].end
+            let count = nodes[cur].after - cur
+            skipped.push((cur - removed, count))
+            removed += count
+        }
+        cur = nodes[cur].after
+    }
+    if skipped.is_empty() { return ("", skipped) }
+    out.push_str(text[from..text.len()])
+    (out.into_str_lossy(), skipped)
+}
+
+/// Maps a node index from `without_top_zones_from`'s stripped text back to its original node index.
+pub fn restore_stripped_node(idx: u64, skipped: [(u64, u64)]) -> u64 {
+    let orig = idx
+    for s in skipped {
+        if idx >= s.0 { orig += s.1 } else { break }
+    }
+    orig
+}
+
 /// Gives loose copper the net it touches, as KiCad does when it opens a board.
 pub fn BoardPlot.settle_nets(mut b: BoardPlot, project: str) needs { std.tasks.Tasks } {
-    let all = pcbnew.board.parse(b.d.text) catch { _ => return }
+    let (stripped, skipped) = without_top_zones_from(b.d.text, b.d.n)
+    let src = if skipped.is_empty() { b.d.text } else { stripped }
+    let all = pcbnew.board.parse(src) catch { _ => return }
     if !project.is_empty() { pcbnew.board.read_project(mut all, project) catch { _ => return } }
     let before: Vec<u64> = []
     for it in all.items { before.push(it.net) }
     if !pcbnew.drc.settle_nets(mut all, project, "") { return }
     for i in 0..before.len() {
         let it = all.items[i]
-        if it.net != before[i] { b.taken.insert(it.node, all.nets[it.net].name.clone()) }
+        if it.net != before[i] { b.taken.insert(restore_stripped_node(it.node, skipped), all.nets[it.net].name.clone()) }
     }
 }
 
@@ -684,6 +720,23 @@ test "names are escaped for a Gerber file" {
     assert gerber_name("A,B*%\\é") == "A\\u002CB\\u002A\\u0025\\u005C\\u00E9"
     assert mm(-1250) == "-0.001250" && mm(12000000) == "12.000000"
     assert corner_macro(4).contains("4,1,4,$$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$1,$$2,$$9*%")
+}
+
+test "settle_nets restores original node indices after stripping top-level zones" {
+    let text = "(kicad_pcb (version 20260901) (generator \"pcbnew\") (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (net 0 \"\") (net 1 \"SIG\") (zone (net 1) (net_name \"SIG\") (layer \"F.Cu\") (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1)))) (footprint \"R\" (layer \"F.Cu\") (at 10 10) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net 1 \"SIG\"))) (segment (start 10 10) (end 15 10) (width 0.25) (layer \"F.Cu\") (net 0)))"
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        let ok = false
+        try {
+            let b = board_from(text, "/x.kicad_pcb", BoardOptions { frame: false, drill: 0, gerber: true })?
+            b.settle_nets("")
+            let on = b.pick("F.Cu") ?? []
+            let g = b.gerber(on[0], [], false, GerberStyle {})?
+            assert g.body.contains("%TO.N,SIG*%")
+            assert !g.body.contains("%TO.N,*%")
+            ok = true
+        } catch { _ => {} }
+        assert ok
+    }
 }
 
 test "a missing font whose letters the board does not hold makes no Gerber" {
