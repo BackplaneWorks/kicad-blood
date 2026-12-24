@@ -29,7 +29,7 @@ fn shown(pad: usize, layer: usize, v: &Look) -> Shown {
 
 const PAD: &str = "Pad";
 const NUMBER: &str = "Number";
-const NET: &str = "Net";
+pub(super) const NET: &str = "Net";
 const TYPE: &str = "Type";
 const SHAPE: &str = "Shape";
 const STACK: &str = "Its copper is";
