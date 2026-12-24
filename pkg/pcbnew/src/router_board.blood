@@ -8,6 +8,8 @@ priv struct Obstacle {
     tracks: bool, vias: bool,
     kind: pcbnew.rules.Ct = .Clearance,
     free_pad: bool = false,
+    // A rule area. Its edge is the limit itself: no clearance, and touching is allowed.
+    exact: bool = false,
 }
 
 pub struct BoardIndex {
@@ -82,6 +84,7 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
             if z.no_tracks || z.no_vias {
                 base.kind = .Disallow
                 base.gap = 0
+                base.exact = true
                 base.net = 0
                 base.tracks = z.no_tracks
                 base.vias = z.no_vias
@@ -244,7 +247,8 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
         if e.item == source || (e.layers & s.trace.layers) == 0 { continue }
         if idx.compiled.is_empty() && (e.free_pad || (e.net > 0 && e.net == s.trace.net)) { continue }
         if (via && !e.vias) || (!via && !e.tracks) { continue }
-        let gap = if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
+        let gap = if e.exact { 0i64 }
+                  else if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap_with_bore(b,idx.compiled[0],slot,e,s.trace.clearance,max_radius) }
         if gap < 0 { continue }
         // Never relax a zero gap or erase an entire clearance.
@@ -267,8 +271,7 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
             found.push((i,gap))
             continue
         }
-        let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], limit)
-        if hit.d <= 0.0 || hit.d < limit.to_f64() { found.push((i,gap)) }
+        if strikes(b,test_prim,e,limit) { found.push((i,gap)) }
     }
     if !idx.compiled.is_empty() {
         if source != pcbnew.board.NONE { b.items.swap(source,b.items.len()-1) }
@@ -299,6 +302,43 @@ priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segme
     }
     hits.sort()
     .Some(move hits)
+}
+
+// PNS lowers every clearance by 1 nm so that exact contact passes. With a
+// rule area's clearance of 0 the stroke itself becomes that much thinner.
+priv fn strikes(b: pcbnew.board.Board,test_prim: pcbnew.geom.Prim,e: Obstacle,gap: i64) -> bool {
+    if e.exact {
+        let thin = test_prim
+        thin.r = std.num.max(0,thin.r-2)
+        return pcbnew.geom.prim_gap(b.geo,thin,b.geo.prims[e.prim],0).d <= 0.0
+    }
+    let hit = pcbnew.geom.prim_gap(b.geo,test_prim,b.geo.prims[e.prim],gap)
+    hit.d <= 0.0 || hit.d < gap.to_f64()
+}
+
+const MOST_EDGES: u64 = 64
+
+// What to steer around for one obstacle. A rule area can be large and
+// hollow, so follow its edges rather than its bounds.
+priv fn obstacle_proxies(b: pcbnew.board.Board,e: Obstacle,gap: i64,wide: bool) -> Option<Vec<Segment>> {
+    let p = b.geo.prims[e.prim]
+    let layers = e.layers
+    if !e.tracks { layers |= VIAS_ONLY }
+    if !e.vias { layers |= TRACKS_ONLY }
+    if e.exact && !wide && p.len >= 3 && p.len <= MOST_EDGES {
+        let edges: Vec<Segment> = []
+        for i in 0..p.len {
+            let a = b.geo.pts[p.first+i]
+            let z = b.geo.pts[p.first+(i+1)%p.len]
+            if a == z { continue }
+            edges.push(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },
+                trace:Trace { net:0,width:2,layers,clearance:gap } })
+        }
+        return .Some(move edges)
+    }
+    let .Some(one) = obstacle_proxy(b,e,gap,wide) else { return .None }
+    one.trace.layers = layers
+    .Some([one])
 }
 
 // Walk and shove both work with capsules. A stroke or disk already is
@@ -371,8 +411,8 @@ priv fn walk_posture(mut b: pcbnew.board.Board,idx: BoardIndex,c: Connection,
                 let known = !seen.insert(i)
                 if known && !wide.insert(i) { continue }
                 added = true
-                let .Some(proxy) = obstacle_proxy(b,idx.entries[i],hit.1,known) else { return .None }
-                proxies.push(proxy)
+                let .Some(around) = obstacle_proxies(b,idx.entries[i],hit.1,known) else { return .None }
+                for proxy in around { proxies.push(proxy) }
             }
         }
         if !blocked { return .Some(move path) }

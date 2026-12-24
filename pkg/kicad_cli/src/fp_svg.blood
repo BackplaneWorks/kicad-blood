@@ -1,0 +1,356 @@
+/// Native `fp export svg` — exports a `.pretty` footprint library (or one footprint via `--fp`)
+/// to SVG by placing each footprint at `(0, 0)` on a minimal temporary board and plotting it with
+/// `kicad_plot` (matching KiCad `PlotFootprintToSVG` in `pcbnew/pcb_plotter.cpp`).
+namespace kicad_cli.fp_svg
+
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let t = std.time.Timestamp { ns: now.ns + offset * 1000000000 }
+    std.time.format_rfc3339(t)[0..19].clone()
+}
+
+priv fn settings_folder() -> str needs { std.sys.Env } {
+    let base = kicad_cli.paths.portable(std.sys.Env.var("KICAD_CONFIG_HOME") ?? "")
+    if base.is_empty() {
+        base = kicad_cli.paths.portable(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+        if base.is_empty() {
+            let appdata = kicad_cli.paths.portable(std.sys.Env.var("APPDATA") ?? "")
+            if !appdata.is_empty() {
+                base = appdata
+            } else {
+                let h = kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? "")
+                if !h.is_empty() { base = "$h/.config" }
+            }
+        }
+        if !base.is_empty() { base = "$base/kicad" }
+    }
+    if base.is_empty() { "" } else { "$base/10.99" }
+}
+
+/// Default plotting stackup layer IDs matching KiCad `LSET::AllLayersMask().SeqStackupForPlotting()`
+/// filtered by `PCB_PLOTTER::skipDisabledCopper` on a 2-layer empty board (`F.Cu`, `B.Cu`).
+priv fn default_fp_layer_ids() -> Vec<u64> {
+    let out: Vec<u64> = [2, 3, 15, 7, 11, 29, 33]
+    let hi_even: u64 = 126
+    while hi_even >= 64 {
+        out.push(hi_even)
+        hi_even -= 2
+    }
+    out.push(0)
+    out.push(1)
+    out.push(13)
+    out.push(5)
+    out.push(9)
+    out.push(31)
+    out.push(35)
+    out.push(17)
+    out.push(19)
+    out.push(21)
+    out.push(23)
+    let u: u64 = 127
+    while u >= 39 {
+        out.push(u)
+        u -= 2
+    }
+    out.push(27)
+    out.push(25)
+    move out
+}
+
+/// Wrap a standalone `.kicad_mod` footprint text into a minimal `(kicad_pcb ...)` with `(at 0 0)`
+/// so `kicad_plot` plots it identically to KiCad's `PlotFootprintToSVG`.
+pub fn wrap_footprint_as_board(fp_text: str) -> str {
+    let trimmed = fp_text.trim()
+    let injected = inject_at_origin(trimmed)
+    let out = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n"
+    out.push("  (general (thickness 1.6))\n")
+    out.push("  (paper \"A4\")\n")
+    out.push("  (layers\n")
+    out.push("    (0 \"F.Cu\" signal)\n")
+    out.push("    (31 \"B.Cu\" signal)\n")
+    out.push("    (32 \"B.Adhes\" user \"B.Adhesive\")\n")
+    out.push("    (33 \"F.Adhes\" user \"F.Adhesive\")\n")
+    out.push("    (34 \"B.Paste\" user)\n")
+    out.push("    (35 \"F.Paste\" user)\n")
+    out.push("    (36 \"B.SilkS\" user \"B.Silkscreen\")\n")
+    out.push("    (37 \"F.SilkS\" user \"F.Silkscreen\")\n")
+    out.push("    (38 \"B.Mask\" user)\n")
+    out.push("    (39 \"F.Mask\" user)\n")
+    out.push("    (40 \"Dwgs.User\" user \"User.Drawings\")\n")
+    out.push("    (41 \"Cmts.User\" user \"User.Comments\")\n")
+    out.push("    (42 \"Eco1.User\" user \"User.Eco1\")\n")
+    out.push("    (43 \"Eco2.User\" user \"User.Eco2\")\n")
+    out.push("    (44 \"Edge.Cuts\" user)\n")
+    out.push("    (45 \"Margin\" user)\n")
+    out.push("    (46 \"B.CrtYd\" user \"B.Courtyard\")\n")
+    out.push("    (47 \"F.CrtYd\" user \"F.Courtyard\")\n")
+    out.push("    (48 \"B.Fab\" user)\n")
+    out.push("    (49 \"F.Fab\" user)\n")
+    out.push("    (50 \"User.1\" user)\n")
+    out.push("    (51 \"User.2\" user)\n")
+    out.push("    (52 \"User.3\" user)\n")
+    out.push("    (53 \"User.4\" user)\n")
+    out.push("    (54 \"User.5\" user)\n")
+    out.push("    (55 \"User.6\" user)\n")
+    out.push("    (56 \"User.7\" user)\n")
+    out.push("    (57 \"User.8\" user)\n")
+    out.push("    (58 \"User.9\" user)\n")
+    out.push("  )\n")
+    out.push("  (net 0 \"\")\n")
+    out.push(injected)
+    out.push("\n)\n")
+    move out
+}
+
+/// Unwrap KiCad 10 `(kicad_footprint_lib ... (footprint ...))` if present, then insert `(at 0 0)`
+/// right after `(footprint "name"` (or `(module ...`) if no top-level `(at ...)` is already present.
+priv fn inject_at_origin(src: str) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.len() < 3 || !nodes[0].list { return src.clone() }
+    let fp_src = src.clone()
+    let head = src[nodes[1].start..nodes[1].end]
+    if head == "kicad_footprint_lib" {
+        let j = nodes[1].after
+        while j < nodes.len() && j < nodes[0].after {
+            let n = nodes[j]
+            if n.list && j + 1 < nodes.len() {
+                let tag = src[nodes[j + 1].start..nodes[j + 1].end]
+                if tag == "footprint" || tag == "module" {
+                    fp_src = src[n.start..n.end].clone()
+                    break
+                }
+            }
+            j = n.after
+        }
+        nodes = kicad_sexpr.parse(fp_src) catch { _ => return fp_src }
+        if nodes.len() < 3 || !nodes[0].list { return fp_src }
+    }
+    // Child 0 is "footprint"/"module", child 1 is the footprint name atom.
+    // Check if an immediate child `(at ...)` already exists.
+    let i = nodes[2].after
+    let insert_at = nodes[2].end
+    while i < nodes.len() && i < nodes[0].after {
+        let n = nodes[i]
+        if n.list && i + 1 < nodes.len() && fp_src[nodes[i + 1].start..nodes[i + 1].end] == "at" {
+            return fp_src
+        }
+        i = n.after
+    }
+    "${fp_src[0..insert_at]} (at 0 0)${fp_src[insert_at..fp_src.len()]}"
+}
+
+pub fn plot_one_footprint(
+    fp_text: str,
+    fp_name: str,
+    layers: str,
+    opts: kicad_plot.BoardOptions,
+    date: str,
+    mut font: kicad_plot.Font
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let board_text = wrap_footprint_as_board(fp_text)
+    let b = kicad_plot.board_from(move board_text, "${fp_name}.kicad_pcb", opts) catch {
+        kicad_plot.Unsupported { what } => return .Err(what)
+    }
+    let runs: Vec<Vec<u64>> = []
+    if layers.is_empty() {
+        for layer in default_fp_layer_ids() { runs.push([layer]) }
+    } else {
+        let .Some(all) = b.pick(layers) else { return .Err("unknown layer") }
+        for layer in all {
+            if !b.keeps(layer) { continue }
+            runs.push([layer])
+        }
+    }
+    if runs.is_empty() { return .Err("no layers to plot") }
+    let view = b.area() catch { kicad_plot.Unsupported { what } => return .Err(what) }
+    b.fit_page(view.w, view.h)
+    let c = b.page(runs, b.title_of(runs[0][0]), 1, runs.len()) catch {
+        kicad_plot.Unsupported { what } => return .Err(what)
+    }
+    let page = kicad_plot.SvgPage {
+        name: "${fp_name}.svg",
+        creator: "PCBNEW",
+        date: date.clone(),
+        view,
+        boxed: true,
+        digits: 6,
+        across: b.w.to_i64() * 25400,
+        down: b.h.to_i64() * 25400,
+        head: .None,
+    }
+    let raw = kicad_plot.write_svg(c, page, mut font)
+    .Ok(std.bytes.to_str(raw.view_of()) ?? "")
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let lib_path = ""
+    let out_dir = "."
+    let only_fp = ""
+    let layers_arg = ""
+    let theme = ""
+    let black_and_white = false
+    let sketch_pads = false
+    let pad_numbers = false
+    let hide_dnp = false
+    let sketch_dnp = false
+    let cross_dnp = false
+    let vars: Map<str, str> = Map.new()
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_dir = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_dir = kicad_cli.paths.portable(a[9..a.len()].clone())
+            i += 1
+        } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
+            layers_arg = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--layers=") {
+            layers_arg = a[9..a.len()].clone()
+            i += 1
+        } else if (a == "-t" || a == "--theme") && i + 1 < args.len() {
+            theme = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--theme=") {
+            theme = a[8..a.len()].clone()
+            i += 1
+        } else if (a == "--fp" || a == "--footprint") && i + 1 < args.len() {
+            only_fp = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--fp=") {
+            only_fp = a[5..a.len()].clone()
+            i += 1
+        } else if a.starts_with("--footprint=") {
+            only_fp = a[12..a.len()].clone()
+            i += 1
+        } else if a == "--black-and-white" {
+            black_and_white = true
+            i += 1
+        } else if a == "--sp" || a == "--sketch-pads-on-fab-layers" {
+            sketch_pads = true
+            i += 1
+        } else if a == "--spn" || a == "--sketch-pad-numbers" {
+            pad_numbers = true
+            i += 1
+        } else if a == "--hdnp" || a == "--hide-dnp-fps-on-fab-layers" {
+            hide_dnp = true
+            i += 1
+        } else if a == "--sdnp" || a == "--sketch-dnp-fps-on-fab-layers" {
+            sketch_dnp = true
+            i += 1
+        } else if a == "--cdnp" || a == "--crossout-dnp-fps-on-fab-layers" {
+            cross_dnp = true
+            i += 1
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            let kv = args[i + 1]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 2
+        } else if a.starts_with("--define-var=") {
+            let kv = a[13..a.len()]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("Unknown option '${a}'")
+            return 2
+        } else {
+            lib_path = kicad_cli.paths.portable(a)
+            i += 1
+        }
+    }
+
+    if lib_path.is_empty() {
+        std.sys.Stdio.eprintln("Footprint library does not exist or is not accessible")
+        return 3
+    }
+
+    let entries = std.sys.Fs.list(lib_path) catch { _ => {
+        std.sys.Stdio.eprintln("Footprint library does not exist or is not accessible")
+        return 3
+    } }
+    let mods: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".kicad_mod") {
+            let name = e.name[0..e.name.len() - 10].clone()
+            if only_fp.is_empty() || name == only_fp {
+                mods.push(move name)
+            }
+        }
+    }
+    mods.sort_by { a, c => a.cmp(c) }
+
+    if !out_dir.is_empty() && out_dir != "." {
+        std.sys.Fs.make_dir_all(out_dir) catch { _ => {
+            std.sys.Stdio.eprintln("Failed to create output directory")
+            return 2
+        } }
+    }
+
+    if !only_fp.is_empty() && mods.is_empty() {
+        std.sys.Stdio.eprintln("The given footprint could not be found to export.")
+        return 0
+    }
+
+    let layers = layers_arg.clone()
+    let opts = kicad_plot.BoardOptions {
+        frame: false,
+        mirror: false,
+        mono: black_and_white,
+        theme,
+        config: settings_folder(),
+        sketch_pads,
+        pad_numbers: sketch_pads && pad_numbers,
+        hide_dnp,
+        sketch_dnp,
+        cross_dnp,
+        defined: move vars,
+    }
+    let font = kicad_plot.Font.new()
+    let date = timestamp()
+
+    for name in mods {
+        let mod_file = kicad_cli.paths.join(lib_path, "${name}.kicad_mod")
+        let fp_text = std.sys.Fs.read_text(mod_file) catch { _ => {
+            std.sys.Stdio.eprintln("Unable to load footprint '${name}'")
+            return 1
+        } }
+        let out_file = kicad_cli.paths.join(out_dir, "${name}.svg")
+        std.sys.Stdio.write_out("Plotting footprint '${name}' to '${out_file}'\n") ?? ()
+        let svg = match plot_one_footprint(fp_text, name, layers, opts.clone(), date, mut font) {
+            .Ok(s) => move s,
+            .Err(why) => {
+                std.sys.Stdio.eprintln("Error creating svg file: ${why}")
+                return 1
+            },
+        }
+        if !kicad_cli.paths.write_export(out_file, svg) {
+            std.sys.Stdio.eprintln("Error creating svg file")
+            return 1
+        }
+        std.sys.Stdio.write_out("Plotted to '${out_file}'.\nDone.\n") ?? ()
+    }
+    0
+}
+
+test "fp export svg wraps footprint and plots valid SVG" {
+    let fp = "(footprint \"R_0603\" (version 20240108) (generator \"pcbnew\") (layer \"F.Cu\")\n  (fp_line (start -1 -0.5) (end 1 -0.5) (stroke (width 0.12) (type solid)) (layer \"F.SilkS\"))\n  (pad \"1\" smd rect (at -0.8 0) (size 0.8 0.9) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n  (pad \"2\" smd rect (at 0.8 0) (size 0.8 0.9) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n)\n"
+    let wrapped = wrap_footprint_as_board(fp)
+    assert wrapped.contains("(footprint \"R_0603\" (at 0 0)")
+    let font = kicad_plot.Font.new()
+    let opts = kicad_plot.BoardOptions { frame: false, mirror: false }
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.tasks.PoolTasks() } {
+        let res = plot_one_footprint(fp, "R_0603", "", opts, "2026-12-24T00:00:00", mut font)
+        assert res.is_ok()
+        let svg = res.ok() ?? ""
+        assert svg.contains("<svg")
+        assert svg.contains("viewBox=")
+        assert svg.contains("</svg>")
+    }
+}

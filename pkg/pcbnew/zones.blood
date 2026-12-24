@@ -380,6 +380,36 @@ priv fn indexed_hit(path: Vec<Point>, blocks: Vec<RayBlock>, p: Point) -> bool {
     hit
 }
 
+/// hits_ring by the blocks of the ring: a point on the lower edge is in, as for KiCad's PointInside.
+priv fn indexed_hits_ring(path: Vec<Point>, blocks: Vec<RayBlock>, p: Point) -> bool {
+    if blocks.is_empty() { return hits_ring(path, p) }
+    let a = path[path.len()-1]
+    let hit = false
+    let start: u64 = 0
+    for block in blocks {
+        let end = std.num.min(start + 32, path.len())
+        if p.y > block.ymin && p.y <= block.ymax && p.x <= block.xmax {
+            if p.x < block.xmin {
+                if (a.y >= p.y) != (path[end-1].y >= p.y) { hit = !hit }
+            } else {
+                for j in start..end {
+                    let b = path[j]
+                    if (a.y >= p.y) != (b.y >= p.y) {
+                        let run = (b.x - a.x) * (p.y - a.y)
+                        let rise = b.y - a.y
+                        let d = if (run < 0) != (rise < 0) { (run - rise / 2) / rise } else { (run + rise / 2) / rise }
+                        if p.x - a.x < d { hit = !hit }
+                    }
+                    a = b
+                }
+            }
+        }
+        a = path[end-1]
+        start = end
+    }
+    hit
+}
+
 // The innermost enclosing ring owns an anchor. A negative owner is a
 // void. A hole is attached only to its immediate exterior, even if nested.
 // Checking candidates in ascending |area| order lets us stop at the very first hit.
@@ -1312,32 +1342,27 @@ priv fn refusals(spokes: Vec<Vec<Point>>, kept: Vec<bool>, pours: Vec<Vec<Point>
 /// BuildSmoothedPoly: the zone's area with a strip over the zones of its net, and without.
 priv fn extents(z: Zone) -> (Vec<Vec<Point>>, Vec<Vec<Point>>) {
     if twisted(z.outline) { return twisted_extents(z) }
-    let max_extents = boolean(z.outline, [], .Union)
-    if !z.board_clip.is_empty() { max_extents = boolean(max_extents, z.board_clip, .Intersection) }
-    let copper = max_extents.clone()
-    // BuildSmoothedPoly allows minimum-width pruning to extend one
-    // minimum thickness into adjacent same-net copper before trimming.
-    if !z.neighbor_outlines.is_empty() && z.minimum > 0 {
-        let apron = grow(z, z.outline, z.minimum, .Round, false)
-        let shared = boolean(apron, boolean(z.neighbor_outlines, [], .Union), .Intersection)
-        copper = boolean(copper, shared, .Union)
-        if !z.board_clip.is_empty() { copper = boolean(copper, z.board_clip, .Intersection) }
+    let fillet = z.smoothing == 2
+    let soft = z.smoothing > 0 && z.smooth_radius > 0
+    let own = z.outline.clone()
+    if soft && z.outer_fillets { own = boolean(smooth_corners(own, fillet, z.smooth_radius, z.max_error), own, .Union, true) }
+    // The steps of BuildSmoothedPoly in its order, as each rounds: the neighbours are joined on one by one, so that no
+    // corner is cut where two zones meet.
+    let joined = z.outline.clone()
+    let k: u64 = 0
+    while k < z.neighbor_outlines.len() {
+        let one: Vec<Vec<Point>> = [z.neighbor_outlines[k].clone()]
+        k += 1
+        // Holes follow their outline.
+        while k < z.neighbor_outlines.len() && area2([z.neighbor_outlines[k].clone()]) < 0 { one.push(z.neighbor_outlines[k].clone()); k += 1 }
+        joined = boolean(joined, one, .Union, true)
     }
-    if z.smoothing > 0 && z.smooth_radius > 0 {
-        // The corners are cut with the neighbours joined on, so that none is
-        // cut where two zones meet.
-        let fillet = z.smoothing == 2
-        let own = boolean(z.outline, [], .Union)
-        if z.outer_fillets { own = boolean(own, smooth_corners(own, fillet, z.smooth_radius, z.max_error), .Union) }
-        let joined = boolean(z.outline, z.neighbor_outlines, .Union)
-        if !z.board_clip.is_empty() { joined = boolean(joined, z.board_clip, .Intersection) }
-        let smooth = smooth_corners(joined, fillet, z.smooth_radius, z.max_error)
-        let reach = if z.minimum > 0 { grow(z, own, z.minimum, .Round, false) } else { own.clone() }
-        if !z.outer_fillets { reach = boolean(reach, joined, .Intersection) }
-        copper = boolean(smooth, reach, .Intersection)
-        max_extents = boolean(smooth, own, .Intersection)
-    }
-    (move copper, move max_extents)
+    if !z.board_clip.is_empty() { joined = boolean(joined, z.board_clip, .Intersection, true) }
+    let smooth = if soft { smooth_corners(joined, fillet, z.smooth_radius, z.max_error) } else { joined.clone() }
+    // Minimum-width pruning may reach one minimum thickness into adjacent copper of the same net before trimming.
+    let reach = if z.minimum > 0 { grow(z, own, z.minimum, .Round, false) } else { own.clone() }
+    if !z.outer_fillets { reach = boolean(reach, joined, .Intersection, true) }
+    (boolean(smooth, reach, .Intersection, true), boolean(smooth, own, .Intersection, true))
 }
 
 /// ZONE_FILLER::fillNonCopperZone: nothing but what `obstacles` holds is left out, small pieces stay, and nothing
@@ -1416,7 +1441,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         for path in clr { reliefs.push(path.clone()) }
     }
     let uncut: Vec<Vec<Point>> = []
-    let start: Vec<Vec<Point>> = if squared { joined(copper, reliefs, .Difference, false) } else { [] }
+    let start: Vec<Vec<Point>> = if squared { joined(copper, reliefs, .Difference, true) } else { [] }
     if !webs.is_empty() {
         // The rings go in before the clearances come out.
         webs = boolean(boolean(webs, [], .Union), copper, .Intersection)
@@ -1426,7 +1451,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         let all = cuts.clone()
         for path in reliefs { all.push(path.clone()) }
         // Tiles take their own cuts, and only spokes ask before that where the copper is.
-        if squared && spokes.is_empty() { uncut = move all } else if !all.is_empty() { copper = joined(copper, all, .Difference, false) }
+        if squared && spokes.is_empty() { uncut = move all } else if !all.is_empty() { copper = joined(copper, all, .Difference, true) }
     }
     // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
@@ -1480,7 +1505,14 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
             holes: move holes, max_apron: move max_apron, max_extents: move max_extents, grid, squares: move squares }
     }
-    if !uncut.is_empty() { copper = joined(copper, uncut, .Difference, false) }
+    // A fill that isn't tiled has its clearances put together first: the corners in play decide where nearly parallel
+    // sides cross.
+    if z.max_error > 0 && cuts.len() > 1 { cuts = joined(cuts, [], .Union, true) }
+    if !uncut.is_empty() {
+        if reliefs.is_empty() { copper = joined(copper, cuts, .Difference, true) } else { copper = joined(copper, uncut, .Difference, true) }
+    }
+    // The reliefs come out before the spokes go in, and the clearances after.
+    if !start.is_empty() && !refused.is_empty() { copper = joined(start, cuts, .Difference, true) }
     let solid: Vec<Vec<Point>> = if hatched { copper.clone() } else { [] }
     if radius > 1000 && z.max_error > 0 && !hatched && z.thieving == 0 {
         copper = prune_first(copper, z.minimum, z.max_error)
@@ -1513,8 +1545,11 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
     // The strip beyond the zone keeps clear of the holes alone.
     let holes = cuts.clone()
     for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
-    copper = if z.max_error > 0 { joined(joined(copper, max_extents, .Intersection, true), holes, .Difference, true) } else { boolean(copper, cuts, .Difference) }
-    let strip: Option<Vec<Vec<Point>>> = if !pours.is_empty() || z.pruned_twice { .Some(boolean(max_apron, max_extents, .Difference)) } else { .None }
+    if z.max_error > 0 {
+        copper = joined(copper, max_extents, .Intersection, true)
+        if !holes.is_empty() { copper = joined(copper, holes, .Difference, true) }
+    } else { copper = boolean(copper, cuts, .Difference) }
+    let strip: Option<Vec<Vec<Point>>> = if !pours.is_empty() || z.pruned_twice { .Some(joined(max_apron, max_extents, .Difference, true)) } else { .None }
     Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: move strip, bare: move bare, spokes: move spokes, kept: move kept, refused: move refused,
         copper: move copper, solid: move solid, cuts: move cuts, holes: move holes, max_apron: move max_apron, max_extents: move max_extents }
 }
@@ -1528,19 +1563,19 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         for o in z.obstacles { if o.late { higher.push(o.clone()) } }
         for o in z.beside { higher.push(o.clone()) }
         let copper = finish_squares(s.grid, s.squares, higher, s.strip ?? [], z.minimum, z.max_error)
-        if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
+        if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
         return Poured { copper: without_specks(copper, z.max_error) }
     }
     let again: Vec<Vec<Point>> = []
     let landed = landings(s.refused, s.copper, pours, z)
     if !landed.is_empty() {
-        landed = joined(joined(landed, s.max_extents, .Intersection, false), s.cuts, .Difference, false)
+        landed = joined(joined(landed, s.max_extents, .Intersection, true), s.cuts, .Difference, true)
         if !z.poured_twice && !z.remove_islands {
             // Nobody asks for the second pour yet, only whether there is one.
             again = move landed
         } else {
-            again = give_way(z, joined(s.copper, landed, .Union, false), pours, s, radius)
-            if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
+            again = give_way(z, joined(s.copper, landed, .Union, true), pours, s, radius)
+            if !z.reservations.is_empty() { again = joined(again, z.reservations, .Difference, true) }
             if z.poured_twice && z.hatch_width == 0 {
                 // It takes the place of the first.
                 again = without_specks(again, z.max_error)
@@ -1549,7 +1584,7 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         }
     }
     let copper = give_way(z, s.copper, pours, s, radius)
-    if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
+    if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
     if z.hatch_width > 0 && (!pours.is_empty() || !z.reservations.is_empty()) {
         // The second pour closes the bars that the higher zones cut open.
         let carved = pours.clone()
@@ -1576,7 +1611,7 @@ priv fn landings(refused: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, pours: Vec<V
         let end = s[3]
         let depth: i64 = 0
         let spot = kicad_geom.Point { x: end.x, y: end.y }
-        for i in kicad_geom.query(tree, kicad_geom.bounds(spot, spot)) { if indexed_hit(copper[i], rays[i], end) { if areas[i] > 0 { depth += 1 } else { depth -= 1 } } }
+        for i in kicad_geom.query(tree, kicad_geom.bounds(spot, spot)) { if indexed_hits_ring(copper[i], rays[i], end) { if areas[i] > 0 { depth += 1 } else { depth -= 1 } } }
         if depth <= 0 { continue }
         let reach = z.minimum / 2
         let square = rectangle(end.x - reach, end.y - reach, end.x + reach, end.y + reach)
@@ -1648,13 +1683,13 @@ priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>
     let pours = higher.clone()
     if (!pours.is_empty() || poured_beside(z)) && !copper.is_empty() {
         // The clearances are out of it already.
-        if !pours.is_empty() { copper = joined(copper, pours, .Difference, false) }
+        if !pours.is_empty() { copper = joined(copper, pours, .Difference, true) }
         for path in s.holes { pours.push(path.clone()) }
         if radius > 1000 && !copper.is_empty() {
             let whole = copper.clone()
             // The strip over the zones of this net stands in for them again.
             let strip = match s.strip {
-                .Some(band) => joined(band, pours, .Difference, false)
+                .Some(band) => joined(band, pours, .Difference, true)
                 .None => joined(boolean(s.max_apron, s.max_extents, .Difference), pours, .Difference, false)
             }
             if z.max_error > 0 { return prune_again(copper, strip, z.minimum, z.max_error) }
