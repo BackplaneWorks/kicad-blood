@@ -20,6 +20,11 @@ for b in usb-test-board/usb-test-board MVAVE_FM1/boards/fm1_main/fm1_main; do
     [ ! -f "$P/$b.kicad_pcb" ] || python3 ffi/tests/ipc.py build/libkicad_blood.so \
         "${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}" "$P/$b.kicad_pcb"
 done
+# Live-document operations, judged by kicad-cli; one process per board.
+for b in Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler usb-test-board/usb-test-board MVAVE_FM1/boards/fm1_main/fm1_main; do
+    [ ! -f "$P/$b.kicad_pcb" ] || printf '%s\0' "$P/$b.kicad_pcb"
+done | KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}" \
+    xargs -0 -r -n 1 -P 3 python3 -u ffi/tests/live.py build/libkicad_blood.so
 # Files are independent: four at a time, each report printed whole.
 printf '%s\0' "$@" | xargs -0 -n 1 -P 4 scripts/test-ffi.sh --one
 exit
