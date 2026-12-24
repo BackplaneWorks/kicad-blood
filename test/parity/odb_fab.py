@@ -21,7 +21,10 @@ def check(cli, board, legacy=False):
             # Oversized NPTH lands appear on all ten layers. Vias through
             # protruding custom copper need the drill's via-in-pad flag.
             keys = sorted(k for k in want.keys() | got.keys()
-                          if ".cu: " in k or k.startswith("drill_"))
+                          if ".cu: " in k or k.startswith("drill_") or
+                          k.partition(": ")[0] in {"f.mask", "b.mask", "f.paste", "b.paste",
+                                                  "f.silkscreen", "b.silkscreen",
+                                                  "f.fab", "b.fab", "f.courtyard", "b.courtyard"})
             keys.extend(["eda nets", "matrix", "matrix/stackup.xml", "files"])
             sheets = sorted(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
             assert "steps/pcb/layers/dielectric_3_2/attrlist" in sheets
