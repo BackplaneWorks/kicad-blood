@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "symbol_formats.rs"]
 mod formats;
+#[path = "symbol_variants.rs"]
+mod variants;
 #[path = "symbol_presets.rs"]
 mod presets;
 #[path = "symbol_fields_view.rs"]
@@ -49,6 +51,7 @@ fn mark_of(column: &str) -> Option<&'static Mark> {
 /// One symbol in a sheet's file. On a sheet that is used more than once it is more than one part.
 #[derive(Clone, Debug, PartialEq)]
 struct Symbol {
+    target: Option<variants::Target>,
     file: PathBuf,
     uuid: String,
     /// By column name. What the symbol has not is missing.
@@ -59,6 +62,7 @@ struct Symbol {
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
     reference: String,
+    unit_refs: Vec<String>,
     symbols: Vec<usize>,
 }
 
@@ -127,6 +131,8 @@ pub(super) struct Table {
     filter: String,
     views: presets::Views,
     formats: formats::Formats,
+    variants: Vec<String>,
+    variant: String,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -145,6 +151,7 @@ pub(super) enum Action {
     Group(usize),
     Open(usize),
     View(presets::Command),
+    NextVariant,
     NextFormat,
     Format(formats::Command),
     Grouped,
@@ -168,7 +175,7 @@ fn read_symbol(file: &Path, node: &Sexpr) -> Symbol {
             values.insert(m.column.into(), m.says.into());
         }
     }
-    Symbol { file: file.into(), uuid: node.get("uuid").map(|u| u.arg(0)).unwrap_or_default(), values }
+    Symbol { target: None, file: file.into(), uuid: node.get("uuid").map(|u| u.arg(0)).unwrap_or_default(), values }
 }
 
 /// The symbol with this text in this column.
@@ -220,30 +227,47 @@ fn order(a: &str, b: &str) -> std::cmp::Ordering {
     natural(a).partial_cmp(&natural(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(b))
 }
 
-/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+#[cfg(test)]
 fn collect(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(f64, usize)>>::new());
+    collect_project(sheets, copies, project, &serde_json::Value::Null)
+}
+
+/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value) -> (Vec<Symbol>, Vec<Part>) {
+    collect_variant(sheets, copies, project, settings, "")
+}
+
+fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> (Vec<Symbol>, Vec<Part>) {
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>)>>::new());
     for (file, sheet) in sheets {
         let copies = copies(file);
+        let library = presets::UnitNames::from_sheet(sheet);
         for node in sheet.all("symbol") {
             let own = node.all("property").find(|p| p.arg(0) == REFERENCE).map(|p| p.arg(1)).unwrap_or_default();
             if own.is_empty() || own.starts_with('#') {
                 continue;
             }
             let i = symbols.len();
-            symbols.push(read_symbol(file, node));
+            if variant.is_empty() { symbols.push(read_symbol(file, node)); }
+            let id = node.get("lib_name").or_else(|| node.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
             for here in &copies {
-                let reference = crate::engine::reference(node, project, Some(here)).unwrap_or_else(|| own.clone());
-                let unit = node.get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
+                let i = if variant.is_empty() { i } else {
+                    symbols.push(variants::read(file, sheet, node, project, here, variant));
+                    symbols.len() - 1
+                };
+                let (reference, instance) = crate::engine::reference_unit(node, project, Some(here)).unwrap_or_else(|| (own.clone(), None));
+                let unit = instance.or_else(|| node.get("unit")?.arg(0).parse().ok()).unwrap_or(1);
+                let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i));
+                parts.entry(key).or_default().push((unit, i, full));
             }
         }
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
-        units.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Part { reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        units.sort_by_key(|u| u.0);
+        let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
+        Part { unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -290,6 +314,8 @@ impl Table {
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
             filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
             views: presets::Views::new(settings),
+            variants: Vec::new(),
+            variant: String::new(),
             formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
@@ -519,7 +545,7 @@ impl Table {
     /// Only fields that people give have a name to change.
     fn renames(&self, c: usize) -> bool {
         let name = self.columns[c].filed();
-        !self.columns[c].fixed() && mark_of(name).is_none() && !matches!(name, "Value" | "Footprint" | "Datasheet" | "Description") && !name.contains("${")
+        self.variant.is_empty() && !self.columns[c].fixed() && mark_of(name).is_none() && !matches!(name, "Value" | "Footprint" | "Datasheet" | "Description") && !name.contains("${")
     }
     /// How many symbols will change.
     fn pending(&self) -> usize {
@@ -541,6 +567,7 @@ impl Table {
     }
     /// The symbols as they are to be written, by sheet. Refuses if one is not what the table shows.
     fn written(&self, sheets: &[(PathBuf, Sexpr)]) -> Result<HashMap<PathBuf, Vec<Sexpr>>, String> {
+        if !self.variant.is_empty() { return self.write_variant(sheets); }
         let mut out: HashMap<PathBuf, Vec<Sexpr>> = HashMap::new();
         for (s, (renamed, texts)) in self.plan() {
             let known = &self.symbols[s];
@@ -662,21 +689,34 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Schematic {
             return Err("The Symbol Fields Table works on schematics".into());
         }
-        self.fields = Some(self.read_fields()?);
+        self.fields = Some(self.read_fields("")?);
         Ok(())
     }
-    fn read_fields(&mut self) -> Result<Table, String> {
+    fn read_fields(&mut self, variant: &str) -> Result<Table, String> {
         let sheets = self.sheets_now()?;
         let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
         let copies = |file: &Path| tree.find_by_file(file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let (symbols, parts) = collect(&sheets, copies, &project);
+        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
+        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
+        let variants = variants::names(&settings["schematic"]);
+        if !variant.is_empty() && !variants.iter().any(|n| n == variant) {
+            return Err("Project variants changed. Reopen the table".into());
+        }
+        let (mut symbols, parts) = if variant.is_empty() {
+            collect_project(&sheets, copies, &project, &settings["schematic"])
+        } else {
+            collect_variant(&sheets, copies, &project, &settings["schematic"], variant)
+        };
+        if !variant.is_empty() {
+            variants::resolve(&mut symbols, tree.root_file.parent().unwrap_or(Path::new(".")), variant)?;
+        }
         if parts.is_empty() {
             return Err("There are no parts in this schematic yet".into());
         }
-        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
-        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.variants = variants;
+        table.variant = variant.into();
         table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
         Ok(table)
@@ -692,7 +732,14 @@ impl KicadBloodPane {
         let mut files: Vec<PathBuf> = edits.keys().cloned().collect();
         files.sort();
         self.on_sheets(&files, |file, doc| doc.rewrite("Edit symbol fields", &edits[file]))?;
-        let mut new = self.read_fields()?;
+        let variant = self.fields.as_ref().unwrap().variant.clone();
+        self.reload_fields(&variant)?;
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        self.fields.as_mut().unwrap().note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet. Undo works on each sheet by itself", s(symbols), s(sheets));
+        Ok(())
+    }
+    fn reload_fields(&mut self, variant: &str) -> Result<(), String> {
+        let mut new = self.read_fields(variant)?;
         if let Some(old) = self.fields.take() {
             // The same view of it as before.
             for c in new.columns.iter_mut() {
@@ -711,8 +758,6 @@ impl KicadBloodPane {
             new.formats = old.formats;
             new.arrange();
         }
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        new.note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet. Undo works on each sheet by itself", s(symbols), s(sheets));
         self.fields = Some(new);
         Ok(())
     }
@@ -820,12 +865,23 @@ impl KicadBloodPane {
                 }
                 self.sync();
             }
+            Action::NextVariant => {
+                if table.pending() != 0 {
+                    table.error = "Apply or undo field edits before switching variants".into();
+                    return;
+                }
+                let next = table.variants.iter().position(|name| name == &table.variant).map_or(0, |i| i + 1);
+                let name = table.variants.get(next).cloned().unwrap_or_default();
+                if let Err(e) = self.reload_fields(&name) {
+                    self.fields.as_mut().unwrap().error = e;
+                }
+            }
             Action::NextFormat => {
                 table.formats.next();
-                table.note = format!("Export to {}", table.root.with_extension(table.formats.current().extension()).display());
+                table.note = format!("Export to {}", table.export_path().display());
             }
             Action::Export => {
-                let to = table.root.with_extension(table.formats.current().extension());
+                let to = table.export_path();
                 match std::fs::write(&to, table.csv()) {
                     Ok(()) => table.note = format!("Wrote {}", to.display()),
                     Err(e) => table.error = format!("{}: {e}", to.display()),

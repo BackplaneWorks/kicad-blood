@@ -96,6 +96,9 @@ fn BoardPlot.shape_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupport
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("fp_") || kind.starts_with("gr_") { kind[3..kind.len()].clone() } else { kind.clone() }
     let stroke = b.d.kid(i, "stroke")
+    if is_text_box(kind) {
+        return box_around(b.frame_of(i, part)?.corners).grown(if stroke == NOWHERE_AT_ALL { 0 } else { high(0, b.d.length(stroke, "width")) / 2 })
+    }
     let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     if b.d.kid(i, "start_shape") != NOWHERE_AT_ALL || b.d.kid(i, "end_shape") != NOWHERE_AT_ALL { fail Unsupported { what: "line ending" } }
     let a = b.d.spot(i, "start")
@@ -108,6 +111,11 @@ fn BoardPlot.shape_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupport
     } else if form == "arc" {
         let (from, m, to, _) = b.arc_of(i, part)
         arc_box(from, m, to)
+    } else if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { fail Unsupported { what: "the area of $kind" } }
+        let pts: Vec<P> = []
+        for p in curve_points(q.0, q.1, q.2, q.3, b.error) { pts.push(P { x: near(p.x), y: near(p.y) }) }
+        box_around(pts)
     } else if form == "poly" {
         let pts = b.d.outline(i)
         if pts.is_empty() { fail Unsupported { what: "empty polygon in a part" } }
@@ -118,34 +126,38 @@ fn BoardPlot.shape_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupport
 }
 
 fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
-    if b.d.kid(i, "padstack") != NOWHERE_AT_ALL { fail Unsupported { what: "padstack" } }
+    let out: Option<Box> = .None
+    for entry in b.stack_entries(i) {
+        let one = b.face_box(i, part, b.face_of(i, entry))?
+        out = .Some(if out is .Some(r) { r.join(one) } else { one })
+    }
+    out ?? Box { x: 0, y: 0, w: 0, h: 0 }
+}
+
+fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land) -> Box fails { Unsupported } {
     let zero = P { x: 0, y: 0 }
     let at = b.placed(part, b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2)
-    let pos = plus(at, spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
-    let size = b.pad_size(i)
-    let form = b.d.word(i, 2)
+    let pos = plus(at, spin_about(f.offset, zero, angle))
+    let size = f.size
+    let form = f.form.clone()
     let custom = form == "custom"
-    if custom { form = if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" { "rect" } else { "circle" } }
-    let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
-    let corner = b.d.kid(i, "chamfer")
+    if custom { form = if f.anchor == "rect" { "rect" } else { "circle" } }
+    let ratio = f.ratio
     let half = P { x: size.x / 2, y: size.y / 2 }
     let area = spot_box(pos)
     if form == "circle" || form == "oval" && size.x == size.y { area = area.grown(half.x) } else if form == "oval" {
         area = slot_box(pos, size, angle)
-    } else if form == "roundrect" && corner != NOWHERE_AT_ALL && b.d.real(b.d.kid(i, "chamfer_ratio"), 0) > 0.0 {
-        let cut: [bool; 4] = [
-            b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
-        ]
+    } else if form == "roundrect" && f.chamfered && f.chamfer > 0.0 {
         let least = low(size.x, size.y).to_f64()
-        let length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
-        area = box_around(soft_box(pos, size.x, size.y, angle, near(least * ratio), cut, length, b.error))
+        let length = high(0, near(f.chamfer * least))
+        area = box_around(soft_box(pos, size.x, size.y, angle, near(least * ratio), f.cut, length, b.error))
     } else if form == "rect" || form == "roundrect" || form == "trapezoid" {
         let r = if form == "roundrect" { near(low(size.x, size.y).to_f64() * ratio) } else { 0 }
         let x = half.x - r
         let y = half.y - r
         if r > 0 && x < 100 && y < 100 { area = area.grown(r) } else {
-            let t = if form == "trapezoid" { b.d.spot(i, "rect_delta") } else { zero }
+            let t = if form == "trapezoid" { f.delta } else { zero }
             let tx = half_of(t.x)
             let ty = half_of(t.y)
             area = box_around(turned([
@@ -154,7 +166,7 @@ fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported
         }
     } else { fail Unsupported { what: "pad shape $form" } }
     if custom {
-        let list = b.d.kid(i, "primitives")
+        let list = f.drawings
         if list != NOWHERE_AT_ALL {
             let j = list + 2
             while j < b.d.n[list].after {
@@ -441,8 +453,7 @@ pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
     }
     for t in b.vias {
         if !t.on.meets(b.seen) { continue }
-        if b.d.kid(t.node, "padstack") != NOWHERE_AT_ALL { fail Unsupported { what: "padstack" } }
-        let r = spot_box(b.d.spot(t.node, "at")).grown((high(b.via_width(t.node), b.d.length(t.node, "drill")) + 1) / 2)
+        let r = spot_box(b.d.spot(t.node, "at")).grown((high(b.via_most(t.node), b.d.length(t.node, "drill")) + 1) / 2)
         all.push(Box { w: r.w + 1, h: r.h + 1, ..r })
     }
     for t in b.zones {

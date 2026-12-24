@@ -19,7 +19,15 @@ priv fn via_spokes(state: RuleBoard,seed: u64) -> Option<Vec<u64>> {
                 if item.net == 0 || leg.kind != .Track || leg.net != item.net || leg.locked || leg.uuid.is_empty() ||
                     !leg.mask_margin.is_none() || (leg.at != item.at && leg.end != item.at) { return .None }
                 for g in state.board.groups { if g.members.contains(leg.uuid) { return .None } }
-                if !spokes.contains(e.item) { spokes.push(e.item) }
+                // A trace at a shared landing of coaxial vias belongs to
+                // both. Route it once, independent of the selected member.
+                let owner = true
+                for k in state.index.moving {
+                    if k == seed { break }
+                    let above = state.board.items[k]
+                    if above.at == item.at && (above.layers & leg.layers) != 0 { owner = false; break }
+                }
+                if owner && !spokes.contains(e.item) { spokes.push(e.item) }
             }
         }
     }
@@ -27,8 +35,22 @@ priv fn via_spokes(state: RuleBoard,seed: u64) -> Option<Vec<u64>> {
 }
 
 priv fn via_target(mut state: RuleBoard,seed: u64,old: Segment,next: Segment) -> bool {
-    let .Some(hits) = query_blockers_for(mut state.board,state.index,next,false,seed) else { return false }
-    if !hits.is_empty() { return false }
+    // A padstack can specify separate front, inner and back diameters.
+    // Test each group of layers with the corresponding annulus. The
+    // conservative maximum is only used for the edit and lease bounds.
+    let covered: u64 = 0
+    for i in 0..state.board.items[seed].shapes.len() {
+        let layer = next
+        layer.trace.layers &= state.board.items[seed].shapes[i].mask
+        if layer.trace.layers == 0 { continue }
+        if (covered & layer.trace.layers) != 0 { return false }
+        covered |= layer.trace.layers
+        layer.trace.width = state.board.items[seed].shapes[i].size
+        if !valid_trace(layer.trace) { return false }
+        let .Some(hits) = query_blockers_for(mut state.board,state.index,layer,false,seed) else { return false }
+        if !hits.is_empty() { return false }
+    }
+    if covered != next.trace.layers { return false }
     // A single-via move must not create an unvalidated stacked landing.
     let drill = state.board.vias[state.board.items[seed].sub].drill
     let point = pcbnew.geom.Box2 { x0:next.a.x,x1:next.a.x,y0:next.a.y,y1:next.a.y }
@@ -61,6 +83,7 @@ priv fn via_target(mut state: RuleBoard,seed: u64,old: Segment,next: Segment) ->
 
 pub struct ViaDrag {
     pub via: pcbnew.coedit.ItemDelta,
+    pub companions: Vec<pcbnew.coedit.ItemDelta> = [],
     pub tracks: LineChanges,
 }
 
@@ -139,11 +162,16 @@ priv fn drag_fanout(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,al
 
 pub fn preview_via_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
                         allow_tracks: bool) -> Option<ViaDrag> {
+    preview_member(mut snap,seed,cursor,project,rules,allow_tracks,[])
+}
+
+priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                      allow_tracks: bool,moving: Vec<u64>) -> Option<ViaDrag> {
     if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
     let it = snap.board.items[seed]
     if it.kind != .Via || it.locked || it.uuid.is_empty() || it.at == plane(cursor) { return .None }
     let via = snap.board.vias[it.sub]
-    if !via.normal || via.machined != 0 || via.drill <= 0 { return .None }
+    if via.machined != 0 || via.drill <= 0 { return .None }
     // Stacked vias sharing copper are rejected by via_spokes. Do not
     // create a new stack without evaluating the complete stack geometry.
     if via.kind != .Through {
@@ -154,7 +182,11 @@ pub fn preview_via_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,
         if count < 2 || (via.kind == .Micro && count != 2) { return .None }
     }
     for g in snap.board.groups { if g.members.contains(it.uuid) { return .None } }
-    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width }
+    let width: i64 = 0
+    for shape in it.shapes {
+        if (shape.mask & it.layers & pcbnew.board.ALL_CU) != 0 { width = std.num.max(width,shape.size) }
+    }
+    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width }
     if !valid_trace(trace) { return .None }
     let p = Point { x:it.at.x,y:it.at.y }
     let old = Segment { a:p,b:p,trace }
@@ -162,11 +194,56 @@ pub fn preview_via_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,
     let q = BoardQuery { project:project.clone(),rules:rules.clone(),drill:via.drill,
         path:[next],net:snap.board.nets[it.net].name.clone(),copper:0,edge:0,hole:0,cached_pours:false }
     if !prepare_snapshot(mut snap,q) { return .None }
-    let .Some(tracks) = drag_fanout(mut snap.configured[0],seed,old,next,allow_tracks) else { return .None }
+    if !moving.is_empty() {
+        // The synthetic rule candidate has no precomputed stack or path
+        // membership. Never silently waive a condition that depends on it.
+        if pcbnew.rules.remote(snap.configured[0].index.compiled[0]) { return .None }
+        snap.configured[0].index.moving = moving.clone()
+    }
+    let result = drag_fanout(mut snap.configured[0],seed,old,next,allow_tracks)
+    snap.configured[0].index.moving.clear()
+    let .Some(tracks) = result else { return .None }
     let edit = item_delta(next,it.uuid,"(at ${coord(cursor)})")
     edit.kind = "move_via"
     edit.bbox = edit.bbox.union(item_delta(old,it.uuid,"").bbox)
     .Some(ViaDrag { via:move edit,tracks:move tracks })
+}
+
+// Explicit whole-column gesture. The single-via API still refuses stacks.
+// Resolve the same landing order and drill overlap used by stacked-via DRC.
+pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
+    if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
+    let start = snap.board.items[seed].at
+    let net = snap.board.items[seed].net
+    let vias: Vec<u64> = []
+    for i in 0..snap.board.items.len() {
+        let it = snap.board.items[i]
+        if it.kind == .Via && snap.board.vias[it.sub].kind == .Micro { vias.push(i) }
+    }
+    let moving: Vec<u64> = []
+    for column in pcbnew.rules.columns(snap.board,vias) {
+        if column.contains(seed) { moving = column.clone(); break }
+    }
+    if moving.len() < 2 { return .None }
+    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving) else { return .None }
+    for i in moving {
+        if i == seed { continue }
+        if snap.board.items[i].net != net { return .None }
+        let at = snap.board.items[i].at
+        let target = shift(cursor,at.x-start.x,at.y-start.y)
+        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,moving) else { return .None }
+        plan.companions.push(member.via.clone())
+        for id in member.tracks.removed {
+            // Refuse ambiguous ownership of a shared-layer trace.
+            if plan.tracks.removed.contains(id) { return .None }
+            plan.tracks.removed.push(id.clone())
+        }
+        plan.tracks.considered += member.tracks.considered
+        plan.tracks.optimized += member.tracks.optimized
+        for leg in member.tracks.original { plan.tracks.original.push(leg) }
+        for leg in member.tracks.changed { plan.tracks.changed.push(leg) }
+    }
+    .Some(move plan)
 }
 
 // Supply one new UUID per preview.tracks.changed segment on fix. The
@@ -180,6 +257,7 @@ pub fn via_drag_delta(snap: Snapshot,preview: ViaDrag,actor: str,seq: u64,ids: V
         for item in lines.deltas { delta.push_item(item) }
     }
     delta.push_item(preview.via)
+    for item in preview.companions { delta.push_item(item) }
     if delta.deltas.len() != delta.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(delta,reg).is_empty() { return .None }
     .Some(move delta)
 }

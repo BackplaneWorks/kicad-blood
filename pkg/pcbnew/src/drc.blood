@@ -1182,8 +1182,11 @@ pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<V
     work(plan.run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
 }
 
-priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
-    let rows = execute(plan, s, b, j)
+priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job, split: bool) -> Vec<Violation> {
+    let rows: Vec<Violation> = []
+    if j.part == CREEPAGE_JOB && split {
+        creepage_layers(mut rows, s, b, j.from, j.end)
+    } else { rows = execute(plan, s, b, j) }
     // Clusters emits all isolated fills and only affected air nets.
     // Both are already scoped exactly as stale() requires.
     if !plan.run.whole && j.part != CLUSTERS {
@@ -1203,18 +1206,43 @@ priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) ->
 /// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
 pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
     let plan = schedule(s, b, change)
+    // The public schedule keeps one serial creepage job. Only the
+    // report assembler can reconcile duplicate paths across layers.
+    let start = plan.jobs.len()
+    if start > 0 && plan.jobs[start-1].part == CREEPAGE_JOB && b.copper > 1 &&
+       pcbnew.rules.worst(s.rules,b,.Creepage) > 0 && severity(b,"creepage") != "ignore" {
+        start -= 1
+        for l in 1..b.copper {
+            plan.jobs.push(Job { part: CREEPAGE_JOB, from: l, end: l+1 })
+        }
+    }
     // Overlap the largest airwire tree with independent checks.
     // Restore the original job order before assembling the report.
     let clusters_at = plan.priority_job
     if clusters_at != 0 { plan.jobs.swap(0, clusters_at) }
     let parts = std.tasks.par_map_dynamic(plan.jobs, 1, |j: Job| -> Vec<Violation> {
-        filtered_job(plan, s, b, j)
+        filtered_job(plan, s, b, j, start < plan.jobs.len())
     })
     if clusters_at != 0 { parts.swap(0, clusters_at) }
     let count: u64 = 0
     for p in parts { count += p.len() }
     let found: Vec<Violation> = Vec.with_capacity(count)
-    for p in move parts { found.append_move(move p) }
+    // Keep the first layer of each directed pair in stack order, even
+    // if its marker is excluded or a later layer finished first.
+    let seen: Map<u64,bool> = Map.new()
+    let index: u64 = 0
+    for p in move parts {
+        if index < start { found.append_move(move p) }
+        else {
+            for v in move p {
+                let key = v.items[0] * b.items.len() + v.items[1]
+                if seen.contains(key) { continue }
+                seen.insert(key,true)
+                found.push(move v)
+            }
+        }
+        index += 1
+    }
     for pair in s.rules.missing_profiles {
         add(mut found, b, s, Violation { kind: "missing_tuning_profile", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Missing tuning profile (Net Class: ${pair.0}, Tuning Profile: ${pair.1})" })

@@ -272,7 +272,7 @@ def leftovers(want, have):
 def export(cli, fmt, board, dest):
     flags = ["--compression", "none"] if fmt == "odb" else []
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
-    if fmt == "odb" and cli != ORACLE:
+    if fmt in ("odb", "ipc2581") and cli != ORACLE:
         env["BLOOD_KICAD_UNVERIFIED"] = "1"
     t = time.monotonic()
     r = subprocess.run([cli, "pcb", "export", fmt, *flags, "-o", str(dest), str(board)], capture_output=True, text=True, env=env)
@@ -309,9 +309,14 @@ def main():
     for b in boards:
         if not b.is_file(): sys.exit(f"missing board: {b}")
     jobs = [(cli, f, b, "-v" in sys.argv) for f in formats for b in boards]
-    with concurrent.futures.ProcessPoolExecutor(min(int(os.environ.get("KICAD_INTERCHANGE_JOBS", "1")), len(jobs))) as pool: results = list(pool.map(compare, jobs))
-    for _, text in results: print(text)
-    sys.exit(any(bad for bad, _ in results))
+    # Preserve completed comparisons even if a later export fails or runs out of memory.
+    workers = min(int(os.environ.get("KICAD_INTERCHANGE_JOBS", "1")), len(jobs))
+    failed = False
+    with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+        for bad, text in pool.map(compare, jobs):
+            print(text, flush=True)
+            failed |= bool(bad)
+    sys.exit(failed)
 
 
 if __name__ == "__main__": main()

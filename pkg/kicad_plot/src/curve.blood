@@ -1,0 +1,311 @@
+/// Cubic curves cut into straight pieces as KiCad's BEZIER_POLY does, and lines in dashes.
+namespace kicad_plot
+
+priv struct Cubic { a: PF, b: PF, c: PF, d: PF }
+
+fn mixed(a: PF, b: PF, t: f64) -> PF { PF { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) } }
+fn less(a: PF, b: PF) -> PF { PF { x: a.x - b.x, y: a.y - b.y } }
+fn wedge(a: PF, b: PF) -> f64 { a.x * b.y - a.y * b.x }
+fn dotted(a: PF, b: PF) -> f64 { a.x * b.x + a.y * b.y }
+
+fn Cubic.split(q: Cubic, t: f64) -> (Cubic, Cubic) {
+    let l1 = mixed(q.a, q.b, t)
+    let m = mixed(q.b, q.c, t)
+    let l2 = mixed(l1, m, t)
+    let r2 = mixed(q.c, q.d, t)
+    let r1 = mixed(m, r2, t)
+    let mid = mixed(l2, r1, t)
+    (Cubic { a: q.a, b: l1, c: l2, d: mid }, Cubic { a: mid, b: r1, c: r2, d: q.d })
+}
+
+fn Cubic.is_flat(q: Cubic, error: f64) -> bool {
+    let whole = less(q.d, q.a)
+    let one = wedge(whole, less(q.b, q.a))
+    let two = wedge(whole, less(q.c, q.a))
+    let scale = 1.0 / dotted(whole, whole)
+    let k = if one * two > 0.0 { 3.0 / 4.0 } else { 4.0 / 9.0 }
+    one * one * scale * (k * k) <= error * error && two * two * scale * (k * k) <= error * error
+}
+
+fn Cubic.halve(q: Cubic, error: f64, mut out: Vec<PF>) {
+    let stack: Vec<Cubic> = [q.clone()]
+    while !stack.is_empty() {
+        let top = stack[stack.len() - 1].clone()
+        stack = stack.slice(0, stack.len() - 1)
+        if top.d.x == top.a.x && top.d.y == top.a.y { continue }
+        if top.is_flat(error) {
+            out.push(top.d)
+            continue
+        }
+        let (l, r) = top.split(0.5)
+        stack.push(r)
+        stack.push(l)
+    }
+}
+
+// How far the third point is from the line through the first two.
+fn Cubic.lift(q: Cubic) -> f64 {
+    let d = less(q.b, q.a)
+    let square = dotted(d, d)
+    if square < 0.000001 { return 0.0 }
+    let long = std.f64.sqrt(square)
+    std.f64.abs((q.b.y - q.a.y) / long * q.c.x + (q.a.x - q.b.x) / long * q.c.y + (q.b.x * q.a.y - q.a.x * q.b.y) / long)
+}
+
+fn Cubic.parabolas(q: Cubic, error: f64, mut out: Vec<PF>) {
+    let c = q.clone()
+    while true {
+        if c.a.x != c.a.x || c.a.y != c.a.y || c.b.x != c.b.x || c.b.y != c.b.y || c.d.x != c.d.x || c.d.y != c.d.y { return }
+        if c.is_flat(error) {
+            out.push(c.d)
+            return
+        }
+        let far = c.lift()
+        let t = if far == 0.0 { 2.0 } else { 2.0 * std.f64.sqrt(error / (3.0 * far)) }
+        if t > 1.0 {
+            c.halve(error, mut out)
+            return
+        }
+        let (l, r) = c.split(t)
+        if l.is_flat(error) { out.push(l.d) } else { l.halve(error, mut out) }
+        c = r
+    }
+}
+
+fn Cubic.has_no_bend(q: Cubic) -> bool {
+    let one = less(q.b, q.a)
+    let two = less(q.c, q.b)
+    let three = less(q.d, q.c)
+    if wedge(one, two) * wedge(two, three) < 0.0 { return false }
+    if wedge(one, two) * wedge(one, three) > 0.0 { return true }
+    (dotted(one, two) > 0.0) != (dotted(two, three) > 0.0)
+}
+
+// Where the curve bends the other way, in order.
+fn Cubic.bends(q: Cubic) -> Vec<f64> {
+    let a = PF { x: -q.a.x + 3.0 * q.b.x - 3.0 * q.c.x + q.d.x, y: -q.a.y + 3.0 * q.b.y - 3.0 * q.c.y + q.d.y }
+    let b = PF { x: 3.0 * q.a.x - 6.0 * q.b.x + 3.0 * q.c.x, y: 3.0 * q.a.y - 6.0 * q.b.y + 3.0 * q.c.y }
+    let c = PF { x: -3.0 * q.a.x + 3.0 * q.b.x, y: -3.0 * q.a.y + 3.0 * q.b.y }
+    let u = 3.0 * wedge(a, b)
+    let v = 3.0 * wedge(a, c)
+    let w = wedge(b, c)
+    let root = v * v - 4.0 * u * w
+    let out: Vec<f64> = []
+    if root < 0.0 || u == 0.0 { return out }
+    let r = std.f64.sqrt(root)
+    let s = (-v + r) / (2.0 * u)
+    let t = (-v - r) / (2.0 * u)
+    if s > 0.0 && s < 1.0 { out.push(s) }
+    if t > 0.0 && t < 1.0 { out.push(t) }
+    if out.len() == 2 && out[0] > out[1] { out = [t, s] }
+    if out.len() == 2 && out[1] - out[0] <= 0.00001 { out = [out[0]] }
+    out
+}
+
+/// The corners of a curve, not rounded.
+fn curve_points(a: P, b: P, c: P, d: P, error: i64) -> Vec<PF> {
+    let q = Cubic { a: real(a), b: real(b), c: real(c), d: real(d) }
+    let e = high(1, error).to_f64()
+    let out: Vec<PF> = [q.a]
+    let at: Vec<f64> = if q.has_no_bend() { [] } else { q.bends() }
+    if at.is_empty() {
+        q.parabolas(e, mut out)
+        return out
+    }
+    let (first, rest) = q.split(at[0])
+    first.parabolas(e, mut out)
+    if at.len() == 1 {
+        rest.parabolas(e, mut out)
+        return out
+    }
+    let more = rest.bends()
+    if more.is_empty() {
+        out.push(rest.d)
+        return out
+    }
+    let (middle, last) = rest.split(more[0])
+    middle.halve(e, mut out)
+    last.parabolas(e, mut out)
+    out
+}
+
+fn is_dashed(style: str) -> bool { style == "dash" || style == "dot" || style == "dash_dot" || style == "dash_dot_dot" }
+
+// The strokes and gaps of a line style, one after the other.
+fn BoardPlot.dash_steps(b: BoardPlot, style: str, width: i64) -> Vec<f64> {
+    let w = width.to_f64()
+    let dash = std.f64.max(b.dash_ratio - 1.0, 1.0) * w
+    let gap = std.f64.max(b.gap_ratio + 1.0, 1.0) * w
+    let dot = 0.2 * w
+    if style == "dash" { return [dash, gap] }
+    if style == "dot" { return [dot, gap] }
+    if style == "dash_dot" { return [dash, gap, dot, gap] }
+    [dash, gap, dot, gap, dot, gap]
+}
+
+fn out_code(r: Box, p: P) -> u64 {
+    let c: u64 = if p.y < r.y { 2 } else if p.y > r.bottom() { 1 } else { 0 }
+    if p.x < r.x { c | 4 } else if p.x > r.right() { c | 8 } else { c }
+}
+
+// The part of a line within a box.
+fn clipped(r: Box, from: P, to: P) -> Option<(P, P)> {
+    let (a, b) = (from, to)
+    let ca = out_code(r, a)
+    let cb = out_code(r, b)
+    while ca != 0 || cb != 0 {
+        if ca & cb != 0 { return .None }
+        let code = if ca != 0 { ca } else { cb }
+        let q = P { x: 0, y: 0 }
+        if code & 3 != 0 {
+            q.y = if code & 1 != 0 { r.bottom() } else { r.y }
+            q.x = a.x + (b.x - a.x) * (q.y - a.y) / (b.y - a.y)
+        } else {
+            q.x = if code & 8 != 0 { r.right() } else { r.x }
+            q.y = a.y + (b.y - a.y) * (q.x - a.x) / (b.x - a.x)
+        }
+        if code == ca {
+            a = q
+            ca = out_code(r, a)
+        } else {
+            b = q
+            cb = out_code(r, b)
+        }
+    }
+    .Some((a, b))
+}
+
+fn dash_line(steps: [f64], from: P, to: P, mut out: Vec<Seg>) {
+    let area = box_of(from, to)
+    let (s, c) = std.f64.sin_cos(std.f64.atan2((to.y - from.y).to_f64(), (to.x - from.x).to_f64()))
+    let at = real(from)
+    for i in 0..10000 {
+        let long = steps[i % steps.len()]
+        let next = PF { x: at.x + long * c, y: at.y + long * s }
+        let .Some(seg) = clipped(area, P { x: near(at.x), y: near(at.y) }, P { x: near(next.x), y: near(next.y) }) else { return }
+        if i % 2 == 0 { out.push(Seg { a: seg.0, b: seg.1 }) }
+        at = next
+    }
+}
+
+// An arc from `start` through `sweep` degrees about a centre.
+fn dash_arc(steps: [f64], style: str, start: P, about: P, sweep: f64, mut out: Vec<Seg>) {
+    let turned_by = swung(start, about, sweep / 2.0)
+    let end = swung(start, about, sweep)
+    let o = whole_center(start, turned_by, end)
+    let center = P { x: near(o.x), y: near(o.y) }
+    let r = distance(start, center)
+    let whole = 2.0 * 3.141592653589793 * r
+    let from = bearing((start.x - center.x).to_f64(), (start.y - center.y).to_f64())
+    let to = bearing((end.x - center.x).to_f64(), (end.y - center.y).to_f64())
+    if to == from { to = from + 360.0 }
+    if from > to { if to < 0.0 { to = turn(to) } else { from = turn(from) - 360.0 } }
+    let i: u64 = 0
+    while i < 10000 && from < to {
+        let next = std.f64.min(from + 360.0 * steps[i % steps.len()] / whole, to)
+        if i % 2 == 0 {
+            if style != "dot" && i % steps.len() == 0 {
+                let at = from
+                while at < next {
+                    out.push(Seg { a: ring_spot(center, r, at), b: ring_spot(center, r, std.f64.min(at + 0.5, next)) })
+                    at += 0.5
+                }
+            } else { out.push(Seg { a: ring_spot(center, r, from), b: ring_spot(center, r, next) }) }
+        }
+        from = next
+        i += 1
+    }
+}
+
+fn swung(p: P, about: P, a: f64) -> P {
+    let q = spin(real(minus(p, about)), -a)
+    P { x: near(q.x + about.x.to_f64()), y: near(q.y + about.y.to_f64()) }
+}
+
+fn ring_spot(c: P, r: f64, a: f64) -> P {
+    let (s, k) = sin_cos_deg(a)
+    P { x: c.x + near(r * k), y: c.y + near(r * s) }
+}
+
+// Along a chain of lines the pattern goes on over the corners.
+fn dash_chain(steps: [f64], pts: [P], mut out: Vec<Seg>) {
+    let k: u64 = 0
+    let left = steps[0]
+    for i in 1..pts.len() {
+        let way = less(real(pts[i]), real(pts[i - 1]))
+        let long = std.f64.sqrt(dotted(way, way))
+        if long == 0.0 { continue }
+        let at = real(pts[i - 1])
+        let walked: f64 = 0.0
+        while walked < long {
+            let d = std.f64.min(left, long - walked)
+            let next = PF { x: at.x + way.x / long * d, y: at.y + way.y / long * d }
+            if k % 2 == 0 { out.push(Seg { a: P { x: near(at.x), y: near(at.y) }, b: P { x: near(next.x), y: near(next.y) } }) }
+            walked += d
+            left -= d
+            at = next
+            if left <= 0.0 {
+                k += 1
+                left = steps[k % steps.len()]
+            }
+        }
+    }
+}
+
+// The four points a curve is drawn by.
+fn BoardPlot.curve_of(b: BoardPlot, i: u64, part: u64) -> Option<(P, P, P, P)> {
+    let q = b.d.outline(i)
+    if q.len() != 4 { return .None }
+    .Some((b.placed(part, q[0]), b.placed(part, q[1]), b.placed(part, q[2]), b.placed(part, q[3])))
+}
+
+// The pieces a graphic is drawn in when its line is not solid.
+fn BoardPlot.dashes(b: BoardPlot, i: u64, form: str, part: u64, style: str) -> Vec<Seg> fails { Unsupported } {
+    let width = b.d.length(b.d.kid(i, "stroke"), "width")
+    if width <= 0 { fail Unsupported { what: "dashed line without a width" } }
+    let steps = b.dash_steps(style, width)
+    let out: Vec<Seg> = []
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    if form == "line" { dash_line(steps, b.placed(part, a), b.placed(part, e), mut out) } else if form == "circle" {
+        let o = b.placed(part, b.d.spot(i, "center"))
+        dash_arc(steps, style, b.placed(part, e), o, 360.0, mut out)
+    } else if form == "arc" {
+        let (from, m, to, z) = b.arc_of(i, part)
+        if is_straight(from, m, to, whole_center(from, m, to)) { fail Unsupported { what: "dashed arc without a bend" } }
+        // KiCad keeps arcs clockwise on the page and turns the others around.
+        if side(from, to, m) > 0.0 {
+            let t = from
+            from = to
+            to = t
+        }
+        let start = bearing((from.x - z.x).to_f64(), (from.y - z.y).to_f64())
+        let end = bearing((to.x - z.x).to_f64(), (to.y - z.y).to_f64())
+        while end <= start { end += 360.0 }
+        dash_arc(steps, style, from, z, end - start, mut out)
+    } else if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { return out }
+        let pts: Vec<P> = []
+        for p in curve_points(q.0, q.1, q.2, q.3, b.error) { push_new(mut pts, P { x: near(p.x), y: near(p.y) }) }
+        dash_chain(steps, pts, mut out)
+    } else {
+        let pts: Vec<P> = []
+        if form == "rect" {
+            if b.d.length(i, "radius") > 0 { fail Unsupported { what: "dashed round box" } }
+            for p in [a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }] { pts.push(b.placed(part, p)) }
+        } else { for p in b.d.outline(i) { push_new(mut pts, b.placed(part, p)) } }
+        for k in 0..pts.len() { dash_line(steps, pts[k], pts[(k + 1) % pts.len()], mut out) }
+    }
+    out
+}
+
+test "a curve without a bend starts and ends at its ends" {
+    let p = curve_points(P { x: 0, y: 0 }, P { x: 0, y: 1000000 }, P { x: 1000000, y: 2000000 }, P { x: 2000000, y: 2000000 }, 5000)
+    assert p.len() > 4 && p[0].x == 0.0 && p[p.len() - 1].x == 2000000.0
+}
+
+test "dashes stop at the end of the line" {
+    let out: Vec<Seg> = []
+    dash_line([300.0, 100.0], P { x: 0, y: 0 }, P { x: 1000, y: 0 }, mut out)
+    assert out.len() == 3 && out[2].a.x == 800 && out[2].b.x == 1000
+}

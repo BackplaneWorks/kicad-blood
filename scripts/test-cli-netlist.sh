@@ -197,3 +197,9 @@ for label, sch in boards:
 
 print(f"PASS: sch export netlist (kicadsexpr + kicadxml + allegro + spice + spicemodel) matched kicad-cli on {len(boards)}/{len(boards)} schematics")
 PY
+
+# The whole text on the QA and demo schematics of the KiCad sources. These differ
+# from KiCad in known ways; more than that is a regression.
+if [ -d "$ROOT/.ref/Backplane_KiCad" ] || [ -d "$ROOT/../../.ref/Backplane_KiCad" ]; then
+  python3 "$ROOT/test/parity/netlist_diff.py" "$BLOOD_CLI" --cache "$TMP_BASE/netlist-oracle" --allow 13
+fi

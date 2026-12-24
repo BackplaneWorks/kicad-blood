@@ -1,0 +1,340 @@
+/// Text boxes and tables, and where the lines of their text break.
+namespace kicad_plot
+
+priv const NO_BOX: u64 = 18446744073709551615
+
+priv struct Word { text: str, width: i64 }
+
+// The width of a run of text, as far as the cursor moves.
+fn Font.advance(mut f: Font, text: str, w: i64, h: i64, sub: bool, sup: bool) -> i64 {
+    let skip = blank()
+    f.run(text, P { x: 0, y: 0 }, plain(w, h, false), sub, sup, mut skip).x
+}
+
+fn Font.marked(mut f: Font, n: Node, w: i64, h: i64, sub: bool, sup: bool) -> Word {
+    if n.kind == 't' || n.kind == 'u' { return Word { text: n.text.clone(), width: f.advance(n.text, w, h, sub, sup) } }
+    let s = if n.kind == '_' { true } else if n.kind == '^' { false } else { sub }
+    let p = if n.kind == '^' { true } else if n.kind == '_' { false } else { sup }
+    let kids = ""
+    let width: i64 = 0
+    for k in n.kids {
+        let one = f.marked(k, w, h, s, p)
+        kids = "$kids${one.text}"
+        width += one.width
+    }
+    let sign = if n.kind == '_' { "_" } else if n.kind == '^' { "^" } else { "~" }
+    Word { text: "$sign{$kids}", width }
+}
+
+/// FONT::LinebreakText.
+fn Font.broken(mut f: Font, text: str, column: i64, w: i64, h: i64, pen: i64) -> str {
+    let space = f.advance(" ", w, h, false, false)
+    let out = std.bytes.Bytes.new()
+    let lines = text.split("\n")
+    // A last newline starts no line.
+    if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines = lines.slice(0, lines.len() - 1) }
+    for n in 0..lines.len() {
+        let runs: Vec<Word> = []
+        for node in markup(lines[n]) {
+            if node.kind != 't' && node.kind != 'u' {
+                runs.push(f.marked(node, w, h, false, false))
+                continue
+            }
+            let s = node.text
+            let from: u64 = 0
+            for i in 0..s.len() {
+                if s.byte(i) != ' ' && i + 1 != s.len() { continue }
+                let one = s[from..i + 1].clone()
+                let bare = one.trim_end()
+                runs.push(Word { width: f.advance(if bare.is_empty() { one } else { bare }, w, h, false, false), text: one })
+                from = i + 1
+            }
+        }
+        let words: Vec<Word> = []
+        for r in runs {
+            let last = words.len()
+            if last > 0 && !words[last - 1].text.ends_with(" ") {
+                words[last - 1] = Word { text: "${words[last - 1].text}${r.text}", width: words[last - 1].width + r.width }
+            } else { words.push(r.clone()) }
+        }
+        let bury = false
+        let wide: i64 = 0
+        let blanks: i64 = 0
+        for one in words {
+            let gap = blanks * space
+            if wide + gap + one.width > column - pen && blanks > 0 {
+                out.push_str("\n")
+                wide = 0
+                blanks = 0
+                gap = 0
+                bury = true
+            }
+            if one.text == " " {
+                blanks += 1
+                continue
+            }
+            if bury { bury = false } else {
+                for _ in 0..blanks { out.push_str(" ") }
+                wide += gap
+            }
+            if one.text.ends_with(" ") {
+                out.push_str(one.text[0..one.text.len() - 1])
+                blanks = 1
+            } else {
+                out.push_str(one.text)
+                blanks = 0
+            }
+            wide += one.width
+        }
+        if n + 1 < lines.len() { out.push_str("\n") }
+    }
+    out.into_str_lossy()
+}
+
+/// A text box as it lies on the board.
+struct TextFrame {
+    /// Its corners from the top left of its text.
+    corners: Vec<P>
+    angle: f64
+    /// Where its text hangs, and how wide a line may be.
+    at: P
+    column: i64
+    /// Whether it is given by its corners.
+    free: bool
+}
+
+fn is_text_box(kind: view str) -> bool { kind == "gr_text_box" || kind == "fp_text_box" || kind == "table_cell" }
+
+fn quarter(p: P) -> P { P { x: near(p.x.to_f64() / 4.0), y: near(p.y.to_f64() / 4.0) } }
+fn midway(a: P, b: P) -> P { P { x: half_of(a.x + b.x), y: half_of(a.y + b.y) } }
+
+fn BoardPlot.frame_of(b: BoardPlot, i: u64, part: u64) -> TextFrame fails { Unsupported } {
+    let angle = turn(b.d.real(b.d.kid(i, "angle"), 0) + (if part == NO_BOX { 0.0 } else { b.parts[part].angle }))
+    let q: Vec<P> = []
+    let free = b.d.kid(i, "pts") != NO_BOX
+    if free {
+        if angle == 0.0 || angle == 90.0 || angle == 180.0 || angle == 270.0 { fail Unsupported { what: "text box of four points" } }
+        let pts = b.d.outline(i)
+        for k in 0..pts.len() { pts[k] = b.placed(part, pts[k]) }
+        if pts.len() < 4 { fail Unsupported { what: "text box of four points" } }
+        let (l, r, t, u) = (pts[0], pts[0], pts[0], pts[0])
+        for p in pts {
+            if p.x < l.x { l = p }
+            if p.x > r.x { r = p }
+            if p.y < t.y { t = p }
+            if p.y > u.y { u = p }
+        }
+        q = if angle < 90.0 { [l, t, r, u] } else if angle < 180.0 { [u, l, t, r] } else if angle < 270.0 { [r, u, l, t] } else { [t, r, u, l] }
+    } else {
+        let r = box_of(b.d.spot(i, "start"), b.d.spot(i, "end"))
+        if part != NO_BOX {
+            let (s, e) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
+            let o = b.parts[part].world(P { x: (s.x + e.x) / 2, y: (s.y + e.y) / 2 })
+            r = Box { x: o.x - r.w / 2, y: o.y - r.h / 2, w: r.w / 2 * 2, h: r.h / 2 * 2 }
+        }
+        let o = P { x: (r.x + r.right()) / 2, y: (r.y + r.bottom()) / 2 }
+        for p in [P { x: r.x, y: r.y }, P { x: r.right(), y: r.y }, P { x: r.right(), y: r.bottom() }, P { x: r.x, y: r.bottom() }] {
+            q.push(spin_about(p, o, angle))
+        }
+    }
+    let fx = b.d.kid(i, "effects")
+    let j = b.d.kid(fx, "justify")
+    let m = b.d.kid(i, "margins")
+    let edge: [i64; 4] = [b.d.size(m, 0), b.d.size(m, 1), b.d.size(m, 2), b.d.size(m, 3)]
+    if m == NO_BOX {
+        let size = b.d.kid(b.d.kid(fx, "font"), "size")
+        let tall = if size == NO_BOX { 1000000 } else { b.d.size(size, 0) }
+        let pen = b.d.kid(i, "stroke")
+        let one = near((if pen == NO_BOX { -1 } else { b.d.length(pen, "width") }).to_f64() / 2.0) + near(tall.to_f64() * 0.75)
+        edge = [one, one, one, one]
+    }
+    let left = b.d.flag(j, "left")
+    let right = b.d.flag(j, "right")
+    if b.d.flag(j, "mirror") {
+        let t = left
+        left = right
+        right = t
+    }
+    let top = b.d.flag(j, "top")
+    let low_down = b.d.flag(j, "bottom")
+    let at = if left { if top { q[0] } else if low_down { q[3] } else { midway(q[0], q[3]) } } else if right {
+        if top { q[1] } else if low_down { q[2] } else { midway(q[1], q[2]) }
+    } else if top { midway(q[0], q[1]) } else if low_down { midway(q[3], q[2]) } else { quarter(plus(plus(q[0], q[1]), plus(q[2], q[3]))) }
+    let off = P { x: if left { edge[0] } else if right { -edge[2] } else { 0 }, y: if top { edge[1] } else if low_down { -edge[3] } else { 0 } }
+    let level = angle == 0.0 || angle == 180.0
+    TextFrame {
+        at: plus(at, spin_about(off, P { x: 0, y: 0 }, angle)), angle, free
+        column: near(distance(q[0], q[1])) - (if level { edge[0] + edge[2] } else { edge[1] + edge[3] }), corners: q
+    }
+}
+
+fn unwrapped(s: str) -> str { s.replace("\n", " ") }
+
+// What a text reads, where it hangs and how it is turned.
+fn BoardPlot.reading(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64) -> (str, P, f64) fails { Unsupported } {
+    if !is_text_box(b.d.name(i)) {
+        let shown = b.fill(raw, part, layer, 0)?
+        let (at, angle) = b.text_place(i, part)
+        return (shown, at, angle)
+    }
+    if b.d.name(i) == "table_cell" { for v in ["$${ROW}", "$${COL}", "$${ADDR}"] { if raw.contains(v) { fail Unsupported { what: "variable of a table cell" } } } }
+    let shown = b.fill(raw, part, layer, 0)?
+    let r = b.frame_of(i, part)?
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    if !b.is_stroked(f) {
+        // KiCad wrote the letters down with the lines already broken.
+        let saved = b.d.word(b.d.kid(i, "render_cache"), 0)
+        if unwrapped(saved) == unwrapped(shown) { shown = saved }
+        return (shown, r.at, r.angle)
+    }
+    let size = b.d.kid(f, "size")
+    let h = if size == NO_BOX { 1000000 } else { b.d.size(size, 0) }
+    let w = if size == NO_BOX { 1000000 } else { b.d.size(size, 1) }
+    let pen = b.pen_of(i)
+    (b.font.broken(shown, r.column, w, h, pen), r.at, r.angle)
+}
+
+fn BoardPlot.has_border(b: BoardPlot, i: u64) -> bool {
+    if b.d.name(i) == "table_cell" { return false }
+    let stroke = b.d.kid(i, "stroke")
+    if b.version < 20230825 { return stroke != NO_BOX && b.d.length(stroke, "width") >= 0 }
+    b.d.kid(i, "border") == NO_BOX || b.d.flag(i, "border")
+}
+
+fn BoardPlot.boxed_text(mut b: BoardPlot, mut c: Canvas, i: u64, part: u64, layer: u64) fails { Unsupported } {
+    b.draw_text(mut c, i, b.d.said(i, 0), part, layer)?
+    if !b.has_border(i) { return }
+    let r = b.frame_of(i, part)?
+    let stroke = b.d.kid(i, "stroke")
+    let width = if stroke == NO_BOX { -1 } else { b.d.length(stroke, "width") }
+    c.pen.color = b.theme.of(layer)
+    if c.gerber { c.mark(b.shape_tag(i, only(layer), part, layer)) }
+    let style = b.d.string(stroke, "type")
+    let pen = if part != NO_BOX && b.o.sketch_dnp && is_fab(layer) && b.parts[part].dnp { SKETCH } else { width }
+    if is_dashed(style) {
+        if width <= 0 { fail Unsupported { what: "dashed line without a width" } }
+        let steps = b.dash_steps(style, width)
+        let out: Vec<Seg> = []
+        for k in 0..4 { dash_line(steps, r.corners[k], r.corners[(k + 1) % 4], mut out) }
+        for s in out { c.segment(s.a, s.b, pen) }
+        return
+    }
+    c.pick(pen)
+    if pen > 0 { c.chain(r.corners.clone(), false, pen) }
+}
+
+// A text box with its text left out of it.
+fn BoardPlot.box_less(b: BoardPlot, i: u64, part: u64, more: i64, words: PolySet) -> PolySet fails { Unsupported } {
+    let r = b.frame_of(i, part)?
+    if r.free { fail Unsupported { what: "knocked out text box of four points" } }
+    let out = PolySet.new()
+    out.add(r.corners)
+    let stroke = b.d.kid(i, "stroke")
+    let width = (if stroke == NO_BOX { -1 } else { b.d.length(stroke, "width") }) + 2 * more
+    if b.has_border(i) && width > 0 { for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, b.error, 0) } }
+    out.with(.Subtract, words)
+}
+
+fn BoardPlot.table_cells(b: BoardPlot, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let list = b.d.kid(i, "cells")
+    if list == NO_BOX { return out }
+    let j = list + 2
+    while j < b.d.n[list].after {
+        if b.d.n[j].list && b.d.name(j) == "table_cell" { out.push(j) }
+        j = b.d.n[j].after
+    }
+    out
+}
+
+// The lines of a table, each with the node that has its stroke.
+fn BoardPlot.table_lines(b: BoardPlot, i: u64, part: u64) -> Vec<(P, P, u64)> fails { Unsupported } {
+    let out: Vec<(P, P, u64)> = []
+    let cells = b.table_cells(i)
+    let across = b.d.size(b.d.kid(i, "column_count"), 0) / 1000000
+    if cells.is_empty() || across < 1 { return out }
+    let n = across.to_u64()
+    let rows = cells.len() / n
+    if rows * n != cells.len() { fail Unsupported { what: "table that lacks cells" } }
+    let border = b.d.kid(i, "border")
+    let inner = b.d.kid(i, "separators")
+    let (head, outside) = (b.d.flag(border, "header"), b.d.flag(border, "external"))
+    let frames: Vec<Vec<P>> = []
+    let first = b.frame_of(cells[0], part)?.angle
+    for c in cells {
+        let r = b.frame_of(c, part)?
+        if r.angle != first { fail Unsupported { what: "table with turned cells" } }
+        frames.push(r.corners)
+    }
+    for col in 0..n - 1 {
+        for row in 0..rows {
+            let by = if row == 0 && head { border } else if b.d.flag(inner, "cols") { inner } else { continue }
+            let k = row * n + col
+            let span = b.span(cells[k], 0)
+            if span == 0 || col + span == n { continue }
+            out.push((frames[k][1], frames[k][2], by))
+        }
+    }
+    for row in 0..rows - 1 {
+        let by = if row == 0 && head { border } else if b.d.flag(inner, "rows") { inner } else { continue }
+        for col in 0..n {
+            let k = row * n + col
+            let span = b.span(cells[k], 1)
+            if span == 0 || row + span == rows { continue }
+            out.push((frames[k][2], frames[k][3], by))
+        }
+    }
+    let edge = b.d.kid(border, "stroke")
+    if outside && edge != NO_BOX && b.d.length(edge, "width") >= 0 {
+        let q: [P; 4] = [frames[0][0], frames[n - 1][1], frames[rows * n - 1][2], frames[(rows - 1) * n][3]]
+        for k in 0..4 { out.push((q[k], q[(k + 1) % 4], border)) }
+    }
+    out
+}
+
+fn BoardPlot.span(b: BoardPlot, cell: u64, way: u64) -> u64 {
+    let s = b.d.kid(cell, "span")
+    if s == NO_BOX { 1 } else { near(b.d.real(s, way)).to_u64() }
+}
+
+fn BoardPlot.table(mut b: BoardPlot, mut c: Canvas, i: u64, part: u64, layer: u64) fails { Unsupported } {
+    for cell in b.table_cells(i) { b.draw_text(mut c, cell, b.d.said(cell, 0), part, layer)? }
+    c.pen.color = b.theme.of(layer)
+    if part == NO_BOX { c.unmark() } else { c.mark(Tag { part: "TO.C,${gerber_name(b.parts[part].reference)}" }) }
+    for l in b.table_lines(i, part)? {
+        let stroke = b.d.kid(l.2, "stroke")
+        let width = b.d.length(stroke, "width")
+        let style = b.d.string(stroke, "type")
+        if !is_dashed(style) {
+            c.segment(l.0, l.1, width)
+            continue
+        }
+        if width <= 0 { fail Unsupported { what: "dashed line without a width" } }
+        let out: Vec<Seg> = []
+        dash_line(b.dash_steps(style, width), l.0, l.1, mut out)
+        for s in out { c.segment(s.a, s.b, width) }
+    }
+}
+
+// A ring with a cross, or a cross turned by an eighth.
+fn BoardPlot.target(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) {
+    let at = b.d.spot(i, "at")
+    let size = b.d.length(i, "size")
+    let width = b.d.length(i, "width")
+    let slanted = b.d.word(i, 0) == "x"
+    c.pen.color = b.theme.of(layer)
+    if c.gerber { c.mark(Tag { role: if layer == EDGE_CUTS { "Profile" } else if is_copper(layer) { "NonConductor" } else { "" } }) }
+    let r = size / 2
+    c.circle(at, 2 * (if slanted { r } else { size / 3 }), false, width)
+    let (p, q) = if slanted { (P { x: r, y: r }, P { x: r, y: -r }) } else { (P { x: r, y: 0 }, P { x: 0, y: r }) }
+    c.segment(minus(at, p), plus(at, p), width)
+    c.segment(minus(at, q), plus(at, q), width)
+}
+
+test "a line breaks before the word that does not fit" {
+    let f = Font.new()
+    let wide = f.advance("one two", 1000000, 1000000, false, false)
+    assert f.broken("one two three", wide + 100000, 1000000, 1000000, 100000) == "one two\nthree"
+    assert f.broken("one two three", 100 * wide, 1000000, 1000000, 100000) == "one two three"
+    assert f.broken("one two", 0, 1000000, 1000000, 100000) == "one\ntwo"
+}

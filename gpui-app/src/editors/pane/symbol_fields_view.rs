@@ -197,7 +197,12 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
 
     let groups = table.rows.iter().filter(|r| !r.inner).count();
     let parts: usize = table.rows.iter().filter(|r| !r.inner).map(|r| r.parts.len()).sum();
-    let count = if parts == groups { format!("{parts} parts") } else { format!("{parts} parts in {groups} rows") };
+    let count = match (parts, groups) {
+        (1, _) => "1 part".to_owned(),
+        (_, 1) => format!("{parts} parts in 1 row"),
+        _ if parts == groups => format!("{parts} parts"),
+        _ => format!("{parts} parts in {groups} rows"),
+    };
     let pending = table.pending();
     let switch = |id: &'static str, label: &'static str, on: bool, action| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(t.dim()).on_mouse_down(MouseButton::Left, click(action)).child(tick(on)).child(label)
@@ -267,6 +272,11 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                             Action::View(View::Delete), false, table.views.named()))
                         .child(button("view-scope", Icon::Filter, table.views.scope.label(), Action::View(View::Scope), false, true)
                             .tooltip(tooltip("Change which fields the filter searches", None, t)))
+                        .when(!table.variants.is_empty(), |d| d.child(
+                            button("fields-variant", Icon::Layers, if table.variant.is_empty() { "Base design" } else { &table.variant },
+                                Action::NextVariant, false, true)
+                                .w(px(154.)).overflow_hidden()
+                                .tooltip(tooltip("Next assembly variant. Edits affect only the displayed variant.", None, t))))
                         .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
                 .when(table.formats.open, |d| {
@@ -310,7 +320,7 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                         )
                         .child(
                             div().flex_1().min_w_0().flex().flex_col().child(head)
-                                .when(table.rows.is_empty(), |d| d.child(div().p_2().text_color(t.dim()).child("No part has this in a column on show")))
+                                .when(table.rows.is_empty(), |d| d.child(div().p_2().text_color(t.dim()).child("No parts match the current filters")))
                                 .child(list.flex_1().min_h_0()),
                         ),
                 )
