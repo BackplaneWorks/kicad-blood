@@ -1,7 +1,7 @@
 //! Edit Teardrops: which pads, vias and tracks have them, and how they look. The settings go into
 //! the board and its project, and a refill then makes the copper anew.
 use super::*;
-use crate::engine::{length, teardrops::{self, Change, Site, Style, Values, share}};
+use crate::engine::{length, net_shown, teardrops::{self, Change, Site, Style, Values, share}};
 
 #[derive(Default)]
 pub(super) struct Drops {
@@ -39,7 +39,7 @@ const FLAGS: [&str; 3] = ["Curved edges", "Span two tracks", "Prefer zone connec
 
 impl Form {
     pub(super) fn lay_out_drops(&mut self, copper: impl Iterator<Item = String>) {
-        let nets: BTreeSet<String> = self.drops.nets().collect();
+        let nets: BTreeSet<String> = self.drops.nets().map(|n| net_shown(&n)).collect();
         let classes: BTreeSet<String> = self.classes.values().map(|c| c.class.clone()).filter(|c| !c.is_empty()).collect();
         self.one(DO, WHAT[0], WHAT[1..].iter().map(|w| w.to_string()));
         self.head("Of");
@@ -76,7 +76,7 @@ impl Form {
             let sort = if s.pad.is_none() { 0 } else if s.plated { 1 } else { 2 };
             self.is(FOR[sort])
                 && (!self.is(HELD) || self.selected.contains(&s.id))
-                && self.chosen("On net").is_none_or(|n| s.net == n)
+                && self.chosen("On net").is_none_or(|n| net_shown(&s.net) == n)
                 && self.chosen("In net class").is_none_or(|c| self.classes.get(&s.net).is_some_and(|k| k.class == c))
                 && self.chosen("On layer").is_none_or(|l| s.layer == l)
                 && (!self.is(ROUND) || s.round)

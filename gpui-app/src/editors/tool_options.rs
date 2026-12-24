@@ -343,7 +343,10 @@ pub fn render(
     if fields.is_empty() {
         return None;
     }
-    let values: Vec<_> = fields.into_iter().map(|o| (o.value(tools, mils), o)).collect();
+    let values: Vec<_> = fields.into_iter().map(|o| {
+        let value = o.value(tools, mils);
+        (if o == Net { crate::engine::net_shown(&value) } else { value }, o)
+    }).collect();
     let tools = &*tools;
     let t = *theme;
     let press = |o: Opt| {

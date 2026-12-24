@@ -362,7 +362,7 @@ fn plane(batch: &mut Batch, view: &View, p: &Plane, t: Transform, frame: Rect) {
     let [x, y] = inner(&rings);
     let size = rings[0].iter().fold([f64::MAX, f64::MIN], |a, q| [a[0].min(q[1]), a[1].max(q[1])]);
     if size[1] - size[0] > 30. {
-        label(batch, [x, y], &p.net, &marks(p.status, p.edited, p.locked), problems, tint(rgb, 1.));
+        label(batch, [x, y], &crate::engine::net_shown(&p.net), &marks(p.status, p.edited, p.locked), problems, tint(rgb, 1.));
     }
 }
 fn picked_corner(view: &View, id: &str) -> Option<usize> {
