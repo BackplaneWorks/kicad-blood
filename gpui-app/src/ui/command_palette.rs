@@ -116,7 +116,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("tool.place", "Place Symbol / Footprint", "Tool", "A"),
         CommandEntry::new("tool.wire", "Draw Wire", "Tool", "W"),
         CommandEntry::new("tool.bus", "Draw Bus", "Tool", "B"),
-        CommandEntry::new("tool.label", "Place Net Label", "Tool", "L"),
+        CommandEntry::new("tool.label", "Place Local Net Label", "Tool", "L"),
         CommandEntry::new("tool.global_label", "Place Global Label", "Tool", "Ctrl+L"),
         CommandEntry::new("tool.hier_label", "Place Hierarchical Label", "Tool", "H"),
         CommandEntry::new("tool.class_flag", "Place Net Class Flag", "Tool", ""),
@@ -164,7 +164,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.repeat", "Repeat Last Item", "Edit", "Insert"),
         CommandEntry::new("edit.autoplace", "Autoplace Fields", "Edit", "O"),
         CommandEntry::new("edit.swap", "Swap Places", "Edit", "Alt+S"),
-        CommandEntry::new("edit.to_label", "Change to Net Label", "Edit", ""),
+        CommandEntry::new("edit.to_label", "Change to Local Net Label", "Edit", ""),
         CommandEntry::new("edit.to_global_label", "Change to Global Label", "Edit", ""),
         CommandEntry::new("edit.to_hier_label", "Change to Hierarchical Label", "Edit", ""),
         CommandEntry::new("edit.to_class_flag", "Change to Net Class Flag", "Edit", ""),
@@ -358,15 +358,14 @@ fn command_icon(id: &str) -> Icon {
         "tool.delete" => Icon::Delete,
         "tool.place" => Icon::PlaceSymbol,
         "tool.wire" => Icon::Wire,
-        "tool.label" | "tool.global_label" => Icon::Label,
-        "tool.hier_label" => Icon::HierLabel,
-        "tool.class_flag" => Icon::Label,
+        "tool.label" | "edit.to_label" => Icon::Label,
+        "tool.global_label" | "edit.to_global_label" => Icon::GlobalLabel,
+        "tool.hier_label" | "edit.to_hier_label" => Icon::HierLabel,
+        "tool.class_flag" | "edit.to_class_flag" => Icon::NetClass,
         "tool.sheet" => Icon::Sheet,
         "tool.sheet_pin" | "tool.sheet_pins" => Icon::SheetPin,
         "tool.next_unit" => Icon::PlaceSymbol,
         "tool.bus_entry" | "tool.unfold_bus" => Icon::BusEntry,
-        "edit.to_label" | "edit.to_global_label" | "edit.to_class_flag" => Icon::Label,
-        "edit.to_hier_label" => Icon::HierLabel,
         "edit.to_text" => Icon::Text,
         "edit.to_text_box" => Icon::TextBox,
         "edit.swap" => Icon::Replace,
@@ -610,5 +609,18 @@ mod tests {
 
         let f8 = filter_commands("F8", &cmds);
         assert!(f8.iter().any(|c| c.id == "tools.update_pcb"));
+    }
+}
+
+#[test]
+fn label_placement_and_conversion_share_distinct_icons() {
+    for (kind, icon) in [
+        ("label", Icon::Label),
+        ("global_label", Icon::GlobalLabel),
+        ("hier_label", Icon::HierLabel),
+        ("class_flag", Icon::NetClass),
+    ] {
+        assert_eq!(command_icon(&format!("tool.{kind}")), icon);
+        assert_eq!(command_icon(&format!("edit.to_{kind}")), icon);
     }
 }
