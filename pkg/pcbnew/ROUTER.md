@@ -636,7 +636,14 @@ for each preview in a drag. Discard a refused preview.
   extend at the saved pitch along the last direction, or along positive X
   from the origin when fewer than two points are stored. The edit preserves
   implicit points and the UUID of each connecting track. Select
-  the stack by any member via. All three functions return `Option<ViaDrag>`.
+  the stack by any member via.
+- **Shove during a stack drag.** Use
+  `preview_stack_shove(mut snap, seed, cursor, project, rules)` to try
+  the ordinary stack drag first. If blocked, the translated vias and
+  staggered bridges can push movable straight tracks on other nets.
+  Each landing uses its own layer span and drill. Shoving requires
+  unmachined microvias of uniform diameter across each via's layers.
+  All via previews return `Option<ViaDrag>`.
 - **Commit the via preview.** Supply one fresh UUID per segment in
   `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
   Existing via UUIDs and attributes survive the position edits.
@@ -659,7 +666,7 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Stack drags cannot shove.
+Stack drags cannot displace other vias or shove from external leads alone.
 
 ## Replaying router fixtures
 

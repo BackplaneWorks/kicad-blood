@@ -37,6 +37,10 @@ fn flag(value: &Sexpr, key: &str, on: &str, legacy: bool) -> bool {
 /// file exclusion belongs to the symbol alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Inherited([bool; 4]);
+#[path = "area_marks.rs"]
+mod area_marks;
+pub(super) use area_marks::Areas;
+
 impl Inherited {
     pub(super) fn value(self, column: &str) -> Option<&'static str> {
         MARKS
@@ -64,6 +68,7 @@ pub(super) fn sheet_flags(
             .get("version")
             .and_then(|v| v.num(0))
             .is_some_and(|v| v < 20260306.);
+        let areas = Areas::read(sheet);
         for block in sheet.all("sheet") {
             let Some(uuid) = block.get("uuid").map(|u| u.arg(0)) else {
                 continue;
@@ -90,7 +95,7 @@ pub(super) fn sheet_flags(
                         block.get(m.key).is_some_and(|v| v.arg(0) == m.on)
                     }
                 }));
-                direct.insert(format!("{parent}/{uuid}"), flags);
+                direct.insert(format!("{parent}/{uuid}"), areas.block(block, flags));
             }
         }
     }

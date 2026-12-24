@@ -359,6 +359,66 @@ At `552b483`, adding `--positions` for each of the six types below to both stric
 | `starved_thermal` | 95/95 | 0 |
 | `connection_width` | 18/18 | 0 |
 
+After the solder mask, silkscreen and triangulation work, every marker type in the corpus was compared with `--positions`: 28,264 of 28,266 published coordinates are exact. The two others are a track against a keepout on `issue24772__fw16_MCIO8i` and a short against knockout text on `test_copper_graphics` (5 nm).
+
+| Marker type | Exact QA coordinates | Capped QA boards |
+| --- | ---: | ---: |
+| `clearance` | 4,791/4,791 | 7 |
+| `unconnected_items` | 2,638/2,638 | 4 |
+| `hole_clearance` | 2,294/2,294 | 5 |
+| `drill_out_of_range` | 1,911/1,911 | 8 |
+| `lib_footprint_issues` | 1,699/1,699 | 1 |
+| `via_diameter` | 1,666/1,666 | 3 |
+| `silk_over_copper` | 1,412/1,412 | 4 |
+| `track_width` | 1,314/1,314 | 6 |
+| `via_dangling` | 1,307/1,307 | 4 |
+| `lib_footprint_mismatch` | 1,165/1,165 | 0 |
+| `silk_overlap` | 1,065/1,065 | 3 |
+| `solder_mask_bridge` | 897/897 | 3 |
+| `track_dangling` | 732/732 | 1 |
+| `line_width` | 671/671 | 2 |
+| `shorting_items` | 632/633 | 2 |
+| `silk_edge_clearance` | 468/468 | 1 |
+| `annular_width` | 363/363 | 1 |
+| `copper_edge_clearance` | 362/362 | 0 |
+| `items_not_allowed` | 264/265 | 1 |
+| `text_height` | 258/258 | 0 |
+| `isolated_copper` | 232/232 | 0 |
+| `holes_co_located` | 228/228 | 1 |
+| `nonmirrored_text_on_back_layer` | 214/214 | 1 |
+| `padstack` | 214/214 | 1 |
+| `copper_outside_board` | 212/212 | 0 |
+| `hole_to_hole` | 203/203 | 1 |
+| `padstack_invalid` | 199/199 | 1 |
+| `courtyards_overlap` | 146/146 | 0 |
+| `diff_pair_gap_out_of_range` | 143/143 | 0 |
+| `invalid_outline` | 109/109 | 0 |
+| `starved_thermal` | 95/95 | 0 |
+| `creepage` | 86/86 | 0 |
+| `pth_inside_courtyard` | 86/86 | 0 |
+| `microvia_crosses_core` | 41/41 | 0 |
+| `malformed_courtyard` | 36/36 | 0 |
+| `connection_width` | 18/18 | 0 |
+| `microvia_spans_dielectrics` | 15/15 | 0 |
+| `microvia_stack_not_filled` | 11/11 | 0 |
+| `unresolved_variable` | 10/10 | 0 |
+| `skew_out_of_range` | 10/10 | 0 |
+| `copper_sliver` | 7/7 | 0 |
+| `text_on_edge_cuts` | 6/6 | 0 |
+| `track_not_centered_on_via` | 6/6 | 0 |
+| `mirrored_text_on_front_layer` | 5/5 | 0 |
+| `footprint_type_mismatch` | 5/5 | 0 |
+| `npth_inside_courtyard` | 5/5 | 0 |
+| `assertion_failure` | 3/3 | 0 |
+| `generic_error` | 3/3 | 0 |
+| `microvia_drill_out_of_range` | 2/2 | 0 |
+| `generic_warning` | 2/2 | 0 |
+| `missing_tuning_profile` | 1/1 | 0 |
+| `net_chain_tuning_profiles` | 1/1 | 0 |
+| `malformed_microvia_stack_span` | 1/1 | 0 |
+
+With a least mask width KiCad joins every opening on a side into one area and tests silkscreen against its triangles. Blood builds the same area with a point-for-point port of the Clipper2 operations in `kicad_geom.clip`: 900 of 900 random unions, 900 of 900 of those shrunk, and the triangles of 1,200 of 1,200 random outlines with holes matched KiCad's geometry library exactly.
+
 The airwire comparison checks unordered endpoint UUID pairs, severity, exclusion and the directed source marker. Seven fresh 17.4 reports matched 1,070/1,070 airwire positions, including 499 each on `vme-wren` and VCU118. Blood returned 2,397 and 12,665 airwires respectively. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
 
 The indexed Delaunay pass in `d4e77b6` uses the Linux oracle's order for ties between equidistant anchors. Large nets use the mesh for Kruskal up to 65,536 anchors and 32,768 distinct positions. Larger or degenerate inputs fall back to the column search, where marker direction can differ. At `552b483`, `PROBE VCU118_BOARD 131285 repeat-job 14` returned 5,176 findings per replay. The median of 16 serial connectivity jobs was 7.81 ms and the maximum was 9.57 ms on four pinned CPUs. These times exclude preparation, scheduling, other checks and report serialization.
