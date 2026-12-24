@@ -23,7 +23,7 @@ fn references_of_each_copy() {
         let scene = doc.scene().unwrap();
         let mut drawn: HashMap<u64, Vec<String>> = HashMap::new();
         for item in scene.items() {
-            if let Shape::Text(_, text, ..) = &item.shape {
+            if let Shape::Strokes(.., text) = &item.shape {
                 drawn.entry(item.id).or_default().push(text.clone());
             }
         }

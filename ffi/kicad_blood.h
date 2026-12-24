@@ -46,6 +46,7 @@
 #define KB_FLAG_ITALIC 256u
 #define KB_FLAG_KNOCKOUT 512u
 #define KB_FLAG_LEFT 8u
+#define KB_FLAG_LOCKED 8192u
 #define KB_FLAG_MIRROR 4u
 #define KB_FLAG_OUTLINE 4096u
 #define KB_FLAG_RIGHT 16u
@@ -55,6 +56,7 @@
 #define KB_ITEM_FIELD 29u
 #define KB_ITEM_FOOTPRINT 1u
 #define KB_ITEM_GRAPHIC 6u
+#define KB_ITEM_GROUP 9u
 #define KB_ITEM_IMAGE 30u
 #define KB_ITEM_JUNCTION 24u
 #define KB_ITEM_LABEL 26u

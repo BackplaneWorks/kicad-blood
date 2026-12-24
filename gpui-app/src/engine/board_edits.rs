@@ -620,6 +620,22 @@ impl Doc {
                 self.set_board_property(&mut n, key, value)?;
                 batch.put.push(n);
             }
+            Edit::SetProperties { changes } if board => {
+                let mut place: HashMap<u64, usize> = HashMap::new();
+                for (id, key, value) in changes {
+                    let at = match place.get(id) {
+                        Some(&at) => at,
+                        None => {
+                            batch.put.push(self.expression(self.get(*id)?)?);
+                            *place.entry(*id).or_insert(batch.put.len() - 1)
+                        }
+                    };
+                    self.set_board_property(&mut batch.put[at], key, value)?;
+                }
+                if batch.put.is_empty() {
+                    return Err("No items selected".into());
+                }
+            }
             Edit::SetProperty { id, key, value } if key == "Reference" && self.kind == KB_DOC_SCHEMATIC => {
                 let t = self.get(*id)?;
                 if t.kind != KB_ITEM_SYMBOL {
@@ -852,8 +868,11 @@ impl Doc {
             "Locked" => {
                 n.items_mut().retain(|c| c.key() != "locked" && c.text() != "locked");
                 if yes(value)? {
-                    // Text and footprints put it after their name.
-                    let at = n.items().iter().position(|c| !c.items().is_empty()).unwrap_or(1);
+                    // Text and footprints put it after their name. KiCad reads a shape's points
+                    // first and refuses a board that has anything before them.
+                    let shape = kind.starts_with("gr_") && kind != "gr_text";
+                    let at = n.items().iter().position(|c| if shape { matches!(c.key(), "layer" | "layers") } else { !c.items().is_empty() });
+                    let at = at.unwrap_or(if shape { n.items().len() } else { 1 });
                     n.items_mut().insert(at, list("locked", [atom("yes")]));
                 }
             }

@@ -36,7 +36,7 @@ impl Digest {
             Shape::Arc(p, r, a, s, w) => { self.at(p); self.at(&[*r, *a]); self.at(&[*s, *w]) }
             Shape::Rect(p, s, a, r) => { self.at(p); self.at(s); self.at(&[*a, *r]) }
             Shape::Polygon(v, _) => v.iter().for_each(|p| self.at(p)),
-            Shape::Text(..) => {}
+            Shape::Text(..) | Shape::Strokes(..) => {}
         }
     }
 }
@@ -51,7 +51,7 @@ impl Doc {
         let copper: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
         for (item, &owner) in scene.items().iter().zip(&self.owners) {
             let t = self.items[owner as usize];
-            if t.net_len > 0 && copper.contains(&item.layer) && !matches!(item.shape, Shape::Text(..)) {
+            if t.net_len > 0 && copper.contains(&item.layer) && !item.shape.is_text() {
                 each(self.text_at(t.net_off, t.net_len)?, item, owner, t);
             }
         }

@@ -4,7 +4,8 @@ against KiCad's own api-server, on made-up plans over real boards.
   plan_audit_test.py SERVER BOARD.kicad_pcb ...   boards are copied, never written
 
 Each board is asked as it is, and again with other layer kinds, without its
-stackup, with a dielectric in two parts and with one net's tracks gone."""
+stackup, with a dielectric in two parts and with one net's tracks gone. Their
+projects exclude made-up violations, in today's form and in the older one."""
 import json, random, re, shutil, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -46,6 +47,24 @@ def plan_of(rng, nets, layers):
     return dict(format=1, revision=1, groups=groups, corridors=corridors, planes=planes, splits=splits)
 
 
+def exclusions(rng, text, old):
+    """Excluded violations between the board's own items: some of one kind twice, some
+    of no known kind, some whose item is gone."""
+    items = re.findall(r'\(uuid "([^"]+)"\)', text)
+    pads = re.findall(r'\n\t\t\(pad (?:(?!\n\t\t\)).)*?\n\t\t\t\(uuid "([^"]+)"\)', text, re.S)
+    out = []
+    for i in range(250):
+        two = [rng.choice([rng.choice(pads), rng.choice(pads), rng.choice(items), "11111111-1111-4111-8111-111111111111" if i % 9 == 0 else rng.choice(pads)]) for _ in range(2)]
+        if old:
+            kind = rng.choice(["clearance", "shorting_items", "silk_overlap", "solder_mask_bridge", "nothing_known", "edge_clearance", "text_thickness"])
+            key = f"{kind}|{i}|7|{two[0]}|{two[1]}"
+            out.append([key, "why"] if i % 2 else key)
+        else:
+            kind = rng.choice(["CLEARANCE", "SHORTING_ITEMS", "SILK_CLEARANCE", "SOLDERMASK_BRIDGE", "NOTHING_KNOWN", "SILK_OVERLAP", "TEXT_THICKNESS"])
+            out.append({"marker": {"error_type": "DRCET_" + kind, "items": [{"value": u} for u in two], "position": {"x_nm": str(i), "y_nm": "7"}}})
+    return out + out[:20]
+
+
 def variants(board, root, rng):
     text = Path(board).read_text()
     names = re.findall(r'\n\t\t\(\d+ "([^"]+\.Cu)" \w+', text)
@@ -63,6 +82,13 @@ def variants(board, root, rng):
         for ext in (".kicad_pro", ".kicad_dru"):
             if Path(board).with_suffix(ext).exists():
                 shutil.copy(Path(board).with_suffix(ext), folder)
+        if i and Path(board).with_suffix(".kicad_pro").exists():
+            project = json.loads(Path(board).with_suffix(".kicad_pro").read_text())
+            settings = project.setdefault("board", {}).setdefault("design_settings", {})
+            settings["drc_exclusions"] = exclusions(rng, t, i % 2 == 0)
+            settings["meta"] = {"version": 2 if i % 2 == 0 else 3}
+            project.setdefault("meta", {})["version"] = 3
+            copy.with_suffix(".kicad_pro").write_text(json.dumps(project))
         yield what, copy, sorted(nets_of(text)), names
 
 
@@ -90,19 +116,20 @@ def unlike(a, b, at=""):
 
 
 def compare(server, board):
-    bad, seen, count = [], {}, 0
+    bad, seen, count, counted = [], {}, 0, 0
     rng = random.Random(Path(board).stem)
     with tempfile.TemporaryDirectory(prefix="audit-") as root, ThreadPoolExecutor(2) as pool:
         for what, copy, nets, layers in variants(board, root, rng):
             many = PLANS if len(nets) < 150 else PLANS // 4
-            plans = [plan_of(rng, nets, layers) for _ in range(many if what == "as it is" else 2)]
+            plans = [plan_of(rng, nets, layers) for _ in range(many if what == "as it is" else 4)]
             count += len(plans)
             mine, ref = pool.submit(answers, [server], copy, plans), pool.submit(answers, ORACLE, copy, plans)
             for p, a, b in zip(plans, mine.result(), ref.result()):
                 bad += [(what, *x) for x in unlike(a, b)]
+                counted += sum(r["drc"] for r in b["progress"]["items"].values())
                 for w in b["audit"]["warnings"]:
                     seen[w["kind"]] = seen.get(w["kind"], 0) + 1
-    print(f"{Path(board).stem}: {count} plans, KiCad warns of {json.dumps(seen)};", "all equal" if not bad else f"{len(bad)} DIFFER")
+    print(f"{Path(board).stem}: {count} plans, KiCad warns of {json.dumps(seen)} and counts {counted} excluded violations;", "all equal" if not bad else f"{len(bad)} DIFFER")
     for what, at, a, b in bad[:8]:
         print("  ", what, at, "\n     ours ", str(a)[:300], "\n     KiCad", str(b)[:300])
     return len(bad)

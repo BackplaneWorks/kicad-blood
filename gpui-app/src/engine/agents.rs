@@ -120,9 +120,45 @@ struct Desk {
 }
 static DESK: Mutex<Desk> = Mutex::new(Desk { server: 0, person: String::new(), docs: Vec::new(), closed: Vec::new() });
 
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\s\x` -> `\\s\x`)
+/// so paths passed to Blood FFI/IPC and serialized as `doc_id` never trigger `/?/C:/...` read errors.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else { return path };
+    match strip_verbatim_str(s) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
+fn strip_verbatim_str(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(br"UNC\")) {
+            return Some(format!(r"\\{}", &rest[4..]));
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return Some(rest.to_owned());
+        }
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        if rest.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"UNC/")) {
+            return Some(format!("//{}", &rest[4..]));
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// Canonicalize `path` and strip any Windows `\\?\` verbatim prefix.
+pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(strip_verbatim_prefix)
+}
+
 /// Offer a document to agents. `stamp` is the file from before it was read.
 pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
-    let Ok(path) = path.canonicalize() else { return };
+    let Ok(path) = canonical_path(path) else { return };
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
@@ -138,7 +174,7 @@ pub(super) fn withdraw(doc: u64) {
 }
 /// The document was written here, perhaps under a new name.
 pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
-    let Ok(path) = path.canonicalize() else { return };
+    let Ok(path) = canonical_path(path) else { return };
     let mut desk = lock(&DESK);
     let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else { return };
     let attached = matches!(d.state, State::Attached);
@@ -884,7 +920,7 @@ pub(crate) fn take_review(path: &Path) -> Option<Value> {
     if desk.docs.iter().all(|d| d.pending_review.is_none()) {
         return None;
     }
-    let canonical = path.canonicalize().ok()?;
+    let canonical = canonical_path(path).ok()?;
     desk.docs.iter_mut().find(|d| d.path == canonical)?.pending_review.take()
 }
 
@@ -933,4 +969,44 @@ fn review_revision_and_pending_focus() {
     assert_eq!(take_review(&path),Some(cleared));
     assert_eq!(original,doc.text().unwrap());
     assert!(!doc.dirty());
+}
+
+#[test]
+fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\C:\bp\proj\channel.kicad_sch")),
+        PathBuf::from(r"C:\bp\proj\channel.kicad_sch")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\proj\board.kicad_pcb")),
+        PathBuf::from(r"\\server\share\proj\board.kicad_pcb")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\unc\server\share\board.kicad_pcb")),
+        PathBuf::from(r"\\server\share\board.kicad_pcb")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("//?/C:/bp/proj/channel.kicad_sch")),
+        PathBuf::from("C:/bp/proj/channel.kicad_sch")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("/home/user/proj/channel.kicad_sch")),
+        PathBuf::from("/home/user/proj/channel.kicad_sch")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"C:\bp\proj\channel.kicad_sch")),
+        PathBuf::from(r"C:\bp\proj\channel.kicad_sch")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\C:\測試\board.kicad_pcb")),
+        PathBuf::from(r"C:\測試\board.kicad_pcb")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("//?/C:/測試/board.kicad_pcb")),
+        PathBuf::from("C:/測試/board.kicad_pcb")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")),
+        PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")
+    );
 }

@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "connection.rs"]
+pub(crate) mod connection;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
@@ -43,6 +45,8 @@ mod tune;
 #[path = "ratsnest.rs"]
 mod ratsnest;
 pub use ratsnest::{Loose, Unrouted};
+#[path = "board_text.rs"]
+mod board_text;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -145,6 +149,7 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    fonts: board_text::Fonts,
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
@@ -290,7 +295,9 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
         .to_string_lossy()
         .into_owned();
     doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
+    doc.fonts.none = routable && !board_text::has_outlines(path);
     doc.refresh()?;
+    doc.fonts.none = false;
     agents::offer(h, path, stamp);
     Ok(Box::new(doc))
 }
@@ -418,6 +425,19 @@ impl Doc {
                 color
             };
             let out = &mut passes[pass];
+            if p.kind == KB_PRIM_TEXT && kind != KB_ITEM_PAD {
+                let mut text = self.text_at(p.first, p.count)?.to_owned();
+                if let Some((old, new)) = named.get(&id)
+                    && self.is_reference(p.item)?
+                    && let Some(unit) = text.strip_prefix(old.as_str())
+                {
+                    text = format!("{new}{unit}");
+                }
+                for (shape, cut) in self.lettering(&p, &text)? {
+                    out.push((Item { id, layer, color: if cut { 0x10161eff } else { color }, shape }, p.item));
+                }
+                continue;
+            }
             let mut emit = |shape| {
                 out.push((Item { id, layer, color, shape }, p.item))
             };
@@ -434,13 +454,7 @@ impl Doc {
                 KB_PRIM_CIRCLE => emit(Shape::Circle(a, b[0], stroke)),
                 KB_PRIM_ARC => emit(arc(a, b, xy(p.x2, p.y2), w)),
                 KB_PRIM_TEXT => {
-                    let mut text = self.text_at(p.first, p.count)?.to_owned();
-                    if let Some((old, new)) = named.get(&id)
-                        && self.is_reference(p.item)?
-                        && let Some(unit) = text.strip_prefix(old.as_str())
-                    {
-                        text = format!("{new}{unit}");
-                    }
+                    let text = self.text_at(p.first, p.count)?.to_owned();
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
                     let shift = |left, right| {
@@ -764,6 +778,13 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
         Edit::Text { .. } => "Add text",
+        Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
+            Some(("Locked", "yes")) => "Lock",
+            Some(("Locked", _)) => "Unlock",
+            Some(("Width", _)) => "Track width",
+            Some(("Size", _)) => "Via size",
+            _ => "Edit properties",
+        },
         _ => "Edit properties",
     }
 }
@@ -1150,6 +1171,9 @@ impl Session for Doc {
     }
     fn revision(&self) -> u64 {
         self.rev
+    }
+    fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
+        Doc::connection(self, ids, reach)
     }
     fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         Doc::copy_out(self, ids, from)

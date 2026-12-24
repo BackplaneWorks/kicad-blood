@@ -77,6 +77,20 @@ pub enum Command {
     UpdatePcb,
     Palette,
     Export,
+    SelectConnection,
+    SelectNet,
+    DeselectNet,
+    Unroute,
+    DeleteFull,
+    ToggleLock,
+    Lock,
+    Unlock,
+    WidthNext,
+    WidthPrevious,
+    ViaNext,
+    ViaPrevious,
+    LayerNext,
+    LayerPrevious,
 }
 
 /// `key` is GPUI's lower-case key name; `cmd` is Ctrl, or Command on a Mac.
@@ -145,6 +159,15 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "r") if kind == Pcb => PlanView,
         (true, true, false, "b") if kind == Pcb => PlanCorridor,
         (true, true, false, "n") if kind == Pcb => PlanPlane,
+        (false, false, false, "u") if kind == Pcb => SelectConnection,
+        (false, true, false, "delete") if kind == Pcb => DeleteFull,
+        (false, false, false, "l") if kind == Pcb => ToggleLock,
+        (false, false, false, "w") if kind == Pcb => WidthNext,
+        (false, true, false, "w") if kind == Pcb => WidthPrevious,
+        (false, false, false, "'") if kind == Pcb => ViaNext,
+        (false, false, false, "\\") if kind == Pcb => ViaPrevious,
+        (false, _, false, "+") | (false, true, false, "=") if kind == Pcb => LayerNext,
+        (false, false, false, "-") if kind == Pcb => LayerPrevious,
         (false, false, false, "pageup") if kind == Pcb => FrontLayer,
         (false, false, false, "pagedown") if kind == Pcb => BackLayer,
         (false, false, true, "0") => Page(EditorMode::Project),
@@ -171,7 +194,13 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "x"), Some(Command::Flip));
         assert_eq!(at(Kind::Pcb, "x"), Some(Command::Route));
         assert_eq!(at(Kind::Pcb, "6"), Some(Command::RoutePair));
-        assert_eq!(at(Kind::Pcb, "w"), None);
+        assert_eq!(at(Kind::Pcb, "w"), Some(Command::WidthNext));
+        assert_eq!(at(Kind::Pcb, "l"), Some(Command::ToggleLock));
+        assert_eq!(at(Kind::Schematic, "l"), Some(Command::Label));
+        assert_eq!(at(Kind::Schematic, "u"), None);
+        // One zooms, the other changes the layer.
+        assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));
+        assert_eq!(at(Kind::Pcb, "-"), Some(Command::LayerPrevious));
         assert_eq!(command(Kind::Pcb, "z", false, true, false), Some(Command::Zone));
         assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));
         assert_eq!(command(Kind::Schematic, "z", true, true, false), Some(Command::Redo));

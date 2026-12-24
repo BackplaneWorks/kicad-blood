@@ -86,6 +86,8 @@ pub enum Shape {
     Circle(XY, f64, f64),
     Polygon(Vec<XY>, f64),
     Text(XY, String, f64, f64),
+    /// Letters as lines for a round pen of this width, their height, and the words.
+    Strokes(Vec<Vec<XY>>, f64, f64, String),
     Rect(XY, XY, f64, f64),
     Arc(XY, f64, f64, f64, f64),
 }
@@ -108,6 +110,11 @@ fn pad([x, y, r, b]: Rect, h: f64) -> Rect {
 fn at([x, y]: XY) -> Rect {
     [x, y, x, y]
 }
+impl Shape {
+    pub fn is_text(&self) -> bool {
+        matches!(self, Shape::Text(..) | Shape::Strokes(..))
+    }
+}
 impl Item {
     pub fn bounds(&self) -> Rect {
         match &self.shape {
@@ -117,6 +124,9 @@ impl Item {
                 v.iter().copied().map(at).reduce(union).unwrap_or_default(),
                 w * 0.5,
             ),
+            Shape::Strokes(lines, w, ..) => {
+                pad(lines.iter().flatten().copied().map(at).reduce(union).unwrap_or_default(), w * 0.5)
+            }
             Shape::Text(p, s, h, _) => pad(
                 at(*p),
                 h * (text::text_width(s) * 0.5

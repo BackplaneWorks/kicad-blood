@@ -67,8 +67,11 @@ pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(Path
     use crate::editors::sexpr::parse;
     let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
     let tree = parse(&text).map_err(|e| e.to_string())?;
-    let file = file.canonicalize().unwrap_or(file);
-    let root = super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone());
+    let file = super::agents::canonical_path(&file)
+        .unwrap_or_else(|_| super::agents::strip_verbatim_prefix(file));
+    let root = super::agents::strip_verbatim_prefix(
+        super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone()),
+    );
     let input = serde_json::json!({"path":file, "root":root});
     let netlist = doc.zone_read("SchExportNetlist", &input)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
@@ -170,7 +173,7 @@ impl Doc {
                     let mut item = item.clone();
                     if courtyards.contains(&item.layer) {
                         (item.layer, item.color) = (REVIEW_LAYER, 0xf4f8fbd0);
-                    } else if !matches!(item.shape, Shape::Text(..)) || !board {
+                    } else if !item.shape.is_text() || !board {
                         let b = item.bounds();
                         plain.entry(item.id).and_modify(|a| *a = merged(Some(*a), b).unwrap()).or_insert(b);
                     }
@@ -189,7 +192,7 @@ impl Doc {
                 continue;
             }
             let color = PALETTE[net as usize % PALETTE.len()];
-            if item.layer == KB_LAYER_HOLE as i32 || matches!(item.shape, Shape::Text(..)) && t.kind == KB_ITEM_PAD {
+            if item.layer == KB_LAYER_HOLE as i32 || item.shape.is_text() && t.kind == KB_ITEM_PAD {
                 items.push(item);
                 continue;
             }
@@ -308,7 +311,7 @@ impl Doc {
             let t = self.get(*ids.first()?).ok()?;
             let at = xy(t.at_x, t.at_y);
             let shapes = self.scene.iter().flat_map(|s| s.items());
-            let own = shapes.filter(|i| ids.contains(&i.id) && !matches!(i.shape, Shape::Text(..)));
+            let own = shapes.filter(|i| ids.contains(&i.id) && !i.shape.is_text());
             return Some((at, own.map(Item::bounds).fold(None, merged)));
         }
         self.find_child(address).ok().map(|c| (mid(c.bounds), Some(c.bounds)))
@@ -395,6 +398,7 @@ impl Copper {
                     [p[0] + r * c, p[1] + r * s]
                 })
                 .to_vec(),
+            Shape::Strokes(..) => vec![],
             Shape::Polygon(v, _) if self.kind == KB_ITEM_ZONE => v.clone(),
             Shape::Polygon(..) => vec![[(self.area[0] + self.area[2]) * 0.5, (self.area[1] + self.area[3]) * 0.5]],
         }
@@ -426,7 +430,7 @@ impl Copper {
                 // Such as a pad with round corners. A pour must hold the end itself.
                 None => self.kind != KB_ITEM_ZONE && (0..v.len()).any(|i| apart(p, v[i], v[(i + 1) % v.len()]) <= near),
             },
-            Shape::Text(..) => false,
+            Shape::Text(..) | Shape::Strokes(..) => false,
         }
     }
 }

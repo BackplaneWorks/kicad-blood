@@ -270,7 +270,7 @@ def leftovers(want, have):
 
 
 def export(cli, fmt, board, dest):
-    flags = ["--compression", "none"] if fmt == "odb" and cli == ORACLE else []
+    flags = ["--compression", "none"] if fmt == "odb" else []
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")} | {"BLOOD_KICAD_UNVERIFIED": "1"}
     t = time.monotonic()
     r = subprocess.run([cli, "pcb", "export", fmt, *flags, "-o", str(dest), str(board)], capture_output=True, text=True, env=env)

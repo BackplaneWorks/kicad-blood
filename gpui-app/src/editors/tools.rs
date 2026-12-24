@@ -167,6 +167,8 @@ pub enum Edit {
     Graphic { layer: String, width: f64, shape: Graphic },
     Text { layer: String, at: XY, text: String, height: f64 },
     SetProperty { id: u64, key: String, value: String },
+    /// Several at once, in one step of the history: item, setting, value. Boards only.
+    SetProperties { changes: Vec<(u64, String, String)> },
     Annotate,
     FillZones,
     UpdateFromSchematic { path: std::path::PathBuf },
@@ -1237,6 +1239,7 @@ pub fn shifted(shape: &Shape, [dx, dy]: XY) -> Shape {
         Shape::Circle(p, r, w) => Shape::Circle(m(p), *r, *w),
         Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(m).collect(), *w),
         Shape::Text(p, s, h, a) => Shape::Text(m(p), s.clone(), *h, *a),
+        Shape::Strokes(lines, w, h, s) => Shape::Strokes(lines.iter().map(|l| l.iter().map(m).collect()).collect(), *w, *h, s.clone()),
         Shape::Rect(p, s, a, r) => Shape::Rect(m(p), *s, *a, *r),
         Shape::Arc(p, r, a, s, w) => Shape::Arc(m(p), *r, *a, *s, *w),
     }

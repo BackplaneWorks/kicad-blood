@@ -690,7 +690,7 @@ pub struct Run {
     /// A check of the whole board?
     pub whole: bool
     /// Changed items; empty for a whole run.
-    hot: Vec<bool>
+    hot: Vec<u64>
     drawing_only: bool = false
     fixed_edges: bool = false
     sliver_layers: u64 = NONE
@@ -705,8 +705,16 @@ pub struct Run {
     pads: Map<u64, bool>
 }
 
+priv fn mark_hot(mut run: Run, i: u64) {
+    run.hot[i / 64] |= 1u64 << (i % 64)
+}
+
+priv fn is_hot(run: Run, i: u64) -> bool {
+    run.hot[i / 64] & (1u64 << (i % 64)) != 0
+}
+
 /// Did the item change? Pairs count when either side did. Everything counts in a whole run.
-pub fn live(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || run.hot[i] }
+pub fn live(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || is_hot(run, i) }
 
 /// Is the item close enough to a change to be affected by it?
 pub fn near(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || pcbnew.geom.box_hits(run.area, b.items[i].bb) }
@@ -720,7 +728,7 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     if run.drawing_only {
         // The check always appends these diagnostics independently of scope.
         if v.kind == "missing_tuning_profile" || v.kind == "net_chain_tuning_profiles" { return true }
-        for i in v.items { if run.hot[i] { return true } }
+        for i in v.items { if is_hot(run, i) { return true } }
         return false
     }
     if !run.whole && v.kind == "connection_width" {
@@ -806,6 +814,13 @@ priv fn local_pad(s: State, b: pcbnew.board.Board, i: u64, area: pcbnew.geom.Box
 
 /// Works out what a change affects.
 pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run {
+    let around: Vec<u64> = []
+    affected_items(s,b,change,mut around)
+}
+
+// Keep the sorted spatial query for scheduling. Requery only when a
+// dependent item or its parent footprint expands the search rectangle.
+priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, mut around: Vec<u64>) -> Run {
     let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
     let c = change ?? return run
     // The board edge decides about every item.
@@ -815,7 +830,9 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     // nor the edge rules on stationary geometry. Keep those findings even
     // when a board-sized zone overlaps the edited route's search box.
     run.fixed_edges = c.contacts_unchanged && c.translation_only && !s.spatial && !c.removed_area
-    for _ in 0..b.items.len() { run.hot.push(false) }
+    let words = (b.items.len() + 63) / 64
+    run.hot = Vec.with_capacity(words)
+    for _ in 0..words { run.hot.push(0) }
     let area = c.area
     // A translated track can change net assignments across a via, but
     // the copper contour on every other layer is unchanged.
@@ -839,7 +856,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     let poured = false
     for i in c.items {
         let it = b.items[i]
-        run.hot[i] = true
+        mark_hot(mut run, i)
         if it.kind == .Footprint { run.all_air = true }
         if it.net != 0 { run.air.insert(it.net, true) }
         area = pcbnew.geom.box_union(area, it.bb)
@@ -849,11 +866,11 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         if c.translation_only && c.items.len() == 1 && !c.removed_area && !s.spatial && local_pad(s, b, i, area) { continue }
         // Net ties, courtyards and pad numbers tie the parts of a footprint together.
         let fp = b.fps[it.fp]
-        run.hot[fp.item] = true
+        mark_hot(mut run, fp.item)
         broad = true
         area = pcbnew.geom.box_union(area, b.items[fp.item].bb)
         for k in fp.first..fp.first + fp.count {
-            run.hot[k] = true
+            mark_hot(mut run, k)
             if b.items[k].net != 0 { run.air.insert(b.items[k].net, true) }
             area = pcbnew.geom.box_union(area, b.items[k].bb)
         }
@@ -890,36 +907,40 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
             if net != 0 { run.air.insert(net, true) }
         }
         for i in seeds {
-            if !run.hot[i] && conductive(b, i) && loose(b, i) && !run.air.contains(b.items[i].net) { turned.push(i) }
+            if !is_hot(run, i) && conductive(b, i) && loose(b, i) && !run.air.contains(b.items[i].net) { turned.push(i) }
         }
     }
     let at: u64 = 0
     while at < turned.len() {
         let i = turned[at]
         at += 1
-        if run.hot[i] { continue }
-        run.hot[i] = true
+        if is_hot(run, i) { continue }
+        mark_hot(mut run, i)
         area = pcbnew.geom.box_union(area, b.items[i].bb)
-        for j in s.links.near[i] { if j < b.items.len() && !run.hot[j] && b.items[j].net == 0 && loose(b, j) { turned.push(j) } }
+        for j in s.links.near[i] { if j < b.items.len() && !is_hot(run, j) && b.items[j].net == 0 && loose(b, j) { turned.push(j) } }
     }
-    for i in pcbnew.boxes.query(s.whole, pcbnew.geom.box_grow(first, far + EPS)) {
-        if run.hot[i] { continue }
+    around = pcbnew.boxes.query(s.whole, pcbnew.geom.box_grow(first, far + EPS))
+    for i in around {
+        if is_hot(run, i) { continue }
         let it = b.items[i]
         // Unused rings come and go with the tracks that end on them.
         let ring = (it.kind == .Pad && b.pads[it.sub].remove_unused) || (it.kind == .Via && b.vias[it.sub].remove_unused)
         let cut = poured && (it.kind is .Text | .Field) && b.texts[it.sub].knockout
         if !ring && !cut && !(s.spatial && broad) { continue }
-        run.hot[i] = true
+        mark_hot(mut run, i)
         area = pcbnew.geom.box_union(area, it.bb)
         if it.kind == .Pad {
             // Holes are compared with courtyards footprint by footprint.
             let own = b.fps[it.fp].item
-            run.hot[own] = true
+            mark_hot(mut run, own)
             area = pcbnew.geom.box_union(area, b.items[own].bb)
         }
     }
     run.area = pcbnew.geom.box_grow(area, far + EPS)
-    for i in pcbnew.boxes.query(s.whole, run.area) {
+    if area.x0 != first.x0 || area.x1 != first.x1 || area.y0 != first.y0 || area.y1 != first.y1 {
+        around = pcbnew.boxes.query(s.whole,run.area)
+    }
+    for i in around {
         let it = b.items[i]
         if (it.kind is .Track | .Arc | .Via) && it.net != 0 && !run.nets.contains(it.net) {
             run.nets.insert(it.net, true)
@@ -955,7 +976,7 @@ priv fn precedes(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
 /// Should the pair be tested from the side of `i`? Each pair is tested once.
 priv fn mine(run: Run, b: pcbnew.board.Board, i: u64, j: u64) -> bool {
     if i == j { return false }
-    if !run.whole && run.hot[i] != run.hot[j] { return run.hot[i] }
+    if !run.whole && is_hot(run, i) != is_hot(run, j) { return is_hot(run, i) }
     precedes(b, i, j)
 }
 
@@ -1029,10 +1050,10 @@ pub fn scope_summary(plan: Schedule) -> str {
 }
 
 pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Schedule {
-    let run = affected(s, b, change)
     // Changed items lead pair checks; items around them are looked at on their own.
     let on: Vec<u64> = []
     let around: Vec<u64> = []
+    let run = affected_items(s,b,change,mut around)
     let pads: Vec<u64> = []
     if run.whole {
         for i in 0..b.items.len() {
@@ -1041,8 +1062,8 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
         }
         on = around.clone()
     } else {
-        around = pcbnew.boxes.query(s.whole, run.area)
-        for i in around { if run.hot[i] { on.push(i) } }
+        if run.drawing_only { around = pcbnew.boxes.query(s.whole, run.area) }
+        for i in around { if is_hot(run, i) { on.push(i) } }
         pads = run.pads.keys()
         pads.sort()
     }
@@ -2857,7 +2878,7 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
 
 priv fn independent_drawing(it: pcbnew.board.Item) -> bool {
     let coupled = pcbnew.board.ALL_CU | EDGES | MASKS | pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD)
-    it.kind == .Shape && it.layers & coupled == 0
+    (it.kind is .Shape | .Text | .TextBox | .Field) && it.layers & coupled == 0
 }
 
 /// Translate one independent graphic in a prepared board. Pass the returned
@@ -2865,7 +2886,7 @@ priv fn independent_drawing(it: pcbnew.board.Item) -> bool {
 pub fn translate_drawing(mut s: State, mut b: pcbnew.board.Board, i: u64, delta: pcbnew.geom.P) -> Option<Change> {
     if i >= b.items.len() || s.spatial { return .None }
     let it = b.items[i]
-    if !independent_drawing(it) || it.shapes.len() != 1 || it.visual.len > 0 || it.hr != 0 { return .None }
+    if it.kind != .Shape || !independent_drawing(it) || it.shapes.len() != 1 || it.visual.len > 0 || it.hr != 0 { return .None }
     let span = it.shapes[0].span
     if span.len == 0 { return .None }
     let old = it.bb

@@ -1,0 +1,341 @@
+//! Commands for tracks and vias that are there already, for the sizes and the layer of the next
+//! ones, and for locking. What a key steps through is KiCad's: the net class first, then the sizes
+//! from Board Setup.
+use super::*;
+use crate::engine::Reach;
+use std::collections::BTreeSet;
+
+/// The sizes in Board Setup for a setting, after those of the default net class.
+fn sizes(board: &Path, setting: &str) -> (Option<Vec<f64>>, Vec<Vec<f64>>) {
+    let keys: &[&str] = match setting {
+        "Track width" => &["track_width"],
+        "Via size" => &["via_diameter", "via_drill"],
+        _ => &["diff_pair_width", "diff_pair_gap"],
+    };
+    let project = std::fs::read(board.with_extension("kicad_pro")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let classes = project.as_ref().and_then(|p| p.pointer("/net_settings/classes")).and_then(|c| c.as_array());
+    let default = classes.and_then(|c| c.iter().find(|c| c["name"] == "Default"));
+    let class = default.and_then(|c| keys.iter().map(|k| c[*k].as_f64().filter(|v| *v > 0.)).collect());
+    (class, board_setup::sizes(board, setting))
+}
+
+/// The next of the board's own sizes after `now`, round and round.
+fn turn(all: &[Vec<f64>], now: Option<&[f64]>, up: bool) -> Option<Vec<f64>> {
+    let same = |s: &[f64], t: &[f64]| s.iter().zip(t).all(|(a, b)| (a - b).abs() < 1e-6);
+    let i = now.and_then(|now| all.iter().position(|s| same(s, now)));
+    let last = all.len().checked_sub(1)?;
+    let next = match i {
+        Some(i) if up => if i == last { 0 } else { i + 1 },
+        Some(i) => i.checked_sub(1).unwrap_or(last),
+        None if up => 0,
+        None => last,
+    };
+    Some(all[next].clone())
+}
+
+/// The first size in the list wider than `now`, or from its end the first narrower.
+fn step<'a>(all: &'a [Vec<f64>], now: f64, up: bool) -> Option<&'a [f64]> {
+    let found = if up { all.iter().find(|s| s[0] > now + 1e-6) } else { all.iter().rev().find(|s| s[0] < now - 1e-6) };
+    found.map(Vec::as_slice)
+}
+
+/// The copper layer after `now`, or before it, among those that show.
+fn beside(copper: &[(String, bool)], now: &str, forward: bool) -> Option<String> {
+    let n = copper.len();
+    let Some(at) = copper.iter().position(|l| l.0 == now) else {
+        // From a layer without copper, as KiCad does.
+        return if forward { copper.last() } else { copper.first() }.map(|l| l.0.clone());
+    };
+    let order = (1..n).map(|k| if forward { (at + k) % n } else { (at + n - k) % n });
+    order.map(|i| &copper[i]).find(|l| l.1).map(|l| l.0.clone())
+}
+
+fn many(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+impl KicadBloodPane {
+    fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("This works on a board".into());
+        }
+        self.picked()
+    }
+    /// The selection, or what is under the cursor.
+    fn at_hand(&mut self) -> Result<Vec<u64>, String> {
+        let (sheet, filter) = self.board()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        if tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let ids = tools.chosen(&mut pick);
+        match pick.error.take() {
+            Some(e) => Err(e),
+            None if ids.is_empty() => Err("Select a track, a via or a footprint first".into()),
+            None => Ok(ids),
+        }
+    }
+    /// The tracks and vias reached from these, without those that the selection filter keeps out.
+    fn reached(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String> {
+        let (sheet, filter) = self.board()?;
+        let mut out = vec![];
+        for id in sheet.doc.connection(ids, reach)? {
+            let (kind, locked) = sheet.doc.kind(id)?;
+            if filter.allows_kind(&kind, locked) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+    fn is_track(&mut self, id: u64) -> bool {
+        self.sheet().is_ok_and(|s| s.doc.kind(id).is_ok_and(|k| k.0 == "track" || k.0 == "via"))
+    }
+
+    /// `U`: on to the next junction, then to the pads, then everything that hangs on it.
+    pub(super) fn select_connection(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let found = self.reached(&ids, None)?;
+        let sheet = self.sheet()?;
+        let before = sheet.tools.selection.len();
+        sheet.tools.selection.extend(found);
+        if sheet.tools.selection.len() == before {
+            self.message = Some("Nothing more is connected to it".into());
+        }
+        Ok(())
+    }
+    /// All tracks and vias on the nets of the selection, in or out of it.
+    pub(super) fn select_net(&mut self, on: bool) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let (sheet, filter) = self.board()?;
+        let mut nets = BTreeSet::new();
+        for id in ids {
+            nets.extend(sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()));
+        }
+        if nets.is_empty() {
+            return Err("Select a track, a via or a zone on the net".into());
+        }
+        for net in nets {
+            for id in sheet.doc.net_items(&net)? {
+                let (kind, locked) = sheet.doc.kind(id)?;
+                if !matches!(kind.as_str(), "track" | "via" | "graphic") || !filter.allows_kind(&kind, locked) {
+                    continue;
+                }
+                if on { sheet.tools.selection.insert(id) } else { sheet.tools.selection.remove(&id) };
+            }
+        }
+        Ok(())
+    }
+    /// The tracks and vias from the selection to the next pads go. Footprints stay, and selected.
+    pub(super) fn unroute(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let gone = self.reached(&ids, Some(Reach::Pad))?;
+        if gone.is_empty() {
+            return Err("No tracks are connected to it".into());
+        }
+        self.remove(gone, vec![])
+    }
+    /// Backspace: the selected tracks go, and what they were joined to is selected, so that the
+    /// next press goes on from there. False when no tracks are selected.
+    pub(super) fn unroute_segment(&mut self) -> Result<bool, String> {
+        let sheet = self.sheet()?;
+        if sheet.tools.busy() || *sheet.tools.mode() != Mode::Select {
+            return Ok(false);
+        }
+        if sheet.tools.selection.is_empty() || self.mode() != EditorMode::Pcb {
+            return Ok(false);
+        }
+        self.leave_locked()?;
+        let mut ids: Vec<u64> = self.sheet()?.tools.selection.iter().copied().collect();
+        ids.retain(|id| self.is_track(*id));
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let mut next = self.reached(&ids, Some(Reach::Next))?;
+        next.retain(|id| !ids.contains(id));
+        self.remove(ids, next)?;
+        Ok(true)
+    }
+    /// Shift+Delete: the selected tracks with all of their connection to the next junction.
+    pub(super) fn delete_full(&mut self) -> Result<(), String> {
+        self.leave_locked()?;
+        let mut ids = self.at_hand()?;
+        if ids.iter().any(|id| self.is_track(*id)) {
+            ids.extend(self.reached(&ids.clone(), None)?);
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        self.remove(ids, vec![])
+    }
+    /// Delete these. What else was selected stays so, with `next`.
+    fn remove(&mut self, ids: Vec<u64>, next: Vec<u64>) -> Result<(), String> {
+        let held = std::mem::take(&mut self.sheet()?.tools.selection);
+        self.apply(&[Edit::Delete { ids: ids.clone() }])?;
+        let keep = held.into_iter().chain(next).filter(|id| !ids.contains(id));
+        self.sheet()?.tools.selection = keep.collect();
+        self.message = Some(format!("Removed {}", many(ids.len(), "item")));
+        Ok(())
+    }
+
+    /// `L`: lock what is selected, or unlock it when any of it is locked. `on` asks for one.
+    pub(super) fn lock(&mut self, on: Option<bool>) -> Result<(), String> {
+        let (sheet, _) = self.board()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let mut ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        if ids.is_empty() {
+            // The selection filter may keep locked items out, which must not stop unlocking them.
+            let at = sheet.view.cursor.ok_or("Select what to lock")?;
+            ids.extend(sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?);
+        }
+        let mut locked = vec![];
+        for id in &ids {
+            locked.push(sheet.doc.kind(*id)?.1);
+        }
+        let on = on.unwrap_or(!locked.contains(&true));
+        let ids: Vec<u64> = ids.into_iter().zip(locked).filter(|(_, l)| *l != on).map(|i| i.0).collect();
+        if ids.is_empty() {
+            return Err(format!("Nothing here to {}", if on { "lock" } else { "unlock" }));
+        }
+        let n = ids.len();
+        let value = if on { "yes" } else { "no" };
+        self.apply(&[Edit::SetProperties { changes: ids.into_iter().map(|id| (id, "Locked".into(), value.into())).collect() }])?;
+        self.message = Some(format!("{} {}", if on { "Locked" } else { "Unlocked" }, many(n, "item")));
+        Ok(())
+    }
+    /// Before the selection is moved or deleted: what is locked stays where it is, unless the
+    /// selection filter lets locked items through.
+    pub(super) fn leave_locked(&mut self) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        if filter.is_enabled(ui::FilterCategory::LockedItems) || sheet.tools.selection.is_empty() {
+            return Ok(());
+        }
+        let mut free = BTreeSet::new();
+        for id in sheet.tools.selection.iter().copied() {
+            if !sheet.doc.kind(id)?.1 {
+                free.insert(id);
+            }
+        }
+        let left = sheet.tools.selection.len() - free.len();
+        if left == 0 {
+            return Ok(());
+        }
+        if free.is_empty() {
+            return Err("It is locked. L unlocks it".into());
+        }
+        sheet.tools.selection = free;
+        self.message = Some(format!("{} locked and left alone", if left == 1 { "1 item is".into() } else { format!("{left} items are") }));
+        Ok(())
+    }
+
+    /// `W` and `Shift+W`, `'` and `\`: selected tracks or vias step to the next size, or else the
+    /// tool in hand does.
+    pub(super) fn step_size(&mut self, via: bool, up: bool) -> Result<(), String> {
+        let mils = self.ui.status_bar.use_mils;
+        let (sheet, _) = self.board()?;
+        let board = sheet.doc.path().to_owned();
+        let idle = !sheet.tools.busy() && *sheet.tools.mode() == Mode::Select;
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().filter(|_| idle).collect();
+        let kinds = ids.iter().map(|id| Ok(sheet.doc.kind(*id)?.0)).collect::<Result<Vec<_>, String>>()?;
+        if !ids.is_empty() && kinds.iter().all(|k| k == "track" || k == "via") {
+            let (class, own) = sizes(&board, if via { "Via size" } else { "Track width" });
+            let all: Vec<Vec<f64>> = class.into_iter().chain(own).collect();
+            let (kind, key) = if via { ("via", "Size") } else { ("track", "Width") };
+            let (mut changes, mut last) = (vec![], None);
+            for id in ids.into_iter().zip(&kinds).filter(|i| i.1 == kind).map(|i| i.0) {
+                let fields = sheet.doc.properties(id)?;
+                let now = fields.iter().find(|p| p.0 == key).and_then(|p| crate::engine::length(&p.1).ok());
+                let Some(next) = now.and_then(|now| step(&all, now, up)) else { continue };
+                changes.push((id, key.to_owned(), format!("{} mm", next[0])));
+                if let Some(drill) = next.get(1) {
+                    changes.push((id, "Drill".into(), format!("{drill} mm")));
+                }
+                last = Some(tool_options::shown(next[0], mils));
+            }
+            let Some(last) = last else {
+                let what = if via { "via size" } else { "track width" };
+                return Err(format!("No {} {what} in Board Setup", if up { "larger" } else { "smaller" }));
+            };
+            self.apply(&[Edit::SetProperties { changes }])?;
+            self.message = Some(last);
+            return Ok(());
+        }
+        let pair = !via && *sheet.tools.mode() == Mode::Pair;
+        let (setting, name) = if via { ("Via size", "via sizes") } else if pair { ("Pair width", "pair sizes") } else { ("Track width", "track widths") };
+        let own = sizes(&board, setting).1;
+        let r = &mut sheet.tools.rules;
+        let now = if via { vec![r.via_size, r.via_drill] } else if pair { vec![r.pair_width, r.pair_gap] } else { vec![r.width] };
+        let next = turn(&own, sheet.tools.own_sizes.then_some(&now[..]), up).ok_or_else(|| format!("Board Setup has no {name} to choose from"))?;
+        match next[..] {
+            [size, drill] if via => (r.via_size, r.via_drill) = (size, drill),
+            [width, gap] => (r.pair_width, r.pair_gap) = (width, gap),
+            _ => r.width = next[0],
+        }
+        sheet.tools.own_sizes = true;
+        let shown: Vec<String> = next.iter().map(|mm| tool_options::shown(*mm, mils)).collect();
+        self.message = Some(format!("{setting} {}", shown.join(" / ")));
+        self.guide_on()
+    }
+    /// What is being drawn, again with the settings as they are now.
+    fn guide_on(&mut self) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let cursor = sheet.view.cursor.unwrap_or_default();
+        let (tools, mut pick) = sheet.picking(filter);
+        if tools.routing() {
+            tools.guide(cursor, &mut pick);
+        }
+        pick.error.take().map_or(Ok(()), Err)
+    }
+    /// `+` and `-`: the next copper layer that shows. A track being drawn goes there by a via.
+    pub(super) fn step_layer(&mut self, forward: bool) -> Result<(), String> {
+        let panel = &self.ui.layers;
+        let mode = self.ui.toolbar.mode;
+        let sheet = self.sheets.get_mut(&mode).filter(|_| mode == EditorMode::Pcb).ok_or("This works on a board")?;
+        let mut copper: Vec<_> = sheet.layers.iter().filter(|l| l.copper).collect();
+        // The back is last whatever its number.
+        copper.sort_by_key(|l| (l.name == BACK, l.name != FRONT, l.id));
+        let copper: Vec<(String, bool)> = copper.into_iter().map(|l| (l.name.clone(), panel.is_layer_visible(&l.name))).collect();
+        let next = beside(&copper, &sheet.tools.layer, forward).ok_or("No other copper layer shows")?;
+        let cursor = sheet.view.cursor.unwrap_or_default();
+        let (tools, mut pick) = sheet.picking(&self.ui.selection_filter);
+        if tools.routing() {
+            tools.go_to(next, cursor, &mut pick);
+        } else {
+            tools.layer = next;
+        }
+        pick.error.take().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{beside, step, turn};
+
+    #[test]
+    fn sizes_step_as_in_kicad() {
+        // The class width first, then the board's own, which need not be in order.
+        let all = [[0.2], [0.5], [0.3], [1.0]].map(|s| s.to_vec());
+        assert_eq!(step(&all, 0.2, true), Some(&[0.5][..]));
+        assert_eq!(step(&all, 1.0, false), Some(&[0.3][..]));
+        assert_eq!(step(&all, 1.0, true), None);
+        assert_eq!(step(&all, 0.2, false), None);
+        let own = &all[1..];
+        assert_eq!(turn(own, None, true), Some(vec![0.5]));
+        assert_eq!(turn(own, None, false), Some(vec![1.0]));
+        assert_eq!(turn(own, Some(&[1.0]), true), Some(vec![0.5]));
+        assert_eq!(turn(own, Some(&[0.5]), false), Some(vec![1.0]));
+        assert_eq!(turn(&[], None, true), None);
+    }
+    #[test]
+    fn layers_step_over_hidden_ones() {
+        let copper: Vec<(String, bool)> = [("F.Cu", true), ("In1.Cu", false), ("In2.Cu", true), ("B.Cu", true)].map(|l| (l.0.into(), l.1)).to_vec();
+        let at = |now, on| beside(&copper, now, on).unwrap();
+        assert_eq!(at("F.Cu", true), "In2.Cu");
+        assert_eq!(at("B.Cu", true), "F.Cu");
+        assert_eq!(at("F.Cu", false), "B.Cu");
+        assert_eq!(at("In2.Cu", false), "F.Cu");
+        assert_eq!(at("F.SilkS", true), "B.Cu");
+        assert_eq!(at("F.SilkS", false), "F.Cu");
+        assert_eq!(beside(&copper[..1], "F.Cu", true), None);
+    }
+}

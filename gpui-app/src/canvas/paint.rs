@@ -917,6 +917,17 @@ fn geometry<'a>(
                 batch.pad(color, t.project(*p), size.map(|a| a * s), *angle, r * s)
             }
             Shape::Text(p, text, h, a) => batch.text(color, t.project(*p), text, h * s, *a),
+            // Letters too small to read are left out.
+            Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
+            Shape::Strokes(lines, w, ..) => {
+                for line in lines {
+                    let mut last = None;
+                    for q in line.iter().map(|&p| t.project(p)) {
+                        batch.stroke(color, last.unwrap_or(q), q, width(*w));
+                        last = Some(q);
+                    }
+                }
+            }
             Shape::Polygon(v, w) => {
                 if v.len() < 2 {
                     continue;
