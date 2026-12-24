@@ -153,3 +153,56 @@ test "via drag keeps unsplit taps in station order and commits only the trunk an
     assert on_line.tracks.changed[1].b == pt(4000000,1000000)
     assert on_line.tracks.changed[2].b == pt(3000000,1000000)
 }
+
+priv fn partial_via(kind: str,extra: str) -> str {
+    let span = if kind == "buried" { r#""In1.Cu" "In2.Cu""# } else { r#""F.Cu" "In1.Cu""# }
+    via_fixture("OTHER").replace("(2 \"B.Cu\" signal)",r#"(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#)
+        .replace("(via (at","(via $kind (at").replace(r#""F.Cu" "B.Cu""#,span)
+        .replace("(free yes)","(filling yes)").replace("OTHER",extra)
+}
+
+test "via drag applies disallow by source type and preserves the layer pair" {
+    let p = pt(3000000,1000000)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let rule = r#"(version 1) (rule "guard" (constraint disallow through_via))"#
+    for kind in ["blind","buried","micro"] {
+        let src = partial_via(kind,"")
+        let b = pcbnew.board.parse(src)?
+        let snap = snapshot(move b)
+        let .Some(delta) = drag_lone_via(mut snap,0,p,"",rule,"bot",0,reg) else { assert false; return }
+        assert delta.deltas[0].layer_mask == (if kind == "buried" { 80u64 } else { 17u64 })
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        assert kicad_doc.render(doc)? == src.replace("(at 1 1)","(at 3.000000 1.000000)")
+        assert drag_lone_via(mut snap,0,p,"",rule.replace("through",kind),"bot",0,reg).is_none()
+    }
+}
+
+test "partial via ignores out-of-span copper but stops at its landing layer" {
+    let p = pt(3000000,1000000)
+    let line = r#"(segment (start 3 0) (end 3 2) (width 0.2) (layer "B.Cu") (net "B") (uuid "b"))"#
+    for layer in ["B.Cu","In1.Cu"] {
+        let b = pcbnew.board.parse(partial_via("micro",line.replace("B.Cu",layer)))?
+        assert b.items.len() == 2
+        let snap = snapshot(move b)
+        assert preview_via_drag(mut snap,0,p,"","",false).is_some() == (layer == "B.Cu")
+    }
+}
+
+test "microvia drag never separates a stack or creates an offset landing" {
+    let via = r#"(via micro (at 3 1) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "A") (uuid "b"))"#
+    let b = pcbnew.board.parse(partial_via("micro",via))?
+    let snap = snapshot(move b)
+    assert preview_via_drag(mut snap,0,pt(2800000,1000000),"","",true).is_none()
+    let stack = pcbnew.board.parse(partial_via("micro",via.replace("(at 3 1)","(at 1 1)")))?
+    let paired = snapshot(move stack)
+    assert preview_via_drag(mut paired,0,pt(4000000,1000000),"","",true).is_none()
+}
+
+test "unassigned microvia can move by less than a drill radius without colliding with itself" {
+    let text = partial_via("micro","").replace(r#"(net "A")"#,r#"(net "")"#)
+    let b = pcbnew.board.parse(text)?
+    let snap = snapshot(move b)
+    let .Some(plan) = preview_via_drag(mut snap,0,pt(1050000,1000000),"","",false) else { assert false; return }
+    assert plan.via.net_id == 0 && plan.tracks.changed.is_empty()
+}
