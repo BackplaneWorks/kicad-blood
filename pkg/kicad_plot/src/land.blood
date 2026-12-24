@@ -1,0 +1,124 @@
+/// The shape of a pad on one layer. A pad with a padstack may have another one on each.
+namespace kicad_plot
+
+priv const NOTHING: u64 = 18446744073709551615
+
+struct Land {
+    form: str
+    size: P
+    offset: P
+    delta: P
+    ratio: f64
+    /// Which corners are cut, clockwise from the top left, and whether any are.
+    cut: [bool; 4]
+    chamfered: bool
+    chamfer: f64
+    /// The nodes of its drawings and of what tells its anchor.
+    drawings: u64
+    anchor: str
+}
+
+fn is_front_side(layer: u64) -> bool { layer == F_CU || layer == F_MASK || layer == F_PASTE || layer == F_SILK || layer == 9 || layer == 31 || layer == F_FAB }
+
+fn is_back_side(layer: u64) -> bool { layer == B_CU || layer == B_MASK || layer == B_PASTE || layer == B_SILK || layer == 11 || layer == 29 || layer == B_FAB }
+
+// The entry of a padstack for a layer, or NOTHING where the pad itself says it.
+fn BoardPlot.stack_entry(b: BoardPlot, i: u64, layer: u64) -> u64 {
+    let stack = b.d.kid(i, "padstack")
+    if stack == NOTHING { return NOTHING }
+    let sides = b.d.string(stack, "mode") == "front_inner_back"
+    let same = NOTHING
+    let side = NOTHING
+    let j = stack + 2
+    while j < b.d.n[stack].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list || b.d.name(now) != "layer" { continue }
+        let name = b.d.word(now, 0)
+        let on = if name == "Inner" { NO_LAYER } else { layer_number(name) }
+        if on == layer { same = now }
+        if is_front_side(layer) && on == F_CU || is_back_side(layer) && on == B_CU { side = now }
+        if sides && name == "Inner" && !is_front_side(layer) && !is_back_side(layer) { side = now }
+    }
+    if side != NOTHING { side } else if sides { NOTHING } else { same }
+}
+
+// Every entry of a padstack, and NOTHING for the pad itself.
+fn BoardPlot.stack_entries(b: BoardPlot, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [NOTHING]
+    let stack = b.d.kid(i, "padstack")
+    if stack == NOTHING { return out }
+    let j = stack + 2
+    while j < b.d.n[stack].after {
+        if b.d.n[j].list && b.d.name(j) == "layer" { out.push(j) }
+        j = b.d.n[j].after
+    }
+    out
+}
+
+fn BoardPlot.face(b: BoardPlot, i: u64, layer: u64) -> Land { b.face_of(i, b.stack_entry(i, layer)) }
+
+// What an entry leaves out is as on the front, but for the offset and the slant.
+fn BoardPlot.face_of(b: BoardPlot, i: u64, entry: u64) -> Land {
+    let corner = b.d.kid(i, "chamfer")
+    let f = Land {
+        form: b.d.word(i, 2), size: b.d.spot(i, "size"), offset: b.d.spot(b.d.kid(i, "drill"), "offset"), delta: b.d.spot(i, "rect_delta")
+        ratio: b.d.real(b.d.kid(i, "roundrect_rratio"), 0), cut: b.cut_corners(corner), chamfered: corner != NOTHING
+        chamfer: b.d.real(b.d.kid(i, "chamfer_ratio"), 0), drawings: b.d.kid(i, "primitives"), anchor: b.d.string(b.d.kid(i, "options"), "anchor")
+    }
+    if entry != NOTHING {
+        f.offset = b.d.spot(entry, "offset")
+        f.delta = b.d.spot(entry, "rect_delta")
+        if b.d.kid(entry, "size") != NOTHING { f.size = b.d.spot(entry, "size") }
+        let form = b.d.string(entry, "shape")
+        if !form.is_empty() {
+            f.form = form
+            f.chamfered = false
+        }
+        if b.d.kid(entry, "roundrect_rratio") != NOTHING { f.ratio = b.d.real(b.d.kid(entry, "roundrect_rratio"), 0) }
+        if b.d.kid(entry, "chamfer_ratio") != NOTHING {
+            f.chamfer = b.d.real(b.d.kid(entry, "chamfer_ratio"), 0)
+            if f.chamfer > 0.0 { f.chamfered = true }
+        }
+        let own = b.d.kid(entry, "chamfer")
+        if own != NOTHING {
+            f.cut = b.cut_corners(own)
+            f.chamfered = true
+        }
+        if b.d.kid(entry, "primitives") != NOTHING { f.drawings = b.d.kid(entry, "primitives") }
+        let anchor = b.d.string(b.d.kid(entry, "options"), "anchor")
+        if !anchor.is_empty() { f.anchor = anchor }
+    }
+    if f.size.x <= 0 || f.size.y <= 0 { f.size = P { x: 1000, y: 1000 } }
+    f
+}
+
+fn BoardPlot.cut_corners(b: BoardPlot, corner: u64) -> [bool; 4] {
+    let out: [bool; 4] = [false, false, false, false]
+    if corner != NOTHING {
+        out = [b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")]
+    }
+    out
+}
+
+// How far from its middle any copper of a pad without drawings can lie, at most.
+fn BoardPlot.pad_reach(b: BoardPlot, i: u64) -> i64 {
+    let most: i64 = 0
+    for entry in b.stack_entries(i) {
+        let f = b.face_of(i, entry)
+        most = high(most, f.size.x + f.size.y + size_of(f.offset.x) + size_of(f.offset.y))
+    }
+    most
+}
+
+fn BoardPlot.via_width(b: BoardPlot, i: u64, layer: u64) -> i64 {
+    let entry = b.stack_entry(i, layer)
+    b.d.length(if entry != NOTHING && b.d.kid(entry, "size") != NOTHING { entry } else { i }, "size")
+}
+
+// The widest a via is on any layer.
+fn BoardPlot.via_most(b: BoardPlot, i: u64) -> i64 {
+    let most: i64 = 0
+    for entry in b.stack_entries(i) { most = high(most, b.d.length(if entry == NOTHING { i } else { entry }, "size")) }
+    most
+}
