@@ -359,7 +359,9 @@ At `552b483`, adding `--positions` for each of the six types below to both stric
 | `starved_thermal` | 95/95 | 0 |
 | `connection_width` | 18/18 | 0 |
 
-On **original files** at `d2a48c1`, both strict flags matched 374/374 readable QA boards. Adding exact positions with `--positions all` matched 28,172/28,197 reported markers on 371/374 boards and all three project reports. The 25 position differences were 18 clearances and two mask bridges on `bb-ch340t`, four silk overlaps on `issue5093` and one short on `test_copper_graphics`. The 61 capped board/type combinations leave findings beyond the cap unverified. The malformed `fakeboard` supplied no report. Fresh 17.4 checks confirmed the 1 nm corrections for the rigid-flex crossing on `rigid_flex_fixture` and the footprint library marker on `issue25580`.
+On **original files** at `ed90308`, `--strict-ratsnest --strict-edges --positions all` matched all 28,197 published markers in the archived 17.4 reports for 374/374 readable QA boards, plus all three project reports. The malformed `fakeboard` supplied no report. The 61 capped board/type combinations leave findings beyond the cap unverified.
+
+Four fresh 17.4 runs on `issue5093` agreed on all 31 silk overlap positions. Preserving the legacy `(at ... unlocked)` text angle restored the silk layer bounds used to order collisions. On `bb-ch340t`, sorting legacy timestamps before generated IDs corrected two 1 nm mask bridge offsets. All four bridge positions agreed across three runs. Fresh runs on that legacy board vary in how they classify the same 42 findings, with 38 to 42 clearances and 4 to 0 shorts. The archived report has 38 clearances and 4 shorts.
 
 On **upgraded files**, every marker type in the corpus was compared with `--positions`: all 28,266 published coordinates are exact.
 
