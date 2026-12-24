@@ -72,6 +72,18 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 
 ## 5. CLI Export Parity Matrix (`blood-kicad-cli` vs `kicad-cli 10.99.0-bp.17.4`)
 
+**Gerber outline fonts.** The CLI prints each warning on stderr with a `warning:` prefix.
+IPC v2 `Export` with `format="gerbers"` returns the same messages without the prefix
+in `warnings`, an array of strings alongside `files` and `seq`. The array is empty when
+there are no warnings. Substitution warnings name both the requested font and the face used.
+
+On Linux, Blood reads `/etc/fonts/fonts.conf` to select a substitute as KiCad does
+when the requested face is unavailable. Windows and macOS typically lack this file.
+The reader does not search Homebrew's `/opt/homebrew/etc/fonts/fonts.conf`.
+If the face is missing and no substitute can be resolved, Gerber export uses the
+board's saved glyphs when they pass the text and geometry checks. If the glyphs
+are absent or fail those checks, the export fails without returning partial plots.
+
 | Export Command | Format / Spec | Module | Oracle Tested | Status |
 | --- | --- | --- | --- | --- |
 | `pcb export gerbers` | Gerber X2 / RS-274X (`%TF.*`, `%TA.*`, rounded/custom pads, mask/paste margins, named X2 nets, `--no-netlist`, Unicode Newstroke) | `pkg/kicad_cli/src/gerber.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`cf0b025`, `a59661d`: all 37/37 plots incl. both silkscreens — 37,581 flashes, 53,053 strokes, 2,278 regions, 92,912 X2 primitives, 145 file attrs, 3 `.gbrjob` project IDs match KiCad) |
