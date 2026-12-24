@@ -6,13 +6,13 @@ use std::sync::{Arc, OnceLock};
 
 /// A footprint in a library, as far as the lists need it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Print {
+pub(in crate::editors::pane) struct Print {
     /// `Library:Name`
     pub id: String,
     pub file: PathBuf,
     pub pads: usize,
     /// The name, description and keywords in small letters, for searching.
-    words: String,
+    pub words: String,
     pub says: String,
 }
 impl Print {
@@ -70,7 +70,7 @@ fn print_of((id, file): (String, PathBuf)) -> Print {
     Print { pads: pads_in(&text), id, file, words, says }
 }
 /// All of them. KiCad's own libraries do not change, so those are read once.
-fn read_prints(files: Vec<(String, PathBuf)>) -> Vec<Print> {
+pub(in crate::editors::pane) fn read_prints(files: Vec<(String, PathBuf)>) -> Vec<Print> {
     type Known = std::sync::Mutex<HashMap<PathBuf, (std::time::SystemTime, Print)>>;
     static KNOWN: OnceLock<Known> = OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
@@ -93,6 +93,16 @@ fn read_prints(files: Vec<(String, PathBuf)>) -> Vec<Print> {
     all.into_iter().map(|p| p.1).collect()
 }
 
+/// The footprint in this file, with the view on all of it.
+pub(in crate::editors::pane) fn picture(file: &Path, view: &mut canvas::Viewport) -> Option<canvas::Scene> {
+    let doc = LibDoc::open(file).ok()?;
+    let scene = canvas::Scene::new(FootprintKind.draw(&doc, doc.cell(doc.parts().first()?.0)?, Unit { number: 1, style: 1 }));
+    // A long name must not make the footprint small.
+    let drawn = scene.items().iter().filter(|i| !i.shape.is_text()).map(|i| i.bounds()).reduce(shared::union);
+    view.fit(drawn.unwrap_or_else(|| scene.bounds()));
+    Some(scene)
+}
+
 /// Whether all of `text` is as `pattern` says, with `*` for anything and `?` for one letter.
 fn matches(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
@@ -113,7 +123,7 @@ fn matches(pattern: &str, text: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 /// A symbol's own idea of its footprints. The library counts only where the pattern has one.
-fn suits(filters: &[String], print: &Print) -> bool {
+pub(in crate::editors::pane) fn suits(filters: &[String], print: &Print) -> bool {
     filters.is_empty() || filters.iter().any(|f| {
         let f = f.to_lowercase();
         matches(&f, &if f.contains(':') { print.id.to_lowercase() } else { print.name().to_lowercase() })
@@ -313,13 +323,7 @@ impl Assign {
         if self.drawn.as_ref().is_some_and(|d| d.0 == file) {
             return;
         }
-        let items = LibDoc::open(&file).ok().and_then(|doc| Some(FootprintKind.draw(&doc, doc.cell(doc.parts().first()?.0)?, Unit { number: 1, style: 1 })));
-        self.drawn = items.map(|items| (file, canvas::Scene::new(items)));
-        if let Some((_, scene)) = &self.drawn {
-            // A long name must not make the footprint small.
-            let drawn = scene.items().iter().filter(|i| !i.shape.is_text()).map(|i| i.bounds()).reduce(shared::union);
-            self.view.fit(drawn.unwrap_or_else(|| scene.bounds()));
-        }
+        self.drawn = picture(&file, &mut self.view).map(|scene| (file, scene));
     }
     fn step(&mut self, change: impl FnOnce(&mut Self)) {
         let before = self.to.clone();

@@ -52,6 +52,8 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/chosen_footprint.rs"]
+mod chosen_footprint;
 #[path = "pane/placing.rs"]
 mod placing;
 #[path = "pane/several.rs"]
@@ -802,6 +804,7 @@ pub struct KicadBloodPane {
     hierarchy: HierarchyNavState,
     /// Searchable Place Symbol / Place Power library browser modal.
     symbol_browser: SymbolBrowserState,
+    footprints: chosen_footprint::Footprints,
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
@@ -1035,6 +1038,7 @@ impl KicadBloodPane {
             compact_inspector: false,
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
+            footprints: Default::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             assign: None,
@@ -4341,7 +4345,7 @@ impl Render for KicadBloodPane {
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
-                d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, theme, &cb_sym))
+                d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, self.footprint_views(theme, cx), theme, &cb_sym))
             })
             .when(self.annotate_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
@@ -4375,6 +4379,7 @@ impl KicadBloodPane {
         let root = self.schematic_root_path();
         let rest = self.symbol_browser.load_libraries(root.as_deref().and_then(Path::parent));
         self.symbol_browser.open(power_only);
+        self.read_footprints(cx);
         if rest.is_empty() {
             return;
         }
@@ -4384,6 +4389,7 @@ impl KicadBloodPane {
             let _ = this.update(cx, |this, cx| {
                 this.symbol_browser.reading = false;
                 this.symbol_browser.add(symbols);
+                this.fit_footprints();
                 cx.notify();
             });
         }).detach();
@@ -4404,7 +4410,7 @@ impl KicadBloodPane {
             }
             "enter" => {
                 if let Some(sym) = self.symbol_browser.selected_symbol().cloned() {
-                    self.use_symbol(sym.lib_id);
+                    self.use_symbol(sym.lib_id, self.chosen_part());
                 }
             }
             "down" if count > 0 => {
@@ -4415,6 +4421,9 @@ impl KicadBloodPane {
                 let prev = (self.symbol_browser.selected_idx + count - 1) % count;
                 self.symbol_browser.select_index(prev);
             }
+            "left" => self.footprints.step(-1),
+            "right" => self.footprints.step(1),
+            "tab" => self.symbol_browser.next_unit(),
             "backspace" => {
                 let mut q = self.symbol_browser.query.clone();
                 q.pop();
@@ -4427,6 +4436,7 @@ impl KicadBloodPane {
                 }
             }
         }
+        self.fit_footprints();
         cx.notify();
     }
 
@@ -4515,13 +4525,15 @@ impl KicadBloodPane {
                 self.symbol_browser.preview_lib_id = None;
                 self.symbol_browser.refresh_preview();
             }
+            SymbolBrowserAction::AllUnits => self.symbol_browser.one_unit = !self.symbol_browser.one_unit,
             SymbolBrowserAction::PlaceSymbol { lib_id, .. } => {
-                self.use_symbol(lib_id);
+                self.use_symbol(lib_id, self.chosen_part());
             }
             SymbolBrowserAction::QuickPower(rail) => {
-                self.use_symbol(format!("power:{rail}"));
+                self.use_symbol(format!("power:{rail}"), Default::default());
             }
         }
+        self.fit_footprints();
         cx.notify();
     }
 

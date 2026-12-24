@@ -33,7 +33,8 @@ impl KicadBloodPane {
         Ok(())
     }
     /// What was chosen in the browser.
-    pub(super) fn use_symbol(&mut self, lib_id: String) {
+    pub(super) fn use_symbol(&mut self, lib_id: String, part: crate::editors::tools::Part) {
+        let all_units = !self.symbol_browser.one_unit;
         self.symbol_browser.close();
         self.refocus = true;
         if self.symbol_browser.change.take().is_some() {
@@ -41,6 +42,7 @@ impl KicadBloodPane {
             self.say(changed);
         } else if let Ok(sheet) = self.sheet() {
             sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
+            (sheet.tools.part, sheet.tools.all_units) = (part, all_units);
         }
         self.sync();
     }

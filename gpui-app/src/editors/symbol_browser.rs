@@ -49,8 +49,14 @@ pub struct SymbolSummary {
     pub description: String,
     pub keywords: String,
     pub datasheet: String,
+    /// Of all units, in the first body style.
     pub pin_count: usize,
     pub unit_count: u32,
+    /// Patterns for the names of footprints that suit it, and footprints that it names.
+    pub filters: Vec<String>,
+    pub associated: Vec<String>,
+    /// The symbol that this one is made from.
+    extends: String,
     pub is_power: bool,
     pub source_file: PathBuf,
 }
@@ -594,6 +600,7 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
     let mut i = 0;
     let mut depth: i32 = 0;
     let mut current: Option<SymbolSummary> = None;
+    let mut other_style = false;
 
     while i < bytes.len() {
         match bytes[i] {
@@ -639,12 +646,19 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
                             datasheet: String::new(),
                             pin_count: 0,
                             unit_count: 1,
+                            filters: vec![],
+                            associated: vec![],
+                            extends: String::new(),
                             is_power,
                             source_file: path.to_path_buf(),
                         });
                     }
                 } else if let Some(sym) = current.as_mut() {
-                    if depth == 3 && kw == "power" {
+                    if depth == 3 && kw == "extends" {
+                        if let Some((base, after)) = read_quoted(text, i) {
+                            (sym.extends, i) = (base, after);
+                        }
+                    } else if depth == 3 && kw == "power" {
                         sym.is_power = true;
                     } else if depth == 3 && kw == "property" {
                         if let Some((prop_k, after_k)) = read_quoted(text, i) {
@@ -666,6 +680,7 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
                                         }
                                     }
                                     "ki_keywords" => sym.keywords = prop_v,
+                                    "ki_fp_filters" => sym.filters = prop_v.split_whitespace().map(String::from).collect(),
                                     _ => {}
                                 }
                             }
@@ -674,14 +689,19 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
                         if let Some((sub_name, after_sub)) = read_quoted(text, i) {
                             i = after_sub;
                             let mut parts = sub_name.rsplitn(3, '_');
-                            let _style = parts.next();
+                            other_style = parts.next().is_some_and(|s| !matches!(s, "0" | "1"));
                             if let Some(unit_n) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
                                 if unit_n > sym.unit_count {
                                     sym.unit_count = unit_n;
                                 }
                             }
                         }
-                    } else if depth == 4 && kw == "pin" {
+                    } else if depth == 4 && kw == "footprint" {
+                        if let Some((id, after)) = read_quoted(text, i) {
+                            sym.associated.push(id);
+                            i = after;
+                        }
+                    } else if depth == 4 && kw == "pin" && !other_style {
                         sym.pin_count += 1;
                     }
                 }
@@ -701,6 +721,26 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
 
     if let Some(done) = current.take() {
         out.push(done);
+    }
+    // A derived symbol has the pins and units of its base, and what it does not say itself.
+    let names: std::collections::HashMap<String, usize> = out.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
+    for i in 0..out.len() {
+        let mut from = i;
+        for _ in 0..8 {
+            let Some(&base) = names.get(&out[from].extends).filter(|_| !out[from].extends.is_empty()) else { break };
+            from = base;
+        }
+        if from != i {
+            let base = out[from].clone();
+            let s = &mut out[i];
+            (s.pin_count, s.unit_count, s.is_power) = (base.pin_count, base.unit_count, s.is_power || base.is_power);
+            if s.filters.is_empty() {
+                s.filters = base.filters;
+            }
+            if s.associated.is_empty() {
+                s.associated = base.associated;
+            }
+        }
     }
     out
 }
@@ -874,6 +914,8 @@ pub struct SymbolBrowserState {
     pub reading: bool,
     /// The parts to give another symbol, as they are called, instead of placing a new one.
     pub change: Option<String>,
+    /// Place only the unit chosen, not the others after it.
+    pub one_unit: bool,
 }
 
 impl SymbolBrowserState {
@@ -963,6 +1005,12 @@ impl SymbolBrowserState {
         matches.get(self.selected_idx).copied()
     }
 
+    pub fn next_unit(&mut self) {
+        let most = self.selected_symbol().map_or(1, |s| s.unit_count);
+        self.selected_unit = self.selected_unit % most + 1;
+        self.preview_lib_id = None;
+        self.refresh_preview();
+    }
     pub fn select_index(&mut self, idx: usize) {
         self.selected_idx = idx;
         self.selected_unit = 1;
@@ -991,6 +1039,7 @@ pub enum SymbolBrowserAction {
     TogglePowerOnly,
     SelectIndex(usize),
     SelectUnit(u32),
+    AllUnits,
     PlaceSymbol {
         lib_id: String,
         unit: u32,
@@ -1108,6 +1157,7 @@ fn render_preview_canvas(geom: Option<SymbolPreviewGeometry>, theme: &Theme) -> 
 /// Render the Place Symbol / Place Power modal overlay.
 pub fn render_symbol_browser(
     state: &SymbolBrowserState,
+    [picture, footprints]: [gpui::AnyElement; 2],
     theme: &Theme,
     on_action: &SymbolBrowserCallback,
 ) -> impl IntoElement {
@@ -1246,10 +1296,41 @@ pub fn render_symbol_browser(
                 div()
                     .text_size(px(10.0))
                     .text_color(theme.dim())
-                    .child(SharedString::from(format!(
-                        "Unit {} of {}",
-                        state.selected_unit, sym.unit_count
-                    ))),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(sym.unit_count > 1 && state.change.is_none(), |d| {
+                        let units = (1..=sym.unit_count.min(12)).map(|u| {
+                            let (cb, on) = (on_action.clone(), u == state.selected_unit);
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .cursor_pointer()
+                                .bg(if on { theme.active() } else { theme.raise() })
+                                .border_1()
+                                .border_color(if on { theme.accent() } else { theme.line() })
+                                .text_color(if on { theme.text() } else { theme.dim() })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| cb(SymbolBrowserAction::SelectUnit(u), window, cx))
+                                .child(crate::engine::unit_letter(u))
+                        });
+                        let (cb, on) = (on_action.clone(), !state.one_unit);
+                        d.child("Unit").children(units).child(
+                            div()
+                                .ml_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .text_color(if on { theme.text() } else { theme.dim() })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| cb(SymbolBrowserAction::AllUnits, window, cx))
+                                .child(
+                                    div().w(px(13.)).h(px(13.)).flex().items_center().justify_center().border_1()
+                                        .border_color(if on { theme.accent() } else { theme.dim() })
+                                        .when(on, |d| d.bg(theme.accent()).child(icon(Icon::Check).size(px(10.)).text_color(theme.on_accent()))),
+                                )
+                                .child("Then the other units"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1285,8 +1366,10 @@ pub fn render_symbol_browser(
         .bg(theme.overlay_backdrop())
         .child(
             div()
-                .w(px(760.0))
-                .h(px(520.0))
+                .w(px(940.0))
+                .h(px(600.0))
+                .max_w(gpui::relative(0.98))
+                .max_h(gpui::relative(0.96))
                 .flex()
                 .flex_col()
                 .bg(theme.panel())
@@ -1438,22 +1521,27 @@ pub fn render_symbol_browser(
                                 .h_full()
                                 .flex()
                                 .flex_col()
-                                .justify_between()
+                                .min_w_0()
                                 .p_3()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .flex_col()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .border_1()
-                                                .border_color(theme.line())
-                                                .child(render_preview_canvas(
-                                                    state.preview.clone(),
-                                                    theme,
-                                                )),
+                                                .flex()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .border_1()
+                                                        .border_color(theme.line())
+                                                        .child(render_preview_canvas(state.preview.clone(), theme)),
+                                                )
+                                                .child(div().flex_1().h(px(190.0)).border_1().border_color(theme.line()).child(picture)),
                                         )
                                         .when_some(selected, |el, sym| {
                                             el.child(
@@ -1468,10 +1556,6 @@ pub fn render_symbol_browser(
                                                     ))
                                                     .child(meta_row("Value", sym.value.clone()))
                                                     .child(meta_row(
-                                                        "Footprint",
-                                                        sym.footprint.clone(),
-                                                    ))
-                                                    .child(meta_row(
                                                         "Description",
                                                         sym.description.clone(),
                                                     ))
@@ -1482,6 +1566,7 @@ pub fn render_symbol_browser(
                                             )
                                         }),
                                 )
+                                .child(div().flex_1().min_h_0().child(footprints))
                                 .child(place_footer),
                         ),
                 ),
