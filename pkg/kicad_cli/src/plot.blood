@@ -28,6 +28,8 @@ struct Request {
     defined: Map<str, str> = Map.new()
     sheet: str = ""
     family: str = ""
+    /// The first is the one plotted.
+    variants: Vec<str> = []
 }
 
 priv fn read_request(args: [str], pdf: bool) -> Option<Request> {
@@ -62,6 +64,9 @@ priv fn read_request(args: [str], pdf: bool) -> Option<Request> {
             if parts.len() != 2 || parts[1].is_empty() { return .None }
             r.defined.insert(parts[0].clone(), parts[1].clone())
             i += 1
+        } else if a == "--variant" && i < args.len() {
+            r.variants.push(args[i].clone())
+            i += 1
         } else if a == "--drawing-sheet" && i < args.len() {
             r.sheet = kicad_cli.paths.portable(args[i])
             i += 1
@@ -78,7 +83,24 @@ priv fn read_request(args: [str], pdf: bool) -> Option<Request> {
             r.input = kicad_cli.paths.portable(a)
         } else { return .None }
     }
+    // KiCad has something to say about two in one place.
+    if r.variants.len() > 1 { return .None }
     if r.input.is_empty() { .None } else { .Some(r) }
+}
+
+// How a schematic is to be drawn, but for what only some files have.
+priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
+    let o = kicad_plot.SchematicOptions {
+        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)?
+        background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), today: timestamp()[0..10].clone(), world: world_now()
+    }
+    if !r.variants.is_empty() && !r.variants[0].is_empty() && r.variants[0] != "all" {
+        let .Some(v) = kicad_cli.netlist.schematic_in(r.input, r.variants[0]) else { fail kicad_plot.Unsupported { what: "this variant" } }
+        o.variant = v.0.clone()
+        o.variant_about = v.1.clone()
+        o.texts = v.2.clone()
+    }
+    o
 }
 
 // `/Power/Buck/` as the tail of a file name.
@@ -128,10 +150,9 @@ priv fn no_sheets() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-pub fn schematic_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+pub fn schematic_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(r) = read_request(args, false) else { return BRIDGE }
-    let theme = colours(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    let options = kicad_plot.SchematicOptions { mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme, background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), today: timestamp()[0..10].clone(), world: world_now() }
+    let options = schematic_options(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let font = kicad_plot.Font.new()
     let pages = kicad_plot.plot_schematic_in(r.input, options, mut font) catch {
         kicad_plot.Unsupported { what } => return give_up(what)
@@ -171,10 +192,9 @@ priv fn date_words() -> str needs { std.sys.Clock } {
     "${days[day * 3..day * 3 + 3]} ${months[(m - 1) * 3..m * 3]} ${if d < 10 { " " } else { "" }}$d ${now[11..19]} $y"
 }
 
-pub fn schematic_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+pub fn schematic_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(r) = read_request(args, false) else { return BRIDGE }
-    let theme = colours(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    let options = kicad_plot.SchematicOptions { mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme, background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), today: timestamp()[0..10].clone(), world: world_now() }
+    let options = schematic_options(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let font = kicad_plot.Font.new()
     let pages = kicad_plot.plot_schematic_in(r.input, options, mut font) catch {
         kicad_plot.Unsupported { what } => return give_up(what)
@@ -205,13 +225,12 @@ priv fn project_folder(path: str) -> str needs { std.sys.Fs } {
     kicad_cli.paths.parent(kicad_cli.paths.portable(resolved))
 }
 
-pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(r) = read_request(args, true) else { return BRIDGE }
-    let theme = colours(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     if r.out.ends_with("/") { return BRIDGE }
-    let options = kicad_plot.SchematicOptions { mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme,
-        background: r.background, frame: r.frame, version: BUILD, links: r.links, popups: r.popups, places: .Some(places_here()), vars: sheet_vars(), today: timestamp()[0..10].clone(), world: world_now()
-    }
+    let options = schematic_options(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    options.links = r.links
+    options.popups = r.popups
     let font = kicad_plot.Font.new()
     let drawn = kicad_plot.plot_schematic_in(r.input, options, mut font) catch {
         kicad_plot.Unsupported { what } => return give_up(what)
