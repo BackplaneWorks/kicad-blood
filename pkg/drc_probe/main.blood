@@ -46,6 +46,9 @@ pub fn main() -> u8 {
         if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile") {
             return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile")
         }
+        if args.len() == 4 && args[2] == "repeat-job" {
+            return drc_probe.dirty.repeat_job(args[0], args[1], args[3])
+        }
         if args.len() == 3 && args[2] == "profile" { return drc_probe.dirty.compare(args[0], args[1], true) }
         if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
         // `rules` ends each line with the name of the custom rule that decided it.
@@ -117,6 +120,45 @@ priv fn nudge(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
     b.items[i].ha = pcbnew.geom.add(b.items[i].ha, d)
     b.items[i].hb = pcbnew.geom.add(b.items[i].hb, d)
     b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb, d)
+}
+
+/// PROBE BOARD ITEM repeat-job PART isolates a serial partial-check job
+/// after one edit. Keep directed marker IDs and locations for comparisons.
+pub fn repeat_job(path: str, item: str, part: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let i = std.num.parse_u64(item) ?? pcbnew.rules.NONE
+    let p = std.num.parse_u64(part) ?? pcbnew.rules.NONE
+    let base: view str = path[0..path.len() - 10]
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    let .Ok(b) = try pcbnew.board.parse(text) else { return 4 }
+    if !drc_probe.check.settings(mut b, project, base, text) { return 5 }
+    if i >= b.items.len() { return 2 }
+    let area = b.items[i].bb
+    let name = b.nets[b.items[i].net].name.clone()
+    nudge(mut b, i, pcbnew.geom.pt(150000, 100000))
+    let s = pcbnew.drc.prepare(mut b, project, dru)
+    let plan = pcbnew.drc.schedule(s, b, .Some(pcbnew.drc.Change { items: [i], area, translation_only: true, prior_nets: .Some([name]) }))
+    let out = std.bytes.Bytes.new()
+    for j in plan.jobs {
+        if j.part != p { continue }
+        for trial in 0..16 {
+            let begin = std.sys.Clock.now()
+            let reports = pcbnew.drc.execute(plan, s, b, j)
+            let elapsed = std.sys.Clock.now() - begin
+            out.push_str("#job $trial $elapsed ${reports.len()}\n")
+            if trial == 0 {
+                for v in reports {
+                    out.push_str("${v.kind} ${v.at.x} ${v.at.y}")
+                    for k in v.items { out.push_str(" ${b.items[k].uuid}") }
+                    out.push_str("\n")
+                }
+            }
+        }
+    }
+    if out.len() == 0 { return 3 }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    0
 }
 
 /// Moves sample items one after another. After each move, the violations that are not
