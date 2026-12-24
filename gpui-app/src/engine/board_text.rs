@@ -1,4 +1,4 @@
-//! Text on a board in KiCad's own letters: their width, pen, mirroring and cut-out plates, and
+//! Text in KiCad's own letters: their width, pen, mirroring and cut-out plates, and
 //! upright on a part however it is turned.
 use super::*;
 use std::collections::HashSet;
@@ -42,10 +42,17 @@ impl Doc {
         saved.all("polygon").map(ring).collect::<Option<Vec<_>>>().filter(|r| !r.is_empty())
     }
 
+    /// The pen for a text. The engine gives an eighth of the letters where a file names none, as on
+    /// a board; a schematic then has the usual line.
+    fn pen(&self, p: &kicad_scene_Prim) -> f64 {
+        let named = self.kind != KB_DOC_SCHEMATIC || p.width != p.x1 / 8;
+        if named { mm(p.width).max(0.001) } else { 0.1524_f64.min(mm(p.x1.min(p.y1)) * 0.25) }
+    }
+
     /// The lines that a round pen draws for a text in KiCad's own font.
     fn strokes(&self, p: &kicad_scene_Prim, text: &str, angle: f64) -> R<Vec<Vec<XY>>> {
         let style = kicad_ffi_TextStyle {
-            width: p.x1, height: p.y1, thick: p.width, angle: units(angle)?, spacing: p.y2, flags: p.flags, reserved: 0,
+            width: p.x1, height: p.y1, thick: units(self.pen(p))?, angle: units(angle)?, spacing: p.y2, flags: p.flags, reserved: 0,
         };
         let (mut runs, mut points) = (vec![], vec![]);
         // Few texts need more than one try.
@@ -76,21 +83,23 @@ impl Doc {
         (t.uuid_hi, t.uuid_lo, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
         let key = key.finish();
         let plain = self.fonts.none || self.fonts.plain.borrow().contains(&key);
-        let turned = Self::upright(t, None, mm(p.x2)) != mm(p.x2);
-        let known = (t.uuid_hi, t.uuid_lo) != (0, 0);
+        // Only a board turns the text of its parts; a schematic's is turned already.
+        let turn = |own| if self.kind == KB_DOC_BOARD { Self::upright(t, own, mm(p.x2)) } else { mm(p.x2) };
+        let turned = turn(None) != mm(p.x2);
+        let known = self.kind == KB_DOC_BOARD && (t.uuid_hi, t.uuid_lo) != (0, 0);
         let own = if known && (turned || !plain) { self.expression(t).ok() } else { None };
-        let angle = Self::upright(t, own.as_ref(), mm(p.x2));
+        let angle = turn(own.as_ref());
         let font = own.as_ref().and_then(|n| Self::outlines(n, text));
         if font.is_none() {
             self.fonts.plain.borrow_mut().insert(key);
         }
         let outlined = font.is_some();
         let lines = font.map_or_else(|| self.strokes(p, text, angle), Ok)?;
-        let pen = mm(p.width).max(0.001);
+        let pen = self.pen(p);
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
             lines.into_iter().map(|l| (Shape::Polygon(l, 0.), cut)).collect()
         } else {
-            vec![(Shape::Strokes(lines, pen), cut)]
+            vec![(Shape::Strokes(lines, pen, mm(p.y1), text.to_owned()), cut)]
         };
         if p.flags & KB_FLAG_KNOCKOUT == 0 || lines.is_empty() {
             return Ok(letters(lines, false));

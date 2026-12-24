@@ -894,7 +894,7 @@ fn distance(shape: &Shape, p: XY) -> f64 {
         Shape::Rect(c, size, angle, _) => boxed(*c, *size, *angle),
         Shape::Text(c, s, h, angle) => boxed(*c, [canvas::text_width(s) * h, *h], *angle),
         // Anywhere on the words counts, between their letters too.
-        Shape::Strokes(lines, w) => {
+        Shape::Strokes(lines, w, ..) => {
             let all = || lines.iter().flatten();
             let side = |i: usize| all().fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| (m.0.min(p[i]), m.1.max(p[i])));
             let ((l, r), (t, b)) = (side(0), side(1));

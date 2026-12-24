@@ -53,7 +53,7 @@ fn hidden_things_are_left_alone() {
     }
     let (mut refs, mut values) = (0, 0);
     for (item, &c) in scene.items().iter().zip(scene.classes.iter()) {
-        let (Shape::Text(_, text, ..), Some((reference, value))) = (&item.shape, names.get(&item.id)) else { continue };
+        let (Shape::Strokes(.., text), Some((reference, value))) = (&item.shape, names.get(&item.id)) else { continue };
         if c & class::REFERENCES != 0 {
             assert_eq!(text, reference, "{:?}", (reference, value));
             refs += 1;

@@ -423,8 +423,15 @@ impl Doc {
                 color
             };
             let out = &mut passes[pass];
-            if info.kind == KB_DOC_BOARD && p.kind == KB_PRIM_TEXT && kind != KB_ITEM_PAD {
-                for (shape, cut) in self.lettering(&p, self.text_at(p.first, p.count)?)? {
+            if p.kind == KB_PRIM_TEXT && kind != KB_ITEM_PAD {
+                let mut text = self.text_at(p.first, p.count)?.to_owned();
+                if let Some((old, new)) = named.get(&id)
+                    && self.is_reference(p.item)?
+                    && let Some(unit) = text.strip_prefix(old.as_str())
+                {
+                    text = format!("{new}{unit}");
+                }
+                for (shape, cut) in self.lettering(&p, &text)? {
                     out.push((Item { id, layer, color: if cut { 0x10161eff } else { color }, shape }, p.item));
                 }
                 continue;
@@ -445,13 +452,7 @@ impl Doc {
                 KB_PRIM_CIRCLE => emit(Shape::Circle(a, b[0], stroke)),
                 KB_PRIM_ARC => emit(arc(a, b, xy(p.x2, p.y2), w)),
                 KB_PRIM_TEXT => {
-                    let mut text = self.text_at(p.first, p.count)?.to_owned();
-                    if let Some((old, new)) = named.get(&id)
-                        && self.is_reference(p.item)?
-                        && let Some(unit) = text.strip_prefix(old.as_str())
-                    {
-                        text = format!("{new}{unit}");
-                    }
+                    let text = self.text_at(p.first, p.count)?.to_owned();
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
                     let shift = |left, right| {
