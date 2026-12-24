@@ -29,7 +29,10 @@ impl Around {
     fn trouble(&self, path: &[XY], but: Option<u64>) -> f64 {
         let (Some(first), Some(last)) = (path.first(), path.last()) else { return 0. };
         let end = |p: XY| same(p, *first) || same(p, *last);
-        let runs = |p: XY| path.windows(2).any(|w| on(p, [w[0], w[1]]));
+        // Along a line it hangs on anyway it meets nothing new.
+        let hangs: Vec<[XY; 2]> = self.lines.iter().filter(|l| Some(l.0) != but && (on(*first, l.1) || on(*last, l.1))).map(|l| l.1).collect();
+        let new: Vec<[XY; 2]> = path.windows(2).map(|w| [w[0], w[1]]).filter(|w| !hangs.iter().any(|l| on(w[0], *l) && on(w[1], *l))).collect();
+        let runs = |p: XY| new.iter().any(|w| on(p, *w));
         let mut bad = self.points.iter().filter(|p| !end(**p) && runs(**p)).count() as f64 * TOUCH;
         for (_, l) in self.lines.iter().filter(|l| Some(l.0) != but) {
             let own = on(*first, *l) || on(*last, *l);
@@ -182,6 +185,13 @@ impl Pulled {
     }
 }
 
+/// Spots from `a` to `b`, without these two.
+pub(super) fn steps(a: XY, b: XY) -> Vec<XY> {
+    let long = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let way = [(b[0] - a[0]) / long, (b[1] - a[1]) / long];
+    (1..400).map(|n| n as f64 * STEP).take_while(|d| *d < long - 1e-4).map(|d| plus(a, way.map(|w| w * d))).collect()
+}
+
 fn pick(around: &Around, ways: Vec<(f64, Vec<XY>)>) -> (f64, Vec<XY>) {
     let mut best = (f64::MAX, vec![]);
     for (cost, path) in ways {
@@ -233,6 +243,9 @@ mod tests {
         assert_eq!(wall.trouble(&[[0., 0.], [20., 0.]], None), 1.);
         assert_eq!(wall.trouble(&[[0., 0.], [10., 0.], [10., 5.], [20., 5.]], None), TOUCH);
         assert_eq!(wall.trouble(&[[0., 0.], [10., 0.], [10., 5.], [20., 5.]], Some(7)), 0.);
+        // Sliding along the line it is on, it passes the pin that is there.
+        let pinned = Around { points: vec![[10., 5.]], ..wall };
+        assert_eq!([[[10., 0.], [10., 8.]], [[10., 0.], [10., 30.]]].map(|p| pinned.trouble(&p, None)), [0., TOUCH + 0.5]);
     }
     #[test]
     fn a_corner_moves_along() {

@@ -87,13 +87,20 @@ impl Pull {
     fn flat(&self) -> bool {
         (self.far[0] - self.near[0]).abs() >= (self.far[1] - self.near[1]).abs()
     }
-    /// Where something on this line goes when the line comes to run along `path`.
-    fn follow(&self, path: &[XY], p: XY, delta: XY) -> XY {
+    /// Where something on this line goes when the line comes to run along `path`, to a spot that is
+    /// `free` where there is one.
+    fn follow(&self, path: &[XY], p: XY, delta: XY, free: impl Fn(XY) -> bool) -> XY {
         if same(p, self.near) || path.len() < 2 {
             return plus(self.near, delta);
         }
         let spots = [p, plus(p, [delta[0], 0.]), plus(p, [0., delta[1]]), plus(p, delta)];
-        spots.into_iter().find(|q| path.windows(2).any(|w| on(*q, [w[0], w[1]]))).unwrap_or_else(|| nearest(path, p))
+        let closest = nearest(path, p);
+        let mut all: Vec<XY> = spots.into_iter().filter(|q| path.windows(2).any(|w| on(*q, [w[0], w[1]]))).chain([closest]).collect();
+        let first = all[0];
+        let mut along: Vec<XY> = path.windows(2).flat_map(|w| sheet_paths::steps(w[0], w[1])).collect();
+        along.sort_by(|a, b| [a, b].map(|q| (q[0] - first[0]).hypot(q[1] - first[1])).into_iter().reduce(|a, b| a - b).unwrap_or(0.).total_cmp(&0.));
+        all.extend(along);
+        all.into_iter().find(|q| free(*q)).unwrap_or(first)
     }
 }
 impl Stub {
@@ -103,6 +110,14 @@ impl Stub {
     }
 }
 impl Pulled {
+    /// Where a label on a stretched line goes. On a crossing it would join both lines.
+    fn follow(&self, laid: &Laid, line: usize, at: XY, delta: XY) -> XY {
+        let others = laid.lines.iter().enumerate().filter(|(i, _)| *i != line).map(|(_, p)| p).chain(&laid.stubs);
+        let mut lines: Vec<[XY; 2]> = others.flat_map(|p| p.windows(2)).map(|w| [w[0], w[1]]).collect();
+        let stays = self.stay.lines.iter().filter(|(id, l)| !on(at, *l) && !laid.corners.iter().any(|c| c.0 == *id)).map(|l| l.1);
+        lines.extend(stays.chain(self.ride.shifted(delta).map(|l| l.1)).chain(laid.corners.iter().map(|c| c.2).filter(|l| !on(at, *l))));
+        self.lines[line].follow(&laid.lines[line], at, delta, |q| !lines.iter().any(|l| on(q, *l)))
+    }
     /// The wires that are stretched or new, and whether each is a bus.
     pub fn wires(&self, delta: XY) -> Vec<(bool, Vec<XY>)> {
         let Laid { lines, stubs, corners } = self.lay(delta);
@@ -385,7 +400,7 @@ impl Doc {
             }
         }
         for (id, at, line) in &pulled.labels {
-            let to = pulled.lines[*line].follow(&laid.lines[*line], *at, delta);
+            let to = pulled.follow(&laid, *line, *at, delta);
             if !same(to, *at) {
                 let mut n = item(*id)?;
                 shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
@@ -444,13 +459,19 @@ mod tests {
         let p = pulled(&parts, &[1]);
         assert_eq!(moved(&p), [1, 3]);
         assert!(p.stubs.is_empty() && p.lines.len() == 1);
-        let follow = |p: &Pulled, at: XY, delta: XY| p.lines[0].follow(&p.lay(delta).lines[0], at, delta);
+        let follow = |p: &Pulled, at: XY, delta: XY| p.follow(&p.lay(delta), 0, at, delta);
         assert_eq!(p.wires([0., 5.]), [(false, vec![[30., 0.], [11.27, 0.], [11.27, 5.], [10., 5.]])]);
         // The label at the pin goes with it, the other stays.
         assert_eq!(follow(&p, [10., 0.], [0., 5.]), [10., 5.]);
         assert_eq!(follow(&p, [20., 0.], [0., 5.]), [20., 0.]);
         // Pushed past that label, the wire is shorter and the label is at its end.
         assert_eq!(follow(&p, [20., 0.], [15., 0.]), [25., 0.]);
+        // Not onto a line that is crossed: it would join the two.
+        let mut crossed = p.clone();
+        crossed.stay.lines.push((9, [[20., -5.], [20., 5.]]));
+        crossed.stay.lines.push((9, [[20., 6.], [20., 9.]]));
+        assert_eq!(follow(&crossed, [18., 0.], [0., 5.]), [18., 0.]);
+        assert_ne!(follow(&crossed, [22., 0.], [-2., 0.])[0], 20.);
         // The whole wire takes its labels and is joined to both parts by new ones.
         let p = pulled(&parts, &[2]);
         assert_eq!(moved(&p), [2, 4, 5]);
@@ -584,7 +605,8 @@ mod tests {
                         let own = put.iter().any(|q| p.stay.points.iter().any(|o| same(*o, *q)) || p.stay.lines.iter().any(|l| on(*q, l.1)) || p.lines.iter().any(|l| on(*q, [l.far, l.near])))
                             || lines.iter().any(|l| p.stay.points.iter().chain(p.stay.lines.iter().flat_map(|o| &o.1)).any(|q| on(*q, *l)));
                         if !own {
-                            forced.push(format!("{kind} {id} by {delta:?}"));
+                            let news: Vec<_> = after.iter().filter(|a| !before.contains(a)).collect();
+                            forced.push(format!("{kind} {id} by {delta:?}, now {news:?}\n{:?}\n{:?}\n", p.wires(delta), doc.parts().unwrap().iter().filter(|(i, p)| matches!(p, Part::Label(..) | Part::Dot(_)) && news.iter().any(|n| n.iter().any(|m| m.0 == *i)) || matches!(p, Part::Dot(q) if q[0] < 50. && q[1] < 60.)).collect::<Vec<_>>()));
                         }
                     }
                     doc.undo("").unwrap();
