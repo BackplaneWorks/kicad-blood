@@ -378,3 +378,28 @@ mod tests {
         assert_eq!(img.get_pixel(30, 35).0, [0; 4]);
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires the SexyRendr bundle, a GPU and KB_TEST_BOARD"]
+fn native_png_capture() {
+    let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
+    let board = Board3dSummary::from_kicad_pcb(&path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = env::var_os("KB_TEST_PNG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.path().join("studio.png"));
+    let request = RenderRequest {
+        width: 960,
+        height: 640,
+        camera: Default::default(),
+        studio: StudioBackdrop::Dark,
+        mode: RenderMode::SexcrandrRealtime,
+        samples: 4,
+        scene_json: None,
+    };
+    let report = capture_3d_png(&board, &SexcrandrBridge::discover(), &request, &out).unwrap();
+    assert_eq!((report.width, report.height), (960, 640));
+    let img = image::open(out).unwrap().to_rgb8();
+    assert!(img.pixels().any(|p| p[0].abs_diff(p[2]) > 30));
+}
