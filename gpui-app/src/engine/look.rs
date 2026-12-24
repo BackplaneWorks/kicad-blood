@@ -1,6 +1,8 @@
 //! How a schematic draws its items: the colour, width and line style of an item itself, and else
 //! those of its net's classes. Dashed lines of a board are here too.
 use super::*;
+#[path = "symbol_hatch.rs"]
+mod hatch;
 use sexpr::Sexpr;
 use std::collections::HashSet;
 
@@ -18,6 +20,7 @@ pub(super) struct Look {
     /// As the canvas has them, with their opacity.
     color: Option<u32>,
     fill: Option<u32>,
+    hatch: Option<hatch::Pattern>,
     words: Option<u32>,
     width: Option<f64>,
     /// `solid`, `dash`, `dot`, `dash_dot` or `dash_dot_dot`, by number as in a project.
@@ -237,6 +240,7 @@ impl Look {
             color,
             // An area that is filled like its outline has the colour of that.
             fill: if kind == "outline" { color } else { fill.and_then(picked) },
+            hatch: hatch::Pattern::read(&kind),
             under: kind == "color",
             words: n.at(&["effects", "font"]).and_then(picked),
             width: stroke.and_then(|s| s.get("width")?.num(0)).filter(|&w| w > 0.),
@@ -304,7 +308,22 @@ pub(super) fn outline(shape: &Shape) -> Option<(Vec<XY>, f64)> {
     })
 }
 
+/// The library editor uses the same outline clipping and line spacing as
+/// placed symbols. A missing pattern means the normal fill path applies.
+pub(crate) fn symbol_hatch(kind: &str, shape: &Shape, color: u32) -> Vec<(Shape, u32)> {
+    hatch::Pattern::read(kind).map_or_else(Vec::new, |p| p.lines(shape, color))
+}
+
 impl Doc {
+    /// Hatch colours follow the fill, falling back to the outline.
+    pub(super) fn hatching(&self, item: Raw, body: Option<Look>, layer: u32) -> Option<impl FnOnce(Shape) -> Vec<(Shape, u32)> + use<>> {
+        let own = body.or_else(|| self.looks.own.get(&(item.uuid_hi, item.uuid_lo)).copied())?;
+        let pattern = own.hatch?;
+        let color = own.fill.or(own.color).unwrap_or(layer);
+        let color = if self.is_unfitted(item) { faded(color) } else { color };
+        Some(move |shape| pattern.lines(&shape, color))
+    }
+
     /// Reads what the sheet gives its own items, and once what its project gives the classes.
     pub(super) fn read_looks(&mut self) -> R<()> {
         if self.kind != KB_DOC_SCHEMATIC {

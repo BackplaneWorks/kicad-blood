@@ -152,6 +152,81 @@ fn what_is_selected_and_parts_that_are_not_power() {
     assert!(written(&mut f, &tree).is_empty());
 }
 
+#[test]
+fn labels_point_the_way_that_is_asked() {
+    let (mut f, tree) = form(SCHEMATIC, false);
+    set(&mut f, "Wires, junctions and wire labels", "yes");
+    set(&mut f, "Labels point", "left");
+    assert_eq!(written(&mut f, &tree), [r#"(label "A" (at 0 0 180) (effects (font (size 1 1) (color 1 2 3 1)) (justify right)) (uuid "n1"))"#]);
+    let text = r#"(kicad_sch (version 20260901) (global_label "G" (shape input) (at 0 0 180) (effects (font (size 1 1)) (justify right bottom)) (uuid "g")))"#;
+    let (mut f, tree) = form(text, false);
+    set(&mut f, "Global labels", "yes");
+    set(&mut f, "Labels point", "up");
+    assert!(written(&mut f, &tree)[0].contains("(at 0 0 90) (effects (font (size 1 1)) (justify left bottom))"));
+    set(&mut f, "Labels point", "left");
+    assert!(written(&mut f, &tree).is_empty());
+}
+
+#[test]
+fn only_what_is_on_a_net() {
+    let (mut f, tree) = form(SCHEMATIC, false);
+    f.ink.nets = Some(vec![[("w1".to_owned(), vec!["/VCC".to_owned()]), ("n1".to_owned(), vec!["/A".to_owned(), "/B/A".to_owned()])].into()]);
+    for name in ["Wires, junctions and wire labels", "Reference designators"] {
+        set(&mut f, name, "yes");
+    }
+    set(&mut f, "Bold", "yes");
+    set(&mut f, "Line style", "dashed");
+    set(&mut f, "On net (/SDA*)", "/v*");
+    let now = written(&mut f, &tree);
+    assert!(now.len() == 1 && now[0].contains("w1"));
+    set(&mut f, "On net (/SDA*)", "/b/*");
+    let now = written(&mut f, &tree);
+    assert!(now.len() == 1 && now[0].contains("n1"));
+}
+
+#[test]
+fn texts_go_to_the_middle_of_their_footprint() {
+    let text = r#"(kicad_pcb (version 20260901) (footprint "F" (layer "F.Cu") (uuid "f1") (transform (translate 10 20) (rotate 90) (scale 1 1))
+        (property "Reference" "R1" (at 0 -2 90) (layer "F.SilkS") (uuid "p1") (effects (font (size 1 1))))
+        (fp_line (start 0 0) (end 4 0) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "l1"))
+        (fp_line (start 0 0) (end 9 9) (stroke (width 0.2) (type solid)) (layer "Cmts.User") (uuid "l2"))))"#;
+    let (mut f, tree) = form(text, true);
+    let boxes = [("F.SilkS".to_owned(), [9.9, 15.9, 10.1, 20.1]), ("Cmts.User".to_owned(), [0., 0., 99., 99.])].into();
+    let fp = tree.get("footprint").unwrap();
+    // The place is a quarter of a millimetre at least on each side.
+    assert_eq!(super::middle(fp, &boxes), Some([1.925, 0.]));
+    f.ink.centres = std::rc::Rc::new([("f1".to_owned(), super::middle(fp, &boxes).unwrap())].into());
+    set(&mut f, "Reference designators", "yes");
+    set(&mut f, "Centre on the footprint", "yes");
+    assert!(written(&mut f, &tree)[0].contains(r#"(property "Reference" "R1" (at 1.925 0 90)"#));
+}
+
+/// The middle of every footprint of a board, to be laid beside KiCad's.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+fn middles_of_a_board() {
+    let env = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    let mut doc = crate::engine::Document::open(&env("KICAD_TEST_BOARD")).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let scene = doc.scene().unwrap();
+    let all = super::middles(&tree, &scene, &doc.layers().unwrap(), &doc);
+    let lines: Vec<String> = all.iter().map(|(u, [x, y])| format!("{u} {x} {y}")).collect();
+    std::fs::write(env("KICAD_TEST_OUT"), lines.join("\n")).unwrap();
+}
+
+/// The nets of every wire and label of a sheet.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEET and the real Blood library"]
+fn nets_of_a_sheet() {
+    let sheet = std::path::PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let now = std::time::Instant::now();
+    let mut doc = crate::engine::Document::open(&sheet).unwrap();
+    let nets = doc.item_nets().unwrap();
+    println!("note: {} in {:?}", nets.len(), now.elapsed());
+    let names: BTreeSet<&str> = nets.iter().map(|n| n.1.as_str()).collect();
+    println!("note: {names:?}");
+}
+
 /// Everything there is on a real file at once, written, read back and undone to the same bytes.
 /// KICAD_TEST_BOARD or a sheet; the changed file is left at KICAD_TEST_OUT for KiCad.
 #[test]

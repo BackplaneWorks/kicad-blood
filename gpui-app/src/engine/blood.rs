@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "zone_shapes.rs"]
+pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "groups.rs"]
@@ -527,6 +529,19 @@ impl Doc {
                     continue;
                 }
             }
+            // A polyline may have an open outline. Close it only for the fill.
+            if self.kind == KB_DOC_SCHEMATIC && w > 0.
+                && matches!(p.kind, KB_PRIM_POLYGON | KB_PRIM_POLYLINE | KB_PRIM_CIRCLE)
+                && let Some(hatch) = self.hatching(self.items[p.item as usize], body, color)
+            {
+                let boundary = if p.kind == KB_PRIM_CIRCLE {
+                    Shape::Circle(a, b[0], w)
+                } else {
+                    let vertices = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
+                    Shape::Polygon(vertices, w)
+                };
+                out.extend(hatch(boundary).into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
+            }
             let mut edges = vec![];
             let mut emit = |shape: Shape| {
                 let border = match &shape {
@@ -896,7 +911,7 @@ impl Doc {
                     .items_mut()
                     .get_mut(2)
                     .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { node.compact() };
+                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
                 unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
             }
             _ => return Err("Unsupported edit".into()),
@@ -916,6 +931,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::MergeZones { .. } => "Merge zones",
+        Edit::CutZone { .. } => "Add zone cutout",
+        Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
@@ -1017,6 +1035,12 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn shown_copy(&self) -> Option<(String, String)> {
+        self.here.clone()
+    }
+    fn item_nets(&mut self) -> R<Vec<(String, String)>> {
+        self.sheet_item_nets()
     }
     fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
@@ -1371,6 +1395,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
+        Doc::merging(self, ids)
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)

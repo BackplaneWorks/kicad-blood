@@ -408,6 +408,12 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn shown_copy(&self) -> Option<(String, String)> {
+        None
+    }
+    fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        Err("Only a schematic has these".into())
+    }
     fn show_place(&mut self, place: Place) -> Result<bool, String>;
     fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
@@ -466,6 +472,7 @@ trait Session {
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
+    fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -747,6 +754,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
     }
+    /// The project and the path of the copy of the sheet that is shown.
+    pub fn shown_copy(&self) -> Option<(String, String)> {
+        self.engine.shown_copy()
+    }
+    /// The net of every wire, junction and label of the copy shown, by uuid. A bus goes by its own name.
+    pub fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.item_nets()
+    }
     /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
     pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
         let _turn = self.turn()?;
@@ -894,6 +910,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.spots(ids, parts)
     }
+    /// Which of these zones can become one.
+    pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
+        let _turn = self.turn()?;
+        self.engine.merging(ids)
+    }
     pub fn zones(&mut self) -> Result<Vec<ZoneLine>, String> {
         let _turn = self.turn()?;
         self.engine.zones()
@@ -997,8 +1018,9 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
-pub(crate) use blood::look::picked;
+pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;

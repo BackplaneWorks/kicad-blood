@@ -54,6 +54,48 @@ pub fn commit_checked_route(mut src: kicad_doc.Source, prior: Vec<pcbnew.coedit.
     let staged = src.clone()
     let status = commit_route(mut staged.doc,prior,delta,now)
     if status != "OK" { return RouteReview { status:move status } }
+    publish_checked(mut src,move staged,project,rules)
+}
+
+// Refill and route form one undo step. Requiring the current sequence
+// protects against distant changes to anchors outside the route bounds.
+pub fn commit_checked_refill(mut src: kicad_doc.Source, delta: pcbnew.coedit.OperationDelta,
+        now: u64, project: str, rules: str) -> RouteReview needs { std.tasks.Tasks } {
+    if delta.deltas.is_empty() { return RouteReview { status:"NO_ROUTE" } }
+    if kicad_doc.sequence(src.doc) != delta.base_seq { return RouteReview { status:"STALE" } }
+    let staged = src.clone()
+    let status = commit_route(mut staged.doc,[],delta,now)
+    if status != "OK" { return RouteReview { status:move status } }
+    let .Ok(text) = try kicad_doc.render(staged) else { return RouteReview { status:"INVALID_DOCUMENT" } }
+    let .Ok(b) = try pcbnew.board.parse(text) else { return RouteReview { status:"INVALID_BOARD" } }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b,project) catch { std.json.Bad { .. } => { return RouteReview { status:"INVALID_PROJECT" } } }
+    }
+    let r = pcbnew.rules.prepare(mut b,project,rules)
+    if !r.notes.is_empty() { return RouteReview { status:"INVALID_RULES",not_checked:r.notes.clone() } }
+    let jobs = pcbnew.zone_board.refill_board_parallel(b,r,Set.new())
+    if !jobs.is_empty() {
+        let changes: Vec<pcbnew.zone_delta.Replacement> = []
+        for job in jobs {
+            changes.push(pcbnew.zone_delta.Replacement { uuid:job.uuid.clone(),layer:job.layer_name.clone(),pours:job.pours.clone() })
+        }
+        let .Some(batch) = pcbnew.zone_delta.prepare(src.doc,delta.actor_id,delta.base_seq,changes) else {
+            return RouteReview { status:"INVALID_REFILL" }
+        }
+        let .Some(changed) = pcbnew.zone_delta.changed_edits(src.doc,batch) else {
+            return RouteReview { status:"INVALID_REFILL" }
+        }
+        if !changed.0.is_empty() {
+            staged.doc = src.doc.clone()
+            let combined = commit_route_with_fills(mut staged.doc,[],delta,now,move changed.0,move changed.1)
+            if combined != "OK" { return RouteReview { status:move combined } }
+        }
+    }
+    publish_checked(mut src,move staged,project,rules)
+}
+
+priv fn publish_checked(mut src: kicad_doc.Source, move staged: kicad_doc.Source,
+        project: str, rules: str) -> RouteReview needs { std.tasks.Tasks } {
     let after = inspect_routes(staged,project,rules)
     if after.status != "OK" { return move after }
     let result = RouteReview { status:"OK",not_checked:after.not_checked.clone() }

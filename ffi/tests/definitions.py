@@ -1,6 +1,6 @@
 """Place a symbol whose definition is new to the sheet, through the C ABI, and
 have KiCad read it. Usage: definitions.py LIB KICAD_CLI PROJECT_DIR SHEET [EXTRA_PAGE_DOC ...]"""
-import ctypes as c, re, shutil, subprocess, sys, tempfile, uuid
+import ctypes as c, json, re, shutil, subprocess, sys, tempfile, uuid
 from pathlib import Path
 
 lib, cli, project, sheet = c.CDLL(str(Path(sys.argv[1]).resolve())), sys.argv[2], Path(sys.argv[3]), sys.argv[4]
@@ -75,6 +75,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tx(doc, "agent:a", (did, body)) == OK
     assert tx(doc, "agent:b", (pid, part)) == OK
     assert lib.kb_undo(doc, *s("agent:a")) == DEPENDENCY
+    assert lib.kb_set_coedit_undo(doc, 1) == OK
+    # Even an overlapping definition edit must stay intact if unwinding
+    # would leave the independent placement without its definition.
+    assert tx(doc, "agent:c", (did, body[:-1] + "  )")) == OK
+    intact = text(doc)
+    assert lib.kb_undo(doc, *s("agent:a")) == DEPENDENCY and text(doc) == intact
+    assert lib.kb_undo(doc, *s("agent:c")) == OK
     assert tx(doc, "", (did, None)) == DEPENDENCY
     assert lib.kb_doc_save(doc, *s(str(path))) == OK
     after = netlist(root)
@@ -165,7 +172,23 @@ def page_sections(path):
             assert buf.raw.decode() == replacement and after.count(replacement) == 1
         assert lib.kb_undo(doc, *s("page")) == OK and text(doc) == before
         assert lib.kb_redo(doc, *s("page")) == OK and text(doc) == after
-        print(f"{path.name}: {len(sections)} page sections round-tripped in one undo step")
+        key = changes[0][0]
+        assert tx(doc, "agent:b", (key, '(paper "A3")')) == OK
+        latest = text(doc)
+        assert lib.kb_undo(doc, *s("page")) == DEPENDENCY
+        assert lib.kb_set_coedit_undo(doc, 1) == OK
+        assert lib.kb_undo(doc, *s("page")) == OK and text(doc) == before
+        args = (doc, *s("agent:b"), 1)
+        assert lib.kb_notices(*args, None, Z(0), c.byref(n)) == SMALL
+        buf = c.create_string_buffer(n.value)
+        assert lib.kb_notices(*args, buf, Z(n.value), c.byref(n)) == OK
+        notice, = json.loads(buf.raw)
+        assert notice["kind"] == "undo_took_back" and notice["by"] == "page"
+        assert notice["seq"] == 4 and notice["because"] == notice["description"] == "place"
+        assert lib.kb_redo(doc, *s("agent:b")) == OK and text(doc) == latest
+        assert lib.kb_set_coedit_undo(doc, 0) == OK
+        assert lib.kb_undo(doc, *s("page")) == DEPENDENCY
+        print(f"{path.name}: {len(sections)} page sections and overlapping co-edit round-tripped")
     finally:
         assert lib.kb_doc_close(doc) == OK
 
