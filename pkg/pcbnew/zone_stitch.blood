@@ -1,0 +1,164 @@
+/// Joining the tiles of a fill along their borders, as KiCad's POLY_RECT_CLIPPER::Stitch does.
+namespace pcbnew.polygon
+
+/// What a tile holds, and the tile. No ring runs past it.
+struct Tile { core: Pane, rings: Vec<Vec<Point>> }
+
+/// An edge on a border line, by where it starts and ends along it.
+@derive(Copy)
+priv struct Hem { upright: bool, line: i64, from: i64, to: i64 }
+
+priv fn on_hem(a: Point, b: Point, p: Pane) -> Option<bool> {
+    if a.x == b.x && (a.x == p.lo.x || a.x == p.hi.x) { return .Some(true) }
+    if a.y == b.y && (a.y == p.lo.y || a.y == p.hi.y) { return .Some(false) }
+    .None
+}
+
+/// The borders that tiles share go, and what ran up to them is joined. Tiles don't overlap, so only the few points
+/// on the borders matter. `tidy` also drops the corners where a side was cut. None if the rings aren't what they
+/// should be, and a union has to sort it out.
+priv fn sewn(tiles: Vec<Tile>, tidy: bool) -> Option<Vec<Vec<Point>>> {
+    let out: Vec<Vec<Point>> = []
+    let runs: Vec<Vec<Point>> = []
+    let hems: Vec<Hem> = []
+    for t in tiles {
+        for ring in t.rings {
+            let n = ring.len()
+            if n < 3 { continue }
+            let on: Vec<bool> = []
+            let count: u64 = 0
+            for i in 0..n {
+                let hem = on_hem(ring[i], ring[(i + 1) % n], t.core) is .Some(_)
+                if hem { count += 1 }
+                on.push(hem)
+            }
+            if count == 0 { out.push(ring.clone()); continue }
+            // From the first edge that leaves the border on, so that no run goes past the end.
+            let first: u64 = 0
+            if count < n {
+                while !on[first] || on[(first + 1) % n] { first += 1 }
+                first = (first + 1) % n
+            }
+            let open = false
+            for k in 0..n {
+                let a = ring[(first + k) % n]
+                let b = ring[(first + k + 1) % n]
+                if on_hem(a, b, t.core) is .Some(upright) {
+                    open = false
+                    hems.push(if upright { Hem { upright, line: a.x, from: a.y, to: b.y } } else { Hem { upright, line: a.y, from: a.x, to: b.x } })
+                } else {
+                    if !open { runs.push([a]) }
+                    open = true
+                    let last = runs.len() - 1
+                    runs[last].push(b)
+                }
+            }
+        }
+    }
+    // A border with copper on both sides is run along both ways.
+    hems.sort_by { a, b => a.upright.cmp(b.upright).then(a.line.cmp(b.line)) }
+    let from: u64 = 0
+    while from < hems.len() {
+        let end = from
+        let marks: Vec<(i64, i64, i64)> = []
+        while end < hems.len() && hems[end].upright == hems[from].upright && hems[end].line == hems[from].line {
+            let h = hems[end]
+            if h.from < h.to { marks.push((h.from, 1, 0)); marks.push((h.to, -1, 0)) }
+            if h.to < h.from { marks.push((h.to, 0, 1)); marks.push((h.from, 0, -1)) }
+            end += 1
+        }
+        marks.sort_by { a, b => a.0.cmp(b.0) }
+        let up: i64 = 0
+        let down: i64 = 0
+        let i: u64 = 0
+        while i < marks.len() {
+            let at = marks[i].0
+            while i < marks.len() && marks[i].0 == at { up += marks[i].1; down += marks[i].2; i += 1 }
+            if i == marks.len() || up == down { continue }
+            if (up - down).abs() > 1 { return .None }
+            let (a, b) = if down > up { (marks[i].0, at) } else { (at, marks[i].0) }
+            let line = hems[from].line
+            runs.push(if hems[from].upright { [point(line, a), point(line, b)] } else { [point(a, line), point(b, line)] })
+        }
+        from = end
+    }
+    let starts: Vec<(i64, i64, u64)> = []
+    for i in 0..runs.len() { starts.push((runs[i][0].x, runs[i][0].y, i)) }
+    starts.sort()
+    let used: Vec<bool> = []
+    for _ in runs { used.push(false) }
+    for first in 0..runs.len() {
+        if used[first] { continue }
+        let ring: Vec<Point> = []
+        let now = first
+        while true {
+            used[now] = true
+            let n = runs[now].len()
+            for k in 0..n - 1 { ring.push(runs[now][k]) }
+            let end = runs[now][n - 1]
+            let before = runs[now][n - 2]
+            // Where rings touch, the sharpest turn to the left stays with the copper this run goes along.
+            let next = runs.len()
+            let least = 0.0
+            let lo: u64 = 0
+            let hi = starts.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if starts[mid].0 < end.x || (starts[mid].0 == end.x && starts[mid].1 < end.y) { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < starts.len() && starts[lo].0 == end.x && starts[lo].1 == end.y {
+                let j = starts[lo].2
+                lo += 1
+                if used[j] && j != first { continue }
+                let on = runs[j][1]
+                let (bx, by) = ((before.x - end.x).to_f64(), (before.y - end.y).to_f64())
+                let (ox, oy) = ((on.x - end.x).to_f64(), (on.y - end.y).to_f64())
+                let angle = std.f64.atan2(bx * oy - by * ox, bx * ox + by * oy)
+                let turn = if angle < 0.0 { -angle } else { 6.283185307179586 - angle }
+                if next == runs.len() || turn < least { next = j; least = turn }
+            }
+            if next == runs.len() { return .None }
+            if next == first { break }
+            now = next
+        }
+        if tidy { ring = turning(ring) }
+        if ring.len() > 2 { out.push(move ring) }
+    }
+    .Some(out)
+}
+
+fn stitched(tiles: Vec<Tile>, tidy: bool) -> Vec<Vec<Point>> {
+    if sewn(tiles, tidy) is .Some(done) { return done }
+    let all: Vec<Vec<Point>> = []
+    for t in tiles { for ring in t.rings { all.push(ring.clone()) } }
+    let out: Vec<Vec<Point>> = []
+    for ring in clipped(all, [], .Union) {
+        let one = if tidy { turning(ring) } else { ring.clone() }
+        if one.len() > 2 { out.push(move one) }
+    }
+    out
+}
+
+test "tiles are joined along their borders, around a hole and past a gap" {
+    // Four tiles with a hole over the middle, and a piece that keeps to itself.
+    let around = Pane { lo: point(0, 0), hi: point(200, 200) }
+    let whole: Vec<Vec<Point>> = [rectangle(10, 10, 190, 190)]
+    let gone: Vec<Vec<Point>> = [rectangle(80, 80, 120, 120), rectangle(20, 20, 60, 60)]
+    let kept: Vec<Vec<Point>> = [rectangle(30, 30, 40, 40)]
+    let copper = clipped(clipped(whole, gone, .Difference), kept, .Union)
+    let tiles: Vec<Tile> = []
+    for k in 0i64..4 {
+        let lo = point(k % 2 * 100, k / 2 * 100)
+        let core = Pane { lo, hi: point(lo.x + 100, lo.y + 100) }
+        tiles.push(Tile { core, rings: clipped(copper, [core.ring()], .Intersection) })
+    }
+    let .Some(done) = sewn(tiles, true) else { assert false; return }
+    let corners: u64 = 0
+    for ring in done { corners += ring.len() }
+    assert done.len() == 4 && corners == 16 && area2(done) == area2(copper)
+    assert clipped(done, copper, .Xor).is_empty()
+    // Two on one side of a border can't be.
+    tiles.push(Tile { core: around, rings: [rectangle(0, 0, 50, 50)] })
+    tiles.push(Tile { core: around, rings: [rectangle(0, 0, 50, 60)] })
+    assert sewn(tiles, true) is .None
+}

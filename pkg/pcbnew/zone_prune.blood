@@ -249,9 +249,9 @@ fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.cli
             let far = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
             if far == 0 || far >= reach * reach { continue }
             if w.ring[j] == w.ring[here] {
-                let run = along[w.ring[here]].clone()
-                let way = std.f64.abs(run[w.slot[j]] - run[w.slot[here]])
-                if std.f64.min(way, run[run.len() - 1] - way) < reach.to_f64() { continue }
+                let r = w.ring[here]
+                let way = std.f64.abs(along[r][w.slot[j]] - along[r][w.slot[here]])
+                if std.f64.min(way, along[r][along[r].len() - 1] - way) < reach.to_f64() { continue }
             }
             // Among equals the first after this one on the curve comes first, then those before it.
             let step = w.rank[j].to_i64() - w.rank[here].to_i64()
@@ -318,7 +318,7 @@ priv fn in_squares(rings: Vec<Vec<Point>>, minimum: i64) -> Grid {
     if n < 10000 { Grid {} } else { grid_over(rings, 128, 3 * minimum) }
 }
 
-fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> needs { std.tasks.Tasks } {
     let g = in_squares(copper, minimum)
     if g.side == 0 {
         let whole = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
@@ -326,15 +326,14 @@ fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, er
     }
     let all = boxed(copper)
     let beside = boxed(strip)
-    let out: Vec<Vec<Point>> = []
-    for k in 0..g.nx * g.ny {
+    let tiles = std.tasks.par_map_dynamic(g.all(), 1, |k: i64| -> Tile {
         let core = g.core(k)
         let around = core.grown(3 * minimum)
         let part = all.within(around)
-        if part.polys.is_empty() { continue }
-        for ring in rings_of(pruned(part, beside.within(around), minimum, error, true).with(.Intersect, core.set())) { out.push(ring.clone()) }
-    }
-    clipped(out, [], .Union)
+        if part.polys.is_empty() { return Tile { core, rings: [] } }
+        Tile { core, rings: rings_of(pruned(part, beside.within(around), minimum, error, true).with(.Intersect, core.set())) }
+    })
+    stitched(tiles, false)
 }
 
 /// The first prune of a solid fill: deflated, joined where it nearly meets, and grown back.
@@ -344,18 +343,17 @@ priv fn opened_up(copper: kicad_geom.clip.PolySet, minimum: i64, error: i64) -> 
     connect_nearby(core.fractured(), minimum).grown_joined(radius, .Round, error)
 }
 
-fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> needs { std.tasks.Tasks } {
     let g = in_squares(copper, minimum)
     if g.side == 0 { return rings_of(opened_up(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []), minimum, error)) }
     let all = boxed(copper)
-    let out: Vec<Vec<Point>> = []
-    for k in 0..g.nx * g.ny {
+    let tiles = std.tasks.par_map_dynamic(g.all(), 1, |k: i64| -> Tile {
         let core = g.core(k)
         let part = all.within(core.grown(3 * minimum))
-        if part.polys.is_empty() { continue }
-        for ring in rings_of(opened_up(part, minimum, error).with(.Intersect, core.set())) { out.push(ring.clone()) }
-    }
-    clipped(out, [], .Union)
+        if part.polys.is_empty() { return Tile { core, rings: [] } }
+        Tile { core, rings: rings_of(opened_up(part, minimum, error).with(.Intersect, core.set())) }
+    })
+    stitched(tiles, false)
 }
 
 priv fn near_side(p: Point, a: Point, b: Point) -> f64 {
@@ -551,6 +549,12 @@ fn Grid.core(g: Grid, i: i64) -> Pane {
     Pane { lo: point(x, y), hi: point(x + g.side, y + g.side) }
 }
 
+fn Grid.all(g: Grid) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in 0..g.nx * g.ny { out.push(k) }
+    out
+}
+
 /// The squares a box comes within `margin` of.
 priv fn Grid.near(g: Grid, b: RunBox, margin: i64) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -591,7 +595,7 @@ struct Square {
 
 /// ZONE_FILLER::buildTiledFill: `outline` with its spokes, without `cuts`, pruned square by square. `late` comes out once more
 /// after that. A square is settled when none of the zones in `higher` come within `margin`.
-fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, margin: i64, minimum: i64, error: i64) -> Vec<Square> {
+fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, margin: i64, minimum: i64, error: i64) -> Vec<Square> needs { std.tasks.Tasks } {
     let reach = 3 * minimum
     let radius = minimum / 2 - 1000
     let count = (g.nx * g.ny).to_u64()
@@ -613,12 +617,12 @@ fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: V
     }
     let whole = boxed(outline)
     let area = boxed(extents)
-    let out: Vec<Square> = []
-    for k in 0..count {
-        let core = g.core(k.to_i64())
+    std.tasks.par_map_dynamic(g.all(), 1, |n: i64| -> Square {
+        let k = n.to_u64()
+        let core = g.core(n)
         let target = if stirred[k] { core.grown(reach) } else { core }
         let copper = whole.within(target.grown(reach))
-        if copper.polys.is_empty() { out.push(Square { settled: !stirred[k] }); continue }
+        if copper.polys.is_empty() { return Square { settled: !stirred[k] } }
         let near: Vec<Vec<kicad_geom.clip.P>> = []
         for i in mine[k] { near.push(clip_ring(cuts[i])) }
         let holes = kicad_geom.clip.PolySet.of_rings(near, .Union, [])
@@ -628,13 +632,12 @@ fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: V
         for i in after[k] { holes.polys.push([clip_ring(late[i])]) }
         let outside = target.grown(4 * reach).set().with(.Subtract, area.within(target))
         holes.append(move outside)
-        out.push(Square { settled: !stirred[k], copper: rings_of(full.with(.Subtract, holes)) })
-    }
-    out
+        Square { settled: !stirred[k], copper: rings_of(full.with(.Subtract, holes)) }
+    })
 }
 
 /// ZONE_FILLER::finishTiledFill, up to the zones of the same net: takes the fills of higher zones out of the squares near them.
-fn finish_squares(g: Grid, squares: Vec<Square>, pours: Vec<Obstacle>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+fn finish_squares(g: Grid, squares: Vec<Square>, pours: Vec<Obstacle>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> needs { std.tasks.Tasks } {
     let reach = 3 * minimum
     let pieces: Vec<kicad_geom.clip.PolySet> = []
     let large: Vec<Option<Boxed>> = []
@@ -656,14 +659,10 @@ fn finish_squares(g: Grid, squares: Vec<Square>, pours: Vec<Obstacle>, strip: Ve
         }
     }
     let beside = boxed(strip)
-    let done: Vec<Vec<Point>> = []
-    for k in 0..squares.len() {
-        if squares[k].copper.is_empty() { continue }
-        if squares[k].settled {
-            for ring in squares[k].copper { done.push(ring.clone()) }
-            continue
-        }
-        let core = g.core(k.to_i64())
+    let tiles = std.tasks.par_map_dynamic(g.all(), 1, |n: i64| -> Tile {
+        let k = n.to_u64()
+        let core = g.core(n)
+        if squares[k].copper.is_empty() || squares[k].settled { return Tile { core, rings: squares[k].copper.clone() } }
         let around = core.grown(reach)
         let copper = kicad_geom.clip.PolySet.of_rings(clip_rings(squares[k].copper), .Union, [])
         let holes = kicad_geom.clip.PolySet.new()
@@ -680,14 +679,9 @@ fn finish_squares(g: Grid, squares: Vec<Square>, pours: Vec<Obstacle>, strip: Ve
             if !apron.polys.is_empty() { apron = apron.with(.Subtract, holes) }
             copper = pruned(copper, apron, minimum, error, false)
         }
-        for ring in rings_of(copper.with(.Intersect, core.set())) { done.push(ring.clone()) }
-    }
-    let out: Vec<Vec<Point>> = []
-    for ring in clipped(done, [], .Union) {
-        let clean = turning(ring)
-        if !clean.is_empty() { out.push(move clean) }
-    }
-    out
+        Tile { core, rings: rings_of(copper.with(.Intersect, core.set())) }
+    })
+    stitched(tiles, true)
 }
 
 test "two tips a neck apart are linked, though the first ends its outline" {
