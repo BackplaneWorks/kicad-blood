@@ -39,7 +39,7 @@ fn ends_beside_the_middle_hold_on_too() {
 }
 
 fn lane(net: &str, points: &[XY], from: &[u64]) -> Run {
-    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![], curve: None }
+    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![], curve: None, holds: false }
 }
 
 #[test]
@@ -89,6 +89,14 @@ fn a_pair_turns_one_after_the_other() {
 }
 
 #[test]
+fn a_way_round_does_not_lead_away_from_the_cursor() {
+    let old = [[0., 0.], [10., 0.]];
+    let to = [5., 0.5];
+    assert!(nearer(&old, &[[0., 0.], [0.4, 0.4], [9.6, 0.4], [10., 0.]], to));
+    assert!(!nearer(&old, &[[0., 0.], [1., -1.], [9., -1.], [10., 0.]], to));
+}
+
+#[test]
 fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     // A quarter circle that comes from the left and ends upwards.
     let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -107,6 +115,12 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     let mut tiny = held.clone();
     (tiny.runs[0].points, tiny.runs[0].from) = (vec![[1., 1.], [1.1, 1.1]], vec![7]);
     assert_eq!(tiny.laid([2., 3.]), [[[2., 3.], [2.1, 3.1]]]);
+    // But not where another track that stays hangs on it.
+    let mut hangs = held.clone();
+    hangs.runs = vec![lane("A", &[[1.2, 1.], [1., 1.]], &[7])];
+    assert_eq!(hangs.laid([1., 3.]), [[[1.2, 3.], [1., 3.]]]);
+    hangs.runs[0].holds = true;
+    assert_eq!(hangs.laid([1., 3.])[0][0], [1.2, 1.]);
 }
 
 #[test]
