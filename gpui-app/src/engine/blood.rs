@@ -21,6 +21,9 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "update_pcb.rs"]
+mod update_pcb;
+pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub use board_edits::length;
 pub use routing::Sizes;
 pub use fill::{Fill, Filled, STALE as FILL_STALE};
@@ -122,6 +125,8 @@ struct Doc {
     rev: u64,
     kind: u32,
     project: String,
+    /// Where the file was opened: the project's own libraries are beside it.
+    folder: PathBuf,
     items: Vec<Raw>,
     ids: Vec<u64>,
     index: HashMap<u64, usize>,
@@ -236,6 +241,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
     doc.refresh()?;
     agents::offer(h, path, stamp);
     Ok(Box::new(doc))
@@ -924,6 +930,15 @@ impl Session for Doc {
             }
         }
     }
+    fn plan_update(&mut self, parts: &sexpr::Sexpr, sheets: update_pcb::Sheets, options: UpdateOptions) -> R<BoardUpdate> {
+        self.plan_board_update(parts, sheets, options)
+    }
+    fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> R<Vec<u64>> {
+        if update.revision != self.rev {
+            return Err("The board changed since this list was made. Look at the new one".into());
+        }
+        self.commit_batch(actor, "Update PCB from schematic", update.batch)
+    }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
     }
@@ -1032,6 +1047,17 @@ impl Session for Doc {
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;
             return self.install_fill(actor, &filled);
+        }
+        if let Edit::UpdateFromSchematic { path } = edit {
+            // The person may be on a sheet inside; a board belongs to the whole schematic.
+            let whole = self.folder.join(format!("{}.kicad_sch", self.project));
+            let (netlist, sheets) = update_pcb::schematic(if whole.is_file() { &whole } else { path })?;
+            let options = UpdateOptions { replace: true, ..Default::default() };
+            let update = self.plan_board_update(&netlist, sheets, options)?;
+            if update.lines.is_empty() {
+                return Err(update_pcb::MATCHES.into());
+            }
+            return self.commit_update(actor, update);
         }
         if let Some(batch) = self.rewrite(edit)? {
             return self.commit_batch(actor, op_label(edit), batch);

@@ -331,15 +331,23 @@ pub(super) fn unnumber(symbol: &mut Sexpr) {
 }
 
 impl Doc {
-    fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
+    /// The file of a part in one of the project's own libraries.
+    fn own_footprint(&self, group: &str, part: &str) -> Option<PathBuf> {
+        crate::editors::project::table(&self.folder, "fp-lib-table")
+            .into_iter()
+            .find(|l| l.0 == group)
+            .map(|l| l.1.join(format!("{part}.kicad_mod")))
+            .filter(|p| p.is_file())
+    }
+    pub(super) fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
         let file = if lib.ends_with(".kicad_mod") {
             Some(PathBuf::from(lib))
         } else {
             library_id(lib).and_then(|(group, part)| {
-                library_file(
+                self.own_footprint(group, part).or_else(|| library_file(
                     "FOOTPRINT",
                     PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")),
-                )
+                ))
             })
         };
         let mut node = if let Some(path) = file {
@@ -437,6 +445,12 @@ impl Doc {
             }
         }
         renew(&mut node);
+        // Libraries may leave these out; on a board each is an item of its own.
+        for child in node.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "zone") || c.key().starts_with("fp_")) {
+            if child.get("uuid").is_none() && !child.arg(0).starts_with("ki_") {
+                child.items_mut().push(fresh());
+            }
+        }
         Ok(node)
     }
 

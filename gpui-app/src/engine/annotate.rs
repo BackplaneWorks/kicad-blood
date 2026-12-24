@@ -78,7 +78,10 @@ fn plan(root: &Path, texts: &serde_json::Map<String, Value>, how: &Numbering) ->
             "reset_existing": how.reset, "start_number": how.start,
         }),
     )
-    .map_err(|e| format!("Cannot annotate: {e}"))?;
+    .map_err(|e| match e.contains("not found") {
+        true => "This version of the engine cannot annotate yet".into(),
+        false => format!("Cannot annotate: {e}"),
+    })?;
     if let Some(why) = reply["error"].as_str().filter(|e| !e.is_empty()) {
         return Err(format!("Cannot annotate: {why}"));
     }
