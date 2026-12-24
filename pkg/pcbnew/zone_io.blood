@@ -260,6 +260,83 @@ priv fn ring_contains_pt(ring: [pcbnew.polygon.Point], q: pcbnew.polygon.Point) 
     odd
 }
 
+/// The sides of an outline by height, to ask for many points.
+priv struct Rows {
+    lo: pcbnew.polygon.Point
+    hi: pcbnew.polygon.Point
+    step: i64
+    /// Where the sides of each row begin in `sides`.
+    starts: Vec<u64>
+    sides: Vec<u64>
+}
+
+priv fn rows(ring: [pcbnew.polygon.Point]) -> Rows {
+    let lo = ring[0]
+    let hi = lo
+    for p in ring {
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+    }
+    let n = ring.len()
+    let count = n / 8 + 1
+    let step = (hi.y - lo.y) / count.to_i64() + 1
+    // First how many sides each row has, then the sides.
+    let starts: Vec<u64> = Vec.filled(count + 1, 0)
+    for i in 0..n {
+        let (from, to) = row_span(ring[i].y, ring[(i + 1) % n].y, lo.y, step)
+        for k in from..to + 1 { starts[k + 1] += 1 }
+    }
+    for k in 0..count { starts[k + 1] += starts[k] }
+    let next = starts.clone()
+    let sides: Vec<u64> = Vec.filled(starts[count], 0)
+    for i in 0..n {
+        let (from, to) = row_span(ring[i].y, ring[(i + 1) % n].y, lo.y, step)
+        for k in from..to + 1 { sides[next[k]] = i; next[k] += 1 }
+    }
+    Rows { lo, hi, step, starts: move starts, sides: move sides }
+}
+
+priv fn row_span(a: i64, b: i64, from: i64, step: i64) -> (u64, u64) {
+    (((std.num.min(a, b) - from) / step).to_u64(), ((std.num.max(a, b) - from) / step).to_u64())
+}
+
+/// `ring_contains_pt` with the rows of that ring.
+priv fn Rows.holds(s: Rows, ring: [pcbnew.polygon.Point], q: pcbnew.polygon.Point) -> bool {
+    if q.x < s.lo.x || q.x > s.hi.x || q.y < s.lo.y || q.y > s.hi.y { return false }
+    let row = ((q.y - s.lo.y) / s.step).to_u64()
+    let odd = false
+    for k in s.starts[row]..s.starts[row + 1] {
+        let a = ring[s.sides[k]]
+        let b = ring[(s.sides[k] + 1) % ring.len()]
+        if (a.y > q.y) != (b.y > q.y) {
+            let t = (q.y - a.y).to_f64() / (b.y - a.y).to_f64()
+            if q.x.to_f64() < a.x.to_f64() + t * (b.x - a.x).to_f64() { odd = !odd }
+        }
+    }
+    odd
+}
+
+test "asking the rows of an outline says the same as going round it" {
+    let seed: i64 = 7
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for _ in 0..300 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let x = seed / 7 % 1000
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        ring.push(pcbnew.polygon.Point { x, y: seed / 7 % 1000 })
+    }
+    let by = rows(ring)
+    let within: u64 = 0
+    for i in 0i64..4000 {
+        let q = pcbnew.polygon.Point { x: i * 37 % 1010 - 5, y: i * 91 % 1013 - 5 }
+        if ring_contains_pt(ring, q) { within += 1 }
+        assert by.holds(ring, q) == ring_contains_pt(ring, q)
+    }
+    assert within > 1000 && within < 3000
+}
+
 /// Fracture positive-area exteriors and negative-area holes into KiCad's
 /// single-contour `filled_polygon` representation with doubled hole bridges.
 pub fn fracture(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Pour> {
@@ -278,6 +355,8 @@ pub fn fracture(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Pour> {
     // Group each hole under its smallest enclosing exterior ring.
     let children: Vec<Vec<u64>> = []
     for _ in 0..exts.len() { children.push([]) }
+    let sides: Vec<Rows> = []
+    if !holes.is_empty() { for ei in exts { sides.push(rows(rings[ei])) } }
     for hi in holes {
         let p = rings[hi][0]
         let ha = -areas[hi]
@@ -286,7 +365,7 @@ pub fn fracture(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Pour> {
         for ei in 0..exts.len() {
             let ea = areas[exts[ei]]
             if ea <= ha || ea >= best_area { continue }
-            if ring_contains_pt(rings[exts[ei]], p) {
+            if sides[ei].holds(rings[exts[ei]], p) {
                 best = ei
                 best_area = ea
             }
