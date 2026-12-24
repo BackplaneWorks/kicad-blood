@@ -200,17 +200,36 @@ priv fn prepare_inner(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx:
             let other = b.zones[it.sub]
             if other.rule_area {
                 if !other.no_pour { continue }
-                clearance = 0
-            } else {
-                // ZONE::HigherPriority breaks ties by descending UUID.
-                if same { continue }
-                if !other.teardrop && (other.priority < z.priority ||
-                    (other.priority == z.priority && it.uuid <= owner.uuid)) { continue }
-                // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
-                // clearance by the project arc error and the 0.5 um margin.
-                clearance += b.setup.max_error + 500
+                // Keepout outlines may contain tessellated arcs whose chords bow inward;
+                // inflate by max_error + 500 nm so zone pours never intrude into arc keepouts.
+                clearance = b.setup.max_error + 500
+                if pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
+                    job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(other), gap: clearance })
+                }
+                continue
             }
-            if pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
+            // ZONE::HigherPriority breaks ties by descending UUID.
+            if same { continue }
+            if !other.teardrop && (other.priority < z.priority ||
+                (other.priority == z.priority && it.uuid <= owner.uuid)) { continue }
+            // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
+            // clearance by the project arc error and the 0.5 um margin.
+            clearance += b.setup.max_error + 500
+            // For equal-priority zones (tie-broken by UUID), prefer the winning zone's actual
+            // filled copper on this layer over its unfilled outline so regions cleared by
+            // obstacles remain available to the lower-UUID zone (matching KiCad zone_filler.cpp).
+            let used_filled = false
+            if other.filled && other.priority == z.priority {
+                let filled_clr = clearance + b.setup.max_error
+                for shape in it.shapes {
+                    if (shape.mask & idx.layer) == 0 { continue }
+                    used_filled = true
+                    if pcbnew.geom.gap(b.geo, z.area, shape.span, filled_clr).d <= filled_clr.to_f64() {
+                        exclude(mut job, b.geo, shape.span, filled_clr, false)
+                    }
+                }
+            }
+            if !used_filled && pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
                 job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(other), gap: clearance })
             }
             continue
@@ -258,20 +277,8 @@ priv fn prepare_inner(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx:
                     let half = pcbnew.geom.norm(center, pcbnew.geom.pt(bb.x1,bb.y1))
                     width = std.num.min(width, std.num.min(pad.size.x,pad.size.y))
                     if width < z.min_thickness { width = 0 }
-                    let angle_rad = ((if pad.shape == .Circle { 45.0 } else { 0.0 }) - it.deg) * 0.017453292519943295
-                    // Add anchors on the pad's copper annular ring (outside drilled hole, inside pad)
-                    // so islands connected through thermal-relief TH pads are kept without jumping gaps.
-                    if width > 0 && it.hr > 0 {
-                        let pad_r = std.num.min(pad.size.x, pad.size.y) / 2
-                        let ring_r = if pad_r > it.hr { (it.hr + pad_r) / 2 } else { it.hr + 50000 }
-                        for k in 0..4 {
-                            let a = angle_rad + k.to_f64() * 1.5707963267948966
-                            job.anchors.push(pcbnew.polygon.point(
-                                center.x + std.f64.round(ring_r.to_f64() * std.f64.cos(a)).to_i64(),
-                                center.y + std.f64.round(ring_r.to_f64() * std.f64.sin(a)).to_i64()
-                            ))
-                        }
-                    }
+                    let spoke_deg = if pad.thermal_angle >= 0.0 { pad.thermal_angle } else if pad.shape == .Circle { 45.0 } else { 0.0 }
+                    let angle_rad = (spoke_deg - it.deg) * 0.017453292519943295
                     // Preserve rotated pad geometry including the roundrect
                     // corner radius. A disk would overcut the short axis.
                     let cut = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }

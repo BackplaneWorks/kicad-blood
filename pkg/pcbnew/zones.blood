@@ -103,10 +103,12 @@ priv fn owner(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>,
         let sb = if areas[b] < 0 { -areas[b] } else { areas[b] }
         sa.cmp(sb)
     }
-    for i in cands {
-        // If we are only looking for a newly connected positive island, and this
-        // ring is already connected (and no smaller ring contained `p`), stop!
-        if check_skip && areas[i] > 0 && skip_connected.contains(i) {
+    for ci in 0..cands.len() {
+        let i = cands[ci]
+        // Only safe to skip in_ring when `i` is the outermost (last) candidate and
+        // already connected; skipping an inner candidate without testing in_ring
+        // would falsely hide an enclosing outer ring that actually contains `p`.
+        if check_skip && ci + 1 == cands.len() && areas[i] > 0 && skip_connected.contains(i) {
             return i
         }
         if in_ring(paths[i], p) { return i }
@@ -157,6 +159,35 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     for p in z.anchors {
         let id = owner(paths, tree, areas, p, 0, connected, true)
         if id < paths.len() && areas[id] > 0 { let _ = connected.insert(id) }
+    }
+    // Thermal-relief TH pads have their center inside the drilled hole; check their
+    // spoke/annular-ring points so an island bridging 2+ thermal pads is kept, while
+    // an orphaned island touching only a single thermal pad (and no other copper) is pruned
+    // (matching KiCad's IsOrphaned() / RemoveIsolatedIslands).
+    if !z.thermals.is_empty() {
+        let first_thermal: Vec<i64> = []
+        for _ in 0..paths.len() { first_thermal.push(-1) }
+        for tidx in 0..z.thermals.len() {
+            let t = z.thermals[tidx]
+            if t.width <= 0 || t.hole.is_empty() { continue }
+            let ring_r = t.radius / 2
+            for k in 0..4 {
+                let a = t.angle_rad + k.to_f64() * 1.5707963267948966
+                let probe = point(
+                    t.center.x + std.f64.round(ring_r.to_f64() * std.f64.cos(a)).to_i64(),
+                    t.center.y + std.f64.round(ring_r.to_f64() * std.f64.sin(a)).to_i64()
+                )
+                let id = owner(paths, tree, areas, probe, 0, connected, true)
+                if id < paths.len() && areas[id] > 0 && !connected.contains(id) {
+                    let prev = first_thermal[id]
+                    if prev < 0 {
+                        first_thermal[id] = tidx.to_i64()
+                    } else if prev != tidx.to_i64() {
+                        let _ = connected.insert(id)
+                    }
+                }
+            }
+        }
     }
     let keep: Vec<Vec<Point>> = []
     for i in 0..paths.len() {
@@ -409,40 +440,102 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
         let inflated = offset_with(core, radius, s, .Round, true)
         copper = boolean(pre_deflate, inflated, .Intersection)
     }
-    // Emit only thermal spokes whose outer end actually meets filled zone copper,
+    // Emit only thermal spokes whose outer end actually meets filled zone copper
+    // (or bridges to another same-net thermal pad's spoke, matching KiCad zone_filler.cpp),
     // clipped against zone extents, board perimeter, drilled holes and all non-thermal obstacles.
     if !active_thermals.is_empty() && !copper.is_empty() {
         let (tree, areas) = build_ring_index(copper)
         let spokes: Vec<Vec<Point>> = []
         let hole_cuts: Vec<Vec<Point>> = []
+        let cand_tidx: Vec<u64> = []
+        let cand_ring: Vec<Vec<Point>> = []
+        let cand_test: Vec<Point> = []
+        let cand_kept: Vec<bool> = []
+        let cand_entries: Vec<kicad_geom.Entry> = []
         for idx in 0..active_thermals.len() {
             let t = active_thermals[idx]
             let clr = thermal_clearances[idx]
             let reach = t.radius + t.gap
             let bar_r = t.width / 2
             let bar_s = if outside { arc_steps(bar_r, z.max_error) } else { z.half_steps }
-            let probe_extra = std.num.max(bar_r / 2, 10)
-            let any_spoke = false
+            let probe_near: i64 = 5000
+            let probe_mid = std.num.max(std.num.min(bar_r / 2, 50000), 10000)
+            let lat_off = std.num.max(bar_r / 2, 10000)
+            let tip_ext = std.num.max(bar_r, 50000)
             for k in 0..4 {
                 let angle = t.angle_rad + k.to_f64() * 1.5707963267948966
                 let dx = std.f64.cos(angle)
                 let dy = std.f64.sin(angle)
+                let px = -dy
+                let py = dx
                 let exit_d = ray_exit_dist(t.center, dx, dy, clr, reach)
-                let probe = point(
-                    t.center.x + std.f64.round((exit_d + probe_extra).to_f64() * dx).to_i64(),
-                    t.center.y + std.f64.round((exit_d + probe_extra).to_f64() * dy).to_i64()
+                let hits_copper = false
+                for d_off in [probe_near, probe_mid, bar_r] {
+                    if hits_copper { break }
+                    let dist = (exit_d + d_off).to_f64()
+                    let bx = t.center.x.to_f64() + dist * dx
+                    let by = t.center.y.to_f64() + dist * dy
+                    for s_off in [0i64, lat_off, -lat_off] {
+                        let probe = point(
+                            std.f64.round(bx + s_off.to_f64() * px).to_i64(),
+                            std.f64.round(by + s_off.to_f64() * py).to_i64()
+                        )
+                        if point_in_copper(copper, tree, areas, probe) {
+                            hits_copper = true
+                            break
+                        }
+                    }
+                }
+                let tip = point(
+                    t.center.x + std.f64.round((exit_d + tip_ext).to_f64() * dx).to_i64(),
+                    t.center.y + std.f64.round((exit_d + tip_ext).to_f64() * dy).to_i64()
                 )
-                if point_in_copper(copper, tree, areas, probe) {
-                    let tip = point(
-                        t.center.x + std.f64.round((exit_d + bar_r).to_f64() * dx).to_i64(),
-                        t.center.y + std.f64.round((exit_d + bar_r).to_f64() * dy).to_i64()
-                    )
-                    spokes.push(capsule(t.center, tip, bar_r, bar_s))
-                    any_spoke = true
+                let test_pt = point(
+                    t.center.x + std.f64.round((exit_d + probe_mid).to_f64() * dx).to_i64(),
+                    t.center.y + std.f64.round((exit_d + probe_mid).to_f64() * dy).to_i64()
+                )
+                let ring = capsule(t.center, tip, bar_r, bar_s)
+                let ci = cand_ring.len()
+                let p0 = ring[0]
+                let q0 = kicad_geom.Point { x: p0.x, y: p0.y }
+                let rb = kicad_geom.bounds(q0, q0)
+                for v in ring {
+                    let a = kicad_geom.Point { x: v.x, y: v.y }
+                    rb = kicad_geom.merge(rb, kicad_geom.bounds(a, a))
+                }
+                cand_entries.push(kicad_geom.Entry { area: rb, id: ci })
+                cand_tidx.push(idx)
+                cand_ring.push(move ring)
+                cand_test.push(test_pt)
+                cand_kept.push(hits_copper)
+            }
+        }
+        if cand_ring.len() > 1 {
+            let cand_tree = kicad_geom.pack(move cand_entries)
+            for i in 0..cand_ring.len() {
+                if cand_kept[i] { continue }
+                let tp = cand_test[i]
+                let pos = kicad_geom.Point { x: tp.x, y: tp.y }
+                for j in kicad_geom.query(cand_tree, kicad_geom.bounds(pos, pos)) {
+                    if cand_tidx[j] == cand_tidx[i] { continue }
+                    if in_ring(cand_ring[j], tp) && in_ring(cand_ring[i], cand_test[j]) {
+                        cand_kept[i] = true
+                        break
+                    }
                 }
             }
-            if any_spoke && !t.hole.is_empty() {
-                for hr in t.hole { hole_cuts.push(hr.clone()) }
+        }
+        let thermal_has_spoke: Vec<bool> = []
+        for _ in 0..active_thermals.len() { thermal_has_spoke.push(false) }
+        for i in 0..cand_ring.len() {
+            if cand_kept[i] {
+                spokes.push(cand_ring[i].clone())
+                thermal_has_spoke[cand_tidx[i]] = true
+            }
+        }
+        for idx in 0..active_thermals.len() {
+            if thermal_has_spoke[idx] && !active_thermals[idx].hole.is_empty() {
+                for hr in active_thermals[idx].hole { hole_cuts.push(hr.clone()) }
             }
         }
         if !spokes.is_empty() {
