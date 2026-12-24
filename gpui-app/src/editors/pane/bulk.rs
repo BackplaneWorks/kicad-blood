@@ -604,6 +604,7 @@ impl KicadBloodPane {
 }
 
 pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
+    let preview = (form.kind == Kind::Import).then(|| form.import_preview(t, cx)).flatten();
     let click = |action| cx.listener(move |this, _: &MouseDownEvent, _, cx| {
         cx.stop_propagation();
         this.bulk_action(action, cx)
@@ -763,6 +764,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                     .child(title)
                     .child(div().min_w_0().truncate().text_color(t.dim()).child(form.path.file_name().unwrap_or_default().to_string_lossy().into_owned())),
             )
+            .children(preview)
             .child(rows)
             .child(
                 div()

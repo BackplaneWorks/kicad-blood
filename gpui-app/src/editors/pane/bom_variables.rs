@@ -9,9 +9,22 @@ pub(super) struct Variables {
     project: HashMap<String, String>,
     // The manager may already be editing an entirely different variant.
     descriptions: HashMap<String, String>,
+    places: HashMap<String, crate::engine::Place>,
     titles: HashMap<PathBuf, HashMap<String, String>>,
 }
 impl Variables {
+    pub(super) fn set_places(&mut self, tree: &crate::editors::schematic_hierarchy::HierarchyTree) {
+        self.places = tree
+            .nodes
+            .iter()
+            .filter(|n| !n.looped)
+            .filter_map(|n| {
+                let place = super::super::sheet_pages::place(tree, &n.instance_path)?;
+                Some((tree.kicad_instance_path(n), place))
+            })
+            .collect();
+    }
+
     pub(super) fn load(sheets: &[(PathBuf, Sexpr)], project: &Value) -> Self {
         let mut titles = HashMap::new();
         for (file, sheet) in sheets {
@@ -58,6 +71,7 @@ impl Variables {
                     ))
                 })
                 .collect(),
+            places: HashMap::new(),
             titles,
         }
     }
@@ -93,6 +107,18 @@ impl Table {
             return Some(self.of_symbol(index, c).to_owned());
         }
         match name {
+            "#" | "##" | "SHEETNAME" | "SHEETPATH" => {
+                let place = self.variables.places.get(&part.instance)?;
+                Some(
+                    match name {
+                        "#" => &place.page,
+                        "##" => &place.count,
+                        "SHEETNAME" => &place.name,
+                        _ => &place.path,
+                    }
+                    .clone(),
+                )
+            }
             "PROJECTNAME" => Some(self.root.file_stem()?.to_string_lossy().into_owned()),
             "FILENAME" => Some(file.file_name()?.to_string_lossy().into_owned()),
             "FILEPATH" => Some(file.display().to_string()),
@@ -241,5 +267,60 @@ mod tests {
         assert_eq!(table.rows.len(), 1);
         assert!(csv.contains("\"R1,R2\",\"20k\",\"root-R1-B,root-R2-B\""));
         assert_eq!(table.of_part(0, 1), "${Sim.Params}");
+    }
+}
+
+#[test]
+#[ignore = "KICAD_TEST_SHEET points to QPP root"]
+fn qpp_channel_paths() {
+    use crate::editors::{schematic_hierarchy::HierarchyTree, sexpr};
+    use serde_json::json;
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    let sheets: Vec<_> = tree
+        .unique_files()
+        .into_iter()
+        .map(|f| {
+            let sheet = sexpr::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            (f, sheet)
+        })
+        .collect();
+    let copies = |file: &std::path::Path| {
+        tree.find_by_file(file)
+            .into_iter()
+            .map(|n| tree.kicad_instance_path(n))
+            .collect()
+    };
+    let (symbols, parts) =
+        super::collect_project(&sheets, copies, "quad_power_profiler", &Value::Null);
+    let mut table = Table::new(
+        root,
+        symbols,
+        parts,
+        &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"}]}),
+    );
+    table.variables.set_places(&tree);
+    let raw = "${#}/${##} ${SHEETNAME} ${SHEETPATH}";
+    let mut shared = None;
+    for channel in 1..=4 {
+        let reference = format!("D{}14", channel + 1);
+        let p = table
+            .parts
+            .iter()
+            .position(|p| p.reference == reference)
+            .unwrap();
+        let symbol = table.parts[p].symbols[0];
+        assert_eq!(*shared.get_or_insert(symbol), symbol);
+        table.changed.insert((symbol, 1), raw.into());
+        assert_eq!(
+            table.resolved(p, 1),
+            format!("{}/12 Channel {channel} /Channel {channel}/", channel + 1)
+        );
+        assert_eq!(table.of_part(p, 1), raw);
+    }
+    table.arrange();
+    let csv = table.csv();
+    for channel in 1..=4 {
+        assert!(csv.contains(&format!("Channel {channel} /Channel {channel}/")));
     }
 }

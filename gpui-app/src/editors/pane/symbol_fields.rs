@@ -67,6 +67,8 @@ struct Symbol {
 /// One part with a reference of its own. Its units are symbols that share all their fields.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
+    // Same source unit as of_part, with its specific copy of a repeated sheet.
+    instance: String,
     inherited: variants::Inherited,
     reference: String,
     unit_refs: Vec<(String, variants::Inherited)>,
@@ -253,7 +255,7 @@ fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
 }
 
 fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>, variants::Inherited)>>::new());
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>, variants::Inherited, String)>>::new());
     let paths = variants::sheet_flags(sheets, &copies, project, variant);
     for (file, sheet) in sheets {
         let copies = copies(file);
@@ -276,7 +278,7 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
                 let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i, full, paths.get(here).copied().unwrap_or_default()));
+                parts.entry(key).or_default().push((unit, i, full, paths.get(here).copied().unwrap_or_default(), here.clone()));
             }
         }
     }
@@ -289,7 +291,7 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
         // A package can have units on different sheets. Only a mark
         // inherited by every placed unit is forced for the whole package.
         let inherited = units.iter().map(|u| u.3).reduce(variants::Inherited::common).unwrap_or_default();
-        Part { inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        Part { instance: std::mem::take(&mut units[0].4), inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -774,6 +776,7 @@ impl KicadBloodPane {
         table.variants = variants;
         table.variant = variant.into();
         table.variables = variables::Variables::load(&sheets, &settings);
+        table.variables.set_places(tree);
         table.arrange();
         table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
