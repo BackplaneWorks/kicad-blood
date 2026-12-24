@@ -1,0 +1,488 @@
+namespace eeschema.sim
+
+// AssignSimulationModel and SetSimulationSetup, under the names of KiCad's sim.proto. As with the
+// workflow commands nothing is written here: an answer holds the new text of each file it changes.
+
+@derive(std.Json) pub struct ParamAsk { pub name: str, pub value: str = "" }
+@derive(std.Json) pub struct BuiltinAsk { pub device: str = "", pub type: str = "", pub params: Vec<ParamAsk> = [] }
+@derive(std.Json) pub struct LibraryAsk { pub library: str = "", pub name: str = "", pub params: Vec<ParamAsk> = [] }
+@derive(std.Json) pub struct RawAsk { pub primitive: str = "", pub model: str = "", pub library: str = "" }
+@derive(std.Json) pub struct PinAsk { pub pin_number: str = "", pub model_node: str = "" }
+
+@derive(std.Json)
+pub struct AssignRequest {
+    pub path: str = "", pub texts: Vec<SheetText> = [], pub vars: Vec<Variable> = [], pub share: str = "",
+    pub references: Vec<str> = [],
+    /// One of these four.
+    pub builtin: Option<BuiltinAsk> = .None, pub library: Option<LibraryAsk> = .None, pub raw: Option<RawAsk> = .None, pub clear: bool = false,
+    pub pins: Vec<PinAsk> = [], pub exclude_from_sim: Option<bool> = .None, pub partial: bool = false,
+}
+
+@derive(std.Json)
+pub struct AssignResult {
+    pub reference: str, pub changed: bool = false, pub model: Option<SymbolModel> = .None, pub error_kind: str = "ME_NONE", pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct AssignReply {
+    pub results: Vec<AssignResult> = [], pub changed: u64 = 0, pub failed: u64 = 0,
+    pub files: Vec<eeschema.workflow.FileText> = [], pub refused: str = "",
+}
+
+/// Why a model can't be given: KiCad's kind of error, and its words.
+struct Fault { kind: str, text: str }
+
+fn fault(kind: str, text: str) -> Fault { Fault { kind: kind.clone(), text: text.clone() } }
+
+fn Shelf.set_asked(s: Shelf, mut m: Model, params: Vec<ParamAsk>) fails { Fault } {
+    for p in params {
+        let .Some(i) = s.find(m, p.name) else { fail fault("ME_BAD_PARAMS", "the model has no parameter '${p.name}'") }
+        s.set(mut m, i, p.value, .Si)
+    }
+}
+
+/// The request's pins onto the model's nodes. Without any the order of the pins counts.
+fn map_pins(mut m: Model, own: Vec<str>, asked: Vec<PinAsk>) fails { Fault } {
+    if asked.is_empty() { return }
+    for i in 0..m.pins.len() { m.pins[i].number = "" }
+    for a in asked {
+        if !own.contains(a.pin_number) { fail fault("ME_PIN_MISMATCH", "the symbol has no pin '${a.pin_number}'") }
+        if a.model_node.is_empty() { continue }
+        let at = NO
+        for i in 0..m.pins.len() { if at == NO && no_case(m.pins[i].name, a.model_node) { at = i } }
+        if at == NO && whole_end(a.model_node, 0) == a.model_node.len() {
+            let n = small(a.model_node) ?? 0
+            if n >= 1 && n <= m.pins.len().to_i64() { at = n.to_u64() - 1 }
+        }
+        if at == NO {
+            let names: Vec<str> = []
+            for p in m.pins { names.push(p.name.clone()) }
+            fail fault("ME_PIN_MISMATCH", "the model has no node '${a.model_node}' (its nodes: ${std.text.join(names, ", ")})")
+        }
+        m.pins[at].number = a.pin_number.clone()
+    }
+}
+
+/// A library's path as KiCad's dialog keeps it: from the project's folder when it is inside.
+fn Shelf.kept_path(s: Shelf, library: str) -> str {
+    let p = tidy(slashed(library))
+    let root = "${s.folder}/"
+    if is_abs(p) && p.starts_with(root) && p.len() > root.len() { p[root.len()..p.len()].clone() } else { library.clone() }
+}
+
+/// The simulation fields a model is written as, in the order KiCad's serializer writes them.
+/// The value goes with them when the model keeps its first parameter there.
+fn Shelf.fields_text(s: Shelf, m: Model) -> Vec<(str, str)> {
+    let t = s.types[m.ty]
+    let out: Vec<(str, str)> = []
+    for f in [("Sim.Device", t.device.clone()), ("Sim.Type", t.subtype.clone()), ("Sim.Pins", s.pins_text(m)), ("Sim.Params", s.params_text(m))] {
+        if !f.1.is_empty() { out.push(f.clone()) }
+    }
+    if m.stored { out.push(("Value", if m.values[0].is_empty() { t.device.clone() } else { m.values[0].clone() })) }
+    out
+}
+
+/// The fields a request gives a symbol with the pins `own`.
+fn Shelf.asked_fields(mut s: Shelf, q: AssignRequest, own: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { Fault } {
+    if q.builtin is .Some(b) {
+        let ty: u64 = 0
+        for i in 1..s.types.len() { if ty == 0 && no_case(s.types[i].device, b.device) && no_case(s.types[i].subtype, b.type) { ty = i } }
+        if ty == 0 || s.types[ty].name == "RAWSPICE" { fail fault("ME_BAD_PARAMS", "no built-in device '${b.device}' of type '${b.type}'") }
+        let m = s.of_type(ty)
+        s.create_pins(mut m, own)
+        if m.pins.len() > own.len() { fail fault("ME_PIN_MISMATCH", "the device has ${m.pins.len()} nodes, the symbol ${own.len()} pins") }
+        s.set_asked(mut m, b.params)?
+        map_pins(mut m, own, q.pins)?
+        m.stored = has_primary(s, m)
+        return s.fields_text(m)
+    }
+    if q.library is .Some(l) {
+        let file = s.resolve(l.library)
+        if l.library.is_empty() || !is_file(file) { fail fault("ME_LIBRARY_NOT_FOUND", "library file '${l.library}' not found") }
+        s.notes = []
+        let at = s.library(file) catch { Trouble.Because { text } => { fail fault("ME_OTHER", text) } }
+        if s.libraries[at].ibis { fail fault("ME_OTHER", "IBIS models can't be simulated yet ('$file')") }
+        let base = s.libraries[at].find(l.name)
+        if base == NO {
+            let names = s.libraries[at].names.clone()
+            let more = if names.len() > 20 { ", ..." } else { "" }
+            names.truncate(20)
+            let text = "no model '${l.name}' in '${l.library}' (it has: ${std.text.join(names, ", ")}$more)"
+            for i in 0..s.notes.len() { text.push(if i == 0 { "; " } else { "\n" }); text.push(s.notes[i].text) }
+            fail fault("ME_MODEL_NOT_IN_LIBRARY", text)
+        }
+        let m = s.from_base(base, [], own)
+        if m.pins.len() > own.len() {
+            fail fault("ME_PIN_MISMATCH", "model '${l.name}' has ${m.pins.len()} nodes, the symbol ${own.len()} pins")
+        }
+        s.set_asked(mut m, l.params)?
+        map_pins(mut m, own, q.pins)?
+        m.stored = false
+        let out: Vec<(str, str)> = [("Sim.Library", s.kept_path(l.library)), ("Sim.Name", l.name.clone())]
+        for f in s.fields_text(m) { out.push(f.clone()) }
+        return out
+    }
+    if q.raw is .Some(r) {
+        if r.primitive.is_empty() { fail fault("ME_BAD_PARAMS", "a raw SPICE model needs its primitive (the item letter)") }
+        let m = s.blank(s.type_at("RAWSPICE"), .Raw)
+        let given: Vec<(str, str)> = [("type", r.primitive.clone()), ("model", r.model.clone()), ("lib", r.library.clone())]
+        for p in given {
+            if s.find(m, p.0) is .Some(i) { s.set(mut m, i, p.1, .Si) }
+        }
+        map_pins(mut m, own, q.pins)?
+        return s.fields_text(m)
+    }
+    []
+}
+
+fn is_sim_field(name: str) -> bool { name.starts_with("Sim.") || name.starts_with("Spice_") }
+
+/// Whether the symbol's fields already say the same.
+fn same_fields(y: eeschema.erc.SymbolInfo, fields: Vec<(str, str)>) -> bool {
+    let have: u64 = 0
+    for f in y.fields {
+        if f.name == "Value" {
+            let want = field(fields, "Value")
+            if !want.is_empty() && want != f.text { return false }
+        }
+        if !is_sim_field(f.name) { continue }
+        have += 1
+        if !fields.any({ x => x.0 == f.name && x.1 == f.text }) { return false }
+    }
+    let want: u64 = 0
+    for f in fields { if f.0 != "Value" { want += 1 } }
+    have == want
+}
+
+/// A new hidden field on the symbol, in the form this file's other fields have.
+fn hidden_field(t: kicad_sexpr.Tree, name: str, text: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(text),
+        kicad_sexpr.atoms("at", [t.value("at", 0), t.value("at", 1), "0"])]
+    let flags = false
+    let outside = false
+    let word = false
+    for x in t.items() {
+        if x.head() != "property" { continue }
+        flags = flags || x.find("show_name").is_some()
+        outside = outside || x.find("hide").is_some()
+        if x.find("effects") is .Some(e) { for y in e.items() { if y.raw() == "hide" { word = true } } }
+    }
+    outside = outside || flags
+    if outside { out.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    if flags { out.push(kicad_sexpr.atoms("show_name", ["no"])); out.push(kicad_sexpr.atoms("do_not_autoplace", ["no"])) }
+    let effects: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])]
+    if !outside { effects.push(if word { kicad_sexpr.atom("hide") } else { kicad_sexpr.atoms("hide", ["yes"]) }) }
+    out.push(.List(move effects))
+    .List(move out)
+}
+
+/// The symbol with these simulation fields and no others.
+fn with_fields(t: kicad_sexpr.Tree, fields: Vec<(str, str)>) -> kicad_sexpr.Tree {
+    let items: Vec<kicad_sexpr.Tree> = []
+    let done: Set<str> = Set.new()
+    let last: u64 = 0
+    for x in t.items() {
+        if x.head() != "property" { items.push(x.clone()); continue }
+        let name = eeschema.symbol_format.property_name(x)
+        if eeschema.symbol_format.mandatory(name) == "Value" { name = "Value" }
+        let want = field(fields, name)
+        if is_sim_field(name) && want.is_empty() { continue }
+        if want.is_empty() || (name != "Value" && !is_sim_field(name)) || !done.insert(name.clone()) { items.push(x.clone()) }
+        else { items.push(if eeschema.symbol_format.property_text(x) == want { x.clone() } else { eeschema.symbol_format.with_text(x, want) }) }
+        last = items.len()
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+        if i + 1 != last { continue }
+        for f in fields { if f.0 != "Value" && !done.contains(f.0) { out.push(hidden_field(t, f.0, f.1)) } }
+    }
+    .List(move out)
+}
+
+struct AssignPlan { result: u64, part: Part, fields: Vec<(str, str)>, write_fields: bool, write_flag: bool }
+
+fn AssignRequest.base(q: AssignRequest) -> Request {
+    Request { path: q.path.clone(), texts: q.texts.clone(), vars: q.vars.clone(), share: q.share.clone() }
+}
+
+/// Writes the plans into the sheets. Answers with the files that changed.
+fn Circuit.write_plans(c: Circuit, q: AssignRequest, plans: Vec<AssignPlan>) -> Vec<eeschema.workflow.FileText> needs { std.sys.Fs } fails { Fault } {
+    let files: Vec<eeschema.workflow.File> = []
+    let known: Map<str, u64> = Map.new()
+    let edited: Map<str, kicad_sexpr.Tree> = Map.new()
+    let places: Vec<(str, u64, u64)> = []
+    for p in plans {
+        if !p.write_fields && !p.write_flag { continue }
+        for u in p.part.units {
+            let y = c.model.symbols[u]
+            let path = c.model.sheets[y.sheet].file.clone()
+            let at = known.lookup(path) ?? NO
+            if at == NO {
+                let .Some(text) = eeschema.workflow.text_of(path, c.texts) else { fail fault("ME_OTHER", "cannot read '$path'") }
+                files.push(eeschema.workflow.read_file(path, text) catch { e => { fail fault("ME_OTHER", eeschema.workflow.why(e)) } })
+                at = files.len() - 1
+                known.insert(path.clone(), at)
+            }
+            let key = "$at ${y.id}"
+            if edited.lookup(key).is_none() {
+                for k in files[at].kids(0) {
+                    if files[at].head(k) != "symbol" || files[at].value(k, "uuid") != y.id { continue }
+                    places.push((key.clone(), at, k))
+                    edited.insert(key.clone(), files[at].tree(k))
+                    break
+                }
+            }
+            let .Some(t) = edited.lookup(key) else { continue }
+            if p.write_fields { t = with_fields(t, p.fields) }
+            if q.exclude_from_sim is .Some(on) {
+                if eeschema.workflow.yes(t, "exclude_from_sim", false) != on {
+                    t = .List(eeschema.workflow.set_child(t.items(), kicad_sexpr.atoms("exclude_from_sim", [if on { "yes" } else { "no" }]),
+                        ["lib_name", "lib_id", "at", "mirror", "unit", "convert", "body_style"]))
+                }
+            }
+            edited.insert(key, t)
+        }
+    }
+    for p in places { if edited.lookup(p.0) is .Some(t) { files[p.1].put(p.2, t) } }
+    let out: Vec<eeschema.workflow.FileText> = []
+    for f in files {
+        let text = f.after()
+        if text != f.text { out.push(eeschema.workflow.FileText { path: f.path.clone(), text }) }
+    }
+    out
+}
+
+pub fn assign(q: AssignRequest) -> AssignReply needs { std.sys.Fs } {
+    let out = AssignReply {}
+    if q.references.is_empty() { out.refused = "no references given"; return out }
+    let has_model = q.builtin.is_some() || q.library.is_some() || q.raw.is_some() || q.clear
+    if !has_model && q.exclude_from_sim.is_none() {
+        out.refused = "nothing to do: give a model (builtin, library, raw or clear) or exclude_from_sim"
+        return out
+    }
+    let c = opened(q.base()) catch { eeschema.erc.BadSheet { .. } => { out.refused = "the schematic '${q.path}' cannot be read"; return out } }
+    let parts = c.parts()
+    let plans: Vec<AssignPlan> = []
+    for reference in q.references {
+        out.results.push(AssignResult { reference: reference.clone() })
+        let at = out.results.len() - 1
+        let found: Option<Part> = .None
+        for p in parts { if p.reference == reference { found = .Some(p.clone()) } }
+        let .Some(part) = found else {
+            out.results[at].error_kind = "ME_OTHER"
+            out.results[at].error = "the schematic has no symbol $reference"
+            out.failed += 1
+            continue
+        }
+        let plan = AssignPlan { result: at, part: part.clone(), fields: [], write_fields: false, write_flag: false }
+        if q.exclude_from_sim is .Some(on) { for u in part.units { if c.model.symbols[u].no_sim != on { plan.write_flag = true } } }
+        if has_model {
+            let y = c.model.symbols[part.own]
+            let shelf = c.spare_shelf()
+            let made = try shelf.asked_fields(q, sorted_pins(y))
+            match made {
+                .Ok(fields) => { plan.write_fields = !same_fields(y, fields); plan.fields = fields }
+                .Err(e) => {
+                    out.results[at].error_kind = e.kind.clone()
+                    out.results[at].error = one_line(e.text)
+                    out.failed += 1
+                    continue
+                }
+            }
+        }
+        plans.push(plan)
+    }
+    let write = !plans.is_empty() && (out.failed == 0 || q.partial)
+    if write {
+        out.files = c.write_plans(q, plans) catch { Fault { text, .. } => { out.refused = text; return out } }
+        for p in plans { if p.write_fields || p.write_flag { out.changed += 1 } }
+    }
+    // Each part as it now simulates.
+    let again = q.base()
+    for f in out.files {
+        again.texts = again.texts.filter { t => tidy(slashed(t.path)) != f.path }
+        again.texts.push(SheetText { path: f.path.clone(), text: f.text.clone() })
+    }
+    let now = opened(again) catch { eeschema.erc.BadSheet { .. } => { return out } }
+    let shelf = now.spare_shelf()
+    let after = now.parts()
+    for p in plans {
+        out.results[p.result].changed = write && (p.write_fields || p.write_flag)
+        for a in after { if a.reference == p.part.reference { out.results[p.result].model = .Some(now.describe(mut shelf, a, false, false)) } }
+    }
+    out
+}
+
+// ---- The saved set-up ----
+
+@derive(std.Json)
+pub struct SetupRequest {
+    pub path: str = "", pub texts: Vec<SheetText> = [], pub vars: Vec<Variable> = [], pub share: str = "",
+    pub command: str = "", pub options: Option<RunOptions> = .None, pub signals: Vec<str> = [], pub measurements: Vec<Measurement> = [],
+    pub tab: Option<i64> = .None, pub remove: bool = false, pub compatibility: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SetupReply {
+    pub setup: Setup = Setup {}, pub tab: i64 = 0, pub changed: bool = false, pub files: Vec<eeschema.workflow.FileText> = [], pub refused: str = "",
+}
+
+fn word_js(s: str) -> eeschema.workflow.Js { eeschema.workflow.word(s) }
+
+fn number_js(n: i64) -> eeschema.workflow.Js { .Raw("$n") }
+
+/// The members in the alphabet's order, as KiCad's JSON has them.
+fn sorted_js(j: eeschema.workflow.Js) -> eeschema.workflow.Js {
+    match j {
+        .Raw(_) => j.clone(),
+        .Arr(items) => .Arr(items.map { x => sorted_js(x) }),
+        .Obj(items) => {
+            let out = items.map { x => (x.0.clone(), sorted_js(x.1)) }
+            out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            .Obj(move out)
+        }
+    }
+}
+
+fn list_js(j: eeschema.workflow.Js, key: str) -> Option<Vec<eeschema.workflow.Js>> {
+    if j.get(key) is .Some(l) { if l is .Arr(items) { return .Some(items.clone()) } }
+    .None
+}
+
+fn strings_js(items: Vec<eeschema.workflow.Js>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items { if x.string() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// A tab's lines: the analysis, then KiCad's own words for the options.
+fn option_lines(command: str, o: Chosen) -> Vec<str> {
+    let out: Vec<str> = [command.clone()]
+    if o.adjust_include_paths { out.push(".kicad adjustpaths") }
+    if o.save_all_voltages { out.push(".save all") }
+    if o.save_all_currents { out.push(".probe alli") }
+    if o.save_all_dissipations { out.push(".probe allp") }
+    if !o.save_all_events { out.push(".kicad esavenone") }
+    out
+}
+
+/// KiCad's number for a trace: what it shows, and the axis below it.
+fn trace_type(signal: str, analysis: str) -> i64 {
+    let up = eeschema.erc.upper(signal)
+    let kind: i64 = if up.starts_with("I") && up.contains("(") { 2 } else if up.starts_with("P(") { 16 } else { 1 }
+    match analysis {
+        "TRAN" => kind + 256, "DC" => kind + 2048, "AC" => 520, "NOISE" => kind + 512, "SP" => kind + 512, "FFT" => kind + 512, _ => kind
+    }
+}
+
+fn SetupRequest.tab_js(q: SetupRequest, old: eeschema.workflow.Js, command: str) -> eeschema.workflow.Js {
+    let analysis = analysis_name(command)
+    let lines: Vec<eeschema.workflow.Js> = []
+    for l in option_lines(command, choose(q.options ?? RunOptions {})) { lines.push(word_js(l)) }
+    let tab = old.set("analysis", word_js(analysis)).set("commands", .Arr(move lines))
+    if !q.signals.is_empty() || old.get("traces").is_none() {
+        // A trace that stays keeps what the person set on it.
+        let have = list_js(old, "traces") ?? []
+        let traces: Vec<eeschema.workflow.Js> = []
+        for s in q.signals {
+            let one: eeschema.workflow.Js = .Obj([("signal", word_js(s)), ("trace_type", number_js(trace_type(s, analysis)))])
+            for h in have { if h.get("signal") is .Some(x) { if (x.string() ?? "") == s { one = h.clone() } } }
+            traces.push(one)
+        }
+        tab = tab.set("traces", .Arr(move traces))
+    }
+    if !q.measurements.is_empty() || old.get("measurements").is_none() {
+        let list: Vec<eeschema.workflow.Js> = []
+        for m in q.measurements { list.push(.Obj([("expr", word_js(m.expr)), ("format", word_js(m.format))])) }
+        tab = tab.set("measurements", .Arr(move list))
+    }
+    tab
+}
+
+fn no_setup(why: str) -> SetupReply { SetupReply { refused: why.clone() } }
+
+pub fn set_setup(q: SetupRequest) -> SetupReply needs { std.sys.Fs } {
+    let command = q.command.trim().clone()
+    let base = Request { path: q.path.clone(), texts: q.texts.clone(), vars: q.vars.clone(), share: q.share.clone() }
+    let c = opened(base) catch { eeschema.erc.BadSheet { .. } => { return no_setup("the schematic '${q.path}' cannot be read") } }
+    if !q.remove && command.is_empty() && q.compatibility.is_none() { return no_setup("no command given") }
+    if !command.is_empty() && !is_run(command) {
+        return no_setup("'${q.command}' is not an analysis command (.op, .tran, .ac, .dc, .noise, .pz, .tf, .sp, fft)")
+    }
+    let project = "${c.shelf.folder}/${c.stem}.kicad_pro"
+    let pro = eeschema.workflow.text_of(project, c.texts) ?? "{}"
+    let .Some(settings) = eeschema.workflow.parsed(pro) else { return no_setup("'$project' is not valid JSON") }
+    let mode = c.settings.mode
+    if q.compatibility is .Some(name) {
+        mode = NO
+        for i in 0..MODES.len() { if MODES[i] == name { mode = i } }
+        if mode == NO { return no_setup("unknown compatibility '$name' (user, ngspice, pspice, ltspice, ltpspice, hspice)") }
+    }
+    let file = c.workbook_path()
+    let none: Vec<eeschema.workflow.Js> = []
+    let js: eeschema.workflow.Js = .Obj([("custom_cursors", number_js(2)), ("tabs", .Arr(none.clone())), ("user_defined_signals", .Arr(none.clone())), ("version", number_js(8))])
+    if eeschema.workflow.text_of(file, c.texts) is .Some(text) {
+        if eeschema.workflow.parsed(text) is .Some(own) { if own is .Obj(_) { js = sorted_js(own) } }
+    }
+    if list_js(js, "tabs").is_none() { js = js.set("tabs", .Arr(none)) }
+    let before = js.text()
+    let tabs = list_js(js, "tabs") ?? []
+    let count = tabs.len().to_i64()
+    let index: i64 = -1
+    if q.remove {
+        let at = q.tab ?? -1
+        if at < 0 || at >= count { return no_setup("remove needs an existing tab") }
+        index = at
+        let left: Vec<eeschema.workflow.Js> = []
+        for i in 0..tabs.len() { if i != at.to_u64() { left.push(tabs[i].clone()) } }
+        tabs = left
+    } else if !command.is_empty() {
+        if q.tab is .Some(at) {
+            if at < 0 || at > count { return no_setup("tab $at is out of range (0..$count)") }
+            index = at
+        } else {
+            for i in 0..tabs.len() {
+                let (own, _) = tab_command(strings_js(list_js(tabs[i], "commands") ?? []))
+                if index < 0 && analysis_name(own) == analysis_name(command) { index = i.to_i64() }
+            }
+            if index < 0 { index = count }
+        }
+        if index == count { tabs.push(.Obj([])) }
+        tabs[index.to_u64()] = q.tab_js(tabs[index.to_u64()], command)
+    }
+    js = js.set("tabs", .Arr(move tabs))
+    let text = js.text()
+    let out = SetupReply { tab: index, changed: text != before || mode != c.settings.mode || c.settings.workbook.is_empty() }
+    let texts = c.texts.clone()
+    if out.changed {
+        out.files.push(eeschema.workflow.FileText { path: file.clone(), text: "$text\n" })
+        let root = "${c.shelf.folder}/"
+        let stored = if file.starts_with(root) { file[root.len()..file.len()].clone() } else { file.clone() }
+        let sch = settings.get("schematic") ?? .Obj([])
+        let ng = (sch.get("ngspice") ?? .Obj([])).set("workbook_filename", word_js(stored)).set("model_mode", number_js(mode.to_i64()))
+        let next = "${settings.set("schematic", sch.set("ngspice", ng)).text()}\n"
+        if next != pro { out.files.push(eeschema.workflow.FileText { path: project, text: next }) }
+        for f in out.files { texts.insert(f.path.clone(), f.text.clone()) }
+    }
+    if out.files.len() > 1 { c.settings = Settings.read(out.files[1].text) }
+    c.texts = texts
+    out.setup = c.setup()
+    out
+}
+
+test "trace kinds" {
+    assert trace_type("V(/out)", "TRAN") == 257 && trace_type("i(R1)", "DC") == 2050 && trace_type("P(R1)", "TRAN") == 272 && trace_type("I(R1)", "AC") == 520
+    let (command, o) = tab_command(option_lines(".op", Chosen { save_all_dissipations: true, save_all_events: false }))
+    assert command == ".op" && o.adjust_include_paths && o.save_all_dissipations && !o.save_all_events
+}
+
+test "fields on a symbol" {
+    let text = "(symbol (lib_id \"D:R\") (at 10 20 90) (property \"Reference\" \"R1\" (at 1 1 0)) (property \"Value\" \"1k\" (at 1 1 0)) (property \"Sim.Name\" \"x\" (at 1 1 0)) (pin \"1\"))"
+    let nodes = (try kicad_sexpr.parse(text)).ok() ?? []
+    let t = with_fields(kicad_sexpr.build(text, nodes, 0), [("Sim.Device", "R"), ("Value", "2k")])
+    let names: Vec<str> = []
+    for x in t.items() { if x.head() == "property" { names.push("${eeschema.symbol_format.property_name(x)}=${eeschema.symbol_format.property_text(x)}") } }
+    assert names == ["Reference=R1", "Value=2k", "Sim.Device=R"]
+    assert t.items()[t.items().len() - 1].head() == "pin"
+}
