@@ -1,0 +1,129 @@
+namespace pcbnew.drc
+
+// Which pieces of freshly poured copper hang on no pad of their net, over all
+// layers: CN_CONNECTIVITY_ALGO::FillIsolatedIslandsMap.
+
+/// New copper of a zone on one layer, one outline per piece.
+pub struct Pouring {
+    pub item: u64
+    pub layer: u64
+    pub pieces: Vec<Vec<pcbnew.geom.P>>
+}
+
+/// A board that carries the new copper, ready to be searched node by node.
+pub struct IslandSearch {
+    pub board: pcbnew.board.Board
+    state: State
+    /// Items and fills of the nets in question.
+    pub nodes: Vec<u64>
+    /// Which piece of which pouring each fill is.
+    from: Map<u64, (u64, u64)>
+    sizes: Vec<u64>
+}
+
+pub fn island_search(b: pcbnew.board.Board, r: pcbnew.rules.Rules, fresh: Vec<Pouring>) -> IslandSearch {
+    let board = b.clone()
+    let nets: Set<u64> = Set.new()
+    let origin: Map<u64, (u64, u64)> = Map.new()
+    let sizes: Vec<u64> = []
+    for f in 0..fresh.len() {
+        let bit = pcbnew.board.bit(fresh[f].layer)
+        let item = fresh[f].item
+        let _ = nets.insert(b.items[item].net)
+        sizes.push(fresh[f].pieces.len())
+        let kept: Vec<pcbnew.board.LayerShape> = []
+        for s in board.items[item].shapes {
+            let mask = s.mask & ~bit
+            if mask != 0 { kept.push(pcbnew.board.LayerShape { mask, span: s.span }) }
+        }
+        for k in 0..fresh[f].pieces.len() {
+            let first = board.geo.pts.len()
+            for p in fresh[f].pieces[k] { board.geo.pts.push(p) }
+            if board.geo.pts.len() < first + 3 { continue }
+            let id = board.geo.seal(first, 0, true, true)
+            origin.insert(id, (f, k))
+            kept.push(pcbnew.board.LayerShape { mask: bit, span: pcbnew.geom.Span { first: id, len: 1 } })
+        }
+        board.items[item].shapes = move kept
+    }
+    let s = State {
+        rules: r.clone(), pour_limits: [], copper: [], pours: [], fills: [], fill_index: Map.new(), fill_tips: [], flash: [], outline: pcbnew.outline.none()
+        all: pcbnew.boxes.pack([]), whole: pcbnew.boxes.pack([]), drills: pcbnew.boxes.pack([]), yards: pcbnew.boxes.pack([])
+        teeth: [], micro: [], paired: [], pair_sets: [], rooted: [], members: [], air_root: [], air_net: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack([]), open_edge: [], edge_problems: [], links: Links { near: [], root: [] }
+    }
+    let nodes: Vec<u64> = []
+    let from: Map<u64, (u64, u64)> = Map.new()
+    let trees: Vec<Vec<pcbnew.boxes.Entry>> = []
+    let pours: Vec<Vec<pcbnew.boxes.Entry>> = []
+    for _ in 0..board.copper {
+        trees.push([])
+        pours.push([])
+    }
+    let n = board.items.len()
+    for i in 0..n {
+        let it = board.items[i]
+        if !nets.contains(it.net) || it.net == 0 || it.kind == .Footprint { continue }
+        if it.kind == .Zone {
+            for part in it.shapes {
+                for k in 0..part.span.len {
+                    let id = s.fills.len()
+                    let one = pcbnew.geom.Span { first: part.span.first + k, len: 1 }
+                    if origin.lookup(one.first) is .Some(place) { from.insert(id, place) }
+                    s.fills.push(Slot { item: i, span: one })
+                    nodes.push(n + id)
+                    for l in 0..board.copper {
+                        if part.mask & pcbnew.board.bit(pcbnew.board.stack_layer(board, l)) != 0 { pours[l].push(entry(board.geo.prims[one.first].bb, id)) }
+                    }
+                }
+            }
+            continue
+        }
+        if (it.shapes.is_empty() && it.hr == 0) || !conductive(board, i) { continue }
+        nodes.push(i)
+        let m = reach(board, i)
+        for l in 0..board.copper {
+            if m & pcbnew.board.bit(pcbnew.board.stack_layer(board, l)) != 0 { trees[l].push(entry(it.bb, i)) }
+        }
+    }
+    for l in 0..board.copper {
+        s.copper.push(pcbnew.boxes.pack(trees[l].clone()))
+        s.pours.push(pcbnew.boxes.pack(pours[l].clone()))
+    }
+    IslandSearch { board: move board, state: move s, nodes: move nodes, from: move from, sizes: move sizes }
+}
+
+/// What a node touches among those with a higher number.
+pub fn island_contacts(s: IslandSearch, node: u64) -> Vec<u64> {
+    let n = s.board.items.len()
+    if node < n { contacts(s.state, s.board, node) } else { fill_contacts(s.state, s.board, node - n) }
+}
+
+/// The answer per pouring and piece, from the contacts of all nodes in order.
+pub fn islands_of(s: IslandSearch, found: Vec<Vec<u64>>) -> Vec<Vec<bool>> {
+    let n = s.board.items.len()
+    let root: Vec<u64> = []
+    for i in 0..n + s.state.fills.len() { root.push(i) }
+    for k in 0..s.nodes.len() {
+        let a = s.nodes[k]
+        let net = s.board.items[if a < n { a } else { s.state.fills[a - n].item }].net
+        for z in found[k] {
+            if s.board.items[if z < n { z } else { s.state.fills[z - n].item }].net != net { continue }
+            let p = seek(mut root, a)
+            let q = seek(mut root, z)
+            if p < q { root[q] = p } else { root[p] = q }
+        }
+    }
+    let padded: Set<u64> = Set.new()
+    for i in s.nodes { if i < n && s.board.items[i].kind == .Pad { let _ = padded.insert(seek(mut root, i)) } }
+    let out: Vec<Vec<bool>> = []
+    for size in s.sizes {
+        let row: Vec<bool> = []
+        for _ in 0..size { row.push(true) }
+        out.push(move row)
+    }
+    for f in 0..s.state.fills.len() {
+        let .Some(place) = s.from.lookup(f) else { continue }
+        out[place.0][place.1] = !padded.contains(seek(mut root, n + f))
+    }
+    out
+}
