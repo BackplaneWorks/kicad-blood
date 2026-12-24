@@ -3002,8 +3002,9 @@ priv fn slide_route(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
     b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb, d)
 }
 
-/// Move a track, arc or via in a prepared DRC model. A possible component
-/// split or merge requires full preparation. None leaves the model unchanged.
+/// Move a track, arc or via in a prepared DRC model. A single track
+/// contact may split or merge small components. None leaves the model
+/// unchanged and tells the caller to prepare the edited board in full.
 pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) -> Option<Change> {
     let change = refit_route(mut s, mut b, i, d) ?? return .None
     if !s.width_index.is_empty() {
@@ -3061,9 +3062,41 @@ priv fn bypass_contact(s: State, n: u64, i: u64, j: u64) -> bool {
     false
 }
 
-// A single redundant track contact changes neither roots nor conditional
-// flashes. Mixed copper can propagate nets independently of pour contacts.
-priv fn redundant_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>) -> bool {
+// Collect one side of a contact without crossing it. Leave components
+// touching a pour to full preparation: a split can strand its islands.
+priv fn route_side(s: State, n: u64, start: u64, other: u64) -> Option<Vec<u64>> {
+    let side: Vec<u64> = [start]
+    let at: u64 = 0
+    while at < side.len() {
+        for k in s.links.near[side[at]] {
+            if at == 0 && k == other { continue }
+            if k >= n || k == other { return .None }
+            if !side.contains(k) {
+                if side.len() >= 64 { return .None }
+                side.push(k)
+            }
+        }
+        at += 1
+    }
+    .Some(move side)
+}
+
+// The full union pass chooses the smallest item ID and flattens the tree.
+priv fn route_root(mut s: State, b: pcbnew.board.Board, side: [u64]) {
+    let root = side[0]
+    let pad = false
+    for k in side {
+        root = std.num.min(root,k)
+        if b.items[k].kind == .Pad { pad = true }
+        s.rooted[k] = false
+    }
+    for k in side { s.links.root[k] = root }
+    s.rooted[root] = pad
+}
+
+// Update a single track contact. Mixed copper can propagate net
+// assignments independently of pour contacts, so it requires a rebuild.
+priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>) -> bool {
     if s.mixed_copper || !s.turned.is_empty() || b.items[i].kind != .Track || b.items[i].net == 0 { return false }
     let j = NONE
     let lost = now.len() < s.links.near[i].len()
@@ -3079,10 +3112,26 @@ priv fn redundant_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<
             j = k
         }
     }
-    if j >= b.items.len() || b.items[j].kind != .Track || b.items[j].net != b.items[i].net ||
-        j >= s.links.root.len() || i >= s.links.root.len() || s.links.root[i] != s.links.root[j] { return false }
+    if j >= b.items.len() || b.items[j].net != b.items[i].net ||
+        j >= s.links.root.len() || i >= s.links.root.len() { return false }
+    let pad = b.items[j].kind == .Pad
+    if pad {
+        if b.pads[b.items[j].sub].remove_unused { return false }
+    } else if b.items[j].kind != .Track { return false }
+    let same = s.links.root[i] == s.links.root[j]
+    if !same || (lost && !bypass_contact(s,b.items.len(),i,j)) {
+        if s.rooted.len() != s.links.root.len() { return false }
+        let left = route_side(s,b.items.len(),i,j) ?? return false
+        let right = route_side(s,b.items.len(),j,i) ?? return false
+        if lost {
+            route_root(mut s,b,left)
+            route_root(mut s,b,right)
+        } else {
+            for k in right { left.push(k) }
+            route_root(mut s,b,left)
+        }
+    }
     if lost {
-        if !bypass_contact(s,b.items.len(),i,j) { return false }
         let peers = s.links.near[j].clone()
         peers.retain(|k| k != i)
         s.links.near[j] = move peers
@@ -3125,7 +3174,7 @@ priv fn refit_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.g
         if !s.links.near[i].contains(j) { same = false
             break }
     }
-    if !same && !redundant_contact(mut s,b,i,now) {
+    if !same && !refit_contact(mut s,b,i,now) {
         slide_route(mut b, i, pcbnew.geom.pt(-d.x, -d.y))
         return .None
     }
