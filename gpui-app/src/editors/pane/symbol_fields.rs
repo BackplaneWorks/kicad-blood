@@ -793,7 +793,7 @@ impl KicadBloodPane {
         let variant = self.fields.as_ref().unwrap().variant.clone();
         self.reload_fields(&variant)?;
         let s = |n: usize| if n == 1 { "" } else { "s" };
-        self.fields.as_mut().unwrap().note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet. Undo works on each sheet by itself", s(symbols), s(sheets));
+        self.fields.as_mut().unwrap().note = format!("Changed {symbols} symbol{} on {sheets} sheet{}. Not saved yet", s(symbols), s(sheets));
         Ok(())
     }
     fn reload_fields(&mut self, variant: &str) -> Result<(), String> {

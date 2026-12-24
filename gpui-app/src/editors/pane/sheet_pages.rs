@@ -78,7 +78,7 @@ impl KicadBloodPane {
         Ok(())
     }
     /// The tree of the sheets as they are now, saved or not.
-    fn reread_tree(&mut self) -> Result<(), String> {
+    pub(super) fn reread_tree(&mut self) -> Result<(), String> {
         let Some(root) = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()) else { return Ok(()) };
         let mut open = vec![];
         for sheet in self.open_schematics() {

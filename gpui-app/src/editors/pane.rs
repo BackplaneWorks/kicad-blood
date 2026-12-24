@@ -49,6 +49,8 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/history.rs"]
+mod history;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -1651,22 +1653,6 @@ impl KicadBloodPane {
         }
     }
     /// The person's own undo and redo. Agents' work stays.
-    fn history(&mut self, redo: bool) -> Result<(), String> {
-        let sheet = self.sheet()?;
-        // While a track is drawn, undo takes back its last corner.
-        if !redo && sheet.tools.routing() {
-            sheet.tools.step_back();
-            return Ok(());
-        }
-        let done = if redo { sheet.doc.redo() } else { sheet.doc.undo() };
-        done.map_err(|e| match e.ends_with("history entry not found") {
-            true => format!("Nothing to {}", if redo { "redo" } else { "undo" }),
-            false => e,
-        })?;
-        sheet.shared.record(HUMAN_ACTOR_ID, if redo { "redo" } else { "undo" }, vec![]);
-        let mode = self.mode();
-        self.refresh(mode)
-    }
     fn history_agent(&mut self, mode: EditorMode, actor: &str, redo: bool) -> Result<(), String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         if redo { sheet.doc.redo_actor(actor)? } else { sheet.doc.undo_actor(actor)? }
@@ -1715,6 +1701,7 @@ impl KicadBloodPane {
             self.follow_sheets();
         }
         let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
+        let sheet_steps = (mode == EditorMode::Schematic).then(|| self.sheet_steps());
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
@@ -1766,7 +1753,7 @@ impl KicadBloodPane {
             let others = mode == EditorMode::Schematic && self.parked_schematics.values_mut().any(|s| s.doc.dirty());
             self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
-        (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet.doc.steps();
+        (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
         let check = &mut self.ui.erc_drc;
         if check_kind(mode) == Some(check.kind) {
             check.outdated = check.checked.is_some_and(|r| sheet.doc.changed_since(r));
