@@ -12,7 +12,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
+use super::tools::{Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
@@ -901,6 +901,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
+        Edit::Plate { .. } => "text_box",
         Edit::SetProperty { .. } => "set_property",
         Edit::SetProperties { .. } => "set_properties",
         Edit::SwapLayers { .. } => "swap_layers",
@@ -1767,6 +1768,8 @@ impl KicadBloodPane {
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
+        sheet.tools.grid = self.ui.status_bar.grid_mm;
+        sheet.tools.follow_layer();
         sheet.view.mil = self.ui.status_bar.use_mils;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
@@ -1847,7 +1850,7 @@ impl KicadBloodPane {
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
-            Mode::Text(_) => ToolKind::PlaceText,
+            Mode::Text(_) | Mode::Plate(..) => ToolKind::PlaceText,
             Mode::Label { .. } => ToolKind::Label,
             Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
             Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
@@ -2268,6 +2271,13 @@ impl KicadBloodPane {
         self.sync();
         cx.notify();
     }
+    /// The sizes in Board Setup for new texts and lines, as they are now.
+    fn board_sizes(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        sheet.tools.dimensions = dimensions::Style::of(sheet.doc.path());
+        sheet.tools.follow_layer();
+        Ok(())
+    }
     fn set_option(&mut self, option: &Opt, value: &str) {
         let result = self.sheet().and_then(|s| option.set(&mut s.tools, value));
         self.say(result);
@@ -2674,7 +2684,21 @@ impl KicadBloodPane {
             Sheet => self.ask_sheet()?,
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
-            Text => self.ask(Ask::Text, ""),
+            Text => {
+                self.board_sizes()?;
+                self.ask(Ask::Text, "");
+            }
+            TextBox | Table | Barcode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Open a board first".into());
+                }
+                self.board_sizes()?;
+                match command {
+                    Table => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Table, String::new())),
+                    TextBox => self.ask(Ask::Option(Opt::Written(Some(Plate::TextBox))), ""),
+                    _ => self.ask(Ask::Option(Opt::Written(Some(Plate::Barcode))), ""),
+                }
+            }
             Place => {
                 self.sheet()?;
                 if self.mode() == EditorMode::Schematic {
@@ -2777,7 +2801,7 @@ impl KicadBloodPane {
             None => None,
         };
         let cursor = sheet.view.cursor.unwrap_or_default();
-        let style = (command == Dimension).then(|| dimensions::Style::of(sheet.doc.path()));
+        let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -2825,7 +2849,11 @@ impl KicadBloodPane {
                 tools.zone.keepout = (command == RuleArea).then(|| tools.zone.keepout.take().unwrap_or_else(Keepout::default));
                 tools.set_mode(Mode::Zone);
             }
-            Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
+            Line => {
+                tools.dimensions = style.unwrap_or_default();
+                tools.follow_layer();
+                tools.set_mode(Mode::Graphic(GraphicKind::Line));
+            }
             Measure => tools.set_mode(Mode::Measure),
             Dimension => {
                 tools.dimensions = style.unwrap_or_default();
@@ -3906,6 +3934,9 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.fill_zones" => Command::FillZones,
         "tool.graphic" => Command::Line,
         "tool.text" => Command::Text,
+        "tool.text_box" => Command::TextBox,
+        "tool.table" => Command::Table,
+        "tool.barcode" => Command::Barcode,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,

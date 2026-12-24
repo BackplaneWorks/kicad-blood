@@ -349,7 +349,27 @@ pub enum Edit {
         spec: ZoneSpec,
     },
     Graphic { layer: String, width: f64, shape: Graphic },
-    Text { layer: String, at: XY, text: String, height: f64 },
+    Text {
+        layer: String,
+        at: XY,
+        text: String,
+        height: f64,
+        /// How thick its lines are; by its height when left out.
+        #[serde(default)]
+        pen: Option<f64>,
+    },
+    /// A new text box, table or barcode between two corners. Boards only.
+    Plate {
+        layer: String,
+        what: Plate,
+        ends: [XY; 2],
+        text: String,
+        height: f64,
+        pen: f64,
+        width: f64,
+        /// Columns and rows of a table.
+        cells: [usize; 2],
+    },
     SetProperty { id: u64, key: String, value: String },
     /// Several at once, in one step of the history: item, setting, value. Boards only.
     SetProperties { changes: Vec<(u64, String, String)> },
@@ -378,6 +398,30 @@ pub enum GraphicKind {
     Poly,
 }
 
+/// What holds text on a board, besides a text by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plate {
+    TextBox,
+    Table,
+    Barcode,
+}
+/// The columns and rows of a table drawn between two points and its far corner, by KiCad's rule:
+/// room for fifteen letters in a column and three lines in a row, on the grid.
+pub fn table_between(a: XY, b: XY, height: f64, grid: f64) -> ([XY; 2], [usize; 2]) {
+    let [x, y, r, d] = normal(a, b);
+    let fit = |whole: f64, one: f64| ((whole / one + 1e-9) as usize).clamp(1, 100);
+    let [across, down] = [fit(r - x, height * 15.), fit(d - y, height * 3.)];
+    let on_grid = |v: f64, least: f64| {
+        let v = v.max(least);
+        if grid > 0. { ((v / grid + 1e-9).round() * grid).max(grid) } else { v }
+    };
+    let cell = [on_grid((r - x) / across as f64, height * 5.), on_grid((d - y) / down as f64, height * 3.)];
+    ([[x, y], [x + cell[0] * across as f64, y + cell[1] * down as f64]], [across, down])
+}
+/// How wide and high a new barcode is, as in KiCad.
+const BARCODE: f64 = 40.;
+
 /// The tool in hand.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mode {
@@ -394,6 +438,8 @@ pub enum Mode {
     ZoneFrom { id: u64, cut: bool },
     Graphic(GraphicKind),
     Text(String),
+    /// With its text, which a table only keeps for the others.
+    Plate(Plate, String),
     Label { text: String, kind: LabelKind },
     Sheet { name: String, file: String },
     /// The pins still to be placed on a sheet, with their shapes.
@@ -548,6 +594,9 @@ pub struct Tools {
     pub layer: String,
     pub graphic_width: f64,
     pub text_height: f64,
+    /// The board's sizes for the layer that `graphic_width` and `text_height` were last set by.
+    sized: Option<[f64; 4]>,
+    pub grid: f64,
     /// What the next dimension starts with.
     pub dimensions: dimensions::Style,
     pub rules: RouteRules,
@@ -593,6 +642,8 @@ impl Default for Tools {
             layer: "F.Cu".into(),
             graphic_width: 0.1,
             text_height: 1.0,
+            sized: None,
+            grid: 0.,
             dimensions: Default::default(),
             rules: RouteRules::default(),
             own_sizes: false,
@@ -679,7 +730,7 @@ pub fn repeated(edit: &Edit) -> Option<Edit> {
         Edit::Junction { at } => Edit::Junction { at: down(at) },
         Edit::NoConnect { at } => Edit::NoConnect { at: down(at) },
         Edit::Label { at, text, kind } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind },
-        Edit::Text { layer, at, text, height } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height },
+        Edit::Text { layer, at, text, height, pen } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height, pen: *pen },
         // This one follows the cursor.
         Edit::PlaceSymbol { .. } => edit.clone(),
         _ => return None,
@@ -750,6 +801,23 @@ impl Tools {
     /// Only choosing items: a press or a marquee, or two points being measured.
     pub fn selecting(&self) -> bool {
         self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. })
+    }
+    /// New lines and texts get the sizes that the board has for their layer, until the person
+    /// chooses others.
+    pub fn follow_layer(&mut self) {
+        let now = self.dimensions.sizes(&self.layer);
+        if self.sized != Some(now) {
+            self.sized = Some(now);
+            (self.graphic_width, self.text_height) = (now[0], now[1]);
+        }
+    }
+    /// How thick text is drawn: as the board says, and in proportion at another height.
+    fn pen(&self) -> f64 {
+        self.sized.filter(|s| s[1] > 0.).map_or(self.text_height * 0.15, |s| s[3] * self.text_height / s[1])
+    }
+    fn plate(&self, what: Plate, text: String, ends: [XY; 2]) -> Edit {
+        let (ends, cells) = if what == Plate::Table { table_between(ends[0], ends[1], self.text_height, self.grid) } else { (ends, [1, 1]) };
+        Edit::Plate { layer: self.layer.clone(), what, ends, text: if what == Plate::Table { String::new() } else { text }, height: self.text_height, pen: self.pen(), width: self.graphic_width, cells }
     }
     pub fn set_mode(&mut self, mode: Mode) {
         self.each = None;
@@ -1313,6 +1381,22 @@ impl Tools {
                 vec![Edit::Sheet { at: corner, size: [(from[0] - at[0]).abs(), (from[1] - at[1]).abs()], name, file, pages: vec![] }]
             }
             Mode::SheetPin { left } => left.into_iter().take(1).map(|(name, shape)| Edit::SheetPin { at, name, shape }).collect(),
+            Mode::Plate(Plate::Barcode, text) => {
+                let half = BARCODE / 2.;
+                vec![self.plate(Plate::Barcode, text, [[at[0] - half, at[1] - half], [at[0] + half, at[1] + half]])]
+            }
+            Mode::Plate(what, text) => {
+                let Phase::Path { points } = &self.phase else {
+                    self.phase = Phase::Path { points: vec![at] };
+                    return vec![];
+                };
+                let from = points[0];
+                if same([from[0], 0.], [at[0], 0.]) || same([0., from[1]], [0., at[1]]) {
+                    return vec![];
+                }
+                self.phase = Phase::Idle;
+                vec![self.plate(what, text, [from, at])]
+            }
             Mode::Graphic(kind) => {
                 let Phase::Path { points } = &self.phase else {
                     self.phase = Phase::Path { points: vec![at] };
@@ -1369,7 +1453,7 @@ impl Tools {
             Mode::Junction => vec![Edit::Junction { at }],
             Mode::NoConnect => vec![Edit::NoConnect { at }],
             Mode::Text(text) => {
-                vec![Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height }]
+                vec![Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height, pen: Some(self.pen()) }]
             }
             Mode::Label { text, kind } => vec![Edit::Label { at, text, kind }],
             Mode::PlaceSymbol(lib_id) => vec![Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None }],
@@ -1605,6 +1689,10 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
+            Phase::Idle if self.seen && matches!(self.mode, Mode::Plate(Plate::Barcode, _)) => {
+                let ([x, y], half) = (self.cursor, BARCODE / 2.);
+                boxed([x - half, y - half, x + half, y + half], color(&self.layer))
+            }
             Phase::Idle | Phase::Pressed { .. } => self.handles(None, 5. * hair),
             Phase::Shape { grip, to, .. } => {
                 let Some((_, was)) = self.shaped() else { return vec![] };
@@ -1699,6 +1787,14 @@ impl Tools {
                         run(&path, width, color(layer))
                     }
                     Mode::Sheet { .. } => boxed(normal(last, self.cursor), color("Sheets")),
+                    Mode::Plate(Plate::Table, _) => {
+                        let ([a, b], [across, down]) = table_between(last, self.cursor, self.text_height, self.grid);
+                        let at = |i: usize, of: usize, k: usize| a[k] + (b[k] - a[k]) * i as f64 / of as f64;
+                        let mut out: Vec<Item> = (0..=across).flat_map(|i| run(&[[at(i, across, 0), a[1]], [at(i, across, 0), b[1]]], hair, color(&self.layer))).collect();
+                        out.extend((0..=down).flat_map(|i| run(&[[a[0], at(i, down, 1)], [b[0], at(i, down, 1)]], hair, color(&self.layer))));
+                        out
+                    }
+                    Mode::Plate(..) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Rect) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Circle) => {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
@@ -2133,5 +2229,26 @@ mod tests {
         assert_eq!((t.mode(), t.selection.len()), (&Mode::Select, 1));
         t.cancel();
         assert!(t.selection.is_empty());
+    }
+    #[test]
+    fn tables_are_cut_as_in_kicad() {
+        // The same clicks in KiCad 10.99, with text of 1.5 mm and a grid of 0.5 mm.
+        let (ends, cells) = table_between([49.52, 37.28], [157.02, 102.78], 1.5, 0.5);
+        assert_eq!(cells, [4, 14]);
+        assert!(same(ends[0], [49.52, 37.28]) && same(ends[1], [157.52, 100.28]));
+        // Never smaller than one cell of five letters by three lines.
+        assert_eq!(table_between([0., 0.], [1., 1.], 1., 0.25), ([[0., 0.], [5., 3.]], [1, 1]));
+    }
+    #[test]
+    fn sizes_follow_the_layer_until_chosen() {
+        let mut t = Tools::default();
+        t.follow_layer();
+        assert_eq!((t.graphic_width, t.text_height, t.pen()), (0.2, 1.5, 0.3));
+        t.text_height = 3.;
+        t.follow_layer();
+        assert_eq!((t.text_height, t.pen()), (3., 0.6));
+        t.layer = "F.SilkS".into();
+        t.follow_layer();
+        assert_eq!((t.graphic_width, t.text_height, t.pen()), (0.1, 1., 0.1));
     }
 }
