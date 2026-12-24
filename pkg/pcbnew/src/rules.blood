@@ -135,6 +135,8 @@ priv struct Node {
 }
 
 pub struct Rules {
+    pub missing_profiles: Vec<(str, str)>
+    pub conflicting_chains: Vec<str>
     pub rules: Vec<Rule>
     pub nets: Vec<NetRule>
     /// Rule numbers and limit numbers per constraint kind, in file order.
@@ -650,6 +652,22 @@ priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, clas
 priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
     let classes = read_classes(root)
     profiles(mut r, b, root, classes)
+    let defined: Map<str, bool> = Map.new()
+    if root.get_view("tuning_profiles") is .Some(settings) {
+        if settings.get_view("tuning_profiles_impedance_geometric") is .Some(all) {
+            for i in 0..all.len() {
+                let .Some(profile) = all.at_view(i) else { continue }
+                if profile.get_view("profile_name") is .Some(name) { defined.insert(name.as_str() ?? "", true) }
+            }
+        }
+    }
+    for c in classes {
+        if c.name != "Default" && !c.profile.is_empty() && !defined.contains(c.profile) {
+            r.missing_profiles.push((c.name.clone(), c.profile.clone()))
+        }
+    }
+    let chain_classes: Map<str, str> = Map.new()
+    let chain_profiles: Map<str, str> = Map.new()
     let base = Class {
         name: "Default", priority: 2147483647
         clearance: .Some(200000), track: .Some(200000), pair_gap: .Some(250000), pair_width: .Some(200000)
@@ -665,6 +683,11 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
     let pats: Vec<(str, str)> = []
     let labels: Map<str, Vec<str>> = Map.new()
     if root.get_view("net_settings") is .Some(ns) {
+        if ns.get_view("net_chain_netclasses") is .Some(q) {
+            if q is .Object { keys, values } {
+                for i in 0..keys.len() { chain_classes.insert(keys[i].clone(), values[i].as_str() ?? "") }
+            }
+        }
         if ns.get_view("netclass_patterns") is .Some(ps) {
             for i in 0..ps.len() {
                 let .Some(p) = ps.at_view(i) else { continue }
@@ -698,6 +721,12 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
             }
             for p in pats {
                 if wild(p.0, net) && !names.contains(p.1) { names.push(p.1.clone()) }
+            }
+        }
+        let chain = b.nets[id].chain
+        if !chain.is_empty() {
+            if chain_classes.get_view(chain) is .Some(name) {
+                if !name.is_empty() && !names.contains(name) { names.push(name.to_owned()) }
             }
         }
         let hit: Vec<u64> = []
@@ -736,6 +765,18 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
             if clearance.is_none() { clearance = c.clearance }
             if track.is_none() { track = c.track }
             if gap.is_none() { gap = c.pair_gap }
+        }
+        if !chain.is_empty() {
+            // The first class specifying a profile wins by priority. An
+            // unassigned member also differs from an assigned member.
+            let profile = classes[fallback].profile.clone()
+            for h in hit {
+                if !classes[h].profile.is_empty() { profile = classes[h].profile.clone()
+                    break }
+            }
+            if chain_profiles.get_view(chain) is .Some(first) {
+                if first != profile && !r.conflicting_chains.contains(chain) { r.conflicting_chains.push(chain.clone()) }
+            } else { chain_profiles.insert(chain.clone(), profile.clone()) }
         }
         for l in loose { member.push(l.clone()) }
         let name = if member.len() == 1 { member[0].clone() } else { "Effective for net: $net" }
@@ -780,7 +821,7 @@ pub fn mate_name(net: str) -> Option<str> {
 /// Builds everything rule lookups need. `project` and `dru` may be empty.
 pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
     let r = Rules {
-        rules: [], nets: [], index: [], notes: [], nodes: [], areas: [], front: [], back: []
+        rules: [], nets: [], index: [], notes: [], missing_profiles: [], conflicting_chains: [], nodes: [], areas: [], front: [], back: []
         bad_courtyard: [], keepouts: [], ties: []
     }
     for _ in 0..40 { r.index.push([]) }
