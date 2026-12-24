@@ -7,7 +7,7 @@ namespace kicad_ipc
 pub const BOARD_OPS_COMMANDS: [(str, str, bool); 3] = [
     ("kiapi.board.commands.GetBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
     ("kiapi.board.commands.RefillZones", "google.protobuf.Empty", true),
-    ("kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.common.commands.CreateItemsResponse", true),
+    ("kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.common.commands.PlaceFromLibraryResponse", true),
 ]
 
 priv fn stackup_layer_type(t: str) -> u64 {
@@ -249,7 +249,8 @@ priv fn resolve_pretty_dir(d: Open, nick: str) -> Option<str> needs { std.sys.Fs
             j = nodes[j].after
         }
         if name == nick && !uri.is_empty() {
-            let resolved = uri.replace("$${KIPRJMOD}", d.dir)
+            let proj_dir = if d.dir.ends_with("/") { d.dir[0..d.dir.len() - 1].clone() } else { d.dir.clone() }
+            let resolved = uri.replace("$${KIPRJMOD}", proj_dir)
             if resolved.ends_with("/") { resolved = resolved[0..resolved.len() - 1].clone() }
             return .Some(resolved)
         }
@@ -257,42 +258,139 @@ priv fn resolve_pretty_dir(d: Open, nick: str) -> Option<str> needs { std.sys.Fs
     .None
 }
 
+priv fn rotate_fp_children_angles(sexpr: str, delta_deg: f64) -> str {
+    if delta_deg == 0.0 { return sexpr.clone() }
+    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
+    if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
+    let spans: Vec<(u64, u64, str)> = []
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = head(sexpr, nodes, j)
+            if h == "pad" || h == "property" || h == "fp_text" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && head(sexpr, nodes, k) == "at" && k + 3 < nodes[k].after {
+                        let explicit = k + 4 < nodes[k].after && !nodes[k + 4].list
+                        let old_ang = if explicit { fp_f64(sexpr, nodes, k, 2) } else { 0.0 }
+                        let new_ang = norm180(old_ang + delta_deg)
+                        if new_ang < 0.0 { new_ang += 360.0 }
+                        if new_ang != old_ang {
+                            let token = kicad_scene.millimetres((new_ang * 1_000_000.0 + 0.5).to_i64())
+                            if explicit { spans.push((nodes[k + 4].start, nodes[k + 4].end, token)) }
+                            else { let at = nodes[k + 3].end; spans.push((at, at, " $token")) }
+                        }
+                        break
+                    }
+                    k = nodes[k].after
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    if spans.is_empty() { return sexpr.clone() }
+    let o = std.bytes.Bytes.with_capacity(sexpr.len() + 64)
+    let cur: u64 = 0
+    for sp in spans {
+        if sp.0 >= cur {
+            o.push_str(sexpr[cur..sp.0])
+            o.push_str(sp.2)
+            cur = sp.1
+        }
+    }
+    if cur < sexpr.len() { o.push_str(sexpr[cur..sexpr.len()]) }
+    o.to_str() ?? sexpr.clone()
+}
+
+priv fn prepare_placed_footprint(mod_text: str, lib_full: str, new_id: str, px: i64, py: i64, ang_deg: f64) -> Option<(str, str)> {
+    let trimmed = mod_text.trim()
+    let nodes = kicad_sexpr.parse(trimmed) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list || head(trimmed, nodes, 0) != "footprint" { return .None }
+
+    let cur_layer = "F.Cu"
+    let o = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
+    o.push_str("(footprint \"")
+    o.push_str(lib_full)
+    o.push_str("\"")
+
+    let ang_scaled = if ang_deg >= 0.0 { (ang_deg * 1_000_000.0 + 0.5).to_i64() } else { (ang_deg * 1_000_000.0 - 0.5).to_i64() }
+    let ang_str = kicad_scene.millimetres(ang_scaled)
+    let j: u64 = if 2 < nodes[0].after && !nodes[2].list { 3 } else { 2 }
+    let has_layer = false
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = head(trimmed, nodes, j)
+            if h == "version" || h == "generator" || h == "generator_version" || h == "at" || h == "uuid" {
+                j = nodes[j].after
+                continue
+            }
+            if h == "layer" && j + 2 < nodes[j].after {
+                cur_layer = atom(trimmed, nodes, j + 2)
+                has_layer = true
+            }
+        }
+        o.push_str("\n  ")
+        o.push_str(trimmed[nodes[j].start..nodes[j].end])
+        j = nodes[j].after
+    }
+    if !has_layer {
+        o.push_str("\n  (layer \"F.Cu\")")
+    }
+    o.push_str("\n  (uuid \"")
+    o.push_str(new_id)
+    o.push_str("\")\n  (at ")
+    o.push_str(kicad_scene.millimetres(px))
+    o.push_str(" ")
+    o.push_str(kicad_scene.millimetres(py))
+    o.push_str(" ")
+    o.push_str(ang_str)
+    o.push_str(")\n)")
+    let placed = o.to_str() ?? return .None
+    if ang_deg != 0.0 {
+        placed = rotate_fp_children_angles(placed, ang_deg)
+    }
+    .Some((move placed, move cur_layer))
+}
+
 /// Place a footprint from a `.pretty` library onto the open board at `(position, orientation, layer)`.
 pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let lb = part(body, 2)
     let nick = text(lb, 1)
     let entry = text(lb, 2)
-    if entry.is_empty() { return refuse(BAD, "lib_id.entry_name is required") }
+    if nick.is_empty() || entry.is_empty() {
+        return refuse(BAD, "lib_id must specify both a library nickname and an entry name")
+    }
+    let layer_id = if has(body, 5) { uint(body, 5) } else { F_CU }
+    if layer_id == 0 { layer_id = F_CU }
+    if layer_id != F_CU && layer_id != B_CU {
+        return refuse(BAD, "layer must be F_Cu or B_Cu")
+    }
+    let want_layer = layer_text(layer_id)
     let .Some(pretty_dir) = resolve_pretty_dir(d, nick) else {
-        return refuse(BAD, "footprint library '$nick' not found in fp-lib-table")
+        return refuse(BAD, "footprint '$nick:$entry' not found")
     }
     let mod_path = "$pretty_dir/$entry.kicad_mod"
     let mod_text = std.sys.Fs.read_text(mod_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return refuse(BAD, "footprint '$entry' not found at $mod_path")
+        std.sys.IoError { .. } | std.Malformed { .. } => return refuse(BAD, "footprint '$nick:$entry' not found at $mod_path")
     }
     let pb = part(body, 3)
     let px = int(pb, 1)
     let py = int(pb, 2)
     let ang_deg: f64 = if has(body, 4) { double(part(body, 4), 1) } else { 0.0 }
-    let layer_id = if has(body, 5) { uint(body, 5) } else { F_CU }
-    let layer_name = layer_text(layer_id)
-    if layer_name.is_empty() { layer_name = "F.Cu" }
     let new_id = fresh_id()
-    let lib_full = if nick.is_empty() { entry.clone() } else { "$nick:$entry" }
+    let lib_full = "$nick:$entry"
 
-    // Inject uuid, at, and lib_id into the loaded footprint S-expr
-    let placed = mod_text.trim().clone()
-    if !placed.starts_with("(footprint ") { return refuse(BAD, "invalid .kicad_mod at $mod_path") }
-    // Ensure top-level (uuid "...") and (at x y deg) exist
-    let ang_str = kicad_scene.millimetres((ang_deg * 1_000_000.0).to_i64())
-    let at_str = "(at ${kicad_scene.millimetres(px)} ${kicad_scene.millimetres(py)} $ang_str)"
-    if placed.ends_with(")") {
-        placed = "${placed[0..placed.len() - 1]}\n  (uuid \"$new_id\")\n  $at_str\n)"
+    let .Some(prep) = prepare_placed_footprint(mod_text, lib_full, new_id, px, py, ang_deg) else {
+        return refuse(BAD, "invalid .kicad_mod at $mod_path")
     }
-    if layer_name == "B.Cu" {
-        placed = placed.replace("\"F.", "\"B.")
+    let placed = prep.0
+    let cur_layer = prep.1
+    if want_layer != cur_layer {
+        // KiCad FOOTPRINT::SetLayerAndFlip calls Flip(pos, FLIP_DIRECTION::LEFT_RIGHT) (direction = 1)
+        if fp_flip_sexpr(placed, 1) is .Some(flipped) {
+            placed = move flipped
+        }
     }
-    let _keep = lib_full
 
     if apply_edits(mut d, c, "PlaceFootprintFromLibrary", [edit(d, new_id.clone(), .Some(placed.clone()))]) is .Some(err) {
         return err
@@ -303,14 +401,12 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply n
     }
 
     let rep = std.bytes.Bytes.new()
-    put_uint(mut rep, 1, 1) // ICS_OK
-    let row = std.bytes.Bytes.new()
-    put_uint(mut row, 1, 1) // ISC_OK
+    let hdr = part(body, 1)
+    if hdr.len() > 0 { put_part(mut rep, 1, hdr) }
     if fp_to_proto(placed, d.id) is .Some(fp_msg) {
-        put_any(mut row, 3, FOOTPRINT_TYPE, fp_msg.view_of())
+        put_any(mut rep, 2, FOOTPRINT_TYPE, fp_msg.view_of())
     }
-    put_message(mut rep, 2, row)
-    good("kiapi.common.commands.CreateItemsResponse", move rep)
+    good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
 }
 
 /// Unified dispatcher for `GetBoardStackup`, `RefillZones`, and `PlaceFootprintFromLibrary`.

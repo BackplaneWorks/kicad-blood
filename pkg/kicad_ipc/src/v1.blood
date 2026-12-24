@@ -80,6 +80,14 @@ priv fn simulation_doc(name: str) -> u64 {
 }
 
 priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    for row in BOARD_OPS_COMMANDS {
+        if row.0 != c.kind { continue }
+        let doc = if c.kind.ends_with("PlaceFootprintFromLibrary") { part(part(body,1),1) } else { part(body,1) }
+        if uint(doc,1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, text(doc,4)) else { return unhandled(c.kind) }
+        if dispatch_board_ops(mut s.docs[index], c, body) is .Some(reply) { return reply }
+        return unhandled(c.kind)
+    }
     for row in OPENEMS_SIM_COMMANDS {
         if row.0 != c.kind { continue }
         let required = simulation_doc(c.kind)
@@ -153,13 +161,18 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
     } else { find_doc(s, uint(spec, 1), text(spec, 4)) }
-    let .Some(i) = at else { return unhandled(c.kind) }
+    let .Some(root) = at else { return unhandled(c.kind) }
+    let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
         "kiapi.common.commands.CloseDocument" => {
-            let _ = s.docs.try_remove(i)
+            // OpenDocument permits one schematic root. Its lazy children
+            // must not become a new implicit root after it closes.
+            if s.docs[i].kind == DOC_SCH && find_doc(s, DOC_SCH, "") == .Some(i) {
+                s.docs.retain { doc => doc.kind != DOC_SCH }
+            } else { let _ = s.docs.try_remove(i) }
             done()
         }
-        "kiapi.common.commands.SaveDocument" => save_document(mut s.docs[i]),
+        "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec),
         "kiapi.common.commands.SaveCopyOfDocument" => save_copy(s.docs[i], body),
         "kiapi.common.commands.RevertDocument" => revert(mut s, i),
         "kiapi.common.commands.SaveDocumentToString" => {
@@ -239,9 +252,9 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 25] = [
+pub const CAPABILITIES: [str; 26] = [
     "api-server", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
-    "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
+    "schematic-sheets", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
@@ -274,6 +287,7 @@ priv fn served(s: Server) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let pcb = find_doc(s, DOC_PCB, "").is_some()
     if pcb {
+        for row in BOARD_OPS_COMMANDS { out.push((row.0.clone(), row.1.clone())) }
         for row in REPLICATE_LIB_RPCS { out.push((row.0.clone(), row.1.clone())) }
     }
     for row in OPENEMS_SIM_COMMANDS {
