@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "plates.rs"]
+pub(crate) mod plates;
 #[path = "via_spans.rs"]
 mod via_spans;
 #[path = "pair.rs"]
@@ -1809,6 +1811,9 @@ impl Session for Doc {
             if self.kind == KB_DOC_BOARD {
                 let own = self.board_properties(&node);
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
+                if let (Some(name), Some(kind)) = (plates::name(&node), fields.iter_mut().find(|f| f.0 == "Kind")) {
+                    kind.1 = name.into();
+                }
                 fields.extend(own);
                 self.group_fields(id, &mut fields)?;
             }
