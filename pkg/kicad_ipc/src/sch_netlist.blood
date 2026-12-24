@@ -1,0 +1,116 @@
+namespace kicad_ipc
+
+priv fn net_item_type(kind: eeschema.erc.Kind) -> u64 {
+    match kind {
+        .Junction => 19, .NoConnect => 20, .BusEntry => 21, .BusBusEntry => 22,
+        .Wire | .Bus => 23, .Label => 30, .GlobalLabel => 31, .HierLabel => 32,
+        .Directive => 33, .Symbol => 35, .SheetPin => 36, .Pin => 38, .Sheet => 0,
+    }
+}
+
+/// Rebuild from all open sheets, including unsaved child edits. The loader
+/// reads disk only for members of the hierarchy that are still closed.
+priv fn schematic_netlist(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let spec = part(body, 1)
+    if uint(spec, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(index) = find_doc(s, DOC_SCH, "") else { return unhandled(c.kind) }
+    let project = part(spec, 5)
+    let name = text(project, 1)
+    let folder = text(project, 2)
+    if name != s.docs[index].project { return refuse(BAD, "the requested project $name is not open") }
+    if folder != s.docs[index].dir { return refuse(BAD, "the requested project $name is not open at path $folder") }
+    if has(spec, 3) {
+        let checked = hierarchy_reply(s.docs[index], spec)
+        if checked.code != OK { return checked }
+    }
+    let types = uints(body, 2)
+    let allowed: Vec<u64> = [19,20,21,22,23,30,31,32,33,35,36,38]
+    if !types.is_empty() && !types.any({ t => allowed.contains(t) }) {
+        return refuse(BAD, "none of the requested types are valid for a netlist object")
+    }
+    let texts: Map<str,str> = Map.new()
+    for d in s.docs {
+        if d.kind != DOC_SCH { continue }
+        let src = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render live sheet") }
+        texts.insert(std.path.normalize(d.path), move src)
+    }
+    let settings = eeschema.erc.Settings.new()
+    if (try std.sys.Fs.read_text("${folder}${name}.kicad_pro")).ok() is .Some(src) {
+        settings = eeschema.erc.Settings.parse(src) catch { _ => eeschema.erc.Settings.new() }
+    }
+    let screens = eeschema.erc.load_screens_with_settings(s.docs[index].path, texts, settings) catch {
+        e => return refuse(BAD, "cannot read ${e.file} at ${e.at}")
+    }
+    // A nil project UUID is a placeholder for the root file UUID.
+    if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" {
+        settings.top_level_sheets[0].uuid = ""
+    }
+    if settings.top_level_sheets.is_empty() && !screens.is_empty() {
+        for top in top_sheets(s.docs[index], screens[0].id) {
+            settings.top_level_sheets.push(eeschema.erc.TopLevelSheet {
+                filename: top.file.clone(), name: top.name.clone(), uuid: top.path[1..top.path.len()].clone()
+            })
+        }
+    }
+    let model = eeschema.erc.Model.build(move screens, settings, name)
+    let out = std.bytes.Bytes.new()
+    put_part(mut out, 1, spec)
+    // Escape slashes inside a sheet title without changing path separators.
+    let prefixes: Map<str,str> = Map.new()
+    for sheet in model.sheets {
+        if sheet.parent == eeschema.erc.NONE { continue }
+        let parent = model.sheets[sheet.parent].human_path
+        let prefix = prefixes.lookup(parent) ?? parent.clone()
+        let path = sheet.human_path
+        if path.starts_with(parent) && path.len() > parent.len() {
+            let title = eeschema.erc.escape_net(path[parent.len()..path.len()-1].clone())
+            prefixes.insert(path.clone(), "$prefix$title/")
+        }
+    }
+    let order: Vec<(str,u64)> = []
+    for i in 0..model.components.len() {
+        let prefix = model.components[i].path
+        let published = model.components[i].name.clone()
+        if prefixes.lookup(prefix) is .Some(encoded) && published.starts_with(prefix) {
+            published = "$encoded${published[prefix.len()..published.len()]}"
+        }
+        order.push((published, i))
+    }
+    order.sort_by { a,b => a.0.cmp(b.0) }
+    for pair in order {
+        let component = model.components[pair.1]
+        if component.bundle || component.priority == 0 || component.islands.is_empty() { continue }
+        let net = std.bytes.Bytes.new()
+        put_text(mut net, 1, pair.0)
+        // A sheet instance can contribute many disconnected islands
+        // through labels. KiCad publishes them together even after filtering.
+        let sheets: Vec<(str,u64)> = []
+        let seen: Set<u64> = Set.new()
+        for i in component.islands {
+            let index = model.islands[i].sheet
+            if seen.insert(index) { sheets.push((model.sheets[index].uuid_path.clone(), index)) }
+        }
+        sheets.sort_by { a,b => a.0.cmp(b.0) }
+        for row in sheets {
+            let index = row.1
+            let ids: Vec<str> = []
+            let path = std.bytes.Bytes.new()
+            for id in model.sheets[index].uuid_path.split("/") { if !id.is_empty() { put_id(mut path, 1, id) } }
+            let contents = std.bytes.Bytes.new()
+            put_message(mut contents, 1, path)
+            for i in component.islands {
+                if model.islands[i].sheet != index { continue }
+                for f in model.islands[i].items {
+                    if types.is_empty() || types.contains(net_item_type(model.facts[f].kind)) {
+                        ids.push(model.facts[f].id.clone())
+                    }
+                }
+            }
+            ids.sort_by { a,b => a.cmp(b) }
+            for id in ids { put_id(mut contents, 2, id) }
+            put_message(mut net, 2, contents)
+        }
+        put_message(mut out, 2, net)
+    }
+    good("kiapi.schematic.commands.SchematicNetlistResponse", move out)
+}
