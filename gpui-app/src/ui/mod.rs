@@ -16,7 +16,70 @@ pub mod toolbar;
 
 use std::rc::Rc;
 
-use gpui::{App, Window};
+use gpui::{AnyView, App, Context, Render, SharedString, Window, div, prelude::*, px};
+
+use crate::theme::Theme;
+
+/// Square-cornered tooltip view with label and optional keyboard shortcut badge.
+pub struct UiTooltip {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    theme: Theme,
+}
+
+impl Render for UiTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py(px(3.0))
+            .bg(self.theme.raise())
+            .border_1()
+            .border_color(self.theme.rule())
+            .text_size(px(11.0))
+            .text_color(self.theme.text())
+            .whitespace_nowrap()
+            .child(self.label.clone())
+            .when_some(self.shortcut.clone(), |el, key| {
+                el.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .bg(self.theme.bg())
+                        .border_1()
+                        .border_color(self.theme.line())
+                        .text_size(px(10.0))
+                        .text_color(self.theme.accent())
+                        .child(key),
+                )
+            })
+    }
+}
+
+/// Build a GPUI tooltip closure showing `label` and an optional shortcut keycap.
+pub fn tooltip(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    theme: Theme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    let shortcut = shortcut
+        .filter(|s| !s.is_empty())
+        .map(SharedString::from);
+    move |_window, cx| {
+        let label = label.clone();
+        let shortcut = shortcut.clone();
+        cx.new(move |_| UiTooltip {
+            label,
+            shortcut,
+            theme,
+        })
+        .into()
+    }
+}
 
 pub use command_palette::{CommandEntry, CommandPaletteState, default_commands, filter_commands};
 pub use erc_drc_panel::{

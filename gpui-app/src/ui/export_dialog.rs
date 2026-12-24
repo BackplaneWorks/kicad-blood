@@ -114,7 +114,14 @@ pub fn render_export_dialog(
     let cb_close_btn = on_action.clone();
     let cb_save_as = on_action.clone();
 
-    let mut grid = div().flex().flex_col().gap_1().p_3();
+    let mut grid = div()
+        .id("export-dialog-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(420.0))
+        .overflow_y_scroll()
+        .gap_1()
+        .p_3();
     for &fmt in ExportFormat::all() {
         let cb = on_action.clone();
         grid = grid.child(

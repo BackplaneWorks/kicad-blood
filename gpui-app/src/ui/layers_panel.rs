@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::theme::{Theme, layer_color_u32};
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{UiAction, UiCallback, tooltip};
 
 /// Active tab in the Appearance Manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -243,22 +243,28 @@ pub fn render_layers_panel(
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
-    let tab_btn = |tab: AppearanceTab, label: &'static str| {
+    let t = *theme;
+    let tab_btn = |id: &'static str, tab: AppearanceTab, label: &'static str| {
         let active = state.tab == tab;
         let cb = on_action.clone();
         div()
+            .id(id)
             .flex_1()
             .py_1()
             .px_2()
             .flex()
+            .flex_row()
             .items_center()
             .justify_center()
+            .gap_1()
+            .whitespace_nowrap()
             .cursor_pointer()
             .bg(if active { theme.raise() } else { theme.panel() })
             .border_b_2()
             .border_color(if active { theme.accent() } else { theme.line() })
             .text_size(px(11.0))
             .text_color(if active { theme.text() } else { theme.dim() })
+            .hover(|s| s.bg(theme.hover()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb(UiAction::SetAppearanceTab(tab), window, cx);
             })
@@ -280,18 +286,24 @@ pub fn render_layers_panel(
                 .border_color(theme.line())
                 .bg(theme.bg());
 
-            for preset in [
+            for (idx, preset) in [
                 LayerPreset::All,
                 LayerPreset::FrontOnly,
                 LayerPreset::BackOnly,
                 LayerPreset::CopperOnly,
                 LayerPreset::Assembly,
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let cb = on_action.clone();
                 preset_bar = preset_bar.child(
                     div()
+                        .id(("layer-preset", idx))
                         .px_1()
                         .py(px(2.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .bg(theme.raise())
                         .border_1()
                         .border_color(theme.line())
@@ -299,6 +311,7 @@ pub fn render_layers_panel(
                         .text_size(px(10.0))
                         .text_color(theme.dim())
                         .hover(|s| s.bg(theme.hover()).text_color(theme.text()))
+                        .tooltip(tooltip(format!("Preset: {}", preset.label()), None, t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb(UiAction::ApplyLayerPreset(preset), window, cx);
                         })
@@ -557,9 +570,9 @@ pub fn render_layers_panel(
             div()
                 .flex()
                 .flex_row()
-                .child(tab_btn(AppearanceTab::Layers, "Layers"))
-                .child(tab_btn(AppearanceTab::Objects, "Objects"))
-                .child(tab_btn(AppearanceTab::Nets, "Nets")),
+                .child(tab_btn("tab-layers", AppearanceTab::Layers, "Layers"))
+                .child(tab_btn("tab-objects", AppearanceTab::Objects, "Objects"))
+                .child(tab_btn("tab-nets", AppearanceTab::Nets, "Nets")),
         )
         .child(body)
 }

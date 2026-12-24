@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{MouseButton, div, prelude::*, px};
+use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{EditorMode, UiAction, UiCallback};
+use crate::ui::{EditorMode, UiAction, UiCallback, tooltip};
 
 /// Filterable EDA object categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,6 +143,9 @@ pub fn render_selection_filter(
         _ => FilterCategory::pcb_categories(),
     };
 
+    let t = *theme;
+    let enabled_count = categories.iter().filter(|&&c| state.is_enabled(c)).count();
+    let count_badge = format!("{}/{}", enabled_count, categories.len());
     let cb_all = on_action.clone();
     let cb_none = on_action.clone();
 
@@ -219,9 +222,22 @@ pub fn render_selection_filter(
                 .border_color(theme.line())
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text())
-                        .child("Selection Filter"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text())
+                                .child("Selection Filter"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.faint())
+                                .child(SharedString::from(count_badge)),
+                        ),
                 )
                 .child(
                     div()
@@ -230,9 +246,11 @@ pub fn render_selection_filter(
                         .gap_2()
                         .child(
                             div()
+                                .id("sel-filter-all")
                                 .cursor_pointer()
                                 .text_size(px(10.0))
                                 .text_color(theme.accent())
+                                .tooltip(tooltip("Enable All Filters", None, t))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_all(UiAction::SetAllSelectionFilters(true), window, cx);
                                 })
@@ -240,9 +258,11 @@ pub fn render_selection_filter(
                         )
                         .child(
                             div()
+                                .id("sel-filter-none")
                                 .cursor_pointer()
                                 .text_size(px(10.0))
                                 .text_color(theme.dim())
+                                .tooltip(tooltip("Disable All Filters", None, t))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_none(UiAction::SetAllSelectionFilters(false), window, cx);
                                 })

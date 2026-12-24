@@ -196,7 +196,12 @@ pub fn render_command_palette(
     let cb_close = on_action.clone();
     let matches = state.filtered();
 
-    let mut list = div().flex().flex_col().max_h(px(340.0)).overflow_hidden();
+    let mut list = div()
+        .id("command-palette-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(360.0))
+        .overflow_y_scroll();
     if matches.is_empty() {
         list = list.child(
             div()
@@ -207,7 +212,7 @@ pub fn render_command_palette(
                 .child("No matching commands"),
         );
     } else {
-        for (idx, cmd) in matches.iter().take(12).enumerate() {
+        for (idx, cmd) in matches.iter().take(24).enumerate() {
             let selected = idx == state.selected_index;
             let cmd_id = cmd.id.clone();
             let cb = on_action.clone();
