@@ -20,6 +20,9 @@ pub struct Studio {
 
 pub enum Event {
     Ready,
+    State(bool, bool, String),
+    Refresh,
+    Escape,
     Busy,
     Copy(Vec<u8>),
     Save(Vec<u8>),
@@ -56,12 +59,24 @@ impl Studio {
             }
         });
         let (tx, events) = async_channel::bounded(16);
+        #[cfg(not(target_os = "linux"))]
+        tx.try_send(Event::Ready).ok();
         let scratch = scene.dir.clone();
         std::thread::spawn(move || {
             let _scratch = scratch;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 let event = match line.as_str() {
                     "window" => Event::Ready,
+                    "refresh" => Event::Refresh,
+                    "escape" => Event::Escape,
+                    x if x.starts_with("state ") => {
+                        let mut fields = x.split_whitespace().skip(1);
+                        Event::State(
+                            fields.next() == Some("1"),
+                            fields.next() == Some("1"),
+                            fields.next().unwrap_or("custom").to_owned(),
+                        )
+                    }
                     "busy" => Event::Busy,
                     "failed" => Event::Failed,
                     "snapshot" | "copied" => match std::fs::read(&png) {
@@ -95,6 +110,9 @@ impl Studio {
             events,
         ))
     }
+    pub fn action(&self, command: &'static str) {
+        let _ = self.commands.send(format!("{command}\n"));
+    }
     pub fn reload(&mut self, scene: Scene) -> Result<()> {
         let path = scene.manifest.to_str().context("Invalid scene path")?;
         ensure!(
@@ -106,6 +124,9 @@ impl Studio {
         Ok(())
     }
     pub fn hide(&mut self) {
+        if !self.visible {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if let Some(dock) = &self.dock {
             dock.hide();

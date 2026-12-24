@@ -14,6 +14,12 @@ pub struct Viewer3dView {
     preparing: bool,
     dirty: bool,
     status: String,
+    focus: Option<FocusHandle>,
+    hint: Option<(&'static str, &'static str)>,
+    shot: String,
+    inspector: bool,
+    ortho: bool,
+    layers: [bool; 4],
 }
 
 impl Viewer3dView {
@@ -26,6 +32,12 @@ impl Viewer3dView {
             preparing: false,
             dirty: true,
             status: String::new(),
+            focus: None,
+            hint: None,
+            shot: "hero".into(),
+            inspector: false,
+            ortho: false,
+            layers: [true, true, true, false],
         }
     }
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
@@ -36,6 +48,8 @@ impl Viewer3dView {
         cx.notify();
     }
     pub fn hide(&mut self) {
+        self.focus = None;
+        self.hint = None;
         if let Some(s) = &mut self.studio {
             s.hide();
         }
@@ -92,14 +106,30 @@ impl Viewer3dView {
             return s.reload(scene);
         }
         let (studio, events) = Studio::start(scene)?;
+        self.layers = [true, true, true, false];
         self.studio = Some(studio);
         self.status = "Starting SexyRendr…".into();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this
                     .update(cx, |this, cx| {
-                        this.status.clear();
+                        if !matches!(event, Event::State(..) | Event::Escape) {
+                            this.status.clear();
+                        }
                         match event {
+                            Event::Refresh => this.dirty = true,
+                            Event::Escape => {
+                                if this.inspector {
+                                    if let Some(s) = &this.studio {
+                                        s.action("inspector");
+                                    }
+                                }
+                            }
+                            Event::State(ortho, inspector, shot) => {
+                                this.ortho = ortho;
+                                this.inspector = inspector;
+                                this.shot = shot;
+                            }
                             Event::Ready => this.ready = true,
                             Event::Closed => {
                                 this.studio = None;
@@ -153,16 +183,53 @@ impl Viewer3dView {
 }
 
 impl Render for Viewer3dView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare(cx);
+        if self.focus.is_none() {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            self.focus = Some(focus);
+        }
         let weak = cx.weak_entity();
         let mut root = div()
+            .track_focus(self.focus.as_ref().unwrap())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let k = &event.keystroke;
+                if k.modifiers.control
+                    || k.modifiers.alt
+                    || k.modifiers.platform
+                    || k.modifiers.shift
+                {
+                    return;
+                }
+                let Some(studio) = &this.studio else { return };
+                let action = match k.key.as_str() {
+                    "0" => "hero",
+                    "1" => "top",
+                    "2" => "bottom",
+                    "3" => "front",
+                    "4" => "right",
+                    "5" => "back",
+                    "6" => "left",
+                    "f" | "home" => "fit",
+                    "b" => "flip",
+                    "o" => "ortho",
+                    "h" => "inspector",
+                    "escape" if this.inspector => "inspector",
+                    _ => return,
+                };
+                studio.action(action);
+                cx.stop_propagation();
+            }))
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x111318))
-            .text_color(rgb(0xdde2eb))
+            .bg(self.theme.canvas_bg())
+            .text_color(self.theme.text())
             .text_sm();
+        if self.ready {
+            root = root.child(self.controls(cx));
+        }
         if !self.status.is_empty() {
             root = root.child(
                 div()
@@ -205,5 +272,108 @@ impl Render for Viewer3dView {
             );
         }
         root
+    }
+}
+
+impl Viewer3dView {
+    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::icons::{Icon::*, icon};
+        let theme = self.theme;
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(theme.panel())
+            .border_b_1()
+            .border_color(theme.line())
+            .text_size(px(12.))
+            .text_color(theme.text());
+        let buttons = [
+            ("hero", ViewIso, "Iso", "0"),
+            ("top", ViewTop, "Top", "1"),
+            ("bottom", ViewBottom, "Bottom", "2"),
+            ("front", ViewFront, "Front", "3"),
+            ("right", ViewRight, "Right", "4"),
+            ("back", ViewBack, "Back", "5"),
+            ("left", ViewLeft, "Left", "6"),
+            ("fit", ZoomFit, "Fit", "F"),
+            ("flip", FlipBoard, "Flip", "B"),
+            ("ortho", Model3d, "Orthographic", "O"),
+            ("components", Objects, "Components", ""),
+            ("mask", Material, "Solder mask", ""),
+            ("silk", Text, "Silkscreen", ""),
+            ("copper", Layers, "Copper only", ""),
+            ("inspector", Light, "Studio", "H"),
+            ("copy", Copy, "Copy PNG", ""),
+            ("export", Save, "Save PNG", ""),
+        ];
+        for (index, (action, symbol, label, key)) in buttons.into_iter().enumerate() {
+            let active = match action {
+                "ortho" => self.ortho,
+                "inspector" => self.inspector,
+                _ if (10..14).contains(&index) => self.layers[index - 10],
+                _ => action == self.shot,
+            };
+            let fg = if active { theme.accent() } else { theme.text() };
+            let button = div()
+                .id(("studio", index))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(28.))
+                .min_w(px(28.))
+                .gap_1()
+                .cursor_pointer()
+                .when(active, |d| d.bg(theme.active()))
+                .hover(move |d| d.bg(theme.hover()))
+                // GPUI floating tips below this strip would be obscured by the native child.
+                .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+                    if *hover {
+                        this.hint = Some((label, key));
+                    } else if this.hint == Some((label, key)) {
+                        this.hint = None;
+                    }
+                    cx.notify();
+                }))
+                .child(icon(symbol).text_color(fg))
+                .when(index >= 14, |b| b.px_2().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(studio) = &this.studio {
+                        studio.action(action);
+                        if (10..14).contains(&index) {
+                            this.layers[index - 10] ^= true;
+                        }
+                        cx.notify();
+                    }
+                }));
+            if matches!(index, 7 | 10 | 14 | 15) {
+                bar = bar.child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.line()));
+            }
+            bar = bar.child(button);
+        }
+        let (label, key) = self.hint.unwrap_or(("SexyRendr", ""));
+        bar.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w(px(142.))
+                .px_2()
+                .text_color(theme.dim())
+                .child(label)
+                .when(!key.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .border_1()
+                            .border_color(theme.rule())
+                            .px_1()
+                            .child(key),
+                    )
+                }),
+        )
     }
 }
