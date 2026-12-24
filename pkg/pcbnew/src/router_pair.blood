@@ -171,6 +171,64 @@ pub fn rounded_pair(path: Vec<Segment>, radius_nm: i64, side: i64, net: i64,
     .Some(RoundedPair { positive:move p,negative:move n,skew_nm })
 }
 
+// Translate both ends of each cap by the same grid vector. The cap
+// retains its pitch. Carry actual length error forward between lobes.
+priv fn rotated_lobes(s: Segment,extra: i64,count: i64,world: Vec<Segment>) -> Option<Vec<Segment>> {
+    let .Some(u) = tangent(s) else { return .None }
+    let length = pcbnew.geom.norm(plane(s.a),plane(s.b))
+    if count > extra/2 || count.to_f64() > length/2.0 { return .None }
+    let pitch = length/(2*count+1).to_f64()
+    // Each station can shift by sqrt(0.5) nm when rounded.
+    if pitch < (s.trace.width+s.trace.clearance+2).to_f64() { return .None }
+    let zero = Point { x:0,y:0 }
+    let steps = [zero,Point { x:1,y:0 },Point { x:-1,y:0 },Point { x:0,y:1 },Point { x:0,y:-1 }]
+    for side in [1i64,-1] {
+        let out: Vec<Segment> = []
+        let last = s.a
+        let used = 0.0
+        let i: i64 = 0
+        while i < count {
+            let start = (2*i+1).to_f64()*pitch
+            let a = station(s.a,u,start,0.0)
+            let b = station(s.a,u,start+pitch,0.0)
+            used += pcbnew.geom.norm(plane(last),plane(a))+pcbnew.geom.norm(plane(a),plane(b))
+            let goal = start+pitch+extra.to_f64()*(i+1).to_f64()/count.to_f64()
+            let h = (goal-used)/2.0
+            let normal = station(zero,u,0.0,h*side.to_f64())
+            let best = normal
+            let error = 1e30
+            for step in steps {
+                let v = shift(normal,step.x,step.y)
+                if (u.x*v.y.to_f64()-u.y*v.x.to_f64())*side.to_f64() <= 0.0 { continue }
+                let d = pcbnew.geom.norm(plane(zero),plane(v))-h
+                if d*d < error { best = v
+                    error = d*d }
+            }
+            if best.x == 0 && best.y == 0 { return .None }
+            let r = shift(a,best.x,best.y)
+            let t = shift(b,best.x,best.y)
+            used += 2.0*pcbnew.geom.norm(plane(a),plane(r))
+            append(mut out,last,a,s.trace)
+            append(mut out,a,r,s.trace)
+            append(mut out,r,t,s.trace)
+            append(mut out,t,b,s.trace)
+            last = b
+            i += 1
+        }
+        append(mut out,last,s.b,s.trace)
+        used += pcbnew.geom.norm(plane(last),plane(s.b))
+        if abs_nm(pcbnew.geom.round(used)-pcbnew.geom.round(length)-extra) <= 1 &&
+           valid_segments(out) && highlight(out,world).is_empty() { return .Some(move out) }
+    }
+    .None
+}
+
+priv fn tune_span(s: Segment,extra: i64,count: i64,world: Vec<Segment>,target: bool) -> Option<Vec<Segment>> {
+    let axis = s.a.x == s.b.x || s.a.y == s.b.y
+    let add = if axis && target { extra+extra%2 } else { extra }
+    meander(s,add,count,world)
+}
+
 // Tune one leg while retaining all remaining anchors. Reference geometry
 // participates in collision checks even when absent from the obstacle list.
 priv fn tune_request(r: Request) -> Option<Vec<Segment>> {
@@ -195,9 +253,7 @@ priv fn tune_request(r: Request) -> Option<Vec<Segment>> {
         extra = r.target_nm-length_nm(original)
     }
     if extra < 1 || extra > 5000000000 { return .None }
-    // Rectangular detours add two equal legs. Round a requested target
-    // upward by at most a nanometre. Explicit extra remains exact.
-    if (r.target_nm > 0 || !r.reference.is_empty()) && extra % 2 != 0 { extra += 1 }
+    let target = r.target_nm > 0 || !r.reference.is_empty()
     for i in 0..r.path.len() {
         let blocked = obstacles.clone()
         for j in 0..r.path.len() {
@@ -206,14 +262,32 @@ priv fn tune_request(r: Request) -> Option<Vec<Segment>> {
             t.trace.net = 0
             blocked.push(t)
         }
-        let .Some(leg) = meander(r.path[i],extra,r.count,blocked) else { continue }
+        let .Some(leg) = tune_span(r.path[i],extra,r.count,blocked,target) else { continue }
+        // Neighbouring spans touch the unchanged endpoints. Only the
+        // interior of the detour must clear them.
+        let adjacent: Vec<Segment> = []
+        for j in 0..r.path.len() {
+            if j+1 != i && i+1 != j { continue }
+            let guard = r.path[j]
+            guard.trace.net = 0
+            adjacent.push(guard)
+        }
+        let safe = true
+        for j in 1..leg.len()-1 {
+            for t in adjacent { if collision(leg[j],t) { safe = false } }
+        }
+        if !safe { continue }
         let out: Vec<Segment> = []
         for j in 0..r.path.len() {
             if j == i {
                 for s in leg { out.push(s) }
             } else { out.push(r.path[j]) }
         }
-        if highlight(out,obstacles).is_empty() { return .Some(move out) }
+        let measured: Vec<PairLeg> = []
+        for s in out { measured.push(PairLeg { span:s }) }
+        let tolerance: i64 = if target { 1 } else { 0 }
+        if abs_nm(length_nm(measured)-length_nm(original)-extra) <= tolerance &&
+           highlight(out,obstacles).is_empty() { return .Some(move out) }
     }
     .None
 }
@@ -253,7 +327,7 @@ priv fn tune_pair_leg(legs: Vec<PairLeg>, mate: Vec<PairLeg>, r: Request, extra:
                 blocked.push(guard)
             }
         }
-        let .Some(tuned) = meander(legs[i].span,extra+extra%2,r.count,blocked) else { continue }
+        let .Some(tuned) = tune_span(legs[i].span,extra,r.count,blocked,true) else { continue }
         let interior: Vec<Segment> = []
         for j in 1..tuned.len()-1 { interior.push(tuned[j]) }
         let safe = true

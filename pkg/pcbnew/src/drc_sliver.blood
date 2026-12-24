@@ -1,0 +1,155 @@
+namespace pcbnew.drc
+
+// KiCad's advanced defaults, expressed in board nanometres.
+priv const MIN_EDGE: i64 = 800
+priv const MIN_BASE: f64 = 80000.0
+priv const COS_LIMIT: f64 = 0.9396926207859084
+
+priv fn sliver_turn(p: pcbnew.geom.P, q: pcbnew.geom.P, r: pcbnew.geom.P) -> f64 {
+    (q.x - p.x).to_f64() * (r.y - p.y).to_f64() - (q.y - p.y).to_f64() * (r.x - p.x).to_f64()
+}
+
+priv fn tiny_edge(p: pcbnew.geom.P, q: pcbnew.geom.P) -> bool {
+    (p.x - q.x).abs() < MIN_EDGE && (p.y - q.y).abs() < MIN_EDGE
+}
+
+// A chord between the shoulders must point into the copper at its start.
+// This rejects narrow notches pointing into the polygon.
+priv fn inward(a: pcbnew.geom.P, p: pcbnew.geom.P, q: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
+    if sliver_turn(a, p, q) > 0.0 {
+        return sliver_turn(p, z, q) <= 0.0 && sliver_turn(p, a, z) <= 0.0
+    }
+    sliver_turn(p, z, a) > 0.0 || sliver_turn(p, q, z) > 0.0
+}
+
+priv fn tips(points: [pcbnew.geom.P], mut out: Vec<pcbnew.geom.P>) {
+    let n = points.len()
+    if n > 1 && points[0] == points[n - 1] { n -= 1 }
+    if n <= 5 { return }
+    let area = 0.0
+    for k in 2..n { area += sliver_turn(points[0], points[k - 1], points[k]) }
+    let step = if area < 0.0 { n - 1 } else { 1 }
+    let k: u64 = 0
+    while k < n {
+        let i = (k * step) % n
+        let prior = (i + n - step) % n
+        let a = points[prior]
+        let p = points[i]
+        let skip: u64 = 1
+        while skip < n && tiny_edge(a, p) {
+            p = points[(i + skip * step) % n]
+            skip += 1
+        }
+        if skip >= n { break }
+        k += skip
+        let next = (i + step) % n
+        let forward: u64 = 1
+        while forward < n && tiny_edge(points[next], p) {
+            next = (i + forward * step) % n
+            forward += 1
+        }
+        let z = points[next]
+        let u = pcbnew.geom.sub(a, p)
+        let v = pcbnew.geom.sub(z, p)
+        let dot = u.x.to_f64() * v.x.to_f64() + u.y.to_f64() * v.y.to_f64()
+        if dot <= 0.0 || !inward(points[(prior + n - step) % n], a, points[i], z) { continue }
+        if pcbnew.geom.norm(a, z) <= MIN_BASE { continue }
+        let cosine = dot / (pcbnew.geom.norm(a, p) * pcbnew.geom.norm(z, p))
+        if cosine > COS_LIMIT && 2.0 * (1.0 - cosine) > 0.00000011920928955078125 { out.push(p) }
+    }
+}
+
+// A KiCad fill stores holes as out-and-back cuts. Start at an extreme
+// outer vertex and erase each closed detour when it returns to the same
+// point. A removed vertex may reappear, so validate its index on lookup.
+priv fn outer_contour(points: [pcbnew.geom.P]) -> Vec<pcbnew.geom.P> {
+    let first: u64 = 0
+    for k in 1..points.len() {
+        if points[k].x < points[first].x || (points[k].x == points[first].x && points[k].y < points[first].y) { first = k }
+    }
+    let ring: Vec<pcbnew.geom.P> = []
+    let index: Map<u64, u64> = Map.new()
+    for k in 0..points.len() {
+        let p = points[(first + k) % points.len()]
+        let key = ((p.x + 2147483648).to_u64() << 32) | (p.y + 2147483648).to_u64()
+        let last = index.get(key) ?? NONE
+        if last < ring.len() && ring[last] == p {
+            while ring.len() > last + 1 { let _ = ring.pop() ?? p }
+        } else {
+            index.insert(key, ring.len())
+            ring.push(p)
+        }
+    }
+    ring
+}
+
+priv fn hidden_tip(s: State, b: pcbnew.board.Board, i: u64, layer: u64, p: pcbnew.geom.P) -> bool {
+    let l = pcbnew.board.stack_order(b, layer)
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, 0)
+    for j in pcbnew.boxes.query(s.copper[l], box) {
+        if i != j && near_point(b, on_layer(b, j, layer), p, 0) { return true }
+    }
+    for h in pcbnew.boxes.query(s.pours[l], box) {
+        let z = s.fills[h]
+        if z.item != i && near_point(b, z.span, p, 0) { return true }
+    }
+    false
+}
+
+priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u64]) {
+    if severity(b, "copper_sliver") == "ignore" { return }
+    let candidates: Vec<pcbnew.geom.P> = []
+    let layers = pcbnew.board.copper_mask(b.copper)
+    for i in on {
+        let it = b.items[i]
+        if !(it.kind is .Shape | .Zone | .Pad | .Text | .Field | .TextBox) { continue }
+        for shape in it.shapes {
+            let mask = shape.mask & layers
+            if mask == 0 { continue }
+            for k in shape.span.first..shape.span.first + shape.span.len {
+                let q = b.geo.prims[k]
+                if !q.closed || !q.fill || q.len <= 5 || q.r != 0 { continue }
+                candidates.clear()
+                tips(b.geo.pts[q.first..q.first + q.len], mut candidates)
+                if it.kind == .Zone && !candidates.is_empty() {
+                    let outer = outer_contour(b.geo.pts[q.first..q.first + q.len])
+                    if outer.len() != q.len {
+                        candidates.clear()
+                        tips(outer, mut candidates)
+                    }
+                }
+                if !candidates.is_empty() {
+                    // Resolve self-intersections and pre-v6 stroked fills
+                    // only on rings with a possible acute corner.
+                    let path: Vec<pcbnew.polygon.Point> = []
+                    for t in q.first..q.first + q.len {
+                        let v = b.geo.pts[t]
+                        path.push(pcbnew.polygon.point(v.x, v.y))
+                    }
+                    let radius = if it.kind == .Zone && b.zones[it.sub].stroked_fill { b.zones[it.sub].min_thickness / 2 } else { 0 }
+                    let paths = pcbnew.polygon.offset([move path], radius, 12)
+                    candidates.clear()
+                    for ring in paths {
+                        let contour: Vec<pcbnew.geom.P> = []
+                        let area = 0.0
+                        for v in ring {
+                            let h = pcbnew.geom.pt(v.x, v.y)
+                            if contour.len() > 1 { area += sliver_turn(contour[0], contour[contour.len() - 1], h) }
+                            contour.push(h)
+                        }
+                        if area > 0.0 { tips(contour, mut candidates) }
+                    }
+                }
+                for p in candidates {
+                    for l in 0..b.copper {
+                        let layer = pcbnew.board.stack_layer(b, l)
+                        if !pcbnew.board.has(mask, layer) || hidden_tip(s, b, i, layer, p) { continue }
+                        let name = if b.names[layer].is_empty() { pcbnew.board.layer_name(layer) } else { b.names[layer].clone() }
+                        add(mut log, b, s, Violation { kind: "copper_sliver", severity: "", at: p, items: [], layer
+                            description: "Copper sliver ($name)" })
+                    }
+                }
+            }
+        }
+    }
+}

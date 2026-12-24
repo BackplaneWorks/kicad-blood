@@ -521,6 +521,7 @@ impl LibraryEditor {
             self.show(parts.last().map_or(0, |p| p.0), cx);
         } else {
             self.unit.number = self.unit.number.min(self.units());
+            self.unit.style = self.unit.style.min(self.styles());
             self.refresh(cx);
         }
     }
@@ -534,6 +535,26 @@ impl LibraryEditor {
         self.selected.clear();
         self.unit = unit;
         self.refresh(cx);
+    }
+
+    fn styles(&self) -> u32 {
+        self.cell().filter(|_| self.doc.symbols).map_or(1, |c| {
+            symbol_editor::style_count(self.doc.base(c).as_ref().unwrap_or(c))
+        })
+    }
+
+    fn change_body(&mut self, cx: &mut Context<Self>) {
+        let styles = self.styles();
+        let style = if styles > 1 {
+            self.unit.style % styles + 1
+        } else {
+            // KiCad 9 infers alternate bodies from the _2 children alone.
+            let legacy = self.doc.cells.iter().find(|n| n.key() == "version")
+                .and_then(|v| v.num(0)).is_some_and(|v| v < 20250827.);
+            if self.edit(cx, |c| symbol_editor::add_alternate(c, legacy)).is_none() { return; }
+            2
+        };
+        self.show_unit(Unit { number: self.unit.number, style }, cx);
     }
 
     fn add_unit(&mut self, cx: &mut Context<Self>) {
@@ -981,6 +1002,7 @@ impl LibraryEditor {
         }
         let g = self.view.grid_mm;
         match (ctrl, k.key.as_str()) {
+            (true, "b") if shift && self.doc.symbols => self.change_body(cx),
             (true, "n") if !self.doc.symbols => self.new_footprint(cx),
             (true, "z") if shift => self.redo(cx),
             (true, "z") => self.undo(cx),
@@ -1512,10 +1534,13 @@ impl LibraryEditor {
                 .child(icon(Icon::ChevronDown).size(px(12.)).text_color(t.dim()))
         };
         let (units, unit, symbols) = (self.units(), self.unit, self.doc.symbols);
-        let styles = self.cell().is_some_and(|c| {
-            let base = self.doc.base(c);
-            base.as_ref().unwrap_or(c).all("symbol").filter_map(symbol_editor::unit_of).any(|u| u.style > 1)
-        });
+        let styles = self.styles();
+        let body_hint = match styles {
+            1 => "Create alternate body",
+            2 if unit.style == 1 => "Show alternate body",
+            2 => "Show standard body",
+            _ => "Next body style",
+        };
         div()
             .flex()
             .flex_wrap()
@@ -1586,14 +1611,15 @@ impl LibraryEditor {
                     )))
                     .child(button("add-unit", Icon::Plus, "Add a unit", "", true, |e, _, cx| e.add_unit(cx)))
                     .child(button("remove-unit", Icon::Minus, "Remove the last unit", "", units > 1, |e, _, cx| e.remove_unit(cx)))
-                    .when(styles, |d| {
-                        d.child(
-                            icon_button("style", Icon::Contrast, "Alternate body", "", unit.style > 1, t).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.show_unit(Unit { number: unit.number, style: 3 - unit.style.min(2) }, cx)
-                                },
-                            )),
-                        )
+                    .when(self.cell().is_some_and(|c| c.key() == "symbol"), |d| {
+                        d.child(icon_button("style", Icon::Contrast, body_hint, "Ctrl+Shift+B", unit.style > 1, t)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.commit_field(cx);
+                                this.change_body(cx);
+                            })))
+                            .when(styles > 1, |d| d.child(div().px_1().text_color(t.dim())
+                                .child(format!("Body {} of {styles}", unit.style))))
                     })
             })
             .child(gap())

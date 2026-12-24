@@ -59,7 +59,7 @@ impl SexcrandrBridge {
     }
     pub(super) fn command(&self) -> Result<Command> {
         let bin = self.binary.as_ref().context(
-            "Install SexyRendr beside the app or set BACKPLANE_SEXCRANDR to its absolute path",
+            "Place backplane-sexcrandr and its support folders beside the app, then retry. For a custom installation, set BACKPLANE_SEXCRANDR to the executable’s absolute path and restart the app.",
         )?;
         let mut cmd = Command::new(bin);
         cmd.env(
@@ -184,7 +184,17 @@ impl Scene {
         let info = if let Some(entry) = hit {
             entry.info.clone()
         } else {
-            let mut cmd = if let Some(python) = env::var_os("BACKPLANE_SEXCRANDR_PYTHON") {
+            let bundled = Path::new(&bin)
+                .with_file_name("sexcrandr-venv")
+                .join(if cfg!(windows) {
+                    "Scripts/python.exe"
+                } else {
+                    "bin/python"
+                });
+            let python = env::var_os("BACKPLANE_SEXCRANDR_PYTHON")
+                .map(PathBuf::from)
+                .or_else(|| bundled.is_file().then_some(bundled));
+            let mut cmd = if let Some(python) = python {
                 Command::new(python)
             } else if Command::new("uv").arg("--version").output().is_ok() {
                 let mut uv = Command::new("uv");

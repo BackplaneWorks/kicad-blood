@@ -8,7 +8,7 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 44] = [
+priv const V1: [(str, str, bool); 45] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
     ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
     ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
@@ -21,6 +21,7 @@ priv const V1: [(str, str, bool); 44] = [
     ("kiapi.backplane.coedit.GetNotices", "kiapi.backplane.coedit.GetNoticesResponse", true),
     ("kiapi.backplane.coedit.SetAgentActivity", "kiapi.backplane.coedit.SetAgentActivityResponse", true),
     ("kiapi.backplane.coedit.UndoAgentChange", "kiapi.backplane.coedit.UndoAgentChangeResponse", true),
+    ("kiapi.board.commands.FlipItems", "kiapi.board.commands.FlipItemsResponse", true),
     ("kiapi.board.commands.GetBoardEnabledLayers", "kiapi.board.commands.BoardEnabledLayersResponse", true),
     ("kiapi.board.commands.GetBoardOrigin", "kiapi.common.types.Vector2", true),
     ("kiapi.board.commands.GetBoardLayerName", "kiapi.board.commands.BoardLayerNameResponse", true),
@@ -184,6 +185,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.backplane.coedit.EditCustomRules" => custom_rules(mut s.docs[i], c, body),
         "kiapi.backplane.SketchRoute" => sketch_route(mut s.docs[i], c, body),
         "kiapi.backplane.OptimizeTracks" => optimize_tracks(mut s.docs[i], c, body),
+        "kiapi.board.commands.FlipItems" => flip_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetNets" => nets(s.docs[i], body),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
@@ -237,8 +239,9 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 20] = [
+pub const CAPABILITIES: [str; 21] = [
     "api-server", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
+    "footprint-partial-update",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
@@ -748,6 +751,87 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply n
         put_message(mut o, 3, m)
     }
     good(if creating { "kiapi.common.commands.CreateItemsResponse" } else { "kiapi.common.commands.UpdateItemsResponse" }, move o)
+}
+
+priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply {
+    if d.kind != DOC_PCB { return refuse(BAD, "FlipItems requires a PCB document") }
+    let direction = uint(body, 3)
+    let rows: Vec<Row> = []
+    let edits: Vec<kicad_doc.Edit> = []
+    let late: Vec<kicad_doc.Edit> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1).lower()
+        let old = seen_by(d, c.actor, id)
+        let row = Row { code: 1, words: "", kind: "", body: [] }
+        if old.is_none() {
+            row.code = 4 // ISC_NONEXISTENT
+            row.words = "an item with UUID $id does not exist"
+            rows.push(move row)
+            continue
+        }
+        let text_old = old ?? ""
+        if opening(text_old) == "(footprint" {
+            let .Some(updated) = fp_flip_sexpr(text_old, direction) else {
+                row.code = 7
+                row.words = "failed to flip footprint $id"
+                rows.push(move row)
+                continue
+            }
+            let e = edit(d, id.clone(), .Some(updated.clone()))
+            if held(d, c.actor, id, false) {
+                row.code = 100
+                late.push(move e)
+            } else { edits.push(move e) }
+            row.kind = FOOTPRINT_TYPE
+            if fp_to_proto(updated, d.id) is .Some(pb) { row.body = pb.into_vec() }
+            rows.push(move row)
+            continue
+        }
+        let kind = kind_of(text_old)
+        if kind == TRACE || kind == ARC || kind == VIA {
+            match copper_of(d, id, text_old) {
+                .Ok(m) => {
+                    if !flip_copper(mut m, direction, d.sheet.copper) {
+                        row.code = 7
+                        row.words = "cannot determine center of arc $id"
+                        rows.push(move row)
+                        continue
+                    }
+                    let e = edit(d, id.clone(), .Some(to_text(m)))
+                    if held(d, c.actor, id, false) {
+                        row.code = 100
+                        late.push(move e)
+                    } else { edits.push(move e) }
+                    row.kind = type_name(kind)
+                    row.body = to_proto(m, d.id, d.sheet).into_vec()
+                },
+                .Err(err_w) => { row.code = 7; row.words = move err_w }
+            }
+            rows.push(move row)
+            continue
+        }
+        row.code = 2 // ISC_INVALID_TYPE
+        row.words = "item $id cannot be flipped"
+        rows.push(move row)
+    }
+    if claimed(d, c, late) is .Some(r) { return move r }
+    if apply_edits(mut d, c, "Flipped items via API", move edits) is .Some(r) { return move r }
+    for e in late {
+        if !defer_edit(mut d, c, "Flipped items via API", e) { return refuse(BUSY, "${e.id} is claimed by someone else") }
+    }
+    let o = std.bytes.Bytes.new()
+    put_part(mut o, 1, part(body, 1))
+    put_uint(mut o, 2, 1) // IRS_OK
+    for r in rows {
+        let st = std.bytes.Bytes.new()
+        put_uint(mut st, 1, r.code)
+        put_text(mut st, 2, r.words)
+        let m = std.bytes.Bytes.new()
+        put_message(mut m, 1, st)
+        if !r.kind.is_empty() { put_any(mut m, 2, r.kind, r.body) }
+        put_message(mut o, 3, m)
+    }
+    good("kiapi.board.commands.FlipItemsResponse", move o)
 }
 
 priv fn cut_slash(url: str) -> str { if last_at(url, "/") is .Some(i) { url[i + 1..url.len()].clone() } else { url.clone() } }

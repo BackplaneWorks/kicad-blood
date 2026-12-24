@@ -516,20 +516,17 @@ impl IpcEnvelope {
 /// Cloneable in-process client for Backplane GPUI embedding (zero socket overhead).
 #[derive(Clone)]
 pub struct IpcClient {
-    #[cfg(unix)]
-    takeover: takeover::Slot,
     tx: mpsc::Sender<IpcEnvelope>,
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
 }
 
 impl IpcClient {
-    /// Pin the currently authenticated local hub for human ClaimItems/ClaimRegion.
-    /// Only the embedding application may call this, never a wire request.
-    /// Use the PID from the trusted hub connection, and clear it on disconnect.
+    /// Fallible equivalent of set_trusted_hub_pid for the connected desktop.
+    /// All editor panes share a single document desk and trusted local hub.
     #[cfg(unix)]
     pub fn set_takeover_hub(&self, pid: Option<u32>) -> std::io::Result<()> {
-        self.takeover.set(pid)
+        TRUSTED_HUB.set(pid)
     }
 
     /// Send a command to the GPUI editor and wait up to `timeout` for its response.
@@ -564,8 +561,6 @@ impl IpcClient {
 
 /// Live IPC bridge held by `KicadBloodPane`.
 pub struct IpcBridge {
-    #[cfg(unix)]
-    takeover: takeover::Slot,
     rx: mpsc::Receiver<IpcEnvelope>,
     tx: mpsc::Sender<IpcEnvelope>,
     socket_path: Option<PathBuf>,
@@ -584,8 +579,6 @@ impl IpcBridge {
             rx,
             tx,
             socket_path: None,
-            #[cfg(unix)]
-            takeover: Default::default(),
             stop: Arc::new(AtomicBool::new(false)),
             tx_count: Arc::new(AtomicU64::new(0)),
             waker: Arc::new(Mutex::new(None)),
@@ -605,9 +598,7 @@ impl IpcBridge {
         let tx_count = Arc::new(AtomicU64::new(0));
         let waker: WakerSlot = Arc::new(Mutex::new(None));
 
-        let takeover = takeover::Slot::default();
         if let Some(ref path) = socket_path {
-            let takeover = takeover.clone();
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("create ipc socket dir {}: {e}", parent.display()))?;
@@ -637,7 +628,7 @@ impl IpcBridge {
                     while !stop_bg.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                let peer = takeover.peer(&stream);
+                                let peer = TRUSTED_HUB.peer(&stream);
                                 let tx_conn = tx_bg.clone();
                                 let count_conn = Arc::clone(&count_bg);
                                 let waker_conn = Arc::clone(&waker_bg);
@@ -669,7 +660,6 @@ impl IpcBridge {
             rx,
             tx,
             socket_path,
-            takeover,
             stop,
             tx_count,
             waker,
@@ -693,8 +683,6 @@ impl IpcBridge {
     /// Create an in-process client handle for direct calls from Backplane.
     pub fn in_process_client(&self) -> IpcClient {
         IpcClient {
-            #[cfg(unix)]
-            takeover: self.takeover.clone(),
             tx: self.tx.clone(),
             tx_count: Arc::clone(&self.tx_count),
             waker: Arc::clone(&self.waker),
@@ -725,8 +713,6 @@ impl IpcBridge {
 
 impl Drop for IpcBridge {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self.takeover.set(None);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(ref path) = self.socket_path {
             let _ = std::fs::remove_file(path);
@@ -982,7 +968,22 @@ mod tests {
     }
 }
 
-/// In-process registration, scoped to one editor socket. An old connection
+/// Register the PID from the authenticated local hub session. Clear on
+/// disconnect. Only applies to new Unix connections. Unsupported systems
+/// and failed process lookups leave person requests disabled.
+pub fn set_trusted_hub_pid(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Err(err) = TRUSTED_HUB.set(pid) {
+        log::warn!("Could not register the local editor hub: {err}");
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+#[cfg(unix)]
+static TRUSTED_HUB: std::sync::LazyLock<takeover::Slot> = std::sync::LazyLock::new(Default::default);
+
+/// In-process registration for the shared document desk. An old connection
 /// cannot gain authority when a new hub starts, even with the same PID.
 #[cfg(unix)]
 pub(crate) mod takeover {
@@ -1008,6 +1009,9 @@ pub(crate) mod takeover {
                 .0
                 .lock()
                 .map_err(|_| io::Error::other("hub lock unavailable"))?;
+            if slot.as_ref().is_some_and(|h| Some(h.pid) == pid && h.alive()) {
+                return Ok(());
+            }
             *slot = None;
             if let Some(pid) = pid {
                 if pid == 0 || pid > i32::MAX as u32 {
@@ -1178,6 +1182,9 @@ fn takeover_authority_follows_one_registered_peer() {
     slot.set(Some(pid)).unwrap();
     let old = slot.peer(&stream);
     assert_eq!(old.active_pid(), Some(pid));
+    slot.set(Some(pid)).unwrap();
+    assert_eq!(old.active_pid(), Some(pid));
+    slot.set(None).unwrap();
     slot.set(Some(pid)).unwrap();
     assert_eq!(old.active_pid(), None);
     assert_eq!(slot.peer(&stream).active_pid(), Some(pid));

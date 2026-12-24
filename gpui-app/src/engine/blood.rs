@@ -14,6 +14,12 @@ mod children;
 pub use children::Child;
 #[path = "placement.rs"]
 mod placement;
+#[path = "board_edits.rs"]
+mod board_edits;
+#[path = "fill.rs"]
+mod fill;
+pub use board_edits::length;
+pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
 pub(super) type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
@@ -423,6 +429,21 @@ impl Doc {
                 k => return Err(format!("Unsupported Blood primitive {k}")),
             }
         }
+        if info.kind == KB_DOC_BOARD {
+            // Planes and inner tracks lie as they do in the board, seen from the front.
+            let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
+                let name = l.name.as_str();
+                let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
+                (l.id, match name {
+                    "F.Cu" => 0,
+                    "B.Cu" => usize::MAX,
+                    _ => inner.unwrap_or(usize::MAX - 1),
+                })
+            }).collect();
+            for pass in &mut passes[..3] {
+                pass.sort_by_key(|i| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
+            }
+        }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
         for pass in passes {
             out.extend(pass);
@@ -558,6 +579,19 @@ impl Doc {
     }
 }
 
+/// What the undo history calls an edit.
+fn op_label(edit: &Edit) -> &'static str {
+    match edit {
+        Edit::Flip { .. } => "Flip",
+        Edit::Duplicate { .. } => "Duplicate",
+        Edit::Drag { .. } => "Drag",
+        Edit::Zone { .. } => "Add zone",
+        Edit::Graphic { .. } => "Draw",
+        Edit::Text { .. } => "Add text",
+        _ => "Edit properties",
+    }
+}
+
 fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     let bytes = read(4096, call)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
@@ -585,6 +619,12 @@ fn uuid_words(address: &str) -> Option<(u64, u64)> {
 }
 
 impl Session for Doc {
+    fn start_fill(&mut self) -> R<Fill> {
+        Doc::start_fill(self)
+    }
+    fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
+        Doc::install_fill(self, actor, filled)
+    }
     fn uuid(&self, id: u64) -> R<String> {
         let t = self.get(id)?;
         if (t.uuid_hi, t.uuid_lo) == (0, 0) {
@@ -960,6 +1000,13 @@ impl Session for Doc {
         ) {
             return self.insert(actor, edit);
         }
+        if matches!(edit, Edit::FillZones) {
+            let filled = self.start_fill()?.run()?;
+            return self.install_fill(actor, &filled);
+        }
+        if let Some(batch) = self.rewrite(edit)? {
+            return self.commit_batch(actor, op_label(edit), batch);
+        }
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
@@ -1037,8 +1084,15 @@ impl Session for Doc {
         ];
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
             let node = self.expression(t)?;
+            if self.kind == KB_DOC_BOARD {
+                let own = self.board_properties(&node);
+                fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
+                fields.extend(own);
+            }
             for f in node.all("property") {
-                fields.push((f.arg(0), f.arg(1), true))
+                if f.items().len() > 2 && f.items()[1].items().is_empty() {
+                    fields.push((f.arg(0), f.arg(1), true))
+                }
             }
         }
         Ok(fields)

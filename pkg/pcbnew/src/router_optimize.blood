@@ -1,0 +1,130 @@
+namespace pcbnew.router;
+
+// PNS COST_ESTIMATOR weights on 45-degree routes. Dot and cross are
+// evaluated after conversion so full board coordinates cannot overflow.
+priv fn corner_score(a: Segment,b: Segment) -> i64 {
+    let dot = (a.b.x-a.a.x).to_f64()*(b.b.x-b.a.x).to_f64() +
+              (a.b.y-a.a.y).to_f64()*(b.b.y-b.a.y).to_f64()
+    if dot == 0.0 { return 30 }
+    if kicad_geom.orient(geom(a.a),geom(a.b),geom(b.b)) == 0 {
+        return if dot > 0.0 { 5 } else { 60 }
+    }
+    if dot > 0.0 { 10 } else { 50 }
+}
+
+// Costs at both ends matter: a locally short replacement can create
+// two acute corners where it joins the unchanged line.
+priv fn bypass_score(line: Vec<Segment>,i: u64,j: u64,legs: Vec<Segment>,strict: bool) -> i64 {
+    let score: i64 = 0
+    for k in 0..legs.len() {
+        if k == 0 && i == 0 { continue }
+        let prev = if k == 0 { line[i-1] } else { legs[k-1] }
+        let v = corner_score(prev,legs[k])
+        if strict && v > 10 { return std.i64.MAX }
+        score += v
+    }
+    if j < line.len() {
+        let v = corner_score(legs[legs.len()-1],line[j])
+        if strict && v > 10 { return std.i64.MAX }
+        score += v
+    }
+    score
+}
+
+priv fn anchored_vertex(a: Point,t: Trace,world: Vec<Segment>) -> bool {
+    if t.net == 0 { return false }
+    for s in world {
+        if s.trace.net != t.net || (s.trace.layers & t.layers) == 0 { continue }
+        if a == s.a || a == s.b || on_span(s,a) { return true }
+    }
+    false
+}
+
+// Keep the obstacle at a T or via attached even when it contacts the
+// interior of an unsplit source track. Its endpoints may still simplify.
+priv fn has_branch(s: Segment,world: Vec<Segment>) -> bool {
+    if s.trace.net == 0 { return false }
+    for t in world {
+        if t.trace.net != s.trace.net || (t.trace.layers & s.trace.layers) == 0 { continue }
+        if on_span(s,t.a) || on_span(s,t.b) { return true }
+    }
+    false
+}
+
+priv fn bypass(line: Vec<Segment>,i: u64,j: u64,world: Vec<Segment>,strict: bool,original: i64) -> Option<Vec<Segment>> {
+    let a = line[i].a
+    let b = line[j-1].b
+    if a == b { return .None }
+    let trace = line[i].trace
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let d = std.num.min(abs_nm(dx),abs_nm(dy))
+    let x = if dx < 0 { -d } else { d }
+    let y = if dy < 0 { -d } else { d }
+    let best = original
+    let picked: Option<Vec<Segment>> = .None
+    for p in [shift(a,x,y),shift(b,-x,-y)] {
+        let legs: Vec<Segment> = []
+        append(mut legs,a,p,trace)
+        append(mut legs,p,b,trace)
+        let score = bypass_score(line,i,j,legs,strict)
+        if score < original && score <= best && highlight(legs,world).is_empty() {
+            best = score
+            picked = .Some(move legs)
+        }
+        if aligned(a,b) { break }
+    }
+    move picked
+}
+
+// Consider both 45-degree postures, longest windows first. A successful
+// pass strictly reduces total corner cost, including both seams. Stop at
+// the work bound with the last collision-free path.
+pub fn optimize_line(path: Vec<Segment>,world: Vec<Segment>,require_obtuse_angles: bool) -> Option<Vec<Segment>> {
+    if path.is_empty() { return .Some([]) }
+    if !valid_segments(path) || !valid_segments(world) { return .None }
+    for i in 0..path.len() {
+        let s = path[i]
+        if s.a == s.b || s.trace != path[0].trace || (i > 0 && path[i-1].b != s.a) { return .None }
+    }
+    let line = path.clone()
+    let trials: u64 = 0
+    let span = line.len()
+    let costs: Vec<i64> = []
+    let stops: Vec<u64> = []
+    while span > 1 && trials < 65536 {
+        if costs.is_empty() {
+            costs.push(0)
+            stops.push(0)
+            for k in 0..line.len() {
+                let v = if k == 0 { 0 } else { corner_score(line[k-1],line[k]) }
+                costs.push(costs[k]+v)
+                let fixed = has_branch(line[k],world)
+                let anchored = anchored_vertex(line[k].a,line[k].trace,world)
+                stops.push(stops[k]+(if fixed { 2 } else if anchored { 1 } else { 0 }))
+            }
+        }
+        let changed = false
+        for i in 0..line.len()-span+1 {
+            let j = i+span
+            trials += 1
+            if trials > 65536 { break }
+            if stops[j] != stops[i+1] || stops[i+1]-stops[i] > 1 { continue }
+            let end = std.num.min(j+1,line.len())
+            let original = costs[end]-costs[i]
+            let .Some(legs) = bypass(line,i,j,world,require_obtuse_angles,original) else { continue }
+            let next: Vec<Segment> = []
+            for k in 0..i { next.push(line[k]) }
+            for s in legs { next.push(s) }
+            for k in j..line.len() { next.push(line[k]) }
+            line = move next
+            costs.clear()
+            stops.clear()
+            changed = true
+            break
+        }
+        if changed { span = std.num.min(span,line.len()) } else { span -= 1 }
+    }
+    if !highlight(line,world).is_empty() { return .None }
+    .Some(move line)
+}

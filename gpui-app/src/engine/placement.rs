@@ -17,7 +17,7 @@ fn point(key: &str, p: XY) -> R<Sexpr> {
 fn fresh() -> Sexpr {
     list("uuid", [uuid()])
 }
-fn renew(node: &mut Sexpr) {
+pub(super) fn renew(node: &mut Sexpr) {
     if matches!(node.key(), "uuid" | "tstamp") {
         *node = fresh();
         return;
@@ -311,6 +311,28 @@ fn ref_placeholder(reference: &str) -> String {
     )
 }
 
+/// Take a symbol's number away, in its field and in every sheet it stands in.
+pub(super) fn unnumber(symbol: &mut Sexpr) {
+    for c in symbol.items_mut() {
+        match c.key() {
+            "property" if c.arg(0) == "Reference" && c.items().len() >= 3 => {
+                let text = ref_placeholder(&c.arg(1));
+                c.items_mut()[2] = quote(&text);
+            }
+            "instances" => {
+                for path in c.items_mut().iter_mut().filter(|p| p.key() == "project") {
+                    for path in path.items_mut().iter_mut().filter(|p| p.key() == "path") {
+                        if let Some(r) = path.get("reference").map(|r| ref_placeholder(&r.arg(0))) {
+                            path.set(list("reference", [quote(&r)]));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Doc {
     fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
         let file = if lib.ends_with(".kicad_mod") {
@@ -327,6 +349,10 @@ impl Doc {
             let path = path.as_path();
             let mut n = sexpr::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            // The Backplane KiCad fork wraps the footprint in a library list.
+            if n.key() == "kicad_footprint_lib" {
+                n = n.get("footprint").ok_or("The file holds no footprint")?.clone();
+            }
             if n.key() != "footprint" || n.items().len() < 2 {
                 return Err("Expected KiCad footprint".into());
             }

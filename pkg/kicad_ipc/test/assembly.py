@@ -4,6 +4,7 @@ import math
 import os
 import re
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -25,6 +26,37 @@ def run(server, board):
         try:
             for side in (oracle, native):
                 assert side.ask(C + "OpenDocument", b"\x08\x03" + ld(2, side.path))[0] == "AS_OK"
+
+            project = Path(__file__).resolve().parents[3]
+            common = subprocess.check_output(
+                ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                cwd=project, text=True).strip() if (project / ".git").exists() else project / ".git"
+            demo = (Path(common).parent / ".ref/Backplane_KiCad/demos/multiboard-mezzanine/system.kicad_mbasm")
+            if demo.is_file():
+                for command in ("GetAssembly", "ResolveAssemblyMates"):
+                    manifests = []
+                    for side in (oracle, native):
+                        status, _, kind, data = side.ask(BP + command, ld(1, str(demo)))
+                        assert status == "AS_OK" and kind == BP + "AssemblyResponse"
+                        assert one(data, 1) == 1, data
+                        assert not one(data, 6)
+                        manifests.append(json.loads(one(data, 3)))
+                    assert manifests[0] == manifests[1], manifests
+                    assert manifests[1]["instances"][1]["transform"]["translation"] == [36, -5, 11.6]
+                print("Native mezzanine projection matched KiCad")
+            else:
+                print("Skipping native assembly demo (missing KiCad reference tree)")
+
+            missing = Path(root) / "missing.json"
+            for side in (oracle, native):
+                for payload in (b"", ld(1, str(missing))):
+                    error = side.ask(BP + "GetAssembly", payload)[3]
+                    assert one(error, 1) == 2 and one(error, 5)
+                destination = Path(root) / "blocked.kicad_mbasm"
+                inline = {"schema": 1, "instances": [{"id": "a", "source": native.path}]}
+                denied = call(side, "SaveAssembly", inline, ld(1, str(destination)))
+                assert one(denied, 1) == 2 and b"JSON destination" in one(denied, 5), denied
+                assert not destination.exists()
 
             instances = [{"id": key, "source": native.path} for key in ("a", "b", "c")]
             instances[0]["transform"] = {"translation": [50, 20, 0], "rotation": [0, 0, 90]}

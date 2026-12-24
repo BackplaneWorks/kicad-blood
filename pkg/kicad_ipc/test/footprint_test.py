@@ -1,10 +1,101 @@
-"""Live Unix-socket test for KOT_PCB_FOOTPRINT GetItems, GetItemsById, and UpdateItems
-(move, rotate, flip, lock, Value update, SaveDocumentToString) on a real KiCad board."""
-import os, shutil, subprocess, sys, tempfile
-from kipc import Client, fields, ld, one, varint
+"""Live Unix-socket test for KOT_PCB_FOOTPRINT GetItems, GetItemsById, UpdateItems,
+FlipItems (differential vs kicad-cli 10.99.0-bp.17.4 on asymmetric SOT-23-5 pads),
+footprint-partial-update capability, and KOT_SCH_* schematic GetItems."""
+import json, math, os, re, shutil, subprocess, sys, tempfile, time
+from kipc import Client, RUNTIME, fields, ld, one, varint
+
+
+def extract_fp_pads_world(pcb_text, fp_uuid):
+    """Extract (layer, tx, ty, rot_deg, {pad_num: (wx, wy)}) for fp_uuid from KiCad 10 .kicad_pcb."""
+    idx = pcb_text.find(f'(uuid "{fp_uuid}")')
+    assert idx != -1, f"footprint {fp_uuid} not found"
+    start = pcb_text.rfind("(footprint ", 0, idx)
+    depth = 0
+    end = start
+    for i in range(start, len(pcb_text)):
+        if pcb_text[i] == "(":
+            depth += 1
+        elif pcb_text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    block = pcb_text[start:end]
+    m_lay = re.search(r'\(layer "([^"]+)"\)', block)
+    layer = m_lay.group(1) if m_lay else ""
+    m_tr = re.search(r'\(translate\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)', block)
+    m_rot = re.search(r'\(rotate\s+(-?\d+(?:\.\d+)?)\)', block)
+    if m_tr:
+        tx, ty = float(m_tr.group(1)), float(m_tr.group(2))
+        rot = float(m_rot.group(1)) if m_rot else 0.0
+    else:
+        m_at = re.search(r'\(at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\)', block)
+        tx, ty = float(m_at.group(1)), float(m_at.group(2))
+        rot = float(m_at.group(3)) if m_at.group(3) else 0.0
+    rad = math.radians(rot)
+    c, s = math.cos(rad), math.sin(rad)
+    pads = {}
+    for pm in re.finditer(r'\(pad "([^"]+)"[^)]*\(at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)', block, re.S):
+        pnum, lx, ly = pm.group(1), float(pm.group(2)), float(pm.group(3))
+        wx = tx + lx * c + ly * s
+        wy = ty - lx * s + ly * c
+        pads[pnum] = (wx, wy)
+    return layer, tx, ty, rot, pads
+
+
+def flip_on_server(argv, board, fp_id, direction):
+    with tempfile.TemporaryDirectory(prefix="flip-cmp-", dir=os.environ.get("BP_TMP") or None) as root:
+        folder, fname = os.path.split(board)
+        shutil.copy(board, root)
+        path = os.path.join(root, fname)
+        sock = os.path.join(root, "s.sock")
+        proc = subprocess.Popen(argv + ["--socket", sock, "--parent-pid", str(os.getpid())],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            c = Client(sock, "agent:flip")
+            st0, w0, _, _ = c.send("kiapi.common.commands.OpenDocument", varint(8) + varint(3) + ld(2, path))
+            assert st0 == "AS_OK", f"OpenDocument on {argv[0]} failed: {st0} {w0}"
+            doc = varint(8) + varint(3) + ld(4, fname)
+            req = ld(1, ld(1, doc)) + ld(2, ld(1, fp_id)) + (varint(24) + varint(direction) if direction else b"")
+            st, words, _, _ = c.send("kiapi.board.commands.FlipItems", req)
+            assert st == "AS_OK", f"FlipItems({direction}) on {argv[0]} failed: {st} {words}"
+            st2, words2, _, saved = c.send("kiapi.common.commands.SaveDocumentToString", ld(1, doc))
+            assert st2 == "AS_OK", f"SaveDocumentToString failed: {st2} {words2}"
+            return one(saved, 2).decode()
+        finally:
+            try:
+                c.send("kiapi.backplane.Shutdown")
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5)
 
 
 def main(server, board):
+    # 0. Verify --describe advertises footprint-partial-update
+    desc = json.loads(subprocess.check_output([server, "--describe"], text=True))
+    assert "footprint-partial-update" in desc.get("capabilities", []), f"missing footprint-partial-update in {desc}"
+
+    # 1. Differential FlipItems test against live kicad-cli api-server on asymmetric SOT-23-5
+    asym_fp = "013e58a0-1f12-455f-b9c3-632eafc52e4e"
+    if asym_fp in open(board).read():
+        for direction, dname in [(2, "BFD_TOP_BOTTOM"), (1, "BFD_LEFT_RIGHT")]:
+            b_txt = flip_on_server([server], board, asym_fp, direction)
+            k_txt = flip_on_server([RUNTIME + "/bin/kicad-cli", "api-server"], board, asym_fp, direction)
+            bl, btx, bty, brot, bpads = extract_fp_pads_world(b_txt, asym_fp)
+            kl, ktx, kty, krot, kpads = extract_fp_pads_world(k_txt, asym_fp)
+            assert bl == kl == "B.Cu", f"{dname}: layer blood={bl} != kicad={kl}"
+            assert abs((brot - krot + 180) % 360 - 180) < 1e-3, f"{dname}: rot blood={brot} != kicad={krot}"
+            assert set(bpads.keys()) == set(kpads.keys()) and len(bpads) == 5, f"{dname}: pad keys mismatch"
+            for pnum in bpads:
+                dx = abs(bpads[pnum][0] - kpads[pnum][0])
+                dy = abs(bpads[pnum][1] - kpads[pnum][1])
+                assert max(dx, dy) < 0.001, f"{dname} pad {pnum}: blood={bpads[pnum]} vs kicad={kpads[pnum]}"
+            print(f"PASS FlipItems({dname}) vs kicad-cli: SOT-23-5 layer={bl} rot={brot} all 5 asymmetric pads <1um")
+
     with tempfile.TemporaryDirectory(prefix="fp-ipc-", dir=os.environ.get("BP_TMP") or None) as root:
         folder, fname = os.path.split(board)
         stem = fname[:-len(".kicad_pcb")]

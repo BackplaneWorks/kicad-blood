@@ -129,6 +129,7 @@ pub struct GrPoly {
 }
 
 pub struct GrText {
+    pub outlines: Vec<Vec<Pt>> = []
     pub flags: u32 = 0
     pub text: str
     pub x: i64
@@ -194,6 +195,7 @@ pub struct ZoneFill {
 }
 
 pub struct BoardModel {
+    pub revision: str = ""
     pub aux_x: i64 = 0
     pub aux_y: i64 = 0
     // Inner copper and dielectric only. Zero if no stackup is declared.
@@ -782,6 +784,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 board.version = parse_i64_loose(nth_arg(src, nodes, cur, 0))
             } else if h == "generator" {
                 board.generator = nth_arg(src, nodes, cur, 0)
+            } else if h == "title_block" {
+                board.revision = child_arg(src, nodes, cur, "rev", 0)
             } else if h == "setup" {
                 board.substrate_nm = substrate(src, nodes, cur)
                 board.aux_x = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 0))
@@ -903,6 +907,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     let sz = parse_font_size(src, nodes, cur)
                     if !txt.is_empty() && !lay.is_empty() {
                         board.gr_texts.push(GrText {
+                            outlines: cached_outlines(src, nodes, cur, txt, tang),
                             text: txt, x: tx, y: ty, angle_mdeg: tang,
                             flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
                         })
@@ -935,6 +940,17 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
     }
     if cu_count > 0 { board.copper_layers = cu_count }
     board
+}
+
+// PCB_TEXT::SetTextAngle accepts an absolute angle even on transformed footprints.
+priv fn footprint_text_angle(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i64 {
+    let a = deg_to_mdeg(child_arg(src, nodes, idx, "at", 2))
+    a = a % 360000
+    if child_arg(src, nodes, idx, "unlocked", 0) != "yes" && child_arg(src, nodes, idx, "at", 3) != "unlocked" {
+        while a > 90000 { a -= 180000 }
+        while a <= -90000 { a += 180000 }
+    }
+    a
 }
 
 fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef]) -> Footprint {
@@ -994,7 +1010,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     if !tlay.is_empty() {
                         let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                         let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                        let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                        let tang = footprint_text_angle(src, nodes, cur)
                         let pt = transform_fp_pt(fx, fy, fang, lx, ly)
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
@@ -1013,7 +1029,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     if !tlay.is_empty() {
                         let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                         let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                        let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                        let tang = footprint_text_angle(src, nodes, cur)
                         let pt = transform_fp_pt(fx, fy, fang, lx, ly)
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
@@ -1209,6 +1225,25 @@ priv fn is_text_hidden(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
     false
 }
 
+// Board text stores the rendered outline polygons in board coordinates.
+// A cache from before a text or angle change is no longer usable.
+priv fn cached_outlines(src: str, nodes: [kicad_sexpr.Node], idx: u64, text: str, angle: i64) -> Vec<Vec<Pt>> {
+    let result: Vec<Vec<Pt>> = []
+    let .Some(cache) = find_child(src, nodes, idx, "render_cache") else { return result }
+    if nth_arg(src, nodes, cache, 0) != text || deg_to_mdeg(nth_arg(src, nodes, cache, 1)) != angle { return result }
+    let item = cache + 1
+    while item < nodes[cache].after {
+        if nodes[item].list && list_head(src, nodes, item) == "polygon" {
+            if find_child(src, nodes, item, "pts") is .Some(p) {
+                let pts = parse_pts_list(src, nodes, p)
+                if pts.len() >= 3 { result.push(pts) }
+            }
+        }
+        item = nodes[item].after
+    }
+    result
+}
+
 priv fn text_flags(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> u32 {
     let .Some(effects) = find_child(src, nodes, idx, "effects") else { return 0 }
     let flags: u32 = 0
@@ -1234,8 +1269,9 @@ priv fn text_flags(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> u32 {
 priv fn parse_font_size(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> Pt {
     if find_child(src, nodes, idx, "effects") is .Some(eff) {
         if find_child(src, nodes, eff, "font") is .Some(fnt) {
-            let sx = mm_to_nm(child_arg(src, nodes, fnt, "size", 0))
-            let sy = mm_to_nm(child_arg(src, nodes, fnt, "size", 1))
+            // KiCad serializes font height first.
+            let sy = mm_to_nm(child_arg(src, nodes, fnt, "size", 0))
+            let sx = mm_to_nm(child_arg(src, nodes, fnt, "size", 1))
             if sx > 0 && sy > 0 { return Pt { x: sx, y: sy } }
         }
     }

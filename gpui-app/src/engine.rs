@@ -193,6 +193,8 @@ pub struct Document {
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
+    /// How many of the person's own steps can be undone and redone.
+    steps: (u32, u32),
 }
 
 // Blood revisions increase even on undo. A clean document requires every
@@ -308,6 +310,8 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn start_fill(&mut self) -> Result<Fill, String>;
+    fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
@@ -369,7 +373,12 @@ impl Document {
             engine,
             news: vec![],
             displaced: vec![],
+            steps: (0, 0),
         })
+    }
+    /// Whether the person has something to undo, and to redo.
+    pub fn steps(&self) -> (bool, bool) {
+        (self.steps.0 > 0, self.steps.1 > 0)
     }
     /// Resolve an editable top-level UUID or an unambiguous reference.
     pub fn find(&mut self, address: &str) -> Result<u64, String> {
@@ -656,6 +665,14 @@ impl Document {
             self.news.extend(theirs);
         }
         self.saved.record(id, step, revision);
+        if actor == Actor::Person && revision != before {
+            let (undo, redo) = self.steps;
+            self.steps = match step {
+                Step::Edit => (undo + 1, 0),
+                Step::Undo => (undo.saturating_sub(1), redo + 1),
+                Step::Redo => (undo + 1, redo.saturating_sub(1)),
+            };
+        }
         agents::ring();
         Ok(result)
     }
@@ -703,8 +720,7 @@ impl Document {
 
 pub mod agents;
 mod blood;
-pub use blood::Child;
-pub use blood::Reader;
+pub use blood::{Child, FILL_STALE, Fill, Filled, Reader, length};
 mod checks;
 use blood::open_session;
 pub use checks::{Check, Report};
