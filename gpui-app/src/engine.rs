@@ -436,6 +436,7 @@ trait Session {
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
     /// The items as text for the clipboard, held by `from`.
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
+    fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
@@ -812,6 +813,12 @@ impl Document {
         Ok(result)
     }
 
+    /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
+    /// something, or exactly `reach` far.
+    pub fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.connection(ids, reach)
+    }
     /// The items as text for the clipboard. On a board `from` is the place they are held by.
     pub fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String> {
         let _turn = self.turn()?;
@@ -875,6 +882,7 @@ mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
+pub use blood::connection::Reach;
 pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};

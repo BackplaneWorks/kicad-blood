@@ -167,6 +167,8 @@ pub enum Edit {
     Graphic { layer: String, width: f64, shape: Graphic },
     Text { layer: String, at: XY, text: String, height: f64 },
     SetProperty { id: u64, key: String, value: String },
+    /// Several at once, in one step of the history: item, setting, value. Boards only.
+    SetProperties { changes: Vec<(u64, String, String)> },
     Annotate,
     FillZones,
     UpdateFromSchematic { path: std::path::PathBuf },

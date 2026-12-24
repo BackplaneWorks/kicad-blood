@@ -39,6 +39,8 @@ mod change_footprint;
 mod change_symbol;
 #[path = "pane/clipboard.rs"]
 mod clipboard;
+#[path = "pane/routing.rs"]
+mod routing;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -829,6 +831,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
         Edit::SetProperty { .. } => "set_property",
+        Edit::SetProperties { .. } => "set_properties",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -2450,7 +2453,21 @@ impl KicadBloodPane {
                 let path = self.sheet()?.doc.path().to_string_lossy().into_owned();
                 self.ask(Ask::SaveAs, path);
             }
-            Cut | Copy => self.copy(command == Cut, cx)?,
+            Cut | Copy => {
+                if command == Cut {
+                    self.leave_locked()?;
+                }
+                self.copy(command == Cut, cx)?;
+            }
+            SelectConnection => self.select_connection()?,
+            SelectNet | DeselectNet => self.select_net(command == SelectNet)?,
+            Unroute => self.unroute()?,
+            DeleteFull => self.delete_full()?,
+            ToggleLock => self.lock(None)?,
+            Lock | Unlock => self.lock(Some(command == Lock))?,
+            WidthNext | WidthPrevious => self.step_size(false, command == WidthNext)?,
+            ViaNext | ViaPrevious => self.step_size(true, command == ViaNext)?,
+            LayerNext | LayerPrevious => self.step_layer(command == LayerNext)?,
             Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
@@ -2511,6 +2528,12 @@ impl KicadBloodPane {
                 self.ask(Ask::Property { id, fields, index: 0 }, value);
             }
             _ => {
+                if command == StepBack && self.unroute_segment()? {
+                    return Ok(());
+                }
+                if matches!(command, Delete | Move | Drag | Rotate | RotateBack | Flip | FlipVertical) {
+                    self.leave_locked()?;
+                }
                 let edits = self.tool_command(command, window)?;
                 self.apply(&edits)?;
             }
@@ -3525,6 +3548,20 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,
         "edit.paste" => Command::Paste,
+        "select.connection" => Command::SelectConnection,
+        "select.net" => Command::SelectNet,
+        "select.not_net" => Command::DeselectNet,
+        "route.unroute" => Command::Unroute,
+        "route.delete_full" => Command::DeleteFull,
+        "edit.toggle_lock" => Command::ToggleLock,
+        "edit.lock" => Command::Lock,
+        "edit.unlock" => Command::Unlock,
+        "route.width_next" => Command::WidthNext,
+        "route.width_previous" => Command::WidthPrevious,
+        "route.via_next" => Command::ViaNext,
+        "route.via_previous" => Command::ViaPrevious,
+        "view.layer_next" => Command::LayerNext,
+        "view.layer_previous" => Command::LayerPrevious,
         "tool.measure" => Command::Measure,
         "tool.mirror_vertical" => Command::FlipVertical,
         "tool.properties" => Command::Properties,

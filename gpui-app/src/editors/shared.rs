@@ -53,6 +53,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::UpdateFootprints { ids }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::SetProperty { id, .. } => (vec![*id], vec![]),
+        Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
         Edit::PlaceSymbol { at, .. }
         | Edit::PlaceFootprint { at, .. }
         | Edit::Junction { at }
