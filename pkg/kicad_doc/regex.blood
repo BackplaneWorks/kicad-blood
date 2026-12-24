@@ -1,0 +1,395 @@
+/// The regular expressions people write in net class patterns: Perl's, as KiCad's library reads them.
+namespace kicad_doc.regex
+
+/// One step of a compiled expression. Jumps count from the step itself.
+struct Step {
+    /// 'c' a character, '.' any, '[' a set, '|' two ways on, 'j' a jump, '^' '$' 'b' 'B' places, '=' '!' a look ahead
+    kind: u8
+    c: u32 = 0
+    x: u64 = 0
+    y: i64 = 0
+    ranges: Vec<(u32, u32)> = []
+    invert: bool = false
+}
+
+pub struct Regex {
+    steps: Vec<Step>
+    /// It uses something this does not follow (references back, look-behind, recursion).
+    pub strange: bool = false
+}
+
+struct Reader { s: Vec<u32>, i: u64 = 0, fold: bool = false }
+
+/// Not an expression, or one that is beyond this reader.
+struct Broken { strange: bool }
+
+priv const LIMIT: u64 = 20000
+
+pub fn letters(t: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in t.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// `.None` when `pattern` is not a valid expression.
+pub fn compile(pattern: str) -> Option<Regex> {
+    let r = Reader { s: letters(pattern) }
+    let steps = r.choices(0) catch { Broken { strange } => { return if strange { .Some(Regex { steps: [], strange: true }) } else { .None } } }
+    if r.i < r.s.len() { return .None }
+    .Some(Regex { steps: move steps })
+}
+
+fn Reader.peek(r: Reader, k: u64) -> u32 { if r.i + k < r.s.len() { r.s[r.i + k] } else { 0 } }
+
+fn Reader.choices(mut r: Reader, depth: u64) -> Vec<Step> fails { Broken } {
+    if depth > 200 { fail Broken { strange: true } }
+    let ways: Vec<Vec<Step>> = []
+    // Settings like (?i) end with their group.
+    let fold = r.fold
+    while true {
+        ways.push(r.sequence(depth)?)
+        if r.i < r.s.len() && r.s[r.i] == '|' { r.i += 1 } else { break }
+    }
+    r.fold = fold
+    let out = ways[ways.len() - 1].clone()
+    let k = ways.len() - 1
+    while k > 0 {
+        k -= 1
+        let whole: Vec<Step> = [Step { kind: '|', x: 1, y: ways[k].len().to_i64() + 2 }]
+        for s in ways[k] { whole.push(s.clone()) }
+        whole.push(Step { kind: 'j', y: out.len().to_i64() + 1 })
+        for s in out { whole.push(s.clone()) }
+        out = move whole
+    }
+    out
+}
+
+fn Reader.sequence(mut r: Reader, depth: u64) -> Vec<Step> fails { Broken } {
+    let out: Vec<Step> = []
+    while r.i < r.s.len() && r.s[r.i] != '|' && r.s[r.i] != ')' {
+        // Only what takes up text, and groups, can repeat.
+        let (part, repeats) = r.atom(depth)?
+        let count = r.count()?
+        if count is .Some(q) {
+            if !repeats { fail Broken { strange: false } }
+            let (least, most, keeps) = q
+            if keeps && part.len() != 1 { fail Broken { strange: true } }
+            for _ in 0..least { for s in part { out.push(s.clone()) } }
+            if out.len() > LIMIT { fail Broken { strange: true } }
+            if most == 1000000 {
+                out.push(Step { kind: '|', x: 1, y: part.len().to_i64() + 2 })
+                for s in part { out.push(s.clone()) }
+                out.push(Step { kind: 'j', y: -(part.len().to_i64() + 1) })
+                if keeps { refuse(mut out, part) }
+            } else if most > least {
+                let left = most - least
+                for _ in 0..left {
+                    // A possessive repeat stops early only where its item cannot follow.
+                    let skip = part.len().to_i64() + (if keeps { 2 } else { 1 })
+                    out.push(Step { kind: '|', x: 1, y: skip })
+                    for s in part { out.push(s.clone()) }
+                    if keeps {
+                        out.push(Step { kind: 'j', y: 3 })
+                        refuse(mut out, part)
+                    }
+                    if out.len() > LIMIT { fail Broken { strange: true } }
+                }
+            }
+        } else { for s in part { out.push(s.clone()) } }
+    }
+    out
+}
+
+fn refuse(mut out: Vec<Step>, part: Vec<Step>) {
+    out.push(Step { kind: '!', x: part.len() })
+    for s in part { out.push(s.clone()) }
+}
+
+/// A repeat count after an item, and whether it gives nothing back.
+fn Reader.count(mut r: Reader) -> Option<(u64, u64, bool)> fails { Broken } {
+    let c = r.peek(0)
+    let q: (u64, u64) = (0, 0)
+    if c == '*' { q = (0, 1000000) } else if c == '+' { q = (1, 1000000) } else if c == '?' { q = (0, 1) } else if c == '{' {
+        let .Some(n) = r.braces() else { return .None }
+        if n.0 > n.1 || n.0 > 65535 || (n.1 > 65535 && n.1 != 1000000) { fail Broken { strange: false } }
+        q = n
+        r.i -= 1
+    } else { return .None }
+    r.i += 1
+    // Lazy repeats accept the same texts; possessive ones give nothing back.
+    let keeps = r.peek(0) == '+'
+    if keeps || r.peek(0) == '?' { r.i += 1 }
+    let next = r.peek(0)
+    let from = r.i
+    let more = next == '{' && r.braces().is_some()
+    r.i = from
+    if next == '*' || next == '+' || next == '?' || more { fail Broken { strange: false } }
+    .Some((q.0, q.1, keeps))
+}
+
+/// `{2}`, `{2,}`, `{,5}` or `{2,5}`, blanks allowed around the numbers; anything else in braces stands for itself.
+fn Reader.braces(mut r: Reader) -> Option<(u64, u64)> {
+    let i = r.i + 1
+    let n: [u64; 2] = [0, 0]
+    let seen: [u64; 2] = [0, 0]
+    let k: u64 = 0
+    while i < r.s.len() && r.s[i] != '}' {
+        if r.s[i] == ',' && k == 0 { k = 1 } else if r.s[i] >= '0' && r.s[i] <= '9' && seen[k] < 7 {
+            n[k] = n[k] * 10 + (r.s[i] - '0').to_u64()
+            seen[k] += 1
+            // Blanks may stand before and after a number, not within it.
+            if r.s[i - 1] == ' ' && seen[k] > 1 { return .None }
+        } else if r.s[i] != ' ' { return .None }
+        i += 1
+    }
+    if i >= r.s.len() || seen[0] + seen[1] == 0 { return .None }
+    r.i = i + 1
+    .Some((n[0], if k == 0 { n[0] } else if seen[1] == 0 { 1000000 } else { n[1] }))
+}
+
+fn Reader.atom(mut r: Reader, depth: u64) -> (Vec<Step>, bool) fails { Broken } {
+    let c = r.s[r.i]
+    r.i += 1
+    if c == '*' || c == '+' || c == '?' { fail Broken { strange: false } }
+    if c == '{' {
+        let from = r.i
+        r.i -= 1
+        let count = r.braces().is_some()
+        r.i = from
+        if count { fail Broken { strange: false } }
+    }
+    if c == '^' || c == '$' { return ([Step { kind: if c == '^' { '^' } else { '$' } }], false) }
+    if c == '.' { return ([Step { kind: '.' }], true) }
+    if c == '[' { return ([r.set()?], true) }
+    if c == '(' { return r.group(depth)? }
+    if c != '\\' { return ([one(c, r.fold)], true) }
+    if r.i >= r.s.len() { fail Broken { strange: false } }
+    let e = r.s[r.i]
+    r.i += 1
+    if e == 'b' || e == 'B' { return ([Step { kind: if e == 'b' { 'b' } else { 'B' } }], false) }
+    if e == 'A' { return ([Step { kind: '^' }], false) }
+    if e == 'z' || e == 'Z' { return ([Step { kind: '$' }], false) }
+    let s = Step { kind: '[' }
+    if class_of(e, mut s.ranges) {
+        s.invert = e == 'D' || e == 'W' || e == 'S'
+        return ([move s], true)
+    }
+    ([one(r.escaped(e)?, r.fold)], true)
+}
+
+/// The character an escape stands for.
+fn Reader.escaped(mut r: Reader, e: u32) -> u32 fails { Broken } {
+    if e == 't' { return 9 }
+    if e == 'n' { return 10 }
+    if e == 'r' { return 13 }
+    if e == 'f' { return 12 }
+    if e == 'e' { return 27 }
+    if e == 'a' { return 7 }
+    if e == 'x' {
+        let v: u32 = 0
+        for _ in 0..2 {
+            let d = r.peek(0)
+            let n: u32 = 16
+            if d >= '0' && d <= '9' { n = d - '0' }
+            if d >= 'a' && d <= 'f' { n = d - 'a' + 10 }
+            if d >= 'A' && d <= 'F' { n = d - 'A' + 10 }
+            if n == 16 { break }
+            v = v * 16 + n
+            r.i += 1
+        }
+        return v
+    }
+    if (e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') || (e >= '0' && e <= '9') { fail Broken { strange: true } }
+    e
+}
+
+fn class_of(e: u32, mut out: Vec<(u32, u32)>) -> bool {
+    if e == 'd' || e == 'D' { out.push(('0', '9')) } else if e == 'w' || e == 'W' {
+        let all: [(u32, u32); 4] = [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+        for q in all { out.push(q) }
+    } else if e == 's' || e == 'S' {
+        out.push((9, 13))
+        out.push((' ', ' '))
+    } else { return false }
+    true
+}
+
+fn one(c: u32, fold: bool) -> Step {
+    if fold {
+        if c >= 'a' && c <= 'z' { return Step { kind: '[', ranges: [(c, c), (c - 32, c - 32)] } }
+        if c >= 'A' && c <= 'Z' { return Step { kind: '[', ranges: [(c, c), (c + 32, c + 32)] } }
+    }
+    Step { kind: 'c', c }
+}
+
+fn Reader.group(mut r: Reader, depth: u64) -> (Vec<Step>, bool) fails { Broken } {
+    let look: u8 = 0
+    let fold = r.fold
+    if r.peek(0) == '?' {
+        let k = r.peek(1)
+        if k == ':' { r.i += 2 } else if k == '=' || k == '!' {
+            r.i += 2
+            look = if k == '=' { '=' } else { '!' }
+        } else if k == 'i' && (r.peek(2) == ')' || r.peek(2) == ':') {
+            r.i += 3
+            r.fold = true
+            // `(?i)` holds until the group around it ends.
+            if r.s[r.i - 1] == ')' { return ([], false) }
+        } else if (k == '<' && r.peek(2) != '=' && r.peek(2) != '!') || (k == 'P' && r.peek(2) == '<') {
+            while r.i < r.s.len() && r.s[r.i] != '>' { r.i += 1 }
+            r.i += 1
+        } else { fail Broken { strange: true } }
+    } else if r.peek(0) == '*' { fail Broken { strange: true } }
+    let inner = r.choices(depth + 1)?
+    if r.peek(0) != ')' { fail Broken { strange: false } }
+    r.i += 1
+    r.fold = fold
+    if look == 0 { return (inner, true) }
+    let out: Vec<Step> = [Step { kind: look, x: inner.len() }]
+    for s in inner { out.push(s.clone()) }
+    (out, true)
+}
+
+fn Reader.set(mut r: Reader) -> Step fails { Broken } {
+    let s = Step { kind: '[' }
+    if r.peek(0) == '^' {
+        s.invert = true
+        r.i += 1
+    }
+    let first = true
+    while true {
+        if r.i >= r.s.len() { fail Broken { strange: false } }
+        if r.s[r.i] == ']' && !first { break }
+        first = false
+        if r.s[r.i] == '[' && r.peek(1) == ':' {
+            if r.posix(mut s.ranges)? { continue }
+        }
+        let .Some(a) = r.member(mut s.ranges)? else { continue }
+        let b = a
+        if r.peek(0) == '-' && r.i + 1 < r.s.len() && r.s[r.i + 1] != ']' {
+            let back = r.i
+            r.i += 1
+            if r.member(mut s.ranges)? is .Some(z) {
+                if z < a { fail Broken { strange: false } }
+                b = z
+            } else {
+                // A class ends no range, so the dash stands for itself.
+                r.i = back + 1
+                s.ranges.push(('-', '-'))
+            }
+        }
+        s.ranges.push((a, b))
+        if r.fold {
+            for c in a..(b + 1) {
+                if c >= 'a' && c <= 'z' { s.ranges.push((c - 32, c - 32)) }
+                if c >= 'A' && c <= 'Z' { s.ranges.push((c + 32, c + 32)) }
+            }
+        }
+    }
+    r.i += 1
+    s
+}
+
+/// One character of a set, or `.None` after a class like `\d`, which goes straight into `out`.
+fn Reader.member(mut r: Reader, mut out: Vec<(u32, u32)>) -> Option<u32> fails { Broken } {
+    let c = r.s[r.i]
+    r.i += 1
+    if c != '\\' { return .Some(c) }
+    if r.i >= r.s.len() { fail Broken { strange: false } }
+    let e = r.s[r.i]
+    r.i += 1
+    if e == 'b' { return .Some(8) }
+    if e == 'D' || e == 'W' || e == 'S' { fail Broken { strange: true } }
+    if class_of(e, mut out) { return .None }
+    .Some(r.escaped(e)?)
+}
+
+fn Reader.posix(mut r: Reader, mut out: Vec<(u32, u32)>) -> bool fails { Broken } {
+    let i = r.i + 2
+    let name = std.bytes.Bytes.new()
+    while i < r.s.len() && r.s[i] >= 'a' && r.s[i] <= 'z' {
+        name.push_byte(r.s[i].to_u8())
+        i += 1
+    }
+    if i + 1 >= r.s.len() || r.s[i] != ':' || r.s[i + 1] != ']' { return false }
+    let found: Vec<(u32, u32)> = match name.into_str_lossy() {
+        "digit" => [('0', '9')]
+        "alpha" => [('A', 'Z'), ('a', 'z')]
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')]
+        "upper" => [('A', 'Z')]
+        "lower" => [('a', 'z')]
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')]
+        "word" => [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+        "space" => [(9, 13), (' ', ' ')]
+        "punct" => [('!', '/'), (':', '@'), ('[', '`'), ('{', '~')]
+        _ => { fail Broken { strange: true } }
+    }
+    for q in found { out.push(q) }
+    r.i = i + 2
+    true
+}
+
+/// Does a match begin with the first letter? It need not reach the last one.
+pub fn Regex.begins(r: Regex, t: [u32]) -> bool { !r.strange && r.run(0, r.steps.len(), t, 0) }
+
+fn worded(t: [u32], i: u64) -> bool {
+    if i >= t.len() { return false }
+    let c = t[i]
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 'a' && c <= 'z')
+}
+
+/// Follows all ways at once through steps `first..end` from letter `at` on.
+fn Regex.run(r: Regex, first: u64, end: u64, t: [u32], at: u64) -> bool {
+    let i = at
+    let now: Vec<u64> = [first]
+    let mark: Vec<u64> = []
+    for _ in first..(end + 1) { mark.push(0) }
+    let turn: u64 = 0
+    while !now.is_empty() {
+        turn += 1
+        let next: Vec<u64> = []
+        while !now.is_empty() {
+            let k = now.pop() ?? end
+            if k >= end { return true }
+            if mark[k - first] == turn { continue }
+            mark[k - first] = turn
+            let s = r.steps[k]
+            if s.kind == 'j' { now.push((k.to_i64() + s.y).to_u64()) } else if s.kind == '|' {
+                now.push(k + 1)
+                now.push((k.to_i64() + s.y).to_u64())
+            } else if s.kind == '^' { if i == 0 { now.push(k + 1) } } else if s.kind == '$' { if i == t.len() { now.push(k + 1) } } else if s.kind == 'b' || s.kind == 'B' {
+                let edge = (i > 0 && worded(t, i - 1)) != worded(t, i)
+                if edge == (s.kind == 'b') { now.push(k + 1) }
+            } else if s.kind == '=' || s.kind == '!' {
+                if r.run(k + 1, k + 1 + s.x, t, i) == (s.kind == '=') { now.push(k + 1 + s.x) }
+            } else if i < t.len() {
+                let hit = if s.kind == 'c' { s.c == t[i] } else { s.kind == '.' && t[i] != 10 }
+                if s.kind == '[' {
+                    for q in s.ranges { if t[i] >= q.0 && t[i] <= q.1 { hit = true } }
+                    if s.invert { hit = !hit }
+                }
+                if hit { next.push(k + 1) }
+            }
+        }
+        now = move next
+        i += 1
+    }
+    false
+}
+
+test "expressions match as KiCad's library does" {
+    let asked: Vec<(str, str, u64)> = [
+        ("^/USB.*$", "/USB_D+", 1), ("^+3V3$", "+3V3", 2), ("^/MOSI|/MISO|/CLK$", "/MOSI2", 1), ("^/MOSI|/MISO|/CLK$", "/CLK2", 0)
+        ("^(A|B)[0-9]+$", "B12", 1), ("^a{2,3}$", "aaaa", 0), ("^a{2,}$", "aaaa", 1), ("^a{,3}$", "aa", 1), ("^a{,}$", "a{,}", 1), ("^a|{2}$", "a", 2), ("^a*+a$", "aa", 0), ("^a?+ab$", "aab", 1), ("^a{1,2}+ab$", "aab", 0), ("^a{ 1, 2 }$", "aa", 1), ("^\\d+\\.\\w$", "12.x", 1)
+        ("^(?i)gnd$", "GnD", 1), ("^(?:a|)+b$", "aab", 1), ("^a(?!b).$", "ac", 1), ("^a(?!b).$", "ab", 0), ("^[^]a]$", "]", 0)
+        ("^[a-]+$", "a-a", 1), ("^[$", "[", 2), ("^(a$", "(a", 2), ("^[[:digit:]_]*$", "1_2", 1), ("^\\bA\\b-$", "A-", 1), ("^$^$", "", 1)
+    ]
+    for q in asked {
+        let got: u64 = if compile(q.0) is .Some(r) { if r.begins(letters(q.1)) { 1 } else { 0 } } else { 2 }
+        assert got == q.2
+    }
+    assert compile("(a)\\1") is .Some(r) && r.strange
+}

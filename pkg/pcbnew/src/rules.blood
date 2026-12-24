@@ -98,16 +98,6 @@ pub struct Found {
     pub any: bool = false
 }
 
-pub struct Class {
-    pub profile: str = ""
-    pub name: str
-    pub priority: i64
-    pub clearance: Option<i64> = .None
-    pub track: Option<i64> = .None
-    pub pair_gap: Option<i64> = .None
-    pub pair_width: Option<i64> = .None
-}
-
 /// Net class values that apply to one net.
 pub struct NetRule {
     pub timing: u64 = NONE
@@ -638,35 +628,9 @@ pub fn layer_match(b: pcbnew.board.Board, p: str) -> u64 {
 
 // ---- net classes ----
 
-priv fn mm(v: view std.json.Value, key: str) -> Option<i64> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    let .Some(f) = x.as_f64() else { return .None }
-    .Some(pcbnew.geom.round(f * 1000000.0))
-}
-
-priv fn read_classes(root: std.json.Value) -> Vec<Class> {
-    let out: Vec<Class> = []
-    if root.get_view("net_settings") is .Some(ns) {
-        if ns.get_view("classes") is .Some(cs) {
-            for i in 0..cs.len() {
-                let .Some(c) = cs.at_view(i) else { continue }
-                let name = if c.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
-                let priority = if c.get_view("priority") is .Some(p) { p.as_i64() ?? 2147483647 } else { 2147483647 }
-                out.push(Class {
-                    name, priority
-                    profile: if c.get_view("tuning_profile") is .Some(q) { q.as_str() ?? "" } else { "" }
-                    clearance: mm(c, "clearance"), track: mm(c, "track_width")
-                    pair_gap: mm(c, "diff_pair_gap"), pair_width: mm(c, "diff_pair_width")
-                })
-            }
-        }
-    }
-    out
-}
-
 /// Classes given to each net by patterns and by labels.
 /// Per-layer implicit impedance rules precede explicit .kicad_dru rules.
-priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, classes: Vec<Class>) {
+priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, classes: Vec<kicad_doc.netclass.Class>) {
     let .Some(settings) = root.get_view("tuning_profiles") else { return }
     let .Some(all) = settings.get_view("tuning_profiles_impedance_geometric") else { return }
     let sev = if b.setup.severities.get_view("tuning_profile_track_geometries") is .Some(v) { v.to_owned() } else { "ignore" }
@@ -695,7 +659,7 @@ priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, clas
                 let limits: Vec<Limit> = [Limit { kind: .TrackWidth, min: .Some(std.num.max(width, b.setup.track)), opt: .Some(width), max: .Some(width) }]
                 if differential {
                     limits.push(Limit { kind: .PairGap, min: .Some(std.num.max(gap, b.setup.clearance)), opt: .Some(gap), max: .Some(gap) })
-                    if gap < (c.clearance ?? 0) { limits.push(Limit { kind: .Clearance, min: .Some(gap) }) }
+                    if gap < millimetres(c.values[0]) { limits.push(Limit { kind: .Clearance, min: .Some(gap) }) }
                 }
                 for k in 0..limits.len() { r.index[slot_of(limits[k].kind)].push((r.rules.len(), k)) }
                 r.rules.push(Rule { name: "tuning profile '${c.profile}'", profile_class: c.name.clone(), differential, layers: pcbnew.board.bit(layer), severity, limits: move limits })
@@ -735,20 +699,21 @@ priv fn timing_profile(profile: std.json.Value) -> Timing {
 }
 
 priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
-    let classes = read_classes(root)
-    let legacy = classes.is_empty()
-    if legacy {
+    let all = kicad_doc.netclass.read(root)
+    let old = true
+    if root.get_view("net_settings") is .Some(ns) { if ns.get_view("classes") is .Some(cs) { old = cs.len() == 0 } }
+    if old {
         for c in b.setup.legacy_classes {
-            classes.push(Class { name: c.name.clone(), priority: if c.name == "Default" { 2147483647 } else { 0 },
-                clearance: c.clearance, track: c.track, pair_gap: .Some(250000), pair_width: .Some(200000) })
+            all.define(c.name, if c.clearance is .Some(v) { .Some(v.to_f64() / 1.0e6) } else { .None }, if c.track is .Some(v) { .Some(v.to_f64() / 1.0e6) } else { .None }, c.members)
         }
     }
-    profiles(mut r, b, root, classes)
+    for p in all.strange { r.notes.push("net class pattern '$p' is read as a wildcard only") }
+    profiles(mut r, b, root, all.classes)
     let defined: Map<str, u64> = Map.new()
     if root.get_view("tuning_profiles") is .Some(settings) {
-        if settings.get_view("tuning_profiles_impedance_geometric") is .Some(all) {
-            for i in 0..all.len() {
-                let .Some(profile) = all.at_view(i) else { continue }
+        if settings.get_view("tuning_profiles_impedance_geometric") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(profile) = list.at_view(i) else { continue }
                 if profile.get_view("profile_name") is .Some(name) {
                     defined.insert(name.as_str() ?? "", r.timings.len())
                     r.timings.push(timing_profile(profile))
@@ -756,147 +721,50 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
             }
         }
     }
-    for c in classes {
+    for c in all.classes {
         if c.name != "Default" && !c.profile.is_empty() && !defined.contains(c.profile) {
             r.missing_profiles.push((c.name.clone(), c.profile.clone()))
         }
     }
     let chain_classes: Map<str, str> = Map.new()
     let chain_profiles: Map<str, str> = Map.new()
-    let base = Class {
-        name: "Default", priority: 2147483647
-        clearance: .Some(200000), track: .Some(200000), pair_gap: .Some(250000), pair_width: .Some(200000)
-    }
-    let fallback = NONE
-    for i in 0..classes.len() {
-        if classes[i].name == "Default" { fallback = i }
-    }
-    if fallback == NONE {
-        fallback = classes.len()
-        classes.push(move base)
-    }
-    let pats: Vec<(str, str)> = []
-    let labels: Map<str, Vec<str>> = Map.new()
     if root.get_view("net_settings") is .Some(ns) {
         if ns.get_view("net_chain_netclasses") is .Some(q) {
             if q is .Object { keys, values } {
                 for i in 0..keys.len() { chain_classes.insert(keys[i].clone(), values[i].as_str() ?? "") }
             }
         }
-        if ns.get_view("netclass_patterns") is .Some(ps) {
-            for i in 0..ps.len() {
-                let .Some(p) = ps.at_view(i) else { continue }
-                let pat = if p.get_view("pattern") is .Some(q) { q.as_str() ?? "" } else { "" }
-                let to = if p.get_view("netclass") is .Some(q) { q.as_str() ?? "" } else { "" }
-                pats.push((pat, to))
-            }
-        }
-        if ns.get_view("netclass_assignments") is .Some(q) {
-            if q is .Object { keys, values } {
-                for i in 0..keys.len() {
-                    let names: Vec<str> = []
-                    if values[i].is_array() {
-                        for k in 0..values[i].len() {
-                            if values[i].at_view(k) is .Some(e) { names.push(e.as_str() ?? "") }
-                        }
-                    } else {
-                        names.push(values[i].as_str() ?? "")
-                    }
-                    labels.insert(keys[i].clone(), move names)
-                }
-            }
-        }
     }
     for id in 0..b.nets.len() {
         let net: view str = b.nets[id].name
-        let names: Vec<str> = []
-        if !net.is_empty() {
-            if legacy {
-                for c in b.setup.legacy_classes {
-                    if c.name != "Default" && c.members.contains(net) { names.push(c.name.clone()) }
-                }
-            }
-            if labels.get_view(net) is .Some(ls) {
-                for k in 0..ls.len() { if !names.contains(ls[k]) { names.push(ls[k].clone()) } }
-            }
-            for p in pats {
-                if wild(p.0, net) && !names.contains(p.1) { names.push(p.1.clone()) }
-            }
-        }
         let chain = b.nets[id].chain
-        if !chain.is_empty() {
-            if chain_classes.get_view(chain) is .Some(name) {
-                if !name.is_empty() && !names.contains(name) { names.push(name.to_owned()) }
-            }
-        }
-        let hit: Vec<u64> = []
-        for i in 0..classes.len() {
-            if names.contains(classes[i].name) { hit.push(i) }
-        }
-        // Classes used but never defined still have a name to match on.
-        let loose: Vec<str> = []
-        for x in names {
-            let found = false
-            for c in classes { if c.name == x { found = true } }
-            if !found { loose.push(x.clone()) }
-        }
-        let full = false
-        for h in hit {
-            let c = classes[h]
-            if c.clearance.is_some() && c.track.is_some() && c.pair_gap.is_some() { full = true }
-        }
-        for i in 1..hit.len() {
-            let j = i
-            while j > 0 && before(classes[hit[j]], classes[hit[j - 1]]) {
-                let t = hit[j]
-                hit[j] = hit[j - 1]
-                hit[j - 1] = t
-                j -= 1
-            }
-        }
-        // Default only fills what the classes of the net leave open, whatever its priority.
-        if hit.is_empty() || !full { if !hit.contains(fallback) { hit.push(fallback) } }
-        let clearance: Option<i64> = .None
-        let track: Option<i64> = .None
-        let gap: Option<i64> = .None
-        let member: Vec<str> = []
-        for h in hit {
-            let c = classes[h]
-            member.push(c.name.clone())
-            if clearance.is_none() { clearance = c.clearance }
-            if track.is_none() { track = c.track }
-            if gap.is_none() { gap = c.pair_gap }
-        }
-        let profile = classes[fallback].profile.clone()
-        for h in hit {
-            if !classes[h].profile.is_empty() {
-                profile = classes[h].profile.clone()
-                break
-            }
-        }
+        let extra: Vec<str> = []
+        if !chain.is_empty() { if chain_classes.get_view(chain) is .Some(name) { extra.push(name.to_owned()) } }
+        let own = all.of(net, extra)
+        // The first class that names a profile decides.
+        let profile = ""
+        for h in own { if profile.is_empty() { profile = all.classes[h].profile.clone() } }
         let timing = if defined.get_view(profile) is .Some(t) { t.to_owned() } else { NONE }
         if !chain.is_empty() {
+            // A member without a profile differs from a member that has one.
             if chain_profiles.get_view(chain) is .Some(first) {
                 if first != profile && !r.conflicting_chains.contains(chain) { r.conflicting_chains.push(chain.clone()) }
             } else { chain_profiles.insert(chain.clone(), profile.clone()) }
         }
-        for l in loose { member.push(l.clone()) }
-        let name = if member.len() == 1 { member[0].clone() } else { "Effective for net: $net" }
-        if (gap ?? 0) < (clearance ?? 0) { r.has_pair_gap = true }
+        let clearance = millimetres(all.value(own, 0))
+        let gap = millimetres(all.value(own, 7))
+        if gap < clearance { r.has_pair_gap = true }
         let mate = NONE
         if mate_name(net) is .Some(m) {
             if b.net_ids.get_view(m) is .Some(k) { mate = k.to_owned() }
         }
-        r.nets.push(NetRule {
-            name, timing, classes: move member, clearance: clearance ?? 0, track: track ?? 0, pair_gap: gap ?? 0, mate
-        })
+        let classes: Vec<str> = []
+        for h in own { classes.push(all.classes[h].name.clone()) }
+        r.nets.push(NetRule { name: all.title(own), timing, classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate })
     }
 }
 
-priv fn before(a: Class, b: Class) -> bool {
-    if a.priority != b.priority { return a.priority < b.priority }
-    a.name < b.name
-}
+priv fn millimetres(v: Option<f64>) -> i64 { pcbnew.geom.round((v ?? 0.0) * 1.0e6) }
 
 /// Name of the other half of a differential pair, following KiCad's suffix rules.
 pub fn mate_name(net: str) -> Option<str> {
