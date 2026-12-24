@@ -1788,7 +1788,7 @@ impl Tools {
         let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
         self.pulled = None;
         if held.is_some() && !copy {
-            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.to, way: self.way, free: self.free });
+            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free });
             return edit.into_iter().collect();
         }
         let (ids, delta) = (self.ids(), sub(self.cursor, from));

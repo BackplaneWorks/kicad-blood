@@ -17,23 +17,46 @@ fn push_mm(mut out: std.bytes.Bytes, v: i64) {
     out.push_str("${if v < 0 { "-" } else { "" }}${a / 1000000}.${part[1..part.len()]}")
 }
 
-/// The board `text` with the letters of texts in outline fonts, where the file does not hold them:
-/// KiCad stores them when it saves, so they are missing for texts made or changed since. Nothing
+priv fn saved_box(text: str, nodes: [kicad_sexpr.Node], node: u64) -> Option<(u64, u64, str)> {
+    let .Some(rc) = kicad_sexpr.child(text, nodes, node, "render_cache") else { return .None }
+    if rc + 2 >= nodes[rc].after { return .None }
+    let label = nodes[rc + 2]
+    .Some((nodes[rc].start, nodes[rc].end, kicad_sexpr.unquote(text[label.start..label.end].clone())))
+}
+
+/// Supply missing outline letters and refresh text boxes whose line breaks have changed.
+/// KiCad stores the letters when saving. Returns nothing
 /// when none are missing or no font for them can be read. `project` is the text of the project file.
 pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces) -> Option<str> needs { std.sys.Fs } {
     // Most boards have no such text, and saved ones have the letters of each.
     let faces = count_of(text, "(face ")
-    if faces == 0 || count_of(text, "(render_cache ") >= faces { return .None }
+    if faces == 0 { return .None }
+    if count_of(text, "(render_cache ") >= faces && !text.contains("_text_box ") && !text.contains("(table_cell") { return .None }
     let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
     let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
     let font = Font.new()
     let ready = false
-    let added: Vec<(u64, str)> = []
+    let added: Vec<(u64, str, u64)> = []
     for i in 0..b.items.len() {
-        let .Some(q) = pcbnew.board.outline_request(b, i) else { continue }
         let node = b.items[i].node
         if node >= nodes.len() || !nodes[node].list { continue }
+        // A text box breaks its lines with the currently resolved font. KiCad
+        // invalidates saved polygons when those breaks change (GetRenderCache).
+        let start = nodes[node].end - 1
+        let end = start
+        let saved = ""
+        if b.items[i].kind == .TextBox {
+            let sub = b.items[i].sub
+            if b.texts[sub].column.is_some() && b.texts[sub].cache.len > 0 {
+                let .Some(old) = saved_box(text, nodes, node) else { continue }
+                start = old.0
+                end = old.1
+                saved = old.2
+                b.texts[sub].cache = pcbnew.geom.Span {}
+            }
+        }
+        let .Some(q) = pcbnew.board.outline_request(b, i) else { continue }
         if !ready {
             if text.contains("(type font)") {
                 if (try kicad_sexpr.tree(text)).ok() is .Some(t) { font.hold(held_fonts(t, 0)) }
@@ -50,11 +73,12 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces) -
         }
         let shown = q.text.clone()
         if b.texts[b.items[i].sub].column is .Some(w) { shown = font.broken(shown, w, st.width, st.height, st.thick, face) }
+        if start != end && shown == saved { continue }
         let parts = (try font.uses[face - 1].font.pieces(shown, l)).ok() ?? []
         // A bar is drawn with a pen, which letters have no place for.
         if parts.is_empty() || parts.any({ g => g.bar }) { continue }
         let out = std.bytes.Bytes.new()
-        out.push_str(" (render_cache ${std.json.encode(q.text)} ${st.deg}")
+        out.push_str(" (render_cache ${std.json.encode(shown)} ${st.deg}")
         for g in parts {
             out.push_str(" (polygon (pts")
             for p in g.pts {
@@ -67,7 +91,7 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces) -
             out.push_str("))")
         }
         out.push_byte(')')
-        added.push((nodes[node].end - 1, out.into_str_lossy()))
+        added.push((start, out.into_str_lossy(), end))
     }
     if added.is_empty() { return .None }
     added.sort_by() { x, y => x.0.cmp(y.0) }
@@ -76,7 +100,7 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces) -
     for one in added {
         out.push_str(text[from..one.0])
         out.push_str(one.1)
-        from = one.0
+        from = one.2
     }
     out.push_str(text[from..text.len()])
     .Some(out.into_str_lossy())
@@ -92,4 +116,17 @@ test "saved letters and boards without fonts are left alone" {
     push_mm(mut out, -1000001)
     push_mm(mut out, 250000)
     assert out.into_str_lossy() == "-1.0000010.250000"
+}
+
+
+test "a saved box records the exact resolved line breaks and only its cache is replaced" {
+    let text = r#"(gr_text_box "A B" (render_cache "A\nB" 0 (polygon (pts))) (border no))"#
+    let nodes = kicad_sexpr.parse(text) catch { _ => [] }
+    let .Some(old) = saved_box(text, nodes, 0) else { assert false; return }
+    assert old.2 == "A\nB"
+    assert text[old.0..old.1] == r#"(render_cache "A\nB" 0 (polygon (pts)))"#
+    provide { std.sys.MemFs() } {
+        let board = r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal)) (gr_text_box "A B" (start 0 0) (end 20 5) (layer F.Cu) (effects (font (face "X") (size 1 1))) (render_cache "A\nB" 0 (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))))"#
+        assert with_letters(board, "", "", FontPlaces {}).is_none()
+    }
 }
