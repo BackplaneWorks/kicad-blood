@@ -1762,6 +1762,9 @@ impl KicadBloodPane {
             }
         }
         if done {
+            if let Some(said) = self.net_kept(&edits) {
+                self.message = Some(said);
+            }
             self.after_zone(&edits);
         }
     }

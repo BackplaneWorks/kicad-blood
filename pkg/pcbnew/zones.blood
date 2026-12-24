@@ -1267,7 +1267,9 @@ pub struct Stage {
     priv max_extents: Vec<Vec<Point>> = []
     /// The strip over the zones of this net, which every pour takes again.
     priv strip: Option<Vec<Vec<Point>>> = .None
-    priv squares: Squares = Squares {}
+    /// A large solid fill is worked on in squares; `copper` is empty then.
+    priv grid: Grid = Grid {}
+    priv squares: Vec<Square> = []
 }
 
 /// Higher zones of other nets with their clearances.
@@ -1356,7 +1358,8 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     let (copper, max_extents) = extents(z)
     let .Some((lo, hi)) = rings_bounds(copper) else { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     let cuts: Vec<Vec<Point>> = []
-    let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0 && z.thieving == 0
+    let squared = z.worst > 0 && z.max_error > 0 && z.minimum / 2 > 2000 && z.hatch_width == 0 && z.thieving == 0 &&
+        grid_over(copper, 1000000, 3 * z.minimum).side > 0
     let points = z.far_points
     // Spokes stick out past the edge, and what cuts them there counts.
     let rim = if z.thermals.is_empty() { 0 } else { z.minimum }
@@ -1379,7 +1382,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     }
     let hatched = z.hatch_width > 0
     points += count_points(cuts)
-    let max_apron = if z.thermals.is_empty() && pours.is_empty() && !z.pruned_twice { [] } else { copper.clone() }
+    let max_apron = if !squared && z.thermals.is_empty() && pours.is_empty() && !z.pruned_twice { [] } else { copper.clone() }
     let reach_extra = (if outside { z.max_error } else { 0 }) + (if hatched { z.hatch_width } else { z.minimum }) / 2
     let reliefs: Vec<Vec<Point>> = []
     let spokes: Vec<Vec<Point>> = []
@@ -1434,13 +1437,13 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
         let boxes: Vec<kicad_geom.Entry> = []
         for i in 0..spokes.len() {
             if !kept[i] { continue }
-            if !start.is_empty() { start.push(spokes[i].clone()) }
             let bar = spokes[i].clone()
             if area2([bar.clone()]) < 0 {
                 let back: Vec<Point> = []
                 for k in 0..bar.len() { back.push(bar[bar.len() - 1 - k]) }
                 bar = move back
             }
+            if !start.is_empty() { start.push(bar.clone()) }
             boxes.push(kicad_geom.Entry { area: ring_box(bar, 0), id: bars.len() })
             bars.push(move bar)
         }
@@ -1461,7 +1464,18 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
             copper = move merged
         }
     }
-    let squares = if refused.is_empty() && !start.is_empty() { squares_of(start, points + count_points(start), z) } else { Squares {} }
+    let grid = if refused.is_empty() && !start.is_empty() {
+        grid_over(start, std.num.clamp((points + count_points(start)) / 1500, 1, 512), 3 * z.minimum)
+    } else { Grid {} }
+    if grid.side > 0 {
+        let holes = cuts.clone()
+        for path in drills { holes.push(path.clone()) }
+        let margin = z.worst + 500 + z.max_error + 3 * z.minimum
+        let squares = lay_squares(grid, start, cuts, drills, max_extents, z.higher, margin, z.minimum, z.max_error)
+        let strip = boolean(boolean(max_apron, max_extents, .Difference), holes, .Difference)
+        return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
+            holes: move holes, max_apron: move max_apron, max_extents: move max_extents, grid, squares: move squares }
+    }
     let solid: Vec<Vec<Point>> = if hatched { copper.clone() } else { [] }
     if radius > 1000 && z.max_error > 0 && !hatched && z.thieving == 0 {
         copper = prune_first(copper, z.minimum, z.max_error)
@@ -1494,16 +1508,24 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     // The strip beyond the zone keeps clear of the holes alone.
     let holes = cuts.clone()
     for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
-    copper = boolean(copper, cuts, .Difference)
+    copper = if z.max_error > 0 { clipped(clipped(copper, max_extents, .Intersection), holes, .Difference) } else { boolean(copper, cuts, .Difference) }
     let strip: Option<Vec<Vec<Point>>> = if !pours.is_empty() || z.pruned_twice { .Some(boolean(max_apron, max_extents, .Difference)) } else { .None }
     Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: move strip, bare: move bare, spokes: move spokes, kept: move kept, refused: move refused,
-        copper: move copper, solid: move solid, cuts: move cuts, holes: move holes, max_apron: move max_apron, max_extents: move max_extents, squares }
+        copper: move copper, solid: move solid, cuts: move cuts, holes: move holes, max_apron: move max_apron, max_extents: move max_extents }
 }
 
 /// Takes the higher zones out.
 priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
     if s.nothing { return Poured { copper: [] } }
     let radius = z.minimum / 2 - 1000
+    if s.grid.side > 0 {
+        let higher: Vec<Obstacle> = []
+        for o in z.obstacles { if o.late { higher.push(o.clone()) } }
+        for o in z.beside { higher.push(o.clone()) }
+        let copper = finish_squares(s.grid, s.squares, higher, s.strip ?? [], z.minimum, z.max_error)
+        if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
+        return Poured { copper: without_specks(copper, z.max_error) }
+    }
     let again: Vec<Vec<Point>> = []
     let landed = landings(s.refused, s.copper, pours, z)
     if !landed.is_empty() {
@@ -1512,7 +1534,7 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
             // Nobody asks for the second pour yet, only whether there is one.
             again = move landed
         } else {
-            again = give_way(z, boolean(s.copper, landed, .Union), pours, s, radius, Squares {})
+            again = give_way(z, boolean(s.copper, landed, .Union), pours, s, radius)
             if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
             if z.poured_twice && z.hatch_width == 0 {
                 // It takes the place of the first.
@@ -1521,7 +1543,7 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
             }
         }
     }
-    let copper = give_way(z, s.copper, pours, s, radius, s.squares)
+    let copper = give_way(z, s.copper, pours, s, radius)
     if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
     if z.hatch_width > 0 && (!pours.is_empty() || !z.reservations.is_empty()) {
         // The second pour closes the bars that the higher zones cut open.
@@ -1606,67 +1628,6 @@ priv fn count_points(rings: Vec<Vec<Point>>) -> i64 {
     n
 }
 
-/// KiCad pours a large zone in squares (ZONE_FILLER::buildTiledFill).
-priv struct Squares {
-    at: Point = Point { x: 0, y: 0 }
-    side: i64 = 0
-    nx: i64 = 0
-    ny: i64 = 0
-}
-
-priv fn squares_of(start: Vec<Vec<Point>>, points: i64, z: Zone) -> Squares {
-    let .Some((lo, hi)) = rings_bounds(start) else { return Squares {} }
-    let wanted = std.num.clamp(points / 1500, 1, 512)
-    let wide = hi.x - lo.x
-    let high = hi.y - lo.y
-    let side = std.num.max(std.f64.round(std.f64.sqrt(wide.to_f64() * high.to_f64() / wanted.to_f64())).to_i64(), 24 * z.minimum)
-    let nx = (wide + side - 1) / side
-    let ny = (high + side - 1) / side
-    if nx * ny < 4 { Squares {} } else { Squares { at: lo, side, nx, ny } }
-}
-
-/// The squares which a higher zone comes near, where the fill is pruned again.
-priv fn pruned_squares(s: Squares, z: Zone) -> Vec<Vec<Point>> {
-    let reach = 3 * z.minimum
-    let margin = z.worst + 500 + z.max_error + reach
-    let higher = boolean(z.higher, [], .Union)
-    let marked: Vec<bool> = []
-    for _ in 0..s.nx * s.ny { marked.push(false) }
-    let near = z.obstacles.clone()
-    for item in z.beside { near.push(item.clone()) }
-    for item in near {
-        if !item.late { continue }
-        for ring in item.rings {
-            if area2([ring.clone()]) <= 0 { continue }
-            let .Some((lo, hi)) = rings_bounds([ring.clone()]) else { continue }
-            let away = item.gap + reach
-            if hi.x + away < s.at.x || hi.y + away < s.at.y || lo.x - away > s.at.x + s.nx * s.side || lo.y - away > s.at.y + s.ny * s.side { continue }
-            let x0 = std.num.clamp((lo.x - away - s.at.x) / s.side, 0, s.nx - 1)
-            let x1 = std.num.clamp((hi.x + away - s.at.x) / s.side, 0, s.nx - 1)
-            let y0 = std.num.clamp((lo.y - away - s.at.y) / s.side, 0, s.ny - 1)
-            let y1 = std.num.clamp((hi.y + away - s.at.y) / s.side, 0, s.ny - 1)
-            // KiCad takes a small outline as near wherever its box is.
-            let small = count_points(item.rings) <= 500 || ring.len() <= 100
-            for y in y0..y1 + 1 {
-                for x in x0..x1 + 1 {
-                    let at = (y * s.nx + x).to_u64()
-                    if marked[at] { continue }
-                    if !small && boolean(item.rings, [square_at(s, x, y, reach + item.gap + z.max_error)], .Intersection).is_empty() { continue }
-                    if boolean(higher, [square_at(s, x, y, margin)], .Intersection).is_empty() { continue }
-                    marked[at] = true
-                }
-            }
-        }
-    }
-    let out: Vec<Vec<Point>> = []
-    for y in 0..s.ny { for x in 0..s.nx { if marked[(y * s.nx + x).to_u64()] { out.push(square_at(s, x, y, 0)) } } }
-    boolean(out, [], .Union)
-}
-
-priv fn square_at(s: Squares, x: i64, y: i64, grow: i64) -> Vec<Point> {
-    rectangle(s.at.x + x * s.side - grow, s.at.y + y * s.side - grow, s.at.x + (x + 1) * s.side + grow, s.at.y + (y + 1) * s.side + grow)
-}
-
 /// Has a higher zone that stands near, but takes nothing, any copper? Without that KiCad doesn't prune again.
 priv fn poured_beside(z: Zone) -> bool {
     if !z.pruned_twice { return false }
@@ -1677,7 +1638,7 @@ priv fn poured_beside(z: Zone) -> bool {
 
 /// Takes the higher zones of other nets out of a finished fill and prunes
 /// what that leaves too narrow.
-priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, s: Stage, radius: i64, squares: Squares) -> Vec<Vec<Point>> {
+priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, s: Stage, radius: i64) -> Vec<Vec<Point>> {
     let copper = whole_copper.clone()
     let pours = higher.clone()
     if (!pours.is_empty() || poured_beside(z)) && !copper.is_empty() {
@@ -1685,26 +1646,13 @@ priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>
         if !pours.is_empty() { copper = boolean(copper, pours, .Difference) }
         for path in s.holes { pours.push(path.clone()) }
         if radius > 1000 && !copper.is_empty() {
-            let near: Vec<Vec<Point>> = []
-            if squares.side > 0 {
-                near = pruned_squares(squares, z)
-                if near.is_empty() { return copper }
-            }
-            let untouched: Vec<Vec<Point>> = if near.is_empty() { [] } else { boolean(copper, near, .Difference) }
             let whole = copper.clone()
             // The strip over the zones of this net stands in for them again.
             let strip = match s.strip {
                 .Some(band) => boolean(band, pours, .Difference)
                 .None => boolean(boolean(s.max_apron, s.max_extents, .Difference), pours, .Difference)
             }
-            if !near.is_empty() {
-                // Pruning looks no further than this around a square.
-                let around = boolean(grow(z, near, 3 * z.minimum, .Miter, false), [], .Union)
-                copper = boolean(copper, around, .Intersection)
-                whole = copper.clone()
-                strip = boolean(strip, around, .Intersection)
-            }
-            if z.max_error > 0 && near.is_empty() { return prune_again(copper, strip, z.minimum, z.max_error) }
+            if z.max_error > 0 { return prune_again(copper, strip, z.minimum, z.max_error) }
             if !strip.is_empty() { whole = boolean(whole, grow(z, strip, 1000, .Round, false), .Union) }
             let core = grow(z, whole, -radius, .Chamfer, true)
             let links = bridges(core, z.minimum)
@@ -1716,7 +1664,6 @@ priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>
                 core[i] = []
             }
             copper = boolean(regrow(z, core, links, radius), copper, .Intersection)
-            if !near.is_empty() { copper = boolean(boolean(copper, near, .Intersection), untouched, .Union) }
         }
     }
     copper
