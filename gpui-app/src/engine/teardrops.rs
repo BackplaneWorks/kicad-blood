@@ -362,6 +362,24 @@ impl Doc {
         self.commit_with_drops(actor, "Delete", batch, Some(stay.into_iter().map(|d| d.1).collect()))
     }
 
+    /// Before a board's transaction is committed: those teardrops that its edits reach are made again in it,
+    /// as KiCad does with every edit, and the rest stay. An engine that cannot leaves them to the next fill.
+    pub(super) fn stage_drops(&mut self, tx: u64) -> R<()> {
+        if self.kind != KB_DOC_BOARD {
+            return Ok(());
+        }
+        let beside = |e: &str| std::fs::read_to_string(self.folder.join(format!("{}.{e}", self.project))).unwrap_or_default();
+        let question = serde_json::json!({ "tx": tx, "base_seq": self.rev, "project": beside("kicad_pro"), "dru": beside("kicad_dru") });
+        let (op, bytes) = ("StageTeardrops", serde_json::to_vec(&question).map_err(|e| e.to_string())?);
+        let mut unknown = false;
+        let reply = read(256, |p, n, r| {
+            let code = unsafe { api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r) };
+            unknown = code == KB_E_NOT_FOUND;
+            code
+        });
+        if unknown { Ok(()) } else { reply.map(|_| ()).map_err(|e| format!("Teardrops: {e}")) }
+    }
+
     /// Puts the teardrops of a refill, `made`, into the batch in place of all there are.
     pub(super) fn put_drops(&mut self, made: &[String], batch: &mut Batch, keys: &mut Vec<(u64, u64)>) -> R<()> {
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_ZONE && t.parent == KB_NONE && t.uuid_hi | t.uuid_lo != 0) {

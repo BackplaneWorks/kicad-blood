@@ -8,7 +8,12 @@ const JOINED: i64 = 10000
 const COARSE: i64 = 50000
 
 /// Something wrong with the outline, between two graphics or at one.
-pub struct Problem { pub a: u64, pub b: u64, pub at: pcbnew.geom.P }
+pub struct Problem {
+    pub a: u64
+    pub b: u64
+    pub at: pcbnew.geom.P
+    pub detail: str = "(self-intersecting)"
+}
 
 /// `sides` tells whose a side is, running the way it was drawn. The side that closes a drawn shape is nobody's.
 struct Contours {
@@ -220,7 +225,7 @@ priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, 
                 for k in 0..ends.len() { all.push(End { p: ends[k], owner: k / 2 }) }
                 let (one, other) = partners(move all, p)
                 let key = std.num.min(one, other) * ids.len() + std.num.max(one, other)
-                if gaps.insert(key) { c.flaws.push(Problem { a: ids[one], b: ids[other], at: p }) }
+                if gaps.insert(key) { c.flaws.push(Problem { a: ids[one], b: ids[other], at: p, detail: "(not a closed shape)" }) }
             } }
         }
         c.rings.push(move ring)
@@ -278,7 +283,15 @@ pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
             .Line | .Rect => pcbnew.geom.norm(it.at, it.end)
             _ => { continue }
         }
-        if size <= 1000.0 { out.push(Problem { a: id, b: pcbnew.geom.NONE, at: it.at }) }
+        if size <= 1000.0 {
+            let what = match sh.form {
+                .Arc => "arc has null or very small size"
+                .Circle => "circle has null or very small radius"
+                .Line => "segment has null or very small length"
+                _ => "rectangle has null or very small size"
+            }
+            out.push(Problem { a: id, b: pcbnew.geom.NONE, at: it.at, detail: "($what: ${size.to_i64()} nm)" })
+        }
     }
     let rings: Vec<Vec<pcbnew.geom.P>> = []
     let owners: Vec<u64> = []
@@ -306,7 +319,7 @@ pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
         for j in near {
             if j <= i { continue }
             let .Some(at) = rings_meet(rings[i], boxes[i], rings[j], boxes[j]) else { continue }
-            out.push(Problem { a: owners[i], b: owners[j], at: marker_position(b, owners[i], owners[j], at) })
+            out.push(located(b, Problem { a: owners[i], b: owners[j], at }))
         }
     }
     let rest = outside_footprints(b, ids)
@@ -321,11 +334,11 @@ pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
     for f in flaws {
         if f.a == pcbnew.geom.NONE && f.b == pcbnew.geom.NONE {
             if culprits is .None { culprits = .Some(closest_shapes(b, ids)) }
-            if culprits is .Some(p) { out.push(p.clone()) }
+            if culprits is .Some(p) { let issue = p.clone(); issue.detail = f.detail.clone(); out.push(located(b, move issue)) }
         } else if f.a == pcbnew.geom.NONE || f.b == pcbnew.geom.NONE {
-            out.push(Problem { a: std.num.min(f.a, f.b), b: pcbnew.geom.NONE, at: f.at })
+            out.push(Problem { a: std.num.min(f.a, f.b), b: pcbnew.geom.NONE, at: f.at, detail: f.detail.clone() })
         } else {
-            out.push(Problem { a: f.a, b: f.b, at: marker_position(b, f.a, f.b, f.at) })
+            out.push(located(b, f.clone()))
         }
     }
     out
@@ -401,12 +414,10 @@ priv fn closest_shapes(b: pcbnew.board.Board, ids: [u64]) -> Problem {
             if d < least {
                 least = d
                 best = Problem { a: ids[i], b: ids[j], at: marker_mid(s.x, s.y) }
-                if d == 0 { best.at = marker_position(b, best.a, best.b, best.at)
-                    return best }
+                if d == 0 { return best }
             }
         }
     }
-    if best.a != pcbnew.geom.NONE { best.at = marker_position(b, best.a, best.b, best.at) }
     best
 }
 
@@ -449,11 +460,25 @@ priv fn line_box(b: pcbnew.board.Board, id: u64) -> pcbnew.geom.Box2 {
 
 // The centre of what the boxes share, or else halfway between the nearest lines.
 priv fn marker_position(b: pcbnew.board.Board, a: u64, z: u64, fallback: pcbnew.geom.P) -> pcbnew.geom.P {
+    located(b, Problem { a, b: z, at: fallback }).at
+}
+
+// KiCad reports a gap only when it places the marker between nearest
+// points. An overlap of the effective boxes wins even for separated lines.
+priv fn located(b: pcbnew.board.Board, move issue: Problem) -> Problem {
+    let a = issue.a
+    let z = issue.b
+    if a == pcbnew.geom.NONE || z == pcbnew.geom.NONE { return move issue }
     let x = line_box(b, a)
     let y = line_box(b, z)
     let lo = pcbnew.geom.pt(std.num.max(x.x0, y.x0), std.num.max(x.y0, y.y0))
     let hi = pcbnew.geom.pt(std.num.min(x.x1, y.x1), std.num.min(x.y1, y.y1))
-    if hi.x > lo.x && hi.y > lo.y { return pcbnew.geom.pt(lo.x + (hi.x - lo.x) / 2, lo.y + (hi.y - lo.y) / 2) }
-    let .Some(s) = pcbnew.parts.near_items(b, a, z) else { return fallback }
-    marker_mid(s.x, s.y)
+    if hi.x > lo.x && hi.y > lo.y {
+        issue.at = pcbnew.geom.pt(lo.x + (hi.x - lo.x) / 2, lo.y + (hi.y - lo.y) / 2)
+    } else if pcbnew.parts.near_items(b, a, z) is .Some(s) {
+        issue.at = marker_mid(s.x, s.y)
+        let gap = std.text.fmt_f64_fixed_ties_even(pcbnew.parts.root(s.sq).to_f64() / 1000000.0, 4)
+        issue.detail.push(" (gap $gap mm)")
+    }
+    move issue
 }

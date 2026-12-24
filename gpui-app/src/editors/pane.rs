@@ -2883,6 +2883,7 @@ impl KicadBloodPane {
                 }
                 self.fill_zones(None, None, 0, cx);
             }
+            Properties if self.mode() == EditorMode::Pcb => self.open_bulk(bulk::Kind::Own)?,
             Properties => {
                 let sheet = self.sheet()?;
                 let mut id = sheet.tools.selection.first().copied();

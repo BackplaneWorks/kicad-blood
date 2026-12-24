@@ -179,6 +179,7 @@ impl Doc {
                     status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, turn, units(x)?, units(y)?) })?;
                 }
             }
+            self.stage_drops(tx)?;
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
         })();
         if let Err(e) = staged {

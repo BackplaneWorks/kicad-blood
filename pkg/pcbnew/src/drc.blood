@@ -2317,14 +2317,17 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
         if it.kind == .Pad && (b.pads[it.sub].kind == .Edge || b.pads[it.sub].prop == "pad_prop_castellated") { continue }
         let near = pcbnew.boxes.query(s.edge_tree, pcbnew.geom.box_grow(it.bb, far))
         // Copper and silk checks share KiCad's (item, edge, position) key.
-        let seen: Vec<(u64, pcbnew.geom.P)> = []
+        let pending: Vec<Violation> = []
         for pass in 0..2 {
             if (pass == 0 && !cu) || (pass == 1 && !silk) { continue }
-            let done = false
             for part in it.shapes {
-                if done { break }
+                // Each distinct padstack shape or zone fill gets its own
+                // first hit against Edge.Cuts and another against Margin.
+                let stopped: u64 = 0
                 for e in near {
                     let g = s.edges[e]
+                    let layers = b.items[g.item].layers & (pcbnew.board.bit(pcbnew.board.EDGE) | pcbnew.board.bit(pcbnew.board.MARGIN))
+                    if stopped & layers != 0 { continue }
                     let f = pcbnew.rules.find(s.rules, b, if pass == 0 { .Edge } else { .Silk }, g.item, i, 64)
                     let c = f.min ?? 0
                     if f.severity == .Ignore || c < 0 { continue }
@@ -2343,21 +2346,23 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                         }
                         if ok { continue }
                     }
-                    if seen.contains((g.item, h.at)) { continue }
-                    seen.push((g.item, h.at))
+                    // A coincident hit still ends this search.
+                    if !wire || run.first_track_error { stopped |= layers }
                     let v = both(if pass == 0 { "copper_edge_clearance" } else { "silk_edge_clearance" }, g.item, i, h.at, low(part.mask))
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
-                    add(mut log, b, s, move v)
-                    if !wire || run.first_track_error {
-                        done = true
-                        break
+                    let k: u64 = 0
+                    while k < pending.len() && (pending[k].items[0] != g.item || pending[k].at != h.at) { k += 1 }
+                    if k == pending.len() { pending.push(move v) }
+                    else if v.layer < pending[k].layer || (v.layer == pending[k].layer && v.actual < pending[k].actual) {
+                        pending[k] = move v
                     }
                 }
             }
         }
-        if silk && seen.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
+        for v in pending { add(mut log, b, s, v.clone()) }
+        if silk && pending.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
             split_silk(mut log,s,b,i,mut cut)
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
@@ -2748,12 +2753,14 @@ priv fn missing_edge_position(b: pcbnew.board.Board) -> pcbnew.geom.P {
 priv fn outline_ok(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
     for issue in s.edge_problems {
         let marker = single("invalid_outline",issue.a,issue.at,pcbnew.board.EDGE)
+        marker.description = "Board has malformed outline ${issue.detail}"
         if issue.b != NONE { marker.items.push(issue.b) }
         if stale(run,s,b,marker) { add(mut log,b,s,move marker) }
     }
     if !s.edge_problems.is_empty() || (s.has_edge && s.open_edge.is_empty()) { return }
     let at = if s.open_edge.is_empty() { missing_edge_position(b) } else { s.open_edge[0] }
-    let v = Violation { kind: "invalid_outline", severity: "", items: [], at, layer: pcbnew.board.EDGE }
+    let v = Violation { kind: "invalid_outline", severity: "", items: [], at,
+        description: "Board has malformed outline (no edges found on Edge.Cuts layer)", layer: pcbnew.board.EDGE }
     add(mut log, b, s, move v)
 }
 

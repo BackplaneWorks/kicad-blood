@@ -68,6 +68,11 @@ pub struct Copper {
     pub via_type: u64 = 1
     /// API UnconnectedLayerRemoval; 1 keeps every ring.
     pub rings: u64 = 1
+    /// Presence matters: an empty list forces every layer off.
+    pub zone_overrides: bool = false
+    pub flashed: Vec<u64> = []
+    pub exposed: bool = false
+    pub margin: Option<i64> = .None
     pub free: bool = false
     pub front: Side = Side { mask: 0, cover: 0, plug: 0 }
     pub back: Side = Side { mask: 0, cover: 0, plug: 0 }
@@ -206,6 +211,7 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => fail Unsupported { what: "malformed text" } }
     let r = Reader { text: text.clone(), nodes: move nodes }
     let c = Copper { kind }
+    let keep_ends = false
     if kind != VIA { c.via_type = 0 }
     let j: u64 = 2
     while j < r.nodes.len() {
@@ -235,9 +241,21 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
             "uuid" | "tstamp" => { c.id = word(r, j, 0) }
             "layer" => { c.layer = named(word(r, j, 0))? }
             "layers" => {
-                if kind != VIA || !word(r, j, 2).is_empty() { fail Unsupported { what: "track on several layers" } }
+                if !word(r, j, 2).is_empty() { fail Unsupported { what: "track on several layers" } }
                 c.layer = named(word(r, j, 0))?
-                c.bottom = named(word(r, j, 1))?
+                let other = word(r, j, 1)
+                if kind == VIA { c.bottom = named(other)? }
+                else if (c.layer == F_CU && other == "F.Mask") || (c.layer == B_CU && other == "B.Mask") { c.exposed = true }
+                else { fail Unsupported { what: "track on several layers" } }
+            }
+            "solder_mask_margin" => { c.margin = .Some(mm(r, j, 0)) }
+            "zone_layer_connections" => {
+                c.zone_overrides = true
+                for k in 0..(r.nodes[j].after - j - 2) {
+                    let layer = named(word(r, j, k))?
+                    if layer < F_CU || layer > B_CU { fail Unsupported { what: "non-copper zone layer" } }
+                    c.flashed.push(layer)
+                }
             }
             "net" => {
                 let name = word(r, j, 0)
@@ -246,8 +264,8 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
             }
             "backdrill" => { c.second = partial(r, j)? }
             "tertiary_drill" => { c.third = partial(r, j)? }
-            "remove_unused_layers" => { if truth(r, j)? { fail Unsupported { what: w } } }
-            "keep_end_layers" => {}
+            "remove_unused_layers" => { if truth(r, j)? { c.rings = 2 } }
+            "keep_end_layers" => { keep_ends = truth(r, j)? }
             "start_end_only" => { if truth(r, j)? { c.rings = 4 } }
             "tenting" => { let (f, b) = sides(r, j)?; c.front.mask = f; c.back.mask = b }
             "covering" => { let (f, b) = sides(r, j)?; c.front.cover = f; c.back.cover = b }
@@ -259,6 +277,7 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
         }
         j = n.after
     }
+    if c.rings == 2 && keep_ends { c.rings = 3 }
     c
 }
 
@@ -337,6 +356,16 @@ priv fn to_text_net(c: Copper, net_token: str) -> str {
         drill_text(mut o, "backdrill", c.second)
         drill_text(mut o, "tertiary_drill", c.third)
         o.push("$at(layers ${quoted(layer_text(c.layer))} ${quoted(layer_text(c.bottom))})")
+        if c.rings == 2 || c.rings == 3 {
+            o.push("$at(remove_unused_layers yes)$at(keep_end_layers ${yes(c.rings == 3)})")
+        }
+        if c.zone_overrides {
+            o.push("$at(zone_layer_connections")
+            for layer in F_CU..(B_CU + 1) {
+                if c.flashed.contains(layer) { o.push(" ${quoted(layer_text(layer))}") }
+            }
+            o.push(")")
+        }
         if c.rings == 4 { o.push("$at(start_end_only yes)") }
         if c.locked { o.push("$at(locked yes)") }
         if c.free { o.push("$at(free yes)") }
@@ -359,7 +388,11 @@ priv fn to_text_net(c: Copper, net_token: str) -> str {
         if c.kind == ARC { o.push("$at(mid ${pair(c.mid)})") }
         o.push("$at(end ${pair(c.end)})$at(width ${kicad_scene.millimetres(c.width)})")
         if c.locked { o.push("$at(locked yes)") }
-        o.push("$at(layer ${quoted(layer_text(c.layer))})")
+        if c.exposed {
+            let mask = if c.layer == F_CU { "F.Mask" } else { "B.Mask" }
+            o.push("$at(layers ${quoted(layer_text(c.layer))} ${quoted(mask)})")
+        } else { o.push("$at(layer ${quoted(layer_text(c.layer))})") }
+        if c.margin is .Some(m) { o.push("$at(solder_mask_margin ${kicad_scene.millimetres(m)})") }
     }
     o.push("$at(net $net_token)$at(uuid \"${c.id}\")\n\t)")
     o

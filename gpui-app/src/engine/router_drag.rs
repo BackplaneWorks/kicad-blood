@@ -89,6 +89,8 @@ impl Doc {
         let (label, mut tx) = ("Drag", 0);
         status("begin", unsafe { api().kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
         question["tx"] = json!(tx);
+        // This commits by itself, so it is asked to have the teardrops follow.
+        question["teardrops"] = json!(true);
         if let Err(e) = self.zone_read("route.drag.commit", &question) {
             unsafe { api().kb_tx_rollback(self.h, tx) };
             return Err(e);

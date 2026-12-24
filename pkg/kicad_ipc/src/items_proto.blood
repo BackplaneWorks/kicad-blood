@@ -79,6 +79,12 @@ pub fn to_proto(c: Copper, parent: str, b: Sheet) -> std.bytes.Bytes {
         put_uint(mut o, 6 + k, c.layer)
         put_net(mut o, 7 + k, c.net)
         put_id(mut o, 8 + k, parent)
+        if c.exposed {
+            let mask = std.bytes.Bytes.new()
+            if c.margin is .Some(m) { put_distance(mut mask, 1, m) }
+            put_bool(mut mask, 2, true)
+            put_message(mut o, 9 + k, mask)
+        }
         return o
     }
     put_pos(mut o, 2, c.start)
@@ -132,6 +138,15 @@ pub fn to_proto(c: Copper, parent: str, b: Sheet) -> std.bytes.Bytes {
     put_double(mut t, 8, c.teardrop.width_ratio)
     put_double(mut t, 9, c.teardrop.track_ratio)
     put_message(mut o, 8, t)
+    if c.zone_overrides {
+        for layer in span(c, b) {
+            if layer < F_CU || layer > B_CU { continue }
+            let entry = std.bytes.Bytes.new()
+            put_uint(mut entry, 1, layer)
+            put_uint(mut entry, 2, if c.flashed.contains(layer) { 2 } else { 3 })
+            put_message(mut o, 9, entry)
+        }
+    }
     put_bool(mut o, 10, c.free)
     o
 }
@@ -164,17 +179,30 @@ pub fn from_proto(kind: u64, b: [u8]) -> Copper fails { Unsupported } {
     if kind != VIA {
         c.via_type = 0
         let k: u64 = if kind == ARC { 1 } else { 0 }
-        // Beyond these come solder mask overrides and custom properties.
-        for n in 9 + k..11 + k { need(part(b, n).len() == 0, "solder mask overrides or custom properties")? }
+        need(!has(b, 10 + k), "custom properties")?
+        let mask = part(b, 9 + k)
+        need(only(mask, [1, 2]), "track solder mask override")?
+        c.exposed = uint(mask, 2) != 0
+        if has(mask, 1) { c.margin = .Some(int(part(mask, 1), 1)) }
         if kind == ARC { c.mid = pos(part(b, 3))? }
         c.end = pos(part(b, 3 + k))?
         c.width = sized(int(part(b, 4 + k), 1))?
         c.locked = uint(b, 5 + k) == 2
         c.layer = uint(b, 6 + k)
+        if c.layer != F_CU && c.layer != B_CU { c.exposed = false; c.margin = .None }
         c.net = text(part(b, 7 + k), 2)
         return c
     }
-    need(!has(b, 9) && !has(b, 11), "zone layer overrides or custom properties")?
+    need(!has(b, 11), "custom properties")?
+    for f in every(b, 9) {
+        let entry = b[f.from..f.to]
+        let layer = uint(entry, 1)
+        let mode = uint(entry, 2)
+        need(layer >= F_CU && layer <= B_CU && mode >= 1 && mode <= 3, "zone layer override")?
+        if mode == 1 { continue }
+        c.zone_overrides = true
+        if mode == 2 { c.flashed.push(layer) }
+    }
     let s = part(b, 3)
     need(uint(s, 1) <= 1, "padstack with different sizes per layer")?
     need(only(s, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "post machining")?
@@ -194,7 +222,7 @@ pub fn from_proto(kind: u64, b: [u8]) -> Copper fails { Unsupported } {
     c.fill = uint(d, 6)
     need(c.cap <= 2 && c.fill <= 2, "drill mode")?
     c.rings = if uint(s, 4) == 0 { 1 } else { uint(s, 4) }
-    need(c.rings == 1 || c.rings == 4, "removal of unconnected rings")?
+    need(c.rings >= 1 && c.rings <= 4, "removal of unconnected rings")?
     for f in every(s, 5) {
         let l = s[f.from..f.to]
         need(uint(l, 1) == F_CU, "padstack with different sizes per layer")?

@@ -7,6 +7,7 @@ priv struct DragRequest {
     base_seq: u64, seed: str, x: i64, y: i64,
     project: str = "", dru: str = "", tx: u64 = 0,
     shove: bool = false, stack: bool = false,
+    teardrops: bool = false,
 }
 
 @derive(std.Json)
@@ -42,7 +43,7 @@ priv fn drag_target(mut reply: DragReply, edit: pcbnew.coedit.ItemDelta, b: pcbn
     false
 }
 
-priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Random } {
+priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let r = std.json.decode<DragRequest>(input) catch { _ => return E_PARSE }
     if s.scene.kind != kicad_scene.BOARD { return E_FORMAT }
     if r.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
@@ -109,7 +110,47 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     let .Some(d) = delta else { return E_INVALID }
     if s.scene.version < 20251028 && !inherit_drag_nets(s.source.doc,mut d) { return E_INVALID }
     d.description = s.txs[find_tx(s,r.tx) ?? return E_NO_TX].label.clone()
-    let status = pcbnew.router.commit_route(mut s.source.doc,[],d,millis())
+    let now = millis()
+    if r.teardrops {
+        s.source.drops_settled = true
+        if s.may_have_drops || project_enables_drops(r.project) {
+            let staged = s.source.clone()
+            let st = pcbnew.router.commit_route(mut staged.doc,[],d.clone(),now)
+            if st != "OK" { return settle(mut s, actor, bare(s,st)) }
+            let before = kicad_doc.render(s.source) catch { _ => return E_PARSE }
+            let after = kicad_doc.render_for_drop_update(staged, s.source) catch { _ => return E_PARSE }
+            let touched: Vec<str> = []
+            for item in d.deltas { touched.push(item.uuid.clone()) }
+            let made = pcbnew.zone_io.drops_after_edit(before, after, r.project, r.dru, touched) catch { _ => return E_PARSE }
+            if made is .Some(change) {
+                let extra: Vec<kicad_doc.Edit> = []
+                if !append_drop_result(before, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
+                if !extra.is_empty() {
+                    let edits: Vec<kicad_doc.Edit> = []
+                    let boxes: Vec<kicad_doc.Region> = []
+                    for item in d.deltas {
+                        let b = item.bbox
+                        boxes.push(kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: item.layer_mask })
+                        if item.op == .Delete {
+                            edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None, regions: [] })
+                        } else {
+                            let .Some(it) = kicad_doc.item(staged.doc, item.uuid) else { return E_INVALID }
+                            edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .Some(it), regions: [] })
+                        }
+                    }
+                    for e in extra { edits.push(e.clone()) }
+                    let res = kicad_doc.atomic_at(mut s.source.doc, r.base_seq, actor, d.description, edits, boxes, now)
+                    let result = settle(mut s, actor, res)
+                    if result != OK { return result }
+                    s.may_have_drops = true
+                    s.fresh = false
+                    let _closed = drop_tx(mut s,r.tx)
+                    return copy_bytes(payload,mut out,mut needed)
+                }
+            }
+        }
+    }
+    let status = pcbnew.router.commit_route(mut s.source.doc,[],d,now)
     let result = settle(mut s, actor, bare(s,status))
     if result != OK { return result }
     s.fresh = false
