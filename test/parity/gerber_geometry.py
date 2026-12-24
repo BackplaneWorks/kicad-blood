@@ -125,7 +125,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("cli", type=Path)
     ap.add_argument("--oracle", default=ORACLE_CLI)
-    ap.add_argument("--layers", help="default: all copper, mask, paste and Edge.Cuts")
+    ap.add_argument("--layers", help="default: all copper, mask, paste, silkscreen and Edge.Cuts")
     ap.add_argument("--board", type=Path, action="append")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
@@ -135,7 +135,7 @@ def main():
     for board in args.board or [Path(p) for _, p, _ in BOARDS]:
         inner = sorted(set(re.findall(r'\(\d+\s+"(In\d+\.Cu)"', board.read_text())))
         layers = args.layers or ",".join(["F.Cu", *inner, "B.Cu", "F.Mask", "B.Mask",
-                                          "F.Paste", "B.Paste", "Edge.Cuts"])
+                                          "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen", "Edge.Cuts"])
         scratch = Path(os.getenv("BP_TMP", Path.home()/".cache/bp-tmp"))
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch) as tmp:
