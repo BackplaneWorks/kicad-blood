@@ -21,6 +21,8 @@ pub struct Options {
     pub overrides: Vec<Override> = []
     pub breaks: Vec<Break> = []
     pub spice_dir: str = ""
+    /// Write where each include is, not what the schematic says.
+    pub find_includes: bool = false
 }
 
 /// A schematic read for simulation.
@@ -30,8 +32,16 @@ pub struct Circuit {
     items: Vec<Item> = []
     directives: Vec<str> = []
     raw_includes: Set<str>
+    /// Where the raw includes are, once looked for.
+    found_includes: Map<str, str>
     nets: Set<str>
     names: Set<str>
+    /// KiCad's net names and their nodes.
+    net_nodes: Map<str, str>
+    /// The netlist holds the analysis this run asked for after the texts' directives.
+    pub command: str = ""
+    pub settings: Settings = Settings {}
+    stem: str = ""
     /// Pin facts by sheet and symbol.
     pins_at: Map<str, Vec<u64>>
     open_pins: u64 = 1
@@ -53,7 +63,7 @@ pub fn Circuit.new(move model: eeschema.erc.Model, folder: str, vars: Map<str, s
         let f = model.facts[i]
         if f.kind == eeschema.erc.Kind.Pin { Map.push_entry(mut pins_at, "${f.sheet} ${f.owner}", i) }
     }
-    Circuit { model: move model, shelf: move shelf, pins_at, raw_includes: Set.new(), nets: Set.new(), names: Set.new(), options: move options }
+    Circuit { model: move model, shelf: move shelf, pins_at, raw_includes: Set.new(), found_includes: Map.new(), nets: Set.new(), names: Set.new(), net_nodes: Map.new(), options: move options }
 }
 
 /// The deck of a root sheet, and what KiCad would report about it.
@@ -81,7 +91,10 @@ pub fn open_circuit(root: str, texts: Map<str, str>, vars: Map<str, str>, move o
     let all = vars.clone()
     all.insert("KIPRJMOD", folder.clone())
     for k in settings.text_vars.keys() { all.insert(k.clone(), settings.text_vars.lookup(k) ?? "") }
-    Circuit.new(move m, folder, all, move options)
+    let c = Circuit.new(move m, folder, all, move options)
+    if text is .Some(t) { c.settings = Settings.read(t) }
+    c.stem = stem
+    c
 }
 
 fn Circuit.used(c: Circuit, sheet: u64) -> bool {
@@ -355,6 +368,7 @@ fn Circuit.add(mut c: Circuit, y: eeschema.erc.SymbolInfo, i: u64, at: Map<str, 
         it.numbers.push(p.number.clone())
         let node = node_name(p.net)
         if node.is_empty() { node = "NC-${c.open_pins}"; c.open_pins += 1 }
+        else { c.net_nodes.insert(eeschema.erc.unescape(p.net), node.clone()) }
         for k in 0..c.options.breaks.len() {
             if c.options.breaks[k].reference != y.reference || c.options.breaks[k].pin != p.number { continue }
             c.nets.insert(node.clone())
@@ -611,6 +625,24 @@ fn node_pattern(s: str) -> Option<Vec<str>> {
 
 // ---- Writing ----
 
+/// Looks for the raw includes in the project's folder and in those of the path variables.
+fn Circuit.find_includes(mut c: Circuit) needs { std.sys.Fs } {
+    if !c.options.find_includes { return }
+    let names: Vec<str> = []
+    for n in c.shelf.vars.keys() { names.push(n.clone()) }
+    names.sort()
+    let folders: Vec<str> = [c.shelf.folder.clone()]
+    for n in names { folders.push(slashed(c.shelf.vars.lookup(n) ?? "")) }
+    for p in c.raw_includes.items() {
+        let given = c.shelf.expand(p).replace("\\", "/")
+        if is_abs(given) { continue }
+        for f in folders {
+            let full = tidy("$f/$given")
+            if !f.is_empty() && is_file(full) { c.found_includes.insert(given, full); break }
+        }
+    }
+}
+
 pub fn Circuit.text(c: Circuit) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(".title KiCad schematic\n")
@@ -621,7 +653,10 @@ pub fn Circuit.text(c: Circuit) -> str {
     for p in c.raw_includes.items() { raw.push(p.clone()) }
     raw.sort()
     for p in raw { paths.push(p.clone()) }
-    for p in paths { out.push_str(".include \"${c.shelf.expand(p).replace("\\", "/")}\"\n") }
+    for p in paths {
+        let full = c.shelf.expand(p).replace("\\", "/")
+        out.push_str(".include \"${c.found_includes.lookup(full) ?? full}\"\n")
+    }
     let wrappers: Set<str> = Set.new()
     for it in c.items {
         let m = c.shelf.models[it.model]
@@ -638,7 +673,10 @@ pub fn Circuit.text(c: Circuit) -> str {
                 if c.shelf.models[it.model].pins.len() >= 2 && !name.is_empty() && name.byte(0) != 'A' { out.push_str(".probe p($name)\n") }
             }
         }
-        for d in c.directives { if c.options.commands || !is_analysis(d) { out.push_str("$d\n") } }
+        let set = c.settings.options_line()
+        if !set.is_empty() { out.push_str("$set\n") }
+        for d in c.directives { if (c.options.commands && c.command.is_empty()) || !is_analysis(d) { out.push_str("$d\n") } }
+        if !c.command.is_empty() { out.push_str(if analysis_name(c.command) == "FFT" { ".control\n${c.command}\n.endc\n" } else { "${c.command}\n" }) }
     }
     for it in c.items { if c.shelf.models[it.model].enabled { out.push_str(c.shelf.item_line(it)) } }
     out.push_str(".end\n")

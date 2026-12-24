@@ -1,0 +1,365 @@
+namespace eeschema.sim
+
+// The simulation requests over JSON, named as in KiCad's sim.proto.
+//
+// GetSimulationModels, GetSimulationNetlist, GetSimulationSetup   answered at once by `dispatch`
+// RunSimulation, GetSimulationResult, StopSimulation              need a `Runner`, by `dispatch_run`
+//
+// A run answers after `wait_ms` at the latest, with SIM_RUNNING when it goes on; GetSimulationResult
+// collects it. The limits of a run (time, values) are checked while a request waits for it, so a
+// caller that starts a long run has to ask for its result.
+
+struct Source { circuit: Circuit, setup: Setup }
+
+fn Request.vars_map(q: Request) -> Map<str, str> {
+    let vars = if q.share.is_empty() { Map.new() } else { eeschema.erc.LibraryHome.new("", q.share).vars.clone() }
+    for v in q.vars { vars.insert(v.name.clone(), v.value.clone()) }
+    vars
+}
+
+fn Request.open(q: Request, move options: Options) -> Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let texts: Map<str, str> = Map.new()
+    for t in q.texts { texts.insert(tidy(slashed(t.path)), t.text.clone()) }
+    // KiCad's second place for a library, when the caller names one.
+    for v in q.vars { if v.name == "SPICE_LIB_DIR" && !v.value.is_empty() { options.spice_dir = tidy(slashed(v.value)) } }
+    open_circuit(q.path, texts, q.vars_map(), move options)?
+}
+
+/// The command and options of a request, from the project's saved set-up where it gives none.
+fn Request.settle(q: Request, c: Circuit) -> (str, Chosen) needs { std.sys.Fs } {
+    let command = q.command.trim().clone()
+    let given = choose(q.options ?? RunOptions {})
+    if !command.is_empty() { return (command, given) }
+    let (saved, options) = c.setup().saved()
+    if q.options.is_some() { return (saved, given) }
+    let own = options ?? given
+    own.adjust_include_paths = true
+    (saved, own)
+}
+
+fn break_name(b: BreakAsk) -> str {
+    let out = "${b.reference}_"
+    out.push(b.pin)
+    let s: Vec<u8> = []
+    for i in 0..out.len() { let c = out.byte(i); s.push(if is_alpha(c) || is_digit(c) { c } else { '_' }) }
+    (try std.text.from_utf8(s)).ok() ?? ""
+}
+
+/// Joins each broken pin to its net again. What can't be done is reported.
+fn Circuit.mend(mut c: Circuit, asked: Vec<BreakAsk>) -> Vec<BrokenPin> {
+    let out: Vec<BrokenPin> = []
+    for i in 0..asked.len() {
+        let b = c.options.breaks[i]
+        if !b.applied { c.shelf.error("Break: the netlist has no pin ${b.pin} of ${b.reference}"); continue }
+        let line = asked[i].insert.trim().clone()
+        if line.is_empty() { line = "Vbrk_{name} {net} {pin} dc 0 ac 0" }
+        line = line.replace("{net}", b.node).replace("{pin}", b.new_node).replace("{name}", break_name(asked[i]))
+        c.options.extra.push(line.clone())
+        out.push(BrokenPin { reference: b.reference.clone(), pin: b.pin.clone(), net_node: b.node.clone(), pin_node: b.new_node.clone(), insert: line })
+    }
+    out
+}
+
+fn Request.options_for(q: Request, o: Chosen) -> Options {
+    let breaks: Vec<Break> = []
+    for b in q.breaks { breaks.push(Break { reference: b.reference.clone(), pin: b.pin.clone(), new_node: "brk_${break_name(b)}" }) }
+    Options {
+        commands: true, save_voltages: o.save_all_voltages, save_currents: o.save_all_currents, save_power: o.save_all_dissipations,
+        extra: q.directives.clone(), overrides: q.overrides.clone(), breaks,
+    }
+}
+
+/// The deck's options and command once both are known. The sheets' texts are read by then.
+fn Circuit.set_for(mut c: Circuit, command: str, o: Chosen) needs { std.sys.Fs } {
+    c.options.find_includes = o.adjust_include_paths
+    c.find_includes()
+    c.options.save_voltages = o.save_all_voltages
+    c.options.save_currents = o.save_all_currents
+    c.options.save_power = o.save_all_dissipations
+    c.command = command.clone()
+}
+
+fn opened(q: Request) -> Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let c = q.open(q.options_for(choose(RunOptions {})))?
+    c.read()
+    c
+}
+
+@derive(std.Json) pub struct SetupReply { pub setup: Setup = Setup {}, pub refused: str = "" }
+@derive(std.Json) pub struct Refused { pub refused: str }
+
+fn unreadable(path: str) -> str { std.json.encode(Refused { refused: "the schematic '$path' cannot be read" }) }
+
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if op != "GetSimulationModels" && op != "GetSimulationNetlist" && op != "GetSimulationSetup" { return .None }
+    let q = std.json.decode<Request>(input)?
+    for o in q.overrides { if o.reference.is_empty() { return .Some(std.json.encode(Refused { refused: "an override needs a reference" })) } }
+    let c = opened(q) catch { eeschema.erc.BadSheet { .. } => { return .Some(unreadable(q.path)) } }
+    match op {
+        "GetSimulationModels" => .Some(std.json.encode(c.models(q.references, q.include_params, q.only_problems))),
+        "GetSimulationSetup" => .Some(std.json.encode(SetupReply { setup: c.setup() })),
+        _ => {
+            let (command, options) = q.settle(c)
+            c.set_for(command, options)
+            let broken = c.mend(q.breaks)
+            let out = c.answer(c.text())
+            out.broken = broken
+            .Some(std.json.encode(out))
+        }
+    }
+}
+
+// ---- Runs ----
+
+/// The signals a measurement names, or none when it names one in a way we don't save by.
+fn measured_signals(measure: str) -> Option<Vec<str>> {
+    if measure.contains("@") || measure.contains("#") { return .None }
+    let out: Vec<str> = []
+    let low = eeschema.erc.lower(measure)
+    let i: u64 = 0
+    while i < low.len() {
+        if !is_alpha(low.byte(i)) || (i > 0 && (is_alpha(low.byte(i - 1)) || is_digit(low.byte(i - 1)) || low.byte(i - 1) == '_')) { i += 1; continue }
+        let e = i
+        while e < low.len() && is_alpha(low.byte(e)) { e += 1 }
+        let word = low[i..e].clone()
+        let known: Vec<str> = ["vdb", "vm", "vp", "vr", "vi", "v", "i"]
+        if known.contains(word) && byte_at(low, e) == '(' {
+            let a = spaces_at(low, e + 1)
+            let z = a
+            while z < low.len() && low.byte(z) != '(' && low.byte(z) != ')' && !is_space(low.byte(z)) { z += 1 }
+            if z > a && byte_at(low, spaces_at(low, z)) == ')' { out.push("${if word == "i" { "i" } else { "v" }}(${measure[a..z]})") }
+        }
+        i = e
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The lines that make ngspice save only these signals, or none when one can't be named to it.
+fn Circuit.save_lines(c: Circuit, signals: Vec<str>) -> Option<Vec<str>> {
+    let saves: Set<str> = Set.new()
+    let probes: Set<str> = Set.new()
+    for asked in signals {
+        let s = eeschema.erc.lower(asked.trim()).replace(" ", "")
+        if s.len() > 3 && s.starts_with("i(") && s.ends_with(")") {
+            let name = s[2..s.len() - 1].clone()
+            let item = ""
+            for it in c.items {
+                let m = c.shelf.models[it.model]
+                if !m.enabled || m.pins.len() != 2 { continue }
+                let own = eeschema.erc.lower(c.shelf.item_name(it))
+                if eeschema.erc.lower(it.reference) == name || own == name { item = own }
+            }
+            if item.is_empty() || !"rclvid".contains(item[0..1].clone()) { return .None }
+            if item.starts_with("v") { saves.insert("i($item)") } else { probes.insert("i($item)"); saves.insert("$item#branch") }
+            continue
+        }
+        if s.len() > 3 && s.starts_with("v(") && s.ends_with(")") { s = s[2..s.len() - 1].clone() }
+        let node = ""
+        for net in c.net_list() {
+            let k = eeschema.erc.lower(net)
+            let n = eeschema.erc.lower(c.net_nodes.lookup(net) ?? "")
+            if k == s || k == "/$s" || n == s || n == "/$s" { node = n }
+        }
+        if node.is_empty() || node == "0" || node.contains(" ") || node.contains(",") || node.contains("(") || node.contains(")") { return .None }
+        saves.insert("v($node)")
+    }
+    if saves.is_empty() { return .None }
+    let names: Vec<str> = []
+    for x in saves.items() { names.push(x.clone()) }
+    names.sort()
+    let out: Vec<str> = [".save ${std.text.join(names, " ")}"]
+    let more: Vec<str> = []
+    for x in probes.items() { more.push(".probe $x") }
+    more.sort()
+    for x in more { out.push(x.clone()) }
+    .Some(out)
+}
+
+/// The host's own deck with the request's analysis before its end.
+fn with_analysis(deck: str, command: str) -> str {
+    let lines = deck.split("\n")
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let end = lines.len()
+    for i in 0..lines.len() { if eeschema.erc.lower(lines[i].trim()) == ".end" { end = i } }
+    let out = ""
+    for i in 0..end { out.push("${lines[i]}\n") }
+    if !command.is_empty() { out.push("$command\n") }
+    if end == lines.len() { if !command.is_empty() { out.push(".end\n") } }
+    for i in end..lines.len() { out.push("${lines[i]}\n") }
+    out
+}
+
+/// What is wrong with the references, or nothing. ngspice needs every part's own name.
+fn Circuit.annotation_fault(c: Circuit) -> Option<str> {
+    let all = eeschema.erc.annotation_faults(c.model, eeschema.erc.Settings.new())
+    if all.is_empty() { .None } else { .Some("the schematic is not fully annotated (${all.len()} problem(s)): ${all[0]}") }
+}
+
+fn refuse(why: str) -> RunReply { RunReply { refused: why.clone() } }
+
+/// Starts a run. The answer is what is known by the time `wait_ms` is over.
+pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    if r.busy() && !r.wait(0) { return refuse("a simulation is running: collect it with GetSimulationResult or stop it with StopSimulation") }
+    if r.busy() { r.finish() }
+    for o in q.overrides { if o.reference.is_empty() { return refuse("an override needs a reference") } }
+    let raw = !q.netlist.is_empty()
+    let asked = q.clone()
+    if raw { asked.breaks = []; asked.overrides = []; asked.directives = [] }
+    let c = opened(asked) catch { eeschema.erc.BadSheet { .. } => { return refuse("the schematic '${q.path}' cannot be read") } }
+
+    let command = q.command.trim().clone()
+    let options = choose(q.options ?? RunOptions {})
+    if raw && command.is_empty() {
+        for l in q.netlist.split("\n") { if command.is_empty() && l.trim().starts_with(".") && is_run(l.trim()) { command = l.trim().clone() } }
+        if command.is_empty() { return refuse("the netlist has no analysis line and no command was given") }
+    } else if command.is_empty() {
+        let s = q.settle(c)
+        command = s.0.clone()
+        options = s.1.clone()
+        if command.is_empty() { return refuse("no command given and the design has no saved analysis (SetSimulationSetup, or an analysis written on a sheet)") }
+    }
+    // Analysis lines go into the deck, a frequency content analysis runs on the transient's result.
+    let lines: Vec<str> = []
+    let posts: Vec<str> = []
+    for l in command.replace("\r", "\n").split("\n") {
+        let t = l.trim().clone()
+        if t.is_empty() { continue }
+        if eeschema.erc.lower(t).starts_with(".fft") { t = t[1..t.len()].clone() }
+        let low = eeschema.erc.lower(t)
+        if low.starts_with("fft") || low.starts_with("linearize") { posts.push(t) } else { lines.push(t) }
+    }
+    let analysis = std.text.join(lines, "\n")
+    if analysis.is_empty() || !is_run(analysis) {
+        return refuse("'${q.command}' has no analysis line (.op, .tran, .ac, .dc, .noise, .pz, .tf, .sp; fft only after a .tran line)")
+    }
+
+    if !raw {
+        let early = RunReply { analysis: analysis_name(analysis), command: command.clone() }
+        if c.annotation_fault() is .Some(why) {
+            early.status = "SIM_NETLIST_ERROR"
+            early.problems = [problem("PK_NETLIST", "PS_ERROR", why)]
+            return early
+        }
+        early.problems = c.model_problems()
+        if !early.problems.is_empty() {
+            early.status = "SIM_MODEL_ERROR"
+            early.timings.netlist_ms = ms_between(started, std.sys.Clock.now())
+            early.timings.total_ms = early.timings.netlist_ms
+            return early
+        }
+    }
+
+    c.set_for(analysis, options)
+    let broken = c.mend(asked.breaks)
+    let saved_only = false
+    let short = !raw && posts.is_empty() && q.breaks.is_empty() && !q.signals.is_empty() && !options.save_all_dissipations
+    let kind = analysis_name(analysis)
+    short = short && (kind == "TRAN" || kind == "AC" || kind == "DC")
+    if q.options is .Some(o) { short = short && o.save_all_voltages.is_none() && o.save_all_currents.is_none() }
+    if short {
+        let saves = q.signals.clone()
+        if saves.len() > 32 { short = false }
+        for s in saves { if s.contains("*") { short = false } }
+        for d in q.directives { let l = eeschema.erc.lower(d.trim()); if l.starts_with(".save") || l.starts_with(".probe") { short = false } }
+        for m in q.measures {
+            match measured_signals(m) { .Some(list) => { for x in list { saves.push(x.clone()) } }, .None => { short = false } }
+        }
+        let faulty = false
+        for n in c.shelf.notes { faulty = faulty || n.error }
+        if short && !faulty {
+            if c.save_lines(saves) is .Some(own) {
+                for l in own { c.options.extra.push(l.clone()) }
+                c.options.save_voltages = false
+                c.options.save_currents = false
+                saved_only = true
+            }
+        }
+    }
+
+    let topology: Vec<Problem> = []
+    if !raw { topology = c.topology() }
+    let notes: Vec<Problem> = []
+    if !raw { notes = c.note_problems() }
+    let deck = if raw { with_analysis(q.netlist, if q.command.trim().is_empty() { "" } else { analysis.clone() }) } else { c.text() }
+    let names = c.name_tables()
+    let any = !c.items.is_empty()
+    let p = Plan {
+        circuit: c, names, deck, raw, command: analysis, posts, signals: q.signals.clone(), measures: q.measures.clone(), max_points: q.max_points,
+        every_nth: q.thinning == "TH_EVERY_NTH", max_values: if q.max_run_points == 0 { DEFAULT_VALUES } else { q.max_run_points },
+        timeout_ms: if q.timeout_ms == 0 { 120000 } else { q.timeout_ms }, include_netlist: q.include_netlist, saved_only,
+        events: options.save_all_events, broken, topology, notes, scratch: q.scratch.clone(), started,
+    }
+    p.written = std.sys.Clock.now()
+    r.id += 1
+    r.last = .None
+    for n in p.notes { if n.severity == "PS_ERROR" { return r.fail_now(p, "SIM_NETLIST_ERROR", "", "") } }
+    if !raw && !any { return r.fail_now(p, "SIM_NETLIST_ERROR", "PK_NETLIST", "the schematic has nothing to simulate") }
+    for t in p.topology { if t.kind == "PK_NO_GROUND" { return r.fail_now(p, "SIM_FLOATING_NODE", "", "") } }
+    let .Some(program) = find_ngspice(q.ngspice) else {
+        let where = if q.ngspice.is_empty() { "it was looked for beside the app, on PATH and in the usual folders; KICAD_NGSPICE can name it" } else { "there is no '${q.ngspice}'" }
+        return r.fail_now(p, "SIM_ERROR", "PK_NO_SIMULATOR", "the ngspice program was not found, so nothing can be simulated: $where")
+    }
+    p.program = program
+    let own = code_model_folder(p.program)
+    p.code_models = if q.code_models.is_empty() { own.clone() } else { tidy(slashed(q.code_models)) }
+    p.load_models = own.is_empty() && !q.code_models.is_empty()
+    if r.launch(p) is .Some(why) { return r.fail_now(p, "SIM_ERROR", "PK_NO_SIMULATOR", "ngspice could not be started: $why") }
+    r.collect(r.id, q.wait_ms ?? 250)
+}
+
+/// The run `id` (0 is the latest) as it stands within `wait_ms`.
+pub fn Runner.collect(mut r: Runner, id: u64, wait_ms: u64) -> RunReply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if r.id == 0 || (id != 0 && id != r.id) { return refuse("no simulation run $id (a result is kept until the next RunSimulation)") }
+    if r.busy() {
+        if r.wait(std.sys.Clock.now() + wait_ms * 1000000) { r.finish() }
+    }
+    if r.last is .Some(done) { return done.clone() }
+    let out = refuse("the run was lost")
+    if r.job is .Some(j) {
+        out = j.plan.reply(r.id)
+        out.status = "SIM_RUNNING"
+        let from = if j.loaded == 0 { j.launched } else { j.loaded }
+        out.timings.run_ms = ms_between(from, std.sys.Clock.now())
+        out.timings.total_ms = since(j.plan)
+    }
+    out
+}
+
+/// Stops the run; its result then holds what ngspice had. False when nothing was running.
+pub fn Runner.stop(mut r: Runner, id: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !r.busy() || (id != 0 && id != r.id) || r.wait(0) { return false }
+    let .Some(j) = r.job.take() else { return false }
+    if j.stop == Stop.No { j.stop = .Abort }
+    r.job = .Some(j)
+    true
+}
+
+@derive(std.Json) pub struct StopReply { pub stopping: bool }
+
+pub fn dispatch_run(mut r: Runner, op: str, input: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad }
+{
+    match op {
+        "RunSimulation" => .Some(std.json.encode(r.run(std.json.decode<Request>(input)?)))
+        "GetSimulationResult" => {
+            let q = std.json.decode<Request>(input)?
+            .Some(std.json.encode(r.collect(q.run_id, q.wait_ms ?? 250)))
+        }
+        "StopSimulation" => .Some(std.json.encode(StopReply { stopping: r.stop(std.json.decode<Request>(input)?.run_id) }))
+        _ => dispatch(op, input)?
+    }
+}
+
+test "what a measurement names" {
+    assert (measured_signals("tran top MAX v(/out)") ?? []) == ["v(/out)"]
+    assert (measured_signals("ac f3 WHEN vdb( /Out )=-3") ?? []) == ["v(/Out)"]
+    assert (measured_signals("x AVG i(R1) from=1m") ?? []) == ["i(R1)"]
+    assert measured_signals("x AVG @q1[ic]").is_none() && measured_signals("x PARAM='a+b'").is_none()
+}
+
+test "a host's deck" {
+    assert with_analysis(".title x\nR1 a 0 1\n.end\n", ".op") == ".title x\nR1 a 0 1\n.op\n.end\n"
+    assert with_analysis("t\nR1 a 0 1", ".op") == "t\nR1 a 0 1\n.op\n.end\n"
+    assert with_analysis("t\n.op\n.end", "") == "t\n.op\n.end\n"
+}

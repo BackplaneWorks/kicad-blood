@@ -1,0 +1,898 @@
+namespace eeschema.sim
+
+// Runs a circuit in ngspice. ngspice is a program of its own here, fed over its standard input in
+// a private folder, so that when it crashes or runs away the app goes on.
+
+@derive(std.Json) pub struct SheetText { pub path: str, pub text: str }
+@derive(std.Json) pub struct Variable { pub name: str, pub value: str }
+@derive(std.Json) pub struct BreakAsk { pub reference: str, pub pin: str, pub insert: str = "" }
+
+/// What a simulation request says, under the names of KiCad's sim.proto.
+@derive(std.Json)
+pub struct Request {
+    /// The root sheet's file.
+    pub path: str = ""
+    /// Unsaved text, which wins over the files.
+    pub texts: Vec<SheetText> = []
+    /// Path variables such as KICAD10_SYMBOL_DIR, and KiCad's share folder for those it sets itself.
+    pub vars: Vec<Variable> = []
+    pub share: str = ""
+    /// The ngspice program, its folder of code models, and the folder to run in, when not the usual ones.
+    pub ngspice: str = ""
+    pub code_models: str = ""
+    pub scratch: str = ""
+
+    pub command: str = ""
+    pub options: Option<RunOptions> = .None
+    pub directives: Vec<str> = []
+    pub overrides: Vec<Override> = []
+    pub breaks: Vec<BreakAsk> = []
+    pub references: Vec<str> = []
+    pub include_params: bool = false
+    pub only_problems: bool = false
+
+    pub signals: Vec<str> = []
+    pub measures: Vec<str> = []
+    pub include_netlist: bool = false
+    pub timeout_ms: u64 = 0
+    pub wait_ms: Option<u64> = .None
+    pub max_points: u64 = 0
+    pub netlist: str = ""
+    pub max_run_points: u64 = 0
+    pub thinning: str = ""
+    pub run_id: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Vector {
+    pub name: str, pub signal: str = "", pub kind: str = "", pub length: u64 = 0, pub complex: bool = false,
+    pub real: Vec<f64> = [], pub imag: Vec<f64> = [], pub plot: str = "",
+}
+
+@derive(std.Json) pub struct Value { pub name: str, pub signal: str = "", pub value: f64 = 0.0, pub kind: str = "" }
+@derive(std.Json) pub struct Measure { pub name: str, pub value: f64 = 0.0, pub failed: bool = false, pub error: str = "" }
+@derive(std.Json)
+pub struct Timings { pub netlist_ms: f64 = 0.0, pub load_ms: f64 = 0.0, pub run_ms: f64 = 0.0, pub total_ms: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct RunReply {
+    pub status: str = "SIM_UNKNOWN", pub problems: Vec<Problem> = [], pub log: str = "", pub vectors: Vec<Vector> = [], pub values: Vec<Value> = [],
+    pub measures: Vec<Measure> = [], pub netlist: str = "", pub timings: Timings = Timings {}, pub ngspice_version: str = "",
+    pub nodes: u64 = 0, pub devices: u64 = 0, pub points: u64 = 0, pub analysis: str = "", pub command: str = "", pub run_id: u64 = 0,
+    pub code_models: str = "", pub broken: Vec<BrokenPin> = [], pub thinning: str = "TH_NONE", pub saved_requested_only: bool = false,
+    pub run_values: u64 = 0, pub max_run_points: u64 = 0,
+    /// Why nothing was run, when the request itself is at fault.
+    pub refused: str = "",
+}
+
+const DEFAULT_VALUES: u64 = 5000000
+
+// ---- Finding ngspice ----
+
+fn env_text(name: str) -> str needs { std.sys.Env } { (try std.os.env(name)).ok() ?? "" }
+
+fn on_windows() -> bool { std.path.host_flavor() is .Windows }
+
+/// Folders ngspice may be in, the app's own first.
+fn program_folders() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    if (try std.sys.Process.self_path()).ok() is .Some(own) {
+        let here = split_path(slashed(own)).0
+        for f in [here.clone(), "$here/ngspice", "$here/ngspice/bin", "$here/../Resources/ngspice/bin", "$here/../lib/ngspice/bin", "$here/../libexec"] { out.push(f.clone()) }
+    }
+    let list = env_text("PATH")
+    for f in list.split(if on_windows() { ";" } else { ":" }) { if !f.is_empty() { out.push(slashed(f)) } }
+    if on_windows() {
+        for v in ["ProgramFiles", "ProgramFiles(x86)", "SystemDrive"] {
+            let root = slashed(env_text(v))
+            if root.is_empty() { continue }
+            for f in ["Spice64/bin", "Spice64_dll/bin", "ngspice/bin", "msys64/ucrt64/bin", "msys64/mingw64/bin"] { out.push("$root/$f") }
+        }
+    } else {
+        for f in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/snap/bin"] { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The ngspice program: the one asked for, `KICAD_NGSPICE`'s, the app's, then the system's.
+pub fn find_ngspice(asked: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for p in [slashed(asked), slashed(env_text("KICAD_NGSPICE"))] { if !p.is_empty() { return if is_file(p) { .Some(p.clone()) } else { .None } } }
+    // On Windows the console program: `ngspice.exe` there may be the one with a window, which reads no input.
+    let names: Vec<str> = if on_windows() { ["ngspice_con.exe", "ngspice.exe"] } else { ["ngspice"] }
+    let folders = program_folders()
+    for n in names { for f in folders { if is_file("$f/$n") { return .Some("$f/$n") } } }
+    .None
+}
+
+fn has_code_models(folder: str) -> bool needs { std.sys.Fs } {
+    let list = (try std.sys.Fs.list(folder)).ok() ?? []
+    for e in list { if e.name.ends_with(".cm") { return true } }
+    false
+}
+
+/// The folder ngspice loads its code models from by itself, or nothing.
+fn code_model_folder(program: str) -> str needs { std.sys.Fs } {
+    let bin = split_path(program).0
+    for f in ["../lib/ngspice", "../lib64/ngspice", "../lib/x86_64-linux-gnu/ngspice", "../lib/aarch64-linux-gnu/ngspice", "ngspice", "."] {
+        let full = tidy("$bin/$f")
+        if has_code_models(full) { return full }
+    }
+    ""
+}
+
+// ---- One run ----
+
+/// Everything about a run that the answer needs.
+struct Plan {
+    circuit: Circuit, names: Names, deck: str, raw: bool = false, command: str, posts: Vec<str>, signals: Vec<str>, measures: Vec<str>,
+    max_points: u64, every_nth: bool, max_values: u64, timeout_ms: u64, include_netlist: bool, saved_only: bool = false,
+    events: bool = true, broken: Vec<BrokenPin>, topology: Vec<Problem>, notes: Vec<Problem>, program: str = "", code_models: str = "",
+    load_models: bool = false, scratch: str = "", started: u64, written: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum Stop { No, Timeout, Points, Abort }
+
+struct Job {
+    plan: Plan, folder: str, sent: Set<str>, stop: Stop = .No, interrupted: u64 = 0, log: str = "", log_size: u64 = 0,
+    launched: u64 = 0, loaded: u64 = 0, ended: u64 = 0, shape: Option<(u64, u64)> = .None,
+}
+
+/// Runs one simulation at a time and keeps the last result. End it with `Runner.close`.
+pub struct Runner { id: u64, child: Option<std.sys.IoChild>, job: Option<Job>, last: Option<RunReply> }
+
+pub fn Runner.new() -> Runner { Runner { id: 0, child: .None, job: .None, last: .None } }
+
+/// Stops what runs and gives everything back.
+pub fn Runner.close(move r: Runner) needs { std.sys.Fs, std.sys.Process } {
+    let Runner { child, job, id: _, last: _ } = move r
+    match move child { .Some(c) => std.sys.IoChild.abort(move c), .None => {} }
+    if job is .Some(j) { std.sys.Fs.remove_tree(j.folder) ?? () }
+}
+
+fn Runner.hold(mut r: Runner, move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut r.child, .Some(move c)) { .Some(old) => std.sys.IoChild.abort(move old), .None => {} }
+}
+
+pub fn Runner.busy(r: Runner) -> bool { r.job.is_some() }
+
+fn ms_between(from: u64, to: u64) -> f64 { if to > from { ((to - from) / 1000).to_f64() / 1000.0 } else { 0.0 } }
+
+fn Plan.reply(p: Plan, id: u64) -> RunReply {
+    let command = p.command.clone()
+    for x in p.posts { command.push("\n$x") }
+    let devices: u64 = 0
+    for it in p.circuit.items { if p.circuit.shelf.models[it.model].enabled { devices += 1 } }
+    RunReply {
+        run_id: id, analysis: analysis_name(p.command), command, nodes: p.names.nodes.len(), devices,
+        max_run_points: p.max_values, saved_requested_only: p.saved_only, broken: p.broken.clone(), code_models: p.code_models.clone(),
+        timings: Timings { netlist_ms: ms_between(p.started, p.written) },
+    }
+}
+
+fn since(p: Plan) -> f64 needs { std.sys.Clock } { ms_between(p.started, std.sys.Clock.now()) }
+
+/// Ends a run before ngspice sees it.
+fn Runner.fail_now(mut r: Runner, p: Plan, status: str, kind: str, message: str) -> RunReply needs { std.sys.Clock } {
+    let out = p.reply(r.id)
+    out.status = status.clone()
+    out.problems = p.notes.clone()
+    if !message.is_empty() { out.problems.push(problem(kind, "PS_ERROR", message)) }
+    for t in p.topology { out.problems.push(t.clone()) }
+    out.netlist = p.deck.clone()
+    out.timings.total_ms = since(p)
+    r.last = .Some(out.clone())
+    out
+}
+
+/// The environment ngspice gets: ours, with a home of its own so its history file stays out of the person's.
+fn child_env(folder: str, project: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.os.environ_bytes() {
+        let .Some(t) = (try e.to_str()).ok() else { continue }
+        if t.starts_with("NGSPICE_INPUT_DIR=") || (!on_windows() && t.starts_with("HOME=")) || !t.contains("=") || t.starts_with("=") { continue }
+        out.push(t)
+    }
+    if !on_windows() { out.push("HOME=$folder") }
+    out.push("NGSPICE_INPUT_DIR=$project")
+    out
+}
+
+/// Gives the person's own ngspice start-up file to the run, as KiCad's ngspice reads it.
+fn copy_startup(folder: str) needs { std.sys.Env, std.sys.Fs } {
+    for home in [env_text("HOME"), env_text("USERPROFILE")] {
+        if home.is_empty() { continue }
+        for n in [".spiceinit", "spice.rc"] {
+            if (try std.sys.Fs.read("$home/$n")).ok() is .Some(b) { std.sys.Fs.write("$folder/$n", b) ?? (); return }
+        }
+    }
+}
+
+fn mode_command(mode: u64) -> str {
+    match mode {
+        1 => "unset ngbehavior", 2 => "set ngbehavior=psa", 3 => "set ngbehavior=lta", 4 => "set ngbehavior=ltpsa", 5 => "set ngbehavior=hsa", _ => "",
+    }
+}
+
+fn Job.send(mut j: Job, mut c: std.sys.IoChild, lines: Vec<str>) -> bool {
+    let out = std.bytes.Bytes.new()
+    for l in lines { out.push_str("$l\n"); j.sent.insert(l.trim_end().clone()) }
+    (try std.sys.IoChild.write_all(mut c, out.view_of())).is_ok()
+}
+
+/// What ngspice is told before the run, for a first start and for reading results after a stop.
+fn opening(p: Plan) -> Vec<str> needs { std.sys.Fs } {
+    // An interactive ngspice asks whether to go on after a bad parameter, and would take our next line for the answer.
+    let out: Vec<str> = ["set noaskquit", "unset interactive", "set nomoremode", "version -s"]
+    if p.load_models {
+        for e in (try std.sys.Fs.list(p.code_models)).ok() ?? [] { if e.name.ends_with(".cm") { out.push("codemodel ${p.code_models}/${e.name}") } }
+    }
+    out.push("echo @@open")
+    // A project without a workbook simulates as LTspice and PSpice do, whatever its setting.
+    let mode = mode_command(if p.circuit.settings.workbook.is_empty() { 4 } else { p.circuit.settings.mode })
+    if !mode.is_empty() { out.push(mode) }
+    out.push("source deck.cir")
+    if !p.events { out.push("esave none") }
+    out.push("echo @@loaded")
+    out
+}
+
+fn spawn(p: Plan, folder: str, log: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: p.program.clone(), args: ["-p"], cwd: folder.clone(), env: .Some(child_env(folder, p.circuit.shelf.folder)),
+        stdout: .Null, stderr: .Null, timeout_ns: 0,
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: "$folder/$log" }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+fn alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+/// Clears away the runs of apps that ended without closing theirs. An ngspice still at work on one
+/// is stopped, where the system tells that it is that one. Windows is left alone: there no signal
+/// only asks whether a process lives.
+fn sweep(root: str) needs { std.sys.Fs, std.sys.Process } {
+    if on_windows() { return }
+    for e in (try std.sys.Fs.list(root)).ok() ?? [] {
+        let w = e.name.split("-")
+        if w.len() != 4 || w[0] != "kicad" || w[1] != "sim" { continue }
+        let .Some(app) = (try std.num.parse_i64(w[2])).ok() else { continue }
+        if app <= 1 || alive(app.to_u64()) { continue }
+        let folder = "$root/${e.name}"
+        let said = decode((try std.sys.Fs.read("$folder/pid")).ok() ?? [])
+        let pid = ((try std.num.parse_i64(said.trim())).ok() ?? 0).to_u64()
+        if pid > 1 && alive(pid) {
+            let at = (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok() ?? ""
+            if at != folder { continue }
+            (try std.sys.Process.kill(pid, 9)).ok()
+        }
+        std.sys.Fs.remove_tree(folder) ?? ()
+    }
+}
+
+fn Runner.launch(mut r: Runner, p: Plan) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = if p.scratch.is_empty() { slashed(std.sys.temp_dir()) } else { slashed(p.scratch) }
+    let folder = tidy("$root/kicad-sim-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    sweep(root)
+    let why = try {
+        if !p.scratch.is_empty() { std.sys.Fs.make_dir_all(root)? }
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        std.sys.write_text("$folder/deck.cir", p.deck)?
+        ""
+    } catch { std.sys.IoError { path, .. } => "cannot write '$path'" }
+    if !why.is_empty() { return .Some(why) }
+    copy_startup(folder)
+    let job = Job { plan: p.clone(), folder: folder.clone(), sent: Set.new(), launched: std.sys.Clock.now() }
+    let made = try spawn(p, folder, "log")
+    match move made {
+        .Ok(c) => {
+            std.sys.write_text("$folder/pid", "${std.sys.IoChild.pid(c)}") ?? ()
+            let lines = opening(p)
+            for l in ["set filetype=binary", "run out.raw", "echo @@ran"] { lines.push(l.clone()) }
+            job.send(mut c, lines)
+            r.hold(move c)
+            r.job = .Some(job)
+            .None
+        }
+        .Err(_) => { std.sys.Fs.remove_tree(folder) ?? (); .Some("'${p.program}' cannot be started") }
+    }
+}
+
+/// Text up to and after the line that is `mark`.
+fn split_mark(text: str, mark: str) -> Option<(str, str)> {
+    let from: u64 = 0
+    loop {
+        let .Some(at) = (try std.text.find_from(text, mark, from)).ok() else { return .None }
+        let e = at + mark.len()
+        let starts = at == 0 || text.byte(at - 1) == '\n'
+        // Without an echo of its input ngspice may put its prompt before the mark.
+        if !starts && at >= 3 && text[at - 3..at] == "-> " { starts = true }
+        if starts && (e == text.len() || text.byte(e) == '\n' || text.byte(e) == '\r') { return .Some((text[0..at].clone(), text[e..text.len()].clone())) }
+        from = e
+    }
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { 0 } }
+
+fn Job.read_log(mut j: Job) needs { std.sys.Fs } {
+    let size = file_size("${j.folder}/log")
+    if size == j.log_size { return }
+    j.log = decode((try std.sys.Fs.read("${j.folder}/log")).ok() ?? [])
+    j.log_size = size
+}
+
+/// How many values the results file holds by now.
+fn Job.values_so_far(mut j: Job) -> u64 needs { std.sys.Fs } {
+    let path = "${j.folder}/out.raw"
+    let size = file_size(path)
+    if size == 0 { return 0 }
+    if j.shape.is_none() {
+        let head = std.bytes.Bytes.new()
+        let got = try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            while head.len() < 65536 { if std.sys.Fs.read_some(fd, mut head)? == 0 { break } }
+        }
+        if got.is_err() { return 0 }
+        let plots = read_plots(std.bytes.Bytes.into_vec(move head))
+        if !plots.is_empty() { j.shape = .Some((plots[0].from, if plots[0].complex { 16 } else { 8 })) }
+    }
+    let .Some(s) = j.shape else { return 0 }
+    if size > s.0 { (size - s.0) / s.1 } else { 0 }
+}
+
+/// Lets the run go on until it ends or `until` passes. True when there is nothing more to wait for.
+fn Runner.wait(mut r: Runner, until: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(j) = r.job.take() else { return true }
+    let over = true
+    match move r.child.take() {
+        .Some(c) => {
+            let child = move c
+            over = watch(mut child, mut j, until)
+            r.hold(move child)
+        }
+        .None => {}
+    }
+    r.job = .Some(j)
+    over
+}
+
+/// Watches the run until it ends or `until` passes. True when it has ended.
+fn watch(mut child: std.sys.IoChild, mut j: Job, until: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline = j.launched + j.plan.timeout_ms * 1000000
+    let pause: u64 = 500000
+    loop {
+        let gone = (try std.sys.IoChild.try_wait(mut child)).ok() ?? .Some(std.sys.Exit.Unknown)
+        j.read_log()
+        let now = std.sys.Clock.now()
+        if j.loaded == 0 && split_mark(j.log, "@@loaded").is_some() { j.loaded = now }
+        if gone.is_some() || split_mark(j.log, "@@ran").is_some() { j.ended = now; return true }
+        if j.stop == Stop.No {
+            if now >= deadline { j.stop = .Timeout }
+            else if j.values_so_far() > j.plan.max_values { j.stop = .Points }
+        }
+        if j.stop != Stop.No {
+            if j.interrupted == 0 {
+                j.interrupted = now
+                // ngspice then ends its files properly. Windows has no such signal, and there what is written so far is read.
+                if on_windows() { j.ended = now; return true }
+                (try std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), 2)).ok()
+            } else if now - j.interrupted > 2000000000 { j.ended = now; return true }
+        } else if now >= until { return false }
+        (try std.sys.IoChild.wait_within(mut child, pause)).ok()
+        if pause < 10000000 { pause += pause / 2 }
+    }
+}
+
+// ---- Harvest results ----
+
+fn ends_in_sweep(name: str) -> bool { name.ends_with("-sweep") }
+
+fn is_sparam(name: str) -> bool {
+    if name.len() < 5 || !"syz".contains(name[0..1].clone()) || name.byte(1) != '_' { return false }
+    let a = digits_end(name, 2)
+    if a == 2 || byte_at(name, a) != '_' { return false }
+    let b = digits_end(name, a + 1)
+    b > a + 1 && b == name.len()
+}
+
+/// The device and quantity of `@m1[id]`.
+fn device_quantity(name: str) -> Option<(str, str)> {
+    if !name.starts_with("@") || !name.ends_with("]") { return .None }
+    let head = cut_before(name, '[')
+    if head.len() + 1 >= name.len() { return .None }
+    .Some((head[1..head.len()].clone(), name[head.len() + 1..name.len() - 1].clone()))
+}
+
+/// What a vector is, and KiCad's name for it.
+fn Names.kind_of(n: Names, given: str, analysis: str) -> (str, str) {
+    let name = eeschema.erc.lower(given)
+    if name == "time" { return ("VK_TIME", "") }
+    if name == "frequency" { return ("VK_FREQUENCY", "") }
+    if ends_in_sweep(name) { return ("VK_SWEEP", "") }
+    if name.starts_with("pole(") { return ("VK_POLE", "") }
+    if name.starts_with("zero(") { return ("VK_ZERO", "") }
+    if name.contains("noise") { return ("VK_NOISE", "") }
+    if analysis == "SP" && is_sparam(name) { return ("VK_SPARAM", "") }
+    if device_quantity(given) is .Some(q) {
+        if !eeschema.erc.lower(q.1).starts_with("i") { return ("VK_OTHER", "") }
+        return ("VK_CURRENT", "I${q.1[1..q.1.len()]}(${eeschema.erc.upper(q.0)})")
+    }
+    if given.ends_with("#branch") {
+        let own = given[0..given.len() - 7].clone()
+        return ("VK_CURRENT", "I(${n.items.lookup(eeschema.erc.lower(own)) ?? own})")
+    }
+    if given.ends_with(":power") { return ("VK_POWER", "P(${given[0..given.len() - 6]})") }
+    if n.nets.lookup(name).is_some() || is_ground(name) { return ("VK_VOLTAGE", "V($given)") }
+    if name.len() > 3 && name.starts_with("v(") && name.ends_with(")") { return ("VK_VOLTAGE", "V(${name[2..name.len() - 1]})") }
+    if analysis != "TF" && analysis != "PZ" && analysis != "SP" && analysis != "NOISE" && !name.contains("(") && !name.contains("#") { return ("VK_VOLTAGE", "V($given)") }
+    ("VK_OTHER", "")
+}
+
+/// The lower-case vector names a requested signal may mean.
+fn Names.wanted(n: Names, asked: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let ask = eeschema.erc.lower(asked.trim()).replace(" ", "")
+    out.insert(ask.clone())
+    let net = if ask.len() > 3 && ask.starts_with("v(") && ask.ends_with(")") { ask[2..ask.len() - 1].clone() } else { ask }
+    out.insert(net.clone())
+    out.insert("v($net)")
+    for node in n.nodes {
+        let k = eeschema.erc.lower(n.nets.lookup(node) ?? "")
+        if k == net || k == "/$net" || node == "/$net" { out.insert(node.clone()); out.insert("v($node)") }
+    }
+    out
+}
+
+/// Marks each stretch's lowest and highest point of every vector. Answers how many points that keeps.
+fn mark_extremes(keys: Vec<Vec<f64>>, count: u64, stretches: u64, mut mark: Vec<bool>) -> u64 {
+    for i in 0..count { mark[i] = false }
+    mark[0] = true
+    mark[count - 1] = true
+    for k in keys {
+        for b in 0..stretches {
+            let from = b * count / stretches
+            let to = (b + 1) * count / stretches
+            if from >= to { continue }
+            let low = from
+            let high = from
+            for i in from + 1..to { if k[i] < k[low] { low = i } else if k[i] > k[high] { high = i } }
+            mark[low] = true
+            mark[high] = true
+        }
+    }
+    let n: u64 = 0
+    for i in 0..count { if mark[i] { n += 1 } }
+    n
+}
+
+/// The points to keep so that no vector loses a peak: as many stretches as fit in `most`.
+fn extreme_points(keys: Vec<Vec<f64>>, count: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let mark: Vec<bool> = Vec.filled(count, false)
+    let best: u64 = 0
+    let tried: u64 = 0
+    let low: u64 = 1
+    let high = most / 2
+    while low <= high {
+        let middle = if best == 0 && tried == 0 { high } else { low + (high - low) / 2 }
+        tried = middle
+        if mark_extremes(keys, count, middle, mut mark) <= most { best = middle; low = middle + 1 } else { high = middle - 1 }
+    }
+    if best == 0 { return out }
+    if tried != best { mark_extremes(keys, count, best, mut mark) }
+    for i in 0..count { if mark[i] { out.push(i) } }
+    out
+}
+
+fn nth_points(count: u64, most: u64) -> Vec<u64> {
+    let step = (count - 1 + most - 2) / (most - 1)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < count - 1 { out.push(i); i += step }
+    out.push(count - 1)
+    out
+}
+
+fn pick(all: Vec<f64>, keep: Vec<u64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in keep { out.push(all[i]) }
+    out
+}
+
+struct Harvest { reply: RunReply, matched: Set<str>, measured: Set<str>, axis: str = "", axis_end: f64 = 0.0 }
+
+/// Adds one plot to the answer.
+fn Harvest.plot(mut g: Harvest, p: Plan, data: Vec<u8>, plot: RawPlot, analysis: str, main: bool, plot_name: str) {
+    if plot.points == 0 { return }
+    let axis = match analysis { "AC" => "frequency", "SP" => "frequency", "NOISE" => "frequency", "FFT" => "frequency", "TRAN" => "time", "DC" => "sweep", _ => "" }
+    let names: Vec<str> = []
+    for v in plot.vars { names.push(live_name(v.name, v.kind)) }
+    if analysis == "DC" { for n in names { if ends_in_sweep(eeschema.erc.lower(n)) { axis = eeschema.erc.lower(n); break } } }
+    // ngspice lists the newest vector first; the sweep's axis goes before all.
+    let order: Vec<u64> = []
+    for i in 0..names.len() { if !axis.is_empty() && eeschema.erc.lower(names[i]) == axis { order.push(i) } }
+    for k in 0..names.len() { let i = names.len() - 1 - k; if axis.is_empty() || eeschema.erc.lower(names[i]) != axis { order.push(i) } }
+    let all = false
+    let asked: Vec<(str, Set<str>)> = []
+    for s in p.signals { if s.trim() == "*" { all = true } else { asked.push((s.clone(), p.names.wanted(s))) } }
+    let any = all || !asked.is_empty()
+    let sent: Vec<(u64, u64, bool)> = []
+    for i in order {
+        let name = eeschema.erc.lower(names[i])
+        if g.measured.contains(name) { continue }
+        let (kind, signal) = p.names.kind_of(names[i], analysis)
+        let is_axis = !axis.is_empty() && name == axis
+        let complex = plot.complex && !is_axis
+        if is_axis && main {
+            g.reply.points = plot.points
+            g.axis = name.clone()
+            let last = plot.from + (plot.points - 1) * plot.width() + i * (if plot.complex { 16 } else { 8 })
+            g.axis_end = double_at(data, last)
+        }
+        if plot.points == 1 && !is_axis {
+            g.reply.values.push(Value {
+                name: name.clone(), signal: signal.clone(), value: double_at(data, plot.from + i * (if plot.complex { 16 } else { 8 })), kind: kind.clone(),
+            })
+        }
+        let send = any && (all || is_axis)
+        let low = eeschema.erc.lower(signal)
+        for a in asked { if a.1.contains(name) || a.1.contains(low) { send = true; g.matched.insert(a.0.clone()) } }
+        if plot.points == 1 && !complex && !send { continue }
+        g.reply.vectors.push(Vector {
+            name, signal, kind, length: plot.points, complex, plot: if main { "" } else { plot_name.clone() },
+        })
+        if send { sent.push((g.reply.vectors.len() - 1, i, is_axis)) }
+    }
+    // Vectors of one plot keep the same points, so they still share the axis.
+    let keep: Vec<u64> = []
+    let thin = p.max_points >= 2 && plot.points > p.max_points && !sent.is_empty()
+    let columns: Vec<(Vec<f64>, Vec<f64>)> = []
+    for s in sent {
+        let none: Vec<f64> = []
+        columns.push((column(data, plot, s.1, false), if g.reply.vectors[s.0].complex { column(data, plot, s.1, true) } else { none }))
+    }
+    if thin {
+        let how = "TH_MIN_MAX"
+        if !p.every_nth {
+            let keys: Vec<Vec<f64>> = []
+            for i in 0..sent.len() {
+                if sent[i].2 && sent.len() > 1 { continue }
+                let k = columns[i].0.clone()
+                if !columns[i].1.is_empty() { for x in 0..k.len() { k[x] = k[x] * k[x] + columns[i].1[x] * columns[i].1[x] } }
+                keys.push(k)
+            }
+            keep = extreme_points(keys, plot.points, p.max_points)
+        }
+        if keep.is_empty() { how = "TH_EVERY_NTH"; keep = nth_points(plot.points, p.max_points) }
+        if g.reply.thinning != "TH_EVERY_NTH" { g.reply.thinning = how }
+    }
+    for i in 0..sent.len() {
+        let at = sent[i].0
+        g.reply.vectors[at].real = if thin { pick(columns[i].0, keep) } else { columns[i].0.clone() }
+        if !columns[i].1.is_empty() { g.reply.vectors[at].imag = if thin { pick(columns[i].1, keep) } else { columns[i].1.clone() } }
+    }
+}
+
+/// A measurement as ngspice takes it, and the name it gives its value.
+fn measure_words(asked: str, analysis: str) -> (str, str) {
+    let s = asked.trim().clone()
+    let w = words_of(s)
+    if w.is_empty() { return ("", "") }
+    let head = eeschema.erc.lower(w[0])
+    if head == ".meas" || head == "meas" || head == ".measure" || head == "measure" { s = s[w[0].len()..s.len()].trim().clone(); w = words_of(s) }
+    if w.is_empty() { return ("", "") }
+    let kinds: Vec<str> = ["tran", "ac", "dc", "sp", "noise", "op"]
+    if !kinds.contains(eeschema.erc.lower(w[0])) {
+        s = "${eeschema.erc.lower(analysis)} $s"
+        w = words_of(s)
+    }
+    (s, if w.len() > 1 { w[1].clone() } else { "" })
+}
+
+/// Gives a child commands and answers with all it said by the line `mark`, or by the time `patience` ms are over.
+fn talk(mut child: std.sys.IoChild, mut j: Job, lines: Vec<str>, log: str, mark: str, patience: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let text = ""
+    if !j.send(mut child, lines) { return text }
+    let give_up = std.sys.Clock.now() + patience * 1000000
+    let pause: u64 = 500000
+    loop {
+        let gone = (try std.sys.IoChild.try_wait(mut child)).ok() ?? .Some(std.sys.Exit.Unknown)
+        text = decode((try std.sys.Fs.read("${j.folder}/$log")).ok() ?? [])
+        if gone.is_some() || split_mark(text, mark).is_some() || std.sys.Clock.now() > give_up { break }
+        (try std.sys.IoChild.wait_within(mut child, pause)).ok()
+        if pause < 10000000 { pause += pause / 2 }
+    }
+    text
+}
+
+/// A results file cuts the names of code models' branches: `a1#branch_1_0` is `i(a1)` there. This
+/// puts them back. Which output of its model a branch is only ngspice knows, so it is asked for the
+/// names of a new operating point, in a process of its own because that may not end.
+fn Job.name_branches(mut j: Job, mut plots: Vec<RawPlot>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ask = false
+    let any = false
+    for p in plots { for v in p.vars {
+        if v.kind != "current" || !eeschema.erc.lower(v.name).starts_with("i(a") { continue }
+        any = true
+        // A POLY source is a model with one input and one output.
+        if !v.name.contains("$$poly$$") { ask = true }
+    } }
+    if !any { return }
+    let known: Map<str, Vec<str>> = Map.new()
+    if ask {
+        match move (try spawn(j.plan, j.folder, "log3")) {
+            .Ok(c) => {
+                let child = move c
+                let lines = opening(j.plan)
+                for l in ["set nosort", "op", "echo @@names", "display", "echo @@done"] { lines.push(l.clone()) }
+                let text = talk(mut child, mut j, lines, "log3", "@@done", 5000)
+                std.sys.IoChild.abort(move child)
+                if split_mark(text, "@@names") is .Some(s) {
+                    for l in s.1.split("\n") {
+                        let w = words_of(l)
+                        if w.is_empty() { continue }
+                        // A long name touches the colon after it.
+                        let name = if w[0].ends_with(":") { w[0][0..w[0].len() - 1].clone() } else { w[0].clone() }
+                        let own = cut_before(name, '#')
+                        if !name[own.len()..name.len()].starts_with("#branch_") { continue }
+                        let list = known.lookup(own) ?? []
+                        list.push(name)
+                        known.insert(own, list)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    for k in 0..plots.len() {
+        let used: Map<str, u64> = Map.new()
+        for i in 0..plots[k].vars.len() {
+            let v = plots[k].vars[i].clone()
+            if v.kind != "current" || !v.name.starts_with("i(a") || v.name.contains("#") || !v.name.ends_with(")") { continue }
+            let own = v.name[2..v.name.len() - 1].clone()
+            let n = used.lookup(own) ?? 0
+            used.insert(own.clone(), n + 1)
+            let list = known.lookup(own) ?? []
+            // `display` lists the newest first, the file the oldest.
+            let full = if n < list.len() { list[list.len() - 1 - n].clone() } else { "$own#branch_1_$n" }
+            plots[k].vars[i].name = "i($full)"
+        }
+    }
+}
+
+/// Runs the measurements and the commands on the result, in the ngspice that made it or, when that
+/// was stopped, in a new one. Answers with what each said.
+fn Runner.after(mut r: Runner, mut j: Job, data: Vec<u8>, plot: RawPlot, posts: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<Vec<str>> = []
+    std.sys.Fs.write("${j.folder}/live.raw", rewrite(data, plot)) ?? ()
+    let lines: Vec<str> = []
+    let held = r.child.take()
+    if j.stop != Stop.No || held.is_none() {
+        match move held { .Some(c) => std.sys.IoChild.abort(move c), .None => {} }
+        held = match move (try spawn(j.plan, j.folder, "log2")) { .Ok(c) => .Some(move c), .Err(_) => .None }
+        lines = opening(j.plan)
+    }
+    let log = if lines.is_empty() { "log" } else { "log2" }
+    lines.push("load live.raw")
+    lines.push("set numdgt=17")
+    let parts: u64 = 0
+    for m in j.plan.measures {
+        let (statement, name) = measure_words(m, analysis_name(j.plan.command))
+        for l in ["echo @@part$parts", "meas $statement", "echo @@value$parts", "print $name"] { lines.push(l.clone()) }
+        parts += 1
+    }
+    lines.push("echo @@part$parts")
+    for x in posts { lines.push(x.clone()) }
+    lines.push("echo @@post")
+    if !posts.is_empty() { lines.push("set filetype=binary"); lines.push("write post.raw") }
+    lines.push("echo @@done")
+    let text = match move held { .Some(c) => {
+            let child = move c
+            let said = talk(mut child, mut j, lines, log, "@@done", 30000)
+            std.sys.IoChild.abort(move child)
+            said
+        }, .None => "" }
+    for i in 0..parts {
+        let part: Vec<str> = []
+        let value: Vec<str> = []
+        if split_mark(text, "@@part$i") is .Some(a) {
+            if split_mark(a.1, "@@value$i") is .Some(b) {
+                part = clean_lines(b.0, j.sent)
+                let next = split_mark(b.1, "@@part${i + 1}")
+                value = clean_lines(if next is .Some(n) { n.0 } else { b.1 }, j.sent)
+            } else { part = clean_lines(a.1, j.sent) }
+        }
+        out.push(part)
+        out.push(value)
+    }
+    if split_mark(text, "@@part$parts") is .Some(a) {
+        out.push(clean_lines(if split_mark(a.1, "@@post") is .Some(b) { b.0 } else { a.1 }, j.sent))
+    }
+    out
+}
+
+/// The run's own lines, without what ngspice says of its files.
+fn told(text: str, sent: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in clean_lines(text, sent) {
+        if l.starts_with("binary raw file ") || l.starts_with("No. of Data Columns ") || l.starts_with("@@") { continue }
+        if l.contains("Reference value :") || l.starts_with("Interrupted once") { continue }
+        out.push(l.clone())
+    }
+    out
+}
+
+fn number_shown(v: f64) -> str { general_to(v, 6) }
+
+/// Reads what the run left and says how it went.
+fn Runner.finish(mut r: Runner) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(j) = r.job.take() else { return }
+    // A child that is gone, or that is to be stopped, has nothing more to add.
+    let alive = j.stop == Stop.No && split_mark(j.log, "@@ran").is_some()
+    if !alive { match move r.child.take() { .Some(c) => std.sys.IoChild.abort(move c), .None => {} } }
+    j.read_log()
+    let p = j.plan.clone()
+    let analysis = analysis_name(p.command)
+    let g = Harvest { reply: p.reply(r.id), matched: Set.new(), measured: Set.new() }
+
+    let opening_text = ""
+    let rest = j.log.clone()
+    if split_mark(rest, "@@open") is .Some(s) { opening_text = s.0; rest = s.1 }
+    let loading = rest.clone()
+    let running = ""
+    if split_mark(rest, "@@loaded") is .Some(s) { loading = s.0; running = s.1 }
+    if split_mark(running, "@@ran") is .Some(s) { running = s.0 }
+    if index_of(opening_text, "ngspice-") is .Some(at) {
+        let e = at + 8
+        while e < opening_text.len() && (is_alpha(opening_text.byte(e)) || is_digit(opening_text.byte(e)) || ".+-".contains(opening_text[e..e + 1].clone())) { e += 1 }
+        g.reply.ngspice_version = opening_text[at + 8..e].clone()
+    }
+    if g.reply.ngspice_version.is_empty() { g.reply.ngspice_version = "unknown" }
+    let find = Finder { out: p.notes.clone(), seen: Set.new(), failed: false, last: "" }
+    let log = told(loading, j.sent)
+    for l in log { find.line(p.names, l, true) }
+    for l in told(running, j.sent) { find.line(p.names, l, false); log.push(l.clone()) }
+    let failed = find.failed
+    // It never came to the line after the run.
+    let died = j.stop == Stop.No && split_mark(j.log, "@@ran").is_none()
+    if died && !failed {
+        find.out.push(problem("PK_OTHER", "PS_ERROR", "ngspice ended before the run was over"))
+        failed = true
+    }
+    g.reply.problems = find.out.clone()
+
+    let data = (try std.sys.Fs.read("${j.folder}/out.raw")).ok() ?? []
+    let plots = read_plots(data)
+    j.name_branches(mut plots)
+    for x in plots { g.reply.run_values += x.points * x.vars.len() }
+    if g.reply.run_values > p.max_values && j.stop == Stop.No { j.stop = .Points }
+    if j.stop == Stop.Points && !plots.is_empty() {
+        // The run is over at the first point that reaches the limit.
+        let k = plots.len() - 1
+        let wide = plots[k].vars.len()
+        let before = g.reply.run_values - plots[k].points * wide
+        let left = if p.max_values > before { p.max_values - before } else { 0 }
+        let most = (left + wide - 1) / wide
+        if plots[k].points > most { plots[k].points = most; g.reply.run_values = before + most * wide }
+    }
+    let main = plots.len()
+    if !plots.is_empty() { main = plots.len() - 1 }
+    let posts: Vec<str> = if failed { [] } else { p.posts.clone() }
+    let spoken: Vec<Vec<str>> = []
+    if main < plots.len() && (!p.measures.is_empty() || !posts.is_empty()) { spoken = r.after(mut j, data, plots[main], posts) }
+    for i in 0..p.measures.len() {
+        let (_, name) = measure_words(p.measures[i], analysis)
+        g.measured.insert(eeschema.erc.lower(name))
+        let said: Vec<str> = if 2 * i < spoken.len() { spoken[2 * i].clone() } else { [] }
+        for l in said { log.push(l.clone()) }
+        let found: Option<f64> = .None
+        if 2 * i + 1 < spoken.len() {
+            for l in spoken[2 * i + 1] {
+                let w = words_of(l)
+                if w.len() == 3 && w[1] == "=" && no_case(w[0], name) { found = (try std.num.parse_f64(w[2])).ok() }
+            }
+        }
+        if failed || (found ?? (0.0 / 0.0)) != (found ?? 0.0) || found.is_none() {
+            let why = if said.is_empty() { "no value" } else { std.text.join(said, "; ") }
+            g.reply.measures.push(Measure { name: name.clone(), failed: true, error: why.clone() })
+            g.reply.problems.push(problem("PK_MEASURE_FAILED", "PS_WARNING", "measure $name: $why"))
+        } else { g.reply.measures.push(Measure { name, value: found ?? 0.0 }) }
+    }
+    if !posts.is_empty() {
+        if 2 * p.measures.len() < spoken.len() { for l in spoken[2 * p.measures.len()] { log.push(l.clone()) } }
+        let more = (try std.sys.Fs.read("${j.folder}/post.raw")).ok() ?? []
+        let after = read_plots(more)
+        if !after.is_empty() { g.plot(p, more, after[after.len() - 1], "FFT", true, "") }
+        g.reply.analysis = "FFT"
+    } else if analysis == "NOISE" && plots.len() >= 2 {
+        g.plot(p, data, plots[main], analysis, false, "noise2")
+        g.plot(p, data, plots[main - 1], analysis, true, "")
+    } else if main < plots.len() { g.plot(p, data, plots[main], analysis, true, "") }
+
+    for s in p.signals {
+        if s.trim() == "*" || g.matched.contains(s) || failed { continue }
+        g.reply.problems.push(problem("PK_OTHER", "PS_WARNING", "no vector for signal '$s' in this run"))
+    }
+    if g.reply.points == 0 && !g.reply.values.is_empty() { g.reply.points = 1 }
+    if g.reply.vectors.is_empty() && g.reply.values.is_empty() { failed = true }
+    judge(mut g, p, j.stop, failed)
+
+    if p.include_netlist || g.reply.status == "SIM_NETLIST_ERROR" || g.reply.status == "SIM_MODEL_ERROR" { g.reply.netlist = p.deck.clone() }
+    let first = if log.len() > 200 { log.len() - 200 } else { 0 }
+    for i in first..log.len() { g.reply.log.push("${log[i]}\n") }
+    g.reply.timings.load_ms = ms_between(p.written, if j.loaded == 0 { j.ended } else { j.loaded })
+    g.reply.timings.run_ms = if j.loaded == 0 { 0.0 } else { ms_between(j.loaded, j.ended) }
+    match move r.child.take() { .Some(c) => std.sys.IoChild.abort(move c), .None => {} }
+    std.sys.Fs.remove_tree(j.folder) ?? ()
+    g.reply.timings.total_ms = since(p)
+    r.last = .Some(g.reply.clone())
+}
+
+/// The status a run ends with, from its problems.
+fn judge(mut g: Harvest, p: Plan, stop: Stop, failed: bool) {
+    let singular = false
+    let convergence = false
+    let model = false
+    let netlist = false
+    let saw_singular = false
+    for x in g.reply.problems {
+        if x.kind == "PK_SINGULAR_MATRIX" { saw_singular = true }
+        if x.severity != "PS_ERROR" { continue }
+        match x.kind {
+            "PK_SINGULAR_MATRIX" => { singular = true }
+            "PK_NO_CONVERGENCE" => { convergence = true }
+            "PK_MISSING_MODEL" | "PK_CODE_MODELS" | "PK_LIBRARY_NOT_FOUND" | "PK_MODEL_NOT_IN_LIBRARY" | "PK_PIN_MISMATCH" => { model = true }
+            "PK_NETLIST" | "PK_BAD_PARAMS" => { netlist = true }
+            _ => {}
+        }
+    }
+    // A node without a path to ground that made the matrix singular is an error even when ngspice
+    // found an answer: that answer is set by its own small conductances, not by the circuit.
+    let floating = false
+    for t in p.topology {
+        let x = t.clone()
+        if saw_singular || (failed && convergence) { x.severity = "PS_ERROR"; floating = true }
+        g.reply.problems.push(x)
+    }
+    if stop == Stop.Timeout {
+        g.reply.status = "SIM_TIMEOUT"
+        g.reply.problems.push(problem("PK_TIMEOUT", "PS_ERROR", "the run was stopped after ${p.timeout_ms} ms"))
+    } else if stop == Stop.Points {
+        let at = if g.axis.is_empty() { "" } else { ", ${g.axis} = ${number_shown(g.axis_end)}" }
+        g.reply.status = "SIM_POINT_LIMIT"
+        g.reply.problems.push(problem("PK_POINT_LIMIT", "PS_ERROR",
+            "the run was stopped at ${g.reply.points} points$at: ngspice had produced ${g.reply.run_values} values (points x saved vectors) and max_run_points is ${p.max_values}.  The vectors hold the run up to there.  Ask for fewer signals (only they are then saved), a shorter or coarser analysis, or a larger max_run_points"))
+    } else if stop == Stop.Abort {
+        g.reply.status = "SIM_ABORTED"
+        g.reply.problems.push(problem("PK_ABORTED", "PS_ERROR", "the run was stopped"))
+    } else if !failed && floating { g.reply.status = "SIM_FLOATING_NODE" }
+    else if !failed {
+        g.reply.status = "SIM_OK"
+        // It ran: what ngspice got past is a note.
+        for i in 0..g.reply.problems.len() { if g.reply.problems[i].kind != "PK_MEASURE_FAILED" { g.reply.problems[i].severity = "PS_WARNING" } }
+    }
+    else if model { g.reply.status = "SIM_MODEL_ERROR" }
+    else if netlist { g.reply.status = "SIM_NETLIST_ERROR" }
+    else if floating { g.reply.status = "SIM_FLOATING_NODE" }
+    else if singular { g.reply.status = "SIM_SINGULAR_MATRIX" }
+    else if convergence { g.reply.status = "SIM_NO_CONVERGENCE" }
+    else { g.reply.status = "SIM_ERROR" }
+}
+
+test "points that keep the peaks" {
+    let k: Vec<f64> = []
+    for i in 0u64..100 { k.push(if i == 37 { 9.0 } else if i == 62 { -9.0 } else { 0.0 }) }
+    let keep = extreme_points([k], 100, 10)
+    assert keep.len() <= 10 && keep.contains(37) && keep.contains(62) && keep[0] == 0 && keep[keep.len() - 1] == 99
+    assert nth_points(10, 4) == [0, 3, 6, 9]
+}
+
+test "marks and measures" {
+    let s = split_mark("ngspice 3 -> echo @@a\n@@a\nrest", "@@a") ?? ("", "")
+    assert s.1 == "\nrest"
+    let m = measure_words(".meas f3 WHEN vdb(/out)=-3", "AC")
+    assert m.0 == "ac f3 WHEN vdb(/out)=-3" && m.1 == "f3"
+    assert is_sparam("s_1_2") && !is_sparam("s_1_") && !is_sparam("x_1_2")
+}

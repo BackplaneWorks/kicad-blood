@@ -1,0 +1,466 @@
+namespace eeschema.sim
+
+// How each symbol of a schematic simulates, and what stands in the way: the answers of KiCad's
+// GetSimulationModels and GetSimulationNetlist, under the names of its sim.proto.
+
+@derive(std.Json) pub struct FieldText { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct ParamText {
+    pub name: str, pub value: str, pub unit: str = "", pub default_value: str = "", pub description: str = "",
+    pub is_instance: bool = false, pub is_principal: bool = false,
+}
+
+@derive(std.Json)
+pub struct PinNode { pub pin_number: str = "", pub pin_name: str = "", pub model_node: str = "", pub net: str = "" }
+
+@derive(std.Json)
+pub struct SymbolModel {
+    pub reference: str, pub value: str = "", pub lib_id: str = "", pub sheet_path: str = "", pub id: str = "",
+    pub exclude_from_sim: bool = false, pub dnp: bool = false, pub fields: Vec<FieldText> = [],
+    pub source: str = "MS_UNKNOWN", pub device: str = "", pub type: str = "", pub spice_primitive: str = "",
+    pub model_name: str = "", pub library: str = "", pub library_path: str = "", pub pins: Vec<PinNode> = [],
+    pub params: Vec<ParamText> = [], pub netlist_line: str = "", pub error_kind: str = "ME_NONE", pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct Problem {
+    pub kind: str, pub severity: str, pub reference: str = "", pub node: str = "", pub net: str = "", pub message: str = "",
+}
+
+fn problem(kind: str, severity: str, message: str) -> Problem {
+    Problem { kind: kind.clone(), severity: severity.clone(), message: message.clone() }
+}
+
+/// KiCad's message in one line.
+fn one_line(s: str) -> str { s.trim().replace("\r", "").replace("\n", "; ") }
+
+/// One part: its first unit and every unit, as places in the model's symbols.
+struct Part { reference: str, own: u64, units: Vec<u64> }
+
+fn Circuit.parts(c: Circuit) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at: Map<str, u64> = Map.new()
+    for s in 0..c.model.sheets.len() {
+        let here: Vec<u64> = []
+        for i in 0..c.model.symbols.len() { if c.model.symbols[i].sheet == s { here.push(i) } }
+        here.sort_by { a, b =>
+            let x = c.model.symbols[a]
+            let y = c.model.symbols[b]
+            if x.unit != y.unit { x.unit.cmp(y.unit) } else { std.text.cmp(x.id, y.id) }
+        }
+        for i in here {
+            let y = c.model.symbols[i]
+            if y.power || y.reference.starts_with("#") { continue }
+            if at.lookup(y.reference) is .Some(k) { out[k].units.push(i); continue }
+            at.insert(y.reference.clone(), out.len())
+            out.push(Part { reference: y.reference.clone(), own: i, units: [i] })
+        }
+    }
+    out.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a.reference), eeschema.erc.upper(b.reference)) }
+    out
+}
+
+fn sorted_pins(y: eeschema.erc.SymbolInfo) -> Vec<str> {
+    let out = y.all_pins.clone()
+    out.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a), eeschema.erc.upper(b)) }
+    out
+}
+
+/// Text variables stay in a library path, for the file search to fill in.
+fn stored(y: eeschema.erc.SymbolInfo, name: str) -> str {
+    for f in y.fields { if f.name == name { return f.text.clone() } }
+    ""
+}
+
+/// Why a part has no usable model.
+fn Circuit.error_kind(c: Circuit, mut shelf: Shelf, y: eeschema.erc.SymbolInfo, message: str, no_model: bool) -> str needs { std.sys.Fs } {
+    let library = shown(y, "Sim.Library") ?? ""
+    let name = shown(y, "Sim.Name") ?? ""
+    if !library.is_empty() {
+        let file = shelf.resolve(library)
+        if !is_file(file) { return "ME_LIBRARY_NOT_FOUND" }
+        let at = (try shelf.library(file)).ok()
+        let .Some(k) = at else { return "ME_LIBRARY_NOT_FOUND" }
+        if !name.is_empty() && !shelf.libraries[k].ibis && shelf.libraries[k].find(name) == NO { return "ME_MODEL_NOT_IN_LIBRARY" }
+    }
+    for w in words_of(shown(y, "Sim.Pins") ?? "") {
+        let e: u64 = 0
+        while e < w.len() && w.byte(e) != '=' { e += 1 }
+        let number = w[0..e].clone()
+        if e == w.len() || !y.all_pins.contains(number) { return "ME_PIN_MISMATCH" }
+    }
+    if no_model { return "ME_NO_MODEL" }
+    let low = eeschema.erc.lower(message)
+    if low.contains("pin") { return "ME_PIN_MISMATCH" }
+    if low.contains("param") || low.contains("value") { return "ME_BAD_PARAMS" }
+    "ME_OTHER"
+}
+
+/// A model's own value or else that of the model it is based on.
+fn Shelf.value_of(s: Shelf, m: Model, i: u64) -> str {
+    if !m.values[i].is_empty() || m.base == NO || i >= s.models[m.base].values.len() { return m.values[i].clone() }
+    s.value_of(s.models[m.base], i)
+}
+
+fn Shelf.params_of(s: Shelf, m: Model) -> Vec<ParamText> {
+    let out: Vec<ParamText> = []
+    let main: Option<u64> = if m.kind == Kind.Ideal || m.kind == Kind.Pot || (m.kind == Kind.Source && has_primary(s, m)) { s.main_param(m) } else { .None }
+    for i in 0..m.values.len() {
+        let p = s.tables[m.table][i]
+        out.push(ParamText {
+            name: p.name.clone(), value: s.value_of(m, i), unit: p.unit.clone(), default_value: p.start.clone(), description: p.text.clone(),
+            is_instance: p.own, is_principal: if main is .Some(k) { k == i } else { i == 0 && p.category == 0 },
+        })
+    }
+    out
+}
+
+/// Describes one part. `shelf` holds models apart from the deck's; `in_deck` takes the deck's own model, nets and line.
+fn Circuit.describe(c: Circuit, mut shelf: Shelf, part: Part, in_deck: bool, with_params: bool) -> SymbolModel needs { std.sys.Fs } {
+    let y = c.model.symbols[part.own].clone()
+    let out = SymbolModel {
+        reference: part.reference.clone(), value: shown(y, "Value") ?? y.value.clone(), lib_id: y.lib_id.clone(),
+        sheet_path: c.model.sheets[y.sheet].human_path.clone(), id: y.id.clone(), exclude_from_sim: y.no_sim,
+        library: stored(y, "Sim.Library"),
+    }
+    for i in part.units { if c.model.symbols[i].dnp { out.dnp = true } }
+    for f in y.fields {
+        if f.name.starts_with("Sim.") || f.name.starts_with("Spice_") { out.fields.push(FieldText { name: f.name.clone(), value: f.text.clone() }) }
+    }
+    let library = shown(y, "Sim.Library") ?? ""
+    let quiet = shelf.notes.len()
+    if !library.is_empty() {
+        let file = shelf.resolve(library)
+        if is_file(file) { out.library_path = file }
+        shelf.notes.truncate(quiet)
+    }
+
+    let item: Option<Item> = .None
+    if in_deck { for it in c.items { if item.is_none() && it.reference == part.reference { item = .Some(it.clone()) } } }
+    let model: Option<Model> = .None
+    let name = ""
+    let failure = ""
+    if item is .Some(it) {
+        model = .Some(c.shelf.models[it.model].clone())
+        name = it.model_name.clone()
+    } else {
+        let fields: Vec<(str, str)> = []
+        for f in y.fields {
+            // Messages name the library as it is stored.
+            if f.name == "Sim.Library" { fields.push((f.name.clone(), f.text.clone())) }
+            else if f.name == "Value" || f.name.starts_with("Sim.") { fields.push((f.name.clone(), f.shown.clone())) }
+        }
+        let own: Vec<str> = []
+        for p in c.pins_of(y.id, y.sheet) { own.push(p.number.clone()) }
+        own.sort()
+        let made = try shelf.create(prefix_text(y.reference), fields, own, sorted_pins(y))
+        match made {
+            .Ok(m) => { name = m.0.clone(); model = .Some(shelf.models[m.1].clone()) }
+            .Err(e) => { failure = trouble_text(e) }
+        }
+        let bad = false
+        let text: Vec<str> = []
+        for i in quiet..shelf.notes.len() {
+            bad = bad || shelf.notes[i].error
+            text.push(shelf.notes[i].text.clone())
+        }
+        shelf.notes.truncate(quiet)
+        if failure.is_empty() && bad { failure = std.text.join(text, "\n") }
+    }
+    let types_at = if model is .Some(m) { m.ty } else { 0 }
+    let kind = c.shelf.types[types_at].clone()
+    let raw = if model is .Some(m) { m.kind == Kind.Raw } else { false }
+    let repeat = if model is .Some(m) { m.kind == Kind.Repeat } else { false }
+    let no_model = model.is_none() || (types_at == 0 && !raw && !repeat)
+    let device = stored(y, "Sim.Device")
+    out.source = if !out.library.is_empty() { "MS_LIBRARY" }
+        else if no_case(device, "SPICE") { "MS_RAW" }
+        else if !device.is_empty() { "MS_BUILTIN" }
+        else if !stored(y, "Spice_Primitive").is_empty() || !stored(y, "Spice_Model").is_empty() { "MS_RAW" }
+        else if !no_model { "MS_INFERRED" } else { "MS_NONE" }
+
+    let names: Map<str, str> = Map.new()
+    for i in part.units {
+        let u = c.model.symbols[i]
+        for f in c.pins_at.lookup("${u.sheet} ${u.id}") ?? [] {
+            if c.model.facts[f].pin is .Some(p) { if names.lookup(p.number).is_none() { names.insert(p.number.clone(), p.name.clone()) } }
+        }
+    }
+    let nets: Map<str, str> = Map.new()
+    if item is .Some(it) { for i in 0..it.numbers.len() { if i < it.nets.len() { nets.insert(it.numbers[i].clone(), it.nets[i].clone()) } } }
+    let mapped: Set<str> = Set.new()
+    if model is .Some(m) {
+        if !no_model {
+            out.device = kind.device.clone()
+            out.type = kind.subtype.clone()
+            out.spice_primitive = kind.item.clone()
+            if item is .Some(it) {
+                let full = c.shelf.item_name(it)
+                out.spice_primitive = if full.is_empty() { "" } else { full[0..1].clone() }
+                out.netlist_line = c.shelf.item_line(it)
+                if !it.base_name.is_empty() || m.base != NO { out.model_name = it.model_name.clone() }
+            }
+            if out.model_name.is_empty() && out.source == "MS_LIBRARY" { out.model_name = if name.is_empty() { shown(y, "Sim.Name") ?? "" } else { name } }
+            for p in m.pins {
+                if p.number.is_empty() { continue }
+                mapped.insert(p.number.clone())
+                out.pins.push(PinNode {
+                    pin_number: p.number.clone(), pin_name: names.lookup(p.number) ?? "", model_node: p.name.clone(), net: nets.lookup(p.number) ?? "",
+                })
+                if failure.is_empty() && !y.all_pins.contains(p.number) {
+                    failure = "Sim.Pins connects model node '${p.name}' to pin '${p.number}', which the symbol does not have"
+                }
+            }
+            if with_params { out.params = if in_deck && item.is_some() { c.shelf.params_of(m) } else { shelf.params_of(m) } }
+        }
+    }
+    for n in sorted_pins(y) {
+        if mapped.insert(n.clone()) { out.pins.push(PinNode { pin_number: n.clone(), pin_name: names.lookup(n) ?? "", net: nets.lookup(n) ?? "" }) }
+    }
+    if out.exclude_from_sim { return out }
+    if no_model && failure.is_empty() { failure = "${part.reference} (${out.lib_id}) has no simulation model" }
+    if !failure.is_empty() {
+        out.error = one_line(failure)
+        out.error_kind = c.error_kind(mut shelf, y, failure, no_model)
+        shelf.notes.truncate(quiet)
+        if out.error_kind == "ME_NO_MODEL" { out.source = "MS_NONE" }
+    }
+    out
+}
+
+fn Circuit.spare_shelf(c: Circuit) -> Shelf {
+    let s = Shelf.new(c.shelf.folder, c.shelf.vars)
+    s.spice_dir = c.shelf.spice_dir.clone()
+    s
+}
+
+/// Every symbol that has no usable model, before anything is written for ngspice.
+fn Circuit.model_problems(c: Circuit) -> Vec<Problem> needs { std.sys.Fs } {
+    let out: Vec<Problem> = []
+    let shelf = c.spare_shelf()
+    for p in c.parts() {
+        let m = c.describe(mut shelf, p, false, false)
+        if m.error_kind == "ME_NONE" { continue }
+        let kind = match m.error_kind {
+            "ME_NO_MODEL" => "PK_MISSING_MODEL", "ME_LIBRARY_NOT_FOUND" => "PK_LIBRARY_NOT_FOUND", "ME_MODEL_NOT_IN_LIBRARY" => "PK_MODEL_NOT_IN_LIBRARY",
+            "ME_PIN_MISMATCH" => "PK_PIN_MISMATCH", "ME_BAD_PARAMS" => "PK_BAD_PARAMS", _ => "PK_NETLIST",
+        }
+        let one = problem(kind, "PS_ERROR", m.error)
+        one.reference = m.reference.clone()
+        out.push(one)
+    }
+    out
+}
+
+/// What the netlist's writer said, as problems.
+fn Circuit.note_problems(c: Circuit) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for n in c.shelf.notes {
+        let t = one_line(n.text)
+        if !t.is_empty() { out.push(problem("PK_NETLIST", if n.error { "PS_ERROR" } else { "PS_WARNING" }, t)) }
+    }
+    out
+}
+
+// ---- Nodes without a path to ground ----
+
+struct Wires { at: Map<str, u64>, up: Vec<u64>, names: Vec<str>, users: Vec<str> }
+
+fn Wires.place(mut w: Wires, name: str) -> u64 {
+    if w.at.lookup(name) is .Some(i) { return i }
+    let i = w.up.len()
+    w.at.insert(name.clone(), i)
+    w.up.push(i)
+    w.names.push(name.clone())
+    w.users.push("")
+    i
+}
+
+fn Wires.root(w: Wires, from: u64) -> u64 {
+    let i = from
+    while w.up[i] != i { i = w.up[i] }
+    i
+}
+
+fn Wires.join(mut w: Wires, a: u64, b: u64) {
+    let x = w.root(a)
+    let y = w.root(b)
+    if x != y { w.up[x] = y }
+}
+
+fn is_ground(node: str) -> bool { node == "0" || eeschema.erc.lower(node) == "gnd" }
+fn node_key(node: str) -> str { if is_ground(node) { "0" } else { eeschema.erc.lower(node) } }
+
+/// Nodes with no direct-current path to ground, or that there is no ground at all.
+fn Circuit.topology(c: Circuit) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let w = Wires { at: Map.new(), up: [], names: [], users: [] }
+    let any = false
+    for it in c.items {
+        let m = c.shelf.models[it.model]
+        if !m.enabled { continue }
+        any = true
+        let device = c.shelf.types[m.ty].device.clone()
+        let open = device == "C" || device == "I"
+        let mos = device == "NMOS" || device == "PMOS"
+        let pins: Vec<Pin> = []
+        for p in m.pins { if !p.number.is_empty() { pins.push(p.clone()) } }
+        if m.pins.is_empty() { for n in it.numbers { pins.push(Pin { name: "", number: n.clone() }) } }
+        let first = NO
+        for p in pins {
+            let at = NO
+            for i in 0..it.numbers.len() { if at == NO && it.numbers[i] == p.number { at = i } }
+            if at == NO || at >= it.nets.len() { continue }
+            let n = w.place(node_key(it.nets[at]))
+            if w.users[n].len() < 120 { w.users[n].push("${if w.users[n].is_empty() { "" } else { ", " }}${it.reference} pin ${p.number}") }
+            if open || (mos && eeschema.erc.lower(p.name) == "g") { continue }
+            if first == NO { first = n } else { w.join(first, n) }
+        }
+    }
+    for b in c.options.breaks {
+        if b.applied {
+            let x = w.place(node_key(b.node))
+            let y = w.place(node_key(b.new_node))
+            w.join(x, y)
+        }
+    }
+    if !any { return out }
+    let .Some(zero) = w.at.lookup("0") else {
+        let p = problem("PK_NO_GROUND", "PS_ERROR",
+            "the circuit has no ground: no net is node 0 (place a GND power symbol; ngspice needs a reference node)")
+        p.node = "0"
+        return [p]
+    }
+    let ground = w.root(zero)
+    let order: Vec<u64> = []
+    for i in 0..w.names.len() { if !w.users[i].is_empty() && w.root(i) != ground { order.push(i) } }
+    order.sort_by { a, b => std.text.cmp(w.names[a], w.names[b]) }
+    let nets = c.nets_by_node()
+    for i in order {
+        if out.len() == 20 { break }
+        let p = problem("PK_FLOATING_NODE", "PS_WARNING", "node ${w.names[i]} has no DC path to ground (connected to: ${w.users[i]})")
+        p.node = w.names[i].clone()
+        p.net = nets.lookup(w.names[i]) ?? ""
+        out.push(p)
+    }
+    out
+}
+
+fn Circuit.net_list(c: Circuit) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in c.net_nodes.keys() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+/// KiCad's net name of each lower-case node.
+fn Circuit.nets_by_node(c: Circuit) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for n in c.net_list() {
+        let node = eeschema.erc.lower(c.net_nodes.lookup(n) ?? "")
+        if out.lookup(node).is_none() { out.insert(node, n.clone()) }
+    }
+    out
+}
+
+// ---- Answers ----
+
+@derive(std.Json)
+pub struct ModelsReply {
+    pub models: Vec<SymbolModel> = [], pub symbols: u64 = 0, pub excluded: u64 = 0, pub problems: u64 = 0, pub not_found: Vec<str> = [],
+}
+
+fn Circuit.models(c: Circuit, references: Vec<str>, include_params: bool, only_problems: bool) -> ModelsReply needs { std.sys.Fs } {
+    let out = ModelsReply {}
+    let shelf = c.spare_shelf()
+    let parts = c.parts()
+    out.symbols = parts.len()
+    let seen: Set<str> = Set.new()
+    for p in parts {
+        let m = c.describe(mut shelf, p, true, include_params)
+        if m.exclude_from_sim || m.dnp { out.excluded += 1 }
+        if m.error_kind != "ME_NONE" { out.problems += 1 }
+        seen.insert(p.reference.clone())
+        if !references.is_empty() && !references.contains(p.reference) { continue }
+        if only_problems && m.error_kind == "ME_NONE" { continue }
+        out.models.push(m)
+    }
+    let missing: Vec<str> = []
+    for r in references { if seen.insert(r.clone()) { missing.push(r.clone()) } }
+    missing.sort()
+    out.not_found = missing
+    out
+}
+
+@derive(std.Json) pub struct NetNode { pub net: str, pub node: str }
+@derive(std.Json)
+pub struct PinCurrent { pub reference: str, pub pin_number: str = "", pub pin_name: str = "", pub vector: str, pub signal: str }
+@derive(std.Json) pub struct ItemNode { pub pin_number: str, pub model_node: str, pub node: str, pub token: i64 = -1 }
+@derive(std.Json)
+pub struct ItemLine { pub reference: str, pub item: str, pub line: str, pub line_number: u64 = 0, pub nodes: Vec<ItemNode> = [] }
+@derive(std.Json)
+pub struct BrokenPin { pub reference: str, pub pin: str, pub net_node: str, pub pin_node: str, pub insert: str }
+
+@derive(std.Json)
+pub struct NetlistReply {
+    pub netlist: str = "", pub nodes: Vec<NetNode> = [], pub pin_currents: Vec<PinCurrent> = [], pub problems: Vec<Problem> = [],
+    pub command: str = "", pub directives: Vec<str> = [], pub items: u64 = 0, pub lines: Vec<ItemLine> = [], pub broken: Vec<BrokenPin> = [],
+}
+
+/// Puts each node at the first token that is it, from left to right.
+fn place_nodes(mut nodes: Vec<ItemNode>, tokens: Vec<str>) {
+    let from: u64 = 1
+    for i in 0..nodes.len() {
+        for k in from..tokens.len() {
+            if tokens[k] == nodes[i].node { nodes[i].token = k.to_i64(); from = k + 1; break }
+        }
+    }
+}
+
+fn Circuit.answer(c: Circuit, netlist: str) -> NetlistReply needs { std.sys.Fs } {
+    let out = NetlistReply { netlist: netlist.clone(), command: c.command.clone(), directives: c.directives.clone() }
+    out.problems = c.model_problems()
+    if out.problems.is_empty() { out.problems = c.note_problems() }
+    for p in c.topology() { out.problems.push(p.clone()) }
+    for n in c.net_list() { out.nodes.push(NetNode { net: n.clone(), node: eeschema.erc.lower(c.net_nodes.lookup(n) ?? "") }) }
+    let starts: Map<str, u64> = Map.new()
+    let number: u64 = 0
+    let lines = netlist.split("\n")
+    for l in lines {
+        number += 1
+        let w = words_of(l)
+        if !w.is_empty() { if starts.lookup(w[0]).is_none() { starts.insert(w[0].clone(), number) } }
+    }
+    for it in c.items {
+        let m = c.shelf.models[it.model]
+        if !m.enabled { continue }
+        out.items += 1
+        let currents = c.shelf.current_names(it)
+        for i in 0..currents.len() {
+            let p = PinCurrent { reference: it.reference.clone(), vector: eeschema.erc.lower(currents[i]), signal: currents[i].clone() }
+            if i < m.pins.len() { p.pin_number = m.pins[i].number.clone(); p.pin_name = m.pins[i].name.clone() }
+            out.pin_currents.push(p)
+        }
+        let name = c.shelf.item_name(it)
+        let text = c.shelf.item_line(it)
+        let one = ItemLine { reference: it.reference.clone(), item: name.clone(), line: text.clone(), line_number: starts.lookup(name) ?? 0 }
+        if m.pins.is_empty() {
+            for i in 0..it.numbers.len() {
+                if i < it.nets.len() { one.nodes.push(ItemNode { pin_number: it.numbers[i].clone(), model_node: "${i + 1}", node: it.nets[i].clone() }) }
+            }
+        }
+        for p in m.pins {
+            if p.number.is_empty() { continue }
+            for i in 0..it.numbers.len() {
+                if it.numbers[i] != p.number { continue }
+                if i < it.nets.len() { one.nodes.push(ItemNode { pin_number: p.number.clone(), model_node: p.name.clone(), node: it.nets[i].clone() }) }
+                break
+            }
+        }
+        let first = text.split("\n")
+        if !first.is_empty() { place_nodes(mut one.nodes, words_of(first[0])) }
+        out.lines.push(one)
+    }
+    out
+}

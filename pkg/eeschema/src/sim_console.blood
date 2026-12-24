@@ -1,0 +1,195 @@
+namespace eeschema.sim
+
+// What ngspice's console says went wrong, as problems with the symbols and nets they are about.
+
+struct Names {
+    /// Lower-case SPICE name, and lower-case reference, to the reference.
+    items: Map<str, str>
+    /// Lower-case node to KiCad's net.
+    nets: Map<str, str>
+    /// The nodes, sorted.
+    nodes: Vec<str>
+}
+
+fn Circuit.name_tables(c: Circuit) -> Names {
+    let out = Names { items: Map.new(), nets: c.nets_by_node(), nodes: [] }
+    for it in c.items {
+        if !c.shelf.models[it.model].enabled { continue }
+        out.items.insert(eeschema.erc.lower(c.shelf.item_name(it)), it.reference.clone())
+        let low = eeschema.erc.lower(it.reference)
+        if out.items.lookup(low).is_none() { out.items.insert(low, it.reference.clone()) }
+    }
+    for n in out.nets.keys() { out.nodes.push(n.clone()) }
+    out.nodes.sort()
+    out
+}
+
+fn index_of(s: str, part: str) -> Option<u64> { (try std.text.find_from(s, part, 0)).ok() }
+
+fn cut_before(s: str, c: u8) -> str {
+    let e: u64 = 0
+    while e < s.len() && s.byte(e) != c { e += 1 }
+    s[0..e].clone()
+}
+
+/// The symbol a SPICE name belongs to. `x1.q3` is a device inside the subcircuit `x1`.
+fn Names.reference(n: Names, item: str) -> str {
+    let low = eeschema.erc.lower(item)
+    let head = cut_before(low, '.')
+    if head.len() < low.len() {
+        if n.items.lookup(low[head.len() + 1..low.len()].clone()) is .Some(r) { return r }
+        if n.items.lookup(head) is .Some(r) { return r }
+    }
+    n.items.lookup(low) ?? ""
+}
+
+/// The word after `mark` in `text`, where `low` is the text in lower case.
+fn word_after(text: str, low: str, mark: str) -> Option<(str, u64)> {
+    let .Some(at) = index_of(low, mark) else { return .None }
+    let i = at + mark.len()
+    if i >= text.len() || !is_space(text.byte(i)) { return .None }
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    let e = i
+    while e < text.len() && !is_space(text.byte(e)) { e += 1 }
+    if e == i { return .None }
+    .Some((text[i..e].clone(), e))
+}
+
+struct Finder { out: Vec<Problem>, seen: Set<str>, failed: bool, last: str }
+
+fn Finder.add(mut f: Finder, n: Names, kind: str, severity: str, reference: str, raw_node: str, text: str) {
+    let node = eeschema.erc.lower(raw_node)
+    let who = reference.clone()
+    // `.probe alli` splits a node for each device pin: `probe_int_NODE_DEVICE`.
+    if node.starts_with("probe_int_") {
+        let rest = node[10..node.len()].clone()
+        for known in n.nodes {
+            if rest.len() <= known.len() + 1 || !rest.starts_with(known) || rest.byte(known.len()) != '_' { continue }
+            let device = rest[known.len() + 1..rest.len()].clone()
+            while !device.is_empty() {
+                let r = n.reference(device)
+                if !r.is_empty() { if who.is_empty() { who = r }; break }
+                let cut = device.len()
+                while cut > 0 && device.byte(cut - 1) != '_' { cut -= 1 }
+                device = if cut == 0 { "" } else { device[0..cut - 1].clone() }
+            }
+            node = known.clone()
+            break
+        }
+    }
+    if !f.seen.insert("$kind|$who|$node") || f.out.len() >= 60 { return }
+    let p = problem(kind, severity, text)
+    p.reference = who
+    p.net = n.nets.lookup(node) ?? ""
+    p.node = node
+    f.out.push(p)
+}
+
+fn has_any(line: str, marks: Vec<str>) -> bool {
+    for m in marks { if line.contains(m) { return true } }
+    false
+}
+
+/// `loading` lines came before the run started.
+fn Finder.line(mut f: Finder, n: Names, raw: str, loading: bool) {
+    let text = raw.trim().clone()
+    let line = eeschema.erc.lower(text)
+    if line.is_empty() { return }
+    let first = words_of(line)
+    // An echoed line of the deck names the part the next message is about.
+    if !first.is_empty() { let r = n.reference(first[0]); if !r.is_empty() { f.last = r } }
+    let error = line.starts_with("error") || line.contains(" error:") || line.starts_with("fatal")
+    let last = f.last.clone()
+    if line.contains("singular matrix") {
+        let found = word_after(text, line, "check node")
+        if found.is_none() { found = word_after(text, line, "check nodes") }
+        let node = ""
+        let who = ""
+        if found is .Some(w) {
+            let device = cut_before(w.0, '#')
+            if device.len() < w.0.len() { who = n.reference(device) } else { node = w.0.clone() }
+        }
+        f.add(n, "PK_SINGULAR_MATRIX", "PS_ERROR", who, node, text)
+        if found is .Some(w) {
+            let rest = text[w.1..text.len()].clone()
+            if word_after(rest, eeschema.erc.lower(rest), " and") is .Some(o) {
+                let device = cut_before(o.0, '#')
+                if device.len() < o.0.len() { f.add(n, "PK_SINGULAR_MATRIX", "PS_ERROR", n.reference(device), "", text) }
+                else { f.add(n, "PK_SINGULAR_MATRIX", "PS_ERROR", "", o.0, text) }
+            }
+        }
+    } else if has_any(line, ["timestep too small", "iteration limit reached", "no convergence", "convergence problems",
+        "could not be simulated successfully", "without convergence", "transient op failed", "trouble with"]) {
+        let node = ""
+        let who = ""
+        if word_after(text, line, "trouble with node") is .Some(w) { node = cut_before(w.0.replace("\"", ""), ',') }
+        else if word_after(text, line, "trouble with") is .Some(w) {
+            if eeschema.erc.lower(w.0).ends_with("-instance") {
+                let after = words_of(text[w.1..text.len()].clone())
+                if !after.is_empty() { who = n.reference(after[0]) }
+            }
+        }
+        f.add(n, "PK_NO_CONVERGENCE", "PS_ERROR", who, node, text)
+    } else if line.contains("mif-error") || (line.contains("code model") && error) {
+        f.add(n, "PK_CODE_MODELS", "PS_ERROR", last, "", text)
+        f.failed = true
+    } else if line.contains("unknown subckt") {
+        let who = last
+        if word_after(text, line, "unknown subckt:") is .Some(w) { let r = n.reference(w.0); if !r.is_empty() { who = r } }
+        f.add(n, "PK_MISSING_MODEL", "PS_ERROR", who, "", text)
+        f.failed = true
+    } else if has_any(line, ["unable to find definition of model", "could not find a valid modelname", "can't find model", "cannot find model",
+        "unknown model type", "no such model", "model issue on line"]) {
+        f.add(n, "PK_MISSING_MODEL", "PS_ERROR", last, "", text)
+        f.failed = true
+    } else if has_any(line, ["could not find include file", "can't find include", "could not open library file"])
+        || (line.contains("include") && line.contains("no such file")) {
+        f.add(n, "PK_LIBRARY_NOT_FOUND", "PS_ERROR", "", "", text)
+        f.failed = true
+    } else if has_any(line, ["no circuits loaded", "there aren't any circuits loaded", "circuit not parsed", "cannot recover and awaits to be reset", "fatal error in ngspice",
+        "simulation(s) aborted", "simulation interrupted due to error", "analysis failed"]) {
+        // What follows from an error told above.
+        f.failed = true
+    } else if error {
+        if line.contains("measure") || line.contains("meas ") { return }
+        f.add(n, if loading { "PK_NETLIST" } else { "PK_OTHER" }, "PS_ERROR", last, "", text)
+        if loading { f.failed = true }
+    }
+}
+
+/// The console's lines without prompts and the commands we sent.
+fn clean_lines(text: str, sent: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let l = raw.trim_end().clone()
+        let prompted = false
+        loop {
+            if !l.starts_with("ngspice ") { break }
+            let e = digits_end(l, 8)
+            if e == 8 || !l[e..l.len()].starts_with(" ->") { break }
+            l = l[e + 3..l.len()].trim_start().clone()
+            prompted = true
+        }
+        if l.is_empty() || (sent.contains(l) && (prompted || out.is_empty())) { continue }
+        out.push(l)
+    }
+    out
+}
+
+test "console problems" {
+    let n = Names { items: Map.new(), nets: Map.new(), nodes: ["/out", "0"] }
+    n.items.insert("r1", "R1")
+    n.items.insert("d1", "D1")
+    n.nets.insert("/out", "/OUT")
+    let f = Finder { out: [], seen: Set.new(), failed: false, last: "" }
+    f.line(n, "Warning: singular matrix:  check node probe_int_/out_r1", false)
+    f.line(n, "Warning: singular matrix:  check nodes d1#branch and /out", false)
+    f.line(n, "doAnalyses: OP:  Timestep too small; trouble with 1n4148-instance d1", false)
+    f.line(n, "Error: Could not find include file nosuch.lib", true)
+    assert f.out.len() == 5 && f.failed
+    assert f.out[0].reference == "R1" && f.out[0].net == "/OUT" && f.out[1].reference == "D1" && f.out[2].node == "/out"
+    assert f.out[3].kind == "PK_NO_CONVERGENCE" && f.out[3].reference == "D1" && f.out[4].kind == "PK_LIBRARY_NOT_FOUND"
+    let sent: Set<str> = Set.new()
+    sent.insert("run out.raw")
+    assert clean_lines("run out.raw\nngspice 3 -> run out.raw\r\n\nngspice 4 -> Note: x\n", sent) == ["Note: x"]
+}

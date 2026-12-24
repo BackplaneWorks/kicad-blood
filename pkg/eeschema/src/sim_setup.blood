@@ -1,0 +1,210 @@
+namespace eeschema.sim
+
+// What a project says about its simulations: the ngspice settings of the project file and the
+// Simulator's workbook.
+
+const MODES: [str; 6] = ["user", "ngspice", "pspice", "ltspice", "ltpspice", "hspice"]
+
+/// The `schematic.ngspice` part of a project file.
+pub struct Settings {
+    pub workbook: str = ""
+    /// KiCad's number of the compatibility mode, a place in `MODES`.
+    pub mode: u64 = 4
+    pub options: Vec<(str, str)> = []
+}
+
+fn read_settings(text: str) -> Settings fails { std.json.Bad } {
+    let out = Settings {}
+    let root = std.json.Cursor.new(text)
+    let .Some(sch) = root.opt_field("schematic")? else { return out }
+    let .Some(ng) = sch.opt_field("ngspice")? else { return out }
+    out.workbook = ng.opt_str("workbook_filename")? ?? ""
+    let mode = ng.opt_u64("model_mode")? ?? 4
+    if mode < 6 { out.mode = mode }
+    if ng.opt_field("options")? is .Some(list) {
+        while list.next_field()? is .Some(f) { out.options.push((f.key_str()?, f.value.as_str()?)) }
+    }
+    out
+}
+
+pub fn Settings.read(text: str) -> Settings { (try read_settings(text)).ok() ?? Settings {} }
+
+/// A solver option as ngspice reads it, or nothing when it can't.
+fn option_value(name: str, given: str) -> str {
+    let v = given.trim().clone()
+    if v.is_empty() { return "" }
+    if name == "method" {
+        let low = eeschema.erc.lower(v)
+        return if low == "trap" || low == "gear" { low } else { "" }
+    }
+    if name == "itl1" || name == "itl4" {
+        for k in 0..v.len() { if !is_digit(v.byte(k)) { return "" } }
+        let n = (try std.num.parse_i64(v)).ok() ?? 0
+        return if n < 1 || n > 2147483647 { "" } else { "$n" }
+    }
+    v = v.replace(",", ".")
+    let i: u64 = if byte_at(v, 0) == '+' || byte_at(v, 0) == '-' { 1 } else { 0 }
+    let whole = digits_end(v, i)
+    let e = whole
+    if byte_at(v, e) == '.' { e = digits_end(v, e + 1); if e == whole + 1 && whole == i { return "" } }
+    if e == i { return "" }
+    if byte_at(v, e) | 32 == 'e' {
+        let k = e + 1
+        if byte_at(v, k) == '+' || byte_at(v, k) == '-' { k += 1 }
+        let d = digits_end(v, k)
+        if d > k { e = d }
+    }
+    while e < v.len() { if !is_alpha(v.byte(e)) { return "" }; e += 1 }
+    v
+}
+
+/// The `.options` line the project's settings add to every deck.
+fn Settings.options_line(s: Settings) -> str {
+    let out = ""
+    for name in ["method", "reltol", "abstol", "vntol", "chgtol", "trtol", "gmin", "gshunt", "rshunt", "itl1", "itl4", "temp", "tnom"] {
+        for o in s.options {
+            if o.0 != name { continue }
+            let v = option_value(name, o.1)
+            if !v.is_empty() { out.push(" $name=$v") }
+        }
+    }
+    if out.is_empty() { "" } else { ".options$out" }
+}
+
+@derive(std.Json)
+pub struct RunOptions {
+    pub adjust_include_paths: Option<bool> = .None, pub adjust_passive_vals: Option<bool> = .None, pub save_all_voltages: Option<bool> = .None,
+    pub save_all_currents: Option<bool> = .None, pub save_all_dissipations: Option<bool> = .None, pub save_all_events: Option<bool> = .None,
+    pub current_sheet_as_root: Option<bool> = .None,
+}
+
+/// Every option decided, with what KiCad takes for those left out.
+@derive(std.Json)
+pub struct Chosen {
+    pub adjust_include_paths: bool = true, pub adjust_passive_vals: bool = true, pub save_all_voltages: bool = true,
+    pub save_all_currents: bool = true, pub save_all_dissipations: bool = false, pub save_all_events: bool = true,
+    pub current_sheet_as_root: bool = false,
+}
+
+fn choose(o: RunOptions) -> Chosen {
+    Chosen {
+        adjust_include_paths: o.adjust_include_paths ?? true, adjust_passive_vals: o.adjust_passive_vals ?? true,
+        save_all_voltages: o.save_all_voltages ?? true, save_all_currents: o.save_all_currents ?? true,
+        save_all_dissipations: o.save_all_dissipations ?? false, save_all_events: o.save_all_events ?? true,
+        current_sheet_as_root: o.current_sheet_as_root ?? false,
+    }
+}
+
+@derive(std.Json) pub struct Measurement { pub expr: str = "", pub format: str = "" }
+
+@derive(std.Json)
+pub struct Analysis {
+    pub analysis: str, pub command: str, pub options: Chosen, pub signals: Vec<str> = [], pub measurements: Vec<Measurement> = [],
+}
+
+@derive(std.Json)
+pub struct Setup {
+    pub tabs: Vec<Analysis> = [], pub workbook: str = "", pub workbook_path: str = "", pub user_defined_signals: Vec<str> = [],
+    pub schematic_command: str = "", pub schematic_directives: Vec<str> = [], pub compatibility: str = "",
+}
+
+/// A tab's lines: the analysis, and KiCad's own words for the options.
+fn tab_command(lines: Vec<str>) -> (str, Chosen) {
+    let command = ""
+    let o = Chosen { adjust_include_paths: false, save_all_voltages: false, save_all_currents: false }
+    for l in lines {
+        match l {
+            ".kicad adjustpaths" => { o.adjust_include_paths = true }
+            ".save all" => { o.save_all_voltages = true }
+            ".probe alli" => { o.save_all_currents = true }
+            ".probe allp" => { o.save_all_dissipations = true }
+            ".kicad esavenone" => { o.save_all_events = false }
+            _ => { command.push(l); command = command.trim_end().clone() }
+        }
+    }
+    (command, o)
+}
+
+/// The kind of analysis a command asks for, as KiCad names it.
+pub fn analysis_name(command: str) -> str {
+    let c = eeschema.erc.lower(command).trim_end().clone()
+    if c == ".op" { return "OP" }
+    for p in [(".ac", "AC"), (".dc", "DC"), (".tran", "TRAN"), (".disto", "DISTO"), (".noise", "NOISE"), (".pz", "PZ"), (".sens", "SENS"),
+        (".sp", "SP"), (".tf", "TF"), ("fft", "FFT")] {
+        if c.starts_with(p.0) { return p.1.clone() }
+    }
+    if c.contains("\nfft") { "FFT" } else { "Custom" }
+}
+
+fn is_run(command: str) -> bool { analysis_name(command) != "Custom" }
+
+fn texts_of(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if list.kind()? != std.json.Kind.Array { return out }
+    let c = list
+    while c.next_elem()? is .Some(e) { if e.kind()? == std.json.Kind.Str { out.push(e.as_str()?) } }
+    out
+}
+
+fn read_workbook(text: str, mut out: Setup) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    if root.opt_field("tabs")? is .Some(tabs) {
+        while tabs.next_elem()? is .Some(tab) {
+            let lines: Vec<str> = []
+            if tab.opt_field("commands")? is .Some(l) { lines = texts_of(l)? }
+            let (command, options) = tab_command(lines)
+            let one = Analysis { analysis: analysis_name(command), command, options }
+            if tab.opt_field("traces")? is .Some(traces) {
+                while traces.next_elem()? is .Some(t) { if t.opt_str("signal")? is .Some(s) { one.signals.push(s) } }
+            }
+            if tab.opt_field("measurements")? is .Some(list) {
+                while list.next_elem()? is .Some(m) {
+                    one.measurements.push(Measurement { expr: m.opt_str("expr")? ?? "", format: m.opt_str("format")? ?? "" })
+                }
+            }
+            out.tabs.push(one)
+        }
+    }
+    if root.opt_field("user_defined_signals")? is .Some(l) { out.user_defined_signals = texts_of(l)? }
+}
+
+/// The analysis written on the sheets.
+fn Circuit.sheet_command(c: Circuit) -> str {
+    let out: Vec<str> = []
+    for d in c.directives { if is_run(d) { out.push(d.clone()) } }
+    std.text.join(out, "\r\n").trim().clone()
+}
+
+/// The set-up saved with a project. The circuit has been read.
+fn Circuit.setup(c: Circuit) -> Setup needs { std.sys.Fs } {
+    let out = Setup { workbook: c.settings.workbook.clone(), compatibility: MODES[c.settings.mode].clone() }
+    let file = if out.workbook.is_empty() { "${c.stem}.wbk" } else { out.workbook.replace("\\", "/") }
+    out.workbook_path = if is_abs(file) { file } else { tidy("${c.shelf.folder}/$file") }
+    if (try std.sys.Fs.read_text(out.workbook_path)).ok() is .Some(text) { (try read_workbook(text, mut out)).ok() }
+    out.schematic_command = c.sheet_command()
+    for d in c.directives { if !is_run(d) { out.schematic_directives.push(d.clone()) } }
+    out
+}
+
+/// The command a run takes when none is given, and the options saved with it.
+fn Setup.saved(s: Setup) -> (str, Option<Chosen>) {
+    for t in s.tabs {
+        if !t.command.is_empty() {
+            let o = t.options.clone()
+            o.adjust_include_paths = true
+            return (t.command.clone(), .Some(o))
+        }
+    }
+    (s.schematic_command.clone(), .None)
+}
+
+test "saved lines" {
+    let (command, o) = tab_command([".tran 1u 10m", ".kicad adjustpaths", ".save all", ".probe alli"])
+    assert command == ".tran 1u 10m" && o.save_all_currents && !o.save_all_dissipations && o.save_all_events
+    assert analysis_name(".tran 1u 1m\nfft v(/a)") == "TRAN" && analysis_name("fft v(/a)") == "FFT" && analysis_name("version") == "Custom"
+}
+
+test "solver options" {
+    let s = Settings { options: [("reltol", "1,5e-4"), ("method", "Gear"), ("itl1", "0"), ("gmin", "inf"), ("temp", "27")] }
+    assert s.options_line() == ".options method=gear reltol=1.5e-4 temp=27"
+}

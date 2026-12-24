@@ -72,8 +72,11 @@ def builder(src, name, env):
     """Runs one make...ParamInfos function: assignments to paramInfo and push_backs."""
     m = re.search(r'::' + name + r'\(([^)]*)\)[^{;]*\n\{(.*?)\n\}', src, re.S)
     assert m, name
-    names = re.findall(r'std::string& (\w+)', m[1])
+    names = re.findall(r'std::string&\s+(\w+)', m[1])
     env = dict(zip(names, env)) if names else {}
+    # The whole body may be for one unit only.
+    only = re.search(r'if\( !strcmp\( (\w+)\.c_str\(\), "(\w+)" \) \)', m[2])
+    if only and env[only[1]] != only[2]: return []
     out, p = [], dict(FRESH)
     for s in re.split(r';', m[2]):
         s = s.strip()
