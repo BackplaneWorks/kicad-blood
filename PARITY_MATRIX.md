@@ -405,7 +405,7 @@ Known differences and limits:
 
 - A custom pad whose primitives enclose a gap can report another annular width. KiCad joins the gap to the outline with a zero-width cut and measures to its end, which depends on Clipper's point order. Both boards above are this case.
 - Too few arguments to a function inside a compound expression, and `(A).Type`, behave differently from KiCad on purpose.
-- The 100-board property run saw no value for 28 properties, among them `Region`, `Regional Stack`, `Allowed Copper` and `Barcode Type`. The script prints the list. Footprint variants are not compared either.
+- A 100-board property run leaves about 30 of the names without a finding. A 60-board run on only those names brings that down to 14 that match on neither side: `Allowed Copper`, `Arrow Direction`, `Fill Color`, `Font Name`, `Hyperlink`, `Line Color`, `Number Box`, `Region`, `Regional Stack`, `Source Name`, `Source Type`, `Thermal Spoke Template`, `Thieving Pattern` and `Units Format`. The boards have no rigid-flex regions, so `Region`, `Regional Stack` and `Allowed Copper` are not tested with a value. The run found that a dimension's `Value` included its prefix and unit, and that `Value Mode` ignored length constraints; with both fixed, 300 boards of dimension properties agree. Footprint variants are not compared.
 - Dimension texts are worked out again on load, as KiCad does.
 - Boards built with `build_parsed` have no source text. Rules that name a property read from the file then add a note.
 
