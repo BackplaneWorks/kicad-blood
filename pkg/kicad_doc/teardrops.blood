@@ -253,3 +253,85 @@ test "track deletion invalidates regenerated padvia copper until actor undo or a
     assert render(src)?.contains(drop)
     assert undo_actor(mut src.doc,"agent:a").status == "OK" && render(src)? == cut
 }
+
+/// Test the final writes of a PCB transaction before generating its teardrops.
+/// Check both sides: deletions and replacements may remove the last contact.
+/// This is a conservative trigger (e.g. any footprint edit may change pads).
+/// Callers still check teardrops.in_use on the proposed board and submit the
+/// generated section and removal of owned drops in the same atomic transaction.
+pub fn changes_drop_inputs(doc: Document, edits: [Edit]) -> bool {
+    if doc.sheet || doc.definitions || edits.is_empty() { return false }
+    let seen: Set<str> = Set.new()
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let e = edits[i]
+        if !seen.insert(e.id.clone()) || unchanged(doc, e) { continue }
+        if e.value is .Some(v) && drop_input(v) { return true }
+        if doc.items.get_view(e.id) is .Some(v) && drop_input(v) { return true }
+    }
+    false
+}
+
+priv fn drop_input(v: Item) -> bool {
+    let .Some(s) = v.fields.get_view("sexpr") else { return false }
+    // The virtual section is output, and can hold thousands of polygons.
+    if s.starts_with("(teardrops") { return false }
+    let ns = kicad_sexpr.parse(s) ?? []
+    if ns.len() < 2 { return false }
+    let tag = s[ns[1].start..ns[1].end]
+    if tag == "zone" { return !generated_drop(s, ns, 0) }
+    if tag == "segment" || tag == "arc" || tag == "via" || tag == "footprint" ||
+        tag == "module" || tag == "setup" || tag == "layers" || tag == "general" { return true }
+    // Graphics can bound a pour or change the board edge.
+    let layer = drop_token(s, ns, 0, "layer")
+    layer.contains(".Cu") || layer.contains("Edge.Cuts") || layer.contains("Margin")
+}
+
+test "drop inputs use the final transaction value and detect old copper on deletion" {
+    let id = "00000000-0000-4000-8000-000000000001"
+    let track = "(segment (start 0 0) (end 5 0) (width 0.2) (uuid $id))"
+    let src = open("(kicad_pcb $track)")?
+    let empty = open("(kicad_pcb)")?
+    let remove = Edit { id: id.clone(), value: .None }
+    let note = raw(id, "(gr_text \"via\" (layer \"F.SilkS\") (uuid $id))")
+    assert changes_drop_inputs(src.doc, [remove.clone()])
+    assert changes_drop_inputs(src.doc, [note.clone()])
+    assert !changes_drop_inputs(empty.doc, [note])
+    assert !changes_drop_inputs(src.doc, [remove.clone(), raw(id, track)])
+    assert !changes_drop_inputs(empty.doc, [raw(id, track), remove])
+    for kind in ["segment", "arc", "via", "footprint", "module", "zone"] {
+        assert changes_drop_inputs(empty.doc, [raw(id, "($kind (uuid $id))")])
+    }
+    assert !changes_drop_inputs(empty.doc, [raw(section_id("teardrops"), "(teardrops)")])
+    assert !changes_drop_inputs(empty.doc, [raw(id, "(zone (attr (teardrop (type padvia))) (uuid $id))")])
+}
+
+test "one actor undo restores copper, owned drops and anonymous drops together" {
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let drop = "(zone (layer \"F.Cu\") (attr (teardrop (type padvia))))"
+    let owned = "(zone (layer \"F.Cu\") (uuid $b) (attr (teardrop (type track_end))))"
+    let made = section_id("teardrops")
+    let track = "(segment (start 0 0) (end 3 0) (width 0.2) (uuid $a))"
+    let part = "(footprint \"P\" (at 3 0) (uuid $a))"
+    for item_text in [track.clone(), part] {
+        let original = "(kicad_pcb $item_text$owned$drop)"
+        let src = open(original)?
+        let updates: Vec<Edit> = [raw(a, item_text.replace("3 0", "4 0")), Edit { id: a.clone(), value: .None }]
+        if item_text == track { updates.push(raw(a, track.replace("0.2", "0.4"))) }
+        for update in updates {
+            let replacement = if update.value.is_none() { "" } else { drop.replace("F.Cu", "B.Cu") }
+            let edits = [update.clone(), Edit { id: b.clone(), value: .None }, raw(made, "(teardrops $replacement)")]
+            assert changes_drop_inputs(src.doc, edits)
+            assert atomic(mut src.doc, sequence(src.doc), "agent:a", "edit copper", edits).status == "OK"
+            let after = render(src)?
+            assert !after.contains(owned) && !after.contains(drop) && !after.contains(item_text)
+            if replacement.is_empty() { assert !after.contains("teardrop") }
+            else { assert after.contains(replacement) }
+            assert undo_actor(mut src.doc, "agent:a").status == "OK" && render(src)? == original
+            assert redo_actor(mut src.doc, "agent:a").status == "OK" && render(src)? == after
+            assert undo_actor(mut src.doc, "agent:a").status == "OK" && render(src)? == original
+        }
+    }
+}
