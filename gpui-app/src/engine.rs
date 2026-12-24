@@ -474,6 +474,7 @@ trait Session {
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
+    fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -931,6 +932,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.spots(ids, parts)
     }
+    /// How many corners this would make, and how many do not fit.
+    pub fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String> {
+        let _turn = self.turn()?;
+        self.engine.corners(ids, how)
+    }
     /// Which of these zones can become one.
     pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
         let _turn = self.turn()?;
@@ -1041,6 +1047,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub use blood::corner_cuts::Tally;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;

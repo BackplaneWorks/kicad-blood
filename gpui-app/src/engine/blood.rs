@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "corner_cuts.rs"]
+pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
 pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
@@ -925,6 +927,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
+    use crate::editors::tools::{Corner, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -934,6 +937,18 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::BreakTrack { .. } => "Break track",
+        Edit::CutCorners { how, .. } => match how {
+            Corner::Fillet { .. } => "Fillet",
+            Corner::Chamfer { .. } => "Chamfer",
+            Corner::Dogbone { .. } => "Dogbone corners",
+            Corner::Extend => "Extend lines to meet",
+        },
+        Edit::PutTogether { how, .. } => match how {
+            Together::Merge => "Merge outlines",
+            Together::Subtract => "Subtract outlines",
+            Together::Intersect => "Intersect outlines",
+        },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
@@ -1402,6 +1417,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
+        Ok(self.cut_corners(ids, how)?.1)
     }
     fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
         Doc::merging(self, ids)

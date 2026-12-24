@@ -380,7 +380,7 @@ rule preparation included before the optimization below.
 For collision and walk previews, `snapshot_preview`
 can compile the rule index directly against the open board. Area,
 courtyard, stack and path predicates still use full preparation. The local
-index follows translations and is replaced when the project, limits,
+index follows translations and track reshapes and is replaced when the project, limits,
 drill or rules change. The snapshot applies project settings during the
 query and restores the board setup afterward. Project text variables,
 barcode relettering and component assignments use full preparation. Targets and barcodes can still require a syntax pass for width.
@@ -475,7 +475,7 @@ The rebuilt C ABI matched all 2,244 probes against KiCad 10.99.0-bp.17.4
 on this fixture, covering 1,258 front-layer hits, 425 front-layer misses
 and 561 back-layer controls.
 
-## Retaining a preview across a translation
+## Retaining a preview across track and via edits
 
 After committing a rigid translation of a straight track or via, a Blood
 caller can apply `pcbnew.router.translate_snapshot(mut snap, item_index,
@@ -488,10 +488,48 @@ copper and drills. Shove and line selection query both. A translation
 invalidates configured snapshots with `fromTo()` or `isStackedVia()`
 conditions because it can change membership beyond the moved item.
 
-On false, discard the snapshot and parse the committed revision. Do the
-same after additions, removals, reordering, zone refill or changes to
-widths, layers, nets or other geometry. This function updates preview
-state only. It does not write the document or validate the edit.
+For committed changes to straight segment endpoints and widths, use
+`pcbnew.router.reshape_tracks(mut snap, changes)`. Each `TrackEdit`
+contains the original `item` slot and `uuid`, both new endpoints
+(`start`, `end`) and the new `width`, all in nm. The caller must verify
+that layers, nets and other fields stayed unchanged. A batch with
+duplicate slots, mismatched IDs, degenerate lines or out-of-range
+geometry fails before any mutation. Successful updates reuse point
+storage and refresh the plain and local rule indexes once per batch.
+Full spatial and connectivity rule state is discarded.
+
+Use `pcbnew.router.splice_tracks(mut snap, remove, add)` to append
+ordinary straight tracks or replace a suffix of earlier appends. Pass
+the removed UUIDs in original board order, followed by `NewTrack`
+records in the order they appear in the committed document. Each record
+has a UUID, existing net name, one copper layer bit in `layers`, both
+endpoints and a width in nm. The caller must verify that each new item
+is unlocked, with no group, mask, custom fields or other overrides.
+Use an empty removal list for additions, and an empty addition list to
+undo them. The operation checks IDs, geometry and nets before mutation.
+It scans the existing item IDs on addition, reuses the packed base tree,
+and invalidates spatial, connectivity and cached property bindings.
+It cannot remove items that were present when the snapshot was opened.
+
+The [reshape probe](../router_probe/src/reshape.blood) appended 64 tracks
+per board, removed them and reshaped 64 existing tracks. It compared
+plain and project queries against fresh indexes after the append and
+again after removal plus reshape. All 1,536 hit lists matched. Single-run
+batch timings in µs include ID checks and exclude document changes,
+initial index construction and queries.
+
+| Board | Append | Remove | Reshape |
+| --- | ---: | ---: | ---: |
+| FCC | 69.2 | 18.1 | 17.4 |
+| FM1 | 102.0 | 9.4 | 13.0 |
+| QPP | 753.6 | 22.4 | 17.4 |
+
+Run `blood run router_probe.reshape.main -- "$BASE"` with the board
+path without its extension. These APIs update preview state only.
+On false, discard the snapshot and parse the committed revision.
+Do the same after reordering, zone refill and unsupported geometry
+or metadata changes. The document remains authoritative for saving
+and undo.
 
 ## Interactive routing and dragging
 

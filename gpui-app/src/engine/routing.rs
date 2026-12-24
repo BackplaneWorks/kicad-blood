@@ -3,7 +3,7 @@
 //! Poured copper does not count, since it is poured again afterwards.
 use super::board_edits::Batch;
 use super::*;
-use crate::editors::sexpr::{Sexpr, num, quote};
+use crate::editors::sexpr::{Sexpr, num};
 #[cfg(test)]
 use crate::editors::tools::Leg;
 use crate::editors::tools::{Lead, Pushed, Start, Way};
@@ -324,8 +324,7 @@ impl Doc {
                 *part.get_mut("start").ok_or("A track without ends")? = place("start", run[0]);
                 *part.get_mut("end").ok_or("A track without ends")? = place("end", run[1]);
                 if i > 0 {
-                    let id = crate::editors::library::uuid().text();
-                    *part.get_mut("uuid").ok_or("A track without a UUID")? = sexpr::list("uuid", [quote(&id)]);
+                    super::placement::renew(&mut part);
                 }
                 batch.put.push(part);
             }
@@ -416,7 +415,7 @@ impl Doc {
             for (key, value) in [("start", place("start", a)), ("end", place("end", b))] {
                 *track.get_mut(key).ok_or("A track without ends")? = value;
             }
-            *track.get_mut("uuid").ok_or("A track without a UUID")? = sexpr::list("uuid", [quote(&crate::editors::library::uuid().text())]);
+            super::placement::renew(&mut track);
             put.push(track);
         }
         batch.gone = old.iter().filter(|(t, _)| !kept.contains(&(t.uuid_hi, t.uuid_lo))).map(|o| o.0).collect();

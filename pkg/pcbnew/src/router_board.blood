@@ -415,6 +415,7 @@ pub struct Snapshot {
     priv local_index: Vec<BoardIndex> = [],
     priv local_rules: str = "",
     priv local_project: str = "",
+    priv appended: u64 = 0,
     priv local_setup: Vec<pcbnew.board.Setup> = [],
 }
 
@@ -642,4 +643,128 @@ pub fn open_parsed_board(move text: str,move nodes: Vec<kicad_sexpr.Node>) -> Op
         kicad_sexpr.Bad { at } => fail pcbnew.board.Bad { why:"invalid document at byte $at" }
     }
     OpenBoard { source:move source,routing:snapshot(move built.board) }
+}
+
+/// Geometry-only replacement of a committed straight segment in nm.
+/// The caller verifies that net, layers and all other fields are unchanged.
+pub struct TrackEdit {
+    pub item: u64,
+    pub uuid: str,
+    pub start: pcbnew.geom.P,
+    pub end: pcbnew.geom.P,
+    pub width: i64,
+}
+
+priv fn valid_track_bounds(a: pcbnew.geom.P,z: pcbnew.geom.P,width: i64) -> bool {
+    if width <= 0 || width > 1000000000 || a == z { return false }
+    let r = width/2
+    for p in [a,z] {
+        if p.x < -2147483648+r || p.x > 2147483647-r || p.y < -2147483648+r || p.y > 2147483647-r { return false }
+    }
+    true
+}
+
+/// Validate the entire batch before moving any points. A false result
+/// leaves the snapshot on its previous revision. Reopen from the document
+/// if the edit needs new item slots or a different primitive layout.
+pub fn reshape_tracks(mut snap: Snapshot, changes: [TrackEdit]) -> bool {
+    let seen: Set<u64> = Set.new()
+    let slots: Vec<u64> = []
+    for c in changes {
+        if !seen.insert(c.item) || c.uuid.is_empty() || !valid_track_bounds(c.start,c.end,c.width) { return false }
+        let .Some(it) = snap.board.items.get_view(c.item) else { return false }
+        if it.kind != .Track || it.uuid != c.uuid || it.shapes.len() != 1 { return false }
+        let span = it.shapes[0].span
+        if span.len != 1 || snap.board.geo.prims[span.first].len != 2 { return false }
+        slots.push(c.item)
+    }
+    if slots.is_empty() { return true }
+    for c in changes {
+        let i = c.item
+        let k = snap.board.items[i].shapes[0].span.first
+        let at = snap.board.geo.prims[k].first
+        let r = c.width/2
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),c.start,r),c.end,r)
+        snap.board.geo.pts[at] = c.start
+        snap.board.geo.pts[at+1] = c.end
+        snap.board.geo.prims[k].r = r
+        snap.board.geo.prims[k].bb = bb
+        snap.board.items[i].at = c.start
+        snap.board.items[i].end = c.end
+        snap.board.items[i].mid = pcbnew.geom.mid(c.start,c.end)
+        snap.board.items[i].width = c.width
+        snap.board.items[i].shapes[0].size = c.width
+        snap.board.items[i].bb = bb
+    }
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,slots,[]) }
+    if !snap.local_index.is_empty() { let _ = update_slots(mut snap.local_index[0],snap.board,slots,[]) }
+    // Spatial predicates and fromTo paths can depend on the previous shape.
+    snap.configured.clear()
+    true
+}
+
+/// An ordinary unlocked segment on one copper layer with no mask,
+/// group or custom fields. Use the committed document's append order.
+pub struct NewTrack {
+    pub uuid: str,
+    pub net: str,
+    pub layers: u64,
+    pub start: pcbnew.geom.P,
+    pub end: pcbnew.geom.P,
+    pub width: i64,
+}
+
+/// Replace a suffix of tracks added through this API. Pass no removals
+/// to append, or no additions to undo an append. The caller must reload
+/// if any existing document item outside that suffix changed.
+pub fn splice_tracks(mut snap: Snapshot, remove: [str], add: [NewTrack]) -> bool {
+    if remove.len() > snap.appended { return false }
+    if remove.len() == 0 && add.len() == 0 { return true }
+    let first = snap.board.items.len()-remove.len()
+    for j in 0..remove.len() {
+        if snap.board.items[first+j].uuid != remove[j] { return false }
+    }
+    let ids: Set<str> = Set.new()
+    let nets: Vec<u64> = []
+    for c in add {
+        if !kicad_doc.valid_uuid(c.uuid) || !ids.insert(c.uuid.clone()) || snap.board.group_of.contains(c.uuid) { return false }
+        if c.layers == 0 || c.layers & (c.layers-1) != 0 || c.layers & snap.board.enabled & pcbnew.board.ALL_CU != c.layers { return false }
+        let .Some(net) = snap.board.net_ids.lookup(c.net) else { return false }
+        if net == 0 || !valid_track_bounds(c.start,c.end,c.width) { return false }
+        nets.push(net)
+    }
+    if add.len() > 0 {
+        for i in 0..first { if ids.contains(snap.board.items[i].uuid) { return false } }
+    }
+    let drops: Vec<u64> = []
+    for j in add.len()..std.num.max(add.len(),remove.len()) { drops.push(first+j) }
+    for _ in 0..remove.len() {
+        let _ = try snap.board.items.pop()
+        let _ = try snap.board.geo.prims.pop()
+        let _ = try snap.board.geo.pts.pop()
+        let _ = try snap.board.geo.pts.pop()
+    }
+    let slots: Vec<u64> = []
+    let zero = pcbnew.geom.pt(0,0)
+    for j in 0..add.len() {
+        let c = add[j]
+        let k = snap.board.geo.seg(c.start,c.end,c.width/2)
+        let span = pcbnew.geom.Span { first:k,len:1 }
+        snap.board.items.push(pcbnew.board.Item {
+            kind:.Track,uuid:c.uuid.clone(),net:nets[j],layers:c.layers,at:c.start,end:c.end,
+            mid:pcbnew.geom.mid(c.start,c.end),width:c.width,bb:snap.board.geo.prims[k].bb,
+            shapes:[pcbnew.board.LayerShape { mask:c.layers,span,size:c.width }],
+            ha:zero,hb:zero,hole:pcbnew.geom.Span {}
+        })
+        slots.push(first+j)
+    }
+    snap.appended = snap.appended-remove.len()+add.len()
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,slots,drops) }
+    if !snap.local_index.is_empty() {
+        if pcbnew.rules.resize_route_tail(mut snap.local_index[0].compiled[0],snap.board.items.len()) {
+            let _ = update_slots(mut snap.local_index[0],snap.board,slots,drops)
+        } else { snap.local_index.clear() }
+    }
+    snap.configured.clear()
+    true
 }

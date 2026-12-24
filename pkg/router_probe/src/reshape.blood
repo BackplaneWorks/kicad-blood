@@ -1,0 +1,94 @@
+namespace router_probe.reshape;
+
+@derive(std.Json)
+priv struct Probe {
+    net: str = "",
+    path: Vec<pcbnew.router.Segment>,
+    copper: i64 = 150000,
+    edge: i64 = 250000,
+    hole: i64 = 200000,
+    project: str = "",
+}
+
+// Rebuild a separate index over new primitives, without patching the
+// original slots. Probe both the old line and the new endpoints.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 1 }
+        let base = args[0]
+        let text = std.sys.Fs.read_text("${base}.kicad_pcb") ?? ""
+        let project = std.sys.Fs.read_text("${base}.kicad_pro") ?? return 2
+        let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let retained = pcbnew.router.snapshot(b.clone())
+        let appended = b.clone()
+        let ids: Vec<str> = []
+        let tracks: Vec<pcbnew.router.NewTrack> = []
+        let edits: Vec<pcbnew.router.TrackEdit> = []
+        let queries: Vec<str> = []
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind != .Track || it.net == 0 || it.mask_margin.is_some() || it.at == it.end || it.uuid.is_empty() || it.locked { continue }
+            let a = pcbnew.geom.add(it.at,pcbnew.geom.pt(0,300000))
+            let z = pcbnew.geom.add(it.end,pcbnew.geom.pt(170000,-120000))
+            let w = it.width+50001
+            if a == z { continue }
+            edits.push(pcbnew.router.TrackEdit { item:i,uuid:it.uuid.clone(),start:a,end:z,width:w })
+            for pair in [(it.at,it.end),(a,z)] {
+                let s = pcbnew.router.Segment {
+                    a:pcbnew.router.Point { x:pair.0.x,y:pair.0.y },
+                    b:pcbnew.router.Point { x:pair.1.x,y:pair.1.y },
+                    trace:pcbnew.router.Trace { net:0,width:150000,layers:it.layers & pcbnew.board.ALL_CU } }
+                let q = Probe { path:[s] }
+                queries.push(std.json.encode(q))
+                q.project = project.clone()
+                queries.push(std.json.encode(q))
+            }
+            let k = b.geo.seg(a,z,w/2)
+            b.items[i].at = a
+            b.items[i].end = z
+            b.items[i].mid = pcbnew.geom.mid(a,z)
+            b.items[i].width = w
+            b.items[i].shapes[0].size = w
+            b.items[i].shapes[0].span.first = k
+            b.items[i].bb = b.geo.prims[k].bb
+            let uuid = kicad_doc.definition_id("append-$i")
+            ids.push(uuid.clone())
+            tracks.push(pcbnew.router.NewTrack { uuid:uuid.clone(),net:b.nets[b.items[i].net].name.clone(),
+                layers:b.items[i].layers & pcbnew.board.ALL_CU,start:a,end:z,width:w })
+            let extra = b.items[i].clone()
+            extra.uuid = move uuid
+            extra.node = pcbnew.board.NONE
+            extra.shapes[0].span.first = appended.geo.seg(a,z,w/2)
+            appended.items.push(move extra)
+            if edits.len() == 64 { break }
+        }
+        if edits.is_empty() { return 4 }
+        for j in 0..2 {
+            if (pcbnew.router.snapshot_preview(mut retained,false,queries[j]) ?? .None).is_none() { return 5 }
+        }
+        let added = pcbnew.router.snapshot(move appended)
+        let t = std.sys.Clock.now()
+        if !pcbnew.router.splice_tracks(mut retained,[],tracks) { return 10 }
+        let adding = std.sys.Clock.now()-t
+        for input in queries {
+            let .Ok(actual) = try pcbnew.router.snapshot_preview(mut retained,false,input) else { return 11 }
+            let .Ok(expected) = try pcbnew.router.snapshot_preview(mut added,false,input) else { return 12 }
+            if actual.is_none() || actual != expected { return 13 }
+        }
+        let undo = std.sys.Clock.now()
+        if !pcbnew.router.splice_tracks(mut retained,ids,[]) { return 14 }
+        let dropping = std.sys.Clock.now()-undo
+        let fresh = pcbnew.router.snapshot(move b)
+        let start = std.sys.Clock.now()
+        if !pcbnew.router.reshape_tracks(mut retained,edits) { return 6 }
+        let elapsed = std.sys.Clock.now()-start
+        for input in queries {
+            let .Ok(actual) = try pcbnew.router.snapshot_preview(mut retained,false,input) else { return 7 }
+            let .Ok(expected) = try pcbnew.router.snapshot_preview(mut fresh,false,input) else { return 8 }
+            if actual.is_none() || actual != expected { return 9 }
+        }
+        std.sys.Stdio.eprintln("tracks ${edits.len()} queries_per_stage ${queries.len()} append_ns $adding remove_ns $dropping update_ns $elapsed")
+        0
+    }
+}
