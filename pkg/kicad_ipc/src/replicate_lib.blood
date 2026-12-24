@@ -255,194 +255,6 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply need
 
 // ---- ReplicateLayout ----
 
-priv const RCK_AUTO: u64 = 0
-priv const RCK_RULE_AREA: u64 = 1
-priv const RCK_SHEET: u64 = 2
-priv const RCK_GROUP: u64 = 3
-priv const RCK_COMPONENT_CLASS: u64 = 4
-
-priv struct RepTargetReq {
-    name: str
-    kind: u64
-    has_offset: bool
-    off_x: i64
-    off_y: i64
-    has_rot: bool
-    rot_deg: f64
-}
-
-priv struct ChannelFp {
-    fp_idx: u64
-    item_idx: u64
-    uuid: str
-    reference: str
-    lib_id: str
-    value: str
-    sheet: str
-    path: str
-    at_x: i64
-    at_y: i64
-    deg: f64
-    locked: bool
-}
-
-priv fn norm_sheet(s: str) -> str {
-    let t = s.trim()
-    if t.is_empty() { return "" }
-    let out = if t.starts_with("/") { t.clone() } else { "/$t" }
-    if !out.ends_with("/") { out = "$out/" }
-    out
-}
-
-priv fn sheet_leaf(s: str) -> str {
-    let n = norm_sheet(s)
-    if n.len() <= 1 { return "" }
-    let inner = n[0..n.len() - 1]
-    if last_at(inner, "/") is .Some(i) { inner[i + 1..inner.len()].clone() } else { inner.clone() }
-}
-
-priv fn collect_all_fps(b: pcbnew.board.Board) -> Vec<ChannelFp> {
-    let out: Vec<ChannelFp> = []
-    for fi in 0..b.fps.len() {
-        let fp = b.fps[fi]
-        if fp.item >= b.items.len() { continue }
-        let it = b.items[fp.item]
-        let sh = if !fp.sheet.is_empty() { fp.sheet.clone() } else { fp.fields.lookup("Sheetname") ?? "" }
-        out.push(ChannelFp {
-            fp_idx: fi,
-            item_idx: fp.item,
-            uuid: it.uuid.lower(),
-            reference: fp.reference.clone(),
-            lib_id: fp.lib_id.clone(),
-            value: fp.value.clone(),
-            sheet: move sh,
-            path: fp.path.clone(),
-            at_x: it.at.x,
-            at_y: it.at.y,
-            deg: it.deg,
-            locked: it.locked,
-        })
-    }
-    out
-}
-
-priv fn resolve_channel(b: pcbnew.board.Board, all_fps: [ChannelFp], name: str, kind: u64) -> (u64, Vec<u64>) {
-    let matched: Vec<u64> = []
-    if kind == RCK_AUTO || kind == RCK_RULE_AREA {
-        // Match a rule-area zone by UUID or zone name
-        let nl = name.lower()
-        for zi in 0..b.zones.len() {
-            let z = b.zones[zi]
-            if !z.rule_area { continue }
-            let hit = z.name == name
-            if !hit {
-                for it in b.items {
-                    if it.kind == .Zone && it.sub == zi && it.uuid.lower() == nl { hit = true; break }
-                }
-            }
-            if hit {
-                // Find footprints whose center falls inside the zone's bounding box
-                for it in b.items {
-                    if it.kind == .Zone && it.sub == zi {
-                        for k in 0..all_fps.len() {
-                            let f = all_fps[k]
-                            if f.at_x >= it.bb.x0 && f.at_x <= it.bb.x1 && f.at_y >= it.bb.y0 && f.at_y <= it.bb.y1 {
-                                matched.push(k)
-                            }
-                        }
-                        break
-                    }
-                }
-                return (RCK_RULE_AREA, move matched)
-            }
-        }
-        if kind == RCK_RULE_AREA { return (RCK_RULE_AREA, move matched) }
-    }
-
-    if kind == RCK_AUTO || kind == RCK_SHEET {
-        let want_norm = norm_sheet(name)
-        for k in 0..all_fps.len() {
-            let f = all_fps[k]
-            let fn_norm = norm_sheet(f.sheet)
-            if (!fn_norm.is_empty() && (fn_norm == want_norm || fn_norm.starts_with(want_norm) || sheet_leaf(f.sheet) == name)) ||
-               (!f.path.is_empty() && (f.path == name || f.path.starts_with(want_norm))) {
-                matched.push(k)
-            }
-        }
-        if !matched.is_empty() || kind == RCK_SHEET { return (RCK_SHEET, move matched) }
-    }
-
-    if kind == RCK_AUTO || kind == RCK_GROUP {
-        for g in b.groups {
-            if g.name == name {
-                let ids: Set<str> = Set.new()
-                for m in g.members { let _ = ids.insert(m.lower()) }
-                for k in 0..all_fps.len() {
-                    if ids.contains(all_fps[k].uuid) { matched.push(k) }
-                }
-                return (RCK_GROUP, move matched)
-            }
-        }
-        if kind == RCK_GROUP { return (RCK_GROUP, move matched) }
-    }
-
-    if kind == RCK_AUTO || kind == RCK_COMPONENT_CLASS {
-        for k in 0..all_fps.len() {
-            let fp = b.fps[all_fps[k].fp_idx]
-            if fp.classes.contains(name) { matched.push(k) }
-        }
-        if !matched.is_empty() || kind == RCK_COMPONENT_CLASS { return (RCK_COMPONENT_CLASS, move matched) }
-    }
-
-    (kind, move matched)
-}
-
-priv fn auto_discover_targets(b: pcbnew.board.Board, all_fps: [ChannelFp], src_name: str, src_kind: u64) -> Vec<RepTargetReq> {
-    let out: Vec<RepTargetReq> = []
-    let seen: Set<str> = Set.new()
-    let _ = seen.insert(src_name.clone())
-    if src_kind == RCK_SHEET {
-        let src_norm = norm_sheet(src_name)
-        let _ = seen.insert(src_norm.clone())
-        for f in all_fps {
-            let sn = norm_sheet(f.sheet)
-            if sn.is_empty() || sn == "/" || seen.contains(sn) { continue }
-            let _ = seen.insert(sn.clone())
-            out.push(RepTargetReq { name: move sn, kind: RCK_SHEET, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
-        }
-    } else if src_kind == RCK_GROUP {
-        for g in b.groups {
-            if g.name.is_empty() || seen.contains(g.name) { continue }
-            let _ = seen.insert(g.name.clone())
-            out.push(RepTargetReq { name: g.name.clone(), kind: RCK_GROUP, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
-        }
-    } else if src_kind == RCK_COMPONENT_CLASS {
-        for fp in b.fps {
-            for cl in fp.classes {
-                if cl.is_empty() || seen.contains(cl) { continue }
-                let _ = seen.insert(cl.clone())
-                out.push(RepTargetReq { name: cl.clone(), kind: RCK_COMPONENT_CLASS, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
-            }
-        }
-    }
-    move out
-}
-
-priv fn rot_pt(x: i64, y: i64, deg: f64) -> (i64, i64) {
-    if deg == 0.0 { return (x, y) }
-    let rad = deg * 3.141592653589793 / 180.0
-    let c = std.f64.cos(rad)
-    let s = std.f64.sin(rad)
-    let xf = x.to_f64()
-    let yf = y.to_f64()
-    // KiCad PCB Y-down, CCW positive angle
-    let nx = xf * c + yf * s
-    let ny = -xf * s + yf * c
-    let rx = if nx >= 0.0 { (nx + 0.5).to_i64() } else { (nx - 0.5).to_i64() }
-    let ry = if ny >= 0.0 { (ny + 0.5).to_i64() } else { (ny - 0.5).to_i64() }
-    (rx, ry)
-}
-
 priv fn put_angle(mut o: std.bytes.Bytes, num: u64, deg: f64) {
     let m = std.bytes.Bytes.new()
     put_double(mut m, 1, deg)
@@ -478,305 +290,94 @@ priv fn set_fp_at_sexpr(fp_sexpr: str, x_nm: i64, y_nm: i64, deg: f64) -> Option
     .None
 }
 
-/// Handle `kiapi.backplane.ReplicateLayout`.
+priv fn replicate_flag(body: [u8], field: u64) -> Option<bool> {
+    if has(body, field) { .Some(uint(body, field) != 0) } else { .None }
+}
+
+// Compare the whole result, since relinking an existing rule area can also
+// change a third area outside the explicit target list.
+priv fn apply_replication(mut d: Open, c: Call, board: str) -> Option<Reply> {
+    let next = kicad_doc.open(board) catch { _ => return .Some(refuse(INTERNAL, "invalid replicated board")) }
+    let edits: Vec<kicad_doc.Edit> = []
+    let keep: Set<str> = Set.new()
+    for id in kicad_doc.ids(next.doc) {
+        keep.insert(id.clone())
+        let .Some(item) = kicad_doc.item(next.doc, id) else { continue }
+        let .Some(raw) = item.fields.lookup("sexpr") else { continue }
+        if (seen_by(d, c.actor, id) ?? "") != raw { edits.push(edit(d, id, .Some(raw.clone()))) }
+    }
+    for id in visible(d, c.actor) {
+        if !keep.contains(id) && seen_by(d, c.actor, id).is_some() { edits.push(edit(d, id, .None)) }
+    }
+    apply_edits(mut d, c, "Replicate layout", move edits)
+}
+
 pub fn replicate_layout(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Random } {
     if d.kind != DOC_PCB { return refuse(BAD, "ReplicateLayout requires a PCB document") }
-    let source_name = text(body, 2)
-    if source_name.is_empty() { return refuse(BAD, "ReplicateLayout requires source channel name") }
-    let source_kind = uint(body, 3)
-
-    let targets: Vec<RepTargetReq> = []
+    let board = if tx_of(d, c.actor) is .Some(t) {
+        let view = d.src.clone()
+        let staged = kicad_doc.atomic_at(mut view.doc, d.txs[t].base, c.actor, "Preview", d.txs[t].edits, [], c.now)
+        if staged.status != "OK" { return refuse(BUSY, "pending edits are blocked") }
+        kicad_doc.render(view) catch { _ => return refuse(INTERNAL, "invalid pending board") }
+    } else {
+        kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "invalid board") }
+    }
+    let targets: Vec<pcbnew.replicate.Target> = []
     for f in every(body, 4) {
         let tb = body[f.from..f.to]
-        let has_off = has(tb, 3)
         let off = part(tb, 3)
-        let has_rot = has(tb, 4)
-        let rot = part(tb, 4)
-        targets.push(RepTargetReq {
-            name: text(tb, 1),
-            kind: uint(tb, 2),
-            has_offset: has_off,
-            off_x: if has_off { int(off, 1) } else { 0 },
-            off_y: if has_off { int(off, 2) } else { 0 },
-            has_rot: has_rot,
-            rot_deg: if has_rot { double(rot, 1) } else { 0.0 },
+        targets.push(pcbnew.replicate.Target {
+            name: text(tb, 1), kind: uint(tb, 2),
+            offset: if has(tb, 3) { .Some(pcbnew.replicate.Offset { x_nm: int(off, 1), y_nm: int(off, 2) }) } else { .None },
+            rotation: if has(tb, 4) { .Some(double(part(tb, 4), 1)) } else { .None },
         })
     }
-
-    let copy_placement = if has(body, 5) { uint(body, 5) != 0 } else { true }
-    let copy_tracks = if has(body, 6) { uint(body, 6) != 0 } else { true }
-    let _copy_zones = if has(body, 7) { uint(body, 7) != 0 } else { true }
-    let _copy_drawings = if has(body, 8) { uint(body, 8) != 0 } else { true }
-    let connected_only = uint(body, 9) != 0
-    let include_locked = if has(body, 10) { uint(body, 10) != 0 } else { true }
-    let anchor_ref = text(body, 14)
-    let anchor_id = if has(body, 15) { text(part(body, 15), 1).lower() } else { "" }
-    let dry_run = uint(body, 16) != 0
-
-    let now_text = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be rendered") }
-    let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
-    let all_fps = collect_all_fps(b)
-
-    let (resolved_src_kind, src_indices) = resolve_channel(b, all_fps, source_name, source_kind)
-    if src_indices.is_empty() {
-        return refuse(BAD, "source channel not found or has no footprints: $source_name")
+    let req = pcbnew.replicate.Request {
+        board: move board, source: text(body, 2), source_kind: uint(body, 3), targets: move targets,
+        copy_placement: replicate_flag(body, 5), copy_tracks: replicate_flag(body, 6),
+        copy_zones: replicate_flag(body, 7), copy_drawings: replicate_flag(body, 8),
+        connected_routing_only: uint(body, 9) != 0, include_locked: replicate_flag(body, 10),
+        group_items: uint(body, 11) != 0, link_areas: uint(body, 12) != 0,
+        create_rule_areas: uint(body, 13) != 0, anchor_reference: text(body, 14),
+        anchor_id: text(part(body, 15), 1), dry_run: uint(body, 16) != 0, seed: fresh_id(),
     }
-
-    if targets.is_empty() {
-        targets = auto_discover_targets(b, all_fps, source_name, resolved_src_kind)
+    let r = pcbnew.replicate.replicate(move req) catch { pcbnew.replicate.Refused { why } => return refuse(BAD, why) }
+    if !r.dry_run && !r.board.is_empty() {
+        if apply_replication(mut d, c, r.board) is .Some(err) { return move err }
     }
-
-    // Compute source centroid and bounding box.
-    let sx_min = all_fps[src_indices[0]].at_x
-    let sx_max = sx_min
-    let sy_min = all_fps[src_indices[0]].at_y
-    let sy_max = sy_min
-    let sum_x: i64 = 0
-    let sum_y: i64 = 0
-    for k in src_indices {
-        let f = all_fps[k]
-        if f.at_x < sx_min { sx_min = f.at_x }
-        if f.at_x > sx_max { sx_max = f.at_x }
-        if f.at_y < sy_min { sy_min = f.at_y }
-        if f.at_y > sy_max { sy_max = f.at_y }
-        sum_x += f.at_x
-        sum_y += f.at_y
-    }
-    let src_cx = sum_x / src_indices.len().to_i64()
-    let src_cy = sum_y / src_indices.len().to_i64()
-
-    // Collect source pad nets per (fp_idx, pad_number).
-    let fp_pads: Map<u64, Vec<(str, str)>> = Map.new()
-    for it in b.items {
-        if it.kind == .Pad && it.fp < b.fps.len() && it.sub < b.pads.len() {
-            let pnum = b.pads[it.sub].number.clone()
-            let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
-            if fp_pads.remove(it.fp) is .Some(v) {
-                v.push((move pnum, move nname))
-                fp_pads.insert(it.fp, move v)
-            } else {
-                fp_pads.insert(it.fp, [(move pnum, move nname)])
-            }
-        }
-    }
-
-    let edits: Vec<kicad_doc.Edit> = []
-    let succeeded: i64 = 0
-    let failed: i64 = 0
     let resp = std.bytes.Bytes.new()
-    put_text(mut resp, 1, source_name)
-    put_uint(mut resp, 2, resolved_src_kind)
-    put_bool(mut resp, 3, dry_run)
-
-    let results_buf = std.bytes.Bytes.new()
-
-    for t in targets {
-        let tk = if t.kind == RCK_AUTO { resolved_src_kind } else { t.kind }
-        let (res_tk, tgt_indices) = resolve_channel(b, all_fps, t.name, tk)
-        let mismatches: Vec<str> = []
-        let pairs: Vec<(u64, u64)> = []
-        let used_tgt: Set<u64> = Set.new()
-
-        if tgt_indices.is_empty() {
-            mismatches.push("target channel has no footprints")
-        } else if tgt_indices.len() != src_indices.len() {
-            mismatches.push("footprint count mismatch: source=${src_indices.len()} target=${tgt_indices.len()}")
-        }
-
-        // Match each source footprint to an unused target footprint with same (lib_id, value), then lib_id.
-        for si in src_indices {
-            let sf = all_fps[si]
-            let picked: Option<u64> = .None
-            for ti in tgt_indices {
-                if used_tgt.contains(ti) { continue }
-                let tf = all_fps[ti]
-                if tf.lib_id == sf.lib_id && tf.value == sf.value { picked = .Some(ti); break }
-            }
-            if picked.is_none() {
-                for ti in tgt_indices {
-                    if used_tgt.contains(ti) { continue }
-                    let tf = all_fps[ti]
-                    if tf.lib_id == sf.lib_id { picked = .Some(ti); break }
-                }
-            }
-            if picked is .Some(ti) {
-                let _ = used_tgt.insert(ti)
-                pairs.push((si, ti))
-            } else {
-                mismatches.push("no counterpart in target for ${sf.reference} (${sf.lib_id})")
-            }
-        }
-
-        let ok = mismatches.is_empty() && !pairs.is_empty()
-        let disp_x: i64 = 0
-        let disp_y: i64 = 0
-        let rot_deg: f64 = 0.0
-        let fps_moved: i64 = 0
-        let tracks_created: i64 = 0
-        let created_ids: Vec<str> = []
-        let modified_ids: Vec<str> = []
-
-        if ok {
-            // Find anchor pair (explicit anchor_ref/anchor_id, else first matched pair).
-            let anchor_pair = pairs[0]
-            if !anchor_ref.is_empty() || !anchor_id.is_empty() {
-                for p in pairs {
-                    let sf = all_fps[p.0]
-                    if (!anchor_ref.is_empty() && sf.reference == anchor_ref) ||
-                       (!anchor_id.is_empty() && sf.uuid == anchor_id) {
-                        anchor_pair = p
-                        break
-                    }
-                }
-            }
-            let asf = all_fps[anchor_pair.0]
-            let atf = all_fps[anchor_pair.1]
-
-            if t.has_offset || t.has_rot {
-                rot_deg = t.rot_deg
-                let pivot_x = if !anchor_ref.is_empty() || !anchor_id.is_empty() { asf.at_x } else { src_cx }
-                let pivot_y = if !anchor_ref.is_empty() || !anchor_id.is_empty() { asf.at_y } else { src_cy }
-                let (rpx, rpy) = rot_pt(pivot_x, pivot_y, rot_deg)
-                disp_x = pivot_x - rpx + t.off_x
-                disp_y = pivot_y - rpy + t.off_y
-            } else {
-                rot_deg = atf.deg - asf.deg
-                let (rx, ry) = rot_pt(asf.at_x, asf.at_y, rot_deg)
-                disp_x = atf.at_x - rx
-                disp_y = atf.at_y - ry
-            }
-
-            if !dry_run {
-                // Build source_net -> target_net map from matched pads.
-                let net_map: Map<str, str> = Map.new()
-                let src_nets: Set<str> = Set.new()
-                for p in pairs {
-                    let sf = all_fps[p.0]
-                    let tf = all_fps[p.1]
-                    if fp_pads.get_view(sf.fp_idx) is .Some(spads) {
-                        if fp_pads.get_view(tf.fp_idx) is .Some(tpads) {
-                            for idx_s in 0..spads.len() {
-                                let sp_num = spads[idx_s].0.clone()
-                                let sp_net = spads[idx_s].1.clone()
-                                if sp_net.is_empty() { continue }
-                                let _ = src_nets.insert(sp_net.clone())
-                                for idx_t in 0..tpads.len() {
-                                    if tpads[idx_t].0 == sp_num && !tpads[idx_t].1.is_empty() {
-                                        net_map.insert(sp_net.clone(), tpads[idx_t].1.clone())
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if copy_placement {
-                    for p in pairs {
-                        let sf = all_fps[p.0]
-                        let tf = all_fps[p.1]
-                        if !include_locked && (sf.locked || tf.locked) { continue }
-                        let (rx, ry) = rot_pt(sf.at_x, sf.at_y, rot_deg)
-                        let nx = rx + disp_x
-                        let ny = ry + disp_y
-                        let ndeg = sf.deg + rot_deg
-                        if kicad_doc.item(d.src.doc, tf.uuid) is .Some(item) {
-                            if item.fields.lookup("sexpr") is .Some(sexpr) {
-                                if set_fp_at_sexpr(sexpr, nx, ny, ndeg) is .Some(updated) {
-                                    edits.push(edit(d, tf.uuid.clone(), .Some(move updated)))
-                                    modified_ids.push(tf.uuid.clone())
-                                    fps_moved += 1
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if copy_tracks && d.numbered.is_empty() {
-                    let pad_margin: i64 = 5000000 // 5 mm around source channel bbox
-                    for it in b.items {
-                        if it.kind != .Track && it.kind != .Via { continue }
-                        if !include_locked && it.locked { continue }
-                        let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
-                        if connected_only && !src_nets.contains(nname) { continue }
-                        let in_box = it.at.x >= sx_min - pad_margin && it.at.x <= sx_max + pad_margin &&
-                                     it.at.y >= sy_min - pad_margin && it.at.y <= sy_max + pad_margin
-                        if !in_box { continue }
-                        let mapped_net = net_map.lookup(nname) ?? nname.clone()
-                        if it.kind == .Track {
-                            let bl = pcbnew.board.NO_LAYER
-                            for l in 0u64..64 {
-                                if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 { bl = l; break }
-                            }
-                            let api_lay = board_layer_to_api(bl)
-                            if api_lay == 0 { continue }
-                            let (ax, ay) = rot_pt(it.at.x, it.at.y, rot_deg)
-                            let (bx, by) = rot_pt(it.end.x, it.end.y, rot_deg)
-                            let nid = fresh_id()
-                            let m = Copper {
-                                kind: TRACE, id: nid.clone(),
-                                start: Pos { x: ax + disp_x, y: ay + disp_y },
-                                end: Pos { x: bx + disp_x, y: by + disp_y },
-                                width: it.width, layer: api_lay, net: move mapped_net,
-                            }
-                            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
-                            created_ids.push(move nid)
-                            tracks_created += 1
-                        } else if it.kind == .Via {
-                            let (vx, vy) = rot_pt(it.at.x, it.at.y, rot_deg)
-                            let drill = if it.sub < b.vias.len() { b.vias[it.sub].drill } else { 300000 }
-                            let nid = fresh_id()
-                            let m = Copper {
-                                kind: VIA, id: nid.clone(),
-                                start: Pos { x: vx + disp_x, y: vy + disp_y },
-                                width: it.width, drill, layer: F_CU, bottom: B_CU, net: move mapped_net,
-                            }
-                            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
-                            created_ids.push(move nid)
-                            tracks_created += 1
-                        }
-                    }
-                }
-            }
-            succeeded += 1
-        } else {
-            failed += 1
-        }
-
+    put_text(mut resp, 1, r.source)
+    put_uint(mut resp, 2, r.resolved_source_kind)
+    put_bool(mut resp, 3, r.dry_run)
+    put_bool(mut resp, 4, r.all_succeeded)
+    put_uint(mut resp, 5, r.succeeded_count)
+    put_uint(mut resp, 6, r.failed_count)
+    for t in r.results {
         let tr = std.bytes.Bytes.new()
-        put_text(mut tr, 1, t.name)
-        put_uint(mut tr, 2, res_tk)
-        put_bool(mut tr, 3, ok)
-        if !ok && !mismatches.is_empty() { put_text(mut tr, 4, mismatches[0]) }
-        for mm in mismatches { put_part(mut tr, 5, std.bytes.of_str(mm)) }
-        put_vec2(mut tr, 6, disp_x, disp_y)
-        put_angle(mut tr, 7, rot_deg)
-        for p in pairs {
-            let sf = all_fps[p.0]
-            let tf = all_fps[p.1]
+        put_text(mut tr, 1, t.target)
+        put_uint(mut tr, 2, t.resolved_kind)
+        put_bool(mut tr, 3, t.ok)
+        put_text(mut tr, 4, t.error_message)
+        for m in t.mismatch_reasons { put_part(mut tr, 5, std.bytes.of_str(m)) }
+        if t.displacement is .Some(v) { put_vec2(mut tr, 6, v.x_nm, v.y_nm) }
+        if t.rotation is .Some(a) { put_angle(mut tr, 7, a) }
+        for p in t.matched_components {
             let cp = std.bytes.Bytes.new()
-            put_text(mut cp, 1, sf.reference)
-            put_id(mut cp, 2, sf.uuid)
-            put_text(mut cp, 3, tf.reference)
-            put_id(mut cp, 4, tf.uuid)
+            put_text(mut cp, 1, p.source_reference)
+            put_id(mut cp, 2, p.source_id)
+            put_text(mut cp, 3, p.target_reference)
+            put_id(mut cp, 4, p.target_id)
             put_message(mut tr, 8, cp)
         }
-        put_int(mut tr, 9, fps_moved)
-        put_int(mut tr, 10, tracks_created)
-        for id in created_ids { put_id(mut tr, 14, id) }
-        for id in modified_ids { put_id(mut tr, 15, id) }
-        put_message(mut results_buf, 7, tr)
+        put_uint(mut tr, 9, t.footprints_moved)
+        put_uint(mut tr, 10, t.tracks_created)
+        put_uint(mut tr, 11, t.zones_created)
+        put_uint(mut tr, 12, t.drawings_created)
+        put_uint(mut tr, 13, t.items_removed)
+        for id in t.created_ids { put_id(mut tr, 14, id) }
+        for id in t.modified_ids { put_id(mut tr, 15, id) }
+        for id in t.removed_ids { put_id(mut tr, 16, id) }
+        put_message(mut resp, 7, tr)
     }
-
-    if !dry_run && !edits.is_empty() {
-        if apply_edits(mut d, c, "Replicate layout", move edits) is .Some(err) {
-            return move err
-        }
-    }
-
-    put_bool(mut resp, 4, succeeded > 0 && failed == 0)
-    put_int(mut resp, 5, succeeded)
-    put_int(mut resp, 6, failed)
-    resp.push_bytes(results_buf.view_of())
     good("kiapi.backplane.ReplicateLayoutResponse", move resp)
 }
