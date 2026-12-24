@@ -954,6 +954,7 @@ impl Doc {
                 let text = text(n);
                 status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
             }
+            self.stage_drops(tx)?;
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
         })();
         if let Err(e) = staged {
