@@ -20,6 +20,9 @@ struct Body {
     polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
     tiles: Vec<pcbnew.geom.P> = []
     boxes: Vec<pcbnew.geom.Box2> = []
+    /// Of a ring made with arcs, those arcs and the straight sides between them. A stroke is held against these.
+    bends: Vec<Curve> = []
+    sides: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
 }
 
 /// How far apart, in whole nanometres rounded down, and the point reported.
@@ -142,6 +145,29 @@ priv fn ring_line(pts: [pcbnew.geom.P], a: pcbnew.geom.P, b: pcbnew.geom.P, reac
         }
     }
     if near_enough(best, reach) { .Some(Touch { d: root(best), at }) } else { .None }
+}
+
+/// The same for an outline with arcs in it. A straight side within reach ends the search before the arcs are tried.
+priv fn bent_ring_line(s: Body, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    if within_ring(s.pts, a) { return .Some(Touch { d: 0, at: a }) }
+    let best = NEVER
+    let at = a
+    for e in s.sides {
+        let h = nearest(e.0, e.1, a, b)
+        if h.0 < best {
+            best = h.0
+            at = h.1
+            if best == 0 { break }
+        }
+    }
+    if near_enough(best, reach) { return .Some(Touch { d: root(best), at }) }
+    let out: Option<Touch> = .None
+    let least = NEVER
+    for q in s.bends { if bend_line(q, a, b, reach) is .Some(h) { if h.d < least {
+        least = h.d
+        out = .Some(h)
+    } } }
+    out
 }
 
 /// SHAPE_SEGMENT::Collide with a bare segment.
@@ -485,6 +511,7 @@ priv fn collide(p: Body, o: Body, reach: i64) -> Option<Touch> {
         (.Disc, .Stroke) => thinner(disc_line(p.a, p.w, o.a, o.z, reach + half), half)
         (.Disc, _) => bend_near_disc(o.q, p.a, p.w).touch(reach)
         (.Ring, .Ring) => ring_ring(p.pts.clone(), o.pts.clone(), reach)
+        (.Ring, .Stroke) if !p.bends.is_empty() => thinner(bent_ring_line(p, o.a, o.z, reach + half), half)
         (.Ring, .Stroke) => thinner(ring_line(p.pts, o.a, o.z, reach + half), half)
         (.Ring, _) => {
             if within_ring(p.pts, o.a) { return .Some(Touch { d: 0, at: o.a }) }
@@ -663,12 +690,17 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
             && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b,it.fp,0)) {
             pts = [it.at,pcbnew.geom.pt(it.end.x,it.at.y),it.end,pcbnew.geom.pt(it.at.x,it.end.y)]
         }
+        if q.smooth != pcbnew.geom.NONE {
+            let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
+            out.push(box_body(bb, b.shapes[it.sub].radius, b.setup.max_error))
+            continue
+        }
         let boxed = it.kind == .Pad && k == 0 && q.fill && q.len == 4
         // KiCad lists the corners of a pad from the bottom left, the other way round.
         if boxed && b.pads[it.sub].shape != .Trapezoid { pts.reverse() }
         if it.kind == .Shape && b.shapes[it.sub].form == .Rect && b.shapes[it.sub].radius > 0 && q.len >= 8 && q.len % 4 == 0
             && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)) {
-            rounded(mut out, pts, q, w)
+            rounded(mut out, pts, q, w, b.setup.max_error)
             continue
         }
         if q.fill {
@@ -688,19 +720,13 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
     move out
 }
 
-/// A drawn rectangle with round corners. Its points come as four equal runs from the top left corner on,
-/// where KiCad starts with the top side. But if the last arc ends just where the outline began, KiCad joins the two
-/// points and turns the outline until that arc leads.
-priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim, w: i64) {
-    let n = pts.len() / 4
-    let bb = pcbnew.geom.box_empty()
-    for p in pts { bb = pcbnew.geom.box_add(bb, p, 0) }
-    let r = (pts[n - 1].x - pts[0].x).abs()
+/// ROUNDRECT: where the outline of a box with round corners starts, and its arcs. A circle and the ends of an oval are one
+/// arc each, and every arc is made from its centre and start.
+priv fn box_arcs(bb: pcbnew.geom.Box2, r: i64) -> (pcbnew.geom.P, Vec<Curve>) {
     let l = bb.x0 + r
     let t = bb.y0 + r
     let e = bb.x1 - r
     let f = bb.y1 - r
-    // ROUNDRECT: a circle and the ends of an oval are one arc each, and every arc is made from its centre and start.
     let arcs: Vec<(pcbnew.geom.P, pcbnew.geom.P, f64)> = []
     let at = pcbnew.geom.pt(l, bb.y0)
     if e <= l && f <= t {
@@ -715,21 +741,82 @@ priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim
         arcs = [(pcbnew.geom.pt(e, t), pcbnew.geom.pt(e, bb.y0), 90.0), (pcbnew.geom.pt(e, f), pcbnew.geom.pt(bb.x1, f), 90.0)
             (pcbnew.geom.pt(l, f), pcbnew.geom.pt(l, bb.y1), 90.0), (pcbnew.geom.pt(l, t), pcbnew.geom.pt(bb.x0, t), 90.0)]
     }
+    let out: Vec<Curve> = []
+    for a in arcs { out.push(swung(a.0, a.1, a.2)) }
+    (at, move out)
+}
+
+/// The lines and arcs KiCad takes a box with round corners apart into: where each starts, its middle if it is an arc,
+/// and where it ends. The last arc leads if it ends just where the outline began.
+pub fn box_sides(bb: pcbnew.geom.Box2, r: i64) -> Vec<(pcbnew.geom.P, Option<pcbnew.geom.P>, pcbnew.geom.P)> {
+    let (at, arcs) = box_arcs(bb, r)
+    let out: Vec<(pcbnew.geom.P, Option<pcbnew.geom.P>, pcbnew.geom.P)> = []
+    let from = at
+    for q in arcs {
+        if from != q.a { out.push((from, .None, q.a)) }
+        out.push((q.a, .Some(q.m), q.z))
+        from = q.z
+    }
+    if from != at { out.push((from, .None, at)) }
+    if from != at || arcs.len() < 2 { return out }
+    let turned: Vec<(pcbnew.geom.P, Option<pcbnew.geom.P>, pcbnew.geom.P)> = []
+    for k in 0..out.len() { turned.push(out[(out.len() - 1 + k) % out.len()]) }
+    turned
+}
+
+/// The corners KiCad collides a filled box with round corners by. If the last arc ends just where the outline began,
+/// KiCad joins the two points and turns the outline until that arc leads.
+pub fn box_outline(bb: pcbnew.geom.Box2, r: i64, error: i64) -> Vec<pcbnew.geom.P> {
+    let (at, arcs) = box_arcs(bb, r)
+    let out: Vec<pcbnew.geom.P> = [at]
+    let last: u64 = 0
+    for k in 0..arcs.len() {
+        last = out.len()
+        for p in arcs[k].points(std.num.max(error / 5, 1)) {
+            if out[out.len() - 1] == p { if p == arcs[k].a { last = out.len() - 1 } } else { out.push(p) }
+        }
+    }
+    if out.len() < 2 || out[out.len() - 1] != at { return out }
+    let _ = (try out.pop()).ok()
+    if arcs.len() < 2 { return out }
+    let turned: Vec<pcbnew.geom.P> = []
+    for k in 0..out.len() { turned.push(out[(last + k) % out.len()]) }
+    turned
+}
+
+/// A filled box with round corners.
+priv fn box_body(bb: pcbnew.geom.Box2, r: i64, error: i64) -> Body {
+    let out = ring_body(box_outline(bb, r, error))
+    let (at, arcs) = box_arcs(bb, r)
+    let from = at
+    for a in arcs {
+        if from != a.a { out.sides.push((from, a.a)) }
+        from = a.z
+        out.bends.push(a)
+    }
+    if from != at { out.sides.push((from, at)) }
+    move out
+}
+
+/// A drawn rectangle with round corners. Its points come as four equal runs from the top left corner on,
+/// where KiCad starts with the top side, but for an outline that closes with an arc.
+priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim, w: i64, error: i64) {
+    let n = pts.len() / 4
+    let bb = pcbnew.geom.box_empty()
+    for p in pts { bb = pcbnew.geom.box_add(bb, p, 0) }
+    let r = (pts[n - 1].x - pts[0].x).abs()
+    let (at, arcs) = box_arcs(bb, r)
     let sides: Vec<Body> = []
     let from = at
     for a in arcs {
-        if from != a.1 { sides.push(stroke_body(from, a.1, w)) }
-        let c = swung(a.0, a.1, a.2)
+        if from != a.a { sides.push(stroke_body(from, a.a, w)) }
+        let c = a
         c.width = w
         from = c.z
         sides.push(bend_body(c))
     }
     let joined = arcs.len() > 1 && from == at
-    if q.fill {
-        let turned: Vec<pcbnew.geom.P> = []
-        for e in 0..pts.len() { turned.push(pts[(e + (if joined { 0 } else { n - 1 })) % pts.len()]) }
-        out.push(ring_body(move turned))
-    }
+    if q.fill { out.push(box_body(bb, r, error)) }
     if q.r == 0 && q.fill { return }
     if from != at { sides.push(stroke_body(from, at, w)) }
     if joined { try { out.push(sides.pop()?) } catch { _ => {} } }
@@ -782,8 +869,20 @@ pub fn fill(meshes: [pcbnew.triangles.Mesh], scan_small: bool = false, whole: bo
 
 /// Where KiCad says item `i` comes too close to a fill: at the first of the nearest triangles.
 pub fn fill_marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, bore: bool, f: Fill, reach: i64) -> Option<pcbnew.geom.P> {
-    let own = bodies(b, i, x, bore)
-    let near = pcbnew.geom.box_grow(b.items[i].bb, reach + 5000)
+    fill_touch(bodies(b, i, x, bore), b.items[i].bb, f, reach)
+}
+
+/// The same for all pads and drawings of a footprint, pads first, as KiCad puts a footprint together.
+pub fn footprint_marker(b: pcbnew.board.Board, parts: [(u64, pcbnew.geom.Span)], f: Fill) -> Option<pcbnew.geom.P> {
+    let all: Vec<Body> = []
+    for e in parts { for q in bodies(b, e.0, e.1, false) { all.push(q.clone()) } }
+    let bb = pcbnew.geom.box_empty()
+    for e in parts { bb = pcbnew.geom.box_union(bb, b.items[e.0].bb) }
+    fill_touch(all, bb, f, 0)
+}
+
+priv fn fill_touch(own: [Body], bb: pcbnew.geom.Box2, f: Fill, reach: i64) -> Option<pcbnew.geom.P> {
+    let near = pcbnew.geom.box_grow(bb, reach + 5000)
     let best = NEVER
     let at: Option<pcbnew.geom.P> = .None
     // Skip only complete runs in the original search order. The first
