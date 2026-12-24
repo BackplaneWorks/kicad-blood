@@ -647,6 +647,8 @@ enum Ask {
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
+    /// How near counts, or how far around.
+    Mend(super::tools::Mend),
 }
 struct Prompt {
     ask: Ask,
@@ -892,6 +894,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
+        Edit::Mend { .. } => "mend",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -1534,7 +1537,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
@@ -2250,6 +2253,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::Mend(how) => {
+                let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
             Ask::Corner(corner) => {
                 let result = self.corner_answer(corner, &value);
                 return self.say(result);
@@ -3724,6 +3731,10 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.to_lines" => return Some(Reshape(reshape::Act::Convert(reshape::To::Lines))),
         "shape.to_tracks" => return Some(Reshape(reshape::Act::Convert(reshape::To::Tracks))),
         "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
+        "shape.simplify" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Simplify { tolerance: 0.1 }))),
+        "shape.heal" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Heal { tolerance: 0.5 }))),
+        "shape.outset" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: true }))),
+        "shape.outset_square" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: false }))),
         "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
@@ -4010,6 +4021,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };

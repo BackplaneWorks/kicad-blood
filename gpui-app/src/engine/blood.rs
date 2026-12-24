@@ -43,6 +43,8 @@ pub(crate) mod dimensions;
 pub(crate) mod figures;
 #[path = "convert.rs"]
 mod convert;
+#[path = "mend.rs"]
+mod mend;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
@@ -934,7 +936,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
-    use crate::editors::tools::{Corner, Form, Together};
+    use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -963,6 +965,11 @@ fn op_label(edit: &Edit) -> &'static str {
             Form::Lines => "Convert to lines",
             Form::Tracks => "Convert to tracks",
             Form::Arc => "Create arc",
+        },
+        Edit::Mend { how, .. } => match how {
+            Mend::Simplify { .. } => "Simplify outlines",
+            Mend::Heal { .. } => "Heal shapes",
+            Mend::Outset { .. } => "Outset",
         },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
@@ -1435,6 +1442,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
+        Ok(self.mend(ids, how)?.1)
     }
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
         Ok(self.cut_corners(ids, how)?.1)
