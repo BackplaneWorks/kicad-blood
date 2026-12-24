@@ -14,6 +14,8 @@ priv struct Extras {
     classes: kicad_plot.Drawing
     /// Net to the class its chain gives it.
     chained: Map<str, str>
+    /// Library symbols that variants show instead, by library id.
+    others: Map<str, LibCopy>
 }
 
 /// The flags of a sheet symbol and of those above it, for the sheet they show.
@@ -217,6 +219,16 @@ priv fn own_fields(model: eeschema.erc.Model, units: [u64], private: Vec<str>) -
     out
 }
 
+/// The fields a variant takes from another library symbol, the standard ones first.
+priv fn other_fields(copy: LibCopy) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in ["Value", "Footprint", "Datasheet", "Description"] { out.push((n.clone(), copy_field(copy, n))) }
+    for f in copy.fields { if !standard(f.0) { out.push(f.clone()) } }
+    let full: Vec<(str, str)> = []
+    for f in out { if !f.1.is_empty() { full.push(f.clone()) } }
+    full
+}
+
 priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, project: str, sexpr: bool) -> Doc {
     let sym = model.symbols[part.symbols[0]]
     let sh = model.sheets[sym.sheet]
@@ -270,12 +282,21 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     if sexpr {
         let all = doc("variants", [])
         for ch in placed.changes {
-            if ch.sheet_path != sh.uuid_path || (ch.flags.is_empty() && ch.fields.is_empty()) { continue }
+            if ch.sheet_path != sh.uuid_path || (ch.flags.is_empty() && ch.fields.is_empty() && ch.other.is_empty()) { continue }
             let v = doc("variant", [("name", ch.variant.clone())])
             for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
-            if !ch.fields.is_empty() {
+            if !ch.other.is_empty() { v.kids.push(property_doc("symbol_override", ch.other)) }
+            let said = ch.fields.clone()
+            if more.others.lookup(ch.other) is .Some(o) {
+                for f in other_fields(o) {
+                    let given = false
+                    for g in ch.fields { if g.0 == f.0 { given = true } }
+                    if !given && f.1 != part_field(model, part, f.0) { said.push(f.clone()) }
+                }
+            }
+            if !said.is_empty() {
                 let list = doc("fields", [])
-                for f in ch.fields { list.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
+                for f in said { list.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
                 v.kids.push(list)
             }
             all.kids.push(v)
@@ -583,7 +604,7 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     needs { std.sys.Fs } fails { kicad_plot.Unsupported }
 {
     let more = Extras {
-        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chained: Map.new(),
+        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chained: Map.new(), others: Map.new(),
         classes: kicad_plot.read_drawing(pro) catch { _ => fail kicad_plot.Unsupported { what: "project file" } },
     }
     for sh in model.sheets {
@@ -618,6 +639,18 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     let h = home ?? eeschema.erc.LibraryHome.new("", "")
     let folder = kicad_cli.paths.parent(path)
     if folder.is_empty() { folder = "." }
+    for file in more.facts.keys() {
+        let .Some(facts) = more.facts.lookup(file) else { continue }
+        for id in facts.placed.keys() {
+            let .Some(p) = facts.placed.lookup(id) else { continue }
+            for c in p.changes {
+                if c.other.is_empty() || more.others.contains(c.other) { continue }
+                let found = eeschema.library.symbol(c.other, folder, "${h.config}/sym-lib-table", h.vars) catch { _ => .None }
+                let .Some(t) = found else { continue }
+                for one in read_facts("(kicad_sch (version 20260306) (lib_symbols ${t.pretty()}))").copies.values() { more.others.insert(c.other.clone(), one.clone()) }
+            }
+        }
+    }
     read_locations("$folder/sym-lib-table", h, folder, 0, mut more.libraries)
     if !h.config.is_empty() { read_locations("${h.config}/sym-lib-table", h, folder, 0, mut more.libraries) }
     more
