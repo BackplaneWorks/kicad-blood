@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "symbol_formats.rs"]
 mod formats;
+#[path = "variant_manager.rs"]
+mod manager;
 #[path = "symbol_variants.rs"]
 mod variants;
 #[path = "symbol_presets.rs"]
@@ -61,8 +63,9 @@ struct Symbol {
 /// One part with a reference of its own. Its units are symbols that share all their fields.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
+    inherited: variants::Inherited,
     reference: String,
-    unit_refs: Vec<String>,
+    unit_refs: Vec<(String, variants::Inherited)>,
     symbols: Vec<usize>,
 }
 
@@ -105,6 +108,8 @@ struct Row {
 enum Typing {
     Cell,
     Preset,
+    VariantName,
+    VariantDescription,
     Format(formats::Field),
     Filter,
     NewField,
@@ -131,6 +136,7 @@ pub(super) struct Table {
     filter: String,
     views: presets::Views,
     formats: formats::Formats,
+    manager: manager::Editor,
     variants: Vec<String>,
     variant: String,
     /// The row, and the column by its number among all.
@@ -152,6 +158,7 @@ pub(super) enum Action {
     Open(usize),
     View(presets::Command),
     NextVariant,
+    Manage(manager::Command),
     NextFormat,
     Format(formats::Command),
     Grouped,
@@ -238,7 +245,8 @@ fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
 }
 
 fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>)>>::new());
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>, variants::Inherited)>>::new());
+    let paths = variants::sheet_flags(sheets, &copies, project, variant);
     for (file, sheet) in sheets {
         let copies = copies(file);
         let library = presets::UnitNames::from_sheet(sheet);
@@ -260,14 +268,20 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
                 let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i, full));
+                parts.entry(key).or_default().push((unit, i, full, paths.get(here).copied().unwrap_or_default()));
             }
         }
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
         units.sort_by_key(|u| u.0);
-        let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
-        Part { unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        let multiple = units.len() > 1;
+        let unit_refs = units.iter_mut().filter_map(|u| {
+            u.2.take().or_else(|| multiple.then(|| key.clone())).map(|name| (name, u.3))
+        }).collect();
+        // A package can have units on different sheets. Only a mark
+        // inherited by every placed unit is forced for the whole package.
+        let inherited = units.iter().map(|u| u.3).reduce(variants::Inherited::common).unwrap_or_default();
+        Part { inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -314,6 +328,7 @@ impl Table {
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
             filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
             views: presets::Views::new(settings),
+            manager: Default::default(),
             variants: Vec::new(),
             variant: String::new(),
             formats: formats::Formats::load(&serde_json::Value::Null),
@@ -341,6 +356,7 @@ impl Table {
     }
     fn of_part(&self, p: usize, c: usize) -> &str {
         let part = &self.parts[p];
+        if let Some(mark) = part.inherited.value(&self.columns[c].name) { return mark; }
         if self.columns[c].name == REFERENCE { &part.reference } else { part.symbols.first().map_or("", |&s| self.of_symbol(s, c)) }
     }
     /// The different texts that the parts of a row have in a column, by the alphabet as in KiCad.
@@ -381,9 +397,28 @@ impl Table {
         let bom = self.columns.iter().position(|c| c.name == BOM);
         let shown: Vec<usize> = self.shown().collect();
         let by: Vec<usize> = (0..self.columns.len()).filter(|&c| self.columns[c].group && !matches!(self.columns[c].name.as_str(), QUANTITY | NUMBER)).collect();
+        // KiCad filters placed units before combining them into a package. Recompute
+        // the row's forced marks from the units still visible on this pass.
+        let reference_filter = pattern.as_ref().filter(|_| matches!(self.views.scope, presets::Scope::Reference));
+        let hide_dnp = self.views.exclude_dnp;
+        let listed = self.listed;
+        let eligible = |(name, flags): &&(String, variants::Inherited)| {
+            (!hide_dnp || flags.value(DNP).is_none())
+                && (!listed || flags.value(BOM).is_none())
+                && reference_filter.is_none_or(|re| re.is_match(name))
+        };
         let mut groups: Vec<Vec<usize>> = vec![];
         let mut known: HashMap<Vec<&str>, usize> = HashMap::new();
-        for p in 0..self.parts.len() {
+        let mut visible = Vec::with_capacity(self.parts.len());
+        for (p, part) in self.parts.iter_mut().enumerate() {
+            if !part.unit_refs.is_empty() {
+                let Some(flags) = part.unit_refs.iter().filter(eligible).map(|u| u.1)
+                    .reduce(variants::Inherited::common) else { continue };
+                part.inherited = flags;
+            }
+            visible.push(p);
+        }
+        for p in visible {
             if self.listed && bom.is_some_and(|c| !self.of_part(p, c).is_empty()) {
                 continue;
             }
@@ -432,7 +467,9 @@ impl Table {
             Some(m) => if text.trim().is_empty() { "" } else { m.says },
             None => text,
         };
-        let symbols: Vec<usize> = r.parts.iter().flat_map(|&p| self.parts[p].symbols.iter().copied()).collect();
+        let symbols: Vec<usize> = r.parts.iter()
+            .filter(|&&p| self.parts[p].inherited.value(&self.columns[c].name).is_none())
+            .flat_map(|&p| self.parts[p].symbols.iter().copied()).collect();
         for s in symbols {
             let filed = self.symbols[s].values.get(self.columns[c].filed()).map_or("", String::as_str);
             if filed == text {
@@ -514,6 +551,8 @@ impl Table {
                 }
             }
             Typing::Format(field) => self.formats.set(field, text.text),
+            Typing::VariantName => self.manager.name = name,
+            Typing::VariantDescription => self.manager.description = name,
             Typing::Preset => self.views.name = name,
             Typing::Filter => {}
             Typing::NewField | Typing::Rename(_) if name.is_empty() => {}
@@ -699,7 +738,7 @@ impl KicadBloodPane {
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
         let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
-        let variants = variants::names(&settings["schematic"]);
+        let variants = manager::available(&settings["schematic"], &sheets, &project);
         if !variant.is_empty() && !variants.iter().any(|n| n == variant) {
             return Err("Project variants changed. Reopen the table".into());
         }
@@ -715,6 +754,7 @@ impl KicadBloodPane {
             return Err("There are no parts in this schematic yet".into());
         }
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.manager = manager::Editor::load(&settings["schematic"], variant);
         table.variants = variants;
         table.variant = variant.into();
         table.formats = formats::Formats::load(&settings["schematic"]);
@@ -756,6 +796,7 @@ impl KicadBloodPane {
             (new.open, new.grouped, new.listed, new.filter, new.scroll) = (old.open, old.grouped, old.listed, old.filter, old.scroll);
             new.views.keep_selection(&old.views);
             new.formats = old.formats;
+            new.manager.open = old.manager.open;
             new.arrange();
         }
         self.fields = Some(new);
@@ -799,7 +840,13 @@ impl KicadBloodPane {
         if action != Action::Format(formats::Command::Delete) {
             table.formats.deleting = false;
         }
+        if action != Action::Manage(manager::Command::Delete) {
+            table.manager.confirm = false;
+        }
         match action {
+            Action::Manage(command) => if let Err(e) = self.manage_variant(command) {
+                if let Some(t) = self.fields.as_mut() { t.error = e; }
+            },
             Action::Format(command) => if let Err(e) = table.format_command(command) {
                 table.error = e;
             },

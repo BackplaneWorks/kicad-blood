@@ -959,6 +959,7 @@ mod annotate;
 mod blood;
 pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
+pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};

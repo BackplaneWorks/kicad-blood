@@ -1,0 +1,218 @@
+namespace pcbnew.drc
+
+// Annular rings of plated pads. Pads about their hole are measured along their axes; for the others KiCad looks for
+// the nearest points of the pad's polygon and the hole.
+
+priv fn ring_of_pad(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, i: u64) {
+    let it = b.items[i]
+    let p = b.pads[it.sub]
+    let twins: Vec<u64> = []
+    if it.fp != NONE {
+        let f = b.fps[it.fp]
+        for k in f.first..f.first + f.count {
+            if k != i && b.items[k].kind == .Pad && b.pads[b.items[k].sub].number == p.number { twins.push(k) }
+        }
+    }
+    for e in stacks(b, i) {
+        let f = pcbnew.rules.find(s.rules, b, .Annular, i, NONE, e.0)
+        let near: Vec<u64> = []
+        let covered = false
+        let cut = false
+        let pad_box = pcbnew.geom.span_box(b.geo, on_layer(b, i, e.0))
+        for t in twins {
+            let o = b.items[t]
+            if !pcbnew.board.has(o.layers, e.0) { continue }
+            let ob = pcbnew.geom.span_box(b.geo, on_layer(b, t, e.0))
+            if !pcbnew.geom.box_hits(ob, pad_box) { continue }
+            near.push(t)
+            if ob.x0 <= pad_box.x0 && ob.y0 <= pad_box.y0 && ob.x1 >= pad_box.x1 && ob.y1 >= pad_box.y1 { covered = true }
+            if o.hr > 0 && pcbnew.geom.box_hits(b.geo.prims[o.hole.first].bb, pad_box) { cut = true }
+        }
+        let ring: i64 = -1
+        for part in it.shapes { if pcbnew.board.has(part.mask, e.0) { ring = part.ring } }
+        // Same-number pads only add copper: a pad that passes on its own passes, and a round one keeps its own ring.
+        let settled = !cut && !covered && f.max.is_none() && (match f.min { .Some(m) => p.shape == .Circle || ring >= m, .None => false })
+        if ring < 0 || (!near.is_empty() && !settled) { ring = united_ring(b, i, twins, e.0) }
+        range(mut log, run, s, b, "annular_width", i, f, ring, ring, it.at, e.0)
+    }
+}
+
+/// Ring of a pad together with all pads of its number, on whatever layer they are: how far the wall of its hole is from the
+/// edge of the copper, whichever of the two lies outside. A hole whose middle is off the copper has none.
+priv fn united_ring(b: pcbnew.board.Board, i: u64, twins: [u64], layer: u64) -> i64 {
+    let it = b.items[i]
+    let error = b.setup.max_error
+    let rings = pad_outline(b, i, layer)
+    if !twins.is_empty() {
+        let holes: Vec<Vec<pcbnew.polygon.Point>> = []
+        for t in twins {
+            let o = b.items[t]
+            let sp = copper_of(b, t, layer)
+            // KiCad draws the other pads with the error outside.
+            if sp.len == 1 && b.geo.prims[sp.first].fill || sp.len == 1 && b.geo.prims[sp.first].len < 3 {
+                rings.push(turned(points_of(pcbnew.outgrow.ring(b.geo, b.geo.prims[sp.first], 0, error))))
+            } else {
+                for ring in pcbnew.polygon.inflate(pad_outline(b, t, layer), error, error, .Round, true) { rings.push(ring.clone()) }
+            }
+            if o.hr > 0 { holes.push(turned(sliver_stroke(o.ha, o.hb, o.hr, error))) }
+        }
+        rings = pcbnew.polygon.boolean(rings, holes, .Difference)
+    }
+    let at = pcbnew.polygon.point(it.at.x, it.at.y)
+    if !pcbnew.polygon.contains(rings, at) { return 0 }
+    let best = 1.0e15
+    if twins.is_empty() && rings.len() > 1 {
+        for cut in seams(rings, it.at, it.deg) {
+            let d = pcbnew.geom.seg_seg(cut.0, cut.1, it.ha, it.hb).d.sqrt()
+            if d == 0.0 { return 0 }
+            best = std.f64.min(best, std.f64.abs(d - it.hr.to_f64()))
+        }
+    }
+    for ring in rings {
+        for k in 0..ring.len() {
+            let u = ring[k]
+            let v = ring[(k + 1) % ring.len()]
+            let d = pcbnew.geom.seg_seg(pcbnew.geom.pt(u.x, u.y), pcbnew.geom.pt(v.x, v.y), it.ha, it.hb).d.sqrt()
+            if d == 0.0 { return 0 }
+            best = std.f64.min(best, std.f64.abs(d - it.hr.to_f64()))
+        }
+    }
+    if best >= 1.0e15 { 0 } else { pcbnew.geom.round(best) }
+}
+
+/// The cuts by which KiCad joins the gaps in a custom pad to its outline: level in the pad, from the leftmost corner of
+/// each gap to the nearest edge on its left. They count as edges of the pad.
+priv fn seams(rings: Vec<Vec<pcbnew.polygon.Point>>, at: pcbnew.geom.P, deg: f64) -> Vec<(pcbnew.geom.P, pcbnew.geom.P)> {
+    let own: Vec<Vec<pcbnew.geom.P>> = []
+    for ring in rings {
+        let ps: Vec<pcbnew.geom.P> = []
+        for p in ring { ps.push(pcbnew.geom.rotate(pcbnew.geom.pt(p.x - at.x, p.y - at.y), -deg)) }
+        own.push(move ps)
+    }
+    let out: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    for i in 0..rings.len() {
+        if pcbnew.shapes.twice(rings[i]) >= 0 { continue }
+        let tip = own[i][0]
+        for p in own[i] { if p.x < tip.x || (p.x == tip.x && p.y > tip.y) { tip = p } }
+        let best: Option<i64> = .None
+        for j in 0..own.len() {
+            if j == i { continue }
+            for k in 0..own[j].len() {
+                let u = own[j][k]
+                let v = own[j][(k + 1) % own[j].len()]
+                if tip.y < std.num.min(u.y, v.y) || tip.y > std.num.max(u.y, v.y) { continue }
+                let x = std.num.max(u.x, v.x)
+                if u.y != v.y { x = u.x + pcbnew.geom.round((v.x - u.x).to_f64() * (tip.y - u.y).to_f64() / (v.y - u.y).to_f64()) }
+                if x <= tip.x && x > (best ?? x - 1) { best = .Some(x) }
+            }
+        }
+        if best is .Some(x) {
+            out.push((pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(x, tip.y), deg)), pcbnew.geom.add(at, pcbnew.geom.rotate(tip, deg))))
+        }
+    }
+    out
+}
+
+/// The copper of a pad on a layer, or what it has elsewhere if it is not on that one.
+priv fn copper_of(b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.Span {
+    let sp = on_layer(b, i, layer)
+    if sp.len > 0 || b.items[i].shapes.is_empty() { return sp }
+    b.items[i].shapes[0].span
+}
+
+priv fn points_of(ps: [pcbnew.geom.P]) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in ps { out.push(pcbnew.polygon.point(p.x, p.y)) }
+    out
+}
+
+/// The ring running the positive way.
+priv fn turned(move ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point> {
+    if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+    pcbnew.shapes.clean(ring)
+}
+
+/// The polygon KiCad draws for a pad, curves inside the true shape.
+priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = b.items[i]
+    let sp = copper_of(b, i, layer)
+    let error = b.setup.max_error
+    let whole = b.pads[it.sub].shape != .Custom
+    // Plain pads take at least 16 corners for a circle.
+    let least: i64 = if whole { 16 } else { 0 }
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    let cuts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        let ps: Vec<pcbnew.geom.P> = []
+        for j in q.first..q.first + q.len { ps.push(b.geo.pts[j]) }
+        if whole && b.pads[it.sub].shape == .RoundRect && q.r > 0 {
+            // The rounded pad itself holds its inner box only; a corner may be larger than the pad after a lopsided scale.
+            let size = b.pads[it.sub].size
+            let c = ps[0]
+            if q.len == 4 {
+                c = pcbnew.geom.mid(ps[0], ps[2])
+            } else if q.len == 2 {
+                c = pcbnew.geom.mid(ps[0], ps[1])
+            }
+            if !b.pads[it.sub].normal {
+                let w = if q.len == 4 { pcbnew.geom.round(pcbnew.geom.norm(ps[0], ps[1])) } else { 0 }
+                let h = if q.len == 4 { pcbnew.geom.round(pcbnew.geom.norm(ps[1], ps[2])) } else { 0 }
+                size = pcbnew.geom.pt(w + 2 * q.r, h + 2 * q.r)
+            }
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in pcbnew.board.soft_box(size.x, size.y, q.r, 0, [false, false, false, false], error) {
+                ring.push(pcbnew.geom.add(c, pcbnew.geom.rotate(p, it.deg)))
+            }
+            out.push(turned(points_of(ring)))
+            continue
+        }
+        if q.len == 1 {
+            out.push(turned(spun_disc(ps[0], q.r, error, least, if whole { 0.0 } else { it.deg })))
+            continue
+        }
+        if q.bow != pcbnew.geom.NONE {
+            let w = b.geo.bows[q.bow]
+            if w.a != w.z {
+                out.push(turned(stroked_arc(w.a, w.mid ?? w.a, w.z, q.r, error.to_f64())))
+                continue
+            }
+            let r = pcbnew.geom.round(w.r)
+            out.push(turned(spun_disc(w.c, r + q.r, error, 0, it.deg)))
+            if r > q.r {
+                let n = (pcbnew.outgrow.chords(r - q.r, error) + 7) / 8 * 8
+                cuts.push(turned(spun_disc(w.c, r - q.r + pcbnew.outgrow.lift(r - q.r, n), error, n, it.deg)))
+            }
+            continue
+        }
+        if q.closed && q.fill {
+            if q.r > 0 && !square(ps) {
+                for ring in pcbnew.polygon.inflate([turned(points_of(ps))], q.r, error, .Round, false) { out.push(ring.clone()) }
+                continue
+            }
+            out.push(turned(points_of(ps)))
+        }
+        if q.r == 0 { continue }
+        let sides = if q.closed { q.len } else { q.len - 1 }
+        for j in 0..sides { out.push(turned(sliver_stroke(ps[j], ps[(j + 1) % q.len], q.r, error, least))) }
+    }
+    if out.len() == 1 && cuts.is_empty() { return out }
+    pcbnew.polygon.boolean(out, cuts, .Difference)
+}
+
+/// A disc whose corners were laid down before the pad was turned.
+priv fn spun_disc(c: pcbnew.geom.P, r: i64, error: i64, least: i64, deg: f64) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in sliver_disc(pcbnew.geom.pt(0, 0), r, error, least) {
+        let q = pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(p.x, p.y), deg))
+        out.push(pcbnew.polygon.point(q.x, q.y))
+    }
+    out
+}
+
+/// Is it a drawn rectangle? KiCad draws its sides with a round pen where it swells other polygons.
+priv fn square(ps: [pcbnew.geom.P]) -> bool {
+    if ps.len() != 4 { return false }
+    let slip = pcbnew.geom.norm(pcbnew.geom.pt(ps[0].x + ps[2].x, ps[0].y + ps[2].y), pcbnew.geom.pt(ps[1].x + ps[3].x, ps[1].y + ps[3].y))
+    slip < 6.0 && std.f64.abs(pcbnew.geom.norm(ps[0], ps[2]) - pcbnew.geom.norm(ps[1], ps[3])) < 6.0
+}

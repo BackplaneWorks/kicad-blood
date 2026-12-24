@@ -577,7 +577,7 @@ priv fn uuid(d: Doc, i: u64) -> str {
 
 /// Where a footprint's children land: turned by `deg`, scaled, then moved to `at`.
 @derive(Copy)
-struct Frame { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64, fp: u64 }
+struct Frame { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64, fp: u64, pad: bool = false }
 
 priv fn place(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     if f.fp == NONE { return p }
@@ -606,7 +606,8 @@ priv fn Frame.mean(f: Frame) -> f64 { (std.f64.abs(f.sx) + std.f64.abs(f.sy)) * 
 
 priv fn Frame.bent(f: Frame) -> bool { std.f64.abs(f.sx - f.sy) > 0.000000001 }
 
-priv fn grown(x: i64, k: f64) -> i64 { if k == 1.0 { x } else { pcbnew.geom.round(x.to_f64() * k) } }
+/// A length grown and rounded.
+pub fn grown(x: i64, k: f64) -> i64 { if k == 1.0 { x } else { pcbnew.geom.round(x.to_f64() * k) } }
 
 /// Growth of a footprint as seen by a child that is turned by `deg` in it. `mean` is for round things.
 @derive(Copy)
@@ -892,11 +893,60 @@ priv fn chamfered(mut b: Board, c: pcbnew.geom.P, hx: i64, hy: i64, deg: f64, cu
                 x - sx[k] * size + pcbnew.geom.round(sx[k].to_f64() * r * 0.70710678118654752)
                 y - sy[k] * size + pcbnew.geom.round(sy[k].to_f64() * r * 0.70710678118654752)
             )
-            pcbnew.geom.arc_points(mut run, a, q, e)
+            pcbnew.geom.arc_points(mut run, a, q, e, 50.0)
         }
         for p in run { b.geo.pts.push(pcbnew.geom.add(c, pcbnew.geom.rotate(p, deg))) }
     }
     b.geo.seal(f, 0, true, true)
+}
+
+/// Half a length as KiCad halves a vector: a half goes away from zero.
+priv fn half_of(v: i64) -> i64 { if v < 0 { (v - 1) / 2 } else { (v + 1) / 2 } }
+
+/// The outline of a box with round or cut corners about the origin, point for point as KiCad's polygoniser
+/// makes it inside the true shape. Corners go clockwise from the top left.
+pub fn soft_box(w: i64, h: i64, radius: i64, cut: i64, corners: [bool; 4], error: i64) -> Vec<pcbnew.geom.P> {
+    let hx = half_of(w)
+    let hy = half_of(h)
+    let ways = [pcbnew.geom.pt(0, -1), pcbnew.geom.pt(1, 0), pcbnew.geom.pt(0, 1), pcbnew.geom.pt(-1, 0), pcbnew.geom.pt(0, -1)]
+    let spots = [pcbnew.geom.pt(-hx, -hy), pcbnew.geom.pt(hx, -hy), pcbnew.geom.pt(hx, hy), pcbnew.geom.pt(-hx, hy)]
+    let r = std.num.max(radius, 1).to_f64()
+    let slack = std.num.max(error, 1).to_f64()
+    let turn = if slack >= 2.0 * r { 45.0 } else { std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - slack / r) * 57.29577951308232) }
+    let step = 360.0 / std.num.max(16, pcbnew.geom.round(360.0 / turn)).to_f64()
+    let rest = 90.0
+    while rest > step { rest -= step }
+    let out: Vec<pcbnew.geom.P> = []
+    for i in 0..4 {
+        let c = spots[i]
+        let into = ways[i]
+        let away = ways[i + 1]
+        let size = if corners[i] { cut } else { radius }
+        if size <= 0 {
+            out.push(c)
+            continue
+        }
+        let start = pcbnew.geom.pt(c.x - into.x * size, c.y - into.y * size)
+        out.push(start)
+        if corners[i] {
+            out.push(pcbnew.geom.pt(c.x + away.x * size, c.y + away.y * size))
+            continue
+        }
+        let hub = pcbnew.geom.pt(start.x + away.x * size, start.y + away.y * size)
+        let arm = pcbnew.geom.sub(start, hub)
+        let a = (step + rest) / 2.0
+        while a < 90.0 {
+            out.push(pcbnew.geom.add(hub, pcbnew.geom.rotate(arm, -a)))
+            a += step
+        }
+        // KiCad mirrors the start over the diagonal, whose middle is rounded for an odd radius.
+        let odd = size % 2
+        out.push(pcbnew.geom.pt(c.x + away.x * size + (away.x - into.x) * odd, c.y + away.y * size + (away.y - into.y) * odd))
+    }
+    let kept: Vec<pcbnew.geom.P> = []
+    for p in out { if kept.is_empty() || kept[kept.len() - 1] != p { kept.push(p) } }
+    if kept.len() > 1 && kept[0] == kept[kept.len() - 1] { let _ = (try kept.pop()).ok() }
+    kept
 }
 
 /// The KiCad loader pins both axes of an invalid pad to one micrometre.
@@ -938,7 +988,8 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     } else if kind == .RoundRect {
         let rr = num_at(d, kid_arg(d, node, "roundrect_rratio"))
         let r = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * rr)
-        let _ = b.geo.rect(c, hx - r, hy - r, deg, r)
+        // A lopsided scale can leave a side shorter than its corners; then KiCad's inner box turns inside out.
+        let _ = if hx - r < 100 && hy - r < 100 && r > 0 { b.geo.seg(c, c, r) } else { b.geo.rect(c, abs(hx - r), abs(hy - r), deg, r) }
     } else if kind == .Trapezoid {
         let t = point(d, kid(d, node, "rect_delta"))
         let dx = t.x / 2
@@ -961,12 +1012,16 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
             flag(d, corner_node(corner), "bottom_right") && corner != NONE
             flag(d, corner_node(corner), "bottom_left") && corner != NONE
         ]
-        let _ = chamfered(mut b, c, hx, hy, deg, pcbnew.geom.round(side * ratio), pcbnew.geom.round(round * rr), flags)
+        let start = b.geo.pts.len()
+        for p in soft_box(size.x, size.y, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * ratio), flags, b.setup.max_error) {
+            b.geo.pts.push(pcbnew.geom.add(c, pcbnew.geom.rotate(p, deg)))
+        }
+        let _ = b.geo.seal(start, 0, true, true)
     }
     if form == .Custom {
         let p = kid(d, node, "primitives")
         if p != NONE {
-            let fr = Frame { at: c, deg, sx: g.x, sy: g.y, fp: 0 }
+            let fr = Frame { at: c, deg, sx: g.x, sy: g.y, fp: 0, pad: true }
             let j = p + 2
             while j < d.n[p].after {
                 if d.n[j].list && head(d, j).starts_with("gr_") && head(d, j) != "gr_vector" { let _ = draw(mut b, d, j, fr, length(d, j, "width"), graphic_fill(d, j, false)) }
@@ -1103,7 +1158,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     }
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
     // Technical layers of a pad follow the front copper shape.
-    it.shapes.push(LayerShape { mask: rest, span, ring: if p.normal { -1 } else { axial_ring(d,i,form,drill,g) } })
+    it.shapes.push(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g) })
     it.sub = b.pads.len()
     b.pads.push(move p)
     let _ = put(mut b, move it)
@@ -1250,22 +1305,23 @@ priv fn squeezed(f: Frame, e: pcbnew.ellipse.Ellipse) -> pcbnew.ellipse.Ellipse 
     }
     let theta = -f.deg * 0.017453292519943295
     let phi = e.turn * 0.017453292519943295
-    let (ct, st, cp, sp) = (theta.cos(), theta.sin(), phi.cos(), phi.sin())
+    // Where an axis lies along the footprint's, the last bits decide which way KiCad's ellipse points.
+    let (ct, st, cp, sp) = (kicad_geom.exact.cos(theta), kicad_geom.exact.sin(theta), kicad_geom.exact.cos(phi), kicad_geom.exact.sin(phi))
     let m00 = e.a * (f.sx * ct * cp - f.sy * st * sp)
     let m01 = -e.b * (f.sx * ct * sp + f.sy * st * cp)
     let m10 = e.a * (f.sx * st * cp + f.sy * ct * sp)
-    let m11 = e.b * (f.sy * ct * cp - f.sx * st * sp)
+    let m11 = e.b * (-f.sx * st * sp + f.sy * ct * cp)
     let ka = m00 * m00 + m10 * m10
     let kb = m00 * m01 + m10 * m11
     let kc = m01 * m01 + m11 * m11
-    let rad = ((ka - kc) * (ka - kc) + 4.0 * kb * kb).sqrt()
+    let rad = std.f64.hypot(ka - kc, 2.0 * kb)
     let long = std.f64.max(0.0, (ka + kc + rad) * 0.5).sqrt()
     let vx = if ka >= kc { 1.0 } else { 0.0 }
     let vy = if ka >= kc { 0.0 } else { 1.0 }
     if std.f64.abs(kb) > 0.000000000001 {
         vx = (ka + kc + rad) * 0.5 - kc
         vy = kb
-        let n = (vx * vx + vy * vy).sqrt()
+        let n = std.f64.hypot(vx, vy)
         vx = vx / n
         vy = vy / n
     }
@@ -1302,7 +1358,7 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             let tip = pcbnew.geom.rotate_about(e, a, -deg)
             let start = if deg < 0.0 { tip } else { e }
             let end = if deg < 0.0 { e } else { tip }
-            let _ = b.geo.arc(start, mid, end, r)
+            let _ = b.geo.drawn_arc(start, mid, end, r)
             return (Shape { form: .Arc }, start, end, mid)
         }
         if f.bent() {
@@ -1318,10 +1374,22 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
                 return oval(mut b, squeezed(f, pcbnew.ellipse.Ellipse { at: c.0, a: round_, b: round_, turn: 0.0, arc: true, from, to }), r, false)
             }
         }
+        if f.pad {
+            // Arcs of a custom pad are worked out in the pad and turned with it afterwards.
+            let own = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: f.sx, sy: f.sy, fp: f.fp }
+            let from = place(own, point(d, kid(d, i, "start")))
+            let to = place(own, point(d, kid(d, i, "end")))
+            let mid = drawn_mid(from, place(own, point(d, kid(d, i, "mid"))), to)
+            let back = if pcbnew.geom.arc_center(from, mid, to) is .Some(c) { pcbnew.geom.arc_sweep(from, mid, to, c.0) < 0.0 } else { false }
+            let q = if back { pcbnew.geom.rounded_arc(to, mid, from) } else { pcbnew.geom.rounded_arc(from, mid, to) }
+            for k in 0..3 { q[k] = pcbnew.geom.add(f.at, pcbnew.geom.rotate(q[k], f.deg)) }
+            let _ = b.geo.arc(q[0], q[1], q[2], r)
+            return (Shape { form: .Arc }, a, e, q[1])
+        }
         let m = drawn_mid(a, place(f, point(d, kid(d, i, "mid"))), e)
         // KiCad turns its ends round when it sweeps the other way, and measures from the ends in that order.
         let back = if pcbnew.geom.arc_center(a, m, e) is .Some(c) { pcbnew.geom.arc_sweep(a, m, e, c.0) < 0.0 } else { false }
-        let _ = if back { b.geo.arc(e, m, a, r) } else { b.geo.arc(a, m, e, r) }
+        let _ = if back { b.geo.drawn_arc(e, m, a, r) } else { b.geo.drawn_arc(a, m, e, r) }
         return (Shape { form: .Arc }, a, e, m)
     }
     if h.ends_with("_circle") {
@@ -1342,22 +1410,22 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         let c = place(f, pcbnew.geom.mid(p, q))
         let deg = if f.fp == NONE { 0.0 } else { f.deg }
         if corner > 0 {
-            // A lopsided scale bends the corners, so the outline is made before it.
-            let bent = f.fp != NONE && f.bent()
-            let sx = if f.fp == NONE || bent { 1.0 } else { std.f64.abs(f.sx) }
-            let hx = grown(abs(q.x - p.x) / 2, sx)
-            let hy = grown(abs(q.y - p.y) / 2, sx)
-            corner = grown(corner, sx)
-            let id = chamfered(mut b, if bent { pcbnew.geom.mid(p, q) } else { c }, hx, hy, if bent { 0.0 } else { deg }, 0, corner, [false, false, false, false])
-            if bent {
-                let run = b.geo.prims[id]
-                for k in 0..run.len { b.geo.pts[run.first + k] = place(f, b.geo.pts[run.first + k]) }
-                b.geo.prims[id].bb = pcbnew.geom.box_empty()
-                for k in 0..run.len { b.geo.prims[id].bb = pcbnew.geom.box_add(b.geo.prims[id].bb, b.geo.pts[run.first + k], 0) }
+            if level(f, corner) {
+                let k = if f.fp == NONE { 1.0 } else { std.f64.abs(f.sx) }
+                corner = grown(corner, k)
+                let id = chamfered(mut b, c, grown(abs(q.x - p.x) / 2, k), grown(abs(q.y - p.y) / 2, k), deg, 0, corner, [false, false, false, false])
+                b.geo.prims[id].r = r
+                b.geo.prims[id].fill = fill
+                b.geo.prims[id].bb = pcbnew.geom.box_grow(b.geo.prims[id].bb, r)
+            } else {
+                // Off the axes or lopsided it becomes a polygon, made in the footprint and then placed.
+                let first = b.geo.pts.len()
+                let hub = pcbnew.geom.pt(half_of(p.x + q.x), half_of(p.y + q.y))
+                for v in soft_box(abs(q.x - p.x), abs(q.y - p.y), corner, 0, [false, false, false, false], b.setup.max_error) {
+                    b.geo.pts.push(place(f, pcbnew.geom.add(hub, v)))
+                }
+                let _ = b.geo.seal(first, r, true, fill)
             }
-            b.geo.prims[id].r = r
-            b.geo.prims[id].fill = fill
-            b.geo.prims[id].bb = pcbnew.geom.box_grow(b.geo.prims[id].bb, r)
         } else {
             let first = b.geo.pts.len()
             for v in [p, pcbnew.geom.pt(q.x, p.y), q, pcbnew.geom.pt(p.x, q.y)] { b.geo.pts.push(place(f, v)) }
@@ -1571,50 +1639,60 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     let lk = kid(d, i, "layer")
     if lk != NONE { t.knockout = arg(d, lk, 1) != NONE }
     let fx = kid(d, i, "effects")
-    t.visible = !flag(d, i, "hide")
-    if fx != NONE {
-        if flag(d, fx, "hide") { t.visible = false }
-        let ft = kid(d, fx, "font")
-        if ft != NONE {
-            // (size height width)
-            t.height = len_at(d, arg(d, kid(d, ft, "size"), 0))
-            t.style.height = t.height
-            t.style.width = len_at(d, arg(d, kid(d, ft, "size"), 1))
-            t.style.thick = length(d, ft, "thickness")
-            t.style.italic = flag(d, ft, "italic")
-            t.outline_font = kid(d, ft, "face") != NONE
-            if f.fp != NONE && (f.sx != 1.0 || f.sy != 1.0) {
-                // KiCad divides by the scale and multiplies again, rounding each time. Text boxes stop there and
-                // keep the size of the file; other texts then grow with the footprint.
-                let sizes = [t.height, t.style.width, t.style.thick]
-                let by = [std.f64.abs(f.sy), std.f64.abs(f.sx), f.mean()]
-                for k in 0..3 {
-                    sizes[k] = grown(pcbnew.geom.round(sizes[k].to_f64() / by[k]), by[k])
-                    if kind != .TextBox { sizes[k] = grown(sizes[k], by[k]) }
-                }
-                t.height = sizes[0]
-                t.style.height = sizes[0]
-                t.style.width = sizes[1]
-                t.style.thick = sizes[2]
-            }
-            let ls = kid_arg(d, ft, "line_spacing")
-            if ls != NONE { t.style.spacing = num_at(d, ls) }
-            // Without a thickness KiCad draws bold at 1/5 and normal at 1/8 of the glyph width.
-            let w = std.num.min(t.style.width, t.height)
-            let bold = flag(d, ft, "bold")
-            // Before 20260826 a bold stroke stored its effective pen width.
-            // Keep the recovered base above the auto-width threshold.
-            if b.version < 20260826 && bold && !t.outline_font && t.style.thick > 1 {
-                t.style.thick = std.num.max(2i64,pcbnew.geom.round(t.style.thick.to_f64()/1.6))
-            }
-            t.thick = t.style.thick
-            if t.thick <= 1 {
-                t.thick = pcbnew.geom.round(t.style.width.to_f64() / (if bold { 5.0 } else { 8.0 }))
-            } else if bold && !t.outline_font {
-                t.thick = pcbnew.geom.round(t.thick.to_f64() * 1.6)
-            }
-            t.thick = std.num.min(t.thick, pcbnew.geom.round(w.to_f64() * 0.25))
+    t.visible = !flag(d, i, "hide") && (fx == NONE || !flag(d, fx, "hide"))
+    let ft = if fx == NONE { NONE } else { kid(d, fx, "font") }
+    // Without effects KiCad takes 50 mil, with effects but no size 60 mil. (size height width)
+    let usual = if fx == NONE { 1270000i64 } else { 1524000i64 }
+    let size = if ft == NONE { NONE } else { kid(d, ft, "size") }
+    t.height = if size == NONE { usual } else { len_at(d, arg(d, size, 0)) }
+    t.style.height = t.height
+    t.style.width = if size == NONE { usual } else { len_at(d, arg(d, size, 1)) }
+    let bold = false
+    if ft != NONE {
+        t.style.thick = length(d, ft, "thickness")
+        t.style.italic = flag(d, ft, "italic")
+        t.outline_font = kid(d, ft, "face") != NONE
+        bold = flag(d, ft, "bold")
+        let ls = kid_arg(d, ft, "line_spacing")
+        if ls != NONE { t.style.spacing = num_at(d, ls) }
+    }
+    let pen = t.style.thick
+    if f.fp != NONE && (f.sx != 1.0 || f.sy != 1.0) {
+        // KiCad divides by the scale and multiplies again, rounding each time. Text boxes stop there and
+        // keep the size of the file; other texts then grow with the footprint.
+        let sizes = [t.height, t.style.width, t.style.thick]
+        let by = [std.f64.abs(f.sy), std.f64.abs(f.sx), f.mean()]
+        let kept = sizes
+        for k in 0..3 {
+            // The 50 mil are the size in the library already.
+            if fx != NONE { kept[k] = pcbnew.geom.round(sizes[k].to_f64() / by[k]) }
+            if kind != .TextBox { kept[k] = grown(kept[k], by[k]) }
+            sizes[k] = grown(kept[k], by[k])
         }
+        t.height = sizes[0]
+        t.style.height = sizes[0]
+        t.style.width = sizes[1]
+        // The lines are laid out with the thickness of the library and drawn with the grown one.
+        t.style.thick = kept[2]
+        pen = sizes[2]
+    }
+    // Without a thickness KiCad draws bold at 1/5 and normal at 1/8 of the glyph width.
+    let w = std.num.min(t.style.width, t.height)
+    // Before 20260826 a bold stroke stored its effective pen width.
+    // Keep the recovered base above the auto-width threshold.
+    if b.version < 20260826 && bold && !t.outline_font && t.style.thick > 1 {
+        t.style.thick = std.num.max(2i64,pcbnew.geom.round(t.style.thick.to_f64()/1.6))
+        pen = std.num.max(2i64,pcbnew.geom.round(pen.to_f64()/1.6))
+    }
+    t.thick = pen
+    if t.thick <= 1 {
+        t.thick = pcbnew.geom.round(t.style.width.to_f64() / (if bold { 5.0 } else { 8.0 }))
+    } else if bold && !t.outline_font {
+        t.thick = pcbnew.geom.round(t.thick.to_f64() * 1.6)
+    }
+    t.thick = std.num.min(t.thick, pcbnew.geom.round(w.to_f64() * 0.25))
+    if fx == NONE && kind == .TextBox { t.style.h = .Left }
+    if fx != NONE {
         let j = kid(d, fx, "justify")
         if j != NONE {
             t.mirrored = flag(d, j, "mirror")
@@ -2046,6 +2124,9 @@ priv fn read_barcode(mut b: Board, d: Doc, j: u64, f: Frame) {
     let _ = put(mut b, move it)
 }
 
+/// KiCad reads a scale of zero or less as 1.
+priv fn factor(v: f64) -> f64 { if v > 0.0 { v } else { 1.0 } }
+
 priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
     let it = listed(.Footprint, d, i)
     let fr = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0, fp: b.fps.len() }
@@ -2055,8 +2136,8 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
         fr.deg = num_at(d, kid_arg(d, t, "rotate"))
         let s = kid(d, t, "scale")
         if s != NONE {
-            fr.sx = num_at(d, arg(d, s, 0))
-            fr.sy = num_at(d, arg(d, s, 1))
+            fr.sx = factor(num_at(d, arg(d, s, 0)))
+            fr.sy = factor(num_at(d, arg(d, s, 1)))
         }
     } else {
         let at = kid(d, i, "at")

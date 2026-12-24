@@ -278,11 +278,11 @@ priv const SLIVER_PI: f64 = 3.141592653589793
 
 // ARC_LOW_DEF and ERROR_INSIDE: the outer edge uses inscribed chords,
 // while the inner edge has half-step vertices outside its radius.
-priv fn sliver_sweep(mut path: Vec<pcbnew.polygon.Point>, x: f64, y: f64, r: f64, start: f64, sweep: f64, inner: bool) {
+priv fn sliver_sweep(mut path: Vec<pcbnew.polygon.Point>, x: f64, y: f64, r: f64, start: f64, sweep: f64, inner: bool, error: f64 = 20000.0) {
     if r <= 0.0 { return }
     let angle = std.f64.abs(sweep)
-    let step = std.f64.min(SLIVER_PI / 4.0, 2.0 * std.f64.acos(1.0 - 20000.0 / std.f64.max(20000.0,r)))
-    let n = if r < 20000.0 { 2 } else { std.num.max(2,pcbnew.geom.round(angle / step)) + 1 }
+    let step = std.f64.min(SLIVER_PI / 4.0, 2.0 * std.f64.acos(1.0 - error / std.f64.max(error,r)))
+    let n = if r < error { 2 } else { std.num.max(2,pcbnew.geom.round(angle / step)) + 1 }
     let delta = sweep / n.to_f64()
     let big = r
     if inner {
@@ -300,12 +300,14 @@ priv fn sliver_sweep(mut path: Vec<pcbnew.polygon.Point>, x: f64, y: f64, r: f64
     }
 }
 
-priv fn sliver_arc(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> {
-    let a = it.at
-    let b = it.end
-    let m = it.mid
+priv fn sliver_arc(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> { stroked_arc(it.at, it.mid, it.end, it.width / 2, 20000.0) }
+
+/// The outline of an arc drawn with a pen of radius `pen`, inside the true shape to within `error`.
+priv fn stroked_arc(from: pcbnew.geom.P, m: pcbnew.geom.P, to: pcbnew.geom.P, pen: i64, error: f64) -> Vec<pcbnew.polygon.Point> {
+    let a = from
+    let b = to
     let path: Vec<pcbnew.polygon.Point> = []
-    if sliver_turn(a,m,b) < 0.0 { a = it.end; b = it.at }
+    if sliver_turn(a,m,b) < 0.0 { a = to; b = from }
     let dx = (b.x-a.x).to_f64()
     let dy = (b.y-a.y).to_f64()
     let u = (m.x-a.x).to_f64()
@@ -315,21 +317,21 @@ priv fn sliver_arc(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> {
     let x = a.x.to_f64() + ((u*u+v*v)*dy - (dx*dx+dy*dy)*v)/det
     let y = a.y.to_f64() + ((dx*dx+dy*dy)*u - (u*u+v*v)*dx)/det
     let r = std.f64.hypot(a.x.to_f64()-x,a.y.to_f64()-y)
-    let w = (it.width/2).to_f64()
+    let w = pen.to_f64()
     let start = std.f64.atan2(a.y.to_f64()-y,a.x.to_f64()-x)
     let end = std.f64.atan2(b.y.to_f64()-y,b.x.to_f64()-x)
     if end <= start { end += 2.0 * SLIVER_PI }
-    sliver_sweep(mut path,a.x.to_f64(),a.y.to_f64(),w,start-SLIVER_PI,SLIVER_PI,false)
-    sliver_sweep(mut path,x,y,r+w,start,end-start,false)
-    sliver_sweep(mut path,b.x.to_f64(),b.y.to_f64(),w,end,SLIVER_PI,false)
-    sliver_sweep(mut path,x,y,r-w,end,start-end,true)
+    sliver_sweep(mut path,a.x.to_f64(),a.y.to_f64(),w,start-SLIVER_PI,SLIVER_PI,false,error)
+    sliver_sweep(mut path,x,y,r+w,start,end-start,false,error)
+    sliver_sweep(mut path,b.x.to_f64(),b.y.to_f64(),w,end,SLIVER_PI,false,error)
+    sliver_sweep(mut path,x,y,r-w,end,start-end,true,error)
     pcbnew.shapes.clean(path)
 }
 
 priv fn sliver_track(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> { sliver_stroke(it.at, it.end, it.width / 2) }
 
-priv fn sliver_disc(c: pcbnew.geom.P, r: i64) -> Vec<pcbnew.polygon.Point> {
-    let n = (pcbnew.outgrow.chords(r, 20000) + 7) / 8 * 8
+priv fn sliver_disc(c: pcbnew.geom.P, r: i64, error: i64 = 20000, least: i64 = 0) -> Vec<pcbnew.polygon.Point> {
+    let n = (std.num.max(pcbnew.outgrow.chords(r, error), least) + 7) / 8 * 8
     let out: Vec<pcbnew.polygon.Point> = []
     for k in 0..n {
         let t = 2.0 * SLIVER_PI * (k.to_f64() + 0.5) / n.to_f64()
@@ -483,23 +485,41 @@ priv fn outside_faces(p: pcbnew.geom.P, box: pcbnew.geom.Box2) -> u64 {
     sides
 }
 
-priv fn local_ring(points: [pcbnew.geom.P], box: pcbnew.geom.Box2) -> Vec<pcbnew.polygon.Point> {
-    let ring: Vec<pcbnew.polygon.Point> = []
-    let common: u64 = 0
-    let prior: u64 = 0
-    for p in points {
-        let sides = outside_faces(p,box)
-        let v = pcbnew.polygon.point(p.x,p.y)
-        if common & sides != 0 {
-            ring[ring.len()-1] = v
-            common &= sides
-        } else {
-            ring.push(v)
-            common = prior & sides
-        }
-        prior = sides
+priv struct LocalContour {
+    ring: Vec<pcbnew.polygon.Point> = []
+    common: u64 = 0
+    prior: u64 = 0
+}
+
+priv fn append_local(mut c: LocalContour, p: pcbnew.geom.P, box: pcbnew.geom.Box2) {
+    let sides = outside_faces(p,box)
+    let v = pcbnew.polygon.point(p.x,p.y)
+    if c.common & sides != 0 {
+        c.ring[c.ring.len()-1] = v
+        c.common &= sides
+    } else {
+        c.ring.push(v)
+        c.common = c.prior & sides
     }
-    ring
+    c.prior = sides
+}
+
+priv fn local_ring(points: [pcbnew.geom.P], box: pcbnew.geom.Box2) -> Vec<pcbnew.polygon.Point> {
+    let c = LocalContour {}
+    for p in points { append_local(mut c, p, box) }
+    move c.ring
+}
+
+// Stroked arcs and graphics can extend far beyond the search window.
+// Use the same exterior half-plane reduction as for filled polygons.
+priv fn local_parts(move parts: Vec<Vec<pcbnew.polygon.Point>>, box: pcbnew.geom.Box2) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for path in move parts {
+        let c = LocalContour {}
+        for v in path { append_local(mut c, pcbnew.geom.pt(v.x,v.y), box) }
+        if c.ring.len() >= 3 { out.push(move c.ring) }
+    }
+    out
 }
 
 /// The acute corners of some copper once merged, along its outer contours only.
@@ -529,6 +549,10 @@ priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [
         parts.push(move box)
     }
     let reduced = false
+    if local is .Some(window) {
+        parts = local_parts(move parts, pcbnew.geom.box_grow(window,100000))
+        reduced = true
+    }
     for h in fills {
         let q = b.geo.prims[s.fills[h].span.first]
         let ring: Vec<pcbnew.polygon.Point> = []
@@ -564,11 +588,11 @@ priv fn plain_contour(ring: [pcbnew.polygon.Point]) -> Vec<pcbnew.geom.P> {
     contour
 }
 
-priv fn sliver_stroke(from: pcbnew.geom.P, to: pcbnew.geom.P, r: i64) -> Vec<pcbnew.polygon.Point> {
+priv fn sliver_stroke(from: pcbnew.geom.P, to: pcbnew.geom.P, r: i64, error: i64 = 20000, least: i64 = 0) -> Vec<pcbnew.polygon.Point> {
     let a = if from.x <= to.x { from } else { to }
     let b = if from.x <= to.x { to } else { from }
     let length = pcbnew.geom.norm(a,b)
-    let n = ((pcbnew.outgrow.chords(r,20000) + 7) / 8) * 4
+    let n = ((std.num.max(pcbnew.outgrow.chords(r,error),least) + 7) / 8) * 4
     let path: Vec<pcbnew.polygon.Point> = []
     let angle = pcbnew.geom.angle_of(a,b)
     for side in 0..2 {

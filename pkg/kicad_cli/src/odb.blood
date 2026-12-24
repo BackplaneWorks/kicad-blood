@@ -95,6 +95,99 @@ priv fn copper_kind(board: kicad_cli.model.BoardModel, name: str) -> str {
     "SIGNAL"
 }
 
+priv struct DrillLayer {
+    treatment: str = ""
+    first: i64
+    last: i64
+    top: str
+    bottom: str
+    name: str
+}
+
+priv fn drill_layer(board: kicad_cli.model.BoardModel, first: i64, last: i64) -> DrillLayer {
+    let top = copper_name(board, if first == 1 { "F.Cu" } else { "In${first-1}.Cu" })
+    let bottom = copper_name(board, if last == board.copper_layers { "B.Cu" } else { "In${last-1}.Cu" })
+    DrillLayer { first: first, last: last, top: top, bottom: bottom, name: "drill_plated_${top}-$bottom" }
+}
+
+// KiCad keeps a through drill layer even on boards with only blind vias.
+// Hole indices are local to each layer, with plated component holes first.
+priv fn plated_layers(board: kicad_cli.model.BoardModel) -> Vec<DrillLayer> {
+    let out: Vec<DrillLayer> = []
+    let through = !board.vias.is_empty()
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.kind != "np_thru_hole" && pad.drill_nm > 0 { through = true; break }
+        }
+        if through { break }
+    }
+    if !through { return move out }
+    out.push(drill_layer(board, 1, board.copper_layers))
+    for via in board.vias {
+        let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
+        let found = false
+        for layer in out {
+            if layer.first == lo && layer.last == hi { found = true; break }
+        }
+        if !found { out.push(drill_layer(board, lo, hi)) }
+    }
+    let spans = out.len()
+    for kind in ["filling", "capping"] {
+        for i in 0..spans {
+            let layer = out[i].clone()
+            for via in board.vias {
+                if !(if kind == "filling" { via.filling } else { via.capping }) { continue }
+                let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
+                if lo == layer.first && hi == layer.last {
+                    layer.name = "${kind}_${layer.top}-${layer.bottom}"
+                    layer.treatment = kind.clone()
+                    out.push(move layer)
+                    break
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn touches(via: kicad_cli.model.Via, count: i64, layer: str) -> bool {
+    let (lo, hi) = kicad_cli.model.via_span(via, count)
+    let at = kicad_cli.model.physical_layer(layer, count)
+    at >= lo && at <= hi
+}
+
+// Feature emission and the EDA feature index must omit exactly the same rings.
+priv fn via_ring(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, layer: str) -> bool {
+    if !touches(v, board.copper_layers, layer) { return false }
+    if !v.remove_unused || v.zone_layers.contains(layer) { return true }
+    if v.keep_ends && v.layers.contains(layer) { return true }
+    for seg in board.segments {
+        if seg.layer != layer || seg.net != v.net { continue }
+        let dx = (seg.x2 - seg.x1).to_f64()
+        let dy = (seg.y2 - seg.y1).to_f64()
+        let x = (v.x - seg.x1).to_f64()
+        let y = (v.y - seg.y1).to_f64()
+        let len2 = dx*dx + dy*dy
+        let t = if len2 == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, (dx*x + dy*y) / len2)) }
+        let reach = (seg.width_nm + v.drill_nm).to_f64() * 0.5
+        if (x-dx*t)*(x-dx*t) + (y-dy*t)*(y-dy*t) < reach*reach { return true }
+    }
+    for arc in board.arcs {
+        if arc.layer != layer || arc.net != v.net { continue }
+        if (arc.x1 == v.x && arc.y1 == v.y) || (arc.x2 == v.x && arc.y2 == v.y) { return true }
+    }
+    for other in board.vias {
+        if v.x != other.x || v.y != other.y || v.net != other.net { continue }
+        if other.layers != v.layers && touches(other, board.copper_layers, layer) { return true }
+    }
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.x == v.x && pad.y == v.y && pad.net == v.net && pad_on_layer(pad, layer) { return true }
+        }
+    }
+    false
+}
+
 priv fn drill_span(board: kicad_cli.model.BoardModel) -> str {
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
@@ -697,6 +790,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
         feat_count += 1
     }
     for via in board.vias {
+        if !via_ring(board, via, lay_name) { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
         let gidx = sym_intern(mut strings, "VIA_ROUNDD${via.size_nm}")
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
@@ -789,6 +883,7 @@ priv fn build_tenting_features(board: kicad_cli.model.BoardModel, front: bool) -
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
     for via in board.vias {
+        if !touches(via, board.copper_layers, if front { "F.Cu" } else { "B.Cu" }) { continue }
         if (front && !via.tent_front) || (!front && !via.tent_back) { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
         let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}")
@@ -1021,10 +1116,36 @@ priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill
     false
 }
 
-priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (u64, str, str) {
+priv fn via_protection(via: kicad_cli.model.Via, tent: bool) -> str {
+    if via.filling {
+        if via.capping { return "7" }
+        return if tent { "6" } else { "5" }
+    }
+    if tent { "1" } else { "" }
+}
+
+priv fn build_treatment(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> str {
+    let syms = sym_new()
+    let geoms = sym_new()
+    let body = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for via in board.vias {
+        if !(if layer.treatment == "filling" { via.filling } else { via.capping }) { continue }
+        let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
+        if lo != layer.first || hi != layer.last { continue }
+        let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
+        let geom = sym_intern(mut geoms, "VIA_ROUNDD${via.size_nm}")
+        body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
+        body.push_str(" $sym P 0 8 0.0 ;0=2,1=$geom\n")
+        count += 1
+    }
+    finalize_with_strings(syms, count, "@0 .drill\n@1 .geometry\n", geoms, body)
+}
+
+priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> (str, str) {
     let syms = sym_new()
     let via_geoms = sym_new()
-    let tool_sizes: Vec<(i64, bool)> = [] // (diam_nm, is_via)
+    let tool_sizes: Vec<(i64, bool, bool)> = [] // diameter, via, laser
     let tool_seen: Map<str, bool> = Map.new()
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
@@ -1032,6 +1153,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (u64, str, str)
     // KiCad numbers plated slots first, then vias, then round plated pads.
     let round_tools: Vec<i64> = []
     for fp in board.footprints {
+        if layer.first != 1 || layer.last != board.copper_layers { break }
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.kind == "np_thru_hole" { continue }
             if pad.drill_oval && pad.drill_y_nm > 0 && pad.drill_y_nm != pad.drill_nm {
@@ -1039,7 +1161,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (u64, str, str)
                 let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
                 let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
                 let tk = "P:$d_w"
-                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false)) }
+                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false, false)) }
                 let half = (d_l - d_w) / 2
                 let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
                 let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
@@ -1058,32 +1180,30 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (u64, str, str)
             }
         }
     }
-    let any_vip = false
     for via in board.vias {
+        let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
+        if lo != layer.first || hi != layer.last { continue }
+        let laser = via.kind == "micro"
         let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
-        let tk = "V:${via.drill_nm}"
-        if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true)) }
-        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}") + 1
+        let tk = if laser { "L:${via.drill_nm}" } else { "V:${via.drill_nm}" }
+        if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser)) }
+        let top_type = via_protection(via, lo == 1 && via.tent_front)
+        let bottom_type = via_protection(via, hi == board.copper_layers && via.tent_back)
         let vip = is_via_in_pad(board, via.x, via.y, via.drill_nm / 2)
-        if vip { any_vip = true }
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
-        if via.tent_front { body.push_str(",1=0") }
-        if via.tent_back { body.push_str(",2=0") }
+        if !top_type.is_empty() { body.push_str(",1="); body.push_u64(sym_intern(mut via_geoms, top_type)) }
+        if !bottom_type.is_empty() { body.push_str(",2="); body.push_u64(sym_intern(mut via_geoms, bottom_type)) }
+        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}")
+        if laser { body.push_str(",5=1") }
         body.push_str(",3="); body.push_u64(gidx)
         if vip { body.push_str(",4") }
         body.push_str("\n")
         feat_count += 1
     }
-    for d in round_tools { tool_sizes.push((d,false)) }
-    let ah = std.bytes.Bytes.new()
-    ah.push_str("@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n")
-    if any_vip { ah.push_str("@4 .via_in_pad\n") }
-    ah.push_str("&0 1\n")
-    for i in 0..via_geoms.list.len() {
-        ah.push_str("&"); ah.push_u64(i + 1); ah.push_str(" "); ah.push_str(via_geoms.list[i]); ah.push_str("\n")
-    }
-    let feats = finalize_features(syms, feat_count, ah.to_str() ?? "", body)
+    for d in round_tools { tool_sizes.push((d,false,false)) }
+    let attrs = "@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n@4 .via_in_pad\n@5 .via_type\n"
+    let feats = finalize_with_strings(syms, feat_count, attrs, via_geoms, body)
 
     let tools = std.bytes.Bytes.new()
     tools.push_str("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n")
@@ -1092,10 +1212,11 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (u64, str, str)
         let typ = if tool_sizes[i].1 { "VIA" } else { "PLATED" }
         tools.push_str("TOOLS {\n    NUM="); tools.push_u64(i + 1)
         tools.push_str("\n    TYPE="); tools.push_str(typ)
-        tools.push_str("\n    TYPE2=STANDARD\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=")
+        tools.push_str(if tool_sizes[i].2 { "\n    TYPE2=LASER" } else { "\n    TYPE2=STANDARD" })
+        tools.push_str("\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=")
         tools.push_str(um); tools.push_str("\n    DRILL_SIZE="); tools.push_str(um); tools.push_str("\n}\n")
     }
-    (feat_count, feats, tools.to_str() ?? "")
+    (feats, tools.to_str() ?? "")
 }
 
 priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (u64, str, str) {
@@ -1348,6 +1469,9 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
     }
     for via in board.vias {
         let nid = net_id.lookup(via.net) ?? 0
+        let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
+        if lo != 1 && hi != board.copper_layers { continue }
+        let side = if lo != 1 { "D" } else if hi != board.copper_layers { "T" } else { "B" }
         // KiCad FabTestPoints: exact anchor match with >= 2 connected traces/arcs => midpoint ('m'), else ('e')
         let deg: u64 = 0
         for seg in board.segments {
@@ -1368,12 +1492,12 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
         }
         let me = if deg >= 2 { "m" } else { "e" }
         let sm: u64 = 3
-        if !via.tent_front { sm -= 1 }
-        if !via.tent_back { sm -= 2 }
+        if lo == 1 && !via.tent_front { sm -= 1 }
+        if hi == board.copper_layers && !via.tent_back { sm -= 2 }
         let exp = if sm == 3 { "c" } else if sm == 2 { "s" } else if sm == 1 { "p" } else { "e" }
         b.push_u64(nid); b.push_str(" "); push_mm(mut b, via.drill_nm / 2); b.push_str(" ")
         push_mm(mut b, via.x); b.push_str(" "); push_mm(mut b, -via.y)
-        b.push_str(" B "); b.push_str(me); b.push_str(" "); b.push_str(exp); b.push_str(" staggered 0 0 0 v\n")
+        b.push_str(" $side "); b.push_str(me); b.push_str(" "); b.push_str(exp); b.push_str(" staggered 0 0 0 v\n")
     }
     for fp in board.footprints {
         for pad in fp.pads {
@@ -1427,7 +1551,7 @@ priv fn write_empty_layer(layers_dir: str, name: str, attrlist: str) -> bool nee
     write_file(std.path.join(ldir, "attrlist"), attrlist)
 }
 
-priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], has_top_parts: bool, has_bot_parts: bool, has_tf: bool, has_tb: bool, has_np_drills: bool, has_p_drills: bool) -> str {
+priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], has_top_parts: bool, has_bot_parts: bool, has_tf: bool, has_tb: bool, has_np_drills: bool, drills: [DrillLayer]) -> str {
     let b = std.bytes.Bytes.with_capacity(8192)
     let th_mm = fmt_mm_odb(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StackupFile Version=\"8.1\" DefaultUnits=\"MM\">\n")
@@ -1554,8 +1678,9 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     if has_np_drills {
         b.push_str("        <Layer LayerName=\"drill_non-plated_$span\" LayerType=\"DRILL\" MechStartLayerName=\"$front\" MechEndLayerName=\"$back\"/>\n")
     }
-    if has_p_drills {
-        b.push_str("        <Layer LayerName=\"drill_plated_$span\" LayerType=\"DRILL\" MechStartLayerName=\"$front\" MechEndLayerName=\"$back\"/>\n")
+    for layer in drills {
+        if !layer.treatment.is_empty() { continue }
+        b.push_str("        <Layer LayerName=\"${layer.name}\" LayerType=\"DRILL\" MechStartLayerName=\"${layer.top}\" MechEndLayerName=\"${layer.bottom}\"/>\n")
     }
     b.push_str("        <Layer LayerName=\"rout\" LayerType=\"ROUT\" MechStartLayerName=\"$front\" MechEndLayerName=\"$back\"/>\n")
     if has_tf {
@@ -1563,6 +1688,11 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     }
     if has_tb {
         b.push_str("        <Layer LayerName=\"tenting_back\" LayerType=\"DOCUMENT\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"tenting_back\"/>\n          </SpecRef>\n        </Layer>\n")
+    }
+    for layer in drills {
+        if !layer.treatment.is_empty() {
+            b.push_str("        <Layer LayerName=\"${layer.name}\" LayerType=\"DOCUMENT\"/>\n")
+        }
     }
     b.push_str("      </Group>\n    </Stackup>\n  </EdaData>\n</StackupFile>\n")
     b.to_str() ?? ""
@@ -1851,10 +1981,9 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
     }
 }
 
-priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, has_p_drills: bool) -> (str,str) {
+priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer]) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
-    let span = drill_span(board)
     let lyr_names: Vec<str> = []
     let lyr_idx: Map<str, u64> = Map.new()
     for c in cu_layers {
@@ -1864,7 +1993,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         lyr_names.push(oname)
     }
     let drill_idx = lyr_names.len()
-    if has_p_drills { lyr_names.push("drill_plated_$span") }
+    let holes: Vec<u64> = []
+    for layer in drills { lyr_names.push(layer.name.clone()); holes.push(0) }
     for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
     b.push_str("\n")
 
@@ -1879,10 +2009,9 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     let next: Vec<u64> = []
     for _ in cu_layers { next.push(0) }
     let hole: u64 = 0
-    let via_hole: u64 = 0
     for fp in board.footprints {
         for pad in fp.pads {
-            if pad.kind != "np_thru_hole" && pad.drill_nm > 0 { via_hole += 1 }
+            if pad.kind != "np_thru_hole" && pad.drill_nm > 0 { holes[0] += 1 }
         }
     }
     // Segments & arcs
@@ -1903,12 +2032,20 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         let nid = net_id.lookup(v.net) ?? 0
         net_lines[nid].push("SNT VIA\n")
         for c in cu_layers {
+            if !via_ring(board, v, c) { continue }
             let li = lyr_idx.lookup(c) ?? 0
             net_lines[nid].push("FID C $li ${next[li]}\n")
             next[li] += 1
         }
-        net_lines[nid].push("FID H $drill_idx $via_hole\n")
-        via_hole += 1
+        let (lo, hi) = kicad_cli.model.via_span(v, board.copper_layers)
+        for i in 0..drills.len() {
+            if drills[i].first == lo && drills[i].last == hi {
+                if drills[i].treatment == "filling" && !v.filling { continue }
+                if drills[i].treatment == "capping" && !v.capping { continue }
+                net_lines[nid].push("FID H ${drill_idx + i} ${holes[i]}\n")
+                holes[i] += 1
+            }
+        }
     }
     // Pads
     let top_cmp: u64 = 0
@@ -2120,7 +2257,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     for layer in board.layers {
         if !layer.name.ends_with(".Cu") { continue }
         let name = copper_name(board, layer.name)
-        if name.is_empty() || used.contains(name) || name.starts_with("dielectric_") { return false }
+        if name.is_empty() || used.contains(name) || name.starts_with("dielectric_") || name.starts_with("drill_") || name.starts_with("filling_") || name.starts_with("capping_") { return false }
         used.push(name)
     }
     mkdir_p(out_dir)
@@ -2291,15 +2428,16 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
     }
 
-    let (p_count, p_feats, p_tools) = build_drill_plated(board)
-    let has_p_drills = p_count > 0
-    if has_p_drills {
-        let p_dir = std.path.join(layers_dir, "drill_plated_$span")
+    let drills = plated_layers(board)
+    for layer in drills {
+        if !layer.treatment.is_empty() { continue }
+        let (p_feats, p_tools) = build_drill_plated(board, layer)
+        let p_dir = std.path.join(layers_dir, layer.name)
         mkdir_p(p_dir)
         if !write_file(std.path.join(p_dir, "features"), p_feats) { return false }
         if !write_file(std.path.join(p_dir, "tools"), p_tools) { return false }
         if !write_file(std.path.join(p_dir, "attrlist"), "UNITS=MM\n") { return false }
-        push_matrix_layer(mut matrix, row, "BOARD", "DRILL", "drill_plated_$span", "    START_NAME=$front\n    END_NAME=$back\n")
+        push_matrix_layer(mut matrix, row, "BOARD", "DRILL", layer.name, "    START_NAME=${layer.top}\n    END_NAME=${layer.bottom}\n")
         row += 1
     }
 
@@ -2335,8 +2473,8 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     let has_tf = false
     let has_tb = false
     for v in board.vias {
-        if v.tent_front { has_tf = true }
-        if v.tent_back { has_tb = true }
+        if v.tent_front && touches(v, board.copper_layers, "F.Cu") { has_tf = true }
+        if v.tent_back && touches(v, board.copper_layers, "B.Cu") { has_tb = true }
     }
     if has_tf {
         let ldir = std.path.join(layers_dir, "tenting_front")
@@ -2352,6 +2490,16 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         if !write_file(std.path.join(ldir, "features"), build_tenting_features(board, false)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, "b.cu", true, false, false, false)) { return false }
         push_matrix_layer(mut matrix, row, "BOARD", "DOCUMENT", "tenting_back", "")
+        row += 1
+    }
+
+    for layer in drills {
+        if layer.treatment.is_empty() { continue }
+        let ldir = std.path.join(layers_dir, layer.name)
+        mkdir_p(ldir)
+        if !write_file(std.path.join(ldir, "features"), build_treatment(board, layer)) { return false }
+        if !write_file(std.path.join(ldir, "attrlist"), "UNITS=MM\n") { return false }
+        push_matrix_layer(mut matrix, row, "BOARD", "DOCUMENT", layer.name, "    START_NAME=${layer.top}\n    END_NAME=${layer.bottom}\n")
         row += 1
     }
 
@@ -2371,7 +2519,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     // steps/pcb/eda/data & steps/pcb/eda/shortf
     let eda_dir = std.path.join(step_dir, "eda")
     mkdir_p(eda_dir)
-    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, has_p_drills)
+    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, drills)
     if !write_file(std.path.join(eda_dir, "data"), eda) { return false }
     if !shorts.is_empty() && !write_file(std.path.join(eda_dir, "shortf"), shorts) { return false }
 
@@ -2382,7 +2530,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
 
     // matrix/stackup.xml & matrix/matrix
     if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "stackup.xml"),
-        build_stackup_xml(board, cu_layers, has_top_parts, has_bot_parts, has_tf, has_tb, has_np_drills, has_p_drills)) { return false }
+        build_stackup_xml(board, cu_layers, has_top_parts, has_bot_parts, has_tf, has_tb, has_np_drills, drills)) { return false }
     if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "matrix"), matrix.to_str() ?? "") { return false }
     true
 }

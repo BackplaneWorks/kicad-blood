@@ -406,11 +406,79 @@ After committing a rigid translation of a straight track or via, a Blood
 caller can apply `pcbnew.router.translate_snapshot(mut snap, item_index,
 uuid, delta)` with a `pcbnew.geom.P` displacement in nm. Supply the
 original item slot and UUID. The caller must know that only the position
-changed and apply each edit exactly once before the next preview. Both
-plain and configured previews retain their packed trees and use a second
-tree for changed copper and drills. Shove and line selection query both.
+changed and apply each edit exactly once before the next preview.
+Plain previews and most configured
+previews retain their packed trees and use a second tree for changed
+copper and drills. Shove and line selection query both. A translation
+invalidates configured snapshots with `fromTo()` or `isStackedVia()`
+conditions because it can change membership beyond the moved item.
 
 On false, discard the snapshot and parse the committed revision. Do the
 same after additions, removals, reordering, zone refill or changes to
 widths, layers, nets or other geometry. This function updates preview
 state only. It does not write the document or validate the edit.
+
+## Interactive routing and dragging
+
+These are direct Blood functions in `pcbnew.router`. The caller owns the
+gesture and commits only on an explicit fix. Use a board item index for
+`seed`, a `Point` in nanometres for `cursor` and the same source revision
+for each preview in a drag. Discard a refused preview.
+
+- **Draw a single-layer route.** Start with `begin_gesture(origin, trace, start_diagonal)`.
+  Call `gesture_move(mut g, mut board, index, cursor, leases, margin, budget)`
+  for each motion. `gesture_fix(mut g)` transfers the current preview to
+  `g.fixed`. `gesture_unfix(mut g)` removes the last fix, including every
+  leg it contributed. Neither function writes the document.
+- **Drag a straight segment.** Build `board_index(board, limits)` once.
+  `drag_segment(mut board, index, seed, cursor)` returns `Option<LineChanges>`.
+  Horizontal, vertical and diagonal segments move between two existing
+  bends. The two outer endpoints stay fixed. The sweep stops at the first
+  obstruction and rounds half-grid intersections toward the original line.
+  Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
+  with one fresh UUID per segment in `changes.changed`.
+- **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
+  rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
+  Set `allow_tracks` to permit rerouting attached straight tracks.
+  The nearest stationary junction stays fixed. For a loose microvia column,
+  use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
+  All members move by the same displacement. A shared coaxial landing
+  trace moves once. Both functions return `Option<ViaDrag>`.
+- **Commit the via preview.** Supply one fresh UUID per segment in
+  `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
+  Existing via UUIDs and attributes survive the position edits.
+  The [document commit](#co-editing-and-operation-deltas) checks the
+  entire delta. Refill affected pours before assessing final DRC and
+  rebuild the snapshot after a refill or track replacement.
+
+Via previews check individual layer diameters and reserve the largest
+annulus for leases. `isStackedVia()` and `fromTo()` refer to the connections
+at drag start. Position rules see the proposed geometry. Post-machined
+vias, generated stacks, attached arcs, ambiguous off-centre taps and
+locked members can prevent a move. Attached traces walk around obstacles.
+Shoving other nets during this gesture remains open.
+
+## Replaying router fixtures
+
+Run from the workspace root. Set `QA` to the fork's `qa/data/pcbnew`
+directory and `BASE` to a project board path without `.kicad_pcb`.
+
+```sh
+blood run router_probe.gesture.main -- "$QA/pns_regressions"
+blood run router_probe.drag.main -- "$QA/pns_regressions"
+blood run router_probe.via_drag.main -- "$QA/pns_regressions"
+blood run router_probe.stack_drag.main -- "$QA/drc_via_stack"
+blood run router_probe.fanout.main -- "$BASE"
+```
+
+| Probe | What the result covers |
+| --- | --- |
+| `gesture` | `backspace1` recorded 334 events, 10 fixes and 9 unfixes. Both final segments matched. |
+| `drag` | The 18-event ultrasound recording matched three removed UUIDs and three added segments by endpoints, layer, width and net. |
+| `via_drag` | Issue 23449 completed 103 events. Four previews were movable. The recording has no committed result or expected cursor positions. |
+| `stack_drag` | Nine moves across four loose stacks preserved relative positions and undid exactly. Four selections across two non-stack boards were refused. The probe uses a 0.075 mm annular minimum for the 0.3 mm vias with 0.15 mm drills. |
+| `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
+
+These probes leave the fixtures on disk unchanged. The recorded gestures
+check final geometry where available. They do not establish equivalence
+for every intermediate cursor position or for live editor interaction.
