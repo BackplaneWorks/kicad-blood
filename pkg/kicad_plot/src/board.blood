@@ -8,6 +8,8 @@ pub struct BoardOptions {
     pub refs: bool = true
     pub values: bool = true
     pub mono: bool = false
+    /// Leaves out silkscreen where the solder mask is open.
+    pub clip_silk: bool = false
     /// Drawn for a PDF, which has its own way with arcs, with property menus and bookmarks.
     pub pdf: bool = false
     pub popups: bool = false
@@ -558,6 +560,26 @@ fn BoardPlot.text_place(b: BoardPlot, i: u64, part: u64) -> (P, f64) {
     (at, angle)
 }
 
+// The shapes of a text in an outline font, as the file keeps them.
+fn BoardPlot.glyph_rings(b: BoardPlot, i: u64, f: u64, shown: str) -> Vec<Vec<P>> fails { Unsupported } {
+    let saved = b.d.kid(i, "render_cache")
+    // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
+    let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
+    if b.embedded || !b.faces.contains(key) { fail Unsupported { what: "text in a font that is not here" } }
+    if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
+    if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
+    let out: Vec<Vec<P>> = []
+    let k = saved + 2
+    while k < b.d.n[saved].after {
+        if b.d.n[k].list && b.d.name(k) == "polygon" {
+            if b.d.n[b.d.kid(k, "pts")].after != b.d.n[k].after { fail Unsupported { what: "outline font" } }
+            out.push(b.d.outline(k))
+        }
+        k = b.d.n[k].after
+    }
+    out
+}
+
 // Draws the text of `i`, which reads `raw` and belongs to part `part`.
 fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
     let shown = b.fill(raw, part, layer, 0)?
@@ -568,22 +590,9 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
-        let saved = b.d.kid(i, "render_cache")
-        // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
-        let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
-        if b.embedded || !b.faces.contains(key) { fail Unsupported { what: "text in a font that is not here" } }
-        if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
-        if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
+        let rings = b.glyph_rings(i, f, shown)?
         c.pen.color = color
-        let k = saved + 2
-        while k < b.d.n[saved].after {
-            if b.d.n[k].list && b.d.name(k) == "polygon" {
-                let pts = b.d.kid(k, "pts")
-                if b.d.n[pts].after != b.d.n[k].after { fail Unsupported { what: "outline font" } }
-                c.chain(b.d.outline(k), true, 0)
-            }
-            k = b.d.n[k].after
-        }
+        for r in rings { c.chain(r.clone(), true, 0) }
         return
     }
     let (t, pen) = b.label(i, shown, at, angle)?
@@ -605,11 +614,15 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
         vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
         mirror: b.d.flag(j, "mirror")
     }
-    // Older boards kept the pen of bold text already widened.
-    let thick = b.d.length(f, "thickness")
-    if bold && thick > 1 && b.version < 20260826 { thick = high(2, near(thick.to_f64() / 1.6)) }
-    let pen = text_pen(thick, w, h, bold, 0)
+    let pen = text_pen(b.stored_pen(f), w, h, bold, 0)
     (t, pen)
+}
+
+// The pen a font asks for, nothing when it leaves that to the size of the text.
+fn BoardPlot.stored_pen(b: BoardPlot, font: u64) -> i64 {
+    let thick = b.d.length(font, "thickness")
+    // Older boards kept the pen of bold text already widened.
+    if b.d.flag(font, "bold") && thick > 1 && b.version < 20260826 { high(2, near(thick.to_f64() / 1.6)) } else { thick }
 }
 
 fn Part.world(p: Part, q: P) -> P {
@@ -665,7 +678,7 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         solid = v == "yes" || v == "solid"
         if v.contains("hatch") { fail Unsupported { what: "hatched shape" } }
     } else { solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on.has(EDGE_CUTS) }
-    if width <= 0 && !solid { width = 200000 }
+    if width <= 0 && !solid { width = 100000 }
     if b.d.kid(i, "start_shape") != NOWHERE || b.d.kid(i, "end_shape") != NOWHERE { fail Unsupported { what: "line ending" } }
     let home = layer
     if !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) {
@@ -1112,7 +1125,14 @@ fn BoardPlot.via_width(b: BoardPlot, i: u64) -> i64 { b.d.length(i, "size") }
 
 fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
     let mask = layer == F_MASK || layer == B_MASK
-    if mask && b.least_mask > 0 { fail Unsupported { what: "least solder mask width" } }
+    if mask && b.least_mask > 0 {
+        b.wide_mask(mut c, layer)?
+        return
+    }
+    if b.o.clip_silk && (layer == F_SILK || layer == B_SILK) {
+        b.clipped_silk(mut c, layer)?
+        return
+    }
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
         if !t.on.has(layer) { continue }
