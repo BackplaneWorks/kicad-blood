@@ -676,7 +676,7 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         if radius <= 0 { c.chain([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }], solid, width) } else {
             if 2 * radius == r - l || 2 * radius == u - t { fail Unsupported { what: "round box without sides" } }
             let pts = round_box(l, t, r, u, radius, b.o.pdf)
-            if b.o.pdf { c.poly(move pts, solid, width) } else { c.chain(move pts, solid, width) }
+            if b.o.pdf { c.trace(move pts, solid, width) } else { c.chain(move pts, solid, width) }
         }
     } else {
         let pts: Vec<P> = []
@@ -684,12 +684,11 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
             if b.d.length(i, "radius") > 0 { fail Unsupported { what: "turned round box" } }
             pts = [a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }]
         } else {
-            if b.o.pdf && b.d.curved(i) { fail Unsupported { what: "polygon with arcs in a PDF" } }
             pts = b.d.outline(i)
         }
         if part != NOWHERE { for k in 0..pts.len() { pts[k] = b.parts[part].world(pts[k]) } }
         if pts.len() < 2 { return }
-        if width > 0 { c.chain(pts.clone(), false, width) }
+        if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
         if solid {
             // The union that readies a filling leaves it turning the positive way.
             let ring = ring_of(pts)
@@ -700,9 +699,65 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
             for p in ring { whole.push(P { x: p.x, y: p.y }) }
             let left: u64 = 0
             for r in one { for p in r { if known.contains(p) { left += 1 } else { fail Unsupported { what: "polygon that crosses itself" } } } }
-            if one.len() == 1 && left <= known.len() { c.chain(whole, true, 0) } else if one.len() > 0 { fail Unsupported { what: "polygon in several parts" } }
+            if one.len() == 1 && left <= known.len() {
+                if form == "poly" && b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, turns_back(pts)), true, 0) } else { c.chain(whole, true, 0) }
+            } else if one.len() > 0 { fail Unsupported { what: "polygon in several parts" } }
         }
     }
+}
+
+fn BoardPlot.placed(b: BoardPlot, part: u64, p: P) -> P { if part == NOWHERE { p } else { b.parts[part].world(p) } }
+
+/// An edge of a polygon: a straight one, or an arc through `mid`.
+@derive(Copy)
+struct Edge {
+    a: P
+    mid: P
+    b: P
+    curve: bool
+}
+
+// The edges of a polygon with arcs as a PDF has them: an arc every five degrees, always from its
+// upper angle down, and both ends of every straight side.
+fn BoardPlot.stepped(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<P> {
+    let edges: Vec<Edge> = []
+    let k = b.d.kid(i, "pts")
+    let first: Option<P> = .None
+    let last = P { x: 0, y: 0 }
+    let j = k + 2
+    while j < b.d.n[k].after {
+        let curve = b.d.name(j) == "arc"
+        let p = b.placed(part, if curve { b.d.spot(j, "start") } else { b.d.at(j) })
+        if first is .None { first = .Some(p) } else if !is_at(last, p) { edges.push(Edge { a: last, mid: p, b: p, curve: false }) }
+        last = p
+        if curve {
+            let m = b.placed(part, b.d.spot(j, "mid"))
+            let e = b.placed(part, b.d.spot(j, "end"))
+            let flat: Vec<P> = [p]
+            flat_arc(mut flat, p, m, e)
+            edges.push(Edge { a: p, mid: m, b: e, curve: flat.len() > 2 })
+            last = e
+        }
+        j = b.d.n[j].after
+    }
+    let head = first ?? last
+    if !is_at(head, last) { edges.push(Edge { a: last, mid: head, b: head, curve: false }) }
+    if backwards {
+        edges.reverse()
+        for x in 0..edges.len() { edges[x] = Edge { a: edges[x].b, b: edges[x].a, ..edges[x] } }
+    }
+    let out: Vec<P> = []
+    for e in edges {
+        if e.curve {
+            let (o, r, start, sweep) = shape_arc(e.a, e.mid, e.b)
+            let steps = arc_steps(real(o), r, start, sweep)
+            for x in 0..steps.len() { out.push(steps[steps.len() - 1 - x]) }
+        } else {
+            out.push(e.a)
+            out.push(e.b)
+        }
+    }
+    out
 }
 
 fn distance(a: P, b: P) -> f64 {
@@ -941,6 +996,12 @@ fn BoardPlot.custom(b: BoardPlot, i: u64, size: P) -> Vec<Vec<P>> fails { Unsupp
 }
 
 // A ring for the polygon union: turning the positive way, without its first point repeated.
+fn turns_back(pts: [P]) -> bool {
+    let r: Vec<pcbnew.polygon.Point> = []
+    for p in pts { r.push(pcbnew.polygon.point(p.x, p.y)) }
+    pcbnew.polygon.area2([r]) < 0
+}
+
 fn ring_of(pts: [P]) -> Vec<pcbnew.polygon.Point> {
     let r: Vec<pcbnew.polygon.Point> = []
     let n = pts.len()
