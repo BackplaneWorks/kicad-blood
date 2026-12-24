@@ -13,7 +13,27 @@ priv struct DecodeWorksheetReply {
     worksheet: Option<str> = .None
 }
 
+/// Callers expand document variables first. The clock is Unix seconds and
+/// offset is seconds east of UTC at the time of the request.
+@derive(std.Json)
+priv struct EvaluateTextRequest {
+    text: str
+    path: str = ""
+    now: i64 = 0
+    offset: i64 = 0
+}
+
+@derive(std.Json)
+priv struct EvaluatedText { text: str }
+
 priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    if op == "EvaluateText" {
+        let req = std.json.decode<EvaluateTextRequest>(input)?
+        let world = kicad_plot.World { now: req.now, zone: [(0, req.offset)] }
+        if !req.path.is_empty() { world.learn(req.text, req.path) }
+        let text = world.work(req.text) catch { _ => req.text.clone() }
+        return .Some(std.json.encode(EvaluatedText { text: move text }))
+    }
     if op == "DecodeWorksheet" {
         let req = std.json.decode<DecodeWorksheetRequest>(input)?
         let ws = pcbnew.embedded_codec.read_text(req.text, req.name)
@@ -490,5 +510,24 @@ test "kb_engine_dispatch routes workflow_annotate, library, structure, rules_mer
         let rc9 = engine_bytes(std.bytes.of_str("DecodeWorksheet").view_of(), std.bytes.of_str(dw_in).view_of(), mut buf, mut needed)
         assert rc9 == OK && needed > 0
         assert (std.text.from_utf8_slice(buf[0..needed]) ?? "") == r#"{"worksheet":null}"#
+    }
+}
+
+test "EvaluateText shares plot math, caller time and literal fallback" {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        let op: [u8] = "EvaluateText"
+        let buf = [0u8; 1024]
+        let needed: u64 = 0
+        for (input, expected) in [
+            (r#"{"text":"Rev @{2+3} @{timeformat(1)}","offset":3600,"now":1,"path":"/x/a.kicad_sch"}"#, "Rev 5 01:00:01"),
+            (r#"{"text":"@{vcsbranch()}"}"#, "@{vcsbranch()}"),
+            (r#"{"text":"Plain"}"#, "Plain")
+        ] {
+            assert engine_bytes(op,input,mut buf,mut needed) == OK
+            let reply = std.json.decode<EvaluatedText>(utf8(buf[0..needed]) ?? "")?
+            assert reply.text == expected
+        }
+        let bad: [u8] = "{}"
+        assert engine_bytes(op,bad,mut buf,mut needed) == E_PARSE
     }
 }
