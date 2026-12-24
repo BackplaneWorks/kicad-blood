@@ -305,7 +305,11 @@ impl Look {
         Self {
             color,
             // An area that is filled like its outline has the colour of that.
-            fill: if kind == "outline" { color } else { fill.and_then(picked) },
+            fill: match (n.key(), kind.as_str()) {
+                ("sheet", _) => fill.and_then(raw_color),
+                (_, "outline") => color,
+                _ => fill.and_then(picked),
+            },
             hatch: hatch::Pattern::read(&kind),
             under: kind == "color",
             words: n.at(&["effects", "font"]).and_then(picked),
@@ -550,6 +554,16 @@ impl Doc {
             let style = if filled { 0 } else { style };
             return dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)).collect();
         }
+        if t.kind == KB_ITEM_SHEET_PIN
+            && let Some(parent) = self.items.get(t.parent as usize)
+            && let Some(fill) = self.looks.own.get(&(parent.uuid_hi, parent.uuid_lo)).and_then(|l| l.fill)
+        {
+            let mut ink = layer;
+            if shape.is_text() && let Some(word) = self.looks.words.get(&(t.uuid_hi, t.uuid_lo)) {
+                ink = word.unwrap_or_else(|| self.layers.iter().find(|l| l.id == KB_LAYER_BUS as i32).map_or(layer, |l| l.color));
+            }
+            return vec![(shape, cell_ink(ink, fill))];
+        }
         if t.kind == KB_ITEM_TEXT && !self.looks.cells.is_empty() && let Some(cells) = self.looks.cells.get(&(t.uuid_hi, t.uuid_lo)) {
             let anchor = match &shape {
                 Shape::Polygon(v, _) if v.len() >= 4 && p.flags & KB_FLAG_FILLED != 0 =>
@@ -568,6 +582,19 @@ impl Doc {
             }
         }
         let own = body.or_else(|| self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).copied()).unwrap_or_default();
+        // The scene emits just the sheet outline. Its pins and fields are
+        // separate items drawn afterwards, so paint the background first.
+        if t.kind == KB_ITEM_SHEET && p.flags & KB_FLAG_FILLED == 0
+            && let Some(fill) = own.fill
+            && let Shape::Polygon(vertices, width) = &shape
+            && *width > 0.
+        {
+            let mut items = vec![(Shape::Polygon(vertices.clone(), 0.), fill)];
+            let style = own.style.unwrap_or((p.flags & KB_FLAG_DASHED != 0) as u8);
+            let color = own.color.unwrap_or(layer);
+            items.extend(dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)));
+            return items;
+        }
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
         let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_default() } else { Class::default() };
         if shape.is_text() {
@@ -646,4 +673,18 @@ fn table_cell_ignores_hidden_spans_and_unstyled_cells() {
         let cell = sexpr::parse(&format!(r#"(table_cell "" (at 0 0) (size 10 10) {fields})"#)).unwrap();
         assert!(CellStyle::read(&cell).is_none());
     }
+}
+
+#[test]
+fn sheet_background_preserves_dark_and_transparent_colours() {
+    let read = |rgba: &str| {
+        let node = sexpr::parse(&format!("(sheet (fill (color {rgba})))")).unwrap();
+        Look::read(&node).fill
+    };
+    assert_eq!(read("0 0 0 0.0000"), None);
+    assert_eq!(read("0 0 0 1"), Some(0x000000ff));
+    assert_eq!(read("21 31 41 0.5"), Some(0x151f2980));
+    let white = read("255 255 255 1.0000").unwrap();
+    let pin = cell_ink(0xaacfffff, white);
+    assert!(light(white >> 8) >= 4.5 * light(pin >> 8));
 }
