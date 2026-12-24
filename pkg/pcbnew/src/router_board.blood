@@ -90,6 +90,8 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
         }
         if !limits.cached_pours { return }
     }
+    let removed = if item.kind == .Via { b.vias[item.sub].machined }
+                  else if item.kind == .Pad { b.pads[item.sub].machined } else { 0u64 }
     for shape in item.shapes {
         let o = base
         o.layers = shape.mask & pcbnew.board.ALL_CU
@@ -103,6 +105,17 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
             b.texts[item.sub].plot ?? shape.span
         } else { shape.span }
         insert_span(mut entries, span, o)
+        // A same-net track contacting the former annulus would trigger
+        // track_on_post_machined_layer even if it misses the drill itself.
+        if (o.layers & removed) != 0 {
+            o.layers &= removed
+            o.kind = .Disallow
+            o.gap = 0
+            o.net = 0
+            o.free_pad = false
+            o.vias = false
+            insert_span(mut entries,span,o)
+        }
     }
     if item.hr > 0 {
         base.free_pad = false
@@ -111,6 +124,16 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
         if item.kind == .Pad {
             base.layers = pcbnew.board.ALL_CU
             if b.pads[item.sub].kind == .Unplated { base.net = 0 }
+        }
+        if (base.layers & removed) != 0 {
+            let bore = base
+            bore.layers &= removed
+            bore.net = 0
+            let span = if item.machined_hole != pcbnew.board.NONE {
+                pcbnew.geom.Span { first:item.machined_hole,len:1 }
+            } else { item.hole }
+            insert_span(mut entries,span,bore)
+            base.layers &= ~removed
         }
         insert_span(mut entries, item.hole, base)
     }
@@ -184,7 +207,14 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
     let slot = b.items.len()
     let valid = true
     if !idx.compiled.is_empty() {
-        push_candidate(mut b,s,id,idx.drill)
+        let bore = idx.drill
+        if via && source != pcbnew.board.NONE {
+            let src = b.items[source]
+            if src.machined_hole != pcbnew.board.NONE && (b.vias[src.sub].machined & s.trace.layers) != 0 {
+                bore = 2*b.geo.prims[src.machined_hole].r
+            }
+        }
+        push_candidate(mut b,s,id,bore)
         if source != pcbnew.board.NONE {
             let uuid = b.items[source].uuid.clone()
             let node = b.items[source].node
@@ -197,7 +227,10 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
         }
         valid = candidate_allowed(b,idx.compiled[0],slot)
     }
-    let target = rect_of(test_prim.bb, std.num.max(idx.reach,s.trace.clearance))
+    let extra = if via && source != pcbnew.board.NONE && !idx.compiled.is_empty() {
+        std.num.max(0,b.items[slot].hr-test_prim.r)
+    } else { 0 }
+    let target = rect_of(test_prim.bb, std.num.max(idx.reach,s.trace.clearance)+extra)
     for i in live_entries(idx,target) {
         let e = idx.entries[i]
         if e.item == source || (e.layers & s.trace.layers) == 0 { continue }
