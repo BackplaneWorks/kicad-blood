@@ -1,5 +1,6 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
+mod anchors;
 mod paint;
 pub(crate) mod worksheet;
 mod presence;
