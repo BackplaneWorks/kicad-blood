@@ -804,6 +804,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Duplicate { .. } => "duplicate",
         Edit::PlaceSymbol { .. } => "place_symbol",
         Edit::ChangeSymbol { .. } => "change_symbol",
+        Edit::UpdateSymbols { .. } => "update_symbols",
         Edit::PlaceFootprint { .. } => "place_footprint",
         Edit::Wire { .. } => "wire",
         Edit::Junction { .. } => "junction",
@@ -2414,6 +2415,7 @@ impl KicadBloodPane {
             FindNext => self.find_next(cx)?,
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
+            UpdateSymbols => self.update_symbols()?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -3421,6 +3423,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.find_next" => Command::FindNext,
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
+        "tools.update_symbols" => Command::UpdateSymbols,
         "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,

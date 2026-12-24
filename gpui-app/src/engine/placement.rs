@@ -456,10 +456,7 @@ impl Doc {
 
     /// From the project's own libraries or KiCad's. A sheet may be in a folder inside the project's.
     pub(super) fn definition(&self, id: &str) -> R<Sexpr> {
-        let (lib, _) = library_id(id).ok_or("Expected Library:Symbol")?;
-        let project = self.folder.ancestors().take(3).find(|dir| dir.join("sym-lib-table").is_file()).unwrap_or(&self.folder);
-        let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
-        load_definition(id, listed.into_iter().find(|l| l.nickname == lib).map(|l| l.path))
+        library_symbols(&self.folder, [id]).remove(id).unwrap_or_else(|| Err("Expected Library:Symbol".into()))
     }
     fn symbol(&mut self, lib: &str, at: XY, angle: f64) -> R<(Sexpr, Option<Sexpr>)> {
         if angle % 90. != 0. {
@@ -580,15 +577,31 @@ fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn load_definition(id: &str, listed: Option<PathBuf>) -> R<Sexpr> {
-    let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
-    let file = listed.or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
-        .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
-    let library = sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let mut def = resolve_symbol(&library, name, 0)?;
-    def.items_mut()[1] = quote(id);
-    Ok(def)
+/// These symbols as their libraries have them now. Each file is read once, however many it has.
+pub(crate) fn library_symbols<'a>(folder: &Path, ids: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, R<Sexpr>> {
+    let project = folder.ancestors().take(3).find(|dir| dir.join("sym-lib-table").is_file()).unwrap_or(folder);
+    let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
+    let read = |lib: &str| -> R<Sexpr> {
+        let file = listed.iter().find(|l| l.nickname == lib).map(|l| l.path.clone());
+        let file = file
+            .or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
+            .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
+        sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    };
+    let mut files: BTreeMap<&str, R<Sexpr>> = BTreeMap::new();
+    let one = |id: &'a str| -> R<Sexpr> {
+        let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
+        let library = files.entry(lib).or_insert_with(|| read(lib)).as_ref().map_err(Clone::clone)?;
+        let mut def = resolve_symbol(library, name, 0)?;
+        def.items_mut()[1] = quote(id);
+        // Older libraries number their fields. KiCad does not write that any more.
+        for field in def.items_mut().iter_mut().filter(|n| n.key() == "property") {
+            field.items_mut().retain(|n| n.key() != "id");
+        }
+        Ok(def)
+    };
+    let mut one = one;
+    ids.into_iter().map(|id| (id.to_owned(), one(id))).collect()
 }
 
 fn resolve_symbol(library: &Sexpr, name: &str, depth: usize) -> R<Sexpr> {
@@ -759,3 +772,4 @@ fn new_parts_have_no_number() {
     assert_eq!(ref_placeholder("U?"), "U?");
     assert_eq!(ref_placeholder("REF**"), "REF**");
 }
+

@@ -15,7 +15,7 @@ pub use children::Child;
 #[path = "review.rs"]
 mod review;
 #[path = "placement.rs"]
-mod placement;
+pub(crate) mod placement;
 #[path = "board_edits.rs"]
 mod board_edits;
 use board_edits::Batch;
@@ -30,7 +30,7 @@ mod nets;
 #[path = "sections.rs"]
 mod sections;
 #[path = "change_symbol.rs"]
-mod change_symbol;
+pub(crate) mod change_symbol;
 #[path = "instances.rs"]
 mod instances;
 #[path = "sheet_nets.rs"]
@@ -1215,6 +1215,9 @@ impl Session for Doc {
         }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
+        }
+        if let Edit::UpdateSymbols { lib_ids } = edit {
+            return self.update_symbols(actor, lib_ids);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;
