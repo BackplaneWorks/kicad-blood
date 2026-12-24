@@ -1749,7 +1749,90 @@ priv fn other_corners(names: [str]) -> Vec<str> {
     move out
 }
 
-priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bool) -> Vec<kicad_cli.model.Pt> {
+// Circumscribe each rounded corner at the 20 µm hull tolerance, clipping
+// the two end chords against the straight sides of the land.
+priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64) {
+    let pi = 3.141592653589793
+    let n = if r <= 20000 { 16i64 } else {
+        std.num.max(16, round_i64(pi / std.f64.acos(1.0 - 20000.0 / r.to_f64())))
+    }
+    let radius = round_i64(r.to_f64() / std.f64.cos(pi / n.to_f64()))
+    let step = 2.0*pi/n.to_f64()
+    let count = (n+3)/4
+    let start = (pi/2.0 - (count-2).to_f64()*step)/2.0
+    let arc: Vec<kicad_cli.model.Pt> = []
+    let last_x = radius
+    let last_y: i64 = 0
+    let clip: i64 = 0
+    for i in 0i64..count-1 {
+        let a = start + i.to_f64()*step
+        let dx = round_i64(radius.to_f64()*std.f64.cos(a))
+        let dy = round_i64(radius.to_f64()*std.f64.sin(a))
+        if dx < r && dy < r {
+            if arc.is_empty() {
+                clip = last_y + round_i64((dy-last_y).to_f64()*(last_x-r).to_f64()/(last_x-dx).to_f64())
+                arc.push(kicad_cli.model.Pt { x:r, y:clip })
+            }
+            arc.push(kicad_cli.model.Pt { x:dx, y:dy })
+        }
+        last_x = dx
+        last_y = dy
+    }
+    if arc.is_empty() { arc.push(kicad_cli.model.Pt { x:r, y:r }) }
+    else { arc.push(kicad_cli.model.Pt { x:clip, y:r }) }
+    for v in arc {
+        for sx in [-1i64,1i64] {
+            for sy in [-1i64,1i64] {
+                pts.push(kicad_cli.model.Pt { x:sx*(x-r+v.x), y:sy*(y-r+v.y) })
+            }
+        }
+    }
+}
+
+// ODB++ bounds the expanded ink in the text frame before rotating the
+// rectangle back into the package. Clip stroke caps to the nominal width.
+priv fn hull_text(mut pts: Vec<kicad_cli.model.Pt>, txt: str, at: kicad_cli.model.Pt,
+                  angle: i64, style: kicad_scene.TextStyle) {
+    let local = style.clone()
+    local.angle = 0
+    let lines = kicad_scene.stroke_text(txt, kicad_scene.Pt { x:0, y:0 }, local)
+    let ink = kicad_plot.PolySet.new()
+    let r = style.thick/2
+    if r <= 0 { return }
+    let pi = 3.141592653589793
+    let steps = if r <= 20000 { 8i64 } else {
+        (std.num.max(8, round_i64(pi/std.f64.acos(1.0-20000.0/r.to_f64())))+7)/8*8
+    }
+    let outer = round_i64(r.to_f64()/std.f64.cos(pi/steps.to_f64()))
+    for run in lines.runs {
+        for j in 1..run.count.to_u64() {
+            let a = lines.points[run.first.to_u64()+j-1]
+            let b = lines.points[run.first.to_u64()+j]
+            let dx = (b.x-a.x).to_f64()
+            let dy = (b.y-a.y).to_f64()
+            let len = round_i64(std.f64.hypot(dx,dy))
+            let cap = kicad_plot.PolySet.new()
+            cap.oval(kicad_plot.P { x:0,y:0 }, kicad_plot.P { x:len,y:0 }, 2*outer, 20000, steps)
+            let box = kicad_plot.PolySet.new()
+            box.add([kicad_plot.P{x:-outer-2,y:r}, kicad_plot.P{x:-outer-2,y:-r},
+                     kicad_plot.P{x:len+outer+2,y:-r}, kicad_plot.P{x:len+outer+2,y:r}])
+            let part = cap.with(.Intersect, box)
+            part.place(-kicad_plot.bearing(dx,dy), kicad_plot.P{x:a.x,y:a.y})
+            ink.append(move part)
+        }
+    }
+    let bb = kicad_cli.model.bbox_empty()
+    for poly in ink.simplified().grown(20000,.Round,20000).polys {
+        for v in poly[0] { bb = kicad_cli.model.bbox_include(bb,v.x,v.y) }
+    }
+    if bb.valid {
+        for x in [bb.min_x,bb.max_x] {
+            for y in [bb.min_y,bb.max_y] { pts.push(xform(at.x,at.y,angle,x,y)) }
+        }
+    }
+}
+
+priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bool, odb: bool) -> Vec<kicad_cli.model.Pt> {
     let pts: Vec<kicad_cli.model.Pt> = []
     for l in fp.lines {
         for q in [fp_local_pt(fp, l.x1, l.y1, unflip), fp_local_pt(fp, l.x2, l.y2, unflip)] { around_circle(mut pts, q.x, q.y, l.width_nm / 2, 8) }
@@ -1801,7 +1884,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
     }
     for t in fp.texts {
         if t.is_field { continue }
-        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value) }
+        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, if odb { fp.refdes } else { fp.shown_ref }).replace(r#"${VALUE}"#, fp.value) }
         if txt.is_empty() { continue }
         let at = fp_local_pt(fp, t.x, t.y, unflip)
         let tang = norm_deg_mdeg(t.angle_mdeg - fp.angle_mdeg)
@@ -1809,6 +1892,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
         while tang > 90000 { tang -= 180000 }
         while tang <= -90000 { tang += 180000 }
         let style = kicad_scene.TextStyle { width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm, angle: tang * 1000, spacing: 1000000, flags: if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags } }
+        if odb { hull_text(mut pts, txt, at, tang, style); continue }
         for q in kicad_scene.stroke_text(txt, kicad_scene.Pt { x: at.x, y: at.y }, style).points { around_circle(mut pts, q.x, q.y, t.thickness_nm / 2, 8) }
     }
     for pad in fp.pads {
@@ -1816,7 +1900,10 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
         let own: Vec<kicad_cli.model.Pt> = []
         let x = pad.sx / 2; let y = pad.sy / 2
         if pad.shape == "circle" { around_circle(mut own, 0, 0, x, 8) }
-        else if pad.shape == "custom" { for ring in custom_pad_paths(pad, 0) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
+        else if pad.shape == "custom" { for ring in custom_pad_paths(pad, if odb { 20000 } else { 0 }) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
+        else if pad.shape == "roundrect" && odb {
+            outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }))
+        }
         else if pad.shape == "trapezoid" { own = trapezoid(pad) }
         else {
             let round = if pad.shape == "oval" { std.num.min(x, y) } else if pad.shape == "roundrect" { kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }) } else { 0 }
@@ -2097,13 +2184,21 @@ pub fn package_courtyard(fp: kicad_cli.model.Footprint) -> Vec<kicad_cli.model.P
             // to retain the native contour start for the ODB++ writer.
             let local: Vec<kicad_cli.model.Pt> = []
             for v in path {
-                if fp.layer == "B.Cu" { local.push(kicad_cli.model.Pt { x: -v.x, y: v.y }) }
-                else { local.push(kicad_cli.model.Pt { x: v.x, y: -v.y }) }
+                local.push(kicad_cli.model.Pt { x: v.x, y: -v.y })
             }
             return deflate_courtyard(local)
         }
     }
-    []
+    // A package without a courtyard uses the hull of the physical
+    // artwork and pads. Reference and value fields do not enlarge it.
+    let hull = package_hull(fp, false, false, true)
+    // ODB starts at the last vertex of the monotone chain.
+    let local: Vec<kicad_cli.model.Pt> = []
+    for i in 0..hull.len() {
+        let v = hull[hull.len()-1-i]
+        local.push(kicad_cli.model.Pt { x: v.x, y: -v.y })
+    }
+    move local
 }
 
 priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: Dimensions, dedup_mode: bool) -> str {
@@ -2114,7 +2209,7 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
     let (cy_raw, cy_w) = extract_courtyard_loop(fp, "F.Courtyard", unflip)
     let cy_ring = deflate_courtyard(cy_raw)
     // A box made up around the drawings and texts says nothing the package key lacks.
-    if cy_ring.len() < 3 && !dedup_mode { cy_ring = package_hull(fp, unflip, false); cy_w = 0 }
+    if cy_ring.len() < 3 && !dedup_mode { cy_ring = package_hull(fp, unflip, false, false); cy_w = 0 }
     if cy_ring.len() >= 3 {
         let lid = intern_line_desc(mut d, cy_w, prec)
         out.push_str("          <Outline>")

@@ -1,0 +1,696 @@
+/// A board saved by KiCad 9, written as KiCad 10.99 writes it.
+namespace kicad_cli.upgrade;
+
+/// The last format KiCad 9 wrote.
+const KICAD_9: str = "20241229"
+
+pub struct NoUpgrade { pub what: str }
+
+priv fn node(name: str, value: str) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [value.clone()]) }
+
+priv fn is_list(t: kicad_sexpr.Tree, name: str) -> bool { t is .List(_) && t.head() == name }
+
+/// `t` with `new` after the last child called one of `before`, which must start with what always stands there.
+priv fn after(t: kicad_sexpr.Tree, before: [str], new: [kicad_sexpr.Tree]) -> kicad_sexpr.Tree {
+    let items = t.items()
+    let at: u64 = 0
+    for i in 0..items.len() {
+        if i == 0 || items[i] is .Atom(_) { at = i + 1; continue }
+        for b in before { if items[i].head() == b { at = i + 1 } }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        if i == at { for n in new { out.push(n.clone()) } }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { for n in new { out.push(n.clone()) } }
+    .List(move out)
+}
+
+priv fn sides(name: str, front: bool, back: bool) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom(name), node("front", if front { "yes" } else { "no" }), node("back", if back { "yes" } else { "no" })])
+}
+
+priv struct Nets { names: Map<str, str> }
+
+/// `(net 3)` or `(net 3 "GND")` as `(net "GND")`; nothing for no net.
+priv fn Nets.named(n: Nets, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> fails { NoUpgrade } {
+    let number = t.arg(0)
+    if number == "0" { return .None }
+    let .Some(name) = n.names.lookup(number) else { fail NoUpgrade { what: "net number $number, which the board does not list" } }
+    if name.is_empty() { return .None }
+    .Some(kicad_sexpr.strings("net", [name]))
+}
+
+/// A track or via, which says so when it has no net.
+priv fn Nets.on_track(n: Nets, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    if t.value("net", 0) != "0" { return n.on(t)? }
+    t.with("net", kicad_sexpr.strings("net", [""]))
+}
+
+/// The item with its net by name.
+priv fn Nets.on(n: Nets, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "net") {
+            if n.named(x)? is .Some(v) { out.push(move v) }
+        } else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
+priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "castellated_pads") { continue }
+        if !is_list(x, "layer") { out.push(x.clone()); continue }
+        let dielectric = x.arg(0).starts_with("dielectric")
+        let layer: Vec<kicad_sexpr.Tree> = []
+        for y in x.items() {
+            layer.push(y.clone())
+            if dielectric && is_list(y, "loss_tangent") {
+                layer.push(node("spec_frequency", "1000000000"))
+                layer.push(node("dielectric_model", "constant"))
+            }
+        }
+        out.push(.List(move layer))
+    }
+    .List(move out)
+}
+
+/// The layer table under KiCad's own numbers and in its own order, with the four layers every board has.
+priv fn layers(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let ids: [str] = ["9", "11", "13", "15", "5", "7", "1", "3", "17", "19", "21", "23", "25", "27", "31", "29", "35", "33"]
+    let rows: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if x is .Atom(_) { rows.push(x.clone()); continue }
+        let row: Vec<kicad_sexpr.Tree> = []
+        let items = x.items()
+        for i in 0..items.len() { row.push(if i == 0 { kicad_sexpr.atom("${whole(layer_number(kicad_sexpr.unquote(items[1].raw())))}") } else { items[i].clone() }) }
+        rows.push(.List(move row))
+    }
+    for d in [("25", "Edge.Cuts", ""), ("27", "Margin", ""), ("31", "F.CrtYd", "F.Courtyard"), ("29", "B.CrtYd", "B.Courtyard")] {
+        let have = false
+        for r in rows { if r.head() == d.0 { have = true } }
+        if have { continue }
+        let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(d.0), kicad_sexpr.quoted(d.1), kicad_sexpr.atom("user")]
+        if !d.2.is_empty() { row.push(kicad_sexpr.quoted(d.2)) }
+        rows.push(.List(move row))
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layers")]
+    let used: Vec<bool> = []
+    for _ in rows { used.push(false) }
+    used[0] = true
+    // Copper from front to back, then the fixed list, then the person's own layers.
+    for i in 1..rows.len() { if rows[i].head() == "0" { out.push(rows[i].clone()); used[i] = true } }
+    for i in 1..rows.len() { let n = whole(rows[i].head()); if n >= 4 && n % 2 == 0 { out.push(rows[i].clone()); used[i] = true } }
+    for i in 1..rows.len() { if rows[i].head() == "2" { out.push(rows[i].clone()); used[i] = true } }
+    for id in ids { for i in 1..rows.len() { if rows[i].head() == id { out.push(rows[i].clone()); used[i] = true } } }
+    for i in 1..rows.len() { if !used[i] { out.push(rows[i].clone()) } }
+    .List(move out)
+}
+
+/// A layer mask in the four groups KiCad 9 and later write.
+priv fn four_groups(s: str) -> str {
+    if s.len() < 12 || !s.starts_with("0x") { return s.clone() }
+    let bare = ""
+    let digits: [u8] = s
+    for i in 2..digits.len() { if digits[i] != '_' { bare.push(s[i..i + 1]) } }
+    if bare.len() >= 32 { return s.clone() }
+    let full = ""
+    for _ in bare.len()..32 { full.push("0") }
+    full.push(bare)
+    "0x${full[0..8]}_${full[8..16]}_${full[16..24]}_${full[24..32]}"
+}
+
+/// KiCad's settings for a board that has none.
+priv fn default_plot() -> kicad_sexpr.Tree {
+    let board = kicad_sexpr.tree(DEFAULT_BOARD) catch { _ => return .List([]) }
+    let .Some(s) = board.find("setup") else { return .List([]) }
+    s.find("pcbplotparams") ?? .List([])
+}
+
+priv fn setup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let front = true
+    let back = true
+    if t.find("tenting") is .Some(x) {
+        front = false
+        back = false
+        for y in x.items() { if y.raw() == "front" { front = true }; if y.raw() == "back" { back = true } }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let given = t.without(["tenting"])
+    if given.find("allow_soldermask_bridges_in_footprints") is .None { given = after(given, ["stackup", "pad_to_mask_clearance", "solder_mask_min_width", "pad_to_paste_clearance", "pad_to_paste_clearance_ratio"], [node("allow_soldermask_bridges_in_footprints", "no")]) }
+    let rest = after(given, ["stackup", "pad_to_mask_clearance", "solder_mask_min_width", "pad_to_paste_clearance", "pad_to_paste_clearance_ratio", "allow_soldermask_bridges_in_footprints"],
+        [sides("tenting", front, back), sides("covering", false, false), sides("plugging", false, false), node("capping", "no"), node("filling", "no")])
+    for x in rest.items() {
+        if is_list(x, "stackup") { out.push(stackup(x)) }
+        else if is_list(x, "pcbplotparams") {
+            let kept = x.without(["hpglpennumber", "hpglpenspeed", "hpglpendiameter", "plotinvisibletext", "viasonmask", "plotreference", "plotvalue", "plotfptext"])
+            kept = after(kept, ["svgprecision"], [node("pngdpi", "300"), node("pngantialias", "yes")])
+            let names: Vec<str> = []
+            for d in default_plot().items() {
+                if d is .Atom(_) { continue }
+                let name = d.head()
+                if !names.is_empty() && kept.find(name) is .None && name != "plot_on_all_layers_selection" { kept = after(kept, names, [d.clone()]) }
+                names.push(name.clone())
+            }
+            if x.find("plot_on_all_layers_selection") is .None { kept = after(kept, ["layerselection"], [node("plot_on_all_layers_selection", "0x00000000_00000000_00000000_00000000")]) }
+            if x.find("plot_on_all_layers_selection") is .Some(m) { kept = kept.with("plot_on_all_layers_selection", node("plot_on_all_layers_selection", without_rescue(four_groups(m.arg(0))))) }
+            if x.find("layerselection") is .Some(m) { kept = kept.with("layerselection", node("layerselection", four_groups(m.arg(0)))) }
+            out.push(move kept)
+        } else { out.push(x.clone()) }
+    }
+    if t.find("pcbplotparams") is .None { out.push(default_plot()) }
+    .List(move out)
+}
+
+priv fn via(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let had = t.without(["tenting"])
+    if t.find("tenting") is .Some(_) { had = t.clone() }
+    after(had, ["at", "size", "drill", "layers", "remove_unused_layers", "keep_end_layers", "start_end_only", "zone_layer_connections", "locked", "free"],
+        [node("capping", "no"), sides("covering", false, false), sides("plugging", false, false), node("filling", "no")])
+}
+
+/// A zone on every copper layer names them.
+priv fn on_layers(t: kicad_sexpr.Tree, copper: [str]) -> kicad_sexpr.Tree {
+    if t.value("layers", 0) != "*.Cu" { return t.clone() }
+    t.with("layers", kicad_sexpr.strings("layers", copper))
+}
+
+priv fn is_teardrop(t: kicad_sexpr.Tree) -> bool { if t.find("attr") is .Some(a) { a.find("teardrop") is .Some(_) } else { false } }
+
+priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let teardrop = is_teardrop(t)
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if teardrop && (is_list(x, "uuid") || is_list(x, "name")) { continue }
+        if is_list(x, "net_name") || is_list(x, "filled_areas_thickness") { continue }
+        if is_list(x, "priority") && x.arg(0) == "0" { continue }
+        if is_list(x, "net") {
+            if nets.named(x)? is .Some(v) { out.push(move v) }
+            continue
+        }
+        if is_list(x, "fill") {
+            let mode = x.value("island_removal_mode", 0)
+            let fill = x.clone()
+            if mode != "2" { fill = fill.without(["island_area_min"]) }
+            if mode.is_empty() && x.find("thermal_gap") is .Some(_) { fill = after(fill, ["mode", "thermal_gap", "thermal_bridge_width", "smoothing", "radius"], [node("island_removal_mode", "0")]) }
+            if teardrop { fill = fill.without(["thermal_gap", "thermal_bridge_width"]) }
+            out.push(move fill)
+            continue
+        }
+        out.push(x.clone())
+    }
+    .List(move out)
+}
+
+/// A zone's points from board to footprint coordinates.
+priv fn on_footprint(t: kicad_sexpr.Tree, f: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    if t.head() == "xy" {
+        let turn = number(f.value("at", 2)) * 3.141592653589793 / 180.0
+        let x = number(t.arg(0)) - number(f.value("at", 0))
+        let y = number(t.arg(1)) - number(f.value("at", 1))
+        return kicad_sexpr.atoms("xy", [length(x * turn.cos() - y * turn.sin()), length(x * turn.sin() + y * turn.cos())])
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(on_footprint(x, f)) }
+    .List(move out)
+}
+
+priv fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
+
+priv fn length(v: f64) -> str {
+    let scaled = v * 1000000.0
+    kicad_scene.millimetres((if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }).to_i64())
+}
+
+/// A tuned track pattern; its target delay starts as KiCad's reading of the length limits.
+priv fn generated(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let most = t.value("target_length_max", 0)
+    if t.value("type", 0) != "tuning_pattern" { return t.clone() }
+    let free = most == "1000000"
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "last_tuning") { out.push(node("last_tuning_length", "0")); continue }
+        if is_list(x, "last_diff_pair_gap") { out.push(node("is_time_domain", "no")) }
+        if is_list(x, "target_length") && !most.is_empty() {
+            out.push(node("target_delay", most))
+            out.push(node("target_delay_max", if free { most.clone() } else { length(number(most) + 0.1) }))
+            out.push(node("target_delay_min", if free { "0" } else { length(number(most) - 0.1) }))
+        }
+        out.push(x.clone())
+    }
+    .List(move out)
+}
+
+priv fn pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.arg(1) != "thru_hole" || t.find("remove_unused_layers") is .Some(_) { return t.clone() }
+    after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
+}
+
+/// The text style KiCad takes when a file gives none.
+priv fn plain_effects() -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])]) }
+
+/// The four fields every footprint has, empty when the file leaves them out, then the others.
+priv fn properties(t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let fixed: [str] = ["Reference", "Value", "Datasheet", "Description"]
+    for name in fixed {
+        let have = false
+        for x in t.items() { if is_list(x, "property") && x.arg(0) == name { out.push(x.clone()); have = true } }
+        if have { continue }
+        let shown = name == "Reference" || name == "Value"
+        let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+            kicad_sexpr.strings("layer", [if name == "Reference" { "F.SilkS" } else { "F.Fab" }])]
+        if !shown { p.push(node("hide", "yes")) }
+        p.push(plain_effects())
+        out.push(.List(move p))
+    }
+    for x in t.items() {
+        if !is_list(x, "property") { continue }
+        let known = false
+        for name in fixed { if x.arg(0) == name { known = true } }
+        if !known { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Children with the `first` kinds in that order in front and the `last` kinds at the end.
+priv fn arranged(items: [kicad_sexpr.Tree], first: [str], last: [str]) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { if x is .Atom(_) { out.push(x.clone()) } }
+    for name in first { for x in items { if is_list(x, name) { out.push(x.clone()) } } }
+    for x in items {
+        if x is .Atom(_) { continue }
+        let named = false
+        for name in first { if x.head() == name { named = true } }
+        for name in last { if x.head() == name { named = true } }
+        if !named { out.push(x.clone()) }
+    }
+    for name in last { for x in items { if is_list(x, name) { out.push(x.clone()) } } }
+    out
+}
+
+/// Ids for the items that have none. KiCad draws them at random; these depend only on the file.
+priv fn with_ids(t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let head = t.head()
+    if head != "kicad_pcb" && head != "footprint" && head != "property" && head != "pad" && head != "segment" && head != "arc" && head != "via" && head != "zone" && head != "group" && head != "dimension" && !head.starts_with("gr_") && !head.starts_with("fp_") { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let items = t.items()
+    for i in 0..items.len() {
+        // A pad's own properties and an item's parts have no id.
+        if head == "footprint" || head == "kicad_pcb" { out.push(with_ids(items[i], "$path/$i")) } else { out.push(items[i].clone()) }
+    }
+    let whole: kicad_sexpr.Tree = .List(move out)
+    if head == "kicad_pcb" || t.find("uuid") is .Some(_) || is_teardrop(t) || (head == "property" && t.find("at") is .None) { return whole }
+    let hi: u64 = 14695981039346656037
+    let lo: u64 = 1099511628211
+    let seed: [u8] = path
+    for b in seed { hi = (hi ^ b.to_u64()).wrapping_mul(1099511628211); lo = (lo ^ hi).wrapping_mul(1099511628211) }
+    let id = kicad_sexpr.strings("uuid", [kicad_scene.uuid_text((hi & 0xffffffffffff0fff) | 0x4000, (lo & 0x3fffffffffffffff) | 0x8000000000000000)])
+    let before: [str] = match head {
+        "footprint" => ["layer"],
+        "zone" => ["net", "layer", "layers"],
+        "property" | "gr_text" | "fp_text" => ["at", "unlocked", "layer", "hide"],
+        _ => ["at", "start", "mid", "center", "end", "pts", "angle", "margins", "size", "width", "stroke", "fill", "rect_delta", "drill", "layer", "layers", "solder_mask_margin", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer", "net", "pinfunction", "pintype", "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "clearance", "solder_paste_margin", "teardrops", "options", "primitives", "locked", "free", "capping", "covering", "plugging", "filling", "tenting"],
+    }
+    after(whole, before, [id])
+}
+
+/// The checksums of the embedded files as KiCad 10.99 makes them, by the one in the file.
+priv fn checksums(t: kicad_sexpr.Tree, mut known: Map<str, str>) {
+    if t is .Atom(_) { return }
+    if t.head() == "file" && t.find("data") is .Some(d) {
+        let packed = std.bytes.Bytes.new()
+        for x in d.items() {
+            if d.head() == x.raw() { continue }
+            let part: [u8] = x.raw()
+            for c in part { if c > ' ' && c != '|' { packed.push_byte(c) } }
+        }
+        let raw = std.enc.base64_decode_vec(packed.view_of(), std.enc.Base64.Standard) catch { _ => return }
+        let plain = std.compress.zstd.decompress(raw, 268435456) catch { _ => return }
+        known.insert(t.value("checksum", 0), pcbnew.embedded_codec.encode(plain).checksum.clone())
+        return
+    }
+    for x in t.items() { if x is .List(_) && (x.head() == "footprint" || x.head() == "embedded_files" || x.head() == "file") { checksums(x, mut known) } }
+}
+
+priv fn rechecked(t: kicad_sexpr.Tree, known: Map<str, str>) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    if t.head() == "checksum" && known.lookup(t.arg(0)) is .Some(v) { return kicad_sexpr.strings("checksum", [v]) }
+    if t.head() == "data" { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(rechecked(x, known)) }
+    .List(move out)
+}
+
+priv fn footprint(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "property") { continue }
+        if is_list(x, "at") {
+            let angle = x.arg(2)
+            out.push(.List([kicad_sexpr.atom("transform"), kicad_sexpr.atoms("translate", [x.arg(0), x.arg(1)]), node("rotate", if angle.is_empty() { "0" } else { angle }), kicad_sexpr.atoms("scale", ["1", "1"])]))
+        } else if is_list(x, "pad") { out.push(nets.on(pad(x))?) }
+        else if is_list(x, "zone") { out.push(on_footprint(zone(x, nets)?, t)) }
+        else { out.push(x.clone()) }
+    }
+    if t.find("duplicate_pad_numbers_are_jumpers") is .None { out.push(node("duplicate_pad_numbers_are_jumpers", "no")) }
+    if t.find("embedded_fonts") is .None { out.push(node("embedded_fonts", "no")) }
+    for p in properties(t) { out.push(p.clone()) }
+    .List(in_order(arranged(out, ["locked", "placed", "layer", "uuid", "transform", "descr", "tags", "property", "path", "sheetname", "sheetfile", "units", "component_classes", "autoplace_cost90", "autoplace_cost180",
+        "zone_connect", "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance", "thermal_width", "thermal_gap", "attr", "private_layers", "net_tie_pad_groups", "duplicate_pad_numbers_are_jumpers"],
+        ["embedded_fonts", "embedded_files", "component_classes_end", "model"])))
+}
+
+/// `v` with zeros in front up to `width`, so that text order is number order.
+priv fn wide(v: u64, width: u64) -> str {
+    let n = "$v"
+    let out = ""
+    for _ in n.len()..width { out.push("0") }
+    out.push(n)
+    out
+}
+
+/// A length or angle as sortable text.
+priv fn place(s: str) -> str {
+    let v = std.num.parse_f64(s) catch { _ => 0.0 }
+    let scaled = v * 1000000.0
+    wide(((if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }).to_i64() + 1_000_000_000_000).to_u64(), 14)
+}
+
+priv fn point(t: kicad_sexpr.Tree, name: str) -> str { "${place(t.value(name, 0))}${place(t.value(name, 1))}" }
+
+/// The layer's place in KiCad's own numbering.
+priv fn layer_place(t: kicad_sexpr.Tree) -> str {
+    let name = kicad_sexpr.unquote(t.value("layer", 0))
+    layer_number(if name.is_empty() { kicad_sexpr.unquote(t.value("layers", 0)) } else { name })
+}
+
+priv fn layer_number(name: str) -> str {
+    let names: [str] = ["F.Cu", "F.Mask", "B.Cu", "B.Mask", "", "F.SilkS", "", "B.SilkS", "", "F.Adhes", "", "B.Adhes", "", "F.Paste", "", "B.Paste", "",
+        "Dwgs.User", "", "Cmts.User", "", "Eco1.User", "", "Eco2.User", "", "Edge.Cuts", "", "Margin", "", "B.CrtYd", "", "F.CrtYd", "", "B.Fab", "", "F.Fab"]
+    for i in 0..names.len() { if !name.is_empty() && names[i] == name { return wide(i, 3) } }
+    if name.starts_with("In") && name.ends_with(".Cu") { return wide(2 + 2 * whole(name[2..name.len() - 3]), 3) }
+    if name.starts_with("User.") { return wide(37 + 2 * whole(name[5..name.len()]), 3) }
+    "999"
+}
+
+priv fn whole(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0 } }
+
+/// Digits by value, everything else by letter: pad 2 before pad 10.
+priv fn natural(s: str) -> str {
+    let bytes: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        let digit = bytes[i] >= '0' && bytes[i] <= '9'
+        while i < bytes.len() && (bytes[i] >= '0' && bytes[i] <= '9') == digit { i += 1 }
+        let part = s[from..i]
+        if digit { out.push(wide(whole(part), 12)) } else { out.push(part) }
+    }
+    out
+}
+
+/// Where KiCad puts a text or shape among its neighbours.
+priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
+    let kind = t.head()[3..t.head().len()]
+    let layer = layer_place(t)
+    if kind == "text" {
+        let across: u64 = 1
+        let up: u64 = 1
+        let turn = place(t.value("at", 2))
+        let stroke = place("0")
+        let size = "${place("0")}${place("0")}"
+        if t.find("effects") is .Some(e) {
+            if e.find("justify") is .Some(j) {
+                for w in j.items() {
+                    match w.raw() { "left" => { across = 0 }, "right" => { across = 2 }, "top" => { up = 0 }, "bottom" => { up = 2 }, _ => {} }
+                }
+            }
+            if e.find("font") is .Some(font) { stroke = place(font.value("thickness", 0)); size = "${place(font.value("size", 1))}${place(font.value("size", 0))}" }
+        }
+        return if in_footprint { "1$layer$across$up${point(t, "at")}" } else { "1$layer$across$up$stroke$size$turn${point(t, "at")}" }
+    }
+    let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, _ => 6 }
+    if rank == 6 { return "2$layer" }
+    let start = point(t, if kind == "circle" { "center" } else { "start" })
+    let end = point(t, "end")
+    let corners: u64 = 0
+    let path = ""
+    if t.find("pts") is .Some(p) {
+        for x in p.items() {
+            if !is_list(x, "xy") { continue }
+            corners += 1
+            path.push("${place(x.arg(0))}${place(x.arg(1))}")
+        }
+    }
+    let rest = "${wide(corners, 9)}$path${t.value("uuid", 0)}"
+    if in_footprint { "0$layer$rank$start$end$rest" } else { "0$layer$start$end$rank$rest" }
+}
+
+priv fn place_of(t: kicad_sexpr.Tree) -> str {
+    let head = t.head()
+    if head == "footprint" { return "${layer_place(t)}${t.value("uuid", 0)}" }
+    if head == "zone" {
+        // Teardrops have no id and go by their outline, after the others.
+        if !is_teardrop(t) { return "${layer_place(t)}0" }
+        let out = "${layer_place(t)}1"
+        if t.find("polygon") is .Some(p) { if p.find("pts") is .Some(c) { for x in c.items() { if is_list(x, "xy") { out.push("${place(x.arg(0))}${place(x.arg(1))}") } } } }
+        return out
+    }
+    if head == "image" { return "0~" }
+    if head == "table" || head == "barcode" || head == "target" { return "3" }
+    if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}" }
+    drawing_place(t, head.starts_with("fp_"))
+}
+
+/// Board items grouped by kind as KiCad saves them.
+priv fn by_kind(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for kind in 0..9 { for x in items { if kind_rank(x) == kind { out.push(x.clone()) } } }
+    out
+}
+
+priv fn is_drawing(head: str) -> bool { head.starts_with("gr_") || head == "image" || head == "table" || head == "barcode" || head == "target" }
+
+priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
+    if t is .Atom(_) { return 0 }
+    let head = t.head()
+    if is_drawing(head) { return 2 }
+    match head { "footprint" => 1, "dimension" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "embedded_fonts" | "embedded_files" => 8, _ => 0 }
+}
+
+/// Runs of footprints, drawings, pads and zones in the order KiCad saves them; everything else stays put.
+priv fn in_order(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let kind = run_kind(items[i])
+        if kind == 0 { out.push(items[i].clone()); i += 1; continue }
+        let keys: Vec<str> = []
+        while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i])} ${wide(i, 9)}"); i += 1 }
+        keys.sort()
+        for k in keys { out.push(items[whole(k[k.len() - 9..k.len()])].clone()) }
+    }
+    out
+}
+
+priv fn run_kind(t: kicad_sexpr.Tree) -> i64 {
+    if t is .Atom(_) { return 0 }
+    let head = t.head()
+    if head == "footprint" { return 1 }
+    if head == "zone" { return 2 }
+    if is_drawing(head) { return 3 }
+    if head.starts_with("fp_") || head == "pad" { return 4 }
+    0
+}
+
+/// `s`, a mask of layers, without the one that no longer exists (37).
+priv fn without_rescue(s: str) -> str {
+    let n = s.len()
+    if n < 12 { return s.clone() }
+    let digit = s[n - 11..n - 10]
+    let less = match digit { "2" => "0", "3" => "1", "6" => "4", "7" => "5", "a" => "8", "b" => "9", "e" => "c", "f" => "d", _ => return s.clone() }
+    "${s[0..n - 11]}$less${s[n - 10..n]}"
+}
+
+/// A number as KiCad writes it: six decimals at most, none that say nothing.
+priv fn tidy(s: str) -> str {
+    if !s.contains(".") && !s.contains("e-") { return s.clone() }
+    let digits: [u8] = s
+    for i in 0..digits.len() {
+        let c = digits[i]
+        if i == 0 && c == '-' { continue }
+        if i > 0 && (c == 'e' || c == '-') { continue }
+        if c != '.' && (c < '0' || c > '9') { return s.clone() }
+    }
+    let v = std.num.parse_f64(s) catch { _ => return s.clone() }
+    let scaled = v * 1000000.0
+    kicad_scene.millimetres((if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }).to_i64())
+}
+
+/// An outline without points that repeat the one before, the last of which is followed by the first.
+priv fn corners_once(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "xy") && out[out.len() - 1].pretty() == x.pretty() { continue }
+        out.push(x.clone())
+    }
+    if out.len() > 3 && is_list(out[1], "xy") && out[1].pretty() == out[out.len() - 1].pretty() { out.truncate(out.len() - 1) }
+    .List(move out)
+}
+
+/// What changes in every item, whatever holds it: numbers, bold strokes, closed outlines, islands.
+priv fn everywhere(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t is .Atom(s) { return .Atom(if s.starts_with("\"") { s.clone() } else { tidy(s) }) }
+    let head = t.head()
+    if head == "model" { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        // An angle keeps all its digits.
+        if head == "at" && out.len() == 3 { out.push(x.clone()) } else { out.push(everywhere(x)) }
+    }
+    if head == "width" && out.len() == 2 && out[1].raw().starts_with("-0.") { return node("width", "0") }
+    if head == "fill" && out.len() == 2 && out[1].raw() == "none" { return node("fill", "no") }
+    if (head == "property" || head == "fp_text" || head == "gr_text") && t.find("at") is .Some(_) && t.find("effects") is .None { out.push(plain_effects()) }
+    if head == "island" && out.len() == 1 { out.push(kicad_sexpr.atom("yes")) }
+    if head == "fp_poly" || head == "polygon" || head == "filled_polygon" {
+        for i in 0..out.len() { if is_list(out[i], "pts") { out[i] = corners_once(out[i]) } }
+    }
+    if head == "font" && t.value("bold", 0) == "yes" {
+        // KiCad 9 stored the stroke already widened.
+        for i in 0..out.len() {
+            if !is_list(out[i], "thickness") { continue }
+            let v = std.num.parse_f64(out[i].arg(0)) catch { _ => continue }
+            out[i] = node("thickness", kicad_scene.millimetres((v * 1000000.0 / 1.6 + 0.5).to_i64()))
+        }
+    }
+    .List(move out)
+}
+
+/// `src` as KiCad 10.99 would save it, or why this cannot do it.
+pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
+    let whole = everywhere(kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } })
+    if whole.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
+    let version = whole.value("version", 0)
+    if version != KICAD_9 { fail NoUpgrade { what: "board format $version" } }
+    let nets = Nets { names: Map.new() }
+    for x in whole.items() { if is_list(x, "net") { nets.names.insert(x.arg(0), x.arg(1)) } }
+    let copper: Vec<str> = []
+    if whole.find("layers") is .Some(table) {
+        for row in layers(table).items() { if row is .List(_) && kicad_sexpr.unquote(row.items()[1].raw()).ends_with(".Cu") { copper.push(kicad_sexpr.unquote(row.items()[1].raw())) } }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in whole.items() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        match x.head() {
+            "version" => out.push(node("version", BOARD_FORMAT)),
+            "generator_version" => out.push(kicad_sexpr.strings("generator_version", ["10.99"])),
+            "net" => {}
+            "setup" => out.push(setup(x)?),
+            "layers" => out.push(layers(x)),
+            "footprint" => out.push(footprint(x, nets)?),
+            "segment" | "arc" => out.push(nets.on_track(x)?),
+            "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" => out.push(nets.on(x)?),
+            "via" => out.push(nets.on_track(via(x))?),
+            "zone" => {
+                // KiCad forgets a zone without an outline.
+                let outline = x.find("polygon") ?? continue
+                let corners = outline.find("pts") ?? continue
+                if corners.items().len() > 1 { out.push(on_layers(zone(x, nets)?, copper)) }
+            }
+            "gr_text_box" => out.push(after(x, ["start", "end", "pts", "angle", "margins", "layer", "uuid", "effects", "border", "stroke"], [node("knockout", "no")])),
+            "generated" => out.push(generated(x)),
+            _ => out.push(x.clone()),
+        }
+    }
+    if whole.find("embedded_fonts") is .None { out.push(node("embedded_fonts", "no")) }
+    let ready: kicad_sexpr.Tree = with_ids(.List(move out), "")
+    let done: kicad_sexpr.Tree = .List(in_order(by_kind(ready.items())))
+    if !src.contains("(embedded_files") { return done.pretty() }
+    let known: Map<str, str> = Map.new()
+    checksums(done, mut known)
+    rechecked(done, known).pretty()
+}
+
+priv fn upgraded(items: str) -> kicad_sexpr.Tree {
+    let board = "(kicad_pcb (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (general (thickness 1.6) (legacy_teardrops no)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0)) (net 0 \"\") (net 1 \"GND\") $items)"
+    let text = upgrade_board(board) catch { _ => "" }
+    kicad_sexpr.tree(text) catch { _ => .List([]) }
+}
+
+priv fn all(t: kicad_sexpr.Tree, name: str) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { if is_list(x, name) { out.push(x.clone()) } }
+    out
+}
+
+test "tracks name their net, also when they have none" {
+    let t = upgraded("(segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"00000000-0000-0000-0000-000000000002\")) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 0) (uuid \"00000000-0000-0000-0000-000000000001\"))")
+    let s = all(t, "segment")
+    assert s.len() == 2
+    assert s[0].value("net", 0) == "GND"
+    assert s[1].find("net") is .Some(_) && s[1].value("net", 0) == ""
+    assert t.value("version", 0) == BOARD_FORMAT
+    assert all(t, "net").is_empty()
+}
+
+test "a net the board does not list is refused" {
+    let refused = false
+    let _ = upgrade_board("(kicad_pcb (version 20241229) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 7)))") catch { _ => { refused = true; "" } }
+    assert refused
+    refused = false
+    let _ = upgrade_board("(kicad_pcb (version 20211014))") catch { _ => { refused = true; "" } }
+    assert refused
+}
+
+test "footprint zones move to the footprint's coordinates" {
+    let t = upgraded("(footprint \"a\" (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-000000000001\") (at 65 45 90) (zone (net 0) (net_name \"\") (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-000000000002\") (hatch edge 0.5) (polygon (pts (xy 63 42) (xy 67 42) (xy 67 49)))))")
+    let f = t.find("footprint") ?? .List([])
+    let z = f.find("zone") ?? .List([])
+    let p = z.find("polygon") ?? .List([])
+    let c = p.find("pts") ?? .List([])
+    assert c.items()[1].arg(0) == "3" && c.items()[1].arg(1) == "-2"
+    assert c.items()[2].arg(0) == "3" && c.items()[2].arg(1) == "2"
+    assert z.find("net") is .None
+}
+
+test "missing footprint fields and ids are filled in, the same each time" {
+    let f = "(footprint \"a\" (layer \"F.Cu\") (at 1 1) (property \"Reference\" \"R1\" (at 0 0) (layer \"F.SilkS\")))"
+    let one = upgraded(f)
+    let two = upgraded(f)
+    assert one.pretty() == two.pretty()
+    let part = one.find("footprint") ?? .List([])
+    let fields = all(part, "property")
+    assert fields.len() == 4
+    assert fields[0].arg(1) == "R1" && fields[3].arg(0) == "Description"
+    assert fields[0].value("uuid", 0).len() == 36 && fields[0].value("uuid", 0) != fields[1].value("uuid", 0)
+}
+
+test "texts sort by layer and stroke before position, shapes by position" {
+    let t = upgraded("(gr_text \"b\" (at 1 1) (layer \"F.Cu\") (uuid \"b\") (effects (font (size 1 1) (thickness 0.3)))) (gr_text \"a\" (at 9 9) (layer \"F.Cu\") (uuid \"a\") (effects (font (size 1 1) (thickness 0.1)))) (gr_line (start -2 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"l\")) (gr_line (start -10 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"k\"))")
+    let g = all(t, "gr_text")
+    assert g[0].arg(0) == "a" && g[1].arg(0) == "b"
+    let l = all(t, "gr_line")
+    assert l[0].value("uuid", 0) == "k"
+}
+
+test "pads count, they do not spell" {
+    assert natural("2") < natural("10")
+    assert natural("A2") < natural("A10")
+    assert natural("9") < natural("A1")
+    assert place("-3") < place("-2.5") && place("-2.5") < place("0") && place("0") < place("12")
+}
+
+test "numbers keep six decimals and lose what says nothing" {
+    assert tidy("100.500000") == "100.5"
+    assert tidy("-1e-06") == "-0.000001"
+    assert tidy("0x00fc") == "0x00fc" && tidy("smd") == "smd" && tidy("6.0.1") == "6.0.1"
+    assert four_groups("0x00010fc_ffffffff") == "0x00000000_00000000_000010fc_ffffffff"
+    assert without_rescue("0x00000000_00000000_00000020_00000001") == "0x00000000_00000000_00000000_00000001"
+}

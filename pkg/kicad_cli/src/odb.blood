@@ -381,10 +381,6 @@ priv fn push_surface_attrs(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt],
     body.push_str("OE\nSE\n")
 }
 
-priv fn push_surface(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool) {
-    push_surface_attrs(mut body, pts, flip_y, ";;")
-}
-
 priv fn push_line_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, sym: u64, attrs: str) {
     body.push_str("L "); push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1)
     body.push_str(" "); push_mm(mut body, x2); body.push_str(" "); push_mm(mut body, -y2)
@@ -877,14 +873,14 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
         if zf.layer != lay_name { continue }
         for poly in zf.polys {
             if poly.len() < 3 { continue }
-            push_surface(mut body, poly, true)
+            push_surface_attrs(mut body, poly, true, if zf.teardrop { ";4" } else { ";;" })
             feat_count += 1
         }
     }
     // Copper graphics follow the net-bearing features. Their indices are
     // recorded after the last zone in the shortf writer below.
     emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3)
-    finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n", strings, body)
+    finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n@4 .tear_drop\n", strings, body)
 }
 
 priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
@@ -1777,8 +1773,9 @@ priv fn fp_lib_item_name(lib_id: str) -> str {
 }
 
 priv fn fp_local_pt(fp: kicad_cli.model.Footprint, wx: i64, wy: i64) -> kicad_cli.model.Pt {
-    let p = xform_rot(0, 0, -fp.angle_mdeg, wx - fp.x, wy - fp.y)
-    if fp.layer == "B.Cu" { kicad_cli.model.Pt { x: -p.x, y: -p.y } } else { p }
+    // Both flips applied to a back-side package cancel in its local frame
+    // when the parent orientation is reset to zero.
+    xform_rot(0, 0, -fp.angle_mdeg, wx - fp.x, wy - fp.y)
 }
 
 priv fn push_ct_rect(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64) {
@@ -1798,13 +1795,13 @@ priv fn pin_label(pad: kicad_cli.model.Pad, index: u64) -> str {
     if name.is_empty() { "PAD$index" } else { name }
 }
 
-// Both sides share the same package dictionary in steps/pcb/eda/data.
 // Artwork still contributes a package and layer features, but has no
 // placement or component index in the per-side subnet references.
 priv fn included_component(fp: kicad_cli.model.Footprint) -> bool {
     !fp.pads.is_empty() || fp.has_courtyard || fp.has_shown_model
 }
 
+// Both sides share the same package dictionary in steps/pcb/eda/data.
 priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
     let pname = fp_lib_item_name(fp.lib_id)
     let kbuf = std.bytes.Bytes.new()
@@ -1815,26 +1812,29 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
         kbuf.push_i64(lp.x); kbuf.push_str(","); kbuf.push_i64(lp.y)
         kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
     }
-    // Package hashes include the local drawing coordinates, including
-    // nanometre differences introduced by placement and inverse rotation.
+    // Graphic order in the source is independent of package identity.
+    let art: Vec<str> = []
     for l in fp.lines {
-        for pt in [fp_local_pt(fp,l.x1,l.y1), fp_local_pt(fp,l.x2,l.y2)] {
-            kbuf.push_str("|"); kbuf.push_i64(pt.x); kbuf.push_str(","); kbuf.push_i64(pt.y)
-        }
+        let a = fp_local_pt(fp,l.x1,l.y1)
+        let z = fp_local_pt(fp,l.x2,l.y2)
+        art.push("L ${l.width_nm} ${a.x} ${a.y} ${z.x} ${z.y}")
     }
     for r in fp.rects {
         let a = fp_local_pt(fp, r.x1, r.y1)
         let z = fp_local_pt(fp, r.x2, r.y2)
-        kbuf.push_str("|R"); kbuf.push_i64(std.num.min(a.x,z.x)); kbuf.push_str(","); kbuf.push_i64(std.num.min(a.y,z.y))
-        kbuf.push_str(","); kbuf.push_i64(std.num.max(a.x,z.x)); kbuf.push_str(","); kbuf.push_i64(std.num.max(a.y,z.y))
+        art.push("R ${r.width_nm} ${std.num.min(a.x,z.x)} ${std.num.min(a.y,z.y)} ${std.num.max(a.x,z.x)} ${std.num.max(a.y,z.y)}")
     }
     for poly in fp.polys {
-        kbuf.push_str("|P")
+        let row = std.bytes.Bytes.new()
+        row.push_str("P ${poly.width_nm}")
         for v in poly.pts {
             let pt = fp_local_pt(fp, v.x, v.y)
-            kbuf.push_str(","); kbuf.push_i64(pt.x); kbuf.push_str(","); kbuf.push_i64(pt.y)
+            row.push_str(","); row.push_i64(pt.x); row.push_str(","); row.push_i64(pt.y)
         }
+        art.push(row.to_str() ?? "")
     }
+    art.sort()
+    for item in art { kbuf.push_str("|"); kbuf.push_str(item) }
     kbuf.to_str() ?? pname.clone()
 }
 
