@@ -61,12 +61,14 @@ RING = re.compile(r'(<path style="fill:#[^"]*stroke:none;[^"]*"\s*d="M )([^A-Za-
 def corners(points):
     """The points of a closed ring that are not in the middle of a straight side."""
     p = [tuple(int(v.replace(".", "")) for v in q.split(",")) for q in points]
+    keep = [i for i in range(len(p)) if p[i] != p[i - 1]]
+    p, points = [p[i] for i in keep], [points[i] for i in keep]
     out = []
     for i, (x, y) in enumerate(p):
         (a, b), (c, d) = p[i - 1], p[(i + 1) % len(p)]
         if (x - a) * (d - y) != (y - b) * (c - x) or (x - a) * (c - x) + (y - b) * (d - y) < 0:
             out.append(points[i])
-    return out or points
+    return out or points or ["0,0"]
 
 
 def from_first(points):
@@ -231,6 +233,50 @@ def pictures(path, work):
         n += 1
 
 
+def pair_rings(x, y):
+    """Rewrites rings of y that are rings of x but for points within one printed digit of a
+    straight side, which rounding alone puts there or leaves out."""
+    def loose(shape):
+        m = RING.fullmatch(shape)
+        if not m:
+            return None
+        p = [tuple(int(v.replace(".", "")) for v in q.split(",")) for q in m[2].split()]
+        return m[1], p
+
+    def beside(q, ring):
+        for i, (cx, cy) in enumerate(ring):
+            ax, ay = ring[i - 1]
+            dx, dy = cx - ax, cy - ay
+            long2 = dx * dx + dy * dy
+            t = (q[0] - ax) * dx + (q[1] - ay) * dy
+            if long2 and 0 <= t <= long2 and abs((q[0] - ax) * dy - (q[1] - ay) * dx) <= long2 ** .5:
+                return True
+        return False
+
+    def keep(p, q):
+        """p without the points it does not share with q, or nothing when one of them matters."""
+        both = set(p) & set(q)
+        if len(both) < 3 or any(a not in both and not beside(a, q) for a in p):
+            return None
+        return from_first_points([a for a in p if a in both])
+
+    def from_first_points(p):
+        low = min(p)
+        return min(p[i:] + p[:i] for i, a in enumerate(p) if a == low)
+
+    for a in list((x - y).elements()):
+        u = loose(a)
+        for b in (list((y - x).elements()) if u else []):
+            v = loose(b)
+            if v and v[0] == u[0] and abs(len(v[1]) - len(u[1])) <= 4:
+                k = keep(u[1], v[1])
+                if k and k == keep(v[1], u[1]):
+                    y[b] -= 1
+                    y[a] += 1
+                    break
+    return +y
+
+
 def compare(name, ref, got, work):
     """(matching, wanted, extra, differing pixels, notes); a note in brackets is no failure"""
     if not got.exists():
@@ -253,6 +299,7 @@ def compare(name, ref, got, work):
             pixels += int(off.sum())
     if ref.suffix == ".svg":
         x, y = svg_shapes(ref.read_text()), svg_shapes(got.read_text())
+        y = pair_rings(x, y)
     else:
         x, y = pdf_shapes(ref), pdf_shapes(got)
     for title, only in (("missing", x - y), ("extra", y - x)):

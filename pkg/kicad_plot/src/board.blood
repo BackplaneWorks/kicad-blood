@@ -15,6 +15,8 @@ pub struct BoardOptions {
     pub theme: str = ""
     /// KiCad's settings folder.
     pub config: str = ""
+    /// Folders to look for outline fonts in.
+    pub fonts: Vec<str> = []
 }
 
 priv const NOWHERE: u64 = 18446744073709551615
@@ -191,6 +193,9 @@ pub struct BoardPlot {
     least_mask: i64
     margin_rules: bool
     error: i64
+    /// The faces used by the board that are installed, and whether it brings its own.
+    faces: Set<str>
+    embedded: bool
     dash_ratio: f64
     gap_ratio: f64
     /// Whether each part drew something on the page.
@@ -272,6 +277,8 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
     b.parts.push(move p)
 }
 
+fn face_key(family: str, bold: bool, italic: bool) -> str { "${family.lower()}/$bold/$italic" }
+
 /// Reads the board at `path` and its project.
 pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "board file" } }
@@ -325,16 +332,19 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
     let enabled = no_layers()
     let list = d.kid(0, "layers")
     if list == NOWHERE { fail Unsupported { what: "board without layers" } }
+    let old_names = number(d.string(0, "version")) < 20200922.0
     let count: u64 = 0
     let k = list + 2
     while k < d.n[list].after {
         if d.n[k].list {
-            let id = layer_number(kicad_sexpr.unquote(d.raw(k + 2).to_owned()))
+            let name = kicad_sexpr.unquote(d.raw(k + 2).to_owned())
+            let id = layer_number(name)
             if id < 128 {
                 enabled = enabled.with(only(id))
                 if is_copper(id) { count += 1 }
                 let user = d.word(k, 2)
-                if !user.is_empty() && user != "hide" { titles[id] = user }
+                // An old board has one name for a layer, which counts as its user's.
+                if old_names { titles[id] = name } else if !user.is_empty() && user != "hide" { titles[id] = user }
             }
         }
         k = d.n[k].after
@@ -346,12 +356,24 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
     let version = number(d.string(0, "version")).to_u64()
     let theme = board_theme(options.theme, options.config)?
     let frame = if options.frame { frame_sheet(sheet, root, dir)? } else { kicad_sexpr.Tree.List([]) }
+    let faces: Set<str> = Set.new()
+    let wanted: Set<str> = Set.new()
+    let have: Option<Vec<FontFace>> = .None
+    for i in 0..d.n.len() {
+        if !d.n[i].list || d.name(i) != "font" || d.kid(i, "face") == NOWHERE { continue }
+        let (family, bold, italic) = (d.string(i, "face"), d.flag(i, "bold"), d.flag(i, "italic"))
+        let key = face_key(family, bold, italic)
+        if !wanted.insert(key.clone()) { continue }
+        if have is .None { have = .Some(installed_faces(options.fonts)) }
+        for f in have ?? [] { if f.fits(family.lower(), bold, italic) { let _ = faces.insert(key.clone()) } }
+    }
     let b = BoardPlot {
         o: options.clone(), font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: []
         parts: [], tracks: [], vias: [], zones: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
-        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error
+        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
+        embedded: d.flag(0, "embedded_fonts")
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], d: move d
     }
     k = 2
@@ -498,7 +520,7 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
     let at = b.d.spot(i, "at")
     let angle = b.d.real(b.d.kid(i, "at"), 2)
-    if part != NOWHERE { at = b.parts[part].world(at) }
+    if part != NOWHERE { at = if b.version < 20260616 { b.parts[part].old_text(at) } else { b.parts[part].world(at) } }
     if part != NOWHERE && !b.d.flag(i, "unlocked") && !b.d.flag(b.d.kid(i, "at"), "unlocked") {
         while angle > 90.0 { angle -= 180.0 }
         while angle <= -90.0 { angle += 180.0 }
@@ -509,6 +531,9 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
         let saved = b.d.kid(i, "render_cache")
+        // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
+        let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
+        if b.embedded || !b.faces.contains(key) { fail Unsupported { what: "text in a font that is not here" } }
         if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
         if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
         c.pen.color = color
@@ -540,7 +565,23 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
 }
 
-fn Part.world(p: Part, q: P) -> P { plus(p.at, spin_about(q, P { x: 0, y: 0 }, p.angle)) }
+fn Part.world(p: Part, q: P) -> P {
+    let r = spin(real(q), p.angle)
+    P { x: near(r.x + p.at.x.to_f64()), y: near(r.y + p.at.y.to_f64()) }
+}
+
+/// A point of the board as the part sees it.
+fn Part.local(p: Part, q: P) -> P {
+    let r = spin(real(minus(q, p.at)), -p.angle)
+    P { x: near(r.x), y: near(r.y) }
+}
+
+/// Where a text of an older board ends up: it is turned and moved by going to the part's own
+/// frame and back each time, and every trip rounds.
+fn Part.old_text(p: Part, q: P) -> P {
+    let turned = spin_about(p.world(p.local(q)), P { x: 0, y: 0 }, p.angle)
+    p.world(p.local(plus(p.world(p.local(turned)), p.at)))
+}
 
 fn BoardPlot.is_hidden(b: BoardPlot, i: u64) -> bool { b.d.flag(i, "hide") || b.d.flag(b.d.kid(i, "effects"), "hide") }
 
@@ -882,7 +923,9 @@ fn BoardPlot.custom(b: BoardPlot, i: u64, size: P) -> Vec<Vec<P>> fails { Unsupp
     }
     if more.is_empty() { return [base] }
     let out: Vec<Vec<P>> = []
-    for r in pcbnew.polygon.boolean([ring_of(base)], more, .Union) {
+    for joined in pcbnew.polygon.boolean([ring_of(base)], more, .Union) {
+        let r: Vec<pcbnew.polygon.Point> = []
+        for q in joined { if r.is_empty() || r[r.len() - 1] != q { r.push(q) } }
         if pcbnew.polygon.area2([r.clone()]) < 0 { fail Unsupported { what: "hole in a pad" } }
         let pts: Vec<P> = []
         let n = r.len()
