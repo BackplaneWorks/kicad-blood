@@ -1,0 +1,97 @@
+//! Which outline fonts this computer has. KiCad draws text in an outline font from the font
+//! itself; the shapes stored in the board are the same ones only when that very font is here.
+
+/// One font file: its family names, its style names, and whether its weight can be varied.
+struct FontFace {
+    families: Vec<str>
+    styles: Vec<str>
+    variable: bool
+}
+
+fn be16(d: [u8], at: u64) -> u64 { if at + 2 > d.len() { 0 } else { d[at].to_u64() * 256 + d[at + 1].to_u64() } }
+
+fn be32(d: [u8], at: u64) -> u64 { be16(d, at) * 65536 + be16(d, at + 2) }
+
+// The table named `tag`: where it starts and how long it is.
+fn table_of(d: [u8], tag: str) -> (u64, u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    let want = be32(b.view_of(), 0)
+    for i in 0..be16(d, 4) { if be32(d, 12 + 16 * i) == want { return (be32(d, 20 + 16 * i), be32(d, 24 + 16 * i)) } }
+    (0, 0)
+}
+
+fn face_of(names: [u8], variable: bool) -> FontFace {
+    let f = FontFace { families: [], styles: [], variable }
+    let store = be16(names, 4)
+    for i in 0..be16(names, 2) {
+        let r = 6 + 12 * i
+        let id = be16(names, r + 6)
+        if id != 1 && id != 2 && id != 16 && id != 17 { continue }
+        let wide = be16(names, r) != 1
+        let at = store + be16(names, r + 10)
+        let size = be16(names, r + 8)
+        if at + size > names.len() { continue }
+        let s = std.bytes.Bytes.new()
+        let k = if wide { 1 } else { 0 }
+        while k < size {
+            s.push_byte(names[at + k])
+            k += if wide { 2 } else { 1 }
+        }
+        let word = (move s).into_str_lossy().lower()
+        if id == 1 || id == 16 { f.families.push(word) } else { f.styles.push(word) }
+    }
+    f
+}
+
+fn FontFace.fits(f: FontFace, family: str, bold: bool, italic: bool) -> bool {
+    let named = false
+    for n in f.families { if n == family { named = true } }
+    if !named { return false }
+    // The weight of a variable font is set to what is asked for.
+    if f.variable { return !italic }
+    let heavy = false
+    let slant = false
+    let plain = false
+    for s in f.styles {
+        if s.contains("bold") { heavy = true }
+        if s.contains("italic") || s.contains("oblique") { slant = true }
+        if s == "regular" || s == "book" || s == "normal" || s == "roman" { plain = true }
+    }
+    if bold || italic { heavy == bold && slant == italic } else { plain && !heavy && !slant }
+}
+
+fn collect_faces(dir: str, depth: u64, mut out: Vec<FontFace>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let path = "$dir/${e.name}"
+        let low = e.name.lower()
+        if !low.ends_with(".ttf") && !low.ends_with(".otf") {
+            if !low.contains(".") || e.kind == .Dir { collect_faces(path, depth + 1, mut out) }
+            continue
+        }
+        let fd = std.sys.Fs.open(path, .Read) catch { _ => continue }
+        let head = std.bytes.Bytes.new()
+        let _ = (try std.sys.Fs.read_at(fd, 0, 1024, mut head)).ok()
+        let (at, size) = table_of(head.view_of(), "name")
+        let (vary, _) = table_of(head.view_of(), "fvar")
+        let names = std.bytes.Bytes.new()
+        if at > 0 && size < 1000000 { let _ = (try std.sys.Fs.read_at(fd, at, size, mut names)).ok() }
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        out.push(face_of(names.view_of(), vary > 0))
+    }
+}
+
+/// Every font in the folders.
+fn installed_faces(dirs: [str]) -> Vec<FontFace> needs { std.sys.Fs } {
+    let out: Vec<FontFace> = []
+    for d in dirs { collect_faces(d, 0, mut out) }
+    out
+}
+
+test "a face fits its own family and style only" {
+    let f = FontFace { families: ["dejavu sans"], styles: ["bold"], variable: false }
+    assert f.fits("dejavu sans", true, false) && !f.fits("dejavu sans", false, false) && !f.fits("arial", true, false)
+    let v = FontFace { families: ["mono"], styles: ["regular"], variable: true }
+    assert v.fits("mono", false, false) && v.fits("mono", true, false) && !v.fits("mono", false, true)
+}

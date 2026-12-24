@@ -102,5 +102,24 @@ kt = [v["type"] for v in k]
 assert bt == kt and len(bt) >= 1, f"schematic_parity mismatch: blood={bt} kicad={kt}"
 print(f"PASS mutated FCC --schematic-parity: blood={bt} kicad={kt} rc={brc}")
 PY
+
+  # Native --refill-zones + --save-board check on temp copy of FCC
+  REF="$TMP/refill-fcc"
+  cp -r "$FCC_DIR" "$REF"
+  set +e
+  "$BIN" pcb drc --refill-zones --save-board --format json --severity-all -o "$TMP/refill.blood.json" "$REF/usb-test-board.kicad_pcb" >/dev/null
+  RBRC=$?
+  set -e
+  python3 - "$TMP/refill.blood.json" "$TMP/usb-test-board.blood.json" "$REF/usb-test-board.kicad_pcb" "$RBRC" << 'PY'
+import json, sys
+bp, orig_p, pcb, rc = sys.argv[1:]
+assert int(rc) == 0, f"expected rc=0 without --exit-code-violations, got {rc}"
+b = json.load(open(bp))
+orig = json.load(open(orig_p))
+assert len(b["unconnected_items"]) == 0, f"refill introduced unconnected items: {len(b['unconnected_items'])}"
+assert len(b["violations"]) == len(orig["violations"]), f"refill changed violation count: {len(b['violations'])} vs {len(orig['violations'])}"
+assert "(filled_polygon" in open(pcb).read(), "--save-board did not persist filled_polygon"
+print(f"PASS FCC --refill-zones --save-board: violations={len(b['violations'])} (exact match {len(orig['violations'])}) unconnected=0")
+PY
 fi
 echo "ALL_CLI_DRC_CHECKS_PASSED ($TESTED boards)"

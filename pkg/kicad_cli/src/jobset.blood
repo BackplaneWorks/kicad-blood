@@ -1,12 +1,14 @@
 /// Native `.kicad_jobset` JSON parser & runner (`blood-kicad-cli jobset run`).
 /// Translates supported KiCad 10 jobset entries into native `blood-kicad-cli` invocations,
 /// strictly failing on unknown job types or missing input files, and returning `BRIDGE` (254)
-/// for KiCad-only job types (e.g. archive outputs, raytraced render, full-component 3D).
+/// for KiCad-only job types (e.g. non-ZIP archives, raytraced render, full-component 3D).
 namespace kicad_cli.jobset
 
 pub const BRIDGE: u8 = 254
 
 pub struct PlannedJob {
+    pub archive: str = ""
+    pub group: u64 = 0
     pub id: str
     pub kind: str
     pub out_dir: str
@@ -64,6 +66,30 @@ priv fn j_bool(obj: std.json.Value, key: str, def: bool) -> bool {
     def
 }
 
+priv fn j_i64(obj: std.json.Value, key: str, def: i64) -> i64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+    }
+    def
+}
+
+priv fn j_str_list(obj: std.json.Value, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if obj.get_view(key) is .Some(arr) && arr.is_array() {
+        let first = true
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(iv) {
+                if iv.as_str() is .Some(s) && !s.is_empty() {
+                    if !first { out.push_byte(',') }
+                    out.push_str(s)
+                    first = false
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
 priv fn is_known_bridged_type(t: str) -> bool {
     t == "pcb_export_render" || t == "pcb_export_ipc2581" || t == "pcb_export_odb" ||
     t == "pcb_export_gencad" || t == "pcb_export_idf" || t == "pcb_export_vrml" ||
@@ -84,12 +110,41 @@ priv fn build_job_argv(
     let out_name = j_str(settings, "output_filename")
     if jtype == "pcb_export_gerbers" || jtype == "gerbers" {
         if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let argv: Vec<str> = ["pcb", "export", "gerbers", "-o", out_dir.clone(), pcb_path.clone()]
+        let argv: Vec<str> = ["pcb", "export", "gerbers", "-o", out_dir.clone()]
+        let prec = j_i64(settings, "precision", 0)
+        if prec == 5 || prec == 6 { argv.push("--precision"); argv.push("$prec") }
+        if j_bool(settings, "use_drill_origin", false) { argv.push("--use-drill-file-origin") }
+        if !j_bool(settings, "use_protel_file_extension", true) { argv.push("--no-protel-ext") }
+        if !j_bool(settings, "use_x2_format", true) { argv.push("--no-x2") }
+        if !j_bool(settings, "include_netlist_attributes", true) { argv.push("--no-netlist") }
+        if j_bool(settings, "subtract_solder_mask_from_silk", false) { argv.push("--subtract-soldermask") }
+        if j_bool(settings, "disable_aperture_macros", false) { argv.push("--disable-aperture-macros") }
+        let layers = j_str_list(settings, "layers")
+        if !layers.is_empty() { argv.push("--layers"); argv.push(move layers) }
+        argv.push(pcb_path.clone())
         return (0, move argv, "")
     }
     if jtype == "pcb_export_drill" || jtype == "drill" {
         if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let argv: Vec<str> = ["pcb", "export", "drill", "-o", out_dir.clone(), pcb_path.clone()]
+        let argv: Vec<str> = ["pcb", "export", "drill", "-o", out_dir.clone()]
+        let dfmt = j_str(settings, "format")
+        if dfmt == "gerber" || dfmt == "excellon" { argv.push("--format"); argv.push(dfmt.clone()) }
+        let dorg = j_str(settings, "drill_origin")
+        if dorg == "plot" || dorg == "abs" { argv.push("--drill-origin"); argv.push(if dorg == "plot" { "plot" } else { "absolute" }) }
+        let units = j_str(settings, "units")
+        if units == "mm" || units == "in" { argv.push("-u"); argv.push(move units) }
+        if !j_bool(settings, "excellon.combine_pth_npth", true) { argv.push("--excellon-separate-th") }
+        if j_bool(settings, "excellon.minimal_header", false) { argv.push("--excellon-min-header") }
+        if j_bool(settings, "excellon.mirror_y", false) { argv.push("--excellon-mirror-y") }
+        if j_bool(settings, "excellon.oval_drill_route", false) { argv.push("--excellon-oval-format"); argv.push("route") }
+        let gprec = j_i64(settings, "gerber_precision", 0)
+        if dfmt == "gerber" && (gprec == 5 || gprec == 6) { argv.push("--gerber-precision"); argv.push("$gprec") }
+        if j_bool(settings, "generate_map", false) {
+            argv.push("--generate-map")
+            let mfmt = j_str(settings, "map_format")
+            if !mfmt.is_empty() { argv.push("--map-format"); argv.push(move mfmt) }
+        }
+        argv.push(pcb_path.clone())
         return (0, move argv, "")
     }
     if jtype == "pcb_export_pos" || jtype == "pos" {
@@ -134,7 +189,11 @@ priv fn build_job_argv(
         let ext = if fmt == "json" { "json" } else { "rpt" }
         let fname = if out_name.is_empty() { "$proj_stem-drc.$ext" } else { out_name.clone() }
         let argv: Vec<str> = ["pcb", "drc", "--format", fmt, "-o", join_path(out_dir, fname), pcb_path.clone()]
-        if j_bool(settings, "schematic_parity", false) { argv.push("--schematic-parity") }
+        if j_bool(settings, "schematic_parity", false) || j_bool(settings, "parity", false) { argv.push("--schematic-parity") }
+        if j_bool(settings, "fail_on_error", false) { argv.push("--exit-code-violations") }
+        if j_bool(settings, "report_all_track_errors", false) { argv.push("--all-track-errors") }
+        let units = j_str(settings, "units")
+        if units == "mm" || units == "in" || units == "mils" { argv.push("--units"); argv.push(move units) }
         return (0, move argv, "")
     }
     if jtype == "sch_erc" || jtype == "erc" {
@@ -207,9 +266,19 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
         if !output_filter.is_empty() && desc != output_filter && oid != output_filter { continue }
         matched_output = true
         let otype = j_str(out_obj, "type")
-        if otype != "folder" && !otype.is_empty() { return .NeedBridge }
+        if otype != "folder" && otype != "archive" && !otype.is_empty() { return .NeedBridge }
         let rel_out = if out_obj.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
-        let out_dir = if rel_out.is_empty() { proj_dir.clone() } else { join_path(proj_dir, rel_out) }
+        let path = rel_out.replace(r#"${PROJECTNAME}"#, proj_stem)
+        let dest = if path.is_empty() { proj_dir.clone() } else { join_path(proj_dir, path) }
+        let archive = otype == "archive"
+        if archive {
+            if path.is_empty() { return .Error { msg: "archive destination requires an output path" } }
+            if out_obj.get_view("settings") is .Some(settings) {
+                let format = j_str(settings, "format")
+                if !format.is_empty() && format != "zip" { return .NeedBridge }
+            }
+        }
+        let out_dir = if archive { "" } else { dest.clone() }
 
         let only_ids: Set<str> = Set.new()
         if out_obj.get_view("only") is .Some(ov) && ov.is_array() {
@@ -232,7 +301,16 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
             }
             if rc == BRIDGE { return .NeedBridge }
             if rc != 0 { return .Error { msg: err } }
-            planned.push(PlannedJob { id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
+            if archive {
+                for i in 1..argv.len() {
+                    if argv[i-1] != "-o" { continue }
+                    let file = norm_slashes(argv[i])
+                    if file.starts_with("/") || file.contains(":") || file.split("/").contains("..") {
+                        return .Error { msg: "archive member must stay inside destination: $file" }
+                    }
+                }
+            }
+            planned.push(PlannedJob { group: oi, archive: if archive { dest.clone() } else { "" }, id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
         }
     }
     if !output_filter.is_empty() && !matched_output {
@@ -275,6 +353,7 @@ pub fn run_with_exec(args: [str], exec: fn([str]) -> u8) -> u8 needs { std.sys.F
             1
         }
         .Ready { jobs } => {
+            for j in jobs { if !j.archive.is_empty() { return BRIDGE } }
             let overall: u8 = 0
             for job in jobs {
                 std.sys.Fs.make_dir_all(job.out_dir) catch { _ => () }

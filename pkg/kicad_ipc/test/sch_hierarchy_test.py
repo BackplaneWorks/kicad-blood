@@ -7,8 +7,13 @@ import shutil
 import sys
 import tempfile
 
-from kipc import Client, ld, one
-from sch_sheets_test import QPP_DIR, ufield
+from kipc import Client, ld, one, varint
+
+QPP_DIR = Path.home() / "Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler"
+
+
+def ufield(key, value):
+    return varint(key << 3) + varint(value)
 
 
 V2 = "kiapi.backplane.v2."
@@ -72,7 +77,7 @@ def exercise(c):
     assert not any(s["symbol_uuid"] == edit["id"] for s in after["symbols"])
 
 
-if __name__ == "__main__":
+def run_hierarchy(server):
     with tempfile.TemporaryDirectory() as tmp:
         for sheet in QPP_DIR.glob("*.kicad_sch"):
             shutil.copy(sheet, tmp)
@@ -80,7 +85,7 @@ if __name__ == "__main__":
         child = Path(tmp) / "channel.kicad_sch"
         original = child.read_bytes()
         socket = str(Path(tmp) / "hierarchy.sock")
-        proc = subprocess.Popen([sys.argv[1], "--socket", socket, "--parent-pid", str(os.getpid()), str(root)])
+        proc = subprocess.Popen([server, "--socket", socket, "--parent-pid", str(os.getpid()), str(root)])
         client = Actor(socket, "agent:hierarchy")
         try:
             exercise(client)
@@ -89,3 +94,7 @@ if __name__ == "__main__":
             assert proc.wait(20) == 0
         assert child.read_bytes() == original
         print("QPP: 12 sheets, 1888 symbols, 783 nets, four selectors and shared unsaved edit passed")
+
+
+if __name__ == "__main__":
+    run_hierarchy(sys.argv[1])

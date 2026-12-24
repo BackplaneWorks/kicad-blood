@@ -1,0 +1,241 @@
+/// Outlines of pads and rounded boxes, point for point as KiCad's polygoniser makes them.
+namespace kicad_plot
+
+priv const TURN: f64 = 6.283185307179586
+
+/// GetArcToSegmentCount for a whole circle.
+fn circle_steps(radius: i64, error: i64) -> i64 {
+    let r = std.f64.max(1.0, radius.to_f64())
+    let e = std.f64.max(1.0, error.to_f64())
+    let step = if e >= 2.0 * r { 45.0 } else { std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - e / r) * 360.0 / TURN) }
+    high(2, near(360.0 / step))
+}
+
+/// A circle as a polygon inside it, its first point repeated at the end.
+fn circle_polygon(at: P, radius: i64, error: i64, least: i64) -> Vec<P> {
+    let n = (high(least, circle_steps(radius, error)) + 7) / 8 * 8
+    let step = 360.0 / n.to_f64()
+    let out: Vec<P> = []
+    let a = step / 2.0
+    while a < 360.0 {
+        out.push(plus(at, spin_about(P { x: radius, y: 0 }, P { x: 0, y: 0 }, a)))
+        a += step
+    }
+    out.push(out[0])
+    out
+}
+
+/// A thick segment as a polygon inside it.
+fn oval_polygon(a: P, b: P, width: i64, error: i64) -> Vec<P> {
+    let r = width / 2
+    let n = (circle_steps(r, error) + 7) / 8 * 8
+    let step = 360.0 / n.to_f64()
+    let from = a
+    let end = minus(b, a)
+    if end.x < 0 {
+        end = minus(a, b)
+        from = b
+    }
+    let zero = P { x: 0, y: 0 }
+    let len = std.f64.sqrt(end.x.to_f64() * end.x.to_f64() + end.y.to_f64() * end.y.to_f64()).to_i64()
+    let out: Vec<P> = [P { x: len, y: r }]
+    let k = step / 2.0
+    while k < 180.0 {
+        let p = spin_about(P { x: 0, y: r }, zero, k)
+        out.push(P { x: p.x + len, y: p.y })
+        k += step
+    }
+    out.push(P { x: len, y: -r })
+    out.push(P { x: 0, y: -r })
+    k = step / 2.0
+    while k < 180.0 {
+        out.push(spin_about(P { x: 0, y: -r }, zero, k))
+        k += step
+    }
+    out.push(P { x: 0, y: r })
+    let tilt = -bearing(end.x.to_f64(), end.y.to_f64())
+    for i in 0..out.len() { out[i] = plus(from, spin_about(out[i], zero, tilt)) }
+    out
+}
+
+/// The outline of a rounded or chamfered box. `cut` holds the chamfered corners clockwise from
+/// the top left, `chamfer` their length.
+pub fn soft_box(at: P, w: i64, h: i64, angle: f64, radius: i64, cut: [bool; 4], chamfer: i64, error: i64) -> Vec<P> {
+    let hx = w / 2
+    let hy = h / 2
+    // Direction of travel into each corner, and out of it.
+    let ways: [P; 5] = [P { x: 0, y: -1 }, P { x: 1, y: 0 }, P { x: 0, y: 1 }, P { x: -1, y: 0 }, P { x: 0, y: -1 }]
+    let spots: [P; 4] = [P { x: -hx, y: -hy }, P { x: hx, y: -hy }, P { x: hx, y: hy }, P { x: -hx, y: hy }]
+    let out: Vec<P> = []
+    let zero = P { x: 0, y: 0 }
+    let n = high(16, circle_steps(radius, error))
+    let step = 360.0 / n.to_f64()
+    let rest: f64 = 90.0
+    while rest > step { rest -= step }
+    let first = (step + rest) / 2.0
+    for i in 0..4 {
+        let c = spots[i]
+        let into = ways[i]
+        let away = ways[i + 1]
+        if cut[i] {
+            if chamfer == 0 { out.push(c) } else {
+                out.push(P { x: c.x - into.x * chamfer, y: c.y - into.y * chamfer })
+                out.push(P { x: c.x + away.x * chamfer, y: c.y + away.y * chamfer })
+            }
+            continue
+        }
+        if radius == 0 {
+            out.push(c)
+            continue
+        }
+        let start = P { x: c.x - into.x * radius, y: c.y - into.y * radius }
+        let middle = P { x: start.x + away.x * radius, y: start.y + away.y * radius }
+        let arm = minus(start, middle)
+        out.push(start)
+        let a = first
+        while a < 90.0 {
+            out.push(plus(middle, spin_about(arm, zero, -a)))
+            a += step
+        }
+        out.push(P { x: c.x + away.x * radius, y: c.y + away.y * radius })
+    }
+    // Where the side between two corners has no length, their arcs share a point.
+    let kept: Vec<P> = []
+    for p in out { if kept.is_empty() || !is_at(kept[kept.len() - 1], p) { kept.push(plus(zero, p)) } }
+    for i in 0..kept.len() { kept[i] = plus(at, spin_about(kept[i], zero, angle)) }
+    kept
+}
+
+/// A graphic box with round corners. A PDF draws its arcs in steps of five degrees.
+fn round_box(l: i64, t: i64, r: i64, b: i64, radius: i64, pdf: bool) -> Vec<P> {
+    let rad = radius.to_f64()
+    let n = high(2, near(TURN / 4.0 / (2.0 * std.f64.acos(std.f64.max(-1.0, 1.0 - 1000.0 / rad)))))
+    let half = 45.0 / n.to_f64()
+    let bent = rad + near(rad * (1.0 / std.f64.cos(half * TURN / 360.0) - 1.0)).to_f64() * 0.5
+    let mids: [P; 4] = [
+        P { x: r - radius, y: t + radius }, P { x: r - radius, y: b - radius }, P { x: l + radius, y: b - radius }, P { x: l + radius, y: t + radius }
+    ]
+    let out: Vec<P> = []
+    let start = P { x: l + radius, y: t }
+    out.push(start)
+    for i in 0..4 {
+        let from = -90.0 + 90.0 * i.to_f64()
+        if pdf {
+            // Each arc has both its ends, and so has each side.
+            for k in 0..19 {
+                let p = around(mids[i], rad, from + 5.0 * k.to_f64())
+                if k == 0 || k == 18 && i < 3 { out.push(p) }
+                out.push(p)
+            }
+            continue
+        }
+        out.push(around(mids[i], rad, from))
+        for k in 0..n { out.push(around(mids[i], bent, from + half * (2 * k + 1).to_f64())) }
+        out.push(around(mids[i], rad, from + 90.0))
+    }
+    if pdf { return out }
+    // The last corner comes first.
+    let tidy: Vec<P> = []
+    let split = out.len() - (n + 2).to_u64()
+    for i in 0..out.len() {
+        let p = out[(i + split) % out.len()]
+         if tidy.is_empty() || !is_at(tidy[tidy.len() - 1], p) { tidy.push(p) }
+    }
+    if tidy.len() > 1 && is_at(tidy[0], tidy[tidy.len() - 1]) { let _ = (try tidy.pop()).ok() }
+    tidy
+}
+
+/// A polygon grown by `by` with round corners, as Clipper2 lays its points down before the
+/// union that tidies them. `ring` turns the positive way and has no point twice in a row.
+fn swell(ring: [P], by: i64, error: i64) -> Vec<P> {
+    let n = ring.len()
+    let d = by.to_f64()
+    let pi = TURN / 2.0
+    // The step comes back out of the tolerance, so it is not quite the whole count.
+    let slack = d * (1.0 - std.f64.cos(pi / high(6, circle_steps(by, error)).to_f64()))
+    let turns = std.f64.min(pi / std.f64.acos(1.0 - slack / d), d * pi)
+    let sine = std.f64.sin(TURN / turns)
+    let cosine = std.f64.cos(TURN / turns)
+    let sides: Vec<(f64, f64, f64)> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let x = (b.x - a.x).to_f64()
+        let y = (b.y - a.y).to_f64()
+        let long = std.f64.sqrt(x * x + y * y)
+        let one = 1.0 / long
+        sides.push((y * one, -(x * one), long))
+    }
+    // How far the sides must go on past each corner for their crossing to stand for it.
+    let need: Vec<f64> = []
+    for j in 0..n {
+        let (kx, ky, _) = sides[(j + n - 1) % n]
+        let (jx, jy, _) = sides[j]
+        let bend = jy * kx - ky * jx
+        need.push(if bend * d >= 0.0 || jx * kx + jy * ky < 0.0 { 0.0 } else { std.f64.abs(d * bend) + 1.0 })
+    }
+    let out: Vec<P> = []
+    for j in 0..n {
+        let k = (j + n - 1) % n
+        let c = ring[j]
+        let (kx, ky, before) = sides[k]
+        let (jx, jy, after) = sides[j]
+        let bend = std.f64.max(-1.0, std.f64.min(1.0, jy * kx - ky * jx))
+        let same = jx * kx + jy * ky
+        if need[j] > 0.0 && need[k] + need[j] <= before && need[j] + need[(j + 1) % n] <= after {
+            let q = d / (same + 1.0)
+            out.push(shifted(c, (kx + jx) * q, (ky + jy) * q))
+        } else if bend * d < 0.0 {
+            out.push(shifted(c, kx * d, ky * d))
+            out.push(c)
+            out.push(shifted(c, jx * d, jy * d))
+        } else {
+            let steps = std.f64.ceil(turns / TURN * std.f64.abs(std.f64.atan2(bend, same))).to_i64()
+            let x = kx * d
+            let y = ky * d
+            out.push(shifted(c, x, y))
+            for _ in 1..high(1, steps) {
+                let z = x * cosine - sine * y
+                y = x * sine + y * cosine
+                x = z
+                out.push(shifted(c, x, y))
+            }
+            out.push(shifted(c, jx * d, jy * d))
+        }
+    }
+    out
+}
+
+fn shifted(c: P, x: f64, y: f64) -> P { P { x: near(c.x.to_f64() + x), y: near(c.y.to_f64() + y) } }
+
+fn around(c: P, r: f64, a: f64) -> P {
+    let (s, k) = sin_cos_deg(a)
+    P { x: near(c.x.to_f64() + r * k), y: near(c.y.to_f64() + r * s) }
+}
+
+/// Adds the curve of an arc after `a`, which is already there, as KiCad flattens polygon arcs.
+fn flat_arc(mut out: Vec<P>, a: P, mid: P, end: P) {
+    let c = arc_center(real(a), real(mid), real(end))
+    let o = P { x: near(c.x), y: near(c.y) }
+    let radius = std.f64.sqrt(((a.x - o.x) * (a.x - o.x) + (a.y - o.y) * (a.y - o.y)).to_f64())
+    let start = bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
+    let sweep = turn(bearing((end.x - o.x).to_f64(), (end.y - o.y).to_f64()) - start)
+    if (end.x - a.x) * (mid.y - a.y) - (end.y - a.y) * (mid.x - a.x) > 0 && sweep > 0.0 { sweep -= 360.0 }
+    let span = std.f64.abs(sweep)
+    let r = std.f64.floor(radius)
+    if radius >= 500.0 && span > 0.0 && radius * (1.0 - std.f64.cos(span * TURN / 720.0)) >= 500.0 {
+        let step = std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - 1000.0 / r) * 360.0 / TURN)
+        let n = high(2, near(span / step))
+        let full = std.f64.floor(n.to_f64() * 360.0 / span)
+        let bent = radius + near(r * (1.0 / std.f64.cos(TURN / 2.0 / full) - 1.0)).to_f64() / 2.0
+        for i in 0..n { out.push(around(o, bent, start + sweep * (i.to_f64() + 0.5) / n.to_f64())) }
+    }
+    out.push(end)
+}
+
+test "a round pad corner has sixteen steps a turn at least" {
+    let p = soft_box(P { x: 0, y: 0 }, 1000000, 500000, 0.0, 125000, [false, false, false, false], 0, 5080)
+    assert p.len() % 4 == 0 && p[0].x == -500000 && p[0].y == -125000
+    let q = soft_box(P { x: 0, y: 0 }, 1000, 1000, 0.0, 0, [true, false, false, false], 100, 5080)
+    assert q.len() == 5 && q[0].y == -400 && q[1].x == -400
+}

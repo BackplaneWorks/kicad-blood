@@ -190,6 +190,48 @@ stale rejection, byte-exact undo and closed-handle rejection. This
 test operates in memory. The CLI has not reopened the merged result.
 The combined router and engine suite passed 23/23 VM and native tests.
 
+## Shoving two lanes on a board
+
+Use `pcbnew.router.snapshot_preview(mut snapshot, false, input)` or
+`route.board_hits` with the following board query. The caller supplies
+the planned geometry of each lane in nanometres.
+
+```json
+{
+  "shove": true,
+  "net": "D+",
+  "mate_net": "D-",
+  "mate_gap": 200000,
+  "copper": 150000,
+  "edge": 250000,
+  "hole": 200000,
+  "path": [
+    {"a":{"x":3000000,"y":5000000},"b":{"x":7000000,"y":5000000},"trace":{"net":0,"width":250000,"layers":1}}
+  ],
+  "mate_path": [
+    {"a":{"x":3000000,"y":5450000},"b":{"x":7000000,"y":5450000},"trace":{"net":0,"width":250000,"layers":1}}
+  ]
+}
+```
+
+Each lane must be continuous. Both net names must resolve to distinct
+board nets. The planner replaces numeric trace net IDs, protects both
+nets from displacement and tests all overlapping-layer leg pairs.
+`mate_gap` sets a minimum edge gap in addition to trace clearances.
+Supply `project` and `rules` strings to evaluate configured constraints.
+The planner checks spacing in both directions and propagates obstacle
+moves against both fixed paths together. The lanes can have different
+segment counts. This operation accepts straight legs and through vias.
+The caller chooses the lane shapes and handles skew and arc generation.
+
+The returned `BoardShove.path` concatenates the first lane and its mate
+in input order. Split at the original first lane length. To commit, supply
+`ids_required` fresh UUIDs in `ids` on the original query and call
+`plan_board_shove` on the same revision, then `commit_checked_route`.
+The resulting single undo restores both lanes and displaced obstacles.
+The `router_probe.shove.main pair` fixture exercises a two-sided via move
+and checks byte-exact undo before emitting the routed board.
+
 ## Open-board obstacle queries
 
 Call `kb_doc_engine_dispatch` with `route.board_hits` to return unique

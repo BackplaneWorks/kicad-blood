@@ -536,7 +536,11 @@ impl Tools {
                 self.pair_lead = None;
                 let leg = legs.last_mut().expect("a pair has a leg");
                 match leg.clicks.pop() {
-                    Some(n) => leg.corners.truncate(n),
+                    Some(before) => leg.corners = before,
+                    None if leg.alone.is_some() => {
+                        let alone = leg.alone.take().expect("just looked");
+                        leg.from = [alone[0][0], alone[1][0]];
+                    }
                     None => {
                         legs.pop();
                         drawn.pop();
@@ -626,7 +630,7 @@ impl Tools {
                 r.via_drill = start.via_drill.unwrap_or(r.via_drill);
             }
             self.layer = start.layer.clone();
-            let leg = PairLeg { layer: start.layer, from: start.at, corners: vec![], clicks: vec![] };
+            let leg = PairLeg::new(start.layer, start.at);
             self.phase = Phase::Pairing { nets: start.nets, legs: vec![leg], drawn: vec![], vias: vec![] };
             self.guide_pair(raw, false, doc);
             return vec![];
@@ -646,8 +650,12 @@ impl Tools {
         }
         if let Phase::Pairing { legs, .. } = &mut self.phase {
             let leg = legs.last_mut().expect("a pair has a leg");
-            leg.clicks.push(leg.corners.len());
-            leg.corners.extend(lead.corners);
+            if let Some(at) = lead.gathered {
+                (leg.from, leg.alone) = (at, Some(lead.traces));
+                self.guide_pair(raw, false, doc);
+                return vec![];
+            }
+            leg.clicks.push(std::mem::replace(&mut leg.corners, lead.corners));
         }
         self.guide_pair(raw, false, doc);
         vec![]
@@ -661,7 +669,7 @@ impl Tools {
             return self.guide_pair(raw, false, doc);
         };
         if let Phase::Pairing { legs, drawn, vias, .. } = &mut self.phase {
-            legs.push(PairLeg { layer: next.clone(), from: at, corners: vec![], clicks: vec![] });
+            legs.push(PairLeg::new(next.clone(), at));
             drawn.push(lead.traces);
             vias.push(at);
         }
@@ -1006,7 +1014,7 @@ impl Tools {
                 let pitch = self.pair_sizes().pitch();
                 if drawn.len() < legs.len() {
                     // It stops at the last corner.
-                    drawn.extend(pair::traces(last.from, &last.corners, None, pitch));
+                    drawn.extend(last.traces(&last.corners, None, pitch));
                 }
                 if drawn.is_empty() {
                     return vec![];
@@ -1352,7 +1360,7 @@ mod tests {
             let end = (vias || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
             let line: Vec<XY> = leg.corners.iter().chain(&corners).copied().collect();
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
-            PairLead { corners, traces, clear: to[0] < 30., end }
+            PairLead { corners: line, traces, clear: to[0] < 30., end, gathered: None }
         }
     }
 
