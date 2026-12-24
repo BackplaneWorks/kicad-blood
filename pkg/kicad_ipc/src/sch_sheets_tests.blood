@@ -192,3 +192,75 @@ test "embed attach hands over dirty lazy sheet, anchors implicit root, and open_
         assert(text(ret_sp, 2) == "/Power/")
     }
 }
+
+test "Windows verbatim \\\\?\\C:\\ and \\\\?\\UNC\\ paths work in attach, ListDocuments, and child-sheet resolution" {
+    provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let root_disk = "C:/bp/proj/top.kicad_sch"
+        let sub_disk = "C:/bp/proj/channel.kicad_sch"
+        let pro_disk = "C:/bp/proj/top.kicad_pro"
+        let root_verb = r#"\\?\C:\bp\proj\top.kicad_sch"#
+        let sub_verb = r#"\\?\C:\bp\proj\channel.kicad_sch"#
+        let root_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "11111111-1111-1111-1111-111111111111")
+  (sheet (at 50 50) (size 20 20) (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Sheetname" "Channel" (at 50 48 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 50 72 0))
+  )
+)"#
+        let sub_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "33333333-3333-3333-3333-333333333333")
+  (wire (pts (xy 0 0) (xy 10 0)) (uuid "44444444-4444-4444-4444-444444444444"))
+)"#
+        let _ = try { std.sys.Fs.make_dir_all("C:/bp/proj")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text(pro_disk, "{}\n")? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(root_disk, root_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(sub_disk, sub_src)? } catch { std.sys.IoError { .. } => assert(false) }
+
+        // Attach root using Rust canonicalize-style \\?\C:\... path
+        let s = embedded("human")
+        let rsrc = kicad_doc.open_owned(root_src.clone()) catch { _ => { assert(false); return } }
+        let rsaved: u64 = 0
+        assert(attach(mut s, root_verb, mut rsrc, mut rsaved).is_ok())
+        assert(s.docs[0].path == root_disk)
+        // Lend host Source during the request (as kb_ipc_dispatch does)
+        s.docs[0].src = move rsrc
+
+        // Child-sheet resolution must resolve C:/bp/proj/channel.kicad_sch (never /?/C:/...)
+        let spec = make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"])
+        let sub_idx = resolve_target_doc(mut s, 0, spec.view_of()) catch { _ => 999 }
+        assert(sub_idx == 1)
+        assert(s.docs[sub_idx].path == sub_disk)
+
+        // Desktop attaching the child with \\?\C:\... matches the lazy-opened child cleanly
+        let csrc = kicad_doc.open_owned(sub_src.clone()) catch { _ => { assert(false); return } }
+        let csaved: u64 = 0
+        assert(attach(mut s, sub_verb, mut csrc, mut csaved).is_ok())
+        assert(s.docs.len() == 2)
+
+        // GetOpenDocuments reports the schematic without any /?/ prefix
+        let ld_rep = open_documents(s, Call { kind: "kiapi.common.commands.GetOpenDocuments", client: "human", actor: "human", arrived: 0, now: 0 }, DOC_SCH)
+        assert(ld_rep.code == OK)
+        let first_doc = part(ld_rep.body.view_of(), 1)
+        let proj_spec = part(first_doc, 5)
+        assert(text(proj_spec, 1) == "top" && text(proj_spec, 2) == "C:/bp/proj/")
+
+        // UNC verbatim \\?\UNC\server\share\... preserves //server/share/...
+        let unc_root = "//server/share/proj/top.kicad_sch"
+        let unc_sub = "//server/share/proj/channel.kicad_sch"
+        let _ = try { std.sys.Fs.make_dir_all("//server/share/proj")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text(unc_root, root_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(unc_sub, sub_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let su = embedded("human")
+        let usrc = kicad_doc.open_owned(root_src.clone()) catch { _ => { assert(false); return } }
+        let usaved: u64 = 0
+        assert(attach(mut su, r#"\\?\UNC\server\share\proj\top.kicad_sch"#, mut usrc, mut usaved).is_ok())
+        assert(su.docs[0].path == unc_root)
+        su.docs[0].src = move usrc
+        let unc_sub_idx = resolve_target_doc(mut su, 0, spec.view_of()) catch { _ => 999 }
+        assert(unc_sub_idx == 1 && su.docs[unc_sub_idx].path == unc_sub)
+    }
+}
