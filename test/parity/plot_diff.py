@@ -10,8 +10,9 @@ so it is checked by the picture instead: overlapping shapes in another order giv
 other pixels. Which of two crossing wires is on top follows from that order alone, so
 up to ORDER pixels a page may differ when every shape matches; they are still reported.
 A filled polygon without an edge may start at another of its points, since Clipper picks
-that by the order of its sweep and it draws nothing; all its points must follow in the
-same order and the same direction. PDF:
+that by the order of its sweep and it draws nothing. For the same reason points in the
+middle of a straight side are skipped. All its corners must be the same, to the last
+digit, in the same order and the same direction. PDF:
 the same comparison on each page's drawing operators, with the glyphs they draw, and the
 links, menus, bookmarks and document facts.
 """
@@ -57,8 +58,20 @@ TOKEN = re.compile(r'<g style="(?P<style>[^"]*)"[^>]*>|(?P<text><g class="stroke
 RING = re.compile(r'(<path style="fill:#[^"]*stroke:none;[^"]*"\s*d="M )([^A-Za-z"]*?)(\s*Z" />)')
 
 
+def corners(points):
+    """The points of a closed ring that are not in the middle of a straight side."""
+    p = [tuple(int(v.replace(".", "")) for v in q.split(",")) for q in points]
+    out = []
+    for i, (x, y) in enumerate(p):
+        (a, b), (c, d) = p[i - 1], p[(i + 1) % len(p)]
+        if (x - a) * (d - y) != (y - b) * (c - x) or (x - a) * (c - x) + (y - b) * (d - y) < 0:
+            out.append(points[i])
+    return out or points
+
+
 def from_first(points):
     """The same closed ring, starting where that gives the smallest list."""
+    points = corners(points)
     low = min(points)
     return min(points[i:] + points[:i] for i, p in enumerate(points) if p == low)
 
