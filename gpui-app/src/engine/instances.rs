@@ -41,7 +41,7 @@ fn place(symbol: &Sexpr, project: &str, here: Option<&str>) -> Result<Option<[us
 }
 
 /// The reference in this copy, or `None` when the file has none for it.
-pub(super) fn reference(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<String> {
+pub(crate) fn reference(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<String> {
     let at = place(symbol, project, here).ok()??;
     let path = at[..4].iter().try_fold(symbol, |n, &i| n.items().get(i))?;
     Some(path.arg(0))
