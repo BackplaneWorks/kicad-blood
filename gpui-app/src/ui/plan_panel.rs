@@ -32,6 +32,9 @@ struct Row {
     status: Status,
     locked: bool,
     progress: String,
+    /// The likely lengths of its nets, and by how much they differ. True for more than the group may.
+    length: (String, bool),
+    skew: (String, bool),
     problems: usize,
     why: String,
 }
@@ -42,6 +45,10 @@ fn rows(view: &View, hide_done: bool) -> Vec<Row> {
     let trouble = |ids: &[&str]| {
         let all: Vec<_> = problems_of(&view.problems, ids).map(|p| p.text.clone()).collect();
         (all.len(), all.join("; "))
+    };
+    let measure = |c: &crate::plan::Corridor| {
+        let (group, &(low, high)) = (plan.group(&c.group)?, view.lengths.get(&c.group)?);
+        Some((group, low, high))
     };
     let mut corridors: Vec<_> = plan.corridors.iter().collect();
     corridors.sort_by_key(|c| c.order);
@@ -60,6 +67,11 @@ fn rows(view: &View, hide_done: bool) -> Vec<Row> {
                 status: c.status,
                 locked: c.locked,
                 progress: if c.total > 0 { format!("{}/{}", c.routed, c.total) } else { String::new() },
+                length: measure(c).map_or_else(Default::default, |(g, low, high)| {
+                    let text = if high - low < 0.05 { format!("{high:.1}") } else { format!("{low:.1} to {high:.1}") };
+                    (text, g.max_length > 0. && high > g.max_length)
+                }),
+                skew: measure(c).map_or_else(Default::default, |(g, low, high)| (format!("{:.2}", high - low), g.max_skew > 0. && high - low > g.max_skew)),
                 problems,
                 why,
             }
@@ -77,6 +89,8 @@ fn rows(view: &View, hide_done: bool) -> Vec<Row> {
             status: p.status,
             locked: p.locked,
             progress: String::new(),
+            length: Default::default(),
+            skew: Default::default(),
             problems,
             why,
         }
@@ -203,6 +217,8 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
         .child(cell(64.).child("Layer"))
         .child(cell(90.).child("State"))
         .child(cell(60.).child("Routed"))
+        .child(cell(104.).id("plan-length").child("Length, mm").tooltip(tooltip("Estimated: along the corridor, then straight to the nearest pads. Red is longer than the group may be", None, t)))
+        .child(cell(64.).id("plan-skew").child("Skew, mm").tooltip(tooltip("Between the shortest and the longest net. Red is more than the group may have", None, t)))
         .child(div().flex_1().child("Problems"));
     let shown = Arc::new(view.as_ref().map(|v| rows(v, state.hide_done)).unwrap_or_default());
     let empty = match (&state.error, &view) {
@@ -251,6 +267,9 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
                     .child(cell(64.).text_color(t.dim()).child(SharedString::from(r.layer.clone())))
                     .child(cell(90.).text_color(state).child(r.state))
                     .child(cell(60.).text_color(t.dim()).child(SharedString::from(r.progress.clone())))
+                    .children([(104., &r.length), (64., &r.skew)].map(|(w, (text, over))| {
+                        cell(w).text_color(if *over { t.danger() } else { t.dim() }).child(SharedString::from(text.clone()))
+                    }))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(t.warn()).child(SharedString::from(r.why.clone())))
             })
             .collect()
@@ -281,10 +300,12 @@ mod tests {
     fn rows_go_by_order_and_say_what_is_wrong() {
         let plan = Plan::parse(SAMPLE).unwrap();
         let problems = plan.problems(&Default::default(), 0.1);
-        let view = View { plan, problems, layer: "F.Cu".into(), ..View::default() };
+        let lengths = [("g-1".to_string(), (20.5, 24.))].into();
+        let view = View { plan, problems, lengths, layer: "F.Cu".into(), ..View::default() };
         let all = rows(&view, false);
         let seen: Vec<_> = all.iter().map(|r| (r.name.as_str(), r.state, r.progress.as_str(), r.problems)).collect();
         assert_eq!(seen, [("DDR (2)", "proposed", "", 3), ("c-2", "routed", "3/4", 1), ("+1V8 plane", "approved", "", 0)]);
+        assert_eq!((&all[0].length, &all[0].skew), (&("20.5 to 24.0".into(), false), &("3.50".into(), true)));
         assert!(all[0].why.starts_with("DDR crosses c-2 on F.Cu; "));
     }
 }
