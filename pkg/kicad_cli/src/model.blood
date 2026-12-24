@@ -302,6 +302,7 @@ pub struct BoardModel {
     pub gr_rects: Vec<GrRect>
     pub gr_circles: Vec<GrCircle>
     pub gr_polys: Vec<GrPoly>
+    pub dimensions: Vec<(kicad_sexpr.Tree, GrText)> = []
     pub gr_texts: Vec<GrText>
     pub footprints: Vec<Footprint>
     pub zones: Vec<ZoneFill>
@@ -890,6 +891,10 @@ fn net_name(src: str, nodes: [kicad_sexpr.Node], item: u64, nets: [NetDef]) -> s
     nth_arg(src, nodes, n, 1)
 }
 
+priv fn rename_layer(mut name: str, aliases: Map<str,str>) {
+    if aliases.lookup(name) is .Some(x) { name = x }
+}
+
 priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> BoardModel {
     let board = BoardModel {
         name: name.clone(),
@@ -927,6 +932,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
     let cap_vias = false
     let tent_front = true
     let tent_back = true
+    let aliases: Map<str,str> = Map.new()
     let cu_count: i64 = 0
     let gr_seq: u64 = 0
     while cur < root_end {
@@ -982,8 +988,15 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                         let lid = parse_i64_loose(list_head(src, nodes, lc))
                         let lname = nth_arg(src, nodes, lc, 0)
                         let lkind = nth_arg(src, nodes, lc, 1)
+                        let label = nth_arg(src, nodes, lc, 2)
+                        // Legacy boards used the display name in every layer reference.
+                        if board.version > 0 && board.version < 20200000 && lid >= 0 && lid <= 31 && !lname.ends_with(".Cu") {
+                            label = lname.clone()
+                            lname = if lid == 0 { "F.Cu" } else if lid == 31 { "B.Cu" } else { "In$lid.Cu" }
+                            aliases.insert(label.clone(), lname.clone())
+                        }
                         if lname.ends_with(".Cu") { cu_count = cu_count + 1 }
-                        board.layers.push(LayerDef { label:nth_arg(src,nodes,lc,2), id: lid, name: lname, kind: lkind })
+                        board.layers.push(LayerDef { label, id: lid, name: lname, kind: lkind })
                     }
                     lc = nodes[lc].after
                 }
@@ -1100,20 +1113,24 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 let fill = parse_fill_bool(src, nodes, cur)
                 let (pts, arcs) = graphic_path(src, nodes, cur, 0, 0, 0)
                 board.gr_polys.push(GrPoly { pts: pts, arcs: arcs, width_nm: w, layer: lay, fill: fill })
-            } else if h == "gr_text" {
-                if !is_text_hidden(src, nodes, cur) {
-                    let txt = nth_arg(src, nodes, cur, 0)
+            } else if h == "gr_text" || h == "dimension" {
+                let item = if h == "dimension" { find_child(src, nodes, cur, "gr_text") ?? cur } else { cur }
+                if (h != "dimension" || item != cur) && !is_text_hidden(src, nodes, item) {
+                    let txt = nth_arg(src, nodes, item, 0)
                     let lay = child_arg(src, nodes, cur, "layer", 0)
-                    let tx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
-                    let ty = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                    let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
-                    let sz = parse_font_size(src, nodes, cur)
+                    let tx = mm_to_nm(child_arg(src, nodes, item, "at", 0))
+                    let ty = mm_to_nm(child_arg(src, nodes, item, "at", 1))
+                    let tang = deg_to_mdeg(child_arg(src, nodes, item, "at", 2))
+                    let sz = parse_font_size(src, nodes, item)
                     if !txt.is_empty() && !lay.is_empty() {
-                        board.gr_texts.push(GrText {
-                            outlines: cached_outlines(src, nodes, cur, txt, tang),
+                        let text = GrText {
+                            outlines: cached_outlines(src, nodes, item, txt, tang),
                             text: txt, x: tx, y: ty, angle_mdeg: tang,
-                            flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
-                        })
+                            flags: text_flags(src, nodes, item), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, item), layer: lay,
+                        }
+                        if h == "dimension" {
+                            board.dimensions.push((kicad_sexpr.build(src, nodes, cur), move text))
+                        } else { board.gr_texts.push(move text) }
                     }
                 }
             } else if h == "footprint" || h == "module" {
@@ -1144,7 +1161,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 if zlayers_node != cur {
                     let j = zlayers_node + 2
                     while j < nodes[zlayers_node].after {
-                        let l = atom_str(src, nodes, j)
+                        let raw = atom_str(src, nodes, j)
+                        let l = aliases.lookup(raw) ?? raw
                         if l == "*.Cu" || l == "F&B.Cu" {
                             for bl in board.layers {
                                 if bl.name.ends_with(".Cu") && (l == "*.Cu" || bl.name == "F.Cu" || bl.name == "B.Cu") {
@@ -1165,6 +1183,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 while zc < zend {
                     if nodes[zc].list && list_head(src, nodes, zc) == "filled_polygon" {
                         let zlay = child_arg(src, nodes, zc, "layer", 0)
+                        if zlay.is_empty() { zlay = child_arg(src, nodes, cur, "layer", 0) }
                         if find_child(src, nodes, zc, "pts") is .Some(pidx) {
                             let pts = parse_pts_list(src, nodes, pidx)
                             if !pts.is_empty() {
@@ -1179,6 +1198,36 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
             }
         }
         cur = nodes[cur].after
+    }
+    if !aliases.is_empty() {
+        for j in 0..board.segments.len() { rename_layer(mut board.segments[j].layer, aliases) }
+        for j in 0..board.arcs.len() { rename_layer(mut board.arcs[j].layer, aliases) }
+        for j in 0..board.gr_lines.len() { rename_layer(mut board.gr_lines[j].layer, aliases) }
+        for j in 0..board.gr_rects.len() { rename_layer(mut board.gr_rects[j].layer, aliases) }
+        for j in 0..board.gr_arcs.len() { rename_layer(mut board.gr_arcs[j].layer, aliases) }
+        for j in 0..board.gr_circles.len() { rename_layer(mut board.gr_circles[j].layer, aliases) }
+        for j in 0..board.gr_polys.len() { rename_layer(mut board.gr_polys[j].layer, aliases) }
+        for j in 0..board.gr_curves.len() { rename_layer(mut board.gr_curves[j].layer, aliases) }
+        for j in 0..board.gr_texts.len() { rename_layer(mut board.gr_texts[j].layer, aliases) }
+        for j in 0..board.zones.len() { rename_layer(mut board.zones[j].layer, aliases) }
+        for f in 0..board.footprints.len() {
+            rename_layer(mut board.footprints[f].layer, aliases)
+            for j in 0..board.footprints[f].lines.len() { rename_layer(mut board.footprints[f].lines[j].layer, aliases) }
+            for j in 0..board.footprints[f].arcs.len() { rename_layer(mut board.footprints[f].arcs[j].layer, aliases) }
+            for j in 0..board.footprints[f].curves.len() { rename_layer(mut board.footprints[f].curves[j].layer, aliases) }
+            for j in 0..board.footprints[f].rects.len() { rename_layer(mut board.footprints[f].rects[j].layer, aliases) }
+            for j in 0..board.footprints[f].circles.len() { rename_layer(mut board.footprints[f].circles[j].layer, aliases) }
+            for j in 0..board.footprints[f].polys.len() { rename_layer(mut board.footprints[f].polys[j].layer, aliases) }
+            for j in 0..board.footprints[f].texts.len() { rename_layer(mut board.footprints[f].texts[j].layer, aliases) }
+            for i in 0..board.footprints[f].pads.len() {
+                for j in 0..board.footprints[f].pads[i].layers.len() {
+                    rename_layer(mut board.footprints[f].pads[i].layers[j], aliases)
+                }
+            }
+        }
+        for i in 0..board.vias.len() {
+            for j in 0..board.vias[i].layers.len() { rename_layer(mut board.vias[i].layers[j], aliases) }
+        }
     }
     if cu_count > 0 { board.copper_layers = cu_count }
     board
