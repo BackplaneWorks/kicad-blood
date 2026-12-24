@@ -2,6 +2,7 @@
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, relative, rgb};
 
+use crate::canvas::class;
 use crate::theme::{Theme, layer_color_u32};
 use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
@@ -67,15 +68,16 @@ impl LayerEntry {
 pub struct ObjectVisibility {
     pub name: String,
     pub visible: bool,
-    pub alpha_pct: u8,
+    /// Its `canvas::class` bit.
+    pub class: u16,
 }
 
 impl ObjectVisibility {
-    pub fn new(name: impl Into<String>, visible: bool) -> Self {
+    pub fn new(name: impl Into<String>, class: u16, visible: bool) -> Self {
         Self {
             name: name.into(),
             visible,
-            alpha_pct: 100,
+            class,
         }
     }
 }
@@ -85,6 +87,8 @@ impl ObjectVisibility {
 pub struct NetEntry {
     pub name: String,
     pub pad_count: usize,
+    /// Connections still to be made.
+    pub unrouted: usize,
     pub color: Option<u32>,
 }
 
@@ -105,7 +109,7 @@ impl LayersPanelState {
             tab: AppearanceTab::Layers,
             layers: default_pcb_layers(),
             active_layer: "F.Cu".to_string(),
-            objects: default_object_visibilities(),
+            objects: objects(true, 0),
             nets: Vec::new(),
             highlighted_net: None,
         }
@@ -116,7 +120,7 @@ impl LayersPanelState {
             tab: AppearanceTab::Layers,
             layers: default_schematic_layers(),
             active_layer: "Wires".to_string(),
-            objects: default_object_visibilities(),
+            objects: objects(false, 0),
             nets: Vec::new(),
             highlighted_net: None,
         }
@@ -222,19 +226,27 @@ pub fn default_schematic_layers() -> Vec<LayerEntry> {
     ]
 }
 
-pub fn default_object_visibilities() -> Vec<ObjectVisibility> {
-    vec![
-        ObjectVisibility::new("Tracks", true),
-        ObjectVisibility::new("Vias", true),
-        ObjectVisibility::new("Pads", true),
-        ObjectVisibility::new("Zones", true),
-        ObjectVisibility::new("Ratsnest", true),
-        ObjectVisibility::new("Silkscreen", true),
-        ObjectVisibility::new("Fab", true),
-        ObjectVisibility::new("Courtyards", true),
-        ObjectVisibility::new("Grid", true),
-        ObjectVisibility::new("DRC Markers", true),
-    ]
+/// The kinds of things a board or a schematic can hide, with what is hidden now.
+pub fn objects(board: bool, veiled: u16) -> Vec<ObjectVisibility> {
+    let of_board = [
+        ("Tracks", class::TRACKS),
+        ("Vias", class::VIAS),
+        ("Pads", class::PADS),
+        ("Zones", class::ZONES),
+        ("Footprints front", class::FRONT),
+        ("Footprints back", class::BACK),
+        ("References", class::REFERENCES),
+        ("Values", class::VALUES),
+        ("Footprint text", class::TEXT),
+        ("Ratsnest", class::RATSNEST),
+        ("DRC markers", class::MARKERS),
+    ];
+    let shown: &[_] = if board { &of_board } else { &[("ERC markers", class::MARKERS)] };
+    shown.iter().chain(&[("Grid", class::GRID)]).map(|&(name, bit)| ObjectVisibility::new(name, bit, veiled & bit == 0)).collect()
+}
+
+pub fn veiled(objects: &[ObjectVisibility]) -> u16 {
+    objects.iter().filter(|o| !o.visible).map(|o| o.class).sum()
 }
 
 /// Render the Appearance Manager panel (Layers / Objects / Nets).
@@ -585,7 +597,16 @@ pub fn render_layers_panel(
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(theme.faint())
-                                    .child(SharedString::from(format!("{}p", net.pad_count))),
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .when(net.unrouted > 0, |d| {
+                                        d.child(div().text_color(theme.warn()).child(SharedString::from(format!("{} open", net.unrouted))))
+                                    })
+                                    .child(SharedString::from(match net.pad_count {
+                                        1 => "1 pad".into(),
+                                        n => format!("{n} pads"),
+                                    })),
                             ),
                     );
                 }

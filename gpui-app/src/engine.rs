@@ -374,6 +374,10 @@ trait Session {
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
     fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String>;
+    fn hit_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Option<u64>, String>;
+    fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
+    fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
+    fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String>;
     fn connects(&mut self, at: XY) -> Result<bool, String>;
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
@@ -631,6 +635,24 @@ impl Document {
         }
         self.engine.hit(at, tolerance_mm)
     }
+    /// What is under the cursor among what `scene` shows.
+    pub fn hit_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Option<u64>, String> {
+        let _turn = self.turn()?;
+        if !at.into_iter().all(f64::is_finite) || !tolerance_mm.is_finite() || tolerance_mm < 0. {
+            return Err("Invalid hit-test coordinates or tolerance".into());
+        }
+        self.engine.hit_seen(at, tolerance_mm, scene)
+    }
+    /// The nets of the last read board that still miss connections.
+    pub fn unrouted(&mut self) -> Result<Vec<Unrouted>, String> {
+        self.engine.unrouted()
+    }
+    pub fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String> {
+        self.engine.loose(ids)
+    }
+    pub fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String> {
+        self.engine.targets(net, from)
+    }
     /// Only electrical anchors and admissible copper terminate a route.
     pub fn connects(&mut self, at: XY) -> Result<bool, String> {
         let _turn = self.turn()?;
@@ -747,7 +769,7 @@ impl Document {
 pub mod agents;
 mod annotate;
 mod blood;
-pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length};
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, Unrouted};
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;

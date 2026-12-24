@@ -135,7 +135,7 @@ impl Review {
 #[ignore = "requires a real board, Blood library and private display"]
 fn deferred_review_window() {
     let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
-    let (mut doc, scene, layers, picture) = Sheet::load(&path, None).unwrap();
+    let (mut doc, scene, layers, unrouted, picture) = Sheet::load(&path, None).unwrap();
     let (id, uuid) = scene
         .items()
         .iter()
@@ -179,7 +179,7 @@ fn deferred_review_window() {
                             w,
                             cx,
                         );
-                        let mut sheet = Sheet::new((doc, scene, layers, picture));
+                        let mut sheet = Sheet::new((doc, scene, layers, unrouted, picture));
                         sheet.review.expanded = true;
                         let [left, top, right, bottom] = sheet.scene.bounds();
                         let (w, h) = (right - left, bottom - top);

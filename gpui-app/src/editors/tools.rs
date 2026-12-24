@@ -565,6 +565,19 @@ impl Tools {
     pub fn straight(&self) -> bool {
         self.straight_first
     }
+    /// How far whole items are being carried away from their connections.
+    pub fn carried(&self) -> Option<XY> {
+        match self.phase {
+            Phase::Carry { from, to, drag: false, copy: false, .. } => Some(sub(to, from)),
+            _ => None,
+        }
+    }
+    /// While a track is drawn: its net, where it began and where it now ends.
+    pub fn heading(&self) -> Option<(&str, XY, XY)> {
+        let Phase::Routing { legs, .. } = &self.phase else { return None };
+        let head = self.route_tail(legs).last().or(legs.last()?.points.last()).copied()?;
+        Some((&self.net, *legs.first()?.points.first()?, head))
+    }
     pub fn swap_posture(&mut self) {
         self.straight_first = !self.straight_first;
     }

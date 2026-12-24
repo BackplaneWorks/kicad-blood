@@ -1,0 +1,207 @@
+//! What is still to be connected on a board, net by net, and where a route or a carried part is
+//! heading. Only nets whose copper changed are worked out again after an edit.
+use super::review::{Copper, join, pieces};
+use super::*;
+use std::collections::HashSet;
+
+/// The lines still missing in one net.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unrouted {
+    pub net: String,
+    pub lines: Vec<[XY; 2]>,
+}
+/// A net of some carried items: the ends that move, and those that stay.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loose {
+    pub net: String,
+    pub here: Vec<XY>,
+    pub there: Vec<XY>,
+}
+/// By net, a digest of its copper and the lines found for it.
+pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>)>;
+
+struct Digest(u64);
+impl Digest {
+    fn add(&mut self, bits: u64) {
+        self.0 = (self.0.rotate_left(5) ^ bits).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn at(&mut self, p: &XY) {
+        self.add(p[0].to_bits());
+        self.add(p[1].to_bits());
+    }
+    fn shape(&mut self, shape: &Shape) {
+        match shape {
+            Shape::Line(a, b, w) => { self.at(a); self.at(b); self.add(w.to_bits()) }
+            Shape::Circle(p, r, w) => { self.at(p); self.at(&[*r, *w]) }
+            Shape::Arc(p, r, a, s, w) => { self.at(p); self.at(&[*r, *a]); self.at(&[*s, *w]) }
+            Shape::Rect(p, s, a, r) => { self.at(p); self.at(s); self.at(&[*a, *r]) }
+            Shape::Polygon(v, _) => v.iter().for_each(|p| self.at(p)),
+            Shape::Text(..) => {}
+        }
+    }
+}
+
+impl Doc {
+    /// Calls `each` with every copper shape that has a net.
+    fn each_copper<'a>(&'a self, mut each: impl FnMut(&'a str, &'a Item, u32, Raw)) -> R<()> {
+        let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
+        if self.kind != KB_DOC_BOARD || self.owners.len() != scene.items().len() {
+            return Ok(());
+        }
+        let copper: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        for (item, &owner) in scene.items().iter().zip(&self.owners) {
+            let t = self.items[owner as usize];
+            if t.net_len > 0 && copper.contains(&item.layer) && !matches!(item.shape, Shape::Text(..)) {
+                each(self.text_at(t.net_off, t.net_len)?, item, owner, t);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unrouted(&mut self) -> R<Vec<Unrouted>> {
+        let mut digests: HashMap<&str, Digest> = HashMap::new();
+        self.each_copper(|net, item, _, t| {
+            let d = digests.entry(net).or_insert(Digest(0));
+            d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
+            d.shape(&item.shape);
+        })?;
+        let mut known: Known = HashMap::with_capacity(digests.len());
+        let mut changed: HashMap<&str, Vec<Copper>> = HashMap::new();
+        for (net, d) in &digests {
+            match self.airwires.get(*net) {
+                Some(old) if old.0 == d.0 => drop(known.insert((*net).into(), old.clone())),
+                _ => drop(changed.insert(net, vec![])),
+            }
+        }
+        if !changed.is_empty() {
+            self.each_copper(|net, item, owner, t| {
+                if let Some(copper) = changed.get_mut(net) {
+                    copper.push(Copper::new(item, owner, t.kind));
+                }
+            })?;
+            // The largest first, so that no thread is left alone with it.
+            let mut work: Vec<(&str, Vec<Copper>)> = changed.into_iter().collect();
+            work.sort_by_key(|w| w.1.len());
+            let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16));
+            let work = std::sync::Mutex::new(work);
+            let found = std::sync::Mutex::new(vec![]);
+            let run = || loop {
+                let Some((net, copper)) = work.lock().unwrap().pop() else { break };
+                let lines = join(pieces(&copper).into_iter().map(|p| p.1).collect());
+                found.lock().unwrap().push((net, lines));
+            };
+            std::thread::scope(|s| {
+                (1..threads).for_each(|_| drop(s.spawn(run)));
+                run();
+            });
+            for (net, lines) in found.into_inner().unwrap() {
+                known.insert(net.into(), (digests[net].0, lines));
+            }
+        }
+        let mut out: Vec<Unrouted> = known
+            .iter()
+            .filter(|(_, k)| !k.1.is_empty())
+            .map(|(net, k)| Unrouted { net: net.clone(), lines: k.1.clone() })
+            .collect();
+        out.sort_by(|a, b| a.net.cmp(&b.net));
+        self.airwires = known;
+        Ok(out)
+    }
+
+    /// The nets that `ids` share with something that stays where it is.
+    pub(super) fn loose(&self, ids: &[u64]) -> R<Vec<Loose>> {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        let mut nets: BTreeMap<&str, Loose> = BTreeMap::new();
+        self.each_copper(|net, item, _, t| {
+            if t.kind != KB_ITEM_ZONE && ids.contains(&item.id) {
+                nets.entry(net).or_default();
+            }
+        })?;
+        if nets.is_empty() {
+            return Ok(vec![]);
+        }
+        self.each_copper(|net, item, owner, t| {
+            if let Some(l) = nets.get_mut(net).filter(|_| t.kind != KB_ITEM_ZONE) {
+                let ends = Copper::new(item, owner, t.kind).ends();
+                if ids.contains(&item.id) { l.here.extend(ends) } else { l.there.extend(ends) }
+            }
+        })?;
+        Ok(nets.into_iter().filter(|(_, l)| !l.there.is_empty()).map(|(net, l)| Loose { net: net.into(), ..l }).collect())
+    }
+
+    /// The ends of `net` that nothing connects to the copper at `from` yet.
+    pub(super) fn targets(&self, net: &str, from: XY) -> R<Vec<XY>> {
+        let mut copper = vec![];
+        self.each_copper(|n, item, owner, t| {
+            if n == net {
+                copper.push(Copper::new(item, owner, t.kind));
+            }
+        })?;
+        let (joined, apart): (Vec<_>, Vec<_>) =
+            pieces(&copper).into_iter().partition(|(members, _)| members.iter().any(|&i| copper[i].holds(from, 0., None)));
+        // From empty space there is nothing it is part of.
+        Ok(if joined.is_empty() { vec![] } else { apart.into_iter().flat_map(|p| p.1).collect() })
+    }
+
+    /// What `canvas::class` calls this record.
+    pub(super) fn classes(&self) -> Vec<u16> {
+        use crate::canvas::class::*;
+        if self.kind != KB_DOC_BOARD {
+            return vec![];
+        }
+        let back = self.layers.iter().find(|l| l.name == "B.Cu").map(|l| l.id);
+        let mut out: Vec<u16> = Vec::with_capacity(self.items.len());
+        for t in &self.items {
+            let own = match t.kind {
+                KB_ITEM_TRACK => TRACKS,
+                KB_ITEM_VIA => VIAS,
+                KB_ITEM_PAD => PADS,
+                KB_ITEM_ZONE => ZONES,
+                KB_ITEM_FOOTPRINT if Some(t.layer) == back => BACK,
+                KB_ITEM_FOOTPRINT => FRONT,
+                KB_ITEM_FIELD => match self.text_at(t.name_off, t.name_len) {
+                    Ok("Reference") => REFERENCES,
+                    Ok("Value") => VALUES,
+                    _ => TEXT,
+                },
+                KB_ITEM_TEXT if t.parent != KB_NONE => TEXT,
+                _ => 0,
+            };
+            // The side counts for all of a footprint, whatever layer a piece is on.
+            let side = out.get(t.parent as usize).map_or(0, |p| p & (FRONT | BACK));
+            out.push(own | side);
+        }
+        out
+    }
+
+    /// Like `hit`, among what `scene` shows.
+    pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
+        let hits = self.hits(at, t)?;
+        if self.owners.len() != scene.items().len() || hits.is_empty() {
+            return self.hit(at, t);
+        }
+        let ids: Vec<u64> = hits.iter().map(|&i| self.ids.get(i as usize).copied().unwrap_or_default()).collect();
+        // A piece of a footprint must itself be visible, the footprint only some of it.
+        let mut seen = vec![false; hits.len()];
+        let mut drawn = vec![false; hits.len()];
+        for (i, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
+            if !ids.contains(&item.id) {
+                continue;
+            }
+            let shown = scene.shows(i);
+            for (k, &hit) in hits.iter().enumerate() {
+                let whole = self.items[hit as usize].kind == KB_ITEM_FOOTPRINT && ids[k] == item.id;
+                if owner == hit || whole {
+                    drawn[k] = true;
+                    seen[k] |= shown;
+                }
+            }
+        }
+        // What has no shape of its own cannot be hidden.
+        Ok((0..hits.len()).find(|&k| seen[k] || !drawn[k]).map(|k| ids[k]))
+    }
+}
+
+#[cfg(test)]
+#[path = "ratsnest_tests.rs"]
+mod tests;

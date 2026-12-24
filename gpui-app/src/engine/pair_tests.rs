@@ -135,8 +135,8 @@ fn pairs_are_drawn_again() {
             }
             let good = lead.clear && lead.end.is_some();
             println!(
-                "note: {p} {layer} {:.1} mm, {} corners: {} skew {:.3}", span(&run), run.len() - 2,
-                if good { "drawn" } else { "stuck" }, span(&lead.traces[0]) - span(&lead.traces[1])
+                "note: {p} {layer} {:.1} mm, {} corners, {:.2?} to {:.2?}: {} skew {:.3}", span(&run), run.len() - 2, s.at, ends,
+                if !good { "stuck" } else if vias { "drawn, onto new vias" } else { "drawn, onto the pads or vias" }, span(&lead.traces[0]) - span(&lead.traces[1])
             );
             if !good {
                 continue;

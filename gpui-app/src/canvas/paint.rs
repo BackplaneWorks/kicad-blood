@@ -142,6 +142,7 @@ impl Cache {
     fn same_source(&self, scene: &Scene) -> bool {
         std::sync::Arc::ptr_eq(&scene.document, &self.scene.document)
             && scene.hidden == self.scene.hidden
+            && scene.veiled == self.scene.veiled
             && scene.colors == self.scene.colors
     }
     /// Only reuse geometry when its projection, clipping and style are
@@ -204,9 +205,7 @@ fn chunk(scene: &Scene, t: Transform, size: XY, range: std::ops::Range<usize>) -
         scene,
         t,
         [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
-        scene.items[start..end]
-            .iter()
-            .zip(scene.boxes[start..end].iter().copied()),
+        (start..end).filter(|&i| !scene.veils(i)).map(|i| (&scene.items[i], scene.boxes[i])),
     );
     paths.flush();
     paths
@@ -460,6 +459,8 @@ fn ensure_mesh(
             boxes: scene.boxes.clone(),
             bounds: scene.bounds,
             hidden: scene.hidden.clone(),
+            classes: scene.classes.clone(),
+            veiled: scene.veiled,
             colors: scene.colors.clone(),
             ..Scene::default()
         };
@@ -479,6 +480,7 @@ fn ensure_mesh(
                 document: base.document,
                 revisions: base.revisions,
                 hidden: base.hidden,
+                veiled: base.veiled,
                 colors: base.colors,
                 ..Scene::default()
             },
@@ -495,7 +497,9 @@ fn ensure_mesh(
 pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect) {
     let start = std::time::Instant::now();
     let mut batch = Batch::default();
-    batch.grid(view, frame);
+    if scene.veiled & super::class::GRID == 0 {
+        batch.grid(view, frame);
+    }
     batch.flush();
     batch.paint(w, [0.; 2]);
     batch.paths.clear();
@@ -618,10 +622,23 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                 .items
                 .iter()
                 .zip(scene.boxes.iter().copied())
-                .filter(|(item, _)| {
-                    scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id)
-                }),
+                .enumerate()
+                .filter(|(i, (item, _))| {
+                    (scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id)) && !scene.veils(*i)
+                })
+                .map(|(_, it)| it),
         );
+    }
+    if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
+        let across = width;
+        let mut wire = |[a, b]: [XY; 2], color, width| {
+            let ([a, b], [c, d]) = (t.project(a), t.project(b));
+            if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
+                batch.line(color, [a, b], [c, d], width);
+            }
+        };
+        scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2));
+        scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2.));
     }
     geometry(
         batch,
@@ -647,7 +664,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             0.,
         );
     }
-    let markers = scene.review.as_ref().is_none_or(|r| r.markers);
+    let markers = scene.review.as_ref().is_none_or(|r| r.markers) && scene.veiled & super::class::MARKERS == 0;
     for marker in scene.markers.iter().filter(|_| markers) {
         let [a, b] = t.project(marker.at);
         if a < x - 10. || a > x + width + 10. || b < y - 10. || b > y + height + 10. {

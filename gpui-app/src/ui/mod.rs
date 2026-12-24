@@ -90,7 +90,7 @@ pub use export_dialog::{ExportDialogState, ExportFormat};
 pub use icons::{Assets as IconAssets, Icon, icon, icon_button, load as load_icon_asset};
 pub use layers_panel::{
     AppearanceTab, LayerEntry, LayerPreset, LayersPanelState, NetEntry, ObjectVisibility,
-    default_object_visibilities, default_pcb_layers, default_schematic_layers,
+    default_pcb_layers, default_schematic_layers,
 };
 pub use properties_panel::{
     PropertyField, PropertyValue, PropertiesPanelState, SelectedItemSummary,

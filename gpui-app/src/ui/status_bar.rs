@@ -114,6 +114,8 @@ pub struct StatusBarState {
     pub grid_style: GridStyle,
     pub use_mils: bool,
     pub zoom_pct: f64,
+    /// Connections still to be made on the board on screen.
+    pub unrouted: Option<usize>,
     pub active_layer: String,
     pub active_tool: String,
     pub startup_ms: Option<f64>,
@@ -134,6 +136,7 @@ impl Default for StatusBarState {
             grid_style: GridStyle::Dots,
             use_mils: false,
             zoom_pct: 100.0,
+            unrouted: None,
             active_layer: "F.Cu".to_string(),
             active_tool: "Select (Esc)".to_string(),
             startup_ms: None,
@@ -271,6 +274,15 @@ pub fn render_status_bar(
                         .overflow_hidden()
                         .text_color(theme.accent())
                         .child(SharedString::from(state.active_tool.clone())),
+                ))
+                .when_some(state.unrouted.filter(|_| state.drawing), |el, n| el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(if n > 0 { theme.warn() } else { theme.dim() })
+                        .child(SharedString::from(match n {
+                            0 => "All connected".into(),
+                            n => format!("{n} unrouted"),
+                        })),
                 ))
                 .child(
                     div()

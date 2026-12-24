@@ -27,6 +27,9 @@ mod routing;
 mod pair;
 #[path = "tune.rs"]
 mod tune;
+#[path = "ratsnest.rs"]
+mod ratsnest;
+pub use ratsnest::{Loose, Unrouted};
 #[path = "update_pcb.rs"]
 mod update_pcb;
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
@@ -145,6 +148,7 @@ struct Doc {
     rules: routing::Rules,
     fans: pair::Fans,
     measured: tune::Measured,
+    airwires: ratsnest::Known,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -468,7 +472,11 @@ impl Doc {
             self.owners.push(owner);
         }
         profile.mark("scene_convert");
+        let classes = self.classes();
         let mut scene = Scene::new(out);
+        if !classes.is_empty() {
+            scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
+        }
         profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
             scene.hidden.extend(
@@ -988,6 +996,18 @@ impl Session for Doc {
                     .ok_or_else(|| "Invalid Blood hit".into())
             })
             .transpose()
+    }
+    fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
+        Doc::hit_seen(self, at, t, scene)
+    }
+    fn unrouted(&mut self) -> R<Vec<Unrouted>> {
+        Doc::unrouted(self)
+    }
+    fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
+        Doc::loose(self, ids)
+    }
+    fn targets(&mut self, net: &str, from: XY) -> R<Vec<XY>> {
+        Doc::targets(self, net, from)
     }
     fn connects(&mut self, at: XY) -> R<bool> {
         for i in self.hits(at, 0.01)? {
