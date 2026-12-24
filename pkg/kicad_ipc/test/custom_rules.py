@@ -25,10 +25,13 @@ def run(server, board):
                 assert a[0] == "AS_OK" and a == b, (op, data, a, b)
                 return a[3]
 
-            for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState"):
+            for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])
             assert local.ask("kiapi.backplane.ExportAssemblyStep", b"")[0] == "AS_UNIMPLEMENTED"
+            assert local.ask("kiapi.backplane.openems.RunOpenEmsSim", doc)[0] == "AS_UNIMPLEMENTED"
+            for name in ("SaveFootprintToLibrary", "ReplicateLayout"):
+                assert local.ask("kiapi.backplane." + name, doc)[0] != "AS_UNHANDLED"
             check(GET)
             check(EDIT, '''upsert {name:"Width" condition:"A.NetName == 'GND'"
                   constraints {type:CRCT_TRACK_WIDTH numeric {min:200000 opt:300000 max:400000}}
