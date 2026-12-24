@@ -15,6 +15,10 @@ if (($# == 0)); then
     set -- "$root/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb" \
         "$root/usb-test-board/usb-test-board.kicad_pcb" \
         "$root/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
+    # Allegro imports can contain invalid pad dimensions and missing PTH drills.
+    demos=${KICAD_DEMOS:-.ref/Backplane_KiCad/demos}
+    vcu="$demos/../qa/data/pcbnew/plugins/allegro/boards/VCU118_REV2-0/8851_HW-U1-VCU118_REV2-0_071417.kicad_pcb"
+    if [[ -f "$vcu" ]]; then set -- "$@" "$vcu"; fi
 fi
 for board in "$@"; do
     rm -f "$work/oracle.d356" "$work/native.d356"
