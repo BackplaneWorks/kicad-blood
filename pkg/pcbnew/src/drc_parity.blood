@@ -39,6 +39,7 @@ priv struct SchComp {
 }
 
 priv struct PcbPad {
+    node: u64
     number: str
     uuid: str
     net: str
@@ -46,6 +47,7 @@ priv struct PcbPad {
 }
 
 priv struct PcbFp {
+    node: u64
     ref_des: str
     value: str
     fpid: str
@@ -292,6 +294,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                 node_atom(src, nodes, j + 2)
             } else { "" }
             let fp = PcbFp {
+                node: j,
                 ref_des: "", value: "", fpid: move fpid, uuid: "",
                 x_mm: 0.0, y_mm: 0.0,
                 board_only: false, dnp: false, exclude_from_bom: false, exclude_from_sim: false,
@@ -376,7 +379,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                             }
                             p = nodes[p].after
                         }
-                        fp.pads.push(PcbPad { number: move pnum, uuid: move puuid, net: move pnet, is_nc })
+                        fp.pads.push(PcbPad { node: k, number: move pnum, uuid: move puuid, net: move pnet, is_nc })
                     }
                 }
                 k = nodes[k].after
@@ -398,9 +401,53 @@ priv fn rule_severity(sevs: Map<str, str>, code: str, default_sev: str) -> str {
 /// Run KiCad's schematic-to-PCB parity checks (`DRC_TEST_PROVIDER_SCHEMATIC_PARITY`)
 /// comparing a `.kicad_pcb` board against a KiCad `.net` S-expression netlist.
 pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec<Finding> {
+    compare(parse_pcb_footprints(pcb_text), netlist_text, severities)
+}
+
+/// For a disposable reporting board parsed from pcb_text. KiCad assigns IDs
+/// to anonymous participants at load. Use the source node to identify even
+/// coincident pads and duplicate footprints without changing the saved file.
+/// Call before building the report's by-UUID index.
+pub fn check_report(mut b: pcbnew.board.Board, pcb_text: str, netlist_text: str) -> Vec<Finding> {
+    let fps = parse_pcb_footprints(pcb_text)
+    let missing: Map<u64, (u64,u64)> = Map.new()
+    for f in 0..fps.len() {
+        if fps[f].uuid.is_empty() { missing.insert(fps[f].node, (f,pcbnew.board.NONE)) }
+        for p in 0..fps[f].pads.len() {
+            let pad = fps[f].pads[p]
+            if pad.uuid.is_empty() { missing.insert(pad.node, (f,p)) }
+        }
+    }
+    if missing.is_empty() { return compare(fps,netlist_text,b.setup.severities) }
+    let used: Set<str> = Set.new()
+    for it in b.items {
+        if !it.uuid.is_empty() { let _ = used.insert(it.uuid.lower()) }
+    }
+    for i in 0..b.items.len() {
+        let kind = b.items[i].kind
+        if kind != .Footprint && kind != .Pad { continue }
+        let node = b.items[i].node
+        let .Some(which) = missing.lookup(node) else { continue }
+        if b.items[i].uuid.is_empty() {
+            let salt: u64 = 0
+            loop {
+                let id = kicad_doc.definition_id("pcb-report-$node-$salt")
+                if used.insert(id.clone()) {
+                    b.items[i].uuid = move id
+                    break
+                }
+                salt += 1
+            }
+        }
+        if which.1 == pcbnew.board.NONE { fps[which.0].uuid = b.items[i].uuid.clone() }
+        else { fps[which.0].pads[which.1].uuid = b.items[i].uuid.clone() }
+    }
+    compare(fps, netlist_text, b.setup.severities)
+}
+
+priv fn compare(fps: Vec<PcbFp>, netlist_text: str, severities: Map<str, str>) -> Vec<Finding> {
     let findings: Vec<Finding> = []
     let comps = parse_netlist(netlist_text)
-    let fps = parse_pcb_footprints(pcb_text)
 
     // 1. Duplicate footprints on board (case-insensitive reference, skipping board_only)
     let seen_refs: Map<str, u64> = Map.new()

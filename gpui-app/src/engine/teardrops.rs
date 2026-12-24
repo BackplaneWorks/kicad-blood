@@ -317,6 +317,48 @@ impl Doc {
         Ok(false)
     }
 
+    /// Those without a name, which a fill has made, by the ids they have now.
+    pub(super) fn made_drops(&mut self) -> R<Vec<(u64, Sexpr)>> {
+        let bare = |t: &Raw| t.kind == KB_ITEM_ZONE && t.parent == KB_NONE && t.uuid_hi | t.uuid_lo == 0;
+        let ids: Vec<u64> = self.items.iter().zip(&self.ids).filter(|(t, _)| bare(t)).map(|(_, id)| *id).collect();
+        if ids.is_empty() || self.kind != KB_DOC_BOARD {
+            return Ok(vec![]);
+        }
+        // The engine gives an item by its name only, so these are read from the whole, in its order.
+        let text = self.render()?;
+        let mut zones = vec![];
+        for part in children(&text).filter(|p| p.starts_with(b"(zone")) {
+            let n = sexpr::parse(std::str::from_utf8(part).map_err(|e| e.to_string())?).map_err(|e| format!("Zone: {e}"))?;
+            if board_edits::identity(&n).is_none() {
+                zones.push(n);
+            }
+        }
+        if zones.len() != ids.len() {
+            return Err("The teardrops are not those of the file".into());
+        }
+        Ok(ids.into_iter().zip(zones).filter(|(_, n)| is_drop(n)).collect())
+    }
+    /// One step, with these for all teardrops there are.
+    pub(super) fn commit_with_drops(&mut self, actor: &str, label: &str, mut batch: Batch, drops: Option<Vec<Sexpr>>) -> R<Vec<u64>> {
+        let Some(drops) = drops else { return self.commit_batch(actor, label, batch) };
+        let key = |n: &Sexpr| board_edits::identity(n).and_then(|i| uuid_words(&i.arg(0))).ok_or("The item has no UUID");
+        let mut keys = batch.put.iter().map(key).collect::<Result<Vec<_>, _>>()?;
+        keys.push(sections::section_id("teardrops")?);
+        batch.put.push(list("teardrops", drops));
+        self.commit_keyed(actor, label, batch, keys, sections::board_item)
+    }
+    /// Takes away these, of which some are teardrops without a name.
+    pub(super) fn delete_drops(&mut self, actor: &str, ids: &[u64]) -> R<Vec<u64>> {
+        let all: HashSet<u64> = ids.iter().copied().collect();
+        let (gone, stay): (Vec<_>, Vec<_>) = self.made_drops()?.into_iter().partition(|d| all.contains(&d.0));
+        let named: Vec<u64> = ids.iter().copied().filter(|id| !gone.iter().any(|d| d.0 == *id)).collect();
+        let mut batch = Batch::default();
+        for id in self.groups.deletion(&named) {
+            batch.gone.push(self.get(id)?);
+        }
+        self.commit_with_drops(actor, "Delete", batch, Some(stay.into_iter().map(|d| d.1).collect()))
+    }
+
     /// Puts the teardrops of a refill, `made`, into the batch in place of all there are.
     pub(super) fn put_drops(&mut self, made: &[String], batch: &mut Batch, keys: &mut Vec<(u64, u64)>) -> R<()> {
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_ZONE && t.parent == KB_NONE && t.uuid_hi | t.uuid_lo != 0) {
@@ -335,6 +377,37 @@ impl Doc {
         batch.put.push(all);
         Ok(())
     }
+}
+/// The lists in the one list that a file is.
+fn children(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let (mut at, mut depth, mut start) = (0, 0, 0);
+    std::iter::from_fn(move || {
+        while let Some(&c) = text.get(at) {
+            at += 1;
+            match c {
+                b'"' => while let Some(&c) = text.get(at) {
+                    at += if c == b'\\' { 2 } else { 1 };
+                    if c == b'"' {
+                        break;
+                    }
+                },
+                b'(' => {
+                    depth += 1;
+                    if depth == 2 {
+                        start = at - 1;
+                    }
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 1 {
+                        return Some(&text[start..at]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
 }
 fn is_drop(n: &Sexpr) -> bool {
     n.key() == "zone" && n.get("attr").is_some_and(|a| a.get("teardrop").is_some())

@@ -1794,6 +1794,12 @@ impl Session for Doc {
         ) {
             return self.insert(actor, edit);
         }
+        if let Edit::Delete { ids } = edit
+            && self.kind == KB_DOC_BOARD
+            && ids.iter().any(|id| self.get(*id).is_ok_and(|t| t.kind == KB_ITEM_ZONE && t.uuid_hi | t.uuid_lo == 0))
+        {
+            return self.delete_drops(actor, ids);
+        }
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
         }

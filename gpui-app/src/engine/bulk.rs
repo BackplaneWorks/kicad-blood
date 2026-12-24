@@ -144,17 +144,21 @@ impl Doc {
             return Err("This works on a board".into());
         }
         let mut seen = std::collections::HashSet::new();
+        // Teardrops have no name. Their ids hold until the next change.
+        let mut drops: HashMap<u64, Sexpr> = self.made_drops()?.into_iter().collect();
         let mut out = vec![];
         for id in self.ids.iter().copied() {
             if !seen.insert(id) {
                 continue;
             }
             let t = self.get(id)?;
-            if t.uuid_hi == 0 && t.uuid_lo == 0 {
-                continue;
-            }
+            let n = match drops.remove(&id) {
+                Some(n) => n,
+                None if t.uuid_hi | t.uuid_lo == 0 => continue,
+                None => self.expression(t)?,
+            };
             let net = if t.net_len > 0 { self.text_at(t.net_off, t.net_len)?.to_owned() } else { String::new() };
-            out.push(Line::of(id, &self.expression(t)?, net));
+            out.push(Line::of(id, &n, net));
         }
         Ok(out)
     }
@@ -190,8 +194,13 @@ impl Doc {
         }
         let copper: Vec<String> = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
         let mut batch = Batch::default();
+        let mut drops = self.made_drops()?;
+        let mut swapped = false;
+        for (_, n) in &mut drops {
+            swapped |= swap(n, to, &copper);
+        }
         for line in self.lines()? {
-            if matches!(line.class, Class::Through | Class::Footprint) {
+            if matches!(line.class, Class::Through | Class::Footprint) || drops.iter().any(|d| d.0 == line.id) {
                 continue;
             }
             let mut n = self.expression(self.get(line.id)?)?;
@@ -205,10 +214,11 @@ impl Doc {
                 batch.put.push(n);
             }
         }
-        if batch.put.is_empty() {
+        if batch.put.is_empty() && !swapped {
             return Err("Nothing is on these layers".into());
         }
-        self.commit_batch(actor, "Swap layers", batch)
+        let drops = swapped.then(|| drops.into_iter().map(|d| d.1).collect());
+        self.commit_with_drops(actor, "Swap layers", batch, drops)
     }
 }
 
