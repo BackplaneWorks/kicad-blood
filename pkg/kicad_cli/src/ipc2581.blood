@@ -14,6 +14,7 @@ pub struct Ipc2581Options {
 
 pub struct Ipc2581Config {
     pub inches: bool = false
+    pub anonymize: bool = false
     pub precision: u64 = 6
     pub include_nets: bool = true
     pub include_refdes: bool = true
@@ -1649,7 +1650,25 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     })
 }
 
+// Leave grouping and padstack allocation keyed by the original net.
+// Substitute only at XML emission, so alias names cannot collide with real nets.
+priv fn push_net(mut out: std.bytes.Bytes, mut aliases: Map<str, str>, anonymous: bool, name: str) {
+    if !anonymous { push_xml_esc(mut out, name); return }
+    if aliases.lookup(name) is .Some(alias) { out.push_str(alias); return }
+    let alias = "NET_${aliases.len()+1}"
+    out.push_str(alias)
+    aliases.insert(name.clone(), move alias)
+}
+
 pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
+    let aliases: Map<str, str> = Map.new()
+    if opts.anonymize {
+        for net in board.nets {
+            if net.id <= 0 || net.name.is_empty() { continue }
+            let alias = "NET_${aliases.len()+1}"
+            aliases.insert(net.name.clone(), move alias)
+        }
+    }
     let prec = Dimensions { digits: opts.precision, inches: opts.inches }
     let unit = if opts.inches { "INCH" } else { "MILLIMETER" }
     let dicts = dicts_new()
@@ -1775,7 +1794,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 if nkey.is_empty() {
                     lf_buf.push_str("          <Set>")
                 } else {
-                    lf_buf.push_str("          <Set net=\""); push_xml_esc(mut lf_buf, nkey); lf_buf.push_str("\">")
+                    lf_buf.push_str("          <Set net=\""); push_net(mut lf_buf, mut aliases, opts.anonymize, nkey); lf_buf.push_str("\">")
                 }
                 lf_buf.push_bytes(b.view_of())
                 lf_buf.push_str("</Set>\n")
@@ -1840,7 +1859,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
             if feat_buf.is_empty() && via_buf.is_empty() { continue }
             lf_buf.push_str("          <Set")
             if opts.include_nets && !nname.is_empty() {
-                lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, nname); lf_buf.push_str("\"")
+                lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut aliases, opts.anonymize, nname); lf_buf.push_str("\"")
             }
             if !via_buf.is_empty() {
                 lf_buf.push_str(" padUsage=\"VIA\"")
@@ -1975,7 +1994,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
             let (ps_id, _) = via_ps[vi]
             lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(ps_id); lf_buf.push_str("\"")
             if opts.include_nets && !via.net.is_empty() {
-                lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, via.net); lf_buf.push_str("\"")
+                lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut aliases, opts.anonymize, via.net); lf_buf.push_str("\"")
             }
             lf_buf.push_str("><Hole name=\"H"); lf_buf.push_u64(hid)
             lf_buf.push_str("\" diameter=\""); push_length(mut lf_buf, via.drill_nm, prec)
@@ -1993,7 +2012,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 let plated = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
                 lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(fp_pad_ps[fi][pi]); lf_buf.push_str("\"")
                 if opts.include_nets && !pad.net.is_empty() {
-                    lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, pad.net); lf_buf.push_str("\"")
+                    lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut aliases, opts.anonymize, pad.net); lf_buf.push_str("\"")
                 }
                 lf_buf.push_str("><Hole name=\"H"); lf_buf.push_u64(hid)
                 lf_buf.push_str("\" diameter=\""); push_length(mut lf_buf, diam, prec)
@@ -2023,7 +2042,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 let plated = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
                 lf_buf.push_str("          <Set")
                 if opts.include_nets && !pad.net.is_empty() {
-                    lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, pad.net); lf_buf.push_str("\"")
+                    lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut aliases, opts.anonymize, pad.net); lf_buf.push_str("\"")
                 }
                 lf_buf.push_str("><SlotCavity name=\"SLOT"); lf_buf.push_u64(sid)
                 lf_buf.push_str("\" platingStatus=\""); lf_buf.push_str(plated)
@@ -2537,4 +2556,21 @@ test "ipc2581 copper fiducials and rotated custom padstacks" {
     assert(xml.contains("<Pin number=\"PAD0\" electricalType=\"ELECTRICAL\""))
     assert(xml.contains("<PadStackDef name=\"PADSTACK_3\">"))
     assert(!xml.contains("PADSTACK_4"))
+}
+
+test "ipc2581 anonymous nets follow source order even when names resemble aliases" {
+    let src = r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 1 1) (end 2 2) (width 0.3) (layer "F.Cu") (net "NET_2"))
+        (footprint "Test:S" (layer "F.Cu") (at 1 2)
+            (property "Reference" "S1")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net "PRIVATE")))
+        (segment (start 2 2) (end 3 3) (width 0.3) (layer "F.Cu") (net "NET_2"))
+    )"#
+    let b = kicad_cli.model.checked_board(src, "case", true) catch { _ => { assert(false); return } }
+    assert(b.nets.len() == 2)
+    let xml = export_ipc2581_with_config(b, Ipc2581Config { anonymize: true })
+    assert(!xml.contains("PRIVATE"))
+    assert(xml.contains("<Set net=\"NET_2\"><Pad "))
+    assert(xml.contains("<Set net=\"NET_1\"><Features>"))
 }
