@@ -10,6 +10,24 @@ use std::{
     time::Instant,
 };
 
+// Keep the same project identity for the saved and unsaved scene paths.
+// Strip Windows verbatim drive/UNC prefixes before converting separators:
+// the Blood model resolver treats //?/ as a network share.
+fn project_source(path: PathBuf) -> PathBuf {
+    crate::engine::agents::strip_verbatim_prefix(path)
+}
+
+fn model_directory(parent: &Path, windows: bool) -> Result<String> {
+    let raw = parent.to_str().context("Project directory is not UTF-8")?;
+    let dir = if windows {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    let quoted = crate::editors::sexpr::quote(&dir).compact();
+    Ok(quoted[1..quoted.len() - 1].to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board3dSummary {
     pub source_path: Option<PathBuf>,
@@ -311,7 +329,7 @@ impl Scene {
             .source_path
             .as_deref()
             .unwrap_or(Path::new("board.kicad_pcb"));
-        let source = std::path::absolute(source)?;
+        let source = project_source(std::path::absolute(source)?);
         // Saved boards can reuse the companion's model-aware, content-addressed cache.
         let saved = board.source_path.is_some()
             && fs::read(&source).is_ok_and(|b| b == board.text.as_bytes());
@@ -321,13 +339,11 @@ impl Scene {
             dir.path().join("board.kicad_pcb")
         };
         // Never save the editor's working document to prepare an unsaved revision.
-        let parent = source
-            .parent()
-            .context("Missing project directory")?
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('"', "\\\"");
         if !saved {
+            let parent = model_directory(
+                source.parent().context("Missing project directory")?,
+                cfg!(windows),
+            )?;
             fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
         }
         let exporter = blood_exporter(Path::new(&bin))?;
@@ -639,6 +655,23 @@ pub fn capture_3d_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_paths_keep_local_and_network_roots() {
+        for (raw, expected) in [
+            (r"\\?\C:\測試 board\3d", "C:/測試 board/3d"),
+            (r"\\?\UNC\server\share\Ω", "//server/share/Ω"),
+            (r"C:\plain", "C:/plain"),
+        ] {
+            let dir = project_source(PathBuf::from(raw));
+            assert_eq!(model_directory(&dir, true).unwrap(), expected);
+        }
+        let unix = Path::new(r#"/board/"version"\local"#);
+        assert_eq!(
+            model_directory(unix, false).unwrap(),
+            r#"/board/\"version\"\\local"#
+        );
+    }
+
     #[test]
     fn packaged_interpreter_precedes_path_and_respects_override() {
         let root = tempfile::tempdir().unwrap();
