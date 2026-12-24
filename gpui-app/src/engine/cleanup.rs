@@ -108,7 +108,7 @@ impl Solid {
                 let corner = |x: f64, y: f64| [c[0] + x * k + y * s, c[1] - x * s + y * k];
                 Self::new(vec![corner(-u, -v), corner(u, -v), corner(u, v), corner(-u, v)], true, *round)
             }
-            Shape::Polygon(v, 0.) if v.len() > 2 => Self::new(v.clone(), true, 0.),
+            Shape::Polygon(v, 0.) if v.len() > 2 => Self::new(v.to_vec(), true, 0.),
             Shape::Polygon(v, w) if !v.is_empty() => Self::new(v.iter().chain(v.first()).copied().collect(), false, w * 0.5),
             _ => return None,
         })
@@ -635,7 +635,7 @@ impl Doc {
                 }
             };
             match (&item.shape, kind) {
-                (Shape::Polygon(v, 0.), Kind::Zone) if v.len() > 2 => nodes[at].pours.push((item.layer, Pour::new(v.clone()))),
+                (Shape::Polygon(v, 0.), Kind::Zone) if v.len() > 2 => nodes[at].pours.push((item.layer, Pour::new(v.to_vec()))),
                 (_, Kind::Zone) => {}
                 (shape, _) => nodes[at].solids.extend(Solid::of(shape).map(|s| (item.layer, s))),
             }

@@ -100,7 +100,7 @@ fn ground(n: &Sexpr) -> Option<Shape> {
         return Some(Shape::Polygon(pts.all("xy").filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect(), 0.));
     }
     let (a, b) = (n.xy("start")?, n.xy("end")?);
-    Some(Shape::Polygon(vec![a, [b[0], a[1]], b, [a[0], b[1]]], 0.))
+    Some(Shape::Polygon([a, [b[0], a[1]], b, [a[0], b[1]]].into(), 0.))
 }
 /// A board to be counted, detached from the document it came from.
 pub struct Counting {

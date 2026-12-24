@@ -791,7 +791,7 @@ impl Pen {
                     closed = Some(pts);
                 } else {
                     if let (Some(f), 3..) = (fill, pts.len()) {
-                        self.push(id, f, Shape::Polygon(pts.clone(), 0.));
+                        self.push(id, f, Shape::Polygon(pts.as_slice().into(), 0.));
                     }
                     for s in pts.windows(2) {
                         self.push(id, color, Shape::Line(s[0], s[1], w));
@@ -805,7 +805,7 @@ impl Pen {
                     closed = Some(line[..line.len() - 1].to_vec());
                 } else {
                     if let Some(f) = fill {
-                        self.push(id, f, Shape::Polygon(line.clone(), 0.));
+                        self.push(id, f, Shape::Polygon(line.as_slice().into(), 0.));
                     }
                     for s in line.windows(2) {
                         self.push(id, color, Shape::Line(s[0], s[1], w));
@@ -830,8 +830,9 @@ impl Pen {
             _ => {}
         }
         if let Some(pts) = closed {
+            let pts: std::sync::Arc<[XY]> = pts.into();
             if let Some(f) = fill {
-                self.push(id, f, Shape::Polygon(pts.clone(), 0.));
+                self.push(id, f, Shape::Polygon(std::sync::Arc::clone(&pts), 0.));
             }
             // A zero stroke means "fill" to the canvas, and "as thin as you draw" to KiCad.
             self.push(id, color, Shape::Polygon(pts, w.max(0.01)));

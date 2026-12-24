@@ -90,3 +90,13 @@ fn a_scene_goes_on_from_the_last() {
         assert!(carried * 2 > done || !path.starts_with(&folder));
     }
 }
+
+#[test]
+fn polygon_shares_vertices_on_clone() {
+    let poly = Shape::Polygon([[0., 0.], [1., 0.], [1., 1.]].into(), 0.);
+    let copy = poly.clone();
+    match (&poly, &copy) {
+        (Shape::Polygon(a, _), Shape::Polygon(b, _)) => assert!(std::sync::Arc::ptr_eq(a, b)),
+        _ => unreachable!(),
+    }
+}

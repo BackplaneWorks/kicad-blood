@@ -119,7 +119,7 @@ impl Drawing {
     fn edge(&mut self, a: XY, b: XY, width: f64, rect: bool) {
         if rect {
             self.add(Shape::Polygon(
-                vec![a, [b[0], a[1]], b, [a[0], b[1]]],
+                [a, [b[0], a[1]], b, [a[0], b[1]]].into(),
                 width.max(0.01),
             ));
         } else {
@@ -325,7 +325,7 @@ impl Layout {
                             })
                             .collect();
                         if points.len() >= 3 {
-                            d.add(Shape::Polygon(points, 0.));
+                            d.add(Shape::Polygon(points.into(), 0.));
                         }
                     }
                 } else if n.key() == "tbtext" {

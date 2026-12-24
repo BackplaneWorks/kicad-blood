@@ -39,7 +39,7 @@ fn ends_beside_the_middle_hold_on_too() {
 }
 
 fn lane(net: &str, points: &[XY], from: &[u64]) -> Run {
-    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![], curve: None }
+    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![], curve: None, holds: false }
 }
 
 #[test]
@@ -89,6 +89,14 @@ fn a_pair_turns_one_after_the_other() {
 }
 
 #[test]
+fn a_way_round_does_not_lead_away_from_the_cursor() {
+    let old = [[0., 0.], [10., 0.]];
+    let to = [5., 0.5];
+    assert!(nearer(&old, &[[0., 0.], [0.4, 0.4], [9.6, 0.4], [10., 0.]], to));
+    assert!(!nearer(&old, &[[0., 0.], [1., -1.], [9., -1.], [10., 0.]], to));
+}
+
+#[test]
 fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     // A quarter circle that comes from the left and ends upwards.
     let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -107,6 +115,12 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     let mut tiny = held.clone();
     (tiny.runs[0].points, tiny.runs[0].from) = (vec![[1., 1.], [1.1, 1.1]], vec![7]);
     assert_eq!(tiny.laid([2., 3.]), [[[2., 3.], [2.1, 3.1]]]);
+    // But not where another track that stays hangs on it.
+    let mut hangs = held.clone();
+    hangs.runs = vec![lane("A", &[[1.2, 1.], [1., 1.]], &[7])];
+    assert_eq!(hangs.laid([1., 3.]), [[[1.2, 3.], [1., 3.]]]);
+    hangs.runs[0].holds = true;
+    assert_eq!(hangs.laid([1., 3.])[0][0], [1.2, 1.]);
 }
 
 #[test]
@@ -148,6 +162,7 @@ fn runs_with_a_track_in_common_are_written_together() {
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
 fn drags_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let alone = std::env::var_os("KICAD_TEST_ALONE").is_some();
     let way = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
     let free = std::env::var_os("KICAD_TEST_FREE").is_some();
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
@@ -175,7 +190,7 @@ fn drags_on_a_real_board() {
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
         let d = [[0.3, 0.2], [-0.2, 0.3], [0.1, -0.4], [-0.5, -0.1]][i % 4];
         let began = std::time::Instant::now();
-        let held = match doc.hold_track(&[id], *at, free) {
+        let held = match doc.hold_track(&[id], *at, free, alone) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
@@ -192,7 +207,7 @@ fn drags_on_a_real_board() {
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free };
+        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone };
         if !lead.clear {
             say("without room");
             assert!(doc.apply(&edit).is_err());
@@ -290,13 +305,13 @@ fn drags_several_on_a_real_board() {
         let Ok(ids) = set.iter().map(|u| doc.find(u)).collect::<Result<Vec<u64>, _>>() else { *count.entry("gone".into()).or_default() += 1; continue };
         let far = [0.2, -0.3, 0.5, -0.1][i % 4];
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
-        let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
+        let Some(held) = doc.hold_track(&ids, *at, false, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
         // The first look reads the board again; the mouse then moves on.
         doc.drag_lead(&held, to, push).unwrap();
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false };
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false };
         *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
