@@ -18,6 +18,8 @@ struct FontFile {
     down: i64
     /// The shape that is asked for, of a variable font.
     vary: Vec<Vary>
+    /// Its PostScript letters, when it has those.
+    cff: Vec<CffFont>
 }
 
 /// A font at one size, and the interpreter for its programs.
@@ -42,6 +44,8 @@ pub struct Outline {
     pub y: Vec<i64>
     pub on: Vec<bool>
     pub ends: Vec<u64>
+    /// Whether curves have two control points each.
+    pub cubic: bool
 }
 
 priv const NO_FONT: str = "outline font"
@@ -65,10 +69,10 @@ fn FontFile.table(f: FontFile, name: str) -> (u64, u64) { (try f.tables.get(tag_
 
 // `number` is that of a font in a file that holds several, and above 16 bits that of a shape.
 fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
-    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0, vary: [] }
+    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0, vary: [], cff: [] }
     let face = number & 0xFFFF
     let start = if f.u32(0) == 0x74746366 && face < f.u32(8) { f.u32(12 + 4 * face) } else if face == 0 { 0 } else { fail Unsupported { what: NO_FONT } }
-    if f.u32(start) != 0x00010000 && f.u32(start) != 0x74727565 { fail Unsupported { what: NO_FONT } }
+    if f.u32(start) != 0x00010000 && f.u32(start) != 0x74727565 && f.u32(start) != 0x4F54544F { fail Unsupported { what: NO_FONT } }
     for i in 0..f.u16(start + 4) {
         let r = start + 12 + 16 * i
         let (at, size) = (f.u32(r + 8), f.u32(r + 12))
@@ -77,12 +81,16 @@ fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
     let (head, _) = f.table("head")
     let (maxp, _) = f.table("maxp")
     let (hhea, _) = f.table("hhea")
-    if head == 0 || maxp == 0 || hhea == 0 || f.table("glyf").0 == 0 || f.table("loca").0 == 0 { fail Unsupported { what: NO_FONT } }
+    if head == 0 || maxp == 0 || hhea == 0 { fail Unsupported { what: NO_FONT } }
     f.flags = f.u16(head + 16)
     f.upem = f.u16(head + 18).to_i64()
     f.wide_places = f.u16(head + 50) != 0
     f.glyphs = f.u16(maxp + 4)
     f.advances = f.u16(hhea + 34)
+    if f.table("glyf").0 == 0 || f.table("loca").0 == 0 {
+        let .Some(c) = f.read_cff() else { fail Unsupported { what: NO_FONT } }
+        f.cff.push(c)
+    }
     let (os2, _) = f.table("OS/2")
     f.up = if os2 != 0 { f.i16(os2 + 68) } else { f.i16(hhea + 4) }
     f.down = if os2 != 0 { f.i16(os2 + 70) } else { f.i16(hhea + 6) }
@@ -187,7 +195,7 @@ pub fn size_font(move d: Vec<u8>, points: i64, face: u64 = 0) -> SizedFont fails
 @derive(Copy)
 struct Phantoms { left: i64, right: i64, mid: i64, top: i64, low: i64 }
 
-fn Outline.new() -> Outline { Outline { x: [], y: [], on: [], ends: [] } }
+fn Outline.new() -> Outline { Outline { x: [], y: [], on: [], ends: [], cubic: false } }
 
 /// How far lines reach above and below their base, in the font's units.
 fn SizedFont.units_up_down(s: SizedFont) -> (i64, i64) {
@@ -221,8 +229,8 @@ pub fn SizedFont.count(s: SizedFont) -> u64 { s.f.glyphs }
 /// The outline of a letter.
 pub fn SizedFont.outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupported } {
     if (try s.known.get(g)).ok() is .Some(o) { return o.clone() }
-    if !s.programs {
-        let o = s.auto_outline(g)?
+    if !s.programs || !s.f.cff.is_empty() {
+        let o = if s.f.cff.is_empty() { s.auto_outline(g)? } else { s.cff_outline(g)? }
         let _ = s.known.insert(g, o.clone())
         return o
     }
