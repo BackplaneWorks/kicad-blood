@@ -1,6 +1,8 @@
 // Doing `if let` gives you nice scoping with passes/encoders
 #![allow(irrefutable_let_patterns)]
 
+#[cfg(target_os = "linux")]
+use super::kept_vertices::KeptVertices;
 use super::{BladeAtlas, BladeContext};
 use crate::{
     Background, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, Path, Point, PolychromeSprite,
@@ -117,20 +119,19 @@ struct PathSprite {
 #[derive(Clone, Debug)]
 #[repr(C)]
 struct PathRasterizationVertex {
-    xy_position: Point<ScaledPixels>,
+    xy_position: Point<f32>,
     st_position: Point<f32>,
-    path_id: u32,
-    pad: u32, // (a vec2<f32> aligns the shader's struct to 8 bytes)
 }
 
-/// Backplane (PATCH.md): what every vertex of a path shares, held once a path (`PathRasterizationVertex::path_id`).
-/// In every vertex it made a vertex 104 bytes (24 now), of which 88 were the same for the whole path: a board plot of half a
-/// million vertices was 60 MB written and sent to the GPU every frame.
+/// Backplane (PATCH.md): what every vertex of a path shares, held once a path and named by the draw's instance.
+/// The vertex shader places a vertex at `(position + offset) * scale`.
 #[derive(Clone, Debug)]
 #[repr(C)]
 struct PathRasterizationPath {
     color: Background,
     bounds: Bounds<ScaledPixels>,
+    offset: [f32; 2],
+    scale: [f32; 2],
 }
 
 struct BladePipelines {
@@ -397,6 +398,8 @@ pub struct BladeRenderer {
     /// Backplane (PATCH.md): the paths' vertices as the shader takes them, kept between frames.
     path_vertices: Vec<PathRasterizationVertex>,
     path_data: Vec<PathRasterizationPath>,
+    #[cfg(target_os = "linux")]
+    kept_vertices: KeptVertices,
     atlas: Arc<BladeAtlas>,
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
@@ -496,6 +499,8 @@ impl BladeRenderer {
             instance_belt,
             path_vertices: Vec::new(),
             path_data: Vec::new(),
+            #[cfg(target_os = "linux")]
+            kept_vertices: KeptVertices::default(),
             atlas,
             atlas_sampler,
             #[cfg(target_os = "macos")]
@@ -642,6 +647,7 @@ impl BladeRenderer {
     fn draw_paths_to_intermediate(
         &mut self,
         paths: &[Path<ScaledPixels>],
+        first: usize,
         width: f32,
         height: f32,
     ) {
@@ -678,42 +684,84 @@ impl BladeRenderer {
             };
             let mut encoder = pass.with(&self.pipelines.path_rasterization);
 
-            // Backplane (PATCH.md): one buffer kept between frames and sized once a batch. A new Vec grown path by
-            // path was copied again each time it doubled and came back as untouched pages every frame: on a board
-            // of a million vertices (104 bytes each here) that was most of a frame.
-            let count: usize = paths.iter().map(|path| path.vertices.len()).sum();
+            // Backplane (PATCH.md): vertices that the last frame drew too are on the GPU already (`KeptVertices`) and
+            // only their path's place is sent. The others go into one buffer that is kept between frames and sized
+            // once a batch. Each path is drawn by itself, in order, its index the instance.
+            #[cfg(target_os = "linux")]
+            let kept = |i: usize| self.kept_vertices.place(first + i);
+            #[cfg(not(target_os = "linux"))]
+            let kept = |_: usize| {
+                let _ = first;
+                None::<(usize, u32)>
+            };
+            let count: usize = paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kept(*i).is_none())
+                .map(|(_, path)| path.vertices.len())
+                .sum();
             let vertices = &mut self.path_vertices;
             vertices.clear();
             vertices.reserve(count);
             let data = &mut self.path_data;
             data.clear();
-            for (path_id, path) in paths.iter().enumerate() {
+            data.reserve(paths.len());
+            for (i, path) in paths.iter().enumerate() {
+                #[cfg(target_os = "linux")]
+                let (offset, scale) = ([path.projection.0.x.0, path.projection.0.y.0], path.projection.1);
+                #[cfg(not(target_os = "linux"))]
+                let (offset, scale) = ([0.; 2], 1.);
                 data.push(PathRasterizationPath {
                     color: path.color,
                     bounds: path.clipped_bounds(),
+                    offset,
+                    scale: [scale; 2],
                 });
-                let path_id = path_id as u32;
-                vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
-                    #[cfg(target_os = "linux")]
-                    xy_position: (v.xy_position + path.projection.0).scale(path.projection.1),
-                    #[cfg(not(target_os = "linux"))]
-                    xy_position: v.xy_position,
-                    st_position: v.st_position,
-                    path_id,
-                    pad: 0,
-                }));
+                if kept(i).is_none() {
+                    vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
+                        xy_position: v.xy_position.map(|p| p.0),
+                        st_position: v.st_position,
+                    }));
+                }
             }
-            let vertex_buf = unsafe { self.instance_belt.alloc_typed(vertices, &self.gpu) };
-            let data_buf = unsafe { self.instance_belt.alloc_typed(data, &self.gpu) };
-            encoder.bind(
-                0,
-                &ShaderPathRasterizationData {
-                    globals,
-                    b_path_vertices: vertex_buf,
-                    b_path_data: data_buf,
-                },
-            );
-            encoder.draw(0, vertices.len() as u32, 0, 1);
+            let fresh = (!vertices.is_empty())
+                .then(|| unsafe { self.instance_belt.alloc_typed(vertices, &self.gpu) });
+            let b_path_data = unsafe { self.instance_belt.alloc_typed(data, &self.gpu) };
+            // (the page bound now; the fresh vertices are no page)
+            let mut bound: Option<Option<usize>> = None;
+            let mut next = 0;
+            for (i, path) in paths.iter().enumerate() {
+                let count = path.vertices.len() as u32;
+                if count == 0 {
+                    continue;
+                }
+                let (page, start) = match kept(i) {
+                    Some((page, start)) => (Some(page), start),
+                    None => {
+                        next += count;
+                        (None, next - count)
+                    }
+                };
+                if bound != Some(page) {
+                    #[cfg(target_os = "linux")]
+                    let buffer = page.map_or(fresh, |page| self.kept_vertices.page(page));
+                    #[cfg(not(target_os = "linux"))]
+                    let buffer = fresh;
+                    let Some(b_path_vertices) = buffer else {
+                        continue;
+                    };
+                    encoder.bind(
+                        0,
+                        &ShaderPathRasterizationData {
+                            globals,
+                            b_path_vertices,
+                            b_path_data,
+                        },
+                    );
+                    bound = Some(page);
+                }
+                encoder.draw(start, count, i as u32, 1);
+            }
             // (a buffer far larger than this batch needed is of a plot no longer on show: it goes back)
             if vertices.capacity() > 4 * count.max(1 << 16) {
                 vertices.clear();
@@ -727,6 +775,8 @@ impl BladeRenderer {
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
+        #[cfg(target_os = "linux")]
+        self.kept_vertices.destroy(&self.gpu);
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
@@ -744,6 +794,9 @@ impl BladeRenderer {
     pub fn draw(&mut self, scene: &Scene) {
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
+        #[cfg(target_os = "linux")]
+        self.kept_vertices
+            .prepare(&self.gpu, &mut self.command_encoder, &scene.paths);
 
         let frame = {
             profiling::scope!("acquire frame");
@@ -776,6 +829,7 @@ impl BladeRenderer {
         );
 
         profiling::scope!("render pass");
+        let mut first = 0; // of a batch's paths, in `scene.paths`
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Quads(quads) => {
@@ -810,9 +864,11 @@ impl BladeRenderer {
                     drop(pass);
                     self.draw_paths_to_intermediate(
                         paths,
+                        first,
                         self.surface_config.size.width as f32,
                         self.surface_config.size.height as f32,
                     );
+                    first += paths.len();
                     pass = self.command_encoder.render(
                         "main",
                         gpu::RenderTargetSet {
