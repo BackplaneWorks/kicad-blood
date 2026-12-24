@@ -570,26 +570,50 @@ priv fn violation_less(s: pcbnew.drc.State, b: pcbnew.board.Board, a: pcbnew.drc
     message_of(s, a) < message_of(s, c)
 }
 
+/// Violation codes emitted by KiCad's deferred/parallel providers, where `flushPendingViolations`
+/// keeps the lowest `error_limit` entries under `pendingViolationLess`. Serial providers call
+/// `IsErrorLimitExceeded` on the main thread and therefore keep their first `error_limit` findings
+/// in provider/board order (`drc_engine.cpp:2465,2538`).
+priv fn uses_pending_order(kind: str) -> bool {
+    kind == "clearance"
+        || kind == "shorting_items"
+        || kind == "hole_clearance"
+        || kind == "copper_edge_clearance"
+        || kind == "silk_over_copper"
+        || kind == "silk_overlap"
+        || kind == "silk_edge_clearance"
+        || kind == "unconnected_items"
+        || kind == "disallow"
+        || kind == "connection_width"
+}
+
 /// Selects at most `error_limit(kind)` findings per violation code before severity/exclusion
-/// filtering, keeping the lowest entries under `violation_less` via an in-place bounded max-heap.
+/// filtering. Serial provider codes keep their first `error_limit` findings in board/provider
+/// order; parallel/deferred provider codes keep the lowest entries under `violation_less`.
 priv fn cap_findings(s: pcbnew.drc.State, b: pcbnew.board.Board, found: [pcbnew.drc.Violation]) -> Vec<bool> {
     let n = found.len()
     let keep: Vec<bool> = Vec.with_capacity(n)
     let counts: Map<str, u64> = Map.new()
-    let any_over = false
+    let any_pending_over = false
     for i in 0..n {
-        keep.push(true)
         let kind = found[i].kind
+        let lim = error_limit(kind)
         let c = (counts.lookup(kind) ?? 0) + 1
         counts.insert(kind.clone(), c)
-        if c > error_limit(kind) { any_over = true }
+        if uses_pending_order(kind) {
+            keep.push(true)
+            if c > lim { any_pending_over = true }
+        } else {
+            keep.push(c <= lim)
+        }
     }
-    if !any_over { return keep }
+    if !any_pending_over { return keep }
 
     let heap_of: Map<str, u64> = Map.new()
     let heaps: Vec<Vec<u64>> = []
     for i in 0..n {
         let kind = found[i].kind
+        if !uses_pending_order(kind) { continue }
         let lim = error_limit(kind)
         if (counts.lookup(kind) ?? 0) <= lim { continue }
         keep[i] = false
@@ -661,20 +685,29 @@ test "pcb drc per-code limits match KiCad and keep lowest coordinates" {
             let x = (519 - k).to_i64() * 1000
             found.push(pcbnew.drc.Violation { kind: "clearance", severity: "error", at: pcbnew.geom.P { x, y: 0 }, layer: 0, items: [] })
         }
+        // Plus 220 drill_out_of_range (serial provider) in reverse X order; cap must keep the first 199 in board order (x = 219..21).
+        for k in 0..220 {
+            let x = (219 - k).to_i64() * 1000
+            found.push(pcbnew.drc.Violation { kind: "drill_out_of_range", severity: "error", at: pcbnew.geom.P { x, y: 0 }, layer: 0, items: [] })
+        }
         let kept = cap_findings(s, b, found)
         let silk_kept: u64 = 0
         let clr_kept: u64 = 0
+        let drill_kept: u64 = 0
         for i in 0..found.len() {
             if !kept[i] { continue }
             if found[i].kind == "silk_over_copper" {
                 assert found[i].at.x < 199000
                 silk_kept += 1
-            } else {
+            } else if found[i].kind == "clearance" {
                 assert found[i].at.x < 499000
                 clr_kept += 1
+            } else {
+                assert found[i].at.x >= 21000
+                drill_kept += 1
             }
         }
-        assert silk_kept == 199 && clr_kept == 499
+        assert silk_kept == 199 && clr_kept == 499 && drill_kept == 199
     }
 }
 
