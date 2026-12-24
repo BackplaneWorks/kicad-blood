@@ -67,8 +67,11 @@ pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(Path
     use crate::editors::sexpr::parse;
     let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
     let tree = parse(&text).map_err(|e| e.to_string())?;
-    let file = file.canonicalize().unwrap_or(file);
-    let root = super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone());
+    let file = super::agents::canonical_path(&file)
+        .unwrap_or_else(|_| super::agents::strip_verbatim_prefix(file));
+    let root = super::agents::strip_verbatim_prefix(
+        super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone()),
+    );
     let input = serde_json::json!({"path":file, "root":root});
     let netlist = doc.zone_read("SchExportNetlist", &input)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))

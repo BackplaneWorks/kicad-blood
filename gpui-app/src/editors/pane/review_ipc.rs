@@ -221,8 +221,9 @@ impl KicadBloodPane {
         let path = sheet.doc.path().to_owned();
         cx.background_executor()
             .spawn(async move {
-                let params =
-                    json!({"doc_id":path.canonicalize().unwrap_or(path),"if_revision":revision});
+                let doc_id = agents::canonical_path(&path)
+                    .unwrap_or_else(|_| agents::strip_verbatim_prefix(path));
+                let params = json!({"doc_id": doc_id, "if_revision": revision});
                 if let Err(e) = agents::review_state(review::CLEAR, "editor", params) {
                     log::warn!("Cannot clear review in engine: {e}");
                 }
@@ -290,7 +291,9 @@ impl KicadBloodPane {
             return request.reply_err(e);
         }
         let path = sheet.doc.path().to_owned();
-        params["doc_id"] = json!(path.canonicalize().unwrap_or_else(|_| path.clone()));
+        let doc_id = agents::canonical_path(&path)
+            .unwrap_or_else(|_| agents::strip_verbatim_prefix(path.clone()));
+        params["doc_id"] = json!(doc_id);
         let actor = request.actor.clone().unwrap_or_else(|| "agent".into());
         let task = cx
             .background_executor()
