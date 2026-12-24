@@ -1,0 +1,1019 @@
+/// `sch export bom`: the parts of a schematic as KiCad's symbol fields table has them, with its columns, groups,
+/// sorting, filters and presets.
+namespace kicad_cli.bom_table
+
+/// What the table cannot work out as KiCad does.
+pub struct Unsupported { pub what: str }
+
+pub struct Column {
+    pub name: str
+    pub label: str
+    pub show: bool = false
+    pub group: bool = false
+}
+
+/// The parts, the columns and the order of a table.
+pub struct Preset {
+    pub name: str = ""
+    pub fields: Vec<Column> = []
+    pub sort_field: str = "Reference"
+    pub ascending: bool = true
+    pub filter: str = ""
+    /// `reference`, `visible` or `all`.
+    pub scope: str = "reference"
+    pub group: bool = true
+    pub exclude_dnp: bool = false
+    pub include_excluded: bool = false
+}
+
+/// How the table is written down.
+pub struct Style {
+    pub name: str = ""
+    pub field: str = ","
+    pub quote: str = "\""
+    pub reference: str = ","
+    pub range: str = "-"
+    pub keep_tabs: bool = false
+    pub keep_breaks: bool = false
+    pub mark: bool = false
+}
+
+const QUANTITY: str = r"${QUANTITY}"
+const ITEM_NUMBER: str = r"${ITEM_NUMBER}"
+const MANDATORY: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+const ATTRIBUTES: [str; 5] = [r"${DNP}", r"${EXCLUDE_FROM_BOM}", r"${EXCLUDE_FROM_BOARD}", r"${EXCLUDE_FROM_SIM}", r"${EXCLUDE_FROM_POS_FILES}"]
+const ATTRIBUTE_TEXTS: [str; 5] = ["DNP", "Excluded from BOM", "Excluded from board", "Excluded from simulation", "Excluded from position files"]
+const MIXED: str = "-- mixed values --"
+
+/// One unit of a part on one sheet instance.
+struct Item {
+    symbol: u64
+    /// The reference without its number, and the number as written, or `?`.
+    prefix: str
+    number: str
+    suffix: str
+    /// With the unit letter.
+    full: str
+    attributes: [bool; 5]
+}
+
+pub struct Table {
+    model: eeschema.erc.Model
+    settings: eeschema.erc.Settings
+    project: str
+    root: str
+    items: Vec<Item>
+    columns: Vec<Column> = []
+    /// Fields that a symbol keeps to itself, as `symbol uuid/name`.
+    secret: Set<str>
+    templates: Vec<str> = []
+}
+
+struct Row { items: Vec<u64>, number: u64 = 0 }
+
+fn attribute(name: str) -> Option<u64> {
+    for i in 0..5 { if ATTRIBUTES[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Whether a name is a variable such as `${QUANTITY}`.
+fn generated(name: str) -> bool {
+    if !name.ends_with("}") { return false }
+    if name.starts_with("@{") { return true }
+    if !name.starts_with(r"${") { return false }
+    for c in name[2..name.len() - 1].chars() {
+        let u: u32 = c
+        if !(u >= '0' && u <= '9' || u >= 'A' && u <= 'Z' || u >= 'a' && u <= 'z' || u == '_' || u == '.' || u > 127) { return false }
+    }
+    true
+}
+
+fn holds_variable(t: str) -> bool { t.contains(r"${") || t.contains("@{") }
+
+/// The variable's own name: `DNP` for `${DNP}`.
+fn display_name(name: str) -> str {
+    if generated(name) && name.starts_with(r"${") { name[2..name.len() - 1].clone() } else { name.clone() }
+}
+
+fn same_field(a: str, b: str) -> bool {
+    if a == b { return true }
+    if a.lower() != b.lower() { return false }
+    for m in MANDATORY { if m.lower() == a.lower() { return true } }
+    false
+}
+
+/// Splits as wxStringTokenizer does: empty words count, but not after the last comma.
+fn words(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.is_empty() { return out }
+    for w in t.split(",") { out.push(w.clone()) }
+    if out.len() > 1 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A reference's letters and number, as KiCad splits them.
+fn split_reference(r: str) -> (str, str) {
+    if r.is_empty() { return ("", "?") }
+    let last = r.byte(r.len() - 1)
+    if last == '?' { return (r[0..r.len() - 1].clone(), "?") }
+    if !digit(last) { return (r.clone(), "?") }
+    let k = r.len()
+    while k > 0 && (digit(r.byte(k - 1)) || r.byte(k - 1) <= ' ') { k -= 1 }
+    if k == 0 || !digit(r.byte(k)) { return (if k == 0 { r.clone() } else { r[0..k].clone() }, "?") }
+    (r[0..k].clone(), r[k..r.len()].clone())
+}
+
+/// KiCad's StrNumCmp without regard to case.
+fn natural(a: str, b: str) -> Ordering { eeschema.erc.natural_cmp(a.upper(), b.upper()) }
+
+fn Table.item_cmp(t: Table, a: u64, b: u64) -> Ordering {
+    let x = t.items[a]
+    let y = t.items[b]
+    natural("${x.prefix}${x.number}", "${y.prefix}${y.number}").then(std.text.cmp(x.suffix, y.suffix))
+}
+
+fn Item.package(i: Item) -> str { "${i.prefix}\u{1}${i.number}\u{1}${i.suffix}" }
+
+fn Item.unnumbered(i: Item) -> bool { i.number == "?" }
+
+/// Reads a schematic with all its sheets.
+pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschema.erc.LibraryHome>) -> Table needs { std.sys.Fs } fails { Unsupported } {
+    let stem = path[0..path.len() - 10].clone()
+    let base = if (try stem.rfind("/")).ok() is .Some(k) { stem[k + 1..stem.len()].clone() } else { stem.clone() }
+    let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
+    for d in defined { settings.text_vars.insert(d.0.clone(), d.1.clone()) }
+    let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "this schematic" } }
+    let tops = settings.top_level_sheets.len()
+    if tops == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" { settings.top_level_sheets[0].uuid = "" }
+    let root = base.clone()
+    if tops == 1 && (settings.top_level_sheets[0].filename.is_empty() || settings.top_level_sheets[0].filename == "$base.kicad_sch") { root = if settings.top_level_sheets[0].name.is_empty() { "Root" } else { settings.top_level_sheets[0].name.clone() } }
+    if kicad_cli.netlist.bare_project(project) { root = "Root" }
+    let secret: Set<str> = Set.new()
+    let unplaced: Set<str> = Set.new()
+    for s in screens { read_marks(std.sys.Fs.read_text(s.file) ?? "", mut secret, mut unplaced) }
+    let model = eeschema.erc.Model.build(move screens, settings, base)
+    kicad_cli.netlist.migrate_symbols(mut model, home, path)
+    for k in 0..model.symbols.len() { settle_fields(mut model.symbols[k].fields) }
+    let items: Vec<Item> = []
+    for k in 0..model.symbols.len() {
+        let y = model.symbols[k]
+        if y.power || y.reference.starts_with("#") || !y.embedded { continue }
+        let (prefix, number) = split_reference(y.reference)
+        let suffix = model.sheets[y.sheet].ref_suffix.clone()
+        if !suffix.is_empty() && y.units.len() > 1 { fail Unsupported { what: "parts of several units on sheets with a reference suffix" } }
+        if number == "?" { suffix = "" }
+        items.push(Item {
+            symbol: k, prefix, number, full: "${y.with_unit}$suffix", suffix,
+            attributes: [y.dnp, !y.in_bom, !y.on_board, y.no_sim, unplaced.contains(y.id)],
+        })
+    }
+    let t = Table { model: move model, settings: move settings, project: base, root, items: move items, secret }
+    t.add_columns(project)
+    move t
+}
+
+/// Names a part's fields as KiCad does while it loads them: the five that every part has by their own names, and a
+/// second one of a name with a number after it.
+fn settle_fields(mut fields: Vec<eeschema.erc.Field>) {
+    let taken: Set<str> = Set.new()
+    for k in 0..fields.len() {
+        let name = fields[k].name.clone()
+        for m in MANDATORY { if m.lower() == name.lower() && !taken.contains(m) { name = m.clone() } }
+        if taken.contains(name) || clashes(name, taken) {
+            for n in 1..10 {
+                if !taken.contains("${name}_$n") { name = "${name}_$n"; break }
+            }
+        }
+        let _ = taken.insert(name.clone())
+        if name == "Description" { fields[k].text = fields[k].text.trim().clone() }
+        fields[k].name = name
+    }
+}
+
+/// Whether a name is another spelling of one that every part has, and that one is there already.
+fn clashes(name: str, taken: Set<str>) -> bool {
+    for m in MANDATORY { if m.lower() == name.lower() && m != name && taken.contains(m) { return true } }
+    false
+}
+
+/// Private fields and parts left out of position files, which the drawing's model does not keep.
+fn read_marks(text: str, mut secret: Set<str>, mut unplaced: Set<str>) {
+    let hidden = text.contains("(property private")
+    if !hidden && !text.contains("(in_pos_files no)") { return }
+    let nodes = kicad_cli.model.parse_sexpr(text)
+    if nodes.is_empty() || !nodes[0].list { return }
+    let i: u64 = nodes[1].after
+    while i < nodes[0].after {
+        if nodes[i].list && kicad_cli.model.list_head(text, nodes, i) == "symbol" {
+            let id = ""
+            if kicad_cli.model.find_child(text, nodes, i, "uuid") is .Some(u) { id = kicad_cli.model.nth_arg(text, nodes, u, 0) }
+            if kicad_cli.model.find_child(text, nodes, i, "in_pos_files") is .Some(p) {
+                if kicad_cli.model.nth_arg(text, nodes, p, 0) == "no" { let _ = unplaced.insert(id.clone()) }
+            }
+            let k = i + 1
+            while k < nodes[i].after {
+                if nodes[k].list && kicad_cli.model.list_head(text, nodes, k) == "property" && kicad_cli.model.nth_arg(text, nodes, k, 0) == "private" {
+                    let _ = secret.insert("$id/${kicad_cli.model.nth_arg(text, nodes, k, 1)}")
+                }
+                k = nodes[k].after
+            }
+        }
+        i = nodes[i].after
+    }
+}
+
+fn Table.find(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.columns.len() { if same_field(t.columns[i].name, name) { return .Some(i) } }
+    .None
+}
+
+fn Table.add(mut t: Table, name: str, label: str) {
+    if t.find(name).is_none() { t.columns.push(Column { name: name.clone(), label: label.clone() }) }
+}
+
+/// Every column there is before a preset picks from them.
+fn Table.add_columns(mut t: Table, project: str) {
+    for m in MANDATORY { t.add(m, m) }
+    for v in [QUANTITY, ITEM_NUMBER, ATTRIBUTES[0], ATTRIBUTES[1], ATTRIBUTES[2], ATTRIBUTES[3]] { t.add(v, display_name(v)) }
+    let own: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for i in t.items {
+        let y = t.model.symbols[i.symbol]
+        for f in y.fields {
+            if MANDATORY.to_vec().contains(f.name) || t.secret.contains("${y.id}/${f.name}") { continue }
+            if own.insert(f.name.clone()) { names.push(f.name.clone()) }
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for n in names { t.add(n, display_name(n)) }
+    let root = std.json.Value.parse(project) catch { _ => return }
+    let list = at(root, ["schematic", "drawing", "field_names"])
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(e) {
+            let n = text_of(e, "name")
+            if n.is_empty() || e.get_view("url").is_none() || e.get_view("visible").is_none() { continue }
+            t.templates.push(n.clone())
+            if !own.contains(n) { t.add(n, display_name(n)) }
+        }
+    }
+}
+
+fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let here = v.clone()
+    for p in path { here = here.get(p) ?? std.json.Value.Null }
+    if here.is_array() { here } else { std.json.Value.parse("[]") ?? std.json.Value.Null }
+}
+
+fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { (x.as_str() ?? "").clone() } else { "" } }
+
+fn flag_of(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+// Values.
+
+fn Table.sheet_field(t: Table, sheet: u64, token: str) -> Option<str> {
+    let up = t.model.sheets[sheet].parent
+    if up == eeschema.erc.NONE { return .None }
+    for s in t.model.sheet_symbols {
+        if s.sheet != up || s.id != t.model.sheets[sheet].id { continue }
+        // Old files call it something else.
+        if token == "SHEETNAME" && !s.name.is_empty() { return .Some(s.name.clone()) }
+        for f in s.fields {
+            let name = if f.name == "Sheetname" || f.name == "Sheetfile" { f.name.upper() } else { f.name.clone() }
+            if name == token { return .Some(f.text.clone()) }
+        }
+    }
+    .None
+}
+
+/// What `${token}` stands for on a part; nothing when it stays as written.
+fn Table.variable(t: Table, i: Item, token: str, depth: u64) -> Option<str> fails { Unsupported } {
+    let y = t.model.symbols[i.symbol]
+    if depth > 20 || token.contains(":") || token.contains("(") || token == "OP" || token.starts_with("OP.") || token.starts_with("CURRENT_") || token.starts_with("VCS") {
+        fail Unsupported { what: "the variable $token" }
+    }
+    for f in y.fields {
+        if f.text.replace(" ", "").upper() == "$${${f.name.upper()}}" { return .Some(token.clone()) }
+        if f.name.upper() == token.upper() {
+            if f.name == "Reference" { return .Some(i.full.clone()) }
+            return .Some(t.expand(i, eeschema.erc.unescape(f.text), depth + 1)?)
+        }
+    }
+    if ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME", "SYMBOL_IS_POWER", "SYMBOL_IS_LOCAL_POWER"].to_vec().contains(token) { return .Some("") }
+    for n in t.templates { if token == n || token == n.upper() { return .Some("") } }
+    let colon = y.lib_id.find(":") ?? y.lib_id.len()
+    let print = t.expand(i, eeschema.erc.unescape(t.raw(i, "Footprint") ?? ""), depth + 1)?
+    let half = print.find(":") ?? print.len()
+    match token {
+        "FOOTPRINT_LIBRARY" => return .Some(print[0..half].clone()),
+        "FOOTPRINT_NAME" => return .Some(if half < print.len() { print.split(":")[1].clone() } else { "" }),
+        "UNIT" => return .Some(if y.units.len() > 1 { y.with_unit[y.reference.len()..y.with_unit.len()].clone() } else { t.settings.unit_text(y.unit) }),
+        "SHORT_REFERENCE" => return .Some("${y.reference}${i.suffix}"),
+        "SYMBOL_LIBRARY" => return .Some(if colon < y.lib_id.len() { y.lib_id[0..colon].clone() } else { "" }),
+        "SYMBOL_NAME" => return .Some(if colon < y.lib_id.len() { y.lib_id[colon + 1..y.lib_id.len()].clone() } else { y.lib_id.clone() }),
+        "SYMBOL_DESCRIPTION" | "SYMBOL_KEYWORDS" => fail Unsupported { what: "the variable $token" },
+        _ => {}
+    }
+    for k in 0..4 { if ATTRIBUTES[k] == "$${$token}" { return .Some(if i.attributes[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" }) } }
+    // The sheet the part is on, then the ones above it.
+    let here = y.sheet
+    let blocks = t.model.sheets.len()
+    while here != eeschema.erc.NONE {
+        if t.sheet_field(here, token) is .Some(v) { return .Some(t.expand(i, eeschema.erc.unescape(v), depth + 1)?) }
+        let s = t.model.sheets[here]
+        let b = s.title_block
+        let said = match token {
+            "TITLE" => b.title.clone(),
+            "ISSUE_DATE" => b.date.clone(),
+            "REVISION" => b.rev.clone(),
+            "COMPANY" => b.company.clone(),
+            "#" => s.page.clone(),
+            "##" => "$blocks",
+            "SHEETPATH" => s.human_path.clone(),
+            _ => "\u{1}",
+        }
+        if token.len() == 8 && token.starts_with("COMMENT") && digit(token.byte(7)) && token.byte(7) != '0' {
+            said = ""
+            for c in b.comments { if "COMMENT${c.0}" == token { said = c.1.clone() } }
+        }
+        if said != "\u{1}" { return .Some(t.expand(i, said, depth + 1)?) }
+        here = s.parent
+    }
+    let file = t.model.sheets[0].file.clone()
+    match token {
+        "SHEETNAME" => return .Some(t.root.clone()),
+        "PROJECTNAME" => return .Some(t.project.clone()),
+        "FILENAME" => return .Some(if (try file.rfind("/")).ok() is .Some(k) { file[k + 1..file.len()].clone() } else { file }),
+        "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" => return .Some(""),
+        "FILEPATH" => fail Unsupported { what: "the variable $token" },
+        _ => {}
+    }
+    if t.settings.text_vars.lookup(token) is .Some(v) { return .Some(t.expand(i, v, depth + 1)?) }
+    .None
+}
+
+/// Fills in the variables of a text.
+fn Table.expand(t: Table, i: Item, text: str, depth: u64) -> str fails { Unsupported } {
+    if !holds_variable(text) { return text.clone() }
+    if text.contains("@{") || text.contains("\\$") { fail Unsupported { what: "a sum or an escaped variable in a field" } }
+    let out = ""
+    let from: u64 = 0
+    while (try std.text.find_from(text, r"${", from)).ok() is .Some(k) {
+        out.push(text[from..k])
+        let end = k + 2
+        let nest: u64 = 1
+        while end < text.len() {
+            if text.byte(end) == '{' { nest += 1 }
+            if text.byte(end) == '}' { nest -= 1 }
+            if nest == 0 { break }
+            end += 1
+        }
+        if nest != 0 { fail Unsupported { what: "a variable without an end" } }
+        let token = t.expand(i, text[k + 2..end].clone(), depth + 1)?
+        if t.variable(i, token, depth)? is .Some(v) { out.push(v) } else { out.push("$${$token}") }
+        from = end + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// A part's field as it is in the file.
+fn Table.raw(t: Table, i: Item, name: str) -> Option<str> {
+    let y = t.model.symbols[i.symbol]
+    for f in y.fields {
+        if f.name != name { continue }
+        if t.secret.contains("${y.id}/$name") { return .None }
+        return .Some(f.text.clone())
+    }
+    .None
+}
+
+/// What a part shows in a column.
+fn Table.shown(t: Table, i: Item, name: str) -> str fails { Unsupported } {
+    if attribute(name) is .Some(k) { return if i.attributes[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
+    let text = t.raw(i, name) ?? ""
+    if generated(name) { text = name.clone() }
+    t.expand(i, text, 0)?
+}
+
+fn unique(t: Table, items: [u64]) -> Vec<u64> {
+    let list = items.to_vec()
+    list.sort_by { a, b => t.item_cmp(a, b) }
+    let out: Vec<u64> = []
+    for i in list {
+        if !out.is_empty() && !t.items[i].unnumbered() && t.items[i].package() == t.items[out[out.len() - 1]].package() { continue }
+        out.push(i)
+    }
+    out
+}
+
+fn prefix_of(r: str) -> str {
+    let k = r.len()
+    while k > 0 && (digit(r.byte(k - 1)) || r.byte(k - 1) == '?') { k -= 1 }
+    r[0..k].clone()
+}
+
+/// References as in `C1-C7,C9`.
+fn Table.references(t: Table, items: [u64], delimiter: str, range: str) -> str {
+    let suffixes: Vec<str> = []
+    for i in items { if !suffixes.contains(t.items[i].suffix) { suffixes.push(t.items[i].suffix.clone()) } }
+    let out = ""
+    let first = true
+    for s in suffixes {
+        let list: Vec<(str, str, u64)> = []
+        for i in items {
+            let x = t.items[i]
+            if x.suffix != s { continue }
+            let whole = "${x.prefix}${x.number}"
+            let head = prefix_of(whole)
+            let n = std.text.parse_u64(whole[head.len()..whole.len()]) catch { _ => eeschema.erc.NONE }
+            list.push((whole, head, n))
+        }
+        let i: u64 = 0
+        while i < list.len() {
+            let run: u64 = 1
+            while list[i].2 != eeschema.erc.NONE && i + run < list.len() && list[i + run].1 == list[i].1 && list[i + run].2 == list[i].2 + run {
+                run += 1
+                if run == 2 && range.is_empty() { break }
+            }
+            if !first { out.push(delimiter) }
+            first = false
+            out.push("${list[i].0}$s")
+            if run > 1 {
+                out.push(if run == 2 { delimiter } else { range })
+                out.push("${list[i + run - 1].0}$s")
+            }
+            i += run
+        }
+    }
+    out
+}
+
+/// A row's text in a column, as it is written out.
+fn Table.exported(t: Table, r: Row, c: Column, style: Style) -> str fails { Unsupported } {
+    if c.name == "Reference" { return t.references(unique(t, r.items), style.reference, style.range) }
+    if c.name == QUANTITY { return "${unique(t, r.items).len()}" }
+    if c.name == ITEM_NUMBER { return "${r.number}" }
+    let all: Vec<str> = []
+    for i in r.items {
+        let v = t.shown(t.items[i], c.name)?
+        if !v.is_empty() && !all.contains(v) { all.push(v) }
+    }
+    all.sort_by { a, b => std.text.cmp(a, b) }
+    std.text.join(all, ",")
+}
+
+/// A row's text in a column, as rows are sorted by it.
+fn Table.sorted_by(t: Table, r: Row, c: Column) -> str fails { Unsupported } {
+    if c.name == QUANTITY { return "${unique(t, r.items).len()}" }
+    if c.name == ITEM_NUMBER { return "" }
+    let v = t.shown(t.items[r.items[0]], c.name)?
+    for i in r.items { if t.shown(t.items[i], c.name)? != v { return MIXED } }
+    v.trim().clone()
+}
+
+// Numbers with units, as KiCad compares values.
+
+const PREFIXES: str = "afpnuµμmLRFkKMGTPE"
+
+fn first_letter(t: str) -> str {
+    for c in t.chars() { return std.text.from_scalar(c) }
+    ""
+}
+
+/// The factor of a unit such as `k` or `uF`; nothing when the text is no unit.
+fn unit_scale(text: str) -> Option<f64> {
+    if text.is_empty() { return .None }
+    let word = text.trim_end()
+    if word == "m" { return .Some(1.0) }
+    if word == "mils" { return .Some(0.0000254) }
+    if word == "in" { return .Some(0.0254) }
+    let letter = first_letter(text)
+    let known = PREFIXES.contains(letter)
+    let unit = if known { text[letter.len()..text.len()].trim_end().lower() } else { word.lower() }
+    if !["", "f", "hz", "ω", "w", "v", "a", "h", "s", "m"].to_vec().contains(unit) { return .None }
+    if !known { return .Some(1.0) }
+    .Some(match letter {
+        "a" => 1.0e-18, "f" => 1.0e-15, "p" => 1.0e-12, "n" => 1.0e-9, "u" | "µ" | "μ" => 1.0e-6, "m" | "L" => 1.0e-3,
+        "k" | "K" => 1.0e3, "M" => 1.0e6, "G" => 1.0e9, "T" => 1.0e12, "P" => 1.0e15, "E" => 1.0e18, _ => 1.0,
+    })
+}
+
+struct Measure { head: str, digits: str, tail: str }
+
+/// Splits `R4K7` into what comes before the number, the number and its unit.
+fn measure(text: str) -> Measure {
+    let letters: Vec<str> = []
+    for c in text.chars() { letters.push(std.text.from_scalar(c)) }
+    let last = letters.len()
+    while last > 0 && !(letters[last - 1].len() == 1 && digit(letters[last - 1].byte(0))) { last -= 1 }
+    if last == 0 { return Measure { head: text.clone(), digits: "", tail: "" } }
+    let tail = std.text.join(letters[last..letters.len()].to_vec(), "")
+    let infix = ""
+    let i = last
+    while i > 0 {
+        let c = letters[i - 1].clone()
+        if c.len() == 1 && digit(c.byte(0)) || c == "." || c == "," { i -= 1; continue }
+        if infix.is_empty() && (i > 1 || tail.is_empty()) && "pnuµμmLRFkKMGT".contains(c) && unit_scale("$c$tail").is_some() {
+            infix = c
+            i -= 1
+            continue
+        }
+        break
+    }
+    let digits = std.text.join(letters[i..last].to_vec(), "")
+    if !infix.is_empty() { digits = digits.replace(infix, "."); tail = "$infix$tail" }
+    Measure { head: std.text.join(letters[0..i].to_vec(), ""), digits, tail }
+}
+
+/// Tells thousands marks from the decimal point.
+fn plain_number(text: str) -> str {
+    let unsure: u8 = 0
+    let thousands: u8 = 0
+    let point: u8 = 0
+    let (seen_thousands, seen_point) = (false, false)
+    let run: u64 = 0
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        if digit(c) { run += 1; continue }
+        let other: u8 = if c == '.' { ',' } else { '.' }
+        if point != 0 {
+            if c == point {
+                if seen_thousands || seen_point { return text.clone() }
+                seen_point = true
+            } else {
+                if run != 3 { return text.clone() }
+                seen_thousands = true
+            }
+        } else if unsure != 0 {
+            seen_thousands = true
+            if c == unsure { thousands = c; point = other }
+            else { point = unsure; seen_point = true; thousands = c }
+        } else if i == 1 && text.byte(0) == '0' || run != 3 {
+            point = c
+            seen_point = true
+            thousands = other
+        } else {
+            unsure = c
+        }
+        run = 0
+    }
+    if point == '.' || point == 0 { text.replace(",", "") } else { text.replace(".", "").replace(",", ".") }
+}
+
+/// The number a text starts with, or 0.
+fn leading(text: str) -> f64 {
+    let end: u64 = 0
+    let point = false
+    while end < text.len() && (digit(text.byte(end)) || text.byte(end) == '.' && !point) {
+        if text.byte(end) == '.' { point = true }
+        end += 1
+    }
+    let t = text[0..end].clone()
+    if t.starts_with(".") { t = "0$t" }
+    if t.ends_with(".") { t = "${t}0" }
+    std.num.parse_f64(t) catch { _ => 0.0 }
+}
+
+fn value_cmp(a: str, b: str) -> Ordering {
+    let (x, y) = (measure(eeschema.erc.unescape(a)), measure(eeschema.erc.unescape(b)))
+    let o = std.text.cmp(x.head.lower(), y.head.lower())
+    if o != Ordering.Equal { return o }
+    let (p, q) = (leading(plain_number(x.digits)), leading(plain_number(y.digits)))
+    let (u, v) = (unit_scale(x.tail), unit_scale(y.tail))
+    if u is .Some(k) { p = p * k }
+    if v is .Some(k) { q = q * k }
+    if p > q { return .Greater }
+    if p < q { return .Less }
+    if u.is_some() || v.is_some() { return .Equal }
+    std.text.cmp(x.tail.lower(), y.tail.lower())
+}
+
+// Filters.
+
+struct Matcher { text: str, ways: Vec<kicad_doc.regex.Regex> }
+
+fn matcher(pattern: str) -> Matcher fails { Unsupported } {
+    let text = pattern.lower()
+    let out = Matcher { text: text.clone(), ways: [] }
+    let sources: Vec<str> = []
+    if text.starts_with("^") && text.ends_with("$") { sources.push(text.clone()) }
+    else if text.starts_with("/") {
+        let inner = text[1..text.len()].clone()
+        if inner.ends_with("/") { inner = inner[0..inner.len() - 1].clone() }
+        sources.push(inner)
+    }
+    if text.contains("*") || text.contains("?") {
+        let glob = ""
+        for c in text.chars() {
+            let l = std.text.from_scalar(c)
+            if l == "?" { glob.push(".") } else if l == "*" { glob.push(".*") } else {
+                if r".+^${}()|[]/\".contains(l) { glob.push("\\") }
+                glob.push(l)
+            }
+        }
+        sources.push(glob)
+    }
+    for s in sources {
+        if kicad_doc.regex.compile("(?:.|\\n)*(?:$s)") is .Some(x) {
+            if x.strange { fail Unsupported { what: "this filter" } }
+            out.ways.push(x)
+        }
+    }
+    out
+}
+
+fn Matcher.finds(m: Matcher, candidate: str) -> bool {
+    let c = candidate.lower()
+    if c.contains(m.text) { return true }
+    if m.ways.is_empty() { return false }
+    let letters = kicad_doc.regex.letters(c)
+    for w in m.ways { if w.begins(letters) { return true } }
+    false
+}
+
+fn Table.passes(t: Table, i: Item, p: Preset, m: Matcher) -> bool fails { Unsupported } {
+    if p.filter.is_empty() { return true }
+    if p.scope == "reference" { return m.finds(i.full) }
+    for c in t.columns {
+        if p.scope == "visible" && !c.show { continue }
+        if m.finds(t.shown(i, c.name)?) { return true }
+    }
+    false
+}
+
+/// Shows, orders and groups the columns of a preset, and gives the one to sort by.
+fn Table.apply(mut t: Table, p: Preset) -> u64 {
+    for i in 0..t.columns.len() { t.columns[i].show = false; t.columns[i].group = false }
+    let seen: Vec<str> = []
+    for f in p.fields {
+        if f.name.is_empty() || seen.contains(f.name) { continue }
+        seen.push(f.name.clone())
+        let k = t.find(f.name) ?? t.columns.len()
+        if k == t.columns.len() { t.add(f.name, f.label) }
+        t.columns[k].label = f.label.clone()
+        t.columns[k].show = f.show
+        t.columns[k].group = f.group && t.columns[k].name != QUANTITY && t.columns[k].name != ITEM_NUMBER
+    }
+    let placed: u64 = 0
+    for name in seen {
+        for k in 0..t.columns.len() {
+            if t.columns[k].name != name { continue }
+            let c = t.columns[k].clone()
+            t.columns[k] = t.columns[placed].clone()
+            t.columns[placed] = c
+            placed += 1
+            break
+        }
+    }
+    t.find(p.sort_field) ?? t.find("Reference") ?? 0
+}
+
+/// What two parts must have in common to share a row.
+fn Table.group_key(t: Table, i: Item) -> str fails { Unsupported } {
+    let out = ""
+    for c in t.columns {
+        if !c.group { continue }
+        out.push(if c.name == "Reference" { prefix_of("${i.prefix}${i.number}") } else { t.shown(i, c.name)? })
+        out.push("\u{1}")
+    }
+    out
+}
+
+fn Table.rows(t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupported } {
+    let m = matcher(p.filter)?
+    let rows: Vec<Row> = []
+    let packages: Map<str, u64> = Map.new()
+    let groups: Map<str, u64> = Map.new()
+    let grouped = false
+    for c in t.columns { if c.group && p.group { grouped = true } }
+    for k in 0..t.items.len() {
+        let i = t.items[k]
+        if !t.passes(i, p, m)? || p.exclude_dnp && i.attributes[0] || !p.include_excluded && i.attributes[1] { continue }
+        let key = if grouped { t.group_key(i)? } else { "" }
+        // A row is known by its first part.
+        let place = rows.len()
+        let single = !p.group && t.model.symbols[i.symbol].units.len() <= 1
+        if !single && !i.unnumbered() { place = std.num.min(place, packages.lookup(i.package()) ?? place) }
+        if grouped { place = std.num.min(place, groups.lookup(key) ?? place) }
+        if place < rows.len() { rows[place].items.push(k); continue }
+        rows.push(Row { items: [k] })
+        if !packages.contains(i.package()) { packages.insert(i.package(), place) }
+        if grouped && !groups.contains(key) { groups.insert(key, place) }
+    }
+    for r in 0..rows.len() { rows[r].items.sort_by { a, b => t.item_cmp(a, b) } }
+    let texts: Vec<str> = []
+    let by_part = t.columns[sort].name == "Reference"
+    for r in rows { texts.push(if by_part { "" } else { t.sorted_by(r, t.columns[sort])? }) }
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by { a, b => t.row_cmp(rows, texts, a, b, p.ascending) }
+    let rank: Vec<u64> = Vec.filled(rows.len(), 0)
+    for i in 1..order.len() {
+        rank[order[i]] = rank[order[i - 1]] + if t.row_cmp(rows, texts, order[i - 1], order[i], p.ascending) == Ordering.Equal { 0 } else { 1 }
+    }
+    let out: Vec<Row> = []
+    for i in kicad_geom.order.library(rank) { out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 }) }
+    out
+}
+
+fn Table.row_cmp(t: Table, rows: [Row], texts: [str], a: u64, b: u64, ascending: bool) -> Ordering {
+    let o = if texts[a] == texts[b] { t.item_cmp(rows[a].items[0], rows[b].items[0]) } else { value_cmp(texts[a], texts[b]) }
+    if ascending || o == Ordering.Equal { return o }
+    if o == Ordering.Less { .Greater } else { .Less }
+}
+
+/// The table as text.
+pub fn Table.write(mut t: Table, p: Preset, style: Style) -> str fails { Unsupported } {
+    let sort = t.apply(p)
+    let shown: Vec<Column> = []
+    for c in t.columns { if c.show { shown.push(c.clone()) } }
+    if shown.is_empty() { return "" }
+    let rows = t.rows(p, sort)?
+    let out = std.bytes.Bytes.new()
+    if style.mark { out.push_str("\u{feff}") }
+    for r in 0..rows.len() + 1 {
+        for k in 0..shown.len() {
+            let v = if r == 0 { shown[k].label.clone() } else { t.exported(rows[r - 1], shown[k], style)? }
+            if !style.keep_breaks { v = v.replace("\r", "").replace("\n", "") }
+            if !style.keep_tabs { v = v.replace("\t", "") }
+            if !style.quote.is_empty() { v = v.replace(style.quote, "${style.quote}${style.quote}") }
+            out.push_str(style.quote)
+            out.push_str(v)
+            out.push_str(style.quote)
+            out.push_str(if k + 1 == shown.len() { "\n" } else { style.field })
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Presets.
+
+fn columns(rows: [(str, str, bool, bool)]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for r in rows { out.push(Column { name: r.0.clone(), label: r.1.clone(), show: r.2, group: r.3 }) }
+    out
+}
+
+fn built_in(name: str) -> Option<Preset> {
+    let p = Preset { name: name.clone() }
+    match name {
+        "Default Editing" => {
+            p.include_excluded = true
+            p.fields = columns([
+                ("Reference", "Reference", true, false), (QUANTITY, "Qty", true, false), ("Value", "Value", true, true),
+                (ATTRIBUTES[0], "DNP", true, true), (ATTRIBUTES[1], "Exclude from BOM", true, true), (ATTRIBUTES[2], "Exclude from Board", true, true),
+                (ATTRIBUTES[3], "Exclude from Simulation", true, true), (ATTRIBUTES[4], "Exclude from Position Files", true, true),
+                ("Footprint", "Footprint", true, true), ("Datasheet", "Datasheet", true, false),
+            ])
+        }
+        "Grouped By Value" | "Grouped By Value and Footprint" => {
+            p.fields = columns([
+                ("Reference", "Reference", true, false), ("Value", "Value", true, true), ("Datasheet", "Datasheet", true, false),
+                ("Footprint", "Footprint", true, name != "Grouped By Value"), (QUANTITY, "Qty", true, false), (ATTRIBUTES[0], "DNP", true, true),
+            ])
+        }
+        "Attributes" => {
+            p.include_excluded = true
+            p.fields = columns([
+                ("Reference", "Reference", true, false), ("Value", "Value", true, true), ("Datasheet", "Datasheet", false, false),
+                ("Footprint", "Footprint", false, true), (ATTRIBUTES[0], "Do Not Place", true, false), (ATTRIBUTES[1], "Exclude from BOM", true, false),
+                (ATTRIBUTES[2], "Exclude from Board", true, false), (ATTRIBUTES[3], "Exclude from Simulation", true, false),
+                (ATTRIBUTES[4], "Exclude from Position Files", true, false),
+            ])
+        }
+        _ => return .None
+    }
+    .Some(p)
+}
+
+/// A preset by name: the project's own, or one that KiCad comes with.
+pub fn preset(project: str, name: str) -> Option<Preset> {
+    let root = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
+    let list = at(root, ["schematic", "bom_presets"])
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if text_of(e, "name") != name { continue }
+        let p = Preset {
+            name: name.clone(), sort_field: text_of(e, "sort_field"), ascending: flag_of(e, "sort_asc"), filter: text_of(e, "filter_string"),
+            group: flag_of(e, "group_symbols"), exclude_dnp: flag_of(e, "exclude_dnp"), include_excluded: flag_of(e, "include_excluded_from_bom"),
+        }
+        let scope = text_of(e, "filter_scope")
+        if scope == "visible" || scope == "all" { p.scope = scope }
+        let fields = at(e, ["fields_ordered"])
+        for k in 0..fields.len() {
+            if fields.at_view(k) is .Some(f) {
+                p.fields.push(Column { name: text_of(f, "name"), label: text_of(f, "label"), show: flag_of(f, "show"), group: flag_of(f, "group_by") })
+            }
+        }
+        return .Some(p)
+    }
+    built_in(name)
+}
+
+pub fn style(project: str, name: str) -> Option<Style> {
+    let root = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
+    let list = at(root, ["schematic", "bom_fmt_presets"])
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if text_of(e, "name") != name { continue }
+        return .Some(Style {
+            name: name.clone(), field: text_of(e, "field_delimiter"), quote: text_of(e, "string_delimiter"), reference: text_of(e, "ref_delimiter"),
+            range: text_of(e, "ref_range_delimiter"), keep_tabs: flag_of(e, "keep_tabs"), keep_breaks: flag_of(e, "keep_line_breaks"),
+            mark: flag_of(e, "include_byte_order_mark"),
+        })
+    }
+    match name {
+        "CSV" => .Some(Style { range: "" }),
+        "TSV" => .Some(Style { field: "\t", quote: "", range: "" }),
+        "Semicolons" => .Some(Style { field: ";", quote: "'", range: "" }),
+        _ => .None
+    }
+}
+
+/// `QUANTITY` is taken for `${QUANTITY}` where there is such a column.
+fn Table.column_name(t: Table, name: str) -> str {
+    let whole = "$${$name}"
+    if name.is_empty() || generated(name) || !generated(whole) || t.find(whole).is_none() { name.clone() } else { whole }
+}
+
+/// The columns of the command line's lists of fields, labels and groups.
+pub fn Table.chosen(t: Table, fields: [str], labels: [str], groups: [str]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    let listed: Vec<str> = []
+    for f in fields { listed.push(t.column_name(f)) }
+    let i: u64 = 0
+    for f in listed {
+        if f == "*" {
+            for c in t.columns {
+                let there = listed.contains(c.name)
+                for o in out { if o.name == c.name { there = true } }
+                if !there { out.push(Column { name: c.name.clone(), label: c.name.clone(), show: true }) }
+            }
+            continue
+        }
+        i += 1
+        if f.is_empty() { continue }
+        let hidden = f.starts_with("__")
+        let name = if hidden { t.column_name(f[2..f.len()].clone()) } else { f.clone() }
+        let label = if i <= labels.len() && !labels[i - 1].is_empty() { labels[i - 1].clone() } else { display_name(name) }
+        out.push(Column { name, label, show: !hidden })
+    }
+    for g in groups {
+        let name = t.column_name(if g.starts_with("__") { g[2..g.len()].clone() } else { g.clone() })
+        if name.is_empty() { continue }
+        let there = false
+        for k in 0..out.len() { if !there && out[k].name == name { out[k].group = true; there = true } }
+        if !there { out.push(Column { label: display_name(name), name, group: true }) }
+    }
+    out
+}
+
+/// What KiCad warns of before it writes the table.
+fn Table.warnings(t: Table) -> Vec<str> {
+    let out: Vec<str> = []
+    if !eeschema.erc.annotation_faults(t.model, t.settings).is_empty() { out.push("Warning: schematic has annotation errors, please use the schematic editor to fix them") }
+    let names: Set<str> = Set.new()
+    for s in t.model.sheet_symbols {
+        if !names.insert("${s.sheet} ${s.name.lower()}") { out.push("Warning: duplicate sheet names."); break }
+    }
+    out
+}
+
+struct Request {
+    input: str = ""
+    out: str = ""
+    preset: str = ""
+    style: str = ""
+    fields: Vec<str> = ["Reference", "Value", "Footprint", "QUANTITY", "DNP"]
+    labels: Option<Vec<str>> = .None
+    own_fields: bool = false
+    groups: Vec<str> = []
+    table: Preset = Preset {}
+    text: Style = Style {}
+    defined: Vec<(str, str)> = []
+}
+
+// Nothing for an option we leave to KiCad.
+fn read_request(args: [str]) -> Option<Request> needs { std.sys.Stdio } {
+    let r = Request {}
+    let i: u64 = 3
+    while i < args.len() {
+        let (name, value, has) = (args[i].clone(), "", false)
+        if name.starts_with("--") && name.contains("=") {
+            let at = name.find("=") catch { _ => 0 }
+            value = name[at + 1..name.len()].clone()
+            name = name[0..at].clone()
+            has = true
+        }
+        i += 1
+        if !name.starts_with("-") {
+            if !r.input.is_empty() { return .None }
+            r.input = name
+            continue
+        }
+        let flag = !has
+        match name {
+            "--exclude-dnp" => r.table.exclude_dnp = true,
+            "--keep-tabs" => r.text.keep_tabs = true,
+            "--keep-line-breaks" => r.text.keep_breaks = true,
+            "--include-byte-order-mark" => r.text.mark = true,
+            "--include-excluded-from-bom" => { let _ = try std.sys.Stdio.write_out("--include-excluded-from-bom has been deprecated as of KiCad 10.0.0.  It will have no effect.") },
+            _ => flag = false
+        }
+        if flag { continue }
+        if !has {
+            if i >= args.len() || args[i].len() > 1 && args[i].starts_with("-") { return .None }
+            value = args[i].clone()
+            i += 1
+        }
+        match name {
+            "-o" | "--output" => r.out = value,
+            "-D" | "--define-var" => {
+                let at = value.find("=") catch { _ => return .None }
+                r.defined.push((value[0..at].clone(), value[at + 1..value.len()].clone()))
+            }
+            "--preset" => r.preset = value,
+            "--format-preset" => r.style = value,
+            "--fields" => { r.fields = words(value); r.own_fields = true }
+            "--labels" => r.labels = .Some(words(value)),
+            "--group-by" => r.groups = words(value),
+            "--sort-field" => r.table.sort_field = value,
+            "--filter" => r.table.filter = value,
+            "--filter-scope" => {
+                if value != "reference" && value != "visible" && value != "all" { return .None }
+                r.table.scope = value
+            }
+            "--field-delimiter" => r.text.field = value,
+            "--string-delimiter" => r.text.quote = value,
+            "--ref-delimiter" => r.text.reference = value,
+            "--ref-range-delimiter" => r.text.range = value,
+            // Only jobsets say these.
+            "--sort-descending" => r.table.ascending = value != "true",
+            "--no-group-symbols" => r.table.group = value != "true",
+            _ => return .None
+        }
+    }
+    if r.input.is_empty() || !r.input.ends_with(".kicad_sch") || r.out.contains(r"${") { return .None }
+    .Some(move r)
+}
+
+/// Runs the command. What we leave to KiCad comes back as the bridge's code, with the reason said.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
+    let path = kicad_cli.paths.portable(r.input)
+    if (try std.sys.Fs.stat(path)).ok().is_none() {
+        std.sys.Stdio.eprintln("Input file does not exist or is not accessible")
+        return 3
+    }
+    let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let text = ""
+    try {
+        let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()))?
+        for w in t.warnings() { std.sys.Stdio.eprintln(w) }
+        let p = Preset {}
+        if r.preset.is_empty() {
+            p = r.table.clone()
+            let labels: Vec<str> = []
+            if r.labels is .Some(l) { labels = l } else if !r.own_fields { labels = ["Refs", "Value", "Footprint", "Qty", "DNP"] }
+            p.fields = t.chosen(r.fields, labels, r.groups)
+            p.sort_field = t.column_name(p.sort_field)
+        } else {
+            let .Some(found) = preset(project, r.preset) else {
+                std.sys.Stdio.eprintln("BOM preset '${r.preset}' not found")
+                return 2
+            }
+            p = found
+        }
+        let s = r.text.clone()
+        if !r.style.is_empty() {
+            let .Some(found) = style(project, r.style) else {
+                std.sys.Stdio.eprintln("BOM format preset '${r.style}' not found")
+                return 2
+            }
+            s = found
+        }
+        text = t.write(p, s)?
+    } catch { Unsupported { what } => {
+        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
+        return kicad_cli.plot.BRIDGE
+    } }
+    let name = "${kicad_plot.base_name(path[0..path.len() - 10])}.csv"
+    let dest = kicad_cli.paths.portable(if r.out.is_empty() { name.clone() } else { r.out.clone() })
+    if dest.ends_with("/") { dest = "$dest$name" }
+    else if (try std.sys.Fs.stat(dest)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir { dest = "$dest/$name" }
+    let dir = std.path.parent(dest) catch { _ => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to create output directory")
+        return 4
+    } } }
+    if !kicad_cli.paths.publish(dest, text) {
+        std.sys.Stdio.eprintln("Unable to open destination '$dest'")
+        return 3
+    }
+    let _ = try std.sys.Stdio.write_out("Wrote bill of materials to '$dest'.\n")
+    0
+}

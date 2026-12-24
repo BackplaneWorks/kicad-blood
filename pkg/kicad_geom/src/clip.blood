@@ -37,7 +37,11 @@ priv struct Spot { at: P, next: u64, prev: u64, ring: u64, horz: bool }
 @derive(Copy)
 struct Bounds { left: i64, top: i64, right: i64, bottom: i64 }
 
+@derive(Copy)
+priv struct YRange { top: i64, bottom: i64 }
+
 priv struct Ring {
+    ranges: Vec<YRange> = []
     owner: u64
     front: u64
     back: u64
@@ -146,7 +150,25 @@ fn dot_at(a: P, b: P, c: P) -> f64 {
     (b.x - a.x).to_f64() * (c.x - b.x).to_f64() + (b.y - a.y).to_f64() * (c.y - b.y).to_f64()
 }
 
-fn even(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+fn even(x: f64) -> i64 {
+    // In [2^52, 2^53] adjacent binary64 numbers are one unit apart.
+    // Shifting to the middle rounds once, ties to even, for either sign.
+    if x >= -2251799813685248.0 && x <= 2251799813685248.0 {
+        let shifted = x + 6755399441055744.0
+        return (shifted - 6755399441055744.0).to_i64()
+    }
+    std.f64.round_ties_even(x).to_i64()
+}
+
+test "sweep intersections round both signs and half-unit ties to even" {
+    for base in [0i64,1,2,320,99999999,2147483647,2251799813685247,2251799813685248,4503599627370496] {
+        for fraction in [0.0f64,0.49999999999999994,0.5,0.5000000000000001,0.75,1.5] {
+            let x = base.to_f64() + fraction
+            assert even(x) == std.f64.round_ties_even(x).to_i64()
+            assert even(-x) == std.f64.round_ties_even(-x).to_i64()
+        }
+    }
+}
 
 fn gap2(a: P, b: P) -> f64 {
     let x = (a.x - b.x).to_f64()
@@ -570,12 +592,66 @@ fn Clip.clean_path(c: Clip, op: u64) -> Vec<P> {
     out
 }
 
+// During nesting the cleaned owner path is fixed. Bound groups of 16 edges,
+// including the closing edge, to skip long runs on either side of a query.
+fn edge_ranges(path: [P]) -> Vec<YRange> {
+    let out: Vec<YRange> = []
+    let i: u64 = 0
+    let y = path[path.len()-1].y
+    while i < path.len() {
+        let end = std.num.min(i + 16, path.len())
+        let lo = y
+        let hi = y
+        while i < end {
+            y = path[i].y
+            lo = low(lo,y)
+            hi = high(hi,y)
+            i += 1
+        }
+        out.push(YRange { top:lo, bottom:hi })
+    }
+    out
+}
+
+fn Clip.nested_side(c: Clip, p: P, owner: u64) -> i64 {
+    let r = c.rings[owner]
+    let inside = false
+    for j in 0..r.ranges.len() {
+        let span = r.ranges[j]
+        if p.y < span.top || p.y > span.bottom { continue }
+        let start = j*16
+        let a = r.path[if start == 0 { r.path.len()-1 } else { start-1 }]
+        for i in start..std.num.min(start+16, r.path.len()) {
+            let b = r.path[i]
+            // Retain the original walk for horizontal runs and vertex ties.
+            if a.y == p.y || b.y == p.y { return c.placed(p,r.spot) }
+            if (a.y < p.y) != (b.y < p.y) {
+                let turn = bend(a,b,p)
+                if turn == 0 { return 0 }
+                if (turn < 0) == (a.y < p.y) { inside = !inside }
+            }
+            a = b
+        }
+    }
+    if inside { 1 } else { -1 }
+}
+
+fn Clip.nested_within(mut c: Clip, a: u64, owner: u64) -> bool {
+    let b = c.rings[owner].spot
+    if c.rings[owner].path.len() < 256 { return c.ring_within(a,b) }
+    if c.rings[owner].ranges.is_empty() {
+        let spans = edge_ranges(c.rings[owner].path)
+        c.rings[owner].ranges = move spans
+    }
+    c.ring_within(a,b,owner)
+}
+
 /// Whether ring b has ring a inside.
-fn Clip.ring_within(c: Clip, a: u64, b: u64) -> bool {
+fn Clip.ring_within(c: Clip, a: u64, b: u64, owner: u64 = NIL) -> bool {
     let last: i64 = 0
     let op = a
     loop {
-        let w = c.placed(c.spots[op].at, b)
+        let w = if owner == NIL { c.placed(c.spots[op].at, b) } else { c.nested_side(c.spots[op].at,owner) }
         if w != 0 {
             if w == last { return w > 0 }
             last = w
@@ -1866,7 +1942,7 @@ fn Clip.owned_by_split(mut c: Clip, r: u64, from: u64, skip: u64) -> bool {
         if s == NIL || s == r || (dropped && s == skip) || c.rings[s].seen == r { continue }
         c.rings[s].seen = r
         if c.rings[s].split && c.owned_by_split(r, s, skip) { return true }
-        if !c.bound(s) || !c.rings[s].bounds.holds(c.rings[r].bounds) || !c.ring_within(c.rings[r].spot, c.rings[s].spot) { continue }
+        if !c.bound(s) || !c.rings[s].bounds.holds(c.rings[r].bounds) || !c.nested_within(c.rings[r].spot, s) { continue }
         if !c.may_own(r, s) {
             c.rings[s].owner = c.rings[r].owner
             c.rings[s].swept = false
@@ -1924,7 +2000,7 @@ fn Clip.nest(mut c: Clip, r: u64) {
             o = c.rings[r].owner
         }
         if c.rings[o].spot != NIL && c.bound(o) && c.rings[o].bounds.holds(c.rings[r].bounds) {
-            if c.ring_within(c.rings[r].spot, c.rings[o].spot) {
+            if c.nested_within(c.rings[r].spot, o) {
                 end = o
                 break
             }
@@ -1981,4 +2057,28 @@ pub fn Clip.paths(move c: Clip, how: Joining, fill: Fill) -> Vec<Vec<P>> {
         r += 1
     }
     out
+}
+
+test "nested edge ranges preserve closing crossings, on-edge and horizontal ties" {
+    let c = Clip.new(true)
+    let r = c.new_ring()
+    for i in 0..257 {
+        let n = c.new_spot(P { x: i.to_i64() * 4, y: (i % 2).to_i64() * 8 }, r)
+        if n > 0 { c.link(n - 1,n) }
+    }
+    let right = c.new_spot(P { x:1024, y:100 },r)
+    let left = c.new_spot(P { x:0, y:100 },r)
+    c.link(right - 1,right)
+    c.link(right,left)
+    c.link(left,0)
+    c.rings[r].spot = 0
+    assert c.bound(r)
+    let spans = edge_ranges(c.rings[r].path)
+    c.rings[r].ranges = move spans
+    for x in [-1i64,0,2,63,64,65,1023,1024,1025] {
+        for y in [-1i64,0,4,8,9,100,101] {
+            let p = P { x, y }
+            assert c.nested_side(p,r) == c.placed(p,0)
+        }
+    }
 }
