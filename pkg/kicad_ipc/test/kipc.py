@@ -81,7 +81,8 @@ def decode(name, data):
 
 class Client:
     def __init__(self, path, name="kipc-test", wait=20):
-        end = time.time() + wait
+        started = time.monotonic()
+        end = started + wait
         while True:
             try:
                 self.s = socket.socket(socket.AF_UNIX)
@@ -89,9 +90,12 @@ class Client:
                 break
             except OSError:
                 self.s.close()
-                if time.time() > end:
+                now = time.monotonic()
+                if now >= end:
                     raise
-                time.sleep(0.001)
+                # A full millisecond on the first failed connect masks most
+                # of the server's startup. Back off for slower project loads.
+                time.sleep(0.00005 if now - started < 0.002 else 0.001)
         self.s.settimeout(120)
         self.name, self.token, self.id = name, "", 0x80000000
         self.s.sendall(b"\0SP\0\0\x30\0\0")
