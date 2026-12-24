@@ -64,6 +64,15 @@ def check(cli, board, legacy=False):
                     def fill(records):
                         return [row for row in records if row[0][1:3] == (172, -56.5)]
                     assert len(fill(want[key])) == 1 and fill(want[key]) == fill(got[key])
+        elif board.stem == "soldermask_shape":
+            # The same footprint polygon has a distinct rounded mask boundary.
+            keys = sorted(k for k in want.keys() | got.keys() if k.startswith(("f.mask: ", "f.cu: ")))
+            assert len(want["f.cu: line"]) == 4 and len(want["f.mask: line"]) == 38
+            assert want["f.cu: surface"] and want["f.mask: surface"]
+        elif board.stem == "fw16_MCIO8i":
+            # Ten shared copper/mask circles and a non-electrical mask zone.
+            keys = sorted(k for k in want.keys() | got.keys() if k.startswith(("b.mask: ", "f.mask: ", "b.cu: ", "f.cu: ")))
+            assert want["f.mask: surface"] and len(want["b.mask: pad"]) == 24
         elif board.stem == "complex_hierarchy":
             keys = ["bottom_copper: surface", "top_copper: surface"]
             assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
@@ -105,6 +114,8 @@ if __name__ == "__main__":
     check(sys.argv[1], demos / "cm5_minima/CM5_MINIMA_3.kicad_pcb")
     for name in ("issue18878", "api_kitchen_sink"):
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
+    check(sys.argv[1], demos.parent / "qa/data/pcbnew/issue24690/soldermask_shape.kicad_pcb")
+    check(sys.argv[1], demos.parent / "qa/data/pcbnew/issue24772/fw16_MCIO8i.kicad_pcb")
     jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
     if jetson.is_file():
         check(sys.argv[1], jetson)

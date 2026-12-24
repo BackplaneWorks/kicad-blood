@@ -1,6 +1,7 @@
 //! What the symbol and footprint editors share: the open file with its undo history, geometry on KiCad's
 //! nodes, hit-testing, and the GPUI view. `symbol_editor` and `footprint_editor` say how each format draws,
 //! which tools it has and which fields its items carry.
+use super::{corners::{Figure, Oval}, tools::Mirror};
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
     canvas::{self, Item, Rect, Shape, XY},
@@ -43,6 +44,9 @@ pub enum Tool {
     Rect,
     Circle,
     Arc,
+    Curve,
+    Ellipse,
+    EllipseArc,
     Polygon,
     Text,
     /// Click pins or pads in turn to number them.
@@ -61,10 +65,23 @@ impl Tool {
             Self::Rect => Icon::Rectangle,
             Self::Circle => Icon::Circle,
             Self::Arc => Icon::Arc,
+            Self::Curve => Icon::Bezier,
+            Self::Ellipse => Icon::Ellipse,
+            Self::EllipseArc => Icon::EllipseArc,
             Self::Polygon => Icon::Polygon,
             Self::Text => Icon::Text,
             Self::Number => Icon::Annotate,
             Self::Origin => Icon::Origin,
+        }
+    }
+
+    /// How many points make one, where that is fixed.
+    pub fn points(self) -> Option<usize> {
+        match self {
+            Self::Rect | Self::Circle | Self::Ellipse => Some(2),
+            Self::Arc => Some(3),
+            Self::Curve | Self::EllipseArc => Some(4),
+            _ => None,
         }
     }
 
@@ -82,6 +99,14 @@ impl Tool {
             (Self::Arc, 0) => "Click the start",
             (Self::Arc, 1) => "Click the end",
             (Self::Arc, _) => "Click a point on the arc",
+            (Self::Curve, 0) => "Click the start",
+            (Self::Curve, 1) => "Click the way it sets off",
+            (Self::Curve, 2) => "Click the end",
+            (Self::Curve, _) => "Click the way it would go on",
+            (Self::Ellipse | Self::EllipseArc, 0) => "Click a corner of the ellipse's box",
+            (Self::Ellipse | Self::EllipseArc, 1) => "Click the opposite corner",
+            (Self::EllipseArc, 2) => "Click towards the start",
+            (Self::Ellipse | Self::EllipseArc, _) => "Click towards the end",
             (Self::Number, _) => "Click each one in order",
             (Self::Origin, _) => "Click the new origin",
         }
@@ -203,7 +228,7 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
             if !v.is_finite() || v.abs() > 10_000. {
                 return Err(format!("{} is out of range", f.label));
             }
-            if v <= 0. && matches!(f.path.last(), Some(&("size" | "drill"))) {
+            if v <= 0. && matches!(f.path.last(), Some(&("size" | "drill" | "major_radius" | "minor_radius"))) {
                 return Err(format!("{} must be more than 0", f.label));
             }
             if v < 0. && matches!(f.path.last(), Some(&("length" | "radius" | "width"))) {
@@ -604,6 +629,30 @@ pub fn transform(n: &mut Sexpr, f: &dyn Fn(XY) -> XY, degrees: f64) {
             _ => {}
         }
     }
+    if degrees != 0. {
+        crate::engine::ellipses::turn(n, degrees);
+    }
+}
+
+/// The shape of a curve or an ellipse through the clicked points, in canvas coordinates.
+pub fn drawn(tool: Tool, p: &[XY]) -> Option<Figure> {
+    use crate::editors::tools::{across, part};
+    Some(match (tool, p) {
+        (Tool::Curve, [a, b, d, c]) => Figure::Curve([*a, *b, across(*d, *c), *d]),
+        (Tool::Ellipse, [a, b]) => Figure::Oval(Oval::between(*a, *b)),
+        (Tool::EllipseArc, [a, b, s, e]) => Figure::Oval(part(Oval::between(*a, *b), *s, *e)),
+        _ => return None,
+    })
+}
+/// The nodes of that shape in a file whose y goes `y`.
+pub fn shape_nodes(tool: Tool, p: &[XY], y: f64) -> Option<Vec<Sexpr>> {
+    let flip = |[a, b]: XY| [a, b * y];
+    let p: Vec<XY> = p.iter().map(|p| flip(*p)).collect();
+    Some(match drawn(tool, &p)? {
+        Figure::Curve(v) => vec![list("pts", v.map(|p| list("xy", flip(p).map(num))))],
+        Figure::Oval(o) => crate::engine::ellipses::nodes(&Oval { center: flip(o.center), ..o }),
+        _ => return None,
+    })
 }
 
 /// Mirror the item in the line through `c`: left to right, or top to bottom when `vertical`.
@@ -614,6 +663,7 @@ pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
         p
     };
     transform(n, &|p| flip(p, c), 0.);
+    crate::engine::ellipses::mirror(n, if vertical { Mirror::Vertical } else { Mirror::Horizontal });
     let (pad, pin) = (n.key() == "pad", n.key() == "pin");
     if let Some(at) = n.get_mut("at").filter(|_| pad || pin) {
         let a = at.num(2).unwrap_or(0.);
@@ -645,6 +695,9 @@ pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
 
 /// The item's anchor: the point rotation and placement refer to.
 pub fn anchor(n: &Sexpr) -> Option<XY> {
+    if let (Some(a), Some(m), Some(b)) = (n.xy("start"), n.xy("mid"), n.xy("end")) {
+        return crate::engine::arc_center([a, m, b]).or(Some(a));
+    }
     ["at", "center", "start"].iter().find_map(|k| n.xy(k)).or_else(|| n.get("pts")?.xy("xy"))
 }
 
@@ -741,6 +794,20 @@ impl Pen {
                         self.push(id, f, Shape::Polygon(pts.clone(), 0.));
                     }
                     for s in pts.windows(2) {
+                        self.push(id, color, Shape::Line(s[0], s[1], w));
+                    }
+                }
+            }
+            "ellipse" | "ellipse_arc" => {
+                let Some(o) = crate::engine::ellipses::read(n) else { return };
+                let line = Oval { center: self.flip(o.center), ..o }.line();
+                if o.part.is_none() {
+                    closed = Some(line[..line.len() - 1].to_vec());
+                } else {
+                    if let Some(f) = fill {
+                        self.push(id, f, Shape::Polygon(line.clone(), 0.));
+                    }
+                    for s in line.windows(2) {
                         self.push(id, color, Shape::Line(s[0], s[1], w));
                     }
                 }
@@ -953,4 +1020,30 @@ fn create_footprint_uses_filename_and_preserves_existing_files() {
     assert!(LibDoc::create_footprint(path).is_err());
     assert_eq!(existing, std::fs::read(doc.path).unwrap());
     assert!(LibDoc::create_footprint(dir.path().join("a:b")).is_err());
+}
+#[test]
+fn ellipses_turn_and_mirror_with_their_drawing() {
+    use crate::engine::ellipses::read;
+    let p = [[0., 0.], [10., 4.], [10., 2.], [5., 0.]];
+    let near = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
+    for (key, y) in [("ellipse_arc", -1.), ("fp_ellipse_arc", 1.)] {
+        // Points as the file has them; its y may go up.
+        let filed = p.map(|p| [p[0], p[1] * y]);
+        let mut n = list(key, shape_nodes(Tool::EllipseArc, &filed, y).unwrap());
+        // The ends as seen on the canvas.
+        let seen = |n: &Sexpr| {
+            let o = read(n).unwrap();
+            Oval { center: [o.center[0], o.center[1] * y], ..o }.ends().unwrap()
+        };
+        let was = seen(&n);
+        assert!(near(was[0], [10., 2.]) && near(was[1], [5., 0.]), "{was:?}");
+        transform(&mut n, &|q| spin(q, [0., 0.], 90. * y), 90.);
+        let now = seen(&n);
+        assert!((0..2).all(|i| near(now[i], spin(was[i], [0., 0.], 90.))), "{key} {now:?}");
+        mirror(&mut n, [0., 0.], false);
+        let m = seen(&n);
+        assert!((0..2).all(|i| near(m[i], [-now[1 - i][0], now[1 - i][1]])), "{key} {m:?}");
+    }
+    let curve = shape_nodes(Tool::Curve, &[[0., 0.], [1., 1.], [4., 0.], [5., -1.]], 1.).unwrap();
+    assert_eq!(curve[0].compact(), "(pts (xy 0 0) (xy 1 1) (xy 3 1) (xy 4 0))");
 }

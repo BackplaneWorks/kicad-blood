@@ -722,13 +722,38 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
         blockers.push((id,move group,move incident))
     }
     let count = blockers.len()
-    if count == 0 || !join_blockers(snap.board,mut blockers) { return .None }
+    if count == 0 { return .None }
+    let joined = blockers.clone()
+    if !join_blockers(snap.board,mut joined) { return .None }
     let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owners,hidden) else { return .None }
     let branches = BranchSites {
         copper:column_copper(snap.board,left,plan.tracks.changed),
         reserved:move hidden,remaining:8-count,
     }
-    let budget = blockers.len()+8
+    let budget = joined.len()+8
+    let rigid = place_blocker(mut snap,project,rules,first,joined,0,branches,plan,mut budget)
+    if rigid.is_some() || count != 2 || joined.len() != 1 { return move rigid }
+
+    // With two simple stacks and one shared segment, try independent
+    // landings. Both ends must be free of stationary junctions.
+    let hidden_pair: Vec<u64> = []
+    for (_,group,ids) in blockers {
+        if !group.bridges.is_empty() || ids.len() != 1 { return .None }
+        for via in group.moving { hidden_pair.push(via) }
+    }
+    let link = blockers[0].2[0]
+    if blockers[1].2[0] != link { return .None }
+    hidden_pair.push(link)
+    snap.configured[0].index.moving = move hidden_pair
+    let taps = bridge_taps(snap.configured[0],link,LineChanges {})
+    snap.configured[0].index.moving.clear()
+    let .Some(found) = taps else { return .None }
+    if !found.is_empty() { return .None }
+    branches.shared = link
+    branches.remaining = 0
+    blockers[0].2.clear()
+    blockers[1].2.clear()
+    budget = blockers.len()+8
     place_blocker(mut snap,project,rules,first,blockers,0,branches,plan,mut budget)
 }
 
@@ -738,6 +763,48 @@ priv struct BranchSites {
     copper: Vec<(Segment,i64)>,
     reserved: Vec<u64>,
     remaining: u64,
+    shared: u64 = pcbnew.board.NONE,
+    offset: Point = Point { x:0,y:0 },
+}
+
+// The walker checks stationary copper. Supply displaced foreign copper
+// as obstacles, then check the resulting path against its exact drills.
+priv fn reconnect(mut state: RuleBoard,sites: BranchSites,second: StackMembers,
+                  offset: Point,mut changes: LineChanges) -> bool {
+    let i = sites.shared
+    let it = state.board.items[i].clone()
+    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width }
+    let old = Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace }
+    let reversed = false
+    for k in second.moving {
+        if state.board.items[k].at == it.at { reversed = true }
+    }
+    let a = shift(if reversed { offset } else { sites.offset },it.at.x,it.at.y)
+    let b = shift(if reversed { sites.offset } else { offset },it.end.x,it.end.y)
+    let world: Vec<Segment> = []
+    let foreign: Vec<(Segment,i64)> = []
+    for (leg,drill) in sites.copper {
+        if leg.trace.net == trace.net { continue }
+        foreign.push((leg,drill))
+        let obstacle = leg
+        obstacle.trace.clearance = state.index.reach
+        world.push(obstacle)
+    }
+    let g = begin_gesture(a,trace,old.a.x != old.b.x && old.a.y != old.b.y)
+    state.index.moving = sites.reserved.clone()
+    state.index.drag_track = i
+    let ok = gesture_move(mut g,mut state.board,state.index,b,world,2000000,64)
+    state.index.drag_track = pcbnew.board.NONE
+    state.index.moving.clear()
+    if !ok || g.preview.is_empty() { return false }
+    let spans = column_copper(state.board,[],g.preview)
+    if !columns_clear(mut state,foreign,spans) { return false }
+    changes.removed.push(it.uuid.clone())
+    changes.original.push(old)
+    changes.considered += 1
+    changes.optimized += 1
+    for s in g.preview { changes.changed.push(s) }
+    true
 }
 
 // Keep the accepted prefix immutable so an unsuccessful suffix can
@@ -751,6 +818,7 @@ priv fn place_blocker(mut snap: Snapshot,project: str,rules: str,first: StackMem
     let (id,second,incident) = blockers[step]
     // The ordering of hidden items decides who owns a shared landing.
     let reverse = second.moving.clone()
+    if branches.shared != pcbnew.board.NONE { reverse.push(branches.shared) }
     for i in first.moving { reverse.push(i) }
     let origin = snap.board.items[id].at
     let net = snap.board.items[id].net
@@ -791,8 +859,13 @@ priv fn place_blocker(mut snap: Snapshot,project: str,rules: str,first: StackMem
             }
             let candidate = plan.clone()
             merge_column(mut candidate,other)
-            if step+1 == blockers.len() { return .Some(move candidate) }
+            if step+1 == blockers.len() {
+                if branches.shared != pcbnew.board.NONE &&
+                   !reconnect(mut snap.configured[0],branches,second,shift_by,mut candidate.tracks) { continue }
+                return .Some(move candidate)
+            }
             let next = branches.clone()
+            next.offset = shift_by
             for span in moved { next.copper.push(span) }
             for span in leads { next.copper.push(span) }
             let result = place_blocker(mut snap,project,rules,first,blockers,step+1,next,candidate,mut budget)
