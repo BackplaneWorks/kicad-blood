@@ -158,6 +158,7 @@ fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     worksheet: Arc<[Item]>,
+    logos: Arc<[worksheet::Logo]>,
     page_source: Option<Arc<worksheet::PageSource>>,
     paper: Option<Rect>,
     items: Arc<[Item]>,
@@ -226,6 +227,7 @@ impl Scene {
     /// Matching full slices guards against stale or incomplete dirty bounds.
     pub fn refresh_from(&mut self, next: Scene) {
         self.worksheet = next.worksheet.clone();
+        self.logos = next.logos.clone();
         self.page_source = next.page_source.clone();
         self.paper = next.paper;
         self.classes = next.classes.clone();
@@ -350,6 +352,7 @@ impl Scene {
             let bounds = boxes.iter().copied().reduce(union);
             self.refresh_from(Scene {
                 worksheet: self.worksheet.clone(),
+                logos: self.logos.clone(),
                 page_source: self.page_source.clone(),
                 paper: self.paper,
                 items: items.into(),

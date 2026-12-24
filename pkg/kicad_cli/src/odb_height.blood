@@ -1,0 +1,72 @@
+namespace kicad_cli.models3d_glb
+
+// The mesh coordinates used by the GLB writer are (X,Z,-Y) in metres.
+// Undo the carrier board's Z translation and bottom-side flip to obtain
+// a footprint-local height, including the model's rotation, scale and offset.
+fn projected_height(prims: [GlbPrim], m: [f64], sign: f64) -> f64 {
+    let highest = -1.0e20
+    for prim in prims {
+        if prim.lines { continue }
+        let pos = prim.positions.view_of()
+        for j in 0..(pos.len()/3) {
+            let i = j*3
+            let z = sign * (m[8]*pos[i].to_f64() - m[9]*pos[i+2].to_f64() + m[10]*pos[i+1].to_f64())
+            if z > highest { highest = z }
+        }
+    }
+    highest * 1000.0
+}
+
+pub fn odb_heights(src: str, dir: str) -> Map<str,i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let asm = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
+        pcb: src.clone(), board_dir: dir.clone(), env: default_env(), include_dnp: true,
+        include_hidden: false, substitute_step: false
+    })
+    let embedded = embedded_index(src)
+    let program = step_helper()
+    let cache: Map<str,f64> = Map.new()
+    let heights: Map<str,i64> = Map.new()
+    for p in asm.placements {
+        if !p.file_exists || p.footprint_uuid.is_empty() || p.matrix.len() != 16 { continue }
+        let path = p.resolved_path
+        let bottom = p.side == "bottom"
+        let sign = if bottom { -1.0 } else { 1.0 }
+        let m = p.matrix.view_of()
+        let key = "${sign*m[8]},${sign*m[9]},${sign*m[10]}:$path"
+        let high = cache.lookup(key) ?? -1.0e30
+        if high == -1.0e30 {
+            let (start,end) = embedded.lookup(path) ?? (0,0)
+            let suffix = path.lower()
+            let prims: Vec<GlbPrim> = []
+            if suffix.ends_with(".step") || suffix.ends_with(".stp") {
+                prims = mesh_step(program,path,src[start..end])
+            } else if suffix.ends_with(".wrl") || suffix.ends_with(".vrml") {
+                let text = if p.embedded {
+                    let data = unpack_step(src[start..end])
+                    std.text.from_utf8_lossy(data.view_of())
+                } else { std.sys.Fs.read_text(path) ?? "" }
+                prims = parse_wrl_prims(text)
+            }
+            high = projected_height(prims,m,sign)
+            cache.insert(key,high)
+        }
+        let surface = if bottom { asm.bottom_z_mm } else { asm.top_z_mm }
+        let height = high + sign*(m[11]-surface) - pcbnew.models3d.BOARD_OFFSET_MM
+        if height > 0.0 && height < 1000000.0 {
+            let nm = std.f64.round(height*1000000.0).to_i64()
+            if nm > (heights.lookup(p.footprint_uuid) ?? 0) { heights.insert(p.footprint_uuid.clone(),nm) }
+        }
+    }
+    heights
+}
+
+test "ODB projected height follows model rotation, scaling and board side" {
+    let box = make_proxy_box_prim(6.0,4.0,1.5,"test")
+    for bottom in [false,true] {
+        let sign = if bottom { -1.0 } else { 1.0 }
+        let matrix = pcbnew.models3d.compute_model_matrix(bottom,0.0,0.0,45.0,1.6,0.0,
+            0.0,0.0,0.0,0.0,90.0,0.0,2.0,1.0,1.0)
+        let height = projected_height([box.clone()],matrix.view_of(),sign)
+        assert std.f64.round(height*1000000.0).to_i64() == 6000000
+    }
+}
