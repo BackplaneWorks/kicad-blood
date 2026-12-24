@@ -244,7 +244,7 @@ impl Doc {
                 let mut label = list(
                     name,
                     [
-                        quote(text),
+                        quote(&sheet_settings::filed_name(text)),
                         position(*at, 0.)?,
                         list(
                             "effects",

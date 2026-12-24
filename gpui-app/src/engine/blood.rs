@@ -77,6 +77,8 @@ pub(crate) mod look;
 mod joints;
 #[path = "sheet_symbols.rs"]
 mod sheet_symbols;
+#[path = "sheet_settings.rs"]
+mod sheet_settings;
 #[path = "autoplace.rs"]
 mod autoplace;
 use joints::Doing;
@@ -1087,6 +1089,9 @@ impl Session for Doc {
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         Doc::install_fill(self, actor, filled)
     }
+    fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
+        Doc::choices(self, id, key, now)
+    }
     fn uuid(&self, id: u64) -> R<String> {
         let t = self.get(id)?;
         if (t.uuid_hi, t.uuid_lo) == (0, 0) {
@@ -1701,6 +1706,11 @@ impl Session for Doc {
             }
             return self.commit_update(actor, update);
         }
+        if let (Edit::SetProperty { id, key, value }, KB_DOC_SCHEMATIC) = (edit, self.kind)
+            && let Some(moved) = self.put_at(*id, key, value)?
+        {
+            return self.apply(actor, &moved);
+        }
         if let Some(mut batch) = self.rewrite(edit)? {
             batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. });
             return self.commit_batch(actor, op_label(edit), batch);
@@ -1780,7 +1790,7 @@ impl Session for Doc {
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
         let t = self.get(id)?;
-        let mut fields = vec![
+        let mut fields: Properties = vec![
             ("Kind".into(), kind_name(t).into(), false),
             (
                 "Name".into(),
@@ -1806,7 +1816,21 @@ impl Session for Doc {
         }
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
             let node = self.expression(t)?;
-            if self.kind == KB_DOC_BOARD {
+            let mut last = vec![];
+            if self.kind == KB_DOC_SCHEMATIC {
+                let (moves, turns) = sheet_settings::free(&node);
+                for f in &mut fields {
+                    f.2 = moves && matches!(f.0.as_str(), "X" | "Y") || turns && f.0 == "Angle";
+                }
+                if matches!(node.key(), "label" | "global_label" | "hierarchical_label" | "pin")
+                    && let Some(name) = fields.iter_mut().find(|f| f.0 == "Name")
+                {
+                    name.1 = text_vars::plain(&name.1);
+                }
+                let own = self.sheet_settings(&node);
+                // A part's fields are what people come for.
+                if matches!(node.key(), "symbol" | "sheet") { last = own } else { fields.extend(own) }
+            } else {
                 let own = self.board_properties(&node);
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 fields.extend(own);
@@ -1818,6 +1842,8 @@ impl Session for Doc {
                     fields.push((f.arg(0), own.unwrap_or_else(|| f.arg(1)), true))
                 }
             }
+            last.retain(|l| !fields.iter().any(|f| f.0 == l.0));
+            fields.extend(last);
         }
         Ok(fields)
     }

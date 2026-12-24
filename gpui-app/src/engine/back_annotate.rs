@@ -500,7 +500,7 @@ fn units(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, pro
     }
     wanted.into_keys().collect()
 }
-fn letter(unit: u32) -> String {
+pub(super) fn letter(unit: u32) -> String {
     char::from_u32(64 + unit).filter(char::is_ascii_uppercase).map_or(unit.to_string(), |c| c.to_string())
 }
 

@@ -773,6 +773,10 @@ impl Doc {
                 self.resettle(&mut n, &mut None)?;
                 batch.put.push(n);
             }
+            Edit::SetProperty { id, key, value } if self.kind == KB_DOC_SCHEMATIC => match self.set_on_sheet(*id, key, value)? {
+                Some(n) => batch.put.push(n),
+                None => return Ok(None),
+            },
             _ => return Ok(None),
         }
         Ok(Some(batch))
