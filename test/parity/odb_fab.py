@@ -23,8 +23,14 @@ def check(cli, board, legacy=False):
             keys = sorted(k for k in want.keys() | got.keys()
                           if ".cu: " in k or k.startswith("drill_") or
                           k.partition(": ")[0] in {"f.mask", "b.mask", "f.paste", "b.paste",
-                                                  "f.silkscreen", "b.silkscreen",
+                                                  "f.silkscreen", "b.silkscreen", "user.drawings",
                                                   "f.fab", "b.fab", "f.courtyard", "b.courtyard"})
+            # Check every placement including both REF** logos independently
+            # of the optional STEP mesher used for height attributes.
+            places = sorted(row[0] for row in want["top parts"])
+            assert any(row[4] == "REF**_1" for row in places)
+            assert places == sorted(row[0] for row in got["top parts"])
+            assert want["user.drawings: line"]
             keys.extend(["eda nets", "matrix", "matrix/stackup.xml", "files"])
             sheets = sorted(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
             assert "steps/pcb/layers/dielectric_3_2/attrlist" in sheets
