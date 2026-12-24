@@ -74,9 +74,12 @@ impl Style {
             yes("allow_two_segments", self.two_tracks),
             yes("prefer_zone_connections", self.prefer_zone),
         ]);
+        if n.key() == "via" {
+            pads::put(n, &padstack::VIA, "teardrops", Some(made));
+            return;
+        }
         const AFTER: [&str; 9] = ["tenting", "covering", "plugging", "filling", "capping", "uuid", "tstamp", "padstack", "backdrill"];
-        let via = n.key() == "via";
-        let at = n.items().iter().position(|c| AFTER.contains(&c.key()) || via && matches!(c.key(), "net" | "net_name"));
+        let at = n.items().iter().position(|c| AFTER.contains(&c.key()));
         let at = at.unwrap_or(n.items().len());
         n.items_mut().insert(at, made);
     }

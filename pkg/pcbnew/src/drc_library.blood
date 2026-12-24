@@ -2,7 +2,7 @@ namespace pcbnew.drc
 
 /// Flatten enabled table includes in lookup order. The first nickname wins,
 /// including a disabled project entry shadowing a global one.
-priv fn library_rows(path: str, vars: Map<str, str>, depth: u64, mut dirs: Map<str, str>) needs { std.sys.Fs } {
+priv fn library_rows(path: str, vars: Map<str, str>, depth: u64, mut dirs: Map<str, kicad_sexpr.LibraryRow>) needs { std.sys.Fs } {
     if path.is_empty() || depth > 8 { return }
     let text = std.sys.Fs.read_text(path) ?? ""
     let rows = kicad_sexpr.read_table(text) catch { kicad_sexpr.Bad { .. } => { return } }
@@ -11,7 +11,9 @@ priv fn library_rows(path: str, vars: Map<str, str>, depth: u64, mut dirs: Map<s
         if row.kind == "Table" {
             if !row.disabled { library_rows(uri, vars, depth + 1, mut dirs) }
         } else if !dirs.contains(row.name) {
-            dirs.insert(row.name.clone(), if row.disabled || row.kind != "KiCad" { "" } else { uri })
+            let entry = row.clone()
+            entry.uri = move uri
+            dirs.insert(row.name.clone(), move entry)
         }
     }
 }
@@ -31,7 +33,7 @@ pub fn library_check(mut report: Report, b: pcbnew.board.Board, s: State, text: 
         if !env.contains(v) { env.insert(v.clone(), "$root/footprints") }
     }
     if !env.contains("KICAD10_TEMPLATE_DIR") { env.insert("KICAD10_TEMPLATE_DIR", "$root/template") }
-    let dirs: Map<str, str> = Map.new()
+    let dirs: Map<str, kicad_sexpr.LibraryRow> = Map.new()
     library_rows(std.path.join(project, "fp-lib-table"), env, 0, mut dirs)
     library_rows(if global.is_empty() { "$root/template/fp-lib-table" } else { global.clone() }, env, 0, mut dirs)
     let cache: Map<str, Option<pcbnew.board.Pattern>> = Map.new()
@@ -43,10 +45,17 @@ pub fn library_check(mut report: Report, b: pcbnew.board.Board, s: State, text: 
         if sep == 0 { continue }
         let nick = f.lib_id[0..sep].clone()
         let name = f.lib_id[sep + 1..f.lib_id.len()].clone()
-        let dir = if dirs.get_view(nick) is .Some(d) { d.to_owned() } else { "" }
+        let dir = ""
+        let disabled = false
+        let native = false
+        if dirs.get_view(nick) is .Some(row) {
+            dir = row.uri.clone()
+            disabled = row.disabled
+            native = row.kind == "KiCad"
+        }
         let kind = "lib_footprint_issues"
-        if !dir.is_empty() && pcbnew.footprint_library.valid_name(name) {
-            if !cache.contains(f.lib_id) { 
+        if native && !disabled && !dir.is_empty() && pcbnew.footprint_library.valid_name(name) {
+            if !cache.contains(f.lib_id) {
                 cache.insert(f.lib_id.clone(), pcbnew.board.read_pattern(std.sys.Fs.read_text(std.path.join(dir, "$name.kicad_mod")) ?? ""))
             }
             if cache.get_view(f.lib_id) is .Some(entry) {
@@ -62,9 +71,47 @@ pub fn library_check(mut report: Report, b: pcbnew.board.Board, s: State, text: 
         let v = single(kind, f.item, at, 64)
         v.severity = grade(b, s, v)
         if v.severity == "ignore" { continue }
+        v.description = if kind == "lib_footprint_mismatch" {
+            "Footprint '$name' does not match copy in library '$nick'"
+        } else if !dirs.contains(nick) {
+            "The current configuration does not include the footprint library '$nick'"
+        } else if disabled {
+            "The footprint library '$nick' is not enabled in the current configuration"
+        } else if !native || dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) {
+            "The footprint library '$nick' was not found at '$dir'"
+        } else {
+            "Footprint '$name' not found in library '$nick'"
+        }
         v.excluded = excluded(b, v)
         report.found.push(move v)
     }
+}
+
+/// GetBoundingBox of an ellipse, a text box or a dimension. Ellipses count as curves, not as they are drawn, and
+/// text boxes by their corners alone.
+pub fn frame_box(b: pcbnew.board.Board, i: u64) -> Option<pcbnew.geom.Box2> {
+    let it = b.items[i]
+    let half = std.num.max(0, it.width) / 2
+    if it.kind == .Shape && b.shapes[it.sub].oval != NONE { return .Some(pcbnew.geom.box_grow(b.ovals[b.shapes[it.sub].oval].box_of(), half)) }
+    let out = pcbnew.geom.box_empty()
+    if it.kind == .TextBox && b.texts[it.sub].frame.len > 0 {
+        let t = b.texts[it.sub]
+        let ring = b.geo.prims[t.frame.first]
+        let hub = pcbnew.geom.mid(b.geo.pts[ring.first], b.geo.pts[ring.first + 2])
+        for e in 0..ring.len { out = pcbnew.geom.box_add(out, pcbnew.geom.rotate_about(b.geo.pts[ring.first + e], hub, t.frame_deg), half) }
+        return .Some(out)
+    }
+    if it.kind == .Dimension && !b.texts[it.sub].outline_font && !it.shapes.is_empty() {
+        // Its lines count with their pen, its text as if it lay level. The far sides are a nanometre further off.
+        let t = b.texts[it.sub]
+        if t.text != "" { out = pcbnew.board.level_box(b, pcbnew.stroke.Font.new(), i) }
+        let span = it.shapes[0].span
+        for k in span.first + t.words..span.first + span.len { out = pcbnew.geom.box_union(out, pcbnew.geom.box_grow(b.geo.prims[k].bb, t.pen / 2)) }
+        out.x1 += 1
+        out.y1 += 1
+        return .Some(out)
+    }
+    .None
 }
 
 // FOOTPRINT::GetCenter uses GetBoundingBox(false). Unsided footprints
@@ -100,6 +147,10 @@ pub fn library_center(b: pcbnew.board.Board, f: pcbnew.board.Footprint, tables: 
             continue
         }
         if sided && (it.kind == .Dimension || (it.layers != 0 && it.layers & ~0xaa0000 == 0)) { continue }
+        if frame_box(b, j) is .Some(own) {
+            box = pcbnew.geom.box_union(box, own)
+            continue
+        }
         let q = it.bb
         if it.kind == .Pad && b.pads[it.sub].shape == .Custom {
             if source is .Some(p) { q = pcbnew.geom.box_union(q, p.pad_strokes(it, f)) }

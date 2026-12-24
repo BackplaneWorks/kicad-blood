@@ -1,4 +1,4 @@
-use super::{ALL, APERTURE, BOTH, CHAMFERED, CIRCLE, CUSTOM, Document, EDGE, ENDS, Edit, FREE, HOLE, Look, MIXED, NONE, PathBuf, Place, Push, ROUNDED, SMD, THROUGH, TRAPEZOID, USED, fs, like, sexpr};
+use super::{Face, Finish, ALL, APERTURE, BOTH, CHAMFERED, CIRCLE, CUSTOM, Document, EDGE, ENDS, Edit, FREE, HOLE, Look, MIXED, NONE, PathBuf, Place, Push, ROUNDED, SMD, THROUGH, TRAPEZOID, USED, fs, like, sexpr};
 
 const TWO: [&str; 2] = ["F.Cu", "B.Cu"];
 fn copper(n: &[&str]) -> Vec<String> {
@@ -107,32 +107,63 @@ fn a_pad_takes_settings_but_not_the_net_of_another() {
     assert!(new.contains(r#"(at 3 4 90)"#) && new.contains(r#"(layers "B.Cu" "B.Mask" "B.Paste")"#), "{new}");
 }
 
-type Change = fn(&mut Look);
-const CHANGES: [Change; 24] = [
-    |v| v.clearance = Some(0.31),
-    |v| (v.mask, v.paste, v.paste_share) = (Some(0.05), Some(-0.02), Some(-0.1)),
-    |v| (v.join, v.gap, v.spoke, v.spoke_angle) = (Some(1), Some(0.4), Some(0.35), 30.),
-    |v| v.join = Some(2),
-    |v| v.at = [v.at[0] + 0.1, v.at[1] - 0.2],
-    |v| v.angle += 30.,
-    |v| v.size = [1.3, 0.9],
-    |v| (v.shape, v.size, v.delta) = (TRAPEZOID, [1.4, 1.2], [0.3, 0.]),
-    |v| (v.shape, v.radius) = (ROUNDED, 0.1),
-    |v| (v.shape, v.chamfer, v.corners) = (CHAMFERED, 0.3, [true, false, true, false]),
-    |v| (v.shape, v.chamfer, v.radius, v.corners) = (MIXED, 0.2, 0.15, [false, true, false, true]),
-    |v| v.shape = CIRCLE,
-    |v| v.offset = [0.1, -0.2],
-    |v| *v = v.of_kind(THROUGH, false),
-    |v| *v = Look { copper: ENDS.into(), hole: [0.6, 1.1], slot: true, size: [2., 2.5], ..v.of_kind(THROUGH, false) },
-    |v| *v = Look { copper: USED.into(), size: [2.; 2], ..v.of_kind(THROUGH, false) },
-    |v| *v = v.of_kind(SMD, false),
-    |v| *v = v.of_kind(SMD, true),
-    |v| *v = v.of_kind(EDGE, false),
-    |v| *v = v.of_kind(HOLE, false),
-    |v| *v = v.of_kind(APERTURE, false),
-    |v| (v.net, v.number) = (String::new(), "X9".into()),
-    |v| (v.die, v.delay, v.property, v.simulated) = (0.7, 12.5, 4, 1),
-    |v| (v.drops.on, v.drops.length, v.others) = (true, 0.4, [true, false, true, false, false, true, true, false, true, true, false]),
+type Change = fn(&mut Look, &[String]);
+const CHANGES: [Change; 32] = [
+    |v, _| v.clearance = Some(0.31),
+    |v, _| (v.mask, v.paste, v.paste_share) = (Some(0.05), Some(-0.02), Some(-0.1)),
+    |v, _| (v.join, v.gap, v.spoke, v.spoke_angle) = (Some(1), Some(0.4), Some(0.35), 30.),
+    |v, _| v.join = Some(2),
+    |v, _| v.at = [v.at[0] + 0.1, v.at[1] - 0.2],
+    |v, _| v.angle += 30.,
+    |v, _| v.size = [1.3, 0.9],
+    |v, _| (v.shape, v.size, v.delta) = (TRAPEZOID, [1.4, 1.2], [0.3, 0.]),
+    |v, _| (v.shape, v.radius) = (ROUNDED, 0.1),
+    |v, _| (v.shape, v.chamfer, v.corners) = (CHAMFERED, 0.3, [true, false, true, false]),
+    |v, _| (v.shape, v.chamfer, v.radius, v.corners) = (MIXED, 0.2, 0.15, [false, true, false, true]),
+    |v, _| v.shape = CIRCLE,
+    |v, _| v.offset = [0.1, -0.2],
+    |v, _| *v = v.of_kind(THROUGH, false),
+    |v, _| *v = Look { copper: ENDS.into(), hole: [0.6, 1.1], slot: true, size: [2., 2.5], ..v.of_kind(THROUGH, false) },
+    |v, _| *v = Look { copper: USED.into(), size: [2.; 2], ..v.of_kind(THROUGH, false) },
+    |v, _| *v = v.of_kind(SMD, false),
+    |v, _| *v = v.of_kind(SMD, true),
+    |v, _| *v = v.of_kind(EDGE, false),
+    |v, _| *v = v.of_kind(HOLE, false),
+    |v, _| *v = v.of_kind(APERTURE, false),
+    |v, _| (v.net, v.number) = (String::new(), "X9".into()),
+    |v, _| (v.die, v.delay, v.property, v.simulated) = (0.7, 12.5, 4, 1),
+    |v, _| (v.drops.on, v.drops.length, v.others) = (true, 0.4, [true, false, true, false, false, true, true, false, true, true, false]),
+    // Copper that differs, backdrills and finishes.
+    |v, all| *v = Look { size: [2.; 2], ..v.of_kind(THROUGH, false).stacked(1, all) },
+    |v, all| {
+        *v = Look { shape: ROUNDED, size: [2., 3.], radius: 0.2, join: Some(1), gap: Some(0.3), spoke_angle: 45., ..v.of_kind(THROUGH, false) }.stacked(2, all);
+        let other = Face { shape: CIRCLE, size: [1.8; 2], offset: [0.1, 0.], ..v.face(1) };
+        v.set_face(1, other);
+    },
+    |v, all| {
+        *v = Look { shape: CIRCLE, size: [2.; 2], ..v.of_kind(THROUGH, false) }.stacked(1, all);
+        let cut = Face { shape: CHAMFERED, size: [1.5, 1.7], chamfer: 0.25, corners: [true, true, false, false], ..v.face(1) };
+        v.set_face(1, cut);
+        let slanted = Face { shape: TRAPEZOID, size: [2.5, 2.], delta: [0., 0.4], ..v.face(2) };
+        v.set_face(2, slanted);
+    },
+    |v, _| *v = v.stacked(0, &[]),
+    |v, _| {
+        *v = v.of_kind(THROUGH, false);
+        v.machining.drills[0] = Some((super::rounded(v.hole[0].max(v.hole[1]) + 0.2), "F.Cu".into()));
+    },
+    |v, all| {
+        *v = v.of_kind(THROUGH, false);
+        let hole = v.hole[0].max(v.hole[1]);
+        v.machining.drills = [Some((super::rounded(hole + 0.1), all[all.len() / 2].clone())), Some((super::rounded(hole + 0.3), "B.Cu".into()))];
+        v.machining.ends[1] = Some(Finish { bore: true, size: super::rounded(hole * 3.), depth: 0.35, angle: 0. });
+    },
+    |v, _| {
+        *v = v.of_kind(THROUGH, false);
+        v.machining.drills[1] = Some((super::rounded(v.hole[0].max(v.hole[1]) + 0.2), "B.Cu".into()));
+        v.machining.ends[0] = Some(Finish { bore: false, size: super::rounded(v.hole[0].max(v.hole[1]) * 2.5), depth: 0., angle: 90.5 });
+    },
+    |v, _| v.machining = Default::default(),
 ];
 
 /// `KICAD_TEST_BOARDS`, `:` between them: each kind of change on pads all over the board, undone to
@@ -144,6 +175,8 @@ fn pads_of_boards() {
     for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
         let mut doc = Document::open(&path).unwrap();
         let before = doc.text().unwrap();
+        let mut copper: Vec<String> = doc.layers().unwrap().iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
+        copper.sort_by_key(|l| super::board_edits::depth(l));
         let mut parts: Vec<u64> = doc.drop_sites().unwrap().into_iter().filter(|s| s.pad.is_some()).map(|s| s.id).collect();
         parts.dedup();
         let (mut done, mut same, mut others, mut refused) = (0, 0, 0, vec![]);
@@ -164,7 +197,7 @@ fn pads_of_boards() {
                 }
             }
             let mut to = looks[pad].clone();
-            CHANGES[i % CHANGES.len()](&mut to);
+            CHANGES[i % CHANGES.len()](&mut to, &copper);
             let push = (i % 5 == 0).then_some(Push { everywhere: i % 2 == 0, shape: true, size: true, angle: false, layers: true, kind: true });
             match doc.apply(&Edit::Pad { id: *id, pad, to: Box::new(to.clone()), push }) {
                 Ok(made) if made.is_empty() => same += 1,
@@ -178,6 +211,10 @@ fn pads_of_boards() {
                     for v in [&mut new, &mut to] {
                         if !matches!(v.shape, ROUNDED | MIXED) { v.radius = 0. }
                         if !matches!(v.shape, CHAMFERED | MIXED) { (v.chamfer, v.corners) = (0., [false; 4]) }
+                        for f in v.layers.iter_mut().map(|l| &mut l.1) {
+                            if !matches!(f.shape, ROUNDED | MIXED) { f.radius = 0. }
+                            if !matches!(f.shape, CHAMFERED | MIXED) { (f.chamfer, f.corners) = (0., [false; 4]) }
+                        }
                     }
                     assert_eq!(new, to, "{} change {}", path.display(), i % CHANGES.len());
                     done += 1;
@@ -194,4 +231,15 @@ fn pads_of_boards() {
         refused.dedup();
         eprintln!("{}: {done} changed, {same} as they were, {others} under another part, refused {refused:?}", path.file_name().unwrap().to_string_lossy());
     }
+}
+
+#[test]
+fn a_front_named_in_the_stack_gives_way_to_the_pads_own() {
+    let pad = r#"(pad "1" thru_hole rect (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (padstack (mode custom) (layer "F.Cu" (shape rect) (size 1 1)) (layer "B.Cu" (shape rect) (size 2 2))))"#;
+    assert_eq!(after(pad, 0., |_| {}), pad);
+    let new = after(pad, 0., |v| {
+        assert_eq!(v.layers.len(), 1);
+        v.size = [3.; 2];
+    });
+    assert_eq!(new, pad.replace("(size 1 1) (drill", "(size 3 3) (drill").replace(r#"(layer "F.Cu" (shape rect) (size 1 1)) "#, ""));
 }

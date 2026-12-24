@@ -171,7 +171,7 @@ priv fn place(x: i64, y: i64, at: pcbnew.geom.P, deg: f64, back: bool) -> pcbnew
     pcbnew.geom.add(at, pcbnew.geom.rotate(local, deg))
 }
 
-priv fn emit(mut g: pcbnew.geom.Geo, ring: Vec<pcbnew.polygon.Point>, at: pcbnew.geom.P, deg: f64, back: bool) {
+priv fn emit(mut g: pcbnew.geom.Geo, ring: Vec<kicad_geom.clip.P>, at: pcbnew.geom.P, deg: f64, back: bool) {
     let first = g.pts.len()
     for p in ring { g.pts.push(place(p.x,p.y,at,deg,back)) }
     let _ = g.seal(first,0,true,true)
@@ -181,21 +181,20 @@ priv fn edge(i: u64,n: u64,half: i64) -> i64 {
     pcbnew.geom.round(((2*i).to_i64()-n.to_i64()).to_f64()*half.to_f64()/n.to_f64())
 }
 
-/// Without the points along straight sides, as Clipper leaves outlines. Turned, those would stand out by a nanometre.
-priv fn straight(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
-    let out: Vec<Vec<pcbnew.polygon.Point>> = []
-    for ring in rings { out.push(pcbnew.polygon.simplify_ring(ring)) }
-    out
+priv fn slab(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<kicad_geom.clip.P> {
+    [kicad_geom.clip.P { x: x0, y: y0 }, kicad_geom.clip.P { x: x1, y: y0 }, kicad_geom.clip.P { x: x1, y: y1 }, kicad_geom.clip.P { x: x0, y: y1 }]
 }
 
+/// `home` and `turn` are the place and angle of the footprint the barcode is in.
 /// Rescale each edge from its module coordinate so rounding cannot accumulate
 /// across a symbol. Assemble in local space before back-side reflection.
 pub fn draw(mut g: pcbnew.geom.Geo, kind: str, text: str, at: pcbnew.geom.P, size: pcbnew.geom.P,
-            deg: f64, back: bool, knockout: bool, margins: pcbnew.geom.P, height: i64, ecc: u64, error: i64 = 5000) -> (pcbnew.geom.Span,pcbnew.geom.Span) {
+            deg: f64, back: bool, knockout: bool, margins: pcbnew.geom.P, height: i64, ecc: u64, error: i64 = 5000,
+            home: pcbnew.geom.P = pcbnew.geom.pt(0,0), turn: f64 = 0.0) -> (pcbnew.geom.Span,pcbnew.geom.Span) {
     let first = g.prims.len()
     let hx = hi(size.x/2,5000)
     let hy = hi(size.y/2,5000)
-    let ink: Vec<Vec<pcbnew.polygon.Point>> = []
+    let ink = kicad_geom.clip.PolySet.new()
     if kind == "qr" || kind == "microqr" || kind == "datamatrix" {
         let grid = if kind == "datamatrix" { pcbnew.barcode_dm.encode(text) } else {
             let qr = if kind == "microqr" { pcbnew.barcode_qr.micro(text,ecc) } else { pcbnew.barcode_qr.encode(text,ecc) }
@@ -205,16 +204,29 @@ pub fn draw(mut g: pcbnew.geom.Geo, kind: str, text: str, at: pcbnew.geom.P, siz
             return (pcbnew.geom.Span {},pcbnew.geom.Span {})
         }
         let n = grid.width
+        // Zint lists the runs of each row and lets a run grow over the same one in the rows below.
+        let bars: Vec<(u64, u64, u64, u64)> = []
+        let open: Vec<u64> = []
         for y in 0..grid.height {
+            let still: Vec<u64> = []
             let x: u64 = 0
             while x < n {
                 if grid.cells[y*n+x] == 0 { x += 1
                     continue }
                 let start = x
                 while x < n && grid.cells[y*n+x] != 0 { x += 1 }
-                let bar = pcbnew.polygon.rectangle(edge(start,n,hx),edge(y,grid.height,hy),edge(x,n,hx),edge(y+1,grid.height,hy))
-                ink.push(move bar)
+                let over = pcbnew.geom.NONE
+                for k in open { if bars[k].0 == start && bars[k].2 == x { over = k } }
+                if over == pcbnew.geom.NONE {
+                    over = bars.len()
+                    bars.push((start,y,x,y+1))
+                } else { bars[over] = (start,bars[over].1,x,y+1) }
+                still.push(over)
             }
+            open = move still
+        }
+        for bar in bars {
+            ink.add(slab(edge(bar.0,n,hx),edge(bar.1,grid.height,hy),edge(bar.2,n,hx),edge(bar.3,grid.height,hy)))
         }
     } else {
         let widths = runs(kind,text)
@@ -227,8 +239,7 @@ pub fn draw(mut g: pcbnew.geom.Geo, kind: str, text: str, at: pcbnew.geom.P, siz
             cursor += widths.byte(i).to_i64()-48
             let right = pcbnew.geom.round((2*cursor-total).to_f64()*hx.to_f64()/total.to_f64())
             if i%2 == 0 && right > left {
-                let bar = pcbnew.polygon.rectangle(left,-hy,right,hy)
-                ink.push(move bar)
+                ink.add(slab(left,-hy,right,hy))
             }
             left = right
         }
@@ -241,55 +252,59 @@ pub fn draw(mut g: pcbnew.geom.Geo, kind: str, text: str, at: pcbnew.geom.P, siz
     let caption_right: i64 = 0
     if height > 0 {
         let pen = pcbnew.geom.round(height.to_f64()/8.0)
-        let lines = pcbnew.stroke.lines(pcbnew.stroke.Font.new(),text,pcbnew.geom.pt(0,0),
-            pcbnew.stroke.Style { width: height, height, thick: pen })
+        let lines = pcbnew.stroke.lines(pcbnew.stroke.Font.new(),text,home,
+            pcbnew.stroke.Style { width: height, height, thick: pen, deg: turn })
         if !lines.is_empty() {
             // KiCad flattens the strokes within their outline, before it places them.
             let r = hi(pen/2,1)
-            let strokes: Vec<Vec<pcbnew.polygon.Point>> = []
-            for l in lines { strokes.push(pcbnew.drc.sliver_stroke(l.a,l.b,r,error)) }
-            strokes = pcbnew.polygon.boolean(strokes,[],.Union)
-            let low = strokes[0][0].x
-            let high = low
-            let top = strokes[0][0].y
-            let foot = top
-            for q in strokes { for p in q {
-                low = lo(low,p.x)
-                high = hi(high,p.x)
-                top = lo(top,p.y)
-                foot = hi(foot,p.y)
-            } }
-            let dx = -(low+(high-low)/2)
-            let dy = hy+1000000-top
-            caption_left = low+dx
-            caption_right = high+dx
+            let strokes = kicad_geom.clip.PolySet.new()
+            for l in lines {
+                let ring: Vec<kicad_geom.clip.P> = []
+                for q in pcbnew.teardrops.oval(l.a,l.b,r,error,false,0) { ring.push(kicad_geom.clip.P { x: q.x, y: q.y }) }
+                strokes.add(ring)
+            }
+            strokes = (move strokes).simplified()
+            // KiCad draws the caption where the footprint is, and as it is turned, then turns it back.
+            if turn != 0.0 {
+                for i in 0..strokes.polys.len() { for j in 0..strokes.polys[i].len() { for k in 0..strokes.polys[i][j].len() {
+                    let p = strokes.polys[i][j][k]
+                    let q = pcbnew.geom.rotate_about(pcbnew.geom.pt(p.x,p.y),home,-turn)
+                    strokes.polys[i][j][k] = kicad_geom.clip.P { x: q.x, y: q.y }
+                } } }
+            }
+            let box = pcbnew.geom.box_empty()
+            for poly in strokes.polys { for p in poly[0] { box = pcbnew.geom.box_add(box,pcbnew.geom.pt(p.x,p.y),0) } }
+            let dx = -(box.x0+(box.x1-box.x0)/2)
+            let dy = hy+1000000-box.y0
+            caption_left = box.x0+dx
+            caption_right = box.x1+dx
             x0 = lo(x0,caption_left)
             x1 = hi(x1,caption_right)
-            bottom = hi(bottom,foot+dy)
-            for q in strokes {
-                let glyph: Vec<pcbnew.polygon.Point> = []
-                for p in q { glyph.push(pcbnew.polygon.point(p.x+dx,p.y+dy)) }
-                ink.push(move glyph)
-            }
+            bottom = hi(bottom,box.y1+dy)
+            for i in 0..strokes.polys.len() { for j in 0..strokes.polys[i].len() { for k in 0..strokes.polys[i][j].len() {
+                let p = strokes.polys[i][j][k]
+                strokes.polys[i][j][k] = kicad_geom.clip.P { x: p.x+dx, y: p.y+dy }
+            } } }
+            ink.append(move strokes)
         }
     }
+    // Joined before they turn, so that neighbouring bars share their rounded corners.
+    ink = (move ink).fractured()
     if knockout {
         let minimum = ((lo(size.x,size.y)+999999)/1000000)*100000
         let mx = hi(margins.x,minimum)
         let my = hi(margins.y,minimum)
-        let box = pcbnew.polygon.rectangle(x0-mx,-hy-my,x1+mx,bottom+my)
-        let inverted = pcbnew.polygon.boolean([box],ink,.Difference)
-        for pour in pcbnew.zone_io.fracture(straight(inverted)) { emit(mut g,pour.points,at,deg,back) }
-    } else {
-        // Joined before they turn, so that neighbouring bars share their rounded corners.
-        for pour in pcbnew.zone_io.fracture(straight(pcbnew.polygon.boolean(ink,[],.Union))) { emit(mut g,pour.points,at,deg,back) }
+        let around = kicad_geom.clip.PolySet.new()
+        around.add(slab(x0-mx,-hy-my,x1+mx,bottom+my))
+        ink = around.with(.Subtract,ink).fractured()
     }
+    for poly in ink.polys { emit(mut g,poly[0],at,deg,back) }
     // PCB_BARCODE::GetBoundingHull uses the unmodified symbol and caption
     // boxes separately, before knockout and rotation. Keep them out of DRC.
     let start = g.prims.len()
-    emit(mut g,pcbnew.polygon.rectangle(-hx,-hy,hx,hy),at,deg,false)
+    emit(mut g,slab(-hx,-hy,hx,hy),at,deg,false)
     if caption_right > caption_left {
-        emit(mut g,pcbnew.polygon.rectangle(caption_left,hy+1000000,caption_right,bottom),at,deg,false)
+        emit(mut g,slab(caption_left,hy+1000000,caption_right,bottom),at,deg,false)
     }
     (pcbnew.geom.Span { first, len: start-first },pcbnew.geom.Span { first: start, len: g.prims.len()-start })
 }

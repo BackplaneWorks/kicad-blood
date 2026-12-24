@@ -251,6 +251,14 @@ priv fn is_smd_like(pad: kicad_cli.model.Pad) -> bool {
     pad.kind == "smd" || pad.kind == "connect"
 }
 
+// A positive expansion rounds the cut edges. Mixed round and cut corners
+// also need a contour because an ODB++ chamfer symbol has only straight edges.
+priv fn pad_surface(pad: kicad_cli.model.Pad, expansion: i64) -> bool {
+    pad.shape == "custom" || pad.shape == "trapezoid" ||
+        (pad.shape == "roundrect" && !pad.chamfers.is_empty() &&
+         (expansion > 0 || kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }) > 0))
+}
+
 priv fn pad_symbol_name(pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt) -> str {
     let sx = std.num.max(pad.sx + extra.x * 2, 1000)
     let sy = std.num.max(pad.sy + extra.y * 2, 1000)
@@ -258,6 +266,15 @@ priv fn pad_symbol_name(pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt) -> 
     if pad.shape == "oval" { return "oval${fmt_um(sx)}x${fmt_um(sy)}" }
     if pad.shape == "roundrect" || (pad.shape == "rect" && extra.x > 0) {
         let mn = std.num.min(sx, sy)
+        if !pad.chamfers.is_empty() {
+            let cut = std.num.max(0, (mn * pad.chamfer_ppb + 500000000) / 1000000000)
+            let corners = ""
+            for c in [("top_right","1"),("top_left","2"),("bottom_left","3"),("bottom_right","4")] {
+                if pad.chamfers.contains(c.0) { corners = "${corners}${c.1}" }
+            }
+            let suffix = if corners == "1234" { "" } else { "x${corners}" }
+            return "rect${fmt_um(sx)}x${fmt_um(sy)}xc${fmt_um(cut)}${suffix}"
+        }
         let safe_r = std.num.min(kicad_cli.model.land_radius(pad, extra), mn / 2)
         return "rect${fmt_um(sx)}x${fmt_um(sy)}xr${fmt_um(safe_r)}"
     }
@@ -632,6 +649,19 @@ priv fn graphic_shape(p: kicad_cli.model.GrPoly, error: i64) -> kicad_plot.PolyS
 
 priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64, pad: kicad_cli.model.Pad, exp: i64, attrs: str) {
     let center = kicad_cli.model.land_center(pad)
+    if pad.shape == "roundrect" {
+        let poly = kicad_plot.PolySet.new()
+        let r = kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 })
+        poly.soft(kicad_plot.P { x: center.x, y: center.y }, kicad_plot.P { x: pad.sx, y: pad.sy },
+                  pad.angle_mdeg.to_f64()/1000.0, r, pad.chamfer_ppb.to_f64()/1000000000.0, cut_corners(pad), exp, 5000)
+        for island in poly.polys {
+            let pts: Vec<kicad_cli.model.Pt> = []
+            for pt in island[0] { pts.push(kicad_cli.model.Pt { x: pt.x, y: pt.y }) }
+            push_surface_attrs(mut body, pts, true, attrs)
+            feat_count += 1
+        }
+        return
+    }
     if pad.shape == "trapezoid" {
         let poly = kicad_plot.PolySet.new()
         poly.slab(kicad_plot.P { x: 0, y: 0 }, kicad_plot.P { x: pad.sx, y: pad.sy },
@@ -986,7 +1016,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     for fp in board.footprints {
         for pad in fp.pads {
             if bare_npth(pad) || !pad_on_layer(pad, lay_name) || pad.bare.contains(lay_name) { continue }
-            if pad.shape == "custom" || pad.shape == "trapezoid" {
+            if pad_surface(pad, 0) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
             } else {
@@ -1101,7 +1131,7 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
         for pad in fp.pads {
             if !pad_on_layer(pad, lay_name) { continue }
             let extra = kicad_cli.model.land_margin(pad, lay_name)
-            if pad.shape == "custom" || pad.shape == "trapezoid" {
+            if pad_surface(pad, extra.x) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, extra.x, attr)
             } else {
@@ -2454,6 +2484,11 @@ priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P], holes: Vec<Vec<kica
     b.push_str("OE\nCE\n")
 }
 
+priv fn cut_corners(pad: kicad_cli.model.Pad) -> [bool; 4] {
+    let c = pad.chamfers
+    [c.contains("top_left"), c.contains("top_right"), c.contains("bottom_right"), c.contains("bottom_left")]
+}
+
 priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64, error: i64) -> Vec<kicad_plot.P> {
     let poly = kicad_plot.PolySet.new()
     let at = kicad_plot.P { x: lp.x, y: lp.y }
@@ -2467,7 +2502,7 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
         poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, error, 8)
     } else if pad.shape == "roundrect" {
         let r = (small*pad.rratio_ppb+500000000)/1000000000
-        poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, error)
+        poly.soft(at, size, deg, r, pad.chamfer_ppb.to_f64()/1000000000.0, cut_corners(pad), 0, error)
     } else if pad.shape == "trapezoid" {
         poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, error)
     } else if pad.shape == "custom" {
@@ -4196,4 +4231,21 @@ test "odb via treatment layers follow the individual surfaces and drill span" {
     assert protection_features(board, "plugging", false) is .None
     assert build_mask_paste_features(board, "F.Mask", 5000).contains(" r600.0")
     assert build_mask_paste_features(board, "B.Mask", 5000).contains("\nF 0\n")
+}
+
+
+test "odb chamfer positions use ODB corner order and preserve package cuts" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb (version 20260101)
+        (footprint "Header" (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole roundrect (at 0 0) (size 1.7 1.7) (layers "*.Cu")
+            (roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer top_left top_right bottom_left bottom_right))))"#, "test")
+    let pad = board.footprints[0].pads[0]
+    let zero = kicad_cli.model.Pt { x: 0, y: 0 }
+    assert pad_symbol_name(pad, zero) == "rect1700.0x1700.0xc425.0"
+    assert pin_outline(pad, zero, 0, 5000).len() == 8
+    assert !pad_surface(pad, 0) && pad_surface(pad, 50000)
+    pad.chamfers = ["bottom_right", "top_left"]
+    assert pad_symbol_name(pad, zero) == "rect1700.0x1700.0xc425.0x24"
+    pad.rratio_ppb = 100000000
+    assert pad_surface(pad, 0)
 }

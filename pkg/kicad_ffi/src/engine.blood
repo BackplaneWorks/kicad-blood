@@ -146,7 +146,7 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
     let (lease, s) = move held
     if op_s == "RefillZones" || op_s == "kiapi.backplane.v2.RefillZones" {
         let jobs: Vec<pcbnew.polygon.Zone> = []
-        let code = stage_refill(mut s, in_s, mut jobs, mut out, mut needed)
+        let code = provide { std.tasks.PoolTasks } { stage_refill(mut s, in_s, mut jobs, mut out, mut needed) }
         std.hot.box_restore(move lease, move s)
         if code != OK || jobs.is_empty() { return code }
         // Polygon clipping runs on owned geometry outside the document lease.
@@ -155,7 +155,7 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
     if op_s == "RefillBoard" || op_s == "kiapi.backplane.v2.RefillBoard" {
         let board_opt: Vec<pcbnew.board.Board> = []
         let rules_opt: Vec<pcbnew.rules.Rules> = []
-        let code = stage_refill_board(mut s, in_s, mut board_opt, mut rules_opt, mut out, mut needed)
+        let code = provide { std.tasks.PoolTasks } { stage_refill_board(mut s, in_s, mut board_opt, mut rules_opt, mut out, mut needed) }
         std.hot.box_restore(move lease, move s)
         if code != OK || board_opt.is_empty() { return code }
         return provide { std.tasks.PoolTasks } { finish_refill_board(doc, in_s, board_opt[0], rules_opt, mut out, mut needed) }
@@ -258,36 +258,34 @@ priv struct RefillRules {
     rules: pcbnew.rules.Rules
 }
 
-priv fn configure_refill(mut route: RouteSnapshot, req: RefillRequest) -> i32 {
-    if req.project.is_empty() && req.dru.is_empty() {
-        if route.refill_rules.is_empty() { return OK }
-        route.refill_rules.clear()
-    } else {
-        if !route.refill_rules.is_empty() && route.refill_rules[0].project == req.project &&
-            route.refill_rules[0].dru == req.dru { return OK }
-        let b = pcbnew.router.board_view(route.snapshot).to_owned()
-        if !req.project.is_empty() {
-            let .Ok(_) = try pcbnew.board.read_project(mut b, req.project) else { return E_PARSE }
-        }
-        let rules = pcbnew.rules.prepare(mut b, req.project, req.dru)
-        route.refill_rules.clear()
-        route.refill_rules.push(RefillRules { project: req.project.clone(), dru: req.dru.clone(),
-            board: move b, rules: move rules })
+priv fn configure_refill(mut route: RouteSnapshot, req: RefillRequest) -> i32 needs { std.tasks.Tasks } {
+    if !route.refill_rules.is_empty() && route.refill_rules[0].project == req.project &&
+        route.refill_rules[0].dru == req.dru { return OK }
+    let b = pcbnew.router.board_view(route.snapshot).to_owned()
+    if !req.project.is_empty() {
+        let .Ok(_) = try pcbnew.board.read_project(mut b, req.project) else { return E_PARSE }
     }
+    // Even without a project, loose tracks inherit the net of the pad they
+    // touch. Settle the private copy before preparing rules or layer indices.
+    let _ = pcbnew.drc.settle_nets(mut b, req.project, req.dru)
+    let rules = pcbnew.rules.prepare(mut b, req.project, req.dru)
+    route.refill_rules.clear()
+    route.refill_rules.push(RefillRules { project: req.project.clone(), dru: req.dru.clone(),
+        board: move b, rules: move rules })
     route.zone_layer = pcbnew.board.NO_LAYER
     OK
 }
 
 priv fn refill_job(route: RouteSnapshot, uuid: str) -> Option<pcbnew.polygon.Zone> {
-    if route.refill_rules.is_empty() {
-        return pcbnew.zone_board.prepare(pcbnew.router.board_view(route.snapshot), route.zone_indices[0], uuid)
+    if route.refill_rules[0].project.is_empty() && route.refill_rules[0].dru.is_empty() {
+        return pcbnew.zone_board.prepare(route.refill_rules[0].board, route.zone_indices[0], uuid)
     }
     pcbnew.zone_board.prepare_with_rules(route.refill_rules[0].board, route.refill_rules[0].rules,
         route.zone_indices[0], uuid)
 }
 
 priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zone>,
-                     mut out: [u8], mut needed: u64) -> i32 {
+                     mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
     let req = std.json.decode<RefillRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
     let layer = pcbnew.board.layer_id(req.layer)
@@ -301,11 +299,7 @@ priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zo
     let status = configure_refill(mut s.routing[0], req)
     if status != OK { return status }
     if s.routing[0].zone_layer != layer {
-        let idx = if s.routing[0].refill_rules.is_empty() {
-            pcbnew.zone_board.index(pcbnew.router.board_view(s.routing[0].snapshot), layer)
-        } else {
-            pcbnew.zone_board.index(s.routing[0].refill_rules[0].board, layer)
-        }
+        let idx = pcbnew.zone_board.index(s.routing[0].refill_rules[0].board, layer)
         s.routing[0].zone_indices.clear()
         s.routing[0].zone_indices.push(move idx)
         s.routing[0].zone_layer = layer
@@ -385,7 +379,7 @@ priv struct RefillBoardResult {
 priv fn stage_refill_board(mut s: Session, input: str,
                            mut board_out: Vec<pcbnew.board.Board>,
                            mut rules_out: Vec<pcbnew.rules.Rules>,
-                           mut out: [u8], mut needed: u64) -> i32 {
+                           mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
     let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
     if req.teardrops && !req.uuids.is_empty() { return E_INVALID }
@@ -408,15 +402,8 @@ priv fn stage_refill_board(mut s: Session, input: str,
     let rreq = RefillRequest { project: req.project.clone(), dru: req.dru.clone(), base_seq: req.base_seq, layer: "F.Cu", uuids: [] }
     let status = configure_refill(mut s.routing[0], rreq)
     if status != OK { return status }
-    if s.routing[0].refill_rules.is_empty() {
-        let b = pcbnew.router.board_view(s.routing[0].snapshot).to_owned()
-        let rules = pcbnew.rules.prepare(mut b, "", "")
-        board_out.push(move b)
-        rules_out.push(move rules)
-    } else {
-        board_out.push(s.routing[0].refill_rules[0].board.clone())
-        rules_out.push(s.routing[0].refill_rules[0].rules.clone())
-    }
+    board_out.push(s.routing[0].refill_rules[0].board.clone())
+    rules_out.push(s.routing[0].refill_rules[0].rules.clone())
     OK
 }
 

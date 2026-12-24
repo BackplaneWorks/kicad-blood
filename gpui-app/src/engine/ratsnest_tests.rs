@@ -79,3 +79,47 @@ fn hidden_things_are_left_alone() {
     assert_ne!(doc.hit_seen(at, 0., &scene).unwrap(), Some(id));
     eprintln!("fill: classes: {} footprints, {refs} references, {values} values", names.len());
 }
+
+/// A via is picked before the tracks that end on it, which stay behind it for a caller that wants
+/// no vias, and a click beside the via still gets the track.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn vias_are_picked_before_their_tracks() {
+    let mut doc = board();
+    let scene = doc.scene().unwrap();
+    let ids: std::collections::BTreeSet<u64> = scene.items().iter().map(|i| i.id).collect();
+    let (mut vias, mut covered, mut tracks) = (0, 0, 0);
+    for id in ids {
+        if doc.kind(id).unwrap().0 != "via" {
+            continue;
+        }
+        let of = doc.properties(id).unwrap();
+        let get = |k: &str| of.iter().find(|p| p.0 == k).and_then(|p| p.1.parse::<f64>().ok()).unwrap();
+        let (at, size) = ([get("X"), get("Y")], get("Size"));
+        let found = doc.hits_seen(at, 0.1, &scene).unwrap();
+        let kinds: Vec<String> = found.iter().map(|&i| doc.kind(i).unwrap().0).collect();
+        let (via, track) = (found.iter().position(|&i| i == id).unwrap(), kinds.iter().position(|k| k == "track"));
+        assert_eq!(doc.hit_seen(at, 0.1, &scene).unwrap(), found.first().copied());
+        vias += 1;
+        let Some(track) = track else { continue };
+        assert!(via < track, "{at:?} {kinds:?}");
+        covered += 1;
+        // Beside the via, along the track, though the via is within reach.
+        let line = scene.items().iter().filter(|i| i.id == found[track]).find_map(|i| match i.shape {
+            Shape::Line(a, b, _) => Some((a, b)),
+            _ => None,
+        });
+        let Some((a, b)) = line else { continue };
+        let far = if (a[0] - at[0]).hypot(a[1] - at[1]) < 1e-3 { b } else if (b[0] - at[0]).hypot(b[1] - at[1]) < 1e-3 { a } else { continue };
+        let length = (far[0] - at[0]).hypot(far[1] - at[1]);
+        let off = size / 2. + 0.05;
+        if length > off + 0.5 {
+            let near = [0, 1].map(|i| at[i] + (far[i] - at[i]) * off / length);
+            let kinds: Vec<String> = doc.hits_seen(near, 0.1, &scene).unwrap().iter().map(|&i| doc.kind(i).unwrap().0).collect();
+            assert_ne!(kinds.first().map(String::as_str), Some("via"), "{near:?} {kinds:?}");
+            tracks += 1;
+        }
+    }
+    assert!(covered > 0 && tracks > 0);
+    eprintln!("fill: picks: {vias} vias, {covered} with tracks on them, {tracks} tracks picked beside theirs");
+}

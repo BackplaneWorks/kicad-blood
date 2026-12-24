@@ -22,23 +22,24 @@ pub fn live_layers(mut board: kicad_cli.model.BoardModel, move src: str, path: s
     if needs_construction(path) { return ([], "unreadable metadata or unsupported board construction layers") }
     // Match the CLI registration attribute on boards using the older boolean spelling.
     if src.contains("(useauxorigin true)") { board.plot_aux_origin = true }
-    let options = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true }
-    kicad_cli.plot.configure_fonts(mut options)
-    let plot = kicad_plot.board_from(src.clone(), path, options) catch { kicad_plot.Unsupported { what } => return ([], what) }
-    board.revision = plot.revision() catch { kicad_plot.Unsupported { what } => return ([], what) }
     for k in 0..board.layers.len() {
         if board.layers[k].label == "hide" { board.layers[k].label = "" }
         if board.version < 20200922 && board.layers[k].label.is_empty() { board.layers[k].label = board.layers[k].name.clone() }
     }
     let files: Vec<(str,str)> = []
     let opts = default_options()
-    let seen: Set<str> = Set.new()
-    for layer in layers {
-        let file = layer_file(board, layer, opts.protel_ext)
-        if seen.contains(file) { return ([], "duplicate Gerber filename $file") }
-        seen.insert(file.clone())
+    let names = match layer_files(board, layers, opts.protel_ext) {
+        .Ok(list) => move list
+        .Err(why) => return ([], why)
+    }
+    let options = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true }
+    kicad_cli.plot.configure_fonts(mut options)
+    let plot = kicad_plot.board_from(src.clone(), path, options) catch { kicad_plot.Unsupported { what } => return ([], what) }
+    board.revision = plot.revision() catch { kicad_plot.Unsupported { what } => return ([], what) }
+    for i in 0..layers.len() {
+        let layer = layers[i]
         let data = plotted_layer(mut plot, board, layer, opts, [], false) catch { kicad_plot.Unsupported { what } => return ([], what) }
-        files.push((file,data))
+        files.push((names[i].clone(),data))
     }
     let stem = if path.ends_with(".kicad_pcb") { path[0..path.len()-10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
@@ -60,5 +61,19 @@ test "live Gerber export returns no partial artwork when a later layer lacks its
         assert ok.len() == 2 && why.is_empty() && warnings.is_empty()
         let (failed, reason) = live_layers(mut board, move src, "/test.kicad_pcb", ["F.Cu", "F.SilkS"], mut warnings)
         assert failed.is_empty() && reason.contains("Absent Test Face")
+    }
+}
+
+test "live Gerber export refuses case collisions on user layers before returning any file" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let src = r#"(kicad_pcb (version 20260901) (generator "pcbnew") (paper "A4")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal)
+                    (39 "User.1" user "notes") (41 "User.2" user "Notes")))"#
+        let board = kicad_cli.model.checked_board(src, "demo")?
+        let warnings: Vec<str> = []
+        let (files, why) = live_layers(mut board, move src, "/demo.kicad_pcb",
+                                      ["F.Cu", "User.1", "User.2"], mut warnings)
+        assert files.is_empty() && why.contains("User.1") && why.contains("User.2")
+        assert why.contains("notes") && why.contains("Notes")
     }
 }

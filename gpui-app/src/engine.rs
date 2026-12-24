@@ -446,6 +446,7 @@ trait Session {
     fn scene(&mut self) -> Result<Scene, String>;
     fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String>;
     fn hit_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Option<u64>, String>;
+    fn hits_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Vec<u64>, String>;
     fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
     fn net_rows(&mut self, path: &Path) -> Result<Vec<NetRow>, String>;
     fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
@@ -872,6 +873,14 @@ impl Document {
             return Err("Invalid hit-test coordinates or tolerance".into());
         }
         self.engine.hit_seen(at, tolerance_mm, scene)
+    }
+    /// All that is under the cursor among what `scene` shows, the likeliest first.
+    pub fn hits_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        if !at.into_iter().all(f64::is_finite) || !tolerance_mm.is_finite() || tolerance_mm < 0. {
+            return Err("Invalid hit-test coordinates or tolerance".into());
+        }
+        self.engine.hits_seen(at, tolerance_mm, scene)
     }
     /// Every net of a board: its class, its parts and its length.
     pub fn net_rows(&mut self) -> Result<Vec<NetRow>, String> {
