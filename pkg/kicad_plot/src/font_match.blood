@@ -1,0 +1,504 @@
+/// Which font file a Linux system gives for a font's name, as KiCad asks fontconfig for it.
+namespace kicad_plot
+
+/// A font that can be picked. `english` is known once a request got that far.
+struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, style: str, english: Option<bool>, table: u64 }
+
+/// Every font here and the rules to pick by.
+struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str }
+
+/// The file picked for a font, whether it has to be made bolder or slanted, and what it is called
+/// and whether that is the font asked for.
+struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool }
+
+/// Where a person's own fonts and rules are, and the language they work in.
+pub struct FontPlaces { pub home: str = "", pub data: str = "", pub config: str = "", pub data_dirs: str = "", pub tongue: str = "" }
+
+// A name of a font file.
+struct FontName { who: u64, id: u64, how: u64, tongue: u64, at: u64, text: str }
+
+fn wide_words(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        let c = be16(d, i)
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < d.len() {
+            c = 0x10000 + (c - 0xD800) * 1024 + (be16(d, i) - 0xDC00)
+            i += 2
+        }
+        if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+            out.push_byte((0xC0 + c / 64).to_u8())
+            out.push_byte((0x80 + c % 64).to_u8())
+        } else if c < 0x10000 {
+            out.push_byte((0xE0 + c / 4096).to_u8())
+            out.push_byte((0x80 + c / 64 % 64).to_u8())
+            out.push_byte((0x80 + c % 64).to_u8())
+        } else {
+            out.push_byte((0xF0 + c / 262144).to_u8())
+            out.push_byte((0x80 + c / 4096 % 64).to_u8())
+            out.push_byte((0x80 + c / 64 % 64).to_u8())
+            out.push_byte((0x80 + c % 64).to_u8())
+        }
+    }
+    (move out).into_str_lossy()
+}
+
+// The names of a font in fontconfig's order: by platform, then by meaning, English first.
+fn names_of(d: [u8]) -> Vec<FontName> {
+    let out: Vec<FontName> = []
+    let store = be16(d, 4)
+    for i in 0..be16(d, 2) {
+        let r = 6 + 12 * i
+        let (who, how, tongue, id) = (be16(d, r), be16(d, r + 2), be16(d, r + 4), be16(d, r + 6))
+        let (size, at) = (be16(d, r + 8), store + be16(d, r + 10))
+        if at + size > d.len() { continue }
+        let wide = who == 0 || who == 3 && (how <= 1 || how == 10) || who == 2 && how == 1
+        if !wide && !(who == 1 && how == 0 && tongue < 0x100) && !(who == 2) { continue }
+        let text = if wide { wide_words(d[at..at + size]) } else {
+            let b = std.bytes.Bytes.new()
+            for k in at..at + size { b.push_byte(if d[k] < 0x80 { d[k] } else { '?' }) }
+            (move b).into_str_lossy()
+        }
+        out.push(FontName { who, id, how, tongue, at: i, text: text.trim().clone() })
+    }
+    out.sort_by() { a, b =>
+        let (ea, eb) = (a.tongue != (if a.who == 3 { 0x409u64 } else { 0u64 }) || a.who == 0, b.tongue != (if b.who == 3 { 0x409u64 } else { 0u64 }) || b.who == 0)
+        if a.who != b.who { a.who.cmp(b.who) } else if a.id != b.id { a.id.cmp(b.id) } else if a.how != b.how { a.how.cmp(b.how) } else if a.tongue != b.tongue && ea != eb { ea.cmp(eb) }
+        else if a.tongue != b.tongue { a.tongue.cmp(b.tongue) } else { a.at.cmp(b.at) }
+    }
+    out
+}
+
+// The words for some meaning, without repeats; `only` replaces the name a style goes by.
+fn words_for(names: [FontName], ids: [u64], only: Option<u64>) -> Vec<FontName> {
+    let out: Vec<FontName> = []
+    for who in [3u64, 0, 1, 2] {
+        for id in ids {
+            for n in names {
+                if n.who != who || n.id != (only ?? id) || only is .Some(_) && id != 2 { continue }
+                let again = false
+                for o in out { if without_blanks(o.text) == without_blanks(n.text) { again = true } }
+                if !again { out.push(n.clone()) }
+            }
+        }
+    }
+    out
+}
+
+fn weight_of(class: f64) -> f64 {
+    let from: Vec<(f64, f64)> = [(0.0, 0.0), (100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0), (1000.0, 215.0)]
+    let w = if class > 1000.0 { 1000.0 } else { class }
+    for i in 1..from.len() {
+        let (a, b) = (from[i - 1], from[i])
+        if w == b.0 { return b.1 }
+        if w < b.0 { return a.1 + (w - a.0) * (b.1 - a.1) / (b.0 - a.0) }
+    }
+    215.0
+}
+
+const WEIGHT_WORDS: [(str, f64); 23] = [("thin", 0.0), ("extralight", 40.0), ("ultralight", 40.0), ("demilight", 55.0), ("semilight", 55.0), ("light", 50.0), ("book", 75.0), ("regular", 80.0),
+    ("normal", 80.0), ("medium", 100.0), ("demibold", 180.0), ("demi", 180.0), ("semibold", 180.0), ("extrabold", 205.0), ("superbold", 205.0), ("ultrabold", 205.0), ("bold", 200.0),
+    ("ultrablack", 215.0), ("superblack", 215.0), ("extrablack", 215.0), ("<ultra", 205.0), ("black", 210.0), ("heavy", 210.0)]
+
+const WIDTH_WORDS: [(str, f64); 10] = [("ultracondensed", 50.0), ("extracondensed", 63.0), ("semicondensed", 87.0), ("condensed", 75.0), ("normal", 100.0), ("semiexpanded", 113.0),
+    ("extraexpanded", 150.0), ("ultraexpanded", 200.0), ("expanded", 125.0), ("extended", 125.0)]
+
+const SLANT_WORDS: [(str, f64); 3] = [("italic", 100.0), ("kursiv", 100.0), ("oblique", 110.0)]
+
+const FANCY_WORDS: [(str, f64); 6] = [("shadow", 1.0), ("caps", 1.0), ("antiqua", 1.0), ("romansc", 1.0), ("embosed", 1.0), ("dunhill", 1.0)]
+
+fn said_by(styles: [FontName], words: [(str, f64)]) -> Option<f64> {
+    for s in styles {
+        for (w, v) in words {
+            if w.starts_with("<") {
+                for p in s.text.lower().split(" ") { if p == w[1..w.len()] { return .Some(v) } }
+            } else if without_blanks(s.text).contains(w) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+fn texts(list: [FontName]) -> Vec<FontValue> {
+    let out: Vec<FontValue> = []
+    for n in list { out.push(a_word(n.text, true)) }
+    out
+}
+
+// The style a font goes by in English.
+fn english_style(styles: [FontName]) -> str {
+    for s in styles { if s.who == 3 && s.tongue & 0xFF == 9 || s.who == 1 && s.tongue == 0 { return s.text.clone() } }
+    if styles.is_empty() { "" } else { styles[0].text.clone() }
+}
+
+fn fixed_at(d: [u8], at: u64) -> f64 {
+    let v = be32(d, at).to_i64()
+    (if v >= 0x80000000 { v - 0x100000000 } else { v }).to_f64() / 65536.0
+}
+
+// The tables of a font that tell what it is.
+struct FontHead { names: Vec<FontName>, os2: Vec<u8>, head: Vec<u8>, fvar: Vec<u8>, cmap: u64, cff: bool }
+
+fn facts_of(h: FontHead, path: str, face: u64, instance: Option<u64>, whole: bool) -> Option<FontFacts> {
+    let t: Map<str, Vec<FontValue>> = Map.new()
+    let os2 = h.os2.len() >= 68 && be16(h.os2, 0) != 0xFFFF
+    let (weight, width): (Option<f64>, Option<f64>) = (.None, .None)
+    let (heavier, wider): (f64, f64) = (1.0, 1.0)
+    let name: Option<u64> = .None
+    let axes = be16(h.fvar, 4)
+    let ranged = false
+    for i in 0..if h.fvar.is_empty() { 0 } else { be16(h.fvar, 8) } {
+        let a = axes + i * be16(h.fvar, 10)
+        let tag = be32(h.fvar, a)
+        let (least, usual, most) = (fixed_at(h.fvar, a + 4), fixed_at(h.fvar, a + 8), fixed_at(h.fvar, a + 12))
+        let what = if tag == 0x77676874 { "weight" } else if tag == 0x77647468 { "width" } else if tag == 0x6F70737A { "size" } else { "" }
+        if whole {
+            if least > usual || usual > most || least == most || what.is_empty() { continue }
+            if what == "weight" {
+                least = weight_of(least)
+                most = weight_of(most)
+            }
+            t.insert(what, [FontValue { word: "", low: least, high: most, is_word: false, strong: true }])
+            ranged = true
+        } else if instance is .Some(k) {
+            let size = be16(h.fvar, 14)
+            let at = axes + be16(h.fvar, 8) * be16(h.fvar, 10) + k * size
+            let v = fixed_at(h.fvar, at + 4 + 4 * i)
+            name = .Some(be16(h.fvar, at))
+            let times = if usual != 0.0 { v / usual } else { 1.0 }
+            if what == "weight" { heavier = times }
+            if what == "width" { wider = times }
+            if what == "size" { t.insert("size", [a_number(v, true)]) }
+        } else if what == "size" { t.insert("size", [a_number(usual, true)]) }
+    }
+    if whole && !ranged { return .None }
+    let families = words_for(h.names, [21, 16, 1], .None)
+    let styles: Vec<FontName> = if whole { [] } else if instance is .Some(_) { words_for(h.names, [2], name) } else { words_for(h.names, [22, 17, 2], .None) }
+    if families.is_empty() { return .None }
+    let style = if styles.is_empty() { "Regular" } else { english_style(styles) }
+    if os2 {
+        weight = .Some(weight_of(be16(h.os2, 4).to_f64() * heavier))
+        let w = be16(h.os2, 6)
+        if w >= 1 && w <= 9 { width = .Some([50.0f64, 63.0, 75.0, 87.0, 100.0, 113.0, 125.0, 150.0, 200.0][w - 1] * wider) }
+        if be16(h.os2, 0) >= 5 && h.os2.len() >= 100 && t.lookup("size") is .None {
+            t.insert("size", [FontValue { word: "", low: be16(h.os2, 96).to_f64() / 20.0, high: be16(h.os2, 98).to_f64() / 20.0, is_word: false, strong: true }])
+        }
+    }
+    let leans = if os2 { be16(h.os2, 62) & 513 != 0 } else { be16(h.head, 44) & 2 != 0 }
+    let bold = if os2 { be16(h.os2, 62) & 32 != 0 } else { be16(h.head, 44) & 1 != 0 }
+    let slant = said_by(styles, SLANT_WORDS) ?? if leans { 100.0 } else { 0.0 }
+    t.insert("family", texts(families))
+    if !whole { t.insert("style", if styles.is_empty() { [a_word("Regular", true)] } else { texts(styles) }) }
+    t.insert("slant", [a_number(slant, true)])
+    if t.lookup("weight") is .None { t.insert("weight", [a_number(weight ?? said_by(styles, WEIGHT_WORDS) ?? if bold { 200.0 } else { 100.0 }, true)]) }
+    if t.lookup("width") is .None { t.insert("width", [a_number(width ?? said_by(styles, WIDTH_WORDS) ?? 100.0, true)]) }
+    t.insert("decorative", [a_number(said_by(styles, FANCY_WORDS) ?? 0.0, true)])
+    t.insert("variable", [a_number(if whole { 1.0 } else { 0.0 }, true)])
+    t.insert("fontversion", [a_number(std.f64.trunc(be32(h.head, 4).to_f64()), true)])
+    t.insert("fontformat", [a_word(if h.cff { "CFF" } else { "TrueType" }, true)])
+    t.insert("outline", [a_number(1.0, true)])
+    t.insert("scalable", [a_number(1.0, true)])
+    t.insert("order", [a_number(0.0, true)])
+    if os2 {
+        let maker = std.bytes.Bytes.new()
+        for k in 58..62 { if h.os2[k] != 0 { maker.push_byte(h.os2[k]) } }
+        t.insert("foundry", [a_word((move maker).into_str_lossy(), true)])
+    }
+    .Some(FontFacts { traits: t, path: path.clone(), index: face, style, english: .None, table: h.cmap })
+}
+
+fn read_part(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    if at > 0 && size < 20000000 { let _ = (try std.sys.Fs.read_at(fd, at, size, mut b)).ok() }
+    b.view_of().to_vec()
+}
+
+// A Type 1 font's own header.
+fn old_facts(d: [u8], path: str) -> Option<FontFacts> {
+    let s = std.bytes.Bytes.new()
+    for c in d { s.push_byte(if c < 0x80 { c } else { '?' }) }
+    let text = (move s).into_str_lossy()
+    let family = old_word(text, "/FamilyName")
+    if family.is_empty() { return .None }
+    let full = old_word(text, "/FullName")
+    let weight = old_word(text, "/Weight")
+    // The style is what the full name adds to the family.
+    let style: str = "".clone()
+    if full.starts_with(family) { style = full[family.len()..full.len()].trim().clone() }
+    if style.starts_with("-") { style = style[1..style.len()].clone() }
+    if style.is_empty() { style = if weight.is_empty() { "Regular".clone() } else { weight.clone() } }
+    let said = [FontName { who: 3, id: 2, how: 1, tongue: 0x409, at: 0, text: style.clone() }]
+    let w = said_by(said, WEIGHT_WORDS) ?? 100.0
+    for (n, v) in WEIGHT_WORDS { if without_blanks(weight) == n { w = v } }
+    let angle = old_word(text, "/ItalicAngle")
+    let t: Map<str, Vec<FontValue>> = Map.new()
+    t.insert("family", [a_word(family, true)])
+    t.insert("style", [a_word(style, true)])
+    t.insert("weight", [a_number(w, true)])
+    t.insert("width", [a_number(said_by(said, WIDTH_WORDS) ?? 100.0, true)])
+    t.insert("slant", [a_number(said_by(said, SLANT_WORDS) ?? if angle.is_empty() || number(angle) == 0.0 { 0.0 } else { 100.0 }, true)])
+    t.insert("decorative", [a_number(said_by(said, FANCY_WORDS) ?? 0.0, true)])
+    for n in ["variable", "fontversion", "order"] { t.insert(n.clone(), [a_number(0.0, true)]) }
+    for n in ["outline", "scalable"] { t.insert(n.clone(), [a_number(1.0, true)]) }
+    t.insert("fontformat", [a_word("Type 1", true)])
+    .Some(FontFacts { traits: t, path: path.clone(), index: 0, style: style.clone(), english: .Some(true), table: 0 })
+}
+
+fn old_word(text: str, key: str) -> str {
+    let .Some(at) = (try text.find("$key ")).ok() else {
+        let .Some(k) = (try text.find("$key(")).ok() else { return "" }
+        return in_brackets(text, k + key.len())
+    }
+    in_brackets(text, at + key.len())
+}
+
+fn in_brackets(text: str, from: u64) -> str {
+    let i = from
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    let mark: u8 = if i < text.len() && text.byte(i) == '(' { ')' } else { ' ' }
+    if mark == ')' { i += 1 }
+    let at = i
+    while i < text.len() && text.byte(i) != mark && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+    text[at..i].clone()
+}
+
+// The fonts of a file: one, those of a collection, and every shape a variable one is offered in.
+fn fonts_in(path: str) -> Vec<FontFacts> needs { std.sys.Fs } {
+    let out: Vec<FontFacts> = []
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return out }
+    let b = std.bytes.Bytes.new()
+    let _ = (try std.sys.Fs.read_at(fd, 0, 4096, mut b)).ok()
+    let top = b.view_of().to_vec()
+    let tag = be32(top, 0)
+    let starts: Vec<u64> = []
+    if tag == 0x74746366 { for i in 0..be32(top, 8) { starts.push(be32(top, 12 + 4 * i)) } } else if tag == 0x00010000 || tag == 0x4F54544F || tag == 0x74727565 { starts.push(0) }
+    if top.len() > 20 && (top[0] == 0x80 && top[1] == 1 || top[0] == '%' && top[1] == '!') { if old_facts(top, path) is .Some(f) { out.push(f) } }
+    for face in 0..starts.len() {
+        let dir = if starts[face] == 0 { top.clone() } else { read_part(fd, starts[face], 2048) }
+        let h = FontHead { names: [], os2: [], head: [], fvar: [], cmap: 0, cff: be32(dir, 0) == 0x4F54544F }
+        for i in 0..be16(dir, 4) {
+            let r = 12 + 16 * i
+            let (what, at, size) = (be32(dir, r), be32(dir, r + 8), be32(dir, r + 12))
+            if what == 0x6E616D65 { h.names = names_of(read_part(fd, at, size)) }
+            if what == 0x4F532F32 { h.os2 = read_part(fd, at, size) }
+            if what == 0x68656164 { h.head = read_part(fd, at, size) }
+            if what == 0x66766172 { h.fvar = read_part(fd, at, size) }
+            if what == 0x636D6170 { h.cmap = at }
+        }
+        if facts_of(h, path, face, .None, false) is .Some(f) { out.push(f) }
+        if h.fvar.is_empty() { continue }
+        let (axes, count, step) = (be16(h.fvar, 4), be16(h.fvar, 8), be16(h.fvar, 10))
+        for k in 0..be16(h.fvar, 12) {
+            let at = axes + count * step + k * be16(h.fvar, 14)
+            // One that is the font as it stands is not offered twice.
+            let same = true
+            for i in 0..count { if be32(h.fvar, at + 4 + 4 * i) != be32(h.fvar, axes + i * step + 8) { same = false } }
+            if !same { if facts_of(h, path, face + 65536 * (k + 1), .Some(k), false) is .Some(f) { out.push(f) } }
+        }
+        if facts_of(h, path, face + 0x80000000, .None, true) is .Some(f) { out.push(f) }
+    }
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    out
+}
+
+// Whether a font has every letter that counts for English, and whether it is a font of symbols.
+fn FontFacts.look(mut f: FontFacts) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(f.path, .Read) catch { _ => {
+        f.english = .Some(false)
+        return
+    } }
+    let d = read_part(fd, f.table, 2000000)
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    let best: u64 = 0
+    let signs = false
+    let map = FontFile { d: [], tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0 }
+    for i in 0..be16(d, 2) {
+        let r = 4 + 8 * i
+        let (who, how, at) = (be16(d, r), be16(d, r + 2), be32(d, r + 4))
+        let kind = be16(d, at)
+        if who == 3 && how == 0 { signs = true }
+        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 { 1 } else { 0 }
+        if rank == 0 || rank < best || kind != 4 && kind != 12 && kind != 6 { continue }
+        best = rank
+        map.map = at
+        map.map_kind = kind
+    }
+    if best == 0 {
+        f.traits.insert("symbol", [a_number(if signs { 1.0 } else { 0.0 }, true)])
+        f.english = .Some(false)
+        return
+    }
+    map.d = move d
+    f.traits.insert("symbol", [a_number(0.0, true)])
+    let all = true
+    for (a, b) in [(0x41u64, 0x5Au64), (0x61, 0x7A), (0xC0, 0xC0), (0xC7, 0xCB), (0xCF, 0xCF), (0xD1, 0xD1), (0xD4, 0xD4), (0xD6, 0xD6), (0xE0, 0xE0), (0xE7, 0xEB), (0xEF, 0xEF), (0xF1, 0xF1), (0xF4, 0xF4), (0xF6, 0xF6)] {
+        for c in a..b + 1 { if map.glyph_of(c) == 0 { all = false } }
+    }
+    f.english = .Some(all)
+}
+
+/// Reads the rules and finds the fonts, or nothing on a computer without fontconfig.
+fn open_font_book(at: FontPlaces) -> Option<FontBook> needs { std.sys.Fs } {
+    let r = FontRules {
+        dirs: [], asks: [], scans: [], refused_files: [], kept_files: [], refused: [], kept: [], seen: Set.new(), home: at.home.clone(), data: at.data.clone()
+        config: at.config.clone(), data_dirs: at.data_dirs.clone()
+    }
+    if !r.read("/etc/fonts/fonts.conf", 0) { return .None }
+    let fonts: Vec<FontFacts> = []
+    let dirs = r.dirs.clone()
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        if !seen.insert(dir.clone()) || dirs.len() > 100000 { continue }
+        let names: Vec<(str, bool)> = []
+        for e in (try std.sys.Fs.list(dir)).ok() ?? [] { names.push((e.name.clone(), e.kind == .Dir)) }
+        names.sort_by() { a, b => a.0.cmp(b.0) }
+        for (n, folder) in names {
+            let path = "$dir/$n"
+            if !r.kept_files.is_empty() && any_glob(r.kept_files, path) || !any_glob(r.refused_files, path) {
+                if folder || !n.contains(".") {
+                    if folder || (try std.sys.Fs.list(path)).ok() is .Some(_) { dirs.push(path) }
+                    continue
+                }
+                for f in fonts_in(path) {
+                    let g = f.clone()
+                    for s in r.scans { let _ = s.apply(mut g.traits) }
+                    if any_traits(r.kept, g.traits) || !any_traits(r.refused, g.traits) { fonts.push(move g) }
+                }
+            }
+        }
+    }
+    .Some(FontBook { rules: move r, fonts, tongue: at.tongue.clone() })
+}
+
+/// The language a program runs in, by its surroundings, as fontconfig writes it.
+pub fn tongue_of(lang: str) -> str {
+    let s = lang.lower()
+    if (try s.find(".")).ok() is .Some(k) { s = s[0..k].clone() }
+    if (try s.find("@")).ok() is .Some(k) { s = s[0..k].clone() }
+    if s.is_empty() || s == "c" || s == "posix" { "en" } else { s.replace("_", "-") }
+}
+
+// The distance between two ranges, 0 where they meet.
+fn gap_between(a: FontValue, b: FontValue) -> f64 {
+    if a.high < b.low { b.low - a.high } else if b.high < a.low { a.low - b.high } else { 0.0 }
+}
+
+// How far a font's values are from those asked for; earlier ones count for less.
+fn score(want: [FontValue], have: [FontValue], what: str) -> f64 {
+    let best = 1.0e99
+    for j in 0..want.len() {
+        for k in 0..have.len() {
+            let v = if want[j].is_word { if want[j].word.lower() == have[k].word.lower() { 0.0 } else { 1.0 } } else if what == "variable" || what == "decorative" || what == "symbol" || what == "outline" || what == "scalable" {
+                if want[j].low != have[k].low && want[j].low < 2.0 && have[k].low < 2.0 { 1.0 } else { 0.0 }
+            } else if what == "size" && gap_between(want[j], have[k]) == 0.0 && have[k].low != have[k].high && want[j].low == have[k].high { 1.0e-15 } else { gap_between(want[j], have[k]) }
+            v = v * 1000.0 + j.to_f64() * 100.0 + if have[k].is_word { k.to_f64() } else { 0.0 }
+            if v < best { best = v }
+            if best < 1000.0 { return best }
+        }
+    }
+    best
+}
+
+fn has_any(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+/// The font KiCad draws `family` with, or nothing when the rules are not understood.
+fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Option<FontPick> needs { std.sys.Fs } {
+    if b.tongue != "en" && !b.tongue.starts_with("en-") { return .None }
+    let heavy = ["bold", "heavy", "black", "thick", "dark"]
+    let strong = bold || has_any(family.lower(), heavy)
+    let ask: Map<str, Vec<FontValue>> = Map.new()
+    if strong { ask.insert("weight", [a_number(200.0, true)]) }
+    if italic { ask.insert("slant", [a_number(100.0, true)]) }
+    ask.insert("family", [a_word(family, true)])
+    ask.insert("lang", [a_word(b.tongue, false)])
+    ask.insert("prgname", [a_word("kicad-cli", true)])
+    for r in b.rules.asks { if !r.apply(mut ask) { return .None } }
+    for (name, v) in [("weight", 80.0f64), ("slant", 0.0), ("width", 100.0), ("decorative", 0.0), ("symbol", 0.0), ("variable", 0.0), ("fontversion", 2147483647.0), ("order", 0.0), ("size", 12.0)] {
+        if ask.lookup(name) is .None { ask.insert(name.clone(), [a_number(v, true)]) }
+    }
+    for l in ask.lookup("lang") ?? [] { if l.word != "en" && !l.word.starts_with("en-") { return .None } }
+    // Where each family stands, asked for outright or as a stand-in.
+    let first: Map<str, u64> = Map.new()
+    let second: Map<str, u64> = Map.new()
+    let families = ask.lookup("family") ?? []
+    for i in 0..families.len() {
+        let key = without_blanks(families[i].word)
+        if families[i].strong { if first.lookup(key) is .None { first.insert(key, i) } } else if second.lookup(key) is .None { second.insert(key, i) }
+    }
+    let best: Vec<f64> = []
+    let found: Option<u64> = .None
+    let langs = ask.lookup("lang") ?? []
+    for n in 0..b.fonts.len() {
+        let (outright, standin): (f64, f64) = (1.0e99, 1.0e99)
+        for f in b.fonts[n].traits.lookup("family") ?? [] {
+            let key = without_blanks(f.word)
+            if first.lookup(key) is .Some(i) { if i.to_f64() < outright { outright = i.to_f64() } }
+            if second.lookup(key) is .Some(i) { if i.to_f64() < standin { standin = i.to_f64() } }
+        }
+        let now: Vec<f64> = []
+        let state = if found is .None { 1i64 } else { 0i64 }
+        for what in ["variable", "scalable", "foundry", "outright", "lang", "standin", "symbol", "size", "style", "slant", "weight", "width", "decorative", "outline", "order", "fontversion"] {
+            if (what == "lang" || what == "symbol") && b.fonts[n].english is .None {
+                b.fonts[n].look()
+            }
+            let v = 0.0
+            if what == "outright" { v = outright } else if what == "standin" { v = standin } else if what == "lang" {
+                let knows = b.fonts[n].english ?? false
+                v = 1.0e99
+                for j in 0..langs.len() {
+                    let one = (if !knows { 2.0 } else if langs[j].word == "en" { 0.0 } else { 1.0 }) * 1000.0 + j.to_f64() * 100.0
+                    if one < v { v = one }
+                }
+            } else if ask.lookup(what) is .Some(want) {
+                if b.fonts[n].traits.lookup(what) is .Some(have) { v = score(want, have, what) }
+            }
+            now.push(v)
+            if state == 0 {
+                let was = best[now.len() - 1]
+                if v > was {
+                    state = -1
+                    break
+                }
+                if v < was { state = 1 }
+            }
+        }
+        if state == 1 {
+            best = now
+            found = .Some(n)
+        }
+    }
+    let .Some(n) = found else { return .None }
+    let f = b.fonts[n].clone()
+    let s = f.style.lower()
+    let has_bold = if has_any(s, ["thin", "light", "regular", "roman", "book"]) { false } else if has_any(s, ["medium", "semibold", "demibold"]) { strong } else { has_any(s, heavy) }
+    let names = f.traits.lookup("family") ?? []
+    let same = false
+    for n in names { if n.word.lower().starts_with(family.lower()) { same = true } }
+    .Some(FontPick {
+        path: f.path.clone(), index: f.index, thick: strong && !has_bold, slanted: italic && !has_any(s, ["italic", "oblique", "slant"])
+        name: if names.is_empty() { "" } else { "${names[0].word} ${f.style}" }, same
+    })
+}
+
+/// What the fonts of this computer give for each `family|bold|italic` line, for checks from outside.
+pub fn font_picks(lines: [str], at: FontPlaces) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(b) = open_font_book(at) else { return out }
+    for l in lines {
+        let p = l.split("|")
+        if p.len() < 3 { continue }
+        if b.pick(p[0], p[1] == "1", p[2] == "1") is .Some(k) { out.push("$l|${k.path}|${k.index}|${k.thick}|${k.slanted}") } else { out.push("$l|none") }
+    }
+    out
+}
+
+test "the language comes from the locale" {
+    assert tongue_of("en_US.UTF-8") == "en-us" && tongue_of("C") == "en" && tongue_of("de_DE@euro") == "de-de"
+    assert weight_of(400.0) == 80.0 && weight_of(450.0) == 90.0 && weight_of(1200.0) == 215.0
+}
