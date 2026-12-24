@@ -368,13 +368,34 @@ VCU118's uncapped full response contained 205,849,624 bytes.
 
 `PROBE BOARD stream-known` replays an unchanged snapshot with every revision from the first dirty reply. At `cc2ff99`, net propagation invalidates only contact components touching the dirty region. For the same VCU118 box, the initial reply fell from 174,999 findings (65,700,832 bytes) to 12,844 (5,436,813 bytes). Five subsequent calls returned 425 bytes each with no changes or removals. Median dispatch took 0.243 ms. This measurement excludes request construction, parsing and actual board edits.
 
-The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs, cached text outlines and custom `.kicad_wks` drawing sheets (`8685faa`, verified 9/9 against live `kicad-cli` + 10/10 native & 1/1 VM). Remaining gaps include merged-trace clipping and delay rounding at pads and vias, curved return-path boundaries, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper (dimension lines are covered) and uncached or multi-contour TrueType glyphs. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
+The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs, cached text outlines and custom `.kicad_wks` drawing sheets (`8685faa`, verified 9/9 against live `kicad-cli` + 10/10 native & 1/1 VM). Remaining gaps include merged-trace clipping and delay rounding at pads and vias, curved return-path boundaries, differential arc gap measurements, slivers where drawings or pads overlap other copper (a sharp filled polygon poking out of another gives one in KiCad and none here: 264 on 12 boards of `sliver_oracle.py` with `poly`, in work) and uncached or multi-contour TrueType glyphs. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
 
 #### Timing and net-chain DRC
 
 - `63015f0` evaluates length and skew limits in fs, ps and ns. Measurements use attoseconds and include per-layer propagation, barrel height, via overrides and pad-to-die delay. The live 17.4 `time_calculations` board and eight skew references matched. The live fixture caught an 80 fs error from extending an off-centre trace to a pad centre.
 - `2fd9b81` follows the path between terminal pads across layer changes, T contacts and series footprints. A missing terminal, disconnected path or reachable loop selects the per-chain sum with a bridge allowance for each footprint.
 - `bfc136c` checks stub length and delay per branch. It groups uncovered trace copper by physical contact for `return_path`, using filled zones on the requested layer and falling back to outlines where no fill exists. The three live chain boards (`issue25065`, `test_drc_net_chain_tuning_profiles`, `net_chain_bridging_tuning_profiles`) matched before rebase. None exercises a failing chain length, stub or return-path constraint. Positive cases are covered by in-memory Blood tests in `drc_profile_tests.blood` and `drc_return_path.blood`.
+
+#### Custom rules, net classes and scaled footprints
+
+Each script writes random boards or projects and compares every finding with `kicad-cli pcb drc` 10.99.0-bp.17.4. All take `KICAD_CLI PROBE BOARDS SEED`.
+
+| Script in `pkg/pcbnew` | Compares | Latest result |
+|---|---|---|
+| `property_oracle.py` | Item properties in rule expressions (`5aa490c`) | 5,300 boards at landing, 100 at `62b5f71`: 0 differ. 177 properties seen |
+| `function_oracle.py` | Rule functions, among them `fromTo`, `isStackedVia` and `hasNetChain` (`70601a7`) | 100 boards, 4,159 findings: 0 differ |
+| `membership_oracle.py` | Groups, sheets and child sheets | 100 boards, 3,145 findings: 0 differ |
+| `netclass_oracle.py` | Net class resolver `kicad_doc.netclass`: patterns, expressions, buses, old project formats (`74fcaaf`) | 3,200 projects at landing, 60 at `62b5f71`: 0 differ |
+| `stitch_oracle.py` | Overlapping stitching areas, tracks on drilled-away layers (`1ca4450`) | 100 boards, 3,476 findings: 0 differ |
+| `scaled_oracle.py` | Pads, drawings and texts of scaled footprints, arc ends, annular rings, default text sizes (`fb1d086`) | 350 boards of all kinds, 21,055 findings: 2 boards differ. 400 text boards: 0 differ |
+
+Known differences and limits:
+
+- A custom pad whose primitives enclose a gap can report another annular width. KiCad joins the gap to the outline with a zero-width cut and measures to its end, which depends on Clipper's point order. Both boards above are this case.
+- Too few arguments to a function inside a compound expression, and `(A).Type`, behave differently from KiCad on purpose.
+- The 100-board property run saw no value for 28 properties, among them `Region`, `Regional Stack`, `Allowed Copper` and `Barcode Type`. The script prints the list. Footprint variants are not compared either.
+- Dimension texts are worked out again on load, as KiCad does.
+- Boards built with `build_parsed` have no source text. Rules that name a property read from the file then add a note.
 
 #### Drawings in the DRC
 
