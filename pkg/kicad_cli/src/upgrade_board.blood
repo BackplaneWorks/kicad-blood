@@ -12,14 +12,16 @@ const LAYERS_RENUMBERED: str = "20240819"
 const VIAS_FOLLOW: str = "20250228"
 /// a zone in a footprint has the footprint's coordinates,
 const ZONES_LOCAL: str = "20260616"
+/// The first version that keeps footprint items in the footprint's own frame.
+priv const TRANSFORMED: str = "20260616"
 /// bold strokes are stored as the person set them.
 const STROKE_KEPT: str = "20260826"
 
 pub struct NoUpgrade { pub what: str }
 
-priv fn node(name: str, value: str) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [value.clone()]) }
+pub fn node(name: str, value: str) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [value.clone()]) }
 
-priv fn is_list(t: kicad_sexpr.Tree, name: str) -> bool { t is .List(_) && t.head() == name }
+pub fn is_list(t: kicad_sexpr.Tree, name: str) -> bool { t is .List(_) && t.head() == name }
 
 /// The same, for those of `new` that `t` does not have.
 priv fn missing(t: kicad_sexpr.Tree, before: [str], new: [kicad_sexpr.Tree]) -> kicad_sexpr.Tree {
@@ -346,7 +348,6 @@ priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgr
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.items() {
         if is_list(x, "name") && x.arg(0).is_empty() { continue }
-        if teardrop && (is_list(x, "uuid") || is_list(x, "name")) { continue }
         if is_list(x, "net_name") || is_list(x, "filled_areas_thickness") { continue }
         if is_list(x, "priority") && x.arg(0) == "0" { continue }
         if is_list(x, "net") {
@@ -370,20 +371,37 @@ priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgr
         }
         out.push(x.clone())
     }
-    .List(move out)
+    .List(fills_by_layer(out))
+}
+
+/// A zone's items with its fills in the order of their layers.
+priv fn fills_by_layer(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let keys: Vec<(str, u64)> = []
+    let sorted = true
+    for i in 0..items.len() {
+        if !is_list(items[i], "filled_polygon") { continue }
+        let key = layer_place(items[i])
+        if !keys.is_empty() && key < keys[keys.len() - 1].0 { sorted = false }
+        keys.push((move key, i))
+    }
+    if sorted { return items.to_vec() }
+    keys.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let n: u64 = 0
+    for x in items {
+        if !is_list(x, "filled_polygon") { out.push(x.clone()); continue }
+        out.push(items[keys[n].1].clone())
+        n += 1
+    }
+    out
 }
 
 /// A zone's points from board to footprint coordinates.
 priv fn on_footprint(t: kicad_sexpr.Tree, f: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    if t is .Atom(_) { return t.clone() }
-    if t.head() == "xy" {
-        let turn = number(f.value("at", 2)) * 3.141592653589793 / 180.0
-        let x = number(t.arg(0)) - number(f.value("at", 0))
-        let y = number(t.arg(1)) - number(f.value("at", 1))
-        return kicad_sexpr.atoms("xy", [length(x * turn.cos() - y * turn.sin()), length(x * turn.sin() + y * turn.cos())])
-    }
+    let frame = kicad_cli.downgrade.frame_at(f.value("at", 0), f.value("at", 1), f.value("at", 2))
+    if is_list(t, "xy") { return frame.moved(t, .Home) }
     let out: Vec<kicad_sexpr.Tree> = []
-    for x in t.items() { out.push(on_footprint(x, f)) }
+    for x in t.items() { out.push(frame.moved(x, .Home)) }
     .List(move out)
 }
 
@@ -392,7 +410,7 @@ priv fn point_on_footprint(t: kicad_sexpr.Tree, f: kicad_sexpr.Tree) -> kicad_se
     t.with("at", kicad_sexpr.atoms("at", [p.arg(0), p.arg(1)]))
 }
 
-priv fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
+pub fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
 
 priv fn length(v: f64) -> str {
     let scaled = v * 1000000.0
@@ -567,6 +585,19 @@ priv fn rechecked(t: kicad_sexpr.Tree, known: Map<str, str>) -> kicad_sexpr.Tree
     .List(move out)
 }
 
+/// A turned footprint whose texts lie where reading an older file puts them.
+priv fn settled(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let at = t.find("at") ?? return t.clone()
+    let frame = kicad_cli.downgrade.frame_at(at.arg(0), at.arg(1), at.arg(2))
+    if frame.square { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        let place: Option<kicad_sexpr.Tree> = if is_list(x, "property") || is_list(x, "fp_text") { x.find("at") } else { .None }
+        out.push(match place { .Some(p) => x.with("at", frame.settled(p)), .None => x.clone() })
+    }
+    .List(move out)
+}
+
 priv fn footprint(t: kicad_sexpr.Tree, nets: Nets, on_board: bool) -> kicad_sexpr.Tree fails { NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
     let layered = false
@@ -594,11 +625,11 @@ priv fn footprint(t: kicad_sexpr.Tree, nets: Nets, on_board: bool) -> kicad_sexp
         if !is_list(x, "fields") { whole.push(x.clone()); continue }
         for p in x.items() { if p is .List(_) { whole.push(p.clone()) } }
     }
-    .List(in_order(whole))
+    .List(in_order(whole, true))
 }
 
 /// `v` with zeros in front up to `width`, so that text order is number order.
-priv fn wide(v: u64, width: u64) -> str {
+pub fn wide(v: u64, width: u64) -> str {
     let n = "$v"
     let out = ""
     for _ in n.len()..width { out.push("0") }
@@ -616,12 +647,32 @@ priv fn place(s: str) -> str {
 priv fn point(t: kicad_sexpr.Tree, name: str) -> str { "${place(t.value(name, 0))}${place(t.value(name, 1))}" }
 
 /// The layer's place in KiCad's own numbering.
-priv fn layer_place(t: kicad_sexpr.Tree) -> str {
+pub fn layer_place(t: kicad_sexpr.Tree) -> str {
     let name = kicad_sexpr.unquote(t.value("layer", 0))
     layer_number(if name.is_empty() { kicad_sexpr.unquote(t.value("layers", 0)) } else { name })
 }
 
-priv fn layer_number(name: str) -> str {
+/// The numbers of all layers of an item, in order.
+pub fn layers_place(t: kicad_sexpr.Tree) -> str {
+    let all = t.find("layers") ?? return layer_place(t)
+    let numbers: Vec<str> = []
+    for x in all.items()[1..all.items().len()] {
+        let name = x.text()
+        if name == "*.Cu" || name == "F&B.Cu" {
+            numbers.push("000")
+            numbers.push("002")
+            if name == "*.Cu" { for i in 1..31 { numbers.push(layer_number("In$i.Cu")) } }
+        } else if name.starts_with("*.") {
+            for side in ["F", "B"] { numbers.push(layer_number("$side${name[1..name.len()]}")) }
+        } else { numbers.push(layer_number(name)) }
+    }
+    numbers.sort()
+    let out = ""
+    for n in numbers { out.push(n) }
+    out
+}
+
+pub fn layer_number(name: str) -> str {
     if name.starts_with("*.") { return layer_number("F${name[1..name.len()]}") }
     if name == "F&B.Cu" { return "000" }
     let names: [str] = ["F.Cu", "F.Mask", "B.Cu", "B.Mask", "", "F.SilkS", "", "B.SilkS", "", "F.Adhes", "", "B.Adhes", "", "F.Paste", "", "B.Paste", "",
@@ -694,14 +745,18 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     if in_footprint { "0$layer$rank$start$end$rest" } else { "0$layer$start$end$rank$rest" }
 }
 
-priv fn place_of(t: kicad_sexpr.Tree) -> str {
+priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     let head = t.head()
     if head == "footprint" { return "${layer_place(t)}${t.value("uuid", 0)}" }
     if head == "zone" {
-        // Teardrops have no id and go by their outline, after the others.
-        if !is_teardrop(t) { return "${layer_place(t)}0" }
-        let out = "${layer_place(t)}1"
-        if t.find("polygon") is .Some(p) { if p.find("pts") is .Some(c) { for x in c.items() { if is_list(x, "xy") { out.push("${place(x.arg(0))}${place(x.arg(1))}") } } } }
+        let layers = "${layers_place(t)} "
+        if !is_teardrop(t) && !in_footprint { return "${layers}0${t.value("uuid", 0)}" }
+        // Teardrops keep no id and go by their outline, after the others.
+        let count: u64 = 0
+        let corners = ""
+        if t.find("polygon") is .Some(p) { if p.find("pts") is .Some(c) { for x in c.items() { if is_list(x, "xy") { count += 1; corners.push("${place(x.arg(0))}${place(x.arg(1))}") } } } }
+        let out = if in_footprint { "${wide(whole_number(t.value("priority", 0)), 9)}$layers" } else { "${layers}1" }
+        out.push("${wide(count, 9)}$corners${if in_footprint { t.value("uuid", 0) } else { "" }}")
         return out
     }
     if head == "image" { return "0~" }
@@ -760,14 +815,14 @@ priv fn without_pads(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 /// Runs of footprints, drawings, pads and zones in the order KiCad saves them; everything else stays put.
-priv fn in_order(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+priv fn in_order(items: [kicad_sexpr.Tree], in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
     let i: u64 = 0
     while i < items.len() {
         let kind = run_kind(items[i])
         if kind == 0 { out.push(items[i].clone()); i += 1; continue }
         let keys: Vec<str> = []
-        while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i])} ${wide(i, 9)}"); i += 1 }
+        while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i], in_footprint)} ${wide(i, 9)}"); i += 1 }
         keys.sort()
         if kind == 3 { settle(mut keys) }
         for k in keys { out.push(items[whole_number(k[k.len() - 9..k.len()])].clone()) }
@@ -867,7 +922,6 @@ priv fn pad_layers(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     for x in t.items() {
         let name = kicad_sexpr.unquote(x.raw())
         if name == "layers" { continue }
-        if name == "F&B.Cu" { name = "*.Cu" }
         let rank = layer_number(name)
         // The whole-stack names have an order of their own.
         if name.starts_with("*.") { rank = match name { "*.Cu" => "000", "*.Adhes" => "001", "*.Paste" => "002", "*.SilkS" => "003", "*.Mask" => "004", _ => "005" } }
@@ -985,7 +1039,34 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
 
 /// `src` as KiCad 10.99 would save it, or why this cannot do it.
 pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
+    nameless(upgraded_board(src)?.tree).pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+}
+
+/// The board without the ids and names of its teardrops, which KiCad no longer writes.
+priv fn nameless(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(if is_list(x, "zone") && is_teardrop(x) { x.without(["uuid", "name"]) } else { x.clone() }) }
+    .List(move out)
+}
+
+/// A pad's `layers` with all copper for "F&B.Cu", which only KiCad 9 tells apart.
+pub fn whole_stack(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.head() != "layers" || t.arg(0) != "F&B.Cu" { return t.clone() }
+    let items = t.items()
+    items[1] = kicad_sexpr.quoted("*.Cu")
+    .List(move items)
+}
+
+/// A board in the current format, and its nets by KiCad's own numbers.
+pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
+
+pub fn upgraded_board(src: str) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    if read.value("version", 0) < TRANSFORMED {
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for x in read.items() { rows.push(if is_list(x, "footprint") || is_list(x, "module") { settled(x) } else { x.clone() }) }
+        read = .List(move rows)
+    }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = read.value("version", 0)
     if version.len() != 8 || version < OLDEST || version > BOARD_FORMAT { fail NoUpgrade { what: "board format $version" } }
@@ -1059,11 +1140,11 @@ pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
     let bytes: [u8] = src
     for b in bytes { mark = (mark ^ b.to_u64()).wrapping_mul(1099511628211) }
     let ready: kicad_sexpr.Tree = with_ids(.List(move out), "${src.len()} $mark")
-    let done: kicad_sexpr.Tree = .List(in_order(by_kind(arranged(tracks_in_order(ready.items(), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], []))))
-    if !src.contains("(embedded_files") { return done.pretty() }
+    let done: kicad_sexpr.Tree = .List(in_order(by_kind(arranged(tracks_in_order(ready.items(), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], [])), false))
+    if !src.contains("(embedded_files") { return Upgraded { tree: move done, nets: move places } }
     let known: Map<str, str> = Map.new()
     checksums(done, mut known)
-    rechecked(done, known).pretty()
+    Upgraded { tree: rechecked(done, known), nets: move places }
 }
 
 priv fn upgraded(items: str) -> kicad_sexpr.Tree {
