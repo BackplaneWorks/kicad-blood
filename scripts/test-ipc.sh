@@ -52,6 +52,8 @@ python3 pkg/kicad_ipc/test/import_netlist.py "$BIN" "$P/usb-test-board/usb-test-
 python3 pkg/kicad_ipc/test/review.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
+echo "==> The API descriptor, without KiCad's"
+python3 pkg/kicad_ipc/test/api_descriptor_test.py "$BIN" "$COEDIT"
 echo "==> Footprint preservation and FlipItems geometry"
 python3 pkg/kicad_ipc/test/footprint_test.py "$BIN" "$COEDIT"
 echo "==> Zones read, edited and saved as KiCad does"
