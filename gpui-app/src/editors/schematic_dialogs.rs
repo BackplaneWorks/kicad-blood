@@ -1181,12 +1181,99 @@ C1 out 0 100n
 
 const TRACE_PALETTE: &[u32] = &[0x76e0c3, 0x60a5fa, 0xfbbf24, 0xf87171, 0xc084fc, 0x4ade80];
 
+/// Rewrite a SPICE deck's analysis and `.print` directives for the selected `SpiceAnalysis` mode.
+pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
+    let mut lines: Vec<&str> = deck
+        .lines()
+        .filter(|line| {
+            let l = line.trim().to_ascii_lowercase();
+            !(l.starts_with(".op")
+                || l.starts_with(".tran")
+                || l.starts_with(".ac")
+                || l.starts_with(".dc")
+                || l.starts_with(".print")
+                || l.starts_with(".end"))
+        })
+        .collect();
+
+    let directives: &[&str] = match analysis {
+        SpiceAnalysis::OperatingPoint => &[".op", ".print op v(in) v(out)"],
+        SpiceAnalysis::Transient => &[".tran 10u 1m", ".print tran v(in) v(out)"],
+        SpiceAnalysis::AcSweep => &[".ac dec 20 10 1Meg", ".print ac v(out)"],
+        SpiceAnalysis::DcSweep => &[".dc V1 0 3.3 0.1", ".print dc v(in) v(out)"],
+    };
+    lines.extend_from_slice(directives);
+    lines.push(".end");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+impl SpiceSimState {
+    pub fn set_analysis(&mut self, analysis: SpiceAnalysis) {
+        self.analysis = analysis;
+        self.deck = apply_analysis_to_deck(&self.deck, analysis);
+    }
+}
+
+/// Format an engineering value compactly for waveform axis readouts.
+fn fmt_eng(v: f64) -> String {
+    let a = v.abs();
+    if a == 0.0 {
+        "0".into()
+    } else if a >= 1e6 {
+        format!("{:.2}M", v / 1e6)
+    } else if a >= 1e3 {
+        format!("{:.2}k", v / 1e3)
+    } else if a >= 1.0 {
+        format!("{:.3}", v)
+    } else if a >= 1e-3 {
+        format!("{:.2}m", v * 1e3)
+    } else if a >= 1e-6 {
+        format!("{:.2}u", v * 1e6)
+    } else {
+        format!("{:.2e}", v)
+    }
+}
+
+fn waveform_range_summary(waveforms: &[SpiceWaveform]) -> Option<String> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut x_label = "x";
+    for wf in waveforms.iter().filter(|w| w.visible) {
+        if !wf.x_label.is_empty() {
+            x_label = &wf.x_label;
+        }
+        for &xv in &wf.x {
+            min_x = min_x.min(xv);
+            max_x = max_x.max(xv);
+        }
+        for &yv in &wf.y {
+            min_y = min_y.min(yv);
+            max_y = max_y.max(yv);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "{x_label}: [{} .. {}]   Y: [{} .. {}]",
+        fmt_eng(min_x),
+        fmt_eng(max_x),
+        fmt_eng(min_y),
+        fmt_eng(max_y),
+    ))
+}
+
 /// Parse tabular `ngspice -b` stdout from `.print` and `.op` directives into structured waveforms.
 pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
     let mut waveforms: Vec<SpiceWaveform> = Vec::new();
     let mut op_values: Vec<(String, f64)> = Vec::new();
     let mut headers: Vec<String> = Vec::new();
     let mut in_table = false;
+    let mut op_table_cols: Vec<String> = Vec::new();
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
@@ -1195,6 +1282,18 @@ pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
         }
         if line.starts_with("Index") {
             let cols: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            if cols.len() >= 2
+                && (cols[1].starts_with("v(")
+                    || cols[1].starts_with("V(")
+                    || cols[1].starts_with("i(")
+                    || cols[1].starts_with("I("))
+            {
+                // Operating point table: `Index v(in) v(out)` (no X-axis column)
+                op_table_cols = cols[1..].to_vec();
+                in_table = false;
+                continue;
+            }
+            op_table_cols.clear();
             if cols.len() >= 3 {
                 let x_label = cols[1].clone();
                 headers = cols[2..].to_vec();
@@ -1213,6 +1312,19 @@ pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
                 in_table = true;
             }
             continue;
+        }
+
+        if !op_table_cols.is_empty() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 1 + op_table_cols.len() && parts[0].parse::<usize>().is_ok() {
+                for (idx, name) in op_table_cols.iter().enumerate() {
+                    if let Ok(v) = parts[1 + idx].parse::<f64>() {
+                        op_values.push((name.clone(), v));
+                    }
+                }
+                op_table_cols.clear();
+                continue;
+            }
         }
 
         if in_table {
@@ -1440,6 +1552,13 @@ pub fn render_spice_sim_dialog(
         );
     }
 
+    let axis_summary = waveform_range_summary(&waveforms);
+    let op_values = state
+        .result
+        .as_ref()
+        .map(|r| r.op_values.clone())
+        .unwrap_or_default();
+
     div()
         .absolute()
         .inset_0()
@@ -1516,7 +1635,36 @@ pub fn render_spice_sim_dialog(
                                 .border_color(theme.line())
                                 .child(render_waveform_plot(waveforms, theme)),
                         )
+                        .when_some(axis_summary, |el, summary| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.dim())
+                                    .child(SharedString::from(summary)),
+                            )
+                        })
                         .child(legend)
+                        .when(!op_values.is_empty(), |el| {
+                            let mut strip = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .bg(theme.bg())
+                                .border_1()
+                                .border_color(theme.line());
+                            for (k, v) in op_values.iter().take(8) {
+                                strip = strip.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.info())
+                                        .child(SharedString::from(format!("{k} = {}", fmt_eng(*v)))),
+                                );
+                            }
+                            el.child(strip)
+                        })
                         .when_some(state.error.clone(), |el, err| {
                             el.child(
                                 div()
@@ -1640,13 +1788,29 @@ mod tests {
     }
 
     #[test]
-    fn ngspice_runner_executes_rc_transient_when_installed() {
+    fn ngspice_runner_executes_tran_ac_dc_and_op_when_installed() {
         if Command::new("ngspice").arg("--version").output().is_err() {
             return;
         }
-        let res = run_ngspice(&default_rc_demo_deck()).unwrap();
-        assert_eq!(res.waveforms.len(), 2);
-        assert!(res.waveforms[0].x.len() > 10);
-        assert!(res.waveforms[1].y.iter().any(|&v| v > 1.0));
+        // Transient
+        let tran = run_ngspice(&default_rc_demo_deck()).unwrap();
+        assert_eq!(tran.waveforms.len(), 2);
+        assert!(tran.waveforms[0].x.len() > 10);
+        assert!(tran.waveforms[1].y.iter().any(|&v| v > 1.0));
+        assert!(waveform_range_summary(&tran.waveforms).is_some());
+
+        // AC sweep & DC sweep via apply_analysis_to_deck
+        let ac_base = "* AC RC\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 100n\n.end\n";
+        let ac = run_ngspice(&apply_analysis_to_deck(ac_base, SpiceAnalysis::AcSweep)).unwrap();
+        assert_eq!(ac.waveforms.len(), 1);
+        assert!(ac.waveforms[0].x.len() > 20);
+
+        let dc_base = "DC divider\nV1 in 0 3.3\nR1 in out 1k\nR2 out 0 1k\n.end\n";
+        let dc = run_ngspice(&apply_analysis_to_deck(dc_base, SpiceAnalysis::DcSweep)).unwrap();
+        assert_eq!(dc.waveforms.len(), 2);
+        assert!(dc.waveforms[1].y.iter().any(|&v| (v - 1.65).abs() < 0.05));
+
+        let op = run_ngspice(&apply_analysis_to_deck(dc_base, SpiceAnalysis::OperatingPoint)).unwrap();
+        assert!(op.op_values.iter().any(|(k, v)| k.contains("out") && (*v - 1.65).abs() < 0.05));
     }
 }
