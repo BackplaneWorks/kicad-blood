@@ -721,13 +721,8 @@ impl Batch {
             let row = (index as f64 - (lines as f64 - 1.) * 0.5) * 1.6;
             super::text::layout(line, |x, advance, run, glyph| {
                 let at = |dx, dy| rotate([(x - center + dx) * h, (row + dy) * h], rot, p);
-                let width = (h * run.scale
-                    / if glyph.starts_with(b"Po") {
-                        15.
-                    } else {
-                        7.
-                    })
-                .max(0.8);
+                let width =
+                    (h * run.scale / if glyph.starts_with(b"Po") { 15. } else { 7. }).max(0.8);
                 if let Some(y) = run.bar {
                     self.stroke(color, at(0., y), at(advance, y), width);
                 }
@@ -768,7 +763,11 @@ fn geometry<'a>(
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let color = if scene.selected.contains(&item.id) {
+        let color = if item.layer == super::PAD_NUMBER_LAYER
+            && (scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
+        {
+            0x10161eff
+        } else if scene.selected.contains(&item.id) {
             0xffe26aff
         } else if scene.highlighted.contains(&item.id) {
             0x48fff3ff
@@ -819,6 +818,46 @@ fn geometry<'a>(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn highlighted_pad_keeps_a_contrasting_number() {
+    use super::Item;
+    let mut scene = Scene::new(vec![
+        Item {
+            id: 1,
+            layer: 0,
+            color: 0xff0000ff,
+            shape: Shape::Rect([0., 0.], [2., 2.], 0., 0.),
+        },
+        Item {
+            id: 1,
+            layer: super::PAD_NUMBER_LAYER,
+            color: 0xffffffff,
+            shape: Shape::Text([0., 0.], "1".into(), 1., 0.),
+        },
+    ]);
+    for (selected, fill) in [(false, 0x48fff3ff), (true, 0xffe26aff)] {
+        scene.highlighted.insert(1);
+        if selected {
+            scene.selected.insert(1);
+        }
+        let mut batch = Batch::default();
+        overlays(
+            &mut batch,
+            &scene,
+            Transform {
+                offset: [20., 20.],
+                scale: 10.,
+            },
+            [0., 0., 40., 40.],
+        );
+        batch.flush();
+        assert_eq!(
+            batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            [fill, 0x10161eff]
+        );
     }
 }
 

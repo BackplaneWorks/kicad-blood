@@ -847,7 +847,7 @@ priv struct AsmCollision { first: str, second: str, clearance_mm: f64 }
 
 priv fn encode_assembly_reply_full(status: u64, path: str, manifest: str, cols: [AsmCollision], err: str, res: str) -> Reply {
     let o = std.bytes.Bytes.new()
-    put_uint(mut o, 1, status)
+    put_uint(mut o, 1, if status == 1 { 1 } else { 2 })
     put_text(mut o, 2, path)
     put_text(mut o, 3, manifest)
     for col in cols {
@@ -860,6 +860,24 @@ priv fn encode_assembly_reply_full(status: u64, path: str, manifest: str, cols: 
     put_text(mut o, 5, err)
     put_text(mut o, 6, res)
     good("kiapi.backplane.AssemblyResponse", move o)
+}
+
+priv fn rotate_step(src: str, angles: XYZ) -> str {
+    if angles.x == 0.0 && angles.y == 0.0 && angles.z == 0.0 { return src.clone() }
+    let out = ""
+    for line in src.split("\n") {
+        let marker = if line.contains("=DIRECTION(") { "DIRECTION('',(" } else { "CARTESIAN_POINT('',(" }
+        let start = line.find(marker) catch { _ => { out.push("$line\n"); continue } }
+        let at = start + marker.len()
+        let end = line.find_from("))", at) catch { _ => { out.push("$line\n"); continue } }
+        let v: Vec<f64> = []
+        let coords = line[at..end].clone()
+        for part in coords.split(",") { v.push(std.num.parse_f64(part.trim()) ?? 0.0) }
+        if v.len() != 3 { out.push("$line\n"); continue }
+        let p = asm_rotate(XYZ { x: v[0], y: v[1], z: v[2] }, angles)
+        out.push("${line[0..at]}${p.x},${p.y},${p.z}${line[end..line.len()]}\n")
+    }
+    out
 }
 
 priv fn translate_step_point(line: str, dx: f64, dy: f64, dz: f64) -> str {
@@ -1130,6 +1148,15 @@ priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, ha
     .None
 }
 
+priv fn native_destination(path: str) -> bool {
+    let parts = cut(path).1.split(".")
+    parts.len() > 1 && parts[parts.len() - 1].starts_with("kicad_")
+}
+
+priv fn assembly_failure(reason: str) -> Reply {
+    encode_assembly_reply(2, "", "", reason, "")
+}
+
 priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     match c.kind {
         "kiapi.backplane.OpenAssemblyTab"
@@ -1149,6 +1176,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let parsed = std.json.Value.parse(m) catch {
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
+            if native_destination(p) { return assembly_failure("Assembly manifests require a JSON destination. Use EditMultiBoard for native files.") }
             let norm = std.json.encode(parsed)
             std.sys.Fs.write(p, std.bytes.of_str(norm)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write assembly file", "") }
             encode_assembly_reply(1, p, norm, "", "{\"saved\":true}")
@@ -1190,6 +1218,22 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let parsed = std.json.Value.parse(m) catch {
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
+            if jf(parsed, "version", 0.0) != 1.0 || parsed.get_view("electrical").is_some() {
+                let electrical = parsed.get("electrical") ?? (std.json.Value.parse("{}") ?? std.json.Value.Null)
+                let errors: Vec<str> = []
+                let snap = electrical_snapshot(s, parsed, p, electrical, mut errors)
+                let result = std.json.encode(snap)
+                if !errors.is_empty() { return encode_assembly_reply(2, "", "", errors[0], result) }
+                if uint(body, 3) == 0 { return encode_assembly_reply(1, "", "", "", result) }
+                if p.is_empty() { return encode_assembly_reply(2, "", "", "assembly path is required to save snapshot", result) }
+                if native_destination(p) { return encode_assembly_reply(2, "", "", "Assembly manifests require a JSON destination. Use EditMultiBoard for native files.", result) }
+                let updated = asm_with(parsed, "electrical", asm_with(electrical, "snapshot", move snap))
+                std.sys.Fs.write_atomic(p, std.bytes.of_str(std.json.encode(updated))) catch {
+                    _ => return encode_assembly_reply(2, "", "", "failed to write assembly file", result)
+                }
+                return encode_assembly_reply(1, p, "", "", result)
+            }
+            // Legacy version=1 board_path manifests predate explicit electrical links.
             let net_counts: Map<str, u64> = Map.new()
             let inst_count: u64 = 0
             if parsed.get_view("instances") is .Some(arr) {
@@ -1231,52 +1275,10 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             encode_assembly_reply(1, p, m, "", "{\"synced\":true,\"instances\":$inst_count,\"shared_nets\":${std.json.encode(shared)}}")
         }
         "kiapi.backplane.ResolveAssemblyMates" => {
-            let p = text(body, 1)
-            let m = load_assembly_manifest(p, text(body, 2))
-            let parsed = std.json.Value.parse(m) catch {
-                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
-            }
-            let pos_x: Map<str, f64> = Map.new()
-            let pos_y: Map<str, f64> = Map.new()
-            let pos_z: Map<str, f64> = Map.new()
-            if parsed.get_view("instances") is .Some(arr) {
-                if arr.is_array() {
-                    for i in 0..arr.len() {
-                        let .Some(el) = arr.at_view(i) else { continue }
-                        let id = js(el, "id")
-                        if !id.is_empty() {
-                            pos_x.insert(id.clone(), jf(el, "x_mm", 0.0))
-                            pos_y.insert(id.clone(), jf(el, "y_mm", 0.0))
-                            pos_z.insert(id, jf(el, "z_mm", 0.0))
-                        }
-                    }
-                }
-            }
-            let out = "["
-            let first = true
-            let all_aligned = true
-            if parsed.get_view("mates") is .Some(marr) {
-                if marr.is_array() {
-                    for i in 0..marr.len() {
-                        let .Some(el) = marr.at_view(i) else { continue }
-                        let mid = js(el, "id")
-                        if mid.is_empty() { mid = "mate-$i" }
-                        let a = js(el, "from_instance")
-                        let b = js(el, "to_instance")
-                        let dx = (pos_x.lookup(b) ?? 0.0) - (pos_x.lookup(a) ?? 0.0) - jf(el, "dx_mm", 0.0)
-                        let dy = (pos_y.lookup(b) ?? 0.0) - (pos_y.lookup(a) ?? 0.0) - jf(el, "dy_mm", 0.0)
-                        let dz = std.f64.abs((pos_z.lookup(b) ?? 0.0) - (pos_z.lookup(a) ?? 0.0) - jf(el, "dz_mm", 0.0))
-                        let lat = std.f64.sqrt(dx * dx + dy * dy)
-                        let aligned = lat <= 0.25 && dz <= 0.25
-                        if !aligned { all_aligned = false }
-                        if !first { out.push(",") }
-                        first = false
-                        out.push("{\"id\":${std.json.encode(mid)},\"from\":${std.json.encode(a)},\"to\":${std.json.encode(b)},\"lateral_error_mm\":$lat,\"z_gap_mm\":$dz,\"aligned\":$aligned}")
-                    }
-                }
-            }
-            out.push("]")
-            encode_assembly_reply(1, p, m, "", "{\"resolved\":$all_aligned,\"mates\":$out}")
+            let m = load_assembly_manifest(text(body, 1), text(body, 2))
+            let parsed = std.json.Value.parse(m) catch { _ => return assembly_failure("invalid manifest JSON") }
+            let resolved = apply_mates(parsed) catch { Failed { why } => return assembly_failure(why) }
+            encode_assembly_reply(1, "", std.json.encode(resolved), "", "")
         }
         "kiapi.backplane.CheckAssemblyCollisions" => {
             let p = text(body, 1)
@@ -1338,33 +1340,40 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let p = text(body, 1)
             let m = load_assembly_manifest(p, text(body, 2))
             let out = text(body, 3)
-            if out.is_empty() { return encode_assembly_reply(3, p, m, "output_path is required", "") }
-            let parsed = std.json.Value.parse(m) catch {
+            if out.is_empty() { return assembly_failure("output_path is required") }
+            if native_destination(out) { return assembly_failure("invalid STEP destination") }
+            let input = std.json.Value.parse(m) catch {
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
+            let parsed = apply_mates(input) catch { Failed { why } => return assembly_failure(why) }
             let inst_steps: Vec<(str, f64, f64, f64)> = []
             if parsed.get_view("instances") is .Some(arr) {
                 if arr.is_array() {
                     for i in 0..arr.len() {
                         let .Some(el) = arr.at_view(i) else { continue }
-                        let bp = js(el, "board_path")
+                        let bp = js(el, "source")
+                        if bp.is_empty() { bp = js(el, "board_path") }
                         if bp.is_empty() { bp = js(el, "board") }
                         if bp.is_empty() { bp = js(el, "path") }
-                        if bp.is_empty() { continue }
+                        if !bp.starts_with("/") && !p.is_empty() { bp = std.path.normalize(std.path.join(cut(p).0, bp)) }
+                        if !bp.ends_with(".kicad_pcb") || jb(el, "folded") { return assembly_failure("only flat board sources supported") }
+                        let pose = asm_pose(el) catch { Failed { why } => return assembly_failure(why) }
                         let id = js(el, "id")
                         if id.is_empty() { id = "inst-$i" }
                         let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
                         let model = kicad_cli.model.checked_board(btext, id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
                         let step_text = kicad_cli.step.export_step_default(model)
                         if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
-                        inst_steps.push((step_text, jf(el, "x_mm", 0.0), jf(el, "y_mm", 0.0), jf(el, "z_mm", 0.0)))
+                        let rotated_text = rotate_step(step_text, pose.rot)
+                        let y = if js(el, "source").is_empty() { pose.pos.y } else { -pose.pos.y }
+                        inst_steps.push((rotated_text, pose.pos.x, y, pose.pos.z))
                     }
                 }
             }
             if inst_steps.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
             let combined = merge_assembly_steps(inst_steps)
-            std.sys.Fs.write(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
-            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":${inst_steps.len()},\"bytes\":${combined.len()},\"exported\":true}")
+            std.sys.Fs.write_atomic(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
+            encode_assembly_reply(1, out, "", "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":${inst_steps.len()},\"bytes\":${combined.len()},\"exported\":true}")
         }
         _ => unhandled(c.kind),
     }
@@ -1533,4 +1542,160 @@ pub fn dispatch_backplane_meta(s: Server, c: Call, body: [u8]) -> Option<Reply> 
         | "kiapi.backplane.ShowAssembly3D" => .Some(handle_assembly(s, c, body)),
         _ => .None,
     }
+}
+
+// Instance coordinates in schema 1 use XYZ millimetres and XYZ Euler degrees.
+@derive(Copy)
+priv struct XYZ { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+@derive(Copy)
+priv struct Pose { pos: XYZ, rot: XYZ }
+priv const DEG_RAD: f64 = 0.017453292519943295
+
+priv fn asm_vector(v: std.json.Value, key: str, fallback: XYZ) -> XYZ fails { Failed } {
+    let .Some(a) = v.get_view(key) else { return fallback }
+    if !a.is_array() || a.len() != 3 { fail Failed { why: "invalid vector: $key" } }
+    let nums: Vec<f64> = []
+    for i in 0..3 {
+        let .Some(n) = a.at_view(i) else { fail Failed { why: "missing coordinate" } }
+        let .Some(x) = n.as_f64() else { fail Failed { why: "invalid coordinate" } }
+        nums.push(x)
+    }
+    XYZ { x: nums[0], y: nums[1], z: nums[2] }
+}
+
+priv fn asm_rotate(p: XYZ, r: XYZ) -> XYZ {
+    let cx = std.f64.cos(r.x * DEG_RAD)
+    let sx = std.f64.sin(r.x * DEG_RAD)
+    let cy = std.f64.cos(r.y * DEG_RAD)
+    let sy = std.f64.sin(r.y * DEG_RAD)
+    let cz = std.f64.cos(r.z * DEG_RAD)
+    let sz = std.f64.sin(r.z * DEG_RAD)
+    let y = cx*p.y - sx*p.z
+    let z = sx*p.y + cx*p.z
+    let x = cy*p.x + sy*z
+    XYZ { x: cz*x - sz*y, y: sz*x + cz*y, z: cy*z - sy*p.x }
+}
+
+priv fn asm_cross(a: XYZ, b: XYZ) -> XYZ {
+    XYZ { x: a.y*b.z-a.z*b.y, y: a.z*b.x-a.x*b.z, z: a.x*b.y-a.y*b.x }
+}
+
+priv fn asm_dot(a: XYZ, b: XYZ) -> f64 { a.x*b.x + a.y*b.y + a.z*b.z }
+
+priv fn asm_unit(a: XYZ) -> XYZ fails { Failed } {
+    let n = std.f64.sqrt(asm_dot(a, a))
+    if n <= 1e-12 { fail Failed { why: "mate axis must be nonzero" } }
+    XYZ { x: a.x/n, y: a.y/n, z: a.z/n }
+}
+
+priv fn asm_align(source: XYZ, target: XYZ, angles: XYZ) -> XYZ fails { Failed } {
+    let a = asm_unit(source)?
+    let b = asm_unit(target)?
+    let axis = asm_cross(a, b)
+    let c = asm_dot(a, b)
+    let s = std.f64.sqrt(asm_dot(axis, axis))
+    if s < 1e-12 {
+        if c > 0.0 { return angles }
+        axis = asm_cross(a, if std.f64.abs(a.x) < 0.8 { XYZ { x: 1.0 } } else { XYZ { y: 1.0 } })
+    }
+    let u = asm_unit(axis)?
+    let cols: Vec<XYZ> = []
+    for e in [XYZ { x: 1.0 }, XYZ { y: 1.0 }, XYZ { z: 1.0 }] {
+        let v = asm_rotate(e, angles)
+        let w = asm_cross(u, v)
+        let t = (1.0 - c) * asm_dot(u, v)
+        cols.push(XYZ { x: c*v.x + s*w.x + t*u.x, y: c*v.y + s*w.y + t*u.y, z: c*v.z + s*w.z + t*u.z })
+    }
+    let x = cols[0]
+    let y = cols[1]
+    let z = cols[2]
+    let cy = std.f64.sqrt(x.x*x.x + x.y*x.y)
+    let roll = if cy < 1e-10 { std.f64.atan2(-z.y, y.y) } else { std.f64.atan2(y.z, z.z) }
+    XYZ { x: roll/DEG_RAD, y: std.f64.atan2(-x.z, cy)/DEG_RAD,
+          z: if cy < 1e-10 { 0.0 } else { std.f64.atan2(x.y, x.x)/DEG_RAD } }
+}
+
+priv fn asm_with(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { obj.push(keys[i], values[i].clone()) } }
+    }
+    obj.push(key, value)
+    obj.finish()
+}
+
+priv fn asm_pose(v: std.json.Value) -> Pose fails { Failed } {
+    let pos = XYZ { x: jf(v, "x_mm", 0.0), y: jf(v, "y_mm", 0.0), z: jf(v, "z_mm", 0.0) }
+    if v.get_view("transform") is .Some(t) {
+        return Pose { pos: asm_vector(t, "translation", pos)?, rot: asm_vector(t, "rotation", XYZ {})? }
+    }
+    Pose { pos, rot: XYZ {} }
+}
+
+priv fn apply_mates(m: std.json.Value) -> std.json.Value fails { Failed } {
+    if !m.is_object() { fail Failed { why: "assembly manifest must be an object" } }
+    if m.get_view("schema").is_some() && ju(m, "schema") != 1 { fail Failed { why: "unsupported assembly schema" } }
+    let poses: Map<str, Pose> = Map.new()
+    let .Some(parts) = m.get_view("instances") else { fail Failed { why: "instances are required" } }
+    for i in 0..parts.len() {
+        let .Some(el) = parts.at_view(i) else { fail Failed { why: "invalid instance" } }
+        let id = js(el, "id")
+        if id.is_empty() || poses.contains(id) { fail Failed { why: "duplicate or empty instance id: $id" } }
+        if js(el, "source").is_empty() && js(el, "board_path").is_empty() && js(el, "board").is_empty() && js(el, "path").is_empty() {
+            fail Failed { why: "instance has no source: $id" }
+        }
+        poses.insert(id.clone(), asm_pose(el)?)
+    }
+    let anchor = js(m, "anchor")
+    if !anchor.is_empty() && !poses.contains(anchor) { fail Failed { why: "anchor instance does not exist: $anchor" } }
+    let error = "assembly mate constraints could not be applied"
+    if m.get_view("mates") is .Some(mates) {
+        let pending: Set<str> = Set.new()
+        let ids: Set<str> = Set.new()
+        for i in 0..mates.len() {
+            let .Some(mate) = mates.at_view(i) else { fail Failed { why: error } }
+            let id = js(mate, "id")
+            let a = js(mate, "first_instance")
+            let b = js(mate, "second_instance")
+            if id.is_empty() || !ids.insert(id.clone()) { fail Failed { why: "duplicate or empty mate id: $id" } }
+            if !poses.contains(a) || !poses.contains(b) { fail Failed { why: "mate references missing instance: $id" } }
+            if a == b { fail Failed { why: "mate cannot reference the same instance twice: $id" } }
+            if b == anchor { fail Failed { why: "mate cannot move the anchored instance: $id" } }
+            if !pending.insert(b.clone()) { fail Failed { why: error } }
+        }
+        while !pending.is_empty() {
+            let prev = pending.len()
+            for i in 0..mates.len() {
+                let .Some(mate) = mates.at_view(i) else { fail Failed { why: error } }
+                let a = js(mate, "first_instance")
+                let b = js(mate, "second_instance")
+                if pending.contains(a) || !pending.contains(b) { continue }
+                let .Some(parent) = poses.lookup(a) else { fail Failed { why: error } }
+                let .Some(child) = poses.lookup(b) else { fail Failed { why: error } }
+                let kind = js(mate, "type")
+                if kind == "axis" {
+                    let target = asm_rotate(asm_vector(mate, "first_axis", XYZ { z: 1.0 })?, parent.rot)
+                    if jb(mate, "opposing") { target = XYZ { x: -target.x, y: -target.y, z: -target.z } }
+                    let source = asm_rotate(asm_vector(mate, "second_axis", XYZ { z: 1.0 })?, child.rot)
+                    child.rot = asm_align(source, target, child.rot)?
+                } else if !kind.is_empty() && kind != "point" { fail Failed { why: "invalid mate type: ${js(mate, "id")}" } }
+                let x = asm_rotate(asm_vector(mate, "first", XYZ {})?, parent.rot)
+                let y = asm_rotate(asm_vector(mate, "second", XYZ {})?, child.rot)
+                child.pos = XYZ { x: parent.pos.x+x.x-y.x, y: parent.pos.y+x.y-y.y, z: parent.pos.z+x.z-y.z }
+                poses.insert(b.clone(), child)
+                let _ = pending.remove(b)
+            }
+            if pending.len() == prev { fail Failed { why: error } }
+        }
+    }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..parts.len() {
+        let .Some(el) = parts.at_view(i) else { fail Failed { why: error } }
+        let .Some(p) = poses.lookup(js(el, "id")) else { fail Failed { why: error } }
+        let pos: Vec<f64> = [p.pos.x, p.pos.y, p.pos.z]
+        let rot: Vec<f64> = [p.rot.x, p.rot.y, p.rot.z]
+        let tr = std.json.Value.parse("{\"translation\":${std.json.encode(pos)},\"rotation\":${std.json.encode(rot)}}") catch { _ => fail Failed { why: error } }
+        rows.push(asm_with(el, "transform", move tr))
+    }
+    asm_with(m, "instances", .List { items: move rows.items })
 }

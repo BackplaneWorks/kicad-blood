@@ -105,7 +105,11 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         let long = size[0].max(size[1]);
         let fit = (long * 0.8 / crate::canvas::text_width(&number).max(0.1)).min(least * 0.6).min(1.);
         let turn = (angle + if tall { 90. } else { 0. }).rem_euclid(180.);
+        let first = pen.items.len();
         pen.text(key, NUMBER, c, &number, fit, turn, &[]);
+        for item in &mut pen.items[first..] {
+            item.layer = crate::canvas::PAD_NUMBER_LAYER;
+        }
     }
 }
 
@@ -455,6 +459,15 @@ mod tests {
 
     fn pad(d: &LibDoc, at: XY) -> Option<u64> {
         hit(&FootprintKind.draw(d, d.cell(0).unwrap(), UNIT), at, 0.01)
+    }
+
+    #[test]
+    fn pad_numbers_share_the_pad_id_but_not_its_selection_colour() {
+        let d = doc();
+        let items = FootprintKind.draw(&d, d.cell(0).unwrap(), UNIT);
+        let id = pad(&d, [-1., 0.]).unwrap();
+        assert!(items.iter().any(|i| i.id == id && i.layer == crate::canvas::PAD_NUMBER_LAYER
+            && matches!(&i.shape, Shape::Text(_, n, _, _) if n == "1")));
     }
 
     #[test]

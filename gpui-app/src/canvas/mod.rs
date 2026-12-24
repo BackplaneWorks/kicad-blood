@@ -42,6 +42,10 @@ use std::{
     sync::Arc,
 };
 
+/// Generated footprint labels keep the pad ID for picking and selection.
+/// Their display layer lets the painter contrast them against the pad fill.
+pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
+
 /// World units are mm. Angles are in degrees, positive counter-clockwise
 /// (KiCad rotation). A zero stroke on a closed contour requests solid fill.
 #[derive(Clone, Debug, PartialEq)]

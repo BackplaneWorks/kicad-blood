@@ -39,7 +39,7 @@ def run(cli, src, folder, env):
     # KiCad gives items without a UUID a random one and sorts by it, so two of
     # its own runs differ in those UUIDs and in line order.
     text = sorted(re.sub(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", b"UUID", f.read_bytes()).split(b"\n"))
-    err = re.sub(r"(?m)^\d\d:\d\d:\d\d [AP]M: ", "", r.stderr)
+    err = re.sub(r"(?m)^\d\d:\d\d:\d\d( [AP]M)?: ", "", r.stderr)
     return r.returncode, r.stdout, err, text, f.read_bytes()
 
 
