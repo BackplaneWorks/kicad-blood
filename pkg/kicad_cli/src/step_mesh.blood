@@ -1,0 +1,136 @@
+namespace kicad_cli.models3d_glb
+
+// backplane-step2glb emits one mesh with a packed float32 POSITION view
+// and uint32 index view per material. Its coordinates are Z-up millimetres.
+@derive(std.Json)
+struct MeshView { pub byteOffset: u64, pub byteLength: u64, pub target: u64 }
+@derive(std.Json)
+struct MeshColor { pub baseColorFactor: Vec<f64> }
+@derive(std.Json)
+struct MeshMaterial { pub pbrMetallicRoughness: MeshColor }
+@derive(std.Json)
+struct MeshDoc { pub bufferViews: Vec<MeshView>, pub materials: Vec<MeshMaterial> }
+
+fn word(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i+1].to_u32() << 8) | (b[i+2].to_u32() << 16) | (b[i+3].to_u32() << 24)
+}
+
+fn step_prims(data: [u8]) -> Vec<GlbPrim> {
+    if data.len() < 28 || word(data,0) != 0x46546c67 || word(data,4) != 2 ||
+       word(data,8).to_u64() != data.len() || word(data,16) != 0x4e4f534a { return [] }
+    let end = 20 + word(data,12).to_u64()
+    if end+8 > data.len() || word(data,end+4) != 0x004e4942 || end+8+word(data,end).to_u64() != data.len() { return [] }
+    let json = std.bytes.to_str(data[20..end]) catch { _ => return [] }
+    let doc = std.json.decode<MeshDoc>(json) catch { _ => return [] }
+    let bin = data[end+8..data.len()]
+    if doc.bufferViews.len() != 2 * doc.materials.len() { return [] }
+    let result: Vec<GlbPrim> = []
+    let offset: u64 = 0
+    for m in 0..doc.materials.len() {
+        let pv = doc.bufferViews[2*m]
+        let iv = doc.bufferViews[2*m+1]
+        let c = doc.materials[m].pbrMetallicRoughness.baseColorFactor
+        if c.len() != 4 || pv.target != 34962 || iv.target != 34963 ||
+           pv.byteOffset != offset || pv.byteLength > bin.len()-offset || pv.byteLength % 12 != 0 { return [] }
+        offset += pv.byteLength
+        if iv.byteOffset != offset || iv.byteLength > bin.len()-offset || iv.byteLength % 12 != 0 || iv.byteLength == 0 { return [] }
+        offset += iv.byteLength
+        let positions: Vec<f32> = []
+        let normals: Vec<f32> = []
+        let indices: Vec<u32> = []
+        let i = iv.byteOffset
+        while i < offset {
+            let k = positions.len()
+            for _ in 0..3 {
+                let id = word(bin,i).to_u64()
+                if id >= pv.byteLength / 12 { return [] }
+                let p = pv.byteOffset + 12*id
+                for j in [0u64,8,4] {
+                    let x = word(bin,p+j)
+                    if (x & 0x7f800000) == 0x7f800000 { return [] }
+                    let v = std.f32.from_bits(x) * 0.001
+                    positions.push(if j == 4 { -v } else { v })
+                }
+                indices.push(indices.len().to_u32())
+                i += 4
+            }
+            let ux = positions[k+3]-positions[k]; let uy = positions[k+4]-positions[k+1]; let uz = positions[k+5]-positions[k+2]
+            let vx = positions[k+6]-positions[k]; let vy = positions[k+7]-positions[k+1]; let vz = positions[k+8]-positions[k+2]
+            let x = uy*vz-uz*vy; let y = uz*vx-ux*vz; let z = ux*vy-uy*vx
+            let l = std.f32.sqrt(x*x+y*y+z*z)
+            for _ in 0..3 {
+                if l > 0.0 { normals.push(x/l); normals.push(y/l); normals.push(z/l) }
+                else { normals.push(0.0); normals.push(1.0); normals.push(0.0) }
+            }
+        }
+        result.push(GlbPrim { positions: move positions, normals: move normals, indices: move indices,
+            r: c[0].to_f32(), g: c[1].to_f32(), b: c[2].to_f32(), a: c[3].to_f32(), metallic: 0.0, roughness: 0.8 })
+    }
+    result
+}
+
+fn step_helper() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BACKPLANE_STEP2GLB") is .Some(path) { return path }
+    let exe = kicad_cli.paths.portable(std.sys.Process.self_path() ?? "")
+    let dir = kicad_cli.paths.parent(exe)
+    let name = if exe.ends_with(".exe") { "backplane-step2glb.exe" } else { "backplane-step2glb" }
+    let path = kicad_cli.paths.join(dir, name)
+    if !dir.is_empty() && (try std.sys.Fs.stat(path)).ok().is_some() { return path }
+    name
+}
+
+fn embedded_index(src: str) -> Map<str, (u64,u64)> {
+    let ranges: Map<str, (u64,u64)> = Map.new()
+    if !src.contains("kicad-embed://") { return ranges }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return ranges }
+    if nodes.is_empty() { return ranges }
+    let .Some(root) = kicad_sexpr.child(src, nodes, 0, "embedded_files") else { return ranges }
+    let i = root+2
+    while i < nodes[root].after {
+        let f = i
+        i = nodes[i].after
+        if !nodes[f].list { continue }
+        let .Some(n) = kicad_sexpr.child(src, nodes, f, "name") else { continue }
+        let .Some(d) = kicad_sexpr.child(src, nodes, f, "data") else { continue }
+        if n+2 >= nodes[n].after || d+2 >= nodes[d].after { continue }
+        let name = kicad_sexpr.unquote(src[nodes[n+2].start..nodes[n+2].end].clone())
+        ranges.insert("kicad-embed://$name", (nodes[d+2].start,nodes[d].end-1))
+    }
+    ranges
+}
+
+fn unpack_step(data: str) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for k in 0..data.len() {
+        let c = data.byte(k)
+        if c > ' ' && c != '|' { raw.push_byte(c) }
+    }
+    let packed = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => return [] }
+    std.compress.zstd.decompress(packed, 268435456) catch { _ => return [] }
+}
+
+fn mesh_step(program: str, input: str, embedded: str) -> Vec<GlbPrim> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("step")
+    let dir = kicad_cli.paths.join(tmp, "blood-step-${seed.0}-${seed.1}")
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return [] }
+    let path = input.clone()
+    if input.starts_with("kicad-embed://") {
+        path = "$dir/model.step"
+        let bytes = unpack_step(embedded)
+        if bytes.is_empty() || !(try std.sys.Fs.write(path, bytes)).ok().is_some() {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            return []
+        }
+    }
+    let output = "$dir/part.glb"
+    let cmd = std.sys.command(program)
+    cmd.args = [path.clone(), output.clone(), "--linear", "0.14", "--angular", "0.5235987755982988"]
+    cmd.timeout_ns = 60000000000
+    let result: Vec<GlbPrim> = []
+    if (try std.sys.Process.run_status(cmd)).ok() is .Some(done) && done.status is .Code { code: 0 } {
+        if (try std.sys.Fs.read(output)).ok() is .Some(bytes) { result = step_prims(bytes.view_of()) }
+    }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    result
+}

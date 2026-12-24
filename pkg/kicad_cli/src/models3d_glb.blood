@@ -291,27 +291,6 @@ priv fn default_env() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
     m
 }
 
-/// Compute KiCad's exact component seating Z levels (in mm) per `step_pcb_model.cpp:4869-4884`:
-///   top    = substrate_mm + F.Cu_thickness_mm + 0.05 (BOARD_OFFSET)
-///   bottom = -(B.Cu_thickness_mm + 0.05)
-priv fn stackup_seating_z_mm(pcb_text: str, fallback_mm: f64) -> (f64, f64) {
-    let bm = kicad_cli.model.parse_board(pcb_text, "board.kicad_pcb")
-    let sub_mm = if bm.substrate_nm >= 10_000 {
-        bm.substrate_nm.to_f64() / 1_000_000.0
-    } else if bm.thickness_nm > 0 {
-        bm.thickness_nm.to_f64() / 1_000_000.0
-    } else {
-        fallback_mm
-    }
-    let f_cu_mm: f64 = 0.0
-    let b_cu_mm: f64 = 0.0
-    for st in bm.stack {
-        if st.layer == "F.Cu" && st.thickness > 0 { f_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
-        else if st.layer == "B.Cu" && st.thickness > 0 { b_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
-    }
-    (sub_mm + f_cu_mm + 0.05, -(b_cu_mm + 0.05))
-}
-
 priv fn estimate_fp_size_mm(fpid: str) -> (f64, f64, f64) {
     if fpid.contains("0201") { return (0.6, 0.3, 0.25) }
     if fpid.contains("0402") { return (1.0, 0.5, 0.35) }
@@ -456,7 +435,7 @@ pub fn export_components_glb(
     no_dnp: bool,
     subst_models: bool,
     drill_origin: bool,
-) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } {
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = if drill_origin { aux_x_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let oy_mm = if drill_origin { aux_y_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let req = pcbnew.models3d.Resolve3DRequest {
@@ -470,13 +449,11 @@ pub fn export_components_glb(
         origin_y_mm: oy_mm,
     }
     let asm = pcbnew.models3d.resolve_board_3d(req)
-    let (top_z_mm, bot_z_mm) = stackup_seating_z_mm(pcb_text, asm.board_thickness_mm)
-    let top_dz_m = (top_z_mm - asm.top_z_mm) * 0.001
-    let bot_dz_m = (bot_z_mm - asm.bottom_z_mm) * 0.001
-
     let meshes: Vec<Vec<GlbPrim>> = []
     let nodes: Vec<(str, u64, Vec<f64>)> = []
     let mesh_cache: Map<str, u64> = Map.new()
+    let helper = step_helper()
+    let embedded = embedded_index(pcb_text)
 
     for p in asm.placements {
         // Match KiCad: skip models whose external/embedded file does not exist on disk
@@ -488,13 +465,20 @@ pub fn export_components_glb(
         } else {
             let prims: Vec<GlbPrim> = []
             if !p.resolved_path.is_empty() {
-                if try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
+                let step = if !p.step_path.is_empty() { p.step_path.clone() } else { p.resolved_path.clone() }
+                let lower = step.lower()
+                if !helper.is_empty() && (lower.ends_with(".step") || lower.ends_with(".stp")) {
+                    let (start, end) = embedded.lookup(step) ?? (0,0)
+                    prims = mesh_step(helper, step, pcb_text[start..end])
+                }
+                if prims.is_empty() && try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
                     if (try std.sys.Fs.read_text(wrl_path)).ok() is .Some(wrl_text) {
                         prims = parse_wrl_prims(wrl_text)
                     }
                 }
             }
             if prims.is_empty() {
+                std.sys.Stdio.eprintln("warning: using a box for ${p.resolved_path}. Check model data and BACKPLANE_STEP2GLB.")
                 let (w, d, h) = estimate_fp_size_mm(p.fpid)
                 prims.push(make_proxy_box_prim(w, d, h, p.reference))
             }
@@ -503,11 +487,6 @@ pub fn export_components_glb(
             mesh_cache.insert(cache_key, mesh_id)
         }
         let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
-        if p.side == "top" {
-            gmat[13] = gmat[13] + top_dz_m
-        } else {
-            gmat[13] = gmat[13] + bot_dz_m
-        }
         let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
         nodes.push((name, mesh_id, move gmat))
     }
