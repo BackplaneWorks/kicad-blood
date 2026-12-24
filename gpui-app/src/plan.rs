@@ -365,7 +365,7 @@ impl Plan {
         }
         for g in &self.groups {
             let missing: Vec<&str> = g.nets.iter().filter(|n| !nets.contains(*n)).map(String::as_str).collect();
-            if let Some(first) = missing.first() {
+            if let Some(first) = missing.first().map(|n| crate::engine::net_shown(n)) {
                 let more = if missing.len() > 1 { ", ..." } else { "" };
                 let text = format!("{}: {} of its nets not on the board ({first}{more})", g.name, missing.len());
                 out.push(Problem { layer: String::new(), items: vec![g.id.clone()], text, at: None });

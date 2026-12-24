@@ -37,6 +37,8 @@ struct Slot { item: u64, span: pcbnew.geom.Span }
 
 /// Lookup tables shared by all checks of one board state.
 pub struct State {
+    /// Host glyph measurements for line width only. Clearance uses saved board geometry.
+    pub font_strokes: Map<u64, bool> = Map.new()
     pub rules: pcbnew.rules.Rules
     /// Copper other than zone fills, one tree per copper layer in stack order.
     pub copper: Vec<pcbnew.boxes.Tree>
@@ -56,6 +58,8 @@ pub struct State {
     pub flash: Vec<u64>
     pour_limits: Vec<pcbnew.outline.Area>
     pub outline: pcbnew.outline.Area
+    /// The outline crosses itself. KiCad then asks of no copper whether it lies outside the board.
+    torn: bool = false
     /// The graphics the board outline is made of.
     pub edge_ids: Vec<u64> = []
     /// Board edge pieces: item and shape without line width.
@@ -473,7 +477,15 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
     s.edge_problems = pcbnew.outline.problems(b,ids)
     s.edge_ids = ids.clone()
     s.open_edge = rings.open.clone()
-    if rings.open.is_empty() { s.outline = pcbnew.outline.store(mut b.geo, pcbnew.outline.settle(rings.rings), 0) }
+    if !rings.open.is_empty() { return }
+    if !s.edge_problems.is_empty() {
+        if pcbnew.outline.torn(b, ids) is .Some(parts) {
+            s.torn = true
+            s.outline = pcbnew.outline.store(mut b.geo, parts, 0)
+            return
+        }
+    }
+    s.outline = pcbnew.outline.store(mut b.geo, pcbnew.outline.settle(rings.rings), 0)
 }
 
 priv fn add_edge(mut s: State, mut es: Vec<pcbnew.boxes.Entry>, b: pcbnew.board.Board, item: u64, prim: u64) {
@@ -1562,33 +1574,6 @@ priv fn sizes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
     }
 }
 
-/// KiCad's outline font check measures loss of contours or more than 10%
-/// area after opening each cached character by half the minimum line width.
-/// Cached outlines may contain holes joined to the exterior by a doubled edge.
-priv fn collapsed(geo: pcbnew.geom.Geo, cache: pcbnew.geom.Span, width: i64) -> bool {
-    let radius = width / 2
-    if radius <= 0 { return false }
-    for j in cache.first..cache.first + cache.len {
-        let prim = geo.prims[j]
-        let points: Vec<pcbnew.polygon.Point> = []
-        for k in prim.first..prim.first + prim.len {
-            let p = geo.pts[k]
-            points.push(pcbnew.polygon.point(p.x, p.y))
-        }
-        let glyph = pcbnew.polygon.boolean([move points], [], .Union)
-        let inner = pcbnew.polygon.offset(glyph, -radius, 2)
-        // The file stores one outline per primitive. Simplification can
-        // split a doubled bridge into an explicit hole during deflation.
-        if inner.len() != 1 { return true }
-        let area = pcbnew.polygon.area2(glyph)
-        if area == 0 { continue }
-        let opened = pcbnew.polygon.offset(inner, radius, 2)
-        let diff = pcbnew.polygon.area2(opened) - area
-        if diff > area / 10 || diff < -(area / 10) { return true }
-    }
-    false
-}
-
 // EDA_SHAPE::getPosition reports the centre of a drawn arc.
 // A dimension is anchored by the first measured point, independently
 // of the position of its label.
@@ -1623,7 +1608,7 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         if !t.visible { continue }
         if t.outline_font {
             let minimum = f.min ?? 0
-            if f.severity != .Ignore && collapsed(b.geo, t.cache, minimum) {
+            if f.severity != .Ignore && (s.font_strokes.lookup(i) ?? collapsed(b.geo, t.cache, minimum)) {
                 let v = single("line_width", i, at, l)
                 v.limit = minimum
                 v.rule = f.rule
@@ -2365,7 +2350,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
         if silk && pending.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
             split_silk(mut log,s,b,i,mut cut)
         }
-        if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
+        if cu && !s.torn && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
             let inside = it.visual.len > 0 && pcbnew.outline.gap(b.geo,s.outline,it.visual,0).d == 0.0
             for part in it.shapes {
                 if pcbnew.outline.gap(b.geo, s.outline, part.span, 0).d == 0.0 { inside = true }
