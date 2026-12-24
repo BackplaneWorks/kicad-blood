@@ -456,6 +456,40 @@ priv fn refresh_widths(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, flash:
     }
 }
 
+// A separate convex via island has no necks. Check both positions
+// against the actual pour rims, including hole boundaries. Every other
+// same-net primitive must be outside the circumscribed copper disc.
+priv fn isolated_annulus(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], delta: pcbnew.geom.P) -> bool {
+    if b.items[item].kind != .Via { return false }
+    let span = on_layer(b,item,layer)
+    if span.len != 1 { return false }
+    let q = b.geo.prims[span.first]
+    if q.len != 1 || q.r <= 0 { return false }
+    let center = b.geo.pts[q.first]
+    let steps = (pcbnew.polygon.arc_steps(q.r,5000) + 3) / 4 * 4
+    let radius = pcbnew.polygon.outer_radius(q.r,steps) + 2
+    let old = pcbnew.geom.sub(center,delta)
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),center,radius),old,radius)
+    for j in ids {
+        let it = b.items[j]
+        if it.kind == .Pad && b.pads[it.sub].remove_unused { return false }
+        if it.kind == .Via && b.vias[it.sub].remove_unused { return false }
+        if j == item { continue }
+        let other = on_layer(b,j,layer)
+        for k in other.first..other.first + other.len {
+            let edge = b.geo.prims[k]
+            // Stroked paths in width_paths use circumscribed caps.
+            // Twice the stroke radius also bounds their rounding.
+            if !pcbnew.geom.box_hits(box,pcbnew.geom.box_grow(edge.bb,edge.r + 2)) { continue }
+            if b.items[j].kind != .Zone { return false }
+            for p in [old,center] {
+                if pcbnew.geom.inside(b.geo,edge,p) || !disc_clear(b.geo,edge,p,radius) { return false }
+            }
+        }
+    }
+    pcbnew.polygon.is_convex_positive(width_capsule(center,center,q.r))
+}
+
 priv fn dirty_width_layers(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, item: u64, delta: pcbnew.geom.P) -> Vec<u64> {
     let dirty: Vec<u64> = []
     let net = b.items[item].net
@@ -464,6 +498,7 @@ priv fn dirty_width_layers(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, it
         if !pcbnew.board.has(b.items[item].layers, layer) { continue }
         if index[l].nets[net].covered.is_empty() {
             if covered_route(b, item, layer, index[l].nets[net].ids, delta) { continue }
+            if index[l].nets[net].ids.len() > 16 && isolated_annulus(b,item,layer,index[l].nets[net].ids,delta) { continue }
         } else {
             // Only the two endpoint unions matter, even when the move
             // crosses a hole. A via can also change a conditional flash.
@@ -483,6 +518,8 @@ priv fn dirty_width_layers(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, it
             if slot != NONE {
                 let inside = covered_route(b,item,layer,pours,pcbnew.geom.pt(0,0))
                 if fixed && inside && index[l].nets[net].covered[slot] { continue }
+                if fixed && !inside && !index[l].nets[net].covered[slot] &&
+                    isolated_annulus(b,item,layer,index[l].nets[net].ids,delta) { continue }
                 index[l].nets[net].covered[slot] = inside
             }
         }
