@@ -38,6 +38,7 @@ mod change_symbol;
 mod cross_probe;
 mod find;
 mod replace;
+mod page_settings;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -733,6 +734,7 @@ pub struct KicadBloodPane {
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    page_settings: Option<page_settings::Page>,
     board_setup: BoardSetup,
 }
 
@@ -923,6 +925,7 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             bom_editor: BomEditorState::default(),
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            page_settings: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
             options,
@@ -2153,6 +2156,9 @@ impl KicadBloodPane {
         let typed = k.key_char.clone().filter(|c| !cmd && !m.alt && !c.chars().any(char::is_control));
         cx.stop_propagation();
         cx.notify();
+        if self.page_settings.is_some() {
+            return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
         if self.prompt.is_some() {
             return self.prompt_key(&k.key, typed, window, cx);
         }
@@ -2588,6 +2594,7 @@ impl KicadBloodPane {
                     _ => {}
                 }
                 match palette(&id) {
+                    Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Run(command)) => return self.run(command, window, cx),
                     Some(Entry::Act(action)) => return self.act(action, window, cx),
                     None => self.message = Some(format!("{id} is not available")),
@@ -3379,6 +3386,7 @@ fn tool_command(tool: ToolKind) -> Command {
 }
 
 enum Entry {
+    PageSettings,
     Run(Command),
     Act(UiAction),
 }
@@ -3405,6 +3413,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.plan_view" => Command::PlanView,
         "plan.corridor" => Command::PlanCorridor,
         "plan.plane" => Command::PlanPlane,
+        "file.page_settings" => return Some(PageSettings),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
@@ -3508,6 +3517,7 @@ impl Render for KicadBloodPane {
             || self.bom_editor.is_open
             || self.update_pcb_dialog.is_open
             || self.spice_sim.is_open
+            || self.page_settings.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -3811,6 +3821,7 @@ impl Render for KicadBloodPane {
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
+            .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
                 d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))

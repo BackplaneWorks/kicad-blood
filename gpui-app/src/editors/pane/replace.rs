@@ -11,8 +11,14 @@ pub(super) struct Line {
     pub rest: String,
     /// It names a net or a bus.
     pub net: bool,
+    /// Alias definitions belong to the sheet that contains the bus label.
+    members: Vec<String>,
 }
 impl Line {
+    fn new(text: String, rest: String, net: bool, aliases: &HashMap<String, Vec<String>>) -> Self {
+        let members = if net { crate::engine::members(&text, aliases) } else { Vec::new() };
+        Self { text, rest, net, members }
+    }
     fn row(&self) -> String {
         [plain(&self.text), self.rest.clone()].join(GAP)
     }
@@ -63,9 +69,17 @@ fn left_behind<'a>(lines: &'a [Line], old: &str) -> Option<(String, &'a str)> {
     let changed: HashSet<&str> = lines.iter().filter(|l| l.net && l.text.contains(old)).map(|l| l.text.as_str()).collect();
     let buses = lines.iter().filter(|l| l.net && !l.text.contains(old));
     buses.into_iter().find_map(|bus| {
-        let net = crate::engine::members(&bus.text, &HashMap::new()).into_iter().find(|n| changed.contains(n.as_str()))?;
-        Some((net, bus.text.as_str()))
+        let net = bus.members.iter().find(|n| changed.contains(n.as_str()))?;
+        Some((net.clone(), bus.text.as_str()))
     })
+}
+
+fn bus_aliases(sheet: &Sexpr) -> HashMap<String, Vec<String>> {
+    sheet.all("bus_alias").filter_map(|alias| {
+        let members = alias.get("members")?.items().iter().skip(1)
+            .map(|member| shown(&member.text(), true)).collect();
+        Some((alias.arg(0), members))
+    }).collect()
 }
 
 /// A net's name as it is read. In the file a slash in it is `{slash}`.
@@ -121,11 +135,12 @@ impl KicadBloodPane {
             let nodes = self.hierarchy.tree.as_ref().map(|t| t.find_by_file(&file)).unwrap_or_default();
             let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
             let on = names.join(", ");
+            let aliases = bus_aliases(&sheet);
             for item in sheet.items_mut() {
                 texts(item, &mut |what, net, atom| {
                     let text = shown(&atom.text(), net);
                     if !text.trim().is_empty() && text != "~" {
-                        out.push(Line { text, rest: format!("{what}{GAP}{on}"), net });
+                        out.push(Line::new(text, format!("{what}{GAP}{on}"), net, &aliases));
                     }
                 });
             }
@@ -202,7 +217,7 @@ impl KicadBloodPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, left_behind, replaced, sexpr};
+    use super::{HashMap, Line, bus_aliases, left_behind, replaced, sexpr};
 
     #[test]
     fn labels_pins_and_fields_change_and_references_do_not() {
@@ -227,14 +242,29 @@ mod tests {
     }
     #[test]
     fn a_net_that_would_leave_its_bus_is_told() {
-        let lines = ["VTH2", "VTH[1..4]", "CK", "{CK D}"].map(|t| Line { text: t.into(), rest: String::new(), net: true });
+        let lines = ["VTH2", "VTH[1..4]", "CK", "{CK D}"].map(|t| Line::new(t.into(), String::new(), true, &HashMap::new()));
         assert_eq!(left_behind(&lines, "VTH2"), Some(("VTH2".into(), "VTH[1..4]")));
         assert_eq!(left_behind(&lines, "VTH"), None);
         assert_eq!(left_behind(&lines, "CK"), None);
     }
     #[test]
+    fn alias_warning_uses_the_definition_on_the_bus_sheet() {
+        let sheet = sexpr::parse(r#"(kicad_sch
+            (bus_alias "IO" (members "D[0..3]" "A{slash}B"))
+            (bus_alias "PORT" (members "{IO}" "CK")))"#).unwrap();
+        let aliases = bus_aliases(&sheet);
+        let check = |map| {
+            let lines = ["{PORT}", "D2", "A/B"].map(|name| Line::new(name.into(), String::new(), true, map));
+            assert_eq!(left_behind(&lines, "D2").is_some(), !map.is_empty());
+            assert_eq!(left_behind(&lines, "A/B").is_some(), !map.is_empty());
+        };
+        check(&aliases);
+        check(&HashMap::new());
+    }
+
+    #[test]
     fn the_change_is_shown_before_it_is_made() {
-        let line = Line { text: "VTH2".into(), rest: "label   MCU".into(), net: true };
+        let line = Line::new("VTH2".into(), "label   MCU".into(), true, &HashMap::new());
         assert_eq!(line.changed("VTH", "LVL"), "VTH2   →   LVL2   label   MCU");
     }
 }

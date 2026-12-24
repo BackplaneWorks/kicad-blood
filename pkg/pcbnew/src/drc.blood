@@ -494,6 +494,8 @@ priv fn contact_list(s: State, b: pcbnew.board.Board, i: u64, higher_only: bool)
     let n = b.items.len()
     let out: Vec<u64> = []
     let it = b.items[i]
+    // A plain hole joins nothing.
+    if it.kind == .Pad && bare_hole(b, i) { return out }
     let net = it.net
     let on = reach(b, i)
     for l in 0..b.copper {
@@ -505,13 +507,16 @@ priv fn contact_list(s: State, b: pcbnew.board.Board, i: u64, higher_only: bool)
         if contact.len == 0 { contact = it.hole }
         for j in pcbnew.boxes.query(s.copper[l], it.bb) {
             if j == i || (higher_only && j < i) || !conductive(b, j) || out.contains(j) { continue }
+            if b.items[j].kind == .Pad && bare_hole(b, j) { continue }
             // KiCad lets tracks, vias and graphics touch copper of other nets.
             if b.items[j].net != net && !(loose(b, i) || loose(b, j)) { continue }
             let c = contact_span(b, j, layer)
             if c.len == 0 { c = b.items[j].hole }
             if it.kind == .Arc && b.items[j].kind == .Via && c.len == 1 && inside_via(it, b.items[j], b.geo.prims[c.first].r) { continue }
             if it.kind == .Via && b.items[j].kind == .Arc && contact.len == 1 && inside_via(b.items[j], it, b.geo.prims[contact.first].r) { continue }
-            if hits(pcbnew.geom.gap(b.geo, contact, c, 0), 0) { out.push(j) }
+            // KiCad starts from the later item, which matters for two arcs.
+            let near = if j > i { pcbnew.geom.gap(b.geo, c, contact, 0) } else { pcbnew.geom.gap(b.geo, contact, c, 0) }
+            if hits(near, 0) { out.push(j) }
         }
         if !takes_zone(b, i, l, layer) { continue }
         for f in pcbnew.boxes.query(s.pours[l], it.bb) {
@@ -720,6 +725,33 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     k == "solder_mask_bridge" && aperture(b, i) && near(run, b, i)
 }
 
+// A net may propagate through contacts on either side of an edit, even
+// across different authored nets. Follow the same graph as air_nets:
+// filled polygons connect the ratsnest but never spread a net assignment.
+priv fn nearby_assignments(s: State, n: u64, seeds: [u64]) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if seeds.is_empty() || s.turned.is_empty() { return result }
+    let seen: Vec<bool> = []
+    for _ in 0..n { seen.push(false) }
+    let queue: Vec<u64> = []
+    for i in seeds {
+        seen[i] = true
+        queue.push(i)
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        for j in s.links.near[i] {
+            if j >= n || seen[j] { continue }
+            seen[j] = true
+            queue.push(j)
+        }
+    }
+    for i in s.turned { if seen[i] { result.push(i) } }
+    result
+}
+
 /// Works out what a change affects.
 pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run {
     let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
@@ -781,9 +813,11 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     }
     let first = area
     // Copper may have taken or lost a net along with the contact.
-    let turned: Vec<u64> = if c.contacts_unchanged { [] } else { s.turned.clone() }
+    let turned: Vec<u64> = []
     if !c.contacts_unchanged {
-        for i in pcbnew.boxes.query(s.whole, first) {
+        let seeds = pcbnew.boxes.query(s.whole, first)
+        turned = nearby_assignments(s, b.items.len(), seeds)
+        for i in seeds {
             if !run.hot[i] && conductive(b, i) && loose(b, i) && !run.air.contains(b.items[i].net) { turned.push(i) }
         }
     }
