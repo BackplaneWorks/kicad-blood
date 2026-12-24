@@ -267,7 +267,7 @@ priv fn try_sibling_wrl(path: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn default_env() -> Map<str, str> needs { std.sys.Env } {
+priv fn default_env() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
     let m: Map<str, str> = Map.new()
     for k in [
         "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR",
@@ -275,7 +275,41 @@ priv fn default_env() -> Map<str, str> needs { std.sys.Env } {
     ] {
         if std.sys.Env.var(k) is .Some(v) { m.insert(k.clone(), move v) }
     }
+    if !m.contains("KICAD10_3DMODEL_DIR") {
+        let candidates: Vec<str> = []
+        if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .Some(d) { candidates.push("$d/3dmodels") }
+        if std.sys.Env.var("KICAD_RUNTIME") is .Some(d) { candidates.push("$d/share/kicad/3dmodels") }
+        candidates.push("/usr/share/kicad/3dmodels")
+        candidates.push("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels")
+        for c in candidates {
+            if (try std.sys.Fs.stat(c)).ok().is_some() {
+                m.insert("KICAD10_3DMODEL_DIR", c.clone())
+                break
+            }
+        }
+    }
     m
+}
+
+/// Compute KiCad's exact component seating Z levels (in mm) per `step_pcb_model.cpp:4869-4884`:
+///   top    = substrate_mm + F.Cu_thickness_mm + 0.05 (BOARD_OFFSET)
+///   bottom = -(B.Cu_thickness_mm + 0.05)
+priv fn stackup_seating_z_mm(pcb_text: str, fallback_mm: f64) -> (f64, f64) {
+    let bm = kicad_cli.model.parse_board(pcb_text, "board.kicad_pcb")
+    let sub_mm = if bm.substrate_nm >= 10_000 {
+        bm.substrate_nm.to_f64() / 1_000_000.0
+    } else if bm.thickness_nm > 0 {
+        bm.thickness_nm.to_f64() / 1_000_000.0
+    } else {
+        fallback_mm
+    }
+    let f_cu_mm: f64 = 0.0
+    let b_cu_mm: f64 = 0.0
+    for st in bm.stack {
+        if st.layer == "F.Cu" && st.thickness > 0 { f_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
+        else if st.layer == "B.Cu" && st.thickness > 0 { b_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
+    }
+    (sub_mm + f_cu_mm + 0.05, -(b_cu_mm + 0.05))
 }
 
 priv fn estimate_fp_size_mm(fpid: str) -> (f64, f64, f64) {
@@ -436,12 +470,17 @@ pub fn export_components_glb(
         origin_y_mm: oy_mm,
     }
     let asm = pcbnew.models3d.resolve_board_3d(req)
+    let (top_z_mm, bot_z_mm) = stackup_seating_z_mm(pcb_text, asm.board_thickness_mm)
+    let top_dz_m = (top_z_mm - asm.top_z_mm) * 0.001
+    let bot_dz_m = (bot_z_mm - asm.bottom_z_mm) * 0.001
 
     let meshes: Vec<Vec<GlbPrim>> = []
     let nodes: Vec<(str, u64, Vec<f64>)> = []
     let mesh_cache: Map<str, u64> = Map.new()
 
     for p in asm.placements {
+        // Match KiCad: skip models whose external/embedded file does not exist on disk
+        if !p.file_exists { continue }
         let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
         if mesh_cache.lookup(cache_key) is .Some(existing) {
@@ -464,6 +503,11 @@ pub fn export_components_glb(
             mesh_cache.insert(cache_key, mesh_id)
         }
         let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        if p.side == "top" {
+            gmat[13] = gmat[13] + top_dz_m
+        } else {
+            gmat[13] = gmat[13] + bot_dz_m
+        }
         let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
         nodes.push((name, mesh_id, move gmat))
     }

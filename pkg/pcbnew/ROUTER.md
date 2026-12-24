@@ -310,3 +310,18 @@ multiplier and clamps to 50 µm. The fork parser calls
 EDA_TEXT::MigrateLegacyBoldStrokeWidth before 20260826, dividing the
 stored pen width by 1.6 with rounding and a 2 nm minimum before computing
 the effective pen and alignment. Verify that migration against this test.
+
+## Retaining a preview across a translation
+
+After committing a rigid translation of a straight track or via, a Blood
+caller can apply `pcbnew.router.translate_snapshot(mut snap, item_index,
+uuid, delta)` with a `pcbnew.geom.P` displacement in nm. Supply the
+original item slot and UUID. The caller must know that only the position
+changed and apply each edit exactly once before the next preview. Both
+plain and configured previews retain their packed trees and use a second
+tree for changed copper and drills. Shove and line selection query both.
+
+On false, discard the snapshot and parse the committed revision. Do the
+same after additions, removals, reordering, zone refill or changes to
+widths, layers, nets or other geometry. This function updates preview
+state only. It does not write the document or validate the edit.

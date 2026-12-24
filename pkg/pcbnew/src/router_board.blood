@@ -110,6 +110,10 @@ priv fn pack_range(b: pcbnew.board.Board, entries: Vec<Obstacle>, first: u64) ->
 pub fn update_board_index(mut idx: BoardIndex, b: pcbnew.board.Board,
                           upserts: Vec<u64>, deletes: Vec<u64>) -> bool {
     if !idx.compiled.is_empty() { return false }
+    update_slots(mut idx,b,upserts,deletes)
+}
+
+priv fn update_slots(mut idx: BoardIndex,b: pcbnew.board.Board,upserts: Vec<u64>,deletes: Vec<u64>) -> bool {
     let dirty: Set<u64> = Set.new()
     for i in upserts {
         if i >= b.items.len() || !dirty.insert(i) { return false }
@@ -151,12 +155,7 @@ priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Opti
         valid = candidate_allowed(b,idx.compiled[0],slot)
     }
     let target = rect_of(test_prim.bb, std.num.max(idx.reach,s.trace.clearance))
-    let candidates = kicad_geom.query(idx.tree,target)
-    if idx.entries.len() > idx.base {
-        for i in kicad_geom.query(idx.delta,target) { candidates.push(i) }
-    }
-    for i in candidates {
-        if i < idx.base && idx.shadowed.contains(idx.entries[i].item) { continue }
+    for i in live_entries(idx,target) {
         let e = idx.entries[i]
         if (e.layers & s.trace.layers) == 0 { continue }
         if idx.compiled.is_empty() && e.net > 0 && e.net == s.trace.net { continue }
@@ -367,3 +366,50 @@ priv fn query_shape(mut b: pcbnew.board.Board, idx: BoardIndex, walk_mode: bool,
 
 /// A read-only view for other engines sharing this immutable board revision.
 pub fn board_view(snap: Snapshot) -> view pcbnew.board.Board from snap { snap.board }
+
+priv fn live_entries(idx: BoardIndex,target: kicad_geom.Box) -> Vec<u64> {
+    let ids = kicad_geom.query(idx.tree,target)
+    if idx.shadowed.is_empty() { return move ids }
+    let live: Vec<u64> = []
+    for i in ids {
+        if !idx.shadowed.contains(idx.entries[i].item) { live.push(i) }
+    }
+    for i in kicad_geom.query(idx.delta,target) { live.push(i) }
+    move live
+}
+
+// Apply only a committed rigid translation. Rule bindings, nets, stackup,
+// courtyard geometry and item slots stay unchanged across this operation.
+pub fn translate_snapshot(mut snap: Snapshot,i: u64,uuid: str,d: pcbnew.geom.P) -> bool {
+    let .Some(it) = snap.board.items.get_view(i) else { return false }
+    if uuid.is_empty() || it.uuid != uuid || !(it.kind is .Track | .Via) { return false }
+    if d.x < -4294967295 || d.x > 4294967295 || d.y < -4294967295 || d.y > 4294967295 { return false }
+    let bb = pcbnew.geom.box_slide(it.bb,d)
+    if bb.x0 < -2147483648 || bb.y0 < -2147483648 || bb.x1 > 2147483647 || bb.y1 > 2147483647 { return false }
+    slide_conductor(mut snap.board,i,d)
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,[i],[]) }
+    if !snap.configured.is_empty() { slide_configured(mut snap.configured[0],i,d) }
+    true
+}
+
+priv fn slide_configured(mut state: RuleBoard,i: u64,d: pcbnew.geom.P) {
+    slide_conductor(mut state.board,i,d)
+    let _ = update_slots(mut state.index,state.board,[i],[])
+}
+
+priv fn slide_conductor(mut b: pcbnew.board.Board,i: u64,d: pcbnew.geom.P) {
+    let it = b.items[i].clone()
+    for s in it.shapes {
+        for k in s.span.first..s.span.first+s.span.len { b.geo.slide(k,d) }
+    }
+    for k in it.hole.first..it.hole.first+it.hole.len { b.geo.slide(k,d) }
+    b.items[i].bb = pcbnew.geom.box_slide(it.bb,d)
+    b.items[i].at = pcbnew.geom.add(it.at,d)
+    b.items[i].end = pcbnew.geom.add(it.end,d)
+    if it.kind == .Via {
+        b.items[i].ha = b.items[i].at
+        b.items[i].hb = b.items[i].at
+    } else {
+        b.items[i].mid = pcbnew.geom.mid(b.items[i].at,b.items[i].end)
+    }
+}
