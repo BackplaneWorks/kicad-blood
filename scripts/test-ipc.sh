@@ -53,6 +53,8 @@ python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
 echo "==> Footprint preservation and FlipItems geometry"
 python3 pkg/kicad_ipc/test/footprint_test.py "$BIN" "$COEDIT"
+echo "==> Zones read, edited and saved as KiCad does"
+python3 pkg/kicad_ipc/test/zone_test.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/flip.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/hierarchy.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/sch_netlist.py "$BIN" \

@@ -1,0 +1,793 @@
+/// Board zones as kiapi.board.types.Zone, field for field what KiCad's own
+/// server writes, and back to file text in KiCad's own order. What the message
+/// cannot say (repeat layout links, island marks, the lock) stays as it was.
+namespace kicad_ipc
+
+pub const ZONE_TYPE: str = "kiapi.board.types.Zone"
+pub const KOT_ZONE: u64 = 16
+
+@derive(Copy)
+priv struct Corner { arc: bool, a: Pos, mid: Pos, end: Pos }
+
+priv struct Pour { layer: u64, ring: Vec<Corner>, island: bool }
+
+@derive(Copy)
+priv struct HatchShift { layer: u64, set: bool, by: Pos }
+
+/// Enums and layers are numbered as in the API. Defaults are those of KiCad's
+/// reader for what a file leaves out.
+priv struct Area {
+    id: str = ""
+    net: str = ""
+    locked: bool = false
+    layers: Vec<u64> = []
+    /// Layers of the file's own list: KiCad keeps an empty pour for each.
+    listed: Vec<u64> = []
+    name: str = ""
+    style: u64 = 1
+    pitch: i64 = 500000
+    priority: u64 = 0
+    /// ZoneTeardropType: 1 is an ordinary zone.
+    teardrop: u64 = 1
+    connect: u64 = 3
+    clearance: i64 = 500000
+    least: i64 = 250000
+    rule: bool = false
+    no_copper: bool = false
+    no_vias: bool = false
+    no_tracks: bool = false
+    no_pads: bool = false
+    no_parts: bool = false
+    placing: bool = false
+    place_by: u64 = 1
+    place_from: str = ""
+    link: str = ""
+    filled: bool = false
+    mode: u64 = 1
+    gap: i64 = 500000
+    spoke: i64 = 500000
+    smoothing: u64 = 1
+    radius: i64 = 0
+    islands: u64 = 1
+    island_area: i64 = 10000000000000
+    hatch: i64 = 1000000
+    hatch_gap: i64 = 1500000
+    hatch_angle: f64 = 0.0
+    hatch_level: i64 = 0
+    hatch_smooth: f64 = 0.1
+    hatch_hole: f64 = 0.15
+    hatch_border: u64 = 2
+    pattern: u64 = 1
+    dot: i64 = 500000
+    dot_gap: i64 = 1000000
+    line: i64 = 300000
+    stagger: bool = false
+    dot_angle: f64 = 0.0
+    shifts: Vec<HatchShift> = []
+    /// The outline, then its holes.
+    rings: Vec<Vec<Corner>> = []
+    pours: Vec<Pour> = []
+    custom: Vec<(str, str)> = []
+}
+
+priv fn is_copper(n: u64) -> bool { n >= F_CU && n <= B_CU }
+priv fn has_layer(all: [u64], n: u64) -> bool {
+    for x in all { if x == n { return true } }
+    false
+}
+priv fn on_copper(z: Area) -> bool {
+    for n in z.layers { if is_copper(n) { return true } }
+    false
+}
+
+/// KiCad's internal order: front, front mask, back, back mask, first inner...
+priv fn rank(n: u64) -> u64 { pcbnew.board.layer_id(layer_text(n)) }
+priv fn ordered(move v: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in v { if !layer_text(n).is_empty() && !out.contains(n) { out.push(n) } }
+    out.sort_by { a, b => rank(a).cmp(rank(b)) }
+    out
+}
+
+/// Layers a name in a zone's layer list stands for.
+priv fn named_layers(name: str, mut out: Vec<u64>) {
+    if name == "F&B.Cu" {
+        out.push(F_CU)
+        out.push(B_CU)
+    } else if name == "*.Cu" {
+        for n in F_CU..B_CU + 1 { out.push(n) }
+    } else if name.starts_with("*.") {
+        for side in ["F", "B"] {
+            let n = layer_number("$side${name[1..name.len()]}")
+            if n != 0 { out.push(n) }
+        }
+    } else {
+        let n = layer_number(name)
+        if n != 0 { out.push(n) }
+    }
+}
+
+// ---- file text ----
+
+priv fn yes_word(r: Reader, list: u64) -> bool {
+    let w = word(r, list, 0)
+    w != "no" && w != "false"
+}
+
+priv fn title(r: Reader, list: u64) -> str { head(r.text, r.nodes, list) }
+
+priv fn real(r: Reader, list: u64) -> f64 { std.num.parse_f64(word(r, list, 0)) catch { _ => 0.0 } }
+
+/// Points of a (pts ...) list. KiCad does not keep a point that repeats the
+/// one before it, nor a last point that closes the ring by hand.
+priv fn ring_of(r: Reader, pts: u64) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    let j = pts + 2
+    while j < r.nodes[pts].after {
+        let h = title(r, j)
+        if h == "xy" {
+            let at = point(r, j)
+            add_corner(mut out, Corner { arc: false, a: at, mid: at, end: at })
+        } else if h == "arc" {
+            let c = Corner { arc: true, a: Pos { x: 0, y: 0 }, mid: Pos { x: 0, y: 0 }, end: Pos { x: 0, y: 0 } }
+            let k = j + 2
+            while k < r.nodes[j].after {
+                let w = title(r, k)
+                if w == "start" { c.a = point(r, k) } else if w == "mid" { c.mid = point(r, k) } else if w == "end" { c.end = point(r, k) }
+                k = r.nodes[k].after
+            }
+            add_corner(mut out, c)
+        }
+        j = r.nodes[j].after
+    }
+    out
+}
+
+priv fn same_spot(a: Pos, b: Pos) -> bool { a.x == b.x && a.y == b.y }
+
+priv fn add_corner(mut out: Vec<Corner>, c: Corner) {
+    if !c.arc && !out.is_empty() {
+        let p = out[out.len() - 1].end
+        if same_spot(p, c.a) { return }
+    }
+    out.push(c)
+}
+
+priv fn area_of(text: str, numbered: Map<str, str>) -> Area fails { Unsupported } {
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => fail Unsupported { what: "malformed text" } }
+    let r = Reader { text: text.clone(), nodes: move nodes }
+    let z = Area {}
+    let j: u64 = 2
+    while j < r.nodes[0].after {
+        if !r.nodes[j].list {
+            if word(r, 0, j - 2) == "locked" { z.locked = true }
+            j = r.nodes[j].after
+            continue
+        }
+        let h = title(r, j)
+        if h == "net" {
+            let w = word(r, j, 0)
+            z.net = if r.text.byte(r.nodes[j + 2].start) == '"' { w } else { numbered.lookup(w) ?? "" }
+        } else if h == "net_name" {
+            let w = word(r, j, 0)
+            if !w.is_empty() { z.net = move w }
+        } else if h == "locked" { z.locked = yes_word(r, j) }
+        else if h == "layer" { named_layers(word(r, j, 0), mut z.layers) }
+        else if h == "layers" {
+            for k in 0..r.nodes[j].after - j - 2 { named_layers(word(r, j, k), mut z.layers) }
+        } else if h == "uuid" || h == "tstamp" { z.id = word(r, j, 0) }
+        else if h == "name" { z.name = word(r, j, 0) }
+        else if h == "hatch" {
+            let w = word(r, j, 0)
+            z.style = if w == "full" { 2 } else if w == "edge" { 3 } else { 1 }
+            z.pitch = std.num.min(std.num.max(mm(r, j, 1), 100000), 2000000)
+        } else if h == "priority" { z.priority = (std.num.parse_i64(word(r, j, 0)) ?? 0).to_u64() }
+        else if h == "attr" {
+            // (attr (teardrop (type padvia)))
+            for k in j..r.nodes[j].after {
+                if r.nodes[k].list && title(r, k) == "type" { z.teardrop = if word(r, k, 0) == "padvia" { 3 } else { 4 } }
+            }
+        } else if h == "connect_pads" {
+            let w = word(r, j, 0)
+            if w == "yes" { z.connect = 4 } else if w == "no" { z.connect = 2 } else if w == "thru_hole_only" { z.connect = 5 }
+            for k in j + 2..r.nodes[j].after { if r.nodes[k].list && title(r, k) == "clearance" { z.clearance = mm(r, k, 0) } }
+        } else if h == "min_thickness" {
+            z.least = mm(r, j, 0)
+            z.hatch = std.num.max(z.hatch, z.least)
+            z.hatch_gap = std.num.max(z.hatch_gap, z.least)
+            z.line = std.num.max(z.line, z.least)
+        } else if h == "keepout" {
+            z.rule = true
+            let k = j + 2
+            while k < r.nodes[j].after {
+                let no = word(r, k, 0) == "not_allowed"
+                match title(r, k) {
+                    "tracks" => { z.no_tracks = no },
+                    "vias" => { z.no_vias = no },
+                    "pads" => { z.no_pads = no },
+                    "copperpour" => { z.no_copper = no },
+                    "footprints" => { z.no_parts = no },
+                    _ => {},
+                }
+                k = r.nodes[k].after
+            }
+        } else if h == "placement" {
+            z.rule = true
+            let k = j + 2
+            while k < r.nodes[j].after {
+                let w = title(r, k)
+                if w == "enabled" { z.placing = yes_word(r, k) }
+                else if w == "sheetname" || w == "component_class" || w == "group" {
+                    z.place_by = if w == "sheetname" { 1 } else if w == "component_class" { 2 } else { 3 }
+                    z.place_from = word(r, k, 0)
+                } else if w == "link" { z.link = r.text[r.nodes[k].start..r.nodes[k].end].clone() }
+                k = r.nodes[k].after
+            }
+        } else if h == "fill" { read_fill(r, j, mut z)? }
+        else if h == "property" {
+            let s = HatchShift { layer: 0, set: false, by: Pos { x: 0, y: 0 } }
+            for k in j + 2..r.nodes[j].after {
+                if !r.nodes[k].list { continue }
+                let w = title(r, k)
+                if w == "layer" { s.layer = layer_number(word(r, k, 0)) }
+                else if w == "xy" {
+                    s.set = true
+                    s.by = point(r, k)
+                }
+            }
+            z.shifts.push(s)
+        } else if h == "polygon" { z.rings.push(ring_of(r, j + 2)) }
+        else if h == "filled_polygon" {
+            let p = Pour { layer: 0, ring: [], island: false }
+            let k = j + 2
+            while k < r.nodes[j].after {
+                let w = title(r, k)
+                if w == "layer" { p.layer = layer_number(word(r, k, 0)) }
+                else if w == "island" { p.island = yes_word(r, k) }
+                else if w == "pts" { p.ring = ring_of(r, k) }
+                k = r.nodes[k].after
+            }
+            if p.layer == 0 && !z.layers.is_empty() { p.layer = z.layers[0] }
+            z.pours.push(move p)
+        } else if h == "custom_property" { z.custom.push((word(r, j, 0), word(r, j, 1))) }
+        else if h != "filled_areas_thickness" { fail Unsupported { what: "($h ...) in a zone" } }
+        j = r.nodes[j].after
+    }
+    z.layers = ordered(z.layers.clone())
+    if z.rule || !on_copper(z) { z.net = "" }
+    z
+}
+
+priv fn read_fill(r: Reader, list: u64, mut z: Area) fails { Unsupported } {
+    let j = list + 2
+    while j < r.nodes[list].after {
+        if !r.nodes[j].list {
+            if r.text[r.nodes[j].start..r.nodes[j].end] == "yes" { z.filled = true }
+            j = r.nodes[j].after
+            continue
+        }
+        let w = word(r, j, 0)
+        match title(r, j) {
+            "mode" => { z.mode = if w == "hatch" { 2 } else if w == "thieving" { 3 } else { 1 } },
+            "thermal_gap" => { z.gap = mm(r, j, 0) },
+            "thermal_bridge_width" => { z.spoke = mm(r, j, 0) },
+            "smoothing" => { z.smoothing = if w == "chamfer" { 2 } else if w == "fillet" { 3 } else { 1 } },
+            "radius" => { z.radius = mm(r, j, 0) },
+            "island_removal_mode" => {
+                let n = std.num.parse_u64(w) ?? 0
+                if n <= 2 { z.islands = n + 1 }
+            },
+            "island_area_min" => { z.island_area = mm(r, j, 0) * 1000000 },
+            "hatch_thickness" => { z.hatch = mm(r, j, 0) },
+            "hatch_gap" => { z.hatch_gap = mm(r, j, 0) },
+            "hatch_orientation" => { z.hatch_angle = real(r, j) },
+            "hatch_smoothing_level" => { z.hatch_level = real(r, j).to_i64() },
+            "hatch_smoothing_value" => { z.hatch_smooth = real(r, j) },
+            "hatch_border_algorithm" => { z.hatch_border = if w == "hatch_thickness" { 2 } else { 1 } },
+            "hatch_min_hole_area" => { z.hatch_hole = real(r, j) },
+            "arc_segments" => {},
+            "thieving" => {
+                let k = j + 2
+                while k < r.nodes[j].after {
+                    let v = mm(r, k, 0)
+                    match title(r, k) {
+                        "type" => {
+                            let t = word(r, k, 0)
+                            z.pattern = if t == "squares" { 2 } else if t == "hatch" { 3 } else { 1 }
+                        },
+                        "size" => { if v > 0 { z.dot = v } },
+                        "gap" => { if v > 0 { z.dot_gap = v } },
+                        "width" => { if v > 0 { z.line = v } },
+                        "stagger" => { z.stagger = yes_word(r, k) },
+                        "orientation" => { z.dot_angle = real(r, k) },
+                        _ => {},
+                    }
+                    k = r.nodes[k].after
+                }
+            },
+            _ => fail Unsupported { what: "(${title(r, j)} ...) in a zone's fill" },
+        }
+        j = r.nodes[j].after
+    }
+}
+
+priv fn len_text(v: i64) -> str { kicad_sexpr.unfixed(v, 6) }
+
+priv fn real_text(v: f64) -> str {
+    let s = v * 1.0e10
+    kicad_sexpr.unfixed((if s < 0.0 { s - 0.5 } else { s + 0.5 }).to_i64(), 10)
+}
+
+priv fn may(no: bool) -> str { if no { "not_allowed" } else { "allowed" } }
+priv fn spot(what: str, p: Pos) -> kicad_sexpr.Tree { kicad_sexpr.atoms(what, [len_text(p.x), len_text(p.y)]) }
+
+/// `name` and one bare value.
+priv fn pair_of(name: str, value: str) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [value.clone()]) }
+
+priv fn ring_tree(name: str, move first: Vec<kicad_sexpr.Tree>, ring: [Corner]) -> kicad_sexpr.Tree {
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for c in ring {
+        if c.arc { pts.push(.List([kicad_sexpr.atom("arc"), spot("start", c.a), spot("mid", c.mid), spot("end", c.end)])) }
+        else { pts.push(spot("xy", c.a)) }
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name)]
+    for t in first { out.push(t.clone()) }
+    out.push(.List(move pts))
+    .List(move out)
+}
+
+/// File text as KiCad's writer has it, one level inside the board. `board`
+/// holds the layers the board has.
+priv fn area_text(z: Area, board: [u64]) -> str fails { Unsupported } {
+    let o: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("zone")]
+    let plain = z.teardrop < 3
+    if !z.rule && on_copper(z) && !z.net.is_empty() { o.push(kicad_sexpr.strings("net", [z.net.clone()])) }
+    if z.locked { o.push(pair_of("locked", "yes")) }
+    let here: Vec<str> = []
+    for n in z.layers { if has_layer(board, n) { here.push(layer_text(n)) } }
+    if here.is_empty() { fail Unsupported { what: "a zone with no layer of this board" } }
+    o.push(kicad_sexpr.strings(if here.len() > 1 { "layers" } else { "layer" }, here))
+    if plain {
+        o.push(kicad_sexpr.strings("uuid", [z.id.clone()]))
+        if !z.name.is_empty() { o.push(kicad_sexpr.strings("name", [z.name.clone()])) }
+    }
+    o.push(kicad_sexpr.atoms("hatch", [if z.style == 2 { "full" } else if z.style == 3 { "edge" } else { "none" }, len_text(z.pitch)]))
+    if z.priority > 0 { o.push(pair_of("priority", "${z.priority}")) }
+    if !plain { o.push(.List([kicad_sexpr.atom("attr"), .List([kicad_sexpr.atom("teardrop"), pair_of("type", if z.teardrop == 3 { "padvia" } else { "track_end" })])])) }
+    let pads: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("connect_pads")]
+    if z.connect == 5 { pads.push(kicad_sexpr.atom("thru_hole_only")) } else if z.connect == 4 { pads.push(kicad_sexpr.atom("yes")) } else if z.connect == 2 { pads.push(kicad_sexpr.atom("no")) }
+    pads.push(pair_of("clearance", len_text(z.clearance)))
+    o.push(.List(move pads))
+    o.push(pair_of("min_thickness", len_text(z.least)))
+    if z.rule {
+        o.push(.List([kicad_sexpr.atom("keepout"), pair_of("tracks", may(z.no_tracks)), pair_of("vias", may(z.no_vias)), pair_of("pads", may(z.no_pads)), pair_of("copperpour", may(z.no_copper)), pair_of("footprints", may(z.no_parts))]))
+        let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("placement"), pair_of("enabled", yes(z.placing))]
+        if z.place_by >= 1 && z.place_by <= 3 { p.push(kicad_sexpr.strings(["sheetname", "component_class", "group"][z.place_by - 1], [z.place_from.clone()])) }
+        if !z.link.is_empty() { p.push(kicad_sexpr.tree(z.link) catch { kicad_sexpr.Bad { .. } => fail Unsupported { what: "malformed link" } }) }
+        o.push(.List(move p))
+    }
+    o.push(fill_tree(z, plain))
+    for s in z.shifts {
+        if s.set { o.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.strings("layer", [layer_text(s.layer)]), .List([kicad_sexpr.atom("hatch_position"), kicad_sexpr.atoms("xy", [len_text(s.by.x), len_text(s.by.y)])])])) }
+    }
+    for g in z.rings { if !g.is_empty() { o.push(ring_tree("polygon", [], g)) } }
+    for n in z.layers {
+        for p in z.pours {
+            if p.layer != n { continue }
+            let first: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("layer", [layer_text(n)])]
+            if p.island { first.push(pair_of("island", "yes")) }
+            o.push(ring_tree("filled_polygon", move first, p.ring))
+        }
+    }
+    for (k, v) in z.custom { o.push(kicad_sexpr.strings("custom_property", [k.clone(), v.clone()])) }
+    let all: kicad_sexpr.Tree = .List(move o)
+    let text = all.pretty_at(1)
+    text.trim().clone()
+}
+
+priv fn fill_tree(z: Area, plain: bool) -> kicad_sexpr.Tree {
+    let f: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fill")]
+    if z.filled { f.push(kicad_sexpr.atom("yes")) }
+    if z.mode == 2 { f.push(pair_of("mode", "hatch")) } else if z.mode == 3 { f.push(pair_of("mode", "thieving")) }
+    if plain {
+        f.push(pair_of("thermal_gap", len_text(z.gap)))
+        f.push(pair_of("thermal_bridge_width", len_text(z.spoke)))
+    }
+    if z.smoothing > 1 {
+        f.push(pair_of("smoothing", if z.smoothing == 2 { "chamfer" } else { "fillet" }))
+        if z.radius != 0 { f.push(pair_of("radius", len_text(z.radius))) }
+    }
+    f.push(pair_of("island_removal_mode", "${z.islands - 1}"))
+    if z.islands == 3 { f.push(pair_of("island_area_min", len_text(z.island_area / 1000000))) }
+    if z.mode == 2 {
+        f.push(pair_of("hatch_thickness", len_text(z.hatch)))
+        f.push(pair_of("hatch_gap", len_text(z.hatch_gap)))
+        f.push(pair_of("hatch_orientation", real_text(z.hatch_angle)))
+        if z.hatch_level > 0 {
+            f.push(pair_of("hatch_smoothing_level", "${z.hatch_level}"))
+            f.push(pair_of("hatch_smoothing_value", real_text(z.hatch_smooth)))
+        }
+        f.push(pair_of("hatch_border_algorithm", if z.hatch_border == 2 { "hatch_thickness" } else { "min_thickness" }))
+        f.push(pair_of("hatch_min_hole_area", real_text(z.hatch_hole)))
+    } else if z.mode == 3 {
+        f.push(.List([kicad_sexpr.atom("thieving"), pair_of("type", if z.pattern == 2 { "squares" } else if z.pattern == 3 { "hatch" } else { "dots" }),
+            pair_of("size", len_text(z.dot)), pair_of("gap", len_text(z.dot_gap)), pair_of("width", len_text(z.line)),
+            pair_of("stagger", yes(z.stagger)), pair_of("orientation", real_text(z.dot_angle))]))
+    }
+    .List(move f)
+}
+
+// ---- messages ----
+
+/// A ring as a closed PolyLine.
+priv fn line_of(ring: [Corner]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.with_capacity(ring.len() * 16)
+    for i in 0..ring.len() {
+        let c = ring[i]
+        let node = std.bytes.Bytes.new()
+        if c.arc {
+            let a = std.bytes.Bytes.new()
+            put_pos(mut a, 1, c.a)
+            put_pos(mut a, 2, c.mid)
+            put_pos(mut a, 3, c.end)
+            put_message(mut node, 2, a)
+        } else {
+            // The end points of an arc are not nodes of their own.
+            if i + 1 < ring.len() && ring[i + 1].arc && same_spot(ring[i + 1].a, c.a) { continue }
+            if i + 1 == ring.len() && i > 0 && same_spot(ring[0].a, c.a) { continue }
+            put_pos(mut node, 1, c.a)
+        }
+        put_message(mut m, 1, node)
+    }
+    put_bool(mut m, 2, true)
+    m
+}
+
+/// Field `num`: a polygon of one ring and its holes.
+priv fn put_polygon(mut o: std.bytes.Bytes, num: u64, outline: [Corner], holes: [Vec<Corner>]) {
+    let p = std.bytes.Bytes.new()
+    put_message(mut p, 1, line_of(outline))
+    for h in holes { put_message(mut p, 2, line_of(h)) }
+    put_message(mut o, num, p)
+}
+
+/// The message for a zone of a board with the layers `board`. Empty for a zone
+/// without an outline, which KiCad drops when it reads the file.
+pub fn zone_to_proto(text: str, id: str, parent: str, board: [u64], numbered: Map<str, str>) -> std.bytes.Bytes fails { Unsupported } {
+    let z = area_of(text, numbered)?
+    if bare_zone(z) { return std.bytes.Bytes.new() }
+    trim_layers(mut z, board)
+    area_message(z, id, parent)
+}
+
+priv fn bare_zone(z: Area) -> bool { z.rings.is_empty() || z.rings[0].is_empty() }
+
+/// A zone is on layers the board has; one with none of them keeps its list.
+priv fn trim_layers(mut z: Area, board: [u64]) {
+    let here: Vec<u64> = []
+    for n in z.layers { if has_layer(board, n) { here.push(n) } }
+    z.listed = z.layers.clone()
+    if !here.is_empty() { z.layers = move here }
+}
+
+/// Zones KiCad saves without an id, with the id it gives them on loading:
+/// teardrops, which it makes again on every refill. They can be read here, not
+/// edited.
+priv fn nameless_zones(d: Open) -> Vec<(str, std.bytes.Bytes)> fails { Unsupported } {
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    let text = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { .. } => return out }
+    if !text.contains("(teardrop\n") && !text.contains("(teardrop ") && !text.contains("(teardrop(") { return out }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => return out }
+    let used: Set<str> = Set.new()
+    let i: u64 = 2
+    while i < nodes.len() {
+        let n = nodes[i]
+        i = n.after
+        if !n.list || !text[n.start..n.end].starts_with("(zone") { continue }
+        let z = area_of(text[n.start..n.end].clone(), d.numbered)?
+        if !z.id.is_empty() || z.teardrop < 3 || bare_zone(z) { continue }
+        let key = "teardrop:${layer_text(z.layers[0])}"
+        for g in z.rings { for c in g { key.push(";${c.a.x},${c.a.y}") } }
+        let id = endpoint_uuid(key)
+        while !used.insert(id.clone()) { id = next_id(id) }
+        trim_layers(mut z, d.layers)
+        out.push((id.clone(), area_message(z, id, d.id)))
+    }
+    out
+}
+
+/// The id after `id`, counted as one number.
+priv fn next_id(id: str) -> str {
+    let b: Vec<u8> = []
+    for i in 0..id.len() { b.push(id.byte(i)) }
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '-' { continue }
+        if b[i] == 'f' {
+            b[i] = '0'
+            continue
+        }
+        b[i] = if b[i] == '9' { 'a' } else { b[i] + 1 }
+        break
+    }
+    std.bytes.to_str(b.view_of()) ?? id.clone()
+}
+
+priv fn area_message(z: Area, id: str, parent: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(1024)
+    put_id(mut o, 1, id)
+    put_uint(mut o, 2, if z.rule { 3 } else if z.teardrop >= 3 { 4 } else if on_copper(z) { 1 } else { 2 })
+    let ls = std.bytes.Bytes.new()
+    for n in z.layers { push_varint(mut ls, n) }
+    if !z.layers.is_empty() { put_message(mut o, 3, ls) }
+    let outline = std.bytes.Bytes.new()
+    if !z.rings.is_empty() { put_polygon(mut outline, 1, z.rings[0], z.rings[1..z.rings.len()]) }
+    put_message(mut o, 4, outline)
+    put_text(mut o, 5, z.name)
+    if z.rule {
+        let m = std.bytes.Bytes.new()
+        put_bool(mut m, 1, z.no_copper)
+        put_bool(mut m, 2, z.no_vias)
+        put_bool(mut m, 3, z.no_tracks)
+        put_bool(mut m, 4, z.no_pads)
+        put_bool(mut m, 5, z.no_parts)
+        put_bool(mut m, 6, z.placing)
+        put_uint(mut m, 7, z.place_by)
+        put_text(mut m, 8, z.place_from)
+        put_message(mut o, 7, m)
+    } else {
+        let m = std.bytes.Bytes.new()
+        let spokes = std.bytes.Bytes.new()
+        put_distance(mut spokes, 1, z.spoke)
+        put_distance(mut spokes, 3, z.gap)
+        let link = std.bytes.Bytes.new()
+        put_uint(mut link, 1, z.connect)
+        put_message(mut link, 2, spokes)
+        put_message(mut m, 1, link)
+        put_distance(mut m, 2, z.clearance)
+        put_distance(mut m, 3, z.least)
+        put_uint(mut m, 4, z.islands)
+        put_int(mut m, 5, z.island_area)
+        put_uint(mut m, 6, z.mode)
+        let h = std.bytes.Bytes.new()
+        put_distance(mut h, 1, z.hatch)
+        put_distance(mut h, 2, z.hatch_gap)
+        put_angle(mut h, 3, z.hatch_angle)
+        put_double(mut h, 4, z.hatch_smooth)
+        put_double(mut h, 5, z.hatch_hole)
+        put_uint(mut h, 6, z.hatch_border)
+        put_message(mut m, 7, h)
+        put_net(mut m, 8, z.net)
+        let t = std.bytes.Bytes.new()
+        put_uint(mut t, 1, z.teardrop)
+        put_message(mut m, 9, t)
+        let d = std.bytes.Bytes.new()
+        put_uint(mut d, 1, z.pattern)
+        put_distance(mut d, 2, z.dot)
+        put_distance(mut d, 3, z.dot_gap)
+        put_distance(mut d, 4, z.line)
+        put_bool(mut d, 5, z.stagger)
+        put_angle(mut d, 6, z.dot_angle)
+        put_message(mut m, 10, d)
+        put_uint(mut m, 11, z.smoothing)
+        if z.radius != 0 { put_distance(mut m, 12, z.radius) }
+        put_message(mut o, 6, m)
+    }
+    put_uint(mut o, 8, z.priority)
+    put_bool(mut o, 9, z.filled)
+    let held = z.layers.clone()
+    for n in z.listed { held.push(n) }
+    for p in z.pours { held.push(p.layer) }
+    for n in ordered(move held) {
+        let shapes = std.bytes.Bytes.new()
+        for p in z.pours { if p.layer == n { put_polygon(mut shapes, 1, p.ring, []) } }
+        let m = std.bytes.Bytes.new()
+        put_uint(mut m, 1, n)
+        put_message(mut m, 2, shapes)
+        put_message(mut o, 10, m)
+    }
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 1, z.style)
+    put_distance(mut b, 2, z.pitch)
+    put_message(mut o, 11, b)
+    for s in z.shifts {
+        let m = std.bytes.Bytes.new()
+        put_uint(mut m, 1, s.layer)
+        if s.set { put_pos(mut m, 2, s.by) }
+        put_message(mut o, 13, m)
+    }
+    if !parent.is_empty() { put_id(mut o, 14, parent) }
+    for (k, v) in z.custom {
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, k)
+        put_text(mut m, 2, v)
+        put_message(mut o, 15, m)
+    }
+    o
+}
+
+/// A PolyLine's corners.
+priv fn corners(b: [u8]) -> Vec<Corner> fails { Unsupported } {
+    let out: Vec<Corner> = []
+    for f in every(b, 1) {
+        let node = b[f.from..f.to]
+        if has(node, 2) {
+            let a = part(node, 2)
+            out.push(Corner { arc: true, a: pos(part(a, 1))?, mid: pos(part(a, 2))?, end: pos(part(a, 3))? })
+        } else {
+            let p = pos(part(node, 1))?
+            add_corner(mut out, Corner { arc: false, a: p, mid: p, end: p })
+        }
+    }
+    out
+}
+
+/// A length that must not be negative, or `other` when the field is absent.
+priv fn span_of(b: [u8], num: u64, other: i64) -> i64 fails { Unsupported } {
+    if !has(b, num) { return other }
+    let v = sized(int(part(b, num), 1))?
+    need(v >= 0, "a negative length")?
+    v
+}
+
+priv fn choice(b: [u8], num: u64, most: u64, other: u64) -> u64 fails { Unsupported } {
+    let v = uint(b, num)
+    need(v <= most, "enum value $v")?
+    if v == 0 { other } else { v }
+}
+
+priv fn degrees(b: [u8], num: u64, other: f64) -> f64 { if has(b, num) { double(part(b, num), 1) } else { other } }
+
+/// `z` as the message has it. Settings given in a message of their own stay as
+/// they were when that is absent; plain fields are taken as sent, since proto3
+/// cannot tell a false or a zero from nothing.
+priv fn take(mut z: Area, b: [u8]) fails { Unsupported } {
+    if has(b, 3) {
+        let ls = ordered(uints(b, 3))
+        need(!ls.is_empty(), "a zone without layers")?
+        z.layers = move ls
+    }
+    z.name = text(b, 5)
+    z.priority = uint(b, 8)
+    let polygons = part(b, 4)
+    let all = every(polygons, 1)
+    need(all.len() == 1, "a zone outline of ${all.len()} polygons")?
+    let one = polygons[all[0].from..all[0].to]
+    z.rings = [corners(part(one, 1))?]
+    for f in every(one, 2) { z.rings.push(corners(one[f.from..f.to])?) }
+    for g in z.rings {
+        let n: u64 = 0
+        for c in g { n += if c.arc { 2 } else { 1 } }
+        need(n >= 3, "a zone outline or hole of fewer than three points")?
+    }
+    let kind = uint(b, 2)
+    if kind == 3 || has(b, 7) { z.rule = true }
+    if z.rule {
+        z.net = ""
+        if has(b, 7) {
+            let m = part(b, 7)
+            z.no_copper = uint(m, 1) != 0
+            z.no_vias = uint(m, 2) != 0
+            z.no_tracks = uint(m, 3) != 0
+            z.no_pads = uint(m, 4) != 0
+            z.no_parts = uint(m, 5) != 0
+            z.placing = uint(m, 6) != 0
+            z.place_by = choice(m, 7, 3, z.place_by)?
+            z.place_from = text(m, 8)
+        }
+    } else if has(b, 6) {
+        let m = part(b, 6)
+        if has(m, 1) {
+            let c = part(m, 1)
+            z.connect = choice(c, 1, 5, z.connect)?
+            if z.connect == 1 { z.connect = 3 }
+            z.spoke = span_of(part(c, 2), 1, z.spoke)?
+            z.gap = span_of(part(c, 2), 3, z.gap)?
+        }
+        z.clearance = span_of(m, 2, z.clearance)?
+        z.least = span_of(m, 3, z.least)?
+        z.islands = choice(m, 4, 3, z.islands)?
+        if uint(m, 5) != 0 { z.island_area = int(m, 5) }
+        z.mode = choice(m, 6, 3, z.mode)?
+        if has(m, 7) {
+            let h = part(m, 7)
+            z.hatch = span_of(h, 1, z.hatch)?
+            z.hatch_gap = span_of(h, 2, z.hatch_gap)?
+            z.hatch_angle = degrees(h, 3, z.hatch_angle)
+            z.hatch_smooth = double(h, 4)
+            z.hatch_hole = double(h, 5)
+            z.hatch_border = choice(h, 6, 2, z.hatch_border)?
+        }
+        if has(m, 8) { z.net = text(part(m, 8), 2) }
+        if has(m, 9) {
+            z.teardrop = choice(part(m, 9), 1, 4, z.teardrop)?
+            need(z.teardrop != 2, "a teardrop of no stated type")?
+        }
+        if has(m, 10) {
+            let t = part(m, 10)
+            z.pattern = choice(t, 1, 3, z.pattern)?
+            let v = span_of(t, 2, 0)?
+            if v > 0 { z.dot = v }
+            v = span_of(t, 3, 0)?
+            if v > 0 { z.dot_gap = v }
+            v = span_of(t, 4, 0)?
+            if v > 0 { z.line = v }
+            z.stagger = uint(t, 5) != 0
+            z.dot_angle = degrees(t, 6, z.dot_angle)
+        }
+        z.smoothing = choice(m, 11, 3, z.smoothing)?
+        z.radius = span_of(m, 12, 0)?
+    }
+    if z.mode == 3 {
+        // Thieving copper is on one layer and has no net.
+        z.net = ""
+        z.layers = [z.layers[0]]
+    }
+    if !on_copper(z) { z.net = "" }
+    if has(b, 11) {
+        let m = part(b, 11)
+        let s = choice(m, 1, 4, z.style)?
+        z.style = if s == 4 { 1 } else { s }
+        z.pitch = span_of(m, 2, z.pitch)?
+    }
+    let shifts = every(b, 13)
+    if !shifts.is_empty() { z.shifts.clear() }
+    for f in shifts {
+        let m = b[f.from..f.to]
+        z.shifts.push(HatchShift { layer: uint(m, 1), set: has(m, 2), by: pos(part(m, 2))? })
+    }
+    z.custom.clear()
+    for f in every(b, 15) {
+        let m = b[f.from..f.to]
+        z.custom.push((text(m, 1), text(m, 2)))
+    }
+    take_pours(mut z, b)?
+}
+
+/// Copper of the message, on the layers the zone has. An island mark stays
+/// with the polygon of the same number, as in KiCad.
+priv fn take_pours(mut z: Area, b: [u8]) fails { Unsupported } {
+    z.filled = uint(b, 9) != 0
+    if !z.filled {
+        z.pours.clear()
+        return
+    }
+    let sent = every(b, 10)
+    if sent.is_empty() { return }
+    let old = std.mem.replace(mut z.pours, [])
+    for f in sent {
+        let m = b[f.from..f.to]
+        let layer = uint(m, 1)
+        if !z.layers.contains(layer) { continue }
+        let marks: Vec<bool> = []
+        for p in old { if p.layer == layer { marks.push(p.island) } }
+        let shapes = part(m, 2)
+        let n: u64 = 0
+        for g in every(shapes, 1) {
+            let one = shapes[g.from..g.to]
+            need(every(one, 2).is_empty(), "filled copper with holes; KiCad cuts them open")?
+            z.pours.push(Pour { layer, ring: corners(part(one, 1))?, island: n < marks.len() && marks[n] })
+            n += 1
+        }
+    }
+}
+
+/// File text of a zone after an UpdateItems message. A message that changes
+/// nothing gives the text back as it was, whatever its layout.
+pub fn zone_apply_proto(old: str, msg: [u8], board: [u64], numbered: Map<str, str>) -> str fails { Unsupported } {
+    let z = area_of(old, numbered)?
+    let before = area_text(z, board)?
+    take(mut z, msg)?
+    let now = area_text(z, board)?
+    if now == before { old.clone() } else { now }
+}
+
+/// File text of a new zone. What the message leaves out is as in a zone KiCad
+/// draws with no settings changed.
+pub fn zone_create_proto(msg: [u8], id: str, board: [u64]) -> str fails { Unsupported } {
+    need(uint(msg, 2) != 4, "a teardrop: KiCad makes those itself")?
+    let z = Area { id: id.clone(), layers: [F_CU], style: 3 }
+    take(mut z, msg)?
+    area_text(z, board)?
+}

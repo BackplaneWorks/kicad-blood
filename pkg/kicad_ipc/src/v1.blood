@@ -556,9 +556,15 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) -> Reply {
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
+            if h == "(zone" {
+                if !all && !kinds.contains(KOT_ZONE) { continue }
+                let pb = zone_to_proto(item, id, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone $id has something this server cannot represent yet: $what") }
+                if !pb.is_empty() { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
+                continue
+            }
             let asked = all
             for k in kinds { for w in heads(k).split(" ") { if w == h { asked = true } } }
-            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
+            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias, zones and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
             continue
         }
         if !all && !kinds.contains(kind) { continue }
@@ -566,6 +572,10 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) -> Reply {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
             .Err(e) => return refuse(UNIMPLEMENTED, e),
         }
+    }
+    if all || kinds.contains(KOT_ZONE) {
+        let more = nameless_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") }
+        for (_, pb) in more { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
     }
     good("kiapi.common.commands.GetItemsResponse", move o)
 }
@@ -588,7 +598,17 @@ priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
     let n: u64 = 0
     for f in every(body, 2) {
         let id = text(body[f.from..f.to], 1).lower()
-        let .Some(item) = seen_by(d, c.actor, id) else { continue }
+        let .Some(item) = seen_by(d, c.actor, id) else {
+            if d.kind == DOC_PCB {
+                let more = nameless_zones(d) catch { Unsupported { .. } => [] }
+                for (key, pb) in more {
+                    if key != id { continue }
+                    n += 1
+                    put_any(mut o, 3, ZONE_TYPE, pb.view_of())
+                }
+            }
+            continue
+        }
         if d.kind == DOC_SCH && kicad_doc.definition_name(item).is_some() { continue }
         n += 1
         if d.kind == DOC_SCH {
@@ -607,7 +627,12 @@ priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
-            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
+            if opening(item) == "(zone" {
+                let pb = zone_to_proto(item, id, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone $id has something this server cannot represent yet: $what") }
+                put_any(mut o, 3, ZONE_TYPE, pb.view_of())
+                continue
+            }
+            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via, zone or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
         }
         match copper_of(d, id, item) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
@@ -726,6 +751,46 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
             rows.push(move row)
             continue
         }
+        if url.ends_with(ZONE_TYPE) {
+            let id = text(part(sent, 1), 1).lower()
+            if creating && id.is_empty() { id = fresh_id() }
+            let old = seen_by(d, c.actor, id)
+            let there = old.is_some() || batch.contains(id)
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if creating && there {
+                row.code = 3
+                row.words = "an item with UUID $id already exists"
+            } else if !creating && old.is_none() {
+                row.code = 4
+                row.words = "an item with UUID $id does not exist"
+            } else if !creating && opening(old ?? "") != "(zone" {
+                row.code = 2
+                row.words = "item $id is of another type"
+            } else if !d.numbered.is_empty() {
+                row.code = 7
+                row.words = "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here"
+            } else {
+                match write_zone(d, id, old, sent) {
+                    .Ok((updated, pb)) => {
+                        let _ = batch.insert(id.clone())
+                        let e = edit(d, id, .Some(updated))
+                        if !creating && held(d, c.actor, id, false) {
+                            row.code = 100
+                            late.push(move e)
+                        } else { edits.push(move e) }
+                        row.body = pb.clone()
+                    },
+                    .Err(what) => {
+                        row.code = 7
+                        row.words = "this server cannot store this zone: $what"
+                    },
+                }
+            }
+            rows.push(move row)
+            continue
+        }
         if kind == 0 {
             row.code = 2
             row.words = "Could not decode a valid type from $url"
@@ -792,6 +857,15 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
         put_message(mut o, 3, m)
     }
     good(if creating { "kiapi.common.commands.CreateItemsResponse" } else { "kiapi.common.commands.UpdateItemsResponse" }, move o)
+}
+
+/// File text and message of a zone as sent, over `old` when there is one.
+priv fn write_zone(d: Open, id: str, old: Option<str>, sent: [u8]) -> Result<(str, Vec<u8>), str> {
+    try {
+        let now = if old is .Some(t) { zone_apply_proto(t, sent, d.layers, d.numbered)? } else { zone_create_proto(sent, id, d.layers)? }
+        let pb = zone_to_proto(now, id, d.id, d.layers, d.numbered)?
+        .Ok((move now, pb.into_vec()))
+    } catch { Unsupported { what } => .Err(move what) }
 }
 
 priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply {
