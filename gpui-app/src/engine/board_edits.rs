@@ -704,7 +704,6 @@ impl Doc {
                 if spec.keepout.is_none() && !layer.ends_with(".Cu") {
                     return Err("Choose a copper layer for the zone".into());
                 }
-                self.named_nets()?;
                 batch.put.push(zone(layer, points, spec)?);
             }
             Edit::Graphic { layer, width, shape } if board => {
@@ -840,8 +839,11 @@ impl Doc {
         self.commit_keyed(actor, label, batch, keys, if schematic { sections::as_filed } else { sections::board_item })
     }
     /// `keys` are the ids of what is put, in the same order.
-    pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
+    pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        if self.kind == KB_DOC_BOARD && batch.put.iter().any(|n| n.key() == "zone") {
+            self.prepare_zones(&mut batch.put)?;
+        }
         let (dots, spare) = if batch.join {
             self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect()))?
         } else {
@@ -1035,7 +1037,9 @@ impl Doc {
                 }
             }
             "Net" => {
-                self.named_nets()?;
+                if kind != "zone" {
+                    self.named_nets()?;
+                }
                 if value.is_empty() {
                     n.items_mut().retain(|c| c.key() != "net");
                 } else {

@@ -574,6 +574,14 @@ impl Doc {
         let mut batch = Batch { join: !board, ..Batch::default() };
         let mut keys = vec![];
         if board {
+            // Modern clipboard polygons already include the edge thickness.
+            if clip.version.as_ref().and_then(|v| v.num(0)).is_some_and(|v| v >= fill::UNSTROKED_SINCE as f64)
+                && clip.items.iter().any(|n| n.key() == "zone") && self.file_version()? < fill::UNSTROKED_SINCE
+            {
+                for n in clip.items.iter_mut().filter(|n| n.key() == "zone") {
+                    fill::unstroked(n);
+                }
+            }
             self.fit_board(&mut clip.items)?;
         } else {
             for (name, def) in self.fit_sheet(&mut clip, numbers, &original_sheets)? {
@@ -606,7 +614,7 @@ impl Doc {
                 }
             }
         }
-        if items.iter().any(|n| n.get("net").is_some() || n.all("pad").any(|p| p.get("net").is_some())) {
+        if items.iter().any(|n| n.key() != "zone" && (n.get("net").is_some() || n.all("pad").any(|p| p.get("net").is_some()))) {
             // A board with only pads can still use a numbered net table.
             let legacy = self.named_nets().is_err() || !self.items.iter().any(|t|
                 t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE));
@@ -614,7 +622,8 @@ impl Doc {
                 let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
                 let codes: HashMap<_, _> = board.all("net").filter_map(|n| Some((n.arg(1), n.arg(0).parse::<u32>().ok()?))).collect();
                 if !codes.is_empty() {
-                    for item in items.iter_mut() { number_nets(item, &codes)?; }
+                    // Top-level zones get both net and net_name in prepare_zones.
+                    for item in items.iter_mut().filter(|n| n.key() != "zone") { number_nets(item, &codes)?; }
                 }
             }
         }
