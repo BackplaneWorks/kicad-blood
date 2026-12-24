@@ -913,6 +913,15 @@ impl Doc {
     fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
         let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
         let a = api();
+        if let Edit::Rotate { center, degrees, .. } = edit
+            && self.kind == KB_DOC_SCHEMATIC && matches!(t.kind, KB_ITEM_LABEL | KB_ITEM_SHEET | KB_ITEM_TEXT) && degrees % 90. == 0.
+        {
+            let mut n = self.expression(t)?;
+            if autoplace::labels::turn(&mut n, *center, (degrees / 90.) as i64, &self.ratios()) {
+                let text = sections::as_filed(&n);
+                return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+            }
+        }
         let code = match edit {
             Edit::Move { delta: [x, y], .. } => unsafe {
                 a.kb_tx_move(h, tx, hi, lo, units(*x)?, units(*y)?)

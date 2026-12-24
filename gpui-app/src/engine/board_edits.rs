@@ -479,22 +479,9 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
             map_points(n, &flip(at));
             swap_ends(n);
         }
-        "label" | "global_label" | "hierarchical_label" | "text" => {
-            let from = n.xy("at").ok_or("Missing label position")?;
-            let to = flip(at)(from);
-            shift(n, [to[0] - from[0], to[1] - from[1]]);
-            let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
-            let lies = angle % 180. == 0.;
-            if lies == (how == Mirror::Horizontal) {
-                let a = num((angle + 180.) % 360.);
-                if let Some(at) = n.get_mut("at") {
-                    set_angle(at, a);
-                }
-                if let Some(e) = n.get_mut("effects") {
-                    let right = e.get("justify").is_some_and(|j| j.items().iter().any(|w| w.text() == "right"));
-                    e.items_mut().retain(|c| c.key() != "justify");
-                    e.items_mut().push(list("justify", [atom(if right { "left" } else { "right" })]));
-                }
+        "label" | "global_label" | "hierarchical_label" | "text" | "netclass_flag" | "directive_label" | "sheet" => {
+            if !autoplace::labels::mirror(n, at, how) {
+                return Err("Missing position".into());
             }
         }
         k => return Err(format!("A {k} cannot be mirrored yet")),
