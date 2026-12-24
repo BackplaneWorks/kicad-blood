@@ -21,8 +21,28 @@ pub fn width_capsule(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64) -> Vec<pcb
     ring
 }
 
+priv fn width_custom(it: pcbnew.board.Item, layer: u64) -> bool {
+    if it.kind != .Pad { return false }
+    for part in it.shapes {
+        if pcbnew.board.has(part.mask, layer) { return part.form == .Custom }
+    }
+    false
+}
+
 priv fn width_paths(mut paths: Vec<Vec<pcbnew.polygon.Point>>, b: pcbnew.board.Board, i: u64, layer: u64) {
     let span = on_layer(b, i, layer)
+    // PAD::TransformShapeToPolygon grows merged custom primitives by
+    // ARC_HIGH_DEF for ERROR_OUTSIDE even at zero clearance.
+    if width_custom(b.items[i], layer) {
+        for poly in custom_polys(b, i, span, 0, 5000).polys {
+            for path in poly {
+                let ring: Vec<pcbnew.polygon.Point> = Vec.with_capacity(path.len())
+                for v in path { ring.push(pcbnew.polygon.point(v.x, v.y)) }
+                paths.push(move ring)
+            }
+        }
+        return
+    }
     for k in span.first..span.first + span.len {
         let q = b.geo.prims[k]
         if q.len == 0 { continue }
@@ -220,7 +240,8 @@ priv fn width_candidates(b: pcbnew.board.Board, flash: [u64], widths: [i64], lay
         if (b.items[i].kind is .Via | .Pad) && !pcbnew.board.has(flash[i], layer) { continue }
         width_paths(mut paths, b, i, layer)
     }
-    let merged = pcbnew.polygon.boolean(paths,[], .Union)
+    // A hole bridge can end on a straight edge. Keep that endpoint as a neck candidate.
+    let merged = pcbnew.polygon.boolean(paths, [], .Union, true)
     // Keep vertices on the same island searchable together but
     // follow each outline separately, without synthetic cut edges.
     let areas: Vec<i64> = []
@@ -292,6 +313,16 @@ priv fn same_width_paths(b: pcbnew.board.Board, flash: [u64], ids: [u64], before
         if b.items[i].kind != before.items[j].kind { return false }
         if b.items[i].kind is .Via | .Pad {
             if pcbnew.board.has(flash[i], layer) != pcbnew.board.has(old_flash[j], layer) { return false }
+        }
+        // A custom pad is merged before rotation. Equal rounded board
+        // coordinates alone do not prove that its width polygons agree.
+        if width_custom(b.items[i], layer) || width_custom(before.items[j], layer) {
+            let current: Vec<Vec<pcbnew.polygon.Point>> = []
+            let previous: Vec<Vec<pcbnew.polygon.Point>> = []
+            width_paths(mut current, b, i, layer)
+            width_paths(mut previous, before, j, layer)
+            if current != previous { return false }
+            continue
         }
         let span = on_layer(b, i, layer)
         let prior = on_layer(before, j, layer)

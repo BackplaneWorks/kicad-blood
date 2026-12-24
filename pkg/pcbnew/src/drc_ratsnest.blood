@@ -359,7 +359,31 @@ priv fn air_range(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, nets
     for net in nets { net_edges(mut log, s, b, net) }
 }
 
-priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net: u64) {
+/// One missing connection between two copper islands of a net, matching KiCad's ratsnest.
+@derive(Copy)
+pub struct Airwire {
+    pub net: u64
+    pub from_at: pcbnew.geom.P
+    pub to_at: pcbnew.geom.P
+    pub from_item: u64
+    pub to_item: u64
+}
+
+/// Shortest missing connections for the requested nets (or all nets when `nets` is empty),
+/// using the same propagated-net clusters, Delaunay/Kruskal tree, and zone targets as DRC.
+pub fn ratsnest_edges(s: State, b: pcbnew.board.Board, nets: [u64]) -> Vec<Airwire> {
+    let out: Vec<Airwire> = []
+    if nets.is_empty() {
+        for net in 1..s.members.len() { collect_airwires(s, b, net, mut out) }
+    } else {
+        for net in nets {
+            if net > 0 && net < s.members.len() { collect_airwires(s, b, net, mut out) }
+        }
+    }
+    out
+}
+
+priv fn collect_airwires(s: State, b: pcbnew.board.Board, net: u64, mut out: Vec<Airwire>) {
     if s.members[net].len() < 2 { return }
     let first = air_group(s,s.members[net][0])
     let open = false
@@ -368,10 +392,6 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
             break }
     }
     if !open { return }
-    // Airwire markers have no custom rule. Resolve their common board
-    // severity once before building the tree and keep directed exclusions.
-    let level = severity(b,"unconnected_items")
-    if level == "ignore" { return }
     let ids: Map<u64, u64> = Map.new()
     let nodes: Vec<AirNode> = Vec.with_capacity(2*s.members[net].len())
     let size: u64 = 0
@@ -404,6 +424,28 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
             else if !air_contact(s, b, z) { a = zone_target(s, b, z, a) }
             else { zone_pair(s, b, mut a, mut z) }
         }
+        out.push(Airwire { net, from_at: a.pos, to_at: z.pos, from_item: a.item, to_item: z.item })
+    }
+}
+
+priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net: u64) {
+    if s.members[net].len() < 2 { return }
+    let first = air_group(s,s.members[net][0])
+    let open = false
+    for i in s.members[net] {
+        if air_group(s,i) != first { open = true
+            break }
+    }
+    if !open { return }
+    // Airwire markers have no custom rule. Resolve their common board
+    // severity once before building the tree and keep directed exclusions.
+    let level = severity(b,"unconnected_items")
+    if level == "ignore" { return }
+    let wires: Vec<Airwire> = []
+    collect_airwires(s, b, net, mut wires)
+    for w in wires {
+        let a = AirNode { pos: w.from_at, item: w.from_item, group: 0 }
+        let z = AirNode { pos: w.to_at, item: w.to_item, group: 0 }
         let v = air_marker(b,a,z)
         v.severity = level.clone()
         v.excluded = level == "exclusion"
@@ -723,11 +765,11 @@ priv fn ordered_air_nets(mut s: State, b: pcbnew.board.Board, before: [pcbnew.bo
     nets
 }
 
-priv fn air_group(s: State, i: u64) -> u64 {
+pub fn air_group(s: State, i: u64) -> u64 {
     if s.air_root.is_empty() { s.links.root[i] } else { s.air_root[i] }
 }
 
-priv fn air_net(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
+pub fn air_net(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
     if s.air_net.is_empty() { b.items[i].net } else { s.air_net[i] }
 }
 
@@ -824,5 +866,27 @@ priv fn refresh_air_nets(mut run: Run, s: State, b: pcbnew.board.Board, c: Chang
         if prior is .Some(t) && !in_strip(t, b.items[j].bb) { continue }
         let net = air_net(s,b,j)
         if net != 0 { run.air.insert(net,true) }
+    }
+}
+
+test "ratsnest_edges matches propagated-net DRC unconnected_items" {
+    provide { std.tasks.PoolTasks } {
+        // Track authored on net 0 touches pad 1 on net 1, so air_net propagates net 1 onto it;
+        // a second isolated pad on net 1 must produce 1 airwire from the propagated cluster.
+        let src = r#"(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+            (net 0 "") (net 1 "SIG")
+            (footprint "A" (layer "F.Cu") (at 0 0)
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))
+                (pad "2" smd rect (at 10 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+            (segment (start 0 0) (end 4 0) (width 0.2) (layer "F.Cu") (net 0)))"#
+        let b = pcbnew.board.parse(src)?
+        let s = prepare(mut b, "", "")
+        let wires = ratsnest_edges(s, b, [])
+        assert wires.len() == 1
+        assert wires[0].net == 1
+        assert wires[0].from_at == pcbnew.geom.pt(4000000, 0) || wires[0].to_at == pcbnew.geom.pt(4000000, 0)
+        assert ratsnest_edges(s, b, [1]).len() == 1
+        assert ratsnest_edges(s, b, [99]).is_empty()
     }
 }

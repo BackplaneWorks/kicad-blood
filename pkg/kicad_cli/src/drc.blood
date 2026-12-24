@@ -117,13 +117,28 @@ priv fn parity_participant(b: pcbnew.board.Board, by_uuid: Map<str, u64>, id: st
 
 /// A marker and its participants have independent positions. A board-level
 /// marker has no stored item UUID.
-priv fn participant(b: pcbnew.board.Board, i: u64, unit: str, mut items: str, mut report: str) {
+priv fn participant_json(b: pcbnew.board.Board, i: u64, unit: str, mut items: std.bytes.Bytes) {
     let uid = if i == pcbnew.board.NONE { "" } else { b.items[i].uuid.clone() }
     let pt = pcbnew.drc.item_position(b, i)
     let label = pcbnew.drc.item_description(b, i)
-    if items.len() > 1 { items.push(",") }
-    items.push("{\"description\":${std.json.encode(label)},\"pos\":{\"x\":${scale_coord(pt.x, unit)},\"y\":${scale_coord(pt.y, unit)}},\"uuid\":${std.json.encode(uid)}}")
-    report.push("    @(${fmt_coord(pt.x, unit)} $unit, ${fmt_coord(pt.y, unit)} $unit): $label\n")
+    if items.len() > 1 { items.push_byte(',') }
+    items.push_str("{\"description\":")
+    items.push_str(std.json.encode(label))
+    items.push_str(",\"pos\":{\"x\":")
+    items.push_str("${scale_coord(pt.x, unit)}")
+    items.push_str(",\"y\":")
+    items.push_str("${scale_coord(pt.y, unit)}")
+    items.push_str("},\"uuid\":")
+    items.push_str(std.json.encode(uid))
+    items.push_byte('}')
+}
+
+priv fn participant_rpt(b: pcbnew.board.Board, i: u64, unit: str, mut report: std.bytes.Bytes) {
+    let pt = pcbnew.drc.item_position(b, i)
+    let label = pcbnew.drc.item_description(b, i)
+    report.push_str("    @(${fmt_coord(pt.x, unit)} $unit, ${fmt_coord(pt.y, unit)} $unit): ")
+    report.push_str(label)
+    report.push_byte('\n')
 }
 
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
@@ -213,55 +228,83 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let global = if (std.sys.Fs.exists(table) ?? false) { table } else { "" }
     pcbnew.drc.library_check(mut result, b, state, pcb_text, path, home.stock, global, home.vars)
 
+    let want_json = fmt == "json"
     let viol_rows: Vec<str> = []
     let unconn_rows: Vec<str> = []
-    let rpt_viol = ""
-    let rpt_unconn = ""
-    // KiCad counts each library code independently before hiding excluded
-    // markers or applying the user's severity selection.
+    let viol_count: u64 = 0
+    let unconn_count: u64 = 0
+    let rpt_viol = std.bytes.Bytes.new()
+    let rpt_unconn = std.bytes.Bytes.new()
+    // KiCad caps each violation code independently (499 for clearance/unconnected_items,
+    // 199 for every other code) using pendingViolationLess before hiding excluded markers
+    // or applying the user's severity selection.
     let comments = exclusion_comments(project, b.setup.exclusions)
-    let library_counts: Map<str, u64> = Map.new()
-    for v in result.found {
-        if !publish_library(mut library_counts, v.kind) { continue }
+    let kept = cap_findings(state, b, result.found)
+    for idx in 0..result.found.len() {
+        if !kept[idx] { continue }
+        let v = result.found[idx]
         let excluded = v.excluded
         let sev = v.severity
         let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
         if !keep { continue }
         let code = v.kind
         let msg = message_of(state, v)
-        let layer_s = if v.layer < 64 { pcbnew.board.layer_name(v.layer) } else { "" }
-        let ax = v.at.x
-        let ay = v.at.y
-        let items_json = "["
-        let rpt_items = ""
-        for id in pcbnew.drc.report_items(v) { participant(b, id, unit, mut items_json, mut rpt_items) }
-        items_json.push("]")
-        let row = "{\"description\":${std.json.encode(msg)},\"items\":$items_json"
-        if !layer_s.is_empty() { row.push(",\"layer\":${std.json.encode(layer_s)}") }
-        if !layer_s.is_empty() || ax != 0 || ay != 0 {
-            row.push(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}}")
-        }
-        row.push(",\"severity\":${std.json.encode(sev)},\"type\":${std.json.encode(code)}")
-        if excluded {
-            let ids: Vec<str> = []
-            for i in v.items { ids.push(b.items[i].uuid.clone()) }
-            let key = pcbnew.board.exclusion_key(code, ax, ay, ids, pcbnew.board.layer_name(v.layer))
-            let comment = comments.lookup(key) ?? ""
-            row.push(",\"excluded\":true,\"comment\":${std.json.encode(comment)}")
-        }
-        row.push("}")
-        let rpt_entry = "[$code]: $msg\n    Severity: $sev\n$rpt_items"
-        if code == "unconnected_items" {
-            unconn_rows.push(row)
-            rpt_unconn.push(rpt_entry)
+        if want_json {
+            let layer_s = if v.layer < 64 { pcbnew.board.layer_name(v.layer) } else { "" }
+            let ax = v.at.x
+            let ay = v.at.y
+            let items_json = std.bytes.Bytes.with_capacity(256)
+            items_json.push_byte('[')
+            for id in pcbnew.drc.report_items(v) { participant_json(b, id, unit, mut items_json) }
+            items_json.push_byte(']')
+            let row = std.bytes.Bytes.with_capacity(items_json.len() + 192)
+            row.push_str("{\"description\":")
+            row.push_str(std.json.encode(msg))
+            row.push_str(",\"items\":")
+            row.push_bytes(items_json.view_of())
+            if !layer_s.is_empty() {
+                row.push_str(",\"layer\":")
+                row.push_str(std.json.encode(layer_s))
+            }
+            if !layer_s.is_empty() || ax != 0 || ay != 0 {
+                row.push_str(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}}")
+            }
+            row.push_str(",\"severity\":")
+            row.push_str(std.json.encode(sev))
+            row.push_str(",\"type\":")
+            row.push_str(std.json.encode(code))
+            if excluded {
+                let ids: Vec<str> = []
+                for i in v.items { ids.push(b.items[i].uuid.clone()) }
+                let key = pcbnew.board.exclusion_key(code, ax, ay, ids, pcbnew.board.layer_name(v.layer))
+                let comment = comments.lookup(key) ?? ""
+                row.push_str(",\"excluded\":true,\"comment\":")
+                row.push_str(std.json.encode(comment))
+            }
+            row.push_byte('}')
+            if code == "unconnected_items" {
+                unconn_rows.push(row.into_str_lossy())
+                unconn_count += 1
+            } else {
+                viol_rows.push(row.into_str_lossy())
+                viol_count += 1
+            }
         } else {
-            viol_rows.push(row)
-            rpt_viol.push(rpt_entry)
+            if code == "unconnected_items" {
+                rpt_unconn.push_str("[$code]: $msg\n    Severity: $sev\n")
+                for id in pcbnew.drc.report_items(v) { participant_rpt(b, id, unit, mut rpt_unconn) }
+                unconn_count += 1
+            } else {
+                rpt_viol.push_str("[$code]: $msg\n    Severity: $sev\n")
+                for id in pcbnew.drc.report_items(v) { participant_rpt(b, id, unit, mut rpt_viol) }
+                viol_count += 1
+            }
         }
     }
 
     let parity_rows: Vec<str> = []
-    let rpt_parity = ""
+    let parity_count: u64 = 0
+    let rpt_parity = std.bytes.Bytes.new()
     if sch_parity {
         let sch_path = if path.ends_with(".kicad_pcb") {
             "${path[0..path.len() - 10]}.kicad_sch"
@@ -279,19 +322,34 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 if !keep { continue }
                 let px_nm = pcbnew.geom.round(f.x_mm * 1_000_000.0)
                 let py_nm = pcbnew.geom.round(f.y_mm * 1_000_000.0)
-                let items_json = "["
-                let rpt_items = ""
-                for id in f.items {
-                    participant(b, parity_participant(b, by_uuid, id, px_nm, py_nm), unit, mut items_json, mut rpt_items)
+                if want_json {
+                    let items_json = std.bytes.Bytes.with_capacity(256)
+                    items_json.push_byte('[')
+                    for id in f.items {
+                        participant_json(b, parity_participant(b, by_uuid, id, px_nm, py_nm), unit, mut items_json)
+                    }
+                    items_json.push_byte(']')
+                    let row = std.bytes.Bytes.with_capacity(items_json.len() + 192)
+                    row.push_str("{\"description\":")
+                    row.push_str(std.json.encode(f.message))
+                    row.push_str(",\"items\":")
+                    row.push_bytes(items_json.view_of())
+                    if !f.items.is_empty() && (px_nm != 0 || py_nm != 0) {
+                        row.push_str(",\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}}")
+                    }
+                    row.push_str(",\"severity\":")
+                    row.push_str(std.json.encode(f.severity))
+                    row.push_str(",\"type\":")
+                    row.push_str(std.json.encode(f.code))
+                    row.push_byte('}')
+                    parity_rows.push(row.into_str_lossy())
+                } else {
+                    rpt_parity.push_str("[${f.code}]: ${f.message}\n    Severity: ${f.severity}\n")
+                    for id in f.items {
+                        participant_rpt(b, parity_participant(b, by_uuid, id, px_nm, py_nm), unit, mut rpt_parity)
+                    }
                 }
-                items_json.push("]")
-                let row = "{\"description\":${std.json.encode(f.message)},\"items\":$items_json"
-                if !f.items.is_empty() && (px_nm != 0 || py_nm != 0) {
-                    row.push(",\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}}")
-                }
-                row.push(",\"severity\":${std.json.encode(f.severity)},\"type\":${std.json.encode(f.code)}}")
-                parity_rows.push(move row)
-                rpt_parity.push("[${f.code}]: ${f.message}\n    Severity: ${f.severity}\n$rpt_items")
+                parity_count += 1
             }
         }
     }
@@ -301,50 +359,53 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if inc_warn { sevs.push("warning") }
     if inc_excl { sevs.push("exclusion") }
     let date = timestamp()
-    let text = ""
-    if fmt == "json" {
-        text.push("{\n  \"$$schema\": \"https://schemas.kicad.org/drc.v1.json\",\n")
-        text.push("  \"coordinate_units\": ${std.json.encode(unit)},\n")
-        text.push("  \"date\": ${std.json.encode(date)},\n")
-        text.push("  \"included_severities\": ${std.json.encode(sevs)},\n")
-        text.push("  \"kicad_version\": \"10.99.0\",\n")
-        text.push("  \"schematic_parity\": [")
+    let out = std.bytes.Bytes.with_capacity(65536)
+    if want_json {
+        out.push_str("{\n  \"$$schema\": \"https://schemas.kicad.org/drc.v1.json\",\n")
+        out.push_str("  \"coordinate_units\": ${std.json.encode(unit)},\n")
+        out.push_str("  \"date\": ${std.json.encode(date)},\n")
+        out.push_str("  \"included_severities\": ${std.json.encode(sevs)},\n")
+        out.push_str("  \"kicad_version\": \"10.99.0\",\n")
+        out.push_str("  \"schematic_parity\": [")
         for k in 0..parity_rows.len() {
-            if k > 0 { text.push(",") }
-            text.push("\n    ${parity_rows[k]}")
+            if k > 0 { out.push_byte(',') }
+            out.push_str("\n    ")
+            out.push_str(parity_rows[k])
         }
-        text.push(if parity_rows.is_empty() { "],\n" } else { "\n  ],\n" })
-        text.push("  \"source\": ${std.json.encode(source)},\n")
-        text.push("  \"unconnected_items\": [")
+        out.push_str(if parity_rows.is_empty() { "],\n" } else { "\n  ],\n" })
+        out.push_str("  \"source\": ${std.json.encode(source)},\n")
+        out.push_str("  \"unconnected_items\": [")
         for k in 0..unconn_rows.len() {
-            if k > 0 { text.push(",") }
-            text.push("\n    ${unconn_rows[k]}")
+            if k > 0 { out.push_byte(',') }
+            out.push_str("\n    ")
+            out.push_str(unconn_rows[k])
         }
-        text.push("\n  ],\n  \"violations\": [")
+        out.push_str("\n  ],\n  \"violations\": [")
         for k in 0..viol_rows.len() {
-            if k > 0 { text.push(",") }
-            text.push("\n    ${viol_rows[k]}")
+            if k > 0 { out.push_byte(',') }
+            out.push_str("\n    ")
+            out.push_str(viol_rows[k])
         }
-        text.push("\n  ]\n}\n")
+        out.push_str("\n  ]\n}\n")
     } else {
-        text.push("** Drc report for $source **\n")
-        text.push("** Created on $date **\n\n")
-        text.push("** Found ${viol_rows.len()} DRC violations **\n")
-        text.push(rpt_viol)
-        text.push("\n** Found ${unconn_rows.len()} unconnected pads **\n")
-        text.push(rpt_unconn)
+        out.push_str("** Drc report for $source **\n")
+        out.push_str("** Created on $date **\n\n")
+        out.push_str("** Found $viol_count DRC violations **\n")
+        out.push_bytes(rpt_viol.view_of())
+        out.push_str("\n** Found $unconn_count unconnected pads **\n")
+        out.push_bytes(rpt_unconn.view_of())
         if sch_parity {
-            text.push("\n** Found ${parity_rows.len()} Footprint errors **\n")
-            text.push(rpt_parity)
+            out.push_str("\n** Found $parity_count Footprint errors **\n")
+            out.push_bytes(rpt_parity.view_of())
         }
-        text.push("\n** End of Report **\n")
+        out.push_str("\n** End of Report **\n")
     }
 
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
-    std.sys.write_text(dest, text) catch { _ => return error("Failed to write $dest") }
-    let total = viol_rows.len() + unconn_rows.len() + parity_rows.len()
-    std.sys.Stdio.write_out("Found ${viol_rows.len()} violations\nFound ${unconn_rows.len()} unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
+    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) { return error("Failed to write $dest") }
+    let total = viol_count + unconn_count + parity_count
+    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
     if exit_code && total != 0 { 5 } else { 0 }
 }
 
@@ -478,21 +539,143 @@ test "pcb drc reports missing footprint libraries subject to the severity filter
     }
 }
 
-priv fn publish_library(mut counts: Map<str, u64>, kind: str) -> bool {
-    if kind != "lib_footprint_issues" && kind != "lib_footprint_mismatch" { return true }
-    let n = counts.lookup(kind) ?? 0
-    if n >= 199 { return false }
-    counts.insert(kind.clone(), n + 1)
-    true
+/// KiCad's per-type DRC report limits (`drc_engine.cpp:64-65,971-973`).
+priv fn error_limit(kind: str) -> u64 {
+    if kind == "clearance" || kind == "unconnected_items" { 499 } else { 199 }
 }
 
-test "pcb drc library publication limits are per code" {
-    let counts: Map<str, u64> = Map.new()
-    for kind in ["lib_footprint_issues", "lib_footprint_mismatch"] {
-        for _ in 0..199 { assert publish_library(mut counts, kind) }
-        assert !publish_library(mut counts, kind)
+priv fn violation_layer_key(layer: u64) -> i64 {
+    if layer < 64 { layer.to_i64() } else { -1 }
+}
+
+/// Matches KiCad's `DRC_ENGINE::pendingViolationLess` (`drc_engine.cpp:2538`):
+/// `(pos.x, pos.y, marker_layer, item_uuids, message)`.
+priv fn violation_less(s: pcbnew.drc.State, b: pcbnew.board.Board, a: pcbnew.drc.Violation, c: pcbnew.drc.Violation) -> bool {
+    if a.at.x != c.at.x { return a.at.x < c.at.x }
+    if a.at.y != c.at.y { return a.at.y < c.at.y }
+    let la = violation_layer_key(a.layer)
+    let lc = violation_layer_key(c.layer)
+    if la != lc { return la < lc }
+    let na = a.items.len()
+    let nc = c.items.len()
+    let lim = if na < nc { na } else { nc }
+    for k in 0..lim {
+        let ia = a.items[k]
+        let ic = c.items[k]
+        let ua = if ia == pcbnew.board.NONE { "" } else { b.items[ia].uuid.clone() }
+        let uc = if ic == pcbnew.board.NONE { "" } else { b.items[ic].uuid.clone() }
+        if ua != uc { return ua < uc }
     }
-    assert publish_library(mut counts, "clearance")
+    if na != nc { return na < nc }
+    message_of(s, a) < message_of(s, c)
+}
+
+/// Selects at most `error_limit(kind)` findings per violation code before severity/exclusion
+/// filtering, keeping the lowest entries under `violation_less` via an in-place bounded max-heap.
+priv fn cap_findings(s: pcbnew.drc.State, b: pcbnew.board.Board, found: [pcbnew.drc.Violation]) -> Vec<bool> {
+    let n = found.len()
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    let counts: Map<str, u64> = Map.new()
+    let any_over = false
+    for i in 0..n {
+        keep.push(true)
+        let kind = found[i].kind
+        let c = (counts.lookup(kind) ?? 0) + 1
+        counts.insert(kind.clone(), c)
+        if c > error_limit(kind) { any_over = true }
+    }
+    if !any_over { return keep }
+
+    let heap_of: Map<str, u64> = Map.new()
+    let heaps: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let kind = found[i].kind
+        let lim = error_limit(kind)
+        if (counts.lookup(kind) ?? 0) <= lim { continue }
+        keep[i] = false
+        let hid: u64 = 0
+        if heap_of.lookup(kind) is .Some(existing) {
+            hid = existing
+        } else {
+            hid = heaps.len()
+            heap_of.insert(kind.clone(), hid)
+            heaps.push(Vec.with_capacity(lim))
+        }
+        let hlen = heaps[hid].len()
+        if hlen < lim {
+            heaps[hid].push(i)
+            let idx = hlen
+            while idx > 0 {
+                let parent = (idx - 1) / 2
+                if violation_less(s, b, found[heaps[hid][parent]], found[heaps[hid][idx]]) {
+                    let tmp = heaps[hid][parent]
+                    heaps[hid][parent] = heaps[hid][idx]
+                    heaps[hid][idx] = tmp
+                    idx = parent
+                } else { break }
+            }
+        } else {
+            let top = found[heaps[hid][0]]
+            let cur = found[i]
+            if cur.at.x > top.at.x || (cur.at.x == top.at.x && cur.at.y > top.at.y) { continue }
+            if !violation_less(s, b, cur, top) { continue }
+            heaps[hid][0] = i
+            let idx: u64 = 0
+            while true {
+                let best = idx
+                let left = 2 * idx + 1
+                let right = left + 1
+                if left < hlen && violation_less(s, b, found[heaps[hid][best]], found[heaps[hid][left]]) { best = left }
+                if right < hlen && violation_less(s, b, found[heaps[hid][best]], found[heaps[hid][right]]) { best = right }
+                if best == idx { break }
+                let tmp = heaps[hid][idx]
+                heaps[hid][idx] = heaps[hid][best]
+                heaps[hid][best] = tmp
+                idx = best
+            }
+        }
+    }
+    for hid in 0..heaps.len() {
+        for idx in heaps[hid] { keep[idx] = true }
+    }
+    move keep
+}
+
+test "pcb drc per-code limits match KiCad and keep lowest coordinates" {
+    assert error_limit("clearance") == 499
+    assert error_limit("unconnected_items") == 499
+    assert error_limit("silk_over_copper") == 199
+    assert error_limit("lib_footprint_issues") == 199
+    assert error_limit("lib_footprint_mismatch") == 199
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse("(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)))") catch { _ => return }
+        let s = pcbnew.drc.prepare(mut b, "", "")
+        let found: Vec<pcbnew.drc.Violation> = []
+        // Insert 250 silk_over_copper in reverse X order; cap must keep the lowest 199 (x = 0..198).
+        for k in 0..250 {
+            let x = (249 - k).to_i64() * 1000
+            found.push(pcbnew.drc.Violation { kind: "silk_over_copper", severity: "warning", at: pcbnew.geom.P { x, y: 0 }, layer: 0, items: [] })
+        }
+        // Plus 520 clearance in reverse X order; cap must keep the lowest 499 (x = 0..498).
+        for k in 0..520 {
+            let x = (519 - k).to_i64() * 1000
+            found.push(pcbnew.drc.Violation { kind: "clearance", severity: "error", at: pcbnew.geom.P { x, y: 0 }, layer: 0, items: [] })
+        }
+        let kept = cap_findings(s, b, found)
+        let silk_kept: u64 = 0
+        let clr_kept: u64 = 0
+        for i in 0..found.len() {
+            if !kept[i] { continue }
+            if found[i].kind == "silk_over_copper" {
+                assert found[i].at.x < 199000
+                silk_kept += 1
+            } else {
+                assert found[i].at.x < 499000
+                clr_kept += 1
+            }
+        }
+        assert silk_kept == 199 && clr_kept == 499
+    }
 }
 
 // read_project preserves the order of valid exclusions. Never attach a

@@ -12,6 +12,10 @@ enum Tiling {
 /// Makes every tile of a grid. The order they are made in changes nothing: no tile sees another.
 pub shareable service Loom {
     fn weave(g: Grid, w: Tiling) -> Vec<Tile>
+    /// Joins or cuts every bunch by itself.
+    fn clip(bunches: Vec<Bunch>, how: kicad_geom.clip.Joining) -> Vec<Vec<Point>>
+    /// Which boxes of different owners come within `near` of each other, the lower number first.
+    fn meeting(boxes: Vec<kicad_geom.Box>, owners: Vec<u64>, near: i64) -> Vec<(u64, u64)>
 }
 
 pub layer Loom.InTurn: Loom {
@@ -20,10 +24,47 @@ pub layer Loom.InTurn: Loom {
         for n in g.all() { out.push(tile_of(g, w, n)) }
         out
     }
+    fn clip(bunches: Vec<Bunch>, how: kicad_geom.clip.Joining) -> Vec<Vec<Point>> {
+        let out: Vec<Vec<Point>> = []
+        for s in bunches { out.append_move(s.done(how)) }
+        out
+    }
+    fn meeting(boxes: Vec<kicad_geom.Box>, owners: Vec<u64>, near: i64) -> Vec<(u64, u64)> { met(boxes, box_tree(boxes), owners, near, 0, boxes.len()) }
 }
 
 pub layer Loom.AtOnce: Loom needs { std.tasks.Tasks } {
     fn weave(g: Grid, w: Tiling) -> Vec<Tile> { std.tasks.par_map_dynamic(g.all(), 1, |n: i64| -> Tile { tile_of(g, w, n) }) }
+    fn clip(bunches: Vec<Bunch>, how: kicad_geom.clip.Joining) -> Vec<Vec<Point>> {
+        let made = std.tasks.par_map_dynamic(bunches, 1, |s: Bunch| -> Vec<Vec<Point>> { s.done(how) })
+        let out: Vec<Vec<Point>> = []
+        for i in 0..made.len() { out.append_move(std.mem.take(mut made[i])) }
+        out
+    }
+    fn meeting(boxes: Vec<kicad_geom.Box>, owners: Vec<u64>, near: i64) -> Vec<(u64, u64)> {
+        let tree = box_tree(boxes)
+        let starts: Vec<u64> = []
+        for k in 0..boxes.len() / 1000 + 1 { starts.push(k * 1000) }
+        let made = std.tasks.par_map_dynamic(starts, 1, |from: u64| -> Vec<(u64, u64)> { met(boxes, tree, owners, near, from, std.num.min(from + 1000, boxes.len())) })
+        let out: Vec<(u64, u64)> = []
+        for part in made { for pair in part { out.push(pair) } }
+        out
+    }
+}
+
+priv fn box_tree(boxes: Vec<kicad_geom.Box>) -> kicad_geom.RTree {
+    let entries: Vec<kicad_geom.Entry> = []
+    for i in 0..boxes.len() { entries.push(kicad_geom.Entry { area: boxes[i], id: i }) }
+    kicad_geom.pack(move entries)
+}
+
+priv fn met(boxes: Vec<kicad_geom.Box>, tree: kicad_geom.RTree, owners: Vec<u64>, near: i64, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in from..to {
+        let q = boxes[i]
+        let wide = kicad_geom.bounds(kicad_geom.Point { x: q.lo.x - near, y: q.lo.y - near }, kicad_geom.Point { x: q.hi.x + near, y: q.hi.y + near })
+        for j in kicad_geom.query(tree, wide) { if j > i && owners[j] != owners[i] { out.push((owners[i], owners[j])) } }
+    }
+    out
 }
 
 priv fn tile_of(g: Grid, w: Tiling, n: i64) -> Tile {

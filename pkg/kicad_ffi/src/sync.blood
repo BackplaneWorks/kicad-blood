@@ -113,7 +113,7 @@ priv fn fresh_id() -> str needs { std.sys.Random } fails { Refusal } {
 
 // ---- the design, with nets named as KiCad names them
 
-priv struct Design { proj: eeschema.schematic.SchematicProject, model: eeschema.erc.Model, files: Vec<str> }
+priv struct Design { proj: eeschema.schematic.SchematicProject, model: eeschema.erc.Model, files: Vec<str>, pads: kicad_cli.netlist.PinPads }
 
 priv fn design(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -> Design needs { std.sys.Fs } fails { Refusal } {
     let proj = project(v, name, path, texts)?
@@ -128,7 +128,8 @@ priv fn design(v: std.json.Value, name: str, path: str, texts: Map<str, str>) ->
     let text = open.lookup(pro) ?? (try std.sys.Fs.read_text(pro)).ok() ?? ""
     if !text.is_empty() { settings = eeschema.erc.Settings.parse(text) catch { _ => fail Refusal { why: "malformed $pro" } } }
     let model = eeschema.erc.Model.build(move screens, settings, proj.project_name)
-    Design { proj: move proj, model: move model, files: move files }
+    let pads = kicad_cli.netlist.pin_pads(model, settings, root, text, open) catch { kicad_plot.Unsupported { what } => fail Refusal { why: "cannot read the $what" } }
+    Design { proj: move proj, model: move model, files: move files, pads: move pads }
 }
 
 /// Published net name of an item, or empty.
@@ -139,7 +140,10 @@ priv fn net_name(m: eeschema.erc.Model, i: u64) -> str {
 
 priv fn spot(reference: str, pin: str) -> str { "$reference\n$pin" }
 
-/// Net of every (reference, pin) pair, a stacked number under each of its parts.
+/// The pads of a pin, as the netlist lists them.
+fn Design.pads_of(d: Design, f: eeschema.erc.Fact, number: str) -> Vec<str> { kicad_cli.netlist.pads_on_board(d.pads, d.model, f.sheet, f.owner, number) }
+
+/// Net of every (reference, pad) pair, a stacked number under each of its parts.
 priv fn pin_nets(d: Design) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for i in 0..d.model.facts.len() {
@@ -147,39 +151,9 @@ priv fn pin_nets(d: Design) -> Map<str, str> {
         if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") { continue }
         let .Some(p) = f.pin else { continue }
         let net = net_name(d.model, i)
-        for n in eeschema.connectivity.expand_stacked_pin_numbers(p.number) { out.insert(spot(f.reference, n), net.clone()) }
+        for n in d.pads_of(f, p.number) { out.insert(spot(f.reference, n), net.clone()) }
     }
     out
-}
-
-/// Components and nets as `kicad-cli sch export netlist` gives them.
-priv fn listed(d: Design) -> eeschema.netlist.Netlist {
-    let nl = eeschema.netlist.extract_project_components(d.proj)
-    let at: Map<str, u64> = Map.new()
-    let seen: Set<str> = Set.new()
-    for i in 0..d.model.facts.len() {
-        let f: view eeschema.erc.Fact = d.model.facts[i]
-        if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") { continue }
-        let .Some(p) = f.pin else { continue }
-        let net = net_name(d.model, i)
-        if net.is_empty() { continue }
-        let k = match at.get_view(net) {
-            .Some(x) => x.to_owned(),
-            .None => {
-                let n = nl.nets.len()
-                nl.nets.push(eeschema.netlist.NetlistNet { code: n + 1, name: net.clone(), nodes: [] })
-                at.insert(net.clone(), n)
-                n
-            },
-        }
-        for n in eeschema.connectivity.expand_stacked_pin_numbers(p.number) {
-            if !seen.insert(spot(f.reference, n)) { continue }
-            nl.nets[k].nodes.push(eeschema.netlist.NetlistNode {
-                ref_des: f.reference.clone(), pin: n.clone(), pinfunction: p.name.clone(), pintype: p.etype.text(),
-            })
-        }
-    }
-    nl
 }
 
 // ---- answers
@@ -659,7 +633,7 @@ priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: M
             let f: view eeschema.erc.Fact = m.facts[i]
             if !pad.is_empty() {
                 let .Some(p) = f.pin else { continue }
-                if f.reference != reference || !eeschema.connectivity.expand_stacked_pin_numbers(p.number).contains(pad) { continue }
+                if f.reference != reference || !d.pads_of(f, p.number).contains(pad) { continue }
                 rows.push(found(d, f.id, "pin", f.sheet))
             } else if !net.is_empty() && net_name(m, i) == net {
                 let kind_text = match f.kind {
@@ -684,4 +658,27 @@ priv fn found(d: Design, id: str, kind: str, sheet: u64) -> str {
 
 priv fn probe_text(reference: str, pad: str, net: str, link: str) -> str {
     "{\"ok\":true,\"probe\":{\"reference\":${std.json.encode(reference)},\"pad\":${std.json.encode(pad)},\"net\":${std.json.encode(net)},\"path\":${std.json.encode(link)}}}"
+}
+
+test "the board gets the nets of a part's pins on the pads its pin map and its stacked pins say" {
+    let part = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4")
+  (lib_symbols (symbol "a:U" (in_bom yes) (on_board yes) (property "Reference" "U" (at 0 0 0)) (property "Value" "U" (at 0 0 0))
+    (associated_footprints (footprint "b:SOT" (map "turned"))) (pin_maps (pin_map "turned" (entry "1" "[A4,A5]")))
+    (symbol "U_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "A" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin passive line (at 0 -3.81 90) (length 1.27) (name "B" (effects (font (size 1.27 1.27)))) (number "[B1-B3]" (effects (font (size 1.27 1.27))))))))
+  (label "TOP" (at 25.4 21.59 0) (uuid "00000000-0000-4000-8000-000000000021")) (label "LOW" (at 25.4 29.21 0) (uuid "00000000-0000-4000-8000-000000000022"))
+  (symbol (lib_id "a:U") (at 25.4 25.4 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-4000-8000-000000000010")
+    (property "Reference" "U1" (at 0 0 0)) (property "Value" "U" (at 0 0 0)) (property "Footprint" "b:SOT" (at 0 0 0))
+    (instances (project "a" (path "/00000000-0000-4000-8000-000000000001" (reference "U1") (unit 1))))))"#
+    let pads = ""
+    for n in ["1", "A4", "A5", "B1", "B2", "B3"] { pads.push("(pad \"$n\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\"))") }
+    let board = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n\t(footprint \"b:SOT\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000030\") (at 10 10) (property \"Reference\" \"U1\" (at 0 0 0) (layer \"F.SilkS\")) (property \"Value\" \"U\" (at 0 0 0) (layer \"F.Fab\")) (path \"/00000000-0000-4000-8000-000000000010\") $pads))"
+    let said = provide { std.sys.MemFs(), std.sys.Random.Live } {
+        std.sys.Fs.write("/a.kicad_sch", std.bytes.of_str(part))?
+        update_board(board, std.json.Value.parse("{\"schematic\":\"/a.kicad_sch\"}")?, "/a.kicad_pcb", Map.new())?
+    }
+    for (pad, net) in [("A4", "/TOP"), ("A5", "/TOP"), ("B1", "/LOW"), ("B2", "/LOW"), ("B3", "/LOW")] {
+        assert said.contains("pad $pad: ") && said.contains("pad $pad:  -> $net")
+    }
+    assert !said.contains("pad 1: ")
 }

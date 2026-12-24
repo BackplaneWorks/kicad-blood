@@ -67,6 +67,8 @@ pub struct Table {
     /// Fields that a symbol keeps to itself, as `symbol uuid/name`.
     secret: Set<str>
     templates: Vec<str> = []
+    /// Whether rows of the table last written had nothing to tell them apart by. They come as the parts are drawn.
+    tied: bool = false
 }
 
 struct Row { items: Vec<u64>, number: u64 = 0 }
@@ -683,7 +685,7 @@ fn Table.group_key(t: Table, i: Item) -> str fails { Unsupported } {
     out
 }
 
-fn Table.rows(t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupported } {
+fn Table.rows(mut t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupported } {
     let m = matcher(p.filter)?
     let rows: Vec<Row> = []
     let packages: Map<str, u64> = Map.new()
@@ -704,19 +706,22 @@ fn Table.rows(t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupported } 
         if !packages.contains(i.package()) { packages.insert(i.package(), place) }
         if grouped && !groups.contains(key) { groups.insert(key, place) }
     }
-    for r in 0..rows.len() { rows[r].items.sort_by { a, b => t.item_cmp(a, b) } }
+    let tied = false
+    for r in 0..rows.len() {
+        let had = rows[r].items.clone()
+        let items: Vec<u64> = []
+        // The units of a part tie, but no text of a row depends on their order.
+        let alike = false
+        for k in kicad_cli.library_sort.sorted(had.len(), mut alike, |a, b| t.item_cmp(had[a], had[b])) { items.push(had[k]) }
+        rows[r].items = move items
+    }
     let texts: Vec<str> = []
     let by_part = t.columns[sort].name == "Reference"
     for r in rows { texts.push(if by_part { "" } else { t.sorted_by(r, t.columns[sort])? }) }
-    let order: Vec<u64> = []
-    for i in 0..rows.len() { order.push(i) }
-    order.sort_by { a, b => t.row_cmp(rows, texts, a, b, p.ascending) }
-    let rank: Vec<u64> = Vec.filled(rows.len(), 0)
-    for i in 1..order.len() {
-        rank[order[i]] = rank[order[i - 1]] + if t.row_cmp(rows, texts, order[i - 1], order[i], p.ascending) == Ordering.Equal { 0 } else { 1 }
-    }
+    let order = kicad_cli.library_sort.sorted(rows.len(), mut tied, |a, b| t.row_cmp(rows, texts, a, b, p.ascending))
+    t.tied = tied
     let out: Vec<Row> = []
-    for i in kicad_geom.order.library(rank) { out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 }) }
+    for i in order { out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 }) }
     out
 }
 
@@ -724,6 +729,21 @@ fn Table.row_cmp(t: Table, rows: [Row], texts: [str], a: u64, b: u64, ascending:
     let o = if texts[a] == texts[b] { t.item_cmp(rows[a].items[0], rows[b].items[0]) } else { value_cmp(texts[a], texts[b]) }
     if ascending || o == Ordering.Equal { return o }
     if o == Ordering.Less { .Greater } else { .Less }
+}
+
+/// Puts the parts of each sheet in the order KiCad draws them. `drawn` has the ids of the symbols of each file.
+fn Table.follow(mut t: Table, drawn: Map<str, Vec<str>>) {
+    let place: Map<str, u64> = Map.new()
+    for file in drawn.keys() { if drawn.get_view(file) is .Some(ids) { for k in 0..ids.len() { place.insert("$file ${ids[k]}", k) } } }
+    let keyed: Vec<(u64, u64, u64)> = []
+    for k in 0..t.items.len() {
+        let y = t.model.symbols[t.items[k].symbol]
+        keyed.push((y.sheet, place.lookup("${t.model.sheets[y.sheet].file} ${y.id.lower()}") ?? k, k))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    let items: Vec<Item> = []
+    for k in keyed { items.push(t.items[k.2].clone()) }
+    t.items = move items
 }
 
 /// The table as text.
@@ -996,7 +1016,17 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, 
             }
             s = found
         }
+        let columns = t.columns.clone()
         text = t.write(p, s)?
+        if t.tied {
+            // The order they are drawn in takes a while to work out, and few tables need it.
+            let how = kicad_plot.SchematicOptions { places: .Some(kicad_cli.plot.places_here()) }
+            if (try kicad_plot.symbol_order(path, how)).ok() is .Some(drawn) {
+                t.follow(drawn)
+                t.columns = move columns
+                text = t.write(p, s)?
+            }
+        }
     } catch { Unsupported { what } => {
         if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE

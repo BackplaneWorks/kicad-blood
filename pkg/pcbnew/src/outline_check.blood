@@ -53,9 +53,8 @@ priv fn tips(b: pcbnew.board.Board, id: u64) -> (pcbnew.geom.P, pcbnew.geom.P) {
     let it = b.items[id]
     if b.shapes[it.sub].form == .Poly { return (pcbnew.geom.pt(0, 0), pcbnew.geom.pt(0, 0)) }
     if b.shapes[it.sub].form == .Arc && b.shapes[it.sub].oval == pcbnew.geom.NONE {
-        let m = pcbnew.geom.sub(it.mid, it.at)
-        let z = pcbnew.geom.sub(it.end, it.at)
-        if m.x * z.y - m.y * z.x < 0 { return (it.end, it.at) }
+        // Only the way it turns: the end of the arc worked out can lie 1 nm off the stored one, which would break ties.
+        if pcbnew.parts.loaded_arc(it.at, b.shapes[it.sub].stored_mid ?? it.mid, it.end).0 != it.at { return (it.end, it.at) }
     }
     (it.at, it.end)
 }
@@ -71,6 +70,9 @@ priv fn closed_ring(b: pcbnew.board.Board, id: u64, err: i64) -> Vec<pcbnew.geom
         pcbnew.board.polygon_arc(mut ring, start, pcbnew.geom.pt(it.at.x - sh.radius, it.at.y), start, err)
     } else if sh.form == .Rect && sh.radius == 0 && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, 0)) {
         return [it.at, pcbnew.geom.pt(it.end.x, it.at.y), it.end, pcbnew.geom.pt(it.at.x, it.end.y)]
+    } else if sh.form == .Rect && sh.radius > 0 && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, 0)) {
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
+        ring = pcbnew.parts.box_outline(bb, std.num.min(sh.radius, std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2), b.setup.max_error)
     } else {
         let q = b.geo.prims[it.shapes[0].span.first]
         for k in 0..q.len { ring.push(b.geo.pts[q.first + k]) }
@@ -91,7 +93,7 @@ priv fn carry_on(mut c: Contours, mut ring: Vec<pcbnew.geom.P>, b: pcbnew.board.
         run.push(if apart(from, it.at) < apart(from, it.end) { it.end } else { it.at })
     } else if sh.oval == pcbnew.geom.NONE && sh.form == .Arc {
         if apart(from, it.at) > eps * eps && apart(from, it.end) > eps * eps { return }
-        pcbnew.board.polygon_arc(mut run, from, it.mid, if apart(from, it.end) < apart(from, it.at) { it.at } else { it.end }, err)
+        pcbnew.board.polygon_arc(mut run, from, sh.stored_mid ?? it.mid, if apart(from, it.end) < apart(from, it.at) { it.at } else { it.end }, err)
     } else {
         if sh.bezier != pcbnew.geom.NONE {
             let q = b.beziers[sh.bezier]
@@ -130,11 +132,11 @@ priv fn neighbours(b: pcbnew.board.Board, ids: [u64], ends: [pcbnew.geom.P], tre
 }
 
 /// Joins the graphics to contours, seeding them in the order given. With `report`, notes what KiCad would complain of.
-fn draw(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool) -> Contours { chained(b, graphics, err, report, false) }
+fn draw(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool) -> Contours { chained(b, graphics, err, report, false, JOINED) }
 
 /// With `slots` as buildChainedClosedContour: a chain that does not close gives back all but its first shape,
 /// so that a later one can still find the ring in it.
-priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, slots: bool) -> Contours {
+priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, slots: bool, eps: i64) -> Contours {
     let ids = collected(b, graphics)
     let c = Contours {}
     let ends: Vec<pcbnew.geom.P> = []
@@ -172,7 +174,7 @@ priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, 
             let at = s
             let p = if forward { tail } else { head }
             loop {
-                let (next, taken) = neighbours(b, ids, ends, tree, used, at, p, JOINED)
+                let (next, taken) = neighbours(b, ids, ends, tree, used, at, p, eps)
                 if next != pcbnew.geom.NONE {
                     used[next] = true
                     if forward { back.push(next) } else { front.push(next) }
@@ -180,7 +182,7 @@ priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, 
                     at = next
                     continue
                 }
-                if back.len() + front.len() > 0 && apart(p, if forward { head } else { tail }) <= JOINED * JOINED { closed = true }
+                if back.len() + front.len() > 0 && apart(p, if forward { head } else { tail }) <= eps * eps { closed = true }
                 else if taken != pcbnew.geom.NONE && report { c.flaws.push(Problem { a: ids[at], b: ids[taken], at: p }) }
                 break
             }
@@ -206,9 +208,9 @@ priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, 
             if std.num.min(apart(start, u), apart(start, v)) <= std.num.min(apart(far, u), apart(far, v)) { start = far }
         }
         let ring: Vec<pcbnew.geom.P> = [start]
-        for k in chain { carry_on(mut c, mut ring, b, ids[k], JOINED, err) }
+        for k in chain { carry_on(mut c, mut ring, b, ids[k], eps, err) }
         let n = ring.len()
-        if apart(ring[0], ring[n-1]) <= JOINED * JOINED {
+        if apart(ring[0], ring[n-1]) <= eps * eps {
             if n > 2 {
                 if ring[0] != ring[n-1] {
                     let whose = c.owner(ring[n-2], ring[n-1])
@@ -299,7 +301,7 @@ pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
         owners.push(id)
         rings.push(closed_ring(b, id, b.setup.max_error))
     }
-    let slots = chained(b, open, b.setup.max_error, false, true)
+    let slots = chained(b, open, b.setup.max_error, false, true, JOINED)
     for k in 0..slots.rings.len() {
         // Two lines there and back make a contour too.
         if !slots.whole[k] || slots.rings[k].len() < 2 { continue }
@@ -341,6 +343,26 @@ pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
             out.push(located(b, f.clone()))
         }
     }
+    out
+}
+
+/// FOOTPRINT::BuildCourtyardCaches: a side's courtyard, with a place in `open` for everything that is wrong with it.
+pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
+    let out = Rings { owners: [], rings: [], open: [] }
+    let c = chained(b, ids, 5000, true, false, 20000)
+    for f in c.flaws {
+        let at = f.at
+        if f.detail == "(not a closed shape)" && pcbnew.parts.near_items(b, f.a, f.b) is .Some(s) { at = marker_mid(s.x, s.y) }
+        out.open.push(at)
+    }
+    out.owners = c.owners.clone()
+    if !c.sound() { return out }
+    out.rings = settle(c.rings)
+    let found: Vec<((pcbnew.geom.P, pcbnew.geom.P), (pcbnew.geom.P, pcbnew.geom.P), pcbnew.geom.P)> = []
+    tangles(out.rings, mut found, false)
+    // Contours that all close and cross nowhere are sound, whatever happened on the way.
+    if found.is_empty() { out.open = [] }
+    for f in found { out.open.push(f.2) }
     out
 }
 

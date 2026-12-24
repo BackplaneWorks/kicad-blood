@@ -1,0 +1,176 @@
+namespace kicad_scene
+
+/// A root item of a board that is to be drawn anew. `text` is .None for one that is gone, `last`
+/// marks one the scene does not have yet.
+pub struct Swap { pub id: str, pub text: Option<str>, pub last: bool }
+
+/// Rebuild only the given items of a board's scene. False leaves the scene as it was, and it has to
+/// be built from the whole text. Indices of items and primitives move, `ready` is left to call.
+pub fn swapped(mut s: Scene, swaps: [Swap]) -> bool {
+    // Boards of before 5.99 are read with other layer names.
+    if s.kind != BOARD || s.version < 20200922 { return false }
+    if s.waste > 500_000 + s.points.len() / 2 { return false }
+    if swaps.is_empty() { return true }
+    let doc = "(kicad_pcb (version ${s.version})"
+    doc.push(s.context)
+    doc.push(s.numbered)
+    let which: Map<u64, u64> = Map.new()
+    let ids: Vec<(u64, u64)> = []
+    for k in 0..swaps.len() {
+        let (hi, lo) = uuid_parts(swaps[k].id)
+        if which.contains(hi ^ lo) { return false }
+        which.insert(hi ^ lo, k)
+        ids.push((hi, lo))
+        if swaps[k].text is .Some(t) {
+            doc.push("\n")
+            doc.push(t)
+        }
+    }
+    doc.push(")")
+    let one = try { build(move doc)? } catch { _ => return false }
+    let .Some(old) = roots(s, which, ids, false) else { return false }
+    let .Some(new) = roots(one, which, ids, true) else { return false }
+    let same = true
+    for k in 0..swaps.len() {
+        if old[k] is .None {
+            // It draws nothing, or the scene knows it by a stamp of eight digits.
+            if swaps[k].id.starts_with("00000000-0000-0000-0000-0000") { return false }
+            if new[k] is .None { continue }
+            if !swaps[k].last { return false }
+            same = false
+            continue
+        }
+        let (a, b) = old[k] ?? (0, 0)
+        if new[k] is .None {
+            same = false
+            continue
+        }
+        let (c, d) = new[k] ?? (0, 0)
+        if b - a != d - c || prim_at(s, b) - prim_at(s, a) != prim_at(one, d) - prim_at(one, c) { same = false }
+    }
+    let point = s.points.len()
+    let letter = s.strings.len().to_u32()
+    for p in one.points { s.points.push(p) }
+    s.strings.push_bytes(one.strings.view_of())
+    s.waste += letters(one)
+    for k in 0..swaps.len() {
+        if old[k] is .Some(r) {
+            for p in prim_at(s, r.0)..prim_at(s, r.1) { s.waste += if pointed(s.prims[p]) { s.prims[p].count.to_u64() } else { 0 } }
+        }
+    }
+    s.sorted = false
+    let shift = Shift { point: point.to_u32(), letter, item: 0, prim: 0 }
+    if same {
+        for k in 0..swaps.len() {
+            let .Some(r) = old[k] else { continue }
+            let .Some(n) = new[k] else { continue }
+            shift.item = r.0.to_i64() - n.0.to_i64()
+            shift.prim = prim_at(s, r.0).to_i64() - prim_at(one, n.0).to_i64()
+            let at = prim_at(s, r.0)
+            let from = prim_at(one, n.0)
+            for i in 0..prim_at(one, n.1) - from { s.prims[at + i] = shifted(one.prims[from + i], shift) }
+            for i in 0..n.1 - n.0 {
+                s.items[r.0 + i] = settled(one.items[n.0 + i], shift)
+                s.drawn[r.0 + i] = one.drawn[n.0 + i]
+            }
+        }
+        return true
+    }
+    let cuts: Vec<(u64, u64)> = []
+    for k in 0..swaps.len() { if old[k] is .Some(r) { cuts.push((r.0, k)) } }
+    cuts.sort_by { a, b => a.0.cmp(b.0) }
+    let to = Pile { items: Vec.with_capacity(s.items.len() + one.items.len()), prims: Vec.with_capacity(s.prims.len() + one.prims.len()), drawn: Vec.with_capacity(s.items.len() + one.items.len()) }
+    let still = Shift { point: 0, letter: 0, item: 0, prim: 0 }
+    let at: u64 = 0
+    for c in cuts {
+        let (a, b) = old[c.1] ?? (0, 0)
+        carry(mut to, s, at, a, still)
+        if new[c.1] is .Some(n) { carry(mut to, one, n.0, n.1, shift) }
+        at = b
+    }
+    carry(mut to, s, at, s.items.len(), still)
+    for k in 0..swaps.len() {
+        if old[k] is .None { if new[k] is .Some(n) { carry(mut to, one, n.0, n.1, shift) } }
+    }
+    let Pile { items, prims, drawn } = move to
+    s.items = move items
+    s.prims = move prims
+    s.drawn = move drawn
+    true
+}
+
+priv struct Pile { items: Vec<Item>, prims: Vec<Prim>, drawn: Vec<bool> }
+
+/// What to add to the indices of an item that comes from another scene, or to another place.
+@derive(Copy)
+priv struct Shift { point: u32, letter: u32, item: i64, prim: i64 }
+
+/// Where the primitives of item `i` begin, and those of all items before it end.
+priv fn prim_at(s: Scene, i: u64) -> u64 {
+    if i < s.items.len() { s.items[i].first_prim.to_u64() } else { s.prims.len() }
+}
+
+priv fn pointed(p: Prim) -> bool { p.kind == POLYGON || p.kind == POLYLINE || p.kind == BEZIER }
+
+priv fn shifted(old: Prim, by: Shift) -> Prim {
+    let p = old
+    p.item = (p.item.to_i64() + by.item).to_u32()
+    if pointed(p) { p.first += by.point } else if p.kind == TEXT { p.first += by.letter }
+    p
+}
+
+priv fn settled(old: Item, by: Shift) -> Item {
+    let t = old
+    if t.parent != NONE { t.parent = (t.parent.to_i64() + by.item).to_u32() }
+    t.first_prim = (t.first_prim.to_i64() + by.prim).to_u32()
+    // Nothing named stays at zero, as `begin` left it.
+    if t.name_len > 0 { t.name_off += by.letter }
+    if t.net_len > 0 { t.net_off += by.letter }
+    t
+}
+
+priv fn carry(mut to: Pile, from: Scene, a: u64, b: u64, moved: Shift) {
+    if a >= b { return }
+    let by = moved
+    let first = prim_at(from, a)
+    by.item = to.items.len().to_i64() - a.to_i64()
+    by.prim = to.prims.len().to_i64() - first.to_i64()
+    for p in from.prims[first..prim_at(from, b)] { to.prims.push(shifted(p, by)) }
+    for i in a..b {
+        to.items.push(settled(from.items[i], by))
+        to.drawn.push(from.drawn[i])
+    }
+}
+
+priv fn letters(s: Scene) -> u64 {
+    let n: u64 = 0
+    for l in s.layers { n += l.name_len.to_u64() }
+    n
+}
+
+/// The items of each id, from the root to before the next root. .None when one is there twice, or
+/// `all` are to be known and one is not.
+priv fn roots(s: Scene, which: Map<u64, u64>, ids: [(u64, u64)], all: bool) -> Option<Vec<Option<(u64, u64)>>> {
+    let out: Vec<Option<(u64, u64)>> = []
+    for _ in 0..ids.len() { out.push(.None) }
+    let open: Option<u64> = .None
+    for i in 0..s.items.len() {
+        let t = s.items[i]
+        if t.parent != NONE { continue }
+        if open is .Some(k) {
+            if out[k] is .Some(r) { out[k] = .Some((r.0, i)) }
+            open = .None
+        }
+        let hit = which.lookup(t.uuid_hi ^ t.uuid_lo)
+        if hit is .Some(k) {
+            if ids[k].0 == t.uuid_hi && ids[k].1 == t.uuid_lo {
+                if out[k] is .Some(_) { return .None }
+                out[k] = .Some((i, s.items.len()))
+                open = .Some(k)
+                continue
+            }
+        }
+        if all { return .None }
+    }
+    .Some(out)
+}
