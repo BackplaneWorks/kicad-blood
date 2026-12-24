@@ -39,7 +39,7 @@ pub(super) fn library(sheet: &Sexpr) -> BTreeMap<String, &Sexpr> {
 }
 
 /// `[1,3-5]` is 1, 3, 4 and 5.
-fn stacked(number: &str) -> Vec<String> {
+pub(crate) fn stacked(number: &str) -> Vec<String> {
     let Some(inner) = number.strip_prefix('[').and_then(|n| n.strip_suffix(']')) else { return vec![number.into()] };
     let mut out = vec![];
     for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {

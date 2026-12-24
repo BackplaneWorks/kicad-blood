@@ -1,0 +1,105 @@
+use super::*;
+use core::prelude::v1::test;
+
+#[test]
+fn pads_count_as_kicad_counts_them() {
+    let text = r#"(footprint "X" (descr "A \"small\" one") (tags "usb c")
+      (pad "1" smd roundrect (at 0 0) (layers "F.Cu" "F.Mask")) (pad "1" thru_hole circle (at 0 0) (layers "*.Cu" "*.Mask"))
+      (pad "A1_B12" smd rect (at 0 0) (layers "F.Cu")) (pad "MP" smd rect (at 0 0) (layers "F.Cu"))
+      (pad "3" smd rect (at 0 0) (layers "F.Paste")) (pad "" np_thru_hole circle (at 0 0) (layers "*.Cu"))
+      (pad "4" np_thru_hole circle (at 0 0) (layers "*.Cu")) (pad 5 thru_hole circle (at 0 0) (layers *.Cu)))"#;
+    assert_eq!(pads_in(text), 4);
+    assert_eq!(quoted(text, "(descr ").as_deref(), Some("A \"small\" one"));
+}
+
+fn print(id: &str, pads: usize) -> Print {
+    Print { id: id.into(), pads, words: id.to_lowercase(), ..Default::default() }
+}
+
+#[test]
+fn filters_are_kicads() {
+    let r = print("Resistor_SMD:R_0603_1608Metric", 2);
+    let f = |t: &str| [t.to_owned()];
+    assert!(suits(&[], &r) && suits(&f("R_*"), &r) && suits(&f("r_????_*"), &r) && suits(&f("Resistor_SMD:*0603*"), &r));
+    // All of the name, and the library only when asked for.
+    assert!(!suits(&f("R"), &r) && !suits(&f("*SMD*"), &r) && !suits(&f("C_*"), &r));
+    let words = |t: &str| t.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    assert!(found(&words("0603 smd"), &r) && found(&words("r_*metric"), &r) && !found(&words("0603 tht"), &r));
+}
+
+#[test]
+fn associations_go_by_value_then_by_filter() {
+    let pairs = pairs("'10 uF' 'C:Big'\n'100n'  'C:Polar'\n'100n' 'C:Small'\n# nothing\n'5V' 'No:Where'");
+    assert_eq!(pairs.len(), 4);
+    let all = [print("C:Big", 2), print("C:Polar", 2), print("C:Small", 2), print("U:One", 3)];
+    let by_id = all.iter().map(|p| (p.id.as_str(), p)).collect();
+    let filter = |t: &str| [t.to_owned()];
+    assert_eq!(automatic("10_uf", &[], &pairs, &by_id), Some("C:Big"));
+    assert_eq!(automatic("100n", &filter("Sm*"), &pairs, &by_id), Some("C:Small"));
+    assert_eq!(automatic("100n", &filter("Q*"), &pairs, &by_id), Some("C:Polar"));
+    assert_eq!(automatic("5V", &filter("U:One"), &pairs, &by_id), Some("U:One"));
+    assert_eq!(automatic("5V", &filter("U:*"), &pairs, &by_id), None);
+}
+
+#[test]
+fn what_is_assigned_can_be_undone_and_is_written_once_for_each_symbol() {
+    let sheet = sexpr::parse(r##"(kicad_sch
+      (lib_symbols (symbol "D:R" (property "ki_fp_filters" "R_*") (symbol "R_1_1" (pin passive line (number "1")) (pin passive line (number "2")))))
+      (symbol (lib_id "D:R") (at 1 2 0) (uuid "a") (property "Reference" "R1") (property "Value" "1k") (property "Footprint" "R:R_1") (instances (project "p" (path "/r" (reference "R1") (unit 1)))))
+      (symbol (lib_id "D:R") (at 1 2 0) (uuid "b") (property "Reference" "R2") (property "Value" "1k") (property "Footprint" "") (instances (project "p" (path "/r" (reference "R2") (unit 1)) (path "/s" (reference "R12") (unit 1)))))
+      (symbol (lib_id "D:R") (at 1 2 0) (uuid "c") (on_board no) (property "Reference" "R3") (property "Value" "1k")))"##).unwrap();
+    let sheets = [(PathBuf::from("a.kicad_sch"), sheet)];
+    let (symbols, parts) = collect_project(&sheets, |_| vec!["/r".into(), "/s".into()], "p", &serde_json::Value::Null);
+    let mut a = Assign::new(&sheets, symbols, parts, vec![]);
+    let named = |a: &Assign| a.items.iter().map(|i| i.reference.clone()).collect::<Vec<_>>();
+    assert!(!named(&a).contains(&"R3".to_owned()), "not on the board: {:?}", named(&a));
+    // It opens at the first part that has none.
+    assert_eq!((a.items[a.at].reference.as_str(), a.items[a.at].pins, a.of(a.at)), ("R2", 2, ""));
+    a.have(vec![print("C:C_1", 2), print("R:R_1", 2), print("R:R_3", 3)]);
+    assert_eq!((a.shown.len(), a.libraries.len()), (2, 2));
+    a.by_pins = true;
+    a.narrow();
+    assert_eq!(a.chosen().unwrap().id, "R:R_1");
+    a.assign().unwrap();
+    let twin = a.items.iter().position(|i| i.reference == "R12").unwrap();
+    assert_eq!((a.of(twin), a.missing()), ("R:R_1", 0), "the same symbol on another copy of the sheet");
+    let written = a.written(&sheets).unwrap();
+    assert_eq!(written.values().map(Vec::len).collect::<Vec<_>>(), [1]);
+    assert!(written.values().next().unwrap()[0].compact().contains(r#"(property "Footprint" "R:R_1")"#));
+    // Given back what it had, there is nothing to write.
+    a.choose(0, false, false);
+    a.step(|a| a.give(0, "X:Y"));
+    assert!(a.changed(0));
+    a.step(|a| a.give(0, "R:R_1"));
+    assert!(!a.changed(0) && a.past.len() == 3);
+}
+
+/// Reads every footprint there is.
+#[test]
+#[ignore = "requires KiCad's libraries"]
+fn all_libraries_are_read() {
+    let files = crate::engine::footprint_files(Path::new("/"));
+    for _ in 0..2 {
+        let now = std::time::Instant::now();
+        let all = read_prints(files.clone());
+        println!("{} footprints in {:?}, {} without pads", all.len(), now.elapsed(), all.iter().filter(|p| p.pads == 0).count());
+        assert_eq!(all.len(), files.len());
+    }
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        let lines: Vec<String> = read_prints(files).iter().map(|p| format!("{} {} {}", p.id, p.pads, p.file.display())).collect();
+        std::fs::write(out, lines.join("\n")).unwrap();
+    }
+}
+
+#[test]
+fn both_kinds_of_footprint_files_are_drawn() {
+    let print = r#"(footprint "X" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))"#;
+    for text in [print.to_owned(), format!("(kicad_footprint_lib (version 20261031) (generator \"x\") {print})")] {
+        let file = tempfile::Builder::new().suffix(".kicad_mod").tempfile().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        let mut a = Assign::new(&[], vec![], vec![], vec![]);
+        a.have(vec![print_of(("L:X".into(), file.path().into()))]);
+        assert_eq!(a.prints.as_ref().unwrap()[0].pads, 1);
+        assert!(!a.drawn.as_ref().unwrap().1.items().is_empty());
+    }
+}

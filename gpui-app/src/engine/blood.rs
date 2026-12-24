@@ -92,7 +92,7 @@ mod update_pcb;
 #[path = "back_annotate.rs"]
 mod back_annotate;
 #[path = "back_nets.rs"]
-mod back_nets;
+pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub use board_edits::length;
