@@ -50,3 +50,69 @@ test "legacy project variable import stops at a missing index" {
     assert pcbnew.board.sheet_field(b, "TITLE") == "Demo"
     assert pcbnew.board.sheet_field(b, "REVISION") == r"${Rev}"
 }
+
+test "custom .kicad_wks drawing sheet anchors, margins, builtins, assertions, repeat and notonpage1" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (paper "A4")
+        (title_block (title "${TITLE_BAD}")))"#)?
+    pcbnew.board.read_project(mut b, r#"{"pcbnew":{"page_layout_descr_file":"${KIPRJMOD}/custom.kicad_wks"},"text_variables":{"PROJ_VAR":"Hello"}}"#)?
+    assert b.custom_sheet
+    assert b.sheet_file == r"${KIPRJMOD}/custom.kicad_wks"
+    let wks = r#"(kicad_wks
+      (version 20220228)
+      (setup
+        (left_margin 12) (right_margin 8) (top_margin 15) (bottom_margin 5)
+      )
+      (tbtext "${MISSING_RB}" (pos 20 10))
+      (tbtext "${MISSING_LT}" (pos 10 20 ltcorner))
+      (tbtext "${MISSING_LB}" (pos 15 25 lbcorner))
+      (tbtext "${MISSING_RT}" (pos 30 12 rtcorner))
+      (tbtext "${TITLE}" (pos 50 10 rbcorner))
+      (tbtext "${PROJ_VAR}" (pos 60 10 rbcorner))
+      (tbtext "${#}/${##}/${PAPER}/${FILENAME}/${SHEETNAME}/${LAYER}/${CURRENT_DATE}/${KICAD_VERSION}" (pos 70 10 rbcorner))
+      (tbtext "${DRC_WARNING Custom sheet warn}" (pos 40 30 ltcorner))
+      (tbtext "${DRC_ERROR Custom sheet err}" (pos 40 40 ltcorner))
+      (tbtext "${SKIP_NOT_P1}" (pos 40 50 ltcorner) (option notonpage1))
+      (tbtext "${REP_MISSING}" (pos 10 60 ltcorner) (repeat 2) (incrx 25) (incry 5))
+    )"#
+    pcbnew.board.read_drawing_sheet(mut b, wks)
+    let s = geometry_state(mut b, "", "")
+    let out: Vec<Violation> = []
+    pcbnew.parts.drawing_sheet(mut out, s, b)
+    // 4 corners + 1 TITLE_BAD + 1 warn + 1 err + 2 repeats = 9 (PROJ_VAR, builtins, notonpage1 skipped)
+    assert out.len() == 9
+    // A4 mil-rounded: width = 297002200, height = 210007200
+    // rb = (297002200 - 8000000, 210007200 - 5000000) = (289002200, 205007200)
+    // lt = (12000000, 15000000)
+    assert out[0].kind == "unresolved_variable" && out[0].at == pcbnew.geom.pt(269002200, 195007200)
+    assert out[1].kind == "unresolved_variable" && out[1].at == pcbnew.geom.pt(22000000, 35000000)
+    assert out[2].kind == "unresolved_variable" && out[2].at == pcbnew.geom.pt(27000000, 180007200)
+    assert out[3].kind == "unresolved_variable" && out[3].at == pcbnew.geom.pt(259002200, 27000000)
+    assert out[4].kind == "unresolved_variable" && out[4].at == pcbnew.geom.pt(239002200, 195007200)
+    assert out[5].kind == "generic_warning" && out[5].description == "Custom sheet warn (in drawing sheet)"
+    assert out[6].kind == "generic_error" && out[6].description == "Custom sheet err (in drawing sheet)"
+    assert out[7].kind == "unresolved_variable" && out[7].at == pcbnew.geom.pt(22000000, 75000000)
+    assert out[8].kind == "unresolved_variable" && out[8].at == pcbnew.geom.pt(47000000, 80000000)
+}
+
+test "dispatch loads custom .kicad_wks via KIPRJMOD from disk" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write("/proj/board.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20240108)
+            (general (thickness 1.6)) (paper "A4")
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+            (net 0 "")
+            (gr_rect (start 0 0) (end 10 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts") (uuid "11111111-1111-1111-1111-111111111111"))
+        )"#))?
+        std.sys.Fs.write("/proj/board.kicad_pro", std.bytes.of_str(r#"{"pcbnew":{"page_layout_descr_file":"${KIPRJMOD}/sheet.kicad_wks"}}"#))?
+        std.sys.Fs.write("/proj/sheet.kicad_wks", std.bytes.of_str(r#"(kicad_wks (version 20220228)
+            (tbtext "${UNRES}" (pos 10 10 ltcorner))
+            (tbtext "${DRC_WARNING Note}" (pos 20 20 ltcorner))
+        )"#))?
+        let .Some(reply) = dispatch("PcbRunDrc", r#"{"path":"/proj/board.kicad_pcb"}"#)? else { assert false }
+        let j = std.json.Value.parse(reply)?
+        let ok = if j.get_view("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+        let errs = if j.get_view("errors") is .Some(v) { v.as_i64() ?? -1 } else { -1 }
+        let warns = if j.get_view("warnings") is .Some(v) { v.as_i64() ?? -1 } else { -1 }
+        assert ok && errs == 1 && warns == 1
+    }
+}
