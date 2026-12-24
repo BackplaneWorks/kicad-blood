@@ -6,8 +6,7 @@ between two parts, nets that are not there, planes with and without a net.
 
 One net loses its tracks first. The two routers draw different copper, so a
 corridor with something to route is compared by its total alone, and what this server says of the result
-is checked by kicad-cli's design rule check of the saved board. Not compared: the
-findings of KiCad's plan audit (`problems`), which this server does not make."""
+is checked by kicad-cli's design rule check of the saved board."""
 import json, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -113,8 +112,6 @@ def drive(argv, board, plan, judge):
             assert st == "AS_OK", (st, why)
             made = [v.decode() for n, _, v in fields(b) if n == 7]
             report = json.loads(one(b, 8, b"") or b"{}")
-            for r in report.values():
-                r["problem_count"] -= len(r.pop("problems"))
             steps.append(dict(done=one(b, 1, 0), stopped=one(b, 2, 0), corridor=one(b, 3, b"").decode(),
                               routed=one(b, 4, 0), total=one(b, 5, 0), failed=one(b, 6, 0), report=report))
             if one(b, 1, 0):

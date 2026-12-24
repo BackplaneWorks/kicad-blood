@@ -567,25 +567,9 @@ fn library_id(id: &str) -> Option<(&str, &str)> {
         .then_some((lib, name))
 }
 
-/// KiCad's own libraries, those of the KiCad that runs the checks before another one installed.
+/// KiCad's own libraries, shared with `symbol_browser::discover_libraries`.
 fn library_folders(kind: &str) -> Vec<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let name = format!("{}s", kind.to_ascii_lowercase());
-    let mut out: Vec<PathBuf> = [format!("KICAD10_{kind}_DIR"), format!("KICAD_{kind}_DIR")].iter().filter_map(|v| var(v)).collect();
-    let programs = ["KICAD_CLI", "BACKPLANE_KICAD_CLI"].into_iter().filter_map(var);
-    out.extend(programs.filter_map(|p| Some(p.parent()?.parent()?.join("share/kicad").join(&name))));
-    if let Some(home) = var("HOME").or_else(|| var("USERPROFILE")) {
-        let bundled = fs::read_dir(home.join(".backplane-gpui-fresh/home/kicad")).into_iter().flatten().flatten();
-        let mut bundled: Vec<PathBuf> = bundled.map(|e| e.path()).collect();
-        bundled.sort_by_key(|p| crate::editors::library::natural(&p.to_string_lossy()));
-        out.extend(bundled.iter().rev().map(|p| p.join("share/kicad").join(&name)));
-    }
-    out.push(PathBuf::from("/usr/share/kicad").join(&name));
-    #[cfg(target_os = "macos")]
-    out.push(PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport").join(&name));
-    #[cfg(windows)]
-    out.extend(["10.99", "10.0", "9.0"].map(|v| PathBuf::from(format!("C:/Program Files/KiCad/{v}/share/kicad")).join(&name)));
-    out
+    crate::editors::symbol_browser::library_folders(kind)
 }
 /// `Library:Footprint` for all there are: the project's and the person's own libraries, then KiCad's.
 pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {

@@ -16,6 +16,8 @@ else
 fi
 WORK="$(mktemp -d "$BP_TMP/ipc-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+# The checks copy boards and start servers; /tmp may be a RAM disk.
+export TMPDIR="$WORK"
 export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
 BIN="$WORK/kicad-blood-ipc"
 
@@ -48,6 +50,7 @@ python3 pkg/kicad_ipc/test/sch_place.py "$BIN"
 python3 pkg/kicad_ipc/test/board_ops_live.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/plan_live.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/plan_file_test.py "$BIN" "${BOARDS[@]}"
+python3 pkg/kicad_ipc/test/plan_audit_test.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/plan_route_test.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/sketch_route_test.py "$BIN" "${BOARDS[@]}"
 RECTIFIER="${KICAD_SIM_RECTIFIER:-$ROOT/.ref/Backplane_KiCad/demos/simulation/rectifier/rectifier.kicad_sch}"

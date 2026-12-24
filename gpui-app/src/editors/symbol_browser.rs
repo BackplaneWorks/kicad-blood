@@ -90,14 +90,14 @@ impl Default for SymbolPreviewGeometry {
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostPlatform {
+pub(crate) enum HostPlatform {
     Linux,
     MacOs,
     Windows,
 }
 
 impl HostPlatform {
-    const fn current() -> Self {
+    pub(crate) const fn current() -> Self {
         #[cfg(target_os = "macos")]
         {
             Self::MacOs
@@ -128,6 +128,12 @@ fn version_sort_key(path: &Path) -> (Vec<u32>, String) {
     (nums, name)
 }
 
+fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && !out.contains(&dir) {
+        out.push(dir);
+    }
+}
+
 /// Collect `root/<ver>/<rel>` subdirectories sorted newest version first.
 fn push_versioned_subdirs(out: &mut Vec<PathBuf>, root: &Path, rel: &str) {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -142,7 +148,7 @@ fn push_versioned_subdirs(out: &mut Vec<PathBuf>, root: &Path, rel: &str) {
     for ver in versions {
         let candidate = if rel.is_empty() { ver } else { ver.join(rel) };
         if candidate.is_dir() {
-            out.push(candidate);
+            push_unique_dir(out, candidate);
         }
     }
 }
@@ -165,35 +171,111 @@ fn collect_versioned_files(root: &Path, file: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
-    if !dir.as_os_str().is_empty() && !out.contains(&dir) {
-        out.push(dir);
+/// Global user `sym-lib-table` or `fp-lib-table` files for the given platform, newest version first.
+pub(crate) fn global_lib_tables(
+    file: &str,
+    platform: HostPlatform,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut tables = Vec::new();
+    match platform {
+        HostPlatform::Linux => {
+            if let Some(xdg) = env_get("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
+                tables.extend(collect_versioned_files(
+                    &PathBuf::from(xdg).join("kicad"),
+                    file,
+                ));
+            }
+            if let Some(home) = env_get("HOME").filter(|s| !s.trim().is_empty()) {
+                tables.extend(collect_versioned_files(
+                    &PathBuf::from(home).join(".config/kicad"),
+                    file,
+                ));
+            }
+        }
+        HostPlatform::MacOs => {
+            if let Some(home) = env_get("HOME").filter(|s| !s.trim().is_empty()) {
+                tables.extend(collect_versioned_files(
+                    &PathBuf::from(home).join("Library/Preferences/kicad"),
+                    file,
+                ));
+            }
+        }
+        HostPlatform::Windows => {
+            if let Some(appdata) = env_get("APPDATA").filter(|s| !s.trim().is_empty()) {
+                tables.extend(collect_versioned_files(
+                    &PathBuf::from(appdata).join("kicad"),
+                    file,
+                ));
+            } else if let Some(profile) = env_get("USERPROFILE").filter(|s| !s.trim().is_empty()) {
+                tables.extend(collect_versioned_files(
+                    &PathBuf::from(profile).join("AppData/Roaming/kicad"),
+                    file,
+                ));
+            }
+        }
     }
+    tables
 }
 
-/// Build the ordered list of global KiCad symbol directories for the given platform & environment.
-fn global_symbol_search_dirs(
+/// KiCad's own libraries, shared by symbol and footprint discovery.
+/// Starts with explicit env overrides and the KiCad that runs the checks (`KICAD_CLI` / `BACKPLANE_KICAD_CLI`),
+/// then bundled runtimes beside `current_exe()`, user/Backplane homes, and OS-standard installs.
+pub(crate) fn library_folders(kind: &str) -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    library_folders_for(
+        kind,
+        HostPlatform::current(),
+        &|k| std::env::var(k).ok(),
+        exe_dir.as_deref(),
+    )
+}
+
+pub(crate) fn library_folders_for(
+    kind: &str,
     platform: HostPlatform,
     env_get: &dyn Fn(&str) -> Option<String>,
     exe_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
+    let name = format!("{}s", kind.to_ascii_lowercase());
+    let share_rel = format!("share/kicad/{name}");
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    // 1. Explicit KiCad symbol directory environment variables (highest priority).
-    for var in ["KICAD10_SYMBOL_DIR", "KICAD9_SYMBOL_DIR", "KICAD_SYMBOL_DIR"] {
-        if let Some(v) = env_get(var).filter(|s| !s.trim().is_empty()) {
+    // 1. Explicit KiCad library directory environment variables.
+    for var in [
+        format!("KICAD10_{kind}_DIR"),
+        format!("KICAD9_{kind}_DIR"),
+        format!("KICAD_{kind}_DIR"),
+    ] {
+        if let Some(v) = env_get(&var).filter(|s| !s.trim().is_empty()) {
             push_unique_dir(&mut dirs, PathBuf::from(v));
         }
     }
-    for var in ["BACKPLANE_KICAD_DIR", "KICAD_DATA_DIR"] {
+
+    // 2. The KiCad that runs the checks (`KICAD_CLI` / `BACKPLANE_KICAD_CLI`).
+    for var in ["KICAD_CLI", "BACKPLANE_KICAD_CLI"] {
         if let Some(v) = env_get(var).filter(|s| !s.trim().is_empty()) {
-            let base = PathBuf::from(v);
-            push_unique_dir(&mut dirs, base.join("symbols"));
-            push_unique_dir(&mut dirs, base.join("share/kicad/symbols"));
+            let p = PathBuf::from(v);
+            if let Some(root) = p.parent().and_then(Path::parent) {
+                // Linux/Windows: <prefix>/bin/kicad-cli -> <prefix>/share/kicad/<name>
+                push_unique_dir(&mut dirs, root.join(&share_rel));
+                // macOS app bundle: KiCad.app/Contents/MacOS/kicad-cli -> Contents/SharedSupport/<name>
+                push_unique_dir(&mut dirs, root.join("SharedSupport").join(&name));
+            }
         }
     }
 
-    // 2. Bundled KiCad runtime beside the current executable (desktop packages & macOS .app).
+    for var in ["BACKPLANE_KICAD_DIR", "KICAD_DATA_DIR"] {
+        if let Some(v) = env_get(var).filter(|s| !s.trim().is_empty()) {
+            let base = PathBuf::from(v);
+            push_unique_dir(&mut dirs, base.join(&name));
+            push_unique_dir(&mut dirs, base.join(&share_rel));
+        }
+    }
+
+    // 3. Bundled KiCad runtime beside the current executable (desktop packages & macOS .app).
     if let Some(exe) = exe_dir {
         let mut bases = vec![exe.to_path_buf()];
         if let Some(parent) = exe.parent() {
@@ -204,84 +286,91 @@ fn global_symbol_search_dirs(
         }
         for base in bases {
             for rel in [
-                "share/kicad/symbols",
-                "kicad/share/kicad/symbols",
-                "Resources/kicad/symbols",
-                "Resources/share/kicad/symbols",
-                "SharedSupport/symbols",
+                share_rel.as_str(),
+                &format!("kicad/share/kicad/{name}"),
+                &format!("Resources/kicad/{name}"),
+                &format!("Resources/share/kicad/{name}"),
+                &format!("SharedSupport/{name}"),
             ] {
                 let candidate = base.join(rel);
                 if candidate.is_dir() {
                     push_unique_dir(&mut dirs, candidate);
                 }
             }
-            push_versioned_subdirs(&mut dirs, &base.join("kicad"), "share/kicad/symbols");
+            push_versioned_subdirs(&mut dirs, &base.join("kicad"), &share_rel);
         }
     }
 
-    // 3. User home & Backplane runtime directories.
+    // 4. User home & Backplane runtime directories.
     let home = env_get("HOME")
         .or_else(|| env_get("USERPROFILE"))
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
     if let Some(ref home_path) = home {
-        push_unique_dir(&mut dirs, home_path.join("Documents/KiCad/kicad-symbols"));
-        push_versioned_subdirs(&mut dirs, &home_path.join("Documents/KiCad"), "symbols");
+        push_unique_dir(
+            &mut dirs,
+            home_path.join(format!("Documents/KiCad/kicad-{name}")),
+        );
+        push_versioned_subdirs(&mut dirs, &home_path.join("Documents/KiCad"), &name);
         push_versioned_subdirs(
             &mut dirs,
             &home_path.join(".backplane-gpui-fresh/home/kicad"),
-            "share/kicad/symbols",
+            &share_rel,
         );
         match platform {
             HostPlatform::Linux => {
                 push_versioned_subdirs(
                     &mut dirs,
                     &home_path.join(".local/share/backplane/kicad"),
-                    "share/kicad/symbols",
+                    &share_rel,
                 );
             }
             HostPlatform::MacOs => {
                 push_versioned_subdirs(
                     &mut dirs,
                     &home_path.join("Library/Application Support/Backplane/kicad"),
-                    "share/kicad/symbols",
+                    &share_rel,
                 );
                 push_unique_dir(
                     &mut dirs,
-                    home_path.join("Library/Application Support/kicad/symbols"),
+                    home_path.join(format!("Library/Application Support/kicad/{name}")),
                 );
                 push_unique_dir(
                     &mut dirs,
-                    home_path.join("Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"),
+                    home_path.join(format!(
+                        "Applications/KiCad/KiCad.app/Contents/SharedSupport/{name}"
+                    )),
                 );
                 push_unique_dir(
                     &mut dirs,
-                    home_path.join("Applications/KiCad.app/Contents/SharedSupport/symbols"),
+                    home_path.join(format!(
+                        "Applications/KiCad.app/Contents/SharedSupport/{name}"
+                    )),
                 );
             }
             HostPlatform::Windows => {}
         }
     }
 
-    // 4. Platform-standard KiCad installation directories.
+    // 5. Platform-standard KiCad installation directories.
     match platform {
         HostPlatform::Linux => {
-            push_unique_dir(&mut dirs, PathBuf::from("/usr/share/kicad/symbols"));
-            push_unique_dir(&mut dirs, PathBuf::from("/usr/local/share/kicad/symbols"));
-            push_unique_dir(&mut dirs, PathBuf::from("/app/share/kicad/symbols"));
+            push_unique_dir(&mut dirs, PathBuf::from("/usr/share/kicad").join(&name));
+            push_unique_dir(&mut dirs, PathBuf::from("/usr/local/share/kicad").join(&name));
+            push_unique_dir(&mut dirs, PathBuf::from("/app/share/kicad").join(&name));
         }
         HostPlatform::MacOs => {
             push_unique_dir(
                 &mut dirs,
-                PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"),
+                PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport").join(&name),
             );
             push_unique_dir(
                 &mut dirs,
-                PathBuf::from("/Applications/KiCad.app/Contents/SharedSupport/symbols"),
+                PathBuf::from("/Applications/KiCad.app/Contents/SharedSupport").join(&name),
             );
             push_unique_dir(
                 &mut dirs,
-                PathBuf::from("/Library/Application Support/kicad/symbols"),
+                PathBuf::from("/Library/Application Support/kicad").join(&name),
             );
         }
         HostPlatform::Windows => {
@@ -293,73 +382,20 @@ fn global_symbol_search_dirs(
             }
             if let Some(local) = env_get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
                 let local_path = PathBuf::from(local);
-                push_versioned_subdirs(
-                    &mut dirs,
-                    &local_path.join("Backplane/kicad"),
-                    "share/kicad/symbols",
-                );
+                push_versioned_subdirs(&mut dirs, &local_path.join("Backplane/kicad"), &share_rel);
                 push_unique_dir(&mut roots, local_path.join("Programs/KiCad"));
             }
             push_unique_dir(&mut roots, PathBuf::from("C:/Program Files/KiCad"));
             for root in roots {
-                push_versioned_subdirs(&mut dirs, &root, "share/kicad/symbols");
+                push_versioned_subdirs(&mut dirs, &root, &share_rel);
                 for version in ["10.99", "10.0", "9.0", "8.0"] {
-                    push_unique_dir(
-                        &mut dirs,
-                        root.join(version).join("share/kicad/symbols"),
-                    );
+                    push_unique_dir(&mut dirs, root.join(version).join(&share_rel));
                 }
             }
         }
     }
 
     dirs
-}
-
-/// Global user `sym-lib-table` files for the given platform, newest KiCad version first.
-fn global_sym_lib_tables(
-    platform: HostPlatform,
-    env_get: &dyn Fn(&str) -> Option<String>,
-) -> Vec<PathBuf> {
-    let mut tables = Vec::new();
-    match platform {
-        HostPlatform::Linux => {
-            if let Some(xdg) = env_get("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
-                tables.extend(collect_versioned_files(
-                    &PathBuf::from(xdg).join("kicad"),
-                    "sym-lib-table",
-                ));
-            }
-            if let Some(home) = env_get("HOME").filter(|s| !s.trim().is_empty()) {
-                tables.extend(collect_versioned_files(
-                    &PathBuf::from(home).join(".config/kicad"),
-                    "sym-lib-table",
-                ));
-            }
-        }
-        HostPlatform::MacOs => {
-            if let Some(home) = env_get("HOME").filter(|s| !s.trim().is_empty()) {
-                tables.extend(collect_versioned_files(
-                    &PathBuf::from(home).join("Library/Preferences/kicad"),
-                    "sym-lib-table",
-                ));
-            }
-        }
-        HostPlatform::Windows => {
-            if let Some(appdata) = env_get("APPDATA").filter(|s| !s.trim().is_empty()) {
-                tables.extend(collect_versioned_files(
-                    &PathBuf::from(appdata).join("kicad"),
-                    "sym-lib-table",
-                ));
-            } else if let Some(profile) = env_get("USERPROFILE").filter(|s| !s.trim().is_empty()) {
-                tables.extend(collect_versioned_files(
-                    &PathBuf::from(profile).join("AppData/Roaming/kicad"),
-                    "sym-lib-table",
-                ));
-            }
-        }
-    }
-    tables
 }
 
 /// Resolve `${VAR}` and `$(VAR)` placeholders in a `sym-lib-table` URI.
@@ -435,7 +471,7 @@ fn discover_libraries_for(
         }
     }
 
-    let search_dirs = global_symbol_search_dirs(platform, env_get, exe_dir);
+    let search_dirs = library_folders_for("SYMBOL", platform, env_get, exe_dir);
     let primary_stock_dir = search_dirs.iter().find(|d| d.is_dir()).map(PathBuf::as_path);
 
     if let Some(dir) = project_dir {
@@ -479,7 +515,7 @@ fn discover_libraries_for(
 
     // 3. User global sym-lib-table (honoring custom global libraries & KiCad variables)
     let mut seen_nicks: BTreeSet<String> = out.iter().map(|s| s.nickname.clone()).collect();
-    for table_path in global_sym_lib_tables(platform, env_get) {
+    for table_path in global_lib_tables("sym-lib-table", platform, env_get) {
         let Ok(text) = std::fs::read_to_string(&table_path) else {
             continue;
         };
@@ -501,7 +537,7 @@ fn discover_libraries_for(
         }
     }
 
-    // 4. Global KiCad symbol directories (env vars, bundled runtime, standard installs)
+    // 4. Global KiCad symbol directories (env vars, KICAD_CLI runtime, bundled, standard installs)
     for dir in search_dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
@@ -1631,5 +1667,36 @@ mod tests {
         assert!(nicks.contains("MacStock"), "missing ~/Applications KiCad symbols");
         assert!(nicks.contains("MacPref"), "missing ~/Library/Preferences sym-lib-table entry");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_library_folders_prioritizes_kicad_cli_across_platforms() {
+        let mac_env = |k: &str| match k {
+            "KICAD_CLI" => Some("/opt/KiCad.app/Contents/MacOS/kicad-cli".into()),
+            _ => None,
+        };
+        let mac_fp = library_folders_for("FOOTPRINT", HostPlatform::MacOs, &mac_env, None);
+        let mac_sym = library_folders_for("SYMBOL", HostPlatform::MacOs, &mac_env, None);
+        assert!(
+            mac_fp[..2].contains(&PathBuf::from(
+                "/opt/KiCad.app/Contents/SharedSupport/footprints"
+            ))
+        );
+        assert!(
+            mac_sym[..2].contains(&PathBuf::from(
+                "/opt/KiCad.app/Contents/SharedSupport/symbols"
+            ))
+        );
+
+        let win_env = |k: &str| match k {
+            "BACKPLANE_KICAD_CLI" => Some("D:/Tools/KiCad/bin/kicad-cli.exe".into()),
+            "ProgramFiles" => Some("C:/Program Files".into()),
+            _ => None,
+        };
+        let win_fp = library_folders_for("FOOTPRINT", HostPlatform::Windows, &win_env, None);
+        assert_eq!(
+            win_fp[0],
+            PathBuf::from("D:/Tools/KiCad/share/kicad/footprints")
+        );
     }
 }

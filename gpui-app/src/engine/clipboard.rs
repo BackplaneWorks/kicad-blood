@@ -38,7 +38,6 @@ impl Clip {
             "version" => clip.version = Some(n.clone()),
             "layers" => clip.layers = Some(n.clone()),
             "lib_symbols" => clip.definitions.extend(n.all("symbol").cloned()),
-            "sheet" => clip.left_out += 1,
             "net" => {
                 nets.insert(n.arg(0), n.arg(1));
             }
@@ -92,6 +91,29 @@ fn name_nets(n: &mut Sexpr, nets: &HashMap<String, String>) {
     children.retain(|c| c.key() != "net" || !c.arg(0).is_empty());
 }
 
+/// Older boards refer to a board-local net table. Never reuse source codes.
+fn number_nets(item: &mut Sexpr, codes: &HashMap<String, u32>) -> R<()> {
+    // Zone keepouts on older boards carry an explicit unconnected net.
+    if item.key() == "zone" && item.get("net").is_none() {
+        item.items_mut().push(list("net", [atom("0")]));
+        return Ok(());
+    }
+    let pad = item.key() == "pad";
+    let Sexpr::List(children) = item else { return Ok(()) };
+    for child in children {
+        if child.key() == "net" {
+            let name = child.arg(0);
+            let code = codes.get(&name).ok_or_else(|| format!("No net {name} on this board"))?;
+            let mut args = vec![atom(&code.to_string())];
+            if pad { args.push(quote(&name)); }
+            *child = list("net", args);
+        } else {
+            number_nets(child, codes)?;
+        }
+    }
+    Ok(())
+}
+
 /// A footprint's place as KiCad 10.99 writes it, or as KiCad 10 does. Nothing else differs.
 fn placed_as(n: &mut Sexpr, newer: bool) -> R<()> {
     let Some(i) = n.items().iter().position(|c| matches!(c.key(), "at" | "transform")) else {
@@ -129,10 +151,17 @@ fn renew(items: &mut [Sexpr]) {
     }
     let mut new = HashMap::new();
     items.iter_mut().for_each(|n| each(n, &mut new));
-    for members in items.iter_mut().filter_map(|n| n.get_mut("members")) {
-        let kept: Vec<_> = (0..members.items().len() - 1).filter_map(|i| Some(quote(&new.get(&members.arg(i))?.arg(0)))).collect();
-        *members = list("members", kept);
+    fn reconnect(n: &mut Sexpr, new: &HashMap<String, Sexpr>) {
+        if let Some(members) = n.get_mut("members") {
+            let kept: Vec<_> = (0..members.items().len() - 1)
+                .filter_map(|i| Some(quote(&new.get(&members.arg(i))?.arg(0)))).collect();
+            *members = list("members", kept);
+        }
+        if let Sexpr::List(children) = n {
+            children.iter_mut().for_each(|c| reconnect(c, new));
+        }
     }
+    items.iter_mut().for_each(|n| reconnect(n, &new));
 }
 
 /// `R12` where that is free, else the first number that is. `R?` stays.
@@ -161,6 +190,79 @@ pub(crate) fn references(sheet: &Sexpr) -> Vec<String> {
     out
 }
 
+/// A unique hierarchical sheet name: keeps `name` if unused, increments a trailing number
+/// (e.g. `Channel 1` -> `Channel 2`), or appends `_1`, `_2`, ... when there is no trailing number.
+fn unique_sheet_name(name: &str, used: &HashSet<String>) -> String {
+    if !used.contains(name) {
+        return name.to_owned();
+    }
+    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if prefix != name {
+        return numbered(name, used);
+    }
+    (1u64..)
+        .map(|n| format!("{name}_{n}"))
+        .find(|cand| !used.contains(cand))
+        .expect("endless numbers")
+}
+
+/// Fit pasted hierarchical `(sheet ...)` items to the destination schematic:
+/// deduplicate `Sheetname` against existing sheets (preserving `Sheetname` on cut+paste-in-place),
+/// keep `Sheetfile`, and rewrite `(instances ...)` to the destination's sheet copy paths.
+fn fit_pasted_sheets(items: &mut [Sexpr], target: &Sexpr, paths: &Sexpr) {
+    let mut used_names: HashSet<String> = target
+        .all("sheet")
+        .filter_map(|s| s.all("property").find(|p| p.arg(0) == "Sheetname").map(|p| p.arg(1)))
+        .collect();
+    let mut used_pages: HashSet<String> = target
+        .all("sheet")
+        .flat_map(|s| s.get("instances").into_iter())
+        .flat_map(|i| i.all("project"))
+        .flat_map(|p| p.all("path"))
+        .filter_map(|p| p.get("page"))
+        .map(|p| p.arg(0))
+        .filter(|p| !p.is_empty())
+        .collect();
+    used_pages.insert("1".into());
+
+    for n in items.iter_mut().filter(|n| n.key() == "sheet") {
+        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Sheetname") {
+            let old = p.arg(1);
+            let new = unique_sheet_name(&old, &used_names);
+            used_names.insert(new.clone());
+            p.items_mut()[2] = quote(&new);
+        }
+        let orig_page = n
+            .get("instances")
+            .and_then(|i| i.all("project").next())
+            .and_then(|p| p.all("path").next())
+            .and_then(|p| p.get("page"))
+            .map(|p| p.arg(0))
+            .unwrap_or_default();
+        let mut own = paths.clone();
+        for path in own
+            .items_mut()
+            .iter_mut()
+            .filter(|p| p.key() == "project")
+            .flat_map(|p| p.items_mut())
+            .filter(|p| p.key() == "path")
+        {
+            let page = if !orig_page.is_empty() && !used_pages.contains(&orig_page) {
+                orig_page.clone()
+            } else {
+                (2u64..)
+                    .map(|k| k.to_string())
+                    .find(|p| !used_pages.contains(p))
+                    .expect("endless pages")
+            };
+            used_pages.insert(page.clone());
+            *path = list("path", [quote(&path.arg(0)), list("page", [quote(&page)])]);
+        }
+        n.items_mut().retain(|c| c.key() != "instances");
+        n.items_mut().push(own);
+    }
+}
+
 /// The definition under another name, with the drawings inside that repeat it.
 fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     let mut out = def.clone();
@@ -173,6 +275,68 @@ fn renamed(def: &Sexpr, name: &str) -> Sexpr {
         }
     }
     out
+}
+
+/// Include descendants of selected groups and the metadata of every completely
+/// selected group. A partial selection never pulls in an unselected sibling.
+fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
+    let uuid = |n: &Sexpr| n.get("uuid").map(|u| u.arg(0));
+    let groups: Vec<_> = board.all("group").filter_map(|g| {
+        let members = g.get("members")?;
+        let names: Vec<_> = (1..members.items().len()).map(|i| members.arg(i-1)).collect();
+        Some((uuid(g)?, g, names))
+    }).collect();
+    if groups.is_empty() { return Ok(()); }
+    let mut selected: HashSet<_> = items.iter().filter_map(uuid).collect();
+    let mut lookup = None;
+    loop {
+        let before = selected.len();
+        for (id, group, members) in &groups {
+            if selected.contains(id) {
+                for name in members {
+                    if selected.insert(name.clone()) {
+                        let nodes = lookup.get_or_insert_with(|| board.items().iter()
+                            .filter_map(|n| Some((uuid(n)?, n))).collect::<HashMap<_, _>>());
+                        let node = nodes.get(name).ok_or_else(|| format!("Missing group member {name}"))?;
+                        items.push((*node).clone());
+                    }
+                }
+            } else if !members.is_empty() && members.iter().all(|m| selected.contains(m)) {
+                selected.insert(id.clone());
+                items.push((*group).clone());
+            }
+        }
+        if before == selected.len() { return Ok(()); }
+    }
+}
+
+impl crate::engine::Document {
+    /// Group metadata has no canvas shape. Cut it in the same transaction
+    /// as the geometry, and refuse to leave a partial group dangling.
+    pub(crate) fn cut_ids(&mut self, text: &str, ids: &[u64]) -> R<Vec<u64>> {
+        if !text.trim_start().starts_with("(kicad_pcb") { return Ok(ids.to_vec()); }
+        let _turn = self.turn()?;
+        let clip = Clip::parse(text)?;
+        let mut cut = vec![];
+        let mut selected = HashSet::new();
+        for n in &clip.items {
+            let name = n.get("uuid").ok_or("Missing clipboard UUID")?.arg(0);
+            cut.push(self.find(&name)?);
+            selected.insert(name);
+        }
+        let source = self.text()?;
+        if source.contains("(group") {
+            let board = sexpr::parse(&source).map_err(|e| e.to_string())?;
+            for group in board.all("group") {
+                let Some(m) = group.get("members") else { continue };
+                if (1..m.items().len()).any(|i| selected.contains(&m.arg(i-1)))
+                    && !group.get("uuid").is_some_and(|u| selected.contains(&u.arg(0))) {
+                    return Err("Select the entire group to cut it".into());
+                }
+            }
+        }
+        Ok(cut)
+    }
 }
 
 impl Doc {
@@ -193,8 +357,7 @@ impl Doc {
         for &id in ids {
             let mut n = self.expression(self.get(id)?)?;
             match n.key() {
-                "group" => return Err("Copy the group's items, not the group".into()),
-                "sheet" => return Err("Sheets cannot be copied yet".into()),
+                "group" if self.kind != KB_DOC_BOARD => return Err("Only board groups can be copied".into()),
                 _ => {}
             }
             if let Some(name) = self.reference(&n) {
@@ -206,6 +369,19 @@ impl Doc {
         }
         let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
         if self.kind == KB_DOC_BOARD {
+            include_groups(&whole, &mut items)?;
+            // Older Blood scenes omit non-drawing group owners. Index only
+            // copied groups, until the next refresh, so Cut can delete by UUID.
+            for group in items.iter().filter(|n| n.key() == "group") {
+                let key = group.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("Invalid group UUID")?;
+                let next = self.stable.len() as u64 + 1;
+                let id = *self.stable.entry(key).or_insert(next);
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
+                    slot.insert(self.items.len());
+                    self.ids.push(id);
+                    self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
+                }
+            }
             for n in &mut items {
                 board_edits::shift(n, [-from[0], -from[1]]);
             }
@@ -268,7 +444,16 @@ impl Doc {
             }
         }
         if items.iter().any(|n| n.get("net").is_some() || n.all("pad").any(|p| p.get("net").is_some())) {
-            self.named_nets()?;
+            // A board with only pads can still use a numbered net table.
+            let legacy = self.named_nets().is_err() || !self.items.iter().any(|t|
+                t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE));
+            if legacy {
+                let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                let codes: HashMap<_, _> = board.all("net").filter_map(|n| Some((n.arg(1), n.arg(0).parse::<u32>().ok()?))).collect();
+                if !codes.is_empty() {
+                    for item in items.iter_mut() { number_nets(item, &codes)?; }
+                }
+            }
         }
         // One part of the schematic is one footprint: the link goes along only where it is free.
         let place = |n: &Sexpr| n.get("transform").is_some();
@@ -337,6 +522,7 @@ impl Doc {
             n.items_mut().retain(|c| c.key() != "instances");
             n.items_mut().push(own);
         }
+        fit_pasted_sheets(&mut clip.items, &sheet, &paths);
         Ok(added)
     }
     /// The copies of this sheet, as its symbols list them.
