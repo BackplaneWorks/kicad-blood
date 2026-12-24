@@ -218,17 +218,43 @@ priv fn rim_point(c: pcbnew.geom.P, r: i64, p: pcbnew.geom.P, far: bool = false)
     pcbnew.geom.add(resized(v, r), c)
 }
 
+/// CIRCLE::NearestPoint in fractions, with the steps of VECTOR2::Resize.
+priv fn rim_spot(c: pcbnew.geom.P, r: f64, v: pcbnew.geom.P) -> (f64, f64) {
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    if v.x == 0 && v.y == 0 { x = 1.0 }
+    let u = r * 0.70710678118654752440
+    let w = u
+    if x.abs() != y.abs() {
+        let l = x * x + y * y
+        u = (r * r * (x * x) / l).sqrt()
+        w = (r * r * (y * y) / l).sqrt()
+    }
+    (c.x.to_f64() + (if x < 0.0 { 0.0 - u } else { u }), c.y.to_f64() + (if y < 0.0 { 0.0 - w } else { w }))
+}
+
 /// SHAPE_ARC::Collide with a point.
 priv fn bend_point(q: Curve, p: pcbnew.geom.P, reach: i64) -> Option<Touch> {
     let most = reach + q.width / 2
+    if q.r >= ENDLESS {
+        // Too wide a circle for KiCad's integers: it takes the halves of the arc as lines.
+        let x = root(away(q.a, q.m, p))
+        let y = root(away(q.m, q.z, p))
+        let d = std.num.min(x, y)
+        let at = if x <= y { foot(q.a, q.m, p, false) } else { foot(q.m, q.z, p, false) }
+        return if d <= most { .Some(Touch { d: std.num.max(0, d - q.width / 2), at }) } else { .None }
+    }
     let v = pcbnew.geom.sub(p, q.c)
     let r = q.r.to_i64().to_f64()
-    let len = square(v).to_f64().sqrt()
-    let ux = if len > 0.0 { v.x.to_f64() / len } else { 1.0 }
-    let uy = if len > 0.0 { v.y.to_f64() / len } else { 0.0 }
-    let at = pcbnew.geom.pt((q.c.x.to_f64() + ux * r).to_i64(), (q.c.y.to_f64() + uy * r).to_i64())
-    let d = pcbnew.geom.round((len - r).abs())
-    if d == 0 { d = pcbnew.geom.round(q.r - len) }
+    let on = rim_spot(q.c, r, v)
+    let at = pcbnew.geom.pt(on.0.to_i64(), on.1.to_i64())
+    let d = pcbnew.geom.round(std.f64.hypot(on.0 - p.x.to_f64(), on.1 - p.y.to_f64()))
+    if d == 0 {
+        // On the rim KiCad turns its easternmost point there instead.
+        d = pcbnew.geom.round(q.r - square(v).to_f64().sqrt())
+        let w = turn(0.0 - degrees(v))
+        at = pcbnew.geom.pt((r * cosine(w) + q.c.x.to_f64()).to_i64(), (q.c.y.to_f64() - r * sine(w)).to_i64())
+    }
     if q.a != q.z {
         let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
         let here = turn(turn(degrees(v)) - from)
@@ -246,6 +272,10 @@ priv fn bend_point(q: Curve, p: pcbnew.geom.P, reach: i64) -> Option<Touch> {
 
 /// SHAPE_ARC::Collide with a bare segment.
 priv fn bend_line(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    if q.r >= ENDLESS {
+        return bend_best(q, [foot(a, b, q.a, false), foot(a, b, q.m, false), foot(a, b, q.z, false), foot(q.a, q.m, a, false)
+            foot(q.a, q.m, b, false), foot(q.m, q.z, a, false), foot(q.m, q.z, b, false), a, b], reach)
+    }
     let r = q.r.to_i64()
     if q.width == 0 && q.sweep() > 180.0 && square(pcbnew.geom.sub(q.a, q.z)) < reach * reach {
         let inner = q.r - reach.to_f64()
@@ -256,6 +286,11 @@ priv fn bend_line(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> O
     let tries: Vec<pcbnew.geom.P> = []
     for p in line_circle(q.c, r, a, b) { if away(a, b, p) <= 3 { tries.push(p) } }
     for p in [foot(a, b, q.c, false), foot(a, b, q.a, false), foot(a, b, q.z, false), a, b] { tries.push(p) }
+    bend_best(q, tries, reach)
+}
+
+/// The nearest of the places tried, the first of equals.
+priv fn bend_best(q: Curve, tries: [pcbnew.geom.P], reach: i64) -> Option<Touch> {
     let best: Option<Touch> = .None
     let least = NEVER
     for p in tries {
@@ -517,6 +552,14 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
         }
         return [area_body(polys)]
     }
+    if it.kind == .Shape && b.shapes[it.sub].form == .Arc && b.shapes[it.sub].oval == pcbnew.geom.NONE && span.len == 1 {
+        // Old files name the centre instead of the middle, and KiCad keeps that one.
+        if b.shapes[it.sub].stored_mid is .Some(mid) {
+            // The board edge is measured without its pen.
+            let pen = if b.geo.prims[span.first].r == 0 { 0 } else { it.width }
+            return [bend_body(settled_arc(it.at, mid, it.end, pen))]
+        }
+    }
     for k in 0..span.len {
         let q = b.geo.prims[span.first + k]
         if q.len == 0 { continue }
@@ -560,7 +603,8 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
                     }
                     continue
                 }
-                if it.kind is .Pad | .Via {
+                // The round frame of a leader, which ends its shape, is a circle; dots of the text are strokes.
+                if it.kind is .Pad | .Via || (it.kind == .Dimension && k + 1 == span.len && w > b.texts[it.sub].thick + 1) {
                     out.push(disc_body(a, q.r))
                     continue
                 }
@@ -753,27 +797,47 @@ priv fn fill_sides(b: pcbnew.board.Board, x: pcbnew.geom.Span) -> Vec<(pcbnew.ge
 }
 
 /// Where SHAPE::Collide says items `i` and `j` meet, given their copper or holes and the clearance between them.
-/// The order of the two matters. `bore` says that `y` is the hole of `j`.
-pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool = false) -> Option<pcbnew.geom.P> {
-    let .Some(h) = touch(b, i, x, j, y, reach, bore) else { return .None }
+/// The order of the two matters. `bore` says that `y` is the hole of `j`, `drilled` that `x` is that of `i`.
+pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool = false, drilled: bool = false) -> Option<pcbnew.geom.P> {
+    let .Some(h) = touch(b, i, x, j, y, reach, bore, drilled) else { return .None }
     .Some(h.at)
 }
 
 /// The same with the distance KiCad gives.
 pub fn touching(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool = false) -> Option<pcbnew.geom.Hit> {
-    let .Some(h) = touch(b, i, x, j, y, reach, bore) else { return .None }
+    let .Some(h) = touch(b, i, x, j, y, reach, bore, false) else { return .None }
     .Some(pcbnew.geom.Hit { d: h.d.to_f64(), at: h.at })
 }
 
-priv fn touch(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool) -> Option<Touch> {
-    let best: Option<Touch> = .None
-    let least = NEVER
+/// The same where `ring` is one of the two, the first if `leads`. So KiCad has a footprint on a courtyard layer.
+pub fn ring_touching(b: pcbnew.board.Board, ring: Vec<pcbnew.geom.P>, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool, leads: bool) -> Option<pcbnew.geom.Hit> {
+    if ring.is_empty() { return .None }
+    let one = [ring_body(ring.clone())]
+    let other = bodies(b, j, y, bore)
+    let .Some(h) = (if leads { first_touch(one, other, reach) } else { first_touch(other, one, reach) }) else { return .None }
+    .Some(pcbnew.geom.Hit { d: h.d.to_f64(), at: h.at })
+}
+
+/// Two such rings.
+pub fn rings_touching(x: Vec<pcbnew.geom.P>, y: Vec<pcbnew.geom.P>, reach: i64) -> Option<pcbnew.geom.Hit> {
+    let .Some(h) = collide(ring_body(x.clone()), ring_body(y.clone()), reach) else { return .None }
+    .Some(pcbnew.geom.Hit { d: h.d.to_f64(), at: h.at })
+}
+
+priv fn touch(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64, bore: bool, drilled: bool) -> Option<Touch> {
     let others = bodies(b, j, y, bore)
-    let first = bodies(b, i, x, false)
+    let first = bodies(b, i, x, drilled)
     // An area takes on a shape of several pieces by its triangles, whatever the pieces are.
     if !bore && first.len() == 1 && first[0].make == .Area && b.items[j].kind is .Pad | .Shape | .Text | .Field | .TextBox | .Dimension | .Other {
         if !(others.any { q => q.make == .Area }) { return area_best(first[0], others, reach) }
     }
+    first_touch(first, others, reach)
+}
+
+/// The nearest of all pairs, the first of equals.
+priv fn first_touch(first: [Body], others: [Body], reach: i64) -> Option<Touch> {
+    let best: Option<Touch> = .None
+    let least = NEVER
     for p in first { for q in others {
         if collide(p, q, reach) is .Some(h) { if h.d < least {
             least = h.d
