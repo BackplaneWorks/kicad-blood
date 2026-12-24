@@ -8,6 +8,7 @@ use crate::editors::sexpr::{Sexpr, num, quote};
 use crate::editors::tools::Leg;
 use crate::editors::tools::{Lead, Pushed, Start, Way};
 use serde_json::json;
+use std::path::Path as FilePath;
 
 /// The project's settings and custom rules, read when a route is started.
 #[derive(Default, Clone)]
@@ -27,6 +28,9 @@ pub struct Sizes {
     pub via: f64,
     pub drill: f64,
 }
+
+/// A net and the tracks and vias drawn on it.
+pub(super) type Path<'a> = (&'a str, &'a [Value]);
 
 fn at_nm(p: XY) -> R<Value> {
     Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))
@@ -103,7 +107,7 @@ impl Doc {
     }
 
     /// Take up a route on the copper at `at`. A pad that is only on another layer changes to it.
-    pub(super) fn route_start(&mut self, path: &std::path::Path, at: XY, layer: &str, reach: f64) -> R<Start> {
+    pub(super) fn route_start(&mut self, path: &FilePath, at: XY, layer: &str, reach: f64) -> R<Start> {
         let found = match self.joint(at, Some(layer), reach, None)? {
             Some(j) => Some(j),
             None => self.joint(at, None, reach, None)?,
@@ -124,7 +128,7 @@ impl Doc {
         Ok(start)
     }
     /// Read the project's rules afresh. Gives the class of `net`, or null without a project.
-    pub(super) fn load_rules(&mut self, path: &std::path::Path, net: &str) -> R<Value> {
+    pub(super) fn load_rules(&mut self, path: &FilePath, net: &str) -> R<Value> {
         let beside = |e| std::fs::read_to_string(path.with_extension(e)).unwrap_or_default();
         let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
         let mut class = Value::Null;
@@ -136,17 +140,37 @@ impl Doc {
         Ok(class)
     }
 
-    pub(super) fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {
-        self.ask_route_within(op, net, path, drill, shove, None)
+    pub(super) fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64) -> R<Value> {
+        self.ask_route_within(op, net, path, drill, None, None)
+    }
+    /// What gives way to one track, or to both halves of a pair at once. Null when nothing can.
+    fn ask_shove(&mut self, halves: &[Path], drill: f64) -> R<Value> {
+        let (first, mate) = match halves {
+            [one] => (one, None),
+            [one, two] => (one, Some(*two)),
+            _ => return Err("Push one track or one pair".into()),
+        };
+        let found = self.ask_route_within("route.board_hits", first.0, first.1, drill, Some(mate), None)?;
+        // An engine that only knows single tracks would leave the other half out.
+        let all: usize = halves.iter().map(|h| h.1.len()).sum();
+        if !found.is_null() && found["path"].as_array().is_none_or(|p| p.len() != all) {
+            return Ok(Value::Null);
+        }
+        Ok(found)
     }
     /// `room` widens the search for a way round: how far aside, in mm, and how many steps.
-    fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool, room: Option<(f64, u32)>) -> R<Value> {
+    fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, push: Option<Option<Path>>, room: Option<(f64, u32)>) -> R<Value> {
+        let shove = push.is_some();
         let rules = self.rules.clone();
         let ruled = !rules.project.is_empty() && !rules.refused;
         let gap = if ruled { 0 } else { units(rules.clearance)? };
         let mut input = json!({
             "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
         });
+        if let Some(Some((net, path))) = push {
+            input["mate_net"] = json!(net);
+            input["mate_path"] = json!(path);
+        }
         if let Some((aside, steps)) = room {
             input["margin"] = json!(units(aside)?);
             input["budget"] = json!(steps);
@@ -167,7 +191,7 @@ impl Doc {
             Err(_) if shove && (rules.proven || !ruled) => Ok(Value::Null),
             Err(_) if ruled && !rules.proven => {
                 self.rules.refused = true;
-                self.ask_route_within(op, net, path, drill, shove, room)
+                self.ask_route_within(op, net, path, drill, push, room)
             }
             Err(e) => Err(e),
         }
@@ -181,12 +205,12 @@ impl Doc {
             .collect()
     }
     pub(super) fn clear(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
-        Ok(path.is_empty() || self.ask_route("route.board_hits", net, path, drill, false)?.as_array().is_some_and(|a| a.is_empty()))
+        Ok(path.is_empty() || self.ask_route("route.board_hits", net, path, drill)?.as_array().is_some_and(|a| a.is_empty()))
     }
 
     /// Round what is in the way of the straight run in `whole`, as the corners after its start.
     pub(super) fn walk(&mut self, net: &str, whole: &[Value], drill: f64, room: Option<(f64, u32)>) -> R<Option<Vec<XY>>> {
-        let found = self.ask_route_within("route.board_walk", net, whole, drill, false, room)?;
+        let found = self.ask_route_within("route.board_walk", net, whole, drill, None, room)?;
         Ok(found.as_array().and_then(|a| a.iter().map(|s| point_of(&s["b"])).collect()))
     }
 
@@ -216,27 +240,30 @@ impl Doc {
         let direct = elbow(straight);
         match way {
             Way::Free => {}
-            Way::Walk => {
+            Way::Walk | Way::Shove => {
+                for turn in [straight, !straight] {
+                    if way == Way::Walk {
+                        break;
+                    }
+                    let run = elbow(turn);
+                    let path = self.legs(&run, sizes.width, mask)?;
+                    if let Some(pushed) = self.push_aside(&[(net, &path)], sizes.drill)? {
+                        return Ok(lead(run[1..].to_vec(), true, pushed));
+                    }
+                }
+                // Round what does not give way.
                 let whole = self.legs(&[from, to], sizes.width, mask)?;
                 let points = self.walk(net, &whole, sizes.drill, None)?;
                 if let Some(points) = points.filter(|p| p.last().is_some_and(|l| away(*l, to) < 2e-6)) {
                     return Ok(lead(points, true, vec![]));
                 }
             }
-            Way::Shove => {
-                for turn in [straight, !straight] {
-                    let run = elbow(turn);
-                    let path = self.legs(&run, sizes.width, mask)?;
-                    let found = self.ask_route("route.board_hits", net, &path, sizes.drill, true)?;
-                    if found.is_null() {
-                        continue;
-                    }
-                    let pushed = self.pushed(&found)?;
-                    return Ok(lead(run[1..].to_vec(), true, pushed));
-                }
-            }
         }
         Ok(lead(direct[1..].to_vec(), false, vec![]))
+    }
+    pub(super) fn push_aside(&mut self, halves: &[Path], drill: f64) -> R<Option<Vec<Pushed>>> {
+        let found = self.ask_shove(halves, drill)?;
+        if found.is_null() { Ok(None) } else { self.pushed(&found).map(Some) }
     }
     fn pushed(&self, found: &Value) -> R<Vec<Pushed>> {
         let mut out = vec![];
@@ -306,22 +333,28 @@ impl Doc {
         Ok(())
     }
 
+    pub(super) fn via(&self, at: XY, size: f64) -> R<Value> {
+        Ok(json!({ "a": at_nm(at)?, "b": at_nm(at)?, "trace": { "net": 1, "width": units(size)?, "layers": self.all_copper() } }))
+    }
     /// Whether a through via fits here.
     pub(super) fn via_fits(&mut self, net: &str, at: XY, sizes: Sizes) -> R<bool> {
-        let via = json!({ "a": at_nm(at)?, "b": at_nm(at)?,
-            "trace": { "net": 1, "width": units(sizes.via)?, "layers": self.all_copper() } });
+        let via = self.via(at, sizes.via)?;
         self.clear(net, &[via], sizes.drill)
     }
 
     /// The route in `path` with what it pushes aside: the new places of what moves, and what goes.
-    pub(super) fn shove(&mut self, net: &str, path: &[Value], drill: f64, mut put: Vec<Sexpr>) -> R<Batch> {
+    pub(super) fn shove(&mut self, halves: &[Path], drill: f64, mut put: Vec<Sexpr>) -> R<Batch> {
         let mut batch = Batch::default();
-        if self.clear(net, path, drill)? {
+        let mut clear = true;
+        for (net, path) in halves {
+            clear = clear && self.clear(net, path, drill)?;
+        }
+        if clear {
             batch.made = (0..put.len()).collect();
             batch.put = put;
             return Ok(batch);
         }
-        let found = self.ask_route("route.board_hits", net, path, drill, true)?;
+        let found = self.ask_shove(halves, drill)?;
         if found.is_null() {
             return Err("Nothing here can be pushed out of the way".into());
         }
@@ -339,8 +372,10 @@ impl Doc {
         let name = |n: &Sexpr| n.get("net").map(|c| c.arg(0)).unwrap_or_default();
         let moved = found["displaced"].as_array().ok_or("Invalid shove")?;
         let mut kept = std::collections::HashSet::new();
-        // The engine numbers nets its own way. An end that stayed put tells which is which.
-        let mut nets: HashMap<i64, String> = HashMap::new();
+        // The engine numbers nets its own way. It says which is which, or an end that stayed put does.
+        let named = found["names"].as_array().into_iter().flatten();
+        let mut nets: HashMap<i64, String> =
+            named.filter_map(|n| Some((n["net"].as_i64()?, n["name"].as_str()?.to_owned()))).collect();
         for s in moved {
             let code = s["trace"]["net"].as_i64().ok_or("Invalid shove net")?;
             for p in [&s["a"], &s["b"]] {

@@ -351,9 +351,7 @@ pub fn render(
             (Way::Shove, Icon::PushShove, "Push other tracks and vias aside"),
             (Way::Free, Icon::Warning, "Go straight through and leave violations to the rules check"),
         ];
-        // Nothing is pushed aside for a pair.
-        let pair = matches!(tools.mode(), Mode::Pair);
-        let ways = ways.into_iter().filter(|w| !(pair && w.0 == Way::Shove)).map(|(way, image, tip)| {
+        let ways = ways.into_iter().map(|(way, image, tip)| {
             icon_button(id(&Around(way)), image, tip, "", Around(way).on(tools), theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Around(way)))

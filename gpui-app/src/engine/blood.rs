@@ -1083,7 +1083,7 @@ impl Session for Doc {
         if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
             let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
-                self.shove(&net, &path, *via_drill, nodes)?
+                self.shove(&[(&net, &path)], *via_drill, nodes)?
             } else {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
@@ -1098,8 +1098,8 @@ impl Session for Doc {
             let batch = self.reshape_pair(*ids, points)?;
             return self.commit_batch(actor, "Tune pair", batch);
         }
-        if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;
+        if let (Edit::RoutePair { halves, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove)?;
             return self.commit_batch(actor, "Route pair", batch);
         }
         if matches!(
