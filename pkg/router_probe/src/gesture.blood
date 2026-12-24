@@ -1,0 +1,73 @@
+namespace router_probe.gesture;
+
+@derive(std.Json)
+priv struct Sizes { trackWidth: i64 }
+@derive(std.Json)
+priv struct Event { type: i64,layer: u64,position: pcbnew.router.Point,sizes: Sizes,uuids: Vec<str> }
+@derive(std.Json)
+priv struct Shape { start: pcbnew.router.Point,end: pcbnew.router.Point,width: i64 }
+@derive(std.Json)
+priv struct Added { kind: str,net: str,layers: Vec<u64>,shape: Shape }
+@derive(std.Json)
+priv struct Log { events: Vec<Event>,addedItems: Vec<Added>,removedItems: Vec<str> }
+@derive(std.Json)
+priv struct Settings { start_diagonal: bool,walkaround_iteration_limit: u64 }
+
+// Replay KiCad's recorded backspace1 single-layer gesture on a read-only
+// board. Keep the width selected at EVT_START_ROUTE across cursor events.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 1 }
+        let root = args[0]
+        let src = std.sys.Fs.read_text("${root}/boards/backspace1.kicad_pcb") ?? ""
+        let input = std.sys.Fs.read_text("${root}/backspace1/pns.log") ?? ""
+        let options = std.sys.Fs.read_text("${root}/backspace1/pns.settings") ?? ""
+        let .Ok(b) = try pcbnew.board.parse(src) else { return 2 }
+        let .Ok(log) = try std.json.decode<Log>(input) else { return 3 }
+        let .Ok(settings) = try std.json.decode<Settings>(options) else { return 4 }
+        if log.events.is_empty() || !log.removedItems.is_empty() { return 5 }
+        let start = log.events[0]
+        if start.type != 0 || start.uuids.len() != 1 || start.layer != 0 { return 6 }
+        let net: u64 = 0
+        for item in b.items { if item.uuid == start.uuids[0] { net = item.net } }
+        if net == 0 { return 7 }
+        let g = pcbnew.router.begin_gesture(start.position,
+            pcbnew.router.Trace { width:start.sizes.trackWidth,layers:1,net:net.to_i64() },settings.start_diagonal)
+        let idx = pcbnew.router.board_index(b,pcbnew.router.BoardLimits { copper:200000,edge:500000,hole:250000 })
+        let fixed: u64 = 0
+        let undone: u64 = 0
+        let blocked: u64 = 0
+        for i in 1..log.events.len() {
+            let e = log.events[i]
+            if e.type == 6 {
+                if !pcbnew.router.gesture_unfix(mut g) { return 8 }
+                undone += 1
+            } else if e.type == 3 || e.type == 2 {
+                let ok = pcbnew.router.gesture_move(mut g,mut b,idx,e.position,[],2000000,settings.walkaround_iteration_limit)
+                if !ok { blocked += 1 }
+                if e.type == 2 {
+                    if !pcbnew.router.gesture_fix(mut g) {
+                        std.sys.Stdio.eprintln("fix failed at $i")
+                        return 9
+                    }
+                    fixed += 1
+                }
+            } else { return 10 }
+        }
+        std.sys.Stdio.eprintln("events ${log.events.len()} fixes $fixed unfixes $undone blocked $blocked")
+        if g.fixed.len() != log.addedItems.len() { return 11 }
+        let seen: Set<u64> = Set.new()
+        for leg in g.fixed {
+            for i in 0..log.addedItems.len() {
+                let t = log.addedItems[i]
+                if t.kind != "segment" || t.net != b.nets[net].name || t.layers.len() != 2 ||
+                    t.layers[0] != 0 || t.layers[1] != 0 || t.shape.width != leg.trace.width { continue }
+                if ((leg.a == t.shape.start && leg.b == t.shape.end) ||
+                    (leg.b == t.shape.start && leg.a == t.shape.end)) && seen.insert(i) { break }
+            }
+        }
+        std.sys.Stdio.eprintln("matched ${seen.len()}/${g.fixed.len()}")
+        if seen.len() == g.fixed.len() { 0 } else { 12 }
+    }
+}
