@@ -1146,15 +1146,148 @@ pub fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
 /// loop). Sharp returning corners fall back to the detour via `p` whose
 /// negative-winding loop drops out in the positive union.
 priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
-    parallel_ring(simplify_ring(path), distance, steps, strategy, outside, fixed_step)
+    parallel_ring(simplify_ring(path), distance, steps, strategy, outside, fixed_step, false)
 }
 
-/// The ring must be clean, but for spikes: a line out to a point and back.
-priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
+/// What becomes of the corners a growing ring closes up on: 1 stands for `count` points from `first` on, 2 for one
+/// that was settled together with a corner before it. 0 is left to the caller.
+priv struct Inner {
+    kinds: Vec<u8> = []
+    first: Vec<u64> = []
+    count: Vec<u64> = []
+    points: Vec<Point> = []
+    start: u64 = 0
+}
+
+/// Where the line through a moved side meets the next one's, and how far along either that is.
+priv fn sides_meet(e: Edge, f: Edge) -> Option<(Point, f64, f64)> {
+    let ux = (e.b.x - e.a.x).to_f64()
+    let uy = (e.b.y - e.a.y).to_f64()
+    let vx = (f.b.x - f.a.x).to_f64()
+    let vy = (f.b.y - f.a.y).to_f64()
+    let det = ux * vy - uy * vx
+    if det >= 0.0 { return .None }
+    let wx = (f.a.x - e.a.x).to_f64()
+    let wy = (f.a.y - e.a.y).to_f64()
+    let t = (wx * vy - wy * vx) / det
+    .Some((point(e.a.x + std.f64.round(ux * t).to_i64(), e.a.y + std.f64.round(uy * t).to_i64()), t, (wx * uy - wy * ux) / det))
+}
+
+/// Growing takes a bit off either end of a side at an inner corner. Where the sides are long enough for that,
+/// the corner is where the two moved sides meet. Copper that was shrunk with cut corners has a short side at each,
+/// which growing back takes away to a few nanometres, or altogether: then its neighbours meet instead. The moved
+/// sides end on whole nanometres, as Clipper's do, which leaves the same points as its loops would.
+priv fn inner_corners(ring: [Point], distance: i64, strategy: CornerStrategy) -> Inner {
+    let n = ring.len()
+    if distance <= 0 || strategy != .Round || n < 3 { return Inner {} }
+    let d = distance.to_f64()
+    let sides: Vec<Point> = Vec.with_capacity(n)
+    let lengths: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = sub(ring[if i + 1 == n { 0 } else { i + 1 }], ring[i])
+        sides.push(v)
+        lengths.push(std.f64.hypot(v.x.to_f64(), v.y.to_f64()))
+    }
+    // What the corner takes off both its sides; less than nothing if it is no inner one or too sharp.
+    let takes: Vec<f64> = Vec.with_capacity(n)
+    let any = false
+    for i in 0..n {
+        let h = if i == 0 { n - 1 } else { i - 1 }
+        let turn = cross(sides[h], sides[i])
+        let dot = sides[h].x * sides[i].x + sides[h].y * sides[i].y
+        // tan(sweep / 2) = |turn| / (length * length + dot)
+        if turn < 0 && dot.to_f64() > -0.5 * lengths[h] * lengths[i] {
+            takes.push(d * (-turn).to_f64() / (lengths[h] * lengths[i] + dot.to_f64()))
+            any = true
+        } else { takes.push(-1.0) }
+    }
+    if !any { return Inner {} }
+    let gone: Vec<bool> = Vec.with_capacity(n)
+    let bad: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { bad.push(false) }
+    let whole = false
+    let start: u64 = 0
+    for i in 0..n {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        let left = lengths[i] - std.f64.max(takes[i], 0.0) - std.f64.max(takes[j], 0.0)
+        if left < -20.0 {
+            bad[i] = true
+            bad[j] = true
+        }
+        gone.push(left <= 20.0 && left >= -20.0 && takes[i] >= 0.0 && takes[j] >= 0.0)
+        if !gone[i] && !whole { whole = true; start = j }
+    }
+    if !whole { return Inner {} }
+    let moved: Vec<Edge> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = sides[i].y.to_f64() / lengths[i] * d
+        let y = -sides[i].x.to_f64() / lengths[i] * d
+        let z = ring[if i + 1 == n { 0 } else { i + 1 }]
+        moved.push(Edge { a: point(std.f64.round(ring[i].x.to_f64() + x).to_i64(), std.f64.round(ring[i].y.to_f64() + y).to_i64()),
+            b: point(std.f64.round(z.x.to_f64() + x).to_i64(), std.f64.round(z.y.to_f64() + y).to_i64()), second: false })
+    }
+    let kinds: Vec<u8> = Vec.with_capacity(n)
+    let first: Vec<u64> = Vec.with_capacity(n)
+    let count: Vec<u64> = Vec.with_capacity(n)
+    let points: Vec<Point> = Vec.with_capacity(n)
+    for _ in 0..n { kinds.push(0); first.push(0); count.push(0) }
+    let at: u64 = 0
+    while at < n {
+        let i = (start + at) % n
+        let run: u64 = 0
+        let good = takes[i] >= 0.0 && !bad[i]
+        while at + run + 1 < n && gone[(i + run) % n] {
+            run += 1
+            let j = (i + run) % n
+            if takes[j] < 0.0 || bad[j] { good = false }
+        }
+        if good {
+            // The sides that are left, and where each meets the one before.
+            let kept: Vec<u64> = [(i + n - 1) % n]
+            let met: Vec<Point> = []
+            let along: Vec<f64> = []
+            for k in 0..run + 1 {
+                let side = (i + k) % n
+                while good {
+                    let .Some(hit) = sides_meet(moved[kept[kept.len() - 1]], moved[side]) else { good = false; break }
+                    if along.is_empty() || hit.1 > along[along.len() - 1] {
+                        met.push(hit.0)
+                        along.push(hit.2)
+                        kept.push(side)
+                        break
+                    }
+                    // Its ends have changed places.
+                    let _ = kept.pop() catch { NotFound { .. } => { break } }
+                    let _ = met.pop() catch { NotFound { .. } => { break } }
+                    let _ = along.pop() catch { NotFound { .. } => { break } }
+                }
+            }
+            if good {
+                first[i] = points.len()
+                for p in met { if points.len() == first[i] || points[points.len() - 1] != p { points.push(p) } }
+                count[i] = points.len() - first[i]
+                kinds[i] = 1
+                for k in 1..run + 1 { kinds[(i + k) % n] = 2 }
+            }
+        }
+        at += run + 1
+    }
+    Inner { kinds: move kinds, first: move first, count: move count, points: move points, start }
+}
+
+/// The ring must be clean, but for spikes: a line out to a point and back. `regrown` is for copper that was shrunk
+/// before; an obstacle keeps every point that KiCad counts.
+priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64, regrown: bool) -> Vec<Point> {
     let result: Vec<Point> = []
     let pi: f64 = 3.141592653589793
     let n = clean.len()
-    for i in 0..n {
+    let corners = if regrown { inner_corners(clean, distance, strategy) } else { Inner {} }
+    for at in 0..n {
+        let i = (corners.start + at) % n
+        if !corners.kinds.is_empty() && corners.kinds[i] != 0 {
+            for k in corners.first[i]..corners.first[i] + corners.count[i] { result.push(corners.points[k]) }
+            continue
+        }
         let p = clean[i]
         let u = sub(p, clean[(i+n-1)%n])
         let v = sub(clean[(i+1)%n], p)
@@ -1269,7 +1402,7 @@ pub fn inflate(paths: Vec<Vec<Point>>, distance: i64, max_error: i64, strategy: 
         return [parallel(base[0], distance, 2, strategy, false, step)]
     }
     let shifted: Vec<Vec<Point>> = []
-    for path in base { shifted.push(parallel(path, distance, 2, strategy, false, step)) }
+    for path in base { shifted.push(parallel_ring(simplify_ring(path), distance, 2, strategy, false, step, normalized)) }
     clip_paths(shifted, [], .Union, true)
 }
 
@@ -1334,7 +1467,7 @@ pub fn inflate_spiked(paths: Vec<Vec<Point>>, spikes: Vec<(u64, Point, Point)>, 
                 }
             }
         }
-        shifted.push(parallel_ring(ring, distance, 2, .Round, false, step))
+        shifted.push(parallel_ring(ring, distance, 2, .Round, false, step, true))
     }
     clip_paths(shifted, [], .Union, true)
 }

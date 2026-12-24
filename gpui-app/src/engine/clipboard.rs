@@ -3,6 +3,8 @@
 use super::*;
 use crate::canvas::Item;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
+use crate::editors::tools::Numbers;
+use super::board_edits::identity;
 use std::collections::{HashMap, HashSet};
 
 /// What a clipboard holds.
@@ -43,9 +45,7 @@ impl Clip {
             }
             _ if identity(n).is_some() => {
                 let mut item = n.clone();
-                if item.key() == "group" && item.get("uuid").is_none() && let Some(id) = item.get_mut("id") {
-                    *id = list("uuid", [quote(&id.arg(0))]);
-                }
+                board_edits::by_uuid(&mut item);
                 items.push(item);
             }
             _ => {}
@@ -180,6 +180,65 @@ fn numbered(name: &str, used: &HashSet<String>) -> String {
     let wide = name.len() - prefix.len();
     let wide = if name[prefix.len()..].starts_with('0') { wide } else { 0 };
     (1u64..).map(|n| format!("{prefix}{n:0wide$}")).find(|n| !used.contains(n)).expect("endless numbers")
+}
+
+/// `R12` is `R` and 12, `#PWR01` is `#PWR` and 1, and `R?` has no number.
+fn split(name: &str) -> (&str, Option<u64>) {
+    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?');
+    (prefix, name[prefix.len()..].parse().ok())
+}
+/// Number new symbols in every copy of their sheet in this project, as KiCad does. Those that
+/// have a number keep it where it is free, or else count on from it. Fields say what they are `here`.
+pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&str>, numbers: &Numbers) {
+    let mut used: HashSet<(String, u64)> = numbers.taken.iter().filter_map(|t| split(t).1.map(|n| (split(t).0.to_owned(), n))).collect();
+    let names: Vec<String> = symbols.iter().map(|s| reference_of(s).unwrap_or_default()).collect();
+    let mut order: Vec<usize> = (0..symbols.len()).filter(|&i| !names[i].is_empty()).collect();
+    order.sort_by_key(|&i| (split(&names[i]).0, split(&names[i]).1.unwrap_or(u64::MAX)));
+    let mut given: Vec<Vec<String>> = vec![vec![]; symbols.len()];
+    for (k, (_, after)) in numbers.copies.iter().enumerate() {
+        // The units of a part stay together.
+        let mut parts: HashMap<&str, String> = HashMap::new();
+        for &i in &order {
+            let name = &*names[i];
+            let (prefix, own) = split(name);
+            let power = name.starts_with('#');
+            if let Some(new) = parts.get(name).filter(|_| own.is_some()) {
+                given[i].push(new.clone());
+                continue;
+            }
+            let from = own.filter(|n| *n > 0 && !numbers.by_page).unwrap_or(after + 1);
+            let new = match given[i].first() {
+                Some(first) if numbers.shared && !power => first.clone(),
+                _ => {
+                    let n = (from..).find(|n| !used.contains(&(prefix.to_owned(), *n))).expect("endless numbers");
+                    match own == Some(n) {
+                        true => name.to_owned(),
+                        false => format!("{prefix}{}{n}", if power { "0" } else { "" }),
+                    }
+                }
+            };
+            used.extend(split(&new).1.map(|n| (prefix.to_owned(), n)));
+            parts.insert(name, new.clone());
+            given[i].push(new);
+        }
+    }
+    let same = |path: &str| here.is_some_and(|h| h.trim_end_matches('/') == path.trim_end_matches('/'));
+    let shown = numbers.copies.iter().position(|c| same(&c.0)).unwrap_or(0);
+    for i in order {
+        let Some(now) = given[i].get(shown) else { continue };
+        let unit = symbols[i].get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
+        let paths = numbers.copies.iter().zip(&given[i]).map(|((path, _), r)| list("path", [quote(path), list("reference", [quote(r)]), list("unit", [num(unit)])]));
+        let own = list("instances", [list("project", std::iter::once(quote(project)).chain(paths))]);
+        name(symbols[i], now);
+        symbols[i].items_mut().retain(|c| c.key() != "instances");
+        symbols[i].items_mut().push(own);
+    }
+}
+/// What the symbol's field says.
+pub(super) fn name(symbol: &mut Sexpr, reference: &str) {
+    if let Some(p) = symbol.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Reference") {
+        p.items_mut()[2] = quote(reference);
+    }
 }
 
 fn reference_of(symbol: &Sexpr) -> Option<String> {
@@ -364,16 +423,11 @@ fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     out
 }
 
-// Older group records use (id ...) instead of (uuid ...).
-fn identity(n: &Sexpr) -> Option<&Sexpr> {
-    n.get("uuid").or_else(|| if n.key() == "group" { n.get("id") } else { None })
-}
-
 /// Include descendants of selected groups and the metadata of every completely
-/// selected group. A partial selection never pulls in an unselected sibling.
+/// selected group or tuning pattern. A partial selection never pulls in an unselected sibling.
 fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
     let uuid = |n: &Sexpr| identity(n).map(|u| u.arg(0));
-    let groups: Vec<_> = board.all("group").filter_map(|g| {
+    let groups: Vec<_> = board.all("group").chain(board.all("generated")).filter_map(|g| {
         let members = g.get("members")?;
         let names: Vec<_> = (1..members.items().len()).map(|i| members.arg(i-1)).collect();
         Some((uuid(g)?, g, names))
@@ -432,6 +486,18 @@ impl crate::engine::Document {
 }
 
 impl Doc {
+    /// The id of an owner of items that the engine does not draw, until the next refresh.
+    pub(super) fn known(&mut self, key: (u64, u64)) -> u64 {
+        let next = self.stable.len() as u64 + 1;
+        let id = *self.stable.entry(key).or_insert(next);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
+            slot.insert(self.items.len());
+            self.ids.push(id);
+            self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
+        }
+        id
+    }
+
     fn drawn_from(bytes: &[u8]) -> R<Self> {
         library()?;
         let mut doc = Doc::default();
@@ -464,18 +530,10 @@ impl Doc {
             include_groups(&whole, &mut items)?;
             // Older Blood scenes omit non-drawing group owners. Index only
             // copied groups, until the next refresh, so Cut can delete by UUID.
-            for group in items.iter_mut().filter(|n| n.key() == "group") {
-                if group.get("uuid").is_none() && let Some(id) = group.get_mut("id") {
-                    *id = list("uuid", [quote(&id.arg(0))]);
-                }
+            for group in items.iter_mut().filter(|n| matches!(n.key(), "group" | "generated")) {
+                board_edits::by_uuid(group);
                 let key = group.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("Invalid group UUID")?;
-                let next = self.stable.len() as u64 + 1;
-                let id = *self.stable.entry(key).or_insert(next);
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
-                    slot.insert(self.items.len());
-                    self.ids.push(id);
-                    self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
-                }
+                self.known(key);
             }
             for n in &mut items {
                 board_edits::shift(n, [-from[0], -from[1]]);
@@ -495,10 +553,10 @@ impl Doc {
         Ok(out)
     }
 
-    /// Bring in what `copy_out` or KiCad copied, moved by `delta`. `taken` are the references other
-    /// sheets of the project have; without them symbols lose their numbers. The numbers of symbols
+    /// Bring in what `copy_out` or KiCad copied, moved by `delta`. `numbers` tells what the
+    /// project has; without it symbols lose their numbers. The numbers of symbols
     /// whose own are free stay, so that cut and paste moves a part.
-    pub(super) fn paste(&mut self, actor: &str, text: &str, delta: XY, taken: Option<&[String]>) -> R<Vec<u64>> {
+    pub(super) fn paste(&mut self, actor: &str, text: &str, delta: XY, numbers: Option<&Numbers>) -> R<Vec<u64>> {
         let mut clip = Clip::parse(text)?;
         let board = self.kind == KB_DOC_BOARD;
         if clip.board != board {
@@ -518,7 +576,7 @@ impl Doc {
         if board {
             self.fit_board(&mut clip.items)?;
         } else {
-            for (name, def) in self.fit_sheet(&mut clip, taken, &original_sheets)? {
+            for (name, def) in self.fit_sheet(&mut clip, numbers, &original_sheets)? {
                 let (mut hi, mut lo) = (0, 0);
                 status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
                 keys.push((hi, lo));
@@ -528,7 +586,7 @@ impl Doc {
         for n in clip.items {
             keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
             // A non-drawing group must not be moved a second time with its members.
-            if n.key() != "group" {
+            if !matches!(n.key(), "group" | "generated") {
                 batch.made.push(batch.put.len());
             }
             batch.put.push(n);
@@ -542,7 +600,7 @@ impl Doc {
 
     fn fit_board(&mut self, items: &mut [Sexpr]) -> R<()> {
         for n in items.iter().filter(|n| n.key() != "footprint") {
-            for layer in n.all("layer").chain(n.all("layers")).flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i))) {
+            for layer in n.all("layer").map(|l| l.arg(0)).chain(n.all("layers").flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i)))) {
                 if !layer.contains(['*', '&']) {
                     self.known_layer(&layer)?;
                 }
@@ -583,13 +641,9 @@ impl Doc {
     }
 
     /// Fit symbols and hierarchical sheets to this sheet. Gives the definitions it lacks, with the names they go by here.
-    fn fit_sheet(&mut self, clip: &mut Clip, taken: Option<&[String]>, original_sheets: &HashMap<usize, Sexpr>) -> R<Vec<(String, Sexpr)>> {
+    fn fit_sheet(&mut self, clip: &mut Clip, numbers: Option<&Numbers>, original_sheets: &HashMap<usize, Sexpr>) -> R<Vec<(String, Sexpr)>> {
         let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-        let mut used: HashSet<String> = references(&sheet).into_iter().chain(taken.into_iter().flatten().cloned()).collect();
         let paths = self.copies(&sheet)?;
-        // One number cannot be right for every copy of a sheet.
-        let several = paths.all("project").flat_map(|p| p.all("path")).count() > 1;
-        let mut numbers: HashMap<String, String> = HashMap::new();
         let mut names: HashMap<String, String> = HashMap::new();
         let mut added: Vec<(String, Sexpr)> = vec![];
         for n in clip.items.iter_mut().filter(|n| n.key() == "symbol") {
@@ -607,16 +661,8 @@ impl Doc {
                 n.items_mut().retain(|c| c.key() != "lib_name");
                 n.items_mut().insert(1, list("lib_name", [quote(&here)]));
             }
-            let old = reference_of(n).unwrap_or_default();
-            if taken.is_none() || several {
+            if numbers.is_none() {
                 placement::unnumber(n);
-            } else {
-                // The units of a part stay together.
-                let new = numbers.entry(old.clone()).or_insert_with(|| numbered(&old, &used)).clone();
-                used.insert(new.clone());
-                if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Reference") {
-                    p.items_mut()[2] = quote(&new);
-                }
             }
             let reference = reference_of(n).unwrap_or_default();
             let unit = n.get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
@@ -627,9 +673,25 @@ impl Doc {
             n.items_mut().retain(|c| c.key() != "instances");
             n.items_mut().push(own);
         }
+        if let Some(numbers) = numbers {
+            self.renumber(&mut clip.items, numbers, &sheet)?;
+        }
         let dest_folder = self.folder.clone();
         fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, original_sheets)?;
         Ok(added)
+    }
+    /// Number what is new on `sheet`, beside what the project and the sheet have.
+    pub(super) fn renumber(&self, items: &mut [Sexpr], numbers: &Numbers, sheet: &Sexpr) -> R<()> {
+        let mut numbers = numbers.clone();
+        numbers.taken.extend(references(sheet));
+        let (project, here) = self.copy();
+        if numbers.copies.is_empty() {
+            let paths = self.copies(sheet)?;
+            let own = paths.all("project").find(|p| p.arg(0) == project).or(paths.all("project").next());
+            numbers.copies = own.into_iter().flat_map(|p| p.all("path")).map(|p| (p.arg(0), 0)).collect();
+        }
+        number(&mut items.iter_mut().filter(|n| n.key() == "symbol").collect::<Vec<_>>(), project, here, &numbers);
+        Ok(())
     }
     /// The copies of this sheet, as its symbols list them.
     fn copies(&self, sheet: &Sexpr) -> R<Sexpr> {

@@ -10,19 +10,6 @@ use serde_json::json;
 /// KiCad tells buried from blind in files since this version.
 const BURIED_SINCE: f64 = 20250926.;
 
-/// The project with the smallest micro vias in the place of the smallest vias, since the engine takes
-/// every via that it is asked about for one that goes through.
-fn for_micro(project: &str) -> Option<String> {
-    let mut all: Value = serde_json::from_str(project).ok()?;
-    let rules = all.pointer_mut("/board/design_settings/rules")?.as_object_mut()?;
-    for (own, via) in [("min_microvia_diameter", "min_via_diameter"), ("min_microvia_drill", "min_through_hole_diameter")] {
-        // KiCad's own, when the project does not say.
-        let least = rules.get(own).and_then(Value::as_f64).unwrap_or(if own.ends_with("drill") { 0.1 } else { 0.2 });
-        rules.insert(via.into(), json!(least));
-    }
-    Some(all.to_string())
-}
-
 impl Doc {
     /// All copper from the front to the back.
     fn stack(&self) -> Vec<(i32, &str)> {
@@ -40,16 +27,24 @@ impl Doc {
         }
         Ok(all[a.min(b)..=a.max(b)].to_vec())
     }
+    /// What KiCad and its rules call such a via; nothing for one that goes through.
+    fn sort(&self, span: &Span) -> R<Option<&'static str>> {
+        let layers = self.spanned(span)?;
+        let outer = layers.iter().any(|l| matches!(l.1, "F.Cu" | "B.Cu"));
+        Ok(match (span.micro, layers.len() == self.stack().len(), outer) {
+            (true, ..) => Some("micro"),
+            (_, true, _) => None,
+            (_, _, true) => Some("blind"),
+            _ => Some("buried"),
+        })
+    }
     /// Whether this via fits here, by its own size, hole and layers.
     pub(super) fn span_fits(&mut self, net: &str, at: XY, span: &Span) -> R<bool> {
         let layers: u64 = self.spanned(span)?.iter().map(|l| 1u64 << l.0).sum();
         let via = json!({ "a": at_nm(at)?, "b": at_nm(at)?, "trace": { "net": 1, "width": units(span.size)?, "layers": layers } });
-        let kept = self.rules.clone();
-        if let Some(project) = for_micro(&kept.project).filter(|_| span.micro) {
-            self.rules.project = project;
-        }
+        self.rules.via = self.sort(span)?;
         let fits = self.clear(net, &[via], span.drill);
-        self.rules = kept;
+        self.rules.via = None;
         self.allowed(fits, span.size, span.drill)
     }
     /// The engine refuses a via that breaks a rule wherever it is, without a word on why.
@@ -67,17 +62,9 @@ impl Doc {
             return Err("The hole of a via is smaller than the via".into());
         }
         let layers: Vec<String> = self.spanned(span)?.iter().map(|l| l.1.to_owned()).collect();
-        let whole = self.stack().len();
+        let sort = self.sort(span)?;
+        let sort = if sort == Some("buried") && self.file_version()? < BURIED_SINCE { Some("blind") } else { sort };
         let [first, last] = [layers.first(), layers.last()].map(|l| l.expect("two layers or more").clone());
-        let sort = if span.micro {
-            Some("micro")
-        } else if layers.len() == whole {
-            None
-        } else if first == "F.Cu" || last == "B.Cu" || self.file_version()? < BURIED_SINCE {
-            Some("blind")
-        } else {
-            Some("buried")
-        };
         let mut n: Vec<Sexpr> = sort.map(atom).into_iter().collect();
         n.extend([
             place("at", at),

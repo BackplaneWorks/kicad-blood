@@ -205,7 +205,7 @@ fn every_board_edit_on_a_real_board_undoes_to_the_byte() {
         let some = first(kind, 40);
         if !some.is_empty() {
             edits.push(Edit::Flip { ids: some.clone(), center: [100., 100.], mirror: Mirror::Horizontal });
-            edits.push(Edit::Duplicate { ids: some, delta: [5., 5.] });
+            edits.push(Edit::Duplicate { ids: some, delta: [5., 5.], numbers: None });
         }
     }
     for id in first("footprint", 60) {

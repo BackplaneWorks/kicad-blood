@@ -39,6 +39,8 @@ pub(crate) mod arrange;
 pub(crate) mod bulk;
 #[path = "cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "tidy_drawings.rs"]
+pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
@@ -73,6 +75,8 @@ mod board_text;
 pub(crate) mod look;
 #[path = "joints.rs"]
 mod joints;
+#[path = "autoplace.rs"]
+mod autoplace;
 use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
@@ -88,7 +92,7 @@ mod update_pcb;
 #[path = "back_annotate.rs"]
 mod back_annotate;
 #[path = "back_nets.rs"]
-mod back_nets;
+pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub use board_edits::length;
@@ -952,6 +956,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
+        Edit::Autoplace { .. } => "Autoplace fields",
         Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
@@ -981,6 +986,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
+        Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -1129,12 +1135,15 @@ impl Session for Doc {
             return Err("Expected a UUID or reference".into());
         }
         if let Some(pair) = uuid_words(address) {
-            return self
-                .stable
-                .get(&pair)
-                .copied()
-                .filter(|id| self.index.contains_key(id))
-                .ok_or_else(|| format!("Unknown item UUID {address}"));
+            if let Some(&id) = self.stable.get(&pair).filter(|id| self.index.contains_key(id)) {
+                return Ok(id);
+            }
+            // Tuning patterns are not drawn, but can be cut with their tracks.
+            let own = Raw { uuid_hi: pair.0, uuid_lo: pair.1, ..Raw::default() };
+            if self.kind == KB_DOC_BOARD && self.expression(own).is_ok_and(|n| n.key() == "generated") {
+                return Ok(self.known(pair));
+            }
+            return Err(format!("Unknown item UUID {address}"));
         }
         // Fields may be hidden. Read the actual property, never infer an
         // address from a component's value or the visible text primitives.
@@ -1443,6 +1452,9 @@ impl Session for Doc {
     fn revision(&self) -> u64 {
         self.rev
     }
+    fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
+        Doc::drawings(self)
+    }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
@@ -1648,8 +1660,8 @@ impl Session for Doc {
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
         }
-        if let Edit::Paste { text, from, to, taken } = edit {
-            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], taken.as_deref());
+        if let Edit::Paste { text, from, to, numbers } = edit {
+            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
         }
         if let Edit::UpdateSymbols { lib_ids } = edit {
             return self.update_symbols(actor, lib_ids);
@@ -1709,6 +1721,7 @@ impl Session for Doc {
             _ => None,
         };
         let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
+        let mut symbols = None;
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1726,7 +1739,10 @@ impl Session for Doc {
             return Err(e);
         }
         for &id in ids {
-            if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
+            if let Err(e) = self.get(id).and_then(|item| {
+                self.stage(tx, item, edit)?;
+                if matches!(edit, Edit::Rotate { .. } | Edit::SetProperty { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
+            }) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
                 return Err(e);
             }

@@ -22,6 +22,10 @@ mod variants;
 mod presets;
 #[path = "symbol_fields_view.rs"]
 mod view;
+#[path = "assign_footprints.rs"]
+pub(super) mod assign;
+#[path = "assign_footprints_view.rs"]
+pub(super) mod assign_view;
 pub(super) use view::render;
 
 const REFERENCE: &str = "Reference";

@@ -372,8 +372,8 @@ impl Doc {
         if back {
             flip_footprint(&mut new, at[0], self.copper())?;
         }
-        if let Some(u) = old.get("uuid") {
-            new.set(u.clone());
+        if let Some(u) = board_edits::identity(old) {
+            new.set(list("uuid", [quote(&u.arg(0))]));
         }
         if old.flag("locked") {
             new.items_mut().insert(2, list("locked", [atom("yes")]));
@@ -458,6 +458,9 @@ impl Doc {
                 if !options.replace {
                     out.warnings.push(format!("{} keeps {}; the schematic names {}", part.reference, fp.arg(0), part.footprint));
                 } else {
+                    let mut named = old.clone();
+                    board_edits::by_uuid(&mut named);
+                    let old = &named;
                     match self.exchanged(old, &part.footprint) {
                         Ok(new) => {
                             told.push(format!("{} → {}", fp.arg(0), part.footprint));

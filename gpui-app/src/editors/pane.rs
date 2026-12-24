@@ -793,6 +793,7 @@ pub struct KicadBloodPane {
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
     fields: Option<symbol_fields::Table>,
+    assign: Option<symbol_fields::assign::Assign>,
     variables: Option<text_variables::Variables>,
     /// The open schematic file and its sheets when the tree was last compared with them.
     seen_sheets: Option<(PathBuf, u64)>,
@@ -897,6 +898,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Unfill { .. } => "unfill",
         Edit::BreakTrack { .. } => "break_track",
         Edit::BreakWires { .. } => "break_wires",
+        Edit::Autoplace { .. } => "autoplace_fields",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
@@ -905,6 +907,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
         Edit::CleanUp { .. } => "clean_up",
+        Edit::TidyDrawings { .. } => "clean_up_graphics",
         Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
@@ -1016,6 +1019,7 @@ impl KicadBloodPane {
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
+            assign: None,
             variables: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
@@ -2383,6 +2387,9 @@ impl KicadBloodPane {
         if self.fields.is_some() {
             return self.fields_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.assign.is_some() {
+            return self.assign_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
         if self.back_annotation.is_some() {
             return self.back_annotation_key(&k.key, cx);
         }
@@ -2601,6 +2608,7 @@ impl KicadBloodPane {
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
             RepeatLast => self.repeat_last()?,
+            AutoplaceFields => self.autoplace_fields()?,
             GrabUnconnected => self.grab_unconnected()?,
             MoveEach => self.move_each()?,
             UnfillAll => self.unfill(true)?,
@@ -2846,6 +2854,12 @@ impl KicadBloodPane {
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Assign) => {
+                        let opened = self.open_assign(cx);
                         self.say(opened);
                         cx.notify();
                         return;
@@ -3704,6 +3718,7 @@ fn tool_command(tool: ToolKind) -> Command {
 enum Entry {
     PageSettings,
     Fields,
+    Assign,
     Bulk(bulk::Kind),
     Variables,
     SheetPage,
@@ -3728,6 +3743,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
+        "tools.assign_footprints" => return Some(Assign),
         "tools.text_variables" => return Some(Variables),
         "edit.sheet_page" => return Some(SheetPage),
         "file.export" => Command::Export,
@@ -3748,6 +3764,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
         "edit.repeat" => Command::RepeatLast,
+        "edit.autoplace" => Command::AutoplaceFields,
         "select.grab" => Command::GrabUnconnected,
         "tool.move_each" => Command::MoveEach,
         "layer.toggle" => Command::LayerToggle,
@@ -3801,6 +3818,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
+        "edit.cleanup_graphics" => return Some(Bulk(bulk::Kind::Neaten)),
         "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
@@ -3927,6 +3945,7 @@ impl Render for KicadBloodPane {
             || self.symbol_browser.is_open
             || self.annotate_dialog.is_open
             || self.fields.is_some()
+            || self.assign.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
             || self.spice_sim.is_open
@@ -4233,6 +4252,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
+            .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
