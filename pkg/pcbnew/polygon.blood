@@ -64,6 +64,10 @@ priv fn between(x: i64, a: i64, b: i64) -> bool {
 // n in [0,d], board span <= 1e9 nm on either axis.
 priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
     if x < 0 { return -scaled(-x, n, d) }
+    // Local crossings usually fit in one native multiply. Keep the long
+    // division for board-spanning segments where the product needs 96 bits.
+    if n == 0 { return 0 }
+    if x <= (std.i64.MAX - d / 2) / n { return (x * n + d / 2) / d }
     let q: i64 = 0
     let r: i64 = 0
     let bit: i64 = 1073741824
@@ -207,6 +211,50 @@ priv fn bucket_of(x: i64, min_x: i64, span: i64, nb: u64) -> u64 {
     if b >= nb { nb - 1 } else { b }
 }
 
+// Stable byte passes on coordinate differences. Only indices move, and
+// the same scratch buffer serves all three winding event queues.
+priv fn coord_pass(order: [u64], keys: [i64], base: i64, shift: u64, mut out: Vec<u64>) {
+    let starts: Vec<u64> = []
+    for _ in 0..256 { starts.push(0) }
+    for i in order {
+        let digit = ((keys[i] - base).to_u64() >> shift) & 255
+        starts[digit] += 1
+    }
+    let at: u64 = 0
+    for j in 0..256 {
+        let n = starts[j]
+        starts[j] = at
+        at += n
+    }
+    for i in order {
+        let digit = ((keys[i] - base).to_u64() >> shift) & 255
+        out[starts[digit]] = i
+        starts[digit] += 1
+    }
+}
+
+priv fn coord_sort(mut order: Vec<u64>, keys: [i64], mut scratch: Vec<u64>) {
+    if order.len() < 512 {
+        order.sort_by { i, j => keys[i].cmp(keys[j]) }
+        return
+    }
+    let lo = keys[order[0]]
+    let hi = lo
+    for i in order {
+        lo = std.num.min(lo, keys[i])
+        hi = std.num.max(hi, keys[i])
+    }
+    while scratch.len() < order.len() { scratch.push(0) }
+    let shift: u64 = 0
+    let span = (hi - lo).to_u64()
+    while span > 0 {
+        coord_pass(order, keys, lo, shift, mut scratch)
+        coord_pass(scratch[0..order.len()], keys, lo, shift + 8, mut order)
+        shift += 16
+        span = span >> 16
+    }
+}
+
 /// Y-sweep with X-bucketed active set for symmetric edge splitting.
 /// When `has_dirty` is true, only tests pairs where at least one edge is dirty.
 /// Returns (fragments, dirty_flags, had_interior_snap).
@@ -258,7 +306,14 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
         }
         cut_head.push(no_cut)
     }
-    order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
+    if order.len() >= 512 {
+        let scratch: Vec<u64> = []
+        // Pairs at equal Y are tested in either order. split_pair picks
+        // the canonical edge for snapping, then cuts sort by projection.
+        coord_sort(mut order, y_lo, mut scratch)
+    } else {
+        order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
+    }
     let nb: u64 = if n >= 1024 { 256 } else if n >= 256 { 64 } else { 1 }
     let span = max_x - min_x
     let buckets: Vec<Vec<u64>> = []
@@ -299,7 +354,10 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
                     let _ = buckets[b].pop() catch { NotFound { .. } => { break } }
                     continue
                 }
-                if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] {
+                // Two short edges may share multiple buckets. Only the
+                // first shared bucket owns the pair.
+                if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] &&
+                    (b == b0 || bucket_of(x_lo[j], min_x, span, nb) == b) {
                     if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
                 }
                 bk += 1
@@ -347,17 +405,36 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
     (move result, move next_dirty, snapped)
 }
 
+// Open addressing by start vertex. Each occupied slot heads a list of
+// outgoing boundary edges. Compare full coordinates on every collision.
+priv fn vertex_slot(p: Point, heads: [u64], edges: [Edge]) -> u64 {
+    let x = (p.x & 0xffffffff).to_u64()
+    let y = (p.y & 0xffffffff).to_u64()
+    let hash = x.wrapping_mul(0x9e3779b97f4a7c15) ^ y.wrapping_mul(0xc2b2ae3d27d4eb4f)
+    let mask = heads.len() - 1
+    let slot = (hash ^ (hash >> 32)) & mask
+    while heads[slot] < edges.len() && edges[heads[slot]].a != p { slot = (slot + 1) & mask }
+    slot
+}
+
 priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
     let n = edges.len()
     let used: Vec<bool> = []
     let next_out: Vec<u64> = []
     let paths: Vec<Vec<Point>> = []
-    let first_out: Map<Point, u64> = Map.new()
+    let capacity: u64 = 1
+    while capacity < 2 * n { capacity *= 2 }
+    let heads: Vec<u64> = []
+    for _ in 0..capacity { heads.push(n) }
     for i in 0..n {
-        used.push(false)
-        let prev = first_out.lookup(edges[i].a) ?? n
+        let slot = vertex_slot(edges[i].a, heads, edges)
+        let prev = heads[slot]
+        let k = prev
+        while k < n && edges[k].b != edges[i].b { k = next_out[k] }
+        // Retain the first occurrence and the original turn tie-break order.
+        used.push(k < n)
         next_out.push(prev)
-        first_out.insert(edges[i].a, i)
+        if k == n { heads[slot] = i }
     }
     for start in 0..n {
         if used[start] { continue }
@@ -374,7 +451,7 @@ priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
             next = n
             let best: f64 = -4.0
             let u = sub(e.b, e.a)
-            let cur = first_out.lookup(e.b) ?? n
+            let cur = heads[vertex_slot(e.b, heads, edges)]
             // Fast path: degree-1 vertex (99.9% of vertices) skips atan2 completely.
             if cur < n && next_out[cur] == n {
                 if !used[cur] { next = cur }
@@ -452,9 +529,10 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
         end_order.push(i)
         query_order.push(i)
     }
-    edge_order.sort_by { i, j => y2_lo[i].cmp(y2_lo[j]) }
-    end_order.sort_by { i, j => y2_hi[i].cmp(y2_hi[j]) }
-    query_order.sort_by { i, j => mid_y[i].cmp(mid_y[j]) }
+    let scratch: Vec<u64> = []
+    coord_sort(mut edge_order, y2_lo, mut scratch)
+    coord_sort(mut end_order, y2_hi, mut scratch)
+    coord_sort(mut query_order, mid_y, mut scratch)
     let nb: u64 = if m >= 256 { 64 } else { 1 }
     let span2 = max_x2 - min_x2
     let b_lo: Vec<u64> = []
@@ -480,7 +558,6 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
     let wide_active: Vec<u64> = []
     let touch_active: Vec<u64> = []
     let boundary: Vec<Edge> = []
-    let seen: Set<Edge> = Set.new()
     let next_enter: u64 = 0
     let next_strict: u64 = 0
     let next_exit: u64 = 0
@@ -650,7 +727,7 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
         let a = if left { e.a } else { e.b }
         let b = if left { e.b } else { e.a }
         let edge = Edge { a, b, second: false }
-        if seen.insert(edge) { boundary.push(edge) }
+        boundary.push(edge)
     }
     trace(boundary)
 }
