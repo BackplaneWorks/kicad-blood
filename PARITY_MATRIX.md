@@ -225,18 +225,33 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 ### DRC against `kicad-cli pcb drc`
 
-Compared by type and item uuids with `pkg/pcbnew/drc_oracle.py`, KiCad 10.99.0-bp.17.4, `--severity-all --all-track-errors`. KiCad lists at most 199 violations of a type; beyond that only missing ones count.
+At `a0e31bd`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For types capped at 199, only missing findings count.
 
 | Set | Result |
 | --- | --- |
-| FM1 main (7.9k items) | identical apart from the library checks |
-| Quad Power Profiler (40k items) | identical apart from the library checks |
-| usb-test-board (5.2k items) | 3 `line_width` missing, all TrueType text strokes; the rest identical apart from the library checks |
-| 374 KiCad QA and plugin boards | 165 with no difference at all, library checks included |
+| FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched, including library checks and the three previously missing text strokes |
+| KiCad QA and plugin boards | 322/374 matched. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
 
-On the 374 boards, matched of KiCad's / extra: clearance 4760 of 4791 / 9, unconnected 2633 of 2638 / 0, hole clearance 2292 of 2294 / 0, silk over copper 1397 of 1412 / 4, dangling vias 1306 of 1307 / 0, silk overlap 1065 of 1065 / 7, solder mask bridges 894 of 897 / 8, dangling tracks 731 of 732 / 0, shorts 630 of 633 / 0, silk to edge 465 of 468 / 11, annular width 363 of 363 / 5, copper to edge 361 of 362 / 14, copper outside board 204 of 212 / 0, invalid outline 101 of 109 / 0.
+Selected QA results include the largest remaining shortfall and the newer checks.
 
-Incremental: `drc_probe.check BOARD COUNT` moves items one after another and requires the kept violations plus the partial check to equal a check of the whole board. 12,716 moves over the 374 boards gave no difference; the test moves items and does not add or delete them. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
+| Rule | KiCad | Matched | Missed | Extra |
+| --- | ---: | ---: | ---: | ---: |
+| `clearance` | 4754 | 4721 | 33 | 9 |
+| `unconnected_items` | 2611 | 2606 | 5 | 0 |
+| `lib_footprint_issues` | 1699 | 1699 | 0 | 0 |
+| `silk_over_copper` | 1412 | 1396 | 16 | 3 |
+| `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 |
+| `line_width` | 671 | 671 | 0 | 0 |
+| `items_not_allowed` | 265 | 66 | 199 | 2 |
+| `diff_pair_gap_out_of_range` | 143 | 143 | 0 | 0 |
+| `creepage` | 86 | 79 | 7 | 12 |
+| `malformed_courtyard` | 36 | 35 | 1 | 23 |
+| `connection_width` | 18 | 18 | 0 | 0 |
+| `skew_out_of_range` | 10 | 10 | 0 | 0 |
+| `unresolved_variable` | 9 | 1 | 8 | 1 |
+| `copper_sliver` | 7 | 6 | 1 | 4 |
+
+Earlier incremental runs compared retained findings plus a partial check with a full check after each edit. The move test recorded zero differences across 12,716 moves. `PROBE BOARD 3 splice` removes up to three sampled tracks, arcs or vias separately and restores each in place. Before library checks were added, 1,318 deletion and restoration operations across 244 routed boards produced zero differences. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
 
 | Board | Items | Partial check, worst of the moves | Rebuild of lookup tables | File to full result | `kicad-cli` |
 | --- | --- | --- | --- | --- | --- |
@@ -247,7 +262,7 @@ Incremental: `drc_probe.check BOARD COUNT` moves items one after another and req
 
 `kicad-cli` times include its start-up and the checks missing here. The lookup tables are rebuilt after every edit, so an edit costs the third and fourth columns together: over 100 ms on VCU118. `StreamIncrementalDrc` keeps nothing between calls and parses the board each time: median 38 ms on FM1 main and 337 ms on Quad Power Profiler with 12 edits.
 
-Not implemented: library parity (`lib_footprint_issues`, `lib_footprint_mismatch`), tuning profiles and differential pair arcs, length and skew, creepage, connection width, copper slivers, TrueType stroke widths, drawing-sheet text, exclusions, schematic parity. Replies list these under `not_checked`.
+The timing table predates the new checks. The sub-10 ms edit target remains unverified. The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, merged or rounded sliver boundaries, creepage near overlapping conductors and curved openings, uncached or multi-contour TrueType glyphs, drawing sheets and schematic parity. Library checks depend on the supplied tables and library paths.
 
 ### ERC against `kicad-cli sch erc`
 
