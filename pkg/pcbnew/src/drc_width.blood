@@ -356,6 +356,41 @@ priv fn index_widths(s: State, b: pcbnew.board.Board) -> Vec<WidthLayer> needs {
     std.tasks.par_map_dynamic(layers, 1, |layer: u64| -> WidthLayer { width_layer(b, s.flash, widths, layer) })
 }
 
+// Filled polygons connect holes to their outer contour with horizontal
+// segments traversed in both directions. These cuts are internal copper.
+// The centre is already inside. Reject any true boundary within the
+// circumscribed via disc, cancelling only exact opposite pairs.
+priv fn disc_clear(g: pcbnew.geom.Geo, edge: pcbnew.geom.Prim, center: pcbnew.geom.P, radius: i64) -> bool {
+    if !edge.closed || edge.r != 0 { return false }
+    let pending: Vec<(i64,i64,i64)> = []
+    let sq = radius.to_f64() * radius.to_f64()
+    let a = g.pts[edge.first + edge.len - 1]
+    for i in edge.first..edge.first + edge.len {
+        let p = a
+        let q = g.pts[i]
+        a = q
+        if p == q { continue }
+        if std.num.min(p.x,q.x) > center.x + radius || std.num.max(p.x,q.x) < center.x - radius ||
+           std.num.min(p.y,q.y) > center.y + radius || std.num.max(p.y,q.y) < center.y - radius { continue }
+        if pcbnew.geom.point_seg(center,p,q).d > sq { continue }
+        if p.y != q.y { return false }
+        let found = false
+        for k in 0..pending.len() {
+            if pending[k] == (q.x,p.x,p.y) {
+                pending[k] = pending[pending.len()-1]
+                let _ = pending.pop() catch { NotFound { .. } => { return false } }
+                found = true
+                break
+            }
+        }
+        if !found {
+            if pending.len() >= 16 { return false }
+            pending.push((p.x,q.x,p.y))
+        }
+    }
+    pending.is_empty()
+}
+
 // A track, arc or via swept entirely inside a fixed same-net pour
 // leaves its union unchanged. Test the circumference including hole
 // boundaries and allow for circumscribed caps and integer rounding.
@@ -381,8 +416,17 @@ priv fn covered_route(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], 
         for j in fill.first..fill.first + fill.len {
             let edge = b.geo.prims[j]
             if !pcbnew.geom.inside(b.geo, edge, b.geo.pts[trace.first]) { continue }
+            let filled = edge
             edge.fill = false
             if pcbnew.geom.prim_gap(b.geo, trace, edge, margin).d > margin.to_f64() { return true }
+            if trace.len == 1 && b.items[item].kind == .Via {
+                let center = b.geo.pts[trace.first]
+                let radius = pcbnew.polygon.outer_radius(trace.r, steps) + 2
+                if !disc_clear(b.geo, filled, center, radius) { continue }
+                if delta.x == 0 && delta.y == 0 { return true }
+                let old = pcbnew.geom.sub(center, delta)
+                if pcbnew.geom.inside(b.geo, filled, old) && disc_clear(b.geo, filled, old, radius) { return true }
+            }
         }
     }
     false
