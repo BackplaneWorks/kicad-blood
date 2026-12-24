@@ -95,7 +95,7 @@ impl KeptVertices {
             let kept: u64 = self.pages.iter().flatten().map(|page| page.live).sum();
             let largest = paths.iter().map(|path| path.vertices.len()).max();
             eprintln!(
-                "path vertices: {} sent for this frame in {} buffers, {kept} kept, {} paths, largest {largest:?}; a buffer holds {}",
+                "path vertices: {} sent for this batch in {} buffers, {kept} kept, {} paths, largest {largest:?}; a buffer holds {}",
                 sizes.iter().sum::<u64>(),
                 sizes.len(),
                 paths.len(),

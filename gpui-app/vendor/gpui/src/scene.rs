@@ -127,7 +127,7 @@ impl Scene {
         if clipped_bounds.is_empty() {
             return;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             path.order = self
                 .layer_stack
@@ -135,7 +135,7 @@ impl Scene {
                 .copied()
                 .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             // A contiguous run of paths can share one bounds-tree entry
             // covering the clip. No other primitive intervenes, and the
@@ -734,15 +734,14 @@ pub struct Path<P: Clone + Debug + Default + PartialEq> {
     pub(crate) order: DrawOrder,
     pub(crate) bounds: Bounds<P>,
     pub(crate) content_mask: ContentMask<P>,
-    // The renderer applies this projection, Blade and Metal in the vertex
-    // shader. The scaled path has physical bounds, but shares logical vertices.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // The renderer applies this projection in the vertex shader. The scaled path has physical bounds, but shares logical vertices.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) vertices: std::sync::Arc<Vec<PathVertex<Pixels>>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) projection: (Point<Pixels>, f32),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) shared_order: bool,
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     pub(crate) vertices: Vec<PathVertex<P>>,
     pub(crate) color: Background,
     start: Point<P>,
@@ -757,9 +756,9 @@ impl Path<Pixels> {
             id: PathId(0),
             order: DrawOrder::default(),
             vertices: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             projection: (Point::default(), 1.),
             start,
             current: start,
@@ -780,13 +779,13 @@ impl Path<Pixels> {
             order: self.order,
             bounds: self.bounds.scale(factor),
             content_mask: self.content_mask.scale(factor),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             vertices: self.vertices.clone(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             projection: (Point::default(), factor),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             vertices: self
                 .vertices
                 .iter()
@@ -811,13 +810,13 @@ impl Path<Pixels> {
             }
             .scale(factor),
             content_mask: self.content_mask.scale(factor),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             vertices: self.vertices.clone(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             shared_order: false,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             projection: (offset, factor),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             vertices: self
                 .vertices
                 .iter()
@@ -920,26 +919,26 @@ impl Path<Pixels> {
                 size: Default::default(),
             });
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let vertices = std::sync::Arc::make_mut(&mut self.vertices);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let vertices = &mut self.vertices;
         vertices.push(PathVertex {
             xy_position: xy.0,
             st_position: st.0,
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             content_mask: Default::default(),
         });
         vertices.push(PathVertex {
             xy_position: xy.1,
             st_position: st.1,
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             content_mask: Default::default(),
         });
         vertices.push(PathVertex {
             xy_position: xy.2,
             st_position: st.2,
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             content_mask: Default::default(),
         });
     }
@@ -966,11 +965,11 @@ impl From<Path<ScaledPixels>> for Primitive {
 pub(crate) struct PathVertex<P: Clone + Debug + Default + PartialEq> {
     pub(crate) xy_position: Point<P>,
     pub(crate) st_position: Point<f32>,
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     pub(crate) content_mask: ContentMask<P>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 impl PathVertex<Pixels> {
     pub fn scale(&self, factor: f32) -> PathVertex<ScaledPixels> {
         PathVertex {
