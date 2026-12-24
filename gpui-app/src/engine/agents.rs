@@ -23,9 +23,10 @@ use std::{
 struct Turns {
     owner: Option<ThreadId>,
     depth: usize,
-    people: usize,
+    /// People's threads that wait for theirs.
+    people: Vec<ThreadId>,
 }
-static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: 0 });
+static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: Vec::new() });
 static NEXT: Condvar = Condvar::new();
 
 /// The documents are this thread's until it is dropped. A thread may take it again.
@@ -49,11 +50,13 @@ fn take(person: bool) -> Turn {
     let me = std::thread::current().id();
     let mut t = lock(&TURNS);
     if t.owner != Some(me) {
-        t.people += usize::from(person);
-        while t.owner.is_some() || (!person && t.people > 0) {
+        if person {
+            t.people.push(me);
+        }
+        while t.owner.is_some() || (!person && !t.people.is_empty()) {
             t = NEXT.wait(t).unwrap_or_else(|e| e.into_inner());
         }
-        t.people -= usize::from(person);
+        t.people.retain(|p| *p != me);
         t.owner = Some(me);
     }
     t.depth += 1;
@@ -743,7 +746,8 @@ mod tests {
         let agent = spawn("agent");
         rx.recv().unwrap();
         let other = spawn("person");
-        while lock(&TURNS).people == 0 {
+        // Other tests' people may be waiting as well.
+        while !lock(&TURNS).people.contains(&other.thread().id()) {
             std::thread::yield_now();
         }
         drop(nested);
