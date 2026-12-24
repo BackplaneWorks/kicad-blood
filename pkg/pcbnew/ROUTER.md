@@ -301,15 +301,22 @@ the six F.Cu labels from the CLI Gerber, samples the midpoint of every
 stroke and two nearby points, and checks each label UUID through
 route.board_hits. The back-layer control uses the same midpoints.
 
-At 0cf90a8 with CLI bp.17.4 the comparison **fails**. All 1,258 expected
-hits and 561 opposite-layer controls matched. Of 425 expected front-layer
-misses, 245 were false positives. This is a geometry comparison, not a
-DRC report. The 20220621 fixture uses bold text with an explicit 40 µm
-pen. The CLI plot uses 40 µm while board.read_text applies the bold
-multiplier and clamps to 50 µm. The fork parser calls
-EDA_TEXT::MigrateLegacyBoldStrokeWidth before 20260826, dividing the
-stored pen width by 1.6 with rounding and a 2 nm minimum before computing
-the effective pen and alignment. Verify that migration against this test.
+The 20220621 fixture stores the effective 40 µm bold pen width. Before
+the loader fix, the router applied bold again and clamped the result to
+50 µm. That produced 245 false positives among 425 front-layer misses.
+
+For board versions before 20260826, the reader now divides an explicit
+bold stroke width by 1.6, rounds to the nearest nanometre and keeps a
+minimum of 2 nm to avoid automatic sizing. Outline faces keep their
+stored widths. In this fixture the recovered base is 25 µm. KiCad uses
+that base to align DRC shapes and the effective 40 µm pen to align the
+Gerber strokes. The routing index uses the plotted placement for plain
+copper stroke text and fields. Text boxes, knockout text and cached
+outline glyphs retain their existing geometry.
+
+The rebuilt C ABI matched all 2,244 probes against KiCad 10.99.0-bp.17.4
+on this fixture, covering 1,258 front-layer hits, 425 front-layer misses
+and 561 back-layer controls.
 
 ## Retaining a preview across a translation
 
