@@ -170,6 +170,15 @@ def compare(cli, pro, kind, base, change):
             x, y = a[1][n].split(b"\n"), b[1][n].split(b"\n")
             at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             why.append(f"{n}:{at + 1} {x[at][:60] if at < len(x) else 'end'} != {y[at][:60] if at < len(y) else 'end'}")
+    # HyperLynx can split straight perimeter lines and rotate polygon rings.
+    # Keep these visible as text differences, and fail on different geometry.
+    if kind == "pcb_export_hyperlynx" and a[0] == b[0] == 0 and len(a[1]) == 1 and a[1].keys() == b[1].keys():
+        from hyperlynx_diff import compare_hyp
+        name = next(iter(a[1]))
+        left, right = a[1][name].decode(), b[1][name].decode()
+        if (left.startswith("{VERSION=") and right.startswith("{VERSION=")
+                and left.splitlines()[:3] == right.splitlines()[:3] and not compare_hyp(left, right)):
+            return "KNOWN", "HyperLynx comparison passed, text differs: " + why[0]
     lost = kind == "pcb_export_idf" and not a[1]
     if a[0] == b[0] and (a[1].keys() == b[1].keys() or lost) and any(k == kind and (w is None or w in change) for k, w, _ in KNOWN): return "KNOWN", "; ".join(why[:1])
     return "DIFF", "; ".join(why[:3]) + (f" (+{len(why) - 3})" if len(why) > 3 else "")
