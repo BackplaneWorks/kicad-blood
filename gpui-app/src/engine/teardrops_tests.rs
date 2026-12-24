@@ -120,10 +120,118 @@ fn teardrops_of_boards() {
         }
         // The same again changes nothing, and undoing brings the file back.
         let again = doc.start_fill().unwrap().run().unwrap();
-        assert!(doc.finish_fill(None, again).unwrap().is_empty(), "{}: another fill changed it", path.display());
+        let revision = doc.revision();
+        doc.finish_fill(None, again).unwrap();
+        assert_eq!(doc.revision(), revision, "{}: another fill changed it", path.display());
         while doc.text().unwrap() != before {
             doc.undo().unwrap();
         }
         eprintln!("{}: {} places, {count:?} teardrops", path.file_name().unwrap().to_string_lossy(), all.len());
+    }
+}
+
+/// Boards with teardrops, `:` between them in `KICAD_TEST_BOARDS`: tracks, vias and parts moved and deleted one at a
+/// time, each saved into `KICAD_TEST_OUT` with a list of what was done, for `dropedits.py` to have KiCad do the same.
+#[test]
+#[ignore = "the Blood engine with StageTeardrops, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
+fn teardrops_follow_edits() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let ids: std::collections::BTreeSet<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+        let (mut list, mut slowest) = (vec![], std::time::Duration::ZERO);
+        for (name, class) in [("track", "track"), ("via", "via"), ("part", "footprint")] {
+            let all: Vec<u64> = ids.iter().copied().filter(|&id| doc.kind(id).unwrap().0 == class).collect();
+            for &id in all.iter().step_by(all.len() / 4 + 1) {
+                let uuid = doc.uuid(id).unwrap();
+                for (verb, edit) in [("move", Edit::Move { ids: vec![id], delta: [0.3, 0.2] }), ("delete", Edit::Delete { ids: vec![id] })] {
+                    let steps = doc.revision();
+                    let start = std::time::Instant::now();
+                    doc.apply(&edit).unwrap();
+                    slowest = slowest.max(start.elapsed());
+                    assert_eq!(doc.revision(), steps + 1, "{stem}: {verb} {name} {uuid} took more than one step");
+                    let file = format!("{stem}-{}.kicad_pcb", list.len());
+                    let after = doc.text().unwrap();
+                    fs::write(out.join(&file), &after).unwrap();
+                    list.push(serde_json::json!({ "file": file, "verb": verb, "kind": name, "uuid": uuid }));
+                    doc.undo().unwrap();
+                    assert!(doc.text().unwrap() == before, "{stem}: undoing {verb} {name} {uuid} left something");
+                    doc.redo().unwrap();
+                    assert!(doc.text().unwrap() == after, "{stem}: redoing {verb} {name} {uuid} differs");
+                    doc.undo().unwrap();
+                }
+            }
+        }
+        fs::write(out.join(format!("{stem}.edits")), serde_json::to_vec(&list).unwrap()).unwrap();
+        eprintln!("{stem}: {} edits, the slowest took {slowest:?}", list.len());
+    }
+}
+
+/// The outlines of a board's teardrops by layer and net.
+fn outlines(doc: &mut Document) -> Vec<String> {
+    let board = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let of = |z: &Sexpr| ["layer", "net", "polygon"].map(|k| z.get(k).map(Sexpr::compact).unwrap_or_default()).join(" ");
+    let mut all: Vec<String> = board.all("zone").filter(|z| is_drop(z)).map(of).collect();
+    all.sort();
+    all
+}
+
+/// Vias and tracks dragged on boards with teardrops, past others and pushing them: the teardrops afterwards are those
+/// that a refill makes, save where KiCad waits for new pours too, and one undo takes both back. With `KICAD_TEST_OUT`
+/// each board is saved for `dropdrags.py` to have KiCad change the same tracks.
+#[test]
+#[ignore = "the Blood engine with StageTeardrops, and KICAD_TEST_BOARDS"]
+fn teardrops_follow_drags() {
+    use crate::editors::tools::Way;
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let mut doc = Document::open(&path).unwrap();
+        let out = std::env::var_os("KICAD_TEST_OUT").map(PathBuf::from);
+        if out.is_none() {
+            // KiCad's outlines start at another corner, so all are made here first.
+            let fill = doc.start_fill().unwrap().run().unwrap();
+            doc.finish_fill(None, fill).unwrap();
+        }
+        let (before, first) = (doc.text().unwrap(), outlines(&mut doc));
+        assert!(!first.is_empty());
+        let items: Vec<(u64, XY)> = doc.scene().unwrap().items().iter().map(|i| (i.id, [(i.bounds()[0] + i.bounds()[2]) / 2., (i.bounds()[1] + i.bounds()[3]) / 2.])).collect();
+        let mut seen = HashSet::new();
+        let (mut made, mut changed, mut odd) = ([0; 2], 0, vec![]);
+        for kind in ["via", "track"] {
+            let all: Vec<_> = items.iter().filter(|i| doc.kind(i.0).unwrap().0 == kind && seen.insert(i.0)).copied().collect();
+            for (n, &(id, at)) in all.iter().step_by(all.len() / 6 + 1).enumerate() {
+                let way = [Way::Walk, Way::Shove][n % 2];
+                let edit = Edit::DragTrack { ids: vec![id], from: at, to: [at[0] + 0.4, at[1] + 0.3], way, free: false };
+                if doc.hold_track(&[id], at, false).is_ok_and(|h| h.is_some()) && doc.apply(&edit).is_ok() {
+                    made[usize::from(kind == "track")] += 1;
+                    let ours = outlines(&mut doc);
+                    changed += usize::from(ours != first);
+                    if let Some(out) = &out {
+                        let name = path.file_stem().unwrap().to_string_lossy();
+                        fs::write(out.join(format!("{name}.before.kicad_pcb")), &before).unwrap();
+                        fs::write(out.join(format!("{name}.{kind}{n}.kicad_pcb")), doc.text().unwrap()).unwrap();
+                        doc.undo().unwrap();
+                        assert!(doc.text().unwrap() == before, "one undo leaves something");
+                        continue;
+                    }
+                    let (fill, revision) = (doc.start_fill().unwrap().run().unwrap(), doc.revision());
+                    doc.finish_fill(None, fill).unwrap();
+                    // What it answers does not name the teardrops.
+                    if doc.revision() != revision {
+                        let whole = outlines(&mut doc);
+                        let less = whole.iter().filter(|o| !ours.contains(o)).count();
+                        let more = ours.iter().filter(|o| !whole.contains(o)).count();
+                        if less + more > 0 {
+                            odd.push(format!("{kind} {at:?} {way:?}: {more} too many, {less} missing"));
+                        }
+                        doc.undo().unwrap();
+                    }
+                    doc.undo().unwrap();
+                    assert!(doc.text().unwrap() == before, "one undo leaves something");
+                }
+            }
+        }
+        eprintln!("{}: {made:?} vias and tracks dragged, {changed} change teardrops, {} differ from a refill {odd:#?}", path.file_stem().unwrap().to_string_lossy(), odd.len());
     }
 }

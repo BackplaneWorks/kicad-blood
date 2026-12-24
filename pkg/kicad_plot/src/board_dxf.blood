@@ -107,7 +107,7 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Uns
         let t = b.drawings[x]
         if !t.on.has(layer) || b.is_dot(t.node) { continue }
         let c = b.fresh()
-        if b.d.name(t.node) == "gr_text" { b.draw_text(mut c, t.node, b.d.said(t.node, 0), NO_PLACE, layer)? } else { b.shape(mut c, t.node, t.on, NO_PLACE, layer)? }
+        if b.d.name(t.node) == "gr_text" { b.draw_text(mut c, t.node, b.d.said(t.node, 0), NO_PLACE, layer)? } else if !b.hatching(mut out, t, NO_PLACE)? { b.shape(mut c, t.node, t.on, NO_PLACE, layer)? }
         b.plain(c, mut out)?
     }
     for k in 0..b.parts.len() {
@@ -120,6 +120,7 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Uns
             let t = b.parts[k].shapes[x]
             if !t.on.has(layer) || b.parts[k].own.has(layer) || b.parts[k].dnp && b.o.hide_dnp && is_fab(layer) || b.is_dot(t.node) { continue }
             b.drew[k] = true
+            if b.hatching(mut out, t, k)? { continue }
             let c = b.fresh()
             b.shape(mut c, t.node, t.on, k, layer)?
             b.plain(c, mut out)?
@@ -140,6 +141,62 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Uns
         if t.on.has(layer) { b.zone(mut c, t.node, layer)? }
     }
     b.plain(c, mut out)?
+}
+
+// Whether anything of another part or of the board comes so near `area` that it cuts its hatch.
+fn BoardPlot.is_crowded(mut b: BoardPlot, t: Thing, part: u64, area: PolySet, margin: i64) -> bool fails { Unsupported } {
+    let layer: u64 = 0
+    while layer < 128 && !t.on.has(layer) { layer += 1 }
+    let .Some(room) = reach(area) else { return false }
+    room = room.grown(margin)
+    let near_by = PolySet.new()
+    for x in 0..b.drawings.len() {
+        let o = b.drawings[x]
+        if o.node != t.node && o.on.has(layer) { b.item_areas(o, NO_PLACE, layer, mut near_by)? }
+    }
+    for k in 0..b.parts.len() {
+        if k == part { continue }
+        b.part_words(k, layer, mut near_by)?
+        for x in 0..b.parts[k].shapes.len() {
+            let o = b.parts[k].shapes[x]
+            if o.on.has(layer) { b.item_areas(o, k, layer, mut near_by)? }
+        }
+    }
+    for poly in near_by.polys {
+        if reach(PolySet { polys: [poly.clone()] }) is .Some(q) && q.meets(room) { return true }
+    }
+    false
+}
+
+// The hatch a drawing asks for.
+fn BoardPlot.hatch_kind(b: BoardPlot, i: u64) -> Option<Hatch> {
+    let fill = b.d.kid(i, "fill")
+    if fill == NO_PLACE { return .None }
+    hatch_of(if b.d.kid(fill, "type") != NO_PLACE { b.d.string(fill, "type") } else { b.d.word(fill, 0) })
+}
+
+// The hatch within a drawing.
+fn BoardPlot.hatches(mut b: BoardPlot, t: Thing, part: u64, kind: Hatch) -> PolySet fails { Unsupported } {
+    let s = b.read_drawn(t.node, t.on, part, false, true)?
+    if s.width <= 0 { return PolySet.new() }
+    let area = PolySet.new()
+    if s.form == "circle" { area.circle(s.a, near(distance(s.a, s.b)), b.error, 0) } else if s.form == "rect" && s.radius == 0 {
+        area.add([s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }])
+    } else if s.form == "poly" { area.add(s.pts) } else { fail Unsupported { what: "hatched ${s.form}" } }
+    if b.is_crowded(t, part, area, 5 * s.width)? { fail Unsupported { what: "hatched shape under another" } }
+    hatched(area, kind, s.width, PolySet.new())
+}
+
+// Draws a hatched shape, its border first. False for any other.
+fn BoardPlot.hatching(mut b: BoardPlot, mut c: Canvas, t: Thing, part: u64) -> bool fails { Unsupported } {
+    let .Some(kind) = b.hatch_kind(t.node) else { return false }
+    let fill = b.hatches(t, part, kind)?
+    let s = b.read_drawn(t.node, t.on, part, false, true)?
+    if s.form == "circle" { c.circle(s.a, 2 * near(distance(s.a, s.b)), false, 0) } else if s.form == "rect" {
+        c.chain([s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }], false, 0)
+    } else { c.chain(s.pts.clone(), false, 0) }
+    c.outlines(fill)
+    true
 }
 
 // Whether a drawing is a line that goes nowhere, which leaves no mark in a DXF file.
@@ -263,6 +320,8 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
         return
     }
     let s = b.read_drawn(t.node, t.on, part, false, true)?
+    // A hatch in a part is joined in as it is, one on the board counts as solid.
+    if part != NO_PLACE && b.hatch_kind(t.node) is .Some(_) && s.width > 0 { s.solid = false }
     let more: i64 = 0
     if !is_copper(layer) && (t.on.has(F_CU) || t.on.has(B_CU)) {
         if b.margin_rules { fail Unsupported { what: "solder mask rule" } }
@@ -310,6 +369,7 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
             if !t.on.has(layer) || b.parts[k].own.has(layer) { continue }
             b.drew[k] = true
             b.item_areas(t, k, layer, mut out)?
+            if b.hatch_kind(t.node) is .Some(kind) { out.append(b.hatches(t, k, kind)?) }
         }
         for x in 0..b.parts[k].pads.len() {
             if !b.parts[k].pads[x].on.has(layer) { continue }

@@ -301,6 +301,10 @@ impl Doc {
                 return Err(e);
             }
         }
+        if let Err(e) = self.stage_drops(tx) {
+            status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         status("commit insertion", unsafe {
             api().kb_tx_commit(self.h, tx, &mut self.rev)
         })?;

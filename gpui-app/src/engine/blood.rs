@@ -1946,6 +1946,10 @@ impl Session for Doc {
                 return Err(e);
             }
         }
+        if let Err(e) = self.stage_drops(tx) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         status("commit", unsafe {
             a.kb_tx_commit(self.h, tx, &mut self.rev)
         })?;
@@ -1962,6 +1966,9 @@ impl Session for Doc {
     }
     fn layers(&mut self) -> R<Vec<LayerInfo>> {
         Ok(self.layers.clone())
+    }
+    fn tried(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
+        self.try_properties(id, changes)
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
         let t = self.get(id)?;
