@@ -385,8 +385,15 @@ for byte against full preparation in every run.
 | `B.Width == 0.2mm` | 9 | 52.75 | 7.62 |
 | `B.Diameter == 0.6mm` | 5 | 44.89 | 6.07 |
 
-Both comparisons exclude file I/O and document opening. Shove requests
-still use full preparation when project settings or rules are supplied.
+Both comparisons exclude file I/O and document opening. Shove previews
+and coedit plans use the same local index under the same eligibility
+rules. With QPP project settings, tracing the existing F.Cu RUN segment
+from (119, 70.4) to (119, 72.4) in shove mode took 6.24 ms median versus
+69.20 ms with full preparation (five alternating runs on CPU 14). This
+measures a clear path with no displacement. Offsets of ±0.1 through
+±0.5 mm in 0.1 mm steps were rejected by both versions. The two-lane
+unit fixture checks actual displacement and byte-identical committed
+board text against full preparation.
 
 A release probe built with `blood build router_probe.obstacles.main` checked
 each existing straight track as anonymous copper against its own layer.
