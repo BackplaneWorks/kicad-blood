@@ -235,6 +235,10 @@ fn command_icon(id: &str) -> Icon {
         "tools.update_pcb" => Icon::UpdatePcb,
         "inspect.erc" => Icon::Erc,
         "inspect.drc" => Icon::Drc,
+        "review.clear_focus" => Icon::Close,
+        "review.zoom_focus" => Icon::ZoomSelection,
+        "review.cycle_dim" => Icon::Contrast,
+        "review.toggle_callouts" => Icon::Info,
         _ => Icon::Command,
     }
 }
