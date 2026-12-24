@@ -108,7 +108,7 @@ fn two_sided(name: &str) -> bool {
     name.starts_with("F.") || name.starts_with("B.")
 }
 /// Where a layer comes in KiCad's own order, for the pair a via spans.
-fn depth(name: &str) -> usize {
+pub(super) fn depth(name: &str) -> usize {
     match name {
         "F.Cu" => 0,
         "B.Cu" => usize::MAX,

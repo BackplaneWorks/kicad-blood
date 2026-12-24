@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "bulk.rs"]
+pub(crate) mod bulk;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "clipboard.rs"]
@@ -1218,6 +1220,12 @@ impl Session for Doc {
     fn revision(&self) -> u64 {
         self.rev
     }
+    fn lines(&mut self) -> R<Vec<bulk::Line>> {
+        Doc::lines(self)
+    }
+    fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, bulk::NetSizes>> {
+        Doc::net_sizes(self, path, nets)
+    }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
     }
@@ -1358,6 +1366,9 @@ impl Session for Doc {
                 | Edit::Label { .. }
         ) {
             return self.insert(actor, edit);
+        }
+        if let Edit::SwapLayers { to } = edit {
+            return self.swap_layers(actor, to);
         }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
