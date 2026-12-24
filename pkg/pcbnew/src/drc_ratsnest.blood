@@ -345,8 +345,12 @@ priv fn ratsnest(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     } else {
         let nets = run.air.keys()
         nets.sort()
-        for net in nets { net_edges(mut log, s, b, net) }
+        air_range(mut log, s, b, nets)
     }
+}
+
+priv fn air_range(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, nets: [u64]) {
+    for net in nets { net_edges(mut log, s, b, net) }
 }
 
 priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net: u64) {
@@ -453,6 +457,18 @@ priv fn island_center(b: pcbnew.board.Board, slot: Slot) -> pcbnew.geom.P {
     pcbnew.geom.pt((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
 }
 
+// The first vertices of two pours can be a board width apart even
+// when their rims nearly touch. Grow the edge search until it encloses
+// a solution, keeping the caller's upper bound and edge tie order.
+priv fn island_gap(g: pcbnew.geom.Geo, a: pcbnew.geom.Span, b: pcbnew.geom.Span, bound: i64) -> pcbnew.geom.Hit {
+    let radius = std.num.min(250000i64, bound)
+    loop {
+        let h = pcbnew.geom.gap(g, a, b, radius)
+        if radius >= bound || h.d <= radius.to_f64() { return h }
+        radius = std.num.min(bound, radius * 4)
+    }
+}
+
 // Match RN_NET::OptimizeRNEdges: rank pairs by island centers, then
 // measure the actual boundary gap for the three closest pairs.
 priv fn zone_pair(s: State, b: pcbnew.board.Board, mut a: AirNode, mut z: AirNode) {
@@ -480,7 +496,7 @@ priv fn zone_pair(s: State, b: pcbnew.board.Board, mut a: AirNode, mut z: AirNod
         let start = b.geo.pts[b.geo.prims[f.span.first].first]
         let end = b.geo.pts[b.geo.prims[g.span.first].first]
         let bound = std.f64.min(best, pcbnew.geom.norm(start, end)).to_i64() + 1
-        let h = pcbnew.geom.gap(b.geo, f.span, g.span, bound)
+        let h = island_gap(b.geo, f.span, g.span, bound)
         if h.d < best {
             best = h.d
             a.item = f.item
@@ -610,6 +626,40 @@ priv fn neighbour_changed(b: pcbnew.board.Board, moved: u64, j: u64, old: pcbnew
     (it.kind is .Track | .Arc) && anchor_changed(b, moved, it.end, delta)
 }
 
+// A diagonal track occupies only a narrow strip of its bounding box.
+// Test the projection of candidate boxes onto the normal at the old
+// position. Retain a nanometre of slack at a tangent. Wider change
+// regions do not identify the old position and must stay conservative.
+priv struct TrackStrip {
+    x: f64
+    y: f64
+    origin: pcbnew.geom.P
+    extent: f64
+}
+
+priv fn prior_strip(b: pcbnew.board.Board, c: Change) -> Option<TrackStrip> {
+    if !c.translation_only || c.items.len() != 1 || c.removed_area || c.contacts_unchanged { return .None }
+    let it = b.items[c.items[0]]
+    if it.kind != .Track || it.width <= 0 { return .None }
+    let x = (it.at.y - it.end.y).to_f64()
+    let y = (it.end.x - it.at.x).to_f64()
+    if x == 0.0 || y == 0.0 { return .None }
+    let dx = c.area.x0 - it.bb.x0
+    let dy = c.area.y0 - it.bb.y0
+    if dx != c.area.x1 - it.bb.x1 || dy != c.area.y1 - it.bb.y1 { return .None }
+    .Some(TrackStrip { x, y, origin: pcbnew.geom.pt(it.at.x + dx, it.at.y + dy),
+        extent: (it.width.to_f64() * 0.5 + 1.0) * (x*x + y*y).sqrt() })
+}
+
+priv fn in_strip(t: TrackStrip, box: pcbnew.geom.Box2) -> bool {
+    let x0 = t.x * (box.x0 - t.origin.x).to_f64()
+    let x1 = t.x * (box.x1 - t.origin.x).to_f64()
+    let y0 = t.y * (box.y0 - t.origin.y).to_f64()
+    let y1 = t.y * (box.y1 - t.origin.y).to_f64()
+    std.f64.min(x0, x1) + std.f64.min(y0, y1) <= t.extent &&
+        std.f64.max(x0, x1) + std.f64.max(y0, y1) >= -t.extent
+}
+
 // A removed contact can invalidate the surviving side even after its
 // last link to the edited net disappears. For a single translated route,
 // the contact graph already gives the exact new neighbors. Inspect the
@@ -637,8 +687,10 @@ priv fn refresh_air_nets(mut run: Run, s: State, b: pcbnew.board.Board, c: Chang
             if c.contacts_unchanged { return }
         }
     }
+    let prior = prior_strip(b, c)
     for j in pcbnew.boxes.query(s.whole, box) {
         if !conductive(b,j) || reach(b,j) & mask == 0 { continue }
+        if prior is .Some(t) && !in_strip(t, b.items[j].bb) { continue }
         let net = air_net(s,b,j)
         if net != 0 { run.air.insert(net,true) }
     }

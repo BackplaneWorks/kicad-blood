@@ -6,7 +6,7 @@ use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::project::{self, ProjectManager};
 use super::schematic_dialogs::{
-    self, AnnotateAction, AnnotateDialogState, BomEditorAction, BomEditorState, SpiceSimAction,
+    self, AnnotateAction, AnnotateDialogState, SpiceSimAction,
     SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
 };
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
@@ -43,6 +43,10 @@ mod clipboard;
 mod routing;
 #[path = "pane/bulk.rs"]
 mod bulk;
+#[path = "pane/symbol_fields.rs"]
+mod symbol_fields;
+#[path = "pane/zones.rs"]
+mod zones;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -101,6 +105,8 @@ struct Sheet {
     /// long as they hold.
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
+    /// The revision and the item that the tools' figure was read from.
+    figured: Option<(u64, u64)>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
@@ -205,6 +211,9 @@ impl Picker for Pick<'_> {
         let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill]);
         self.ok(fits)
     }
+    fn reach(&self) -> f64 {
+        self.tolerance
+    }
     fn refuse(&mut self, why: &str) {
         self.error = Some(why.into());
     }
@@ -272,7 +281,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -565,7 +574,22 @@ impl Sheet {
         }
         Ok(())
     }
+    /// The points of the one selected item, unless it is locked.
+    fn show_figure(&mut self) -> Result<(), String> {
+        let one = self.tools.selection.first().copied().filter(|_| self.tools.selection.len() == 1);
+        let now = one.map(|id| (self.doc.revision(), id));
+        if self.figured != now {
+            self.figured = now;
+            let figure = match one {
+                Some(id) if !self.doc.kind(id)?.1 => self.doc.figure(id)?.map(|f| (id, f)),
+                _ => None,
+            };
+            self.tools.set_figure(figure);
+        }
+        Ok(())
+    }
     fn show_tools(&mut self) -> Result<(), String> {
+        self.show_figure()?;
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
@@ -742,7 +766,7 @@ pub struct KicadBloodPane {
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
-    bom_editor: BomEditorState,
+    fields: Option<symbol_fields::Table>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
@@ -837,6 +861,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::SetProperties { .. } => "set_properties",
         Edit::SwapLayers { .. } => "swap_layers",
         Edit::Arrange { .. } => "arrange",
+        Edit::Redraw { .. } => "redraw",
+        Edit::Unfill { .. } => "unfill",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -944,7 +970,7 @@ impl KicadBloodPane {
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
-            bom_editor: BomEditorState::default(),
+            fields: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
             bulk: None,
@@ -1551,7 +1577,24 @@ impl KicadBloodPane {
     }
     fn commit(&mut self, edits: Vec<Edit>) {
         let result = self.apply(&edits).map(|_| ());
+        let done = result.is_ok();
         self.say(result);
+        // Its copper is as before until it is filled again.
+        if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
+            if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
+                self.message = Some("Zone changed. B fills it again".into());
+            }
+        }
+    }
+    fn change_corner(&mut self, add: bool) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let (tools, pick) = sheet.picking(filter);
+        if tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let edits = if add { tools.add_corner() } else { tools.remove_corner(pick.tolerance) }?;
+        self.commit(edits);
+        Ok(())
     }
     fn align_selection(&mut self, op: AlignOp) {
         let mode = self.mode();
@@ -2252,12 +2295,8 @@ impl KicadBloodPane {
             }
             return;
         }
-        if self.bom_editor.is_open {
-            if k.key == "escape" {
-                self.bom_editor.is_open = false;
-                self.refocus = true;
-            }
-            return;
+        if self.fields.is_some() {
+            return self.fields_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if self.update_pcb_dialog.is_open {
             if k.key == "escape" {
@@ -2471,6 +2510,8 @@ impl KicadBloodPane {
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
+            UnfillAll => self.unfill(true)?,
+            AddCorner | RemoveCorner => self.change_corner(command == AddCorner)?,
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
             PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
             CreateArray => self.open_bulk(bulk::Kind::Array)?,
@@ -2669,11 +2710,6 @@ impl KicadBloodPane {
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
                 match id.as_str() {
-                    "tools.bom" | "sch.bom" => {
-                        self.open_bom_editor();
-                        cx.notify();
-                        return;
-                    }
                     "tools.spice" | "sch.spice" | "sim.run" => {
                         self.spice_sim.is_open = true;
                         cx.notify();
@@ -2693,9 +2729,22 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::PageSettings) => return self.open_page(cx),
+                    Some(Entry::Fields) => {
+                        let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Bulk(kind)) => {
                         let opened = self.open_bulk(kind);
                         self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(entry @ (Entry::Zone(_) | Entry::Unfill)) => {
+                        let done = if let Entry::Zone(to) = entry { self.order_zone(to) } else { self.unfill(false) };
+                        self.say(done);
+                        self.sync();
                         cx.notify();
                         return;
                     }
@@ -3505,7 +3554,10 @@ fn tool_command(tool: ToolKind) -> Command {
 
 enum Entry {
     PageSettings,
+    Fields,
     Bulk(bulk::Kind),
+    Zone(zones::Order),
+    Unfill,
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
@@ -3521,6 +3573,7 @@ fn palette(id: &str) -> Option<Entry> {
     Some(Run(match id {
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
+        "tools.bom" => return Some(Fields),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -3538,11 +3591,20 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "zone.raise" => return Some(Entry::Zone(zones::Order::Raise)),
+        "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
+        "zone.top" => return Some(Entry::Zone(zones::Order::Top)),
+        "zone.bottom" => return Some(Entry::Zone(zones::Order::Bottom)),
+        "zone.unfill" => return Some(Entry::Unfill),
+        "zone.unfill_all" => Command::UnfillAll,
+        "edit.add_corner" => Command::AddCorner,
+        "edit.remove_corner" => Command::RemoveCorner,
         "edit.move_exactly" => Command::MoveExactly,
         "edit.position_relative" => Command::PositionRelative,
         "edit.array" => Command::CreateArray,
         "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
+        "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
@@ -3666,7 +3728,7 @@ impl Render for KicadBloodPane {
             || self.ui.export_dialog.is_open
             || self.symbol_browser.is_open
             || self.annotate_dialog.is_open
-            || self.bom_editor.is_open
+            || self.fields.is_some()
             || self.update_pcb_dialog.is_open
             || self.spice_sim.is_open
             || self.page_settings.is_some()
@@ -3900,10 +3962,6 @@ impl Render for KicadBloodPane {
         let cb_ann: schematic_dialogs::AnnotateCallback = Rc::new(move |action, window, cx| {
             let _ = weak_ann.update(cx, |this, cx| this.handle_annotate_action(action, window, cx));
         });
-        let weak_bom = cx.weak_entity();
-        let cb_bom: schematic_dialogs::BomEditorCallback = Rc::new(move |action, window, cx| {
-            let _ = weak_bom.update(cx, |this, cx| this.handle_bom_action(action, window, cx));
-        });
         let weak_upd = cx.weak_entity();
         let cb_upd: schematic_dialogs::UpdatePcbCallback = Rc::new(move |action, window, cx| {
             let _ = weak_upd.update(cx, |this, cx| this.handle_update_pcb_action(action, window, cx));
@@ -3970,9 +4028,7 @@ impl Render for KicadBloodPane {
             .when(self.annotate_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
-            .when(self.bom_editor.is_open, |d| {
-                d.child(schematic_dialogs::render_bom_editor(&self.bom_editor, theme, &cb_bom))
-            })
+            .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
@@ -4237,50 +4293,6 @@ impl KicadBloodPane {
                     Err(why) => {
                         self.refresh_annotate_preview();
                         self.annotate_dialog.status_message = Some(why);
-                    }
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn open_bom_editor(&mut self) {
-        self.bom_editor.is_open = true;
-        if let Some(root) = self.schematic_root_path() {
-            if let Err(e) = self.bom_editor.load_from_schematic(&root) {
-                self.bom_editor.last_export = Some(e);
-            }
-        }
-    }
-
-    fn handle_bom_action(
-        &mut self,
-        action: BomEditorAction,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            BomEditorAction::Close => {
-                self.bom_editor.is_open = false;
-                self.refocus = true;
-            }
-            BomEditorAction::SelectRow(idx) => self.bom_editor.selected_idx = Some(idx),
-            BomEditorAction::ToggleDnp(idx) => {
-                self.bom_editor.toggle_dnp(idx);
-            }
-            BomEditorAction::ExportCsv => {
-                let csv = self.bom_editor.to_csv();
-                let out_path = self
-                    .schematic_root_path()
-                    .map(|p| p.with_extension("bom.csv"))
-                    .unwrap_or_else(|| PathBuf::from("bom.csv"));
-                match std::fs::write(&out_path, csv) {
-                    Ok(()) => {
-                        self.bom_editor.last_export =
-                            Some(format!("Exported {}", out_path.display()));
-                    }
-                    Err(e) => {
-                        self.bom_editor.last_export = Some(format!("Export failed: {e}"));
                     }
                 }
             }

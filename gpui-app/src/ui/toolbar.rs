@@ -544,6 +544,16 @@ pub(crate) fn top_bar(
                         false,
                         true,
                     ))
+                    .child(action_btn(
+                        "tb-fields",
+                        Icon::Table,
+                        None,
+                        "Symbol Fields Table",
+                        None,
+                        UiAction::ExecuteCommand("tools.bom".into()),
+                        false,
+                        true,
+                    ))
                 })
                 .when(state.mode == EditorMode::Pcb, |el| {
                     el.child(action_btn(

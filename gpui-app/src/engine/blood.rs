@@ -35,6 +35,8 @@ pub(crate) mod change_symbol;
 pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
+#[path = "figures.rs"]
+pub(crate) mod figures;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "groups.rs"]
@@ -42,7 +44,7 @@ mod groups;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
-mod instances;
+pub(crate) mod instances;
 #[path = "sheet_nets.rs"]
 pub(crate) mod sheet_nets;
 pub use nets::NetRow;
@@ -861,6 +863,8 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Drag { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
+        Edit::Redraw { .. } => "Change shape",
+        Edit::Unfill { .. } => "Unfill zones",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -1276,6 +1280,12 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
+        Doc::zones(self)
+    }
+    fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
+        Doc::figure(self, id)
     }
     fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::facing(self, ids)

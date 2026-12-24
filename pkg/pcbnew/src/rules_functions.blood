@@ -1,0 +1,310 @@
+namespace pcbnew.rules
+
+// Rule functions that need more than the item they ask about. function_oracle.py compares every function with KiCad.
+
+/// Names of the functions KiCad has, with how many arguments each takes.
+priv fn arity(f: str) -> Option<u64> {
+    match f {
+        "isplated" | "ismicrovia" | "isblindvia" | "isburiedvia" | "isblindburiedvia" | "isstackedvia" | "iscoupleddiffpair" | "hasnetchain" => .Some(0)
+        "fromto" => .Some(2)
+        "existsonlayer" | "insidecourtyard" | "intersectscourtyard" | "insidefrontcourtyard" | "intersectsfrontcourtyard" => .Some(1)
+        "insidebackcourtyard" | "intersectsbackcourtyard" | "insidearea" | "intersectsarea" | "intersectskeepout" | "enclosedbyarea" => .Some(1)
+        "memberof" | "memberofgroup" | "memberoffootprint" | "memberofsheet" | "memberofsheetorchildren" | "indiffpair" => .Some(1)
+        "getfield" | "hasnetclass" | "hasexactnetclass" | "hascomponentclass" | "innetchain" | "innetchainclass" => .Some(1)
+        "customproperty" | "hascustomproperty" => .Some(1)
+        _ => .None
+    }
+}
+
+/// Why KiCad refuses a call, or nothing. It looks for empty arguments only where all are literals.
+priv fn refused(r: Rules, f: str, args: [u64]) -> str {
+    let want = arity(f) ?? 0
+    for a in args { if r.nodes[a].op != .Str && r.nodes[a].op != .Num { return "" } }
+    if args.len() < want { return "missing argument to $f()" }
+    // These two look at the item first, and there is none yet.
+    if f == "fromto" || f == "existsonlayer" { return "" }
+    if f == "customproperty" || f == "hascustomproperty" || want == 0 { return "" }
+    // Of too many arguments it reads the last ones.
+    for a in args[args.len() - want..args.len()] {
+        if r.nodes[a].op == .Str && r.nodes[a].text.is_empty() { return "missing argument to $f()" }
+    }
+    ""
+}
+
+/// Does the evaluation reach a call with too many arguments? KiCad then takes the whole expression for false.
+priv fn muddled(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> bool {
+    if i == NONE { return false }
+    let n = r.nodes[i]
+    if n.op == .Call {
+        for a in n.args { if muddled(r, b, a, c) { return true } }
+        let f: view str = if n.text.starts_with("lost ") { n.text[5..n.text.len()] } else { n.text[0..n.text.len()] }
+        return n.args.len() > (arity(f) ?? 1)
+    }
+    if muddled(r, b, n.a, c) { return true }
+    if n.op is .And | .Or { if truth(r, b, n.a, c) == (n.op == .Or) { return false } }
+    muddled(r, b, n.b, c)
+}
+
+/// Reads the custom properties of all items, once a rule asks for one.
+priv fn fill_custom(mut r: Rules, b: pcbnew.board.Board) {
+    if r.custom_read { return }
+    let wanted = false
+    for n in r.nodes { if n.op == .Call && n.text.ends_with("customproperty") { wanted = true } }
+    if !wanted { return }
+    r.custom_read = true
+    if b.source.is_empty() {
+        r.notes.push("custom properties need the text of the board")
+        return
+    }
+    let p = open_page(b.source)
+    for i in 0..b.items.len() {
+        let at = b.items[i].node
+        if at == NONE { continue }
+        let j = at + 2
+        while j < p.n[at].after {
+            if p.n[j].list && j + 1 < p.n[j].after && p.s[p.n[j + 1].start..p.n[j + 1].end] == "custom_property" {
+                r.custom.insert("$i ${arg(p, j, 0).lower()}", arg(p, j, 1))
+            }
+            j = p.n[j].after
+        }
+    }
+}
+
+/// The custom property `key` of an item, else of the footprint around it.
+priv fn custom_of(r: Rules, b: pcbnew.board.Board, i: u64, key: str) -> Option<str> {
+    let k = key.lower()
+    if r.custom.get_view("$i $k") is .Some(v) { return .Some(v.to_owned()) }
+    let it = b.items[i]
+    if it.fp == NONE || it.kind == .Footprint { return .None }
+    if r.custom.get_view("${b.fps[it.fp].item} $k") is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+/// The net chain of an item, empty without one.
+priv fn chain_of(b: pcbnew.board.Board, i: u64) -> str {
+    if connected(b, i) { b.nets[b.items[i].net].chain.clone() } else { "" }
+}
+
+/// Copper layers a via starts and ends on, counted from the top.
+priv fn ends_of(b: pcbnew.board.Board, i: u64) -> (u64, u64) {
+    let first = NONE
+    let last: u64 = 0
+    for k in 0..b.copper {
+        if !pcbnew.board.has(b.items[i].layers, pcbnew.board.stack_layer(b, k)) { continue }
+        if first == NONE { first = k }
+        last = k
+    }
+    if first == NONE { (0, 0) } else { (first, last) }
+}
+
+/// Microvias that stand on one another, each column from the top down. The holes of two neighbours meet.
+/// A column of one ends on a via that another column already has.
+pub fn columns(b: pcbnew.board.Board, vias: [u64]) -> Vec<Vec<u64>> {
+    let cell: i64 = 1
+    let on: Vec<(u64, u64, u64)> = []
+    for i in vias {
+        let e = ends_of(b, i)
+        if e.0 >= e.1 { continue }
+        on.push((i, e.0, e.1))
+        cell = std.num.max(cell, b.vias[b.items[i].sub].drill)
+    }
+    let bins: Map<str, Vec<u64>> = Map.new()
+    for k in 0..on.len() {
+        let at = b.items[on[k].0].at
+        let key = "${on[k].1} ${floor_div(at.x, cell)} ${floor_div(at.y, cell)}"
+        let row: Vec<u64> = if bins.get_view(key) is .Some(v) { v.to_owned() } else { [] }
+        row.push(k)
+        bins.insert(key, move row)
+    }
+    let under: Vec<u64> = []
+    let carried: Vec<bool> = []
+    let taken: Vec<bool> = []
+    for _ in on {
+        carried.push(false)
+        taken.push(false)
+    }
+    for k in 0..on.len() {
+        let j = landing(b, on, bins, cell, k)
+        under.push(j)
+        if j != NONE { carried[j] = true }
+    }
+    let out: Vec<Vec<u64>> = []
+    for k in 0..on.len() {
+        if carried[k] { continue }
+        let column: Vec<u64> = []
+        let shared = false
+        let at = k
+        while at != NONE {
+            if taken[at] {
+                shared = true
+                break
+            }
+            taken[at] = true
+            column.push(on[at].0)
+            if column.len() > b.copper { break }
+            at = under[at]
+        }
+        if column.len() > 1 || shared { out.push(move column) }
+    }
+    out
+}
+
+priv fn floor_div(a: i64, d: i64) -> i64 { if a >= 0 { a / d } else { -((d - 1 - a) / d) } }
+
+/// The via that via `k` lands on: the first KiCad finds, cell by cell.
+priv fn landing(b: pcbnew.board.Board, on: Vec<(u64, u64, u64)>, bins: Map<str, Vec<u64>>, cell: i64, k: u64) -> u64 {
+    let here = b.items[on[k].0]
+    let x = floor_div(here.at.x, cell)
+    let y = floor_div(here.at.y, cell)
+    for dx in [-1i64, 0, 1] {
+        for dy in [-1i64, 0, 1] {
+            let key = "${on[k].2} ${x + dx} ${y + dy}"
+            let .Some(row) = bins.get_view(key) else { continue }
+            for q in 0..row.len() {
+                let j = row[q]
+                if j == k { continue }
+                let other = b.items[on[j].0]
+                let reach = (b.vias[here.sub].drill + b.vias[other.sub].drill).to_f64() / 2.0
+                if pcbnew.geom.norm(here.at, other.at) <= reach { return j }
+            }
+        }
+    }
+    NONE
+}
+
+priv fn fill_stacked(mut r: Rules, b: pcbnew.board.Board) {
+    let wanted = false
+    for n in r.nodes { if n.op == .Call && n.text == "isstackedvia" { wanted = true } }
+    if !wanted || !r.stacked.is_empty() { return }
+    let vias: Vec<u64> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Via && b.vias[b.items[i].sub].kind == .Micro { vias.push(i) } }
+    for column in columns(b, vias) { for i in column { r.stacked.insert(i, true) } }
+}
+
+// ---- paths between pads ----
+
+/// Do rules ask for paths or stacks, which an edit elsewhere can change?
+pub fn remote(r: Rules) -> bool {
+    for n in r.nodes { if n.op == .Call && (n.text == "fromto" || n.text == "isstackedvia") { return true } }
+    false
+}
+
+/// Finds the items on the way between the pads of every `fromTo()`. `near` lists what touches each item.
+pub fn trace(mut r: Rules, b: pcbnew.board.Board, near: Vec<Vec<u64>>) {
+    r.paths = []
+    for k in 0..r.nodes.len() {
+        if r.nodes[k].op != .Call || r.nodes[k].text != "fromto" || r.nodes[k].args.len() != 2 { continue }
+        // Seen from the call, KiCad starts at the second pad.
+        let to = r.nodes[r.nodes[k].args[0]]
+        let from = r.nodes[r.nodes[k].args[1]]
+        if to.op != .Str || from.op != .Str {
+            r.notes.push("fromTo() needs literal names")
+            continue
+        }
+        let id = r.paths.len()
+        r.paths.push(between(b, near, from.text.upper(), to.text.upper()))
+        r.nodes[k].column = id
+    }
+}
+
+/// How many names of the pad fit: with its number, and the footprint alone.
+priv fn fits(b: pcbnew.board.Board, pad: u64, p: str) -> u64 {
+    let who = b.fps[b.items[pad].fp].reference.upper()
+    let one: u64 = if wild(p, "$who-${b.pads[b.items[pad].sub].number.upper()}") { 1 } else { 0 }
+    if wild(p, who) { one + 1 } else { one }
+}
+
+priv fn between(b: pcbnew.board.Board, near: Vec<Vec<u64>>, from: str, to: str) -> Map<u64, bool> {
+    let on: Map<u64, bool> = Map.new()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Pad || it.fp == NONE || it.net == 0 || fits(b, i, from) == 0 { continue }
+        let count: u64 = 0
+        let goal = NONE
+        for j in around(b, near, i) {
+            if j == i || b.items[j].kind != .Pad || b.items[j].fp == NONE { continue }
+            let n = fits(b, j, to)
+            if n > 0 { goal = j }
+            count += n
+        }
+        // Several candidates leave the path undecided.
+        if count != 1 { continue }
+        for j in shortest(b, near, i, goal) { on.insert(j, true) }
+    }
+    on
+}
+
+/// Items of the same net joined to `i` without passing a zone.
+priv fn around(b: pcbnew.board.Board, near: Vec<Vec<u64>>, i: u64) -> Vec<u64> {
+    let seen: Map<u64, bool> = Map.new()
+    seen.insert(i, true)
+    let out = [i].to_vec()
+    let at: u64 = 0
+    while at < out.len() {
+        for j in near[out[at]] {
+            if !step(b, i, j) || seen.contains(j) { continue }
+            seen.insert(j, true)
+            out.push(j)
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn step(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
+    j < b.items.len() && b.items[j].kind != .Zone && b.items[j].net == b.items[i].net
+}
+
+/// The order in which KiCad settles routes of equal cost.
+priv fn before(b: pcbnew.board.Board, x: u64, y: u64) -> bool {
+    let a: view str = b.items[x].uuid
+    let c: view str = b.items[y].uuid
+    if a == c { x < y } else { a < c }
+}
+
+@derive(Copy)
+priv struct Reached { shapes: i64, length: i64, prev: u64 }
+
+/// Fewest copper drawings first, then the least routed length.
+priv fn shortest(b: pcbnew.board.Board, near: Vec<Vec<u64>>, from: u64, to: u64) -> Vec<u64> {
+    // Rank by id once, so the heap can compare numbers.
+    let named: Vec<(str, u64)> = []
+    for i in around(b, near, from) { named.push((b.items[i].uuid.clone(), i)) }
+    named.sort()
+    let all: Vec<u64> = []
+    for q in named { all.push(q.1) }
+    let rank: Map<u64, i64> = Map.new()
+    for k in 0..all.len() { rank.insert(all[k], k.to_i64()) }
+    let reached: Map<u64, Reached> = Map.new()
+    let settled: Map<u64, bool> = Map.new()
+    reached.insert(from, Reached { shapes: 0, length: 0, prev: NONE })
+    let open: std.BinaryHeap<(i64, i64, i64)> = std.BinaryHeap.new()
+    open.push((0, 0, -(rank.get(from) ?? 0)))
+    while open.pop() is .Some(top) {
+        let i = all[(-top.2).to_u64()]
+        if settled.contains(i) { continue }
+        settled.insert(i, true)
+        if i == to {
+            let out: Vec<u64> = []
+            let at = i
+            while at != NONE {
+                out.push(at)
+                at = (reached.get(at) ?? Reached { shapes: 0, length: 0, prev: NONE }).prev
+            }
+            return out
+        }
+        for j in near[i] {
+            if !step(b, from, j) || settled.contains(j) { continue }
+            let kind = b.items[j].kind
+            let shapes = -top.0 + (if kind == .Shape { 1 } else { 0 })
+            let length = -top.1 + (if kind is .Track | .Arc { pcbnew.geom.round(pcbnew.parts.length(b, j)) } else { 0 })
+            if reached.get_view(j) is .Some(old) {
+                if old.shapes < shapes || (old.shapes == shapes && old.length < length) { continue }
+                if old.shapes == shapes && old.length == length && !before(b, i, old.prev) { continue }
+            }
+            reached.insert(j, Reached { shapes, length, prev: i })
+            open.push((-shapes, -length, -(rank.get(j) ?? 0)))
+        }
+    }
+    []
+}

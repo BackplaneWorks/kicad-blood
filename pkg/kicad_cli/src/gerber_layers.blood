@@ -60,6 +60,11 @@ pub fn layer_job(board: kicad_cli.model.BoardModel, layers: [str], protel: bool,
     out.to_str() ?? job
 }
 
+// Older boards write true and false.
+fn is_on(v: str) -> bool { v == "yes" || v == "true" }
+
+fn is_off(v: str) -> bool { v == "no" || v == "false" }
+
 pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions,Vec<str>,Vec<str>,bool,Vec<str>)> {
     let tree = kicad_sexpr.parse(src) catch { _ => return .None }
     let setup = kicad_sexpr.child(src, tree, 0, "setup") ?? 0
@@ -78,14 +83,14 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
             ("subtractmaskfromsilk","--subtract-soldermask"), ("mirror","--mirror")
         ]
         for flag in switches {
-            if kicad_cli.model.child_arg(src,tree,p,flag.0,0) == "yes" { pdf.push(flag.1.clone()) }
+            if is_on(kicad_cli.model.child_arg(src,tree,p,flag.0,0)) { pdf.push(flag.1.clone()) }
         }
         let drill = kicad_cli.model.child_arg(src,tree,p,"drillshape",0)
         if !drill.is_empty() { pdf.push("--drill-shape-opt"); pdf.push(drill) }
     } else if !format.is_empty() && format != "1" { return .None }
     for key in ["disableapertmacros","plotframeref","mirror","psnegative"] {
         if !pdf.is_empty() && key != "psnegative" { continue }
-        if kicad_cli.model.child_arg(src,tree,p,key,0) == "yes" { return .None }
+        if is_on(kicad_cli.model.child_arg(src,tree,p,key,0)) { return .None }
     }
     if !mask.is_empty() && !mask.starts_with("0x") && kicad_cli.model.parse_i64_loose(mask) == 0 { return .None }
     let layers: Vec<str> = []
@@ -110,13 +115,13 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
         }
     }
     let opts = GerberOptions {
-        x2: kicad_cli.model.child_arg(src,tree,p,"usegerberattributes",0) != "no",
-        netlist: kicad_cli.model.child_arg(src,tree,p,"usegerberadvancedattributes",0) != "no",
-        protel_ext: kicad_cli.model.child_arg(src,tree,p,"usegerberextensions",0) == "yes",
-        drill_origin: kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0) == "yes",
+        x2: !is_off(kicad_cli.model.child_arg(src,tree,p,"usegerberattributes",0)),
+        netlist: !is_off(kicad_cli.model.child_arg(src,tree,p,"usegerberadvancedattributes",0)),
+        protel_ext: is_on(kicad_cli.model.child_arg(src,tree,p,"usegerberextensions",0)),
+        drill_origin: is_on(kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0)),
         precision: if kicad_cli.model.child_arg(src,tree,p,"gerberprecision",0) == "5" { 5 } else { 6 },
     }
-    let subtract = kicad_cli.model.child_arg(src,tree,p,"subtractmaskfromsilk",0) == "yes"
+    let subtract = is_on(kicad_cli.model.child_arg(src,tree,p,"subtractmaskfromsilk",0))
     .Some((opts,move layers,move overlays,subtract,move pdf))
 }
 
@@ -133,9 +138,29 @@ pub fn render_layer(board: kicad_cli.model.BoardModel, layer: str, opts: GerberO
             body.push_str("%LPD*%\n")
         }
     }
-    let role = file_role(layer,board.copper_layers)
-    let data = finish(tab,body,board,layer,opts,if layer == "Edge.Cuts" { "" } else { role })
+    without_polarity(finish(tab,body,board,layer,opts,role_of(board,layer)),layer)
+}
+
+fn role_of(board: kicad_cli.model.BoardModel, layer: str) -> str {
+    if layer == "Edge.Cuts" { "" } else { file_role(layer,board.copper_layers) }
+}
+
+/// One file of a board, with its shapes as KiCad's plotter has them.
+pub fn plotted_layer(mut plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, common: [str], subtract: bool) -> str fails { kicad_plot.Unsupported } {
+    let ids = plot.pick(layer) ?? []
+    if ids.len() != 1 { fail kicad_plot.Unsupported { what: "layer $layer" } }
+    let over: Vec<u64> = []
+    for name in common { for id in plot.pick(name) ?? [] { over.push(id) } }
+    let style = kicad_plot.GerberStyle { x2: opts.x2, nets: opts.netlist }
+    let parts = plot.gerber(ids[0], over, subtract, style)?
+    let body = std.bytes.Bytes.new()
+    body.push_str(parts.body)
+    without_polarity(whole_file(parts.apertures,body,board,layer,opts,role_of(board,layer)),layer)
+}
+
+// Drawings that are not made have no polarity.
+fn without_polarity(data: str, layer: str) -> str {
     if layer.ends_with(".Cu") || layer.ends_with(".Mask") || layer.ends_with(".Paste") ||
-        layer.ends_with(".Adhes") || layer.ends_with(".SilkS") { return data }
-    data.replace("%TF.FilePolarity,Positive*%\n","")
+        layer.ends_with(".Adhes") || layer.ends_with(".SilkS") { return data.clone() }
+    data.replace("%TF.FilePolarity,Positive*%\n","").replace("G04 #@! TF.FilePolarity,Positive*\n","")
 }

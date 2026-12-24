@@ -1,0 +1,58 @@
+namespace router_probe.drag;
+
+@derive(std.Json)
+priv struct Event { type: i64,position: pcbnew.router.Point,uuids: Vec<str> }
+@derive(std.Json)
+priv struct Shape { start: pcbnew.router.Point,end: pcbnew.router.Point,width: i64 }
+@derive(std.Json)
+priv struct Added { kind: str,net: str,layers: Vec<u64>,shape: Shape }
+@derive(std.Json)
+priv struct Log { events: Vec<Event>,addedItems: Vec<Added>,removedItems: Vec<str> }
+
+// Compare a preview against the recorded changes without rewriting the fixture.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 1 }
+        let root = args[0]
+        let src = std.sys.Fs.read_text("${root}/boards/ultrasound.kicad_pcb") ?? ""
+        let input = std.sys.Fs.read_text("${root}/walk_drag_seg_against_board_edge/pns.log") ?? ""
+        let .Ok(b) = try pcbnew.board.parse(src) else { return 2 }
+        let .Ok(log) = try std.json.decode<Log>(input) else { return 3 }
+        if log.events.len() < 2 { return 4 }
+        let start = log.events[0]
+        if start.type != 1 || start.uuids.len() != 1 { return 5 }
+        let seed = pcbnew.board.NONE
+        for i in 0..b.items.len() { if b.items[i].uuid == start.uuids[0] { seed = i } }
+        if seed == pcbnew.board.NONE { return 6 }
+        let idx = pcbnew.router.board_index(b,pcbnew.router.BoardLimits {
+            copper:200000,edge:500000,hole:130000,cached_pours:false })
+        let pts = b.geo.pts.len()
+        let prims = b.geo.prims.len()
+        let preview: Option<pcbnew.router.LineChanges> = .None
+        for i in 1..log.events.len() {
+            let e = log.events[i]
+            if e.type != 3 { return 7 }
+            preview = pcbnew.router.drag_segment(mut b,idx,seed,e.position)
+            if b.geo.pts.len() != pts || b.geo.prims.len() != prims { return 8 }
+        }
+        let .Some(delta) = preview else { return 9 }
+        if delta.removed.len() != log.removedItems.len() || delta.changed.len() != log.addedItems.len() { return 10 }
+        for id in log.removedItems { if !delta.removed.contains(id) { return 11 } }
+        let seen: Set<u64> = Set.new()
+        for leg in delta.changed {
+            std.sys.Stdio.eprintln("${leg.a.x} ${leg.a.y} -> ${leg.b.x} ${leg.b.y}")
+            for i in 0..log.addedItems.len() {
+                let t = log.addedItems[i]
+                if t.kind != "segment" || t.net != b.nets[leg.trace.net.to_u64()].name ||
+                    t.layers.len() != 2 || t.layers[0] != t.layers[1] ||
+                    pcbnew.board.bit(pcbnew.board.stack_layer(b,t.layers[0])) != leg.trace.layers ||
+                    t.shape.width != leg.trace.width { continue }
+                if ((leg.a == t.shape.start && leg.b == t.shape.end) ||
+                    (leg.b == t.shape.start && leg.a == t.shape.end)) && seen.insert(i) { break }
+            }
+        }
+        std.sys.Stdio.eprintln("events ${log.events.len()} removed ${delta.removed.len()} added ${seen.len()}/${log.addedItems.len()}")
+        if seen.len() == log.addedItems.len() { 0 } else { 12 }
+    }
+}

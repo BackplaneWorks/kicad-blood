@@ -1,0 +1,138 @@
+namespace pcbnew.router;
+
+// Express each flank in primitive lattice steps. A step along a diagonal
+// perpendicular to a diagonal seed changes the line intercept by two nm.
+priv fn drag_step(p: Point,fixed: Point) -> Option<Point> {
+    let x = p.x-fixed.x
+    let y = p.y-fixed.y
+    let n = std.num.max(abs_nm(x),abs_nm(y))
+    if n == 0 || (x != 0 && y != 0 && abs_nm(x) != abs_nm(y)) { return .None }
+    .Some(Point { x:x/n,y:y/n })
+}
+
+priv fn drag_dot(v: Point,n: Point) -> i64 { v.x*n.x+v.y*n.y }
+
+// Intersect the translated line with the flank. Preserve the side of
+// the fixed terminal even when a pointer event jumps past it.
+priv fn drag_bend(p: Point,fixed: Point,step: Point,n: Point,d: i64) -> Option<Point> {
+    let count = d/drag_dot(step,n)
+    let q = shift(p,count*step.x,count*step.y)
+    if drag_dot(q,step) <= drag_dot(fixed,step) { return .None }
+    .Some(q)
+}
+
+// The middle segment sweeps a convex trapezoid. Its two sides
+// include all new flank copper. The fixed portions of the flanks may
+// have existing violations. Only test the changing length for taps.
+priv fn drag_clear(mut b: pcbnew.board.Board,idx: BoardIndex,chain: Vec<u64>,s: Segment,old: Segment,sweep: bool) -> bool {
+    let first = b.geo.pts.len()
+    if sweep {
+        b.geo.pts.push(plane(s.a))
+        b.geo.pts.push(plane(s.b))
+        b.geo.pts.push(plane(old.b))
+        b.geo.pts.push(plane(old.a))
+    } else if s.a == old.a {
+        b.geo.pts.push(plane(old.b))
+        b.geo.pts.push(plane(s.b))
+    } else {
+        b.geo.pts.push(plane(old.a))
+        b.geo.pts.push(plane(s.a))
+    }
+    let id = b.geo.seal(first,(s.trace.width+1)/2,sweep,sweep)
+    let test_prim = b.geo.prims[id]
+    let slot = b.items.len()
+    let ok = true
+    if !idx.compiled.is_empty() {
+        // Location-dependent rules apply to the proposed stroke itself.
+        let stroke = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
+        push_candidate(mut b,s,stroke,0)
+        ok = candidate_allowed(b,idx.compiled[0],slot)
+    }
+    for j in live_entries(idx,rect_of(test_prim.bb,idx.reach)) {
+        let e = idx.entries[j]
+        if !e.tracks || (e.layers & s.trace.layers) == 0 || chain.contains(e.item) { continue }
+        let same = e.net == s.trace.net
+        let gap = if !idx.compiled.is_empty() { candidate_gap(b,idx.compiled[0],slot,e,0) }
+                  else if same || e.free_pad { -1 } else { e.gap }
+        // A third conductor contacting the moving segment could lose its
+        // connection. Do not drag that junction as a simple two-way bend.
+        let tap = same && e.kind == .Clearance && b.items[e.item].kind != .Zone
+        if gap < 0 && !tap { continue }
+        let other = b.geo.prims[e.prim]
+        if e.kind == .Edge && pcbnew.board.has(b.items[e.item].layers,pcbnew.board.EDGE) { other.r = 0 }
+        let hit = pcbnew.geom.prim_gap(b.geo,test_prim,other,std.num.max(0,gap))
+        if hit.d <= 0.0 || hit.d < gap.to_f64() { ok = false; break }
+    }
+    if !idx.compiled.is_empty() {
+        let _ = try b.items.pop()
+        let _ = try b.geo.prims.pop()
+    }
+    let _ = try b.geo.prims.pop()
+    b.geo.pts.truncate(first)
+    ok
+}
+
+// Return one atomic selection replacement against the original board.
+// Reuse the same seed slot and index across successive cursor positions.
+pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point) -> Option<LineChanges> {
+    if seed >= b.items.len() { return .None }
+    let it = b.items[seed]
+    if it.kind != .Track || it.net == 0 || it.width <= 0 { return .None }
+    if cursor.x < -2147483648 || cursor.x > 2147483647 || cursor.y < -2147483648 || cursor.y > 2147483647 { return .None }
+    let origin = Point { x:it.at.x,y:it.at.y }
+    let .Some(dir) = drag_step(Point { x:it.end.x,y:it.end.y },origin) else { return .None }
+    let normal = Point { x:-dir.y,y:dir.x }
+    let offset = drag_dot(cursor,normal)-drag_dot(origin,normal)
+    if offset == 0 { return .None }
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(seed)
+    let left = follow_line(b,idx,seed,true,mut seen)
+    let right = follow_line(b,idx,seed,false,mut seen)
+    if left.is_empty() || right.is_empty() { return .None }
+    let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
+    let result = LineChanges { considered:1,optimized:1 }
+    let chain: Vec<u64> = [left[0].item,seed,right[0].item]
+    for link in [left[0],Link { item:seed,reverse:false },right[0]] {
+        let item = b.items[link.item]
+        if item.kind != .Track || item.locked || item.uuid.is_empty() || !item.mask_margin.is_none() { return .None }
+        for g in b.groups { if g.members.contains(item.uuid) { return .None } }
+        let a = if link.reverse { item.end } else { item.at }
+        let z = if link.reverse { item.at } else { item.end }
+        result.removed.push(item.uuid.clone())
+        result.original.push(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },trace })
+    }
+    let start = result.original[0].a
+    let end = result.original[2].b
+    let mid = result.original[1]
+    if start == end { return .None }
+    let .Some(incoming) = drag_step(mid.a,start) else { return .None }
+    let .Some(outgoing) = drag_step(mid.b,end) else { return .None }
+    let u = abs_nm(drag_dot(incoming,normal))
+    let v = abs_nm(drag_dot(outgoing,normal))
+    if u == 0 || v == 0 { return .None }
+    // Intercepts reachable from both flanks are multiples of 1 or 2.
+    // Round toward the original line to avoid overshooting the cursor.
+    let unit = std.num.max(u,v)
+    let lo: i64 = 0
+    let hi = abs_nm(offset)/unit
+    let step = hi
+    while lo < hi {
+        let d = if offset < 0 { -step*unit } else { step*unit }
+        let candidate: Vec<Segment> = []
+        if drag_bend(mid.a,start,incoming,normal,d) is .Some(a) {
+            if drag_bend(mid.b,end,outgoing,normal,d) is .Some(z) {
+                if drag_dot(z,dir) > drag_dot(a,dir) {
+                    candidate = [Segment { a:start,b:a,trace },Segment { a,b:z,trace },Segment { a:z,b:end,trace }]
+                }
+            }
+        }
+        let clear = !candidate.is_empty()
+        for i in 0..candidate.len() {
+            if !drag_clear(mut b,idx,chain,candidate[i],result.original[i],i == 1) { clear = false; break }
+        }
+        if clear { lo = step; result.changed = move candidate } else { hi = step-1 }
+        step = lo+(hi-lo+1)/2
+    }
+    if lo == 0 { return .None }
+    .Some(move result)
+}

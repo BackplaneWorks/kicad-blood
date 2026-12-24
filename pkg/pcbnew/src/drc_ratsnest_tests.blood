@@ -71,6 +71,11 @@ test "ratsnest edit includes former and new nets and preserves unrelated gaps" {
     let out: Vec<Violation> = []
     ratsnest(mut out, edit, s, b)
     assert out.len() == 2
+    let plan = schedule(s, b, .Some(Change { items: [2], area, prior_nets: .Some(["A"]) }))
+    let job = plan.jobs[plan.priority_job]
+    assert job.part == CLUSTERS && job.from == 0 && job.end == 2
+    let batch = execute(plan, s, b, job)
+    assert batch.len() == 2 && batch[0].items == out[0].items && batch[1].items == out[1].items
     assert stale(edit, s, b, out[0])
     assert stale(edit, s, b, out[1])
     let other = both("unconnected_items", 4, 5, b.items[4].at, 64)
@@ -433,5 +438,74 @@ test "early connectivity keeps serial report order, excluded orientation and dir
             assert n == rows.len() && excluded_air == 1
             assert air == (if whole { 2 } else { 1 })
         }
+    }
+}
+
+test "a large dirty net runs separately between two smaller nets without reordering airwires" {
+    provide { std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal))")
+        for net in ["A", "B", "C"] {
+            let y: u64 = if net == "A" { 0 } else if net == "B" { 5 } else { 10 }
+            let count: u64 = if net == "B" { 512 } else { 2 }
+            for i in 0..count {
+                text.push_str("(segment (start ${2*i} $y) (end ${2*i+1} $y) (width 0.2) (layer F.Cu) (net \"$net\") (uuid \"$net-$i\"))")
+            }
+        }
+        text.push_str(")")
+        let b = pcbnew.board.parse(text.to_str() ?? "")?
+        let s = prepare(mut b, "", "")
+        let change = Change { items: [0], area: b.items[0].bb, prior_nets: .Some(["C", "A", "B"]), translation_only: true }
+        let plan = schedule(s, b, .Some(change.clone()))
+        let job = plan.jobs[plan.priority_job]
+        assert job.part == CLUSTERS && job.from == 1 && job.end == 2
+        let expected: Vec<Violation> = []
+        ratsnest(mut expected, plan.run, s, b)
+        assert expected.len() == 513
+        let k: u64 = 0
+        for row in check(s, b, .Some(move change)).found {
+            if row.kind != "unconnected_items" { continue }
+            assert k < expected.len()
+            assert row.items == expected[k].items && row.at == expected[k].at
+            k += 1
+        }
+        assert k == expected.len()
+    }
+}
+
+test "diagonal translations keep old contacts but exclude unrelated nets in empty corners" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal))
+        (segment (start 10 13) (end 0 3) (width 0.2) (layer F.Cu) (net "A"))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer F.Cu) (net "Old"))
+        (segment (start 1 9) (end 2 9) (width 0.2) (layer F.Cu) (net "Far"))
+        (segment (start 9 1) (end 9 2) (width 0.2) (layer F.Cu) (net "Other"))
+        (segment (start 1 1.26) (end 1 2) (width 0.2) (layer F.Cu) (net "Rim")))"#)?
+    let s = geometry_state(mut b, "", "")
+    for i in 0..b.items.len() {
+        s.links.root.push(i)
+        s.links.near.push([])
+    }
+    roots(mut s, b)
+    let old = pcbnew.geom.box_slide(b.items[0].bb, pcbnew.geom.pt(0, -3000000))
+    let change = Change { items: [0], area: old, prior_nets: .Some(["A"]), translation_only: true }
+    let run = affected(s, b, .Some(change.clone()))
+    assert run.air.contains(b.items[1].net) && run.air.contains(b.items[4].net)
+    assert !run.air.contains(b.items[2].net) && !run.air.contains(b.items[3].net)
+    assert !live(run, b, 2) && !live(run, b, 3)
+    change.area = pcbnew.geom.box_union(old, b.items[0].bb)
+    assert prior_strip(b, change).is_none()
+    assert affected(s, b, .Some(change)).air.contains(b.items[2].net)
+}
+
+test "island gap keeps the nearest marker through expanding searches and respects the bound" {
+    for distance in [0i64, 249999, 250000, 250001, 1700000, 8100000] {
+        let g = pcbnew.geom.Geo.new()
+        let a = pcbnew.geom.Span { first: g.rect(pcbnew.geom.pt(0,0), 10000000, 5000000, 0.0, 0), len: 1 }
+        let b = pcbnew.geom.Span { first: g.rect(pcbnew.geom.pt(20000000 + distance,0), 10000000, 5000000, 0.0, 0), len: 1 }
+        let exact = pcbnew.geom.gap(g, a, b, 40000000)
+        let found = island_gap(g, a, b, 40000000)
+        assert found.d == distance.to_f64()
+        assert found.at == exact.at
+        if distance > 0 { assert island_gap(g, a, b, distance - 1).d == pcbnew.geom.FAR }
     }
 }

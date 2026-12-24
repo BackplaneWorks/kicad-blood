@@ -605,6 +605,8 @@ impl Doc {
                 self.known_layer(layer)?;
                 batch.put.push(graphic(layer, *width, shape)?);
             }
+            Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
+            Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height } if board => {
                 self.known_layer(layer)?;
                 batch.put.push(text(layer, *at, words, *height)?);
