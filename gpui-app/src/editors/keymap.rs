@@ -76,6 +76,7 @@ pub enum Command {
     BackLayer,
     Page(EditorMode),
     UpdatePcb,
+    UpdateSchematic,
     Palette,
     Export,
     SelectGroup,

@@ -509,7 +509,49 @@ Use an empty removal list for additions, and an empty addition list to
 undo them. The operation checks IDs, geometry and nets before mutation.
 It scans the existing item IDs on addition, reuses the packed base tree,
 and invalidates spatial, connectivity and cached property bindings.
-It cannot remove items that were present when the snapshot was opened.
+Boards with table cells require reopening after append because the
+reader places cells at the end of the item list.
+
+For deletions of original tracks, call `pcbnew.router.delete_tracks(mut snap, ids)`
+with the committed removals only. This accepts unlocked, ungrouped
+straight tracks when each named net already occurs on an earlier
+surviving item. Use `splice_tracks` for deletion of an appended suffix.
+The two operations use separate batches. Deleting original tracks
+compacts the item list and remaps footprint ranges, tables, targets,
+generated groups and live obstacles. Resolve item numbers again after
+success. The plain packed tree retains retired entries and unused
+primitives until the snapshot closes. The next configured query rebuilds
+its rule state.
+
+After the document undoes the most recent original-track deletion,
+call `pcbnew.router.restore_tracks(mut snap, ids)` with exactly the
+UUIDs restored by that undo, in any order. Deleted records reuse their
+original geometry. Surviving tracks keep any later changes. The snapshot
+retains one record per missing original track. Restore batches in reverse
+deletion order. Reopen for a partial undo, an out-of-order undo or a
+UUID that still belongs to an appended track. Resolve item numbers again on success.
+
+For a mixed edit, keep the original UUIDs separate from the appended
+suffix. For example, to replace an original segment while keeping its
+UUID, call `delete_tracks` first and then append its replacement using
+`splice_tracks`. On undo, remove that suffix with `splice_tracks` before
+calling `restore_tracks`. An unrelated appended segment can remain in
+place. The two calls are independent. Keep previews paused until both
+succeed and reopen from the committed document if either fails.
+
+The deletion replay removed 64 original tracks per board in a private
+document and compared with a fresh parse. It then undid the document
+edit, checked the original bytes and restored the snapshot. All item
+UUIDs and net numbers agreed in order at both stages, as did 384
+collision responses after deletion and 384 after restoration. The
+following single-run measurements exclude document updates and
+subsequent rule preparation.
+
+| Board | Delete (ms) | Restore (ms) |
+| --- | ---: | ---: |
+| FCC | 0.256 | 0.122 |
+| FM1 | 0.306 | 0.315 |
+| QPP | 3.156 | 0.637 |
 
 The [reshape probe](../router_probe/src/reshape.blood) appended 64 tracks
 per board, removed them and reshaped 64 existing tracks. It compared
