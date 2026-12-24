@@ -750,6 +750,7 @@ pub fn paired(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || ru
 /// board before the change for which this holds are to be dropped; the run lists their successors.
 pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     if run.drawing_only {
+        if !s.has_edge && v.kind == "invalid_outline" && v.items.is_empty() { return true }
         if run.outline_edit {
             let k: view str = v.kind
             if k == "invalid_outline" || k == "creepage" || k == "copper_outside_board" ||
@@ -1160,8 +1161,12 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
     let priority_job: u64 = 0
     let widths: Vec<i64> = if run.drawing_only { [] } else { width_limits(s, b) }
     for p in 0..PARTS {
-        // Only outline validation and creepage need board-wide jobs after an edge move.
-        if run.drawing_only && p >= ONCE && !(run.outline_edit && (p == OUTLINE_JOB || p == CREEPAGE_JOB)) { continue }
+        // With no edges, moving any drawing can move the board-centre marker.
+        if run.drawing_only && p >= ONCE {
+            if p == OUTLINE_JOB {
+                if !run.outline_edit && s.has_edge { continue }
+            } else if !run.outline_edit || p != CREEPAGE_JOB { continue }
+        }
         if p == CLUSTERS && !run.whole {
             priority_job = jobs.len()
             if !run.all_air && run.air.len() > 1 {
@@ -2398,6 +2403,60 @@ pub fn near_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P,
     false
 }
 
+// The anonymous missing-edge violation is placed at BOARD::GetBoundingBox().Centre().
+// Footprints include a 0.25 mm margin around their origin and visible child items.
+priv fn missing_edge_position(b: pcbnew.board.Board) -> pcbnew.geom.P {
+    let bb = pcbnew.geom.box_empty()
+    let font = pcbnew.stroke.Font.new()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Footprint {
+            bb = pcbnew.geom.box_add(bb,it.at,250000)
+            continue
+        }
+        if it.kind == .Field && !b.texts[it.sub].visible { continue }
+        if it.kind == .Zone {
+            // Stored fills can be stale or absent. Only the zone outline counts.
+            bb = pcbnew.geom.box_union(bb,pcbnew.geom.span_box(b.geo,b.zones[it.sub].area))
+            continue
+        }
+        if it.kind is .Track | .Arc | .Via {
+            // PCB_TRACK includes the effective arc shape's own pen before
+            // applying the track radius. Its right and bottom are exclusive.
+            let q = it.bb
+            if it.kind == .Arc {
+                q = pcbnew.geom.box_grow(pcbnew.geom.arc_box(it.at,it.mid,it.end),2*((it.width+1)/2)+1)
+            } else if it.kind == .Track && it.width % 2 != 0 { q = pcbnew.geom.box_grow(q,1) }
+            q.x1 += 1
+            q.y1 += 1
+            bb = pcbnew.geom.box_union(bb,q)
+            continue
+        }
+        if it.kind == .Shape && b.shapes[it.sub].form == .Arc && it.shapes.len() == 1 && it.shapes[0].span.len == 1 {
+            let arc = pcbnew.geom.arc_box(it.at,it.mid,it.end)
+            bb = pcbnew.geom.box_union(bb,pcbnew.geom.box_grow(arc,std.num.max(it.width,0)/2))
+            continue
+        }
+        // Generated groups contribute their members, never the generator origin.
+        if it.kind == .Other && (it.layers == 0 || (it.bb.x0 == it.bb.x1 && it.bb.y0 == it.bb.y1)) { continue }
+        if it.kind is .Text | .Field && !b.texts[it.sub].outline_font {
+            let t = b.texts[it.sub]
+            let q = pcbnew.board.level_box(b,font,i)
+            if t.knockout { q = pcbnew.geom.box_grow(q,std.num.max(t.thick/2,t.style.height/9)) }
+            for x in [q.x0,q.x1] {
+                for y in [q.y0,q.y1] {
+                    let p = pcbnew.geom.rotate_about(pcbnew.geom.pt(x,y),it.at,t.style.deg)
+                    bb = pcbnew.geom.box_add(bb,p,0)
+                }
+            }
+            continue
+        }
+        bb = pcbnew.geom.box_union(bb,it.bb)
+    }
+    if bb.x1 < bb.x0 { return pcbnew.geom.pt(0,0) }
+    pcbnew.geom.pt(bb.x0+(bb.x1-bb.x0)/2,bb.y0+(bb.y1-bb.y0)/2)
+}
+
 priv fn outline_ok(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
     for issue in s.edge_problems {
         let marker = single("invalid_outline",issue.a,issue.at,pcbnew.board.EDGE)
@@ -2405,7 +2464,7 @@ priv fn outline_ok(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
         if stale(run,s,b,marker) { add(mut log,b,s,move marker) }
     }
     if !s.edge_problems.is_empty() || (s.has_edge && s.open_edge.is_empty()) { return }
-    let at = if s.open_edge.is_empty() { pcbnew.geom.pt(0, 0) } else { s.open_edge[0] }
+    let at = if s.open_edge.is_empty() { missing_edge_position(b) } else { s.open_edge[0] }
     let v = Violation { kind: "invalid_outline", severity: "", items: [], at, layer: pcbnew.board.EDGE }
     add(mut log, b, s, move v)
 }
