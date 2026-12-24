@@ -61,6 +61,40 @@ fn several_tracks_keep_their_distance() {
 }
 
 #[test]
+fn loose_ends_go_side_by_side() {
+    // Three open ends, not in line with each other. The first one follows the cursor.
+    let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [9., 1.]], &[2]), lane("C", &[[0., -1.], [8., -1.]], &[3])];
+    let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    let last = |l: &Vec<XY>| l[l.len() - 1];
+    // Straight on: all of them up to a line across the cursor.
+    let lines = held.laid([12., 0.]);
+    assert_eq!(lines, [vec![[0., 0.], [12., 0.]], vec![[0., 1.], [12., 1.]], vec![[0., -1.], [12., -1.]]]);
+    for to in [[14., 3.], [14., -3.], [12., 1.], [13., 8.], [13., -8.]] {
+        let lines = held.laid(to);
+        assert_eq!(last(&lines[0]), to, "{lines:?}");
+        assert!(held.apart(&lines), "{to:?} {lines:?}");
+        let tail = |l: &Vec<XY>| [l[l.len() - 2], l[l.len() - 1]];
+        for (line, far) in lines.iter().zip([0., 1., 1.]) {
+            assert_eq!(line[0][0], 0., "the other end stays");
+            assert!((away(last(line), to) - far).abs() < 1e-5, "{to:?} {lines:?}");
+            assert!(line.windows(2).all(|w| { let d = [(w[1][0] - w[0][0]).abs(), (w[1][1] - w[0][1]).abs()]; d[0] < 1e-5 || d[1] < 1e-5 || (d[0] - d[1]).abs() < 1e-5 }), "{to:?} {line:?}");
+            let ([a, b], [c, d]) = (tail(&lines[0]), tail(line));
+            assert!(((b[0] - a[0]) * (d[1] - c[1]) - (b[1] - a[1]) * (d[0] - c[0])).abs() < 1e-4, "{to:?} they come in alike: {lines:?}");
+        }
+    }
+    // A step shorter than the track is wide, away from a close neighbour.
+    let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., -0.4], [9.9, -0.4]], &[2])];
+    let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    for d in [[0.1, 0.1], [-0.1, 0.1], [0.1, -0.1], [-0.1, -0.1], [0.05, 0.1]] {
+        let lines = held.laid([10. + d[0], d[1]]);
+        assert!(held.apart(&lines), "{d:?} {lines:?}");
+    }
+    assert!(drag_shapes::end_alike([[0., 0.], [1., 0.]], [[0., 0.], [1., 1.]]) && !drag_shapes::end_alike([[0., 0.], [1., 0.]], [[1., 0.], [0., 0.]]));
+}
+
+#[test]
 fn a_pair_turns_one_after_the_other() {
     // Side by side both slopes would come too near; the second runs the other way, and starts beside it.
     for (flip, up) in [(false, 1.), (false, -1.), (true, 1.), (true, -1.)] {
@@ -282,7 +316,9 @@ fn drags_several_on_a_real_board() {
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     let all: Vec<(String, String, String, [XY; 2])> = tree.all("segment").filter_map(|n| Some((n.get("uuid")?.arg(0), n.get("net")?.arg(0), n.get("layer")?.arg(0), [n.xy("start")?, n.xy("end")?]))).filter(|t| away(t.3[0], t.3[1]) > 1.).collect();
     let way = |s: [XY; 2]| { let l = away(s[0], s[1]); [(s[1][0] - s[0][0]) / l, (s[1][1] - s[0][1]) / l] };
-    let mid = |s: [XY; 2]| [(s[0][0] + s[1][0]) / 2., (s[0][1] + s[1][1]) / 2.];
+    // By their ends instead, on a board with tracks that stop short.
+    let loose = std::env::var_os("KICAD_TEST_ENDS").is_some();
+    let mid = |s: [XY; 2]| if loose { s[1] } else { [(s[0][0] + s[1][0]) / 2., (s[0][1] + s[1][1]) / 2.] };
     let mut sets = vec![];
     for (i, t) in all.iter().enumerate() {
         let u = way(t.3);
@@ -296,7 +332,7 @@ fn drags_several_on_a_real_board() {
             }
         }
         if set.len() > 1 {
-            sets.push((set, mid(t.3), [-u[1], u[0]]));
+            sets.push((set, mid(t.3), if loose { [u[0] - u[1], u[1] + u[0]] } else { [-u[1], u[0]] }));
         }
     }
     let step = sets.len() / most + 1;
@@ -312,7 +348,7 @@ fn drags_several_on_a_real_board() {
         let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
         let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false };
-        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        *count.entry(format!("{}{} {}", held.runs.len(), if held.grip == Grip::Ends { " ends" } else { "" }, if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
             continue;
