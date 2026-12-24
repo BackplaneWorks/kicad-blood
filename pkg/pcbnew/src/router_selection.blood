@@ -86,13 +86,53 @@ priv fn pad_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,occupi
     path.clone()
 }
 
+priv fn fanout_terminal(b: pcbnew.board.Board,idx: BoardIndex,a: Point,t: Trace) -> bool {
+    let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
+    for j in live_entries(idx,rect_of(box,0)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || e.net != t.net || (e.layers & t.layers) == 0 { continue }
+        let item = b.items[e.item]
+        if (item.kind == .Pad || item.kind == .Via) && item.at == plane(a) { return true }
+    }
+    false
+}
+
+// PNS fanoutCleanup prefers the axial exit on short terminal-to-terminal
+// lines, even when changing posture does not reduce the corner count.
+priv fn fanout_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
+                    occupied: Vec<Segment>,blocked: Set<Leg>) -> Option<Vec<Segment>> {
+    if path.len() < 2 { return .None }
+    let t = path[0].trace
+    let length: f64 = 0.0
+    for s in path {
+        let dx = (s.b.x-s.a.x).to_f64()
+        let dy = (s.b.y-s.a.y).to_f64()
+        length += (dx*dx+dy*dy).sqrt()
+        if length >= 10.0*t.width.to_f64() { return .None }
+    }
+    let a = path[0].a
+    let z = path[path.len()-1].b
+    if !fanout_terminal(b,idx,a,t) || !fanout_terminal(b,idx,z,t) { return .None }
+    let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
+    let x = if z.x < a.x { -d } else { d }
+    let y = if z.y < a.y { -d } else { d }
+    for p in [shift(z,-x,-y),shift(a,x,y)] {
+        let legs: Vec<Segment> = []
+        append(mut legs,a,p,t)
+        append(mut legs,p,z,t)
+        if !rejected(legs,blocked) && highlight(legs,occupied).is_empty() { return .Some(move legs) }
+    }
+    .None
+}
+
 priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
                  occupied: Vec<Segment>,strict: bool) -> Option<Vec<Segment>> {
     let blocked: Set<Leg> = Set.new()
     for _ in 0..64 {
         let .Some(simple) = optimize_avoiding(path,occupied,strict,blocked) else { return .None }
         let exit = pad_exit(b,idx,simple,occupied)
-        let proposal = if rejected(exit,blocked) { move simple } else { move exit }
+        let preferred = if rejected(exit,blocked) { move simple } else { move exit }
+        let proposal = fanout_exit(b,idx,preferred,occupied,blocked) ?? move preferred
         let clear = true
         let added = false
         for s in proposal {
