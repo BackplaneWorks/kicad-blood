@@ -3012,8 +3012,8 @@ priv fn slide_route(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
     b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb, d)
 }
 
-/// Move a track, arc or via in a prepared DRC model. A single track
-/// contact may split or merge small components. None leaves the model
+/// Move a track, arc or via in a prepared DRC model. Contact changes
+/// may split or merge small components. None leaves the model
 /// unchanged and tells the caller to prepare the edited board in full.
 pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) -> Option<Change> {
     let change = refit_route(mut s, mut b, i, d) ?? return .None
@@ -3079,23 +3079,43 @@ priv fn bypass_contact(s: State, n: u64, i: u64, j: u64) -> bool {
     false
 }
 
-// Collect one side of a contact without crossing it. Leave components
-// touching a pour to full preparation: a split can strand its islands.
-priv fn route_side(s: State, n: u64, start: u64, other: u64) -> Option<Vec<u64>> {
-    let side: Vec<u64> = [start]
-    let at: u64 = 0
-    while at < side.len() {
-        for k in s.links.near[side[at]] {
-            if at == 0 && k == other { continue }
-            if k >= n || k == other { return .None }
-            if !side.contains(k) {
-                if side.len() >= 64 { return .None }
-                side.push(k)
-            }
-        }
-        at += 1
+// Traverse the proposed graph before publishing any edge. Start with
+// the moved item and its new neighbours, then visit each detached branch.
+// A branch may still connect through another one of the original contacts.
+// Refuse pours (a detached island may lose its pad) and large components.
+priv fn route_components(mut s: State, b: pcbnew.board.Board, i: u64, now: [u64], lost: [u64]) -> bool {
+    if s.rooted.len() != s.links.root.len() || now.len() >= 128 { return false }
+    let order: Vec<u64> = [i]
+    let ends: Vec<u64> = []
+    for k in now {
+        if k >= b.items.len() { return false }
+        order.push(k)
     }
-    .Some(move side)
+    let at: u64 = 1
+    let next: u64 = 0
+    while true {
+        while at < order.len() {
+            for k in s.links.near[order[at]] {
+                if k >= b.items.len() { return false }
+                if order.contains(k) { continue }
+                if order.len() >= 128 { return false }
+                order.push(k)
+            }
+            at += 1
+        }
+        ends.push(at)
+        while next < lost.len() && order.contains(lost[next]) { next += 1 }
+        if next == lost.len() { break }
+        if order.len() >= 128 { return false }
+        order.push(lost[next])
+        next += 1
+    }
+    let start: u64 = 0
+    for end in ends {
+        route_root(mut s,b,order[start..end])
+        start = end
+    }
+    true
 }
 
 // The full union pass chooses the smallest item ID and flattens the tree.
@@ -3141,49 +3161,33 @@ priv fn fixed_contact(s: State, b: pcbnew.board.Board, i: u64, j: u64, lost: boo
     true
 }
 
-// Update a single route contact. Mixed copper can propagate net
-// assignments independently of pour contacts, so it requires a rebuild.
+// Mixed copper can propagate net assignments independently of pour
+// contacts, so it requires a rebuild. Check every changed edge first.
 priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>) -> bool {
-    if s.mixed_copper || !s.turned.is_empty() || b.items[i].net == 0 { return false }
-    let j = NONE
-    let lost = now.len() < s.links.near[i].len()
-    for k in s.links.near[i] {
-        if !now.contains(k) {
-            if j != NONE || !lost { return false }
-            j = k
-        }
+    if s.mixed_copper || !s.turned.is_empty() || b.items[i].net == 0 || i >= s.links.root.len() { return false }
+    let changed: Vec<u64> = []
+    for k in s.links.near[i] { if !now.contains(k) { changed.push(k) } }
+    let lost = changed.len()
+    for k in now { if !s.links.near[i].contains(k) { changed.push(k) } }
+    if changed.is_empty() { return false }
+    for pos in 0..changed.len() {
+        let j = changed[pos]
+        if j >= b.items.len() || j >= s.links.root.len() || b.items[j].net != b.items[i].net { return false }
+        if !fixed_contact(s,b,i,j,pos < lost) || !fixed_contact(s,b,j,i,pos < lost) { return false }
     }
-    for k in now {
-        if !s.links.near[i].contains(k) {
-            if j != NONE || lost { return false }
-            j = k
-        }
+    // A single redundant edge can be proven safe even in a large plane.
+    let j = changed[0]
+    let redundant = changed.len() == 1 && s.links.root[i] == s.links.root[j] &&
+        (lost == 0 || bypass_contact(s,b.items.len(),i,j))
+    if !redundant && !route_components(mut s,b,i,now,changed[0..lost]) { return false }
+    for pos in 0..lost {
+        let k = changed[pos]
+        let peers = s.links.near[k].clone()
+        peers.retain(|id| id != i)
+        s.links.near[k] = move peers
     }
-    if j >= b.items.len() || b.items[j].net != b.items[i].net ||
-        j >= s.links.root.len() || i >= s.links.root.len() { return false }
-    if !fixed_contact(s,b,i,j,lost) || !fixed_contact(s,b,j,i,lost) { return false }
-    let same = s.links.root[i] == s.links.root[j]
-    if !same || (lost && !bypass_contact(s,b.items.len(),i,j)) {
-        if s.rooted.len() != s.links.root.len() { return false }
-        let left = route_side(s,b.items.len(),i,j) ?? return false
-        let right = route_side(s,b.items.len(),j,i) ?? return false
-        if lost {
-            route_root(mut s,b,left)
-            route_root(mut s,b,right)
-        } else {
-            for k in right { left.push(k) }
-            route_root(mut s,b,left)
-        }
-    }
-    if lost {
-        let peers = s.links.near[j].clone()
-        peers.retain(|k| k != i)
-        s.links.near[j] = move peers
-        s.links.near[i] = now.clone()
-    } else {
-        s.links.near[i].push(j)
-        s.links.near[j].push(i)
-    }
+    for pos in lost..changed.len() { s.links.near[changed[pos]].push(i) }
+    s.links.near[i] = now.clone()
     true
 }
 
