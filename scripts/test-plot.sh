@@ -12,6 +12,8 @@ if [ -z "$bin" ]; then
     (cd "$ROOT" && blood --db "$tmp/db" build kicad_cli.main.main --release -o "$bin")
 fi
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" "${CASES[@]}"
+# Every byte of a picture of nine layers, on KiCad's demos and boards of our own.
+python3 "$ROOT/test/parity/svg_bytes.py" "$bin"
 # The assembly drawings: sketched pads, crossed-out parts, fitted to the page and mirrored.
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom pcb-pdf-numbers
 # KiCad's own boards: fully round boxes, an empty board, and parts to cross out that have no courtyard.

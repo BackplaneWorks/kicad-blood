@@ -27,148 +27,36 @@ fn BoardPlot.barcode_geo(mut b: BoardPlot, i: u64, part: u64, layer: u64) -> (pc
     let knockout = b.d.flag(i, "knockout")
     let margins = b.d.spot(i, "margins")
     let height = if b.d.flag(i, "hide") { 0 } else { b.d.length(i, "text_height") }
+    let (home, turn) = b.barcode_home(part)
     let (body, hulls) = pcbnew.barcode_linear.draw(
         mut geo, kind, shown,
         pcbnew.geom.pt(at.x, at.y), pcbnew.geom.pt(size.x, size.y),
         deg, back, knockout,
-        pcbnew.geom.pt(margins.x, margins.y), height, ecc, b.error
+        pcbnew.geom.pt(margins.x, margins.y), height, ecc, b.error,
+        pcbnew.geom.pt(home.x, home.y), turn
     )
     (move geo, body, hulls)
 }
 
-// The bars of a symbol as zint lists them: row by row, a bar that goes on below as one.
-fn symbol_bars(grid: pcbnew.barcode_dm.Grid, half: P) -> Vec<Vec<P>> {
-    let n = grid.width
-    let bars: Vec<(u64, u64, u64, u64)> = []
-    for y in 0..grid.height {
-        let x: u64 = 0
-        while x < n {
-            if grid.cells[y * n + x] == 0 {
-                x += 1
-                continue
-            }
-            let start = x
-            while x < n && grid.cells[y * n + x] != 0 { x += 1 }
-            let joined = false
-            for k in 0..bars.len() {
-                if bars[k].0 == start && bars[k].2 == x && bars[k].3 == y {
-                    bars[k].3 = y + 1
-                    joined = true
-                    break
-                }
-            }
-            if !joined { bars.push((start, y, x, y + 1)) }
-        }
-    }
-    let out: Vec<Vec<P>> = []
-    for q in bars {
-        out.push(box_ring(module_edge(q.0, n, half.x), module_edge(q.1, grid.height, half.y), module_edge(q.2, n, half.x), module_edge(q.3, grid.height, half.y)))
-    }
-    out
-}
-
-fn module_edge(i: u64, n: u64, half: i64) -> i64 { near((2 * i.to_i64() - n.to_i64()).to_f64() * half.to_f64() / n.to_f64()) }
-
-fn box_ring(l: i64, t: i64, r: i64, b: i64) -> Vec<P> { [P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: b }, P { x: l, y: b }] }
-
-fn turned_by(s: PolySet, at: P, angle: f64, back: bool) -> PolySet {
-    let out = PolySet.new()
-    let zero = P { x: 0, y: 0 }
-    for poly in s.polys {
-        let pts: Vec<P> = []
-        for p in poly[0] { pts.push(plus(at, spin_about(P { x: if back { -p.x } else { p.x }, y: p.y }, zero, angle))) }
-        out.add(pts)
-    }
-    out
-}
-
-fn extent(s: PolySet) -> Box {
-    let p = s.polys[0][0][0]
-    let l = p.x
-    let r = p.x
-    let t = p.y
-    let u = p.y
-    for poly in s.polys { for q in poly[0] {
-        l = low(l, q.x)
-        r = high(r, q.x)
-        t = low(t, q.y)
-        u = high(u, q.y)
-    } }
-    Box { x: l, y: t, w: r - l, h: u - t }
-}
-
-// The text under a symbol, a millimetre below its lower edge.
-fn caption(text: str, tall: i64, below: i64, error: i64) -> PolySet {
-    let pen = near(tall.to_f64() / 8.0)
-    let set = PolySet.new()
-    for l in pcbnew.stroke.lines(pcbnew.stroke.Font.new(), text, pcbnew.geom.pt(0, 0), pcbnew.stroke.Style { width: tall, height: tall, thick: pen }) {
-        let pts: Vec<P> = []
-        for q in pcbnew.drc.sliver_stroke(l.a, l.b, high(pen / 2, 1), error) { pts.push(P { x: q.x, y: q.y }) }
-        set.add(pts)
-    }
-    if set.polys.is_empty() { return set }
-    set = (move set).simplified()
-    let q = extent(set)
-    let by = P { x: -(q.x + q.w / 2), y: below + 1000000 - q.y }
-    for poly in 0..set.polys.len() { for ring in 0..set.polys[poly].len() { for k in 0..set.polys[poly][ring].len() {
-        set.polys[poly][ring][k] = plus(set.polys[poly][ring][k], by)
-    } } }
-    set
-}
-
-/// A matrix symbol, corner for corner as PCB_BARCODE makes it.
-fn BoardPlot.plain_symbol(mut b: BoardPlot, i: u64, part: u64, layer: u64) -> Option<PolySet> fails { Unsupported } {
-    let kind = b.d.string(i, "type")
-    if kind.is_empty() { kind = "qr" }
-    if kind != "qr" && kind != "microqr" && kind != "datamatrix" { return .None }
-    let at_node = b.d.kid(i, "at")
-    if at_node == BARCODE_NONE { return .None }
-    let text = b.fill(b.d.string(i, "text"), part, layer, 0)?
-    if text.is_empty() { return .None }
-    let level = b.d.string(i, "ecc_level")
-    let ecc: u64 = if level == "H" && kind != "microqr" { 3 } else if level == "Q" || level == "H" { 2 } else if level == "M" { 1 } else { 0 }
-    let grid = if kind == "datamatrix" { pcbnew.barcode_dm.encode(text) } else {
-        let qr = if kind == "microqr" { pcbnew.barcode_qr.micro(text, ecc) } else { pcbnew.barcode_qr.encode(text, ecc) }
-        pcbnew.barcode_dm.Grid { width: qr.size, height: qr.size, cells: qr.cells }
-    }
-    if grid.width == 0 { return .None }
-    let size = b.d.spot(i, "size")
-    let ink = PolySet.new()
-    let half = P { x: high(size.x / 2, 5000), y: high(size.y / 2, 5000) }
-    for bar in symbol_bars(grid, half) { ink.add(bar) }
-    let tall = if b.d.flag(i, "hide") { 0 } else { b.d.length(i, "text_height") }
-    if tall > 0 { ink.append(caption(text, tall, half.y, b.error)) }
-    ink = (move ink).fractured()
-    if b.d.flag(i, "knockout") {
-        let margins = b.d.spot(i, "margins")
-        let least = (low(size.x, size.y) + 999999) / 1000000 * 100000
-        let q = extent(ink)
-        let wide = high(margins.x, least)
-        let deep = high(margins.y, least)
-        let frame = PolySet.new()
-        frame.add(box_ring(q.x - wide, q.y - deep, q.x + q.w + wide, q.y + q.h + deep))
-        ink = frame.with(.Subtract, ink).fractured()
-    }
-    let back = b.d.string(i, "layer").starts_with("B.")
-    .Some(turned_by(ink, b.d.spot(i, "at"), b.d.real(at_node, 2), back).fractured())
+// The place and angle of the part a barcode is in. KiCad draws the caption there and brings it back.
+fn BoardPlot.barcode_home(b: BoardPlot, part: u64) -> (P, f64) {
+    if part == BARCODE_NONE { (P { x: 0, y: 0 }, 0.0) } else { (b.parts[part].at, b.parts[part].angle) }
 }
 
 fn BoardPlot.barcode(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     let whole = PolySet.new()
-    if b.plain_symbol(i, part, layer)? is .Some(one) { whole = one } else {
-        let (geo, span, _) = b.barcode_geo(i, part, layer)?
-        for k in span.first..span.first + span.len {
-            let p = geo.prims[k]
-            if p.len < 3 { continue }
-            let pts: Vec<P> = []
-            for idx in p.first..p.first + p.len {
-                let q = geo.pts[idx]
-                pts.push(P { x: q.x, y: q.y })
-            }
-            whole.add(pts)
+    let (geo, span, _) = b.barcode_geo(i, part, layer)?
+    for k in span.first..span.first + span.len {
+        let p = geo.prims[k]
+        if p.len < 3 { continue }
+        let pts: Vec<P> = []
+        for idx in p.first..p.first + p.len {
+            let q = geo.pts[idx]
+            pts.push(P { x: q.x, y: q.y })
         }
-        whole = (move whole).fractured()
+        whole.add(pts)
     }
+    whole = (move whole).fractured()
     if whole.polys.is_empty() { return }
     c.pen.color = b.theme.of(layer)
     if c.gerber { c.mark(b.shape_tag(i, on, part, layer)) }
@@ -203,8 +91,33 @@ fn BoardPlot.barcode_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Uns
     Box { x: q.x0, y: q.y0, w: q.x1 - q.x0, h: q.y1 - q.y0 }
 }
 
-test "a bar that goes on below is one bar" {
-    let g = pcbnew.barcode_dm.Grid { width: 2, height: 3, cells: [1, 1, 1, 0, 1, 0] }
-    let bars = symbol_bars(g, P { x: 100, y: 300 })
-    assert bars.len() == 2 && bars[1][0].y == -100 && bars[1][2].y == 300 && bars[1][2].x == 0
+test "captions of barcodes in a turned part are rounded where the part stands" {
+    provide { std.sys.MemFs() } {
+        for kind in ["code39", "qr"] {
+            let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (5 \"F.SilkS\" user)) (footprint \"badge\" (layer \"F.Cu\") (at 10 20 37) (barcode (at 13 24 15) (layer \"F.SilkS\") (size 6 6) (text \"ABC\") (text_height 1) (type $kind) (ecc_level L))))"
+            let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+            let i: u64 = 0
+            while b.d.name(i) != "barcode" { i += 1 }
+            assert b.parts.len() == 1
+            let g = pcbnew.geom.Geo.new()
+            let (body, _) = pcbnew.barcode_linear.draw(mut g, kind, "ABC",
+                pcbnew.geom.pt(13000000, 24000000), pcbnew.geom.pt(6000000, 6000000), 15.0,
+                false, false, pcbnew.geom.pt(0, 0), 1000000, 0, b.error, pcbnew.geom.pt(10000000, 20000000), 37.0)
+            let want: Set<(i64, i64)> = Set.new()
+            for k in body.first..body.first + body.len {
+                let q = g.prims[k]
+                for x in q.first..q.first + q.len { let _ = want.insert((g.pts[x].x, g.pts[x].y)) }
+            }
+            let got: Set<(i64, i64)> = Set.new()
+            let (geo, span, _) = b.barcode_geo(i, 0, F_SILK)?
+            for k in span.first..span.first + span.len {
+                let q = geo.prims[k]
+                for x in q.first..q.first + q.len {
+                    assert want.contains((geo.pts[x].x, geo.pts[x].y))
+                    let _ = got.insert((geo.pts[x].x, geo.pts[x].y))
+                }
+            }
+            assert want.len() > 100 && got.len() == want.len()
+        }
+    }
 }
