@@ -1,0 +1,148 @@
+namespace kicad_ipc
+
+// The engine schedules work. Only the board commit can supply created KIIDs
+// or decide whether a connection actually routed.
+priv fn routing_model(doc: PlanDoc) -> pcbnew.plan.PlanDoc fails { Failed } {
+    let p = pcbnew.plan.PlanDoc { revision: doc.revision }
+    for it in doc.items {
+        let raw = std.json.Value.parse(it.data_json) catch { _ => fail Failed { why: "invalid plan item ${it.id}" } }
+        let data = std.json.encode(asm_with(raw, "id", .Str { value: it.id.clone() }))
+        if it.kind == "group" {
+            let group = std.json.decode<pcbnew.plan.PlanGroup>(data) catch { _ => fail Failed { why: "invalid group ${it.id}" } }
+            p.groups.push(move group)
+        } else if it.kind == "corridor" {
+            let corridor = std.json.decode<pcbnew.plan.PlanCorridor>(data) catch { _ => fail Failed { why: "invalid corridor ${it.id}" } }
+            corridor.status = it.status.clone()
+            if !it.layer.is_empty() { corridor.layer = it.layer.clone() }
+            corridor.routed = it.routed
+            corridor.total = 0
+            corridor.failed = 0
+            p.corridors.push(move corridor)
+        } else if it.kind == "plane" {
+            let plane = std.json.decode<pcbnew.plan.PlanPlane>(data) catch { _ => fail Failed { why: "invalid plane ${it.id}" } }
+            plane.status = it.status.clone()
+            if !it.layer.is_empty() { plane.layer = it.layer.clone() }
+            p.planes.push(move plane)
+        }
+    }
+    move p
+}
+
+priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if tx_of(d, c.actor).is_some() { return refuse(BUSY, "finish the active edit before routing a plan") }
+    let doc = load_plan(d.path)
+    let reply = std.bytes.Bytes.new()
+    if doc.stopped {
+        doc.stopped = false
+        doc.revision += 1
+        save_plan(d.path, doc)
+        put_bool(mut reply, 1, true)
+        put_bool(mut reply, 2, true)
+        put_text(mut reply, 8, "{}")
+        return good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+    }
+    let p = routing_model(doc) catch { Failed { why } => return refuse(BAD, why) }
+    let only: Vec<str> = []
+    for f in every(body, 2) { only.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
+    let step = pcbnew.plan.route_plan_step(p, only, int(body, 3), c.client)
+    put_bool(mut reply, 1, step.done)
+    let report = std.json.object()
+    let changed = false
+    if !step.corridor.is_empty() {
+        let source = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+        let board = pcbnew.board.parse(source) catch { _ => return refuse(BAD, "cannot parse board") }
+        for corridor in p.corridors {
+            if corridor.id != step.corridor { continue }
+            let layer = layer_number(corridor.layer)
+            if layer == 0 || !d.layers.contains(layer) || api_layer_to_board(layer) == pcbnew.board.NO_LAYER {
+                return refuse(BAD, "invalid corridor copper layer")
+            }
+            let nets: Vec<str> = []
+            for group in p.groups { if group.id == corridor.group { nets = group.nets.clone() } }
+            if nets.is_empty() { return refuse(BAD, "corridor has no group nets") }
+            if corridor.routed < 0 || corridor.routed >= nets.len().to_i64() { return refuse(BAD, "invalid corridor progress") }
+            let request = std.bytes.Bytes.new()
+            let selected: Set<str> = Set.new()
+            for i in corridor.routed.to_u64()..step.routed.to_u64() {
+                let _ = selected.insert(nets[i].clone())
+            }
+            let found: Set<str> = Set.new()
+            for item in board.items {
+                if item.kind != .Pad || item.net == 0 || item.net >= board.nets.len() { continue }
+                let net = board.nets[item.net].name
+                if selected.contains(net) && !item.uuid.is_empty() {
+                    put_id(mut request, 2, item.uuid)
+                    let _ = found.insert(net.clone())
+                }
+            }
+            for net in nets {
+                if !selected.contains(net) { continue }
+                if !found.contains(net) { return refuse(BAD, "no pads for plan net $net") }
+            }
+            let guide = std.bytes.Bytes.new()
+            for pt in corridor.path {
+                let node = std.bytes.Bytes.new()
+                put_vec2(mut node, 1, (pt.x * 1000000.0).to_i64(), (pt.y * 1000000.0).to_i64())
+                put_message(mut guide, 1, node)
+            }
+            if !corridor.path.is_empty() { put_message(mut request, 3, guide) }
+            put_uint(mut request, 4, layer)
+            put_uint(mut request, 7, uint(body, 4))
+            let result = sketch_route(mut d, c, request.view_of())
+            if result.code != OK { return result }
+            let data = result.body.view_of()
+            let failed = int(data, 3)
+            let routed = if failed > 0 || uint(data, 6) != 0 { corridor.routed } else { step.routed }
+            let state = if failed > 0 { "failed" } else if routed == step.total { "routed" } else { "routing" }
+            for it in mut doc.items {
+                if it.id != step.corridor { continue }
+                it.routed = routed
+                it.total = step.total
+                it.status = state.clone()
+            }
+            for f in every(data, 8) { put_text(mut reply, 7, text(data[f.from..f.to], 1)) }
+            put_text(mut reply, 3, step.corridor)
+            put_int(mut reply, 4, routed)
+            put_int(mut reply, 5, step.total)
+            put_int(mut reply, 6, failed)
+            report.push(step.corridor, std.json.Value.parse("{\"state\":\"$state\",\"routed\":$routed,\"total\":${step.total}}") ?? std.json.Value.Null)
+            changed = true
+            break
+        }
+    } else {
+        let edits: Vec<kicad_doc.Edit> = []
+        for plane in p.planes {
+            if plane.status != "approved" || (!only.is_empty() && !only.contains(plane.id)) { continue }
+            let layer = layer_number(plane.layer)
+            if layer == 0 || !d.layers.contains(layer) || api_layer_to_board(layer) == pcbnew.board.NO_LAYER {
+                return refuse(BAD, "invalid plane copper layer")
+            }
+            if plane.outline.is_empty() || plane.net.is_empty() || !d.net_seen.contains(plane.net) {
+                return refuse(BAD, "plane requires an outline and a board net")
+            }
+            let id = fresh_id()
+            let zone = "(zone (net ${quoted(plane.net)}) (layer ${quoted(plane.layer)}) (uuid \"$id\") (priority ${plane.priority}) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))"
+            for ring in plane.outline {
+                if ring.len() < 3 { return refuse(BAD, "plane requires three vertices") }
+                zone.push(" (polygon (pts")
+                for pt in ring {
+                    zone.push(" (xy ${kicad_scene.millimetres((pt.x * 1000000.0).to_i64())} ${kicad_scene.millimetres((pt.y * 1000000.0).to_i64())})")
+                }
+                zone.push("))")
+            }
+            zone.push(")")
+            edits.push(edit(d, id, .Some(zone)))
+            put_text(mut reply, 7, id)
+            for it in mut doc.items { if it.id == plane.id { it.status = "routed" } }
+            report.push(plane.id, std.json.Value.parse(r#"{"state":"routed","routed":1,"total":1}"#) ?? std.json.Value.Null)
+            changed = true
+        }
+        if apply_edits(mut d, c, "Route plan planes", move edits) is .Some(err) { return err }
+    }
+    if changed {
+        doc.revision += 1
+        save_plan(d.path, doc)
+    }
+    put_text(mut reply, 8, std.json.encode(report.finish()))
+    good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+}

@@ -1,0 +1,575 @@
+namespace pcbnew.drc_parity
+
+/// One schematic-to-PCB parity violation matching KiCad's
+/// `DRC_TEST_PROVIDER_SCHEMATIC_PARITY` (`schematic_parity` array in DRC JSON).
+@derive(std.Json, Eq)
+pub struct Finding {
+    pub code: str
+    pub severity: str
+    pub message: str
+    pub x_mm: f64 = 0.0
+    pub y_mm: f64 = 0.0
+    pub items: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct DispatchReq {
+    pcb: str
+    netlist: str
+    severities: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+priv struct DispatchResp {
+    schematic_parity: Vec<Finding>
+}
+
+priv struct SchComp {
+    ref_des: str
+    value: str
+    fpid: str
+    dnp: bool
+    exclude_from_bom: bool
+    exclude_from_sim: bool
+    exclude_from_board: bool
+    fields: Vec<(str, str)>
+    pins: Map<str, str>
+    pin_order: Vec<str>
+}
+
+priv struct PcbPad {
+    number: str
+    uuid: str
+    net: str
+    is_nc: bool
+}
+
+priv struct PcbFp {
+    ref_des: str
+    value: str
+    fpid: str
+    uuid: str
+    x_mm: f64
+    y_mm: f64
+    board_only: bool
+    dnp: bool
+    exclude_from_bom: bool
+    exclude_from_sim: bool
+    fields: Map<str, str>
+    pads: Vec<PcbPad>
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        let inner = raw[1..raw.len() - 1]
+        if !inner.contains("\\") { return inner.clone() }
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let n = inner.byte(i + 1)
+                if n == '"' { out.push_byte('"') }
+                else if n == '\\' { out.push_byte('\\') }
+                else if n == 'n' { out.push_byte('\n') }
+                else if n == 'r' { out.push_byte('\r') }
+                else if n == 't' { out.push_byte('\t') }
+                else { out.push_byte(n) }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.to_str() ?? inner.clone()
+    }
+    raw.clone()
+}
+
+priv fn node_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if !nodes[idx].list || idx + 1 >= nodes[idx].after { return "" }
+    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
+}
+
+priv fn node_atom(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    unquote(src[nodes[idx].start..nodes[idx].end].clone())
+}
+
+priv fn is_blank_datasheet(s: str) -> bool {
+    s.is_empty() || s == "~"
+}
+
+/// Parse KiCad S-expression `.net` (version E) netlist into schematic components
+/// and their pin->net maps.
+priv fn parse_netlist(src: str) -> Vec<SchComp> {
+    let comps: Vec<SchComp> = []
+    let comp_idx: Map<str, u64> = Map.new()
+    let nodes = kicad_sexpr.parse(src) catch { _ => return comps }
+    if nodes.is_empty() || !nodes[0].list { return comps }
+
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = node_head(src, nodes, j)
+            if h == "components" {
+                let c = j + 2
+                while c < nodes[j].after {
+                    if nodes[c].list && node_head(src, nodes, c) == "comp" {
+                        let sc = SchComp {
+                            ref_des: "", value: "", fpid: "",
+                            dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_board: false,
+                            fields: [], pins: Map.new(), pin_order: [],
+                        }
+                        let k = c + 2
+                        while k < nodes[c].after {
+                            if nodes[k].list {
+                                let kh = node_head(src, nodes, k)
+                                if kh == "ref" && k + 2 < nodes[k].after {
+                                    sc.ref_des = node_atom(src, nodes, k + 2)
+                                } else if kh == "value" && k + 2 < nodes[k].after {
+                                    sc.value = node_atom(src, nodes, k + 2)
+                                } else if kh == "footprint" && k + 2 < nodes[k].after {
+                                    sc.fpid = node_atom(src, nodes, k + 2)
+                                } else if kh == "datasheet" && k + 2 < nodes[k].after {
+                                    sc.fields.push(("Datasheet", node_atom(src, nodes, k + 2)))
+                                } else if kh == "description" && k + 2 < nodes[k].after {
+                                    sc.fields.push(("Description", node_atom(src, nodes, k + 2)))
+                                } else if kh == "property" {
+                                    let pname = ""
+                                    let pval = ""
+                                    let p = k + 2
+                                    while p < nodes[k].after {
+                                        if nodes[p].list {
+                                            let ph = node_head(src, nodes, p)
+                                            if ph == "name" && p + 2 < nodes[p].after { pname = node_atom(src, nodes, p + 2) }
+                                            else if ph == "value" && p + 2 < nodes[p].after { pval = node_atom(src, nodes, p + 2) }
+                                        }
+                                        p = nodes[p].after
+                                    }
+                                    if pname == "dnp" { sc.dnp = true }
+                                    else if pname == "exclude_from_bom" { sc.exclude_from_bom = true }
+                                    else if pname == "exclude_from_sim" { sc.exclude_from_sim = true }
+                                    else if pname == "exclude_from_board" { sc.exclude_from_board = true }
+                                    else if !pname.is_empty() && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" && pname != "ki_fp_filters" {
+                                        sc.fields.push((move pname, move pval))
+                                    }
+                                } else if kh == "fields" {
+                                    let f = k + 2
+                                    while f < nodes[k].after {
+                                        if nodes[f].list && node_head(src, nodes, f) == "field" {
+                                            let fname = ""
+                                            let fval = ""
+                                            let p = f + 2
+                                            while p < nodes[f].after {
+                                                if nodes[p].list && node_head(src, nodes, p) == "name" && p + 2 < nodes[p].after {
+                                                    fname = node_atom(src, nodes, p + 2)
+                                                } else if !nodes[p].list {
+                                                    fval = node_atom(src, nodes, p)
+                                                }
+                                                p = nodes[p].after
+                                            }
+                                            if !fname.is_empty() {
+                                                sc.fields.push((move fname, move fval))
+                                            }
+                                        }
+                                        f = nodes[f].after
+                                    }
+                                }
+                            }
+                            k = nodes[k].after
+                        }
+                        if !sc.ref_des.is_empty() && !sc.exclude_from_board {
+                            let idx = comps.len()
+                            comp_idx.insert(sc.ref_des.clone(), idx)
+                            comps.push(move sc)
+                        }
+                    }
+                    c = nodes[c].after
+                }
+            } else if h == "nets" {
+                let n = j + 2
+                while n < nodes[j].after {
+                    if nodes[n].list && node_head(src, nodes, n) == "net" {
+                        let net_name = ""
+                        let k = n + 2
+                        while k < nodes[n].after {
+                            if nodes[k].list {
+                                let kh = node_head(src, nodes, k)
+                                if kh == "name" && k + 2 < nodes[k].after {
+                                    net_name = node_atom(src, nodes, k + 2)
+                                } else if kh == "node" {
+                                    let nref = ""
+                                    let npin = ""
+                                    let p = k + 2
+                                    while p < nodes[k].after {
+                                        if nodes[p].list {
+                                            let ph = node_head(src, nodes, p)
+                                            if ph == "ref" && p + 2 < nodes[p].after { nref = node_atom(src, nodes, p + 2) }
+                                            else if ph == "pin" && p + 2 < nodes[p].after { npin = node_atom(src, nodes, p + 2) }
+                                        }
+                                        p = nodes[p].after
+                                    }
+                                    if !nref.is_empty() && !npin.is_empty() {
+                                        if (try comp_idx.get(nref)) is .Ok(ci) {
+                                            if !comps[ci].pins.contains(npin) {
+                                                comps[ci].pin_order.push(npin.clone())
+                                            }
+                                            comps[ci].pins.insert(move npin, net_name.clone())
+                                        }
+                                    }
+                                }
+                            }
+                            k = nodes[k].after
+                        }
+                    }
+                    n = nodes[n].after
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    comps
+}
+
+/// Parse footprints, attributes, properties, and pads from a `.kicad_pcb` S-expression.
+priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
+    let fps: Vec<PcbFp> = []
+    let nodes = kicad_sexpr.parse(src) catch { _ => return fps }
+    if nodes.is_empty() || !nodes[0].list { return fps }
+
+    // Legacy net id -> name table (for KiCad 7/8/9 boards where pads carry `(net N "name")`)
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && node_head(src, nodes, j) == "footprint" {
+            let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
+                node_atom(src, nodes, j + 2)
+            } else { "" }
+            let fp = PcbFp {
+                ref_des: "", value: "", fpid: move fpid, uuid: "",
+                x_mm: 0.0, y_mm: 0.0,
+                board_only: false, dnp: false, exclude_from_bom: false, exclude_from_sim: false,
+                fields: Map.new(), pads: [],
+            }
+            let k = j + 3
+            while k < nodes[j].after {
+                if nodes[k].list {
+                    let kh = node_head(src, nodes, k)
+                    if kh == "uuid" && k + 2 < nodes[k].after {
+                        fp.uuid = node_atom(src, nodes, k + 2)
+                    } else if kh == "at" && k + 3 < nodes[k].after {
+                        fp.x_mm = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 0.0
+                        fp.y_mm = std.num.parse_f64(node_atom(src, nodes, k + 3)) ?? 0.0
+                    } else if kh == "transform" {
+                        let t = k + 2
+                        while t < nodes[k].after {
+                            if nodes[t].list && node_head(src, nodes, t) == "translate" && t + 3 < nodes[t].after {
+                                fp.x_mm = std.num.parse_f64(node_atom(src, nodes, t + 2)) ?? 0.0
+                                fp.y_mm = std.num.parse_f64(node_atom(src, nodes, t + 3)) ?? 0.0
+                            }
+                            t = nodes[t].after
+                        }
+                    } else if kh == "attr" {
+                        let a = k + 2
+                        while a < nodes[k].after {
+                            if !nodes[a].list {
+                                let flag = node_atom(src, nodes, a)
+                                if flag == "board_only" { fp.board_only = true }
+                                else if flag == "dnp" { fp.dnp = true }
+                                else if flag == "exclude_from_bom" { fp.exclude_from_bom = true }
+                                else if flag == "exclude_from_sim" { fp.exclude_from_sim = true }
+                            }
+                            a = nodes[a].after
+                        }
+                    } else if kh == "property" && k + 3 < nodes[k].after {
+                        let pname = node_atom(src, nodes, k + 2)
+                        let pval = node_atom(src, nodes, k + 3)
+                        if pname == "Reference" { fp.ref_des = pval.clone() }
+                        else if pname == "Value" { fp.value = pval.clone() }
+                        else if pname != "Component Class" {
+                            fp.fields.insert(move pname, move pval)
+                        }
+                    } else if kh == "fp_text" && k + 3 < nodes[k].after {
+                        let kind = node_atom(src, nodes, k + 2)
+                        let val = node_atom(src, nodes, k + 3)
+                        if kind == "reference" && fp.ref_des.is_empty() { fp.ref_des = move val }
+                        else if kind == "value" && fp.value.is_empty() { fp.value = move val }
+                    } else if kh == "pad" && k + 2 < nodes[k].after {
+                        let pnum = node_atom(src, nodes, k + 2)
+                        let puuid = ""
+                        let pnet = ""
+                        let is_nc = false
+                        let p = k + 3
+                        while p < nodes[k].after {
+                            if nodes[p].list {
+                                let ph = node_head(src, nodes, p)
+                                if ph == "uuid" && p + 2 < nodes[p].after {
+                                    puuid = node_atom(src, nodes, p + 2)
+                                } else if ph == "net" {
+                                    // KiCad 10: (net "name"); KiCad 7-9: (net N "name")
+                                    if p + 3 < nodes[p].after && !nodes[p + 3].list {
+                                        pnet = node_atom(src, nodes, p + 3)
+                                    } else if p + 2 < nodes[p].after && !nodes[p + 2].list {
+                                        pnet = node_atom(src, nodes, p + 2)
+                                    }
+                                } else if ph == "pintype" && p + 2 < nodes[p].after {
+                                    if node_atom(src, nodes, p + 2) == "no_connect" { is_nc = true }
+                                }
+                            }
+                            p = nodes[p].after
+                        }
+                        if !pnum.is_empty() {
+                            fp.pads.push(PcbPad { number: move pnum, uuid: move puuid, net: move pnet, is_nc })
+                        }
+                    }
+                }
+                k = nodes[k].after
+            }
+            fps.push(move fp)
+        }
+        j = nodes[j].after
+    }
+    fps
+}
+
+priv fn rule_severity(sevs: Map<str, str>, code: str, default_sev: str) -> str {
+    if (try sevs.get(code)) is .Ok(s) {
+        if !s.is_empty() { return s.clone() }
+    }
+    default_sev.clone()
+}
+
+/// Run KiCad's schematic-to-PCB parity checks (`DRC_TEST_PROVIDER_SCHEMATIC_PARITY`)
+/// comparing a `.kicad_pcb` board against a KiCad `.net` S-expression netlist.
+pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let comps = parse_netlist(netlist_text)
+    let fps = parse_pcb_footprints(pcb_text)
+
+    // 1. Duplicate footprints on board (case-insensitive reference, skipping board_only)
+    let seen_refs: Map<str, u64> = Map.new()
+    let dup_sev = rule_severity(severities, "duplicate_footprint", "error")
+    for i in 0..fps.len() {
+        let key = fps[i].ref_des.lower()
+        if key.is_empty() { continue }
+        if (try seen_refs.get(key)) is .Ok(first_idx) {
+            if !fps[i].board_only && dup_sev != "ignore" {
+                findings.push(Finding {
+                    code: "duplicate_footprint",
+                    severity: dup_sev.clone(),
+                    message: "Duplicate footprint ${fps[i].ref_des}",
+                    x_mm: fps[i].x_mm,
+                    y_mm: fps[i].y_mm,
+                    items: [fps[i].uuid.clone(), fps[first_idx].uuid.clone()],
+                })
+            }
+        } else {
+            seen_refs.insert(move key, i)
+        }
+    }
+
+    let miss_sev = rule_severity(severities, "missing_footprint", "error")
+    let par_sev = rule_severity(severities, "footprint_symbol_mismatch", rule_severity(severities, "schematic_parity", "error"))
+    let field_sev = rule_severity(severities, "schematic_fields_parity", "ignore")
+    let net_sev = rule_severity(severities, "net_conflict", "error")
+    let extra_sev = rule_severity(severities, "extra_footprint", "error")
+
+    let comp_refs: Set<str> = Set.new()
+    for comp in comps {
+        let _ = comp_refs.insert(comp.ref_des.clone())
+        // Match footprint by Reference; prefer matching FPID when multiple share a Reference
+        let matched: Option<u64> = .None
+        for fi in 0..fps.len() {
+            if fps[fi].ref_des != comp.ref_des { continue }
+            if matched.is_none() { matched = .Some(fi) }
+            if fps[fi].fpid == comp.fpid {
+                matched = .Some(fi)
+                break
+            }
+        }
+
+        let .Some(fi) = matched else {
+            if miss_sev != "ignore" {
+                findings.push(Finding {
+                    code: "missing_footprint",
+                    severity: miss_sev.clone(),
+                    message: "Missing footprint ${comp.ref_des} (${comp.value})",
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    items: [],
+                })
+            }
+            continue
+        }
+
+        let fp = fps[fi]
+
+        // 2. Value, FPID, and DNP / BOM / Sim attribute parity
+        if par_sev != "ignore" {
+            if comp.value != fp.value {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "Value (${fp.value}) doesn't match symbol value (${comp.value})",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+            if !comp.fpid.is_empty() && comp.fpid != fp.fpid {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "${fp.fpid} doesn't match footprint given by symbol (${comp.fpid})",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+            if comp.dnp != fp.dnp {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "Schematic parity: 'Do not populate' settings differ",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+            if comp.exclude_from_bom != fp.exclude_from_bom {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "Schematic parity: 'Exclude from bill of materials' settings differ",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+            if comp.exclude_from_sim != fp.exclude_from_sim {
+                findings.push(Finding {
+                    code: "footprint_symbol_mismatch",
+                    severity: par_sev.clone(),
+                    message: "Schematic parity: 'Exclude from simulation' settings differ",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+        }
+
+        // 3. Custom field parity
+        if field_sev != "ignore" {
+            for pair in comp.fields {
+                let fname = pair.0
+                let fval = pair.1
+                if fname == "Reference" || fname == "Value" || fname == "Footprint" || fname == "Component Class" {
+                    continue
+                }
+                if (try fp.fields.get(fname)) is .Ok(fp_val) {
+                    if fname == "Datasheet" && is_blank_datasheet(fp_val) && is_blank_datasheet(fval) {
+                        continue
+                    }
+                    if fp_val != fval {
+                        findings.push(Finding {
+                            code: "schematic_fields_parity",
+                            severity: field_sev.clone(),
+                            message: "Field '${fname}' differs (PCB: '${fp_val}', Schematic: '${fval}')",
+                            x_mm: fp.x_mm, y_mm: fp.y_mm,
+                            items: [fp.uuid.clone()],
+                        })
+                        break
+                    }
+                } else {
+                    findings.push(Finding {
+                        code: "schematic_fields_parity",
+                        severity: field_sev.clone(),
+                        message: "Missing symbol field '${fname}' in footprint",
+                        x_mm: fp.x_mm, y_mm: fp.y_mm,
+                        items: [fp.uuid.clone()],
+                    })
+                    break
+                }
+            }
+        }
+
+        // 4. Pad <-> Pin net parity
+        if net_sev != "ignore" {
+            let fp_pad_nums: Set<str> = Set.new()
+            for pad in fp.pads {
+                let _ = fp_pad_nums.insert(pad.number.clone())
+                let has_pin = comp.pins.contains(pad.number)
+                let sch_net = if (try comp.pins.get(pad.number)) is .Ok(sn) { sn.clone() } else { "" }
+                if !pad.net.is_empty() && !has_pin {
+                    findings.push(Finding {
+                        code: "net_conflict",
+                        severity: net_sev.clone(),
+                        message: "No corresponding pin found in schematic",
+                        x_mm: fp.x_mm, y_mm: fp.y_mm,
+                        items: [pad.uuid.clone()],
+                    })
+                } else if pad.net.is_empty() && !sch_net.is_empty() && !sch_net.starts_with("unconnected-") {
+                    findings.push(Finding {
+                        code: "net_conflict",
+                        severity: net_sev.clone(),
+                        message: "Pad missing net given by schematic (${sch_net})",
+                        x_mm: fp.x_mm, y_mm: fp.y_mm,
+                        items: [pad.uuid.clone()],
+                    })
+                } else if has_pin && pad.net != sch_net {
+                    let unc_ok = pad.net.starts_with("unconnected-") && pad.net.starts_with(sch_net)
+                    let nc_ok = pad.is_nc && pad.net.starts_with("${sch_net}_")
+                    let both_unc = pad.net.is_empty() && sch_net.starts_with("unconnected-")
+                    if !unc_ok && !nc_ok && !both_unc {
+                        findings.push(Finding {
+                            code: "net_conflict",
+                            severity: net_sev.clone(),
+                            message: "Pad net (${pad.net}) doesn't match net given by schematic (${sch_net})",
+                            x_mm: fp.x_mm, y_mm: fp.y_mm,
+                            items: [pad.uuid.clone()],
+                        })
+                    }
+                }
+            }
+            for pin_num in comp.pin_order {
+                if !fp_pad_nums.contains(pin_num) {
+                    let sch_net = if (try comp.pins.get(pin_num)) is .Ok(sn) { sn.clone() } else { "" }
+                    let desc = if sch_net.starts_with("unconnected-") || sch_net.is_empty() {
+                        pin_num.clone()
+                    } else {
+                        "${pin_num} (${sch_net})"
+                    }
+                    findings.push(Finding {
+                        code: "net_conflict",
+                        severity: net_sev.clone(),
+                        message: "No pad found for pin ${desc} in schematic",
+                        x_mm: fp.x_mm, y_mm: fp.y_mm,
+                        items: [fp.uuid.clone()],
+                    })
+                }
+            }
+        }
+    }
+
+    // 5. Extra footprints on board not in schematic (skipping board_only)
+    if extra_sev != "ignore" {
+        for fp in fps {
+            if fp.board_only || fp.ref_des.is_empty() { continue }
+            if !comp_refs.contains(fp.ref_des) {
+                findings.push(Finding {
+                    code: "extra_footprint",
+                    severity: extra_sev.clone(),
+                    message: "Extra footprint ${fp.ref_des}",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+        }
+    }
+
+    findings
+}
+
+/// Typed JSON dispatch entrypoint for Wing 2 CLI (`pcb drc --schematic-parity`) / IPC / FFI.
+pub fn dispatch(op: str, payload: str) -> Option<str> {
+    if op == "pcb.schematic_parity" {
+        let req = std.json.decode<DispatchReq>(payload) catch { _ => return .Some("{\"error\":\"invalid request\"}") }
+        let findings = check(req.pcb, req.netlist, req.severities)
+        return .Some(std.json.encode(DispatchResp { schematic_parity: move findings }))
+    }
+    .None
+}

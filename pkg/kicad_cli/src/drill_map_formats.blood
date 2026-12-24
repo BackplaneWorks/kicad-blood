@@ -1,0 +1,186 @@
+namespace kicad_cli.drill
+
+// All three plotters consume the same board-space drawing list.
+// DXF and Gerber invert Y about the drill origin. PostScript inverts
+// about the paper height and uses decimils on a landscape A4 page.
+struct MapWriter {
+    ext:str
+    data:std.bytes.Bytes
+    table:std.bytes.Bytes
+    codes:Map<i64,u64>
+    pen:i64 = -1
+    factor:f64
+    ox:i64
+    oy:i64
+    handle:u64 = 41
+}
+
+// PCBNEW emits PostScript operands with six significant figures.
+fn ps_number(mut out:std.bytes.Bytes, v:f64) {
+    let a = std.f64.abs(v)
+    let scale = 10.0
+    let digits:u64 = 5
+    while digits > 0 && a >= scale { digits -= 1; scale *= 10.0 }
+    while a > 0.0 && a < scale/10.0 && digits < 12 { digits += 1; scale /= 10.0 }
+    kicad_plot.push_fixed(mut out,v,digits)
+}
+
+fn map_pen(mut w:MapWriter,d:i64) {
+    if d == w.pen { return }
+    w.pen = d
+    if w.ext == "ps" {
+        ps_number(mut w.data,d.to_f64()*w.factor)
+        w.data.push_str(" setlinewidth\n")
+    } else if w.ext == "gbr" {
+        let code = w.codes.lookup(d) ?? 0
+        if code == 0 {
+            code = 10+w.codes.len()
+            w.codes.insert(d,code)
+            w.table.push_str("%ADD${code}C,")
+            kicad_cli.model.push_nm_mm(mut w.table,d,6)
+            w.table.push_str("*%\n")
+        }
+        w.data.push_str("D$code*\n")
+    }
+}
+
+fn map_point(mut w:MapWriter,at:kicad_plot.P,first:bool) {
+    let p = mp(at.x-w.ox,at.y-w.oy)
+    if w.ext == "dxf" {
+        w.data.push_str(if first { " 10\n" } else { " 11\n" })
+        kicad_plot.push_fixed(mut w.data,p.x.to_f64()*w.factor,12)
+        w.data.push_str(if first { "\n 20\n" } else { "\n 21\n" })
+        kicad_plot.push_fixed(mut w.data,-p.y.to_f64()*w.factor,12)
+        w.data.push_str(if first { "\n 30\n0\n" } else { "\n 31\n0\n" })
+    } else if w.ext == "gbr" {
+        w.data.push_str("X${device(p.x,5)}Y${device(-p.y,5)}")
+    } else {
+        ps_number(mut w.data,p.x.to_f64()*w.factor)
+        w.data.push_byte(32)
+        ps_number(mut w.data,82680.0-p.y.to_f64()*w.factor)
+        w.data.push_byte(32)
+    }
+}
+
+fn entity(mut w:MapWriter,kind:str) {
+    w.data.push_str("  0\n$kind\n  5\n")
+    w.data.push_hex(w.handle,1,.Upper)
+    w.handle += 1
+    w.data.push_str("\n100\nAcDbEntity\n  8\nBLACK\n  6\nCONTINUOUS\n100\n")
+    w.data.push_str(if kind == "LINE" { "AcDbLine\n" } else { "AcDbCircle\n" })
+}
+
+fn segment(mut w:MapWriter,a:kicad_plot.P,b:kicad_plot.P) {
+    if w.ext == "dxf" { entity(mut w,"LINE") }
+    if w.ext == "ps" { w.data.push_str("newpath\n") }
+    map_point(mut w,a,true)
+    if w.ext == "gbr" { w.data.push_str("D02*\n") }
+    if w.ext == "ps" { w.data.push_str("moveto\n") }
+    map_point(mut w,b,false)
+    if w.ext == "gbr" { w.data.push_str("D01*\n") }
+    if w.ext == "ps" { w.data.push_str("lineto stroke\n") }
+}
+
+fn circular(mut w:MapWriter,p:kicad_plot.P,r:f64,a:f64,sweep:f64) {
+    let full = sweep == 360.0
+    if w.ext == "gbr" {
+        let steps:u64 = if full { 2 } else { 1 }
+        let da = sweep/steps.to_f64()
+        for i in 0..steps {
+            let v = kicad_plot.PF { x:r,y:0.0 }
+            let q = kicad_plot.spin(v,-a-da*i.to_f64())
+            let t = kicad_plot.spin(v,-a-da*(i+1).to_f64())
+            let x = kicad_plot.near(q.x)
+            let y = kicad_plot.near(q.y)
+            map_point(mut w,mp(p.x+x,p.y+y),true)
+            w.data.push_str(if da > 0.0 { "D02*\nG75*\nG02*\n" } else { "D02*\nG75*\nG03*\n" })
+            map_point(mut w,mp(p.x+kicad_plot.near(t.x),p.y+kicad_plot.near(t.y)),false)
+            let unit = 100000.0/25400000.0*25.4
+            let di = kicad_plot.near((p.x-w.ox).to_f64()*unit-(p.x+x-w.ox).to_f64()*unit)
+            let dj = kicad_plot.near((p.y+y-w.oy).to_f64()*unit-(p.y-w.oy).to_f64()*unit)
+            w.data.push_str("I${di}J${dj}D01*\nG01*\n")
+        }
+        return
+    }
+    let start = if sweep > 0.0 { -a-sweep } else { -a }
+    let stop = if sweep > 0.0 { -a } else { -a-sweep }
+    if w.ext == "dxf" {
+        entity(mut w,if full { "CIRCLE" } else { "ARC" })
+        map_point(mut w,p,true)
+        w.data.push_str(" 40\n")
+        kicad_plot.push_fixed(mut w.data,r*w.factor,12)
+        if !full {
+            w.data.push_str("\n100\nAcDbArc\n 50\n")
+            kicad_plot.push_fixed(mut w.data,kicad_plot.turn(start),8)
+            w.data.push_str("\n 51\n")
+            kicad_plot.push_fixed(mut w.data,kicad_plot.turn(stop),8)
+        }
+        w.data.push_byte(10)
+    } else {
+        map_point(mut w,p,true)
+        ps_number(mut w.data,r*w.factor)
+        if full { w.data.push_str(" 0 360") } else {
+            w.data.push_byte(32)
+            ps_number(mut w.data,start)
+            w.data.push_byte(32)
+            ps_number(mut w.data,stop)
+        }
+        w.data.push_str(" arc stroke\n")
+    }
+}
+
+fn map_formats(c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,ext:str,inches:bool,plot_origin:bool,date:str) -> std.bytes.Bytes {
+    let w = MapWriter { ext:ext.clone(), data:std.bytes.Bytes.new(),table:std.bytes.Bytes.new(),codes:Map.new(),
+        ox:if plot_origin { b.aux_x } else { 0 },oy:if plot_origin { b.aux_y } else { 0 },
+        factor: if ext == "ps" { 10000.0/(25.4*c.per_mm) } else if inches { 1.0/25400000.0 } else { 0.000001 } }
+    let font = kicad_plot.Font.new()
+    if ext == "ps" {
+        w.table.push_str("%!PS-Adobe-3.0\n%%Creator: PCBNEW\n%%CreationDate: $date\n%%Pages: 1\n%%BoundingBox: 0 0 596 842\n%%Orientation: Landscape\n%%EndComments\n%%Page: 1 1\ngsave\n0.0072 0.0072 scale\n1 setlinecap 1 setlinejoin\n82680 0 translate 90 rotate\n")
+    } else if ext == "dxf" {
+        w.table.push_str("  0\nSECTION\n  2\nHEADER\n  9\n$$ACADVER\n  1\nAC1018\n  9\n$$INSUNITS\n 70\n")
+        w.table.push_str(if inches { "1\n" } else { "4\n" })
+        w.table.push_str("  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n")
+    } else {
+        let rev = if b.revision.is_empty() { "rev?" } else { kicad_cli.gerber.project_field(b.revision) }
+        w.table.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,10.99.0-bp.17.4*%\n%TF.ProjectId,${kicad_cli.gerber.project_field(b.name)},${kicad_cli.gerber.project_guid(b.name)},$rev*%\n")
+        w.table.push_str("%TF.SameCoordinates,Original*%\n%TF.FileFunction,Drillmap*%\n%TF.FilePolarity,Positive*%\n%FSLAX45Y45*%\n%MOMM*%\n%LPD*%\nG01*\nG04 APERTURE LIST*\n")
+    }
+    for op in c.ops {
+        map_pen(mut w,op.pen.width)
+        match op.shape {
+            .Path(pts) => for i in 1..pts.len() { segment(mut w,pts[i-1],pts[i]) },
+            .Poly(pts) => {
+                if ext == "ps" {
+                    w.data.push_str("newpath\n")
+                    for i in 0..pts.len() {
+                        map_point(mut w,pts[i],true)
+                        w.data.push_str(if i == 0 { "moveto\n" } else { "lineto\n" })
+                    }
+                    w.data.push_str("stroke\n")
+                } else {
+                    for i in 1..pts.len() { segment(mut w,pts[i-1],pts[i]) }
+                }
+            },
+            .Rect(p,q) => {
+                let u = mp(q.x,p.y)
+                let v = mp(p.x,q.y)
+                segment(mut w,p,u)
+                segment(mut w,u,q)
+                segment(mut w,q,v)
+                segment(mut w,v,p)
+            },
+            .Circle(p,d) => circular(mut w,p,d.to_f64()/2.0,0.0,360.0),
+            .Arc(o,r,a,s) => circular(mut w,mp(kicad_plot.near(o.x),kicad_plot.near(o.y)),r,a,s),
+            .Text(t) => {
+                let strokes = font.strokes(t,op.pen.width)
+                for line in strokes { segment(mut w,line.a,line.b) }
+            },
+            _ => return std.bytes.Bytes.new()
+        }
+    }
+    if ext == "gbr" { w.table.push_str("G04 APERTURE END LIST*\n") }
+    w.table.push_bytes(w.data.view_of())
+    w.table.push_str(if ext == "gbr" { "M02*\n" } else if ext == "ps" { "showpage\ngrestore\n%%EOF\n" }
+                     else { "  0\nENDSEC\n  0\nEOF\n" })
+    move w.table
+}

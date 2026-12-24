@@ -125,3 +125,86 @@ test "unfilled teardrops participate in outside-board checks unlike ordinary unf
     assert !edge_candidate(b,1)
     assert !edge_candidate(b,2)
 }
+
+test "silk strokes can straddle the board without intersecting the edge" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+      (gr_text "I I" (at 0 1) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.1))))
+      (gr_text "I I" (at 2 1) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.1)))))"#)?
+    let ring: Vec<pcbnew.geom.P> = [pcbnew.geom.pt(0,0),pcbnew.geom.pt(4000000,0),pcbnew.geom.pt(4000000,2000000),pcbnew.geom.pt(0,2000000)]
+    let area = pcbnew.outline.store(mut b.geo,[ring],0)
+    let sp = b.items[0].shapes[0].span
+    assert pcbnew.geom.gap(b.geo,area.edges,sp,0).d == pcbnew.geom.FAR
+    assert straddles(b,area,sp)
+    assert !straddles(b,area,b.items[1].shapes[0].span)
+}
+
+test "Hilbert traversal preserves full unsigned range and degenerate axes" {
+    let max: u64 = 4294967295
+    assert edge_axis(4,4,4) == 0
+    assert edge_axis(-1,-2,0) == 2147483647
+    assert hilbert_distance(0,0) == 0
+    assert hilbert_distance(0,max) == 6148914691236517205
+    assert hilbert_distance(max,max) == 12297829382473034410
+    assert hilbert_distance(max,0) == 18446744073709551615
+}
+
+test "edge queries visit Hilbert order within each physical layer before margins" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal)
+        (25 "Edge.Cuts" user) (27 "Margin" user))
+      (gr_line (start 0 0) (end 10 0) (layer "Margin"))
+      (gr_line (start 9 10) (end 11 10) (layer "Edge.Cuts"))
+      (gr_line (start 9 0) (end 11 0) (layer "Edge.Cuts"))
+      (gr_line (start -1 0) (end 1 0) (layer "Edge.Cuts"))
+      (gr_line (start -1 10) (end 1 10) (layer "Edge.Cuts")))"#)?
+    let s = geometry_state(mut b,"","")
+    let query = pcbnew.geom.box_add(pcbnew.geom.box_empty(),pcbnew.geom.pt(5000000,5000000),6000000)
+    let items: Vec<u64> = []
+    for id in pcbnew.boxes.query(s.edge_tree,query) { items.push(s.edges[id].item) }
+    let expected: Vec<u64> = [3,4,1,2,0]
+    assert items == expected
+}
+
+test "bare NPTH on copper checks the opposite aperture but has no mask growth of its own" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user))
+        (footprint "Test" (layer "F.Cu")
+            (pad "" np_thru_hole circle (at 0 0) (size 1 1) (drill 1)
+                (layers "*.Cu" "*.Mask") (solder_mask_margin 0.5))
+            (pad "1" smd circle (at 1.2 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.3))
+            (pad "2" smd circle (at -1.2 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#)?
+    let s = geometry_state(mut b,"","")
+    let log: Vec<Violation> = []
+    masks(mut log,affected(s,b,.None),s,b,[1,2,3])
+    assert log.len() == 1
+}
+
+test "silk clearance includes the drill when it protrudes beyond the land" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (5 "F.SilkS" user))
+        (footprint "Test" (layer "F.Cu")
+            (pad "1" thru_hole circle (at 0 0) (size 0.001 0.001) (drill 1) (layers "*.Cu" "*.Mask")))
+        (gr_line (start -1 0.4) (end 1 0.4) (width 0.1) (layer "F.SilkS")))"#)?
+    let s = geometry_state(mut b,"","")
+    let log: Vec<Violation> = []
+    silk(mut log,affected(s,b,.None),s,b,[2])
+    assert log.len() == 1
+}
+
+test "negative mask margin splits a custom pad across a narrow neck" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user))
+        (footprint "Test" (layer "F.Cu")
+            (pad "1" smd custom (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask")
+                (solder_mask_margin -0.15)
+                (options (clearance outline) (anchor circle))
+                (primitives
+                    (gr_line (start 0 0) (end 4 0) (width 0.2))
+                    (gr_circle (center 4 0) (end 5 0) (width 0) (fill yes))))))"#)?
+    let s = geometry_state(mut b,"","")
+    let opening = face(s,b,1,1)
+    assert opening.len == 2
+    for k in opening.first..opening.first + opening.len {
+        let bb = b.geo.prims[k].bb
+        assert bb.x1 < 2000000 || bb.x0 > 2000000
+    }
+}

@@ -2,6 +2,7 @@
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;
+pub mod pair;
 pub mod pane;
 pub mod project;
 pub mod schematic_dialogs;
@@ -12,3 +13,4 @@ pub mod shared;
 pub mod symbol_browser;
 pub mod symbol_editor;
 pub mod tools;
+pub mod tune;

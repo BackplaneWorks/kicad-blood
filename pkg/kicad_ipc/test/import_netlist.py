@@ -1,7 +1,8 @@
-"""Import an exported FCC netlist with one value change on disposable boards."""
+"""Import an exported netlist with one value change on disposable boards."""
 from collections import Counter
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,8 +30,12 @@ def run(server, board):
             subprocess.run([cli, "sch", "export", "netlist", "-o", net, folder / board.with_suffix(".kicad_sch").name],
                            check=True, env=dict(os.environ, XDG_CONFIG_HOME=root, XDG_CACHE_HOME=root))
             data = net.read_text()
-            assert '(ref "C2")' in data and '(value "1uF")' in data
-            net.write_text(data.replace('(value "1uF")', '(value "Review_Test")', 1))
+            changed, n = re.subn(r'(\(comp\s+\(ref "[^"]+"\)\s+\(value )"[^"]*"', r'\1"Review_Test"', data, count=1)
+            assert n == 1
+            rename = board.stem == "usb-test-board"
+            if rename:
+                changed = changed.replace('(name "/USB_Output2/ATTACH_N")', '(name "/USB_Output2/RENAME_N")')
+            net.write_text(changed)
             for s in (ref, local):
                 if s is local:
                     shutil.copy(net, s.dir)
@@ -56,10 +61,28 @@ def run(server, board):
                 assert a == b and x == y, (a, b, (x-y).most_common(3), (y-x).most_common(3))
                 if dry:
                     assert snapshot() == before
-            assert b"Review_Test" in snapshot()
+            applied = snapshot()
+            assert b"Review_Test" in applied
+            if rename:
+                old = b'(net "/USB_Output2/ATTACH_N")'
+                new = b'(net "/USB_Output2/RENAME_N")'
+                oracle = one(ref.ask(C + "SaveDocumentToString", ref.doc)[3], 2)
+                assert old not in applied and old not in oracle
+                assert applied.count(new) == oracle.count(new) == before.count(old) == 16
+            if board.stem == "fm1_main":
+                assert applied.count(b"(units") == 227
+            # A second preview reads the in-memory result, not the original
+            # file. No field or unit edits should still be pending.
+            for s in (ref, local):
+                req = s.doc + ld(2, "board.net") + b"\x18\x01\x20\x02"
+                st, msg, _, out = s.ask(B + "ImportNetlist", req)
+                assert st == "AS_OK", msg
+                lines = one(out, 4).splitlines()
+                assert not any(line.startswith((b"Change ", b"Update ")) for line in lines), s.tag
+            assert snapshot() == applied
             assert local.ask("kiapi.backplane.v2.UndoActor", ld(1, '{"doc_id":"pcb"}'))[0] == "AS_OK"
             assert snapshot() == before
-            print("ImportNetlist matched FCC counts and report lines, UUID/reference dry runs, apply and undo")
+            print(board.stem, "ImportNetlist matched counts and report lines, UUID/reference dry runs, apply and undo")
         finally:
             local.close()
             ref.c.send("kiapi.backplane.Shutdown", b"\x08\x01")
@@ -67,4 +90,7 @@ def run(server, board):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    fcc = Path(sys.argv[2])
+    for board in (fcc, fcc.parents[1] / "MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb",
+                  fcc.parents[1] / "Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"):
+        run(sys.argv[1], board)

@@ -14,6 +14,24 @@ priv fn net_set(fp: kicad_sexpr.Tree, key: str, move field: kicad_sexpr.Tree) ->
     .List(move items)
 }
 
+// Netlist units contain (pins (pin (num "1")) ...), while board
+// footprints store (pins "1" ...). Pin order and empty units matter.
+priv fn import_units(units: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("units")]
+    for unit in units.items() {
+        if unit.head() != "unit" { continue }
+        let numbers: Vec<str> = []
+        if unit.find("pins") is .Some(pins) {
+            for pin in pins.items() {
+                if pin.head() == "pin" { numbers.push(pin.value("num", 0)) }
+            }
+        }
+        out.push(.List([kicad_sexpr.atom("unit"), kicad_sexpr.strings("name", [unit.value("name", 0)]),
+                        kicad_sexpr.strings("pins", numbers)]))
+    }
+    .List(move out)
+}
+
 priv fn imported_part(d: Open, lib: str, id: str, old: str, offset: i64) -> Option<str> needs { std.sys.Fs } {
     let parts = lib.split(":")
     if parts.len() != 2 || lib.contains("/") || lib.contains("\\") || lib.contains("\"") { return .None }
@@ -51,10 +69,12 @@ priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
     let dry = uint(body, 3) != 0
     let relink = uint(body, 4) == 2
     let override = uint(body, 8) != 0
+    let net_names: Set<str> = Set.new()
     let pins: Map<str,str> = Map.new()
     for net in nets.items() {
         if net.head() != "net" { continue }
         let name = net.value("name", 0)
+        let _ = net_names.insert(name.clone())
         for node in net.items() {
             if node.head() != "node" { continue }
             let reference = node.value("ref", 0)
@@ -77,6 +97,10 @@ priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
         }
         existing.push(id.clone())
     }
+    let kept: Set<str> = Set.new()
+    let renames: Map<str,str> = Map.new()
+    let announced: Set<str> = Set.new()
+    let reconnect = if dry { "Reconnect" } else { "Reconnected" }
     let edits: Vec<kicad_doc.Edit> = []
     let used: Set<str> = Set.new()
     let refs: Set<str> = Set.new()
@@ -129,6 +153,7 @@ priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
                 let num = items[j].arg(0)
                 if num.is_empty() { continue }
                 let .Some(name) = pins.lookup("$reference\n$num") else {
+                    let _ = kept.insert(items[j].value("net", 0))
                     warnings += 1
                     report.push("No net found for component $reference pad $num (no pin $num in symbol).\n")
                     continue
@@ -137,7 +162,21 @@ priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
                 if prev == name || d.numbered.lookup(prev) == .Some(name.clone()) { continue }
                 if !d.numbered.is_empty() { return refuse(UNIMPLEMENTED, "net changes require a named-net board") }
                 items[j] = net_set(items[j], "net", kicad_sexpr.strings("net", [name.clone()]))
-                report.push("Connect $reference pad $num to $name.\n")
+                if !d.net_seen.contains(name) && announced.insert(name.clone()) {
+                    report.push("Add net $name.\n")
+                }
+                if prev.is_empty() {
+                    let action = if dry { "Connect" } else { "Connected" }
+                    report.push("$action $reference pin $num to $name.\n")
+                } else {
+                    report.push("$reconnect $reference pin $num from $prev to $name.\n")
+                    if !net_names.contains(prev) {
+                        if renames.lookup(prev) is .Some(other) && other != name {
+                            return refuse(UNIMPLEMENTED, "cannot assign routed copper after splitting $prev")
+                        }
+                        renames.insert(prev, name.clone())
+                    }
+                }
                 changed = true
             }
         }
@@ -146,16 +185,51 @@ priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
             updated = net_set(updated, "path", kicad_sexpr.strings("path", [link]))
             changed = true
         }
+        if comp.find("units") is .Some(units) {
+            let desired = import_units(units)
+            let prior = if updated.find("units") is .Some(current) { current.pretty() } else { "" }
+            if desired.pretty() != prior {
+                updated = net_set(updated, "units", move desired)
+                let verb = if dry { "Update" } else { "Updated" }
+                report.push("$verb $reference unit metadata.\n")
+                changed = true
+            }
+        }
         if changed { edits.push(edit(d, id, .Some(updated.pretty().trim().clone()))) }
     }
     if refs.is_empty() { return refuse(BAD, "no components in netlist") }
-    if uint(body, 5) != 0 {
-        for id in existing {
-            if used.contains(id) { continue }
-            let .Some(old) = seen_by(d, c.actor, id) else { continue }
-            if old.contains("board_only") || (!override && old.contains("(locked yes)")) { continue }
+    for id in existing {
+        if used.contains(id) { continue }
+        let .Some(old) = seen_by(d, c.actor, id) else { continue }
+        if uint(body, 5) != 0 && !old.contains("board_only") && (override || !old.contains("(locked yes)")) {
             edits.push(edit(d, id, .None))
             report.push("Remove footprint $id.\n")
+        } else if !renames.is_empty() {
+            let fp = kicad_sexpr.tree(old) catch { _ => return refuse(BAD, "invalid footprint") }
+            for pad in fp.items() {
+                if pad.head() == "pad" { let _ = kept.insert(pad.value("net", 0)) }
+            }
+        }
+    }
+    // A renamed net must follow existing routed copper in the same undo
+    // group. Only move a whole net if no pad keeps its previous name.
+    if !renames.is_empty() {
+        for prev in renames.keys_view() {
+            if kept.contains(prev) { return refuse(UNIMPLEMENTED, "unmatched pads retain net $prev") }
+        }
+        for id in visible(d, c.actor) {
+            let .Some(raw_item) = seen_by(d, c.actor, id) else { continue }
+            let tag = opening(raw_item)
+            if tag != "(via" && tag != "(segment" && tag != "(arc" && tag != "(zone" { continue }
+            let item = kicad_sexpr.tree(raw_item) catch { _ => return refuse(BAD, "invalid copper item") }
+            let prev = item.value("net", 0)
+            let .Some(name) = renames.lookup(prev) else { continue }
+            let updated = item.with("net", kicad_sexpr.strings("net", [name.clone()]))
+            edits.push(edit(d, id, .Some(updated.pretty().trim().clone())))
+            if tag == "(via" { report.push("$reconnect via from $prev to $name.\n") }
+        }
+        if !dry {
+            for prev in renames.keys_view() { report.push("Removed unused net $prev.\n") }
         }
     }
     if !dry && errors == 0 {

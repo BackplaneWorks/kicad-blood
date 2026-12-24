@@ -28,7 +28,7 @@ def aperture(kind, params, macros):
         if len(values) != 10 or values[-1] != 0 or kind not in macros:
             raise ValueError("unexpected rounded aperture")
         return kind, values[0], tuple(sorted(zip(values[1:9:2], values[2:9:2])))
-    if kind in ("C", "O", "R"):
+    if kind in ("C", "O", "R", "P"):
         return kind, values
     if kind.startswith("FreePoly"):
         fields = macros[kind].split(",")

@@ -12,7 +12,9 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
+use crate::editors::tune::Tuned;
+use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -21,7 +23,7 @@ use crate::viewer3d;
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -73,6 +75,11 @@ struct Sheet {
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
     others: Vec<(Claim, Option<Rect>)>,
+    /// What still misses connections, and the lines a carried part or a route is drawn with, for as
+    /// long as they hold.
+    unrouted: Vec<Unrouted>,
+    carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
+    aim: Option<(u64, String, XY, Vec<XY>)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
 }
@@ -103,7 +110,7 @@ impl Pick<'_> {
 }
 impl Picker for Pick<'_> {
     fn hit(&mut self, at: XY) -> Option<u64> {
-        let found = self.doc.hit(at, self.tolerance);
+        let found = self.doc.hit_seen(at, self.tolerance, self.scene);
         self.ok(found).filter(|&id| self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
@@ -134,6 +141,34 @@ impl Picker for Pick<'_> {
             }
         }
     }
+    fn tune_lead(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
+        match self.doc.tune_lead(raw, &tools.layer, self.tolerance, &tools.tune) {
+            Ok(tuned) => tuned,
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+    fn pair_start(&mut self, raw: XY, layer: &str) -> Option<PairStart> {
+        match self.doc.pair_start(raw, layer, self.tolerance) {
+            Ok(start) => Some(start),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+        let reach = self.tolerance.min(0.25);
+        match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
+            Ok(lead) => lead,
+            Err(e) => {
+                self.error = Some(e);
+                PairLead::default()
+            }
+        }
+    }
     fn via_fits(&mut self, tools: &Tools, at: XY) -> bool {
         // A via dropped alone is checked where it lands.
         if tools.net.is_empty() || !tools.busy() {
@@ -159,8 +194,8 @@ fn overlap(a: Rect, b: Rect) -> bool {
 
 fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
     let mut boxes: HashMap<u64, Rect> = HashMap::new();
-    for item in scene.items() {
-        if scene.hidden.contains(&item.layer) {
+    for (i, item) in scene.items().iter().enumerate() {
+        if !scene.shows(i) {
             continue;
         }
         let b = item.bounds();
@@ -186,7 +221,7 @@ fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
 }
 
 /// What the reading thread hands over.
-type Read = (Document, Scene, Vec<LayerInfo>, Option<canvas::Prepared>);
+type Read = (Document, Scene, Vec<LayerInfo>, Vec<Unrouted>, Option<canvas::Prepared>);
 
 impl Sheet {
     /// The part of opening that runs off the UI thread.
@@ -195,22 +230,31 @@ impl Sheet {
         let mut doc = Document::open(path)?;
         let scene = doc.scene()?;
         let layers = doc.layers()?;
-        let picture = frame.map(|frame| canvas::prepare(&scene, frame));
-        Ok((doc, scene, layers, picture))
+        // The missing connections take as long as the picture, so both are worked out at once.
+        let (unrouted, picture) = std::thread::scope(|scope| {
+            let picture = scope.spawn(|| frame.map(|frame| canvas::prepare(&scene, frame)));
+            (doc.unrouted(), picture.join())
+        });
+        let (unrouted, picture) = (unrouted?, picture.map_err(|_| "Drawing the file failed unexpectedly")?);
+        Ok((doc, scene, layers, unrouted, picture))
     }
-    fn new((doc, scene, layers, picture): Read) -> Self {
+    fn new((doc, scene, layers, unrouted, picture): Read) -> Self {
         let shown = doc.revision();
         let mut view = Viewport::default();
         view.fit(scene.bounds());
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] }
+        let mut sheet = Self { unrouted, carried: None, aim: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
+        sheet.show_unrouted(Default::default());
+        sheet
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
         self.shown = self.doc.revision();
         self.scene.refresh_from(self.doc.scene()?);
+        self.unrouted = self.doc.unrouted()?;
+        self.show_unrouted(Default::default());
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
@@ -405,7 +449,44 @@ impl Sheet {
             .find(|l| l.name == name)
             .map_or((crate::theme::layer_color_u32(name) << 8) | 0xff, |l| l.color)
     }
-    fn show_tools(&mut self) {
+    /// The missing connections, without those that end on something being carried.
+    fn show_unrouted(&mut self, moving: HashSet<[u64; 2]>) {
+        let still = |line: &&[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
+        self.scene.airwires = self.unrouted.iter().flat_map(|u| u.lines.iter().filter(still).copied()).collect();
+    }
+    /// Where the carried items connect, and what the drawn track still has to reach.
+    fn show_guides(&mut self) -> Result<(), String> {
+        self.scene.guides.clear();
+        let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
+        if let Some([dx, dy]) = self.tools.carried() {
+            if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
+                let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+                let loose = self.doc.loose(&ids)?;
+                self.show_unrouted(loose.iter().flat_map(|l| &l.here).map(|p| p.map(f64::to_bits)).collect());
+                self.carried = Some((revision, ids, loose));
+            }
+            for l in self.carried.iter().flat_map(|c| &c.2) {
+                let here = l.here.iter().map(|p| [p[0] + dx, p[1] + dy]);
+                let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
+                self.scene.guides.extend(nearest.map(|n| n.1));
+            }
+        } else if self.carried.take().is_some() {
+            self.show_unrouted(Default::default());
+        }
+        match self.tools.heading() {
+            Some((net, from, head)) => {
+                if !self.aim.as_ref().is_some_and(|a| a.0 == revision && a.1 == net && a.2 == from) {
+                    self.aim = Some((revision, net.into(), from, self.doc.targets(net, from)?));
+                }
+                let targets = self.aim.iter().flat_map(|a| &a.3);
+                let nearest = targets.min_by(|a, b| far(head, **a).total_cmp(&far(head, **b)));
+                self.scene.guides.extend(nearest.map(|&p| [head, p]));
+            }
+            None => self.aim = None,
+        }
+        Ok(())
+    }
+    fn show_tools(&mut self) -> Result<(), String> {
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
@@ -416,6 +497,7 @@ impl Sheet {
             let outline = canvas::Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]], gap);
             canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
         }));
+        self.show_guides()
     }
 }
 
@@ -600,6 +682,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::NoConnect { .. } => "no_connect",
         Edit::Label { .. } => "label",
         Edit::Route { .. } => "route",
+        Edit::RoutePair { .. } => "route_pair",
+        Edit::Reshape { .. } => "tune_length",
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
@@ -923,8 +1007,10 @@ impl KicadBloodPane {
                 })
                 .collect();
             self.ui.layers.active_layer = sheet.tools.layer.clone();
+            self.ui.layers.objects = ui::layers_panel::objects(mode == EditorMode::Pcb, sheet.scene.veiled);
             self.ui.layers.nets.clear();
             self.list_nets();
+            self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
             self.open_3d(cx);
@@ -959,9 +1045,20 @@ impl KicadBloodPane {
         match self.sheet().and_then(|s| s.doc.nets()) {
             Ok(nets) => {
                 self.ui.layers.nets =
-                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
+                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None, unrouted: 0 }).collect();
+                self.count_unrouted();
             }
             Err(e) => self.message = Some(e),
+        }
+    }
+
+    fn count_unrouted(&mut self) {
+        let mode = self.mode();
+        let Some(sheet) = self.sheets.get(&mode) else { return };
+        let open: HashMap<&str, usize> = sheet.unrouted.iter().map(|u| (u.net.as_str(), u.lines.len())).collect();
+        self.ui.status_bar.unrouted = (mode == EditorMode::Pcb).then(|| open.values().sum());
+        for net in &mut self.ui.layers.nets {
+            net.unrouted = open.get(net.name.as_str()).copied().unwrap_or_default();
         }
     }
 
@@ -1127,7 +1224,16 @@ impl KicadBloodPane {
     /// The person's own undo and redo. Agents' work stays.
     fn history(&mut self, redo: bool) -> Result<(), String> {
         let sheet = self.sheet()?;
-        if redo { sheet.doc.redo()? } else { sheet.doc.undo()? }
+        // While a track is drawn, undo takes back its last corner.
+        if !redo && sheet.tools.routing() {
+            sheet.tools.step_back();
+            return Ok(());
+        }
+        let done = if redo { sheet.doc.redo() } else { sheet.doc.undo() };
+        done.map_err(|e| match e.ends_with("history entry not found") {
+            true => format!("Nothing to {}", if redo { "redo" } else { "undo" }),
+            false => e,
+        })?;
         sheet.shared.record(HUMAN_ACTOR_ID, if redo { "redo" } else { "undo" }, vec![]);
         let mode = self.mode();
         self.refresh(mode)
@@ -1195,7 +1301,9 @@ impl KicadBloodPane {
         } else {
             self.behind = true;
         }
-        sheet.show_tools();
+        if let Err(e) = sheet.show_tools() {
+            caught = Err(e);
+        }
         if turn.is_some() {
             if std::mem::take(&mut sheet.look) {
                 sheet.see_claims();
@@ -1235,6 +1343,8 @@ impl KicadBloodPane {
             Mode::Wire { bus: false } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
             Mode::Wire { bus: true } => ToolKind::Bus,
             Mode::Route => ToolKind::RouteTrack,
+            Mode::Pair => ToolKind::RoutePair,
+            Mode::Tune => ToolKind::TuneLength,
             Mode::Via => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone => ToolKind::DrawZone,
@@ -1250,7 +1360,23 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
-                None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                None if sheet.tools.tuned().is_some() => {
+                    let t = sheet.tools.tuned().expect("just looked");
+                    let mm = |v| ui::format_coord(v, status.use_mils);
+                    match &t.why {
+                        Some(why) => format!("{}  {}  {why}", t.net, mm(t.now)),
+                        None if t.reached() => format!("{}  {} becomes {}  click to add bumps", t.net, mm(t.now), mm(t.then)),
+                        None => format!("{}  {} becomes {}, {} short  click to add these, then go on elsewhere", t.net, mm(t.now), mm(t.then), mm(t.target - t.then)),
+                    }
+                }
+                None => match sheet.tools.paired() {
+                    Some((nets, [p, n])) => format!(
+                        "{} {}  {} {}  skew {}  V vias, / bend, Enter stop, Esc cancel",
+                        nets[0], ui::format_coord(p, status.use_mils), nets[1], ui::format_coord(n, status.use_mils),
+                        ui::format_coord(p - n, status.use_mils)
+                    ),
+                    None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                },
             },
         };
         if mode == EditorMode::Pcb {
@@ -1265,7 +1391,7 @@ impl KicadBloodPane {
         let first = sheet.tools.selection.first().copied();
         let changed = shown != first.map(|id| (id, sheet.tools.selection.len())) || sheet.stale;
         if changed && turn.is_some() {
-            sheet.stale = false;
+            let edited = std::mem::take(&mut sheet.stale);
             match first.map(|id| (id, sheet.doc.properties(id))) {
                 None => self.ui.properties.clear(),
                 Some((id, Ok(fields))) => {
@@ -1293,6 +1419,9 @@ impl KicadBloodPane {
                     self.ui.properties.clear();
                     self.message = Some(e);
                 }
+            }
+            if edited {
+                self.count_unrouted();
             }
         }
     }
@@ -1903,7 +2032,7 @@ impl KicadBloodPane {
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
-                    Some(at) => sheet.doc.hit(at, 5. / sheet.view.px_per_mm())?,
+                    Some(at) => sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?,
                     None => None,
                 };
                 // Over empty space it clears.
@@ -1925,7 +2054,7 @@ impl KicadBloodPane {
                 let mut id = sheet.tools.selection.first().copied();
                 if id.is_none() {
                     if let Some(at) = sheet.view.cursor {
-                        id = sheet.doc.hit(at, 5. / sheet.view.px_per_mm())?;
+                        id = sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?;
                     }
                 }
                 let id = id.ok_or("Nothing is selected")?;
@@ -1990,6 +2119,12 @@ impl KicadBloodPane {
             Junction => tools.set_mode(Mode::Junction),
             NoConnect => tools.set_mode(Mode::NoConnect),
             Route => tools.set_mode(Mode::Route),
+            RoutePair => tools.set_mode(Mode::Pair),
+            TuneLength | TuneSkew => {
+                tools.tune.partner = command == TuneSkew;
+                tools.set_mode(Mode::Tune);
+                tools.guide(cursor, &mut pick);
+            }
             Via => tools.via(cursor, &mut pick),
             Posture => {
                 tools.swap_posture();
@@ -2011,7 +2146,7 @@ impl KicadBloodPane {
             Measure => tools.set_mode(Mode::Measure),
             FrontLayer | BackLayer => {
                 let next = if command == FrontLayer { FRONT } else { BACK };
-                if tools.busy() && *tools.mode() == Mode::Route {
+                if tools.routing() {
                     tools.go_to(next.into(), cursor, &mut pick);
                 } else {
                     tools.layer = next.into();
@@ -2154,6 +2289,12 @@ impl KicadBloodPane {
             _ => {
                 self.ui.apply_local(&action);
                 self.list_nets();
+                if matches!(action, UiAction::ToggleObjectVisibility(_)) {
+                    let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
+                    if let Ok(sheet) = self.sheet() {
+                        sheet.scene.veiled = veiled;
+                    }
+                }
                 if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
                     let panel = &self.ui.layers;
                     let mode = self.ui.toolbar.mode;
@@ -2258,7 +2399,7 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
         sheet.tools.moved(at, threshold);
-        if sheet.tools.busy() && *sheet.tools.mode() == Mode::Route {
+        if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);
                 tools.guide(raw, &mut pick);
@@ -2662,6 +2803,8 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Bus => Command::Bus,
         ToolKind::Label => Command::Label,
         ToolKind::RouteTrack => Command::Route,
+        ToolKind::RoutePair => Command::RoutePair,
+        ToolKind::TuneLength => Command::TuneLength,
         ToolKind::PlaceVia => Command::Via,
         ToolKind::DrawZone => Command::Zone,
         ToolKind::RuleArea => Command::RuleArea,
@@ -2713,6 +2856,9 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.wire" => Command::Wire,
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
+        "tool.route_pair" => Command::RoutePair,
+        "tool.tune_length" => Command::TuneLength,
+        "tool.tune_skew" => Command::TuneSkew,
         "tool.via" => Command::Via,
         "tool.zone" => Command::Zone,
         "tool.rule_area" => Command::RuleArea,

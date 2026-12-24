@@ -40,8 +40,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 3 && args[2] == "profile" { return drc_probe.dirty.compare(args[0], args[1], true) }
         if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
-        if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1]) }
+        if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1], false) }
         let base: view str = args[0][0..args[0].len() - 10]
         let text = std.sys.Fs.read_text(args[0]) ?? ""
         let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
@@ -110,9 +111,10 @@ priv fn nudge(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
 }
 
 /// Moves sample items one after another. After each move, the violations that are not
-/// stale plus the partial check must equal a check of the whole moved board. Prints the
-/// differences, then `#box count slowest_ns total_ns` and `#full ns prepare ns`.
-pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+/// stale plus the partial check must equal a check of the whole moved board.
+/// In profile mode, report scheduling and each serial job in ns instead of comparing
+/// results. The normal mode prints differences, then `#box count slowest_ns total_ns` and `#full ns prepare ns`.
+pub fn compare(path: str, count: str, profile: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 20
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -141,16 +143,29 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
         let t0 = std.sys.Clock.now()
         let now = pcbnew.drc.prepare(mut b, project, dru)
         let t1 = std.sys.Clock.now()
-        let full = pcbnew.drc.check(now, b, .None).found
+        let full: Vec<pcbnew.drc.Violation> = if profile { [] } else { pcbnew.drc.check(now, b, .None).found }
         let t2 = std.sys.Clock.now()
-        let part = pcbnew.drc.check(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) })).found
+        let change: Option<pcbnew.drc.Change> = .Some(pcbnew.drc.Change { items: [k], area, translation_only: true, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) })
+        if profile {
+            let plan = pcbnew.drc.schedule(now, b, change)
+            out.push_str("schedule $k ${b.items[k].kind} ${std.sys.Clock.now() - t2}\n")
+            for j in plan.jobs {
+                let begin = std.sys.Clock.now()
+                let reports = pcbnew.drc.execute(plan, now, b, j)
+                let elapsed = std.sys.Clock.now() - begin
+                out.push_str("job ${j.part} $elapsed ${reports.len()}\n")
+            }
+            boxes += 1
+            continue
+        }
+        let part = pcbnew.drc.check(now, b, change).found
         let d = std.sys.Clock.now() - t2
         prep_time = t1 - t0
         full_time = t2 - t1
         boxes += 1
         sum = sum + d
         if d > slow { slow = d }
-        let run = pcbnew.drc.affected(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) }))
+        let run = pcbnew.drc.affected(now, b, change)
         let want: Vec<str> = []
         for v in full { want.push(line(b, v)) }
         let got: Vec<str> = []
@@ -174,7 +189,7 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
         }
         old = full
     }
-    out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n")
+    if !profile { out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n") }
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     0
 }

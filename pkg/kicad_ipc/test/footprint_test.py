@@ -65,7 +65,12 @@ def flip_on_server(argv, board, fp_id, direction):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             c = Client(sock, "agent:flip")
-            st0, w0, _, _ = c.send("kiapi.common.commands.OpenDocument", varint(8) + varint(3) + ld(2, path))
+            deadline = time.monotonic() + 5.0
+            while True:
+                st0, w0, _, _ = c.send("kiapi.common.commands.OpenDocument", varint(8) + varint(3) + ld(2, path))
+                if st0 != "AS_NOT_READY" or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.025)
             assert st0 == "AS_OK", f"OpenDocument on {argv[0]} failed: {st0} {w0}"
             doc = varint(8) + varint(3) + ld(4, fname)
             req = ld(1, ld(1, doc)) + ld(2, ld(1, fp_id)) + (varint(24) + varint(direction) if direction else b"")

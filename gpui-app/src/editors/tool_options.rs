@@ -15,6 +15,11 @@ pub enum Opt {
     Text,
     Height,
     TrackWidth,
+    Target,
+    BumpSpacing,
+    BumpHeight,
+    PairWidth,
+    PairGap,
     ViaSize,
     ViaDrill,
     Net,
@@ -32,6 +37,8 @@ pub enum Opt {
     Solid,
     /// Sizes come from the net's class.
     ClassSizes,
+    /// As long as the other half of the pair.
+    Partner,
     /// Copper zone or rule area.
     RuleArea(bool),
     NoTracks,
@@ -58,6 +65,12 @@ impl Opt {
             Text => "Text",
             Height => "Height",
             TrackWidth => "Track width",
+            Target => "Length",
+            BumpSpacing => "Spacing",
+            BumpHeight => "Height",
+            Partner => "Match the other half",
+            PairWidth => "Pair width",
+            PairGap => "Pair gap",
             ViaSize => "Via size",
             ViaDrill => "Via drill",
             Net => "Net",
@@ -85,6 +98,11 @@ impl Opt {
             Width => &mut tools.graphic_width,
             Height => &mut tools.text_height,
             TrackWidth => &mut tools.rules.width,
+            Target => &mut tools.tune.target,
+            BumpSpacing => &mut tools.tune.spacing,
+            BumpHeight => &mut tools.tune.height,
+            PairWidth => &mut tools.rules.pair_width,
+            PairGap => &mut tools.rules.pair_gap,
             ViaSize => &mut tools.rules.via_size,
             ViaDrill => &mut tools.rules.via_drill,
             Clearance => &mut tools.zone.clearance,
@@ -113,7 +131,7 @@ impl Opt {
         let value = value.trim();
         if self.size(tools).is_some() {
             let mm = length(value)?;
-            if mm < 0. || mm == 0. && *self != Clearance {
+            if mm < 0. || mm == 0. && !matches!(self, Clearance | Target) {
                 return Err(format!("{} must be more than zero", self.label()));
             }
             let (size, drill) = (tools.rules.via_size, tools.rules.via_drill);
@@ -123,7 +141,7 @@ impl Opt {
             if let Some(field) = self.size(tools) {
                 *field = mm;
             }
-            tools.own_sizes |= matches!(self, TrackWidth | ViaSize | ViaDrill);
+            tools.own_sizes |= matches!(self, TrackWidth | PairWidth | PairGap | ViaSize | ViaDrill);
             return Ok(());
         }
         match self {
@@ -148,6 +166,7 @@ impl Opt {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
             Around(way) => tools.way = *way,
             ClassSizes => tools.own_sizes = !tools.own_sizes,
+            Partner => flip(&mut tools.tune.partner),
             Also(layer) if *layer == tools.layer => {
                 // The zone moves to another of its layers. It always has one.
                 if !tools.zone.layers.is_empty() {
@@ -182,6 +201,7 @@ impl Opt {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
             Around(way) => tools.way == *way,
             ClassSizes => !tools.own_sizes,
+            Partner => tools.tune.partner,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             RuleArea(on) => no.is_some() == *on,
@@ -208,6 +228,9 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Graphic(_) => vec![Layer, Width],
         Mode::Text(_) => vec![Text, Layer, Height],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
+        Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
+        Mode::Tune => vec![Target, BumpSpacing, BumpHeight],
+        Mode::Pair => vec![PairWidth, PairGap, ViaSize, ViaDrill],
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
@@ -293,19 +316,25 @@ pub fn render(
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
     }
-    if matches!(tools.mode(), Mode::Route) {
+    if matches!(tools.mode(), Mode::Route | Mode::Pair) {
         let ways = [
             (Way::Walk, Icon::Angle45, "Walk around what is in the way"),
             (Way::Shove, Icon::PushShove, "Push other tracks and vias aside"),
             (Way::Free, Icon::Warning, "Go straight through and leave violations to the rules check"),
         ];
-        let ways = ways.map(|(way, image, tip)| {
+        // Nothing is pushed aside for a pair.
+        let pair = matches!(tools.mode(), Mode::Pair);
+        let ways = ways.into_iter().filter(|w| !(pair && w.0 == Way::Shove)).map(|(way, image, tip)| {
             icon_button(id(&Around(way)), image, tip, "", Around(way).on(tools), theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Around(way)))
         });
         bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
+    }
+    if *tools.mode() == Mode::Tune {
+        let tip = "Make the shorter half of a differential pair as long as the other";
+        bar = bar.child(check(Partner, Partner.label().into(), tip.into(), None)).child(rule());
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [
@@ -372,7 +401,7 @@ mod tests {
     #[test]
     fn typed_settings_read_back_and_refuse_nonsense() {
         let mut tools = Tools::default();
-        for mode in [Mode::Zone, Mode::Route, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
+        for mode in [Mode::Zone, Mode::Route, Mode::Pair, Mode::Tune, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
             tools.set_mode(mode);
             for o in typed(&tools, true) {
                 for mils in [false, true] {
