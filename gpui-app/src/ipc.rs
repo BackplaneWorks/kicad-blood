@@ -529,9 +529,14 @@ pub struct IpcClient {
 impl IpcClient {
     /// Fallible equivalent of set_trusted_hub_pid for the connected desktop.
     /// All editor panes share a single document desk and trusted local hub.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn set_takeover_hub(&self, pid: Option<u32>) -> std::io::Result<()> {
         TRUSTED_HUB.set(pid)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn set_takeover_hub(&self, _pid: Option<u32>) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Send a command to the GPUI editor and wait up to `timeout` for its response.
@@ -672,7 +677,130 @@ impl IpcBridge {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn start(socket_path: Option<PathBuf>) -> Result<Self, String> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        };
+
+        let t0 = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tx_count = Arc::new(AtomicU64::new(0));
+        let waker: WakerSlot = Arc::new(Mutex::new(None));
+
+        if let Some(ref raw_path) = socket_path {
+            let pipe_name = normalize_windows_pipe_name(raw_path);
+            let wide: Vec<u16> = OsStr::new(&pipe_name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            // Verify we can create the first pipe instance synchronously so startup errors surface.
+            let make_pipe = move |w: &[u16]| -> Result<HANDLE, String> {
+                // SAFETY: `w` is a NUL-terminated UTF-16 pipe name; null security attributes uses
+                // the current process's default DACL and `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB.
+                let h = unsafe {
+                    CreateNamedPipeW(
+                        w.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
+                        PIPE_UNLIMITED_INSTANCES,
+                        65536,
+                        65536,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if h == INVALID_HANDLE_VALUE {
+                    Err(format!(
+                        "CreateNamedPipeW({pipe_name}): {}",
+                        std::io::Error::last_os_error()
+                    ))
+                } else {
+                    Ok(h)
+                }
+            };
+
+            let first = make_pipe(&wide)? as usize;
+            let stop_bg = Arc::clone(&stop);
+            let tx_bg = tx.clone();
+            let count_bg = Arc::clone(&tx_count);
+            let waker_bg = Arc::clone(&waker);
+            thread::Builder::new()
+                .name("kicad-blood-ipc-win".to_string())
+                .spawn(move || {
+                    let mut next_handle = Some(first as HANDLE);
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        let h = match next_handle.take() {
+                            Some(h) => h,
+                            None => match make_pipe(&wide) {
+                                Ok(h) => h,
+                                Err(_) => break,
+                            },
+                        };
+                        // SAFETY: `h` is a valid named pipe server handle.
+                        let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+                        let ok = connected != 0
+                            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                        if !ok || stop_bg.load(Ordering::Relaxed) {
+                            unsafe { CloseHandle(h) };
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let pipe = Arc::new(WinPipe(h));
+                        let peer = TRUSTED_HUB.peer_pipe(h);
+                        let tx_conn = tx_bg.clone();
+                        let count_conn = Arc::clone(&count_bg);
+                        let waker_conn = Arc::clone(&waker_bg);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        let _ = thread::Builder::new()
+                            .name("kicad-blood-ipc-conn".to_string())
+                            .spawn(move || {
+                                let reader = BufReader::new(WinPipeStream(Arc::clone(&pipe)));
+                                let writer = WinPipeStream(pipe);
+                                handle_stream(
+                                    reader,
+                                    writer,
+                                    tx_conn,
+                                    count_conn,
+                                    waker_conn,
+                                    stop_conn,
+                                    peer,
+                                );
+                            });
+                    }
+                    if let Some(h) = next_handle {
+                        unsafe { CloseHandle(h) };
+                    }
+                })
+                .map_err(|e| format!("spawn windows ipc thread: {e}"))?;
+        }
+
+        Ok(Self {
+            rx,
+            tx,
+            socket_path,
+            stop,
+            tx_count,
+            waker,
+            ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn start(_socket_path: Option<PathBuf>) -> Result<Self, String> {
         Ok(Self::in_process())
     }
@@ -719,9 +847,101 @@ impl IpcBridge {
 impl Drop for IpcBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        #[cfg(unix)]
         if let Some(ref path) = self.socket_path {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Normalize a socket path or `ipc://` URI into a Windows named pipe path (`\\.\pipe\...`).
+pub fn normalize_windows_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix("ipc://").unwrap_or(&raw);
+    if stripped.len() >= 9 && stripped[..9].eq_ignore_ascii_case(r"\\.\pipe\") {
+        stripped.to_string()
+    } else {
+        let cleaned = stripped.trim_start_matches(['/', '\\']).replace('/', "\\");
+        format!(r"\\.\pipe\{cleaned}")
+    }
+}
+
+#[cfg(windows)]
+struct WinPipe(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Windows pipe handles are kernel objects safe to transfer/use across threads.
+#[cfg(windows)]
+unsafe impl Send for WinPipe {}
+#[cfg(windows)]
+unsafe impl Sync for WinPipe {}
+
+#[cfg(windows)]
+impl Drop for WinPipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(self.0);
+            let _ = windows_sys::Win32::System::Pipes::DisconnectNamedPipe(self.0);
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinPipeStream(Arc<WinPipe>);
+
+#[cfg(windows)]
+impl std::io::Read for WinPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0u32;
+        let to_read = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` is valid for `to_read` bytes; `n` receives bytes read.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                self.0.0,
+                buf.as_mut_ptr(),
+                to_read,
+                &mut n,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Write for WinPipeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut n = 0u32;
+        let to_write = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` is valid for `to_write` bytes; `n` receives bytes written.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::WriteFile(
+                self.0.0,
+                buf.as_ptr(),
+                to_write,
+                &mut n,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(self.0.0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -739,10 +959,24 @@ fn handle_unix_stream(
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
-    let mut writer = writer_stream;
     let mut reader = BufReader::new(stream);
     if reader.fill_buf().is_ok_and(|b| b.first() == Some(&0)) {
         let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+    }
+    handle_stream(reader, writer_stream, tx, tx_count, waker, stop, peer);
+}
+
+#[cfg(any(unix, windows))]
+fn handle_stream<R: std::io::Read, W: Write>(
+    mut reader: BufReader<R>,
+    mut writer: W,
+    tx: mpsc::Sender<IpcEnvelope>,
+    tx_count: Arc<AtomicU64>,
+    waker: WakerSlot,
+    stop: Arc<AtomicBool>,
+    peer: takeover::Peer,
+) {
+    if reader.fill_buf().is_ok_and(|b| b.first() == Some(&0)) {
         let changed = || {
             tx_count.fetch_add(1, Ordering::Relaxed);
             fire_waker(&waker);
@@ -975,27 +1209,28 @@ mod tests {
 }
 
 /// Register the PID from the authenticated local hub session. Clear on
-/// disconnect. Only applies to new Unix connections. Unsupported systems
-/// and failed process lookups leave person requests disabled.
+/// disconnect. Applies to new Unix socket and Windows named pipe connections.
+/// Unsupported systems and failed process lookups leave person requests disabled.
 pub fn set_trusted_hub_pid(pid: Option<u32>) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Err(err) = TRUSTED_HUB.set(pid) {
         log::warn!("Could not register the local editor hub: {err}");
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static TRUSTED_HUB: std::sync::LazyLock<takeover::Slot> = std::sync::LazyLock::new(Default::default);
 
 /// In-process registration for the shared document desk. An old connection
 /// cannot gain authority when a new hub starts, even with the same PID.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod takeover {
     use std::io;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::os::fd::AsRawFd;
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex};
 
@@ -1007,6 +1242,23 @@ pub(crate) mod takeover {
         fd: std::os::fd::OwnedFd,
         #[cfg(target_os = "macos")]
         start: (u64, u64),
+        #[cfg(windows)]
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    }
+
+    // SAFETY: Windows process HANDLEs are safe to send/share across threads; closed on Drop.
+    #[cfg(windows)]
+    unsafe impl Send for Hub {}
+    #[cfg(windows)]
+    unsafe impl Sync for Hub {}
+
+    #[cfg(windows)]
+    impl Drop for Hub {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
     }
 
     impl Slot {
@@ -1028,6 +1280,7 @@ pub(crate) mod takeover {
             Ok(())
         }
 
+        #[cfg(unix)]
         pub(super) fn peer(&self, stream: &UnixStream) -> Peer {
             let hub = self
                 .0
@@ -1035,6 +1288,17 @@ pub(crate) mod takeover {
                 .ok()
                 .and_then(|slot| slot.clone())
                 .filter(|h| peer_pid(stream) == Some(h.pid));
+            Peer(self.clone(), hub)
+        }
+
+        #[cfg(windows)]
+        pub(super) fn peer_pipe(&self, pipe: windows_sys::Win32::Foundation::HANDLE) -> Peer {
+            let hub = self
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .filter(|h| peer_pid_win(pipe) == Some(h.pid));
             Peer(self.clone(), hub)
         }
     }
@@ -1149,7 +1413,44 @@ pub(crate) mod takeover {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    impl Hub {
+        fn pin(pid: u32) -> io::Result<Self> {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            // SAFETY: OpenProcess returns a new owned HANDLE or null on failure.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { pid, handle })
+        }
+
+        fn alive(&self) -> bool {
+            const STILL_ACTIVE: u32 = 259;
+            let mut code = 0u32;
+            // SAFETY: `self.handle` is a valid owned process handle.
+            unsafe {
+                windows_sys::Win32::System::Threading::GetExitCodeProcess(self.handle, &mut code)
+                    != 0
+                    && code == STILL_ACTIVE
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn peer_pid_win(pipe: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `pipe` is a valid connected named pipe server handle.
+        unsafe {
+            (windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe, &mut pid) != 0
+                && pid > 0)
+                .then_some(pid)
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     impl Hub {
         fn pin(_: u32) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
@@ -1158,10 +1459,26 @@ pub(crate) mod takeover {
             false
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     fn peer_pid(_: &UnixStream) -> Option<u32> {
         None
     }
+}
+
+#[test]
+fn windows_pipe_name_normalization_handles_uris_and_paths() {
+    assert_eq!(
+        normalize_windows_pipe_name(Path::new(r"\\.\pipe\kicad-blood")),
+        r"\\.\pipe\kicad-blood"
+    );
+    assert_eq!(
+        normalize_windows_pipe_name(Path::new("ipc://backplane-kicad-123")),
+        r"\\.\pipe\backplane-kicad-123"
+    );
+    assert_eq!(
+        normalize_windows_pipe_name(Path::new("/tmp/kicad/api.sock")),
+        r"\\.\pipe\tmp\kicad\api.sock"
+    );
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

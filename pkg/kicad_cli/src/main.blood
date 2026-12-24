@@ -1,8 +1,7 @@
 namespace kicad_cli.main;
 
 fn basename_stem(path: str) -> str {
-    let parts = path.split("/")
-    let last = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    let last = kicad_cli.paths.leaf(path)
     if last.ends_with(".kicad_pcb") {
         return last[0..last.len() - 10].clone()
     }
@@ -47,7 +46,7 @@ fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
 }
 
 fn dir_of(path: str) -> str {
-    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    kicad_cli.paths.parent(path)
 }
 
 fn collect_hierarchy(
@@ -76,7 +75,7 @@ fn collect_hierarchy(
     i = 0
     while i < sub.sheets.len() {
         let sh = sub.sheets[i]
-        let child_file = std.path.join(base_dir, sh.file)
+        let child_file = kicad_cli.paths.join(base_dir, sh.file)
         let child_path = if sh.uuid.is_empty() { cur_path.clone() } else { "${cur_path}/${sh.uuid}" }
         collect_hierarchy(child_file, child_path, depth + 1, mut all_syms)
         i = i + 1
@@ -84,6 +83,10 @@ fn collect_hierarchy(
 }
 
 fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !kicad_cli.paths.ensure_parent(path) {
+        std.sys.Stdio.eprintln("error: cannot create directory for $path")
+        return false
+    }
     let ok = try {
         std.sys.write_text(path, content)?
         true
@@ -97,6 +100,10 @@ fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Std
 }
 
 fn write_bytes_or_err(path: str, move content: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !kicad_cli.paths.ensure_parent(path) {
+        std.sys.Stdio.eprintln("error: cannot create directory for $path")
+        return false
+    }
     let ok = try {
         std.sys.Fs.write(path, content.into_vec())?
         true
@@ -173,7 +180,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     if args.len() == 3 && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" && !args[2].starts_with("-") {
         let pcb = args[0] == "pcb"
-        let text = std.sys.Fs.read_text(args[2]) catch { _ => return bridge(args) }
+        let text = std.sys.Fs.read_text(kicad_cli.paths.portable(args[2])) catch { _ => return bridge(args) }
         if !kicad_cli.upgrade.is_current(text, pcb) { return bridge(args) }
         // KiCad reports this on stderr.
         std.sys.Stdio.eprintln(if pcb { "Board file was not updated" } else { "Schematic file was not updated" })
@@ -235,7 +242,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     while i < args.len() {
         let a = args[i]
         if (a == "-o" || a == "--output") && i + 1 < args.len() {
-            out_path = args[i + 1].clone()
+            out_path = kicad_cli.paths.portable(args[i + 1])
             i = i + 2
         } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
             layers_arg = args[i + 1].clone()
@@ -298,7 +305,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             generate_report = true
             i += 1
         } else if fmt == "drill" && a == "--report-path" && i+1 < args.len() {
-            report_path = args[i+1].clone()
+            report_path = kicad_cli.paths.portable(args[i+1])
             i += 2
         } else if fmt == "drill" && a == "--excellon-mirror-y" {
             drill_opts.mirror = true
@@ -339,7 +346,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i = i + 1
         } else if !a.starts_with("-") {
             if !input_path.is_empty() { return bridge(args) }
-            input_path = a.clone()
+            input_path = kicad_cli.paths.portable(a)
             i = i + 1
         } else {
             return bridge(args)
@@ -394,13 +401,13 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let lay = layers[li]
                 let gbr = kicad_cli.gerber.export_layer_gerber(board, lay, opts)
                 let fname = kicad_cli.gerber.gerber_filename(board.name, lay, board.copper_layers, opts.protel_ext)
-                let full = std.path.join(dir, fname)
+                let full = kicad_cli.paths.join(dir, fname)
                 if !write_or_err(full, gbr) { return 1 }
                 li = li + 1
             }
-            let project = std.sys.Fs.read_text(std.path.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
+            let project = std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
             let job = kicad_cli.gerber.job_with_project(board, layers, opts.protel_ext, project)
-            let job_path = std.path.join(dir, "${board.name}-job.gbrjob")
+            let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
             if !write_or_err(job_path, job) { return 1 }
             return 0
         }
@@ -419,29 +426,29 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let maps = kicad_cli.drill.maps(board,split_pth || drill_opts.gerber,map_format,drill_opts)
                 if maps.is_empty() { return bridge(args) }
                 for file in maps {
-                    if !write_bytes_or_err(std.path.join(dir,file.0),file.1.clone()) { return 1 }
+                    if !write_bytes_or_err(kicad_cli.paths.join(dir,file.0),file.1.clone()) { return 1 }
                 }
             }
             drill_opts.split_pth_npth = split_pth
             drill_opts.x2 = !no_x2
             if drill_opts.gerber {
                 for file in kicad_cli.drill.gerbers(board,drill_opts) {
-                    if !write_or_err(std.path.join(dir,file.0),file.1) { return 1 }
+                    if !write_or_err(kicad_cli.paths.join(dir,file.0),file.1) { return 1 }
                 }
             } else {
                 let res = kicad_cli.drill.export_excellon(board, drill_opts)
                 if split_pth {
-                    if !write_or_err(std.path.join(dir, "${board.name}-PTH.drl"), res.pth) { return 1 }
-                    if !write_or_err(std.path.join(dir, "${board.name}-NPTH.drl"), res.npth) { return 1 }
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}-PTH.drl"), res.pth) { return 1 }
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}-NPTH.drl"), res.npth) { return 1 }
                 } else {
-                    if !write_or_err(std.path.join(dir, "${board.name}.drl"), res.merged) { return 1 }
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}.drl"), res.merged) { return 1 }
                 }
             }
             for file in kicad_cli.drill.partial_files(board,drill_opts) {
-                if !write_or_err(std.path.join(dir,file.0),file.1) { return 1 }
+                if !write_or_err(kicad_cli.paths.join(dir,file.0),file.1) { return 1 }
             }
             if generate_report {
-                let path = if report_path.is_empty() { std.path.join(dir,"${board.name}-drill.rpt") } else { report_path }
+                let path = if report_path.is_empty() { kicad_cli.paths.join(dir,"${board.name}-drill.rpt") } else { report_path }
                 if !write_or_err(path,kicad_cli.drill.report(board,split_pth || drill_opts.gerber,drill_opts.gerber)) { return 1 }
             }
             return 0
@@ -616,7 +623,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             si = 0
             while si < sch.sheets.len() {
                 let sh = sch.sheets[si]
-                let child_file = std.path.join(base_dir, sh.file)
+                let child_file = kicad_cli.paths.join(base_dir, sh.file)
                 let child_path = if sh.uuid.is_empty() { root_path.clone() } else { "${root_path}/${sh.uuid}" }
                 collect_hierarchy(child_file, child_path, 1, mut flat_syms)
                 si = si + 1
