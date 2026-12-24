@@ -182,13 +182,13 @@ impl Scene {
         };
         let (count, path) = (tree.count().to_string(), tree.name_path(&node.instance_path));
         let shown = &source.layout;
-        if source.instance == node.instance_path && (&shown.page, &shown.count, &shown.path) == (&node.page, &count, &path) {
+        if source.instance == node.instance_path && (shown.page.as_str(), &shown.count, &shown.path) == (node.printed_page(), &count, &path) {
             return;
         }
         let source = std::sync::Arc::make_mut(source);
         source.instance.clone_from(&node.instance_path);
         let mut layout = (*source.layout).clone();
-        layout.page.clone_from(&node.page);
+        layout.page = node.printed_page().to_owned();
         layout.count = count;
         layout.path = path;
         layout.variables.insert("SHEETNAME".into(), node.name.clone());

@@ -179,6 +179,9 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    /// Where that copy is, and whether a text on it says so.
+    place: text_vars::Place,
+    placed: std::cell::Cell<bool>,
     // Only detached previews carry a variant and the root project file.
     assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
@@ -485,7 +488,7 @@ impl Doc {
                     text = text_vars::plain(&text);
                 }
                 if text.contains("${") {
-                    text = self.spelled(&text, self.layer_name(layer), &vars);
+                    text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
                     for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
@@ -547,7 +550,7 @@ impl Doc {
                 KB_PRIM_TEXT => {
                     let mut text = self.text_at(p.first, p.count)?.to_owned();
                     if text.contains("${") {
-                        text = self.spelled(&text, self.layer_name(layer), &vars);
+                        text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                     }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
@@ -991,6 +994,19 @@ impl Session for Doc {
         }
         Ok(true)
     }
+    fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
+        if self.kind != KB_DOC_SCHEMATIC || self.place == place {
+            return Ok(false);
+        }
+        self.place = place;
+        if !self.placed.get() {
+            return Ok(false);
+        }
+        self.refresh().map(|()| true)
+    }
+    fn sheets_mark(&self) -> u64 {
+        self.looks.sheets
+    }
     fn reread_project(&mut self) -> R<()> {
         self.layout = None;
         self.refresh()
@@ -1188,6 +1204,7 @@ impl Session for Doc {
         doc.page = self.page.clone();
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
+        doc.place = self.place.clone();
         doc.fonts = self.fonts.clone();
         doc.looks = self.looks.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
@@ -1195,9 +1212,10 @@ impl Session for Doc {
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev || doc.here != self.here {
+        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place {
             return None;
         }
+        self.placed.set(doc.placed.get());
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;

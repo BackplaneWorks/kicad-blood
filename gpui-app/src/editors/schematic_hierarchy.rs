@@ -48,6 +48,13 @@ pub struct SheetNode {
     pub looped: bool,
 }
 
+impl SheetNode {
+    /// The page as KiCad prints it.
+    pub fn printed_page(&self) -> &str {
+        if self.page.is_empty() { "#" } else { &self.page }
+    }
+}
+
 /// Complete hierarchical tree of a KiCad schematic project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HierarchyTree {
@@ -125,11 +132,14 @@ pub(crate) fn with_page(sheet: &Sexpr, project: &str, path: &str, page: &str) ->
 }
 
 /// As KiCad does on opening: a page belongs to the first sheet that has it, parents first and then
-/// by place, and each later one gets the lowest number that is free.
+/// by place, and each later one gets the lowest number that is free, those of low pages first.
 fn repair_pages(nodes: &mut [SheetNode]) {
     let reserved: BTreeSet<String> = nodes.iter().map(|n| n.page.clone()).filter(|p| !p.is_empty()).collect();
     let (mut taken, mut next) = (BTreeSet::new(), 1u32);
-    for node in nodes.iter_mut().filter(|n| !n.looped) {
+    let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| !nodes[i].looped).collect();
+    order.sort_by(|&a, &b| page_order(&nodes[a].page, &nodes[b].page));
+    for i in order {
+        let node = &mut nodes[i];
         if taken.insert(node.page.clone()) {
             continue;
         }
@@ -1177,6 +1187,9 @@ mod tests {
         // The left one keeps the number they share. One empty page stays, and comes last.
         assert_eq!(pages(sheet("b", 9., "3") + &sheet("a", 1., "3"), ""), "/=1 /b=2 /b/i=B2 /a=3 /a/i=4");
         assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 1., ""), ""), "/=1 /b=2 /b/i=B2 /a= /a/i=4");
+        // Of two pages that are there twice, the lower one is put right first.
+        let twice = r#"(sheet (at 5 5) (uuid "c") (property "Sheetname" "c") (property "Sheetfile" "x.kicad_sch") (instances (project "t" (path "/r" (page "4")))))"#;
+        assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 8., "2") + twice, ""), "/=1 /a=2 /a/i=5 /b=3 /b/i=B2 /c=4");
         let old = r#"(sheet_instances (path "/" (page "7")) (path "/a/" (page "8")))"#;
         assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 1., ""), old), "/=7 /b=2 /b/i=B2 /a=8 /a/i=4");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1190,5 +1203,15 @@ mod tests {
         let next = with_page(&next, "u", "/q", "C");
         assert_eq!([sheet_page(&next, "/r/b"), sheet_page(&next, "/q")].map(Option::unwrap), ["9", "C"]);
         assert_eq!(sheet_page(&with_page(&sexpr::parse("(sheet)").unwrap(), "t", "/r", "5"), "/r").unwrap(), "5");
+    }
+
+    /// Prints where each sheet of KICAD_TEST_FILE is, and its page.
+    #[test]
+    #[ignore = "KICAD_TEST_FILE"]
+    fn pages_as_shown() {
+        let tree = HierarchyTree::from_root(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
+        for n in tree.nodes.iter().filter(|n| !n.looped) {
+            println!("PAGE {}|{}/{}", tree.name_path(&n.instance_path), n.page, tree.count());
+        }
     }
 }

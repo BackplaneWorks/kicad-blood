@@ -408,6 +408,8 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn show_place(&mut self, place: Place) -> Result<bool, String>;
+    fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
     fn show_classes(&mut self) -> Result<bool, String> {
         Ok(false)
@@ -735,6 +737,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
     }
+    /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
+    pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_place(place)
+    }
+    /// A number that changes when a sheet symbol of a schematic does.
+    pub fn sheets_mark(&self) -> u64 {
+        self.engine.sheets_mark()
+    }
     /// Gives the wires of a schematic the colours of their net classes as they are now. True when
     /// the scene has to be read again.
     pub fn show_classes(&mut self) -> Result<bool, String> {
@@ -975,7 +986,7 @@ pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
-pub(crate) use blood::{text_vars::of_project, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 
