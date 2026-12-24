@@ -79,7 +79,7 @@ fn expand(s: str, f: PageFacts, depth: u64) -> str {
             break
         }
         let key: view str = s[(i + 2)..j]
-        let value: Option<str> = if key == "KICAD_VERSION" { .Some("KiCad E.D.A. ${f.version}") } else if key == "#" {
+        let value: Option<str> = if key.is_empty() { .Some("") } else if key == "KICAD_VERSION" { .Some("KiCad E.D.A. ${f.version}") } else if key == "#" {
             .Some(f.number.clone())
         } else if key == "##" { .Some("${f.count}") } else if key == "SHEETNAME" { .Some(f.name.clone()) } else if key == "SHEETPATH" {
             .Some(f.path.clone())
@@ -87,7 +87,11 @@ fn expand(s: str, f: PageFacts, depth: u64) -> str {
             .Some(f.paper.clone())
         } else if key == "LAYER" { .Some(f.layer.clone()) } else if key == "VARIANT" || key == "VARIANT_DESC" {
             .Some("")
-        } else if f.title.lookup(key.clone()) is .Some(v) { .Some(expand(v, f, depth + 1)) } else { f.vars.lookup(key.clone()) }
+        } else if f.title.lookup(key.clone()) is .Some(v) {
+            // A title block entry that names itself means the project's variable.
+            let own = f.vars.lookup(key.clone())
+            .Some(expand(if own is .Some(w) { std.text.replace(v, "$${$key}", w) } else { v }, f, depth + 1))
+        } else { f.vars.lookup(key.clone()) }
         if value is .Some(v) { out.push_str(v) } else { out.push_str(s[i..(j + 1)]) }
         i = j + 1
     }
@@ -221,6 +225,15 @@ fn Frame.holds(f: Frame, all: [Corner], k: u64) -> bool {
     true
 }
 
+fn hex_byte(s: str) -> u8 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        v = v * 16 + (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }).to_u64()
+    }
+    (v % 256).to_u8()
+}
+
 fn u32_be(b: [u8], at: u64) -> u64 {
     b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
 }
@@ -274,7 +287,6 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
             let kind = t.head()
             if kind != "bitmap" && kind != "line" && kind != "rect" && kind != "tbtext" && kind != "polygon" { continue }
             if (kind == "bitmap") != (pass == 0) { continue }
-            if kind == "polygon" { fail Unsupported { what: "drawing sheet polygon" } }
             let when = t.value("option", 0)
             if when == "page1only" && !facts.first || when == "notonpage1" && facts.first { continue }
             f.dx = number(t.value("incrx", 0))
@@ -297,6 +309,29 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
                 continue
             }
             let at = [corner(t, "pos")]
+            if kind == "polygon" {
+                c.pen.color = color
+                let w = high(near((if wide != 0.0 { wide } else { line_width }) * f.iu), pen)
+                let turned = number(t.value("rotate", 0))
+                if t is .List(parts) {
+                    for k in 0..copies {
+                        if k > 0 && !f.holds(at, k) { continue }
+                        let o = f.mm(at[0], k)
+                        for x in parts {
+                            if x is .Atom(_) || x.head() != "pts" { continue }
+                            let ring: Vec<P> = []
+                            for q in x.items() {
+                                if q is .Atom(_) || q.head() != "xy" { continue }
+                                let v = spin(PF { x: number(q.arg(0)), y: number(q.arg(1)) }, turned)
+                                let z = P { x: ((v.x + o.x) * f.iu).to_i64(), y: ((v.y + o.y) * f.iu).to_i64() }
+                                if ring.is_empty() || !is_at(ring[ring.len() - 1], z) { ring.push(z) }
+                            }
+                            if ring.len() > 1 { c.poly(ring, true, w) }
+                        }
+                    }
+                }
+                continue
+            }
             if kind == "bitmap" {
                 let raw = std.bytes.Bytes.new()
                 if t.find("data") is .Some(d) {
@@ -305,6 +340,15 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
                 let png = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
                     _ => fail Unsupported { what: "drawing sheet picture" }
                 }
+                // The first sheets have the bytes written out.
+                if t.find("pngdata") is .Some(.List(lines)) {
+                    png = []
+                    for l in lines {
+                        if l is .Atom(_) || l.head() != "data" { continue }
+                        for b in l.arg(0).split(" ") { if b.len() == 2 { png.push(hex_byte(b)) } }
+                    }
+                }
+                png = as_png(png)
                 let .Some(size) = png_facts(png) else { fail Unsupported { what: "drawing sheet picture" } }
                 let (pw, ph, ppi, _) = size
                 let own = if t.find("scale") is .Some(v) { number(v.arg(0)) } else { 1.0 }
@@ -337,8 +381,10 @@ fn plot_block(mut c: Canvas, mut font: Font, t: kicad_sexpr.Tree, f: Frame, at: 
     let bold = false
     let italic = false
     let own = color
+    let face: u64 = 0
     if t.find("font") is .Some(fnt) {
-        if fnt.find("face").is_some() { fail Unsupported { what: "outline font" } }
+        let .Some(k) = font.face_of(fnt) else { fail Unsupported { what: "font '${fnt.value("face", 0)}' of the drawing sheet" } }
+        face = k
         w = number(fnt.value("size", 0))
         h = number(fnt.value("size", 1))
         wide = number(fnt.value("linewidth", 0))
@@ -373,7 +419,7 @@ fn plot_block(mut c: Canvas, mut font: Font, t: kicad_sexpr.Tree, f: Frame, at: 
     if max_w > 0.0 || max_h > 0.0 {
         let probe = Label {
             text: text.clone(), at: P { x: 0, y: 0 }, angle, w: near(w * 1000.0), h: near(h * 1000.0)
-            hjust: hj, vjust: vj, italic, bold
+            hjust: hj, vjust: vj, italic, bold, face
         }
         let thick = text_pen(0, probe.w, probe.h, bold, 0)
         let box = font.text_box(probe, thick, true)
@@ -393,7 +439,7 @@ fn plot_block(mut c: Canvas, mut font: Font, t: kicad_sexpr.Tree, f: Frame, at: 
     for k in 0..copies {
         if k > 0 && !f.holds(at, k) { continue }
         let p = f.at(at[0], k)
-        let label = Label { text: shown.clone(), at: p, angle, w: iw, h: ih, hjust: hj, vjust: vj, italic, bold }
+        let label = Label { text: shown.clone(), at: p, angle, w: iw, h: ih, hjust: hj, vjust: vj, italic, bold, face }
         if many && shown.contains("\n") { spread(mut c, label, own, width) } else { c.text(label, own, width) }
         if copies > 1 && !many { shown = step_label(base, (k.to_i64() + 1) * add) }
         drawn += 1

@@ -1,0 +1,63 @@
+/// The files a board or schematic carries within itself.
+namespace kicad_plot
+
+/// The bytes of one `(file …)`, or nothing when it holds none or they cannot be read.
+fn held_bytes(f: kicad_sexpr.Tree) -> Option<Vec<u8>> {
+    let raw = std.bytes.Bytes.new()
+    if f.find("data") is .Some(.List(part)) {
+        for i in 1..part.len() {
+            let s = part[i].raw()
+            for k in 0..s.len() {
+                let c = s.byte(k)
+                if c > ' ' && c != '|' { raw.push_byte(c) }
+            }
+        }
+    }
+    if raw.is_empty() { return .None }
+    let packed = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => return .None }
+    let plain = std.compress.zstd.decompress(packed, 268435456) catch { _ => return .None }
+    .Some(plain)
+}
+
+/// The fonts in a file: its own and those of its symbols or footprints, by name as KiCad adds them.
+fn held_fonts(t: kicad_sexpr.Tree, depth: u64) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let .List(items) = t else { return out }
+    for x in items {
+        if x is .Atom(_) { continue }
+        let head = x.head()
+        if head == "lib_symbols" || depth < 2 && (head == "footprint" || head == "symbol") { for f in held_fonts(x, depth + 1) { out.push(f.clone()) } }
+    }
+    if t.find("embedded_files") is .Some(.List(files)) {
+        let own: Vec<(str, Vec<u8>)> = []
+        for f in files {
+            if f is .Atom(_) || f.value("type", 0) != "font" { continue }
+            if held_bytes(f) is .Some(d) { own.push((f.value("name", 0), d)) }
+        }
+        own.sort_by() { a, b => a.0.cmp(b.0) }
+        for f in own { out.push(f.clone()) }
+    }
+    out
+}
+
+/// A file being read, whether it is on disk or in memory.
+struct Held { fd: Option<std.os.Fd>, d: Vec<u8> }
+
+fn Held.shut(move h: Held) needs { std.sys.Fs } {
+    let Held { fd, .. } = move h
+    match move fd {
+        .Some(one) => { let _ = (try std.sys.Fs.close(move one)).ok() }
+        .None => {}
+    }
+}
+
+fn Held.part(h: Held, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if h.fd is .Some(fd) {
+        let b = std.bytes.Bytes.new()
+        if size < 20000000 { let _ = (try std.sys.Fs.read_at(fd, at, size, mut b)).ok() }
+        return b.view_of().to_vec()
+    }
+    if at >= h.d.len() { return [] }
+    let end = if at + size > h.d.len() { h.d.len() } else { at + size }
+    h.d[at..end].to_vec()
+}

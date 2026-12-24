@@ -43,6 +43,8 @@ pub struct SchematicOptions {
     pub places: Option<FontPlaces> = .None
     /// What names in the path of a drawing sheet stand for.
     pub vars: Map<str, str> = Map.new()
+    /// The day, for texts that show it.
+    pub today: str = ""
 }
 
 struct Theme {
@@ -86,6 +88,8 @@ struct DrawnField {
     angle: f64
     fx: Effects
     color: Color
+    /// The value of a power symbol for one sheet only, which has a sign in front.
+    signed: bool = false
 }
 
 /// The thinnest line a schematic is plotted with, a hairline at 300 dpi.
@@ -106,6 +110,8 @@ struct Placed {
     name: str
     /// `Name = value` of every field, shown or not.
     facts: Vec<str>
+    /// The name and the shown text of every field.
+    says: Vec<(str, str)>
 }
 
 struct Plotter {
@@ -134,20 +140,27 @@ struct Plotter {
     root_name: str
     /// What a label said on the first page that shows it, by file and id.
     first_said: Map<str, str>
+    /// Labels are drawn faded.
+    dim: bool = false
+    /// What texts can say about the page.
+    about: Option<PageFacts> = .None
 }
 
 // Texts whose value only a running KiCad knows.
 fn check_text(s: str) fails { Unsupported } {
     if !s.contains("$${") { return }
     let odd = [
-        "DNP", "UNIT", "VARIANT", "CURRENT_DATE", "CURRENT_TIME", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME"
-        "SIM.", "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "KIPRJMOD", "KICAD", "PIN_"
+        "DNP", "UNIT", "VARIANT", "CURRENT_TIME", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME"
+        "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "KIPRJMOD", "KICAD", "PIN_"
     ]
     for k in odd { if s.contains("$${$k") { fail Unsupported { what: "variable $k" } } }
 }
 
 fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
-    let name = t.value("paper", 0)
+    // The first files called the paper a page.
+    let key = if number(t.value("version", 0)).to_u64() <= 20200506 && t.find("paper").is_none() { "page" } else { "paper" }
+    if t.find(key).is_none() { return ("A4", 11693.0, 8268.0) }
+    let name = t.value(key, 0)
     let mm: Map<str, (i64, i64)> = Map.new()
     mm.insert("A5", (210, 148))
     mm.insert("A4", (297, 210))
@@ -167,8 +180,8 @@ fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
     let w = 0.0
     let h = 0.0
     if name == "User" {
-        w = number(t.value("paper", 1)) * 1000.0 / 25.4
-        h = number(t.value("paper", 2)) * 1000.0 / 25.4
+        w = number(t.value(key, 1)) * 1000.0 / 25.4
+        h = number(t.value(key, 2)) * 1000.0 / 25.4
     } else if mm.lookup(name) is .Some(k) {
         w = std.f64.round(k.0.to_f64() * 1000.0 / 25.4)
         h = std.f64.round(k.1.to_f64() * 1000.0 / 25.4)
@@ -176,7 +189,7 @@ fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
         w = k.0.to_f64()
         h = k.1.to_f64()
     } else { fail Unsupported { what: "paper size $name" } }
-    if t.value("paper", 1) == "portrait" { (name, h, w) } else { (name, w, h) }
+    if t.value(key, 1) == "portrait" { (name, h, w) } else { (name, w, h) }
 }
 
 fn Plotter.net(mut p: Plotter, id: str, model: eeschema.erc.Model) -> (NetLook, bool) fails { Unsupported } {
@@ -230,8 +243,43 @@ fn Plotter.symbol_fields(mut p: Plotter, s: Placed) {
         let l = f.fx.label(f.text.clone(), mid, angle)
         l.hjust = MID
         l.vjust = MID
-        p.c.text(l, if s.dnp { faded(f.color, p.t.page) } else { f.color }, field_pen(f, p.look.line))
+        let color = if s.dnp { faded(f.color, p.t.page) } else { f.color }
+        p.c.text(l, color, field_pen(f, p.look.line))
+        if f.signed { p.local_sign(p.field_box(f, s), angle != 0.0 && angle != 180.0, color) }
     }
+}
+
+fn sign_point(at: P, up: bool, x: f64, y: f64) -> P {
+    plus(if up { P { x: y.to_i64(), y: -x.to_i64() } } else { P { x: x.to_i64(), y: y.to_i64() } }, at)
+}
+
+// SCH_SYMBOL::PlotLocalPowerIconShape: a pin on a map, in front of the value.
+fn Plotter.local_sign(mut p: Plotter, b: Box, up: bool, color: Color) {
+    let w = b.w.to_f64()
+    let h = b.h.to_f64()
+    let size = if up { w / 1.5 } else { h / 1.5 }
+    let at = if up {
+        P { x: (b.right().to_f64() - w / 6.0).to_i64(), y: (b.bottom().to_f64() + w / 2.0).to_i64() }
+    } else { P { x: (b.x.to_f64() - h / 2.0).to_i64(), y: (b.bottom().to_f64() - h / 6.0).to_i64() } }
+    let right = size / 1.6180339887
+    let tip = sign_point(at, up, right / 2.0, 0.0)
+    let l = sign_point(at, up, 0.0, 2.0 * -size / 3.0)
+    let r = sign_point(at, up, right, 2.0 * -size / 3.0)
+    let mid = sign_point(at, up, right / 2.0, -size / 4.0)
+    p.c.pen.color = color
+    p.c.pen.dash = SOLID
+    p.c.pen.width = (size / 10.0).to_i64()
+    for z in [
+        (tip, mid, sign_point(at, up, 0.0, -size / 2.5), l), (l, sign_point(at, up, 0.0, -size * 1.15), sign_point(at, up, right, -size * 1.15), r)
+        (r, sign_point(at, up, right, -size / 2.5), mid, tip)
+    ] {
+        let bent: Vec<P> = []
+        for q in curve_points(z.0, z.1, z.2, z.3, 100) { bent.push(P { x: near(q.x), y: near(q.y) }) }
+        p.c.bends.push((p.c.ops.len(), bent))
+        p.c.push(false, .Bezier(z.0, z.1, z.2, z.3))
+    }
+    let lx = (0.0 + right) / 2.0
+    p.c.circle(sign_point(at, up, lx, 2.0 * -size / 3.0), (size / 15.0).to_i64() * 2, true, (size / 10.0).to_i64())
 }
 
 fn Plotter.symbol_pins(mut p: Plotter, s: Placed) fails { Unsupported } {
@@ -278,6 +326,34 @@ fn Plotter.mark_dnp(mut p: Plotter, s: Placed) {
     p.cross(s.turn.box(body, s.at), s.turn.box(whole, s.at))
 }
 
+/// A text of a symbol's drawing, with the symbol's fields in it.
+fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupported } {
+    if raw.contains("@{") { fail Unsupported { what: "text expression" } }
+    let text = eeschema.erc.unescape(raw)
+    if !text.contains("$${") { return text }
+    check_text(text)?
+    let facts = PageFacts {
+        number: "", count: 0, name: "", path: "", file: "", paper: "", w: 0.0, h: 0.0, first: false, version: "", title: Map.new(), vars: Map.new()
+    }
+    if p.about is .Some(k) { facts = k.clone() }
+    for k in ["DEVICE", "TYPE", "PINS", "PARAMS", "LIBRARY", "NAME"] { facts.vars.insert("SIM.$k", "") }
+    // A field is found whatever the case of its name.
+    let out = ""
+    let rest = text.clone()
+    while rest.contains("$${") {
+        let from = (try rest.find("$${")).ok() ?? 0
+        let end = (try std.text.find_from(rest, "}", from)).ok() ?? rest.len()
+        if end >= rest.len() { break }
+        let name = rest[(from + 2)..end].clone()
+        out.push(rest[0..from])
+        let said: Option<str> = .None
+        for f in s.says { if said.is_none() && eeschema.erc.lower(f.0) == eeschema.erc.lower(name) { said = .Some(f.1.clone()) } }
+        if said is .Some(v) { out.push(v) } else { out.push(expand("$${$name}", facts, 0)) }
+        rest = rest[(end + 1)..rest.len()].clone()
+    }
+    "$out$rest"
+}
+
 fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
     let .Some(k) = s.body else { return }
     for back in [true, false] {
@@ -289,8 +365,7 @@ fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
         if back { continue }
         for t in p.bodies[k].texts {
             if !applies(t.unit, t.style, s.unit, s.style) { continue }
-            if t.text.contains("$${") || t.text.contains("@{") { fail Unsupported { what: "variable in a symbol body" } }
-            draw_body_text(mut p.c, t, eeschema.erc.unescape(t.text), s.turn, s.at, p.look, s.dnp)
+            draw_body_text(mut p.c, t, p.body_words(t.text, s)?, s.turn, s.at, p.look, s.dnp)
         }
         p.symbol_pins(s)?
         p.symbol_fields(s)
@@ -323,10 +398,9 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     let style = number(if x.find("body_style").is_some() { x.value("body_style", 0) } else { x.value("convert", 0) }).to_u64()
     let s = Placed {
         body, at: point(x, "at"), turn: turn_of(x.value("at", 2), x), unit: info.unit, style: if style == 0 { 1 } else { style }
-        dnp: x.value("dnp", 0) == "yes", fields: [], alts: Map.new(), box: .None, name: info.reference.clone(), facts: []
+        dnp: x.value("dnp", 0) == "yes", fields: [], alts: Map.new(), box: .None, name: info.reference.clone(), facts: [], says: []
     }
     if x.find("text_vars").is_some() { fail Unsupported { what: "symbol variables" } }
-    if body is .Some(k) { if p.bodies[k].local_power { fail Unsupported { what: "local power symbol" } } }
     let .List(items) = x else { return s }
     let titles: Vec<str> = []
     // KiCad turns old model fields into new ones, unless there are some.
@@ -349,6 +423,9 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         let fixed = FIXED.any({ k => eeschema.erc.lower(k) == eeschema.erc.lower(name) })
         if fixed { shown = shown.trim().clone() }
         n += 1
+        // Fields for simulation that are missing are empty.
+        if shown.contains("$${SIM.") { for k in ["DEVICE", "TYPE", "PINS", "PARAMS", "LIBRARY", "NAME"] { shown = std.text.replace(shown, "$${SIM.$k}", "") } }
+        s.says.push((name.clone(), shown.clone()))
         if p.popups && shown.is_empty() { titles.push(name.clone()) }
         if p.popups && !shown.is_empty() {
             // The project folder stays as written, and is filled in where the text is a link.
@@ -376,7 +453,10 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
             if name != "Sim.Enable" && name != "Spice_Netlist_Enabled" { s.facts.push("!$title = $says") }
         }
         let color = if name == "Reference" { p.t.reference } else if name == "Value" { p.t.value } else { p.t.field }
-        if p.read_field(f, shown, color)? is .Some(d) { s.fields.push(d) }
+        if p.read_field(f, shown, color)? is .Some(d) {
+            if name == "Value" && body is .Some(k) { d.signed = p.bodies[k].local_power }
+            s.fields.push(d)
+        }
     }
     if body is .Some(k) {
         if p.bodies[k].box(mut p.font, s.unit, s.style, true, p.look) is .Some(b) { s.box = .Some(s.turn.box(b, s.at)) } else {
@@ -578,9 +658,8 @@ fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.M
     p.label_fields(x, look, zero_point(), model)?
 }
 
-/// The pages that have a global label with the same text.
-fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
-    let .Some(own) = p.facts.lookup("${p.sheet}|$id") else { return "${p.d.refs_open}?${p.d.refs_close}" }
+/// The numbers of the pages that have a global label with the same text.
+fn Plotter.pages_with(p: Plotter, own: u64, model: eeschema.erc.Model) -> Vec<str> {
     let on: Set<u64> = Set.new()
     for f in model.facts {
         if f.kind == model.facts[own].kind && f.shown == model.facts[own].shown { on.insert(f.sheet) }
@@ -589,8 +668,63 @@ fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
     for i in 0..model.sheets.len() {
         if on.contains(i) && (p.d.refs_own || i != p.sheet) { pages.push(model.sheets[i].page.clone()) }
     }
+    pages
+}
+
+/// Those pages as text.
+fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
+    let .Some(own) = p.facts.lookup("${p.sheet}|$id") else { return "${p.d.refs_open}?${p.d.refs_close}" }
+    let pages = p.pages_with(own, model)
     let list = if p.d.refs_short && pages.len() > 2 { "${pages[0]}..${pages[pages.len() - 1]}" } else { std.text.join(pages, ",") }
     "${p.d.refs_open}$list${p.d.refs_close}"
+}
+
+fn is_refs(f: kicad_sexpr.Tree) -> bool { f.arg(0) == "Intersheetrefs" || eeschema.erc.lower(f.arg(0)) == "intersheet references" }
+
+/// The pages of a global label, next to it.
+fn Plotter.shown_refs(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P, model: eeschema.erc.Model) fails { Unsupported } {
+    let .List(items) = x else { return }
+    let own: Option<kicad_sexpr.Tree> = .None
+    let others: u64 = 0
+    for f in items {
+        if f is .Atom(_) || f.head() != "property" { continue }
+        if is_refs(f) { own = .Some(f.clone()) } else { others += 1 }
+    }
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    let at = point(x, "at")
+    let raw = if own is .Some(f) { f.arg(1) } else { "$${INTERSHEET_REFS}" }
+    let text = eeschema.erc.unescape(std.text.replace(raw, "$${INTERSHEET_REFS}", p.page_refs(id, model)))
+    if text.contains("$${") { fail Unsupported { what: "variable in a label field" } }
+    if text.is_empty() { return }
+    let fx = effects_of(own ?? kicad_sexpr.Tree.List([]), p.version, p.font)?
+    if own.is_none() { fx.vjust = MID }
+    let pos = if own is .Some(f) { point(f, "at") } else { at }
+    let angle = if own is .Some(f) { number(f.value("at", 2)) } else { 0.0 }
+    // A field that was never placed goes behind the label.
+    if others == 0 && pos.x == at.x && pos.y == at.y {
+        let big = effects_of(x, p.version, p.font)?
+        let way = way_of(x.value("at", 2))
+        if x.find("effects").is_some() { way = told_way(way, big) }
+        let shown = eeschema.erc.unescape(x.arg(0))
+        if p.facts.lookup("${p.sheet}|$id") is .Some(i) { shown = model.facts[i].shown.clone() }
+        let l = big.label(shown, at, if way == 0 || way == 2 { 0.0 } else { 90.0 })
+        let area = p.label_box(big, l, "global_label", x.value("shape", 0), at, way)
+        let far = high(area.w, area.h) + 2 * near(p.d.text_offset * big.h.to_f64())
+        pos = plus(at, if way == 0 { P { x: -far, y: 0 } } else if way == 1 { P { x: 0, y: -far } } else if way == 2 { P { x: far, y: 0 } } else { P { x: 0, y: far } })
+        angle = if way == 0 || way == 2 { 0.0 } else { 90.0 }
+        fx.hjust = if way == 1 || way == 2 { LOW } else { HIGH }
+    }
+    let d = DrawnField { text, at: pos, angle, fx, color: fx.color ?? p.t.global }
+    let l = d.fx.label(d.text.clone(), plus(d.at, by), d.angle)
+    p.c.text(l.clone(), d.color, field_pen(d, p.look.line))
+    if !p.links && !p.popups { return }
+    let flat = l.clone()
+    flat.angle = 0.0
+    let b = p.font.text_box(flat, d.fx.pen(0), false)
+    let items: Vec<str> = []
+    if p.facts.lookup("${p.sheet}|$id") is .Some(i) { for n in p.pages_with(i, model) { items.push("#$n") } }
+    let area = box_of(spin_about(P { x: b.x, y: b.y }, l.at, d.angle), spin_about(P { x: b.right(), y: b.bottom() }, l.at, d.angle))
+    p.c.notes.menus.push(Menu { area, items })
 }
 
 /// The text of a label's field with its variables filled in.
@@ -625,7 +759,7 @@ fn Plotter.label_menu(mut p: Plotter, x: kicad_sexpr.Tree, id: str, area: Box, m
     let props = p.net_facts(id, model)
     let .List(all) = x else { return }
     // Every global label has this field, in the file or not.
-    if x.head() == "global_label" && !all.any({ f => f is .List(_) && f.head() == "property" && (f.arg(0) == "Intersheetrefs" || eeschema.erc.lower(f.arg(0)) == "intersheet references") }) {
+    if x.head() == "global_label" && !all.any({ f => f is .List(_) && f.head() == "property" && is_refs(f) }) {
         props.push("!Sheet References = ${p.page_refs(id, model)}")
     }
     for f in all {
@@ -645,12 +779,13 @@ fn Plotter.label_menu(mut p: Plotter, x: kicad_sexpr.Tree, id: str, area: Box, m
 fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P, model: eeschema.erc.Model) fails { Unsupported } {
     let flagged = x.head() == "netclass_flag" || x.head() == "directive_label"
     let .List(items) = x else { return }
+    if p.d.intersheet && x.head() == "global_label" { p.shown_refs(x, look, by, model)? }
     for f in items {
         if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
         let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
         // Shown or not by a project setting, whatever the file says.
-        if f.arg(0) == "Intersheetrefs" { continue }
+        if is_refs(f) { continue }
         let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
         if says.is_empty() { continue }
         let .Some(d) = p.read_field(f, says, p.t.field)? else { continue }
@@ -682,6 +817,10 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let layer = if kind == "label" { p.t.label } else if kind == "pin" { p.t.sheet_label } else if kind == "global_label" { p.t.global } else { p.t.hier }
     let color = fx.color ?? (look.color ?? (if bundle { p.t.bus } else { layer }))
     let outline = fx.color ?? layer
+    if p.dim {
+        color = faded(color, p.t.page)
+        outline = faded(outline, p.t.page)
+    }
     let gap = near(p.d.text_offset * fx.h.to_f64())
     let pos = at
     if kind == "global_label" {
@@ -729,7 +868,8 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     let edge = s.color ?? p.t.sheet
     let fill: Option<Color> = if x.find("fill") is .Some(f) { color_of(f) } else { .None }
     let inside = fill ?? rgba(255, 255, 255, 0.0)
-    if dnp { fail Unsupported { what: "sheet that is not populated" } }
+    if dnp { edge = faded(edge, inside) }
+    p.dim = dnp
     let width = if s.width == 0 { p.look.line } else { high(s.width, THIN) }
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let page = ""
@@ -744,10 +884,11 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
         p.c.pen.color = edge
         p.c.rect(at, far, false, width)
     }
-    if back { return }
+    // The cross over a sheet that is not populated is drawn with the fill too.
+    if back && !(dnp && p.d.dnp_marks) { return }
     let .List(items) = x else { return }
     for f in items {
-        if f is .List(_) && f.head() == "pin" { p.label(f, "pin", if p.links { page.clone() } else { "" }, model)? }
+        if !back && f is .List(_) && f.head() == "pin" { p.label(f, "pin", if p.links { page.clone() } else { "" }, model)? }
     }
     let n: u64 = 0
     for f in items {
@@ -769,9 +910,10 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
             let b = p.font.text_box(l, d.fx.pen(0), false)
             let a = spin_about(P { x: b.x, y: b.y }, d.at, d.angle)
             area = area.join(box_of(a, spin_about(P { x: b.right(), y: b.bottom() }, d.at, d.angle)))
-            p.c.text(l, d.color, field_pen(d, p.look.line))
+            if !back { p.c.text(l, if dnp { faded(d.color, p.t.page) } else { d.color }, field_pen(d, p.look.line)) }
         }
     }
+    p.dim = false
     for f in items {
         if f is .Atom(_) || f.head() != "pin" { continue }
         let fx = effects_of(f, p.version, p.font)?
@@ -785,6 +927,8 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
         }
         area = area.join(p.label_box(fx, fx.label(says, pin, 0.0), "pin", "", pin, way))
     }
+    if dnp && p.d.dnp_marks { p.cross(box_of(at, far).grown((if s.width == 0 { p.d.line } else { s.width }) / 2), area) }
+    if back { return }
     // KiCad adds these while it draws the fill and again with the outline.
     for _ in 0..2 {
         if p.links { p.c.notes.links.push(Link { area, url: "#$page" }) } else if p.popups {
@@ -880,7 +1024,9 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
     if raw.contains("$${") {
         let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
         if s.contains("@{") { fail Unsupported { what: "text expression" } }
-        shown = p.root_named(raw, s)
+        // A variable without a name is nothing.
+        shown = std.text.replace(p.root_named(raw, s), "$${}", "")
+        if shown.is_empty() { return }
     }
     let at = point(x, "at")
     let l = fx.label(shown, at, number(x.value("at", 2)))
@@ -930,6 +1076,7 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
     if angle != 0.0 && angle != 90.0 { fail Unsupported { what: "text box angle" } }
     let fx = effects_of(x, p.version, p.font)?
     if fx.mirror { fail Unsupported { what: "mirrored text box" } }
+    p.c.pen.width = high(fx.pen(p.look.line), THIN)
     let raw = x.arg(0)
     check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
@@ -937,7 +1084,9 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
     if raw.contains("$${") {
         let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
         if s.contains("@{") { fail Unsupported { what: "text expression" } }
-        shown = p.root_named(raw, s)
+        // A variable without a name is nothing.
+        shown = std.text.replace(p.root_named(raw, s), "$${}", "")
+        if shown.is_empty() { return }
     }
     if shown.is_empty() { return }
     // Left, top, right and bottom.
@@ -972,7 +1121,7 @@ fn Plotter.image(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
     let raw = std.bytes.Bytes.new()
     if x.find("data") is .Some(.List(parts)) { for k in 1..parts.len() { raw.push_str(parts[k].text()) } }
     let file = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => fail Unsupported { what: "image" } }
-    file.truncate(png_length(file))
+    if file.len() > 1 && file[0] == 'B' && file[1] == 'M' { file = as_png(file) } else { file.truncate(png_length(file)) }
     let .Some(size) = png_facts(file) else { fail Unsupported { what: "image that is not a PNG" } }
     let scale = number(x.value("scale", 0))
     if scale <= 0.0 { scale = 1.0 }
@@ -1053,7 +1202,7 @@ struct TableCell {
 // A line of a table.
 fn Plotter.rule(mut p: Plotter, a: P, b: P, s: Stroke) {
     p.c.pen.color = s.color ?? p.t.notes
-    p.c.pen.width = if s.width == 0 { p.look.line } else { high(s.width, THIN) }
+    // KiCad leaves the pen as wide as the last cell's text had it, whatever the table says.
     p.c.pen.dash = s.dash ?? SOLID
     p.c.line(a, b)
     p.c.pen.dash = SOLID
@@ -1173,7 +1322,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
     let order: Vec<(u64, u64)> = []
     let skip = [
         "version", "generator", "generator_version", "uuid", "paper", "title_block", "lib_symbols", "sheet_instances", "symbol_instances"
-        "embedded_fonts", "embedded_files", "bus_alias", "group", "net_chain"
+        "host", "page", "embedded_fonts", "embedded_files", "bus_alias", "group", "net_chain"
     ]
     let known: Set<str> = Set.new()
     for s in skip { known.insert(s.clone()) }
@@ -1278,24 +1427,14 @@ fn frame_sheet(name: str, root: kicad_sexpr.Tree, dir: str, vars: Map<str, str>)
     if name.starts_with("kicad-embed://") {
         let items: Vec<kicad_sexpr.Tree> = []
         if root.find("embedded_files") is .Some(.List(files)) { items = files.clone() }
-        let raw = std.bytes.Bytes.new()
+        let found = false
         for f in items {
-            if f is .Atom(_) || f.value("name", 0) != name[14..name.len()] { continue }
-            let .Some(d) = f.find("data") else { continue }
-            if d is .List(part) {
-                for i in 1..part.len() {
-                    let s = part[i].raw()
-                    for k in 0..s.len() {
-                        let c = s.byte(k)
-                        if c > ' ' && c != '|' { raw.push_byte(c) }
-                    }
-                }
-            }
+            if f is .Atom(_) || f.value("name", 0) != name[14..name.len()] || f.find("data") is .None { continue }
+            let .Some(plain) = held_bytes(f) else { fail Unsupported { what: "embedded drawing sheet" } }
+            text = std.bytes.Bytes.from_vec(plain).into_str_lossy()
+            found = true
         }
-        if raw.is_empty() { return kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "drawing sheet" } } }
-        let packed = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => fail Unsupported { what: "embedded drawing sheet" } }
-        let plain = std.compress.zstd.decompress(packed, 268435456) catch { _ => fail Unsupported { what: "embedded drawing sheet" } }
-        text = std.bytes.Bytes.from_vec(plain).into_str_lossy()
+        if !found { return kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "drawing sheet" } } }
     } else if name == "empty.kicad_wks" {
         text = EMPTY_FRAME.clone()
     } else if !name.is_empty() {
@@ -1425,6 +1564,109 @@ fn root_name(settings: eeschema.erc.Settings, stem: str, named: bool) -> str {
     if named { own } else { "Root" }
 }
 
+// The first files had no ids on wires and labels. Nets are found by id, so those items get one.
+fn with_ids(text: str, sheet: u64) -> str {
+    let .Ok(nodes) = try kicad_sexpr.parse(text) else { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 2
+    while i + 1 < nodes.len() {
+        let x = nodes[i]
+        if !x.list {
+            i += 1
+            continue
+        }
+        let kind = text[nodes[i + 1].start..nodes[i + 1].end].clone()
+        if kind == "sheet" {
+            i += 2
+            continue
+        }
+        let known = ["wire", "bus", "bus_entry", "junction", "no_connect", "label", "global_label", "hierarchical_label", "pin", "text"].any({ k => k == kind })
+        if known {
+            let has = false
+            let k = i + 2
+            while k < x.after {
+                if nodes[k].list && k + 1 < x.after && text[nodes[k + 1].start..nodes[k + 1].end] == "uuid" { has = true }
+                k = nodes[k].after
+            }
+            if !has {
+                let end = x.end - 1
+                out.push_str(text[from..end])
+                n += 1
+                out.push_str(" (uuid \"00000000-0000-4000-8000-${100 + sheet}00${1000000 + n}\")")
+                from = end
+            }
+        }
+        i = x.after
+    }
+    if from == 0 { return text.clone() }
+    out.push_str(text[from..text.len()])
+    out.into_str_lossy()
+}
+
+// Files write a page without a number as "". Where no page has one, KiCad counts them.
+fn number_pages(mut screens: Vec<eeschema.erc.Screen>) {
+    let none = true
+    for k in 0..screens.len() {
+        for i in 0..screens[k].old_pages.len() {
+            none = false
+            if screens[k].old_pages[i].1.is_empty() { screens[k].old_pages[i].1 = "#" }
+        }
+        for i in 0..screens[k].sheets.len() {
+            for j in 0..screens[k].sheets[i].pages.len() {
+                none = false
+                if screens[k].sheets[i].pages[j].1.is_empty() { screens[k].sheets[i].pages[j].1 = "#" }
+            }
+        }
+    }
+    if !none { return }
+    let out: Vec<(str, str)> = []
+    count_pages(screens, 0, "/", [0], mut out)
+    screens[0].old_pages = move out
+}
+
+fn count_pages(screens: Vec<eeschema.erc.Screen>, at: u64, path: str, above: Vec<u64>, mut out: Vec<(str, str)>) {
+    out.push((path.clone(), "${out.len() + 1}"))
+    let order: Vec<u64> = []
+    for i in 0..screens[at].sheets.len() { order.push(i) }
+    order.sort_by() { a, b =>
+        let p = screens[at].sheets[a]
+        let q = screens[at].sheets[b]
+        if p.at.x != q.at.x { p.at.x.cmp(q.at.x) } else if p.at.y != q.at.y { p.at.y.cmp(q.at.y) } else { p.id.cmp(q.id) }
+    }
+    for i in order {
+        let file = eeschema.erc.child_file(screens[at].file, screens[at].sheets[i].file)
+        for k in 0..screens.len() {
+            if screens[k].file != file || above.contains(k) { continue }
+            let line = above.clone()
+            line.push(k)
+            count_pages(screens, k, "$path${screens[at].sheets[i].id}/", line, mut out)
+        }
+    }
+}
+
+// A project file without the parts that no plot needs and that some files have wrong.
+fn mended(pro: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(pro) else { return pro.clone() }
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "erc" { continue }
+            if keys[i] != "schematic" {
+                out.push(keys[i], values[i])
+                continue
+            }
+            let kept = std.json.object()
+            if values[i] is .Object { keys: names, values: each } {
+                for k in 0..names.len() { if !(each[k] is .Null) { kept.push(names[k], each[k]) } }
+            }
+            out.push(keys[i], kept.finish())
+        }
+    }
+    std.json.encode(out.finish())
+}
+
 priv const EMPTY_SHEET: str = "(kicad_sch (version 20250114) (generator \"eeschema\") (paper \"A4\") (lib_symbols))"
 
 /// Plots every sheet of the schematic at `path`, in page order.
@@ -1438,10 +1680,11 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     let settings = eeschema.erc.Settings.new()
-    if !pro.is_empty() { settings = eeschema.erc.Settings.parse(pro) catch { _ => fail Unsupported { what: "project file" } } }
+    if !pro.is_empty() {
+        settings = eeschema.erc.Settings.parse(pro) catch { _ => eeschema.erc.Settings.parse(mended(pro)) catch { _ => fail Unsupported { what: "project file" } } }
+    }
     let drawing = read_drawing(pro) catch { _ => fail Unsupported { what: "project file" } }
     if options.zero_pen { drawing.line = 0 }
-    if drawing.intersheet { fail Unsupported { what: "intersheet references" } }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     // A sheet whose file is missing still has a page, an empty one.
     let made: Map<str, str> = Map.new()
@@ -1450,10 +1693,19 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
             let file = eeschema.erc.child_file(screens[k].file, c.file)
             if !(std.sys.Fs.exists(file) ?? true) { made.insert(file, EMPTY_SHEET.clone()) }
         }
+        let text = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
+        let kept = text.clone()
+        if text.contains("$${CURRENT_DATE}") {
+            if options.today.is_empty() { fail Unsupported { what: "variable CURRENT_DATE" } }
+            text = std.text.replace(text, "$${CURRENT_DATE}", options.today)
+        }
+        if screens[k].version < 20211123 { text = with_ids(text, k) }
+        if text != kept { made.insert(screens[k].file.clone(), text) }
     }
     if made.len() > 0 {
         screens = eeschema.erc.load_screens_with_settings(path, made.clone(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     }
+    number_pages(mut screens)
     let model = eeschema.erc.Model.build(move screens, settings, base_name(stem))
     let theme_now = theme()
     let look = Look {
@@ -1462,7 +1714,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         text_gap: near(24.0 * drawing.text_offset) * 254
     }
     let given = flagged(model)
-    let root_file = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "schematic file" } }
+    let root_file = made.lookup(model.sheets[0].file) ?? (std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "schematic file" } })
     let root = kicad_sexpr.tree(root_file) catch { _ => fail Unsupported { what: "schematic file" } }
     // A chain of nets has a class for all of them.
     let nets: Set<str> = Set.new()
@@ -1509,6 +1761,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
             }
         }
     }
+    if !options.today.is_empty() { settings.text_vars.insert("CURRENT_DATE", options.today.clone()) }
     if settings.text_vars.lookup("PROJECTNAME").is_none() { settings.text_vars.insert("PROJECTNAME", base_name(stem)) }
     let dir = std.path.parent(path) catch { _ => "." }
     let frame: Option<kicad_sexpr.Tree> = if options.frame { .Some(frame_sheet(settings.drawing_sheet, root, dir, options.vars)?) } else { .None }
@@ -1518,7 +1771,18 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     for i in order {
         let text = made.lookup(model.sheets[i].file) ?? (std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } })
         let t = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
-        if options.places is .Some(places) { if text.contains("(face ") { p.font.learn(t, places) } }
+        if options.places is .Some(places) {
+            // KiCad finds the fonts of a file's symbols before it has read those the file carries.
+            if text.contains("(face ") {
+                if t.find("lib_symbols") is .Some(libs) {
+                    if text.contains("(type font)") { p.font.hold(held_fonts(libs, 0)) }
+                    p.font.learn(libs, places)
+                }
+            }
+            if text.contains("(type font)") { p.font.hold(held_fonts(t, 0)) }
+            if text.contains("(face ") { p.font.learn(t, places) }
+            if frame is .Some(wks) { p.font.learn(wks, places) }
+        }
         let (paper, w, h) = paper_size(t)?
         p.version = number(t.value("version", 0)).to_u64()
         p.sheet = i
@@ -1539,35 +1803,33 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
             p.c.pen.color = p.t.page
             p.c.rect(P { x: 0, y: 0 }, P { x: near(w * 254.0), y: near(h * 254.0) }, true, 1)
         }
-        if frame is .Some(wks) {
-            let name = shown_path(model, i)
-            let steps = step_names(model, i)
-            let own = if steps.len() > 0 { steps[steps.len() - 1].clone() } else { top_name(model, i, settings, stem, drawing_named) }
-            let facts = PageFacts {
-                number: model.sheets[i].page.clone(), count: model.sheets.len()
-                name: own, path: name, file: model.sheets[i].file.clone(), paper
-                w, h, first: out.is_empty(), version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
-                vars: settings.text_vars.clone()
-            }
-            plot_sheet(mut p.c, mut p.font, wks, facts, p.t.frame, p.look.line, 254.0)?
+        let above = step_names(model, i)
+        let facts = PageFacts {
+            number: model.sheets[i].page.clone(), count: model.sheets.len()
+            name: if above.len() > 0 { above[above.len() - 1].clone() } else { top_name(model, i, settings, stem, drawing_named) }
+            path: shown_path(model, i), file: model.sheets[i].file.clone(), paper
+            w, h, first: out.is_empty(), version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
+            vars: settings.text_vars.clone()
         }
+        if frame is .Some(wks) { plot_sheet(mut p.c, mut p.font, wks, facts, p.t.frame, p.look.line, 254.0)? }
+        facts.file = p.root_name.clone()
+        p.about = .Some(facts)
         p.page(t, model)?
         let up = model.sheets[i].parent
         let steps = step_names(model, i)
         let heading = Heading {
-            title: model.sheets[0].title_block.title.clone(), author: settings.text_vars.lookup("AUTHOR") ?? ""
+            title: if p.about is .Some(k) { expand(model.sheets[0].title_block.title, k, 0) } else { "" }, author: settings.text_vars.lookup("AUTHOR") ?? ""
             subject: settings.text_vars.lookup("SUBJECT") ?? ""
         }
         let top = i
         while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
         // The names of the sheets below it, which name its file.
-        let below = model.sheets[i].human_path.clone()
-        // With several roots, the path starts with the name of one.
-        if model.sheets[top].human_path != "/" { below = "/${below[model.sheets[top].human_path.len()..below.len()]}" }
-        if below.len() > 2 {
-            let names = below[1..(below.len() - 1)].clone()
-            below = "/${std.text.replace(names, "/", "-")}/"
+        let below = "/"
+        for n in steps {
+            let one = std.text.replace(n, "/", "_")
+            below = if below == "/" { "/$one" } else { "$below-$one" }
         }
+        if below != "/" { below = "$below/" }
         let root_file = base_name(model.sheets[top].file)
         if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
         out.push(Plotted {
