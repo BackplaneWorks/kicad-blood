@@ -48,12 +48,12 @@ fn a_stack_of_vias_moves_as_one() {
         for (net, vias, far) in [("A", [(2, [10., 10.]), (3, [10., 10.])], [[5., 10.], [10., 14.]]), ("C", [(12, [10., 20.]), (13, [10.75, 20.])], [[5., 20.], [10.75, 25.]])] {
             for (last, from) in [vias[1], vias[0]] {
                 let id = doc.find(&format!("20000000-0000-4000-8000-{last:012}")).unwrap();
-                let held = doc.hold_track(&[id], from, false).unwrap().unwrap();
+                let held = doc.hold_track(&[id], from, false, false).unwrap().unwrap();
                 assert!(held.stack);
                 let to = [from[0] + d[0], from[1] + d[1]];
                 let lead = doc.drag_lead(&held, to, way).unwrap();
                 assert_eq!(lead.clear, clear, "{name} {net} by {last}: {lead:?}");
-                let (edit, was) = (Edit::DragTrack { ids: vec![id], from, to, way, free: false }, doc.text().unwrap());
+                let (edit, was) = (Edit::DragTrack { ids: vec![id], from, to, way, free: false, alone: false }, doc.text().unwrap());
                 if !clear {
                     assert!(doc.apply(&edit).is_err() && doc.text().unwrap() == was);
                     continue;

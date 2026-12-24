@@ -35,6 +35,7 @@ pub enum Opt {
     Written(Option<Plate>),
     Measures(Kind),
     Around(Way),
+    PairsStay,
     /// A zone covers this layer too.
     Also(String),
     Solid,
@@ -120,6 +121,7 @@ impl Opt {
             Written(_) => "Text",
             Measures(_) => "Kind",
             Around(_) => "Obstacles",
+            PairsStay => "Keep pairs together",
             Also(_) => "Layers",
             Solid => "Solid pads",
             ClassSizes => "Net class sizes",
@@ -239,6 +241,7 @@ impl Opt {
             }
             Measures(kind) => tools.set_mode(Mode::Dimension(*kind)),
             Around(way) => tools.way = *way,
+            PairsStay => flip(&mut tools.alone),
             ClassSizes => tools.own_sizes = !tools.own_sizes,
             Partner => {
                 flip(&mut tools.tune.partner);
@@ -282,6 +285,7 @@ impl Opt {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
             Measures(kind) => *tools.mode() == Mode::Dimension(*kind),
             Around(way) => tools.way == *way,
+            PairsStay => !tools.alone,
             ClassSizes => !tools.own_sizes,
             Partner => tools.tune.partner,
             Both => tools.tune.pair,
@@ -441,6 +445,8 @@ pub fn render(
         });
         bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
+        let tip = "Dragging a track of a differential pair moves the other half along";
+        bar = bar.child(check(PairsStay, PairsStay.label().into(), tip.into(), None));
     }
     if *tools.mode() == Mode::Tune {
         let tip = "Make the shorter half of a differential pair as long as the other";

@@ -526,7 +526,7 @@ impl Doc {
     }
 
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
-    pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<Held>> {
+    pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<Held>> {
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
         let t = self.get(id)?;
         let n = self.expression(t)?;
@@ -564,7 +564,7 @@ impl Doc {
                 if free && taken.is_none() {
                     return Err("Pads or vias hold both ends of this track, so it has no corner to drag".into());
                 }
-                if taken.is_none() && let Some(mate) = self.other_half(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
+                if taken.is_none() && !alone && let Some(mate) = self.other_half(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
                     return self.hold_tracks(&[id, mate], at);
                 }
                 let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
@@ -929,8 +929,8 @@ impl Doc {
         Ok(())
     }
 
-    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool) -> R<Vec<u64>> {
-        let held = self.hold_track(ids, from, free)?.ok_or("Only tracks and vias are dragged this way")?;
+    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool) -> R<Vec<u64>> {
+        let held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
         let lead = self.drag_lead(&held, to, way)?;
         if !lead.clear {
             return Err("There is no room for the track there".into());

@@ -1187,8 +1187,8 @@ impl Session for Doc {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
         self.route_start(path, at, layer, reach)
     }
-    fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<track_drag::Held>> {
-        self.hold_track(ids, at, free)
+    fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<track_drag::Held>> {
+        self.hold_track(ids, at, free, alone)
     }
     fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
         self.drag_lead(held, to, way)
@@ -1837,8 +1837,8 @@ impl Session for Doc {
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
         }
-        if let (Edit::DragTrack { ids, from, to, way, free }, KB_DOC_BOARD) = (edit, self.kind) {
-            return self.drag_track(actor, ids, *from, *to, *way, *free);
+        if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;

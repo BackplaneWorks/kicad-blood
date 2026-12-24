@@ -148,6 +148,7 @@ fn runs_with_a_track_in_common_are_written_together() {
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
 fn drags_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let alone = std::env::var_os("KICAD_TEST_ALONE").is_some();
     let way = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
     let free = std::env::var_os("KICAD_TEST_FREE").is_some();
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
@@ -175,7 +176,7 @@ fn drags_on_a_real_board() {
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
         let d = [[0.3, 0.2], [-0.2, 0.3], [0.1, -0.4], [-0.5, -0.1]][i % 4];
         let began = std::time::Instant::now();
-        let held = match doc.hold_track(&[id], *at, free) {
+        let held = match doc.hold_track(&[id], *at, free, alone) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
@@ -192,7 +193,7 @@ fn drags_on_a_real_board() {
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free };
+        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone };
         if !lead.clear {
             say("without room");
             assert!(doc.apply(&edit).is_err());
@@ -290,13 +291,13 @@ fn drags_several_on_a_real_board() {
         let Ok(ids) = set.iter().map(|u| doc.find(u)).collect::<Result<Vec<u64>, _>>() else { *count.entry("gone".into()).or_default() += 1; continue };
         let far = [0.2, -0.3, 0.5, -0.1][i % 4];
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
-        let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
+        let Some(held) = doc.hold_track(&ids, *at, false, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
         // The first look reads the board again; the mouse then moves on.
         doc.drag_lead(&held, to, push).unwrap();
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false };
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false };
         *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
