@@ -59,7 +59,9 @@ const FULL: usize = 1 << 18;
 
 impl Batch {
     fn flush(&mut self) {
-        if let Some(path) = self.path.take() {
+        if let Some(mut path) = self.path.take() {
+            // The box must not cut the soft edge of the outermost shapes.
+            path.outset(px(1.));
             self.paths.push((path, self.color));
         }
     }

@@ -878,6 +878,12 @@ impl Path<Pixels> {
         vertices.extend(other.vertices.iter().cloned());
     }
 
+    /// Backplane (PATCH.md): widens the box this path is clipped to. A pixel whose centre is outside is dropped, so the
+    /// tight box cuts the soft edge off a shape that ends between two pixel centres.
+    pub fn outset(&mut self, by: Pixels) {
+        self.bounds = self.bounds.dilate(by);
+    }
+
     /// The vertices of this path, three to a triangle.
     pub fn vertex_count(&self) -> usize {
         self.vertices.len()
