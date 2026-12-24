@@ -533,7 +533,7 @@ impl Sheet {
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
         if let Some((ids, at, free)) = self.tools.to_hold() {
-            let held = self.doc.hold_track(&ids, at, free).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
+            let held = self.doc.hold_track(&ids, at, free, self.tools.alone).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
             // What cannot be dragged with its tracks is not torn off them either.
             match held {
                 Ok(held) => self.tools.take_hold(held),
@@ -675,7 +675,7 @@ impl Sheet {
         let gap = 2. / self.view.px_per_mm();
         self.scene.overlay.extend(self.children.iter().map(|c| {
             let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
-            let outline = canvas::Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]], gap);
+            let outline = canvas::Shape::Polygon([[x, y], [r, y], [r, b], [x, b]].into(), gap);
             canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
         }));
         self.show_guides()

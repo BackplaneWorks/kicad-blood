@@ -640,7 +640,7 @@ impl Doc {
                 let boundary = if p.kind == KB_PRIM_CIRCLE {
                     Shape::Circle(a, b[0], w)
                 } else {
-                    let vertices = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
+                    let vertices: std::sync::Arc<[XY]> = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
                     Shape::Polygon(vertices, w)
                 };
                 out.extend(hatch(boundary).into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
@@ -664,7 +664,7 @@ impl Doc {
                     if p.flags & KB_FLAG_FILLED != 0 {
                         // Filled as far as the line between its ends, which has no line of its own.
                         if let Some((v, _)) = look::outline(&shape) {
-                            emit(Shape::Polygon(v, 0.));
+                            emit(Shape::Polygon(v.into(), 0.));
                         }
                         edges.clear();
                         edges.extend((edge > 0.).then_some(shape));
@@ -703,7 +703,7 @@ impl Doc {
                         .map(|pt| xy(pt.x, pt.y))
                         .collect();
                     if p.kind == KB_PRIM_POLYGON {
-                        emit(Shape::Polygon(v, stroke))
+                        emit(Shape::Polygon(v.into(), stroke))
                     } else if p.kind == KB_PRIM_BEZIER && v.len() == 4 {
                         let curve: Vec<XY> = (0..=32).map(|i| {
                             let t = f64::from(i) / 32.;
@@ -717,7 +717,7 @@ impl Doc {
                         }).collect();
                         let lines = |w| curve.windows(2).map(|c| Shape::Line(c[0], c[1], w)).collect::<Vec<_>>();
                         if p.flags & KB_FLAG_FILLED != 0 {
-                            emit(Shape::Polygon(curve.clone(), 0.));
+                            emit(Shape::Polygon(curve.clone().into(), 0.));
                             edges = if edge > 0. { lines(edge) } else { vec![] };
                         } else {
                             lines(w).into_iter().for_each(emit);
@@ -725,7 +725,7 @@ impl Doc {
                     } else {
                         let t = self.items[p.item as usize];
                         if v.len() >= 3 && v.first() != v.last() && self.looks.areas.contains(&(t.uuid_hi, t.uuid_lo)) {
-                            emit(Shape::Polygon(v, stroke));
+                            emit(Shape::Polygon(v.into(), stroke));
                             continue;
                         }
                         for pair in v.windows(2) {
@@ -1187,8 +1187,8 @@ impl Session for Doc {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
         self.route_start(path, at, layer, reach)
     }
-    fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<track_drag::Held>> {
-        self.hold_track(ids, at, free)
+    fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<track_drag::Held>> {
+        self.hold_track(ids, at, free, alone)
     }
     fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
         self.drag_lead(held, to, way)
@@ -1837,8 +1837,8 @@ impl Session for Doc {
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
         }
-        if let (Edit::DragTrack { ids, from, to, way, free }, KB_DOC_BOARD) = (edit, self.kind) {
-            return self.drag_track(actor, ids, *from, *to, *way, *free);
+        if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;

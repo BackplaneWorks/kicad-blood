@@ -366,7 +366,7 @@ impl Doc {
                     p[1 - k] += s * size * 0.6;
                     p
                 };
-                let shape = Shape::Polygon(vec![tip, corner(1.), corner(-1.)], 0.);
+                let shape = Shape::Polygon([tip, corner(1.), corner(-1.)].into(), 0.);
                 items.push(Item { id: self.ids[i], layer: REVIEW_LAYER, color: 0xffffffff, shape });
             }
         }
@@ -399,7 +399,7 @@ impl Copper {
                 })
                 .to_vec(),
             Shape::Strokes(..) => vec![],
-            Shape::Polygon(v, _) if self.kind == KB_ITEM_ZONE => v.clone(),
+            Shape::Polygon(v, _) if self.kind == KB_ITEM_ZONE => v.to_vec(),
             Shape::Polygon(..) => vec![[(self.area[0] + self.area[2]) * 0.5, (self.area[1] + self.area[3]) * 0.5]],
         }
     }
@@ -779,7 +779,7 @@ mod tests {
         net.extend(via(3, 0.));
         net.extend(via(4, 10.));
         assert!(unrouted(&net).is_empty());
-        let pour = |a: f64, b: f64| piece(9, KB_ITEM_ZONE, 0, Shape::Polygon(vec![[a, -1.], [b, -1.], [b, 1.], [a, 1.]], 0.));
+        let pour = |a: f64, b: f64| piece(9, KB_ITEM_ZONE, 0, Shape::Polygon([[a, -1.], [b, -1.], [b, 1.], [a, 1.]].into(), 0.));
         assert!(unrouted(&[pad(0, 0.), pad(1, 10.), pour(-1., 11.)]).is_empty());
         let up = piece(5, KB_ITEM_TRACK, 0, Shape::Line([5., -3.], [5., 3.], 0.2));
         assert!(unrouted(&[pad(0, 0.), track(2, 0., 10., 0), up]).is_empty());

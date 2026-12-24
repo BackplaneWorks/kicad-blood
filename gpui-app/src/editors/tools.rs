@@ -215,7 +215,7 @@ pub enum Edit {
     Move { ids: Vec<u64>, delta: XY },
     /// Drag a track, a via or several tracks of a board from one point to another with what is
     /// joined to them; `free` at any angle.
-    DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool },
+    DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool, #[serde(default)] alone: bool },
     /// Move, keeping attached wires or tracks connected.
     Drag { ids: Vec<u64>, delta: XY },
     Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
@@ -701,6 +701,8 @@ pub struct Tools {
     /// The person chose the sizes, so a net class does not change them.
     pub own_sizes: bool,
     pub way: Way,
+    /// A dragged track of a differential pair leaves the other half where it is.
+    pub alone: bool,
     /// The net being routed.
     pub net: String,
     lead: Option<Lead>,
@@ -758,6 +760,7 @@ impl Default for Tools {
             rules: RouteRules::default(),
             own_sizes: false,
             way: Way::default(),
+            alone: false,
             net: String::new(),
             lead: None,
             pair_lead: None,
@@ -1788,7 +1791,7 @@ impl Tools {
         let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
         self.pulled = None;
         if held.is_some() && !copy {
-            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free });
+            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone });
             return edit.into_iter().collect();
         }
         let (ids, delta) = (self.ids(), sub(self.cursor, from));

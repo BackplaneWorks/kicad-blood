@@ -957,7 +957,7 @@ fn geometry<'a>(
                 }
                 if *w > 0. {
                     let mut prev = t.project(*v.last().unwrap());
-                    for &pt in v {
+                    for &pt in v.iter() {
                         let q = t.project(pt);
                         batch.stroke(color, prev, q, width(*w));
                         prev = q;
@@ -1051,7 +1051,7 @@ fn geometry_culls_and_batches_while_preserving_layer_order() {
             6,
             4,
             5,
-            Shape::Polygon(vec![[0., 0.], [2., 0.], [1., 2.]], 0.),
+            Shape::Polygon([[0., 0.], [2., 0.], [1., 2.]].into(), 0.),
         ),
     ]);
     scene.hidden.insert(2);

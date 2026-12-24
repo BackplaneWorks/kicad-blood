@@ -1,0 +1,675 @@
+/// Packs bytes exactly as zlib does at its usual level, so that pictures come out as the same files.
+namespace kicad_plot
+
+priv const NEAREST: u64 = 262
+priv const SYMBOLS: u64 = 16383
+priv const NO_SPOT: u64 = 0xffffffffffff
+priv const END: u64 = 256
+
+priv const LENGTH_EXTRA: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const FAR_EXTRA: [u64; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const SIZE_EXTRA: [u64; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+priv const SIZE_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// A Huffman code: how often each symbol came, then its code and length.
+struct Tree16 {
+    freq: Vec<u64>
+    len: Vec<u64>
+    code: Vec<u64>
+    top: u64 = 0
+}
+
+fn fresh_tree(n: u64) -> Tree16 { Tree16 { freq: Vec.filled(n, 0), len: Vec.filled(n, 0), code: Vec.filled(n, 0) } }
+
+struct Packer {
+    out: std.bytes.Bytes
+    bits: u64 = 0
+    held: u64 = 0
+    letters: Tree16
+    fars: Tree16
+    sizes: Tree16
+    // The length of a match and its distance, or a distance of 0 and a byte.
+    seen: Vec<(u64, u64)>
+    fixed: Tree16
+    fixed_far: Tree16
+    length_code: Vec<u64>
+    length_base: Vec<u64>
+    far_code: Vec<u64>
+    far_base: Vec<u64>
+    best: u64 = 0
+    plain: u64 = 0
+}
+
+fn turned_round(v: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    let v = v
+    for _ in 0..n {
+        out = (out << 1) | (v & 1)
+        v = v >> 1
+    }
+    out
+}
+
+// Codes from lengths.
+fn Tree16.codes(mut t: Tree16, count: [u64]) {
+    let next: Vec<u64> = Vec.filled(16, 0)
+    let code: u64 = 0
+    for b in 1..16 {
+        code = (code + count[b - 1]) << 1
+        next[b] = code
+    }
+    for n in 0..t.top + 1 {
+        let l = t.len[n]
+        if l == 0 { continue }
+        t.code[n] = turned_round(next[l], l)
+        next[l] += 1
+    }
+}
+
+fn new_packer() -> Packer {
+    let p = Packer {
+        out: std.bytes.Bytes.new(), letters: fresh_tree(286), fars: fresh_tree(30), sizes: fresh_tree(19), seen: Vec.with_capacity(SYMBOLS), fixed: fresh_tree(288)
+        fixed_far: fresh_tree(30), length_code: Vec.filled(256, 0), length_base: [], far_code: Vec.filled(512, 0), far_base: []
+    }
+    let at: u64 = 0
+    for c in 0..28 {
+        p.length_base.push(at)
+        for _ in 0..(1u64 << LENGTH_EXTRA[c]) {
+            p.length_code[at] = c
+            at += 1
+        }
+    }
+    // The longest match has a code of its own.
+    p.length_code[255] = 28
+    p.length_base.push(255)
+    let far: u64 = 0
+    for c in 0..30 {
+        p.far_base.push(far)
+        let n = 1u64 << FAR_EXTRA[c]
+        if c < 16 { for k in far..far + n { p.far_code[k] = c } } else { for k in (far >> 7)..((far + n) >> 7) { p.far_code[256 + k] = c } }
+        far += n
+    }
+    let count: Vec<u64> = Vec.filled(16, 0)
+    for n in 0..288 {
+        let l: u64 = if n < 144 { 8 } else if n < 256 { 9 } else if n < 280 { 7 } else { 8 }
+        p.fixed.len[n] = l
+        count[l] += 1
+    }
+    p.fixed.top = 287
+    p.fixed.codes(count)
+    for n in 0..30 {
+        p.fixed_far.len[n] = 5
+        p.fixed_far.code[n] = turned_round(n, 5)
+    }
+    p.letters.freq[END] = 1
+    p
+}
+
+fn Packer.far(p: Packer, d: u64) -> u64 { if d < 256 { p.far_code[d] } else { p.far_code[256 + (d >> 7)] } }
+
+fn Packer.put(mut p: Packer, v: u64, n: u64) {
+    p.held = p.held | (v << p.bits)
+    p.bits += n
+    while p.bits >= 8 {
+        p.out.push_byte((p.held & 255).to_u8())
+        p.held = p.held >> 8
+        p.bits -= 8
+    }
+}
+
+fn Packer.even(mut p: Packer) {
+    if p.bits > 0 { p.out.push_byte((p.held & 255).to_u8()) }
+    p.bits = 0
+    p.held = 0
+}
+
+// Says whether the block is full.
+fn Packer.tally(mut p: Packer, length: u64, distance: u64) -> bool {
+    p.seen.push((length, distance))
+    if distance == 0 { p.letters.freq[length] += 1 } else {
+        p.letters.freq[p.length_code[length - 3] + 257] += 1
+        let c = p.far(distance - 1)
+        p.fars.freq[c] += 1
+    }
+    p.seen.len() == SYMBOLS
+}
+
+fn sift(mut heap: Vec<u64>, count: u64, from: u64, freq: [u64], depth: [u64]) {
+    let v = heap[from]
+    let k = from
+    let j = k * 2
+    while j <= count {
+        if j < count && under(heap[j + 1], heap[j], freq, depth) { j += 1 }
+        if under(v, heap[j], freq, depth) { break }
+        heap[k] = heap[j]
+        k = j
+        j = j * 2
+    }
+    heap[k] = v
+}
+
+fn under(n: u64, m: u64, freq: [u64], depth: [u64]) -> bool { freq[n] < freq[m] || freq[n] == freq[m] && depth[n] <= depth[m] }
+
+/// Gives every symbol that came a length and a code. `fixed` has the lengths of the code that is always there.
+fn Packer.build(mut p: Packer, mut t: Tree16, n: u64, extra: [u64], base: u64, most: u64, fixed: [u64]) {
+    let freq: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let depth: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let len: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let above: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let heap: Vec<u64> = Vec.filled(2 * n + 2, 0)
+    let size: u64 = 0
+    let top: i64 = -1
+    for k in 0..n {
+        freq[k] = t.freq[k]
+        if t.freq[k] != 0 {
+            size += 1
+            heap[size] = k
+            top = k.to_i64()
+        }
+    }
+    let less: u64 = 0
+    let less_plain: u64 = 0
+    while size < 2 {
+        let k: u64 = 0
+        if top < 2 {
+            top += 1
+            k = top.to_u64()
+        }
+        size += 1
+        heap[size] = k
+        freq[k] = 1
+        less += 1
+        if !fixed.is_empty() { less_plain += fixed[k] }
+    }
+    t.top = top.to_u64()
+    let i = size / 2
+    while i >= 1 {
+        sift(mut heap, size, i, freq, depth)
+        i -= 1
+    }
+    let last = 2 * n + 1
+    let node = n
+    let done = last
+    while true {
+        let a = heap[1]
+        heap[1] = heap[size]
+        size -= 1
+        sift(mut heap, size, 1, freq, depth)
+        let b = heap[1]
+        done -= 1
+        heap[done] = a
+        done -= 1
+        heap[done] = b
+        freq[node] = freq[a] + freq[b]
+        depth[node] = (if depth[a] >= depth[b] { depth[a] } else { depth[b] }) + 1
+        above[a] = node
+        above[b] = node
+        heap[1] = node
+        node += 1
+        sift(mut heap, size, 1, freq, depth)
+        if size < 2 { break }
+    }
+    done -= 1
+    heap[done] = heap[1]
+
+    // Lengths, none over `most`.
+    let count: Vec<u64> = Vec.filled(17, 0)
+    len[heap[done]] = 0
+    let over: i64 = 0
+    let h = done + 1
+    let best: u64 = 0
+    let plain: u64 = 0
+    while h < last {
+        let k = heap[h]
+        h += 1
+        let l = len[above[k]] + 1
+        if l > most {
+            l = most
+            over += 1
+        }
+        len[k] = l
+        if k > t.top || k >= n { continue }
+        count[l] += 1
+        let x = if k >= base { extra[k - base] } else { 0 }
+        best += freq[k] * (l + x)
+        if !fixed.is_empty() { plain += freq[k] * (fixed[k] + x) }
+    }
+    if over > 0 {
+        while over > 0 {
+            let b = most - 1
+            while count[b] == 0 { b -= 1 }
+            count[b] -= 1
+            count[b + 1] += 2
+            count[most] -= 1
+            over -= 2
+        }
+        h = last
+        let b = most
+        while b != 0 {
+            let left = count[b]
+            while left != 0 {
+                h -= 1
+                let m = heap[h]
+                if m > t.top { continue }
+                if len[m] != b {
+                    best = best + b * freq[m] - len[m] * freq[m]
+                    len[m] = b
+                }
+                left -= 1
+            }
+            b -= 1
+        }
+    }
+    p.best = p.best + best - less
+    p.plain = p.plain + plain - less_plain
+    for k in 0..n { t.len[k] = if k <= t.top { len[k] } else { 0 } }
+    t.codes(count)
+}
+
+// The lengths of a code, runs said once: symbol, extra bits' value and how many.
+fn runs_of(t: Tree16) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let before: u64 = 99
+    let next = t.len[0]
+    let count: u64 = 0
+    let (most, least): (u64, u64) = if next == 0 { (138, 3) } else { (7, 4) }
+    for n in 0..t.top + 1 {
+        let now = next
+        // What follows the last length equals none.
+        next = if n < t.top { t.len[n + 1] } else { 77 }
+        count += 1
+        if count < most && now == next { continue }
+        if count < least { for _ in 0..count { out.push((now, 0, 0)) } } else if now != 0 {
+            if now != before {
+                out.push((now, 0, 0))
+                count -= 1
+            }
+            out.push((16, count - 3, 2))
+        } else if count <= 10 { out.push((17, count - 3, 3)) } else { out.push((18, count - 11, 7)) }
+        count = 0
+        before = now
+        if next == 0 {
+            most = 138
+            least = 3
+        } else if now == next {
+            most = 6
+            least = 3
+        } else {
+            most = 7
+            least = 4
+        }
+    }
+    out
+}
+
+fn Packer.symbols(mut p: Packer, fixed: bool) {
+    let seen = std.mem.replace(mut p.seen, [])
+    for s in seen {
+        if s.1 == 0 {
+            let (c, n) = if fixed { (p.fixed.code[s.0], p.fixed.len[s.0]) } else { (p.letters.code[s.0], p.letters.len[s.0]) }
+            p.put(c, n)
+            continue
+        }
+        let k = p.length_code[s.0 - 3]
+        let (c, n) = if fixed { (p.fixed.code[k + 257], p.fixed.len[k + 257]) } else { (p.letters.code[k + 257], p.letters.len[k + 257]) }
+        p.put(c, n)
+        if LENGTH_EXTRA[k] > 0 { p.put(s.0 - 3 - p.length_base[k], LENGTH_EXTRA[k]) }
+        let d = p.far(s.1 - 1)
+        let (c, n) = if fixed { (p.fixed_far.code[d], p.fixed_far.len[d]) } else { (p.fars.code[d], p.fars.len[d]) }
+        p.put(c, n)
+        if FAR_EXTRA[d] > 0 { p.put(s.1 - 1 - p.far_base[d], FAR_EXTRA[d]) }
+    }
+    let (c, n) = if fixed { (p.fixed.code[END], p.fixed.len[END]) } else { (p.letters.code[END], p.letters.len[END]) }
+    p.put(c, n)
+}
+
+/// Ends a block. `raw` is what it packs, when zlib still has that.
+fn Packer.block(mut p: Packer, raw: [u8], kept: bool, last: bool) {
+    p.best = 0
+    p.plain = 0
+    let letters = std.mem.replace(mut p.letters, fresh_tree(286))
+    let fars = std.mem.replace(mut p.fars, fresh_tree(30))
+    let five: Vec<u64> = Vec.filled(30, 5)
+    let usual = p.fixed.len.clone()
+    p.build(mut letters, 286, LENGTH_EXTRA, 257, 15, usual)
+    p.build(mut fars, 30, FAR_EXTRA, 0, 15, five)
+    let a = runs_of(letters)
+    let b = runs_of(fars)
+    let sizes = fresh_tree(19)
+    for r in a { sizes.freq[r.0] += 1 }
+    for r in b { sizes.freq[r.0] += 1 }
+    p.build(mut sizes, 19, SIZE_EXTRA, 0, 7, [])
+    let used: u64 = 18
+    while used >= 3 && sizes.len[SIZE_ORDER[used]] == 0 { used -= 1 }
+    p.best += 3 * (used + 1) + 14
+    let best = (p.best + 10) >> 3
+    let plain = (p.plain + 10) >> 3
+    if plain <= best { best = plain }
+    let bit: u64 = if last { 1 } else { 0 }
+    if raw.len() + 4 <= best && kept {
+        p.put(bit, 3)
+        p.even()
+        let n = raw.len()
+        p.put(n & 0xffff, 16)
+        p.put((n & 0xffff) ^ 0xffff, 16)
+        p.out.push_bytes(raw)
+        p.seen = []
+    } else if plain == best {
+        p.put(2 + bit, 3)
+        p.symbols(true)
+    } else {
+        p.put(4 + bit, 3)
+        p.put(letters.top - 256, 5)
+        p.put(fars.top, 5)
+        p.put(used - 3, 4)
+        for k in 0..used + 1 { p.put(sizes.len[SIZE_ORDER[k]], 3) }
+        for list in [a, b] {
+            for r in list {
+                p.put(sizes.code[r.0], sizes.len[r.0])
+                if r.2 > 0 { p.put(r.1, r.2) }
+            }
+        }
+        p.letters = letters
+        p.fars = fars
+        p.symbols(false)
+        p.letters = fresh_tree(286)
+        p.fars = fresh_tree(30)
+    }
+    p.seen = Vec.with_capacity(SYMBOLS)
+    p.letters.freq[END] = 1
+    if last { p.even() }
+}
+
+fn key_at(d: [u8], i: u64) -> u64 { ((d[i].to_u64() << 10) ^ (d[i + 1].to_u64() << 5) ^ d[i + 2].to_u64()) & 0x7fff }
+
+/// What zlib makes of `d` at level 6 when given `step` bytes at a time, with a window of `1 << bits` bytes. `filtered`
+/// is its way for pictures.
+pub fn zlib_pack(d: [u8], step: u64, bits: u64, filtered: bool) -> std.bytes.Bytes {
+    let p = new_packer()
+    let w = 1u64 << bits
+    let mask = w - 1
+    let reach = w - NEAREST
+    let head = (8 + ((bits - 8) << 4)) * 256 + 128
+    head += 31 - head % 31
+    p.out.push_byte((head >> 8).to_u8())
+    p.out.push_byte((head & 255).to_u8())
+    let first: Vec<u64> = Vec.filled(32768, NO_SPOT)
+    let chain: Vec<u64> = Vec.filled(w, NO_SPOT)
+    let total = d.len()
+    // What has been given, what is in the window, and where the window starts.
+    let given: u64 = 0
+    let read: u64 = 0
+    let base: u64 = 0
+    let finished = false
+    let from: u64 = 0
+    let i: u64 = 0
+    let found: u64 = 2
+    let match_at: u64 = 0
+    let waiting = false
+    while true {
+        if read - i < NEAREST {
+            while true {
+                while true {
+                    if i - base >= w + reach { base += w }
+                    let room = base + 2 * w - read
+                    let n = if given - read < room { given - read } else { room }
+                    read += n
+                    if read - i >= NEAREST || given == read { break }
+                }
+                if read - i >= NEAREST || finished { break }
+                given = if given + step < total { given + step } else { total }
+                if given == read { finished = true }
+            }
+            if read == i { break }
+        }
+        let ahead = read - i
+        let near_one = NO_SPOT
+        if ahead >= 3 {
+            let k = key_at(d, i)
+            near_one = first[k]
+            chain[i & mask] = near_one
+            first[k] = i
+        }
+        let before = found
+        let before_at = match_at
+        found = 2
+        // The first byte of the window is never matched.
+        if near_one != NO_SPOT && near_one > base && before < 16 && i - near_one <= reach {
+            let tries: u64 = if before >= 8 { 32 } else { 128 }
+            let enough: u64 = if ahead < 128 { ahead } else { 128 }
+            let most: u64 = if ahead < 258 { ahead } else { 258 }
+            let limit = if i - base > reach { i - reach } else { base }
+            let best = before
+            let c = near_one
+            while true {
+                if best < most && d[c + best] == d[i + best] && d[c] == d[i] && d[c + 1] == d[i + 1] {
+                    let l: u64 = 2
+                    while l < most && d[c + l] == d[i + l] { l += 1 }
+                    if l > best {
+                        match_at = c
+                        best = l
+                        if l >= enough { break }
+                    }
+                }
+                c = chain[c & mask]
+                if c == NO_SPOT || c <= limit { break }
+                tries -= 1
+                if tries == 0 { break }
+            }
+            found = if best < ahead { best } else { ahead }
+            if found <= 5 && (filtered || found == 3 && i - match_at > 4096) { found = 2 }
+        }
+        if before >= 3 && found <= before {
+            let end = i + ahead - 3
+            let full = p.tally(before, i - 1 - before_at)
+            let stop = i - 1 + before
+            i += 1
+            while i < stop {
+                if ahead >= 3 && i <= end {
+                    let k = key_at(d, i)
+                    chain[i & mask] = first[k]
+                    first[k] = i
+                }
+                i += 1
+            }
+            waiting = false
+            found = 2
+            if full {
+                p.block(d[from..i], from >= base, false)
+                from = i
+            }
+        } else if waiting {
+            if p.tally(d[i - 1].to_u64(), 0) {
+                p.block(d[from..i], from >= base, false)
+                from = i
+            }
+            i += 1
+        } else {
+            waiting = true
+            i += 1
+        }
+    }
+    if waiting { let _ = p.tally(d[i - 1].to_u64(), 0) }
+    p.block(d[from..i], from >= base, true)
+    push_be32(mut p.out, adler(d))
+    std.mem.replace(mut p.out, std.bytes.Bytes.new())
+}
+
+fn adler(d: [u8]) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let stop = if i + 5552 < d.len() { i + 5552 } else { d.len() }
+        for k in i..stop {
+            a += d[k].to_u64()
+            b += a
+        }
+        a = a % 65521
+        b = b % 65521
+        i = stop
+    }
+    b * 65536 + a
+}
+
+priv fn noise_bytes(n: u64, kinds: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = 12345
+    for _ in 0..n {
+        v = (v * 1103515245 + 12345) % 2147483648
+        out.push((v / 65536 % kinds).to_u8())
+    }
+    out
+}
+
+test "what is packed comes out again" {
+    for n in [0u64, 1, 2, 3, 300, 40000, 200000] {
+        for kinds in [1u64, 3, 256] {
+            let d = noise_bytes(n, kinds)
+            for filtered in [false, true] {
+                let z = zlib_pack(d, 1000, 15, filtered)
+                assert std.compress.deflate.inflate_zlib(z.view_of(), std.compress.deflate.Options { max_out: n + 64 })?.view_of().to_vec() == d
+            }
+        }
+    }
+}
+
+priv fn ramp_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(((i / 7 + i * i / 5003) % 256).to_u8()) }
+    out
+}
+
+// Lengths and sums of what zlib 1.3.1 gives.
+test "packs the same bytes as zlib" {
+    let all: Vec<(Vec<u8>, u64, u64, bool, u64, u64)> = [
+        (noise_bytes(0, 1), 1000, 15, false, 8, 3278637884)
+        (noise_bytes(0, 1), 77, 15, false, 8, 3278637884)
+        (noise_bytes(0, 1), 1000, 12, false, 8, 1934093096)
+        (noise_bytes(0, 1), 1000, 15, true, 8, 3278637884)
+        (noise_bytes(0, 1), 77, 15, true, 8, 3278637884)
+        (noise_bytes(0, 1), 1000, 12, true, 8, 1934093096)
+        (noise_bytes(0, 3), 1000, 15, false, 8, 3278637884)
+        (noise_bytes(0, 3), 77, 15, false, 8, 3278637884)
+        (noise_bytes(0, 3), 1000, 12, false, 8, 1934093096)
+        (noise_bytes(0, 3), 1000, 15, true, 8, 3278637884)
+        (noise_bytes(0, 3), 77, 15, true, 8, 3278637884)
+        (noise_bytes(0, 3), 1000, 12, true, 8, 1934093096)
+        (noise_bytes(0, 256), 1000, 15, false, 8, 3278637884)
+        (noise_bytes(0, 256), 77, 15, false, 8, 3278637884)
+        (noise_bytes(0, 256), 1000, 12, false, 8, 1934093096)
+        (noise_bytes(0, 256), 1000, 15, true, 8, 3278637884)
+        (noise_bytes(0, 256), 77, 15, true, 8, 3278637884)
+        (noise_bytes(0, 256), 1000, 12, true, 8, 1934093096)
+        (noise_bytes(1, 1), 1000, 15, false, 9, 432461828)
+        (noise_bytes(1, 1), 77, 15, false, 9, 432461828)
+        (noise_bytes(1, 1), 1000, 12, false, 9, 61613977)
+        (noise_bytes(1, 1), 1000, 15, true, 9, 432461828)
+        (noise_bytes(1, 1), 77, 15, true, 9, 432461828)
+        (noise_bytes(1, 1), 1000, 12, true, 9, 61613977)
+        (noise_bytes(1, 3), 1000, 15, false, 9, 432461828)
+        (noise_bytes(1, 3), 77, 15, false, 9, 432461828)
+        (noise_bytes(1, 3), 1000, 12, false, 9, 61613977)
+        (noise_bytes(1, 3), 1000, 15, true, 9, 432461828)
+        (noise_bytes(1, 3), 77, 15, true, 9, 432461828)
+        (noise_bytes(1, 3), 1000, 12, true, 9, 61613977)
+        (noise_bytes(1, 256), 1000, 15, false, 9, 210285859)
+        (noise_bytes(1, 256), 77, 15, false, 9, 210285859)
+        (noise_bytes(1, 256), 1000, 12, false, 9, 383929022)
+        (noise_bytes(1, 256), 1000, 15, true, 9, 210285859)
+        (noise_bytes(1, 256), 77, 15, true, 9, 210285859)
+        (noise_bytes(1, 256), 1000, 12, true, 9, 383929022)
+        (noise_bytes(2, 1), 1000, 15, false, 10, 2346980213)
+        (noise_bytes(2, 1), 77, 15, false, 10, 2346980213)
+        (noise_bytes(2, 1), 1000, 12, false, 10, 88118899)
+        (noise_bytes(2, 1), 1000, 15, true, 10, 2346980213)
+        (noise_bytes(2, 1), 77, 15, true, 10, 2346980213)
+        (noise_bytes(2, 1), 1000, 12, true, 10, 88118899)
+        (noise_bytes(2, 3), 1000, 15, false, 10, 2294180590)
+        (noise_bytes(2, 3), 77, 15, false, 10, 2294180590)
+        (noise_bytes(2, 3), 1000, 12, false, 10, 102428648)
+        (noise_bytes(2, 3), 1000, 15, true, 10, 2294180590)
+        (noise_bytes(2, 3), 77, 15, true, 10, 2294180590)
+        (noise_bytes(2, 3), 1000, 12, true, 10, 102428648)
+        (noise_bytes(2, 256), 1000, 15, false, 10, 2976224333)
+        (noise_bytes(2, 256), 77, 15, false, 10, 2976224333)
+        (noise_bytes(2, 256), 1000, 12, false, 10, 1069617483)
+        (noise_bytes(2, 256), 1000, 15, true, 10, 2976224333)
+        (noise_bytes(2, 256), 77, 15, true, 10, 2976224333)
+        (noise_bytes(2, 256), 1000, 12, true, 10, 1069617483)
+        (noise_bytes(3, 1), 1000, 15, false, 11, 3204691405)
+        (noise_bytes(3, 1), 77, 15, false, 11, 3204691405)
+        (noise_bytes(3, 1), 1000, 12, false, 11, 1458484349)
+        (noise_bytes(3, 1), 1000, 15, true, 11, 3204691405)
+        (noise_bytes(3, 1), 77, 15, true, 11, 3204691405)
+        (noise_bytes(3, 1), 1000, 12, true, 11, 1458484349)
+        (noise_bytes(3, 3), 1000, 15, false, 11, 941125647)
+        (noise_bytes(3, 3), 77, 15, false, 11, 941125647)
+        (noise_bytes(3, 3), 1000, 12, false, 11, 3522523583)
+        (noise_bytes(3, 3), 1000, 15, true, 11, 941125647)
+        (noise_bytes(3, 3), 77, 15, true, 11, 941125647)
+        (noise_bytes(3, 3), 1000, 12, true, 11, 3522523583)
+        (noise_bytes(3, 256), 1000, 15, false, 11, 2151539212)
+        (noise_bytes(3, 256), 77, 15, false, 11, 2151539212)
+        (noise_bytes(3, 256), 1000, 12, false, 11, 1775297468)
+        (noise_bytes(3, 256), 1000, 15, true, 11, 2151539212)
+        (noise_bytes(3, 256), 77, 15, true, 11, 2151539212)
+        (noise_bytes(3, 256), 1000, 12, true, 11, 1775297468)
+        (noise_bytes(300, 1), 1000, 15, false, 13, 1242156630)
+        (noise_bytes(300, 1), 77, 15, false, 13, 1242156630)
+        (noise_bytes(300, 1), 1000, 12, false, 13, 3654007189)
+        (noise_bytes(300, 1), 1000, 15, true, 13, 1242156630)
+        (noise_bytes(300, 1), 77, 15, true, 13, 1242156630)
+        (noise_bytes(300, 1), 1000, 12, true, 13, 3654007189)
+        (noise_bytes(300, 3), 1000, 15, false, 105, 1547367734)
+        (noise_bytes(300, 3), 77, 15, false, 105, 1547367734)
+        (noise_bytes(300, 3), 1000, 12, false, 105, 4174019984)
+        (noise_bytes(300, 3), 1000, 15, true, 94, 2650206980)
+        (noise_bytes(300, 3), 77, 15, true, 94, 2650206980)
+        (noise_bytes(300, 3), 1000, 12, true, 94, 2290328577)
+        (noise_bytes(300, 256), 1000, 15, false, 311, 2113636596)
+        (noise_bytes(300, 256), 77, 15, false, 311, 2113636596)
+        (noise_bytes(300, 256), 1000, 12, false, 311, 3573798325)
+        (noise_bytes(300, 256), 1000, 15, true, 311, 2113636596)
+        (noise_bytes(300, 256), 77, 15, true, 311, 2113636596)
+        (noise_bytes(300, 256), 1000, 12, true, 311, 3573798325)
+        (noise_bytes(40000, 1), 1000, 15, false, 61, 2366170251)
+        (noise_bytes(40000, 1), 77, 15, false, 61, 2366170251)
+        (noise_bytes(40000, 1), 1000, 12, false, 61, 3373585884)
+        (noise_bytes(40000, 1), 1000, 15, true, 61, 2366170251)
+        (noise_bytes(40000, 1), 77, 15, true, 61, 2366170251)
+        (noise_bytes(40000, 1), 1000, 12, true, 61, 3373585884)
+        (noise_bytes(40000, 3), 1000, 15, false, 9638, 2482654753)
+        (noise_bytes(40000, 3), 77, 15, false, 9638, 2482654753)
+        (noise_bytes(40000, 3), 1000, 12, false, 9636, 1106833596)
+        (noise_bytes(40000, 3), 1000, 15, true, 9602, 1983446007)
+        (noise_bytes(40000, 3), 77, 15, true, 9602, 1983446007)
+        (noise_bytes(40000, 3), 1000, 12, true, 9601, 3407873871)
+        (noise_bytes(40000, 256), 1000, 15, false, 40021, 1770311893)
+        (noise_bytes(40000, 256), 77, 15, false, 40021, 1770311893)
+        (noise_bytes(40000, 256), 1000, 12, false, 40082, 75090325)
+        (noise_bytes(40000, 256), 1000, 15, true, 40021, 4154633201)
+        (noise_bytes(40000, 256), 77, 15, true, 40021, 4154633201)
+        (noise_bytes(40000, 256), 1000, 12, true, 40113, 860545024)
+        (noise_bytes(200000, 1), 1000, 15, false, 217, 651549609)
+        (noise_bytes(200000, 1), 77, 15, false, 217, 651549609)
+        (noise_bytes(200000, 1), 1000, 15, true, 217, 651549609)
+        (noise_bytes(200000, 1), 77, 15, true, 217, 651549609)
+        (noise_bytes(200000, 3), 1000, 15, false, 47603, 3387592776)
+        (noise_bytes(200000, 3), 77, 15, false, 47603, 3387592776)
+        (noise_bytes(200000, 3), 1000, 15, true, 47563, 903168473)
+        (noise_bytes(200000, 3), 77, 15, true, 47563, 903168473)
+        (noise_bytes(200000, 256), 1000, 15, false, 200071, 187821694)
+        (noise_bytes(200000, 256), 77, 15, false, 200071, 187821694)
+        (noise_bytes(200000, 256), 1000, 15, true, 200071, 1648930829)
+        (noise_bytes(200000, 256), 77, 15, true, 200071, 1648930829)
+        (ramp_bytes(150000), 1000, 15, false, 74843, 1910933694)
+        (ramp_bytes(150000), 77, 15, false, 74843, 1910933694)
+        (ramp_bytes(150000), 1000, 15, true, 115977, 3945664971)
+        (ramp_bytes(150000), 77, 15, true, 115977, 3945664971)
+    ]
+    for c in all {
+        let z = zlib_pack(c.0, c.1, c.2, c.3)
+        assert z.len() == c.4 && std.hash.crc32(z.view_of()).to_u64() == c.5
+    }
+}

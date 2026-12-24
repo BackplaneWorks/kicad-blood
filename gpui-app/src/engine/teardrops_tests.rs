@@ -202,8 +202,8 @@ fn teardrops_follow_drags() {
             let all: Vec<_> = items.iter().filter(|i| doc.kind(i.0).unwrap().0 == kind && seen.insert(i.0)).copied().collect();
             for (n, &(id, at)) in all.iter().step_by(all.len() / 6 + 1).enumerate() {
                 let way = [Way::Walk, Way::Shove][n % 2];
-                let edit = Edit::DragTrack { ids: vec![id], from: at, to: [at[0] + 0.4, at[1] + 0.3], way, free: false };
-                if doc.hold_track(&[id], at, false).is_ok_and(|h| h.is_some()) && doc.apply(&edit).is_ok() {
+                let edit = Edit::DragTrack { ids: vec![id], from: at, to: [at[0] + 0.4, at[1] + 0.3], way, free: false, alone: false };
+                if doc.hold_track(&[id], at, false, false).is_ok_and(|h| h.is_some()) && doc.apply(&edit).is_ok() {
                     made[usize::from(kind == "track")] += 1;
                     let ours = outlines(&mut doc);
                     changed += usize::from(ours != first);

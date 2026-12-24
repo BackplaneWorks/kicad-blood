@@ -188,3 +188,170 @@ pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     if !seen { out.alpha = [] }
     out
 }
+
+/// Whether a file is laid out as KiCad saves pictures, so that saving it again would give the same bytes.
+fn saved_already(d: [u8]) -> bool {
+    if d.len() < 60 || be32(d, 12) != 0x49484452 || d[24] != 8 || d[25] != 2 && d[25] != 6 || d[28] != 0 || be32(d, 37) != 0x73424954 { return false }
+    let i: u64 = 33
+    let last: u64 = 0
+    while i + 12 <= d.len() {
+        let n = be32(d, i)
+        let name = be32(d, i + 4)
+        if i + 12 + n > d.len() { return false }
+        if name == 0x49444154 {
+            if last == 0 && (n < 2 || d[i + 8] != 0x78 || d[i + 9] != 0x9c) || last != 0 && last != 8192 || n > 8192 { return false }
+            last = n
+        } else if name != 0x73424954 && name != 0x70485973 && name != 0x49454E44 { return false }
+        i += 12 + n
+    }
+    last != 0
+}
+
+// How far the bytes of a filtered row are from nothing, up to `most`.
+fn row_weight(row: [u8], most: u64) -> u64 {
+    let sum: u64 = 0
+    for v in row {
+        let k = v.to_u64()
+        sum += if k < 128 { k } else { 256 - k }
+        if sum >= most { return most }
+    }
+    sum
+}
+
+/// The bytes a picture gets in an SVG file, where KiCad saves it anew. A picture this cannot read stays as it is.
+fn saved_png(d: Vec<u8>, grey: bool) -> Vec<u8> {
+    if !grey && saved_already(d) { return d.clone() }
+    let k = read_png(d) catch { _ => return d.clone() }
+    if grey { for i in 0..k.w * k.h {
+        // wxImage.ConvertToGreyscale
+        let v = std.f64.round(k.rgb[i * 3].to_f64() * 0.299 + k.rgb[i * 3 + 1].to_f64() * 0.587 + k.rgb[i * 3 + 2].to_f64() * 0.114).to_i64().to_u8()
+        for c in 0..3 { k.rgb[i * 3 + c] = v }
+    } }
+    if d[25] == 3 {
+        if listed_png(k, d) is .Some(out) { return out }
+    }
+    let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
+    let line = k.w * step
+    let raw = std.bytes.Bytes.new()
+    let prev: Vec<u8> = Vec.filled(line, 0)
+    for y in 0..k.h {
+        let row: Vec<u8> = Vec.with_capacity(line)
+        for x in 0..k.w {
+            let at = (y * k.w + x) * 3
+            for c in 0..3 { row.push(k.rgb[at + c]) }
+            if step == 4 { row.push(k.alpha[y * k.w + x]) }
+        }
+        let best = row.clone()
+        let kind: u8 = 0
+        let least = row_weight(row, 0xffffffff)
+        for f in 1..5 {
+            if k.h == 1 && f != 1 || k.w == 1 && f != 2 { continue }
+            let made: Vec<u8> = Vec.with_capacity(line)
+            for x in 0..line {
+                let a = if x >= step { row[x - step].to_u64() } else { 0 }
+                let b = prev[x].to_u64()
+                let less = if f == 1 { a } else if f == 2 { b } else if f == 3 { (a + b) / 2 } else { paeth(a, b, if x >= step { prev[x - step].to_u64() } else { 0 }) }
+                made.push(((row[x].to_u64() + 256 - less) & 255).to_u8())
+            }
+            let sum = row_weight(made, least)
+            if sum < least {
+                least = sum
+                kind = f.to_u8()
+                best = made
+            }
+        }
+        raw.push_byte(kind)
+        raw.push_bytes(best)
+        prev = row
+    }
+    let depth: Vec<u8> = Vec.filled(step, 8)
+    png_file(k, if step == 4 { 6 } else { 2 }, depth, [], [], raw.view_of(), line + 1, k.h > 1 || k.w > 1, d)
+}
+
+/// A picture that came with a list of colours gets a new one: each colour where it is first seen.
+fn listed_png(k: Pixels, d: [u8]) -> Option<Vec<u8>> {
+    let at: Map<u64, u64> = Map.new()
+    let colors: Vec<u8> = []
+    let seen: Vec<u8> = []
+    let raw = std.bytes.Bytes.new()
+    for y in 0..k.h {
+        raw.push_byte(0)
+        for x in 0..k.w {
+            let i = y * k.w + x
+            let key = k.rgb[i * 3].to_u64() * 65536 + k.rgb[i * 3 + 1].to_u64() * 256 + k.rgb[i * 3 + 2].to_u64()
+            let n = at.get(key) ?? seen.len()
+            if n == seen.len() {
+                if n == 256 { return .None }
+                at.insert(key, n)
+                for c in 0..3 { colors.push(k.rgb[i * 3 + c]) }
+                seen.push(if k.alpha.is_empty() { 255 } else { k.alpha[i] })
+            }
+            raw.push_byte(n.to_u8())
+        }
+    }
+    if k.alpha.is_empty() { seen = [] }
+    .Some(png_file(k, 3, [8, 8, 8], colors, seen, raw.view_of(), k.w + 1, false, d))
+}
+
+// Puts a PNG file together from its rows, with the dots per metre of the file it was read from.
+fn png_file(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], raw: [u8], line: u64, filtered: bool, d: [u8]) -> Vec<u8> {
+    let bits: u64 = 15
+    let size = raw.len()
+    let half: u64 = 16384
+    if size <= 16384 {
+        while size + 262 <= half {
+            half = half / 2
+            bits -= 1
+        }
+    }
+    let z = zlib_pack(raw, line, bits, filtered).view_of().to_vec()
+    if size <= 16384 {
+        // libpng says that the window is no larger than the picture.
+        let info = z[0].to_u64() / 16
+        while info > 0 && size <= (1u64 << (info + 7)) { info -= 1 }
+        let first = 8 + info * 16
+        let flags = z[1].to_u64() / 32 * 32
+        z[0] = first.to_u8()
+        z[1] = (flags + 31 - (first * 256 + flags) % 31).to_u8()
+    }
+    let out = std.bytes.Bytes.new()
+    for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
+    let head = std.bytes.Bytes.new()
+    push_be32(mut head, k.w)
+    push_be32(mut head, k.h)
+    for b in [8u64, kind, 0, 0, 0] { head.push_byte(b.to_u8()) }
+    push_chunk(mut out, "IHDR", head.view_of())
+    push_chunk(mut out, "sBIT", depth)
+    if !colors.is_empty() { push_chunk(mut out, "PLTE", colors) }
+    if !clear.is_empty() { push_chunk(mut out, "tRNS", clear) }
+    if dots_of(d) is .Some(dots) { push_chunk(mut out, "pHYs", dots.view_of()) }
+    let i: u64 = 0
+    while i < z.len() {
+        let end = if i + 8192 < z.len() { i + 8192 } else { z.len() }
+        push_chunk(mut out, "IDAT", z[i..end])
+        i = end
+    }
+    push_chunk(mut out, "IEND", [])
+    out.view_of().to_vec()
+}
+
+// The dots per metre as KiCad keeps them: whole ones per centimetre.
+fn dots_of(d: [u8]) -> Option<std.bytes.Bytes> {
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        let n = be32(d, i)
+        let name = be32(d, i + 4)
+        if name == 0x49444154 || i + 12 + n > d.len() { return .None }
+        if name == 0x70485973 && n == 9 {
+            let (x, y) = (be32(d, i + 8) / 100 * 100, be32(d, i + 12) / 100 * 100)
+            if d[i + 16] != 1 || x == 0 || y == 0 { return .None }
+            let out = std.bytes.Bytes.new()
+            push_be32(mut out, x)
+            push_be32(mut out, y)
+            out.push_byte(1)
+            return .Some(out)
+        }
+        i += 12 + n
+    }
+    .None
+}

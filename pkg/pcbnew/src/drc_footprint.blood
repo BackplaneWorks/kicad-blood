@@ -1,0 +1,272 @@
+namespace pcbnew.drc
+
+// What KiCad finds wrong with a footprint on its own: its pad stacks, its type, and the pads its net ties join.
+
+/// Pads that do not make sense, each with KiCad's reason.
+fn pad_checks(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u64]) {
+    for i in on {
+        if b.items[i].kind != .Pad { continue }
+        let it = b.items[i]
+        let p = b.pads[it.sub]
+        let why: Vec<(bool, str)> = []
+        for sh in it.shapes { stack_layer(mut why, b, i, sh) }
+        let cu = it.layers & pcbnew.board.ALL_CU
+        if cu & 5 == 0 && (p.drill.x != 0 || p.drill.y != 0) && p.kind != .Unplated {
+            why.push((false, "plated through holes normally have a copper pad on at least one outer layer"))
+        }
+        let use: view str = p.prop
+        if use.starts_with("pad_prop_") {
+            let what: view str = use[9..use.len()]
+            if (what == "fiducial_glob" || what == "fiducial_loc") && p.kind == .Unplated { why.push((false, "'fiducial' pads are normally plated")) }
+            if (what == "testpoint" || what == "heatsink") && p.kind == .Unplated { why.push((false, "'$what' pads are normally plated")) }
+            if (what == "castellated" || what == "mechanical") && p.kind != .Plated { why.push((false, "'$what' pads are normally PTH")) }
+            if what == "bga" && (p.kind != .Surface || p.non_component) { why.push((false, "'BGA' property is for SMD pads")) }
+            if what == "pressfit" && (p.kind != .Plated || p.drill.x == 0 || p.drill.x != p.drill.y) { why.push((false, "'press-fit' pads are normally PTH with round holes")) }
+        }
+        if p.kind is .Plated | .Unplated {
+            if p.drill.x <= 0 || (p.drill.y <= 0 && p.oblong) { add(mut log, b, s, single("through_hole_pad_without_hole", i, it.at, low(it.layers))) }
+        } else { flat_pad(mut why, b, it, p) }
+        for w in why {
+            let v = single(if w.0 { "padstack_invalid" } else { "padstack" }, i, it.at, low(it.layers))
+            v.description = "${if w.0 { "Padstack is not valid" } else { "Padstack is questionable" }} (${w.1})"
+            add(mut log, b, s, move v)
+        }
+    }
+}
+
+/// The shape of a pad on one layer of its own.
+priv fn stack_layer(mut why: Vec<(bool, str)>, b: pcbnew.board.Board, i: u64, sh: pcbnew.board.LayerShape) {
+    let it = b.items[i]
+    let p = b.pads[it.sub]
+    let size = p.size
+    if p.shape == .Custom {
+        // KiCad measures the pad with its hole, over all layers.
+        let bb = pcbnew.geom.box_empty()
+        for own in it.shapes { bb = pcbnew.geom.box_union(bb, pcbnew.geom.span_box(b.geo, own.span)) }
+        if it.hr > 0 { bb = pcbnew.geom.box_add(pcbnew.geom.box_add(bb, it.ha, it.hr), it.hb, it.hr) }
+        size = pcbnew.geom.pt(bb.x1 - bb.x0, bb.y1 - bb.y0)
+    } else if size.x <= 0 || (size.y <= 0 && p.shape != .Circle) { why.push((true, "Pad must have a positive size")) }
+    if it.layers & pcbnew.board.ALL_CU != 0 && p.drill.x > 0 {
+        if p.drill.x <= 4 || p.drill.y <= 4 { why.push((true, "PTH pad hole size must be larger than 0.000004 mm")) }
+        if p.kind == .Plated {
+            if pcbnew.parts.swallowed(b, it, sh.span) { why.push((false, "PTH pad hole leaves no copper")) }
+        } else if !near_point(b, sh.span, it.at, 0) { why.push((false, "pad hole not inside pad shape")) }
+    }
+    if (it.clearance ?? 0) < 0 { why.push((false, "negative local clearance values have no effect")) }
+    let m = it.mask_margin ?? 0
+    if m < 0 {
+        if p.shape == .Custom {
+            if p.least_part is .Some(least) { if -m > least { why.push((false, "negative solder mask clearance is larger than some shape primitives; results may be surprising")) } }
+        } else if -m > size.x || -m > size.y { why.push((false, "negative solder mask clearance is larger than pad; no solder mask will be generated")) }
+    }
+    let px = size.x + p.paste_margin + pcbnew.geom.round(size.x.to_f64() * p.paste_ratio)
+    let py = size.y + p.paste_margin + pcbnew.geom.round(size.y.to_f64() * p.paste_ratio)
+    if px <= 0 || py <= 0 { why.push((false, "negative solder paste margin is larger than pad; no solder paste mask will be generated")) }
+    if p.shape == .RoundRect && p.corner < 0 { why.push((true, "negative corner radius is not allowed")) }
+    if p.shape == .Chamfered && p.cut < 0 { why.push((true, "negative corner chamfer is not allowed")) }
+    if p.shape == .Trapezoid && (p.lean.x.abs() * 2 > size.y || p.lean.y.abs() * 2 > size.x) { why.push((true, "trapezoid delta is too large")) }
+    if p.shape == .Custom && pcbnew.parts.disconnected_span(b, sh.span) { why.push((true, "custom pad shape must resolve to a single polygon")) }
+}
+
+/// Pads without a hole.
+priv fn flat_pad(mut why: Vec<(bool, str)>, b: pcbnew.board.Board, it: pcbnew.board.Item, p: pcbnew.board.Pad) {
+    let cu = it.layers & pcbnew.board.ALL_CU
+    let paste = it.layers & (pcbnew.board.bit(13) | pcbnew.board.bit(15))
+    let what = if p.non_component { "Non-component" } else if p.kind == .Edge { "Connector" } else { "SMD" }
+    if p.kind == .Edge && paste != 0 { why.push((false, "connector pads normally have no solder paste; use a SMD pad instead")) }
+    if p.non_component && cu == 0 {
+        why.push((true, "$what pad has no copper layers"))
+        return
+    }
+    if cu & (cu - (if cu == 0 { 0u64 } else { 1u64 })) != 0 { why.push((false, "$what pad has more than one copper layer")) }
+    if p.non_component {
+        if cu & 5 == 0 && it.layers & (paste | pcbnew.board.bit(1) | pcbnew.board.bit(3)) != 0 { why.push((true, "$what pad on an inner layer cannot have mask or paste layers")) }
+    } else if cu == 0 { return } else if cu & 5 == 0 { why.push((false, "$what pad has no outer layers")) }
+    for tech in [("mask", 1u64, 3u64), ("paste", 13u64, 15u64)] {
+        if (cu & 1 != 0 && pcbnew.board.has(it.layers, tech.2)) || (cu & 4 != 0 && pcbnew.board.has(it.layers, tech.1)) {
+            why.push((false, "$what pad has copper and ${tech.0} layers on different sides of the board"))
+        }
+    }
+    if p.non_component && it.fp != NONE && !b.fps[it.fp].own_stackup && cu & ~5u64 != 0 {
+        why.push((false, "$what pad on inner layers requires a custom footprint stackup"))
+    }
+}
+
+/// Checks on whole footprints.
+fn footprint_checks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
+    for f in 0..b.fps.len() {
+        let fp = b.fps[f]
+        if !fp.attr.is_empty() && near(run, b, fp.item) { footprint_type(mut log, s, b, f) }
+        if !fp.is_net_tie || !tie_near(run, b, f) { continue }
+        tie_shorts(mut log, s, b, f)
+        tie_groups(mut log, s, b, f)
+    }
+}
+
+priv fn footprint_type(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, f: u64) {
+    let fp = b.fps[f]
+    let plated = false
+    let flat = false
+    for k in fp.first..fp.first + fp.count {
+        if b.items[k].kind != .Pad { continue }
+        let p = b.pads[b.items[k].sub]
+        let use: view str = p.prop
+        if use == "pad_prop_fiducial_glob" || use == "pad_prop_fiducial_loc" || use == "pad_prop_heatsink"
+            || use == "pad_prop_castellated" || use == "pad_prop_mechanical" { continue }
+        if p.kind == .Plated { plated = true }
+        if p.kind == .Surface && !p.non_component && b.items[k].layers & pcbnew.board.ALL_CU != 0 { flat = true }
+    }
+    let want = if plated { "through_hole" } else if flat { "smd" } else { "" }
+    if want.is_empty() || want == fp.attr { return }
+    let v = single("footprint_type_mismatch", fp.item, b.items[fp.item].at, if fp.back { 2 } else { 0 })
+    v.description = "Footprint component type doesn't match footprint pads (expected ${if plated { "'Through hole'; actual 'SMD'" } else { "'SMD'; actual 'Through hole'" }})"
+    add(mut log, b, s, move v)
+}
+
+/// Can a change be felt by the net ties of a footprint?
+fn tie_near(run: Run, b: pcbnew.board.Board, f: u64) -> bool {
+    let fp = b.fps[f]
+    if near(run, b, fp.item) { return true }
+    for k in fp.first..fp.first + fp.count { if live(run, b, k) { return true } }
+    false
+}
+
+/// Is this finding one of `tie_shorts`? Its text tells it from two pads that touch.
+fn from_tie(v: Violation) -> bool { v.kind == "shorting_items" && !v.description.is_empty() }
+
+/// Net-tie groups that name pads that are not there or in another group already. Each number is named once.
+priv fn tie_groups(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, f: u64) {
+    let fp = b.fps[f]
+    let first: Map<str, u64> = Map.new()
+    let told: Map<str, bool> = Map.new()
+    for g in 0..fp.net_ties.len() {
+        for number in fp.net_ties[g] {
+            let there = false
+            for k in fp.first..fp.first + fp.count { if b.items[k].kind == .Pad && b.pads[b.items[k].sub].number == number { there = true } }
+            let why = ""
+            if !there { why = "net-tie pad group contains unknown pad number $number" }
+            else if first.contains(number) {
+                if (first.get(number) ?? g) != g { why = "pad $number appears in more than one net-tie pad group" }
+            } else { first.insert(number.clone(), g) }
+            if why.is_empty() || told.contains(number) { continue }
+            told.insert(number.clone(), true)
+            let v = single("footprint", fp.item, b.items[fp.item].at, if fp.back { 2 } else { 0 })
+            v.description = "Footprint is not valid ($why)"
+            add(mut log, b, s, move v)
+        }
+    }
+}
+
+/// Copper of a net tie that joins pads of different groups.
+priv fn tie_shorts(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, f: u64) {
+    let fp = b.fps[f]
+    // KiCad looks through the drawings first, then the zones, then the fields.
+    let metal: Vec<u64> = []
+    let pads: Vec<u64> = []
+    for pass in 0u64..3 {
+        for k in fp.first..fp.first + fp.count {
+            let it = b.items[k]
+            if it.kind == .Pad { if pass == 0 { pads.push(k) }; continue }
+            if it.layers & pcbnew.board.ALL_CU == 0 { continue }
+            if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+            if pass == (if it.kind == .Zone { 1u64 } else if it.kind == .Field { 2u64 } else { 0u64 }) { metal.push(k) }
+        }
+    }
+    if metal.is_empty() || pads.len() < 2 { return }
+    let layers: u64 = 0
+    for k in metal { layers |= b.items[k].layers & pcbnew.board.ALL_CU }
+    for n in 0..b.copper {
+        let l = pcbnew.board.stack_layer(b, n)
+        if !pcbnew.board.has(layers, l) { continue }
+        let set = kicad_geom.clip.PolySet.new()
+        for k in metal {
+            if !pcbnew.board.has(b.items[k].layers, l) { continue }
+            let sp = on_layer(b, k, l)
+            if b.items[k].kind == .Zone {
+                for q in sp.first..sp.first + sp.len {
+                    let z = b.geo.prims[q]
+                    let ring: Vec<kicad_geom.clip.P> = []
+                    for e in 0..z.len { ring.push(kicad_geom.clip.P { x: b.geo.pts[z.first + e].x, y: b.geo.pts[z.first + e].y }) }
+                    set.add(ring)
+                }
+            } else if b.items[k].kind is .Text | .Field { set.add(text_hull(b, k, sp)) } else { set.append(item_polys(b, k, sp, 0, b.max_error)) }
+        }
+        for poly in pcbnew.knockout.rings((move set).simplified()) {
+            let joined: Vec<u64> = []
+            for k in pads { if pcbnew.board.has(b.items[k].layers, l) && reaches(b, on_layer(b, k, l), poly[0]) { joined.push(k) } }
+            for m in 1..joined.len() {
+                let g = group_of(b, joined[m])
+                if g != NONE && g == group_of(b, joined[0]) { continue }
+                let at = pcbnew.outline.nearest([poly[0].clone()], rounded_midpoint(b.items[joined[0]].at, b.items[joined[m]].at)) ?? continue
+                let v = Violation { kind: "shorting_items", severity: "", items: [], at, layer: if fp.back { 2 } else { 0 }, description: "Items shorting two nets" }
+                for k in metal {
+                    if v.items.is_empty() && covers_spot(b, k, at) { v.items.push(k) }
+                }
+                v.items.push(joined[0])
+                v.items.push(joined[m])
+                add(mut log, b, s, move v)
+            }
+        }
+    }
+}
+
+/// The box around a text's letters, level with them: `PCB_TEXT::TransformShapeToPolygon`.
+priv fn text_hull(b: pcbnew.board.Board, k: u64, sp: pcbnew.geom.Span) -> Vec<kicad_geom.clip.P> {
+    let t = b.texts[b.items[k].sub]
+    let at = t.anchor ?? b.items[k].at
+    let bb = pcbnew.geom.box_empty()
+    for poly in item_polys(b, k, sp, 0, b.max_error).polys { for p in poly[0] {
+        bb = pcbnew.geom.box_add(bb, pcbnew.geom.rotate_about(pcbnew.geom.pt(p.x, p.y), at, -t.style.deg), 0)
+    } }
+    let ring: Vec<kicad_geom.clip.P> = []
+    if bb.x0 > bb.x1 { return ring }
+    for c in [pcbnew.geom.pt(bb.x0, bb.y0), pcbnew.geom.pt(bb.x1, bb.y0), pcbnew.geom.pt(bb.x1, bb.y1), pcbnew.geom.pt(bb.x0, bb.y1)] {
+        let q = pcbnew.geom.rotate_about(c, at, t.style.deg)
+        ring.push(kicad_geom.clip.P { x: q.x, y: q.y })
+    }
+    move ring
+}
+
+/// `HitTest` of a drawing, one nanometre wide. Text is hit anywhere in the box its font reckons for it.
+priv fn covers_spot(b: pcbnew.board.Board, k: u64, at: pcbnew.geom.P) -> bool {
+    let it = b.items[k]
+    if it.kind is .Text | .Field {
+        let t = b.texts[it.sub]
+        let own = pcbnew.geom.box_grow(pcbnew.board.level_box(b, pcbnew.stroke.Font.new(), k), 1 + (if t.knockout { std.num.max(t.thick / 2, pcbnew.geom.round(t.style.height.to_f64() / 9.0)) } else { 0 }))
+        let p = pcbnew.geom.rotate_about(at, t.anchor ?? it.at, -t.style.deg)
+        return p.x >= own.x0 && p.x <= own.x1 && p.y >= own.y0 && p.y <= own.y1
+    }
+    if it.kind == .Shape && b.shapes[it.sub].form == .Circle {
+        // KiCad measures from the middle, not from the outline it draws.
+        let sh = b.shapes[it.sub]
+        let d = pcbnew.geom.norm(at, it.at) - sh.radius.to_f64()
+        let most = std.num.max(it.width, 0).to_f64() / 2.0 + 1.0
+        return d <= most && (sh.filled || -d <= most)
+    }
+    for x in it.shapes { if near_point(b, x.span, at, 1) { return true } }
+    false
+}
+
+/// Does a pad touch the area within `ring`?
+priv fn reaches(b: pcbnew.board.Board, sp: pcbnew.geom.Span, ring: [pcbnew.geom.P]) -> bool {
+    for q in sp.first..sp.first + sp.len {
+        let z = b.geo.prims[q]
+        if z.len == 0 { continue }
+        if pcbnew.geom.inside(b.geo, z, ring[0]) { return true }
+        let u0 = b.geo.pts[z.first]
+        let within = false
+        for e in 0..ring.len() {
+            let a = ring[e]
+            let c = ring[(e + 1) % ring.len()]
+            if (a.y > u0.y) != (c.y > u0.y) && (u0.x - a.x).to_f64() < (c.x - a.x).to_f64() * (u0.y - a.y).to_f64() / (c.y - a.y).to_f64() { within = !within }
+        }
+        if within { return true }
+        let r = z.r.to_f64()
+        for e in 0..z.len {
+            let u = b.geo.pts[z.first + e]
+            let v = b.geo.pts[z.first + (e + 1) % z.len]
+            for t in 0..ring.len() { if pcbnew.geom.seg_seg(u, v, ring[t], ring[(t + 1) % ring.len()]).d <= r * r { return true } }
+        }
+    }
+    false
+}

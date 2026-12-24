@@ -505,7 +505,7 @@ impl CoeditState {
                 layer: COEDIT_OVERLAY_LAYER,
                 color: border_rgba,
                 shape: Shape::Polygon(
-                    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]],
+                    [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]].into(),
                     stroke_mm,
                 ),
             });

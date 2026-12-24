@@ -43,3 +43,50 @@ test "kb_engine_dispatch routes eeschema and pcbnew ops" {
         }
     }
 }
+
+test "teardrops staged in a rolled-back or refused transaction leave no trace on later edits" {
+    let track = "10000000-0000-4000-8000-000000000001"
+    let hi: u64 = 0x1000000000004000
+    let lo: u64 = 0x8000000000000001
+    let board = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end 3 0) (width 0.2) (layer "F.Cu") (net "N") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 0 9) (end 3 9) (width 0.2) (layer "F.Cu") (net "M") (uuid "10000000-0000-4000-8000-000000000002"))
+        (zone (net "N") (layer "F.Cu") (attr (teardrop (type padvia))) (polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0)))))"#
+    let actor: [u8] = "a"
+    let label: [u8] = "Edit"
+    let op: [u8] = "StageTeardrops"
+    let buf = [0u8; 4096]
+    let text = [0u8; 8192]
+    let size: u64 = 0
+    let seen: Vec<str> = []
+    // Nothing staged before, staged and rolled back, staged and refused.
+    for way in 0..3 {
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let rev: u64 = 0
+        assert c_open_bytes(board, mut doc) == OK
+        if way > 0 {
+            assert c_begin(doc, actor, label, mut tx) == OK
+            assert c_delete(doc, tx, hi, lo) == OK
+            let ask = std.json.encode(StageTeardropsRequest { tx, base_seq: 0, project: "" })
+            assert c_doc_engine_dispatch(doc, op, ask, mut buf, mut size) == OK
+            if way == 1 { assert c_rollback(doc, tx) == OK } else {
+                // Someone else changes the track first.
+                let other: u64 = 0
+                assert c_begin(doc, "b", label, mut other) == OK
+                assert c_put(doc, other, hi, lo, r#"(segment (start 0 0) (end 3 0) (width 0.3) (layer "F.Cu") (net "N") (uuid "10000000-0000-4000-8000-000000000001"))"#) == OK
+                assert c_commit(doc, other, mut rev) == OK
+                assert c_commit(doc, tx, mut rev) != OK
+            }
+        }
+        assert c_begin(doc, actor, label, mut tx) == OK
+        assert c_delete(doc, tx, hi, lo) == OK
+        assert c_commit(doc, tx, mut rev) == OK
+        assert c_serialize(doc, mut text, mut size) == OK
+        seen.push((utf8(text[0..size]) ?? "").clone())
+        assert c_close(doc) == OK
+    }
+    assert !seen[0].contains("teardrop") && !seen[0].contains(track)
+    assert seen[1] == seen[0] && seen[2] == seen[0]
+}

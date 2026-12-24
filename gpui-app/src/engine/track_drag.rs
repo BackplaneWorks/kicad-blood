@@ -137,6 +137,8 @@ struct Run {
     /// A curved track that stays, and which way its end points. New straight ones lead on from there.
     /// One that is itself in `from` lies on the via as a whole and moves with it.
     curve: Option<(u64, XY)>,
+    /// It lies on the via as a whole, but its start holds on to a track that stays: so does that.
+    holds: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Grip {
@@ -301,6 +303,12 @@ impl Run {
         self.curve.map(|c| c.0).filter(|id| self.from.contains(id))
     }
 }
+/// Whether `new` comes at least as near to `to` as `old` did.
+fn nearer(old: &[XY], new: &[XY], to: XY) -> bool {
+    let far = |line: &[XY]| line.windows(2).map(|w| away(to, nearest(to, w[0], w[1]))).fold(f64::MAX, f64::min);
+    far(new) <= far(old) + 1e-6
+}
+
 impl Held {
     /// What was taken hold of.
     pub(super) fn seed(&self) -> &str {
@@ -389,7 +397,7 @@ impl Held {
             // A track that ends beside the middle of the via still does so after.
             Grip::Via { at, span: Span { size, .. }, .. } | Grip::Joint { at, size } => {
                 let along = |p: XY| nm([to[0] + p[0] - at[0], to[1] + p[1] - at[1]]);
-                if (r.curve.is_none() || r.along().is_some()) && r.points.iter().all(|p| on_via(*p, *at, *size)) {
+                if !r.holds && (r.curve.is_none() || r.along().is_some()) && r.points.iter().all(|p| on_via(*p, *at, *size)) {
                     return r.points.iter().map(|p| along(*p)).collect();
                 }
                 let last = r.points.len() - 1;
@@ -450,7 +458,7 @@ impl Doc {
         from.sort_unstable();
         from.dedup();
         let rest = pieces.iter().enumerate().filter(|(i, p)| from.contains(&p.id) && !all.contains(i)).map(|(_, p)| (p.id, p.ends)).collect();
-        (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None }, place)
+        (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None, holds: false }, place)
     }
 
     /// The tracks on one layer that end within `size` about `here`, each led up to its other end.
@@ -465,10 +473,10 @@ impl Doc {
                 [] => {}
                 [line] => {
                     let p = line[2];
-                    runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((t.id, onward(line))) });
+                    runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((t.id, onward(line))), holds: false });
                 }
                 [line, _] if lands(m) => {
-                    runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![a, b], from: vec![t.id], rest: vec![], curve: Some((t.id, onward(line))) });
+                    runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![a, b], from: vec![t.id], rest: vec![], curve: Some((t.id, onward(line))), holds: false });
                 }
                 _ => return Err("A curved track leaves this place and comes back to it".into()),
             }
@@ -486,6 +494,18 @@ impl Doc {
             }
             if lands(run.points[0]) {
                 run.points.reverse();
+            }
+            if run.points.iter().all(|p| lands(*p)) {
+                // Another track that ends over one of its ends, and not on the via, does not come along.
+                let stays = |p: XY| {
+                    copper.tracks.iter().any(|t| {
+                        t.layer == layer && !run.from.contains(&t.id) && !t.ends.iter().any(|e| lands(*e)) && t.ends.iter().any(|e| away(*e, p) < (t.width + run.width) / 2. - 1e-6)
+                    })
+                };
+                if run.points.last().is_some_and(|p| stays(*p)) && !stays(run.points[0]) {
+                    run.points.reverse();
+                }
+                run.holds = stays(run.points[0]);
             }
             if !runs.contains(&run) {
                 runs.push(run);
@@ -526,7 +546,7 @@ impl Doc {
     }
 
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
-    pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<Held>> {
+    pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<Held>> {
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
         let t = self.get(id)?;
         let n = self.expression(t)?;
@@ -564,7 +584,7 @@ impl Doc {
                 if free && taken.is_none() {
                     return Err("Pads or vias hold both ends of this track, so it has no corner to drag".into());
                 }
-                if taken.is_none() && let Some(mate) = self.other_half(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
+                if taken.is_none() && !alone && let Some(mate) = self.other_half(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
                     return self.hold_tracks(&[id, mate], at);
                 }
                 let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
@@ -597,7 +617,7 @@ impl Doc {
                 }
                 let bend = Bend::new([a, m, b], next.map(|n| n.map(|n| n.1)))?;
                 let on = [0, 1].map(|k| next[k].filter(|_| bend.on[k].is_some()).map(|n| n.0));
-                let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![], curve: None };
+                let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![], curve: None, holds: false };
                 Held { net, runs: vec![run], grip: Grip::Arc { bend, id, on }, own: vec![], gaps: HashMap::new(), free: false, stack: false }
             }
             (KB_ITEM_VIA, "via") => {
@@ -790,6 +810,8 @@ impl Doc {
         }
         // Back where it was is no way round.
         let moved = matches!(held.grip, Grip::Via { .. }) || held.runs.iter().zip(&out).any(|(r, l)| plain(r.points.iter().copied()) != *l);
+        // Nor is one that takes it farther from the cursor than it was.
+        let moved = moved && (matches!(held.grip, Grip::Via { .. }) || nearer(&held.runs[0].points, &out[0], to));
         Ok(if moved && self.has_room(held, &out, to)? { Some(out) } else { None })
     }
 
@@ -929,8 +951,8 @@ impl Doc {
         Ok(())
     }
 
-    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool) -> R<Vec<u64>> {
-        let held = self.hold_track(ids, from, free)?.ok_or("Only tracks and vias are dragged this way")?;
+    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool) -> R<Vec<u64>> {
+        let held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
         let lead = self.drag_lead(&held, to, way)?;
         if !lead.clear {
             return Err("There is no room for the track there".into());

@@ -184,7 +184,7 @@ impl Import {
         }
         if nodes.len() > SHOWN {
             let [x, y, r, b] = Scene::new(std::mem::take(&mut pen.items)).bounds();
-            pen.push(0, INK, Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]], 0.05));
+            pen.push(0, INK, Shape::Polygon([[x, y], [r, y], [r, b], [x, b]].into(), 0.05));
         }
         self.ghost = pen.items;
     }

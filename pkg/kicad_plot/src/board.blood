@@ -56,6 +56,10 @@ pub struct BoardOptions {
     pub one_file: bool = false
     /// Drawn for a Gerber file, with its pads as flashes.
     pub gerber: bool = false
+    /// Drawn for PostScript: on A4 paper where that is asked for, and with copper this much wider.
+    pub post: bool = false
+    pub a4: bool = false
+    pub wider: i64 = 0
 }
 
 /// The pen of sketched pads and parts.
@@ -676,6 +680,14 @@ pub fn BoardPlot.frame_view(b: BoardPlot) -> View {
     v
 }
 
+/// The width and height of the paper, in mils.
+pub fn BoardPlot.sheet_size(b: BoardPlot) -> (f64, f64) { if b.o.a4 { (11693.0, 8268.0) } else { (b.w, b.h) } }
+
+pub fn BoardPlot.paper_name(b: BoardPlot) -> str { if b.o.a4 { "A4" } else { b.paper.clone() } }
+
+/// How the frame lies on the paper.
+pub fn BoardPlot.sheet_view(mut b: BoardPlot) -> View fails { Unsupported } { if b.o.a4 { b.laid(1.0, false)? } else { b.frame_view() } }
+
 /// Whether a layer is one the board has; copper layers it lacks are not plotted.
 pub fn BoardPlot.keeps(b: BoardPlot, layer: u64) -> bool { !is_copper(layer) || b.enabled.has(layer) }
 
@@ -1126,7 +1138,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
     }
     if form == "curve" {
         let .Some(q) = b.curve_of(i, part) else { return }
-        if c.gerber || b.o.pdf {
+        if c.gerber || b.o.pdf || b.o.post {
             let pts = curve_points(q.0, q.1, q.2, q.3, b.error)
             for k in 1..pts.len() {
                 c.segment(P { x: pts[k - 1].x.to_i64(), y: pts[k - 1].y.to_i64() }, P { x: pts[k].x.to_i64(), y: pts[k].y.to_i64() }, width)
@@ -1575,7 +1587,8 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
             more.y = high(more.y, if mask { -(least / 2) } else { -(size.y / 2) })
         }
     }
-    let full = P { x: size.x + 2 * more.x, y: size.y + 2 * more.y }
+    let wider = if is_copper(layer) { b.o.wider } else { 0 }
+    let full = P { x: size.x + 2 * more.x + wider, y: size.y + 2 * more.y + wider }
     if form != "custom" && (full.x <= 0 || full.y <= 0) { return }
     let at = b.parts[k].world(b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2)
@@ -1619,7 +1632,7 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
         }
         flash(mut c, soft_box(pos, full.x, full.y, angle, radius, cut, length, b.error))
     } else if form == "roundrect" && (ratio > 0.0 || c.gerber) || form == "rect" && more.x > 0 {
-        let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x) } else {
+        let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x + wider / 2) } else {
             near(low(full.x, full.y).to_f64() * ratio)
         }
         if c.gerber { c.stamp(pos, .Soft(full, radius, angle)) } else { flash(mut c, soft_box(pos, full.x, full.y, angle, radius, none, 0, 5080)) }
@@ -1908,11 +1921,11 @@ fn flash_oval(mut c: Canvas, at: P, size: P, angle: f64) {
 
 fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
     let i = t.node
-    let width = b.d.length(i, "width")
+    let width = b.d.length(i, "width") + b.o.wider
     let home = layer
     if !is_copper(layer) {
         home = if t.on.has(F_CU) { F_CU } else { B_CU }
-        width += 2 * high(b.d.given(i, "solder_mask_margin") ?? b.mask_margin, -(width / 2))
+        width += 2 * high(b.d.given(i, "solder_mask_margin") ?? b.mask_margin, -((width - b.o.wider) / 2))
     }
     c.pen.color = b.theme.of(home)
     if is_copper(layer) { c.mark(Tag { role: "Conductor", net: net_note(b.net_of(i), true) }) } else { c.unmark() }
@@ -2067,6 +2080,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
                 if (forced == NOWHERE || !named_kids(b.d, forced, b.copper).has(layer)) && !b.via_is_met(t.node, layer)? { continue }
             }
         }
+        if is_copper(layer) { width += b.o.wider }
         if width <= 0 { continue }
         c.pen.color = b.theme.of(layer)
         if c.gerber {
@@ -2094,7 +2108,7 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
     for x in 0..b.vias.len() {
         let t = b.vias[x]
         if !t.on.meets(on) { continue }
-        c.circle(b.d.spot(t.node, "at"), within(low(small, b.d.length(t.node, "drill")), b.d.length(t.node, "size") - 1), true, 0)
+        c.circle(b.d.spot(t.node, "at"), within(low(small, b.d.length(t.node, "drill")) - b.o.wider, b.d.length(t.node, "size") - 1), true, 0)
     }
     for k in 0..b.parts.len() {
         for x in 0..b.parts[k].pads.len() {
@@ -2112,27 +2126,32 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
             if c.pen.color.r == 1.0 { c.turns.push(c.ops.len()) }
             let at = b.parts[k].world(b.d.spot(t.node, "at"))
             if slot {
-                let wide = P { x: within(hole.x, size.x - 1), y: within(hole.y, size.y - 1) }
+                let wide = P { x: within(hole.x - b.o.wider, size.x - 1), y: within(hole.y - b.o.wider, size.y - 1) }
                 flash_oval(mut c, at, wide, b.d.real(b.d.kid(t.node, "at"), 2))
-            } else { c.circle(at, within(low(small, hole.x), size.x - 1), true, 0) }
+            } else { c.circle(at, within(low(small, hole.x) - b.o.wider, size.x - 1), true, 0) }
         }
     }
 }
 
 // How the drawing lies on the page: as it is, or centred when it has another size.
-fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
-    let v = View { off: P { x: 0, y: 0 }, scale: b.o.scale, mirror: b.o.mirror }
-    if b.o.scale == 1.0 {
+fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } { b.laid(b.o.scale, b.o.mirror)? }
+
+fn BoardPlot.laid(mut b: BoardPlot, scale: f64, mirror: bool) -> View fails { Unsupported } {
+    let v = View { off: P { x: 0, y: 0 }, scale, mirror }
+    if scale == 1.0 && !b.o.a4 {
         if b.o.from_drill_origin { v.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
         return v
     }
     let area = b.area()?
-    let w = near(b.w * 25400.0).to_f64()
-    let h = near(b.h * 25400.0).to_f64()
+    let (wide, tall) = b.sheet_size()
+    let w = near(wide * 25400.0).to_f64()
+    let h = near(tall * 25400.0).to_f64()
     if v.scale == 0.0 {
         // An empty board is centred as large as it is.
         v.scale = if area.w <= 0 || area.h <= 0 { 1.0 } else { std.f64.min(w * 0.8 / area.w.to_f64(), h * 0.8 / area.h.to_f64()) }
     }
+    // A sheet of another size is made to fit across.
+    if b.o.a4 { v.scale *= w / near(b.w * 25400.0).to_f64() }
     v.off = P {
         x: near((area.x + area.w / 2).to_f64() - w / 2.0 / v.scale), y: near((area.y + area.h / 2).to_f64() - h / 2.0 / v.scale)
     }
@@ -2164,9 +2183,13 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
     }
     c.view = b.view()?
     if b.o.negative && first {
-        let ground = b.area()?.grown(5000000)
+        let area = b.area()?
+        let ground = area.grown(5000000)
         c.pen.color = rgb(255, 255, 255)
-        c.rect(P { x: ground.x, y: ground.y }, P { x: ground.right(), y: ground.bottom() }, true, 0)
+        if b.o.post && b.o.scale == 0.0 && (area.w <= 0 || area.h <= 0) {
+            // KiCad has no scale here, so the ground is one point in the corner.
+            c.rect(c.view.off, c.view.off, true, 0)
+        } else { c.rect(P { x: ground.x, y: ground.y }, P { x: ground.right(), y: ground.bottom() }, true, 0) }
     }
     let white = false
     for run in runs {
@@ -2196,11 +2219,7 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
         if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] && (if b.parts[k].back { b.o.back_popups } else { b.o.front_popups }) { b.menu(mut c, k)? } } }
     }
     if b.o.mono {
-        for i in 0..c.ops.len() {
-            let k = c.ops[i].pen.color
-            let v = if k.r == 1.0 && k.g == 1.0 && k.b == 1.0 && k.a == 1.0 { 255 } else { 0 }
-            c.ops[i].pen.color = rgb(v, v, v)
-        }
+        c.without_colors()
     }
     if b.o.negative {
         // KiCad does not turn colours back for the frames of later pages.

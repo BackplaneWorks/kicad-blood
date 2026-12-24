@@ -123,6 +123,10 @@ pub struct Pad {
     pub size: pcbnew.geom.P
     pub offset: pcbnew.geom.P
     pub drill: pcbnew.geom.P
+    /// Copper of the board alone, with no part on it. Otherwise like a surface pad.
+    pub non_component: bool = false
+    /// The shorter side of the box around a custom pad's smallest shape, where the mask opening is to be smaller.
+    pub least_part: Option<i64> = .None
     /// The drill is written as oval, whatever its two axes measure.
     pub oblong: bool = false
     /// A rounded pad's corner radius, and what is cut off which of a chamfered one's corners.
@@ -169,6 +173,8 @@ pub struct Via {
     pub forced: u64 = 0
     pub no_zone: u64 = 0
     pub machined: u64 = 0
+    /// The layer it starts or ends on that the board does not have, or 64.
+    pub absent: u64 = 64
     pub normal: bool = true
     pub free: bool = false
     pub filled: bool = false
@@ -293,6 +299,9 @@ pub struct Footprint {
     pub attr: str = ""
     pub fields: Map<str, str>
     pub net_ties: Vec<Vec<str>>
+    pub is_net_tie: bool = false
+    /// It brings its own copper layers.
+    pub own_stackup: bool = false
     /// Pads the part itself connects: groups of numbers, and all pads that share a number.
     pub jumpers: Vec<Vec<str>> = []
     pub same_number_jumpers: bool = false
@@ -464,6 +473,8 @@ pub struct Board {
     pub stack: Vec<Slab>
     /// Outer surfaces and internal foil midplanes, in stack order.
     pub copper_z: Vec<i64>
+    /// Copper and dielectric sheets from the top: is it copper, and its thickness.
+    pub slabs: Vec<(bool, i64)> = []
     /// The teardrops were made by an old version and are left as they are.
     pub legacy_drops: bool = false
     pub use_height: bool = true
@@ -1001,7 +1012,14 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     for k in 0..b.copper {
         if k >= lo && k <= hi { it.layers |= bit(stack_layer(b, k)) }
     }
-    let v = Via { kind, drill, default_drill, free: flag(d, i, "free"), open: b.vias_open }
+    let absent: u64 = 64
+    if kind != .Through {
+        let e = (doc_layer_id(d, word(d, ends, 0)), doc_layer_id(d, word(d, ends, 1)))
+        // B.Cu is layer 2 and lies below all others.
+        if e.0 == 2 || (e.1 != 2 && e.1 < e.0) { e = (e.1, e.0) }
+        for l in [e.1, e.0] { if l < 64 && has(ALL_CU & ~b.enabled, l) { absent = l } }
+    }
+    let v = Via { kind, drill, default_drill, absent, free: flag(d, i, "free"), open: b.vias_open }
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
@@ -1336,6 +1354,36 @@ priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: G
     pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.rotate(wall,deg),pcbnew.geom.rotate(rim,deg)))
 }
 
+/// The least width or height among the boxes around a custom pad's shapes, pens included.
+priv fn least_part(d: Doc, i: u64) -> Option<i64> {
+    let prims = kid(d, i, "primitives")
+    if prims == NONE { return .None }
+    let least: Option<i64> = .None
+    let j = prims + 2
+    while j < d.n[prims].after {
+        if d.n[j].list {
+            let bb = pcbnew.geom.box_empty()
+            let pen = length(d, j, "width")
+            if kid(d, j, "stroke") != NONE { pen = length(d, kid(d, j, "stroke"), "width") }
+            let from = point(d, kid(d, j, "start"))
+            let to = point(d, kid(d, j, "end"))
+            let points: Vec<pcbnew.geom.P> = []
+            if head(d, j) == "gr_circle" {
+                let c = point(d, kid(d, j, "center"))
+                bb = pcbnew.geom.box_add(bb, c, pcbnew.geom.round(pcbnew.geom.norm(c, to)))
+            } else if kid(d, j, "pts") != NONE { points = poly_points(d, j) } else {
+                points.push(from)
+                if head(d, j) == "gr_arc" { polygon_arc(mut points, from, point(d, kid(d, j, "mid")), to, 5000) } else { points.push(to) }
+            }
+            for p in points { bb = pcbnew.geom.box_add(bb, p, 0) }
+            let side = std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) + pen
+            if side < (least ?? side + 1) { least = .Some(side) }
+        }
+        j = d.n[j].after
+    }
+    least
+}
+
 priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let it = listed(.Pad, d, i)
     let at = kid(d, i, "at")
@@ -1360,9 +1408,9 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     it.clearance = maybe_length(d, i, "clearance")
     it.mask_margin = maybe_length(d, i, "solder_mask_margin")
     let g = growth(f, it.deg - f.deg)
-    // A missing through-hole drill is represented by a 1 nm pilot in KiCad.
-    let drill = if kind == .Plated { pcbnew.geom.pt(1, 1) } else { pcbnew.geom.pt(0, 0) }
+    // Without a drill KiCad gives a plated pad a 1 nm hole and an unplated one a hole of 30 mils.
     let dr = kid(d, i, "drill")
+    let drill = if kind == .Plated { pcbnew.geom.pt(1, 1) } else if kind == .Unplated { pcbnew.geom.pt(762000, 762000) } else { pcbnew.geom.pt(0, 0) }
     if dr != NONE && (kind == .Plated || kind == .Unplated) {
         let nums: Vec<i64> = []
         let j = dr + 2
@@ -1430,6 +1478,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
         }
         p.no_zone = it.layers & ALL_CU & ~p.forced
     }
+    p.non_component = type_name == "non_component"
+    if form == .Custom && (it.mask_margin ?? 0) < 0 { p.least_part = least_part(d, i) }
     p.paste_margin = length(d, i, "solder_paste_margin")
     p.paste_ratio = num_at(d, kid_arg(d, i, "solder_paste_margin_ratio"))
     let prims = kid(d, i, "primitives")
@@ -2793,7 +2843,24 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
         let j = ties + 2
         while j < d.n[ties].after {
             let names: Vec<str> = []
-            for part in text_at(d, j).split(",") { names.push(part.trim()) }
+            // A backslash keeps the character after it; a group of nothing still counts.
+            let part = ""
+            let text = text_at(d, j)
+            if !text.is_empty() { fp.is_net_tie = true }
+            let from: u64 = 0
+            let k: u64 = 0
+            while k < text.len() {
+                let c = text.byte(k)
+                if c == '\\' || c == ',' { part.push(text[from..k]); from = k + 1 }
+                if c == '\\' { k += 1 }
+                if c == ',' {
+                    if !part.trim().is_empty() { names.push(part.trim()) }
+                    part = ""
+                }
+                k += 1
+            }
+            if from < text.len() { part.push(text[from..text.len()]) }
+            if !part.trim().is_empty() { names.push(part.trim()) }
             fp.net_ties.push(move names)
             j = d.n[j].after
         }
@@ -2823,6 +2890,7 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
             j = d.n[j].after
         }
     }
+    fp.own_stackup = kid(d, i, "stackup") != NONE
     b.fps.push(move fp)
     let own = b.items.len()
     b.items.push(move it)
@@ -3037,6 +3105,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                         b.copper_z.push(depth + (if cid == 0 { 0 } else if cid == 2 { height } else { height / 2 }))
                         depth += height
                     } else if word(d, j, 0).starts_with("dielectric") { depth += height }
+                    if t == "copper" || word(d, j, 0).starts_with("dielectric") { b.slabs.push((t == "copper", height)) }
                     if t == "copper" { b.stack.push(.Copper) } else if t == "core" { b.stack.push(.Core) } else if word(d, j, 0).starts_with("dielectric") { b.stack.push(.Prepreg) }
                 }
                 j = d.n[j].after
