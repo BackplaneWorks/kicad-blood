@@ -98,3 +98,18 @@ fn a_sheet_has_its_colours() {
     }
     println!("note: {}", all.iter().map(|(c, n)| format!("{c:08x} {n}")).collect::<Vec<_>>().join(", "));
 }
+
+#[test]
+fn a_body_has_the_looks_of_its_unit_in_order() {
+    let lib = parse(r#"(symbol "L:A_1" (symbol "A_1_0_1" (polyline (stroke (width 0) (type dot))) (text "" (at 0 0 0)) (text "T" (at 0 0 0) (effects (font (color 255 200 0 1)))))
+        (symbol "A_1_1_1" (pin input line) (circle (stroke (type default) (color 0 255 0 1)) (fill (type outline))) (rectangle (stroke (type default)) (fill (type color) (color 255 255 0 1))))
+        (symbol "A_1_2_1" (arc (stroke (type default)) (fill (type none)))))"#).unwrap();
+    let one = super::body(&lib, 1, 1).unwrap();
+    let [shapes, texts] = &*one;
+    assert_eq!(shapes.iter().map(|l| (l.color, l.fill, l.under)).collect::<Vec<_>>(), [
+        (None, None, false), (Some(0x00ff00ff), Some(0x00ff00ff), false), (None, Some(0xffff00ff), true)]);
+    assert_eq!(shapes[0].style, Some(2));
+    assert_eq!(texts.iter().map(|l| l.words).collect::<Vec<_>>(), [Some(0xffc800ff)]);
+    let plain = parse(r#"(symbol "B" (symbol "B_1_1" (arc (stroke (width 1) (type solid)) (fill (type background)))))"#).unwrap();
+    assert!(super::body(&plain, 1, 1).is_none());
+}

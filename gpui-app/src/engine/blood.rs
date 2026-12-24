@@ -418,6 +418,7 @@ impl Doc {
         };
         let mut joints = junctions::Contacts::default();
         let vars = std::cell::OnceCell::new();
+        let mut drawn = HashMap::new();
         for p in prims {
             let id = *self
                 .ids
@@ -432,6 +433,9 @@ impl Doc {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
             let kind = self.items[p.item as usize].kind;
+            let body = (kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32)
+                .then(|| self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn))
+                .flatten();
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
                     // The cross over a part that is not to be fitted.
@@ -439,6 +443,7 @@ impl Doc {
                     KB_LAYER_NOTES | KB_LAYER_SHEET => 0,
                     KB_LAYER_WIRE | KB_LAYER_BUS => 1,
                     KB_LAYER_SYMBOL if p.flags & KB_FLAG_BACKGROUND != 0 => 2,
+                    KB_LAYER_SYMBOL if p.flags & KB_FLAG_FILLED != 0 && body.is_some_and(|b| b.under) => 2,
                     KB_LAYER_SYMBOL => 3,
                     KB_LAYER_PIN => 4,
                     KB_LAYER_JUNCTION | KB_LAYER_NO_CONNECT => 5,
@@ -493,7 +498,7 @@ impl Doc {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
-                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
+                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
                 }
@@ -530,7 +535,7 @@ impl Doc {
                     _ => None,
                 };
                 edges.extend(border.filter(|_| edge > 0.));
-                let shapes = self.styled(&p, id, color, shape);
+                let shapes = self.styled(&p, id, color, shape, body);
                 out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)))
             };
             match p.kind {
@@ -613,7 +618,7 @@ impl Doc {
                 // Over the fills of the other parts of a symbol too.
                 let out = &mut passes[if pass == 2 { 3 } else { pass }];
                 for shape in edges {
-                    let shapes = self.styled(&line, id, color, shape);
+                    let shapes = self.styled(&line, id, color, shape, body);
                     out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
                 }
             }
