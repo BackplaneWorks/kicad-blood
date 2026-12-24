@@ -29,6 +29,8 @@ mod pair;
 mod nets;
 #[path = "sections.rs"]
 mod sections;
+#[path = "change_symbol.rs"]
+mod change_symbol;
 #[path = "instances.rs"]
 mod instances;
 #[path = "sheet_nets.rs"]
@@ -1198,6 +1200,9 @@ impl Session for Doc {
                 | Edit::Label { .. }
         ) {
             return self.insert(actor, edit);
+        }
+        if let Edit::ChangeSymbol { ids, lib_id } = edit {
+            return self.change_symbols(actor, ids, lib_id);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;

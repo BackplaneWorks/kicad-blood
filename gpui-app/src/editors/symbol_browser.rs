@@ -178,6 +178,12 @@ pub fn discover_libraries(project_dir: Option<&Path>) -> Vec<SymbolLibrarySource
         }
     }
     search_dirs.push(PathBuf::from("/usr/share/kicad/symbols"));
+    #[cfg(target_os = "macos")]
+    search_dirs.push(PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"));
+    #[cfg(windows)]
+    for version in ["10.99", "10.0", "9.0"] {
+        search_dirs.push(PathBuf::from(format!("C:/Program Files/KiCad/{version}/share/kicad/symbols")));
+    }
 
     let mut seen_nicks: BTreeSet<String> = out.iter().map(|s| s.nickname.clone()).collect();
     for dir in search_dirs {
@@ -203,6 +209,22 @@ pub fn discover_libraries(project_dir: Option<&Path>) -> Vec<SymbolLibrarySource
     }
 
     out
+}
+
+/// The symbols of these libraries, read four files at a time.
+pub fn scan(libraries: &[SymbolLibrarySource]) -> Vec<SymbolSummary> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut out = vec![];
+        while let Some(lib) = libraries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            out.extend(scan_library_file(&lib.nickname, &lib.path));
+        }
+        out
+    };
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..libraries.len().min(4)).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    })
 }
 
 /// Fast single-pass scanner over a `.kicad_sym` file to index all top-level symbols
@@ -496,27 +518,44 @@ pub struct SymbolBrowserState {
     pub symbols: Vec<SymbolSummary>,
     pub preview: Option<SymbolPreviewGeometry>,
     pub preview_lib_id: Option<String>,
+    /// Libraries are still being read in the background.
+    pub reading: bool,
+    /// The parts to give another symbol, as they are called, instead of placing a new one.
+    pub change: Option<String>,
 }
 
 impl SymbolBrowserState {
-    /// Discover and index symbols from project + global KiCad symbol libraries.
-    /// Indexes project libraries and key standard libraries (`Device`, `power`, `Connector*`, `Amplifier*`, etc.)
-    /// up to `max_libraries` so startup stays instant.
-    pub fn load_libraries(&mut self, project_dir: Option<&Path>, max_libraries: usize) {
+    /// Index the project's own libraries anew, as they may have been edited, and the commonest of
+    /// KiCad's. Gives the rest, for `scan` to read in the background and `add` to add.
+    pub fn load_libraries(&mut self, project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
         self.libraries = discover_libraries(project_dir);
-        self.symbols.clear();
-        for lib in self.libraries.iter().take(max_libraries) {
-            self.symbols
-                .extend(scan_library_file(&lib.nickname, &lib.path));
+        let known: BTreeSet<PathBuf> = self.symbols.iter().map(|s| s.source_file.clone()).collect();
+        let (now, rest): (Vec<_>, Vec<_>) = self.libraries.iter().cloned().partition(|l| l.is_project || matches!(l.nickname.as_str(), "Device" | "power"));
+        let now: Vec<_> = now.into_iter().filter(|l| l.is_project || !known.contains(&l.path)).collect();
+        // Also those of another project that was open before.
+        let listed: BTreeSet<_> = self.libraries.iter().filter(|l| !l.is_project).map(|l| l.path.clone()).collect();
+        self.symbols.retain(|s| listed.contains(&s.source_file));
+        self.add(scan(&now));
+        if std::mem::replace(&mut self.reading, true) {
+            return vec![];
         }
-        self.selected_idx = 0;
-        self.selected_unit = 1;
+        let rest: Vec<_> = rest.into_iter().filter(|l| !known.contains(&l.path)).collect();
+        self.reading = !rest.is_empty();
+        rest
+    }
+    pub fn add(&mut self, symbols: Vec<SymbolSummary>) {
+        // What is chosen stays chosen while the list grows.
+        let chosen = self.selected_symbol().map(|s| s.lib_id.clone());
+        self.symbols.extend(symbols);
+        let again = chosen.and_then(|id| self.filtered(200).iter().position(|s| s.lib_id == id));
+        self.selected_idx = again.unwrap_or(0);
         self.refresh_preview();
     }
 
     pub fn open(&mut self, power_only: bool) {
         self.is_open = true;
         self.power_only = power_only;
+        self.change = None;
         self.query.clear();
         self.selected_idx = 0;
         self.selected_unit = 1;
@@ -879,7 +918,7 @@ pub fn render_symbol_browser(
                             cx,
                         );
                     })
-                    .child("Place Symbol (Enter)"),
+                    .child(if state.change.is_some() { "Change (Enter)" } else { "Place Symbol (Enter)" }),
             )
     } else {
         div()
@@ -936,10 +975,13 @@ pub fn render_symbol_browser(
                                             .size(px(15.0))
                                             .text_color(theme.accent()),
                                         )
-                                        .child(if state.power_only {
-                                            "Place Power Symbol (P)"
-                                        } else {
-                                            "Choose Symbol (A)"
+                                        .child(match &state.change {
+                                            Some(parts) => format!("Change {parts} to"),
+                                            None if state.power_only => "Place Power Symbol (P)".into(),
+                                            None => "Choose Symbol (A)".into(),
+                                        })
+                                        .when(state.reading, |d| {
+                                            d.child(div().text_color(theme.faint()).child("Reading KiCad's libraries…"))
                                         }),
                                 )
                                 .child(

@@ -48,6 +48,7 @@ pub enum Command {
     Find,
     FindNext,
     Replace,
+    ChangeSymbol,
     SelectAll,
     Undo,
     Redo,
