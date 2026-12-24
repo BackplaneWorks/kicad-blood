@@ -1629,12 +1629,15 @@ priv fn layer_lands(src: str, nodes: [kicad_sexpr.Node], item: u64, via: bool) -
             let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
             let second = child_arg(src, nodes, k, "size", 1)
             let (wide, high) = if via { (sx, sx) } else { land_size(sx, if second.is_empty() { sx } else { mm_to_nm(second) }) }
+            // Without a shape of its own a pad's is the front's.
+            let shape = child_arg(src, nodes, k, "shape", 0)
+            if shape.is_empty() && !via { shape = nth_arg(src, nodes, item, 2) }
             out.push(LayerLand {
-                layer: nth_arg(src, nodes, k, 0), shape: child_arg(src, nodes, k, "shape", 0),
+                layer: nth_arg(src, nodes, k, 0), shape,
                 sx: wide, sy: high,
-                rratio_ppb: parse_scaled_i64(child_arg(src, nodes, k, "roundrect_rratio", 0), 9),
+                rratio_ppb: round_ratio(src, nodes, k),
                 delta_x: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)), delta_y: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1)),
-                chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, k, "chamfer_ratio", 0), 9), chamfers: word_list(src, nodes, k, "chamfer"),
+                chamfer_ppb: chamfer_ratio(src, nodes, k), chamfers: word_list(src, nodes, k, "chamfer"),
                 offset_x: mm_to_nm(child_arg(src, nodes, k, "offset", 0)), offset_y: mm_to_nm(child_arg(src, nodes, k, "offset", 1)),
             })
         }
@@ -1658,6 +1661,18 @@ pub fn land_margin(p: Pad, layer: str) -> Pt {
     Pt { x: 0, y: 0 }
 }
 
+/// How round the corners of a land are, of its shorter side; a quarter if the file does not say.
+fn round_ratio(src: str, nodes: [kicad_sexpr.Node], pad: u64) -> i64 {
+    if find_child(src, nodes, pad, "roundrect_rratio") is .None { return 250000000 }
+    parse_scaled_i64(child_arg(src, nodes, pad, "roundrect_rratio", 0), 9)
+}
+
+/// How much of its shorter side is cut off a land's corners; a fifth if the file does not say.
+fn chamfer_ratio(src: str, nodes: [kicad_sexpr.Node], pad: u64) -> i64 {
+    if find_child(src, nodes, pad, "chamfer_ratio") is .None { return 200000000 }
+    parse_scaled_i64(child_arg(src, nodes, pad, "chamfer_ratio", 0), 9)
+}
+
 pub fn land_radius(p: Pad, extra: Pt) -> i64 {
     if p.shape == "rect" { return std.num.max(0, extra.x) }
     if extra.x != extra.y {
@@ -1665,7 +1680,7 @@ pub fn land_radius(p: Pad, extra: Pt) -> i64 {
         return paste_delta(adjusted, p.rratio_ppb)
     }
     let span = std.num.min(p.sx, p.sy)
-    let base = if p.rratio_ppb > 0 { paste_delta(span, p.rratio_ppb) } else { span / 4 }
+    let base = paste_delta(span, p.rratio_ppb)
     std.num.max(0, base + std.num.min(extra.x, extra.y))
 }
 
@@ -1833,7 +1848,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let pang = deg_to_mdeg(pang_s)
                 let bp = transform_fp_pt(fx, fy, fang, lx, ly)
                 let (sx, sy) = land_size(mm_to_nm(child_arg(src, nodes, cur, "size", 0)), mm_to_nm(child_arg(src, nodes, cur, "size", 1)))
-                let rratio = parse_scaled_i64(child_arg(src, nodes, cur, "roundrect_rratio", 0), 9)
+                let rratio = round_ratio(src, nodes, cur)
                 let cuts: Vec<str> = []
                 if find_child(src, nodes, cur, "chamfer") is .Some(c) {
                     let k = c + 2
@@ -1950,7 +1965,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     rratio_ppb: rratio,
                     delta_x: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 0)),
                     delta_y: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 1)),
-                    chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, cur, "chamfer_ratio", 0), 9),
+                    chamfer_ppb: chamfer_ratio(src, nodes, cur),
                     chamfers: move cuts,
                     mask_margin: effective.mask, offset_x: offset_x, offset_y: offset_y,
                     paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
@@ -2380,4 +2395,13 @@ pub fn strokable(s: str) -> str {
 
 test "characters outside the stroke font are drawn as question marks" {
     assert(strokable("MCU-é😀") == "MCU-é?")
+}
+
+test "a land's corners are a quarter round and a fifth cut where the file does not say" {
+    let b = parse_board("(kicad_pcb (version 20260206) (footprint \"x\" (layer \"F.Cu\") (at 0 0) (pad \"1\" thru_hole roundrect (at 0 0) (size 3 2) (drill 1) (layers \"*.Cu\") (chamfer top_left) (padstack (mode front_inner_back) (layer \"B.Cu\" (size 4 3)))) (pad \"2\" smd roundrect (at 9 0) (size 3 2) (layers \"F.Cu\") (roundrect_rratio 0))))", "t")
+    let p = b.footprints[0].pads[0]
+    assert(p.rratio_ppb == 250000000 && p.chamfer_ppb == 200000000)
+    let back = pad_on(p, "B.Cu")
+    assert(back.shape == "roundrect" && back.rratio_ppb == 250000000 && back.chamfers.is_empty())
+    assert(land_radius(b.footprints[0].pads[1], Pt { x: 0, y: 0 }) == 0)
 }

@@ -1519,7 +1519,10 @@ priv fn grown(paths: Vec<Vec<pcbnew.polygon.Point>>, by: i64) -> Vec<Vec<pcbnew.
     move out
 }
 
-pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> { custom_paths(pad, exp, true) }
+
+/// The same, with round shapes kept within what they stand for, or around it.
+priv fn custom_paths(pad: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
     let error = 5000i64
     let zero = kicad_plot.P { x: 0, y: 0 }
     let whole = kicad_plot.PolySet.new()
@@ -1551,7 +1554,7 @@ pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.po
         if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0) } else { drawn.hoop(at, radius, c.width_nm, error, true) }
     }
     for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0) }
-    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, true) }
+    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, within) }
     drawn = drawn.simplified()
     if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
@@ -2276,7 +2279,8 @@ priv fn other_corners(names: [str]) -> Vec<str> {
 
 // Circumscribe each rounded corner at the 20 µm hull tolerance, clipping
 // the two end chords against the straight sides of the land.
-priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64) {
+// Corners named in `cuts` are cut straight, `cut` from the corner.
+priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64, cuts: [str], cut: i64) {
     let pi = 3.141592653589793
     let n = if r <= 20000 { 16i64 } else {
         std.num.max(16, round_i64(pi / std.f64.acos(1.0 - 20000.0 / r.to_f64())))
@@ -2305,12 +2309,17 @@ priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64
     }
     if arc.is_empty() { arc.push(kicad_cli.model.Pt { x:r, y:r }) }
     else { arc.push(kicad_cli.model.Pt { x:clip, y:r }) }
-    for v in arc {
-        for sx in [-1i64,1i64] {
-            for sy in [-1i64,1i64] {
-                pts.push(kicad_cli.model.Pt { x:sx*(x-r+v.x), y:sy*(y-r+v.y) })
-            }
+    let names = [(-1i64, -1i64, "top_left"), (1i64, -1i64, "top_right"), (-1i64, 1i64, "bottom_left"), (1i64, 1i64, "bottom_right")]
+    for c in names {
+        let off = false
+        for name in cuts { if name == c.2 { off = true; break } }
+        if off {
+            pts.push(kicad_cli.model.Pt { x: c.0 * (x - cut), y: c.1 * y })
+            pts.push(kicad_cli.model.Pt { x: c.0 * x, y: c.1 * (y - cut) })
+            continue
         }
+        if r == 0 && !cuts.is_empty() { pts.push(kicad_cli.model.Pt { x: c.0 * x, y: c.1 * y }); continue }
+        for v in arc { pts.push(kicad_cli.model.Pt { x: c.0 * (x - r + v.x), y: c.1 * (y - r + v.y) }) }
     }
 }
 
@@ -2445,9 +2454,9 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
             let c = fp_local_pt(fp, w.x, w.y, unflip)
             around_circle(mut pts, c.x, c.y, x, 16)
         }
-        else if pad.shape == "custom" { for ring in custom_pad_paths(pad, 20000) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
+        else if pad.shape == "custom" { for ring in custom_paths(pad, 20000, false) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
         else if pad.shape == "roundrect" {
-            outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }))
+            outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }), pad.chamfers, round_i64(std.num.min(pad.sx, pad.sy).to_f64() * pad.chamfer_ppb.to_f64() / 1000000000.0))
         }
         else if pad.shape == "trapezoid" { own = trapezoid(pad) }
         else {
