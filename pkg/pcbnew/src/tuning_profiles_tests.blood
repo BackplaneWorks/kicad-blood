@@ -1,0 +1,90 @@
+namespace pcbnew.tuning_profiles
+
+priv fn ddr_profile() -> TuningProfile {
+    TuningProfile {
+        name: "DDR4_50R",
+        differential: false,
+        target_impedance_ohm: 50.0,
+        frequency_hz: 1.6e9,
+        enable_time_domain_tuning: true,
+        model_solder_mask: true,
+        tracks: [
+            TuningTrack { signal_layer: "F.Cu", bottom_reference_layer: "In1.Cu", width_nm: 120000, delay_as_per_mm: 5800000 },
+            TuningTrack { signal_layer: "B.Cu", top_reference_layer: "In2.Cu", width_nm: 120000, delay_as_per_mm: 6100000 }
+        ],
+        via_delay_as_per_mm: 7000000,
+        via_overrides: [
+            // Intentionally reversed order (B.Cu -> F.Cu) to verify canonical normalization
+            TuningViaOverride {
+                signal_layer_from: "B.Cu", signal_layer_to: "F.Cu",
+                via_layer_from: "B.Cu", via_layer_to: "F.Cu",
+                delay_as: 12500000
+            }
+        ],
+        net_chain_bridge_delay_as_per_mm: 5000000
+    }
+}
+
+test "stage merges replaces and normalizes via overrides" {
+    let p1 = ddr_profile()
+    let r1 = stage("MMM_REPLACE", [p1.clone()], [])
+    assert(r1.error.is_empty())
+    assert(r1.profiles.len() == 1)
+    assert(r1.profiles[0].via_overrides[0].signal_layer_from == "F.Cu")
+    assert(r1.profiles[0].via_overrides[0].signal_layer_to == "B.Cu")
+    // Merge adds second profile while preserving first
+    let p2 = TuningProfile { name: "USB_90R", differential: true, target_impedance_ohm: 90.0 }
+    let r2 = stage("MMM_MERGE", [move p2], r1.profiles)
+    assert(r2.error.is_empty() && r2.profiles.len() == 2)
+    // Replace drops unspecified profiles
+    let r3 = stage("MMM_REPLACE", [TuningProfile { name: "ONLY" }], r2.profiles)
+    assert(r3.error.is_empty() && r3.profiles.len() == 1 && r3.profiles[0].name == "ONLY")
+}
+
+test "stage rejects invalid merge_mode duplicate layers and duplicate reversed via overrides" {
+    let bad_mode = stage("MMM_BOGUS", [], [])
+    assert(bad_mode.error == "merge_mode must be MMM_MERGE or MMM_REPLACE")
+    let dup_layer = ddr_profile()
+    dup_layer.tracks.push(TuningTrack { signal_layer: "F.Cu", width_nm: 100000 })
+    let r1 = stage("MMM_MERGE", [move dup_layer], [])
+    assert(!r1.error.is_empty())
+    let dup_via = ddr_profile()
+    dup_via.via_overrides.push(TuningViaOverride {
+        signal_layer_from: "F.Cu", signal_layer_to: "B.Cu",
+        via_layer_from: "F.Cu", via_layer_to: "B.Cu",
+        delay_as: 100
+    })
+    let r2 = stage("MMM_MERGE", [move dup_via], [])
+    assert(!r2.error.is_empty())
+    let bad_layer = ddr_profile()
+    bad_layer.tracks[0].signal_layer = "F.SilkS"
+    let r3 = stage("MMM_MERGE", [move bad_layer], [])
+    assert(!r3.error.is_empty())
+}
+
+test "compute_delay sums track via override fallback and bridge delays" {
+    let p = ddr_profile()
+    let tracks: Vec<DelayTrackSeg> = [
+        DelayTrackSeg { signal_layer: "F.Cu", length_mm: 10.0 },
+        DelayTrackSeg { signal_layer: "B.Cu", length_mm: 5.0 }
+    ]
+    let vias: Vec<DelayViaHop> = [
+        // Matches override (12,500,000 as)
+        DelayViaHop { signal_layer_from: "F.Cu", signal_layer_to: "B.Cu", via_layer_from: "F.Cu", via_layer_to: "B.Cu", span_mm: 1.6 },
+        // Falls back to via_delay_as_per_mm (1.0 * 7,000,000 = 7,000,000 as)
+        DelayViaHop { signal_layer_from: "F.Cu", signal_layer_to: "In1.Cu", via_layer_from: "F.Cu", via_layer_to: "B.Cu", span_mm: 1.0 }
+    ]
+    let res = compute_delay(p, tracks, vias, 2.0)
+    assert(res.track_delay_as == 58000000 + 30500000)
+    assert(res.via_delay_as == 12500000 + 7000000)
+    assert(res.bridge_delay_as == 10000000)
+    assert(res.total_delay_as == 118000000)
+    assert(res.missing_layers.is_empty())
+}
+
+test "tuning_profiles json dispatch covers both ops" {
+    let pj = std.json.encode(ddr_profile())
+    assert(dispatch("tuning_profiles.stage", "{\"merge_mode\":\"MMM_REPLACE\",\"incoming\":[${pj}],\"existing\":[]}")?.is_some())
+    assert(dispatch("tuning_profiles.compute_delay", "{\"profile\":${pj},\"tracks\":[],\"vias\":[],\"bridge_mm\":1.0}")?.is_some())
+    assert(dispatch("tuning_profiles.unknown", "{}")?.is_none())
+}

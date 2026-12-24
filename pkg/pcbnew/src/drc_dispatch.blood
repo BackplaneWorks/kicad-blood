@@ -126,17 +126,102 @@ priv fn number(v: std.json.Value, name: str) -> i64 {
     if v.get_view(name) is .Some(x) { (x.as_f64() ?? 0.0).to_i64() } else { 0 }
 }
 
+// Each document session owns one prepared snapshot and its most recent
+// check scope. No process-wide state, and no mutable library or companion
+// data in the snapshot. Exact input comparison avoids hash collisions.
+priv struct PreparedDrc {
+    path: str
+    text: str
+    project: str
+    rules: str
+    board: pcbnew.board.Board
+    state: State
+    area: Option<pcbnew.geom.Box2>
+    core: Vec<Sent>
+    skipped: Vec<str>
+}
+
+pub struct DrcCache {
+    entries: Vec<PreparedDrc> = []
+    pub preparations: u64 = 0
+    pub state_hits: u64 = 0
+    pub report_hits: u64 = 0
+}
+
+pub fn DrcCache.new() -> DrcCache { DrcCache {} }
+
+priv fn drc_scope(v: std.json.Value) -> Option<pcbnew.geom.Box2> {
+    if v.get_view("dirty_bbox_nm") is .Some(q) {
+        return .Some(pcbnew.geom.Box2 { x0: number(q, "min_x"), y0: number(q, "min_y"), x1: number(q, "max_x"), y1: number(q, "max_y") })
+    }
+    .None
+}
+
+priv fn same_scope(a: Option<pcbnew.geom.Box2>, b: Option<pcbnew.geom.Box2>) -> bool {
+    if a is .Some(x) {
+        let .Some(y) = b else { return false }
+        return x.x0 == y.x0 && x.y0 == y.y0 && x.x1 == y.x1 && x.y1 == y.y1
+    }
+    b is .None
+}
+
+priv fn scoped_check(s: State, b: pcbnew.board.Board, area: Option<pcbnew.geom.Box2>) -> Report needs { std.tasks.Tasks } {
+    let change: Option<Change> = .None
+    if area is .Some(box) {
+        let items: Vec<u64> = []
+        for i in pcbnew.boxes.query(s.whole, box) {
+            if !(b.items[i].kind is .Zone | .Footprint) { items.push(i) }
+        }
+        change = .Some(Change { items, area: box })
+    }
+    check(s, b, change)
+}
+
 /// Answers the DRC ops, or None for another op.
 pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let cache = DrcCache.new()
+    dispatch_cached(mut cache, op, input)?
+}
+
+/// Keep this cache across requests for one document. The client controls
+/// its own known revisions, so multiple subscribers can share a snapshot.
+pub fn dispatch_cached(mut cache: DrcCache, op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
     let name = op.replace("kiapi.backplane.v2.", "")
     if name != "PcbRunDrc" && name != "StreamIncrementalDrc" { return .None }
     let v = std.json.Value.parse(input)?
     let path = field(v, "path") ?? ""
-    let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     let text = field(v, "text") ?? (try std.sys.Fs.read_text(path)).ok() ?? ""
+    dispatch_live(mut cache, name, v, text)
+}
+
+/// Run against an open document without encoding its board as JSON.
+/// The caller supplies current text on each call and retains the cache.
+pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let name = op.replace("kiapi.backplane.v2.", "")
+    if name != "PcbRunDrc" && name != "StreamIncrementalDrc" { return .None }
+    let path = field(v, "path") ?? ""
+    let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     if text.is_empty() { return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(path)}}") }
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
+    let area = drc_scope(v)
+    if !cache.entries.is_empty() {
+        let prior = cache.entries[0]
+        if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules {
+            cache.state_hits += 1
+            if same_scope(prior.area, area) {
+                cache.report_hits += 1
+            } else {
+                let report = scoped_check(prior.state, prior.board, area)
+                let core = rows(prior.board, prior.state, report)
+                cache.entries[0].core = move core
+                cache.entries[0].skipped = report.skipped.clone()
+                cache.entries[0].area = area
+            }
+            return reply(name, v, cache.entries[0])
+        }
+    }
+    // Keep the preceding good snapshot intact if a partial edit fails to parse.
     let b = pcbnew.board.parse(text) catch {
         pcbnew.board.Bad { why } => return .Some("{\"ok\":false,\"error\":${std.json.encode(why)},\"file\":${std.json.encode(path)}}")
     }
@@ -145,22 +230,29 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.task
             std.json.Bad { .. } => return .Some("{\"ok\":false,\"error\":\"malformed project\",\"file\":${std.json.encode("$base.kicad_pro")}}")
         }
     }
-    let s = prepare(mut b, project, rules)
-    let change: Option<Change> = .None
-    if v.get_view("dirty_bbox_nm") is .Some(q) {
-        let area = pcbnew.geom.Box2 { x0: number(q, "min_x"), y0: number(q, "min_y"), x1: number(q, "max_x"), y1: number(q, "max_y") }
-        let items: Vec<u64> = []
-        for i in pcbnew.boxes.query(s.whole, area) {
-            // Pours and footprints reach far past the box; what lies in it is named by itself.
-            if !(b.items[i].kind is .Zone | .Footprint) { items.push(i) }
-        }
-        change = .Some(Change { items, area })
-    }
-    let report = check(s, b, change)
+    let s = if !cache.entries.is_empty() && cache.entries[0].path == path {
+        prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
+    } else { prepare(mut b, project, rules) }
+    let report = scoped_check(s, b, area)
+    let core = rows(b, s, report)
+    cache.entries.clear()
+    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, rules: move rules,
+        board: move b, state: move s, area, core: move core, skipped: report.skipped.clone() })
+    cache.preparations += 1
+    reply(name, v, cache.entries[0])
+}
+
+// The file system and request-specific options may change between calls.
+priv fn reply(name: str, v: std.json.Value, entry: PreparedDrc) -> Option<str> needs { std.sys.Fs } {
+    let b = entry.board
+    let s = entry.state
+    let path = entry.path
+    let text = entry.text
+    let report = Report { found: [], skipped: entry.skipped.clone() }
     let structure: Option<std.json.Value> = .None
     if v.get_view("board_structure") is .Some(data) { structure = .Some(data.to_owned()) }
     check_structure(mut report, b, text, path, structure)
-    if change is .None {
+    if entry.area is .None {
         let root = field(v, "library_root") ?? ""
         let global = field(v, "global_table") ?? ""
         if !root.is_empty() || !global.is_empty() {
@@ -173,7 +265,16 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.task
             library_check(mut report, b, s, path, root, global, vars)
         }
     }
-    let all = rows(b, s, report)
+    if report.found.is_empty() { return encode_drc(name, v, entry.core, report.skipped) }
+    // Library and rigid-flex providers have distinct violation codes.
+    // Materialize a combined list only when they append findings.
+    let all = entry.core.clone()
+    for r in rows(b, s, report) { all.push(r.clone()) }
+    all.sort_by { x, y => x.key.cmp(y.key) }
+    encode_drc(name, v, all, report.skipped)
+}
+
+priv fn encode_drc(name: str, v: std.json.Value, all: [Sent], skipped: [str]) -> Option<str> {
     let errors: u64 = 0
     let warnings: u64 = 0
     for r in all { if r.excluded { continue }
@@ -189,8 +290,12 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.task
     let first = true
     let live: Map<str, bool> = Map.new()
     for f in all {
-        live.insert(f.key.clone(), true)
-        if stream { if known.get_view(f.key) is .Some(rev) { if rev == f.rev { continue } } }
+        if stream && !known.is_empty() {
+            if known.get_view(f.key) is .Some(rev) {
+                live.insert(f.key.clone(), true)
+                if rev == f.rev { continue }
+            }
+        }
         if !first { o.push_str(",") }
         first = false
         o.push_str(f.text)
@@ -209,7 +314,6 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.task
     }
     // Checks this engine does not run yet, so that a clean reply is not taken for more than it is.
     o.push_str(",\"not_checked\":[")
-    let skipped = report.skipped
     for i in 0..skipped.len() { o.push_str("${if i > 0 { "," } else { "" }}${std.json.encode(skipped[i])}") }
     o.push_str("]}")
     .Some(o.to_str() ?? "")

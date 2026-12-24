@@ -1,0 +1,116 @@
+namespace pcbnew.pcb_sync
+
+test "VerifyBoard3DModels resolves variables, embedded models, step companions and DNP filtering" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/R_0402.wrl", std.bytes.of_str("#VRML"))?
+        std.sys.Fs.write("/R_0402.step", std.bytes.of_str("ISO-10303-21;"))?
+        let pcb = r#"(kicad_pcb (version 20261031)
+          (footprint "R:R_0402" (layer "F.Cu") (uuid "u-r1")
+            (property "Reference" "R1" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0))
+            (model "${KICAD10_3DMODEL_DIR}/R_0402.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (footprint "R:R_0402" (layer "F.Cu") (uuid "u-r2")
+            (property "Reference" "R2" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0))
+            (model "kicad-embed://cap.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (footprint "R:R_0402" (layer "F.Cu") (uuid "u-r3")
+            (attr smd dnp)
+            (property "Reference" "R3" (at 0 0 0))
+            (property "Value" "DNP" (at 0 0 0)))
+          (footprint "R:R_0402" (layer "F.Cu") (uuid "u-r4")
+            (property "Reference" "R4" (at 0 0 0))
+            (property "Value" "1k" (at 0 0 0))
+            (model "${MISSING_VAR}/part.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (embedded_files (file (name "cap.step") (type model) (data "STEP"))))"#
+        let env: Map<str, str> = Map.new()
+        env.insert("KICAD10_3DMODEL_DIR", "")
+        let rep = verify_board_3d_models(Verify3DRequest { pcb: pcb.clone(), env: env.clone(), include_dnp: false })
+        assert rep.total_footprints == 4
+        assert rep.footprints_with_valid_model == 2
+        assert rep.footprints_missing_model == 1
+        assert rep.embedded_models == 1
+        assert rep.footprints[0].overall_status == "M3DS_OK"
+        assert rep.footprints[0].models[0].has_step_companion
+        assert rep.footprints[1].overall_status == "M3DS_EMBEDDED"
+        assert rep.footprints[2].overall_status == "M3DS_FILTERED_DNP"
+        assert rep.footprints[3].overall_status == "M3DS_UNRESOLVED_PATH"
+    }
+}
+
+test "SetFootprint3DModels replace, append, clear and EmbedBoard3DModels round-trip" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/box.step", std.bytes.of_str("ISO-10303-21;BOX"))?
+        let pcb = r#"(kicad_pcb (version 20261031)
+          (footprint "Box:Box1" (layer "F.Cu") (uuid "u-box")
+            (property "Reference" "U1" (at 0 0 0))
+            (property "Value" "BOX" (at 0 0 0))))"#
+        let set_res = set_footprint_3d_models(Set3DRequest {
+            pcb: pcb.clone(), board_dir: "/", reference: "U1", mode: "replace",
+            models: [Model3D { filename: r#"${KIPRJMOD}box.step"#, offset: Vec3 { x: 1.0, y: 2.0, z: 0.5 } }],
+            verify_paths: true,
+        })
+        assert set_res.ok
+        assert set_res.models.len() == 1 && set_res.models[0].status == "M3DS_OK"
+
+        let emb = embed_board_3d_models(Embed3DRequest { pcb: set_res.pcb.clone(), board_dir: "/" })
+        assert emb.embedded_count == 1 && emb.missing_count == 0
+        assert emb.pcb.contains("kicad-embed://box.step")
+        assert emb.pcb.contains("(embedded_files")
+
+        let verify_after = verify_board_3d_models(Verify3DRequest { pcb: emb.pcb.clone(), board_dir: "/" })
+        assert verify_after.embedded_models == 1 && verify_after.footprints_with_valid_model == 1
+
+        let clr = set_footprint_3d_models(Set3DRequest { pcb: emb.pcb.clone(), reference: "U1", mode: "clear" })
+        assert clr.ok && clr.models.is_empty() && !clr.pcb.contains("kicad-embed://box.step")
+    }
+}
+
+test "UpdateFootprintsFromLibrary updates footprint while preserving placement, nets, UUID and locks" {
+    provide { std.sys.MemFs() } {
+        let lib_mod = r#"(footprint "R_0402_New" (version 20261031) (layer "F.Cu")
+          (property "Reference" "REF**" (at 0 0 0))
+          (property "Value" "R_0402_New" (at 0 0 0))
+          (pad "1" smd rect (at -0.6 0) (size 0.7 0.7) (layers "F.Cu"))
+          (pad "2" smd rect (at 0.6 0) (size 0.7 0.7) (layers "F.Cu")))"#
+        std.sys.Fs.write("/R_0402_New.kicad_mod", std.bytes.of_str(lib_mod))?
+        let tbl = r#"(fp_lib_table (version 7) (lib (name "Local") (type "KiCad") (uri "${KIPRJMOD}")))"#
+        let pcb = r#"(kicad_pcb (version 20261031)
+          (footprint "Local:R_0402_New" (layer "F.Cu") (uuid "u-r1")
+            (transform (translate 12 34) (rotate 90) (scale 1 1))
+            (property "Reference" "R1" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0))
+            (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net "VCC") (uuid "p1"))
+            (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net "GND") (uuid "p2")))
+          (footprint "Local:R_0402_New" (layer "F.Cu") (uuid "u-r2") (locked yes)
+            (property "Reference" "R2" (at 0 0 0))
+            (property "Value" "4.7k" (at 0 0 0))))"#
+        let res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), board_dir: "/", project_fp_lib_table: tbl.clone(), all: true,
+        })
+        assert res.matched_count == 2
+        assert res.updated_count == 1
+        assert res.skipped_locked_count == 1
+        assert res.pcb.contains("(translate 12 34)")
+        assert res.pcb.contains("(property \"Reference\" \"R1\"")
+        assert res.pcb.contains("(property \"Value\" \"10k\"")
+        assert res.pcb.contains("(net \"VCC\")")
+        assert res.pcb.contains("(size 0.7 0.7)")
+
+        let req_json = std.json.encode(Verify3DRequest { pcb: res.pcb.clone() })
+        assert dispatch("VerifyBoard3DModels", req_json).is_some()
+        assert dispatch("UnknownOp", "{}").is_none()
+    }
+}
+
+test "expand_path resolves KIPRJMOD, env variables, relative paths and flags unresolved vars" {
+    let env: Map<str, str> = Map.new()
+    env.insert("KICAD10_3DMODEL_DIR", "/usr/share/kicad/3dmodels")
+    let (p1, u1) = expand_path(r#"${KICAD10_3DMODEL_DIR}/R.step"#, "/proj", env)
+    assert !u1 && p1 == "/usr/share/kicad/3dmodels/R.step"
+    let (p2, u2) = expand_path(r#"${KIPRJMOD}/local.step"#, "/proj", env)
+    assert !u2 && p2 == "/proj/local.step"
+    let (p3, u3) = expand_path("rel/part.step", "/proj", env)
+    assert !u3 && p3 == "/proj/rel/part.step"
+    let (_, u4) = expand_path(r#"${NO_SUCH_VAR}/x.step"#, "/proj", env)
+    assert u4
+}

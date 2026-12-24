@@ -1,0 +1,973 @@
+namespace pcbnew.pcb_sync
+
+// Pure-Blood implementation of `api/proto/backplane/pcb_sync.proto`:
+// - `UpdateFootprintsFromLibrary` (selective reload/exchange from `.pretty` libraries)
+// - `VerifyBoard3DModels` (path variable + `kicad-embed://` + `.step` companion check)
+// - `SetFootprint3DModels` (`M3DSM_REPLACE` / `M3DSM_APPEND` / `M3DSM_CLEAR`)
+// - `EmbedBoard3DModels` (embed external 3D models into `(embedded_files ...)` with `kicad-embed://`)
+
+@derive(std.Json, Eq)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+@derive(std.Json, Eq)
+pub struct Model3D {
+    pub filename: str
+    pub offset: Vec3 = Vec3 {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub rotate: Vec3 = Vec3 {}
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+}
+
+@derive(std.Json, Eq)
+pub struct Model3DEntryReport {
+    pub index: u64
+    pub model: Model3D
+    pub status: str
+    pub resolved_path: str = ""
+    pub file_exists: bool = false
+    pub has_step_companion: bool = false
+    pub step_companion_path: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Footprint3DModelReport {
+    pub footprint_id: str
+    pub reference: str
+    pub value: str
+    pub fpid: str
+    pub dnp: bool = false
+    pub exclude_from_bom: bool = false
+    pub exclude_from_pos: bool = false
+    pub overall_status: str
+    pub models: Vec<Model3DEntryReport> = []
+}
+
+@derive(std.Json)
+pub struct Verify3DRequest {
+    pub pcb: str
+    pub board_dir: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub footprint_ids: Vec<str> = []
+    pub references: Vec<str> = []
+    pub include_dnp: bool = false
+    pub only_problems: bool = false
+}
+
+@derive(std.Json)
+pub struct Verify3DResponse {
+    pub total_footprints: u64 = 0
+    pub footprints_with_valid_model: u64 = 0
+    pub footprints_missing_model: u64 = 0
+    pub total_models: u64 = 0
+    pub valid_models: u64 = 0
+    pub embedded_models: u64 = 0
+    pub missing_models: u64 = 0
+    pub hidden_models: u64 = 0
+    pub footprints: Vec<Footprint3DModelReport> = []
+}
+
+@derive(std.Json)
+pub struct Set3DRequest {
+    pub pcb: str
+    pub board_dir: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub footprint_id: str = ""
+    pub reference: str = ""
+    /// "replace" | "append" | "clear"
+    pub mode: str = "replace"
+    pub models: Vec<Model3D> = []
+    pub verify_paths: bool = false
+}
+
+@derive(std.Json)
+pub struct Set3DResponse {
+    pub ok: bool = true
+    pub error: str = ""
+    pub footprint_id: str = ""
+    pub reference: str = ""
+    pub models: Vec<Model3DEntryReport> = []
+    pub pcb: str = ""
+}
+
+@derive(std.Json)
+pub struct Embed3DRequest {
+    pub pcb: str
+    pub board_dir: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub footprint_ids: Vec<str> = []
+    pub references: Vec<str> = []
+    pub dry_run: bool = false
+}
+
+@derive(std.Json)
+pub struct Embed3DResponse {
+    pub embedded_count: u64 = 0
+    pub already_embedded_count: u64 = 0
+    pub missing_count: u64 = 0
+    pub missing_paths: Vec<str> = []
+    pub pcb: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateFootprintsRequest {
+    pub pcb: str
+    pub board_dir: str = ""
+    pub project_fp_lib_table: str = ""
+    pub global_fp_lib_table: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub footprint_ids: Vec<str> = []
+    pub references: Vec<str> = []
+    pub match_fpid: str = ""
+    pub all: bool = false
+    pub new_fpid: str = ""
+    pub delete_extra_texts: bool = true
+    pub reset_text_layers: bool = false
+    pub reset_text_effects: bool = false
+    pub reset_text_positions: bool = false
+    pub reset_text_content: bool = false
+    pub reset_fabrication_attrs: bool = true
+    pub reset_clearance_overrides: bool = true
+    pub reset_3d_models: bool = true
+    pub reset_transform: bool = false
+    pub override_locks: bool = false
+    pub dry_run: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct FootprintUpdateResult {
+    pub footprint_id: str
+    pub reference: str
+    pub old_fpid: str
+    pub new_fpid: str
+    /// "FUS_UPDATED" | "FUS_UNCHANGED" | "FUS_SKIPPED_LOCKED" | "FUS_NOT_FOUND" | "FUS_ERROR"
+    pub status: str
+    pub shifted: bool = false
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateFootprintsResponse {
+    pub matched_count: u64 = 0
+    pub updated_count: u64 = 0
+    pub unchanged_count: u64 = 0
+    pub skipped_locked_count: u64 = 0
+    pub not_found_count: u64 = 0
+    pub error_count: u64 = 0
+    pub results: Vec<FootprintUpdateResult> = []
+    pub pcb: str = ""
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        let inner = raw[1..raw.len() - 1]
+        if !inner.contains("\\") { return inner.clone() }
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < inner.len() {
+                let n = inner.byte(i + 1)
+                if n == '"' { out.push_byte('"') }
+                else if n == '\\' { out.push_byte('\\') }
+                else if n == 'n' { out.push_byte('\n') }
+                else if n == 'r' { out.push_byte('\r') }
+                else if n == 't' { out.push_byte('\t') }
+                else { out.push_byte(n) }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.to_str() ?? inner.clone()
+    }
+    raw.clone()
+}
+
+priv fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn node_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if !nodes[idx].list || idx + 1 >= nodes[idx].after { return "" }
+    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
+}
+
+priv fn node_atom(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    unquote(src[nodes[idx].start..nodes[idx].end].clone())
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    if rel.starts_with("/") { return rel.clone() }
+    if base.is_empty() { return rel.clone() }
+    if base.ends_with("/") { "${base}${rel}" } else { "${base}/${rel}" }
+}
+
+/// Expand `${VAR}` placeholders using `env` and `board_dir` (`KIPRJMOD`).
+pub fn expand_path(raw: str, board_dir: str, env: Map<str, str>) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let unresolved = false
+    while i < raw.len() {
+        if i + 2 < raw.len() && raw.byte(i) == '$' && raw.byte(i + 1) == '{' {
+            let end = i + 2
+            while end < raw.len() && raw.byte(end) != '}' { end += 1 }
+            if end < raw.len() {
+                let var_name = raw[i + 2..end].clone()
+                if var_name == "KIPRJMOD" && !board_dir.is_empty() {
+                    out.push_str(board_dir)
+                } else if (try env.get(var_name)) is .Ok(val) {
+                    out.push_str(val)
+                } else {
+                    unresolved = true
+                    out.push_str(raw[i..end + 1])
+                }
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    let expanded = out.to_str() ?? raw.clone()
+    if !unresolved && !expanded.starts_with("/") && !expanded.starts_with("kicad-embed://") && !board_dir.is_empty() {
+        return (join_path(board_dir, expanded), false)
+    }
+    (move expanded, unresolved)
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.read(path)).is_ok()
+}
+
+priv fn find_step_companion(path: str) -> (bool, str) needs { std.sys.Fs } {
+    let lower = path.lower()
+    let stem = if lower.ends_with(".wrl") || lower.ends_with(".wrz") {
+        path[0..path.len() - 4].clone()
+    } else {
+        return (false, "")
+    }
+    for ext in [".step", ".stp", ".STEP", ".STP", ".stpz", ".STPZ"] {
+        let cand = "${stem}${ext}"
+        if file_exists(cand) { return (true, move cand) }
+    }
+    (false, "")
+}
+
+priv fn parse_embedded_names(src: str, nodes: [kicad_sexpr.Node]) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if nodes.is_empty() || !nodes[0].list { return names }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && node_head(src, nodes, j) == "embedded_files" {
+            let f = j + 2
+            while f < nodes[j].after {
+                if nodes[f].list && node_head(src, nodes, f) == "file" {
+                    let k = f + 2
+                    while k < nodes[f].after {
+                        if nodes[k].list && node_head(src, nodes, k) == "name" && k + 2 < nodes[k].after {
+                            let _ = names.insert(node_atom(src, nodes, k + 2))
+                        }
+                        k = nodes[k].after
+                    }
+                }
+                f = nodes[f].after
+            }
+        }
+        j = nodes[j].after
+    }
+    names
+}
+
+priv fn parse_xyz(src: str, nodes: [kicad_sexpr.Node], idx: u64, def: f64) -> Vec3 {
+    let k = idx + 2
+    while k < nodes[idx].after {
+        if nodes[k].list && node_head(src, nodes, k) == "xyz" && k + 4 < nodes[k].after {
+            let x = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? def
+            let y = std.num.parse_f64(node_atom(src, nodes, k + 3)) ?? def
+            let z = std.num.parse_f64(node_atom(src, nodes, k + 4)) ?? def
+            return Vec3 { x, y, z }
+        }
+        k = nodes[k].after
+    }
+    Vec3 { x: def, y: def, z: def }
+}
+
+priv fn parse_model_node(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> Model3D {
+    let fname = if idx + 2 < nodes[idx].after && !nodes[idx + 2].list {
+        node_atom(src, nodes, idx + 2)
+    } else { "" }
+    let m = Model3D { filename: move fname }
+    let k = idx + 3
+    while k < nodes[idx].after {
+        if nodes[k].list {
+            let kh = node_head(src, nodes, k)
+            if kh == "offset" { m.offset = parse_xyz(src, nodes, k, 0.0) }
+            else if kh == "scale" { m.scale = parse_xyz(src, nodes, k, 1.0) }
+            else if kh == "rotate" { m.rotate = parse_xyz(src, nodes, k, 0.0) }
+            else if kh == "hide" && k + 2 < nodes[k].after {
+                if node_atom(src, nodes, k + 2) == "yes" { m.visible = false }
+            } else if kh == "opacity" && k + 2 < nodes[k].after {
+                m.opacity = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 1.0
+            }
+        } else if node_atom(src, nodes, k) == "hide" {
+            m.visible = false
+        }
+        k = nodes[k].after
+    }
+    m
+}
+
+priv fn format_num(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000000.0).to_i64()
+    if scaled == 0 { return "0" }
+    let neg = scaled < 0
+    let a: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = a / 1000000
+    let frac = a % 1000000
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0 { return "${prefix}${whole}" }
+    let digits: [u64; 6] = [
+        (frac / 100000) % 10, (frac / 10000) % 10, (frac / 1000) % 10,
+        (frac / 100) % 10, (frac / 10) % 10, frac % 10,
+    ]
+    let last: u64 = 6
+    while last > 1 && digits[last - 1] == 0 { last -= 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${prefix}${whole}.")
+    for i in 0..last { out.push_byte((48u64 + digits[i]).to_u8()) }
+    out.to_str() ?? "0"
+}
+
+priv fn format_model_sexpr(m: Model3D) -> str {
+    let hide_str = if !m.visible { "\n\t\t\t(hide yes)" } else { "" }
+    let op_str = if m.opacity < 0.999999 { "\n\t\t\t(opacity ${format_num(m.opacity)})" } else { "" }
+    "\n\t\t(model ${quote(m.filename)}${hide_str}${op_str}\n\t\t\t(offset\n\t\t\t\t(xyz ${format_num(m.offset.x)} ${format_num(m.offset.y)} ${format_num(m.offset.z)})\n\t\t\t)\n\t\t\t(scale\n\t\t\t\t(xyz ${format_num(m.scale.x)} ${format_num(m.scale.y)} ${format_num(m.scale.z)})\n\t\t\t)\n\t\t\t(rotate\n\t\t\t\t(xyz ${format_num(m.rotate.x)} ${format_num(m.rotate.y)} ${format_num(m.rotate.z)})\n\t\t\t)\n\t\t)"
+}
+
+priv fn eval_model(index: u64, m: Model3D, board_dir: str, env: Map<str, str>, embedded: Set<str>) -> Model3DEntryReport needs { std.sys.Fs } {
+    if !m.visible {
+        let (resolved, _) = expand_path(m.filename, board_dir, env)
+        return Model3DEntryReport {
+            index, model: m.clone(), status: "M3DS_HIDDEN",
+            resolved_path: move resolved, file_exists: false,
+        }
+    }
+    if m.filename.starts_with("kicad-embed://") {
+        let ename = m.filename[14..m.filename.len()].clone()
+        let present = embedded.contains(ename)
+        return Model3DEntryReport {
+            index, model: m.clone(),
+            status: if present { "M3DS_EMBEDDED" } else { "M3DS_MISSING_FILE" },
+            resolved_path: m.filename.clone(),
+            file_exists: present,
+        }
+    }
+    let (resolved, unresolved) = expand_path(m.filename, board_dir, env)
+    if unresolved {
+        return Model3DEntryReport {
+            index, model: m.clone(), status: "M3DS_UNRESOLVED_PATH",
+            resolved_path: move resolved, file_exists: false,
+        }
+    }
+    let exists = file_exists(resolved)
+    let (has_step, step_path) = if exists { find_step_companion(resolved) } else { (false, "") }
+    Model3DEntryReport {
+        index, model: m.clone(),
+        status: if exists { "M3DS_OK" } else { "M3DS_MISSING_FILE" },
+        resolved_path: move resolved,
+        file_exists: exists,
+        has_step_companion: has_step,
+        step_companion_path: move step_path,
+    }
+}
+
+priv struct FpMeta {
+    node_idx: u64
+    start: u64
+    end: u64
+    uuid: str
+    reference: str
+    value: str
+    fpid: str
+    locked: bool
+    dnp: bool
+    exclude_from_bom: bool
+    exclude_from_pos: bool
+    models: Vec<Model3D>
+    model_spans: Vec<(u64, u64)>
+}
+
+priv fn scan_footprints(src: str, nodes: [kicad_sexpr.Node]) -> Vec<FpMeta> {
+    let out: Vec<FpMeta> = []
+    if nodes.is_empty() || !nodes[0].list { return out }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && node_head(src, nodes, j) == "footprint" {
+            let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
+                node_atom(src, nodes, j + 2)
+            } else { "" }
+            let meta = FpMeta {
+                node_idx: j, start: nodes[j].start, end: nodes[j].end,
+                uuid: "", reference: "", value: "", fpid: move fpid,
+                locked: false, dnp: false, exclude_from_bom: false, exclude_from_pos: false,
+                models: [], model_spans: [],
+            }
+            let k = j + 3
+            while k < nodes[j].after {
+                if nodes[k].list {
+                    let kh = node_head(src, nodes, k)
+                    if kh == "uuid" && k + 2 < nodes[k].after {
+                        meta.uuid = node_atom(src, nodes, k + 2)
+                    } else if kh == "locked" && k + 2 < nodes[k].after {
+                        if node_atom(src, nodes, k + 2) == "yes" { meta.locked = true }
+                    } else if kh == "attr" {
+                        let a = k + 2
+                        while a < nodes[k].after {
+                            if !nodes[a].list {
+                                let fl = node_atom(src, nodes, a)
+                                if fl == "dnp" { meta.dnp = true }
+                                else if fl == "exclude_from_bom" { meta.exclude_from_bom = true }
+                                else if fl == "exclude_from_pos_files" { meta.exclude_from_pos = true }
+                            }
+                            a = nodes[a].after
+                        }
+                    } else if kh == "property" && k + 3 < nodes[k].after {
+                        let pn = node_atom(src, nodes, k + 2)
+                        let pv = node_atom(src, nodes, k + 3)
+                        if pn == "Reference" { meta.reference = move pv }
+                        else if pn == "Value" { meta.value = move pv }
+                    } else if kh == "fp_text" && k + 3 < nodes[k].after {
+                        let kind = node_atom(src, nodes, k + 2)
+                        let val = node_atom(src, nodes, k + 3)
+                        if kind == "reference" && meta.reference.is_empty() { meta.reference = move val }
+                        else if kind == "value" && meta.value.is_empty() { meta.value = move val }
+                    } else if kh == "model" {
+                        meta.models.push(parse_model_node(src, nodes, k))
+                        meta.model_spans.push((nodes[k].start, nodes[k].end))
+                    }
+                } else if node_atom(src, nodes, k) == "locked" {
+                    meta.locked = true
+                }
+                k = nodes[k].after
+            }
+            out.push(move meta)
+        }
+        j = nodes[j].after
+    }
+    out
+}
+
+/// Inspect and verify 3D model paths attached to footprints on a board (`VerifyBoard3DModels`).
+pub fn verify_board_3d_models(req: Verify3DRequest) -> Verify3DResponse needs { std.sys.Fs } {
+    let resp = Verify3DResponse {}
+    let nodes = kicad_sexpr.parse(req.pcb) catch { _ => return resp }
+    let embedded = parse_embedded_names(req.pcb, nodes)
+    let fps = scan_footprints(req.pcb, nodes)
+
+    let id_filter: Set<str> = Set.new()
+    for id in req.footprint_ids { let _ = id_filter.insert(id.lower()) }
+    let ref_filter: Set<str> = Set.new()
+    for r in req.references { let _ = ref_filter.insert(r.clone()) }
+    let has_filter = !id_filter.is_empty() || !ref_filter.is_empty()
+
+    for fp in fps {
+        if has_filter && !id_filter.contains(fp.uuid.lower()) && !ref_filter.contains(fp.reference) {
+            continue
+        }
+        resp.total_footprints += 1
+        if fp.dnp && !req.include_dnp {
+            if !req.only_problems {
+                resp.footprints.push(Footprint3DModelReport {
+                    footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                    value: fp.value.clone(), fpid: fp.fpid.clone(),
+                    dnp: fp.dnp, exclude_from_bom: fp.exclude_from_bom, exclude_from_pos: fp.exclude_from_pos,
+                    overall_status: "M3DS_FILTERED_DNP", models: [],
+                })
+            }
+            continue
+        }
+        let reports: Vec<Model3DEntryReport> = []
+        let has_valid = false
+        let has_embedded = false
+        let has_unresolved = false
+        let has_missing = false
+        let has_hidden = false
+        for mi in 0..fp.models.len() {
+            let rep = eval_model(mi, fp.models[mi], req.board_dir, req.env, embedded)
+            resp.total_models += 1
+            if rep.status == "M3DS_OK" { has_valid = true; resp.valid_models += 1 }
+            else if rep.status == "M3DS_EMBEDDED" { has_valid = true; has_embedded = true; resp.valid_models += 1; resp.embedded_models += 1 }
+            else if rep.status == "M3DS_UNRESOLVED_PATH" { has_unresolved = true; resp.missing_models += 1 }
+            else if rep.status == "M3DS_MISSING_FILE" { has_missing = true; resp.missing_models += 1 }
+            else if rep.status == "M3DS_HIDDEN" { has_hidden = true; resp.hidden_models += 1 }
+            reports.push(move rep)
+        }
+        let overall = if fp.models.is_empty() {
+            "M3DS_NO_MODEL"
+        } else if has_valid {
+            if has_embedded && !has_missing && !has_unresolved { "M3DS_EMBEDDED" } else { "M3DS_OK" }
+        } else if has_unresolved {
+            "M3DS_UNRESOLVED_PATH"
+        } else if has_missing {
+            "M3DS_MISSING_FILE"
+        } else if has_hidden {
+            "M3DS_HIDDEN"
+        } else {
+            "M3DS_NO_MODEL"
+        }
+        if overall == "M3DS_OK" || overall == "M3DS_EMBEDDED" {
+            resp.footprints_with_valid_model += 1
+        } else {
+            resp.footprints_missing_model += 1
+        }
+        let is_problem = overall != "M3DS_OK" && overall != "M3DS_EMBEDDED"
+        if !req.only_problems || is_problem {
+            resp.footprints.push(Footprint3DModelReport {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                value: fp.value.clone(), fpid: fp.fpid.clone(),
+                dnp: fp.dnp, exclude_from_bom: fp.exclude_from_bom, exclude_from_pos: fp.exclude_from_pos,
+                overall_status: move overall, models: move reports,
+            })
+        }
+    }
+    resp
+}
+
+/// Set, append, or clear 3D models on a single footprint (`SetFootprint3DModels`).
+pub fn set_footprint_3d_models(req: Set3DRequest) -> Set3DResponse needs { std.sys.Fs } {
+    if req.footprint_id.is_empty() && req.reference.is_empty() {
+        return Set3DResponse { ok: false, error: "footprint_id or reference is required" }
+    }
+    let nodes = kicad_sexpr.parse(req.pcb) catch { _ => return Set3DResponse { ok: false, error: "failed to parse board" } }
+    let embedded = parse_embedded_names(req.pcb, nodes)
+    let fps = scan_footprints(req.pcb, nodes)
+
+    let target_idx: Option<u64> = .None
+    for i in 0..fps.len() {
+        if !req.footprint_id.is_empty() && fps[i].uuid.lower() == req.footprint_id.lower() {
+            target_idx = .Some(i); break
+        }
+        if !req.reference.is_empty() && fps[i].reference == req.reference {
+            target_idx = .Some(i); break
+        }
+    }
+    let .Some(fi) = target_idx else {
+        return Set3DResponse { ok: false, error: "footprint not found" }
+    }
+    let fp = fps[fi]
+
+    let final_models: Vec<Model3D> = []
+    if req.mode == "clear" {
+        // empty
+    } else if req.mode == "append" {
+        for m in fp.models { final_models.push(m.clone()) }
+        for m in req.models { final_models.push(m.clone()) }
+    } else {
+        for m in req.models { final_models.push(m.clone()) }
+    }
+
+    if req.verify_paths {
+        for m in final_models {
+            if m.filename.starts_with("kicad-embed://") { continue }
+            let (resolved, unresolved) = expand_path(m.filename, req.board_dir, req.env)
+            if unresolved || !file_exists(resolved) {
+                return Set3DResponse { ok: false, error: "3D model file not found: ${m.filename}" }
+            }
+        }
+    }
+
+    // Rewrite only the target footprint slice: strip old (model ...) blocks and append new ones before closing ')'
+    let fp_slice = req.pcb[fp.start..fp.end]
+    let out = std.bytes.Bytes.new()
+    out.push_str(req.pcb[0..fp.start])
+    let cursor = fp.start
+    for span in fp.model_spans {
+        // trim preceding horizontal whitespace/newline before (model
+        let cut = span.0
+        while cut > cursor && (req.pcb.byte(cut - 1) == ' ' || req.pcb.byte(cut - 1) == '\t' || req.pcb.byte(cut - 1) == '\n' || req.pcb.byte(cut - 1) == '\r') {
+            cut -= 1
+        }
+        out.push_str(req.pcb[cursor..cut])
+        cursor = span.1
+    }
+    // Emit remainder of footprint up to final ')'
+    let close_pos = fp.end - 1
+    out.push_str(req.pcb[cursor..close_pos])
+    for m in final_models {
+        out.push_str(format_model_sexpr(m))
+    }
+    if !final_models.is_empty() { out.push_str("\n\t") }
+    out.push_byte(')')
+    out.push_str(req.pcb[fp.end..req.pcb.len()])
+
+    let reports: Vec<Model3DEntryReport> = []
+    for mi in 0..final_models.len() {
+        reports.push(eval_model(mi, final_models[mi], req.board_dir, req.env, embedded))
+    }
+    let _ = fp_slice
+    Set3DResponse {
+        ok: true,
+        footprint_id: fp.uuid.clone(),
+        reference: fp.reference.clone(),
+        models: move reports,
+        pcb: out.to_str() ?? req.pcb.clone(),
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Embed external 3D model files into `(embedded_files ...)` and rewrite filenames to `kicad-embed://` (`EmbedBoard3DModels`).
+pub fn embed_board_3d_models(req: Embed3DRequest) -> Embed3DResponse needs { std.sys.Fs } {
+    let resp = Embed3DResponse { pcb: req.pcb.clone() }
+    let nodes = kicad_sexpr.parse(req.pcb) catch { _ => return resp }
+    let embedded = parse_embedded_names(req.pcb, nodes)
+    let fps = scan_footprints(req.pcb, nodes)
+
+    let id_filter: Set<str> = Set.new()
+    for id in req.footprint_ids { let _ = id_filter.insert(id.lower()) }
+    let ref_filter: Set<str> = Set.new()
+    for r in req.references { let _ = ref_filter.insert(r.clone()) }
+    let has_filter = !id_filter.is_empty() || !ref_filter.is_empty()
+
+    let rewrites: Vec<(str, str)> = []
+    let new_embeds: Vec<(str, str)> = []
+    let seen_embed: Set<str> = Set.new()
+
+    for fp in fps {
+        if has_filter && !id_filter.contains(fp.uuid.lower()) && !ref_filter.contains(fp.reference) {
+            continue
+        }
+        for m in fp.models {
+            if m.filename.starts_with("kicad-embed://") {
+                resp.already_embedded_count += 1
+                continue
+            }
+            let (resolved, unresolved) = expand_path(m.filename, req.board_dir, req.env)
+            if unresolved || !file_exists(resolved) {
+                resp.missing_count += 1
+                resp.missing_paths.push(m.filename.clone())
+                continue
+            }
+            let bname = basename(resolved)
+            resp.embedded_count += 1
+            if !req.dry_run {
+                rewrites.push((m.filename.clone(), "kicad-embed://${bname}"))
+                if !embedded.contains(bname) && !seen_embed.contains(bname) {
+                    let _ = seen_embed.insert(bname.clone())
+                    new_embeds.push((bname.clone(), resolved.clone()))
+                }
+                let (has_step, step_path) = find_step_companion(resolved)
+                if has_step {
+                    let sname = basename(step_path)
+                    if !embedded.contains(sname) && !seen_embed.contains(sname) {
+                        let _ = seen_embed.insert(sname.clone())
+                        new_embeds.push((sname, step_path))
+                    }
+                }
+            }
+        }
+    }
+
+    if !req.dry_run && (!rewrites.is_empty() || !new_embeds.is_empty()) {
+        let updated = req.pcb.clone()
+        for pair in rewrites {
+            updated = updated.replace("(model ${quote(pair.0)}", "(model ${quote(pair.1)}")
+        }
+        if !new_embeds.is_empty() {
+            let block = std.bytes.Bytes.new()
+            block.push_str("\n\t(embedded_files")
+            for pair in new_embeds {
+                let raw = std.sys.Fs.read_text(pair.1) ?? ""
+                block.push_str("\n\t\t(file\n\t\t\t(name ${quote(pair.0)})\n\t\t\t(type model)\n\t\t\t(data ${quote(raw)})\n\t\t)")
+            }
+            block.push_str("\n\t)")
+            let trimmed = updated.trim_end()
+            if trimmed.ends_with(")") {
+                let bstr = block.to_str() ?? ""
+                updated = "${trimmed[0..trimmed.len() - 1]}${bstr}\n)\n"
+            }
+        }
+        resp.pcb = move updated
+    }
+    resp
+}
+
+priv fn parse_fp_lib_table(table_text: str, board_dir: str, env: Map<str, str>, mut out: Map<str, str>) {
+    let nodes = kicad_sexpr.parse(table_text) catch { _ => return }
+    for i in 0..nodes.len() {
+        if nodes[i].list && node_head(table_text, nodes, i) == "lib" {
+            let name = ""
+            let uri = ""
+            let k = i + 2
+            while k < nodes[i].after {
+                if nodes[k].list {
+                    let kh = node_head(table_text, nodes, k)
+                    if kh == "name" && k + 2 < nodes[k].after { name = node_atom(table_text, nodes, k + 2) }
+                    else if kh == "uri" && k + 2 < nodes[k].after { uri = node_atom(table_text, nodes, k + 2) }
+                }
+                k = nodes[k].after
+            }
+            if !name.is_empty() && !uri.is_empty() {
+                let (resolved, _) = expand_path(uri, board_dir, env)
+                out.insert(move name, move resolved)
+            }
+        }
+    }
+}
+
+priv fn resolve_footprint_file(fpid: str, libs: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let colon: Option<u64> = .None
+    for i in 0..fpid.len() {
+        if fpid.byte(i) == ':' { colon = .Some(i); break }
+    }
+    let .Some(ci) = colon else { return .None }
+    let lib = fpid[0..ci].clone()
+    let item = fpid[ci + 1..fpid.len()].clone()
+    let .Ok(dir) = try libs.get(lib) else { return .None }
+    let path = join_path(dir, "${item}.kicad_mod")
+    if file_exists(path) { return .Some(move path) }
+    .None
+}
+
+/// Update or exchange matched footprints from `.pretty` libraries while preserving
+/// placement, UUID, Reference/Value (unless reset_text_content), and pad nets/UUIDs.
+pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFootprintsResponse needs { std.sys.Fs } {
+    let resp = UpdateFootprintsResponse { pcb: req.pcb.clone() }
+    let nodes = kicad_sexpr.parse(req.pcb) catch { _ => return resp }
+    let fps = scan_footprints(req.pcb, nodes)
+
+    let libs: Map<str, str> = Map.new()
+    if !req.global_fp_lib_table.is_empty() {
+        parse_fp_lib_table(req.global_fp_lib_table, req.board_dir, req.env, mut libs)
+    }
+    if !req.project_fp_lib_table.is_empty() {
+        parse_fp_lib_table(req.project_fp_lib_table, req.board_dir, req.env, mut libs)
+    }
+
+    let id_filter: Set<str> = Set.new()
+    for id in req.footprint_ids { let _ = id_filter.insert(id.lower()) }
+    let ref_filter: Set<str> = Set.new()
+    for r in req.references { let _ = ref_filter.insert(r.clone()) }
+
+    let replacements: Vec<(u64, u64, str)> = []
+
+    for fp in fps {
+        let matched = req.all ||
+            id_filter.contains(fp.uuid.lower()) ||
+            ref_filter.contains(fp.reference) ||
+            (!req.match_fpid.is_empty() && fp.fpid == req.match_fpid)
+        if !matched { continue }
+        resp.matched_count += 1
+
+        let target_fpid = if !req.new_fpid.is_empty() { req.new_fpid.clone() } else { fp.fpid.clone() }
+        if fp.locked && !req.override_locks {
+            resp.skipped_locked_count += 1
+            resp.results.push(FootprintUpdateResult {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
+                status: "FUS_SKIPPED_LOCKED", message: "Footprint is locked",
+            })
+            continue
+        }
+
+        let .Some(mod_path) = resolve_footprint_file(target_fpid, libs) else {
+            resp.not_found_count += 1
+            resp.results.push(FootprintUpdateResult {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
+                status: "FUS_NOT_FOUND", message: "Footprint not found in library",
+            })
+            continue
+        }
+
+        let mod_text = std.sys.Fs.read_text(mod_path) ?? ""
+        let mod_nodes = kicad_sexpr.parse(mod_text) catch { _ => {
+            resp.error_count += 1
+            resp.results.push(FootprintUpdateResult {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
+                status: "FUS_ERROR", message: "Failed to parse library footprint",
+            })
+            continue
+        } }
+
+        // Extract preserved board-side metadata from the existing footprint:
+        // layer, at/transform, uuid, pad nets & pad uuids, and Reference/Value values
+        let old_layer = ""
+        let old_place = ""
+        let pad_nets: Map<str, str> = Map.new()
+        let pad_uuids: Map<str, str> = Map.new()
+        let k = fp.node_idx + 3
+        while k < nodes[fp.node_idx].after {
+            if nodes[k].list {
+                let kh = node_head(req.pcb, nodes, k)
+                if kh == "layer" { old_layer = req.pcb[nodes[k].start..nodes[k].end].clone() }
+                else if kh == "at" || kh == "transform" { old_place = req.pcb[nodes[k].start..nodes[k].end].clone() }
+                else if kh == "pad" && k + 2 < nodes[k].after {
+                    let pnum = node_atom(req.pcb, nodes, k + 2)
+                    let p = k + 3
+                    while p < nodes[k].after {
+                        if nodes[p].list {
+                            let ph = node_head(req.pcb, nodes, p)
+                            if ph == "net" { pad_nets.insert(pnum.clone(), req.pcb[nodes[p].start..nodes[p].end].clone()) }
+                            else if ph == "uuid" { pad_uuids.insert(pnum.clone(), req.pcb[nodes[p].start..nodes[p].end].clone()) }
+                        }
+                        p = nodes[p].after
+                    }
+                }
+            }
+            k = nodes[k].after
+        }
+
+        // Build updated footprint from library template, restoring board placement, UUID, Reference/Value, and pad nets/UUIDs
+        let rebuilt = std.bytes.Bytes.new()
+        rebuilt.push_str("(footprint ${quote(target_fpid)}")
+        if !old_layer.is_empty() { rebuilt.push_str("\n\t\t${old_layer}") }
+        if !fp.uuid.is_empty() { rebuilt.push_str("\n\t\t(uuid ${quote(fp.uuid)})") }
+        if !old_place.is_empty() { rebuilt.push_str("\n\t\t${old_place}") }
+        if fp.locked { rebuilt.push_str("\n\t\t(locked yes)") }
+
+        if !mod_nodes.is_empty() && mod_nodes[0].list {
+            let mk: u64 = 3
+            while mk < mod_nodes[0].after {
+                if mod_nodes[mk].list {
+                    let mh = node_head(mod_text, mod_nodes, mk)
+                    if mh == "version" || mh == "generator" || mh == "generator_version" || mh == "layer" || mh == "at" || mh == "transform" || mh == "uuid" {
+                        mk = mod_nodes[mk].after
+                        continue
+                    }
+                    if mh == "model" && !req.reset_3d_models {
+                        mk = mod_nodes[mk].after
+                        continue
+                    }
+                    if mh == "property" && mk + 3 < mod_nodes[mk].after && !req.reset_text_content {
+                        let pn = node_atom(mod_text, mod_nodes, mk + 2)
+                        if pn == "Reference" && !fp.reference.is_empty() {
+                            let raw_prop = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].clone()
+                            let old_v = mod_text[mod_nodes[mk + 3].start..mod_nodes[mk + 3].end].clone()
+                            rebuilt.push_str("\n\t\t")
+                            rebuilt.push_str(raw_prop.replace(old_v, quote(fp.reference)))
+                            mk = mod_nodes[mk].after
+                            continue
+                        } else if pn == "Value" && !fp.value.is_empty() {
+                            let raw_prop = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].clone()
+                            let old_v = mod_text[mod_nodes[mk + 3].start..mod_nodes[mk + 3].end].clone()
+                            rebuilt.push_str("\n\t\t")
+                            rebuilt.push_str(raw_prop.replace(old_v, quote(fp.value)))
+                            mk = mod_nodes[mk].after
+                            continue
+                        }
+                    }
+                    if mh == "pad" && mk + 2 < mod_nodes[mk].after {
+                        let pnum = node_atom(mod_text, mod_nodes, mk + 2)
+                        let pad_raw = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].trim_end()
+                        if pad_raw.ends_with(")") {
+                            rebuilt.push_str("\n\t\t")
+                            rebuilt.push_str(pad_raw[0..pad_raw.len() - 1])
+                            if (try pad_nets.get(pnum)) is .Ok(net_sexpr) {
+                                rebuilt.push_str(" ${net_sexpr}")
+                            }
+                            if (try pad_uuids.get(pnum)) is .Ok(uuid_sexpr) {
+                                if !pad_raw.contains("(uuid ") { rebuilt.push_str(" ${uuid_sexpr}") }
+                            }
+                            rebuilt.push_byte(')')
+                            mk = mod_nodes[mk].after
+                            continue
+                        }
+                    }
+                    rebuilt.push_str("\n\t\t")
+                    rebuilt.push_str(mod_text[mod_nodes[mk].start..mod_nodes[mk].end])
+                }
+                mk = mod_nodes[mk].after
+            }
+        }
+        if !req.reset_3d_models {
+            for m in fp.models { rebuilt.push_str(format_model_sexpr(m)) }
+        }
+        rebuilt.push_str("\n\t)")
+        let new_fp_text = rebuilt.to_str() ?? ""
+        let old_fp_text = req.pcb[fp.start..fp.end]
+        if new_fp_text == old_fp_text {
+            resp.unchanged_count += 1
+            resp.results.push(FootprintUpdateResult {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
+                status: "FUS_UNCHANGED",
+            })
+        } else {
+            resp.updated_count += 1
+            if !req.dry_run {
+                replacements.push((fp.start, fp.end, move new_fp_text))
+            }
+            resp.results.push(FootprintUpdateResult {
+                footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
+                old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
+                status: "FUS_UPDATED",
+            })
+        }
+    }
+
+    if !req.dry_run && !replacements.is_empty() {
+        let out = std.bytes.Bytes.new()
+        let cursor: u64 = 0
+        for rep in replacements {
+            out.push_str(req.pcb[cursor..rep.0])
+            out.push_str(rep.2)
+            cursor = rep.1
+        }
+        out.push_str(req.pcb[cursor..req.pcb.len()])
+        resp.pcb = out.to_str() ?? req.pcb.clone()
+    }
+    resp
+}
+
+/// Typed JSON dispatch entrypoint for Wing 2 (`kicad_ipc` / `kicad_ffi`).
+pub fn dispatch(op: str, payload: str) -> Option<str> needs { std.sys.Fs } {
+    if op == "VerifyBoard3DModels" {
+        let req = std.json.decode<Verify3DRequest>(payload) catch { _ => return .Some("{\"error\":\"invalid VerifyBoard3DModels request\"}") }
+        return .Some(std.json.encode(verify_board_3d_models(req)))
+    }
+    if op == "SetFootprint3DModels" {
+        let req = std.json.decode<Set3DRequest>(payload) catch { _ => return .Some("{\"error\":\"invalid SetFootprint3DModels request\"}") }
+        return .Some(std.json.encode(set_footprint_3d_models(req)))
+    }
+    if op == "EmbedBoard3DModels" {
+        let req = std.json.decode<Embed3DRequest>(payload) catch { _ => return .Some("{\"error\":\"invalid EmbedBoard3DModels request\"}") }
+        return .Some(std.json.encode(embed_board_3d_models(req)))
+    }
+    if op == "UpdateFootprintsFromLibrary" {
+        let req = std.json.decode<UpdateFootprintsRequest>(payload) catch { _ => return .Some("{\"error\":\"invalid UpdateFootprintsFromLibrary request\"}") }
+        return .Some(std.json.encode(update_footprints_from_library(req)))
+    }
+    .None
+}

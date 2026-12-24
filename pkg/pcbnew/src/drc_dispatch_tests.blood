@@ -1,0 +1,63 @@
+namespace pcbnew.drc
+
+test "request scopes include all four bounds and distinguish an empty box from a full check" {
+    let full = drc_scope(std.json.Value.parse("{}")?)
+    let box = drc_scope(std.json.Value.parse(r#"{"dirty_bbox_nm":{"min_x":-1,"min_y":2,"max_x":3,"max_y":4}}"#)?)
+    assert same_scope(full, .None)
+    assert !same_scope(box, full)
+    assert !same_scope(full, box)
+    assert same_scope(box, .Some(pcbnew.geom.Box2 { x0: -1, y0: 2, x1: 3, y1: 4 }))
+    assert !same_scope(box, .Some(pcbnew.geom.Box2 { x0: -1, y0: 2, x1: 3, y1: 5 }))
+}
+
+priv fn cache_request(end: str, project: str, rule: str, extra: str) -> str {
+    let board = "(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal)) (segment (start 0 0) (end $end 0) (width 0.2) (layer F.Cu) (net A) (uuid t1)))"
+    "{\"text\":${std.json.encode(board)},\"project\":${std.json.encode(project)},\"rules\":${std.json.encode(rule)}$extra}"
+}
+
+test "a stream snapshot reuses geometry and reports across subscribers and refreshes inputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cache = DrcCache.new()
+        let op = "StreamIncrementalDrc"
+        let input = cache_request("3", "{}", "", "")
+        let initial = dispatch_cached(mut cache, op, input)? ?? ""
+        assert initial.contains("\"ok\":true")
+        assert initial == (dispatch(op,input)? ?? "")
+        let other = cache_request("3", "{}", "", ",\"known\":{\"obsolete\":\"rev\"}")
+        let next = dispatch_cached(mut cache, op, other)? ?? ""
+        assert next.contains("\"removed\":[\"obsolete\"]")
+        assert next == (dispatch(op, other)? ?? "")
+        assert cache.preparations == 1 && cache.state_hits == 1 && cache.report_hits == 1
+        let box = cache_request("3", "{}", "", ",\"dirty_bbox_nm\":{\"min_x\":1,\"max_x\":3,\"min_y\":0,\"max_y\":2}")
+        assert dispatch_cached(mut cache, op, box)? == dispatch(op, box)?
+        assert cache.preparations == 1 && cache.state_hits == 2 && cache.report_hits == 1
+        let broken = cache_request("3", "{", "", "")
+        assert (dispatch_cached(mut cache, op, broken)? ?? "").contains("malformed project")
+        assert dispatch_cached(mut cache, "PcbRunDrc", box)? == dispatch("PcbRunDrc", box)?
+        assert cache.report_hits == 2
+        for request in [cache_request("4","{}","",""), cache_request("4","{ }","",""),
+            cache_request("4","{ }","(version 1) (rule width (constraint track_width (min 1mm)))","")] {
+            assert dispatch_cached(mut cache, op, request)? == dispatch(op, request)?
+        }
+        assert cache.preparations == 4 && cache.entries.len() == 1
+        let document = std.json.Value.parse(input)?
+        let text = field(document, "text") ?? ""
+        let options = std.json.Value.parse(r#"{"project":"{}","rules":""}"#)?
+        assert dispatch_live(mut cache, op, options, text) == .Some(initial.clone())
+        assert dispatch_live(mut cache, op, options, text) == .Some(initial.clone())
+        assert cache.preparations == 5 && cache.report_hits == 3
+    }
+}
+
+test "stream suppresses only matching revisions and removes only absent keys" {
+    let known = std.json.Value.parse(r#"{"known":{"same":"v1","edit":"v1","gone":"v1"}}"#)?
+    let all = [
+        Sent { key: "edit", rev: "v2", text: "{\"key\":\"edit\"}", bad: true, excluded: false }
+        Sent { key: "same", rev: "v1", text: "{\"key\":\"same\"}", bad: false, excluded: true }
+    ]
+    let result = encode_drc("StreamIncrementalDrc", known, all, []) ?? ""
+    assert result.contains("\"changed\":[{\"key\":\"edit\"}]")
+    assert result.contains("\"removed\":[\"gone\"]")
+    assert result.contains("\"errors\":1,\"warnings\":0")
+    assert result.contains("\"total\":2")
+}

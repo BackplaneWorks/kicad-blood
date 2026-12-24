@@ -1,7 +1,10 @@
 //! Project manager: the files of a KiCad project as a tree (schematic hierarchy, board, libraries, outputs),
 //! and new projects. Reading happens off the UI thread; opening a file is the embedding pane's business.
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
-use crate::theme::Theme;
+use crate::{
+    theme::Theme,
+    ui::{Icon, icon, tooltip},
+};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString, Window, div, prelude::*,
     px, uniform_list,
@@ -21,6 +24,21 @@ pub enum FileKind {
     Library,
     Rules,
     Section,
+}
+
+impl FileKind {
+    /// Vector icon representing this project tree entry kind.
+    pub fn icon(self) -> Option<Icon> {
+        match self {
+            Self::Schematic => Some(Icon::Schematic),
+            Self::Board => Some(Icon::Pcb),
+            Self::SymbolLibrary => Some(Icon::SymbolEditor),
+            Self::Footprint => Some(Icon::FootprintEditor),
+            Self::Library => Some(Icon::Folder),
+            Self::Rules => Some(Icon::Rules),
+            Self::Section => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -457,12 +475,31 @@ impl ProjectManager {
 
 impl Render for ProjectManager {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let button = |id: &'static str, label: &'static str| {
-            div().id(id).px_2().py_1().cursor_pointer().text_color(t.accent()).hover(|s| s.bg(t.hover())).child(label)
+        let t = self.theme;
+        let button = |id: &'static str, glyph: Icon, label: &'static str, tip: &'static str, key: Option<&'static str>| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(t.raise())
+                .border_1()
+                .border_color(t.line())
+                .text_size(px(11.))
+                .text_color(t.text())
+                .hover(move |s| s.bg(t.hover()))
+                .tooltip(tooltip(tip, key, t))
+                .child(icon(glyph).size(px(13.)).text_color(t.accent()))
+                .child(label)
         };
         let title = self.project.as_ref().map_or("No project is open".into(), |p| p.name());
         let place = self.project.as_ref().and_then(|p| p.file.parent()).map(|d| d.display().to_string());
+        let has_project = self.project.is_some();
         let list = uniform_list(
             "files",
             self.rows.len(),
@@ -473,20 +510,42 @@ impl Render for ProjectManager {
                         let r = &this.rows[i];
                         let row = div().id(i).w_full().h(px(24.)).px_3().flex().items_center().gap_2().whitespace_nowrap();
                         if r.kind == FileKind::Section {
-                            return row.text_color(t.faint()).child(SharedString::from(r.label.clone()));
+                            return row
+                                .text_size(px(10.))
+                                .text_color(t.faint())
+                                .child(SharedString::from(r.label.to_uppercase()));
                         }
-                        let mark = match (r.kind, this.open_libs.contains(&r.path)) {
-                            (FileKind::Library, true) => "-",
-                            (FileKind::Library, false) => "+",
-                            _ => "",
+                        let chevron = match (r.kind, this.open_libs.contains(&r.path)) {
+                            (FileKind::Library, true) => Some(Icon::ChevronDown),
+                            (FileKind::Library, false) => Some(Icon::ChevronRight),
+                            _ => None,
+                        };
+                        let kind_color = if r.missing {
+                            t.warn()
+                        } else if i == this.selected {
+                            t.accent()
+                        } else {
+                            t.dim()
                         };
                         let note = if r.missing { format!("{} is missing", r.note) } else { r.note.clone() };
                         row.pl(px(12. + 16. * r.depth as f32))
                             .cursor_pointer()
                             .when(i == this.selected, |d| d.bg(t.active()))
                             .hover(|s| s.bg(t.hover()))
-                            .child(div().w(px(8.)).text_color(t.dim()).child(mark))
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when_some(chevron, |d, ic| d.child(icon(ic).size(px(11.)).text_color(t.dim()))),
+                            )
+                            .when_some(r.kind.icon(), |d, ic| {
+                                d.child(icon(ic).size(px(14.)).text_color(kind_color))
+                            })
                             .child(SharedString::from(r.label.clone()))
+                            .when(r.missing, |d| d.child(icon(Icon::Warning).size(px(12.)).text_color(t.warn())))
                             .child(div().text_color(if r.missing { t.warn() } else { t.faint() }).child(note))
                             .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
                                 this.focus.focus(window);
@@ -521,12 +580,35 @@ impl Render for ProjectManager {
                     .bg(t.panel())
                     .border_b_1()
                     .border_color(t.line())
+                    .child(icon(Icon::Project).size(px(15.)).text_color(t.accent()))
                     .child(title)
-                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(t.faint()).children(place))
-                    .child(button("new-project", "New project").on_click(cx.listener(|this, _, window, cx| {
-                        this.focus.focus(window);
-                        this.start_naming(cx);
-                    }))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(t.faint())
+                            .children(place),
+                    )
+                    .when(has_project, |d| {
+                        d.child(
+                            button("refresh-project", Icon::Refresh, "Refresh", "Refresh Project Tree", Some("F5"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window);
+                                    if let Some(p) = &this.project {
+                                        this.load(p.file.clone(), cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        button("new-project", Icon::New, "New project", "Create New KiCad Project", Some("Ctrl+N"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.start_naming(cx);
+                            })),
+                    ),
             )
             .when_some(self.naming.clone(), |d, text| {
                 d.child(
@@ -534,15 +616,32 @@ impl Render for ProjectManager {
                         .px_3()
                         .py_1()
                         .flex()
+                        .items_center()
                         .gap_2()
                         .bg(t.raise())
+                        .border_b_1()
+                        .border_color(t.line())
+                        .child(icon(Icon::Folder).size(px(13.)).text_color(t.accent()))
                         .child(div().text_color(t.dim()).child("New project folder"))
                         .child(format!("{text}|")),
                 )
             })
             .child(list)
             .when_some(self.message.clone(), |d, m| {
-                d.child(div().px_3().py_1().bg(t.raise()).border_t_1().border_color(t.line()).text_color(t.warn()).child(m))
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(t.raise())
+                        .border_t_1()
+                        .border_color(t.line())
+                        .text_color(t.warn())
+                        .child(icon(Icon::Warning).size(px(13.)).text_color(t.warn()))
+                        .child(m),
+                )
             })
     }
 }

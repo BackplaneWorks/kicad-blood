@@ -1,0 +1,261 @@
+namespace pcbnew.tuning_profiles
+
+// Pure-Blood tuning profiles engine matching KiCad 10.99.0-bp.17.4
+// (`api/proto/backplane/tuning_profiles.proto`, `common/api/api_tuning_profiles.h`):
+// - Exact validation & staging for `SetTuningProfiles` (`MMM_MERGE` / `MMM_REPLACE`)
+// - Canonical copper layer checks & via-override endpoint normalization
+// - Time-domain propagation delay calculation in attoseconds (tracks, vias, overrides, net-chain bridges)
+
+@derive(std.Json)
+pub struct TuningTrack {
+    pub signal_layer: str
+    pub top_reference_layer: str = ""
+    pub bottom_reference_layer: str = ""
+    pub width_nm: i64 = 0
+    pub diff_pair_gap_nm: i64 = 0
+    pub delay_as_per_mm: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TuningViaOverride {
+    pub signal_layer_from: str
+    pub signal_layer_to: str
+    pub via_layer_from: str
+    pub via_layer_to: str
+    pub delay_as: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TuningProfile {
+    pub name: str
+    pub differential: bool = false
+    pub target_impedance_ohm: f64 = 0.0
+    pub frequency_hz: f64 = 0.0
+    pub enable_time_domain_tuning: bool = false
+    pub model_solder_mask: bool = false
+    pub tracks: Vec<TuningTrack> = []
+    pub via_delay_as_per_mm: i64 = 0
+    pub via_overrides: Vec<TuningViaOverride> = []
+    pub net_chain_bridge_delay_as_per_mm: i64 = 0
+}
+
+@derive(std.Json)
+pub struct StageResult {
+    pub profiles: Vec<TuningProfile>
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct DelayTrackSeg {
+    pub signal_layer: str
+    pub length_mm: f64
+}
+
+@derive(std.Json)
+pub struct DelayViaHop {
+    pub signal_layer_from: str
+    pub signal_layer_to: str
+    pub via_layer_from: str
+    pub via_layer_to: str
+    pub span_mm: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct DelayResult {
+    pub total_delay_as: i64
+    pub track_delay_as: i64
+    pub via_delay_as: i64
+    pub bridge_delay_as: i64
+    pub missing_layers: Vec<str> = []
+}
+
+/// Canonical copper stack order: F.Cu (0) < In1.Cu (1) < ... < In30.Cu (30) < B.Cu (31).
+/// Returns -1 if `name` is not a canonical KiCad copper layer name.
+pub fn copper_order(name: str) -> i64 {
+    if name == "F.Cu" { return 0 }
+    if name == "B.Cu" { return 31 }
+    let id = pcbnew.board.layer_id(name)
+    if id >= 64 || id % 2 != 0 { return -1 }
+    if pcbnew.board.layer_name(id) != name { return -1 }
+    // Inner layers have even IDs 4, 6, ..., 62 -> stack order 1..30
+    if id >= 4 && id <= 62 { return (id / 2 - 1).to_i64() }
+    -1
+}
+
+priv fn is_finite(x: f64) -> bool {
+    !(x != x) && x < 1.0e308 && x > -1.0e308
+}
+
+/// Validate and stage `SetTuningProfiles` atomically (matching `API_TUNING::stage`).
+/// `merge_mode` must be `"MMM_MERGE"` or `"MMM_REPLACE"`.
+pub fn stage(merge_mode: str, incoming: Vec<TuningProfile>, existing: Vec<TuningProfile>) -> StageResult {
+    if merge_mode != "MMM_MERGE" && merge_mode != "MMM_REPLACE" {
+        return StageResult { profiles: existing.clone(), error: "merge_mode must be MMM_MERGE or MMM_REPLACE" }
+    }
+    let next: Vec<TuningProfile> = if merge_mode == "MMM_MERGE" { existing.clone() } else { [] }
+    let names: Set<str> = Set.new()
+
+    for raw in incoming {
+        let prefix = "Tuning profile '${raw.name}': "
+        if raw.name.is_empty() || !names.insert(raw.name.clone()) {
+            return StageResult { profiles: existing.clone(), error: "${prefix}expected a unique, nonempty name" }
+        }
+        if !is_finite(raw.target_impedance_ohm) || raw.target_impedance_ohm < 0.0 ||
+           !is_finite(raw.frequency_hz) || raw.frequency_hz < 0.0 ||
+           raw.via_delay_as_per_mm < 0 || raw.net_chain_bridge_delay_as_per_mm < 0 {
+            return StageResult {
+                profiles: existing.clone(),
+                error: "${prefix}impedance, frequency and propagation delays must be finite and nonnegative"
+            }
+        }
+        let prof = raw.clone()
+        let sig_layers: Set<str> = Set.new()
+        for tr in raw.tracks {
+            let s_ord = copper_order(tr.signal_layer)
+            let t_ord = if tr.top_reference_layer.is_empty() { 0 } else { copper_order(tr.top_reference_layer) }
+            let b_ord = if tr.bottom_reference_layer.is_empty() { 0 } else { copper_order(tr.bottom_reference_layer) }
+            if s_ord < 0 || t_ord < 0 || b_ord < 0 {
+                return StageResult {
+                    profiles: existing.clone(),
+                    error: "${prefix}expected canonical copper layer names such as F.Cu, In1.Cu or B.Cu"
+                }
+            }
+            if !sig_layers.insert(tr.signal_layer.clone()) {
+                return StageResult {
+                    profiles: existing.clone(),
+                    error: "${prefix}duplicate signal layer ${tr.signal_layer}"
+                }
+            }
+            if tr.width_nm < 0 || tr.diff_pair_gap_nm < 0 || tr.delay_as_per_mm < 0 {
+                return StageResult {
+                    profiles: existing.clone(),
+                    error: "${prefix}negative width, gap or delay on ${tr.signal_layer}"
+                }
+            }
+        }
+        let norm_overrides: Vec<TuningViaOverride> = []
+        let ov_keys: Set<str> = Set.new()
+        for v in raw.via_overrides {
+            let o_from = copper_order(v.signal_layer_from)
+            let o_to = copper_order(v.signal_layer_to)
+            let o_start = copper_order(v.via_layer_from)
+            let o_end = copper_order(v.via_layer_to)
+            if o_from < 0 || o_to < 0 || o_start < 0 || o_end < 0 ||
+               o_from == o_to || o_start == o_end || v.delay_as < 0 {
+                return StageResult {
+                    profiles: existing.clone(),
+                    error: "${prefix}via override requires distinct copper endpoints and nonnegative delay"
+                }
+            }
+            let sf = if o_from > o_to { v.signal_layer_to.clone() } else { v.signal_layer_from.clone() }
+            let st = if o_from > o_to { v.signal_layer_from.clone() } else { v.signal_layer_to.clone() }
+            let vf = if o_start > o_end { v.via_layer_to.clone() } else { v.via_layer_from.clone() }
+            let vt = if o_start > o_end { v.via_layer_from.clone() } else { v.via_layer_to.clone() }
+            let key = "${sf}|${st}|${vf}|${vt}"
+            if !ov_keys.insert(move key) {
+                return StageResult {
+                    profiles: existing.clone(),
+                    error: "${prefix}duplicate via override"
+                }
+            }
+            norm_overrides.push(TuningViaOverride {
+                signal_layer_from: move sf,
+                signal_layer_to: move st,
+                via_layer_from: move vf,
+                via_layer_to: move vt,
+                delay_as: v.delay_as
+            })
+        }
+        prof.via_overrides = move norm_overrides
+        let found_i: Option<u64> = .None
+        for i in 0..next.len() {
+            if next[i].name == prof.name { found_i = .Some(i); break }
+        }
+        if found_i is .Some(i) { next[i] = move prof } else { next.push(move prof) }
+    }
+    StageResult { profiles: move next }
+}
+
+/// Compute total time-domain propagation delay in attoseconds for a routed path using `profile`.
+pub fn compute_delay(profile: TuningProfile, tracks: Vec<DelayTrackSeg>, vias: Vec<DelayViaHop>, bridge_mm: f64) -> DelayResult {
+    let by_layer: Map<str, i64> = Map.new()
+    for t in profile.tracks {
+        by_layer.insert(t.signal_layer.clone(), t.delay_as_per_mm)
+    }
+    let ov_map: Map<str, i64> = Map.new()
+    for v in profile.via_overrides {
+        let o_from = copper_order(v.signal_layer_from)
+        let o_to = copper_order(v.signal_layer_to)
+        let o_start = copper_order(v.via_layer_from)
+        let o_end = copper_order(v.via_layer_to)
+        let sf = if o_from > o_to { v.signal_layer_to } else { v.signal_layer_from }
+        let st = if o_from > o_to { v.signal_layer_from } else { v.signal_layer_to }
+        let vf = if o_start > o_end { v.via_layer_to } else { v.via_layer_from }
+        let vt = if o_start > o_end { v.via_layer_from } else { v.via_layer_to }
+        ov_map.insert("${sf}|${st}|${vf}|${vt}", v.delay_as)
+    }
+    let track_as: i64 = 0
+    let missing: Vec<str> = []
+    let seen_miss: Set<str> = Set.new()
+    for seg in tracks {
+        if by_layer.lookup(seg.signal_layer) is .Some(rate) {
+            track_as += std.f64.round(seg.length_mm * rate.to_f64()).to_i64()
+        } else if seen_miss.insert(seg.signal_layer.clone()) {
+            missing.push(seg.signal_layer.clone())
+        }
+    }
+    let via_as: i64 = 0
+    for hop in vias {
+        let o_from = copper_order(hop.signal_layer_from)
+        let o_to = copper_order(hop.signal_layer_to)
+        let o_start = copper_order(hop.via_layer_from)
+        let o_end = copper_order(hop.via_layer_to)
+        let sf = if o_from > o_to { hop.signal_layer_to } else { hop.signal_layer_from }
+        let st = if o_from > o_to { hop.signal_layer_from } else { hop.signal_layer_to }
+        let vf = if o_start > o_end { hop.via_layer_to } else { hop.via_layer_from }
+        let vt = if o_start > o_end { hop.via_layer_from } else { hop.via_layer_to }
+        if ov_map.lookup("${sf}|${st}|${vf}|${vt}") is .Some(d) {
+            via_as += d
+        } else {
+            via_as += std.f64.round(hop.span_mm * profile.via_delay_as_per_mm.to_f64()).to_i64()
+        }
+    }
+    let bridge_as = if bridge_mm > 0.0 {
+        std.f64.round(bridge_mm * profile.net_chain_bridge_delay_as_per_mm.to_f64()).to_i64()
+    } else { 0 }
+    DelayResult {
+        total_delay_as: track_as + via_as + bridge_as,
+        track_delay_as: track_as,
+        via_delay_as: via_as,
+        bridge_delay_as: bridge_as,
+        missing_layers: move missing
+    }
+}
+
+@derive(std.Json)
+priv struct StageReq {
+    merge_mode: str = "MMM_MERGE"
+    incoming: Vec<TuningProfile> = []
+    existing: Vec<TuningProfile> = []
+}
+
+@derive(std.Json)
+priv struct DelayReq {
+    profile: TuningProfile
+    tracks: Vec<DelayTrackSeg> = []
+    vias: Vec<DelayViaHop> = []
+    bridge_mm: f64 = 0.0
+}
+
+/// JSON dispatch entrypoint for Wing 2 (`kicad_ipc` / `kicad_ffi`).
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "tuning_profiles.stage" {
+        let req = std.json.decode<StageReq>(input)?
+        return .Some(std.json.encode(stage(req.merge_mode, req.incoming, req.existing)))
+    }
+    if op == "tuning_profiles.compute_delay" {
+        let req = std.json.decode<DelayReq>(input)?
+        return .Some(std.json.encode(compute_delay(req.profile, req.tracks, req.vias, req.bridge_mm)))
+    }
+    .None
+}
