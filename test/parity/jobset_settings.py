@@ -18,7 +18,8 @@ PLOT = [{"mirror": True}, {"black_and_white": True}, {"negative": True}, {"plot_
         {"hide_dnp_footprints_on_fab_layers": True}, {"sketch_dnp_footprints_on_fab_layers": False}, {"crossout_dnp_footprints_on_fab_layers": False},
         {"sketch_pads_on_fab_layers": True}, {"sketch_pads_on_fab_layers": True, "plot_pad_numbers": True}, {"plot_drawing_sheet": True},
         {"plot_drawing_sheet": False}, {"subtract_solder_mask_from_silk": True}, {"use_drill_origin": True}, {"drill_shape": "none"},
-        {"drill_shape": "small"}, {"check_zones": True}, {"all_copper_layers": True}, {"layers_to_include_on_all_layers": ["Edge.Cuts"]}]
+        {"drill_shape": "small"}, {"check_zones": True}, {"all_copper_layers": True}, {"layers_to_include_on_all_layers": ["Edge.Cuts"]},
+        {"variant": "Variant A"}, {"variant": "None such"}, {"variant": "Variant A", "output_filename": "${VARIANT}.out"}, {"drawing_sheet": "/none.kicad_wks"}]
 VARIANTS = [{"variant_names": ["Variant A"]}, {"variant_names": ["Variant A", "None such"]}, {"variant_names": ["None such", "Variant A"]}, {"variant_names": [""]}, {"variant_names": ["all"]}]
 L = {"layers": ["F.Cu", "B.Cu", "F.SilkS", "F.Mask", "F.Fab", "Edge.Cuts"]}
 NAMED = [{}, {"output_filename": "named.out"}, {"output_filename": "sub/named.out"}, {"output_filename": "${PROJECTNAME}-x.out"}]
