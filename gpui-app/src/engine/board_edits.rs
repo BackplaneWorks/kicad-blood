@@ -223,7 +223,9 @@ pub(super) fn depth(name: &str) -> usize {
     }
 }
 pub(super) fn flip_layers(n: &mut Sexpr, copper: usize) {
-    let via = matches!(n.key(), "via" | "backdrill" | "tertiary_drill");
+    // A backdrill keeps its order: its first layer tells the side it is drilled from.
+    let via = n.key() == "via";
+    let stacked = matches!(n.key(), "via" | "pad") && n.get("padstack").is_some();
     let Sexpr::List(items) = n else { return };
     for c in items.iter_mut() {
         match c.key() {
@@ -260,11 +262,21 @@ pub(super) fn flip_layers(n: &mut Sexpr, copper: usize) {
                     };
                     *side = to;
                 }
+                c.items_mut()[1..].sort_by_key(|s| s.key() == "back" || s.text() == "back");
             }
             "front_post_machining" => c.items_mut()[0] = atom("back_post_machining"),
             "back_post_machining" => c.items_mut()[0] = atom("front_post_machining"),
             _ => flip_layers(c, copper),
         }
+    }
+    let ends = ["front_post_machining", "back_post_machining"].map(|k| items.iter().position(|c| c.key() == k));
+    if let [Some(front), Some(back)] = ends {
+        if front > back {
+            items.swap(front, back);
+        }
+    }
+    if stacked {
+        padstack::turn_over(n);
     }
 }
 /// Text is read from the side it is on, so moving it over mirrors it.
@@ -1085,7 +1097,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
         match key {
@@ -1152,6 +1164,13 @@ impl Doc {
                 let (size, drill) = if key == "Size" { (v, of("drill")) } else { (of("size"), v) };
                 if drill >= size {
                     return Err("The drill must be smaller than the via".into());
+                }
+                let (copper, holes) = padstack::limits(n);
+                if drill >= copper {
+                    return Err("The drill must be smaller than the via on every layer".into());
+                }
+                if key == "Drill" && drill > holes {
+                    return Err("The drill must not be larger than its backdrill or hole finish".into());
                 }
                 n.set(list(if key == "Size" { "size" } else { "drill" }, [num(v)]));
             }
@@ -1256,7 +1275,7 @@ impl Doc {
             "via" => {
                 add("Size", of(n, "size").unwrap_or_default());
                 add("Drill", of(n, "drill").unwrap_or_default());
-                for (key, value) in teardrops::properties(n) {
+                for (key, value) in padstack::properties(n).into_iter().chain(teardrops::properties(n)) {
                     add(&key, value);
                 }
             }

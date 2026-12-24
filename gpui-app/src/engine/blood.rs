@@ -55,6 +55,8 @@ mod stackup_table;
 pub mod statistics;
 #[path = "pads.rs"]
 pub mod pads;
+#[path = "padstack.rs"]
+pub mod padstack;
 #[path = "teardrops.rs"]
 pub mod teardrops;
 #[path = "pictures.rs"]

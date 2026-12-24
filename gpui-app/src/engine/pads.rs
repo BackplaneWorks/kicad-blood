@@ -1,6 +1,9 @@
 //! One pad of a footprint on the board as `KiCad`'s Pad Properties has it, and putting its settings
 //! on the pads like it. Only what changed is written, in the place where `KiCad` writes it.
 use super::board_edits::{self, Batch};
+use super::padstack::{all as stack_of, all_mut as stack, put_offset, set_mode};
+pub use super::padstack::{FINISHES, Finish, INNER, MODES, Machining};
+pub(crate) use super::padstack::choices as via_choices;
 use super::teardrops::Style;
 use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
@@ -95,6 +98,101 @@ pub struct Look {
     /// Zones keep away from the hull of a custom shape, not from its outline.
     pub hull: bool,
     pub drops: Style,
+    /// One of `MODES`, and then the copper of the other layers. Its own is that of the front.
+    pub stack: usize,
+    pub layers: Vec<(String, Face)>,
+    pub machining: Machining,
+}
+
+/// The copper on one layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Face {
+    pub shape: usize,
+    pub size: XY,
+    pub offset: XY,
+    pub delta: XY,
+    pub radius: f64,
+    pub chamfer: f64,
+    pub corners: [bool; 4],
+}
+impl Face {
+    /// `n` is a pad or a layer of its stack.
+    fn read(n: &Sexpr) -> Self {
+        let of = |key: &str| n.get(key).and_then(|v| v.num(0));
+        let pad = n.key() == "pad";
+        let word = if pad { n.arg(2) } else { n.get("shape").map_or(String::new(), |s| s.arg(0)) };
+        let corners = n.get("chamfer").map(|c| CORNERS.map(|k| c.items()[1..].iter().any(|i| i.text() == k))).unwrap_or_default();
+        let radius = of("roundrect_rratio").unwrap_or(0.25);
+        Self {
+            shape: match SHAPE_WORDS.iter().position(|s| *s == word).unwrap_or(CUSTOM) {
+                ROUNDED if n.get("chamfer").is_some() => if radius > 0. { MIXED } else { CHAMFERED },
+                s => s,
+            },
+            size: n.xy("size").unwrap_or_default(),
+            offset: if pad { n.get("drill").and_then(|d| d.xy("offset")) } else { n.xy("offset") }.unwrap_or_default(),
+            delta: n.xy("rect_delta").unwrap_or_default(),
+            radius,
+            chamfer: of("chamfer_ratio").unwrap_or(0.2),
+            corners,
+        }
+    }
+    /// Without what its shape does not have.
+    fn tidied(&self) -> Self {
+        let mut new = self.clone();
+        if new.shape == CIRCLE {
+            new.size[1] = new.size[0];
+        }
+        if new.shape == CHAMFERED {
+            new.radius = 0.;
+        }
+        if new.shape != TRAPEZOID {
+            new.delta = [0.; 2];
+        }
+        new
+    }
+    /// Changes `n`, which was `was`, into this.
+    fn write(&self, was: &Self, n: &mut Sexpr) {
+        let now = self;
+        let pad = n.key() == "pad";
+        let order: &[&str] = if pad { &ORDER } else { &IN_LAYER };
+        if now.shape != was.shape {
+            let word = atom(SHAPE_WORDS[now.shape]);
+            if pad { n.items_mut()[3] = word } else { put(n, order, "shape", Some(list("shape", [word]))) }
+            if now.shape != CUSTOM {
+                put(n, order, "options", None);
+                put(n, order, "primitives", None);
+            }
+        }
+        if now.size != was.size {
+            put(n, order, "size", Some(list("size", now.size.map(num))));
+        }
+        let some = |key: &str, v: XY| (v != [0.; 2]).then(|| list(key, v.map(num)));
+        if now.delta != was.delta {
+            put(n, order, "rect_delta", some("rect_delta", now.delta));
+        }
+        if now.offset != was.offset {
+            let new = some("offset", now.offset);
+            if pad { put_offset(n, new) } else { put(n, order, "offset", new) }
+        }
+        if (now.shape, now.radius, now.chamfer, now.corners) != (was.shape, was.radius, was.chamfer, was.corners) {
+            let cut = matches!(now.shape, CHAMFERED | MIXED);
+            put(n, order, "roundrect_rratio", (cut || now.shape == ROUNDED).then(|| list("roundrect_rratio", [num(now.radius)])));
+            put(n, order, "chamfer_ratio", cut.then(|| list("chamfer_ratio", [num(now.chamfer)])));
+            put(n, order, "chamfer", cut.then(|| list("chamfer", CORNERS.iter().zip(now.corners).filter(|c| c.1).map(|c| atom(c.0)))));
+        }
+    }
+    fn check(&self) -> R<()> {
+        let [w, h] = self.size;
+        for x in [w, h, self.offset[0], self.offset[1]] {
+            units(x)?;
+        }
+        let wrong = |is: bool, what: &str| if is { Err(what.to_owned()) } else { Ok(()) };
+        wrong(self.shape != CUSTOM && (w <= 0. || h <= 0.), "The pad must have a size")?;
+        wrong(matches!(self.shape, ROUNDED | MIXED) && !(0. ..=0.5).contains(&self.radius), "The corner radius is from 0 to 50 % of the shorter side")?;
+        wrong(matches!(self.shape, CHAMFERED | MIXED) && !(0. ..=0.5).contains(&self.chamfer), "The chamfer is from 0 to 50 % of the shorter side")?;
+        wrong(self.delta[0].abs() > h || self.delta[1].abs() > w, "The trapezoid is too slanted for its size")?;
+        wrong(self.delta[0] != 0. && self.delta[1] != 0., "A trapezoid slants one way only")
+    }
 }
 
 /// Which pads get the settings too: those of all footprints of the kind or of this one, that were
@@ -122,7 +220,7 @@ pub fn coppers(kind: usize, copper: &[String]) -> Vec<String> {
 }
 
 /// In a file, in this order.
-const ORDER: [&str; 36] = [
+pub(super) const ORDER: [&str; 36] = [
     "at", "size", "rect_delta", "drill", "backdrill", "tertiary_drill", "front_post_machining", "back_post_machining", "property",
     "sim_electrical_type", "layers", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio",
     "chamfer", "net", "pinfunction", "pintype", "die_length", "die_delay", "solder_mask_margin", "solder_paste_margin",
@@ -130,7 +228,7 @@ const ORDER: [&str; 36] = [
     "primitives", "teardrops", "tenting", "uuid", "padstack",
 ];
 /// And of one layer of a stack.
-const IN_LAYER: [&str; 14] = [
+pub(super) const IN_LAYER: [&str; 14] = [
     "shape", "size", "rect_delta", "offset", "roundrect_rratio", "chamfer_ratio", "chamfer", "options", "primitives", "thermal_bridge_angle",
     "thermal_gap", "thermal_bridge_width", "clearance", "zone_connect",
 ];
@@ -139,7 +237,7 @@ const OWN: [&str; 10] =
     ["net", "pinfunction", "pintype", "die_length", "die_delay", "uuid", "tstamp", "sim_electrical_type", "zone_layer_connections", "at"];
 
 /// `None` takes it away.
-fn put(n: &mut Sexpr, order: &[&str], key: &str, new: Option<Sexpr>) {
+pub(super) fn put(n: &mut Sexpr, order: &[&str], key: &str, new: Option<Sexpr>) {
     let Some(new) = new else {
         n.items_mut().retain(|c| c.key() != key);
         return;
@@ -224,12 +322,7 @@ impl Look {
             "smd" | "connect" if metal.is_empty() => APERTURE,
             word => KINDS.iter().position(|k| k.0 == word).unwrap_or(SMD),
         };
-        let corners = n.get("chamfer").map(|c| CORNERS.map(|k| c.items()[1..].iter().any(|i| i.text() == k))).unwrap_or_default();
-        let radius = of("roundrect_rratio").unwrap_or(0.25);
-        let shape = match SHAPE_WORDS.iter().position(|s| *s == n.arg(2)).unwrap_or(CUSTOM) {
-            ROUNDED if n.get("chamfer").is_some() => if radius > 0. { MIXED } else { CHAMFERED },
-            s => s,
-        };
+        let Face { shape, size, offset, delta, radius, chamfer, corners } = Face::read(n);
         let drill = n.get("drill");
         let slot = drill.is_some_and(|d| d.arg(0) == "oval");
         let bore = |i: usize| drill.and_then(|d| d.num(i + usize::from(slot)));
@@ -249,11 +342,11 @@ impl Look {
             shape,
             at: place.out(n.xy("at").unwrap_or_default()),
             angle: turned(n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) - place.turn),
-            size: n.xy("size").unwrap_or_default(),
-            offset: drill.and_then(|d| d.xy("offset")).unwrap_or_default(),
-            delta: n.xy("rect_delta").unwrap_or_default(),
+            size,
+            offset,
+            delta,
             radius,
-            chamfer: of("chamfer_ratio").unwrap_or(0.2),
+            chamfer,
             corners,
             slot,
             hole: bore(0).map_or([0.; 2], |x| [x, bore(1).unwrap_or(x)]),
@@ -273,7 +366,37 @@ impl Look {
             spoke_angle: of("thermal_bridge_angle").unwrap_or_else(|| usual_spoke_angle(n, shape)),
             hull: n.at(&["options", "clearance"]).is_some_and(|c| c.arg(0) == "convexhull"),
             drops: Style::read(n),
+            stack: super::padstack::mode(n),
+            layers: stack_of(n).map(|l| (l.arg(0), Face::read(l))).collect(),
+            machining: Machining::read(n),
         }
+    }
+
+    /// The copper of the front, or of the layer of its stack before this place.
+    pub fn face(&self, at: usize) -> Face {
+        match at.checked_sub(1).and_then(|i| self.layers.get(i)) {
+            Some(l) => l.1.clone(),
+            None => Face {
+                shape: self.shape, size: self.size, offset: self.offset, delta: self.delta, radius: self.radius, chamfer: self.chamfer, corners: self.corners,
+            },
+        }
+    }
+    pub fn set_face(&mut self, at: usize, f: Face) {
+        match at.checked_sub(1).and_then(|i| self.layers.get_mut(i)) {
+            Some(l) => l.1 = f,
+            None => Face {
+                shape: self.shape, size: self.size, offset: self.offset, delta: self.delta, radius: self.radius, chamfer: self.chamfer, corners: self.corners,
+            } = f,
+        }
+    }
+    /// With another mode of stack. A new layer is like the inner ones were, or else like the front.
+    pub fn stacked(&self, mode: usize, copper: &[String]) -> Self {
+        let old = |w: &str| self.layers.iter().find(|l| l.0 == w).map(|l| l.1.clone());
+        let new = |name: String| {
+            let face = old(&name).or_else(|| old(INNER)).unwrap_or_else(|| self.face(0));
+            (name, face)
+        };
+        Self { stack: mode, layers: super::padstack::layers(mode, copper).into_iter().map(new).collect(), ..self.clone() }
     }
 
     /// With another kind, and what `KiCad` gives a pad of that kind. `back` for a part on the back.
@@ -297,8 +420,13 @@ impl Look {
         };
         if !KINDS[kind].2 {
             (new.hole, new.slot) = ([0.; 2], false);
+            new.machining = Machining::default();
         } else if new.hole[0] <= 0. {
             new.hole = [0.8; 2];
+        }
+        if kind != THROUGH {
+            (new.stack, new.layers) = (0, vec![]);
+            new.machining.drills = [None, None];
         }
         if !KINDS[kind].3 {
             (new.number, new.net, new.die, new.delay) = (String::new(), String::new(), 0., 0.);
@@ -309,20 +437,14 @@ impl Look {
     /// As it is written: without what its kind and shape do not have.
     fn tidied(&self) -> Self {
         let mut new = self.clone();
-        if new.shape == CIRCLE {
-            new.size[1] = new.size[0];
+        for i in 0..=new.layers.len() {
+            new.set_face(i, new.face(i).tidied());
         }
         if !new.slot {
             new.hole[1] = new.hole[0];
         }
         if new.kind == HOLE {
             (new.number, new.net) = (String::new(), String::new());
-        }
-        if new.shape == CHAMFERED {
-            new.radius = 0.;
-        }
-        if new.shape != TRAPEZOID {
-            new.delta = [0.; 2];
         }
         new
     }
@@ -334,18 +456,17 @@ impl Look {
         let metal = v.copper != NONE;
         let holed = v.hole[0] > 0.;
         let outer = v.kind != FREE || v.copper.split(' ').any(|l| matches!(l, "F.Cu" | "B.Cu"));
-        let limits = [v.at[0], v.at[1], w, h, v.offset[0], v.offset[1], v.hole[0], v.hole[1], v.die];
+        let limits = [v.at[0], v.at[1], v.hole[0], v.hole[1], v.die];
         for x in limits.into_iter().chain([v.clearance, v.mask, v.paste, v.gap, v.spoke].into_iter().flatten()) {
             units(x)?;
         }
         let wrong = |is: bool, what: &str| if is { Err(what.to_owned()) } else { Ok(()) };
-        wrong(v.shape != CUSTOM && (w <= 0. || h <= 0.), "The pad must have a size")?;
+        v.face(0).check()?;
+        for (name, f) in &v.layers {
+            f.check().map_err(|e| format!("{}: {e}", if name == INNER { "Inner layers" } else { name }))?;
+        }
         wrong(KINDS[v.kind].2 && (v.hole[0] <= 0. || v.hole[1] <= 0.), "A pad of this type needs a hole")?;
         wrong(!KINDS[v.kind].2 && holed, "A pad of this type has no hole")?;
-        wrong(matches!(v.shape, ROUNDED | MIXED) && !(0. ..=0.5).contains(&v.radius), "The corner radius is from 0 to 50 % of the shorter side")?;
-        wrong(matches!(v.shape, CHAMFERED | MIXED) && !(0. ..=0.5).contains(&v.chamfer), "The chamfer is from 0 to 50 % of the shorter side")?;
-        wrong(v.delta[0].abs() > h || v.delta[1].abs() > w, "The trapezoid is too slanted for its size")?;
-        wrong(v.delta[0] != 0. && v.delta[1] != 0., "A trapezoid slants one way only")?;
         wrong([v.gap, v.spoke].into_iter().flatten().any(|x| x < 0.), "The gap and the spokes of a thermal cannot be below zero")?;
         wrong(v.die < 0. || v.delay < 0., "The length in the package cannot be below zero")?;
         wrong(v.kind == FREE && !metal, "A pad of this type needs a copper layer")?;
@@ -437,26 +558,28 @@ impl Look {
         if now.kind != was.kind {
             n.items_mut()[2] = atom(KINDS[now.kind].0);
         }
-        if now.shape != was.shape {
-            n.items_mut()[3] = atom(SHAPE_WORDS[now.shape]);
-            if now.shape != CUSTOM {
-                put(n, &ORDER, "options", None);
-                put(n, &ORDER, "primitives", None);
+        // First the stack, as its new layers begin with the copper there was.
+        if now.stack != was.stack {
+            set_mode(n, now.stack, copper);
+        }
+        for l in stack(n) {
+            if let Some((_, f)) = now.layers.iter().find(|f| f.0 == l.arg(0)) {
+                let old = Face::read(l);
+                f.write(&old, l);
+                if f.shape != old.shape {
+                    let usual = usual_spoke_angle(l, f.shape);
+                    put(l, &IN_LAYER, "thermal_bridge_angle", one("thermal_bridge_angle", Some(now.spoke_angle).filter(|a| !same(*a, usual))));
+                }
             }
         }
+        now.face(0).write(&was.face(0), n);
         if now.at != was.at || now.angle != was.angle {
             // The board's place of an unmoved pad has been rounded.
             let at = if now.at == was.at { n.xy("at").unwrap_or_default() } else { place.into(now.at) };
             let angle = whole(now.angle + place.turn);
             put(n, &ORDER, "at", Some(list("at", [Some(at[0]), Some(at[1]), nonzero(angle)].into_iter().flatten().map(num))));
         }
-        if now.size != was.size {
-            put(n, &ORDER, "size", Some(list("size", now.size.map(num))));
-        }
-        if now.delta != was.delta {
-            put(n, &ORDER, "rect_delta", (now.delta != [0.; 2]).then(|| list("rect_delta", now.delta.map(num))));
-        }
-        if (now.hole, now.slot, now.offset) != (was.hole, was.slot, was.offset) {
+        if (now.hole, now.slot) != (was.hole, was.slot) {
             let holed = now.hole[0] > 0.;
             let mut d = vec![];
             if now.slot {
@@ -473,11 +596,7 @@ impl Look {
             }
             put(n, &ORDER, "drill", (holed || now.offset != [0.; 2]).then(|| list("drill", d)));
         }
-        if !KINDS[now.kind].2 {
-            for key in ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"] {
-                put(n, &ORDER, key, None);
-            }
-        }
+        now.machining.write(&was.machining, n);
         if now.property != was.property {
             put(n, &ORDER, "property", (now.property > 0).then(|| list("property", [atom(PROPERTIES[now.property].0)])));
         }
@@ -495,12 +614,6 @@ impl Look {
             put(n, &ORDER, "keep_end_layers", less.then(|| yes("keep_end_layers", now.copper == ENDS)));
             let forced = n.get("zone_layer_connections").cloned().unwrap_or_else(|| list("zone_layer_connections", []));
             put(n, &ORDER, "zone_layer_connections", less.then_some(forced));
-        }
-        if (now.shape, now.radius, now.chamfer, now.corners) != (was.shape, was.radius, was.chamfer, was.corners) {
-            let cut = matches!(now.shape, CHAMFERED | MIXED);
-            put(n, &ORDER, "roundrect_rratio", (cut || now.shape == ROUNDED).then(|| list("roundrect_rratio", [num(now.radius)])));
-            put(n, &ORDER, "chamfer_ratio", cut.then(|| list("chamfer_ratio", [num(now.chamfer)])));
-            put(n, &ORDER, "chamfer", cut.then(|| list("chamfer", CORNERS.iter().zip(now.corners).filter(|c| c.1).map(|c| atom(c.0)))));
         }
         if now.net != was.net {
             put(n, &ORDER, "net", (!now.net.is_empty()).then(|| list("net", [quote(&now.net)])));
@@ -554,10 +667,6 @@ impl Look {
 }
 fn on_back(fp: &Sexpr) -> bool {
     fp.get("layer").is_some_and(|l| l.arg(0) == "B.Cu")
-}
-/// The layers of its own that a pad has.
-fn stack(n: &mut Sexpr) -> impl Iterator<Item = &mut Sexpr> {
-    n.get_mut("padstack").into_iter().flat_map(|p| p.items_mut().iter_mut().filter(|c| c.key() == "layer"))
 }
 
 /// `PAD::ImportSettingsFrom`: `to` becomes like `from`, but keeps its number, net and place.
@@ -648,6 +757,12 @@ impl Doc {
         }
         let mut new = source.clone();
         to.write(&was, &mut new, &place, &copper);
+        if stack_of(&new).any(|l| l.get("shape").is_some_and(|s| s.arg(0) == "custom") && l.get("primitives").is_none()) {
+            return Err("Draw a custom shape in the footprint editor".into());
+        }
+        if to.machining != was.machining || to.hole != was.hole {
+            to.machining.check(to.hole[0].max(to.hole[1]), &copper)?;
+        }
         let mut batch = Batch::default();
         if new != source {
             let slot = fp.items_mut().iter_mut().filter(|c| c.key() == "pad").nth(pad);

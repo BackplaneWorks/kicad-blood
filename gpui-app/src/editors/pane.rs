@@ -2321,7 +2321,10 @@ impl KicadBloodPane {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
             }
             _ => {
-                let own = crate::engine::plate_choices(key);
+                let mut own = crate::engine::plate_choices(key);
+                if own.is_empty() && board {
+                    own = crate::engine::pads::via_choices(key, &pad::copper(sheet));
+                }
                 if own.is_empty() { crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect() } else { own }
             }
         }

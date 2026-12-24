@@ -1,5 +1,5 @@
 use super::super::tests::{blank, set};
-use super::{ACROSS, ANGLE, BORE, BORED, COPPER, CORNERS, DROPS, Edit, FIGURES, Form, HOLE, Kind, LIKE, LOCAL, Look, NET, NUMBER, PAD, Pads, Push, RADIUS, SHAPE, SIZE, TYPE, WHO, WHOM};
+use super::{CUT, DRILLED, END, END_ANGLE, END_SIZE, LAYER, STACK, WIDE, ACROSS, ANGLE, BORE, BORED, COPPER, CORNERS, DROPS, Edit, FIGURES, Form, HOLE, Kind, LIKE, LOCAL, Look, NET, NUMBER, PAD, Pads, Push, RADIUS, SHAPE, SIZE, TYPE, WHO, WHOM};
 use crate::engine::pads;
 
 fn look(number: &str, net: &str) -> Look {
@@ -8,13 +8,14 @@ fn look(number: &str, net: &str) -> Look {
         delta: [0.; 2], radius: 0.25, chamfer: 0.2, corners: [false; 4], slot: false, hole: [0.; 2], die: 0., delay: 0., property: 0, simulated: 0,
         copper: "F.Cu".into(), others: pads::OTHERS.map(|l| l == "F.Mask" || l == "F.Paste"), clearance: None, mask: None, paste: None,
         paste_share: None, join: None, gap: None, spoke: None, spoke_angle: 90., hull: false, drops: Default::default(),
+        stack: 0, layers: vec![], machining: Default::default(),
     }
 }
 fn form() -> Form {
     let mut f = blank(Kind::Pad);
     f.pads = Pads {
         id: 5, part: "U1".into(), back: false, looks: vec![look("1", "A"), look("2", "B")], nets: vec!["A".into(), "B".into()],
-        copper: vec!["F.Cu".into(), "B.Cu".into()], shown: [1, 0, 0, 0],
+        copper: vec!["F.Cu".into(), "B.Cu".into()], now: None, shown: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     };
     f.lay_out(&[]);
     f.settle();
@@ -91,4 +92,45 @@ fn another_pad_shows_its_own_and_others_can_follow() {
     assert_eq!((f.typed(NUMBER).unwrap(), f.typed(ANGLE).unwrap()), ("1", "0"));
     let (pad, _, push) = made(&f);
     assert_eq!((pad, push), (0, Some(Push { everywhere: true, shape: true, size: false, angle: true, layers: true, kind: true })));
+}
+
+#[test]
+fn each_layer_of_a_stack_has_its_own_copper() {
+    let mut f = form();
+    turn(&mut f, TYPE, pads::KINDS[pads::THROUGH].1);
+    set(&mut f, SIZE[0], "2");
+    turn(&mut f, STACK, pads::MODES[1]);
+    turn(&mut f, LAYER, "all inner layers");
+    assert_eq!(f.typed(SIZE[0]).unwrap(), "2");
+    turn(&mut f, SHAPE, "circle");
+    set(&mut f, ACROSS, "1.2");
+    turn(&mut f, LAYER, "F.Cu");
+    assert_eq!((f.index_of(SHAPE), f.typed(SIZE[0]).unwrap()), (Some(pads::ROUNDED), "2"));
+    set(&mut f, SIZE[0], "3");
+    turn(&mut f, LAYER, "all inner layers");
+    let (_, to, _) = made(&f);
+    assert_eq!((to.size, to.shape, to.stack), ([3., 2.], pads::ROUNDED, 1));
+    let of = |i: usize| (to.layers[i].0.as_str(), to.layers[i].1.shape, to.layers[i].1.size);
+    assert_eq!([of(0), of(1)], [("Inner", pads::CIRCLE, [1.2, 2.]), ("B.Cu", pads::ROUNDED, [2., 2.])]);
+    // A pad without a hole has no stack.
+    turn(&mut f, TYPE, pads::KINDS[pads::EDGE].1);
+    assert!(f.index_of(STACK).is_none() && f.index_of(LAYER).is_none());
+    assert_eq!(made(&f).1.stack, 0);
+}
+
+#[test]
+fn a_hole_is_drilled_back_and_widened() {
+    let mut f = form();
+    turn(&mut f, TYPE, pads::KINDS[pads::THROUGH].1);
+    turn(&mut f, DRILLED[1], "yes");
+    turn(&mut f, END[0], "countersink");
+    assert_eq!((f.typed(WIDE[1]).unwrap(), f.typed(END_ANGLE[0]).unwrap(), f.typed(END_SIZE[0]).unwrap()), ("0.88", "82", "1.6"));
+    set(&mut f, CUT[1], "F.Cu");
+    let (_, to, _) = made(&f);
+    assert_eq!(to.machining.drills, [None, Some((0.88, "F.Cu".into()))]);
+    set(&mut f, WIDE[1], "0.5");
+    assert!(f.edit().is_err());
+    turn(&mut f, DRILLED[1], "no");
+    turn(&mut f, END[0], "as drilled");
+    assert_eq!(made(&f).1.machining, Default::default());
 }
