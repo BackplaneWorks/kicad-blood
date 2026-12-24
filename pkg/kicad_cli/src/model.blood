@@ -142,6 +142,7 @@ pub struct GrText {
 }
 
 pub struct Pad {
+    pub clearance: i64 = -1
     pub num: str
     pub pin_function: str
     pub fabrication: str
@@ -194,7 +195,23 @@ pub struct ZoneFill {
     pub polys: Vec<Vec<Pt>>
 }
 
+pub struct StackMaterial {
+    pub layer: str
+    pub kind: str
+    pub color: str
+    pub material: str
+    pub thickness: i64
+    pub epsilon: str
+    pub loss: str
+}
+
 pub struct BoardModel {
+    pub stack: Vec<StackMaterial> = []
+    pub finish: str = ""
+    pub impedance: bool = false
+    pub edge_plating: bool = false
+    pub zone_outer: i64 = -1
+    pub zone_inner: i64 = -1
     pub revision: str = ""
     pub aux_x: i64 = 0
     pub aux_y: i64 = 0
@@ -476,30 +493,38 @@ pub fn pad_on_layer(pad: Pad, target: str) -> bool {
     false
 }
 
-pub fn board_edge_bbox(b: BoardModel) -> BBox {
+pub fn board_edge_bbox(b: BoardModel) -> BBox { edge_bbox(b, false) }
+
+priv fn include_edge(bb: BBox, x: i64, y: i64, width: i64, stroked: bool) -> BBox {
+    if !stroked { return bbox_include(bb, x, y) }
+    let r = width / 2
+    bbox_include(bbox_include(bb, x - r, y - r), x + r, y + r)
+}
+
+pub fn edge_bbox(b: BoardModel, stroked: bool) -> BBox {
     let bb = bbox_empty()
     let i: u64 = 0
     while i < b.gr_lines.len() {
         if b.gr_lines[i].layer == "Edge.Cuts" {
-            bb = bbox_include(bb, b.gr_lines[i].x1, b.gr_lines[i].y1)
-            bb = bbox_include(bb, b.gr_lines[i].x2, b.gr_lines[i].y2)
+            bb = include_edge(bb, b.gr_lines[i].x1, b.gr_lines[i].y1, b.gr_lines[i].width_nm, stroked)
+            bb = include_edge(bb, b.gr_lines[i].x2, b.gr_lines[i].y2, b.gr_lines[i].width_nm, stroked)
         }
         i = i + 1
     }
     i = 0
     while i < b.gr_arcs.len() {
         if b.gr_arcs[i].layer == "Edge.Cuts" {
-            bb = bbox_include(bb, b.gr_arcs[i].x1, b.gr_arcs[i].y1)
-            bb = bbox_include(bb, b.gr_arcs[i].mx, b.gr_arcs[i].my)
-            bb = bbox_include(bb, b.gr_arcs[i].x2, b.gr_arcs[i].y2)
+            bb = include_edge(bb, b.gr_arcs[i].x1, b.gr_arcs[i].y1, b.gr_arcs[i].width_nm, stroked)
+            bb = include_edge(bb, b.gr_arcs[i].mx, b.gr_arcs[i].my, b.gr_arcs[i].width_nm, stroked)
+            bb = include_edge(bb, b.gr_arcs[i].x2, b.gr_arcs[i].y2, b.gr_arcs[i].width_nm, stroked)
         }
         i = i + 1
     }
     i = 0
     while i < b.gr_rects.len() {
         if b.gr_rects[i].layer == "Edge.Cuts" {
-            bb = bbox_include(bb, b.gr_rects[i].x1, b.gr_rects[i].y1)
-            bb = bbox_include(bb, b.gr_rects[i].x2, b.gr_rects[i].y2)
+            bb = include_edge(bb, b.gr_rects[i].x1, b.gr_rects[i].y1, b.gr_rects[i].width_nm, stroked)
+            bb = include_edge(bb, b.gr_rects[i].x2, b.gr_rects[i].y2, b.gr_rects[i].width_nm, stroked)
         }
         i = i + 1
     }
@@ -509,8 +534,8 @@ pub fn board_edge_bbox(b: BoardModel) -> BBox {
             let dx = b.gr_circles[i].ex - b.gr_circles[i].cx
             let dy = b.gr_circles[i].ey - b.gr_circles[i].cy
             let r = std.f64.sqrt((dx.to_f64() * dx.to_f64()) + (dy.to_f64() * dy.to_f64())).to_i64()
-            bb = bbox_include(bb, b.gr_circles[i].cx - r, b.gr_circles[i].cy - r)
-            bb = bbox_include(bb, b.gr_circles[i].cx + r, b.gr_circles[i].cy + r)
+            bb = include_edge(bb, b.gr_circles[i].cx - r, b.gr_circles[i].cy - r, b.gr_circles[i].width_nm, stroked)
+            bb = include_edge(bb, b.gr_circles[i].cx + r, b.gr_circles[i].cy + r, b.gr_circles[i].width_nm, stroked)
         }
         i = i + 1
     }
@@ -519,7 +544,7 @@ pub fn board_edge_bbox(b: BoardModel) -> BBox {
         if b.gr_polys[i].layer == "Edge.Cuts" {
             let j: u64 = 0
             while j < b.gr_polys[i].pts.len() {
-                bb = bbox_include(bb, b.gr_polys[i].pts[j].x, b.gr_polys[i].pts[j].y)
+                bb = include_edge(bb, b.gr_polys[i].pts[j].x, b.gr_polys[i].pts[j].y, b.gr_polys[i].width_nm, stroked)
                 j = j + 1
             }
         }
@@ -788,6 +813,23 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 board.revision = child_arg(src, nodes, cur, "rev", 0)
             } else if h == "setup" {
                 board.substrate_nm = substrate(src, nodes, cur)
+                if find_child(src, nodes, cur, "stackup") is .Some(stack) {
+                    board.finish = child_arg(src, nodes, stack, "copper_finish", 0)
+                    board.impedance = child_arg(src, nodes, stack, "dielectric_constraints", 0) == "yes"
+                    board.edge_plating = child_arg(src, nodes, stack, "edge_plating", 0) == "yes"
+                    let j = stack + 2
+                    while j < nodes[stack].after {
+                        if list_head(src, nodes, j) == "layer" {
+                            board.stack.push(StackMaterial {
+                                layer: nth_arg(src, nodes, j, 0), kind: child_arg(src, nodes, j, "type", 0),
+                                color: child_arg(src, nodes, j, "color", 0), material: child_arg(src, nodes, j, "material", 0),
+                                thickness: mm_to_nm(child_arg(src, nodes, j, "thickness", 0)),
+                                epsilon: child_arg(src, nodes, j, "epsilon_r", 0), loss: child_arg(src, nodes, j, "loss_tangent", 0)
+                            })
+                        }
+                        j = nodes[j].after
+                    }
+                }
                 board.aux_x = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 0))
                 board.aux_y = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 1))
                 tent_front = tented(src, nodes, cur, "front", true)
@@ -916,6 +958,25 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
             } else if h == "footprint" {
                 board.footprints.push(parse_footprint(src, nodes, cur, board.nets))
             } else if h == "zone" {
+                if find_child(src, nodes, cur, "keepout") is .None {
+                    if find_child(src, nodes, cur, "connect_pads") is .Some(cp) {
+                        let gap = mm_to_nm(child_arg(src, nodes, cp, "clearance", 0))
+                        let layers = find_child(src, nodes, cur, "layers") ?? (find_child(src, nodes, cur, "layer") ?? cur)
+                        if layers != cur {
+                            let j = layers + 2
+                            while j < nodes[layers].after {
+                                let l = atom_str(src, nodes, j)
+                                if l == "F.Cu" || l == "B.Cu" || l == "*.Cu" {
+                                    if board.zone_outer < 0 || gap < board.zone_outer { board.zone_outer = gap }
+                                }
+                                if (l.starts_with("In") || l == "*.Cu") && l.ends_with(".Cu") {
+                                    if board.zone_inner < 0 || gap < board.zone_inner { board.zone_inner = gap }
+                                }
+                                j = nodes[j].after
+                            }
+                        }
+                    }
+                }
                 let znet = net_name(src, nodes, cur, board.nets)
                 let zc = cur + 1
                 let zend = nodes[cur].after
@@ -1126,7 +1187,10 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     }
                 }
                 let pnet = net_name(src, nodes, cur, nets)
+                let clearance = child_arg(src, nodes, cur, "clearance", 0)
+                if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
                 fp.pads.push(Pad {
+                    clearance: if clearance.is_empty() { -1 } else { mm_to_nm(clearance) },
                     num: pnum,
                     fabrication: child_arg(src, nodes, cur, "property", 0),
                     pin_function: child_arg(src, nodes, cur, "pinfunction", 0),

@@ -156,9 +156,20 @@ def main():
                                 "-l", layers, "-o", str(out)+"/", board],
                                env=env, check=True, stdout=subprocess.DEVNULL)
             job = board.stem + "-job.gbrjob"
-            projects = [json.loads((out/job).read_text())["GeneralSpecs"]["ProjectId"]
-                        for out in (ref, got)]
-            assert projects[0] == projects[1], (job, projects)
+            # Creation time and generator identity are producer-specific.
+            # FilesAttributes is a manifest indexed by output path. In contrast,
+            # MaterialStackup order is physical and must be preserved.
+            jobs = [json.loads((out/job).read_text()) for out in (ref, got)]
+            for data in jobs:
+                del data["Header"]
+                data["FilesAttributes"].sort(key=lambda row: row["Path"])
+            for key in jobs[0].keys() | jobs[1].keys():
+                if jobs[0].get(key) != jobs[1].get(key):
+                    print(f"{job}: {key} mismatch")
+                    if args.verbose:
+                        print("  expected", jobs[0].get(key))
+                        print("  actual  ", jobs[1].get(key))
+                    ok = False
             plots = sorted(p.name for p in ref.glob("*.gbr"))
             assert plots and plots == sorted(p.name for p in got.glob("*.gbr"))
             for name in plots:
