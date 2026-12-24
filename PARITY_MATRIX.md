@@ -300,7 +300,20 @@ At `a944169`, 1,536 moves and 659 delete/restore pairs across 377 boards matched
 
 At `89aafd0`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispatch_cached(mut cache, op, input)` for JSON or `dispatch_live(mut cache, op, options, text)` for a borrowed document. Both compare exact board text, path, project and rules. The cache retains the full report and the latest dirty-area report. Each scope can retain up to 8 MiB of additional serialized output for requests without known revisions. Larger replies still include every finding.
 
-For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. Changed boards reuse fill tips but still rebuild spatial indexes, leaving end-to-end edits above the 10 ms target.
+For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. For a changed document, `prepare_reusing` retains fill tips and unchanged layer/net width candidates (`6cd4ffb`). Small edits can retain packed spatial order (`678571c`). Equal-size indexes refit changed pages. A size change rebuilds the page hierarchy. Single-item edits can also retain contact edges after checking copper, drill shapes and layer policies (`a3d0dd1`). The engine recomputes connected components because removing a bridge can split an island. Parsing and scanning the new board still take time.
+
+At `a3d0dd1`, `PROBE BOARD 3 splice` exercised retained preparation on both deletion and restoration, comparing each merged partial result with a full check from an independent parse. All 659 deletions and 659 restorations matched on 244 routed boards. Another 133 boards had no routes to sample and `fakeboard` failed to parse.
+
+For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. `PROBE BOARD 128 route-refit` at `a3d0dd1` translated the first 128 accepted routes by 10 µm in X and alternating ±5 µm in Y. All four final reports matched fresh Blood checks. Maxima below include only successful updates. The combined time includes the update and partial check and excludes merging prior findings, serialization and initial preparation.
+
+| Board | Accepted | Rejected | Worst update (ms) | Worst combined (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| VCU118 | 128 | 0 | 0.164 | 7.867 |
+| QPP | 128 | 2 | 0.027 | 3.754 |
+| FM1 | 128 | 1 | 0.027 | 0.932 |
+| FCC | 128 | 0 | 56.701 | 57.200 |
+
+FCC vias that extend past same-net pours can invalidate width checks on several layers. The 10 ms target remains open for those moves and for general end-to-end edits. `PROBE BOARD 128 route-profile` adds per-item timing and a separate serial replay of check jobs.
 
 `PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, seven state hits and six report hits. Single-run timings below used an empty subscriber revision map and an unchanged dirty area from (0, 0) to (1, 1) mm. Snapshot calls skip comparing board text.
 
