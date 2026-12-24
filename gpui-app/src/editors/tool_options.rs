@@ -15,6 +15,8 @@ pub enum Opt {
     Text,
     Height,
     TrackWidth,
+    PairWidth,
+    PairGap,
     ViaSize,
     ViaDrill,
     Net,
@@ -58,6 +60,8 @@ impl Opt {
             Text => "Text",
             Height => "Height",
             TrackWidth => "Track width",
+            PairWidth => "Pair width",
+            PairGap => "Pair gap",
             ViaSize => "Via size",
             ViaDrill => "Via drill",
             Net => "Net",
@@ -85,6 +89,8 @@ impl Opt {
             Width => &mut tools.graphic_width,
             Height => &mut tools.text_height,
             TrackWidth => &mut tools.rules.width,
+            PairWidth => &mut tools.rules.pair_width,
+            PairGap => &mut tools.rules.pair_gap,
             ViaSize => &mut tools.rules.via_size,
             ViaDrill => &mut tools.rules.via_drill,
             Clearance => &mut tools.zone.clearance,
@@ -123,7 +129,7 @@ impl Opt {
             if let Some(field) = self.size(tools) {
                 *field = mm;
             }
-            tools.own_sizes |= matches!(self, TrackWidth | ViaSize | ViaDrill);
+            tools.own_sizes |= matches!(self, TrackWidth | PairWidth | PairGap | ViaSize | ViaDrill);
             return Ok(());
         }
         match self {
@@ -208,6 +214,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Graphic(_) => vec![Layer, Width],
         Mode::Text(_) => vec![Text, Layer, Height],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
+        Mode::Pair => vec![PairWidth, PairGap, ViaSize, ViaDrill],
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
@@ -293,13 +300,15 @@ pub fn render(
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
     }
-    if matches!(tools.mode(), Mode::Route) {
+    if matches!(tools.mode(), Mode::Route | Mode::Pair) {
         let ways = [
             (Way::Walk, Icon::Angle45, "Walk around what is in the way"),
             (Way::Shove, Icon::PushShove, "Push other tracks and vias aside"),
             (Way::Free, Icon::Warning, "Go straight through and leave violations to the rules check"),
         ];
-        let ways = ways.map(|(way, image, tip)| {
+        // Nothing is pushed aside for a pair.
+        let pair = matches!(tools.mode(), Mode::Pair);
+        let ways = ways.into_iter().filter(|w| !(pair && w.0 == Way::Shove)).map(|(way, image, tip)| {
             icon_button(id(&Around(way)), image, tip, "", Around(way).on(tools), theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Around(way)))
@@ -372,7 +381,7 @@ mod tests {
     #[test]
     fn typed_settings_read_back_and_refuse_nonsense() {
         let mut tools = Tools::default();
-        for mode in [Mode::Zone, Mode::Route, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
+        for mode in [Mode::Zone, Mode::Route, Mode::Pair, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
             tools.set_mode(mode);
             for o in typed(&tools, true) {
                 for mils in [false, true] {
