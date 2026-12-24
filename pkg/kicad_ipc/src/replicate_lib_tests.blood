@@ -1,0 +1,143 @@
+/// Unit tests for native v1 `ReplicateLayout` and `SaveFootprintToLibrary`.
+namespace kicad_ipc
+
+priv const MINI_REP_BOARD: str = r#"(kicad_pcb
+	(version 20261031)
+	(generator "pcbnew")
+	(general
+		(thickness 1.6)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(footprint "Resistor_SMD:R_0603"
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000001001")
+		(at 10 10)
+		(property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+		(property "Value" "10k" (at 0 1) (layer "F.Fab"))
+		(property "Sheetname" "Ch1" (at 0 0) (layer "F.Fab"))
+		(path "/ch1/r1")
+		(pad "1" smd rect
+			(at -0.8 0)
+			(size 0.8 0.9)
+			(layers "F.Cu")
+			(net "CH1_IN")
+			(uuid "00000000-0000-4000-8000-000000001002")
+		)
+		(pad "2" smd rect
+			(at 0.8 0)
+			(size 0.8 0.9)
+			(layers "F.Cu")
+			(net "CH1_OUT")
+			(uuid "00000000-0000-4000-8000-000000001003")
+		)
+	)
+	(footprint "Resistor_SMD:R_0603"
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000002001")
+		(at 50 50)
+		(property "Reference" "R2" (at 0 0) (layer "F.SilkS"))
+		(property "Value" "10k" (at 0 1) (layer "F.Fab"))
+		(property "Sheetname" "Ch2" (at 0 0) (layer "F.Fab"))
+		(path "/ch2/r1")
+		(pad "1" smd rect
+			(at -0.8 0)
+			(size 0.8 0.9)
+			(layers "F.Cu")
+			(net "CH2_IN")
+			(uuid "00000000-0000-4000-8000-000000002002")
+		)
+		(pad "2" smd rect
+			(at 0.8 0)
+			(size 0.8 0.9)
+			(layers "F.Cu")
+			(net "CH2_OUT")
+			(uuid "00000000-0000-4000-8000-000000002003")
+		)
+	)
+	(segment
+		(start 9.2 10)
+		(end 12 10)
+		(width 0.2)
+		(layer "F.Cu")
+		(net "CH1_IN")
+		(uuid "00000000-0000-4000-8000-000000003001")
+	)
+)"#
+
+priv fn open_rep_mini(path: str) -> Option<Open> needs { std.sys.Random } {
+    try { .Some(open_text(DOC_PCB, path, (0, 0), MINI_REP_BOARD.clone())?) } catch {
+        Failed { .. } => .None
+    }
+}
+
+test "v1 ReplicateLayout replicates sheet channel placement and remaps track nets" {
+    provide { std.sys.Random.Live } {
+        let .Some(d) = open_rep_mini("/tmp/rep.kicad_pcb") else { assert(false); return }
+        let req = std.bytes.Bytes.new()
+        put_text(mut req, 2, "Ch1")
+        // Target Ch2 with explicit +20mm X offset
+        let tgt = std.bytes.Bytes.new()
+        put_text(mut tgt, 1, "Ch2")
+        put_vec2(mut tgt, 3, 20000000, 0)
+        put_message(mut req, 4, tgt)
+
+        let r = replicate_layout(mut d, test_call("kiapi.backplane.ReplicateLayout"), req.view_of())
+        assert(r.code == OK)
+        assert(r.kind == "kiapi.backplane.ReplicateLayoutResponse")
+        let b = r.body.view_of()
+        assert(uint(b, 4) == 1) // all_succeeded
+        assert(int(b, 5) == 1)  // succeeded_count
+        assert(int(b, 6) == 0)  // failed_count
+        let res = part(b, 7)
+        assert(uint(res, 3) == 1) // ok
+        assert(int(res, 9) == 1)  // footprints_moved
+        assert(int(res, 10) == 1) // tracks_created
+        // Verify cloned track has remapped net CH2_IN
+        let rendered = kicad_doc.render(d.src) catch { _ => "" }
+        assert(rendered.contains("(net \"CH2_IN\")"))
+    }
+}
+
+test "v1 SaveFootprintToLibrary strips board state and writes .kicad_mod" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = "/home/user/.cache/bp-tmp/test-fplib-${fresh_id()}"
+        let lib_dir = "$dir/MyLib.pretty"
+        let .Some(d) = open_rep_mini("$dir/board.kicad_pcb") else { assert(false); return }
+
+        let req = std.bytes.Bytes.new()
+        put_id(mut req, 2, "00000000-0000-4000-8000-000000001001")
+        put_text(mut req, 3, lib_dir)
+        put_text(mut req, 4, "R_0603_Custom")
+        put_bool(mut req, 5, false) // overwrite=false
+        put_bool(mut req, 6, true)  // create_library_if_missing=true
+
+        let r = save_footprint_to_library(mut d, test_call("kiapi.backplane.SaveFootprintToLibrary"), req.view_of())
+        assert(r.code == OK)
+        let b = r.body.view_of()
+        assert(uint(b, 1) == 1) // saved
+        assert(uint(b, 2) == 0) // already_exists
+        let mod_path = text(b, 4)
+        assert(mod_path == "$lib_dir/R_0603_Custom.kicad_mod")
+
+        let content = std.sys.Fs.read_text(mod_path) catch { _ => "" }
+        assert(content.contains("(footprint \"R_0603_Custom\""))
+        assert(content.contains("\"REF**\""))
+        assert(!content.contains("CH1_IN"))
+        assert(!content.contains("00000000-0000-4000-8000-000000001001"))
+
+        // Second call with overwrite=false must return already_exists=true
+        let r2 = save_footprint_to_library(mut d, test_call("kiapi.backplane.SaveFootprintToLibrary"), req.view_of())
+        assert(r2.code == OK)
+        let b2 = r2.body.view_of()
+        assert(uint(b2, 1) == 0)
+        assert(uint(b2, 2) == 1)
+
+        // Clean up scratch file
+        std.sys.Fs.remove(mod_path) ?? ()
+    }
+}
