@@ -1,0 +1,855 @@
+/// Native `pcb export hyperlynx` (HyperLynx 2.14 `.hyp` format).
+/// Matches KiCad `pcbnew/exporters/export_hyperlynx.cpp`.
+namespace kicad_cli.hyperlynx
+
+priv fn iu2hyp(iu: i64) -> f64 {
+    iu.to_f64() / 1000000000.0 / 0.0254
+}
+
+priv fn fmt_fixed(v: f64, digits: u64) -> str {
+    let x = v
+    let neg = x < 0.0
+    if neg { x = -x }
+    let scale: f64 = 1.0
+    for _ in 0u64..digits { scale = scale * 10.0 }
+    let scaled = (x * scale + 0.5).floor().to_i64()
+    if scaled == 0 { neg = false }
+    let div: i64 = 1
+    for _ in 0u64..digits { div *= 10 }
+    let whole = scaled / div
+    let frac = scaled % div
+    let frac_s = "$frac"
+    while frac_s.len() < digits { frac_s = "0${frac_s}" }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${frac_s}"
+}
+
+priv fn fmt9(v: f64) -> str { fmt_fixed(v, 9) }
+priv fn fmt10(v: f64) -> str { fmt_fixed(v, 10) }
+priv fn fmt1(v: f64) -> str { fmt_fixed(v, 1) }
+
+/// C `printf("%g", v)` with default 6 significant digits.
+priv fn fmt_g(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let neg = v < 0.0
+    let x = if neg { -v } else { v }
+    let exp: i64 = 0
+    while x >= 10.0 { x = x / 10.0; exp += 1 }
+    while x < 1.0 { x = x * 10.0; exp -= 1 }
+    // Round to 6 significant digits: mantissa in [100000, 999999]
+    let m = (x * 100000.0 + 0.5).floor().to_i64()
+    if m >= 1000000 { m = m / 10; exp += 1 }
+    let s = "$m"
+    while s.len() < 6 { s = "0${s}" }
+    let sign = if neg { "-" } else { "" }
+    if exp < -4 || exp >= 6 {
+        // Scientific notation: d.ddddd e+XX
+        let end = s.len()
+        while end > 1 && s.byte(end - 1) == '0' { end -= 1 }
+        let body = if end == 1 { s[0..1].clone() } else { "${s[0..1]}.${s[1..end]}" }
+        let esign = if exp < 0 { "-" } else { "+" }
+        let ae = if exp < 0 { -exp } else { exp }
+        let es = if ae < 10 { "0$ae" } else { "$ae" }
+        return "${sign}${body}e${esign}${es}"
+    }
+    // Fixed notation
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '0' { end -= 1 }
+    if exp >= 0 {
+        let int_len = (exp + 1).to_u64()
+        if int_len >= end {
+            let out = s[0..end].clone()
+            while out.len() < int_len { out.push("0") }
+            return "${sign}${out}"
+        }
+        return "${sign}${s[0..int_len]}.${s[int_len..end]}"
+    }
+    // exp in [-4, -1]
+    let zeros = (-exp - 1).to_u64()
+    let out = "0."
+    for _ in 0..zeros { out.push("0") }
+    out.push(s[0..end])
+    "${sign}${out}"
+}
+
+priv fn trunc_bytes(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    s[0..max_len].clone()
+}
+
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return fallback }
+    std.num.parse_f64(t) catch { _ => fallback }
+}
+
+priv fn cu_rank(name: str) -> i64 {
+    if name == "F.Cu" { return 0 }
+    if name == "B.Cu" { return 31 }
+    if name.starts_with("In") && name.ends_with(".Cu") {
+        let mid = name[2..name.len() - 3]
+        return std.num.parse_i64(mid) catch { _ => 15 }
+    }
+    16
+}
+
+priv fn cu_order(board: kicad_cli.model.BoardModel) -> Vec<str> {
+    let cu: Vec<(i64, str)> = []
+    for l in board.layers {
+        if l.name.ends_with(".Cu") { cu.push((cu_rank(l.name), l.name.clone())) }
+    }
+    cu.sort_by { a, c => a.0.cmp(c.0) }
+    let out: Vec<str> = []
+    for x in cu { out.push(x.1.clone()) }
+    if out.is_empty() {
+        out.push("F.Cu")
+        out.push("B.Cu")
+    }
+    move out
+}
+
+priv fn layer_display_map(board: kicad_cli.model.BoardModel) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for l in board.layers {
+        let disp = if !l.label.is_empty() { l.label.clone() } else { l.name.clone() }
+        m.insert(l.name.clone(), disp)
+    }
+    move m
+}
+
+priv fn display_layer(m: Map<str, str>, canon: str) -> str {
+    m.lookup(canon) ?? canon.clone()
+}
+
+/// Expand KiCad copper layer patterns (`*.Cu`, `F&B.Cu`, `In*.Cu`, or exact names)
+/// intersected with enabled copper layers, preserving CuStack order.
+priv fn expand_cu_layers(specs: [str], cu_layers: [str]) -> Vec<str> {
+    let present: Set<str> = Set.new()
+    for sp in specs {
+        if sp == "*.Cu" {
+            for c in cu_layers { present.insert(c.clone()) }
+        } else if sp == "F&B.Cu" {
+            present.insert("F.Cu")
+            present.insert("B.Cu")
+        } else if sp == "In*.Cu" {
+            for c in cu_layers {
+                if c != "F.Cu" && c != "B.Cu" { present.insert(c.clone()) }
+            }
+        } else if sp.ends_with(".Cu") {
+            present.insert(sp.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for c in cu_layers {
+        if present.contains(c) { out.push(c.clone()) }
+    }
+    move out
+}
+
+/// Expand via span `[from, to]` to all enabled copper layers between them inclusive.
+priv fn expand_via_layers(specs: [str], cu_layers: [str]) -> Vec<str> {
+    if specs.len() == 2 {
+        let a: i64 = -1
+        let b: i64 = -1
+        for i in 0..cu_layers.len() {
+            if cu_layers[i] == specs[0] { a = i.to_i64() }
+            if cu_layers[i] == specs[1] { b = i.to_i64() }
+        }
+        if a >= 0 && b >= 0 {
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let out: Vec<str> = []
+            for i in lo.to_u64()..(hi + 1).to_u64() { out.push(cu_layers[i].clone()) }
+            return move out
+        }
+    }
+    expand_cu_layers(specs, cu_layers)
+}
+
+priv fn pad_angle_deg(angle_mdeg: i64) -> f64 {
+    let raw = angle_mdeg.to_f64() / 1000.0
+    // Normalize to (-180, 180] like EDA_ANGLE::Normalize180, then 180 - deg in [0, 360)
+    let d = raw
+    while d > 180.0 { d = d - 360.0 }
+    while d <= -180.0 { d = d + 360.0 }
+    let a = 180.0 - d
+    if a < 0.0 { a = a + 360.0 }
+    if a >= 360.0 { a = a - 360.0 }
+    if a == -0.0 { a = 0.0 }
+    a
+}
+
+priv fn shape_code(shape: str) -> i64 {
+    match shape {
+        "circle" => 0,
+        "oval" => 0,
+        "rect" => 1,
+        "roundrect" => 2,
+        _ => 0,
+    }
+}
+
+priv struct PadShapeEntry {
+    layer: str
+    raw_shape: str
+    code: i64
+    sx: i64
+    sy: i64
+}
+
+priv struct PadStack {
+    id: u64
+    drill: i64
+    angle: f64
+    raw_layers_key: str
+    cu_layers: Vec<str>
+    shapes: Vec<PadShapeEntry>
+}
+
+priv fn pad_shape_on(p: kicad_cli.model.Pad, layer: str) -> PadShapeEntry {
+    for land in p.lands {
+        if land.layer == layer {
+            return PadShapeEntry {
+                layer: layer.clone(),
+                raw_shape: land.shape.clone(),
+                code: shape_code(land.shape),
+                sx: land.sx,
+                sy: land.sy,
+            }
+        }
+    }
+    PadShapeEntry {
+        layer: layer.clone(),
+        raw_shape: p.shape.clone(),
+        code: shape_code(p.shape),
+        sx: p.sx,
+        sy: p.sy,
+    }
+}
+
+priv fn via_shape_on(v: kicad_cli.model.Via, layer: str) -> PadShapeEntry {
+    for land in v.lands {
+        if land.layer == layer {
+            return PadShapeEntry {
+                layer: layer.clone(),
+                raw_shape: "circle",
+                code: 0,
+                sx: land.sx,
+                sy: land.sx,
+            }
+        }
+    }
+    PadShapeEntry {
+        layer: layer.clone(),
+        raw_shape: "circle",
+        code: 0,
+        sx: v.size_nm,
+        sy: v.size_nm,
+    }
+}
+
+priv fn padstack_key(drill: i64, angle: f64, raw_layers_key: str, shapes: [PadShapeEntry]) -> str {
+    let k = "${drill}|${fmt1(angle)}|${raw_layers_key}"
+    for s in shapes {
+        k.push("|${s.layer}:${s.raw_shape}:${s.sx}:${s.sy}")
+    }
+    move k
+}
+
+priv fn raw_layers_sig(specs: [str]) -> str {
+    let s = ""
+    for i in 0..specs.len() {
+        if i > 0 { s.push(",") }
+        s.push(specs[i])
+    }
+    move s
+}
+
+priv fn format_pad_shape(s: PadShapeEntry, angle: f64) -> str {
+    "${s.code}, ${fmt9(iu2hyp(s.sx))}, ${fmt9(iu2hyp(s.sy))}, ${fmt1(angle)}, M"
+}
+
+priv fn build_stackup(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> Vec<kicad_cli.model.StackMaterial> {
+    let out: Vec<kicad_cli.model.StackMaterial> = []
+    if !board.stack.is_empty() {
+        for sm in board.stack {
+            let x = sm.clone()
+            let exact = false
+            for l in board.layers { if l.name == sm.layer { exact = true; break } }
+            if !exact {
+                for l in board.layers {
+                    if !l.label.is_empty() && l.label == sm.layer { x.layer = l.name.clone(); break }
+                }
+            }
+            if x.layer.ends_with(".Mask") && x.epsilon.is_empty() { x.epsilon = "3.3" }
+            if x.layer.starts_with("dielectric ") && x.epsilon.is_empty() { x.epsilon = "4.5" }
+            out.push(move x)
+        }
+        return move out
+    }
+    let has: Map<str, bool> = Map.new()
+    for l in board.layers { has.insert(l.name.clone(), true) }
+    let thick = board.thickness_nm
+    let n = cu_layers.len()
+    let gaps = std.num.max(n.to_i64() - 1, 1)
+    let masks: i64 = 0
+    for name in ["F.Mask", "B.Mask"] {
+        if has.is_empty() || (has.lookup(name) ?? false) { masks += 10000 }
+    }
+    let each = (thick - 35000 * n.to_i64() - masks) / gaps
+    if has.is_empty() || (has.lookup("F.Mask") ?? false) {
+        out.push(kicad_cli.model.StackMaterial {
+            layer: "F.Mask", kind: "Top Solder Mask", color: "", material: "Solder Mask",
+            thickness: 10000, epsilon: "3.3", loss: "",
+        })
+    }
+    for i in 0..n {
+        out.push(kicad_cli.model.StackMaterial {
+            layer: cu_layers[i].clone(), kind: "copper", color: "", material: "",
+            thickness: 35000, epsilon: "", loss: "",
+        })
+        if i + 1 < n {
+            out.push(kicad_cli.model.StackMaterial {
+                layer: "dielectric ${i + 1}", kind: if i % 2 == 0 { "core" } else { "prepreg" }, color: "",
+                material: "FR4", thickness: each, epsilon: "4.5", loss: "0.02",
+            })
+        }
+    }
+    if has.is_empty() || (has.lookup("B.Mask") ?? false) {
+        out.push(kicad_cli.model.StackMaterial {
+            layer: "B.Mask", kind: "Bottom Solder Mask", color: "", material: "Solder Mask",
+            thickness: 10000, epsilon: "3.3", loss: "",
+        })
+    }
+    move out
+}
+
+priv fn round_nm(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).floor().to_i64() } else { -((-v + 0.5).floor().to_i64()) }
+}
+
+priv fn arc_center_radius_ccw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (i64, i64, i64, bool) {
+    let ax = x1.to_f64()
+    let ay = y1.to_f64()
+    let bx = mx.to_f64()
+    let by = my.to_f64()
+    let cx = x2.to_f64()
+    let cy = y2.to_f64()
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d.abs() < 1e-6 {
+        return (round_nm((ax + cx) * 0.5), round_nm((ay + cy) * 0.5), 0, true)
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let dx = ax - ux
+    let dy = ay - uy
+    let r = (dx * dx + dy * dy).sqrt()
+    let cross_yup = (bx - ax) * (-(cy - ay)) - (-(by - ay)) * (cx - ax)
+    (round_nm(ux), round_nm(uy), round_nm(r), cross_yup < 0.0)
+}
+
+priv struct ZoneKey {
+    zone_idx: u64
+    layer: str
+}
+
+/// Export a parsed board to HyperLynx 2.14 `.hyp` text.
+pub fn export_board(
+    board: kicad_cli.model.BoardModel,
+    board_path: str,
+    src_no_zones: str
+) -> str {
+    let cu_layers = cu_order(board)
+    let cu_set: Set<str> = Set.new()
+    for c in cu_layers { cu_set.insert(c.clone()) }
+    let lmap = layer_display_map(board)
+
+    let out = "{VERSION=2.14}\n{UNITS=ENGLISH LENGTH}\n\n"
+
+    // {BOARD ...}
+    out.push("{BOARD \"${board_path}\"\n")
+    let pb_opt = (try pcbnew.board.parse(src_no_zones)).ok()
+    if pb_opt is .Some(pb) {
+        let polys = pcbnew.structure.board_outline(pb)
+        for poly in polys {
+            let n = poly.outline.len()
+            if n < 2 { continue }
+            for i in 0..n {
+                let a = poly.outline[i]
+                let b = poly.outline[(i + 1) % n]
+                out.push("  (PERIMETER_SEGMENT X1=${fmt9(iu2hyp(a.x))} Y1=${fmt9(iu2hyp(-a.y))} X2=${fmt9(iu2hyp(b.x))} Y2=${fmt9(iu2hyp(-b.y))})\n")
+            }
+        }
+    }
+    out.push("}\n\n")
+
+    // {STACKUP ...}
+    out.push("{STACKUP\n")
+    let stack = build_stackup(board, cu_layers)
+    let last_cu_name = ""
+    for sm in stack {
+        if sm.layer.ends_with(".Cu") {
+            last_cu_name = display_layer(lmap, sm.layer)
+            out.push("  (SIGNAL T=${fmt_g(iu2hyp(sm.thickness))} P=0 C=1.724e-08 L=\"${trunc_bytes(last_cu_name, 20)}\" M=COPPER)\n")
+        } else if sm.layer.starts_with("dielectric ") {
+            if sm.sheets.is_empty() {
+                let eps = parse_f64_or(sm.epsilon, 4.5)
+                let mat = if sm.material.is_empty() { "FR4" } else { sm.material.clone() }
+                out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sm.thickness))} C=${fmt_g(eps)} L=\"DE_${trunc_bytes(last_cu_name, 17)}\" M=\"${trunc_bytes(mat, 20)}\")\n")
+            } else {
+                let sub_idx: u64 = 0
+                let first_eps = parse_f64_or(sm.epsilon, 4.5)
+                let first_mat = if sm.material.is_empty() { "FR4" } else { sm.material.clone() }
+                out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sm.thickness))} C=${fmt_g(first_eps)} L=\"DE${sub_idx}_${trunc_bytes(last_cu_name, 16)}\" M=\"${trunc_bytes(first_mat, 20)}\")\n")
+                for sh in sm.sheets {
+                    sub_idx += 1
+                    let seps = parse_f64_or(sh.epsilon, 4.5)
+                    let smat = if sh.material.is_empty() { "FR4" } else { sh.material.clone() }
+                    out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sh.thickness))} C=${fmt_g(seps)} L=\"DE${sub_idx}_${trunc_bytes(last_cu_name, 16)}\" M=\"${trunc_bytes(smat, 20)}\")\n")
+                }
+            }
+        } else if sm.layer.ends_with(".Mask") {
+            let mask_name = display_layer(lmap, sm.layer)
+            let eps = parse_f64_or(sm.epsilon, 3.3)
+            let mat = sm.material.trim()
+            if mat.is_empty() || mat == "not specified" { mat = "Solder Mask" }
+            out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sm.thickness))} C=${fmt_g(eps)} L=\"${trunc_bytes(mask_name, 20)}\" M=\"${trunc_bytes(mat, 20)}\")\n")
+        }
+    }
+    out.push("}\n\n")
+
+    // {DEVICES ...}
+    out.push("{DEVICES\n")
+    for fp in board.footprints {
+        let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
+        let lname = display_layer(lmap, fp.layer)
+        out.push("  (? REF=\"${ref_s}\" L=\"${lname}\")\n")
+    }
+    out.push("}\n\n")
+
+    // {PADSTACK=...}
+    let padstacks: Vec<PadStack> = []
+    let ps_map: Map<str, u64> = Map.new()
+    let fp_pad_ps: Vec<Vec<u64>> = []
+    for fp in board.footprints {
+        let row: Vec<u64> = []
+        for pad in fp.pads {
+            let angle = pad_angle_deg(pad.angle_mdeg)
+            let cl = expand_cu_layers(pad.layers, cu_layers)
+            let shapes: Vec<PadShapeEntry> = []
+            for l in cl { shapes.push(pad_shape_on(pad, l)) }
+            let rsig = raw_layers_sig(pad.layers)
+            let key = padstack_key(pad.drill_nm, angle, rsig, shapes)
+            let id = match ps_map.lookup(key) {
+                .Some(existing) => existing,
+                .None => {
+                    let nid = padstacks.len()
+                    ps_map.insert(key, nid)
+                    padstacks.push(PadStack {
+                        id: nid, drill: pad.drill_nm, angle, raw_layers_key: rsig,
+                        cu_layers: move cl, shapes: move shapes,
+                    })
+                    nid
+                },
+            }
+            row.push(id)
+        }
+        fp_pad_ps.push(move row)
+    }
+
+    let via_ps: Vec<u64> = []
+    for via in board.vias {
+        let cl = expand_via_layers(via.layers, cu_layers)
+        let shapes: Vec<PadShapeEntry> = []
+        for l in cl { shapes.push(via_shape_on(via, l)) }
+        let rsig = raw_layers_sig(via.layers)
+        let key = padstack_key(via.drill_nm, 0.0, rsig, shapes)
+        let id = match ps_map.lookup(key) {
+            .Some(existing) => existing,
+            .None => {
+                let nid = padstacks.len()
+                ps_map.insert(key, nid)
+                padstacks.push(PadStack {
+                    id: nid, drill: via.drill_nm, angle: 0.0, raw_layers_key: rsig,
+                    cu_layers: move cl, shapes: move shapes,
+                })
+                nid
+            },
+        }
+        via_ps.push(id)
+    }
+
+    for ps in padstacks {
+        if ps.cu_layers.is_empty() { continue }
+        if ps.drill > 0 {
+            out.push("{PADSTACK=${ps.id}, ${fmt9(iu2hyp(ps.drill))}\n")
+        } else {
+            out.push("{PADSTACK=${ps.id}\n")
+        }
+        let uniform = true
+        if ps.shapes.len() > 1 {
+            let f = ps.shapes[0]
+            for j in 1..ps.shapes.len() {
+                if ps.shapes[j].raw_shape != f.raw_shape || ps.shapes[j].sx != f.sx || ps.shapes[j].sy != f.sy {
+                    uniform = false
+                    break
+                }
+            }
+        }
+        if ps.cu_layers.len() == cu_layers.len() && uniform && !ps.shapes.is_empty() {
+            out.push("  (\"MDEF\", ${format_pad_shape(ps.shapes[0], ps.angle)})\n")
+        } else {
+            for s in ps.shapes {
+                out.push("  (\"${display_layer(lmap, s.layer)}\", ${format_pad_shape(s, ps.angle)})\n")
+            }
+        }
+        out.push("}\n\n")
+    }
+
+    // Group zone fills by (zone_idx, layer) in zone order
+    let zone_order: Vec<(u64, str, str)> = [] // (zone_idx, layer, net)
+    let zone_rings: Map<str, Vec<Vec<pcbnew.polygon.Point>>> = Map.new()
+    for zf in board.zones {
+        if !cu_set.contains(zf.layer) { continue }
+        let zk = "${zf.zone_idx}|${zf.layer}"
+        let cur = match zone_rings.lookup(zk) {
+            .Some(v) => v,
+            .None => {
+                zone_order.push((zf.zone_idx, zf.layer.clone(), zf.net.clone()))
+                []
+            },
+        }
+        for poly in zf.polys {
+            if poly.len() < 3 { continue }
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for p in poly { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+            cur.push(move ring)
+        }
+        zone_rings.insert(zk, move cur)
+    }
+
+    // Collect named nets sorted alphabetically by netname (matching KiCad m_netsByName)
+    let net_names: Vec<str> = []
+    for n in board.nets {
+        if n.id > 0 && !n.name.is_empty() { net_names.push(n.name.clone()) }
+    }
+    net_names.sort_by { a, c => a.cmp(c) }
+
+    // Pre-index net objects by net name for O(N) instead of O(Nets * Items)
+    let pad_by_net: Map<str, Vec<(u64, u64)>> = Map.new()
+    let empty_pads: Vec<(u64, u64)> = []
+    for fi in 0..board.footprints.len() {
+        let fp = board.footprints[fi]
+        for pi in 0..fp.pads.len() {
+            let pad = fp.pads[pi]
+            if expand_cu_layers(pad.layers, cu_layers).is_empty() { continue }
+            if pad.net.is_empty() {
+                empty_pads.push((fi, pi))
+            } else {
+                let v = pad_by_net.lookup(pad.net) ?? []
+                v.push((fi, pi))
+                pad_by_net.insert(pad.net.clone(), move v)
+            }
+        }
+    }
+
+    let seg_by_net: Map<str, Vec<u64>> = Map.new()
+    let empty_segs: Vec<u64> = []
+    for si in 0..board.segments.len() {
+        let seg = board.segments[si]
+        if !cu_set.contains(seg.layer) { continue }
+        if seg.net.is_empty() {
+            empty_segs.push(si)
+        } else {
+            let v = seg_by_net.lookup(seg.net) ?? []
+            v.push(si)
+            seg_by_net.insert(seg.net.clone(), move v)
+        }
+    }
+
+    let arc_by_net: Map<str, Vec<u64>> = Map.new()
+    let empty_arcs: Vec<u64> = []
+    for ai in 0..board.arcs.len() {
+        let a = board.arcs[ai]
+        if !cu_set.contains(a.layer) { continue }
+        if a.net.is_empty() {
+            empty_arcs.push(ai)
+        } else {
+            let v = arc_by_net.lookup(a.net) ?? []
+            v.push(ai)
+            arc_by_net.insert(a.net.clone(), move v)
+        }
+    }
+
+    let via_by_net: Map<str, Vec<u64>> = Map.new()
+    let empty_vias: Vec<u64> = []
+    for vi in 0..board.vias.len() {
+        let v = board.vias[vi]
+        if expand_via_layers(v.layers, cu_layers).is_empty() { continue }
+        if v.net.is_empty() {
+            empty_vias.push(vi)
+        } else {
+            let list = via_by_net.lookup(v.net) ?? []
+            list.push(vi)
+            via_by_net.insert(v.net.clone(), move list)
+        }
+    }
+
+    let zone_by_net: Map<str, Vec<u64>> = Map.new()
+    let empty_zones: Vec<u64> = []
+    for zi in 0..zone_order.len() {
+        let net = zone_order[zi].2
+        if net.is_empty() {
+            empty_zones.push(zi)
+        } else {
+            let list = zone_by_net.lookup(net) ?? []
+            list.push(zi)
+            zone_by_net.insert(net.clone(), move list)
+        }
+    }
+
+    let poly_id: u64 = 1
+
+    for net in net_names {
+        let pads = pad_by_net.lookup(net) ?? []
+        let segs = seg_by_net.lookup(net) ?? []
+        let arcs = arc_by_net.lookup(net) ?? []
+        let vias = via_by_net.lookup(net) ?? []
+        let zones = zone_by_net.lookup(net) ?? []
+        if pads.is_empty() && segs.is_empty() && arcs.is_empty() && vias.is_empty() && zones.is_empty() {
+            continue
+        }
+        out.push("{NET=\"${net}\"\n")
+        for pair in pads {
+            let fp = board.footprints[pair.0]
+            let pad = fp.pads[pair.1]
+            let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
+            let num_s = if pad.num.is_empty() { "1" } else { pad.num.clone() }
+            let ps_id = fp_pad_ps[pair.0][pair.1]
+            out.push("  (PIN X=${fmt10(iu2hyp(pad.x))} Y=${fmt10(iu2hyp(-pad.y))} R=\"${ref_s}.${num_s}\" P=${ps_id})\n")
+        }
+        for si in segs {
+            let s = board.segments[si]
+            out.push("  (SEG X1=${fmt10(iu2hyp(s.x1))} Y1=${fmt10(iu2hyp(-s.y1))} X2=${fmt10(iu2hyp(s.x2))} Y2=${fmt10(iu2hyp(-s.y2))} W=${fmt10(iu2hyp(s.width_nm))} L=\"${display_layer(lmap, s.layer)}\")\n")
+        }
+        for ai in arcs {
+            let a = board.arcs[ai]
+            let (ux, uy, r, is_ccw) = arc_center_radius_ccw(a.x1, a.y1, a.mx, a.my, a.x2, a.y2)
+            let sx = if is_ccw { a.x1 } else { a.x2 }
+            let sy = if is_ccw { a.y1 } else { a.y2 }
+            let ex = if is_ccw { a.x2 } else { a.x1 }
+            let ey = if is_ccw { a.y2 } else { a.y1 }
+            out.push("  (ARC X1=${fmt10(iu2hyp(sx))} Y1=${fmt10(iu2hyp(-sy))} X2=${fmt10(iu2hyp(ex))} Y2=${fmt10(iu2hyp(-ey))} XC=${fmt10(iu2hyp(ux))} YC=${fmt10(iu2hyp(-uy))} R=${fmt10(iu2hyp(r))} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
+        }
+        for vi in vias {
+            let v = board.vias[vi]
+            out.push("  (VIA X=${fmt10(iu2hyp(v.x))} Y=${fmt10(iu2hyp(-v.y))} P=${via_ps[vi]})\n")
+        }
+        for zi in zones {
+            let zentry = zone_order[zi]
+            let zk = "${zentry.0}|${zentry.1}"
+            let rings = zone_rings.lookup(zk) ?? []
+            poly_id = write_zone_polys(mut out, rings, display_layer(lmap, zentry.1), poly_id)
+        }
+        out.push("}\n\n")
+    }
+
+    // Unconnected copper items: one EmptyNet<idx> per item
+    let empty_idx: u64 = 0
+    for pair in empty_pads {
+        let fp = board.footprints[pair.0]
+        let pad = fp.pads[pair.1]
+        let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
+        let num_s = if pad.num.is_empty() { "1" } else { pad.num.clone() }
+        let ps_id = fp_pad_ps[pair.0][pair.1]
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        out.push("  (PIN X=${fmt10(iu2hyp(pad.x))} Y=${fmt10(iu2hyp(-pad.y))} R=\"${ref_s}.${num_s}\" P=${ps_id})\n")
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+    for si in empty_segs {
+        let s = board.segments[si]
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        out.push("  (SEG X1=${fmt10(iu2hyp(s.x1))} Y1=${fmt10(iu2hyp(-s.y1))} X2=${fmt10(iu2hyp(s.x2))} Y2=${fmt10(iu2hyp(-s.y2))} W=${fmt10(iu2hyp(s.width_nm))} L=\"${display_layer(lmap, s.layer)}\")\n")
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+    for ai in empty_arcs {
+        let a = board.arcs[ai]
+        let (ux, uy, r, is_ccw) = arc_center_radius_ccw(a.x1, a.y1, a.mx, a.my, a.x2, a.y2)
+        let sx = if is_ccw { a.x1 } else { a.x2 }
+        let sy = if is_ccw { a.y1 } else { a.y2 }
+        let ex = if is_ccw { a.x2 } else { a.x1 }
+        let ey = if is_ccw { a.y2 } else { a.y1 }
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        out.push("  (ARC X1=${fmt10(iu2hyp(sx))} Y1=${fmt10(iu2hyp(-sy))} X2=${fmt10(iu2hyp(ex))} Y2=${fmt10(iu2hyp(-ey))} XC=${fmt10(iu2hyp(ux))} YC=${fmt10(iu2hyp(-uy))} R=${fmt10(iu2hyp(r))} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+    for vi in empty_vias {
+        let v = board.vias[vi]
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        out.push("  (VIA X=${fmt10(iu2hyp(v.x))} Y=${fmt10(iu2hyp(-v.y))} P=${via_ps[vi]})\n")
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+    let seen_empty_zidx: Set<u64> = Set.new()
+    for zi in empty_zones {
+        let zentry = zone_order[zi]
+        seen_empty_zidx.insert(zentry.0)
+        let zk = "${zentry.0}|${zentry.1}"
+        let rings = zone_rings.lookup(zk) ?? []
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        poly_id = write_zone_polys(mut out, rings, display_layer(lmap, zentry.1), poly_id)
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+    for zp in board.zone_planes {
+        if !zp.net.is_empty() || !cu_set.contains(zp.layer) { continue }
+        if !seen_empty_zidx.insert(zp.zone_idx) { continue }
+        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
+        out.push("}\n\n")
+        empty_idx += 1
+    }
+
+    move out
+}
+
+priv fn write_zone_polys(
+    mut out: str,
+    rings: Vec<Vec<pcbnew.polygon.Point>>,
+    layer_name: str,
+    start_id: u64
+) -> u64 {
+    if rings.is_empty() { return start_id }
+    let unified = pcbnew.polygon.boolean(rings, [], .Union)
+    let pieces = pcbnew.shapes.pieces(unified)
+    let poly_id = start_id
+    for poly in pieces {
+        if poly.outline.is_empty() { continue }
+        let p0 = poly.outline[0]
+        out.push("  {POLYGON T=POUR L=\"${layer_name}\" ID=${poly_id} X=${fmt10(iu2hyp(p0.x))} Y=${fmt10(iu2hyp(-p0.y))}\n")
+        for p in poly.outline {
+            out.push("    (LINE X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))})\n")
+        }
+        out.push("    (LINE X=${fmt10(iu2hyp(p0.x))} Y=${fmt10(iu2hyp(-p0.y))})\n")
+        out.push("  }\n")
+        for hole in poly.holes {
+            if hole.is_empty() { continue }
+            let ph0 = hole[0]
+            out.push("  {POLYVOID ID=${poly_id} X=${fmt10(iu2hyp(ph0.x))} Y=${fmt10(iu2hyp(-ph0.y))}\n")
+            for p in hole {
+                out.push("    (LINE X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))})\n")
+            }
+            out.push("    (LINE X=${fmt10(iu2hyp(ph0.x))} Y=${fmt10(iu2hyp(-ph0.y))})\n")
+            out.push("  }\n")
+        }
+        poly_id += 1
+    }
+    poly_id
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out_path = ""
+    let board_path = ""
+    let vars: Map<str, str> = Map.new()
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a[9..a.len()].clone()
+            i += 1
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            let kv = args[i + 1]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 2
+        } else if a.starts_with("--define-var=") {
+            let kv = a[13..a.len()]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("Unknown option '${a}'")
+            return 2
+        } else {
+            board_path = a.clone()
+            i += 1
+        }
+    }
+    if board_path.is_empty() {
+        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
+        return 2
+    }
+    let leaf = kicad_cli.paths.leaf(board_path)
+    if out_path.is_empty() {
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+        out_path = "${stem}.hyp"
+    }
+    let abs_board = if kicad_cli.paths.absolute(board_path) {
+        kicad_cli.paths.normalize(board_path)
+    } else {
+        let cwd = std.sys.Env.var("PWD") ?? ""
+        if cwd.is_empty() { board_path.clone() } else { kicad_cli.paths.normalize(kicad_cli.paths.join(cwd, board_path)) }
+    }
+    let src = std.sys.Fs.read_text(board_path) catch { _ => {
+        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
+        return 2
+    } }
+    let (board, nodes) = kicad_cli.model.checked_board_with_nodes(src, leaf, true, kicad_cli.model.Settled {}, false) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to parse board '${board_path}'")
+        return 2
+    } }
+    let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
+    let pb_src = if skipped.is_empty() { src.clone() } else { move short }
+    let hyp = export_board(board, abs_board, pb_src)
+    let ok = kicad_cli.paths.write_export(out_path, hyp)
+    if !ok {
+        std.sys.Stdio.eprintln("Failed to write Hyperlynx file '${out_path}'")
+        return 2
+    }
+    std.sys.Stdio.write_out("Wrote Hyperlynx file to '${out_path}'.\n") ?? ()
+    0
+}
+
+test "hyperlynx fmt_g and angle" {
+    assert(fmt_g(0.0) == "0")
+    assert(fmt_g(4.5) == "4.5")
+    assert(fmt_g(3.3) == "3.3")
+    assert(fmt_g(1.724e-8) == "1.724e-08")
+    assert(fmt_g(iu2hyp(10000)) == "0.000393701")
+    assert(fmt_g(iu2hyp(35000)) == "0.00137795")
+    assert(fmt_g(iu2hyp(1510000)) == "0.0594488")
+    assert(pad_angle_deg(0) == 180.0)
+    assert(pad_angle_deg(180000) == 0.0)
+    assert(pad_angle_deg(90000) == 90.0)
+    assert(pad_angle_deg(-90000) == 270.0)
+    assert(pad_angle_deg(270000) == 270.0)
+}
+
+test "hyperlynx minimal board" {
+    let src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal \"top_cu\") (31 \"B.Cu\" signal \"bot_cu\") (38 \"F.Mask\" user) (39 \"B.Mask\" user) (44 \"Edge.Cuts\" user))\n  (net 0 \"\") (net 1 \"GND\") (net 2 \"VCC\")\n  (gr_rect (start 0 0) (end 25.4 25.4) (layer \"Edge.Cuts\"))\n  (footprint \"R\" (layer \"F.Cu\") (at 12.7 12.7 0) (property \"Reference\" \"R1\")\n    (pad \"1\" thru_hole circle (at 0 0 180) (size 2.54 2.54) (drill 1.27) (layers \"*.Cu\") (net 1 \"GND\"))\n    (pad \"2\" smd rect (at 2.54 0 0) (size 1.27 2.54) (layers \"F.Cu\") (net 0 \"\"))\n  )\n  (segment (start 12.7 12.7) (end 15.24 12.7) (width 0.254) (layer \"F.Cu\") (net 1))\n  (via (at 15.24 12.7) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1))\n)\n"
+    let (board, nodes) = kicad_cli.model.checked_board_with_nodes(src, "test.kicad_pcb", true, kicad_cli.model.Settled {}, false) catch { _ => { assert(false); return } }
+    let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
+    let pb_src = if skipped.is_empty() { src.clone() } else { move short }
+    let hyp = export_board(board, "/tmp/test.kicad_pcb", pb_src)
+    assert(hyp.starts_with("{VERSION=2.14}\n{UNITS=ENGLISH LENGTH}\n\n"))
+    assert(hyp.contains("(PERIMETER_SEGMENT "))
+    assert(hyp.contains("L=\"top_cu\" M=COPPER)"))
+    assert(hyp.contains("(? REF=\"R1\" L=\"top_cu\")"))
+    assert(hyp.contains("{PADSTACK=0, 0.050000000\n  (\"MDEF\", 0, 0.100000000, 0.100000000, 0.0, M)\n}"))
+    assert(hyp.contains("{PADSTACK=1\n  (\"top_cu\", 1, 0.050000000, 0.100000000, 180.0, M)\n}"))
+    assert(hyp.contains("{NET=\"GND\""))
+    assert(hyp.contains("(PIN X=0.5000000000 Y=-0.5000000000 R=\"R1.1\" P=0)"))
+    assert(hyp.contains("(SEG X1=0.5000000000 Y1=-0.5000000000 X2=0.6000000000 Y2=-0.5000000000 W=0.0100000000 L=\"top_cu\")"))
+    assert(hyp.contains("(VIA X=0.6000000000 Y=-0.5000000000 P=2)"))
+    assert(hyp.contains("{NET=\"EmptyNet0\""))
+}
