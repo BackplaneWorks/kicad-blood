@@ -1963,6 +1963,9 @@ impl Session for Doc {
     fn layers(&mut self) -> R<Vec<LayerInfo>> {
         Ok(self.layers.clone())
     }
+    fn tried(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
+        self.try_properties(id, changes)
+    }
     fn properties(&mut self, id: u64) -> R<Properties> {
         let t = self.get(id)?;
         let mut fields: Properties = vec![
