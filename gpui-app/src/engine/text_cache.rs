@@ -155,3 +155,84 @@ fn outline_badge_rewrite() {
         assert!(doc.text().unwrap() == before, "{change} undo");
     }
 }
+
+#[test]
+#[ignore = "KICAD_TEST_BOARD points to tinytapeout-demo.kicad_pcb, FFI with 0c02474"]
+fn outline_badge_pose() {
+    fn badge(board: &Sexpr) -> (&Sexpr, &Sexpr) {
+        board
+            .all("footprint")
+            .find_map(|fp| {
+                let text = fp.all("fp_text").find(|n| n.arg(1) == "ES0000??")?;
+                Some((fp, text.get("render_cache")?))
+            })
+            .expect("badge cache must survive a pose edit")
+    }
+    fn points(cache: &Sexpr) -> Vec<[f64; 2]> {
+        cache
+            .all("polygon")
+            .flat_map(|p| p.all("pts"))
+            .flat_map(|p| p.all("xy"))
+            .map(|n| [n.num(0).unwrap(), n.num(1).unwrap()])
+            .collect()
+    }
+    let file = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+    let board = sexpr::parse(&before).unwrap();
+    let (fp, cache) = badge(&board);
+    let original = points(cache);
+    assert!(!original.is_empty());
+    let id = doc.find(&identity(fp).unwrap()).unwrap();
+    let center = fp
+        .get("transform")
+        .and_then(|t| t.xy("translate"))
+        .or_else(|| fp.xy("at"))
+        .unwrap();
+    let [cx, cy] = center;
+    for edit in [
+        Edit::Move {
+            ids: vec![id],
+            delta: [3., 0.],
+        },
+        Edit::Rotate {
+            ids: vec![id],
+            center,
+            degrees: 45.,
+        },
+        Edit::Flip {
+            ids: vec![id],
+            center,
+            mirror: Default::default(),
+        },
+    ] {
+        doc.apply(&edit).unwrap();
+        let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let (_, new) = badge(&after);
+        let actual = points(new);
+        assert_eq!(actual.len(), original.len());
+        let angle = match edit {
+            Edit::Rotate { .. } => 45.,
+            _ => 0.,
+        };
+        assert_eq!(new.num(1).unwrap().rem_euclid(360.), angle);
+        let mut error: f64 = 0.;
+        for (&[x, y], [u, v]) in original.iter().zip(actual) {
+            let k = std::f64::consts::FRAC_1_SQRT_2;
+            let [a, b] = match edit {
+                Edit::Move { .. } => [x + 3., y],
+                Edit::Rotate { .. } => [cx + k * (x - cx + y - cy), cy + k * (y - cy - x + cx)],
+                _ => [2. * cx - x, y],
+            };
+            error = error.max((u - a).hypot(v - b));
+        }
+        eprintln!(
+            "{edit:?}: {} vertices, max error {} nm",
+            original.len(),
+            error * 1e6
+        );
+        assert!(error < 1e-6);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+}
