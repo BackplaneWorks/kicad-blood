@@ -51,6 +51,9 @@ impl Doc {
 
     /// The lines that a round pen draws for a text in KiCad's own font.
     fn strokes(&self, p: &kicad_scene_Prim, text: &str, angle: f64) -> R<Vec<Vec<XY>>> {
+        if p.x1 <= 0 || p.y1 <= 0 || text.is_empty() {
+            return Ok(vec![]);
+        }
         let style = kicad_ffi_TextStyle {
             width: p.x1, height: p.y1, thick: units(self.pen(p))?, angle: units(angle)?, spacing: p.y2, flags: p.flags, reserved: 0,
         };
@@ -95,6 +98,9 @@ impl Doc {
         }
         let outlined = font.is_some();
         let lines = font.map_or_else(|| self.strokes(p, text, angle), Ok)?;
+        if lines.is_empty() {
+            return Ok(vec![]);
+        }
         let pen = self.pen(p);
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
             lines.into_iter().map(|l| (Shape::Polygon(l, 0.), cut)).collect()

@@ -35,3 +35,13 @@ fn text_of_a_part_stands_upright() {
     let own = sexpr::parse("(fp_text user \"A\" (unlocked yes))").unwrap();
     assert_eq!(Doc::upright(part, Some(&own), 180.), 180.);
 }
+
+#[test]
+fn zero_size_text_skips_stroke_ffi_without_error() {
+    let doc = Doc::default();
+    let zero = kicad_scene_Prim { x1: 0, y1: 0, ..Default::default() };
+    assert!(doc.strokes(&zero, "PIN1", 0.).unwrap().is_empty());
+    let zero_w = kicad_scene_Prim { x1: 0, y1: 1_270_000, ..Default::default() };
+    assert!(doc.strokes(&zero_w, "PIN1", 0.).unwrap().is_empty());
+    std::mem::forget(doc);
+}
