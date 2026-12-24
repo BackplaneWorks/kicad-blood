@@ -76,6 +76,8 @@ enum Grip {
     /// A curved track, and the straight ones that it runs on into.
     Arc { bend: Bend, id: u64, on: [Option<u64>; 2] },
     Via { id: u64, at: XY, span: Span, through: bool },
+    /// Where tracks meet without a pad or via: all that end within this width come along.
+    Joint { at: XY, size: f64 },
 }
 /// What a drag has hold of.
 #[derive(Clone, Debug, PartialEq)]
@@ -262,9 +264,9 @@ impl Held {
             Grip::Segment(i) => drag_shapes::segment(&r.points, *i, to, r.width / 2.),
             Grip::Corner(i) => drag_shapes::corner(&r.points, *i, to, r.width / 2.),
             // A track that ends beside the middle of the via still does so after.
-            Grip::Via { at, span, .. } => {
+            Grip::Via { at, span: Span { size, .. }, .. } | Grip::Joint { at, size } => {
                 let along = |p: XY| nm([to[0] + p[0] - at[0], to[1] + p[1] - at[1]]);
-                if r.curve.is_none() && r.points.iter().all(|p| on_via(*p, *at, span.size)) {
+                if r.curve.is_none() && r.points.iter().all(|p| on_via(*p, *at, *size)) {
                     return r.points.iter().map(|p| along(*p)).collect();
                 }
                 let last = r.points.len() - 1;
@@ -333,6 +335,52 @@ impl Doc {
         (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None }, place)
     }
 
+    /// The tracks on one layer that end within `size` about `here`, each led up to its other end.
+    fn fan(&self, net: &str, layer: &str, here: XY, size: f64) -> R<Vec<Run>> {
+        let mut runs = vec![];
+        let lands = |p: XY| on_via(p, here, size);
+        let (pieces, stops) = self.pieces(net, layer)?;
+        for (arc, t) in self.on_net(net, &[KB_ITEM_TRACK])? {
+            let n = self.expression(t)?;
+            if n.key() != "arc" || n.get("layer").is_none_or(|l| l.arg(0) != layer) {
+                continue;
+            }
+            let (Some(a), Some(m), Some(b)) = (n.xy("start"), n.xy("mid"), n.xy("end")) else { continue };
+            let on: Vec<[XY; 3]> = [[b, m, a], [a, m, b]].into_iter().filter(|l| lands(l[2])).collect();
+            match on[..] {
+                [] => {}
+                [line] => {
+                    let p = line[2];
+                    let width = n.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
+                    runs.push(Run { net: net.into(), layer: layer.into(), width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((arc, onward(line))) });
+                }
+                _ => return Err("A curved track leaves this place and comes back to it".into()),
+            }
+        }
+        for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| lands(*e))) {
+            let (mut run, _) = self.run_of(&pieces, &stops, i, net, layer);
+            if lands(run.points[0]) && lands(run.points[run.points.len() - 1]) && !run.points.iter().all(|p| lands(*p)) {
+                return Err("A track leaves this place and comes back to it".into());
+            }
+            if lands(run.points[0]) {
+                run.points.reverse();
+            }
+            if !runs.contains(&run) {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+    /// What moves with the place where tracks meet at `here`. `None` where a pad or via holds them.
+    fn joint_at(&self, net: &str, layer: &str, here: XY, size: f64) -> R<Option<Vec<Run>>> {
+        let (x, y) = key(here);
+        if self.on_net(net, &[KB_ITEM_VIA, KB_ITEM_PAD])?.iter().any(|(_, t)| (t.x0..=t.x1).contains(&x) && (t.y0..=t.y1).contains(&y)) {
+            return Ok(None);
+        }
+        let runs = self.fan(net, layer, here, size)?;
+        Ok((runs.len() > 1).then_some(runs))
+    }
+
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
     pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<Held>> {
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
@@ -354,11 +402,26 @@ impl Doc {
                     c > 0 && c < last || !stops.contains(&p) && pieces.iter().filter(|q| q.ends.iter().any(|e| key(*e) == p)).count() == 1
                 };
                 let near = if away(at, run.points[i]) < away(at, run.points[i + 1]) { i } else { i + 1 };
-                let grip = if free {
-                    let c = [near, 2 * i + 1 - near].into_iter().find(|c| loose(*c));
-                    Grip::Free(c.ok_or("Both ends of this track are joined to something, so it has no corner to drag")?)
-                } else if away(at, run.points[near]) < run.width / 2. && loose(near) { Grip::Corner(near) } else { Grip::Segment(i) };
-                Held { net, runs: vec![run], grip, own: vec![], gaps: HashMap::new(), free, stack: false }
+                // At any angle there is always an end to take: the nearer one, if it is not held.
+                let at_end = away(at, run.points[near]) < run.width / 2.;
+                let ends = if free { vec![near, 2 * i + 1 - near] } else if at_end { vec![near] } else { vec![] };
+                let mut taken = None;
+                for c in ends {
+                    if loose(c) {
+                        taken = Some((if free { Grip::Free(c) } else { Grip::Corner(c) }, None));
+                    } else if let Some(all) = self.joint_at(&net, &layer, run.points[c], run.width)? {
+                        taken = Some((Grip::Joint { at: run.points[c], size: run.width }, Some(all)));
+                    }
+                    if taken.is_some() {
+                        break;
+                    }
+                }
+                if free && taken.is_none() {
+                    return Err("Pads or vias hold both ends of this track, so it has no corner to drag".into());
+                }
+                let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
+                let runs = all.unwrap_or_else(|| vec![run]);
+                Held { net, runs, grip, own: vec![], gaps: HashMap::new(), free, stack: false }
             }
             (KB_ITEM_TRACK, "arc") => {
                 let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
@@ -398,38 +461,8 @@ impl Doc {
                 // The router finds the tracks of a stack itself.
                 let layers: Vec<String> = self.layers.iter().filter(|l| l.copper && !stack).map(|l| l.name.clone()).collect();
                 let mut runs = vec![];
-                let lands = |p: XY| on_via(p, here, size);
                 for layer in layers {
-                    let (pieces, stops) = self.pieces(&net, &layer)?;
-                    for (arc, t) in self.on_net(&net, &[KB_ITEM_TRACK])? {
-                        let n = self.expression(t)?;
-                        if n.key() != "arc" || n.get("layer").is_none_or(|l| l.arg(0) != layer) {
-                            continue;
-                        }
-                        let (Some(a), Some(m), Some(b)) = (n.xy("start"), n.xy("mid"), n.xy("end")) else { continue };
-                        let on: Vec<[XY; 3]> = [[b, m, a], [a, m, b]].into_iter().filter(|l| lands(l[2])).collect();
-                        match on[..] {
-                            [] => {}
-                            [line] => {
-                                let p = line[2];
-                                let width = n.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
-                                runs.push(Run { net: net.clone(), layer: layer.clone(), width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((arc, onward(line))) });
-                            }
-                            _ => return Err("A curved track leaves this via and comes back to it".into()),
-                        }
-                    }
-                    for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| lands(*e))) {
-                        let (mut run, _) = self.run_of(&pieces, &stops, i, &net, &layer);
-                        if lands(run.points[0]) && lands(run.points[run.points.len() - 1]) && !run.points.iter().all(|p| lands(*p)) {
-                            return Err("A track leaves this via and comes back to it".into());
-                        }
-                        if lands(run.points[0]) {
-                            run.points.reverse();
-                        }
-                        if !runs.contains(&run) {
-                            runs.push(run);
-                        }
-                    }
+                    runs.extend(self.fan(&net, &layer, here, size)?);
                 }
                 Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![], gaps: HashMap::new(), free, stack }
             }
@@ -595,7 +628,7 @@ impl Doc {
 
     /// Places near `to` where the via itself has room, the nearest first, one in each quarter turn.
     /// KiCad pushes the via out of what it runs into; this looks around it ring by ring.
-    fn spots(&mut self, held: &Held, to: XY) -> R<Vec<XY>> {
+    fn room_near(&mut self, held: &Held, to: XY) -> R<Vec<XY>> {
         let Grip::Via { at, span, .. } = &held.grip else { return Ok(vec![]) };
         let (at, step) = (*at, span.size / 6.);
         let none: Vec<Vec<XY>> = held.runs.iter().map(|_| vec![]).collect();
@@ -658,7 +691,7 @@ impl Doc {
         }
         // A via goes to the nearest place that has room for it and its tracks.
         if let Some(size) = via.filter(|_| !out.clear) {
-            for spot in self.spots(held, out.to)? {
+            for spot in self.room_near(held, out.to)? {
                 let there = held.laid(spot);
                 let found = if self.has_room(held, &there, spot)? { Some(there) } else { self.around(held, &there, spot)? };
                 if let Some(found) = found {

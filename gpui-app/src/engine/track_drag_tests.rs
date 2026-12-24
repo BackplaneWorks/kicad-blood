@@ -78,6 +78,19 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
 }
 
 #[test]
+fn all_tracks_that_meet_move_together() {
+    // Three that meet, one of them a little beside the others.
+    let runs = vec![lane("A", &[[0., 0.], [5., 0.]], &[1]), lane("A", &[[10., 0.], [5., 0.]], &[2]), lane("A", &[[5., 5.], [5., 0.05]], &[3])];
+    let held = Held { net: "A".into(), runs, grip: Grip::Joint { at: [5., 0.], size: 0.2 }, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    let lines = held.laid([5., 1.]);
+    assert_eq!(lines.iter().map(|l| l[l.len() - 1]).collect::<Vec<_>>(), [[5., 1.], [5., 1.], [5., 1.05]]);
+    assert_eq!(lines.iter().map(|l| l[0]).collect::<Vec<_>>(), [[0., 0.], [10., 0.], [5., 5.]]);
+    let mut free = held.clone();
+    free.free = true;
+    assert_eq!(free.laid([5., 1.])[0], [[0., 0.], [5., 1.]]);
+}
+
+#[test]
 fn runs_with_a_track_in_common_are_written_together() {
     let p = [[0., 0.], [1., 0.]];
     assert_eq!(shared(&[lane("A", &p, &[1, 2]), lane("A", &p, &[3]), lane("A", &p, &[4, 2]), lane("A", &p, &[5, 3])]), [vec![0, 2], vec![1, 3]]);
@@ -93,11 +106,13 @@ fn drags_on_a_real_board() {
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     let pick = |kind: &str| {
-        let all: Vec<_> = tree.all(kind).filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
+        // "joint" is a track taken by its start.
+        let start = kind == "joint";
+        let all: Vec<_> = tree.all(if start { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
         let step = all.len() / most + 1;
         let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         all.into_iter().skip(first).step_by(step).filter_map(|n| {
-            let at = n.xy("at").or_else(|| n.xy("mid")).or_else(|| n.xy("start").zip(n.xy("end")).map(|(a, b)| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))?;
+            let at = n.xy("start").filter(|_| start).or_else(|| n.xy("at")).or_else(|| n.xy("mid")).or_else(|| n.xy("start").zip(n.xy("end")).map(|(a, b)| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))?;
             Some((kind.to_owned(), n.get("uuid")?.arg(0), at))
         }).collect::<Vec<_>>()
     };
@@ -133,6 +148,10 @@ fn drags_on_a_real_board() {
             say("beside the cursor");
             println!("beside: {uuid} {at:?} {to:?} {:?}", lead.to);
         }
+        if let Grip::Joint { .. } = held.grip {
+            say("with all that meet there");
+            println!("joint: {uuid} {at:?} {to:?} {} runs", held.runs.len());
+        }
         if held.runs.iter().any(|r| r.curve.is_some()) {
             say("with a curve on it");
             println!("curve: {uuid} {at:?} {to:?} {:?}", lead.to);
@@ -141,7 +160,7 @@ fn drags_on_a_real_board() {
             say("with other vias");
         }
         if lead.round || kind == "arc" {
-            println!("{}: {uuid} {at:?} {to:?} {:?}", if lead.round { "round" } else { "arc" }, held.runs[0].layer);
+            println!("{}: {uuid} {at:?} {to:?} {:?}", if lead.round { "round" } else { "arc" }, held.runs.first().map(|r| &r.layer));
         }
         if lead.routed {
             println!("routed: {uuid} {at:?} {to:?} {} vias", lead.vias.len());
@@ -211,6 +230,8 @@ fn drags_several_on_a_real_board() {
         let far = [0.2, -0.3, 0.5, -0.1][i % 4];
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
         let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
+        // The first look reads the board again; the mouse then moves on.
+        doc.drag_lead(&held, *at, Way::Walk).unwrap();
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
