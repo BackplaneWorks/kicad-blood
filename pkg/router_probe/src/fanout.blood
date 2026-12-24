@@ -1,0 +1,78 @@
+namespace router_probe.fanout;
+
+// Compare error identities before and after an in-memory drag. Neither the
+// source document nor its project files are saved by this probe.
+priv fn refill(text: str,project: str,rules: str) -> Option<str> needs { std.tasks.Tasks } {
+    let .Ok(b) = try pcbnew.board.parse(text) else { return .None }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b,project) catch { std.json.Bad { .. } => { return .None } }
+    }
+    let r = pcbnew.rules.prepare(mut b,project,rules)
+    let jobs = pcbnew.zone_board.refill_board_parallel(b,r,Set.new())
+    if jobs.is_empty() { return .Some(text.clone()) }
+    let edits: Vec<pcbnew.zone_delta.Replacement> = []
+    for job in jobs {
+        edits.push(pcbnew.zone_delta.Replacement { uuid:job.uuid.clone(),layer:job.layer_name.clone(),pours:job.pours.clone() })
+    }
+    let .Ok(doc) = try kicad_doc.open(text) else { return .None }
+    let .Some(batch) = pcbnew.zone_delta.prepare(doc.doc,"refill",0,edits) else { return .None }
+    let log = pcbnew.zone_delta.journal()
+    if pcbnew.zone_delta.apply(mut doc.doc,mut log,0,batch).changed == 0 { return .None }
+    let .Ok(out) = try kicad_doc.render(doc) else { return .None }
+    .Some(move out)
+}
+
+priv fn errors(text: str,project: str,rules: str) -> Option<Vec<str>> needs { std.tasks.Tasks } {
+    let .Ok(b) = try pcbnew.board.parse(text) else { return .None }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b,project) catch { std.json.Bad { .. } => { return .None } }
+    }
+    let state = pcbnew.drc.prepare(mut b,project,rules)
+    let keys: Vec<str> = []
+    for v in pcbnew.drc.check(state,b,.None).found {
+        if v.severity != "error" || v.excluded { continue }
+        let key = v.kind.clone()
+        for i in v.items { if i < b.items.len() { key.push(" "); key.push(b.items[i].uuid) } }
+        keys.push(move key)
+    }
+    keys.sort_by { a,b => a.cmp(b) }
+    .Some(move keys)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { return 1 }
+        let base = args[0]
+        let text = std.sys.Fs.read_text("${base}.kicad_pcb") ?? ""
+        let project = std.sys.Fs.read_text("${base}.kicad_pro") ?? ""
+        let rules = std.sys.Fs.read_text("${base}.kicad_dru") ?? ""
+        let .Some(before) = errors(text,project,rules) else { return 2 }
+        let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let .Ok(doc) = try kicad_doc.open(text) else { return 4 }
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let snap = pcbnew.router.snapshot(b.clone())
+        for i in 0..b.items.len() {
+            let item = b.items[i]
+            if item.kind != .Via { continue }
+            let cursor = pcbnew.router.Point { x:item.at.x+100000,y:item.at.y }
+            let .Some(plan) = pcbnew.router.preview_via_drag(mut snap,i,cursor,project,rules,true) else { continue }
+            if plan.tracks.removed.len() < 2 { continue }
+            let ids: Vec<str> = []
+            for j in 0..plan.tracks.changed.len() { ids.push(kicad_doc.definition_id("via-drag-$j")) }
+            let .Some(delta) = pcbnew.router.via_drag_delta(snap,plan,"probe",0,ids,reg) else { return 5 }
+            if pcbnew.router.commit_route(mut doc.doc,[],delta,0) != "OK" { return 6 }
+            let .Ok(changed) = try kicad_doc.render(doc) else { return 7 }
+            let .Some(filled) = refill(changed,project,rules) else { return 14 }
+            let .Some(after) = errors(filled,project,rules) else { return 8 }
+            if !kicad_doc.undo(mut doc.doc,"probe") { return 9 }
+            let .Ok(restored) = try kicad_doc.render(doc) else { return 10 }
+            if restored != text { return 11 }
+            std.sys.Stdio.eprintln("${item.uuid} tracks ${plan.tracks.removed.len()} -> ${ids.len()} errors ${before.len()} -> ${after.len()}")
+            for key in after { if !before.contains(key) { std.sys.Stdio.eprintln(key) } }
+            if before != after { return 12 }
+            return 0
+        }
+        13
+    }
+}
