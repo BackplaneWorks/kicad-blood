@@ -302,6 +302,8 @@ pub enum Edit {
         layer: Option<String>,
     },
     /// Deletes the first and gives the others new ends.
+    /// Drawings that are nothing, doubles, rectangles and the outline; `ids` are those it changes.
+    TidyDrawings { ids: Vec<u64>, how: crate::engine::tidy_drawings::Tidying },
     CleanUp { gone: Vec<u64>, grown: Vec<(u64, [XY; 2])> },
     Dimension { layer: String, shape: Box<Dimension> },
     /// Other points for a zone or a drawing, and with `also` a second one like it. Boards only.

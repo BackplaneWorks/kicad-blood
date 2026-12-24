@@ -487,6 +487,7 @@ impl Form {
             Kind::Ink => self.ink.outcome = Some(self.ink_outcome()),
             Kind::Import => self.settle_import(),
             Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
+            Kind::Neaten => self.ink.outcome = Some(self.neat_outcome()),
             _ => {}
         }
     }

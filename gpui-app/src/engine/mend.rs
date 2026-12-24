@@ -201,6 +201,15 @@ fn healed(all: &mut [Piece], most: f64) {
     }
 }
 
+/// Those of these drawings whose ends had to move for gaps less than `most` nm wide to close.
+pub(super) fn brought_together(all: Vec<Sexpr>, most: f64) -> Vec<(usize, Sexpr)> {
+    let (at, mut pieces): (Vec<usize>, Vec<Piece>) = all.into_iter().enumerate().filter_map(|(i, n)| Some((i, Piece::new(n)?))).unzip();
+    if pieces.len() > 1 {
+        healed(&mut pieces, most);
+    }
+    at.into_iter().zip(pieces).filter(|(_, p)| p.changed).map(|(i, p)| (i, p.done())).collect()
+}
+
 enum Around {
     Ring(Ring),
     Circle(XY, f64),
