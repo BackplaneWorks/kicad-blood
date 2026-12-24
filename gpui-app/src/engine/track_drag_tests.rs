@@ -109,10 +109,12 @@ fn drags_on_a_real_board() {
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let names: HashSet<String> = tree.all("segment").filter_map(|n| Some(n.get("net")?.arg(0))).collect();
     let pick = |kind: &str| {
-        // "joint" is a track taken by its start.
+        // "joint" is a track taken by its start, "pair" one of a differential pair.
         let start = kind == "joint";
-        let all: Vec<_> = tree.all(if start { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
+        let some = |net: String| !net.is_empty() && (kind != "pair" || crate::editors::pair::partner(&net).is_some_and(|p| names.contains(&p.0)));
+        let all: Vec<_> = tree.all(if start || kind == "pair" { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| some(n.arg(0)))).collect();
         let step = all.len() / most + 1;
         let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         all.into_iter().skip(first).step_by(step).filter_map(|n| {
@@ -156,6 +158,10 @@ fn drags_on_a_real_board() {
         if kind == "via" && away(lead.to, nm(to)) > 1e-5 {
             say("beside the cursor");
             println!("beside: {uuid} {at:?} {to:?} {:?}", lead.to);
+        }
+        if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_)) {
+            say("with its other half");
+            println!("pair: {uuid} {at:?} {to:?} pushed {}", lead.pushed.len());
         }
         if let Grip::Joint { .. } = held.grip {
             say("with all that meet there");
@@ -211,6 +217,7 @@ fn drags_on_a_real_board() {
 fn drags_several_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
+    let push = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     let all: Vec<(String, String, String, [XY; 2])> = tree.all("segment").filter_map(|n| Some((n.get("uuid")?.arg(0), n.get("net")?.arg(0), n.get("layer")?.arg(0), [n.xy("start")?, n.xy("end")?]))).filter(|t| away(t.3[0], t.3[1]) > 1.).collect();
@@ -240,12 +247,12 @@ fn drags_several_on_a_real_board() {
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
         let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
         // The first look reads the board again; the mouse then moves on.
-        doc.drag_lead(&held, to, Way::Walk).unwrap();
+        doc.drag_lead(&held, to, push).unwrap();
         let clock = std::time::Instant::now();
-        let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+        let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: Way::Walk, free: false };
-        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false };
+        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
             continue;

@@ -419,6 +419,29 @@ impl Doc {
         Ok((runs.len() > 1).then_some(runs))
     }
 
+    /// The track of a differential pair's other half that runs beside this stretch. As in KiCad they
+    /// are dragged together, whichever of them is taken hold of.
+    fn beside(&self, net: &str, layer: &str, [a, b]: [XY; 2], width: f64) -> R<Option<u64>> {
+        let Some((mate, _)) = crate::editors::pair::partner(net) else { return Ok(None) };
+        let copper = self.copper_of(&mate)?;
+        let long = away(a, b).max(1e-9);
+        let way = [(b[0] - a[0]) / long, (b[1] - a[1]) / long];
+        let along = |p: XY| (p[0] - a[0]) * way[0] + (p[1] - a[1]) * way[1];
+        let across = |p: XY| (p[0] - a[0]) * way[1] - (p[1] - a[1]) * way[0];
+        let mut best: Option<(f64, u64)> = None;
+        for t in copper.tracks.iter().filter(|t| t.layer == layer && t.mid.is_none()) {
+            let [from, to] = t.ends.map(along);
+            let shared = from.max(to).min(long) - from.min(to).max(0.);
+            let [far, other] = t.ends.map(across);
+            let gap = far.abs() - (width + t.width) / 2.;
+            // Farther apart than this they are no pair here, only on their way to their pads.
+            if shared > 0.01 && (far - other).abs() < 1e-3 * away(t.ends[0], t.ends[1]) && gap > 0. && gap < 3. * width && best.is_none_or(|b| gap < b.0) {
+                best = Some((gap, t.id));
+            }
+        }
+        Ok(best.map(|b| b.1))
+    }
+
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
     pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> R<Option<Held>> {
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
@@ -457,6 +480,9 @@ impl Doc {
                 }
                 if free && taken.is_none() {
                     return Err("Pads or vias hold both ends of this track, so it has no corner to drag".into());
+                }
+                if taken.is_none() && let Some(mate) = self.beside(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
+                    return self.hold_tracks(&[id, mate], at);
                 }
                 let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
                 let runs = all.unwrap_or_else(|| vec![run]);
@@ -595,6 +621,24 @@ impl Doc {
         }
         Ok((path, drill))
     }
+    /// The new copper of each net, when there are few enough to push for: one, or two at once.
+    fn pushing(&mut self, held: &Held, lines: &[Vec<XY>], to: XY) -> R<Option<(Vec<(String, Vec<Value>)>, f64)>> {
+        let mut nets: Vec<String> = held.runs.iter().map(|r| r.net.clone()).chain([held.net.clone()]).collect();
+        nets.sort_unstable();
+        nets.dedup();
+        if nets.len() > 2 || nets.len() == 2 && !held.apart(lines) {
+            return Ok(None);
+        }
+        let (mut out, mut bore) = (vec![], 0.);
+        for net in nets {
+            let (path, drill) = self.dragged_copper(held, &net, lines, to)?;
+            bore = drill;
+            if !path.is_empty() {
+                out.push((net, path));
+            }
+        }
+        Ok((!out.is_empty()).then_some((out, bore)))
+    }
     fn has_room(&mut self, held: &Held, lines: &[Vec<XY>], to: XY) -> R<bool> {
         if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_)) && !held.apart(lines) {
             return Ok(false);
@@ -725,8 +769,8 @@ impl Doc {
         let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
-            // Only one net pushes, and only at 45 degrees.
-            let way = if held.free || matches!(held.grip, Grip::Many(_) | Grip::Arc { .. }) { Way::Walk } else { way };
+            // Only at 45 degrees.
+            let way = if held.free || matches!(held.grip, Grip::Arc { .. }) { Way::Walk } else { way };
             if !out.clear && way == Way::Shove && via.is_some() {
                 let pushing = self.router_lead(held, out.to, true)?;
                 if pushing.clear {
@@ -734,9 +778,11 @@ impl Doc {
                 }
             }
             if !out.clear && way == Way::Shove {
-                let (path, drill) = self.dragged_copper(held, &held.net, &lines, out.to)?;
-                if let Some(pushed) = self.push_aside(&[(&held.net, &path)], drill)? {
-                    (out.clear, out.pushed) = (true, pushed);
+                if let Some((paths, drill)) = self.pushing(held, &lines, out.to)? {
+                    let halves: Vec<super::routing::Path> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
+                    if let Some(pushed) = self.push_aside(&halves, drill)? {
+                        (out.clear, out.pushed) = (true, pushed);
+                    }
                 }
             }
         }
@@ -886,8 +932,9 @@ impl Doc {
             Batch { put, ..Batch::default() }
         } else {
             let lines: Vec<Vec<XY>> = lead.runs.iter().map(|r| r.2.clone()).collect();
-            let (path, drill) = self.dragged_copper(&held, &held.net, &lines, lead.to)?;
-            self.shove(&[(&held.net, &path)], drill, put)?
+            let (paths, drill) = self.pushing(&held, &lines, lead.to)?.ok_or("Nothing here can be pushed out of the way")?;
+            let halves: Vec<super::routing::Path> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
+            self.shove(&halves, drill, put)?
         };
         let mut own = vec![];
         for id in ids {
