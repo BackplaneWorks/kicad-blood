@@ -93,3 +93,71 @@ test "PlaceFootprintFromLibrary resolves fp-lib-table, sets lib_full, and flips 
         if rpl_bad is .Some(rep) { assert rep.code == BAD }
     }
 }
+
+test "UpdateBoardStackup and SetBoardEnabledLayers update board stackup, layers, and drop removed-layer items" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user) (45 "Margin" user) (46 "F.CrtYd" user) (47 "B.CrtYd" user) (36 "F.SilkS" user)) (net 0 "") (net 1 "SIG") (segment (start 1 1) (end 5 5) (width 0.2) (layer "In1.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000010")) (segment (start 1 1) (end 5 5) (width 0.2) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000011")))"#
+        std.sys.Fs.write("/layers.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, "/layers.kicad_pcb").is_none()
+
+        // 1. SetBoardEnabledLayers rejects odd copper layer count (3)
+        let req_odd = std.bytes.Bytes.new()
+        put_uint(mut req_odd, 2, 3)
+        let r_odd = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.SetBoardEnabledLayers"), req_odd.view_of())
+        if r_odd is .Some(rep) { assert rep.code == BAD }
+
+        // 2. SetBoardEnabledLayers reduces 4->2 copper layers, keeps mandatory layers + F.Mask (42), drops In1.Cu segment
+        let req_l = std.bytes.Bytes.new()
+        put_uint(mut req_l, 2, 2)
+        let lpack = std.bytes.Bytes.new()
+        push_varint(mut lpack, 42) // F.Mask
+        push_varint(mut lpack, 4)  // In1.Cu (ignored per proto spec)
+        put_message(mut req_l, 3, lpack)
+        let r_l = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.SetBoardEnabledLayers"), req_l.view_of())
+        assert r_l is .Some(_)
+        if r_l is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.board.commands.BoardEnabledLayersResponse"
+            assert uint(rep.body.view_of(), 1) == 2
+            let got = uints(rep.body.view_of(), 2)
+            assert got.contains(F_CU) && got.contains(B_CU) && got.contains(42) && got.contains(47) && got.contains(48) && got.contains(49) && got.contains(50)
+            assert !got.contains(4) && !got.contains(5)
+        }
+        let after_l = kicad_doc.render(s.docs[0].src) ?? ""
+        assert !after_l.contains("00000000-0000-4000-8000-000000000010")
+        assert after_l.contains("00000000-0000-4000-8000-000000000011")
+        assert modified(s.docs[0])
+
+        // 3. UpdateBoardStackup writes HASL finish + impedance=true + 3 layers and round-trips through GetBoardStackup
+        let st = std.bytes.Bytes.new()
+        let fin = std.bytes.Bytes.new()
+        put_text(mut fin, 1, "HASL")
+        put_message(mut st, 1, fin)
+        let imp = std.bytes.Bytes.new()
+        put_bool(mut imp, 1, true)
+        put_message(mut st, 2, imp)
+        for spec in [(F_CU, 1u64, 70_000i64, "", "F.Cu"), (0u64, 2u64, 1_460_000i64, "FR4", "dielectric 1"), (B_CU, 1u64, 70_000i64, "", "B.Cu")] {
+            let lm = std.bytes.Bytes.new()
+            put_distance(mut lm, 1, spec.2)
+            if spec.0 > 0 { put_uint(mut lm, 2, spec.0) }
+            put_bool(mut lm, 3, true)
+            put_uint(mut lm, 4, spec.1)
+            if !spec.3.is_empty() { put_text(mut lm, 7, spec.3) }
+            put_text(mut lm, 8, spec.4)
+            put_message(mut st, 4, lm)
+        }
+        let req_st = std.bytes.Bytes.new()
+        put_message(mut req_st, 2, st)
+        let r_st = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.UpdateBoardStackup"), req_st.view_of())
+        assert r_st is .Some(_)
+        if r_st is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.board.commands.BoardStackupResponse"
+            let got_st = part(rep.body.view_of(), 1)
+            assert text(part(got_st, 1), 1) == "HASL"
+            assert uint(part(got_st, 2), 1) == 1
+            let layers = every(got_st, 4)
+            assert layers.len() == 3
+            assert int(part(got_st[layers[0].from..layers[0].to], 1), 1) == 70_000
+        }
+    }
+}

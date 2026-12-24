@@ -1,11 +1,15 @@
 /// Live PCB board operations for KiCad 10 IPC v1:
 ///   - `kiapi.board.commands.GetBoardStackup`
+///   - `kiapi.board.commands.UpdateBoardStackup`
+///   - `kiapi.board.commands.SetBoardEnabledLayers`
 ///   - `kiapi.board.commands.RefillZones`
 ///   - `kiapi.board.commands.PlaceFootprintFromLibrary`
 namespace kicad_ipc
 
-pub const BOARD_OPS_COMMANDS: [(str, str, bool); 3] = [
+pub const BOARD_OPS_COMMANDS: [(str, str, bool); 5] = [
     ("kiapi.board.commands.GetBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
+    ("kiapi.board.commands.UpdateBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
+    ("kiapi.board.commands.SetBoardEnabledLayers", "kiapi.board.commands.BoardEnabledLayersResponse", true),
     ("kiapi.board.commands.RefillZones", "google.protobuf.Empty", true),
     ("kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.common.commands.PlaceFromLibraryResponse", true),
 ]
@@ -129,6 +133,335 @@ pub fn get_board_stackup(d: Open) -> Reply {
     let o = std.bytes.Bytes.new()
     put_message(mut o, 1, stackup)
     good("kiapi.board.commands.BoardStackupResponse", move o)
+}
+
+priv fn replace_board_text(mut d: Open, move updated: str) -> Option<Reply> {
+    let next_src = kicad_doc.open_owned(move updated) catch {
+        _ => return .Some(refuse(INTERNAL, "failed to re-parse updated board"))
+    }
+    d.src = move next_src
+    let kept: Vec<str> = []
+    let kept_set: Set<str> = Set.new()
+    for id in d.order {
+        if kicad_doc.item(d.src.doc, id).is_some() {
+            kept.push(id.clone())
+            kept_set.insert(id.clone())
+        }
+    }
+    d.order = move kept
+    d.known = move kept_set
+    d.scene = []
+    d.frame = []
+    if kicad_doc.sequence(d.src.doc) == d.saved {
+        d.saved = 18446744073709551615
+    }
+    .None
+}
+
+priv fn fmt_f64_trim(v: f64) -> str {
+    let scaled = if v >= 0.0 { (v * 1_000_000.0 + 0.5).to_i64() } else { (v * 1_000_000.0 - 0.5).to_i64() }
+    kicad_scene.millimetres(scaled)
+}
+
+priv fn stackup_type_to_str(ltype: u64, lid: u64, diel_type: u64) -> str {
+    match ltype {
+        1 => "copper",
+        2 => if diel_type == 3 { "prepreg" } else { "core" },
+        3 => if lid == 39 { "Bottom Silk Screen" } else { "Top Silk Screen" },
+        4 => if lid == 41 { "Bottom Solder Mask" } else { "Top Solder Mask" },
+        5 => if lid == 37 { "Bottom Solder Paste" } else { "Top Solder Paste" },
+        _ => "user",
+    }
+}
+
+/// Update `(setup (stackup ...))` on the open board and return the normalized `BoardStackupResponse`.
+pub fn update_board_stackup(mut d: Open, body: [u8]) -> Reply {
+    if !has(body, 2) { return refuse(BAD, "stackup is required") }
+    let st = part(body, 2)
+    let finish = text(part(st, 1), 1)
+    let has_imp = has(st, 2)
+    let imp_ctrl = uint(part(st, 2), 1) != 0
+    let edge = part(st, 3)
+    let castellated = uint(edge, 1) != 0
+    let edge_plating = uint(edge, 2) != 0
+
+    let sb = std.bytes.Bytes.with_capacity(512)
+    sb.push_str("(stackup")
+    let diel_idx: u64 = 1
+    for lf in every(st, 4) {
+        let lm = st[lf.from..lf.to]
+        let thick_nm = int(part(lm, 1), 1)
+        let lid = uint(lm, 2)
+        let ltype = uint(lm, 4)
+        let mat = text(lm, 7)
+        let uname = text(lm, 8)
+        let er: f64 = 0.0
+        let lt: f64 = 0.0
+        let diel_type: u64 = 2
+
+        if has(lm, 5) {
+            let dl = part(lm, 5)
+            let dt = uint(dl, 2)
+            if dt == 2 || dt == 3 { diel_type = dt }
+            let dps = every(dl, 1)
+            if !dps.is_empty() {
+                let dp = dl[dps[0].from..dps[0].to]
+                er = double(dp, 1)
+                lt = double(dp, 2)
+                let dmat = text(dp, 3)
+                if !dmat.is_empty() { mat = move dmat }
+                let dth = int(part(dp, 4), 1)
+                if dth > 0 && thick_nm <= 0 { thick_nm = dth }
+            }
+        } else if has(lm, 9) {
+            let sm = part(lm, 9)
+            er = double(sm, 1)
+            lt = double(sm, 2)
+            let smat = text(sm, 3)
+            if !smat.is_empty() { mat = move smat }
+            let sth = int(part(sm, 4), 1)
+            if sth > 0 && thick_nm <= 0 { thick_nm = sth }
+        } else if has(lm, 10) {
+            let sk = part(lm, 10)
+            let kmat = text(sk, 1)
+            if !kmat.is_empty() { mat = move kmat }
+        }
+
+        let lname = if !uname.is_empty() {
+            uname.clone()
+        } else if lid > 0 && !layer_text(lid).is_empty() {
+            layer_text(lid)
+        } else if ltype == 2 {
+            let s = "dielectric $diel_idx"
+            diel_idx += 1
+            move s
+        } else {
+            "layer"
+        }
+        let tstr = stackup_type_to_str(ltype, lid, diel_type)
+        sb.push_str("\n\t\t\t(layer ")
+        sb.push_str(quoted(lname))
+        sb.push_str("\n\t\t\t\t(type ")
+        sb.push_str(quoted(tstr))
+        sb.push_str(")")
+        if !mat.is_empty() {
+            sb.push_str("\n\t\t\t\t(material ")
+            sb.push_str(quoted(mat))
+            sb.push_str(")")
+        }
+        if thick_nm > 0 {
+            sb.push_str("\n\t\t\t\t(thickness ")
+            sb.push_str(kicad_scene.millimetres(thick_nm))
+            sb.push_str(")")
+        }
+        if er > 0.0 {
+            sb.push_str("\n\t\t\t\t(epsilon_r ")
+            sb.push_str(fmt_f64_trim(er))
+            sb.push_str(")")
+        }
+        if lt > 0.0 {
+            sb.push_str("\n\t\t\t\t(loss_tangent ")
+            sb.push_str(fmt_f64_trim(lt))
+            sb.push_str(")")
+        }
+        sb.push_str("\n\t\t\t)")
+    }
+    if !finish.is_empty() {
+        sb.push_str("\n\t\t\t(copper_finish ")
+        sb.push_str(quoted(finish))
+        sb.push_str(")")
+    }
+    if has_imp {
+        sb.push_str(if imp_ctrl { "\n\t\t\t(dielectric_constraints yes)" } else { "\n\t\t\t(dielectric_constraints no)" })
+    }
+    if castellated { sb.push_str("\n\t\t\t(castellated_pads yes)") }
+    if edge_plating { sb.push_str("\n\t\t\t(edge_plating yes)") }
+    sb.push_str("\n\t\t)")
+    let new_stackup = sb.to_str() ?? "(stackup)"
+
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board") }
+    if nodes.is_empty() || !nodes[0].list { return refuse(INTERNAL, "invalid board S-expr") }
+
+    let updated = ""
+    let setup_idx: Option<u64> = .None
+    let stackup_idx: Option<u64> = .None
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(raw, nodes, j) == "setup" {
+            setup_idx = .Some(j)
+            let k = j + 2
+            while k < nodes[j].after {
+                if nodes[k].list && head(raw, nodes, k) == "stackup" {
+                    stackup_idx = .Some(k)
+                    break
+                }
+                k = nodes[k].after
+            }
+            break
+        }
+        j = nodes[j].after
+    }
+    if stackup_idx is .Some(si) {
+        updated = "${raw[0..nodes[si].start]}$new_stackup${raw[nodes[si].end..raw.len()]}"
+    } else if setup_idx is .Some(sui) {
+        let ins = nodes[sui].end - 1
+        updated = "${raw[0..ins]}\n\t\t$new_stackup\n\t${raw[ins..raw.len()]}"
+    } else {
+        let ins = nodes[0].end - 1
+        updated = "${raw[0..ins]}\n\t(setup\n\t\t$new_stackup\n\t)\n${raw[ins..raw.len()]}"
+    }
+    if replace_board_text(mut d, move updated) is .Some(err) { return err }
+    get_board_stackup(d)
+}
+
+priv fn file_layer_id(api_id: u64) -> u64 {
+    if api_id == F_CU { return 0 }
+    if api_id == B_CU { return 2 }
+    if api_id > F_CU && api_id < B_CU { return (api_id - 3) * 2 + 2 }
+    match api_id {
+        35 => 33, 36 => 32, 37 => 35, 38 => 34, 39 => 37, 40 => 36,
+        41 => 39, 42 => 38, 43 => 40, 44 => 41, 45 => 42, 46 => 43,
+        47 => 44, 48 => 45, 49 => 47, 50 => 46, 51 => 49, 52 => 48,
+        _ => 50 + (api_id - 53),
+    }
+}
+
+/// Update enabled copper & non-copper layers on the open board per `api_handler_pcb.cpp:handleSetBoardEnabledLayers`.
+pub fn set_board_enabled_layers(mut d: Open, body: [u8]) -> Reply {
+    let cu_count = uint(body, 2)
+    if cu_count < 2 || cu_count % 2 != 0 {
+        return refuse(BAD, "copper_layer_count must be an even number of at least 2")
+    }
+    if cu_count > 32 {
+        return refuse(BAD, "copper_layer_count must be below 32")
+    }
+
+    let enabled_set: Set<u64> = Set.new()
+    // Mandatory layers (Edge.Cuts=47, Margin=48, B.CrtYd=49, F.CrtYd=50)
+    enabled_set.insert(47)
+    enabled_set.insert(48)
+    enabled_set.insert(49)
+    enabled_set.insert(50)
+    // Requested non-copper layers (copper layers in field 3 are ignored per proto spec)
+    for n in uints(body, 3) {
+        if n > B_CU && !layer_text(n).is_empty() {
+            enabled_set.insert(n)
+        }
+    }
+    // Copper layers for copper_layer_count
+    enabled_set.insert(F_CU)
+    enabled_set.insert(B_CU)
+    for k in 1u64..(cu_count - 1) {
+        enabled_set.insert(F_CU + k)
+    }
+
+    let enabled: Vec<u64> = []
+    for n in 3u64..99 {
+        if enabled_set.contains(n) { enabled.push(n) }
+    }
+
+    let removed_names: Set<str> = Set.new()
+    for old_l in d.layers {
+        if !enabled_set.contains(old_l) {
+            let nm = layer_text(old_l)
+            if !nm.is_empty() { removed_names.insert(nm) }
+        }
+    }
+    let changed = d.sheet.copper != cu_count || d.layers.len() != enabled.len()
+    if !changed {
+        for idx in 0..enabled.len() {
+            if d.layers[idx] != enabled[idx] { changed = true; break }
+        }
+    }
+
+    if changed {
+        let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+        let nodes = kicad_sexpr.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board") }
+        if nodes.is_empty() || !nodes[0].list { return refuse(INTERNAL, "invalid board S-expr") }
+
+        // Preserve existing (layers ...) definitions by layer name where present
+        let existing_defs: Map<str, str> = Map.new()
+        let layers_node: Option<u64> = .None
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if nodes[j].list && head(raw, nodes, j) == "layers" {
+                layers_node = .Some(j)
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && k + 2 < nodes[k].after {
+                        let lname = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                        existing_defs.insert(lname, raw[nodes[k].start..nodes[k].end].clone())
+                    }
+                    k = nodes[k].after
+                }
+                break
+            }
+            j = nodes[j].after
+        }
+
+        let lb = std.bytes.Bytes.with_capacity(512)
+        lb.push_str("(layers")
+        for api_id in enabled {
+            let lname = layer_text(api_id)
+            if existing_defs.lookup(lname) is .Some(ex) {
+                lb.push_str("\n\t\t")
+                lb.push_str(ex)
+            } else {
+                let fid = file_layer_id(api_id)
+                let kind = if api_id >= F_CU && api_id <= B_CU { "signal" } else { "user" }
+                lb.push_str("\n\t\t($fid ")
+                lb.push_str(quoted(lname))
+                lb.push_str(" $kind)")
+            }
+        }
+        lb.push_str("\n\t)")
+        let new_layers = lb.to_str() ?? "(layers)"
+
+        // Rebuild board text: replace (layers ...) and drop any top-level items solely on removed layers
+        let out = std.bytes.Bytes.with_capacity(raw.len() + 256)
+        let cursor: u64 = 0
+        let jj: u64 = 2
+        while jj < nodes[0].after {
+            if layers_node is .Some(ln) && jj == ln {
+                out.push_str(raw[cursor..nodes[jj].start])
+                out.push_str(new_layers)
+                cursor = nodes[jj].end
+            } else if !removed_names.is_empty() && nodes[jj].list {
+                let h = head(raw, nodes, jj)
+                if h == "segment" || h == "arc" || h == "gr_line" || h == "gr_arc" || h == "gr_rect" ||
+                   h == "gr_circle" || h == "gr_poly" || h == "gr_text" || h == "zone" {
+                    let drop = false
+                    let kk = jj + 2
+                    while kk < nodes[jj].after {
+                        if nodes[kk].list && head(raw, nodes, kk) == "layer" && kk + 2 < nodes[kk].after {
+                            let il = kicad_scene.unquote(raw[nodes[kk + 2].start..nodes[kk + 2].end].clone())
+                            if removed_names.contains(il) { drop = true }
+                            break
+                        }
+                        kk = nodes[kk].after
+                    }
+                    if drop {
+                        out.push_str(raw[cursor..nodes[jj].start])
+                        cursor = nodes[jj].end
+                    }
+                }
+            }
+            jj = nodes[jj].after
+        }
+        out.push_str(raw[cursor..raw.len()])
+        let updated = out.to_str() ?? raw.clone()
+        if replace_board_text(mut d, move updated) is .Some(err) { return err }
+        d.sheet.copper = cu_count
+        d.layers = enabled.clone()
+    }
+
+    let rep = std.bytes.Bytes.new()
+    put_uint(mut rep, 1, d.sheet.copper)
+    let lbuf = std.bytes.Bytes.new()
+    for n in d.layers { push_varint(mut lbuf, n) }
+    put_message(mut rep, 2, lbuf)
+    good("kiapi.board.commands.BoardEnabledLayersResponse", move rep)
 }
 
 priv fn format_filled_polys(layer: str, rings: [Vec<pcbnew.polygon.Point>]) -> str {
@@ -409,11 +742,13 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply n
     good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
 }
 
-/// Unified dispatcher for `GetBoardStackup`, `RefillZones`, and `PlaceFootprintFromLibrary`.
+/// Unified dispatcher for `GetBoardStackup`, `UpdateBoardStackup`, `SetBoardEnabledLayers`, `RefillZones`, and `PlaceFootprintFromLibrary`.
 pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
     if d.kind != DOC_PCB { return .None }
     match c.kind {
         "kiapi.board.commands.GetBoardStackup" => .Some(get_board_stackup(d)),
+        "kiapi.board.commands.UpdateBoardStackup" => .Some(update_board_stackup(mut d, body)),
+        "kiapi.board.commands.SetBoardEnabledLayers" => .Some(set_board_enabled_layers(mut d, body)),
         "kiapi.board.commands.RefillZones" => .Some(refill_zones(mut d, c, body)),
         "kiapi.board.commands.PlaceFootprintFromLibrary" => .Some(place_footprint_from_library(mut d, c, body)),
         _ => .None,
