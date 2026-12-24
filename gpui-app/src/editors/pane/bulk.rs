@@ -662,7 +662,7 @@ impl KicadBloodPane {
         let (edit, what) = form.edit()?;
         let sheet = self.sheet()?;
         if sheet.doc.path() != path || sheet.doc.revision() != revision || sheet.doc.behind()? {
-            return Err("The board changed meanwhile. Close this and open it again".into());
+            return Err("The document changed meanwhile. Close this and open it again".into());
         }
         if let Edit::Delete { ids } | Edit::CleanUp { gone: ids, .. } | Edit::TidyDrawings { ids, .. } = &edit {
             sheet.tools.selection.retain(|id| !ids.contains(id));

@@ -1,5 +1,5 @@
-//! Properties: all that can be changed of the selected items of a board, in one form. What is typed is tried on
-//! copies first, so that the rows follow each other and what is wrong is said before anything changes.
+//! Edit the selected items in one form. Board rows update as their dependencies change.
+//! Schematic fields are validated together when the user applies them.
 use super::*;
 
 /// More than this would be slow to try at every key.
@@ -9,6 +9,7 @@ type Row = (String, String);
 #[derive(Default)]
 pub(super) struct Own {
     ids: Vec<u64>,
+    schematic: bool,
     /// "Via", "Footprint R1" or "3 items".
     pub(super) name: String,
     /// As the items are now.
@@ -62,7 +63,10 @@ impl Form {
                 self.fields.push(old.swap_remove(at));
             } else {
                 let list = self.own.lists.get(key).filter(|l| !l.is_empty());
-                let flag = i < texts && list.is_none_or(|l| l.iter().all(|c| c == "yes" || c == "no"));
+                let flag = match list {
+                    Some(l) => (self.own.schematic || i < texts) && l.iter().all(|c| c == "yes" || c == "no"),
+                    None => !self.own.schematic && i < texts,
+                };
                 let answer = matches!(find(&self.own.base, key).unwrap_or(now), "yes" | "no");
                 let made = match list {
                     _ if flag && answer => Value::Tick(value == "yes"),
@@ -106,6 +110,15 @@ impl Form {
         if own.given.is_empty() {
             return Err("Nothing is changed yet".into());
         }
+        if own.schematic {
+            if let ([id], [(key, value)]) = (own.ids.as_slice(), own.given.as_slice()) {
+                return Ok((Edit::SetProperty { id: *id, key: key.clone(), value: value.clone() }, format!("Changes {key}")));
+            }
+            // Moving and turning go through put_at, outside the batch field setter.
+            if own.given.iter().any(|(key, _)| matches!(key.as_str(), "X" | "Y" | "Angle")) {
+                return Err("Apply X, Y or Angle one at a time, separately from other changes".into());
+            }
+        }
         let changes = own.ids.iter().flat_map(|&id| own.given.iter().map(move |(k, v)| (id, k.clone(), v.clone()))).collect();
         let names: Vec<&str> = own.given.iter().map(|g| g.0.as_str()).collect();
         let whom = if own.ids.len() > 1 { format!(" of {}", own.name) } else { String::new() };
@@ -115,6 +128,7 @@ impl Form {
 
 impl KicadBloodPane {
     pub(super) fn open_own(&mut self) -> Result<(), String> {
+        let schematic = self.mode() == EditorMode::Schematic;
         let sheet = self.sheet()?;
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
@@ -125,12 +139,15 @@ impl KicadBloodPane {
             let id = sheet.doc.hit_seen(at, 5. * reach, &sheet.scene)?.ok_or("Nothing is selected")?;
             // A pad is smaller than its part or the tracks that end on it, so it is what was meant.
             let layer = sheet.tools.layer.clone();
-            if matches!(sheet.doc.kind(id)?.0.as_str(), "footprint" | "track") && sheet.doc.pad_at(at, 0., &layer)?.is_some() {
+            if !schematic && matches!(sheet.doc.kind(id)?.0.as_str(), "footprint" | "track") && sheet.doc.pad_at(at, 0., &layer)?.is_some() {
                 return self.open_pad();
             }
             sheet.tools.selection = [id].into();
         }
         let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        if ids.len() > MOST && schematic {
+            return Err(format!("Select at most {MOST} items, or use Edit Text & Graphics"));
+        }
         if ids.len() > MOST {
             return Err(format!("Select at most {MOST} items, or change them with Edit Tracks & Vias or Edit Text & Graphics"));
         }
@@ -146,12 +163,15 @@ impl KicadBloodPane {
             1 => name,
             n => counted(n, "item"),
         };
-        let base: Vec<Row> = fields.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        let mut base: Vec<Row> = fields.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        if schematic {
+            base.sort_by_key(|(key, _)| matches!(key.as_str(), "X" | "Y" | "Angle"));
+        }
         if base.is_empty() {
             return Err("This item has nothing to edit".into());
         }
         let mut form = Form::new(Kind::Own, sheet.doc.path().to_owned(), sheet.doc.revision());
-        form.own = Own { ids, name, base: base.clone(), ..Own::default() };
+        form.own = Own { ids, name, schematic, base: base.clone(), ..Own::default() };
         if matches!(kind.as_str(), "track" | "arc" | "zone") {
             form.own.lists.insert("Layer".into(), sheet.copper());
         }
@@ -161,9 +181,13 @@ impl KicadBloodPane {
         Ok(())
     }
     fn lists_for(&mut self, own: &mut Own, rows: &[Row]) {
-        for (key, _) in rows {
+        for (key, now) in rows {
             if !own.lists.contains_key(key) {
-                let list = self.choices(key);
+                let list = if own.schematic {
+                    self.sheet().map(|s| s.doc.sheet_choices(own.ids[0], key, now)).unwrap_or_default()
+                } else {
+                    self.choices(key)
+                };
                 own.lists.insert(key.clone(), list);
             }
         }
@@ -172,6 +196,11 @@ impl KicadBloodPane {
     pub(super) fn settle_own(&mut self) {
         let Some(mut form) = self.bulk.take_if(|f| f.kind == Kind::Own) else { return };
         if let Some(given) = form.newly_given() {
+            if form.own.schematic {
+                form.own.given = given;
+                self.bulk = Some(form);
+                return;
+            }
             match self.tried(&form.own, given) {
                 Ok((rows, given)) => {
                     self.lists_for(&mut form.own, &rows);
@@ -277,6 +306,60 @@ mod tests {
         // Back to how it was is no change.
         set(&mut f, "Size", "0.6");
         assert_eq!(f.newly_given().unwrap(), rows(&[("Locked", "yes")]));
+    }
+
+    #[test]
+    fn schematic_fields_share_an_edit_but_position_uses_its_own_path() {
+        let mut f = blank(Kind::Own);
+        let base = rows(&[("Value", "yes"), ("Do not populate", "no")]);
+        f.own = Own { ids: vec![4, 5], schematic: true, base: base.clone(), ..Own::default() };
+        f.own.lists.insert("Do not populate".into(), vec!["yes".into(), "no".into()]);
+        f.lay_out_own(&base);
+        assert!(matches!(f.fields[1].value, Value::Text(_)));
+        assert!(matches!(f.fields[2].value, Value::Tick(false)));
+        set(&mut f, "Value", "22k");
+        set(&mut f, "Do not populate", "yes");
+        f.own.given = f.newly_given().unwrap();
+        let Edit::SetProperties { changes } = f.own_edit().unwrap().0 else { panic!() };
+        assert_eq!(changes.len(), 4);
+        assert_eq!(changes[3], (5, "Do not populate".into(), "yes".into()));
+        f.own.ids.truncate(1);
+        f.own.given.push(("X".into(), "10".into()));
+        assert!(f.own_edit().unwrap_err().contains("separately"));
+        f.own.given = rows(&[("X", "10")]);
+        assert!(matches!(f.own_edit().unwrap().0, Edit::SetProperty { id: 4, key, .. } if key == "X"));
+    }
+
+    #[test]
+    #[ignore = "KICAD_TEST_SHEET=KiCad qa/data/eeschema/issue22854/test.kicad_sch and KICAD_BLOOD_LIB"]
+    fn schematic_properties_undo_together() {
+        let path = std::path::PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let original = doc.text().unwrap();
+        let connector = |doc: &mut crate::engine::Document| {
+            doc.scene().unwrap().items().iter()
+                .find(|item| doc.uuid(item.id).as_deref() == Ok("b3a4452b-7592-4516-a19b-067aabba13d8"))
+                .unwrap().id
+        };
+        let id = connector(&mut doc);
+        let base: Vec<Row> = doc.properties(id).unwrap().into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        let mut f = blank(Kind::Own);
+        f.own = Own { ids: vec![id], schematic: true, base: base.clone(), ..Own::default() };
+        for (key, now) in &base {
+            f.own.lists.insert(key.clone(), doc.sheet_choices(id, key, now));
+        }
+        f.lay_out_own(&base);
+        set(&mut f, "Value", "Debug port");
+        set(&mut f, "Do not populate", "yes");
+        f.own.given = f.newly_given().unwrap();
+        doc.apply(&f.own_edit().unwrap().0).unwrap();
+        let id = connector(&mut doc);
+        let after = doc.properties(id).unwrap();
+        for (key, value) in [("Value", "Debug port"), ("Do not populate", "yes")] {
+            assert!(after.iter().any(|f| f.0 == key && f.1 == value));
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == original);
     }
 
     #[test]

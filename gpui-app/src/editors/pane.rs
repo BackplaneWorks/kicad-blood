@@ -2883,26 +2883,7 @@ impl KicadBloodPane {
                 }
                 self.fill_zones(None, None, 0, cx);
             }
-            Properties if self.mode() == EditorMode::Pcb => self.open_bulk(bulk::Kind::Own)?,
-            Properties => {
-                let sheet = self.sheet()?;
-                let mut id = sheet.tools.selection.first().copied();
-                if id.is_none() {
-                    if let Some(at) = sheet.view.cursor {
-                        id = sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?;
-                    }
-                }
-                let id = id.ok_or("Nothing is selected")?;
-                sheet.tools.selection = [id].into();
-                let mut fields: Vec<_> =
-                    sheet.doc.properties(id)?.into_iter().filter(|p| p.2).map(|p| (p.0, p.1)).collect();
-                if self.mode() == EditorMode::Schematic {
-                    // Where it is comes last.
-                    fields.sort_by_key(|f| matches!(f.0.as_str(), "X" | "Y" | "Angle"));
-                }
-                let value = fields.first().ok_or("This item has nothing to edit")?.1.clone();
-                self.ask(Ask::Property { id, fields, index: 0 }, value);
-            }
+            Properties => self.open_bulk(bulk::Kind::Own)?,
             _ => {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
