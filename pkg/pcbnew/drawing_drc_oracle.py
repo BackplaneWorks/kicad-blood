@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare Blood's DRC with live `kicad-cli pcb drc` on random drawings next to copper, silk, text and board edges.
 drawing_drc_oracle.py PROBE KICAD_CLI [BOARDS] [SEED] [KIND...]. PROBE is drc_probe.check. Boards lie in a temporary directory.
-Each board holds a grid of patches: one drawing with a few neighbours. Findings are matched by type, items, severity and distance."""
+Each board holds a grid of patches: one drawing with a few neighbours. Findings are matched by type, items, severity, distance
+and, to the nanometre, the place of the marker."""
 import collections, concurrent.futures as cf, json, os, random, re, subprocess, sys, tempfile, uuid
 from pathlib import Path
 probe, cli = sys.argv[1:3]
@@ -118,14 +119,14 @@ def run(n):
     for v in json.load(open(d / 'drc.json'))['violations']:
         if v['type'] in SKIP: continue
         m = re.search(r'actual (-?[\d.]+) mm', v['description'])
-        want[v['type'], tuple(sorted(i['uuid'] for i in v['items'])), v['severity']].append((num(m[1]) if m else None, v['description'], [i['pos'] for i in v['items']]))
+        want[v['type'], tuple(sorted(i['uuid'] for i in v['items'])), v['severity']].append((num(m[1]) if m else None, v['description'], (round(v['pos']['x'] * 1e6), round(v['pos']['y'] * 1e6)) if 'pos' in v else None))
     q = subprocess.run([probe, str(d / 'x.kicad_pcb')], capture_output=True, text=True)
     if q.returncode: return b, None, 'ours: ' + (q.stdout + q.stderr)[-300:]
     for l in q.stdout.splitlines():
         if l[0] == '#': continue
         f = l.split(' ')
         if f[0] in SKIP: continue
-        got[f[0], tuple(sorted(x for x in f[7:9] if x)), f[1]].append((num(int(f[5]) / 1e6), l))
+        got[f[0], tuple(sorted(x for x in f[7:9] if x)), f[1]].append((num(int(f[5]) / 1e6), l, (int(f[2]), int(f[3]))))
     return b, want, got
 
 
@@ -146,10 +147,11 @@ for n, (b, want, got) in enumerate(done):
         why = 'missing' if len(w) > len(g) else 'extra' if len(g) > len(w) else ''
         if not why and any(x[0] is not None and abs(x[0] - y[0]) > .001 and not (key[0] in ('silk_overlap', 'silk_over_copper') and y[0] < x[0]) for x, y in zip(sorted(w, key=str), sorted(g, key=str))): why = 'distance'
         if why == 'extra' and count[key[0]] >= 199: why = ''
+        if not why and len(w) == len(g) and all(x[2] for x in w) and sorted(x[2] for x in w) != sorted(x[2] for x in g): why = 'place'
         if not why: continue
         c[why] += 1; differs = True
         if re.search(os.environ.get("ONLY", "."), "%s %s %s" % (why, key[0], [name(u) for u in key[1]])) and shown < int(os.environ.get('SHOW', 6)): shown += 1; print('board %d %s %s %s\n   kicad %s\n   ours  %s' % (n, why, key[0], [(name(u), u) for u in key[1]], w, [x[1] for x in g]))
     bad += differs
-print('%-16s %-26s %6s %6s %7s %6s %8s' % ('drawing', 'finding', 'kicad', 'same', 'missing', 'extra', 'distance'))
-for (k, t), c in sorted(tally.items()): print('%-16s %-26s %6d %6d %7d %6d %8d' % (k, t, *(c[x] for x in ('kicad', 'same', 'missing', 'extra', 'distance'))))
+print('%-16s %-26s %6s %6s %7s %6s %8s %6s' % ('drawing', 'finding', 'kicad', 'same', 'missing', 'extra', 'distance', 'place'))
+for (k, t), c in sorted(tally.items()): print('%-16s %-26s %6d %6d %7d %6d %8d %6d' % (k, t, *(c[x] for x in ('kicad', 'same', 'missing', 'extra', 'distance', 'place'))))
 print('%d boards, %d differ' % (boards, bad))
