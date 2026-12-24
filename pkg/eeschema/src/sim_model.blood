@@ -41,7 +41,7 @@ struct Model {
 /// A wrapper that calls one subcircuit once for each unit.
 struct Repeat { base: str, name: str, calls: Vec<Vec<str>> }
 
-struct Library { path: str, names: Vec<str> = [], models: Vec<u64> = [], ibis: bool = false }
+struct Library { path: str, names: Vec<str> = [], models: Vec<u64> = [], ibis: bool = false, file: Option<IbisFile> = .None }
 
 /// One message, as KiCad's reporter has it.
 pub struct Note { pub error: bool, pub text: str }
@@ -138,7 +138,6 @@ fn Shelf.pin_names(s: Shelf, m: Model) -> Vec<str> {
         .Switch => ["ctrl+", "ctrl-", "no+", "no-"],
         .Source => if t.device == "E" || t.device == "G" { ["+", "-", "C+", "C-"] } else { ["+", "-"] },
         .Ngspice => family_pins(t.table),
-        .Ibis => if t.name == "KIBIS_DEVICE" { ["GND", "IN/OUT"] } else { ["GND", "OUT"] },
         _ => []
     }
 }
@@ -424,6 +423,13 @@ fn has_primary(s: Shelf, m: Model) -> bool {
 fn Shelf.read_fields(s: Shelf, mut m: Model, fields: Vec<(str, str)>, numbers: Vec<str>) fails { Trouble } {
     let on = eeschema.erc.lower(field(fields, "Sim.Enable"))
     if on.starts_with("n") || on.starts_with("f") || on.starts_with("0") { m.enabled = false }
+    if m.kind == Kind.Ibis {
+        // Its pins are the symbol's 1, 2 and 3 until the fields say else.
+        let names: Vec<str> = if field(fields, "Sim.Ibis.Diff") == "1" { ["GND", "+", "-"] } else { ["GND", "IN/OUT"] }
+        for n in names {
+            m.pins.push(Pin { name: n.clone(), number: "${m.pins.len() + 1}" })
+        }
+    }
     s.create_pins(mut m, numbers)
     for p in read_pins(field(fields, "Sim.Pins"))? { assign_pin(mut m, p.1, p.0)? }
     let primary = false
@@ -481,9 +487,15 @@ fn Shelf.from_base(mut s: Shelf, base: u64, fields: Vec<(str, str)>, numbers: Ve
     } else {
         let ty = s.models[base].ty
         let kind = s.models[base].kind
+        if kind == Kind.Ibis {
+            // The library's model is of a component, and the fields choose the driver.
+            let asked = s.type_of_fields(fields, false)
+            if asked != 0 { ty = asked }
+            kind = kind_of(s.types[ty])
+        }
         let out = s.blank(ty, kind)
-        out.base = base
-        if kind == Kind.Subckt {
+        out.base = if s.models[base].kind == Kind.Ibis { NO } else { base }
+        if kind == Kind.Subckt && out.base != NO {
             // Its pins and parameters are the library's.
             out.table = s.models[base].table
             out.values = Vec.filled(s.tables[out.table].len(), "")
@@ -800,6 +812,20 @@ fn Shelf.library(mut s: Shelf, path: str) -> u64 needs { std.sys.Fs } fails { Tr
     let lib = Library { path: path.clone() }
     if path.ends_with("ibs") {
         lib.ibis = true
+        let bytes: Option<Vec<u8>> = if is_file(path) { (try std.sys.Fs.read(path)).ok() } else { .None }
+        if bytes is .Some(b) {
+            let (file, notes) = read_ibis(decode(b))
+            lib.file = file
+            for n in notes { s.notes.push(n.clone()) }
+        } else { s.error("Cannot open file $path") }
+        if lib.file is .Some(f) {
+            let ty = s.type_at("KIBIS_DEVICE")
+            for c in f.components {
+                s.models.push(s.of_type(ty))
+                lib.names.push(c.name.clone())
+                lib.models.push(s.models.len() - 1)
+            }
+        } else { s.error("Invalid IBIS file '$path'") }
     } else {
         let units: Vec<Unit> = []
         s.read_units(path, 0, mut units)
@@ -901,7 +927,6 @@ fn Shelf.create(mut s: Shelf, prefix: str, given: Vec<(str, str)>, value_pins: V
     let m = if path.is_empty() { s.from_fields(fields, all_pins) } else {
         let file = s.resolve(path)
         let lib = s.library(file)?
-        if s.libraries[lib].ibis { fail because("IBIS models can't be simulated yet ('$file')") }
         let base = NO
         if name.is_empty() {
             s.error("Error loading simulation model: no 'Sim.Name' field")
@@ -1189,6 +1214,11 @@ fn Shelf.current_names(s: Shelf, it: Item) -> Vec<str> {
     let name = s.item_name(it)
     if m.kind == Kind.Subckt || m.kind == Kind.Repeat {
         if m.pins.len() == 2 { return ["I($name)"] }
+        let out: Vec<str> = []
+        for p in m.pins { out.push("I($name:${p.name})") }
+        return out
+    }
+    if m.kind == Kind.Ibis {
         let out: Vec<str> = []
         for p in m.pins { out.push("I($name:${p.name})") }
         return out

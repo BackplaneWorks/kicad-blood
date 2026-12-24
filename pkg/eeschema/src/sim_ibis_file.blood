@@ -1,0 +1,1048 @@
+namespace eeschema.sim
+
+// IBIS files as KiCad's parser (kibis/ibis_parser.cpp) reads them: line by line, a keyword in
+// brackets or the going on of the one before. It accepts and refuses the same files.
+// Numbers keep IBIS's `NA` apart from a number that cannot be read, both as NaN.
+
+const NA_BITS: u64 = 0x7ff8000000000001
+fn not_given() -> f64 { std.f64.from_bits(NA_BITS) }
+fn unreadable_number() -> f64 { std.f64.from_bits(0x7ff8000000000000) }
+fn is_na(v: f64) -> bool { v.to_bits() == NA_BITS }
+fn is_nan(v: f64) -> bool { v != v }
+fn bad_number(v: f64) -> bool { is_nan(v) && !is_na(v) }
+
+/// A value at the typical, the minimal and the maximal corner.
+@derive(Copy) struct Tri { typ: f64, min: f64, max: f64 }
+fn no_tri() -> Tri { Tri { typ: not_given(), min: not_given(), max: not_given() } }
+fn tri_of(v: f64) -> Tri { Tri { typ: v, min: v, max: v } }
+fn Tri.at(t: Tri, corner: u64) -> f64 { match corner { 1 => t.min, 2 => t.max, _ => t.typ } }
+fn Tri.na(t: Tri) -> bool { is_na(t.typ) }
+fn Tri.ok(t: Tri) -> bool { !bad_number(t.typ) && !bad_number(t.min) && !bad_number(t.max) }
+/// KiCad's sum of the parts of C_comp.
+fn Tri.plus(t: Tri, o: Tri) -> Tri {
+    if o.na() { return t }
+    Tri { typ: t.typ + o.typ, min: t.min + (if is_na(t.min) { o.typ } else { o.min }), max: t.max + (if is_na(t.max) { o.typ } else { o.max }) }
+}
+
+/// A line of a current or voltage table.
+@derive(Copy) struct Row { x: f64, y: Tri }
+
+@derive(Eq) struct Fixture { r: f64 = 0.0, l: f64 = 0.0, c: f64 = 0.0, v: f64 = 0.0, v_min: f64 = 0.0, v_max: f64 = 0.0 }
+struct Wave { fixture: Fixture = Fixture {}, rows: Vec<Row> = [] }
+
+struct Mosfet { vds: f64, rows: Vec<Row> = [] }
+struct Series {
+    seen: bool = false, r: Tri, l: Tri, c: Tri, rl: Tri, rc: Tri, lc: Tri, current: Vec<Row> = [], mosfets: Vec<Mosfet> = [],
+}
+fn no_series() -> Series { Series { r: no_tri(), l: no_tri(), c: no_tri(), rl: no_tri(), rc: no_tri(), lc: no_tri() } }
+fn Series.any(s: Series) -> bool {
+    !s.r.na() || !s.l.na() || !s.c.na() || !s.rl.na() || !s.rc.na() || !s.lc.na() || !s.current.is_empty() || !s.mosfets.is_empty()
+}
+
+const PULLDOWN: u64 = 0
+const PULLUP: u64 = 1
+const GND_CLAMP: u64 = 2
+const POWER_CLAMP: u64 = 3
+/// Of a model the tables 4 to 6 are ISSO_PD, ISSO_PU and the composite current, 7 to 9 the series
+/// currents of the model and of its [On] and [Off]. Of a submodel 4 and 5 are the pulses.
+const SERIES_CURRENT: u64 = 7
+
+struct IbisModel {
+    name: str
+    /// In lower case, as the file says it.
+    type: str = ""
+    /// Vinl, Vinh, Vref, Rref, Cref, Vmeas.
+    limits: Vec<f64>
+    comp: Tri
+    /// C_comp of the GND clamp, the power clamp, the pull-up and the pull-down.
+    comps: Vec<Tri>
+    range: Tri
+    temperature: Tri
+    /// Of the pull-up, the pull-down, the GND clamp and the power clamp.
+    references: Vec<Tri>
+    tables: Vec<Vec<Row>>
+    load: f64 = 50.0
+    /// dV and dt of the rising and the falling ramp.
+    ramp: Vec<Tri>
+    rising: Vec<Wave> = []
+    falling: Vec<Wave> = []
+    /// Submodels with when they count: 0 always, 1 driving, 2 not driving.
+    submodels: Vec<(str, u64)> = []
+    series: Vec<Series>
+    // Of a submodel: the triggers and the delay.
+    triggers: Vec<Tri>
+}
+
+fn blank_model(name: str) -> IbisModel {
+    let none = no_tri()
+    let tables: Vec<Vec<Row>> = []
+    for _ in 0..10 { tables.push([]) }
+    IbisModel {
+        name: name.clone(), limits: [0.8, 2.0, 0.0, 0.0, 0.0, 0.0], comp: none, comps: [none, none, none, none], range: none,
+        temperature: Tri { typ: 50.0, min: 0.0, max: 100.0 }, references: [none, none, none, none], tables,
+        ramp: [tri_of(1.0), tri_of(1.0), tri_of(1.0), tri_of(1.0)], series: [no_series(), no_series(), no_series()], triggers: [none, none, none],
+    }
+}
+
+struct IbisPin { number: str, signal: str, model: str, r: f64, l: f64, c: f64 }
+struct IbisComponent {
+    name: str, maker: str = "", package: Vec<Tri>, pins: Vec<IbisPin> = [], differential: Vec<(str, str)> = [], pairs: Vec<(str, str)> = [],
+    /// Whether the [Pin] section was seen, and its R, L and C columns.
+    any_pin: bool = false, columns: Vec<u64> = [0, 0, 0],
+}
+
+struct Matrix { type: str = "", rows: i64 = -1, cols: i64 = -1, cells: Vec<f64> = [] }
+struct PackageModel { name: str, maker: str = "", oem: str = "", count: i64 = 0, pins: Map<str, i64>, matrices: Vec<Matrix> }
+
+struct IbisFile { components: Vec<IbisComponent> = [], models: Vec<IbisModel> = [], submodels: Vec<IbisModel> = [] }
+
+fn IbisFile.component(f: IbisFile, name: str) -> Option<u64> {
+    for i in 0..f.components.len() { if f.components[i].name == name { return .Some(i) } }
+    .None
+}
+fn IbisFile.model(f: IbisFile, name: str) -> Option<u64> {
+    for i in 0..f.models.len() { if f.models[i].name == name { return .Some(i) } }
+    .None
+}
+fn IbisComponent.pin(c: IbisComponent, number: str) -> Option<IbisPin> {
+    for p in c.pins { if p.number == number { return .Some(p.clone()) } }
+    .None
+}
+
+@derive(Copy, Eq) enum Context { Header, Component, Selector, Model, Submodel, Package, PackageData, Algorithmic, End }
+@derive(Copy, Eq)
+enum Going { Nothing, Text, Package, Pin, PinMapping, DiffPin, SeriesPins, Selector, Model, Submodel, Table, Wave, Ramp, Mosfet, Ignored, Submodels, SubmodelSpec, PackagePins, Matrix }
+
+struct IbisReader {
+    text: str, at: u64 = 0, start: u64 = 0, i: u64 = 0, n: u64 = 0, comment: u8 = '|', line: u64 = 0,
+    context: Context = .Header, going: Going = .Nothing, file: IbisFile = IbisFile {}, notes: Vec<Note> = [],
+    version: f64 = -1.0, revision: f64 = -1.0, file_name: str = "",
+    table: u64 = 0, series: u64 = 0, falling: bool = false, any_wave: bool = false,
+    /// Which text goes on: a component's maker or one that nothing needs.
+    maker: bool = false, package: Option<PackageModel> = .None, matrix: u64 = NO, row: i64 = -1, col: i64 = -1,
+}
+
+fn IbisReader.say(mut r: IbisReader, error: bool, text: str) -> bool { r.notes.push(Note { error, text: text.clone() }); false }
+fn IbisReader.error(mut r: IbisReader, text: str) -> bool { r.say(true, text) }
+fn IbisReader.warn(mut r: IbisReader, text: str) -> bool { r.say(false, text) }
+
+/// A byte of the line, even past its end, where the text goes on.
+fn IbisReader.c(r: IbisReader) -> u8 { byte_at(r.text, r.start + r.i) }
+fn IbisReader.skip(mut r: IbisReader) { while r.i < r.n && is_space(r.c()) { r.i += 1 } }
+
+fn IbisReader.word(mut r: IbisReader) -> Option<str> {
+    r.skip()
+    let from = r.i
+    while r.i < r.n && !is_space(r.c()) { r.i += 1 }
+    if r.i == from { .None } else { .Some(r.text[r.start + from..r.start + r.i].clone()) }
+}
+
+fn IbisReader.words(mut r: IbisReader) -> Vec<str> {
+    let out: Vec<str> = []
+    while r.word() is .Some(w) { out.push(w) }
+    out
+}
+
+fn IbisReader.rest(mut r: IbisReader) -> str {
+    r.skip()
+    let out = r.text[r.start + r.i..r.start + r.n].trim_end().clone()
+    r.i = r.n
+    out
+}
+
+/// Whether nothing but spaces is left.
+fn IbisReader.done(r: IbisReader) -> bool {
+    let k = r.i
+    while k < r.n && is_space(byte_at(r.text, r.start + k)) { k += 1 }
+    k >= r.n
+}
+
+/// C's strtod at the start of `s`: the number and where it ends.
+fn c_number(s: str) -> Option<(f64, u64)> {
+    let i: u64 = 0
+    let minus = byte_at(s, 0) == '-'
+    if minus || byte_at(s, 0) == '+' { i = 1 }
+    let low = eeschema.erc.lower(s[i..s.len()].clone())
+    let sign = if minus { -1.0 } else { 1.0 }
+    if low.starts_with("infinity") { return .Some((sign * (1.0 / 0.0), i + 8)) }
+    if low.starts_with("inf") { return .Some((sign * (1.0 / 0.0), i + 3)) }
+    if low.starts_with("nan") { return .Some((unreadable_number(), i + 3)) }
+    let hex = low.starts_with("0x")
+    if hex {
+        let k = i + 2
+        let v: f64 = 0.0
+        let any = false
+        let scale: f64 = 0.0
+        while true {
+            let c = byte_at(s, k)
+            let d: i64 = -1
+            if is_digit(c) { d = (c - '0').to_i64() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { d = ((c | 32) - 'a').to_i64() + 10 }
+            if d < 0 {
+                if c != '.' || scale != 0.0 { break }
+                scale = 1.0
+                k += 1
+                continue
+            }
+            any = true
+            if scale > 0.0 { scale /= 16.0; v += d.to_f64() * scale } else { v = v * 16.0 + d.to_f64() }
+            k += 1
+        }
+        if any {
+            if byte_at(s, k) | 32 == 'p' {
+                let e = whole_end(s, k + 1)
+                if e > k + 1 {
+                    let p = small(s[k + 1..e].clone()) ?? 0
+                    while p > 0 && v != 0.0 && p < 5000 { v *= 2.0; p -= 1 }
+                    while p < 0 && v != 0.0 && p > -5000 { v /= 2.0; p += 1 }
+                    k = e
+                }
+            }
+            return .Some((sign * v, k))
+        }
+        return .Some((0.0, i + 1))
+    }
+    let k = digits_end(s, i)
+    let whole = k > i
+    if byte_at(s, k) == '.' {
+        let e = digits_end(s, k + 1)
+        if whole || e > k + 1 { whole = true; k = e }
+    }
+    if !whole { return .None }
+    let end = k
+    if byte_at(s, k) | 32 == 'e' {
+        k += 1
+        if byte_at(s, k) == '+' || byte_at(s, k) == '-' { k += 1 }
+        let e = digits_end(s, k)
+        if e > k { end = e }
+    }
+    let digits = s[i..end].clone()
+    if digits.starts_with(".") { digits = "0$digits" }
+    digits = digits.replace(".e", ".0e").replace(".E", ".0E")
+    if digits.ends_with(".") { digits.push("0") }
+    let .Some(v) = (try std.num.parse_f64(digits)).ok() else { return .None }
+    // C refuses what a double can't hold.
+    if v > 1.7976931348623157e308 { return .None }
+    if v < 2.2250738585072014e-308 {
+        for q in 0..digits.len() { let c = digits.byte(q); if c | 32 == 'e' { break }; if c >= '1' && c <= '9' { return .None } }
+    }
+    .Some((sign * v, end))
+}
+
+/// A number with IBIS's scale letter; what follows that is a unit.
+fn ibis_number(s: str) -> f64 {
+    if s == "NA" { return not_given() }
+    let .Some(n) = c_number(s) else { return unreadable_number() }
+    let by = match byte_at(s, n.1) {
+        'T' => 1e12, 'G' => 1e9, 'M' => 1e6, 'k' => 1e3, 'm' => 1e-3, 'u' => 1e-6, 'n' => 1e-9, 'p' => 1e-12, 'f' => 1e-15, _ => 1.0,
+    }
+    n.0 * by
+}
+/// Whether KiCad reads it as a number at all.
+fn is_number(s: str) -> bool { s == "NA" || c_number(s).is_some() }
+
+/// The next word as a number. None when there is none, or none that can be read: `bad` is then set.
+fn IbisReader.number(mut r: IbisReader, mut into: f64) -> bool {
+    let .Some(w) = r.word() else { return r.warn("Failed to read a word.") }
+    into = ibis_number(w)
+    if !is_number(w) { return r.warn("Failed to read a double.") }
+    true
+}
+
+fn IbisReader.tri(mut r: IbisReader, mut into: Tri) -> bool {
+    if !r.number(mut into.typ) { return r.error("Typ-Min-Max Values requires at least Typ.") }
+    let _ = r.number(mut into.min)
+    let _ = r.number(mut into.max)
+    true
+}
+
+/// `name = number` from the start of the line. The place in the line stays when it isn't that.
+fn IbisReader.param(mut r: IbisReader, name: str, mut into: f64) -> bool {
+    if name.len() >= r.n { return false }
+    let old = r.i
+    for k in 0..name.len() { if byte_at(r.text, r.start + k) != name.byte(k) { return false } }
+    r.i = name.len()
+    r.skip()
+    let equals = r.c() == '='
+    r.i += 1
+    if equals {
+        r.skip()
+        if r.number(mut into) { return true }
+    }
+    r.i = old
+    false
+}
+
+/// `name typ min max` from the start of the line.
+fn IbisReader.param_tri(mut r: IbisReader, name: str, mut into: Tri) -> bool {
+    r.i = 0
+    if name.len() >= r.n { return false }
+    for k in 0..name.len() { if byte_at(r.text, r.start + k) != name.byte(k) { r.i = name.len(); return false } }
+    r.i = name.len()
+    if r.c() != ' ' { return false }
+    let _ = r.tri(mut into)
+    true
+}
+
+fn IbisReader.next_line(mut r: IbisReader) -> bool {
+    r.line += 1
+    r.start = r.at
+    // The text's end counts as one more character, as the zero after it does in C.
+    if r.at > r.text.len() { return false }
+    let c = byte_at(r.text, r.at)
+    r.at += 1
+    let i: u64 = 1
+    while c != r.comment && c != 0 && c != '\n' && i < 2048 { c = byte_at(r.text, r.at); r.at += 1; i += 1 }
+    if i == 2048 { return r.error("Line exceeds maximum length.") }
+    r.n = r.at - r.start - 1
+    r.i = 0
+    if c == r.comment { while c != 0 && c != '\n' { c = byte_at(r.text, r.at); r.at += 1 } }
+    true
+}
+
+fn IbisReader.keyword(mut r: IbisReader) -> str {
+    if r.c() != '[' { return "" }
+    r.i += 1
+    let from = r.start + r.i
+    let c = r.c()
+    r.i += 1
+    let to = from
+    while c != ']' && r.i < r.n { to += 1; c = r.c(); r.i += 1 }
+    while to < r.text.len() && !r.text.is_char_boundary(to) { to += 1 }
+    eeschema.erc.lower(r.text[from..to].clone()).replace(" ", "_")
+}
+
+fn read_ibis(text: str) -> (Option<IbisFile>, Vec<Note>) {
+    let r = IbisReader { text: text.clone() }
+    let good = true
+    while r.at <= r.text.len() && good && r.context != Context.End {
+        if !r.next_line() { good = r.error("Unexpected end of file. Missing [END] ?") }
+        if good && !r.take_line() { good = r.error("Error on line ${r.line}") }
+    }
+    if good {
+        for m in r.file.models.clone() { for s in m.submodels {
+            if good && !r.file.submodels.any({ x => x.name == s.0 }) { good = r.error("${s.0} submodel not found.") }
+        } }
+    }
+    (if good { .Some(r.file.clone()) } else { .None }, r.notes.clone())
+}
+
+fn IbisReader.take_line(mut r: IbisReader) -> bool {
+    let key = r.keyword()
+    if !key.is_empty() {
+        r.going = .Nothing
+        return match r.context {
+            .Header => r.header(key), .Component => r.component(key), .Selector => r.change(key), .Model => r.model(key),
+            .Submodel => r.submodel(key), .Package => r.package_model(key), .PackageData => r.package_data(key),
+            .Algorithmic => { if key == "end_algorithmic_model" { r.context = .Model; true } else { r.change(key) } }
+            .End => false,
+        }
+    }
+    r.skip()
+    if r.i == r.n { return true }
+    match r.going {
+        .Text => { if r.maker { let t = r.rest(); let k = r.file.components.len() - 1; r.file.components[k].maker.push("\n$t") }; true }
+        .Package => r.package_line(false), .Pin => r.pin_line(false), .PinMapping => {
+            let n = r.words().len()
+            if n > 6 || n < 3 { return r.error("Wrong number of columns for pin mapping.") }
+            true
+        }
+        .DiffPin => {
+            r.i = 0
+            let a = r.word()
+            let b = r.word()
+            if a.is_none() { return r.error("Incorrect diff pin name") }
+            if b.is_none() { return r.error("Incorrect inv_pin name") }
+            let k = r.file.components.len() - 1
+            r.file.components[k].differential.push((a ?? "", b ?? ""))
+            true
+        }
+        .SeriesPins => {
+            let w = r.words()
+            let k = r.file.components.len() - 1
+            if w.len() >= 3 { r.file.components[k].pairs.push((w[0].clone(), w[1].clone())) }
+            else { r.warn("Wrong number of columns for series pin mapping.") }
+            true
+        }
+        .Selector => r.word().is_some(), .Model => r.model_line(), .Submodel => r.submodel_line(), .Table => r.table_row(r.table),
+        .Wave => r.wave_line(), .Ramp => r.ramp_line(), .Mosfet => r.mosfet_line(), .Ignored => true, .Submodels => r.add_submodel(),
+        .SubmodelSpec => r.submodel_spec(), .PackagePins => r.package_pins(), .Matrix => r.matrix_line(),
+        .Nothing => r.error("Missing keyword."),
+    }
+}
+
+// ---- Header and sections ----
+
+fn IbisReader.header(mut r: IbisReader, key: str) -> bool {
+    match key {
+        "ibis_ver" => { let at = r.version.clone(); let ok = r.number(mut at); r.version = at; ok }, "file_rev" => { let at = r.revision.clone(); let ok = r.number(mut at); r.revision = at; ok },
+        "comment_char" => r.comment_char(),
+        "file_name" => { let t = r.rest(); r.file_name.push(t); true }
+        "date" => true,
+        "source" => r.free_text(), "notes" => r.free_text(), "disclaimer" => r.free_text(), "copyright" => r.free_text(),
+        _ => r.change(key),
+    }
+}
+
+fn IbisReader.free_text(mut r: IbisReader) -> bool { r.going = .Text; r.maker = false; true }
+
+fn IbisReader.comment_char(mut r: IbisReader) -> bool {
+    r.skip()
+    // This looks past the line's end, which is at the character itself when it stays the same.
+    let d = r.c()
+    r.i += 1
+    if !(d >= 33 && d < 127 && "!\"#$$%&'()*,:;<>?@\\^`{|}~".contains(std.text.from_scalar(d.to_u32()))) { r.error("New comment character is invalid.") }
+    let c = r.c()
+    r.i += 1
+    let from = r.start + r.i - 1
+    while !is_space(c) && c != 0 { c = r.c(); r.i += 1 }
+    if r.start + r.i - 1 - from != 5 || !r.text[from..r.text.len()].starts_with("_char") {
+        return r.error("Invalid syntax. Should be |_char or &_char, etc...")
+    }
+    while is_space(c) && c != '\n' && c != d { c = r.c(); r.i += 1 }
+    if !is_space(c) && c != d { return r.error("No extra argument was expected") }
+    r.comment = d
+    true
+}
+
+/// Checks the section that ends and starts the next.
+fn IbisReader.change(mut r: IbisReader, key: str) -> bool {
+    let good = match r.context {
+        .Header => r.header_ok(), .Component => r.component_ok(), .Model => r.model_ok(), .Submodel => r.submodel_ok(),
+        .Selector => true, .Package => r.package_ok(),
+        _ => { r.warn("Changing context from an undefined context"); true }
+    }
+    if key == "end" || !good { r.context = .End; return good }
+    match key {
+        "component" => {
+            let name = r.rest()
+            r.file.components.push(IbisComponent { name, package: [no_tri(), no_tri(), no_tri()] })
+            r.context = .Component
+        }
+        "model_selector" => { r.context = .Selector; r.going = .Selector }
+        "model" => {
+            let name = r.rest()
+            r.file.models.push(blank_model(name))
+            r.series = 0
+            r.context = .Model
+            r.going = .Model
+        }
+        "submodel" => {
+            let name = r.rest()
+            let twice = r.file.submodels.any({ x => x.name == name })
+            r.file.submodels.push(blank_model(name))
+            r.context = .Submodel
+            r.going = .Submodel
+            if twice { return r.error("Submodel name is not unique: $name") }
+        }
+        "define_package_model" => {
+            let name = r.rest()
+            r.package = .Some(PackageModel { name, pins: Map.new(), matrices: [Matrix {}, Matrix {}, Matrix {}] })
+            r.context = .Package
+        }
+        "end_package_model" => { r.context = if r.file.components.is_empty() { .Header } else { .Component } }
+        _ => {
+            let where = match r.context {
+                .Header => "HEADER", .Component => "COMPONENT", .Selector => "MODEL_SELECTOR", .Model => "MODEL", .Package => "PACKAGE_MODEL",
+                .PackageData => "PACKAGE_MODEL_MODEL_DATA", _ => "???",
+            }
+            // The keyword as the file has it.
+            let close = r.start + 1
+            while close < r.text.len() && r.text.byte(close) != ']' && close < r.start + r.n { close += 1 }
+            let word = r.text[r.start + 1..close].clone().replace(" ", "_")
+            return r.error("Unknown keyword in $where context: $word")
+        }
+    }
+    true
+}
+
+fn IbisReader.header_ok(mut r: IbisReader) -> bool {
+    let good = true
+    if r.version == -1.0 { good = r.error("Missing [IBIS Ver]") }
+    if r.version > 7.0 { good = r.error("The parser does not handle this IBIS version") }
+    if r.revision == -1.0 { good = r.error("Missing [File Rev]") }
+    if r.file_name.is_empty() { good = r.error("Missing [File Name]") }
+    let ext = false
+    for e in [".ibs", ".pkg", ".ebd", ".ims"] { if r.file_name.ends_with(e) { ext = true } }
+    if !ext { good = r.error("Invalid file extension in [File Name]") }
+    good
+}
+
+// ---- Components ----
+
+fn IbisReader.component(mut r: IbisReader, key: str) -> bool {
+    match key {
+        "manufacturer" => {
+            let t = r.rest()
+            let k = r.file.components.len() - 1
+            r.file.components[k].maker.push(t)
+            r.going = .Text
+            r.maker = true
+            true
+        }
+        "package" => r.package_line(true),
+        "pin" => r.pin_line(true),
+        "pin_mapping" => { r.going = .PinMapping; true }
+        "diff_pin" => { r.going = .DiffPin; true }
+        "series_pin_mapping" => { r.going = .SeriesPins; true }
+        "package_model" => r.free_text(),
+        _ => r.change(key),
+    }
+}
+
+fn IbisReader.package_line(mut r: IbisReader, first: bool) -> bool {
+    r.going = .Package
+    let w = r.words()
+    if w.is_empty() { return true }
+    if w.len() != (if first { 5 } else { 4 }) { return r.error("A [Package] line requires exactly 4 elements.") }
+    let k: u64 = match w[0] { "R_pkg" => 0, "L_pkg" => 1, "C_pkg" => 2, _ => 9 }
+    if k == 9 { return r.warn("Invalid field in [Package]") }
+    let c = r.file.components.len() - 1
+    r.file.components[c].package[k] = Tri { typ: ibis_number(w[1]), min: ibis_number(w[2]), max: ibis_number(w[3]) }
+    is_number(w[1])
+}
+
+fn IbisReader.pin_line(mut r: IbisReader, first: bool) -> bool {
+    r.i = 0
+    r.going = .Pin
+    let w = r.words()
+    let k = r.file.components.len() - 1
+    r.file.components[k].any_pin = true
+    if first {
+        let columns: Vec<u64> = [0, 0, 0]
+        let good = true
+        if w.len() != 3 {
+            for i in 3..6 {
+                // KiCad's reading ends in an exception here.
+                if i >= w.len() { return r.error("Missing argument in [Pin]") }
+                match w[i] {
+                    "R_pin" => { columns[0] = i }
+                    "L_pin" => { columns[1] = i }
+                    "C_pin" => { columns[2] = i }
+                    _ => { good = r.error("Invalid field name in [Pin]") }
+                }
+            }
+            if columns[0] == 0 || columns[1] == 0 || columns[2] == 0 { good = r.error("Missing argument in [Pin]") }
+        }
+        r.file.components[k].columns = columns
+        return good
+    }
+    if w.len() < 3 { return r.error("Missing argument in [Pin]") }
+    let pin = IbisPin { number: w[0].clone(), signal: w[1].clone(), model: w[2].clone(), r: not_given(), l: not_given(), c: not_given() }
+    if w.len() != 3 {
+        let at = r.file.components[k].columns.clone()
+        if at[0] == 0 || at[1] == 0 || at[2] == 0 { return r.error("Invalid pin entry: 6 values from a table with only 3.") }
+        for i in at { if i >= w.len() { return r.error("Can't read a R, L or C value for a pin.") } }
+        pin.r = ibis_number(w[at[0]])
+        pin.l = ibis_number(w[at[1]])
+        pin.c = ibis_number(w[at[2]])
+        for i in at { if !is_number(w[i]) { return r.error("Can't read a R, L or C value for a pin.") } }
+    }
+    r.file.components[k].pins.push(pin)
+    true
+}
+
+fn IbisReader.component_ok(mut r: IbisReader) -> bool {
+    let c = r.file.components[r.file.components.len() - 1].clone()
+    let good = true
+    if c.name.is_empty() { good = r.error("Component: name cannot be empty.") }
+    if c.maker.is_empty() { good = r.error("Component: manufacturer cannot be empty.") }
+    let package = true
+    let names = ["R_pkg", "L_pkg", "C_pkg"]
+    for k in 0..3 { if !c.package[k].ok() || c.package[k].na() { package = r.error("Missing or invalid ${names[k]} value.") } }
+    if !package { good = r.error("Component: invalid package.") }
+    if !c.any_pin { good = r.error("Component: no pin") }
+    for p in c.pins {
+        if bad_number(p.r) { good = r.error("Rpin is not valid.") }
+        if bad_number(p.l) { good = r.error("Lpin is not valid.") }
+        if bad_number(p.c) { good = r.error("Cpin is not valid.") }
+    }
+    good
+}
+
+// ---- Models ----
+
+fn IbisReader.last_model(r: IbisReader) -> u64 { (if r.context == Context.Submodel { r.file.submodels.len() } else { r.file.models.len() }) - 1 }
+
+fn IbisReader.table_row(mut r: IbisReader, table: u64) -> bool {
+    r.going = .Table
+    r.table = table
+    r.skip()
+    if r.i >= r.n { return true }
+    let row = Row { x: 0.0, y: no_tri() }
+    if !r.number(mut row.x) { return false }
+    if !r.tri(mut row.y) { return true }
+    let k = r.last_model()
+    if r.context == Context.Submodel { r.file.submodels[k].tables[table].push(row) }
+    else if table >= SERIES_CURRENT { r.file.models[k].series[table - SERIES_CURRENT].current.push(row) }
+    else { r.file.models[k].tables[table].push(row) }
+    true
+}
+
+fn IbisReader.model(mut r: IbisReader, key: str) -> bool {
+    let k = r.file.models.len() - 1
+    let s = r.series
+    match key {
+        "voltage_range" => { let at = r.file.models[k].range.clone(); let ok = r.tri(mut at); r.file.models[k].range = at; ok }, "temperature_range" => { let at = r.file.models[k].temperature.clone(); let ok = r.tri(mut at); r.file.models[k].temperature = at; ok },
+        "pulldown" => r.table_row(PULLDOWN), "pullup" => r.table_row(PULLUP),
+        "gnd_clamp" => r.table_row(GND_CLAMP), "power_clamp" => r.table_row(POWER_CLAMP),
+        "isso_pd" => r.table_row(4), "isso_pu" => r.table_row(5), "composite_current" => r.table_row(6),
+        "rising_waveform" => r.wave(false), "falling_waveform" => r.wave(true), "ramp" => r.ramp_line(),
+        "model_spec" => { r.going = .Ignored; true }
+        "receiver_thresholds" => { r.going = .Ignored; true }
+        "pullup_reference" => { let at = r.file.models[k].references[0].clone(); let ok = r.tri(mut at); r.file.models[k].references[0] = at; ok }, "pulldown_reference" => { let at = r.file.models[k].references[1].clone(); let ok = r.tri(mut at); r.file.models[k].references[1] = at; ok },
+        "gnd_clamp_reference" => { let at = r.file.models[k].references[2].clone(); let ok = r.tri(mut at); r.file.models[k].references[2] = at; ok }, "power_clamp_reference" => { let at = r.file.models[k].references[3].clone(); let ok = r.tri(mut at); r.file.models[k].references[3] = at; ok },
+        "rac" => r.unused_tri(), "cac" => r.unused_tri(), "rpower" => r.unused_tri(), "rgnd" => r.unused_tri(),
+        "on" => { r.series = 1; r.file.models[k].series[1].seen = true; true }
+        "off" => { r.series = 2; r.file.models[k].series[2].seen = true; true }
+        "r_series" => { let at = r.file.models[k].series[s].r.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].r = at; ok }, "l_series" => { let at = r.file.models[k].series[s].l.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].l = at; ok },
+        "c_series" => { let at = r.file.models[k].series[s].c.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].c = at; ok }, "rl_series" => { let at = r.file.models[k].series[s].rl.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].rl = at; ok },
+        "lc_series" => { let at = r.file.models[k].series[s].lc.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].lc = at; ok }, "rc_series" => { let at = r.file.models[k].series[s].rc.clone(); let ok = r.tri(mut at); r.file.models[k].series[s].rc = at; ok },
+        "series_current" => r.table_row(SERIES_CURRENT + s),
+        "series_mosfet" => { r.file.models[k].series[s].mosfets.push(Mosfet { vds: not_given() }); r.going = .Mosfet; true }
+        "algorithmic_model" => { r.context = .Algorithmic; r.going = .Ignored; true }
+        "add_submodel" => r.add_submodel(),
+        _ => r.change(key),
+    }
+}
+
+fn IbisReader.unused_tri(mut r: IbisReader) -> bool { let t = no_tri(); r.tri(mut t) }
+
+const MODEL_TYPES: str = " input output i/o 3-state open_drain i/o_open_drain open_sink i/o_open_sink open_source i/o_open_source input_ecl output_ecl i/o_ecl 3-state_ecl terminator series series_switch "
+
+fn IbisReader.model_line(mut r: IbisReader) -> bool {
+    let k = r.file.models.len() - 1
+    let w = r.word() ?? ""
+    if w.starts_with("Model_type") {
+        let .Some(t) = r.word() else { return r.error("Internal Error while reading model_type") }
+        let low = eeschema.erc.lower(t)
+        if !MODEL_TYPES.contains(" $low ") { return r.error("Unknown Model_type $t") }
+        r.file.models[k].type = low
+        return true
+    }
+    if w == "Enable" || w == "Polarity" {
+        let .Some(t) = r.word() else { return r.error("Internal Error while reading Enable") }
+        if w == "Enable" { return t == "Active-High" || t == "Active-Low" || r.error("Unknown Enable: $t") }
+        return t == "Inverting" || t == "Non-Inverting" || r.error("Unknown polarity $t")
+    }
+    let limits = ["Vinl", "Vinh", "Vref", "Rref", "Cref", "Vmeas"]
+    for q in 0..6 {
+        let at = r.file.models[k].limits[q].clone()
+        let hit = r.param(limits[q], mut at)
+        r.file.models[k].limits[q] = at
+        if hit { return true }
+    }
+    let at = r.file.models[k].comp.clone()
+    let hit = r.param_tri("C_comp", mut at)
+    r.file.models[k].comp = at
+    if hit { return true }
+    let comps = ["C_comp_gnd_clamp", "C_comp_power_clamp", "C_comp_pullup", "C_comp_pulldown"]
+    for q in 0..4 {
+        let at = r.file.models[k].comps[q].clone()
+        let hit = r.param_tri(comps[q], mut at)
+        r.file.models[k].comps[q] = at
+        if hit { return true }
+    }
+    false
+}
+
+fn IbisReader.wave(mut r: IbisReader, falling: bool) -> bool {
+    // KiCad gives what stands on the keyword's own line to the waveform before; there is no such thing to give.
+    if !r.done() { if !r.any_wave { return r.error("Internal error detected, a waveform should exist") }; if !r.wave_row() { return false } }
+    let k = r.last_model()
+    let sub = r.context == Context.Submodel
+    if falling { if sub { r.file.submodels[k].falling.push(Wave {}) } else { r.file.models[k].falling.push(Wave {}) } }
+    else if sub { r.file.submodels[k].rising.push(Wave {}) } else { r.file.models[k].rising.push(Wave {}) }
+    r.falling = falling
+    r.any_wave = true
+    r.going = .Wave
+    true
+}
+
+/// Gives the latest waveform a fixture value or a row.
+fn IbisReader.edit_wave(mut r: IbisReader, which: u64, v: f64, row: Option<Row>) {
+    let k = r.last_model()
+    if r.context == Context.Submodel { return }
+    if r.falling {
+        let i = r.file.models[k].falling.len()
+        if i > 0 { r.file.models[k].falling[i - 1].put(which, v, row) }
+    } else {
+        let i = r.file.models[k].rising.len()
+        if i > 0 { r.file.models[k].rising[i - 1].put(which, v, row) }
+    }
+}
+
+fn Wave.put(mut w: Wave, which: u64, v: f64, row: Option<Row>) {
+    if row is .Some(x) { w.rows.push(x); return }
+    match which {
+        0 => { w.fixture.r = v }
+        1 => { w.fixture.l = v }
+        2 => { w.fixture.c = v }
+        3 => { w.fixture.v = v }
+        4 => { w.fixture.v_min = v }
+        _ => { w.fixture.v_max = v }
+    }
+}
+
+fn IbisReader.wave_row(mut r: IbisReader) -> bool {
+    let row = Row { x: 0.0, y: no_tri() }
+    let good = r.number(mut row.x)
+    good = r.tri(mut row.y) && good
+    if good { r.edit_wave(0, 0.0, .Some(row)) }
+    good
+}
+
+fn IbisReader.wave_line(mut r: IbisReader) -> bool {
+    r.going = .Wave
+    if r.done() { return true }
+    // KiCad keeps the values of the tested part where those of the fixture are.
+    let names = ["R_fixture", "L_fixture", "C_fixture", "V_fixture", "V_fixture_min", "V_fixture_max", "R_dut", "L_dut", "C_dut"]
+    for q in 0..names.len() {
+        let v = 0.0
+        if !r.param(names[q], mut v) { continue }
+        r.edit_wave(if q > 5 { q - 6 } else { q }, v, .None)
+        return true
+    }
+    r.wave_row()
+}
+
+fn IbisReader.slope(mut r: IbisReader, mut dv: f64, mut dt: f64) -> bool {
+    let .Some(w) = r.word() else { return r.warn("A dV/dt value is missing.") }
+    if w == "NA" { dv = not_given(); dt = not_given(); return true }
+    let i: u64 = 1
+    while i < w.len() && w.byte(i) != '/' { i += 1 }
+    if i >= w.len() { return r.error("$w is not a valid dV/dt value.") }
+    let a = w[0..i].clone()
+    let b = w[i + 1..w.len()].clone()
+    dv = ibis_number(a)
+    if is_number(a) { dt = ibis_number(b) }
+    if !is_number(a) || !is_number(b) { return r.warn("$w is not a valid dV/dt value.") }
+    true
+}
+
+fn IbisReader.ramp_line(mut r: IbisReader) -> bool {
+    r.going = .Ramp
+    let k = r.last_model()
+    let sub = r.context == Context.Submodel
+    let load = 50.0
+    if r.param("R_load", mut load) { if sub { r.file.submodels[k].load = load } else { r.file.models[k].load = load }; return true }
+    let .Some(w) = r.word() else { return true }
+    if w != "dV/dt_r" && w != "dV/dt_f" { return r.error("Invalid ramp data") }
+    let at: u64 = if w == "dV/dt_r" { 0 } else { 2 }
+    let dv = tri_of(1.0)
+    let dt = tri_of(1.0)
+    let good = r.slope(mut dv.typ, mut dt.typ)
+    good = r.slope(mut dv.min, mut dt.min) && good
+    good = r.slope(mut dv.max, mut dt.max) && good
+    if sub { r.file.submodels[k].ramp[at] = dv; r.file.submodels[k].ramp[at + 1] = dt }
+    else { r.file.models[k].ramp[at] = dv; r.file.models[k].ramp[at + 1] = dt }
+    good
+}
+
+fn IbisReader.mosfet_line(mut r: IbisReader) -> bool {
+    let k = r.file.models.len() - 1
+    let s = r.series
+    let q = r.file.models[k].series[s].mosfets.len() - 1
+    let at = r.file.models[k].series[s].mosfets[q].vds.clone()
+    let hit = r.param("Vds", mut at)
+    r.file.models[k].series[s].mosfets[q].vds = at
+    if hit { return true }
+    let row = Row { x: 0.0, y: no_tri() }
+    if !r.number(mut row.x) { return false }
+    if r.tri(mut row.y) { r.file.models[k].series[s].mosfets[q].rows.push(row) }
+    true
+}
+
+fn IbisReader.add_submodel(mut r: IbisReader) -> bool {
+    r.going = .Submodels
+    let .Some(name) = r.word() else { return true }
+    let .Some(mode) = r.word() else { return r.warn("The submodel mode is missing.") }
+    let k = r.file.models.len() - 1
+    let n: u64 = match mode { "All" => 0, "Driving" => 1, "Non-Driving" => 2, _ => 9 }
+    if n == 9 { return r.warn("$mode is not a recognised submodel mode.") }
+    r.file.models[k].submodels.push((name, n))
+    true
+}
+
+fn slopes_ok(m: IbisModel, at: u64) -> bool {
+    let dv = m.ramp[at]
+    let dt = m.ramp[at + 1]
+    !is_nan(dv.typ) && !is_nan(dt.typ) && !bad_number(dv.min) && !bad_number(dt.min)
+}
+
+fn rows_fault(rows: Vec<Row>) -> str {
+    for w in rows {
+        if is_nan(w.x) { return "There is an invalid voltage in an IV table" }
+        if !w.y.ok() { return "There is an invalid current in an IV table" }
+    }
+    ""
+}
+
+fn IbisReader.rows_ok(mut r: IbisReader, rows: Vec<Row>, name: str) -> bool {
+    let why = rows_fault(rows)
+    if why.is_empty() { return true }
+    r.error(why)
+    r.error(name)
+}
+
+fn IbisReader.ramp_ok(mut r: IbisReader, m: IbisModel) -> bool {
+    let good = !is_nan(m.load) || r.error("Invalid R_load.")
+    if !slopes_ok(m, 2) { good = r.error("Invalid falling dV/dt.") }
+    if !slopes_ok(m, 0) { good = r.error("Invalid rising dV/dt.") }
+    good
+}
+
+fn IbisReader.model_ok(mut r: IbisReader) -> bool {
+    let m = r.file.models[r.file.models.len() - 1].clone()
+    let good = true
+    if m.name.is_empty() { good = r.error("Model name cannot be empty") }
+    if m.type.is_empty() { good = r.error("Undefined model type.") }
+    let limits: Vec<(u64, str)> = [(1, "Vinh"), (0, "Vinl"), (3, "R_ref"), (4, "C_ref"), (2, "V_ref"), (5, "V_meas")]
+    for l in limits { if bad_number(m.limits[l.0]) { good = r.error("Invalid ${l.1} value.") } }
+    if !m.comp.ok() { good = r.error("Missing or invalid C_comp value.") }
+    let comps = ["C_comp_gnd_clamp", "C_comp_power_clamp", "C_comp_pullup", "C_comp_pulldown"]
+    let none = m.comp.na()
+    for q in 0..4 {
+        if !m.comps[q].ok() { good = r.error("Missing or invalid ${comps[q]} value.") }
+        none = none && m.comps[q].na()
+    }
+    if none { good = r.error("No C_comp values are available.") }
+    if !m.temperature.ok() || m.temperature.na() { good = r.error("Missing or invalid Temperature Range value.") }
+    if !m.range.ok() { good = r.error("Missing or invalid Voltage Range value.") }
+    let references = ["Pullup", "Pulldown", "GND Clamp", "POWER Clamp"]
+    let missing = false
+    for q in 0..4 {
+        if !m.references[q].ok() { good = r.error("Missing or invalid ${references[q]} Reference value.") }
+        missing = missing || m.references[q].na()
+    }
+    if m.range.na() && missing { good = r.error("Voltage Range or Reference is missing.") }
+    let names: Vec<(u64, str)> = [(0, "Pulldown"), (1, "Pullup"), (4, "ISSO_PD"), (5, "ISSO_PU"), (6, "Composite Current")]
+    for t in names { good = r.rows_ok(m.tables[t.0], "Invalid ${t.1} table.") && good }
+    if m.type == "series" {
+        good = r.series_ok(m.series[0], "[Model]") && good
+        if m.series[1].seen || m.series[2].seen { good = r.error("[On] and [Off] are only allowed in Series_switch models.") }
+        if !m.series[0].any() { good = r.error("Series model has no series elements.") }
+    } else if m.type == "series_switch" {
+        good = r.series_ok(m.series[1], "[On]") && good
+        good = r.series_ok(m.series[2], "[Off]") && good
+        if !m.series[1].seen { good = r.error("Series_switch model is missing the [On] block.") }
+        if !m.series[2].seen { good = r.error("Series_switch model is missing the [Off] block.") }
+        if m.series[0].any() { good = r.error("Series_switch model has series elements outside [On]/[Off].") }
+    }
+    good = r.rows_ok(m.tables[POWER_CLAMP], "Invalid POWER Clamp table.") && good
+    good = r.rows_ok(m.tables[GND_CLAMP], "Invalid GND Clamp table.") && good
+    if !m.type.starts_with("input") && m.type != "terminator" && !m.type.starts_with("series") {
+        // Reported, yet the model stays.
+        if !r.ramp_ok(m) { r.error("Invalid Ramp specification.") }
+    }
+    good
+}
+
+fn IbisReader.series_ok(mut r: IbisReader, s: Series, where: str) -> bool {
+    let good = r.rows_ok(s.current, "Invalid Series Current table in $where.")
+    for m in s.mosfets {
+        good = r.rows_ok(m.rows, "Invalid Series MOSFET table in $where.") && good
+        if is_na(m.vds) || m.vds <= 0.0 { good = r.error("Series MOSFET Vds must be > 0 in $where.") }
+    }
+    if !s.rl.na() && s.l.na() { good = r.error("Rl Series requires L Series in $where.") }
+    if (!s.rc.na() || !s.lc.na()) && s.c.na() { good = r.error("Rc/Lc Series requires C Series in $where.") }
+    good
+}
+
+// ---- Submodels ----
+
+fn IbisReader.submodel(mut r: IbisReader, key: str) -> bool {
+    match key {
+        "submodel_spec" => r.submodel_spec(),
+        "pullup" => r.table_row(PULLUP), "pulldown" => r.table_row(PULLDOWN), "gnd_clamp" => r.table_row(GND_CLAMP),
+        "power_clamp" => r.table_row(POWER_CLAMP), "gnd_pulse" => r.table_row(4), "power_pulse" => r.table_row(5),
+        "rising_waveform" => r.wave(false), "falling_waveform" => r.wave(true), "ramp" => r.ramp_line(),
+        _ => r.change(key),
+    }
+}
+
+fn IbisReader.submodel_spec(mut r: IbisReader) -> bool {
+    r.going = .SubmodelSpec
+    let .Some(w) = r.word() else { return true }
+    let k = r.file.submodels.len() - 1
+    match w {
+        "V_trigger_r" => { let at = r.file.submodels[k].triggers[0].clone(); let ok = r.tri(mut at); r.file.submodels[k].triggers[0] = at; ok },
+        "V_trigger_f" => { let at = r.file.submodels[k].triggers[1].clone(); let ok = r.tri(mut at); r.file.submodels[k].triggers[1] = at; ok },
+        "Off_delay" => { let at = r.file.submodels[k].triggers[2].clone(); let ok = r.tri(mut at); r.file.submodels[k].triggers[2] = at; ok },
+        _ => r.error("$w is not a recognised Submodel Spec subparameter."),
+    }
+}
+
+fn IbisReader.submodel_line(mut r: IbisReader) -> bool {
+    let w = r.word() ?? ""
+    if w != "Submodel_type" { return r.error("$w is not a recognised Submodel subparameter.") }
+    let .Some(t) = r.word() else { return r.error("The Submodel_type value is missing.") }
+    if t != "Dynamic_clamp" && t != "Bus_hold" && t != "Fall_back" { return r.error("$t is not a recognised submodel type.") }
+    let k = r.file.submodels.len() - 1
+    r.file.submodels[k].type = t
+    true
+}
+
+fn IbisReader.submodel_ok(mut r: IbisReader) -> bool {
+    let m = r.file.submodels[r.file.submodels.len() - 1].clone()
+    let good = true
+    if m.name.is_empty() { good = r.error("Submodel name cannot be empty.") }
+    if m.type.is_empty() { good = r.error("The submodel has no type.") }
+    let names = ["V_trigger_r", "V_trigger_f", "Off_delay"]
+    for q in 0..3 { if !m.triggers[q].ok() { good = r.error("Missing or invalid ${names[q]} value.") } }
+    let tables: Vec<(u64, str)> = [(1, "Pullup"), (0, "Pulldown"), (2, "GND Clamp"), (3, "POWER Clamp"), (4, "GND Pulse"), (5, "POWER Pulse")]
+    for t in tables { good = r.rows_ok(m.tables[t.0], "Invalid ${t.1} table.") && good }
+    if !r.ramp_ok(m) { good = r.error("Invalid Ramp specification.") }
+    if m.type.is_empty() { return false }
+    if m.type != "Dynamic_clamp" { return r.error("${if m.type == "Bus_hold" { "Bus Hold" } else { "Fall Back" }} submodels are not yet supported.") }
+    if !m.triggers[0].na() || !m.triggers[1].na() { return r.error("Triggered mode dynamic clamp submodels are not yet supported.") }
+    good
+}
+
+// ---- Package models: read to be checked, KiCad doesn't simulate them ----
+
+fn IbisReader.package_model(mut r: IbisReader, key: str) -> bool {
+    let .Some(p) = r.package.clone() else { return false }
+    let good = true
+    match key {
+        "manufacturer" => { p.maker.push(r.rest()) }
+        "oem" => { p.oem.push(r.rest()) }
+        "description" => {}
+        "number_of_pins" => {
+            let w = r.word() ?? ""
+            let e = whole_end(w, 0)
+            if e == 0 || e != w.len() { good = r.warn(if w.is_empty() { "Failed to read a word." } else { "Number is not an integer" }) }
+            p.count = if e == 0 { 0 } else { small(w[0..e].clone()) ?? 0 }
+        }
+        "pin_numbers" => return r.package_pins(),
+        "model_data" => { r.context = .PackageData }
+        _ => return r.change(key),
+    }
+    r.package = .Some(p)
+    good
+}
+
+fn IbisReader.package_pins(mut r: IbisReader) -> bool {
+    r.going = .PackagePins
+    let .Some(p) = r.package.clone() else { return false }
+    if r.word() is .Some(w) { p.pins.insert(w, p.pins.len().to_i64()) }
+    r.package = .Some(p)
+    true
+}
+
+const MATRIX_NAMES: str = "resistance_matrix capacitance_matrix inductance_matrix"
+
+fn IbisReader.package_data(mut r: IbisReader, key: str) -> bool {
+    let .Some(p) = r.package.take() else { return false }
+    let good = true
+    let handled = true
+    match key {
+        "resistance_matrix" => { good = r.matrix_type(mut p, 0) }
+        "capacitance_matrix" => { good = r.matrix_type(mut p, 1) }
+        "inductance_matrix" => { good = r.matrix_type(mut p, 2) }
+        "bandwidth" => {
+            let width = small(r.word() ?? "") ?? -1
+            if r.matrix == NO || p.matrices[r.matrix].type != "banded_matrix" || p.matrices[r.matrix].cols > 0 { good = r.error("Unexpected [Bandwidth] keyword.") }
+            else if width < 0 || width > 10000 { good = r.error("Matrix bandwidth must be >= 0.") }
+            else { size_matrix(mut p.matrices[r.matrix], p.count, width + 1) }
+        }
+        "row" => {
+            let w = r.word() ?? ""
+            if r.matrix == NO || p.matrices[r.matrix].rows < 0 { good = r.error("Unexpected [Row] keyword.") }
+            else if p.pins.lookup(w) is .Some(i) {
+                r.row = i
+                r.col = if p.matrices[r.matrix].type == "full_matrix" { i } else { 0 }
+                r.going = .Matrix
+            } else { good = r.warn("Invalid pin name/number in matrix row.") }
+        }
+        "end_model_data" => { r.context = .Package }
+        _ => { handled = false }
+    }
+    r.package = .Some(p)
+    if handled { good } else { r.change(key) }
+}
+
+fn size_matrix(mut m: Matrix, rows: i64, cols: i64) {
+    m.rows = rows
+    m.cols = cols
+    // Nothing real is this large, and the count is only the file's word.
+    m.cells = if rows > 0 && cols > 0 && rows * cols <= 40000000 { Vec.filled((rows * cols).to_u64(), 0.0) } else { [] }
+}
+
+fn IbisReader.matrix_type(mut r: IbisReader, mut p: PackageModel, which: u64) -> bool {
+    r.matrix = which
+    r.row = -1
+    r.col = -1
+    p.matrices[which] = Matrix {}
+    let .Some(w) = r.word() else { return r.error("The matrix type is missing.") }
+    let low = eeschema.erc.lower(w)
+    if low != "banded_matrix" && low != "full_matrix" && low != "sparse_matrix" { return r.warn(w) }
+    if low != "banded_matrix" { size_matrix(mut p.matrices[which], p.count, p.count) }
+    p.matrices[which].type = low
+    true
+}
+
+fn IbisReader.matrix_line(mut r: IbisReader) -> bool {
+    let .Some(p) = r.package.take() else { return false }
+    let m = p.matrices[r.matrix].clone()
+    let good = true
+    let puts: Vec<(i64, f64)> = []
+    if m.type == "sparse_matrix" {
+        let at = p.pins.lookup(r.word() ?? "")
+        let v = 0.0
+        if at is .Some(i) {
+            if r.number(mut v) { puts.push((i, v)) } else { good = r.error("Failed to read a matrix element.") }
+        } else { good = r.error("Failed to read a matrix pin name.") }
+    } else {
+        for w in r.words() {
+            if !good { break }
+            if r.col >= m.cols { good = r.error("Too much data for this matrix row."); break }
+            if !is_number(w) { good = r.error("Failed to read a matrix element.") }
+            puts.push((r.col, ibis_number(w)))
+            r.col += 1
+        }
+    }
+    for x in puts {
+        let i = r.row * m.cols + x.0
+        if i < 0 || i >= m.cells.len().to_i64() { good = r.error("Element location is outside the matrix."); break }
+        p.matrices[r.matrix].cells[i.to_u64()] = x.1
+    }
+    r.package = .Some(p)
+    good
+}
+
+fn IbisReader.package_ok(mut r: IbisReader) -> bool {
+    let .Some(p) = r.package.clone() else { return true }
+    let good = true
+    if p.name.is_empty() { good = r.error("Package model name cannot be empty.") }
+    if p.maker.is_empty() { good = r.error("Manufacturer cannot be empty.") }
+    if p.oem.is_empty() { good = r.error("OEM cannot be empty.") }
+    if p.count < 0 { good = r.error("Negative number of pins.") }
+    if p.pins.len().to_i64() != p.count { good = r.error("Number of pins does not match [Pin Numbers] size.") }
+    let names = ["Resistance", "Capacitance", "Inductance"]
+    for q in 0..3 {
+        let m = p.matrices[q]
+        if q > 0 && m.type.is_empty() { good = r.error("${names[q]} matrix is undefined.") }
+        let sound = true
+        if m.rows < 1 || m.cols < 1 { sound = r.error("Dimension of matrices should be >= 1.") }
+        else if m.cells.any({ v => is_nan(v) }) { sound = r.error("There are NaN elements in a matrix.") }
+        if !sound { good = r.error("${names[q]} matrix is incorrect.") }
+    }
+    good
+}
+
+test "IBIS numbers" {
+    assert ibis_number("1.5k") == 1500.0 && ibis_number("50mA") == 50.0 * 1e-3 && ibis_number("3.0V") == 3.0 && ibis_number("-5") == -5.0
+    assert ibis_number("1.23e-3n") == 1.23e-3 * 1e-9 && ibis_number("0x10") == 16.0 && ibis_number(".5p") == 0.5 * 1e-12 && ibis_number("5.") == 5.0
+    assert is_na(ibis_number("NA")) && !is_number("abc") && !is_number("1e999") && is_number("+2.5E-9nH") && !is_number("-") && ibis_number("5.e1") == 50.0
+}
+
+test "an IBIS file" {
+    let head = "[IBIS Ver] 1.1 |x\n[Comment char] #_char\n[File name] a.ibs\n[File Rev] 1.0\n[Component] C\n[Manufacturer] M\n[Package]\nR_pkg 50m NA NA\nL_pkg 2n NA NA\nC_pkg 1p NA NA\n[Pin] signal_name model_name R_pin L_pin C_pin\n 1 A In 5m NA 1p # x\n"
+    let model = "[Model] In\nModel_type Input\nVinl = 0.8V\nC_comp 1p 1p 2p\n[Voltage range] 5 4 6\n[GND_clamp]\n -5 -50m NA NA\n 0 0 NA NA\n"
+    let read = read_ibis("$head$model[End]\n")
+    assert read.1.is_empty()
+    let f = read.0 ?? IbisFile {}
+    assert f.components.len() == 1 && f.components[0].pins.len() == 1 && f.models[0].tables[GND_CLAMP].len() == 2
+    assert read_ibis("$head${model}Foo 3\n[End]\n").0.is_none()
+    assert read_ibis("$head[Model] In\n[End]\n").0.is_none()
+}
