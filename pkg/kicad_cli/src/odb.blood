@@ -647,7 +647,36 @@ priv fn graphic_shape(p: kicad_cli.model.GrPoly, error: i64) -> kicad_plot.PolyS
     (move shape).fractured()
 }
 
-priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64, pad: kicad_cli.model.Pad, exp: i64, attrs: str) {
+// ResolvePadLayer replaces a custom pad's primitives with the offset
+// polygon but keeps its anchor. A negative paste margin shrinks the anchor
+// too. Merging it again preserves the joins along straight contour edges.
+priv fn surface_paths(pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let paths = kicad_cli.ipc2581.custom_pad_paths(pad, extra.x)
+    if extra.x >= 0 { return move paths }
+    let size = kicad_plot.P { x: pad.sx + 2*extra.x, y: pad.sy + 2*extra.y }
+    if size.x <= 0 || size.y <= 0 { return move paths }
+    let zero = kicad_plot.P { x: 0, y: 0 }
+    let anchor = kicad_plot.PolySet.new()
+    if pad.circle_anchor { anchor.circle(zero, std.num.min(size.x, size.y)/2, error, 0) }
+    else { anchor.slab(zero, size, 0.0, 0, 0, 0, error) }
+    let outline = kicad_plot.PolySet.new()
+    for path in paths {
+        let pts: Vec<kicad_plot.P> = []
+        for pt in path { pts.push(kicad_plot.P { x: pt.x, y: pt.y }) }
+        outline.add(pts)
+    }
+    let merged = anchor.with(.Union, outline).fractured()
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for poly in merged.polys {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for pt in poly[0] { ring.push(pcbnew.polygon.point(pt.x, pt.y)) }
+        out.push(move ring)
+    }
+    move out
+}
+
+priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64, pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt, error: i64, attrs: str) {
+    let exp = extra.x
     let center = kicad_cli.model.land_center(pad)
     if pad.shape == "roundrect" {
         let poly = kicad_plot.PolySet.new()
@@ -679,7 +708,7 @@ priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64,
         }
         return
     }
-    let paths = kicad_cli.ipc2581.custom_pad_paths(pad, exp)
+    let paths = surface_paths(pad, extra, error)
     for ring in paths {
         if ring.len() < 3 { continue }
         // Normalize in pad-local KiCad Y-down coords (matching KiCad's pre-rotation Clipper2 union), then rotate to board coords.
@@ -1018,7 +1047,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
             if bare_npth(pad) || !pad_on_layer(pad, lay_name) || pad.bare.contains(lay_name) { continue }
             if pad_surface(pad, 0) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
-                emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
+                emit_custom_pad_surfaces(mut body, mut feat_count, pad, kicad_cli.model.Pt { x: 0, y: 0 }, error, attr)
             } else {
                 let sym = sym_intern(mut syms, pad_symbol_name(pad, kicad_cli.model.Pt { x: 0, y: 0 }))
                 let center = kicad_cli.model.land_center(pad)
@@ -1133,7 +1162,7 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
             let extra = kicad_cli.model.land_margin(pad, lay_name)
             if pad_surface(pad, extra.x) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
-                emit_custom_pad_surfaces(mut body, mut feat_count, pad, extra.x, attr)
+                emit_custom_pad_surfaces(mut body, mut feat_count, pad, extra, error, attr)
             } else {
                 let sym = sym_intern(mut syms, pad_symbol_name(pad, extra))
                 let center = kicad_cli.model.land_center(pad)
@@ -3035,7 +3064,12 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
             }
             let key = odb_prop_key(pr.key)
             if !fields.contains(key) { keys.push(key.clone()) }
-            fields.insert(key, pr.val.clone())
+            // Hidden legacy fp_text items become FieldN properties. Their
+            // package text stays generic, but PRP is per component.
+            let value = if pr.key.starts_with("Field") {
+                pr.val.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value)
+            } else { pr.val.clone() }
+            fields.insert(key, move value)
         }
         if !fields.contains("Value") { keys.push("Value"); fields.insert("Value",fp.value.clone()) }
         for key in keys {
@@ -4248,4 +4282,20 @@ test "odb chamfer positions use ODB corner order and preserve package cuts" {
     assert pad_symbol_name(pad, zero) == "rect1700.0x1700.0xc425.0x24"
     pad.rratio_ppb = 100000000
     assert pad_surface(pad, 0)
+}
+
+test "odb hidden footprint text resolves per component and paste retains anchor joins" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb (version 20240101)
+        (footprint "Header" (layer "F.Cu") (at 0 0)
+          (property "Reference" "J7") (property "Value" "HDR")
+          (fp_text user "${REFERENCE} ${VALUE}" (layer "F.Fab") (hide yes))
+          (pad "1" smd custom (at 0 0) (size 0.71 0.28) (layers "F.Cu" "F.Paste")
+            (options (anchor rect))
+            (primitives (gr_circle (center -0.355 0) (end -0.215 0) (width 0) (fill yes))))))"#, "test")
+    let (_, text) = build_components_file(board, "F.Cu", false, Map.new())
+    assert text.contains("PRP Field4 'J7 HDR'")
+    let paths = surface_paths(board.footprints[0].pads[0], kicad_cli.model.Pt { x: -25000, y: -25000 }, 5000)
+    let join = false
+    for pt in paths[0] { if pt.x == -330000 && pt.y == 115000 { join = true } }
+    assert join
 }
