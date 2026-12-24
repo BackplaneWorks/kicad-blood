@@ -13,7 +13,7 @@ from pathlib import Path
 K, P, N, S = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 ROOT = Path(os.environ.get('DUMP') or tempfile.mkdtemp())
 PARTS = os.environ.get('PARTS', 'line,arc,skew,via,pad,between,layer,rules,tuned').split(',')
-CU = ['F.Cu', 'B.Cu']; PAIRS = 24; RUNS = 12
+CU = ['F.Cu', 'B.Cu']; PAIRS = 24; RUNS = 12; HEAP = {**os.environ, 'GLIBC_TUNABLES': 'glibc.malloc.tcache_count=0:glibc.malloc.mxfast=0', 'MALLOC_ARENA_MAX': '1'}
 LAYERS = '(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user))'
 num = lambda v: ('%.6f' % v).rstrip('0').rstrip('.')
 xy = lambda p: '%s %s' % (num(p[0]), num(p[1]))
@@ -86,8 +86,10 @@ def one(k):
     mine = [(KINDS[l[0]], tuple(l[7:9]), int(l[5]), int(l[2]), int(l[3])) for l in map(str.split, o.stdout.splitlines()) if l[0] in KINDS]
     drawn = dict(reversed(m) for m in re.findall(r'\(net "([^"]+)"\) \(uuid "([^"]+)', '\n'.join(parts)))
     same, bad = compare(mine, kicad(d))
-    # KiCad looks at the contacts of a board in several threads, and whether two arcs touch can depend on which came first.
-    # That moves copper to another net. Only a pair on which KiCad's own runs disagree, one of them with ours, is set apart.
+    # Whether two arcs touch can depend on the one KiCad starts from. It starts from the earlier one always, and from the later
+    # one if that lies higher in memory, so its answer follows the heap, and copper moves to another net with it. HEAP hands out
+    # memory in rising order. Threads can still race; only a pair on which KiCad's own runs disagree, one of them with ours, is
+    # set apart.
     whose = lambda b: drawn.get(b[5], '').split('_')[0]; left = {whose(b) for b in bad}; varies = set()
     for _ in range(RUNS):
         if not left - varies: break
@@ -96,7 +98,7 @@ def one(k):
 
 def kicad(d):
     (d / 'd.json').unlink(missing_ok=True)
-    subprocess.run([K, 'pcb', 'drc', '--severity-all', '--format', 'json', '-o', str(d / 'd.json'), str(d / 'x.kicad_pcb')], capture_output=True, text=True)
+    subprocess.run([K, 'pcb', 'drc', '--severity-all', '--format', 'json', '-o', str(d / 'd.json'), str(d / 'x.kicad_pcb')], capture_output=True, text=True, env=HEAP)
     out = []
     for v in json.load(open(d / 'd.json'))['violations']:
         if v['type'] not in KINDS: continue
