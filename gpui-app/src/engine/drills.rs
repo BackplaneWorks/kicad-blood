@@ -377,6 +377,12 @@ fn touches(shape: &Shape, at: XY, t: f64) -> bool {
     }
 }
 
+impl Drills {
+    /// Whether the board has no maps and charts.
+    pub(super) fn is_empty(&self) -> bool {
+        self.marks.is_empty() && self.stale.is_empty() && self.setup.is_none()
+    }
+}
 impl Doc {
     /// What the maps and charts on a board show. `edges` are the shapes of the board's outline,
     /// which every map repeats.
