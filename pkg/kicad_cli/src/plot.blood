@@ -219,15 +219,38 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
     .Some(r)
 }
 
+priv fn clean_env_path(v: str) -> str {
+    let p = kicad_cli.paths.portable(v.trim())
+    while p.len() > 1 && p.ends_with("/") {
+        if p.len() == 3 && p.byte(1) == 58 { break }
+        p = p[0..p.len() - 1].clone()
+    }
+    p
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    let h = clean_env_path(std.sys.Env.var("HOME") ?? "")
+    if !h.is_empty() { return h }
+    clean_env_path(std.sys.Env.var("USERPROFILE") ?? "")
+}
+
 // Where KiCad keeps its settings.
 priv fn settings_folder() -> str needs { std.sys.Env } {
-    let base = std.sys.Env.var("KICAD_CONFIG_HOME") ?? ""
+    let base = clean_env_path(std.sys.Env.var("KICAD_CONFIG_HOME") ?? "")
     if base.is_empty() {
-        base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-        if base.is_empty() { base = "${std.sys.Env.var("HOME") ?? ""}/.config" }
-        base = "$base/kicad"
+        base = clean_env_path(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+        if base.is_empty() {
+            let appdata = clean_env_path(std.sys.Env.var("APPDATA") ?? "")
+            if !appdata.is_empty() {
+                base = appdata
+            } else {
+                let h = home_dir()
+                if !h.is_empty() { base = "$h/.config" }
+            }
+        }
+        if !base.is_empty() { base = "$base/kicad" }
     }
-    "$base/10.99"
+    if base.is_empty() { "" } else { "$base/10.99" }
 }
 
 // A layer name as part of a file name.
@@ -242,23 +265,57 @@ priv fn file_part(s: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
-    r.board.config = settings_folder()
-    let home = std.sys.Env.var("HOME") ?? ""
-    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
-    r.board.fonts = ["/usr/share/fonts", "/usr/local/share/fonts", "$data/fonts", "$home/.fonts", "/Library/Fonts", "/System/Library/Fonts", "$home/Library/Fonts"]
-    r.board.places = font_places(home, data)
-    kicad_plot.open_board(r.input, r.board)?
+priv fn resolve_font_dirs(home: str, data: str, windir: str, local_app_data: str) -> Vec<str> {
+    let dirs: Vec<str> = ["/usr/share/fonts", "/usr/local/share/fonts"]
+    let d = clean_env_path(data)
+    let h = clean_env_path(home)
+    if !d.is_empty() { dirs.push("$d/fonts") }
+    if !h.is_empty() { dirs.push("$h/.fonts") }
+    dirs.push("/Library/Fonts")
+    dirs.push("/System/Library/Fonts")
+    if !h.is_empty() { dirs.push("$h/Library/Fonts") }
+    let w = clean_env_path(windir)
+    if !w.is_empty() { dirs.push("$w/Fonts") }
+    let la = clean_env_path(local_app_data)
+    if !la.is_empty() { dirs.push("$la/Microsoft/Windows/Fonts") }
+    dirs
 }
 
-// Where fontconfig looks for this person, and their language.
-priv fn font_places(home: str, data: str) -> kicad_plot.FontPlaces needs { std.sys.Env } {
+/// System and user font directories across Linux, macOS, and Windows.
+pub fn font_dirs() -> Vec<str> needs { std.sys.Env } {
+    let home = home_dir()
+    let xdg_data = clean_env_path(std.sys.Env.var("XDG_DATA_HOME") ?? "")
+    let data = if !xdg_data.is_empty() { xdg_data } else if !home.is_empty() { "$home/.local/share" } else { "" }
+    let windir = std.sys.Env.var("WINDIR") ?? (std.sys.Env.var("SystemRoot") ?? "")
+    let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    resolve_font_dirs(home, data, windir, local_app_data)
+}
+
+/// Where fontconfig looks for this person, and their language.
+pub fn places_here() -> kicad_plot.FontPlaces needs { std.sys.Env } {
+    let home = home_dir()
+    let xdg_data = clean_env_path(std.sys.Env.var("XDG_DATA_HOME") ?? "")
+    let data = if !xdg_data.is_empty() { xdg_data } else if !home.is_empty() { "$home/.local/share" } else { "" }
+    let xdg_cfg = clean_env_path(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+    let config = if !xdg_cfg.is_empty() { xdg_cfg } else if !home.is_empty() { "$home/.config" } else { "" }
     let tongue = ""
     for name in ["FC_LANG", "LC_ALL", "LC_CTYPE", "LANG"] { if tongue.is_empty() { tongue = std.sys.Env.var(name) ?? "" } }
     kicad_plot.FontPlaces {
-        home: home.clone(), data: data.clone(), config: std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+        home, data, config,
         data_dirs: std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share", tongue: kicad_plot.tongue_of(tongue)
     }
+}
+
+/// Populate `board.fonts` and `board.places` for CLI and IPC board plots.
+pub fn configure_fonts(mut board: kicad_plot.BoardOptions) needs { std.sys.Env } {
+    board.fonts = font_dirs()
+    board.places = places_here()
+}
+
+priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
+    r.board.config = settings_folder()
+    configure_fonts(mut r.board)
+    kicad_plot.open_board(r.input, r.board)?
 }
 
 /// The board at `path`, ready for Gerber files.
@@ -372,4 +429,14 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
+}
+
+test "font discovery includes normalized Windows font dirs and skips empty HOME paths" {
+    let win = resolve_font_dirs("", "", "C:\\Windows\\", "C:\\Users\\user\\AppData\\Local\\")
+    assert win.contains("C:/Windows/Fonts")
+    assert win.contains("C:/Users/user/AppData/Local/Microsoft/Windows/Fonts")
+    assert !win.contains("/.fonts") && !win.contains("/.local/share/fonts")
+    let unix = resolve_font_dirs("/home/user/", "/home/user/.local/share/", "", "")
+    assert unix.contains("/home/user/.fonts") && unix.contains("/home/user/.local/share/fonts")
+    assert unix.contains("/home/user/Library/Fonts") && !unix.contains("/Fonts")
 }
