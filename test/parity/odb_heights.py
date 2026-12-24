@@ -91,4 +91,10 @@ def check(cli, board):
 
 
 if __name__ == "__main__":
-    sys.exit(int(sum(check(sys.argv[1], pcb) for pcb in BOARDS) > 0))
+    boards = list(BOARDS)
+    demos = Path(os.environ.get("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
+    stick = demos / "stickhub" / "StickHub.kicad_pcb"
+    if stick.is_file():
+        # Legacy model variables, project-relative paths and artwork-only footprints.
+        boards.extend([Path(os.path.relpath(stick)), stick.resolve()])
+    sys.exit(int(sum(check(sys.argv[1], pcb) for pcb in boards) > 0))
