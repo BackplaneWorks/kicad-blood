@@ -36,6 +36,7 @@ pub enum Command {
     Sheet,
     SheetPin,
     AllSheetPins,
+    NextUnit,
     Junction,
     NoConnect,
     Text,

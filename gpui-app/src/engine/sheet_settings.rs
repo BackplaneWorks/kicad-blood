@@ -296,7 +296,7 @@ fn change(n: &mut Sexpr, key: &str, value: &str, units: u32, styles: u32) -> R<b
 
 impl Doc {
     /// How many units and body styles a part's symbol has.
-    fn ways(&self, n: &Sexpr) -> (u32, u32) {
+    pub(super) fn ways(&self, n: &Sexpr) -> (u32, u32) {
         let name = n.get("lib_name").or(n.get("lib_id")).filter(|_| n.key() == "symbol").map(|l| l.arg(0));
         let read = |name: String| -> R<Sexpr> {
             let (mut hi, mut lo) = (0, 0);
@@ -305,12 +305,7 @@ impl Doc {
             sexpr::parse(&decode_snapshot(raw)?).map_err(|e| e.to_string())
         };
         let Some(def) = name.and_then(|n| read(n).ok()) else { return (1, 1) };
-        def.all("symbol").fold((1, 1), |most, part| {
-            let name = part.arg(0);
-            let mut last = name.rsplit('_').map(|n| n.parse::<u32>().unwrap_or(1));
-            let (style, unit) = (last.next().unwrap_or(1), last.next().unwrap_or(1));
-            (most.0.max(unit), most.1.max(style))
-        })
+        (units::count(&def), units::styles(&def))
     }
     pub(super) fn choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         let Ok(n) = self.get(id).and_then(|t| self.expression(t)) else { return vec![] };

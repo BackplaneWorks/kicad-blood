@@ -191,6 +191,16 @@ pub struct Numbers {
     pub shared: bool,
 }
 
+/// Which of a library's ways a new symbol is.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Part {
+    /// From 1 on; 0 is the first too.
+    pub unit: u32,
+    /// Instead of the library's own, when there is one.
+    pub footprint: String,
+}
+
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
 /// Over IPC an edit is `{"op": "move", "ids": [7], "delta": [1, 0]}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,7 +242,11 @@ pub enum Edit {
         /// Without it the symbol is `R?`.
         #[serde(default)]
         numbers: Option<Numbers>,
+        #[serde(default)]
+        part: Part,
     },
+    /// Another unit of the part that `like` is one of, with the same number and fields.
+    PlaceUnit { like: u64, unit: u32, at: XY, angle: f64 },
     /// The fields of these symbols where there is room for them.
     Autoplace { ids: Vec<u64> },
     /// The box of another sheet. Its page is one that is not among `pages`.
@@ -401,6 +415,8 @@ pub enum Mode {
     Junction,
     NoConnect,
     PlaceSymbol(String),
+    /// The next unit of a part just placed. `then` is the symbol to go on with after the last.
+    PlaceUnit { like: u64, unit: u32, then: Option<(String, Part)> },
     PlaceFootprint(String),
     Measure,
     Dimension(Kind),
@@ -564,6 +580,12 @@ pub struct Tools {
     pub zone: ZoneSpec,
     /// Angle for the next placed part.
     pub angle: f64,
+    /// Unit and footprint for the next placed symbol.
+    pub part: Part,
+    /// Go on to the other units of a part once one is placed.
+    pub all_units: bool,
+    /// What a click would place, drawn about [0, 0].
+    pub ghost: Vec<Item>,
     /// Straight run first, then the bend (`/` swaps).
     straight_first: bool,
     cursor: XY,
@@ -604,6 +626,9 @@ impl Default for Tools {
             tune: TuneSpec::default(),
             zone: ZoneSpec::default(),
             angle: 0.,
+            part: Part::default(),
+            all_units: true,
+            ghost: vec![],
             straight_first: true,
             cursor: [0.; 2],
             seen: false,
@@ -757,6 +782,7 @@ impl Tools {
         self.lead = None;
         self.pair_lead = None;
         self.tuned = None;
+        self.part = Part::default();
         self.mode = mode;
     }
 
@@ -859,7 +885,7 @@ impl Tools {
     }
     /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
     pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
-        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceFootprint(_)) {
+        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_)) {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
         }
@@ -1366,15 +1392,27 @@ impl Tools {
                 via_size: self.rules.via_size,
                 via_drill: self.rules.via_drill,
             }],
-            Mode::Junction => vec![Edit::Junction { at }],
-            Mode::NoConnect => vec![Edit::NoConnect { at }],
-            Mode::Text(text) => {
-                vec![Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height }]
-            }
-            Mode::Label { text, kind } => vec![Edit::Label { at, text, kind }],
-            Mode::PlaceSymbol(lib_id) => vec![Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None }],
-            Mode::PlaceFootprint(lib_id) => vec![Edit::PlaceFootprint { lib_id, at, angle: self.angle }],
+            Mode::Junction
+            | Mode::NoConnect
+            | Mode::Text(_)
+            | Mode::Label { .. }
+            | Mode::PlaceSymbol(_)
+            | Mode::PlaceUnit { .. }
+            | Mode::PlaceFootprint(_) => self.placing(at).into_iter().collect(),
         }
+    }
+    /// What a click at `at` puts there, when the tool in hand is one that places something whole.
+    pub fn placing(&self, at: XY) -> Option<Edit> {
+        Some(match self.mode.clone() {
+            Mode::Junction => Edit::Junction { at },
+            Mode::NoConnect => Edit::NoConnect { at },
+            Mode::Text(text) => Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height },
+            Mode::Label { text, kind } => Edit::Label { at, text, kind },
+            Mode::PlaceSymbol(lib_id) => Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None, part: self.part.clone() },
+            Mode::PlaceUnit { like, unit, .. } => Edit::PlaceUnit { like, unit, at, angle: self.angle },
+            Mode::PlaceFootprint(lib_id) => Edit::PlaceFootprint { lib_id, at, angle: self.angle },
+            _ => return None,
+        })
     }
 
     /// Left button up.
@@ -1605,6 +1643,9 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
+            Phase::Idle if self.seen && !self.ghost.is_empty() && self.placing(self.cursor).is_some() => {
+                self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, self.cursor), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
+            }
             Phase::Idle | Phase::Pressed { .. } => self.handles(None, 5. * hair),
             Phase::Shape { grip, to, .. } => {
                 let Some((_, was)) = self.shaped() else { return vec![] };

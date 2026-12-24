@@ -79,6 +79,9 @@ pub(crate) mod look;
 mod joints;
 #[path = "sheet_symbols.rs"]
 mod sheet_symbols;
+pub(crate) use back_annotate::letter as unit_letter;
+#[path = "units.rs"]
+pub mod units;
 #[path = "sheet_settings.rs"]
 mod sheet_settings;
 #[path = "autoplace.rs"]
@@ -1077,6 +1080,12 @@ impl Session for Doc {
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         Doc::install_fill(self, actor, filled)
     }
+    fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
+        Doc::ghost(self, edit)
+    }
+    fn unit_of(&self, id: u64) -> R<units::Unit> {
+        Doc::unit_of(self, id)
+    }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
     }
@@ -1653,6 +1662,7 @@ impl Session for Doc {
                 | Edit::Junction { .. }
                 | Edit::NoConnect { .. }
                 | Edit::PlaceSymbol { .. }
+                | Edit::PlaceUnit { .. }
                 | Edit::PlaceFootprint { .. }
                 | Edit::Label { .. }
         ) {

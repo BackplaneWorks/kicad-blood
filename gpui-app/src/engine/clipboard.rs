@@ -506,6 +506,28 @@ impl Doc {
         Ok(doc)
     }
 
+    /// What an edit would add, as it looks.
+    pub(super) fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
+        let board = self.kind == KB_DOC_BOARD;
+        let mut clip = Clip { board, ..Clip::default() };
+        match self.rewrite(edit)? {
+            Some(batch) => clip.items = batch.put,
+            None => {
+                let (nodes, definition) = self.made(edit)?;
+                clip.items = nodes;
+                clip.definitions.extend(definition.map(|d| d.0));
+            }
+        }
+        let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+        if board {
+            (clip.version, clip.layers) = (whole.get("version").cloned(), whole.get("layers").cloned());
+        } else if clip.definitions.is_empty() {
+            let used: HashSet<String> = clip.items.iter().filter_map(name_of).collect();
+            clip.definitions = whole.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter(|d| used.contains(&d.arg(0))).cloned().collect();
+        }
+        Ok(Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
+    }
+
     /// The items as KiCad copies them. `from` is the place on a board they will be held by.
     pub(super) fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         if ids.is_empty() {

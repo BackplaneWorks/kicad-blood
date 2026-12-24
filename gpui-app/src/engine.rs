@@ -231,7 +231,7 @@ fn writer_preserves_existing_bytes_on_invalid_output() {
 }
 
 use crate::{
-    canvas::{Scene, XY},
+    canvas::{Item, Scene, XY},
     editors::pair::{PairLead, PairLeg, PairSizes, PairStart, Two},
     editors::tools::{Edit, Lead, Start, Way},
     editors::tune::{TuneSpec, Tuned},
@@ -365,6 +365,8 @@ trait Session {
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
+    fn ghost(&mut self, edit: &Edit) -> Result<Vec<Item>, String>;
+    fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn claim(
         &mut self,
@@ -513,6 +515,16 @@ impl Document {
     pub fn child(&mut self, address: &str) -> Result<Child, String> {
         let _turn = self.turn()?;
         self.engine.child(address)
+    }
+    /// What an edit that places something would place, as it looks.
+    pub fn ghost(&mut self, edit: &Edit) -> Result<Vec<Item>, String> {
+        let _turn = agents::person();
+        self.engine.ghost(edit)
+    }
+    /// Which unit of which part a symbol is.
+    pub fn unit_of(&self, id: u64) -> Result<Unit, String> {
+        let _turn = agents::person();
+        self.engine.unit_of(id)
     }
     /// What a setting of a schematic's item can be, when it is one of a few.
     pub fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
@@ -1078,6 +1090,8 @@ pub(crate) use blood::plates::choices as plate_choices;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
+pub use blood::units::{Unit, placed_units};
+pub(crate) use blood::unit_letter;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
 pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};

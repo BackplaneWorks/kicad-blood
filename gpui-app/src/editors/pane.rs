@@ -52,6 +52,8 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/placing.rs"]
+mod placing;
 #[path = "pane/several.rs"]
 mod several;
 #[path = "pane/sheet_tools.rs"]
@@ -124,6 +126,8 @@ struct Sheet {
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
     /// The revision and the item that the tools' figure was read from.
     figured: Option<(u64, u64)>,
+    /// What the tools' ghost was drawn from.
+    ghosted: Option<Edit>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
@@ -298,7 +302,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
         sheet
@@ -609,6 +613,7 @@ impl Sheet {
     }
     fn show_tools(&mut self) -> Result<(), String> {
         self.show_figure()?;
+        self.show_ghost();
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
@@ -882,6 +887,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Duplicate { .. } => "duplicate",
         Edit::Paste { .. } => "paste",
         Edit::PlaceSymbol { .. } => "place_symbol",
+        Edit::PlaceUnit { .. } => "place_unit",
         Edit::ChangeSymbol { .. } => "change_symbol",
         Edit::UpdateSymbols { .. } => "update_symbols",
         Edit::ChangeFootprint { .. } => "change_footprint",
@@ -1650,9 +1656,13 @@ impl KicadBloodPane {
         Ok(())
     }
     fn commit(&mut self, edits: Vec<Edit>) {
-        let result = self.apply(&edits).map(|_| ());
+        let result = self.apply(&edits);
         let done = result.is_ok();
-        self.say(result);
+        let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
+        self.say(result.map(|_| ()));
+        if let Err(e) = self.go_on(&edits, &made) {
+            self.message = Some(e);
+        }
         // Its copper is as before until it is filled again.
         if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
             if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
@@ -1850,7 +1860,7 @@ impl KicadBloodPane {
             Mode::Text(_) => ToolKind::PlaceText,
             Mode::Label { .. } => ToolKind::Label,
             Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
-            Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
+            Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
@@ -2674,6 +2684,7 @@ impl KicadBloodPane {
             Sheet => self.ask_sheet()?,
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
+            NextUnit => self.place_next_unit()?,
             Text => self.ask(Ask::Text, ""),
             Place => {
                 self.sheet()?;
@@ -3894,6 +3905,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.sheet" => Command::Sheet,
         "tool.sheet_pin" => Command::SheetPin,
         "tool.sheet_pins" => Command::AllSheetPins,
+        "tool.next_unit" => Command::NextUnit,
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,

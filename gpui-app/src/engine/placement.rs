@@ -203,11 +203,13 @@ impl Doc {
         Ok((net, path, nodes))
     }
 
-    pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+    /// What the edit adds, and the symbol's drawing with its id when the sheet has none yet.
+    pub(super) fn made(&mut self, edit: &Edit) -> R<(Vec<Sexpr>, Option<(Sexpr, (u64, u64))>)> {
         let mut definition = None;
         let nodes = match edit {
-            Edit::PlaceSymbol { lib_id, at, angle, numbers } if self.kind == KB_DOC_SCHEMATIC => {
-                let (placed, import) = self.symbol(lib_id, *at, *angle, numbers.as_ref())?;
+            Edit::PlaceUnit { like, unit, at, angle } if self.kind == KB_DOC_SCHEMATIC => vec![self.next_unit(*like, *unit, *at, *angle)?],
+            Edit::PlaceSymbol { lib_id, at, angle, numbers, part } if self.kind == KB_DOC_SCHEMATIC => {
+                let (placed, import) = self.symbol(lib_id, *at, *angle, numbers.as_ref(), part)?;
                 if let Some(def) = import {
                     let (mut hi, mut lo) = (0, 0);
                     status("symbol definition ID", unsafe {
@@ -266,6 +268,10 @@ impl Doc {
         if nodes.is_empty() {
             return Err("No items to add".into());
         }
+        Ok((nodes, definition))
+    }
+    pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        let (nodes, definition) = self.made(edit)?;
         let mut keys = Vec::new();
         for node in &nodes {
             let pair = uuid_words(&node.get("uuid").ok_or("Missing item UUID")?.arg(0))
@@ -276,7 +282,7 @@ impl Doc {
             keys.push(pair);
         }
         let label = nodes[0].key();
-        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::PlaceSymbol { .. }) {
+        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. }) {
             let (mut put, mut its) = (nodes.clone(), keys.clone());
             if let Some((def, key)) = &definition {
                 put.push(def.clone());
@@ -490,7 +496,7 @@ impl Doc {
     pub(super) fn definition(&self, id: &str) -> R<Sexpr> {
         library_symbols(&self.folder, [id]).remove(id).unwrap_or_else(|| Err("Expected Library:Symbol".into()))
     }
-    fn symbol(&mut self, lib: &str, at: XY, angle: f64, numbers: Option<&crate::editors::tools::Numbers>) -> R<(Sexpr, Option<Sexpr>)> {
+    fn symbol(&mut self, lib: &str, at: XY, angle: f64, numbers: Option<&crate::editors::tools::Numbers>, part: &crate::editors::tools::Part) -> R<(Sexpr, Option<Sexpr>)> {
         if angle % 90. != 0. {
             return Err("Symbols rotate in 90 degree steps".into());
         }
@@ -507,12 +513,16 @@ impl Doc {
         if def.get("extends").is_some() {
             return Err("Unresolved derived symbol".into());
         }
+        let (unit, most) = (part.unit.max(1), units::count(def));
+        if unit > most {
+            return Err(format!("{lib} has {most} unit{}", if most == 1 { "" } else { "s" }));
+        }
         let mut node = list(
             "symbol",
             [
                 list("lib_id", [quote(lib)]),
                 position(at, angle)?,
-                list("unit", [num(1.)]),
+                list("unit", [num(unit as f64)]),
                 fresh(),
             ],
         );
@@ -528,6 +538,9 @@ impl Doc {
                 let text = ref_placeholder(&p.arg(1));
                 p.items_mut()[2] = quote(&text);
             }
+            if p.arg(0) == "Footprint" && p.items().len() >= 3 && !part.footprint.is_empty() {
+                p.items_mut()[2] = quote(&part.footprint);
+            }
             let [x, y] = p.xy("at").unwrap_or_default();
             let a = p.get("at").and_then(|n| n.num(2)).unwrap_or(0.);
             p.set(position([at[0] + x * c - y * s, at[1] - x * s - y * c], a)?);
@@ -535,11 +548,8 @@ impl Doc {
             node.items_mut().push(p);
         }
         for part in def.all("symbol") {
-            if !part.arg(0).ends_with("_0_1")
-                && !part.arg(0).ends_with("_1_1")
-                && !part.arg(0).ends_with("_0_0")
-                && !part.arg(0).ends_with("_1_0")
-            {
+            // A placed symbol has the pins of all units, as in KiCad.
+            if !part.arg(0).ends_with("_0") && !part.arg(0).ends_with("_1") {
                 continue;
             }
             for pin in part.all("pin") {
@@ -581,7 +591,7 @@ impl Doc {
         {
             for path in project.items_mut().iter_mut().filter(|p| p.key() == "path") {
                 path.set(list("reference", [quote(&reference)]));
-                path.set(list("unit", [num(1.)]));
+                path.set(list("unit", [num(unit as f64)]));
             }
         }
         node.items_mut().push(instances);
@@ -797,13 +807,13 @@ fn insert_and_reopen() {
             lib_id: "Device:C_Small".into(),
             at: [25., 25.],
             angle: 90.,
-            numbers: None,
+            numbers: None, part: Default::default()
         },
         Edit::PlaceSymbol {
             lib_id: "Device:R".into(),
             at: [35., 25.],
             angle: 0.,
-            numbers: None,
+            numbers: None, part: Default::default()
         },
         Edit::Junction { at: [15., 10.] },
         Edit::NoConnect { at: [25., 25.] },
