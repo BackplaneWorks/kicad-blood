@@ -34,7 +34,10 @@ def feature_ids(tree):
             if file.name == "shortf":
                 assert feature == "S"
             if kind == "H":
-                assert name.startswith("drill_") and feature in ("P", "L")
+                if name.startswith(("plugging_", "filling_", "capping_")):
+                    assert feature == "P", key
+                else:
+                    assert name.startswith("drill_") and feature in ("P", "L")
     assert refs
     return len(refs)
 

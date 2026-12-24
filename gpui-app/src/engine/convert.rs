@@ -111,13 +111,17 @@ pub(super) fn rounded([l, t]: XY, [r, d]: XY, k: f64) -> Ring {
 /// The closed outlines among lines that end where others begin, and which lines are in them. Each
 /// line is used once. What leads nowhere stays out.
 fn closed(lines: &[Vec<Side>]) -> Vec<(Ring, Vec<usize>)> {
+    closed_within(lines, NEAR)
+}
+/// The same with ends that are this near to each other, in nm, as one.
+pub(super) fn closed_within(lines: &[Vec<Side>], near: f64) -> Vec<(Ring, Vec<usize>)> {
     // Where the ends are, those near each other as one.
     let mut joints: HashMap<[i64; 2], Vec<(XY, usize)>> = HashMap::new();
     let mut count = 0;
     let mut joint = |p: XY| {
-        let cell = p.map(|v| (v / NEAR).floor() as i64);
+        let cell = p.map(|v| (v / near).floor() as i64);
         for (x, y) in (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))) {
-            let found = joints.get(&[cell[0] + x, cell[1] + y]).and_then(|v| v.iter().find(|(q, _)| len(sub(*q, p)) <= NEAR));
+            let found = joints.get(&[cell[0] + x, cell[1] + y]).and_then(|v| v.iter().find(|(q, _)| len(sub(*q, p)) <= near));
             if let Some((_, k)) = found {
                 return *k;
             }
@@ -199,13 +203,13 @@ fn closed(lines: &[Vec<Side>]) -> Vec<(Ring, Vec<usize>)> {
 }
 
 /// What an item is made of.
-enum Made {
+pub(super) enum Made {
     /// Outlines, the first of each with its holes after it.
     Closed(Vec<Vec<Ring>>),
     /// A line, an arc or a curve from one end to the other.
     Open(Vec<Side>),
 }
-fn made_of(n: &Sexpr) -> R<Option<Made>> {
+pub(super) fn made_of(n: &Sexpr) -> R<Option<Made>> {
     let xy = |k: &str| n.xy(k).map(nm);
     Ok(match n.key() {
         "gr_line" | "segment" => xy("start").zip(xy("end")).filter(|(a, b)| a != b).map(|(a, b)| Made::Open(vec![Side { a, mid: None, b }])),

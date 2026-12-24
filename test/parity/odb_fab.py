@@ -59,6 +59,20 @@ def check(cli, board, legacy=False):
             assert want["f.mask: line"]
             if board.stem == "api_kitchen_sink":
                 assert want["f.mask: arc"]
+                # The exposed via and the front-only plugged via both open
+                # the back mask. The plug also has a drill FID on its net.
+                keys.extend(["matrix", "matrix/stackup.xml", "eda layers", "eda nets",
+                             "f.mask: pad", "b.mask: pad", "drill_plated_f.cu-b.cu: pad"])
+                keys.extend(k for k in want.keys() | got.keys()
+                            if k.startswith(("plugging_", "covering_", "tenting_")))
+                assert len(want["plugging_front: pad"]) == 1
+                for data in (want, got):
+                    drills = data["drill_plated_f.cu-b.cu: pad"]
+                    types = [dict(attrs)[".ipc_via_type_top"] for _, attrs in drills
+                             if ".ipc_via_type_top" in dict(attrs)]
+                    assert sorted(types) == ["1", "4", "7"], types
+                assert len(want["b.mask: pad"]) == 6
+                feature_ids(tree)
                 for layer in ("f.mask", "f.cu"):
                     key = f"{layer}: pad"
                     def fill(records):

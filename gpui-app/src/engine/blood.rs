@@ -51,6 +51,8 @@ pub(crate) mod drills;
 mod drill_charts;
 #[path = "stackup_table.rs"]
 mod stackup_table;
+#[path = "statistics.rs"]
+pub mod statistics;
 #[path = "pictures.rs"]
 pub(crate) mod pictures;
 #[path = "figures.rs"]
@@ -1559,6 +1561,9 @@ impl Session for Doc {
     }
     fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
         Doc::drawings(self)
+    }
+    fn counting(&mut self, path: &Path) -> R<statistics::Counting> {
+        Doc::counting(self, path)
     }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)

@@ -460,6 +460,7 @@ trait Session {
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
+    fn counting(&mut self, path: &Path) -> Result<statistics::Counting, String>;
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
@@ -969,6 +970,12 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.drawings()
     }
+    /// The board, to be counted without keeping the document busy.
+    pub fn counting(&mut self) -> Result<statistics::Counting, String> {
+        let _turn = self.turn()?;
+        let path = self.path.clone();
+        self.engine.counting(&path)
+    }
     pub fn copper(&mut self) -> Result<cleanup::Copper, String> {
         let _turn = self.turn()?;
         self.engine.all_copper_pieces()
@@ -1122,6 +1129,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub use blood::statistics;
 pub(crate) use blood::look::pattern as net_pattern;
 /// The nets that a bus of this name has by itself, without aliases.
 pub(crate) fn bus_members(name: &str) -> Vec<String> {
