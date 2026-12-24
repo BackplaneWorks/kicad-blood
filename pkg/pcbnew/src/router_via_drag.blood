@@ -53,25 +53,38 @@ pub struct ViaDrag {
     pub tracks: LineChanges,
 }
 
-// Refuse unsplit T junctions and contacts partway along a trace. Moving
-// that trace could disconnect a stationary pad or a branch.
-priv fn unbranched(state: RuleBoard,seed: u64,i: u64,far: pcbnew.geom.P,spokes: Vec<u64>) -> bool {
+// Keep the part from the fixed end through the last stationary junction.
+// An overlap without an exact endpoint on the centre line is ambiguous.
+priv fn spoke_taps(state: RuleBoard,seed: u64,i: u64,span: Segment,spokes: Vec<u64>) -> Option<Vec<Point>> {
     let leg = state.board.items[i]
+    let taps: Vec<Point> = []
     for j in live_entries(state.index,rect_of(leg.bb,1)) {
         let e = state.index.entries[j]
         if e.item == seed || e.kind != .Clearance || e.net != leg.net.to_i64() ||
             (e.layers & leg.layers) == 0 || spokes.contains(e.item) { continue }
         let other = state.board.items[e.item]
-        if other.kind == .Zone || other.at == far || other.end == far { continue }
+        if other.kind == .Zone { continue }
+        let anchored = false
+        if other.kind == .Track || other.kind == .Arc || other.kind == .Via || other.kind == .Pad {
+            for end in [other.at,other.end] {
+                let p = Point { x:end.x,y:end.y }
+                if p == span.a { anchored = true; continue }
+                if !on_span(span,p) { continue }
+                anchored = true
+                if !taps.contains(p) { taps.push(p) }
+            }
+        }
+        if anchored { continue }
         let q = state.board.geo.prims[e.prim]
         for shape in leg.shapes {
             for k in 0..shape.span.len {
                 let p = state.board.geo.prims[shape.span.first+k]
-                if pcbnew.geom.prim_gap(state.board.geo,p,q,1).d <= 0.0 { return false }
+                if pcbnew.geom.prim_gap(state.board.geo,p,q,1).d <= 0.0 { return .None }
             }
         }
     }
-    true
+    taps.sort_by { a,b => cost(span.a,a).cmp(cost(span.a,b)) }
+    .Some(move taps)
 }
 
 priv fn drag_fanout(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,allow_tracks: bool) -> Option<LineChanges> {
@@ -82,16 +95,32 @@ priv fn drag_fanout(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,al
     for i in spokes {
         let leg = state.board.items[i]
         let far = if leg.at == plane(old.a) { leg.end } else { leg.at }
-        if !unbranched(state,seed,i,far,spokes) { return .None }
         let a = Point { x:far.x,y:far.y }
         if a == old.a || a == next.a { return .None }
         let trace = Trace { width:leg.width,net:old.trace.net,layers:leg.layers & pcbnew.board.ALL_CU }
+        let span = Segment { a,b:old.a,trace }
+        let .Some(taps) = spoke_taps(state,seed,i,span,spokes) else { return .None }
         changes.removed.push(leg.uuid.clone())
-        let g = begin_gesture(a,trace,a.x != old.a.x && a.y != old.a.y)
-        if !gesture_move(mut g,mut state.board,state.index,next.a,[],2000000,64) || g.preview.is_empty() { return .None }
         changes.considered += 1
         changes.optimized += 1
-        changes.original.push(Segment { a,b:old.a,trace })
+        changes.original.push(span)
+        let anchor = a
+        let joined = false
+        for tap in taps {
+            let fixed = Segment { a:anchor,b:tap,trace }
+            if on_span(fixed,next.a) {
+                append(mut changes.changed,anchor,next.a,trace)
+                append(mut changes.changed,next.a,tap,trace)
+                joined = true
+            } else {
+                changes.changed.push(fixed)
+                if tap == next.a { joined = true }
+            }
+            anchor = tap
+        }
+        if joined { continue }
+        let g = begin_gesture(anchor,trace,a.x != old.a.x && a.y != old.a.y)
+        if !gesture_move(mut g,mut state.board,state.index,next.a,[],2000000,64) || g.preview.is_empty() { return .None }
         for s in g.preview { changes.changed.push(s) }
     }
     .Some(move changes)
