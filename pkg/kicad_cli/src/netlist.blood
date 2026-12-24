@@ -375,7 +375,48 @@ priv struct XmlLibPart {
     pins: Vec<(str, str, str)> = []
 }
 
-priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>, path: str, proj_name: str, now_ts: str) -> str {
+priv fn symbol_lib_names(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let seen_files: Set<str> = Set.new()
+    for sh in model.sheets {
+        if sh.file.is_empty() || !seen_files.insert(sh.file.clone()) { continue }
+        let src = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
+        if src.is_empty() { continue }
+        let nodes = kicad_sexpr.parse(src) ?? []
+        if nodes.is_empty() { continue }
+        let cur: u64 = 2
+        while cur < nodes[0].after {
+            if nodes[cur].list && cur + 1 < nodes[cur].after {
+                let h = src[nodes[cur + 1].start..nodes[cur + 1].end]
+                if h == "symbol" {
+                    let lname = ""
+                    let uid = ""
+                    let c = cur + 2
+                    while c < nodes[cur].after {
+                        if nodes[c].list && c + 1 < nodes[c].after {
+                            let ch = src[nodes[c + 1].start..nodes[c + 1].end]
+                            if ch == "lib_name" && c + 2 < nodes[c].after {
+                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
+                                lname = kicad_sexpr.unquote(raw)
+                            } else if ch == "uuid" && c + 2 < nodes[c].after {
+                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
+                                uid = kicad_sexpr.unquote(raw)
+                            }
+                        }
+                        c = nodes[c].after
+                    }
+                    if !uid.is_empty() && !lname.is_empty() {
+                        out.insert(uid, lname)
+                    }
+                }
+            }
+            cur = nodes[cur].after
+        }
+    }
+    move out
+}
+
+priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>, path: str, proj_name: str, now_ts: str) -> str needs { std.sys.Fs } {
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<export version=\"E\">\n  <design>\n")
     o.push_str("    <source>${xml_esc(path)}</source>\n")
@@ -414,15 +455,17 @@ priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>
     }
     comp_indices.sort_by { a, b => str_num_cmp(a.0, b.0) }
 
+    let lib_names = symbol_lib_names(model)
     let libparts_seen: Set<str> = Set.new()
-    let libparts_list: Vec<(str, str, str, str, str)> = []
+    let libparts_list: Vec<(str, str, str, str, str, str)> = []
     let libs_seen: Set<str> = Set.new()
     let libs_list: Vec<str> = []
 
     o.push_str("  <components>\n")
     for pair in comp_indices {
         let sym = model.symbols[pair.1]
-        let (lib_name, part_name) = split_lib_id(sym.lib_id)
+        let eff_id = lib_names.lookup(sym.id) ?? sym.lib_id.clone()
+        let (lib_name, part_name) = split_lib_id(eff_id)
         let datasheet = ""
         let description = ""
         for f in sym.fields {
@@ -430,8 +473,8 @@ priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>
             else if f.name == "Description" { description = f.shown.clone() }
         }
         if !lib_name.is_empty() && libs_seen.insert(lib_name.clone()) { libs_list.push(lib_name.clone()) }
-        if !sym.lib_id.is_empty() && libparts_seen.insert(sym.lib_id.clone()) {
-            libparts_list.push((lib_name.clone(), part_name.clone(), sym.lib_id.clone(), description.clone(), datasheet.clone()))
+        if !eff_id.is_empty() && libparts_seen.insert(eff_id.clone()) {
+            libparts_list.push((lib_name.clone(), part_name.clone(), eff_id, description.clone(), datasheet.clone(), sym.lib_id.clone()))
         }
         let sh = model.sheets[sym.sheet]
         let ts = sheet_tstamps(sh.uuid_path)
@@ -492,6 +535,7 @@ priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>
     o.push_str("  <libparts>\n")
     for lp in libparts_list {
         let meta = xml_parts.lookup(lp.2)
+        if meta is .None { meta = xml_parts.lookup(lp.5) }
         let has_desc = !lp.3.is_empty()
         let has_docs = !lp.4.is_empty() && lp.4 != "~"
         let has_fps = match meta { .Some(m) => !m.filters.is_empty(), .None => false }
