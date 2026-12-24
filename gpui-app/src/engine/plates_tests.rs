@@ -122,9 +122,42 @@ fn table_sizes_undo() {
             doc.apply(&Edit::SetProperty { id, key: k.into(), value: v.into() }).unwrap();
             assert!(doc.properties(id).unwrap().iter().any(|(name, value, _)| name == k && value == v));
         }
-        for _ in 0..3 {
+        for (action, value) in [("Merge range", "A1:B2"), ("Split cell", "A1")] {
+            doc.apply(&Edit::SetProperty { id, key: action.into(), value: value.into() }).unwrap();
+            let props = doc.properties(id).unwrap();
+            assert_eq!(props.iter().any(|(name, _, _)| name == "B2"), action == "Split cell");
+        }
+        for _ in 0..5 {
             doc.undo().unwrap();
         }
         assert!(doc.text().unwrap() == before);
+    }
+}
+
+#[test]
+fn merge_and_split_keep_cell_ids_and_all_words_in_reading_order() {
+    let ends = [[10., 20.], [40., 32.]];
+    for mut table in [
+        sheet_plate(Plate::Table, ends, "", 1.27, 0., [3, 3]).unwrap(),
+        make("F.Cu", Plate::Table, ends, "", 1.27, 0.2, 0.1, [3, 3]).unwrap(),
+    ] {
+        let ids = |t: &Sexpr| cells(t).iter().map(|cell| cell.get("uuid").unwrap().arg(0)).collect::<Vec<_>>();
+        let original = ids(&table);
+        for (name, value) in [("A1", "±5 V"), ("B1", "Ω"), ("B2", "gain")] {
+            assert!(set(&mut table, name, value).unwrap());
+        }
+        assert!(set(&mut table, "Merge range", "b2 : A1").unwrap());
+        assert_eq!(of(&table, "A1"), "±5 V\nΩ\ngain");
+        assert_eq!(cells(&table)[0].xy("span"), Some([2., 2.]));
+        assert_eq!(cells(&table)[4].xy("span"), Some([0., 0.]));
+        let merged = table.clone();
+        assert!(set(&mut table, "B2", "hidden").is_err());
+        assert!(set(&mut table, "Merge range", "B2:C2").is_err());
+        assert!(set(&mut table, "Split cell", "B2").is_err());
+        assert_eq!(table, merged);
+        assert!(set(&mut table, "Split cell", "A1").unwrap());
+        assert_eq!(of(&table, "A1"), "±5 V\nΩ\ngain");
+        assert!(cells(&table).iter().all(|cell| cell.xy("span") == Some([1., 1.])));
+        assert_eq!(ids(&table), original);
     }
 }

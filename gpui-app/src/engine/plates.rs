@@ -82,6 +82,10 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
             add("Knockout", flag(n.flag("knockout")));
         }
         "table" => {
+            add("Merge range", String::new());
+            if cells(n).into_iter().any(covered) {
+                add("Split cell", String::new());
+            }
             for (key, group, part) in LINES {
                 add(key, flag(n.get(group).is_some_and(|g| g.flag(part))));
             }
@@ -170,11 +174,20 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
     if length == 0 {
         return Err("Table size rounds to zero".into());
     }
+    layout_table(table, Some((axis, index, length)))?;
+    Ok(true)
+}
+
+fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {
         let values = table.get(SIZES[dim]).ok_or("Missing table sizes")?;
         for i in 0..values.items().len() - 1 {
-            let v = if dim == axis && i == index { mm(length) } else { values.num(i).ok_or("Invalid table size")? };
+            let v = if let Some((_, _, length)) = resize.filter(|&(d, j, _)| (dim, i) == (d, j)) {
+                mm(length)
+            } else {
+                values.num(i).ok_or("Invalid table size")?
+            };
             if v <= 0. {
                 return Err("Invalid table size".into());
             }
@@ -187,7 +200,7 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
         return Err("Table dimensions do not match its cells".into());
     }
     let sheet = all[0].get("at").is_some();
-    let (anchor, angle) = if sheet {
+    let (mut anchor, angle) = if sheet {
         (all[0].xy("at").ok_or("Missing cell position")?, all[0].get("at").and_then(|a| a.num(2)).unwrap_or(0.))
     } else {
         let a = all[0].xy("start").ok_or("Expected rectangular table cells")?;
@@ -207,6 +220,10 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
                 offset[d] = size[d] / 2.;
             }
             pos[d] = grid[d][j] - offset[d] + if sheet { 0. } else { size[d] / 2. };
+        }
+        if !sheet && i == 0 && resize.is_none() {
+            let start = cell.xy("start").ok_or("Missing corner")?;
+            anchor = [start[0] + offset[0], start[1] + offset[1]];
         }
         let cell_angle = cell.get("at").and_then(|a| a.num(2)).unwrap_or(angle);
         let (sin, cos) = cell_angle.to_radians().sin_cos();
@@ -230,7 +247,9 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
         }
         layout.push(pair);
     }
-    table.get_mut(SIZES[axis]).unwrap().items_mut()[index + 1] = num(mm(length));
+    if let Some((axis, index, length)) = resize {
+        table.get_mut(SIZES[axis]).unwrap().items_mut()[index + 1] = num(mm(length));
+    }
     for (cell, pair) in cells_mut(table).into_iter().zip(layout) {
         if pair.iter().all(|part| cell.get(part.key()) == Some(part)) {
             continue;
@@ -240,7 +259,84 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
         }
         cell.items_mut().retain(|n| n.key() != "render_cache");
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Preserve the cells (and their UUIDs) under the span. Like KiCad, collect
+/// the nonempty texts in reading order and leave them in the first cell on split.
+fn merge_range(table: &mut Sexpr, input: &str, split: bool) -> R<()> {
+    let cols = across(table);
+    let all = cells(table);
+    if all.is_empty() || all.len() % cols != 0 {
+        return Err("The table has incomplete rows".into());
+    }
+    let locate = |s: &str| {
+        (0..all.len())
+            .find(|&i| address(i, cols).eq_ignore_ascii_case(s.trim()))
+            .map(|i| (i % cols, i / cols))
+            .ok_or_else(|| format!("No cell named {s}"))
+    };
+    let (x, y, right, bottom) = if split {
+        let (x, y) = locate(input)?;
+        let first = all[y * cols + x];
+        let w = first.get("span").and_then(|s| s.num(0)).unwrap_or(1.) as usize;
+        let h = first.get("span").and_then(|s| s.num(1)).unwrap_or(1.) as usize;
+        if w == 0 || h == 0 || (w == 1 && h == 1) {
+            return Err("Enter the top-left cell of a merged range".into());
+        }
+        if w > cols - x || h > all.len() / cols - y {
+            return Err("The span exceeds the table".into());
+        }
+        (x, y, x + w, y + h)
+    } else {
+        let (a, b) = input.split_once(':').ok_or("Enter a range such as A1:B2")?;
+        let (x, y) = locate(a)?;
+        let (u, v) = locate(b)?;
+        if (x, y) == (u, v) {
+            return Err("Select at least two cells".into());
+        }
+        (x.min(u), y.min(v), x.max(u) + 1, y.max(v) + 1)
+    };
+    let indices = || (y..bottom).flat_map(|r| (x..right).map(move |c| r * cols + c));
+    let first = y * cols + x;
+    let mut lines = Vec::new();
+    for i in indices() {
+        let cell = all[i];
+        if split {
+            if i != first && !covered(cell) {
+                return Err("Inconsistent merged range".into());
+            }
+        } else {
+            if cell.get("span").is_some_and(|s| s.num(0) != Some(1.) || s.num(1) != Some(1.)) {
+                return Err("Split existing merged cells first".into());
+            }
+            let text = cell.arg(0);
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        }
+    }
+    let mut next = table.clone();
+    let mut cells = cells_mut(&mut next);
+    for i in indices() {
+        let cell = &mut cells[i];
+        let span = if split {
+            [1, 1]
+        } else if i == first {
+            [right - x, bottom - y]
+        } else {
+            [0, 0]
+        };
+        cell.set(list("span", span.map(|n| num(n as f64))));
+        if !split {
+            let text = cell.items_mut().get_mut(1).filter(|s| matches!(s, Sexpr::Atom(_))).ok_or("Missing cell text")?;
+            *text = if i == first { quote(&lines.join("\n")) } else { quote("") };
+        }
+        cell.items_mut().retain(|n| n.key() != "render_cache");
+    }
+    layout_table(&mut next, None)?;
+    *table = next;
+    Ok(())
 }
 
 /// Sets a property of one of these. False when it is one that every item has.
@@ -277,11 +373,13 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
             let v = positive(value)?;
             n.get_mut(group).and_then(|g| g.get_mut("stroke")).ok_or("This table has no such lines")?.set(list("width", [num(v)]));
         }
+        ("table", "Merge range" | "Split cell") => merge_range(n, value, key == "Split cell")?,
         ("table", _) if key.starts_with("Width ") => return resize(n, 0, key, value),
         ("table", _) if key.starts_with("Height ") => return resize(n, 1, key, value),
         ("table", _) => {
             let across = across(n);
             let Some(cell) = cells_mut(n).into_iter().enumerate().find(|(i, _)| address(*i, across) == key) else { return Ok(false) };
+            if covered(cell.1) { return Err("Split the merged cell before editing this address".into()); }
             cell.1.items_mut()[1] = quote(value);
             cell.1.items_mut().retain(|c| c.key() != "render_cache");
         }
