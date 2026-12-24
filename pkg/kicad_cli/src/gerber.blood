@@ -1279,3 +1279,65 @@ test "translated Gerber positions preserve relative arc offsets and X2 field tex
     let rendered = out.to_str() catch { _ => "" }
     assert rendered == "%TO.C,X100Y200*%\nX-7Y-5D02*\nX-6Y-6I1J-2D01*\n"
 }
+
+/// KiCad stores a 128-bit layer mask, with the least significant nibble last.
+fn selected(mask: str, id: u64) -> bool {
+    if id / 4 >= mask.len() { return false }
+    let pos = mask.len() - 1 - id / 4
+    let digit = "0123456789abcdef".find(mask[pos..pos+1]) ?? 0
+    ((digit >> (id % 4)) & 1) != 0
+}
+
+/// --board-plot-params replaces the CLI selection. All enabled copper layers
+/// are included regardless of their saved bits. Never silently omit overlays.
+pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions, Vec<str>)> {
+    let tree = kicad_sexpr.parse(src) catch { _ => return .None }
+    let .Some(setup) = kicad_sexpr.child(src, tree, 0, "setup") else { return .None }
+    let .Some(p) = kicad_sexpr.child(src, tree, setup, "pcbplotparams") else { return .None }
+    let mask = kicad_cli.model.child_arg(src,tree,p,"layerselection",0).lower().replace("_","")
+    if !mask.starts_with("0x") || mask.len() != 34 { return .None }
+    let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).replace("_","")
+    if !common.is_empty() && common != "0x00000000000000000000000000000000" { return .None }
+    for key in ["disableapertmacros", "subtractmaskfromsilk", "plotframeref", "mirror", "psnegative"] {
+        if kicad_cli.model.child_arg(src,tree,p,key,0) == "yes" { return .None }
+    }
+    let layers: Vec<str> = []
+    for layer in board.layers {
+        if layer.name.ends_with(".Cu") { layers.push(layer.name.clone()); continue }
+        if layer.id < 0 || layer.id >= 128 { return .None }
+        if !selected(mask[2..mask.len()], layer.id.to_u64()) { continue }
+        match layer.name {
+            "F.Mask" | "B.Mask" | "F.SilkS" | "B.SilkS" | "F.Paste" | "B.Paste" | "Edge.Cuts" => {},
+            _ => return .None,
+        }
+        layers.push(layer.name.clone())
+    }
+    if layers.is_empty() { return .None }
+    let opts = GerberOptions {
+        x2: kicad_cli.model.child_arg(src,tree,p,"usegerberattributes",0) != "no",
+        netlist: kicad_cli.model.child_arg(src,tree,p,"usegerberadvancedattributes",0) != "no",
+        protel_ext: kicad_cli.model.child_arg(src,tree,p,"usegerberextensions",0) == "yes",
+        drill_origin: kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0) == "yes",
+        precision: if kicad_cli.model.child_arg(src,tree,p,"gerberprecision",0) == "5" { 5 } else { 6 },
+    }
+    .Some((opts, move layers))
+}
+
+test "plot mask bit order" {
+    assert selected("5755f5ff",25)
+    assert !selected("5755f5ff",9)
+    assert selected("80000000000000000000000000000001",127)
+}
+
+test "saved Gerber selection includes enabled copper even with no copper mask bits" {
+    let src = r#"(kicad_pcb (version 20260901)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user))
+        (setup (pcbplotparams (layerselection 0x00000000_00000000_00000000_00000008)
+               (useauxorigin yes) (gerberprecision 5) (usegerberextensions yes)
+               (usegerberadvancedattributes no))))"#
+    let board = kicad_cli.model.parse_board(src, "demo")
+    let .Some(saved) = board_plot(src,board) else { assert false; return }
+    assert saved.0.drill_origin && saved.0.protel_ext && saved.0.precision == 5 && !saved.0.netlist
+    assert saved.1.len() == 3 && saved.1.contains("F.Cu") && saved.1.contains("B.Cu") && saved.1.contains("B.Mask")
+    assert board_plot(src.replace("useauxorigin", "subtractmaskfromsilk"),board) is .None
+}
