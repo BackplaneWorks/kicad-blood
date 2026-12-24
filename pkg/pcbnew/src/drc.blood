@@ -455,6 +455,26 @@ priv fn fill_on(b: pcbnew.board.Board, z: Slot, layer: u64) -> bool {
 }
 
 /// Drops copper from the layers where an unused pad or via ring is removed.
+// A conditional ring cannot prove its own connection. When checking
+// stacked pads/vias, only unconditional copper and drilled holes count.
+priv fn contact_span(b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.Span {
+    let it = b.items[i]
+    if it.kind == .Via {
+        let v = b.vias[it.sub]
+        if v.remove_unused && !pcbnew.board.has(v.forced,layer) {
+            let l = pcbnew.board.stack_order(b,layer)
+            if !v.keep_ends || (l > 0 && l+1 < b.copper &&
+                pcbnew.board.has(it.layers,pcbnew.board.stack_layer(b,l-1)) &&
+                pcbnew.board.has(it.layers,pcbnew.board.stack_layer(b,l+1))) { return it.hole }
+        }
+    } else if it.kind == .Pad {
+        let p = b.pads[it.sub]
+        if p.remove_unused && !pcbnew.board.has(p.forced,layer) &&
+           (!p.keep_ends || (layer != 0 && layer != 2)) { return it.hole }
+    }
+    on_layer(b,i,layer)
+}
+
 priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
     for i in 0..b.items.len() {
         let it = b.items[i]
@@ -490,7 +510,18 @@ priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
         for k in s.links.near[i] {
             if k >= b.items.len() { continue }
             let o = b.items[k]
-            if o.net == it.net && (o.kind is .Track | .Arc | .Via | .Pad) { keep |= o.layers & pcbnew.board.ALL_CU }
+            if o.net != it.net || (it.fp != NONE && it.fp == o.fp) { continue }
+            if o.kind is .Track | .Arc { keep |= o.layers & pcbnew.board.ALL_CU }
+            if !(o.kind is .Via | .Pad) { continue }
+            if it.kind == .Pad && o.kind == .Pad && b.pads[o.sub].remove_unused { continue }
+            for l in 0..b.copper {
+                let layer = pcbnew.board.stack_layer(b,l)
+                let mask = pcbnew.board.bit(layer)
+                if it.layers & o.layers & ~keep & mask == 0 { continue }
+                if pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,k,layer),0).d == 0.0 {
+                    keep |= mask
+                }
+            }
         }
         s.flash[i] = it.layers & keep
     }
@@ -766,7 +797,10 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         0 => sizes(mut log, run, s, b, on)
         1 => texts(mut log, run, s, b, on)
         HOLES => holes(mut log, run, s, b, on)
-        3 => copper_gaps(mut log, run, s, b, on)
+        3 => {
+            copper_gaps(mut log, run, s, b, on)
+            if pcbnew.rules.has_rules(s.rules, .Physical) { internal_clearance(mut log, s, b, on) }
+        }
         POURS => pour_gaps(mut log, run, s, b, on)
         5 => edge_gaps(mut log, run, s, b, on)
         6 => courtyards(mut log, run, s, b, on)
@@ -1118,10 +1152,10 @@ priv fn free_pad(b: pcbnew.board.Board, i: u64) -> bool {
     b.nets[it.net].name.contains("unconnected-(")
 }
 
-/// Net of an item. Graphics without a net have none at all, unlike pads and tracks on net 0.
+/// Net zero on connected copper is distinct from text with no net object.
 priv fn net_of(b: pcbnew.board.Board, i: u64) -> u64 {
     let it = b.items[i]
-    if !pcbnew.rules.connected(b, i) || (it.kind == .Shape && it.net == 0) { NONE } else { it.net }
+    if !pcbnew.rules.connected(b, i) { NONE } else { it.net }
 }
 
 // Arc tessellation error is comparable to the DRC epsilon. Measure
@@ -1180,6 +1214,20 @@ priv fn wire_gap(b: pcbnew.board.Board, i: u64, j: u64, sx: pcbnew.geom.Span,
         let (x,y) = if b.items[i].kind == .Arc { (i,j) } else { (j,i) }
         let arc = b.items[x]
         let other = b.items[y]
+        if other.kind == .Pad {
+            let pad = b.geo.prims[if x == i { sy.first } else { sx.first }]
+            let radii = b.geo.prims[sx.first].r + b.geo.prims[sy.first].r
+            if pcbnew.geom.inside(b.geo,pad,arc.at) { return pcbnew.geom.Hit { at:arc.at,d:0.0 } }
+            let best = pcbnew.geom.Hit { at:arc.at,d:pcbnew.geom.FAR }
+            for k in 0..pad.len {
+                let u = b.geo.pts[pad.first+k]
+                let v = b.geo.pts[pad.first+(k+1)%pad.len]
+                if circular_gap(arc.at,arc.mid,arc.end,u,v,radii) is .Some(h) {
+                    if h.d < best.d { best = h }
+                }
+            }
+            if best.d < pcbnew.geom.FAR { return best }
+        }
         if other.kind is .Track | .Via {
             let end = if other.kind == .Via { other.at } else { other.end }
             let radii = b.geo.prims[sx.first].r + b.geo.prims[sy.first].r
@@ -1457,7 +1505,6 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
 }
 
 priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
-    let far = s.far.copper
     for z in on {
         let zi = b.items[z]
         if zi.kind != .Zone || b.zones[zi.sub].teardrop || b.zones[zi.sub].rule_area { continue }
@@ -1466,17 +1513,20 @@ priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             let fill = copper(b, z, pcbnew.board.bit(layer))
             if fill.len == 0 { continue }
             let others: Vec<u64> = []
-            let bb = pcbnew.geom.box_grow(pcbnew.geom.span_box(b.geo, fill), far)
-            for f in pcbnew.boxes.query(s.pours[l], bb) {
+            // KiCad enumerates only overlapping layer fill bounds.
+            let bb = pcbnew.geom.span_box(b.geo, fill)
+            for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(bb,s.far.copper)) {
                 let y = s.fills[f].item
                 if y == z || others.contains(y) || b.items[y].net == zi.net || b.zones[b.items[y].sub].teardrop { continue }
                 if mine(run, b, z, y) { others.push(y) }
             }
             for y in others {
+                let peer = copper(b, y, pcbnew.board.bit(layer))
+                if !pcbnew.geom.box_hits(bb, pcbnew.geom.span_box(b.geo,peer)) { continue }
                 let f = pcbnew.rules.find(s.rules, b, .Clearance, z, y, layer)
                 let c = f.min ?? 0
                 if f.severity == .Ignore || c <= 0 { continue }
-                let h = pcbnew.geom.gap(b.geo, fill, copper(b, y, pcbnew.board.bit(layer)), c)
+                let h = pcbnew.geom.gap(b.geo, fill, peer, c)
                 if h.d < pcbnew.geom.FAR && pcbnew.geom.round(h.d) < c {
                     let v = both("clearance", z, y, h.at, layer)
                     v.actual = pcbnew.geom.round(h.d)
