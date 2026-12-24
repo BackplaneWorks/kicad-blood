@@ -246,6 +246,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.sheet_page", "Edit Sheet Page Number", "Edit", ""),
         CommandEntry::new("tools.text_variables", "Text Variables of the Project", "Tools", ""),
         CommandEntry::new("edit.text_graphics", "Edit Text & Graphics — Size, Font, Colour and Lines of Many", "Edit", ""),
+        CommandEntry::new("edit.teardrops", "Edit Teardrops — Add, Change or Remove for Pads, Vias and Tracks", "Edit", ""),
         CommandEntry::new("edit.tracks_vias", "Edit Tracks & Vias — Width, Size and Layer of Many", "Edit", ""),
         CommandEntry::new("edit.global_delete", "Global Deletions", "Edit", ""),
         CommandEntry::new("edit.cleanup_tracks", "Cleanup Tracks & Vias — Doubles, Loose Ends, Tracks in Line", "Edit", ""),

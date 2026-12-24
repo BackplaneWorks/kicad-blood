@@ -1,6 +1,6 @@
 //! Pour every layer on one detached board. Install all layers of each zone together
 //! in a single undoable edit after checking the live revision.
-use super::board_edits::{Batch, fracture};
+use super::board_edits::{Batch, fracture, identity};
 use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use serde_json::json;
@@ -24,6 +24,9 @@ struct BoardFill {
     rules: bool,
     base_seq: u64,
     replacements: Vec<Replacement>,
+    /// The text of all the teardrops the board is to have. None when it has none to do with them.
+    #[serde(default)]
+    drops: Option<Vec<String>>,
 }
 #[derive(serde::Deserialize)]
 struct Replacement {
@@ -48,6 +51,7 @@ pub struct Filled {
     revision: u64,
     zones: BTreeMap<String, BTreeMap<usize, Pour>>,
     layers: Vec<String>,
+    pub(super) drops: Option<Vec<String>>,
     /// The project's rules were applied to every zone.
     pub ruled: bool,
 }
@@ -108,6 +112,7 @@ impl Fill {
             "base_seq": info.revision,
             "project": self.project.as_deref().unwrap_or_default(),
             "dru": self.dru.as_deref().unwrap_or_default(),
+            "teardrops": true,
         });
         let Some(reply) = copy.query::<BoardFill>("RefillBoard", &input, 8 << 20)? else {
             return Ok(None);
@@ -131,10 +136,10 @@ impl Fill {
                 return Err(format!("Repeated fill for {uuid} on {layer}"));
             }
         }
-        if zones.is_empty() {
+        if zones.is_empty() && reply.drops.is_none() {
             return Err("The board has no copper zones".into());
         }
-        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), ruled: reply.rules })
+        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), drops: reply.drops, ruled: reply.rules })
     }
 
     /// Older libraries only expose per-zone rings.
@@ -206,7 +211,7 @@ impl Fill {
                 .collect();
             all.into_iter().try_for_each(|t| t.join().map_err(|_| "Filling failed unexpectedly".to_string())?)
         })?;
-        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, ruled: ruled.into_inner() })
+        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, drops: None, ruled: ruled.into_inner() })
     }
 }
 
@@ -320,10 +325,14 @@ impl Doc {
                 batch.put.push(n);
             }
         }
-        if batch.put.is_empty() {
+        let mut keys = batch.put.iter().map(|n| identity(n).and_then(|i| uuid_words(&i.arg(0))).ok_or("The zone has no UUID")).collect::<Result<Vec<_>, _>>()?;
+        if let Some(drops) = &filled.drops {
+            self.put_drops(drops, &mut batch, &mut keys)?;
+        }
+        if batch.put.is_empty() && batch.gone.is_empty() {
             return Ok(vec![]);
         }
-        self.commit_batch(actor, "Fill zones", batch)
+        self.commit_keyed(actor, "Fill zones", batch, keys, sections::board_item)
     }
 }
 

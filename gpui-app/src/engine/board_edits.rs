@@ -1085,7 +1085,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1256,6 +1256,9 @@ impl Doc {
             "via" => {
                 add("Size", of(n, "size").unwrap_or_default());
                 add("Drill", of(n, "drill").unwrap_or_default());
+                for (key, value) in teardrops::properties(n) {
+                    add(&key, value);
+                }
             }
             "gr_text" => {
                 add("Text", n.arg(0));

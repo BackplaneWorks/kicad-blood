@@ -66,6 +66,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
         Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } | Edit::BreakTrack { id, .. } => (vec![*id], vec![]),
         Edit::Arrange { moves, copies, .. } => (moves.iter().chain(copies).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
+        Edit::Teardrops { sites, .. } => (sites.iter().map(|s| s.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
         Edit::PlaceSymbol { at, .. }
         | Edit::PlaceUnit { at, .. }

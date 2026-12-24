@@ -53,6 +53,8 @@ mod drill_charts;
 mod stackup_table;
 #[path = "statistics.rs"]
 pub mod statistics;
+#[path = "teardrops.rs"]
+pub mod teardrops;
 #[path = "pictures.rs"]
 pub(crate) mod pictures;
 #[path = "figures.rs"]
@@ -840,6 +842,10 @@ impl Doc {
         let mut found = read(16, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
         })?;
+        if self.kind == KB_DOC_BOARD {
+            // A teardrop is made with the pours and has no name to edit it by; what it lies on does.
+            found.retain(|&i| !self.items.get(i as usize).is_some_and(|t| t.kind == KB_ITEM_ZONE && t.uuid_hi | t.uuid_lo == 0));
+        }
         if !self.dimensions.is_empty() {
             found.retain(|&i| !self.ids.get(i as usize).is_some_and(|id| self.dimensions.contains_key(id)));
             let on = self.dimensions.iter().filter(|(_, d)| d.touches([mm(x), mm(y)], mm(t)));
@@ -1066,6 +1072,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::TidyDrawings { .. } => "Clean up graphics",
+        Edit::Teardrops { .. } => "Edit teardrops",
         Edit::Text { .. } => "Add text",
         Edit::Plate { what, .. } => match what {
             crate::editors::tools::Plate::TextBox => "Draw text box",
@@ -1574,6 +1581,9 @@ impl Session for Doc {
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
+    fn drop_sites(&mut self) -> R<Vec<teardrops::Site>> {
+        Doc::drop_sites(self)
+    }
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
     }
@@ -1777,6 +1787,9 @@ impl Session for Doc {
         }
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
+        }
+        if let Edit::Teardrops { sites, change } = edit {
+            return self.set_teardrops(actor, sites, change);
         }
         if let Edit::Arrange { moves, copies, renumber } = edit {
             return self.arrange(actor, moves, copies, *renumber);

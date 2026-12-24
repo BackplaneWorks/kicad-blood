@@ -1,0 +1,101 @@
+use super::*;
+
+fn node(text: &str) -> Sexpr {
+    sexpr::parse(text).unwrap()
+}
+
+#[test]
+fn settings_are_written_as_kicad_does() {
+    let mut via = node(r#"(via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "a"))"#);
+    assert_eq!(properties(&via), [("Teardrops".into(), "no".into())]);
+    assert!(set(&mut via, "Teardrops", "yes").unwrap());
+    assert!(set(&mut via, "Teardrop best length", "40 %").unwrap());
+    assert!(set(&mut via, "Teardrop maximum length", "0.7").unwrap());
+    assert!(set(&mut via, "Teardrop best width", "120").is_err() && !set(&mut via, "Width", "1").unwrap());
+    assert_eq!(
+        via.compact(),
+        r#"(via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (teardrops (best_length_ratio 0.4) (max_length 0.7) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)) (net "A") (uuid "a"))"#
+    );
+    assert_eq!(properties(&via).len(), 8);
+    let read = Style::read(&via);
+    assert_eq!(read, Style { on: true, length: 0.4, longest: 0.7, ..Style::default() });
+    Style::default().write(&mut via);
+    assert!(via.get("teardrops").is_none());
+}
+
+#[test]
+fn a_pad_is_round_when_every_layer_is() {
+    let pad = |rest: &str| node(&format!(r#"(pad "1" thru_hole {rest})"#));
+    assert!(round(&pad("circle (size 1 1)")) && round(&pad("oval (size 1 1)")));
+    assert!(!round(&pad("oval (size 1 2)")) && !round(&pad("roundrect (size 1 1)")));
+    assert!(!round(&pad(r#"circle (size 1 1) (padstack (mode custom) (layer "B.Cu" (shape rect) (size 1 1)))"#)));
+    assert_eq!(first_copper(&pad(r#"circle (layers "In2.Cu" "B.Cu" "In1.Cu" "*.Mask")"#)), "In1.Cu");
+}
+
+#[test]
+fn the_project_keeps_the_boards_own() {
+    let mut p = serde_json::json!({ "board": { "design_settings": { "rules": 1 } } });
+    assert_eq!(Style::of_project(&p, 0), Style::default());
+    assert_eq!(ticks(&p), [true, true, true, false, false]);
+    let new = Style { on: true, limit: 0.5, prefer_zone: false, ..Style::of_project(&p, JUNCTION) };
+    new.put_in_project(&mut p, JUNCTION);
+    assert_eq!((Style::of_project(&p, JUNCTION), new.width), (new, 3.));
+    assert_eq!(Style::of_project(&p, TRACK), Style::default());
+    put_ticks(&mut p, [false, true, true, true, false], true);
+    assert_eq!(ticks(&p), [false, true, true, true, false]);
+    assert_eq!(p["board"]["design_settings"]["rules"], 1);
+}
+
+/// What a click in the middle of each takes: its kind and name.
+fn picks(doc: &mut Document, vias: &[u64]) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for &id in vias {
+        let own = doc.properties(id).unwrap();
+        let of = |p: &str| own.iter().find(|f| f.0 == p).unwrap().1.parse::<f64>().unwrap();
+        let hit = doc.hit([of("X"), of("Y")], 0.01).unwrap().unwrap();
+        out.push((doc.kind(hit).unwrap().0, doc.uuid(hit).unwrap()));
+    }
+    out
+}
+
+/// `KICAD_TEST_BOARDS`, `:` between them, copies that may be written: teardrops for every pad and via
+/// and all kinds of tracks, then a refill, saved into `KICAD_TEST_OUT`.
+#[test]
+#[ignore = "the Blood engine with teardrops, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
+fn teardrops_of_boards() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let all: Vec<_> = doc.drop_sites().unwrap().into_iter().map(|s| (s.id, s.pad)).collect();
+        let vias: Vec<_> = all.iter().filter(|s| s.1.is_none()).map(|s| s.0).collect();
+        // Without any teardrop, those of the file included.
+        doc.apply(&Edit::Teardrops { sites: all.clone(), change: Change::Off }).ok();
+        let bare = picks(&mut doc, &vias);
+        let project = fs::read(path.with_extension("kicad_pro")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let usual = Box::new([Style::of_project(&project, 0), Style::of_project(&project, 1)]);
+        match doc.apply(&Edit::Teardrops { sites: all.clone(), change: Change::Usual(usual) }) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                continue;
+            }
+        }
+        let fill = doc.start_fill().unwrap().run().unwrap();
+        let count = fill.drops.as_ref().map(Vec::len);
+        doc.finish_fill(None, fill).unwrap();
+        let after = doc.text().unwrap();
+        // Teardrops lie over vias and take no click from them. Those an older KiCad named still do.
+        let new = picks(&mut doc, &vias);
+        let other: Vec<_> = bare.iter().zip(&new).filter(|(a, b)| a != b && a.0 != "zone").collect();
+        assert!(other.is_empty(), "{}: teardrops change what a click takes: {other:?}", path.display());
+        fs::write(out.join(path.file_name().unwrap()), &after).unwrap();
+        // The same again changes nothing, and undoing brings the file back.
+        let again = doc.start_fill().unwrap().run().unwrap();
+        assert!(doc.finish_fill(None, again).unwrap().is_empty(), "{}: another fill changed it", path.display());
+        while doc.text().unwrap() != before {
+            doc.undo().unwrap();
+        }
+        eprintln!("{}: {} places, {count:?} teardrops", path.file_name().unwrap().to_string_lossy(), all.len());
+    }
+}
