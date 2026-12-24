@@ -5,7 +5,7 @@
 
 Every file has to be there and be the same, but for the lines that name the program and the date.
 Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
-then runs one board through the options. Of those only CM5_MINIMA_3 may be declined.
+then runs one board through the options. None may be declined.
 """
 import concurrent.futures
 import os
@@ -19,7 +19,8 @@ KICAD = os.path.expanduser(os.environ.get(
 DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos')
 OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
 MOST = 20_000_000
-QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge')
+QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge',
+      '../eeschema/spice_netlists/parallel_caps/parallel_caps')
 OPTIONS = [
     ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
     ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],
@@ -39,13 +40,15 @@ def default_boards():
         path = f'{mine}/{f}.kicad_pcb'
         if os.path.exists(path):
             out.append(path)
-    # Boards of KiCad's own tests: a table, dashed lines, curves, text boxes and padstacks.
+    # Boards of KiCad's own tests: a table, dashed lines, curves, text boxes, padstacks and a list of layers left out.
     top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
                           '--git-common-dir'], capture_output=True, text=True).stdout.strip()
     for f in QA:
         path = f'{os.path.dirname(top)}/.ref/Backplane_KiCad/qa/data/pcbnew/{f}.kicad_pcb'
         if os.path.exists(path):
             out.append(path)
+        else:
+            print('MISSING', path)
     return sorted(out)
 
 
@@ -91,13 +94,15 @@ def main():
     if not boards:
         one = next(b for b, _ in jobs if b.endswith('/complex_hierarchy.kicad_pcb'))
         jobs += [(one, o) for o in OPTIONS]
+        # Its saved settings ask for a copper layer it does not have.
+        jobs += [(b, ['--board-plot-params']) for b, _ in jobs if b.endswith('/video.kicad_pcb')]
     count = {}
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool:
         for (board, options), (state, what) in zip(jobs, pool.map(lambda j: compare(cli, *j), jobs)):
             # These draw in fonts that KiCad reads and we only have as stored letters.
             if state == 'FAIL' and not boards and 'tinytapeout-demo' in board and 'Silkscreen' in what:
                 state = 'KNOWN'
-            if state == 'DECLINED' and not boards and 'CM5_MINIMA_3' not in board:
+            if state == 'DECLINED' and not boards:
                 state = 'FAIL'
             count[state] = count.get(state, 0) + 1
             print(state, os.path.basename(board), *options, what)

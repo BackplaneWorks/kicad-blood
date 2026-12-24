@@ -192,7 +192,8 @@ impl Table {
                 if part.unit_refs.is_empty() {
                     pattern.is_match(&part.reference)
                 } else {
-                    part.unit_refs.iter().any(|name| pattern.is_match(name))
+                    // arrange already matched the eligible units before merging flags.
+                    true
                 }
             }
             Scope::Visible => shown.iter().copied().any(matches),

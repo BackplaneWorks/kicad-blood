@@ -292,6 +292,8 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         let kind = b.d.name(now)
         if silent_in_part(kind) { continue }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
+        // The words of a dimension are a text of the part, and are drawn again with its lines.
+        if kind == "dimension" { loose.push(item) }
         if kind == "pad" {
             // A plated hole goes through every layer, unless the part has layers of its own.
             if b.d.word(now, 1) == "thru_hole" && b.d.kid(i, "stackup") == NOWHERE { item.on = item.on.with(b.copper) }
@@ -407,11 +409,16 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
     for i in 0..128 { titles.push(layer_title(i)) }
     let enabled = no_layers()
     let list = d.kid(0, "layers")
-    if list == NOWHERE { fail Unsupported { what: "board without layers" } }
+    // KiCad gives a board without a list of layers two of copper, all technical ones and four for its user.
+    if list == NOWHERE {
+        enabled = only(F_CU).with(only(B_CU))
+        for i in 0..18 { enabled = enabled.with(only(2 * i + 1)) }
+        for i in 0..4 { enabled = enabled.with(only(39 + 2 * i)) }
+    }
     let old_names = number(d.string(0, "version")) < 20200922.0
-    let count: u64 = 0
-    let k = list + 2
-    while k < d.n[list].after {
+    let count: u64 = if list == NOWHERE { 2 } else { 0 }
+    let k = if list == NOWHERE { 0 } else { list + 2 }
+    while list != NOWHERE && k < d.n[list].after {
         if d.n[k].list {
             let name = kicad_sexpr.unquote(d.raw(k + 2).to_owned())
             let id = layer_number(name)
@@ -681,9 +688,7 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
     let f = b.d.kid(fx, "font")
     let j = b.d.kid(fx, "justify")
     if b.d.kid(f, "line_spacing") != NOWHERE && shown.contains("\n") { fail Unsupported { what: "line spacing" } }
-    let size = b.d.kid(f, "size")
-    let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
-    let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
+    let (w, h) = b.text_size(i)
     let bold = b.d.flag(f, "bold")
     let t = Label {
         text: shown.clone(), at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
@@ -693,12 +698,20 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
     (t, b.pen_of(i))
 }
 
+// Width and height of a text's letters. KiCad's own size is 50 mils; a text that has effects but
+// no size there comes from a version whose size was 60.
+fn BoardPlot.text_size(b: BoardPlot, i: u64) -> (i64, i64) {
+    let fx = b.d.kid(i, "effects")
+    if fx == NOWHERE { return (1270000, 1270000) }
+    let size = b.d.kid(b.d.kid(fx, "font"), "size")
+    if size == NOWHERE { return (1524000, 1524000) }
+    (b.d.size(size, 1), b.d.size(size, 0))
+}
+
 // The pen a text is drawn with.
 fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
-    let size = b.d.kid(f, "size")
-    let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
-    let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
+    let (w, h) = b.text_size(i)
     let thick = b.stored_pen(f)
     // Only bold text in the stroke font has its pen widened.
     text_pen(thick, w, h, b.d.flag(f, "bold") && (thick <= 1 || b.is_stroked(f)), 0)
@@ -744,6 +757,13 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         let t = b.parts[k].texts[x]
         if !t.on.has(layer) { continue }
         let kind = b.d.name(t.node)
+        if kind == "dimension" {
+            let words = b.d.kid(t.node, "gr_text")
+            if words == NOWHERE || layer == EDGE_CUTS || b.parts[k].own.has(layer) || b.parts[k].dnp && is_fab(layer) && b.o.hide_dnp { continue }
+            b.drew[k] = true
+            b.draw_text(mut c, words, b.dimension_text(t.node), NOWHERE, layer)?
+            continue
+        }
         let role = b.d.word(t.node, 0)
         let field = kind == "property" || role == "reference" || role == "value"
         if field && b.is_hidden(t.node) { continue }
@@ -758,6 +778,13 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         b.draw_text(mut c, t.node, raw, k, layer)?
         if spare && b.o.cross_dnp && (is_ref || !is_value && raw == "$${REFERENCE}") { b.strike(mut c, t.node, raw, k, layer)? }
     }
+}
+
+// Whether a pad is on every copper layer there could be.
+fn BoardPlot.goes_through(b: BoardPlot, pad: u64) -> bool {
+    let list = b.d.kid(pad, "layers")
+    if list == NOWHERE { return false }
+    b.d.word(pad, 1) == "thru_hole" || b.d.raw(list).contains("*.Cu")
 }
 
 fn is_fab(layer: u64) -> bool { layer == F_FAB || layer == B_FAB }
@@ -788,6 +815,11 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
     }
     if kind == "table" {
         b.table(mut c, i, part, layer)?
+        return
+    }
+    if kind == "dimension" {
+        // In a part, too, it is given by places on the board.
+        b.dimension(mut c, i, layer)?
         return
     }
     if kind == "target" {
@@ -1565,6 +1597,8 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
             b.shape(mut c, t.node, t.on, k, layer)?
         }
     }
+    // Copper the board does not have, asked for by saved settings, shows the pads on all copper.
+    let absent = is_copper(layer) && !b.enabled.has(layer)
     for k in 0..b.parts.len() {
         c.rest()
         for x in 0..b.parts[k].pads.len() {
@@ -1572,7 +1606,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
             let on = b.parts[k].pads[x].on
             let near_side = is_fab(layer) && b.o.sketch_pads && on.has(if layer == F_FAB { F_CU } else { B_CU })
             if near_side && b.o.pad_numbers { b.pad_number(mut c, k, x, layer)? }
-            if on.has(layer) { b.pad(mut c, k, x, layer)? } else if near_side { b.pad_sketch(mut c, k, x, layer)? }
+            if on.has(layer) || absent && b.goes_through(b.parts[k].pads[x].node) { b.pad(mut c, k, x, layer)? } else if near_side { b.pad_sketch(mut c, k, x, layer)? }
         }
         let side = is_fab(layer) && b.parts[k].back == (layer == B_FAB)
         if side && b.parts[k].dnp && b.o.cross_dnp && !b.o.hide_dnp { b.cross_out(mut c, k)? }
