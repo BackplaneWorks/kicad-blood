@@ -35,6 +35,8 @@ pub(crate) mod change_symbol;
 pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
+#[path = "cleanup.rs"]
+pub(crate) mod cleanup;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
@@ -909,6 +911,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -1338,6 +1341,9 @@ impl Session for Doc {
     }
     fn revision(&self) -> u64 {
         self.rev
+    }
+    fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
+        Doc::copper_pieces(self)
     }
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
