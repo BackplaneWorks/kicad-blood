@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BLOOD_CLI="${1:-$ROOT/target/blood-kicad-cli}"
+BOARD_ROOT="${BOARD_ROOT:-$(dirname "$(dirname "$ROOT")")}"
+
+if [ ! -x "$BLOOD_CLI" ]; then
+  (cd "$ROOT" && ~/.blood/bin/blood build kicad_cli.main.main -o "$BLOOD_CLI")
+fi
+
+TMP_BASE="${BP_TMP:-$HOME/.cache/bp-tmp}"
+mkdir -p "$TMP_BASE"
+TMP="$(mktemp -d "$TMP_BASE/cli-jobset-XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+python3 - "$BLOOD_CLI" "$TMP" "$BOARD_ROOT" <<'PY'
+import json, os, shutil, subprocess, sys
+
+blood_cli, tmp, board_root = sys.argv[1:4]
+fcc_dir = os.path.join(board_root, "usb-test-board")
+assert os.path.exists(os.path.join(fcc_dir, "usb-test-board.kicad_pro")), f"FCC not found under {board_root}"
+
+proj = os.path.join(tmp, "fcc")
+shutil.copytree(fcc_dir, proj, ignore=shutil.ignore_patterns(".git", "mfg", "out"))
+pro_file = os.path.join(proj, "usb-test-board.kicad_pro")
+
+# 1. Valid multi-job jobset: gerbers + drill + netlist + ipcd356 (NO bridge!)
+js_path = os.path.join(proj, "fab.kicad_jobset")
+with open(js_path, "w") as f:
+    json.dump({
+        "meta": {"version": 1},
+        "jobs": [
+            {"id": "j1", "type": "pcb_export_gerbers", "settings": {}},
+            {"id": "j2", "type": "pcb_export_drill", "settings": {}},
+            {"id": "j3", "type": "sch_export_netlist", "settings": {"format": "kicadsexpr", "output_filename": "fcc.net"}},
+            {"id": "j4", "type": "pcb_export_ipcd356", "settings": {"output_filename": "fcc.d356"}},
+        ],
+        "outputs": [
+            {"id": "o1", "description": "Fab", "type": "folder", "settings": {"output_path": "fab_out/"}}
+        ],
+    }, f)
+
+env = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
+res = subprocess.run([blood_cli, "jobset", "run", "-f", js_path, pro_file], env=env, capture_output=True, text=True)
+assert res.returncode == 0, f"jobset run failed: rc={res.returncode} stderr={res.stderr}"
+
+out_dir = os.path.join(proj, "fab_out")
+files = os.listdir(out_dir)
+assert any(f.endswith((".gbr", ".gtl", ".gbl", ".gm1")) for f in files), f"no gerbers in {files}"
+assert any(f.endswith(".drl") for f in files), f"no drills in {files}"
+assert "fcc.net" in files and os.path.getsize(os.path.join(out_dir, "fcc.net")) > 1000
+assert "fcc.d356" in files and os.path.getsize(os.path.join(out_dir, "fcc.d356")) > 1000
+
+# 2. Unknown job type MUST fail with non-zero rc (never silently succeed!)
+bad_js = os.path.join(proj, "bad.kicad_jobset")
+with open(bad_js, "w") as f:
+    json.dump({
+        "meta": {"version": 1},
+        "jobs": [{"id": "j1", "type": "special_from_the_future", "settings": {}}],
+        "outputs": [{"id": "o1", "type": "folder", "settings": {"output_path": "bad_out/"}}],
+    }, f)
+res_bad = subprocess.run([blood_cli, "jobset", "run", "-f", bad_js, pro_file], env=env, capture_output=True, text=True)
+assert res_bad.returncode != 0, "unknown job type must fail!"
+
+print(f"PASS: native jobset run generated {len(files)} fab files (gerbers+drill+netlist+ipcd356) and rejected unknown job type")
+PY
