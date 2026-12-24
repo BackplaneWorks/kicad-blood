@@ -1,13 +1,16 @@
 //! Break Track, corners rounded, cut or drawn on until they meet, and drawn areas put together.
 use super::*;
-use crate::editors::tools::{Corner, Form, Keepout, Together, ZoneSpec};
+use crate::editors::tools::{Corner, Form, Keepout, Mend, Together, ZoneSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Break,
+    /// Wires only: the halves are no longer joined.
+    Slice,
     Corner(Corner),
     Together(Together),
     Convert(To),
+    Mend(Mend),
     /// What is converted stays, or no longer does.
     Keep,
 }
@@ -29,10 +32,21 @@ pub struct Last {
     pub chamfer: f64,
     pub dogbone: f64,
     pub keep: bool,
+    pub simplify: f64,
+    pub heal: f64,
+    pub outset: f64,
 }
 impl Default for Last {
     fn default() -> Self {
-        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false }
+        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false, simplify: 0.1, heal: 0.5, outset: 1. }
+    }
+}
+/// What the prompt line asks for.
+pub fn mend_asks(how: Mend) -> &'static str {
+    match how {
+        Mend::Simplify { .. } => "Take out corners this near to the line without them",
+        Mend::Heal { .. } => "Join ends less than this apart",
+        Mend::Outset { .. } => "Distance around it",
     }
 }
 /// What the prompt line asks for.
@@ -46,6 +60,12 @@ pub fn asks(corner: Corner) -> &'static str {
 
 impl KicadBloodPane {
     pub(super) fn reshape(&mut self, act: Act) -> Result<(), String> {
+        if self.mode() == EditorMode::Schematic && matches!(act, Act::Break | Act::Slice) {
+            return self.part_wires(act == Act::Slice);
+        }
+        if act == Act::Slice {
+            return Err("Only wires of a schematic can be sliced".into());
+        }
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
@@ -61,8 +81,16 @@ impl KicadBloodPane {
             return Err(if matches!(act, Act::Together(_)) { "Select two or more outlines, rectangles or circles first" } else if matches!(act, Act::Convert(_)) { "Select what to convert first" } else { "Select the lines or tracks first" }.into());
         }
         match act {
-            Act::Keep => {}
+            Act::Keep | Act::Slice => {}
             Act::Break => return self.break_track(),
+            Act::Mend(how) => {
+                let mm = match how {
+                    Mend::Simplify { .. } => last.simplify,
+                    Mend::Heal { .. } => last.heal,
+                    Mend::Outset { .. } => last.outset,
+                };
+                self.ask(Ask::Mend(how), tool_options::shown(mm, mils));
+            }
             Act::Convert(to) => return self.convert(to),
             Act::Corner(Corner::Extend) => return self.cut_corners(Corner::Extend),
             Act::Corner(corner) => {
@@ -113,15 +141,51 @@ impl KicadBloodPane {
         });
         Ok(())
     }
+    /// A length as typed, in mm. A bare number is in the units shown.
+    fn typed(&self, value: &str) -> Result<f64, String> {
+        match value.trim().parse::<f64>() {
+            Ok(n) if self.ui.status_bar.use_mils => Ok(n * 0.0254),
+            Ok(n) => Ok(n),
+            _ => crate::engine::length(value),
+        }
+    }
+    /// The length typed for fewer corners, ends that meet or an outline around.
+    pub(super) fn mend_answer(&mut self, how: Mend, value: &str) -> Result<(), String> {
+        let mm = self.typed(value)?;
+        let last = &mut self.corners;
+        let how = match how {
+            Mend::Simplify { .. } => {
+                last.simplify = mm;
+                Mend::Simplify { tolerance: mm }
+            }
+            Mend::Heal { .. } => {
+                last.heal = mm;
+                Mend::Heal { tolerance: mm }
+            }
+            Mend::Outset { round, .. } => {
+                last.outset = mm;
+                Mend::Outset { by: mm, round }
+            }
+        };
+        let sheet = self.sheet()?;
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        let failed = sheet.doc.mending(&ids, how)?;
+        let n = self.apply(&[Edit::Mend { ids, how }])?.len();
+        let s = if n == 1 { "" } else { "s" };
+        let mut said = match how {
+            Mend::Simplify { .. } => format!("{n} outline{s} simplified"),
+            Mend::Heal { .. } => format!("{n} line{s} moved so that the ends meet"),
+            Mend::Outset { .. } => format!("{n} new item{s} around the selection"),
+        };
+        if failed > 0 {
+            said += &format!(". {failed} left out");
+        }
+        self.message = Some(said);
+        Ok(())
+    }
     /// The length typed for a corner.
     pub(super) fn corner_answer(&mut self, corner: Corner, value: &str) -> Result<(), String> {
-        let mils = self.ui.status_bar.use_mils;
-        // A bare number is in the units shown.
-        let mm = match value.trim().parse::<f64>() {
-            Ok(n) if mils => n * 0.0254,
-            Ok(n) => n,
-            _ => crate::engine::length(value)?,
-        };
+        let mm = self.typed(value)?;
         let corner = match corner {
             Corner::Fillet { .. } => {
                 self.corners.fillet = mm;
@@ -157,6 +221,39 @@ impl KicadBloodPane {
             said += &format!(". {} could not be: too short, or something else is joined there", tally.failed);
         }
         self.message = Some(said);
+        Ok(())
+    }
+    /// The selected wires, or the one under the cursor, come apart where the next click is.
+    fn part_wires(&mut self, slice: bool) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        let ids = tools.chosen(&mut pick);
+        if ids.is_empty() {
+            return Err("Select a wire, or point at it where it is to come apart".into());
+        }
+        let wires = sheet.doc.wires(&ids)?;
+        let [a, b] = wires[0];
+        let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        let at = sheet.view.cursor.map_or(middle, |c| sheet.view.snap(c));
+        sheet.tools.part(ids, wires, at, slice);
+        self.message = Some(format!("Click where the {} go. Esc leaves the wire whole", if slice { "loose end is to" } else { "ends are to" }));
+        Ok(())
+    }
+    /// What was last drawn on a sheet again, 100 mil further down. A symbol follows the cursor.
+    pub(super) fn repeat_last(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("This repeats what was drawn on a schematic".into());
+        }
+        let last = self.last_made.clone().ok_or("Nothing has been drawn yet")?;
+        let edit = crate::editors::tools::repeated(&last).ok_or("This cannot be repeated")?;
+        let sheet = self.sheet()?;
+        if let Edit::PlaceSymbol { lib_id, angle, .. } = edit {
+            sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
+            sheet.tools.angle = angle;
+            return Ok(());
+        }
+        let made = self.apply(&[edit])?;
+        self.sheet()?.tools.selection = made.into_iter().collect();
         Ok(())
     }
     /// The selected track, or the one under the cursor.

@@ -190,7 +190,7 @@ fn unit_of(name: str) -> (u64, u64) {
     ((std.num.parse_u64(part[n - 2]) catch { _ => 0 }), (std.num.parse_u64(part[n - 1]) catch { _ => 0 }))
 }
 
-fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64) -> BodyPin fails { Unsupported } {
+fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) -> BodyPin fails { Unsupported } {
     let .List(items) = t else { fail Unsupported { what: "pin" } }
     let alts: Vec<(str, str, str)> = []
     for x in items {
@@ -208,11 +208,11 @@ fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64) -> BodyPin
         number: number.arg(0), name: if shown == "~" { "" } else { shown }, kind: t.arg(0), shape: t.arg(1)
         at: flip(point(t, "at")), way: if angle == "90" { 1 } else if angle == "180" { 2 } else if angle == "270" { 3 } else { 0 }
         length: iu(t.value("length", 0)), hidden: has_word(t, "hide")
-        name_size: effects_of(name, version)?.w, number_size: effects_of(number, version)?.w, alts, unit, style
+        name_size: effects_of(name, version, font)?.w, number_size: effects_of(number, version, font)?.w, alts, unit, style
     }
 }
 
-fn read_body(t: kicad_sexpr.Tree, version: u64) -> Body fails { Unsupported } {
+fn read_body(t: kicad_sexpr.Tree, version: u64, font: Font) -> Body fails { Unsupported } {
     let b = Body { figures: [], texts: [], pins: [] }
     if t.find("extends").is_some() { fail Unsupported { what: "derived symbol" } }
     if t.find("pin_names") is .Some(p) {
@@ -230,24 +230,24 @@ fn read_body(t: kicad_sexpr.Tree, version: u64) -> Body fails { Unsupported } {
         let whole = part.head() != "symbol"
         let (unit, style) = unit_of(if whole { "" } else { part.arg(0) })
         if whole {
-            read_body_item(mut b, part, unit, style, version)?
+            read_body_item(mut b, part, unit, style, version, font)?
         } else if part is .List(kids) {
-            for x in kids { read_body_item(mut b, x, unit, style, version)? }
+            for x in kids { read_body_item(mut b, x, unit, style, version, font)? }
         }
     }
     b
 }
 
-fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64) fails { Unsupported } {
+fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) fails { Unsupported } {
     if x is .Atom(_) { return }
     let kind = x.head()
     if kind == "text_box" || kind == "ellipse" || kind == "ellipse_arc" { fail Unsupported { what: kind } }
     if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "bezier" && kind != "text" && kind != "pin" { return }
     if has_word(x, "private") { return }
     if kind == "pin" {
-        b.pins.push(read_pin(x, unit, style, version)?)
+        b.pins.push(read_pin(x, unit, style, version, font)?)
     } else if kind == "text" {
-        let fx = effects_of(x, version)?
+        let fx = effects_of(x, version, font)?
         let angle = number(x.value("at", 2))
         if fx.hide { return }
         if x.find("effects") is .Some(e) { if e.find("href").is_some() { fail Unsupported { what: "link in a symbol body" } } }
@@ -320,7 +320,7 @@ fn draw_body_text(mut c: Canvas, b: BodyText, text: str, t: Turn, at: P, look: L
     // A last line without letters is none.
     if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     if lines.is_empty() { return }
-    let pitch = near(line_pitch(b.fx.h))
+    let pitch = pitch_of(b.fx.h, b.fx.face)
     let p = plus(t.at(b.at), at)
     let n = lines.len().to_i64() - 1
     let shift = if vj == MID { n * pitch / 2 } else if vj == HIGH { n * pitch } else { 0 }
@@ -338,6 +338,9 @@ fn pin_way(t: Turn, way: u64) -> P {
     t.at(if way == 0 { P { x: 1, y: 0 } } else if way == 1 { P { x: 0, y: -1 } } else if way == 2 { P { x: -1, y: 0 } } else { P { x: 0, y: 1 } })
 }
 
+/// The line of pins and shapes in a symbol that give no width: 6 mils, whatever the project's default is.
+const SYMBOL_LINE: i64 = 1524
+
 /// SCH_PIN::Plot: `name`, `kind` and `shape` are the chosen alternate's.
 fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kind: str, shape: str, t: Turn, at: P, look: Look, dim: bool)
     fails { Unsupported }
@@ -354,10 +357,10 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     let outer = if look.pin_symbol != 0 { look.pin_symbol } else { pin.number_size / 2 }
     let inner = if look.pin_symbol != 0 { look.pin_symbol } else if pin.name_size != 0 { pin.name_size / 2 } else { pin.number_size / 2 }
     c.pen.color = if dim { faded(look.pin, look.page) } else { look.pin }
-    c.pen.width = look.line
+    c.pen.width = SYMBOL_LINE
     let flat = my == 0
     if shape == "inverted" || shape == "inverted_clock" {
-        c.circle(P { x: mx * outer + x, y: my * outer + y }, outer * 2, false, look.line)
+        c.circle(P { x: mx * outer + x, y: my * outer + y }, outer * 2, false, SYMBOL_LINE)
         c.line(P { x: mx * outer * 2 + x, y: my * outer * 2 + y }, pos)
     } else if shape == "edge_clock_high" {
         if flat { c.path([P { x, y: y + inner }, P { x: x + mx * inner * 2, y }, P { x, y: y - inner }]) } else {

@@ -647,6 +647,8 @@ enum Ask {
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
+    /// How near counts, or how far around.
+    Mend(super::tools::Mend),
 }
 struct Prompt {
     ask: Ask,
@@ -746,6 +748,8 @@ pub struct KicadBloodPane {
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
     corners: reshape::Last,
+    /// For Repeat Last Item: what was last drawn on a sheet.
+    last_made: Option<Edit>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -889,9 +893,11 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
         Edit::BreakTrack { .. } => "break_track",
+        Edit::BreakWires { .. } => "break_wires",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
+        Edit::Mend { .. } => "mend",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -979,6 +985,7 @@ impl KicadBloodPane {
             plan_hand: None,
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
+            last_made: None,
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -1528,18 +1535,22 @@ impl KicadBloodPane {
             return Ok(vec![]);
         }
         let edits = &*self.numbered(edits)?;
-        let sheet = self.sheet()?;
+        let mode = self.mode();
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let (mut changed, mut failed, mut displaced) = (vec![], None, None);
         for edit in edits {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
                         // What could not be cut stays selected too.
                         sheet.tools.selection.extend(made.iter().copied());
+                    }
+                    if mode == EditorMode::Schematic && super::tools::repeated(edit).is_some() {
+                        self.last_made = Some(edit.clone());
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
@@ -1555,7 +1566,6 @@ impl KicadBloodPane {
         if let Some(actor) = displaced {
             self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
         }
-        let mode = self.mode();
         // Even after a failure, show what the document now holds.
         let refreshed = self.refresh(mode);
         failed.map_or(refreshed.map(|_| changed), Err)
@@ -1721,6 +1731,9 @@ impl KicadBloodPane {
         let mode = self.mode();
         if mode == EditorMode::Pcb {
             self.show_plan();
+        }
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            self.ui.status_bar.show_grid_of(mode == EditorMode::Schematic);
         }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
@@ -2250,6 +2263,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::Mend(how) => {
+                let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
             Ask::Corner(corner) => {
                 let result = self.corner_answer(corner, &value);
                 return self.say(result);
@@ -2553,12 +2570,7 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::ToggleUnits);
             }
             GridNext => self.ui.status_bar.cycle_grid(),
-            GridPrevious => {
-                // The steps wrap, so one back is all but one forward.
-                for _ in 1..ui::status_bar::GRID_STEPS_MM.len() {
-                    self.ui.status_bar.cycle_grid();
-                }
-            }
+            GridPrevious => self.ui.status_bar.step_grid(false),
             Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
@@ -2576,6 +2588,7 @@ impl KicadBloodPane {
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
+            RepeatLast => self.repeat_last()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -3712,11 +3725,13 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "edit.repeat" => Command::RepeatLast,
         "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
         "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "wire.slice" => return Some(Reshape(reshape::Act::Slice)),
         "shape.to_polygon" => return Some(Reshape(reshape::Act::Convert(reshape::To::Polygon))),
         "shape.to_outline" => return Some(Reshape(reshape::Act::Convert(reshape::To::Outline))),
         "shape.to_zone" => return Some(Reshape(reshape::Act::Convert(reshape::To::Zone))),
@@ -3724,6 +3739,10 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.to_lines" => return Some(Reshape(reshape::Act::Convert(reshape::To::Lines))),
         "shape.to_tracks" => return Some(Reshape(reshape::Act::Convert(reshape::To::Tracks))),
         "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
+        "shape.simplify" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Simplify { tolerance: 0.1 }))),
+        "shape.heal" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Heal { tolerance: 0.5 }))),
+        "shape.outset" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: true }))),
+        "shape.outset_square" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: false }))),
         "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
@@ -4010,6 +4029,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };

@@ -30,17 +30,17 @@ pub(super) fn mm_of(p: XY) -> XY {
 pub(super) fn sub(a: XY, b: XY) -> XY {
     [a[0] - b[0], a[1] - b[1]]
 }
-fn dot(a: XY, b: XY) -> f64 {
+pub(super) fn dot(a: XY, b: XY) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
-fn cross(a: XY, b: XY) -> f64 {
+pub(super) fn cross(a: XY, b: XY) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 pub(super) fn len(a: XY) -> f64 {
     a[0].hypot(a[1])
 }
 /// From `a`, `by` along `v`, on a whole nanometre.
-fn along(a: XY, v: XY, by: f64) -> XY {
+pub(super) fn along(a: XY, v: XY, by: f64) -> XY {
     let l = len(v);
     [a[0] + (v[0] * by / l).round(), a[1] + (v[1] * by / l).round()]
 }
@@ -49,7 +49,7 @@ fn on_line([a, b]: Seg, p: XY) -> XY {
     let t = dot(sub(p, a), v) / dot(v, v);
     [(a[0] + v[0] * t).round(), (a[1] + v[1] * t).round()]
 }
-fn off([a, b]: Seg, p: XY) -> f64 {
+pub(super) fn off([a, b]: Seg, p: XY) -> f64 {
     let v = sub(b, a);
     let t = (dot(sub(p, a), v) / dot(v, v)).clamp(0., 1.);
     len(sub(p, [a[0] + v[0] * t, a[1] + v[1] * t]))
@@ -59,7 +59,7 @@ fn half_turn(a: f64) -> f64 {
     let a = a.rem_euclid(TAU);
     if a > PI { a - TAU } else { a }
 }
-fn turned(p: XY, about: XY, by: f64) -> XY {
+pub(super) fn turned(p: XY, about: XY, by: f64) -> XY {
     let ([x, y], (s, c)) = (sub(p, about), by.sin_cos());
     [(about[0] + x * c - y * s).round(), (about[1] + x * s + y * c).round()]
 }

@@ -1,0 +1,174 @@
+/// Text in outline fonts in a PDF: the font's own file goes in, and words name its letters.
+namespace kicad_plot
+
+/// The letters of a font file that a PDF uses, numbered from 1 as they come.
+struct FileFace {
+    face: u64
+    bold: bool
+    italic: bool
+    at: Map<str, u64>
+    glyphs: Vec<u64>
+    /// The characters each stands for.
+    chars: Vec<Vec<u64>>
+    handle: u64
+}
+
+/// How far KiCad raises letters of a font file, in steps of 0.17 of their height.
+fn raised_by(vjust: i64) -> f64 { if vjust == MID { 2.0 } else if vjust == LOW { 4.0 } else { 1.0 } }
+
+// Where the letters of a text begin.
+fn file_start(mut font: Font, t: Label) -> P {
+    let all = font.face_limits(t.face, t.text, t.w, t.h)
+    let zero = P { x: 0, y: 0 }
+    let across = spin_about(P { x: if t.mirror { -all.x } else { all.x }, y: 0 }, zero, t.angle)
+    let down = spin_about(P { x: 0, y: all.y }, zero, t.angle)
+    let at = t.at
+    if t.hjust == MID { at = minus(at, halved(across)) } else if t.hjust == HIGH { at = minus(at, across) }
+    if t.vjust == MID { at = plus(at, halved(down)) } else if t.vjust == LOW { at = plus(at, down) }
+    at
+}
+
+fn halved(p: P) -> P { P { x: near(p.x.to_f64() / 2.0), y: near(p.y.to_f64() / 2.0) } }
+
+fn Pdf.file_word(mut p: Pdf, mut font: Font, word: str, at: P, w: i64, h: i64, t: Label, lift: i64) {
+    let k = t.face - 1
+    if !font.uses[k].traits.open {
+        font.refuse(Unsupported { what: "font that may not be put in a PDF" }, word)
+        return
+    }
+    let cells = font.uses[k].font.face.shape(word) catch { e => {
+        font.refuse(e, word)
+        return
+    } }
+    // A word of nothing but empty boxes is left out.
+    let any = false
+    for c in cells { if c.g != 0 { any = true } }
+    if !any { return }
+    let i = p.files.len()
+    for j in 0..p.files.len() { if p.files[j].face == t.face && p.files[j].bold == t.bold && p.files[j].italic == t.italic { i = j } }
+    if i == p.files.len() {
+        p.files.push(FileFace { face: t.face, bold: t.bold, italic: t.italic, at: Map.new(), glyphs: [], chars: [], handle: 0 })
+    }
+    let all = chars_of(word)
+    let codes = std.bytes.Bytes.new()
+    for j in 0..cells.len() {
+        let end = if j + 1 < cells.len() { cells[j + 1].from } else { all.len() }
+        let means: Vec<u64> = if end > cells[j].from { all.slice(cells[j].from, end) } else { [0] }
+        let key = "${cells[j].g}"
+        for c in means { key = "$key $c" }
+        let code: u64 = 0
+        if p.files[i].at.lookup(key) is .Some(old) { code = old } else if cells[j].g != 0 {
+            p.files[i].glyphs.push(cells[j].g)
+            p.files[i].chars.push(means)
+            code = p.files[i].glyphs.len()
+            p.files[i].at.insert(key, code)
+        }
+        codes.push_hex(code, 4, .Upper)
+    }
+    let ink = at
+    if lift != 0 { ink = plus(ink, spin_about(P { x: 0, y: near(h.to_f64() * drop_of(lift)) }, P { x: 0, y: 0 }, t.angle)) }
+    let flip = t.mirror != p.view.mirror
+    let tilted = turn(t.angle) * 3.141592653589793 / 180.0
+    let (s, c) = std.f64.sin_cos(tilted)
+    let tall = p.long(h.to_f64())
+    let wide = p.long(w.to_f64()) / tall
+    if flip { wide = -wide }
+    let line = if lift != 0 { tall / SMALL_PART } else { tall }
+    let rise = line * 0.17 * raised_by(t.vjust)
+    let (a, b) = (c, if p.view.mirror { -s } else { s })
+    let (lean, up) = (-b, a)
+    let traits = font.uses[k].traits.clone()
+    if t.italic && (font.uses[k].font.slanted || !traits.italic) {
+        let tilt = if flip { -0.125 } else { 0.125 }
+        lean += tilt * a
+        up += tilt * b
+    }
+    if t.bold && !font.uses[k].font.thick && !traits.bold {
+        a *= 1.03
+        b *= 1.03
+    }
+    p.page.push_byte('q')
+    for v in [a, b, lean, up, p.x(ink.x) - rise * s, p.y(ink.y) + rise * c] {
+        p.page.push_byte(' ')
+        push_fixed(mut p.page, v, 6)
+    }
+    p.page.push_str(" cm BT 0 Tr ")
+    p.num(wide * 100.0)
+    p.page.push_str(" Tz /KiCadOutline$i ")
+    // The letters are less than their size high.
+    p.num(tall / 0.718)
+    p.page.push_str(" Tf <")
+    p.page.push_str(codes.into_str_lossy())
+    p.page.push_str("> Tj ET\nQ\n")
+}
+
+// Font units as thousandths of its size.
+fn em_part(v: i64, upem: i64) -> f64 { v.to_f64() * 1000.0 / upem.to_f64() }
+
+fn Pdf.write_file(mut p: Pdf, i: u64, font: Font) {
+    let face = p.files[i].clone()
+    if face.glyphs.is_empty() { return }
+    let use = font.uses[face.face - 1]
+    let upem = use.font.face.f.upem
+    let data = p.stream(use.font.face.f.d)
+    let map = std.bytes.Bytes.new()
+    map.push_byte(0)
+    map.push_byte(0)
+    let widths = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    for k in 0..face.glyphs.len() {
+        map.push_byte((face.glyphs[k] >> 8 & 255).to_u8())
+        map.push_byte((face.glyphs[k] & 255).to_u8())
+        let wide = use.font.face.f.width_of(face.glyphs[k]).0
+        // KiCad takes the width for 64ths, and then makes most of it up again.
+        widths.push_str(" ${even(wide.to_f64() / 64.0 * 1000.0 / upem.to_f64() / (0.0072 * 2.25))}")
+        names.push_byte('<')
+        names.push_hex(k + 1, 4, .Upper)
+        names.push_str("> <")
+        for c in face.chars[k] { push_utf16(mut names, c.to_u32()) }
+        names.push_str(">\n")
+    }
+    let codes = p.stream(map.view_of())
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let prefix = ""
+    let left = i
+    for _ in 0..6 {
+        prefix = "${letters[left % 26..left % 26 + 1]}$prefix"
+        left /= 26
+    }
+    let title = std.bytes.Bytes.new()
+    for j in 0..use.name.len() {
+        let c = use.name.byte(j)
+        title.push_byte(if is_word(c) && c != '_' { c } else { '-' })
+    }
+    let base = "$prefix+${title.into_str_lossy()}"
+    let unicode = p.text_stream("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def\n/CMapName /${base}_ToUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n${face.glyphs.len()} beginbfchar\n${names.into_str_lossy()}endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    let made_bold = face.bold && !use.traits.bold
+    let made_italic = face.italic && !use.traits.italic
+    let is_italic = use.traits.italic || use.font.slanted
+    let marks: u64 = 32
+    if use.traits.fixed || made_bold { marks |= 1 }
+    if is_italic || made_italic { marks |= 64 }
+    let about = p.alloc()
+    p.open(about)
+    p.out.push_str("<<\n/Type /FontDescriptor\n/FontName /$base\n/Flags $marks\n/ItalicAngle ")
+    push_general(mut p.out, if made_italic { -std.f64.atan(0.125) * 180.0 / 3.141592653589793 } else if is_italic { -12.0 } else { 0.0 })
+    let all = use.traits.box
+    let stem: f64 = if use.traits.bold || use.font.thick || made_bold { 140.0 } else { 80.0 }
+    let sizes: Vec<(str, f64)> = [
+        ("Ascent", em_part(use.traits.up, upem)), ("Descent", em_part(use.traits.down, upem)), ("CapHeight", em_part(all[3], upem)), ("StemV", stem)
+    ]
+    for (name, v) in sizes {
+        p.out.push_str("\n/$name ")
+        push_general(mut p.out, v)
+    }
+    p.out.push_str("\n/FontBBox [ ")
+    for v in all {
+        push_general(mut p.out, em_part(v, upem))
+        p.out.push_byte(' ')
+    }
+    p.out.push_str("]\n/FontFile2 $data 0 R\n>>\n")
+    p.close()
+    let child = p.new_object("<<\n/Type /Font\n/Subtype /CIDFontType2\n/BaseFont /$base\n/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n/FontDescriptor $about 0 R\n/W [ 1 [${widths.into_str_lossy()} ] ]\n/CIDToGIDMap $codes 0 R\n>>\n")
+    p.files[i].handle = p.new_object("<<\n/Type /Font\n/Subtype /Type0\n/BaseFont /$base\n/Encoding /Identity-H\n/DescendantFonts [ $child 0 R ]\n/ToUnicode $unicode 0 R\n>>\n")
+}

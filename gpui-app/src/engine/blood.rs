@@ -43,6 +43,8 @@ pub(crate) mod dimensions;
 pub(crate) mod figures;
 #[path = "convert.rs"]
 mod convert;
+#[path = "mend.rs"]
+mod mend;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
@@ -67,6 +69,9 @@ pub use ratsnest::{Loose, Unrouted};
 mod board_text;
 #[path = "look.rs"]
 pub(crate) mod look;
+#[path = "joints.rs"]
+mod joints;
+use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]
@@ -934,7 +939,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
-    use crate::editors::tools::{Corner, Form, Together};
+    use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -945,6 +950,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
+        Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
             Corner::Chamfer { .. } => "Chamfer",
@@ -963,6 +969,11 @@ fn op_label(edit: &Edit) -> &'static str {
             Form::Lines => "Convert to lines",
             Form::Tracks => "Convert to tracks",
             Form::Arc => "Create arc",
+        },
+        Edit::Mend { how, .. } => match how {
+            Mend::Simplify { .. } => "Simplify outlines",
+            Mend::Heal { .. } => "Heal shapes",
+            Mend::Outset { .. } => "Outset",
         },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
@@ -1436,6 +1447,12 @@ impl Session for Doc {
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
     }
+    fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
+        Ok(self.mend(ids, how)?.1)
+    }
+    fn wires(&mut self, ids: &[u64]) -> R<Vec<[XY; 2]>> {
+        Ok(self.lines_of(ids)?.into_iter().map(|l| l.1).collect())
+    }
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
         Ok(self.cut_corners(ids, how)?.1)
     }
@@ -1650,7 +1667,8 @@ impl Session for Doc {
             }
             return self.commit_update(actor, update);
         }
-        if let Some(batch) = self.rewrite(edit)? {
+        if let Some(mut batch) = self.rewrite(edit)? {
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -1676,6 +1694,13 @@ impl Session for Doc {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
+        let doing = match edit {
+            Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
+            Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
+            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?)),
+            _ => None,
+        };
+        let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1688,6 +1713,10 @@ impl Session for Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;

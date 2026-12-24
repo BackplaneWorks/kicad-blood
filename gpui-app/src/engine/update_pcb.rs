@@ -641,7 +641,7 @@ impl Document {
 impl BoardUpdate {
     fn again(&self) -> Self {
         Self {
-            batch: Batch { put: self.batch.put.clone(), gone: self.batch.gone.clone(), made: self.batch.made.clone() },
+            batch: Batch { put: self.batch.put.clone(), gone: self.batch.gone.clone(), made: self.batch.made.clone(), ..Batch::default() },
             revision: self.revision,
             ..Default::default()
         }

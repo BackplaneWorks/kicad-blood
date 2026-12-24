@@ -200,7 +200,7 @@ fn reshape(n: &mut Sexpr, area: &Area) -> R<()> {
     items.splice(at..at, all);
     Ok(())
 }
-fn empty(n: &mut Sexpr) {
+pub(super) fn empty(n: &mut Sexpr) {
     n.items_mut().retain(|c| !matches!(c.key(), "filled_polygon" | "fill_segments"));
     if let Some(fill) = n.get_mut("fill").filter(|f| f.arg(0) == "yes") {
         fill.items_mut().remove(1);

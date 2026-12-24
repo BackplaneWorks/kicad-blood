@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pcb/sch upgrade against kicad-cli: same exit status, output and file, and
 no change at all when KiCad's writer is needed but not available."""
-import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
+import collections, concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
@@ -27,7 +27,24 @@ def cases():
         for f in sorted(QA.rglob(f"*.kicad_{kind}"), key=lambda f: f.stat().st_size):
             seen.setdefault(version(f), f)
         out += seen.values()
+    # A spread of the boards KiCad 9 and 10 saved, which upgrade without KiCad.
+    for wanted in (20241229, 20260206):
+        boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and version(f) == wanted)
+        out += [f for f in boards[::4] if f not in out]
     return out
+
+
+def close(a, b):
+    """Same lines, but for text positions a nanometre or two apart: KiCad
+    moves the texts of turned footprints that much each time it loads them."""
+    a, b = sorted((collections.Counter(a) - collections.Counter(b)).elements()), sorted((collections.Counter(b) - collections.Counter(a)).elements())
+    if len(a) != len(b) or not all(l.strip().startswith(b"(at ") for l in a + b): return False
+    at = [[tuple(float(n) for n in l.strip()[4:-1].split()) for l in side] for side in (a, b)]
+    for p in at[0]:
+        near = next((q for q in at[1] if len(p) == len(q) and max(map(lambda x, y: abs(x - y), p, q)) < 4e-6), None)
+        if near is None: return False
+        at[1].remove(near)
+    return True
 
 
 def run(cli, src, folder, env):
@@ -49,11 +66,11 @@ def check(args):
     want = run(ORACLE, src, tmp / f"{i}o", base)
     linked = run(BIN, src, tmp / f"{i}b", base | {"BLOOD_KICAD_BRIDGE": ORACLE})
     alone = run(BIN, src, tmp / f"{i}n", base)
-    bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
+    bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b and not (n == "file" and close(a, b))]
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
     native = alone[0] == 0
-    if native and want != alone: bad.append("native result differs")
+    if native and want[:3] != alone[:3] or native and want[3] != alone[3] and not close(want[3], alone[3]): bad.append("native result differs")
     if not native and alone[0] != 2: bad.append(f"status {alone[0]} without KiCad")
     return src, native, bad, native and not untouched
 

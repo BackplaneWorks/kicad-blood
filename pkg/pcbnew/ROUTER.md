@@ -619,7 +619,12 @@ vias, hole-to-hole spacing uses the largest tool on each stack whenever
 the two holes share a layer. Copper clearance uses the enlarged bore only
 on layers reached by machining. A removed annulus cannot carry a trace.
 Straight tracks ending at staggered via centres reroute in the same edit.
-A tap in the interior of a connecting track still prevents the move.
+A same-net straight lead with exactly one endpoint on the interior
+of a staggered bridge follows the junction as the bridge moves. The
+bridge stays in the generator and the replacement lead uses fresh
+segment UUIDs. The new lead must meet project width and clearance
+rules. A locked or grouped lead, an off-centre overlap or both lead
+ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
 Shoving other nets during this gesture remains open.

@@ -89,6 +89,8 @@ pub enum Command {
     SimilarZone,
     CopyZone,
     SelectUnconnected,
+    /// What was last drawn on a sheet, once more below it.
+    RepeatLast,
     MoveExactly,
     PositionRelative,
     CreateArray,
@@ -166,6 +168,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "s") => SaveAs,
         (false, false, false, "home") | (true, false, false, "0") => Fit,
         (true, false, false, "home") => FitSelection,
+        // As KiCad has it on Macs, which have no Insert key.
+        (false, false, false, "f1") if kind == Schematic && cfg!(target_os = "macos") => RepeatLast,
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
         (false, false, false, "n") => GridNext,
@@ -181,6 +185,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, true, false, "c") if kind == Pcb => CutZone,
         (true, true, false, ".") | (true, _, false, ">") if kind == Pcb => SimilarZone,
         (false, false, false, "insert") if kind == Pcb => AddCorner,
+        (false, false, false, "insert") if kind == Schematic => RepeatLast,
         (false, true, false, "insert") if kind == Pcb => RemoveCorner,
         (false, false, false, "o") if kind == Pcb => SelectUnconnected,
         (false, true, false, "m") if kind == Pcb => MoveExactly,

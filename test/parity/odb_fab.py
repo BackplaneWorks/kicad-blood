@@ -17,9 +17,22 @@ def check(cli, board, legacy=False):
         if legacy:
             print(board.stem, feature_ids(tree), "resolved feature references")
             keys = ["eda layers"]
+        elif board.stem == "jetson-agx-thor-baseboard":
+            # Oversized NPTH lands appear on all ten layers. Vias through
+            # protruding custom copper need the drill's via-in-pad flag.
+            keys = sorted(k for k in want.keys() | got.keys()
+                          if ".cu: " in k or k.startswith("drill_"))
+            keys.extend(["eda nets", "matrix", "matrix/stackup.xml", "files"])
+            sheets = sorted(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
+            assert "steps/pcb/layers/dielectric_3_2/attrlist" in sheets
+            keys.extend(sheets)
+            assert len([k for k in keys if k.endswith(".cu: pad") and not k.startswith("drill_")]) == 10
+            assert want["drill_plated_f.cu-b.cu: pad"]
         elif board.stem == "complex_hierarchy":
             keys = ["bottom_copper: surface", "top_copper: surface"]
             assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
+            keys.append("eda packages")
+            assert want["eda packages"]
         elif board.stem.startswith("issue24875"):
             # The trapezoid is on the back of a front-side footprint. Compare
             # board-space copper and expanded mask plus package-local geometry.
@@ -51,3 +64,6 @@ if __name__ == "__main__":
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb"))
+    jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
+    if jetson.is_file():
+        check(sys.argv[1], jetson)

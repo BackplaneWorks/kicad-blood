@@ -112,6 +112,18 @@ pub struct Place {
     pub about: Option<XY>,
 }
 
+/// What is done to drawings, with lengths in mm.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mend {
+    /// Corners of outlines and zones go that are this near to the line without them.
+    Simplify { tolerance: f64 },
+    /// Ends of lines, arcs and curves less than this apart are made to meet.
+    Heal { tolerance: f64 },
+    /// A second drawing around each, or inside it when `by` is less than zero.
+    Outset { by: f64, round: bool },
+}
+
 /// What drawings, tracks and zones are made into.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +227,16 @@ pub enum Edit {
         #[serde(default)]
         grid: Option<XY>,
     },
+    /// Wires, buses or drawn lines in two: one at the place on it nearest to `at`, several each
+    /// at the middle. That place on the first is moved to `to`, on the others as far. Both halves
+    /// go along, or with `slice` only the one from the start. Sheets only.
+    BreakWires {
+        ids: Vec<u64>,
+        at: XY,
+        to: XY,
+        #[serde(default)]
+        slice: bool,
+    },
     /// Where these lines, or tracks, end in the same place. Boards only.
     CutCorners { ids: Vec<u64>, how: Corner },
     /// Drawn outlines, rectangles and circles as one. Boards only.
@@ -228,6 +250,8 @@ pub enum Edit {
         #[serde(default)]
         keep: bool,
     },
+    /// Outlines with fewer corners, lines whose ends meet, or outlines around. Boards only.
+    Mend { ids: Vec<u64>, how: Mend },
     /// Zones that touch, as one in the place of the first. Boards only.
     MergeZones { ids: Vec<u64> },
     /// A zone without what is inside these points. It may fall in pieces. Boards only.
@@ -437,6 +461,8 @@ enum Phase {
     Shape { grip: Grip, from: XY, to: Option<XY> },
     /// What is on the clipboard follows the cursor, held by `from`.
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
+    /// Where wires come apart follows the cursor.
+    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool },
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY> },
@@ -531,6 +557,53 @@ pub fn elbow90(a: XY, b: XY, horizontal_first: bool) -> Vec<XY> {
         }
     }
     out
+}
+
+/// For `Edit::BreakWires`: where each line comes apart, and its two halves then.
+pub fn parted(lines: &[[XY; 2]], at: XY, to: XY, slice: bool) -> Vec<(XY, [[XY; 2]; 2])> {
+    let place = |&[a, b]: &[XY; 2]| {
+        let (v, w) = (sub(b, a), sub(at, a));
+        let whole = v[0] * v[0] + v[1] * v[1];
+        let t = if lines.len() > 1 || whole == 0. { 0.5 } else { ((v[0] * w[0] + v[1] * w[1]) / whole).clamp(0., 1.) };
+        // To the nanometre, which is what a file holds.
+        [0, 1].map(|i| ((a[i] + v[i] * t) * 1e6).round() / 1e6)
+    };
+    let by = lines.first().map_or([0.; 2], |l| sub(to, place(l)));
+    lines
+        .iter()
+        .map(|l| {
+            let was = place(l);
+            let now = [was[0] + by[0], was[1] + by[1]];
+            (was, [[l[0], now], [if slice { was } else { now }, l[1]]])
+        })
+        .collect()
+}
+
+/// `text` with its last number one higher, as many digits wide, as KiCad counts labels on.
+pub fn counted_on(text: &str) -> String {
+    let digits = |c: char| c.is_ascii_digit();
+    let Some(end) = text.rfind(digits).map(|i| i + 1) else { return text.into() };
+    let start = text[..end].rfind(|c| !digits(c)).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+    match text[start..end].parse::<u64>().ok().and_then(|n| n.checked_add(1)) {
+        Some(n) => format!("{}{n:0width$}{}", &text[..start], &text[end..], width = end - start),
+        None => text.into(),
+    }
+}
+
+/// What Repeat Last Item does after this one on a sheet: the same 100 mil further down, with the
+/// next number in a label.
+pub fn repeated(edit: &Edit) -> Option<Edit> {
+    let down = |p: &XY| [p[0], p[1] + 2.54];
+    Some(match edit {
+        Edit::Wire { points, bus } => Edit::Wire { points: points.iter().map(down).collect(), bus: *bus },
+        Edit::Junction { at } => Edit::Junction { at: down(at) },
+        Edit::NoConnect { at } => Edit::NoConnect { at: down(at) },
+        Edit::Label { at, text, kind } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind },
+        Edit::Text { layer, at, text, height } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height },
+        // This one follows the cursor.
+        Edit::PlaceSymbol { .. } => edit.clone(),
+        _ => return None,
+    })
 }
 
 /// The vertices after `a` that reach `b` with one straight and one 45-degree run.
@@ -649,6 +722,12 @@ impl Tools {
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
         self.set_mode(Mode::Select);
         self.phase = Phase::Paste { text: text.into(), shapes: shapes.into(), from };
+    }
+    /// These wires come apart; the place follows the cursor until a click.
+    pub fn part(&mut self, ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool) {
+        self.set_mode(Mode::Select);
+        self.selection = ids.iter().copied().collect();
+        self.phase = Phase::Part { ids, wires, at, slice };
     }
     fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
@@ -966,6 +1045,11 @@ impl Tools {
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
             let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, taken: None };
+            self.phase = Phase::Idle;
+            return vec![edit];
+        }
+        if let Phase::Part { ids, at: from, slice, .. } = &self.phase {
+            let edit = Edit::BreakWires { ids: ids.clone(), at: *from, to: at, slice: *slice };
             self.phase = Phase::Idle;
             return vec![edit];
         }
@@ -1390,6 +1474,13 @@ impl Tools {
                 let d = sub(self.cursor, *from);
                 shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
             }
+            Phase::Part { wires, at, slice, .. } => {
+                let halves = parted(wires, *at, self.cursor, *slice);
+                let mut out: Vec<Item> = halves.iter().flat_map(|p| &p.1).flat_map(|half| run(half, 1.5 * hair, 0xffe14dff)).collect();
+                // The wire is still drawn whole under this, so its new ends are marked.
+                out.extend(halves.iter().flat_map(|p| [p.1[0][1], p.1[1][0]]).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
+                out
+            }
             Phase::Pairing { legs, drawn, vias, .. } => {
                 let last = legs.last().expect("a pair has a leg");
                 let width = self.rules.pair_width;
@@ -1513,6 +1604,19 @@ mod tests {
 
     /// Item 1 at the origin, item 2 at (10, 0); wires and tracks connect at x = 20.
     struct Fake;
+    #[test]
+    fn wires_come_apart_and_labels_count_on() {
+        let one = [[[0., 0.], [10., 0.]]];
+        assert_eq!(parted(&one, [4., 1.], [4., 0.], false), [([4., 0.], [[[0., 0.], [4., 0.]], [[4., 0.], [10., 0.]]])]);
+        assert_eq!(parted(&one, [4., 0.], [5., 3.], false)[0].1, [[[0., 0.], [5., 3.]], [[5., 3.], [10., 0.]]]);
+        assert_eq!(parted(&one, [4., 0.], [2., 0.], true)[0].1, [[[0., 0.], [2., 0.]], [[4., 0.], [10., 0.]]]);
+        // Several come apart in the middle and move alike.
+        let two = [one[0], [[0., 5.], [20., 5.]]];
+        assert_eq!(parted(&two, [9., 9.], [5., 1.], false)[1], ([10., 5.], [[[0., 5.], [10., 6.]], [[10., 6.], [20., 5.]]]));
+        for (was, now) in [("D0", "D1"), ("BUS09_N", "BUS10_N"), ("A099", "A100"), ("9", "10"), ("CLK", "CLK"), ("µ7é", "µ8é")] {
+            assert_eq!(counted_on(was), now);
+        }
+    }
     impl Picker for Fake {
         fn hit(&mut self, at: XY) -> Option<u64> {
             [(1, [0., 0.]), (2, [10., 0.])].into_iter().find(|(_, p)| dist(*p, at) < 1.).map(|(id, _)| id)
