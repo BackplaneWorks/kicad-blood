@@ -309,6 +309,7 @@ impl<'a> Actor<'a> {
 
 trait Session {
     fn find(&mut self, address: &str) -> Result<u64, String>;
+    fn child(&mut self, address: &str) -> Result<Child, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
     fn claim(
         &mut self,
@@ -380,6 +381,11 @@ impl Document {
             return self.engine.find(address);
         }
         found
+    }
+    /// A pad or pin, by UUID or as `U3.5`.
+    pub fn child(&mut self, address: &str) -> Result<Child, String> {
+        let _turn = self.turn()?;
+        self.engine.child(address)
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
@@ -697,6 +703,7 @@ impl Document {
 
 pub mod agents;
 mod blood;
+pub use blood::Child;
 pub use blood::Reader;
 mod checks;
 use blood::open_session;

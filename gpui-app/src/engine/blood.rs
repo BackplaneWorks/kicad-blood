@@ -9,6 +9,9 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "children.rs"]
+mod children;
+pub use children::Child;
 #[path = "placement.rs"]
 mod placement;
 
@@ -560,6 +563,10 @@ fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
 }
 
+fn uuid_text(hi: u64, lo: u64) -> String {
+    let d = format!("{hi:016x}{lo:016x}");
+    format!("{}-{}-{}-{}-{}", &d[..8], &d[8..12], &d[12..16], &d[16..20], &d[20..])
+}
 fn uuid_words(address: &str) -> Option<(u64, u64)> {
     let bytes = address.as_bytes();
     if bytes.len() != 36
@@ -583,15 +590,10 @@ impl Session for Doc {
         if (t.uuid_hi, t.uuid_lo) == (0, 0) {
             return Err(format!("Item {id} has no UUID"));
         }
-        let digits = format!("{:016x}{:016x}", t.uuid_hi, t.uuid_lo);
-        Ok(format!(
-            "{}-{}-{}-{}-{}",
-            &digits[..8],
-            &digits[8..12],
-            &digits[12..16],
-            &digits[16..20],
-            &digits[20..]
-        ))
+        Ok(uuid_text(t.uuid_hi, t.uuid_lo))
+    }
+    fn child(&mut self, address: &str) -> R<Child> {
+        self.find_child(address)
     }
     fn find(&mut self, address: &str) -> R<u64> {
         let address = address.trim();
