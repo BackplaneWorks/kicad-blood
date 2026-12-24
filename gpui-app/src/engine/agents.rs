@@ -196,26 +196,52 @@ pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
     answer_from(request, waited, || None)
 }
 
-// Even the authenticated hub multiplexes agent calls. Only reconstruct an
-// explicit person claim, never forward an arbitrary request as the person.
-fn takeover_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
-    let client = part(part(request, 1)?, 2)?;
-    if client != format!("person:backplane-{pid}").as_bytes() {
+// The authenticated hub also multiplexes agents. Only the exact person
+// alias on its registered connection gets the private desk identity.
+fn person_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
+    let header = part(request, 1)?;
+    if part(header, 2)? != format!("person:backplane-{pid}").as_bytes() {
         return None;
     }
     let rpc = kind(request)?;
-    if !matches!(rpc, "kiapi.backplane.v2.ClaimRegion" | "kiapi.backplane.v2.ClaimItems") {
-        return None;
+    let any = part(request, 2)?;
+    if matches!(
+        rpc,
+        "kiapi.backplane.v2.ClaimRegion" | "kiapi.backplane.v2.ClaimItems"
+    ) {
+        let args: Value = serde_json::from_slice(part(part(any, 2)?, 1)?).ok()?;
+        if args["is_human"] != true || !Path::new(args["doc_id"].as_str()?).is_absolute() {
+            return None;
+        }
     }
-    let body = part(part(request, 2)?, 2)?;
-    let args: Value = serde_json::from_slice(part(body, 1)?).ok()?;
-    if args["is_human"] != true || args["doc_id"].as_str()?.is_empty() {
-        return None;
+    // SetAgentActivity records the client name as a public activity label.
+    if rpc == "kiapi.backplane.coedit.SetAgentActivity" {
+        return Some(request.to_vec());
     }
-    Some(call(person, rpc, &field(1, args.to_string().as_bytes())))
+    let mut h = field(2, person.as_bytes());
+    if let Some(token) = part(header, 1) {
+        h.extend(field(1, token));
+    }
+    Some([field(1, &h), field(2, any)].concat())
 }
 
-pub(crate) fn answer_from(request: &[u8], waited: Duration, active_hub: impl Fn() -> Option<u32>) -> Result<Answer, String> {
+fn rejected(reason: &str) -> Answer {
+    let mut status = vec![8, 3]; // ApiStatusCode.AS_BAD_REQUEST
+    status.extend(field(2, reason.as_bytes()));
+    Answer::Reply(field(2, &status))
+}
+
+pub(crate) fn answer_from(
+    request: &[u8],
+    waited: Duration,
+    active_hub: impl Fn() -> Option<u32>,
+) -> Result<Answer, String> {
+    let client = part(request, 1)
+        .and_then(|h| part(h, 2))
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    let human = client.starts_with("person:backplane-");
     let a = library()?;
     // A preview works on what it carries and may take long, so it takes no turn.
     let apart = kind(request).is_some_and(|k| k.starts_with("kiapi.backplane.v2.Run"));
@@ -223,17 +249,39 @@ pub(crate) fn answer_from(request: &[u8], waited: Duration, active_hub: impl Fn(
         let turn = (!apart).then(|| take(false));
         let done = match prepare(a, apart) {
             Ok(true) => {
-                let server = lock(&DESK).server;
-                let claim = active_hub().and_then(|pid| takeover_request(request, pid, &lock(&DESK).person));
-                dispatch(a, server, claim.as_deref().unwrap_or(request), waited)?
+                let server = {
+                    let desk = lock(&DESK);
+                    if client == desk.person {
+                        return Ok(rejected("Reserved editor client"));
+                    }
+                    desk.server
+                };
+                if human {
+                    let person = lock(&DESK).person.clone();
+                    let Some(translated) =
+                        active_hub().and_then(|pid| person_request(request, pid, &person))
+                    else {
+                        return Ok(rejected("Human requests require the registered local hub"));
+                    };
+                    let result = dispatch(a, server, &translated, waited)?;
+                    // Some v1 and v2 errors echo the client name. Never publish it.
+                    if let Some(Answer::Reply(bytes)) = &result {
+                        if part(bytes, 2).is_some_and(|status| {
+                            status.windows(person.len()).any(|w| w == person.as_bytes())
+                        }) {
+                            return Ok(rejected("Invalid human transaction or actor"));
+                        }
+                    }
+                    result
+                } else {
+                    dispatch(a, server, request, waited)?
+                }
             }
             Ok(false) => None,
             Err(e) => return Err(e),
         };
         if let Some(answer) = done {
             if !apart {
-                let client = part(request, 1).and_then(|h| part(h, 2))
-                    .and_then(|b| std::str::from_utf8(b).ok()).filter(|s| !s.is_empty()).unwrap_or("agent");
                 list_claims(a, client);
             }
             drop(turn);
@@ -581,7 +629,7 @@ mod takeover_tests {
     use super::*;
 
     #[test]
-    fn only_explicit_person_claims_are_rebuilt() {
+    fn only_registered_person_alias_is_translated() {
         let args = field(1, br#"{"doc_id":"/board","is_human":true}"#);
         let client = "person:backplane-123";
         for rpc in [
@@ -589,15 +637,26 @@ mod takeover_tests {
             "kiapi.backplane.v2.ClaimItems",
         ] {
             let request = call(client, rpc, &args);
-            let trusted = takeover_request(&request, 123, "private").unwrap();
+            let trusted = person_request(&request, 123, "private").unwrap();
             assert_eq!(part(part(&trusted, 1).unwrap(), 2), Some(&b"private"[..]));
-            assert!(takeover_request(&request, 124, "private").is_none());
-            assert!(takeover_request(&call("agent:x", rpc, &args), 123, "private").is_none());
+            assert!(person_request(&request, 124, "private").is_none());
+            assert!(person_request(&call("agent:x", rpc, &args), 123, "private").is_none());
             let agent = field(1, br#"{"doc_id":"/board"}"#);
-            assert!(takeover_request(&call(client, rpc, &agent), 123, "private").is_none());
+            assert!(person_request(&call(client, rpc, &agent), 123, "private").is_none());
         }
-        let other = call(client, "kiapi.backplane.v2.SetHolds", &args);
-        assert!(takeover_request(&other, 123, "private").is_none());
+        for rpc in [
+            "kiapi.common.commands.SaveDocument",
+            "kiapi.common.commands.UpdateItems",
+            "kiapi.backplane.v2.UndoActor",
+            "kiapi.backplane.v2.RedoActor",
+        ] {
+            let request = call(client, rpc, &args);
+            assert_eq!(
+                person_request(&request, 123, "private").unwrap(),
+                call("private", rpc, &args)
+            );
+            assert!(person_request(&request, 321, "private").is_none());
+        }
     }
 
     #[test]
@@ -611,7 +670,6 @@ mod takeover_tests {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("editor.sock");
         let bridge = crate::ipc::IpcBridge::start(Some(sock.clone())).unwrap();
-        let app = bridge.in_process_client();
         let connect = || {
             let mut stream = UnixStream::connect(&sock).unwrap();
             stream
@@ -652,15 +710,22 @@ mod takeover_tests {
         let mut untrusted = connect();
         let token = claim(&mut untrusted, "agent:test", false).unwrap()["token"].clone();
         assert!(token.is_number());
-        app.set_takeover_hub(Some(pid)).unwrap();
+        let private = lock(&DESK).person.clone();
+        assert!(claim(&mut untrusted, &private, true).is_none());
+        bridge
+            .in_process_client()
+            .set_takeover_hub(Some(pid))
+            .unwrap();
         assert!(claim(&mut untrusted, &who, true).is_none());
         let mut trusted = connect();
         assert!(claim(&mut trusted, "agent:test", true).is_none());
+        crate::ipc::set_trusted_hub_pid(Some(pid));
         let result = claim(&mut trusted, &who, true).unwrap();
         assert_eq!(result["preempted"], json!([token]));
         assert!(doc.claims().iter().any(|c| c.human));
-        app.set_takeover_hub(None).unwrap();
+        crate::ipc::set_trusted_hub_pid(None);
         assert!(claim(&mut trusted, &who, true).is_none());
+        assert!(claim(&mut trusted, &who, false).is_none());
         assert_eq!(doc.text().unwrap(), original);
     }
 }
