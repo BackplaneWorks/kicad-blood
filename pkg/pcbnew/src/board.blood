@@ -329,6 +329,7 @@ pub struct LegacyClass {
     pub track: Option<i64>
     pub via_drill: Option<i64> = .None
     pub uvia_drill: Option<i64> = .None
+    pub pair_gap: Option<i64> = .None
     pub members: Vec<str>
 }
 
@@ -2800,7 +2801,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             }
             b.setup.legacy_classes.push(LegacyClass { name: word(d, entry, 0), members: move members,
                 clearance: maybe_length(d, entry, "clearance"), track: maybe_length(d, entry, "trace_width"),
-                via_drill: maybe_length(d, entry, "via_drill"), uvia_drill: maybe_length(d, entry, "uvia_drill") })
+                via_drill: maybe_length(d, entry, "via_drill"), uvia_drill: maybe_length(d, entry, "uvia_drill"),
+                pair_gap: maybe_length(d, entry, "diff_pair_gap") })
         }
         entry = d.n[entry].after
     }
@@ -2890,7 +2892,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
         let id = net_known(b, word(d,node,1))
         if id != 0 && b.nets[id].declaration == NONE { b.nets[id].declaration = node }
     }
-    resolve_legacy_via_drills(mut b)
+    if !b.setup.legacy_classes.is_empty() { resolve_via_drills(mut b, std.json.Value.Null) }
     // Cells follow all other items, so those keep the order of the file.
     for t in tables { read_cells(mut b, d, t.0, t.1) }
     let paper = kid(d, 0, "paper")
@@ -3454,6 +3456,13 @@ priv fn mm_field(v: view std.json.Value, key: str, old: i64) -> i64 {
     pcbnew.geom.round(f * 1000000.0)
 }
 
+/// The same where KiCad drops the rest instead of rounding.
+priv fn cut_field(v: view std.json.Value, key: str, old: i64) -> i64 {
+    let .Some(x) = v.get_view(key) else { return old }
+    let .Some(f) = x.as_f64() else { return old }
+    (f * 1000000.0).to_i64()
+}
+
 /// Reads the design rules and severities out of a `.kicad_pro`.
 pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let root = std.json.Value.parse(json)?
@@ -3479,7 +3488,7 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
         }
     }
     apply_project_setup(mut b.setup,root)
-    resolve_default_via_drills(mut b, root)
+    resolve_via_drills(mut b, root)
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("rules") is .Some(r) {
@@ -3490,8 +3499,8 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
         if ds.get_view("meta") is .Some(meta) {
             if meta.get_view("version") is .Some(ver) {
                 if (ver.as_i64() ?? 99) < 2 {
-                    b.mask_expansion = mm_field(r, "solder_mask_clearance", b.mask_expansion)
-                    b.mask_min_width = mm_field(r, "solder_mask_min_width", b.mask_min_width)
+                    b.mask_expansion = cut_field(r, "solder_mask_clearance", b.mask_expansion)
+                    b.mask_min_width = cut_field(r, "solder_mask_min_width", b.mask_min_width)
                 }
             }
         }
@@ -3508,54 +3517,39 @@ priv fn apply_via_drill(mut b: Board, item_idx: u64, sub: u64, drill: i64) {
     b.items[item_idx].bb = pcbnew.geom.box_union(b.items[item_idx].bb, b.geo.prims[h].bb)
 }
 
-priv fn resolve_legacy_via_drills(mut b: Board) {
-    if b.setup.legacy_classes.is_empty() { return }
-    let any = false
-    for v in b.vias { if v.default_drill { any = true; break } }
-    if !any { return }
-    for i in 0..b.items.len() {
-        if b.items[i].kind != .Via { continue }
-        let sub = b.items[i].sub
-        if !b.vias[sub].default_drill { continue }
-        let micro = b.vias[sub].kind == .Micro
-        let net_name = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
-        let drill: i64 = 0
-        let def: i64 = 0
-        for c in b.setup.legacy_classes {
-            let v = if micro { c.uvia_drill } else { c.via_drill }
-            if v is .Some(d) && d > 0 {
-                if c.name == "Default" { def = d }
-                if !net_name.is_empty() && c.members.contains(net_name) { drill = d; break }
-            }
-        }
-        if drill <= 0 { drill = if def > 0 { def } else if micro { 100000 } else { 300000 } }
-        apply_via_drill(mut b, i, sub, drill)
+/// The net classes that count. Those an old board file holds replace the project's
+/// classes and patterns altogether (BOARD::SetProject).
+pub fn net_classes(b: Board, root: std.json.Value) -> kicad_doc.netclass.Settings {
+    let all = kicad_doc.netclass.read(root)
+    if b.setup.legacy_classes.is_empty() { return all }
+    all.forget_classes()
+    for c in b.setup.legacy_classes {
+        all.define(c.name, millimetres(c.clearance), millimetres(c.track), c.members)
+        if millimetres(c.via_drill) is .Some(v) { all.give(c.name, 3, v) }
+        if millimetres(c.uvia_drill) is .Some(v) { all.give(c.name, 5, v) }
+        if millimetres(c.pair_gap) is .Some(v) { all.give(c.name, 7, v) }
     }
+    all
 }
 
-priv fn resolve_default_via_drills(mut b: Board, root: std.json.Value) {
+priv fn millimetres(v: Option<i64>) -> Option<f64> {
+    if v is .Some(n) { .Some(n.to_f64() / 1.0e6) } else { .None }
+}
+
+/// Gives vias without a hole of their own the one of their net class.
+priv fn resolve_via_drills(mut b: Board, root: std.json.Value) {
     let any = false
     for v in b.vias { if v.default_drill { any = true; break } }
     if !any { return }
-    let has_pro_classes = false
-    if root.get_view("net_settings") is .Some(ns) {
-        if ns.get_view("classes") is .Some(cs) { has_pro_classes = cs.len() > 0 }
-    }
-    if !has_pro_classes { return }
-    let nc = kicad_doc.netclass.read(root)
+    let all = net_classes(b, root)
     for i in 0..b.items.len() {
         if b.items[i].kind != .Via { continue }
         let sub = b.items[i].sub
         if !b.vias[sub].default_drill { continue }
         let micro = b.vias[sub].kind == .Micro
-        let net_name = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
-        let ids = nc.of(net_name, [])
-        let key: u64 = if micro { 5 } else { 3 }
-        let drill: i64 = 0
-        if nc.value(ids, key) is .Some(mm) {
-            let nm = std.f64.round(mm * 1000000.0).to_i64()
-            if nm > 0 { drill = nm }
-        }
+        let net = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
+        let own = all.of(net, [])
+        let drill = pcbnew.geom.round((all.value(own, if micro { 5 } else { 3 }) ?? 0.0) * 1.0e6)
         if drill <= 0 { drill = if micro { 100000 } else { 300000 } }
         apply_via_drill(mut b, i, sub, drill)
     }
