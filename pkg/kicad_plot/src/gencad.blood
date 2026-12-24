@@ -1,0 +1,981 @@
+/// A board as KiCad's GenCAD exporter writes it.
+namespace kicad_plot
+
+priv const NOWHERE_THERE: u64 = 18446744073709551615
+priv const INCH: f64 = 25400000.0
+/// Every copper layer there could be, which `*.Cu` stands for.
+priv const COPPER_32: Mask = Mask { lo: 0x5555555555555555, hi: 0 }
+
+pub struct GencadOptions {
+    pub flip_bottom_pads: bool = false
+    pub unique_pins: bool = false
+    pub unique_footprints: bool = false
+    pub use_drill_origin: bool = false
+    pub store_origin_coord: bool = false
+}
+
+/// What PAD::Compare looks at on one layer.
+pub struct PadFace {
+    form: i64
+    anchor: i64
+    size: P
+    offset: P
+    round: f64
+    chamfer: f64
+    corners: i64
+    delta: P
+    drawings: str
+    drawn: i64
+}
+
+/// What PAD::Compare looks at. A value and whether it is given at all stand side by side.
+pub struct PadKey {
+    attribute: i64
+    mode: i64
+    on: Mask
+    turned: i64
+    /// The mask's and the paste's margins, then the tenting of the front and of the back.
+    margins: Vec<(bool, i64)>
+    paste_given: bool
+    paste_ratio: f64
+    tents: [(bool, i64); 2]
+    rings: i64
+    hull: i64
+    drill: P
+    drill_form: i64
+    drill_from: i64
+    drill_to: i64
+    faces: Vec<PadFace>
+    /// Zone connection, spoke width, thermal gap and clearance.
+    ties: Vec<(bool, i64)>
+    spoke_angle: f64
+}
+
+/// Whether the layers of `a` come before those of `b` when each is a list of numbers.
+fn layers_before(a: Mask, b: Mask) -> bool {
+    let first = NO_LAYER
+    for i in 0..128 { if first == NO_LAYER && a.has(i) != b.has(i) { first = i } }
+    if first == NO_LAYER { return false }
+    let other = if a.has(first) { b } else { a }
+    let more = false
+    for i in first + 1..128 { if other.has(i) { more = true } }
+    if a.has(first) { more } else { !more }
+}
+
+fn first_given(a: [(bool, i64)], b: [(bool, i64)]) -> i64 {
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 { return if a[i].0 { 1 } else { -1 } }
+        if a[i].1 != b[i].1 { return a[i].1 - b[i].1 }
+    }
+    0
+}
+
+/// PAD::Compare. KiCad answers with "is less" where the layers differ, so that such pads are never told to
+/// come first, and one of two ways round they even count as the same.
+fn pad_order(a: PadKey, b: PadKey) -> i64 {
+    if a.attribute != b.attribute { return a.attribute - b.attribute }
+    if a.mode != b.mode { return a.mode - b.mode }
+    if a.on.lo != b.on.lo || a.on.hi != b.on.hi { return if layers_before(a.on, b.on) { 1 } else { 0 } }
+    if a.turned != b.turned { return a.turned - b.turned }
+    for side in 0..2 {
+        let d = first_given(a.margins, b.margins)
+        if d != 0 { return d }
+        if a.paste_given != b.paste_given { return if a.paste_given { 1 } else { -1 } }
+        if std.f64.abs(a.paste_ratio - b.paste_ratio) > 0.0001 { return if a.paste_ratio > b.paste_ratio { 1 } else { -1 } }
+        let t = first_given([a.tents[side]], [b.tents[side]])
+        if t != 0 { return t }
+    }
+    if a.rings != b.rings { return a.rings - b.rings }
+    if a.hull != b.hull { return a.hull - b.hull }
+    if a.drill_form != b.drill_form { return a.drill_form - b.drill_form }
+    if a.drill.x != b.drill.x { return a.drill.x - b.drill.x }
+    if a.drill_form != 1 && a.drill.y != b.drill.y { return a.drill.y - b.drill.y }
+    if a.drill_from != b.drill_from { return a.drill_from - b.drill_from }
+    if a.drill_to != b.drill_to { return a.drill_to - b.drill_to }
+    for k in 0..std.num.min(a.faces.len(), b.faces.len()) {
+        let x = a.faces[k]
+        let y = b.faces[k]
+        if x.form != y.form { return x.form - y.form }
+        if x.anchor != y.anchor { return x.anchor - y.anchor }
+        if x.size.x != y.size.x { return x.size.x - y.size.x }
+        if x.form != 0 && (x.form != 6 || x.anchor != 0) && x.size.y != y.size.y { return x.size.y - y.size.y }
+        if x.offset.x != y.offset.x { return x.offset.x - y.offset.x }
+        if x.offset.y != y.offset.y { return x.offset.y - y.offset.y }
+        if std.f64.abs(x.round - y.round) > 0.0001 { return if x.round > y.round { 1 } else { -1 } }
+        if std.f64.abs(x.chamfer - y.chamfer) > 0.0001 { return if x.chamfer > y.chamfer { 1 } else { -1 } }
+        if x.corners != y.corners { return x.corners - y.corners }
+        let ties = first_given(a.ties.slice(0, 2), b.ties.slice(0, 2))
+        if ties != 0 { return ties }
+        if std.f64.abs(a.spoke_angle - b.spoke_angle) > 0.001 { return if a.spoke_angle > b.spoke_angle { 1 } else { -1 } }
+        let rest = first_given(a.ties.slice(2, 4), b.ties.slice(2, 4))
+        if rest != 0 { return rest }
+        if x.drawn != y.drawn { return x.drawn - y.drawn }
+        if x.drawings != y.drawings { return if x.drawings > y.drawings { 1 } else { -1 } }
+    }
+    0
+}
+
+fn inches(v: i64) -> str { shortest(v.to_f64() / INCH) }
+
+fn plain_angle(a: f64) -> str { shortest(turn(a) + 0.0) }
+
+fn in_quotes(s: str) -> str { s.replace("\"", "\\\"") }
+
+fn level_point(p: P) -> P { P { x: p.x, y: -p.y } }
+
+/// The layer on the other side, of a board with `count` layers of copper.
+fn other_side(layer: u64, count: u64) -> u64 {
+    if layer == F_CU { return B_CU }
+    if layer == B_CU { return F_CU }
+    if is_copper(layer) {
+        if count < 4 { return layer }
+        let k = (layer - 4) / 2
+        return if k + 3 >= count { 4 } else { 4 + 2 * (count - 3 - k) }
+    }
+    let title = layer_file_name(layer)
+    if title.starts_with("F.") { return layer_number("B.${title[2..title.len()]}") }
+    if title.starts_with("B.") { return layer_number("F.${title[2..title.len()]}") }
+    layer
+}
+
+fn BoardPlot.turned_over(b: BoardPlot, m: Mask) -> Mask {
+    let out = no_layers()
+    for i in 0..128 { if m.has(i) { out = out.with(only(other_side(i, b.stack))) } }
+    out
+}
+
+/// A part as the exporter sees it: all of them on the front, those of the back flipped over a level line.
+struct Laid { part: Part, over: bool }
+
+fn BoardPlot.laid_part(b: BoardPlot, k: u64) -> Laid {
+    let p = b.parts[k]
+    let own = Part { angle: half_turn(if p.back { -half_turn(p.angle) } else { p.angle }), ..p.clone() }
+    Laid { part: own, over: p.back }
+}
+
+// A point the part says, as KiCad reads it back once the part is laid.
+fn Laid.own(l: Laid, p: P) -> P { l.part.local(l.part.world(if l.over { level_point(p) } else { p })) }
+
+// A rectangle of the part as KiCad has it on the board: from its least corner to its greatest there. Nothing for one
+// that does not stand straight, which is a polygon.
+fn Laid.rect(l: Laid, a: P, z: P) -> Option<(P, P)> {
+    if l.part.angle % 90.0 != 0.0 { return .None }
+    let (p, q) = (l.part.world(a), l.part.world(z))
+    .Some((l.part.local(P { x: low(p.x, q.x), y: low(p.y, q.y) }), l.part.local(P { x: high(p.x, q.x), y: high(p.y, q.y) })))
+}
+
+fn Laid.pad_turn(l: Laid, file: f64, file_part: f64) -> f64 { if l.over { turn(-(file - file_part)) } else { turn(file - file_part) } }
+
+fn BoardPlot.pad_layers(b: BoardPlot, i: u64) -> Mask {
+    let m = b.d.layers(i, COPPER_32)
+    if b.d.word(i, 1) == "thru_hole" && b.d.kid(i, "layers") == NOWHERE_THERE { m = m.with(COPPER_32) }
+    m
+}
+
+/// The entries of a pad that KiCad goes through one by one, with the layer each is named by.
+fn BoardPlot.pad_entries(b: BoardPlot, i: u64) -> Vec<(u64, u64)> {
+    let stack = b.d.kid(i, "padstack")
+    if stack == NOWHERE_THERE { return [(F_CU, NOWHERE_THERE)] }
+    if b.d.string(stack, "mode") == "front_inner_back" { return [(F_CU, b.stack_entry(i, F_CU)), (4, b.stack_entry(i, 4)), (B_CU, b.stack_entry(i, B_CU))] }
+    let out: Vec<(u64, u64)> = [(F_CU, NOWHERE_THERE)]
+    for e in b.stack_entries(i) {
+        if e == NOWHERE_THERE { continue }
+        let layer = layer_number(b.d.word(e, 0))
+        if layer != F_CU { out.push((layer, e)) }
+    }
+    out
+}
+
+// The layer whose entry a pad or a via has on `layer`.
+fn entry_layer(b: BoardPlot, i: u64, layer: u64) -> u64 {
+    let stack = b.d.kid(i, "padstack")
+    if stack == NOWHERE_THERE { return F_CU }
+    if b.d.string(stack, "mode") == "front_inner_back" { return if layer == F_CU || layer == B_CU { layer } else { 4 } }
+    for e in b.pad_entries(i) { if e.0 == layer { return layer } }
+    F_CU
+}
+
+fn form_number(f: Land) -> i64 {
+    match f.form {
+        "circle" => 0
+        "rect" => 1
+        "oval" => 2
+        "trapezoid" => 3
+        "roundrect" => if f.chamfered { 5 } else { 4 }
+        _ => 6
+    }
+}
+
+// A length the pad may give. Old files wrote nought for none.
+fn BoardPlot.pad_given(b: BoardPlot, i: u64, name: str) -> (bool, i64) {
+    if b.d.given(i, name) is .Some(n) { if !(b.version <= 20240201 && n == 0) { return (true, n) } }
+    (false, 0)
+}
+
+fn BoardPlot.pad_key(b: BoardPlot, k: u64, i: u64, l: Laid) -> PadKey {
+    let file_part = b.parts[k].angle
+    let old = b.version <= 20240201
+    let ratio = b.d.kid(i, "solder_paste_margin_ratio")
+    if ratio == NOWHERE_THERE { ratio = b.d.kid(i, "solder_paste_ratio") }
+    let r = if ratio == NOWHERE_THERE { 0.0 } else { b.d.real(ratio, 0) }
+    let tents: [(bool, i64); 2] = [(false, 0), (false, 0)]
+    let tent = b.d.kid(i, "tenting")
+    if tent != NOWHERE_THERE {
+        for s in [("front", 0u64), ("back", 1u64)] {
+            let v = b.d.kid(tent, s.0)
+            if v != NOWHERE_THERE { if b.d.word(v, 0) != "none" { tents[if l.over { 1 - s.1 } else { s.1 }] = (true, if b.d.word(v, 0) == "yes" { 1 } else { 0 }) } } else if b.d.flag(tent, s.0) { tents[if l.over { 1 - s.1 } else { s.1 }] = (true, 1) }
+        }
+    }
+    let (hole, slot) = b.hole(i)
+    let kind = b.d.word(i, 1)
+    let drilled = kind == "thru_hole" || kind == "np_thru_hole"
+    let faces: Vec<PadFace> = []
+    for e in b.pad_entries(i) {
+        let f = b.face_of(i, e.1)
+        let form = form_number(f)
+        let corners: i64 = 0
+        // Top left, top right, bottom left and bottom right are KiCad's order.
+        let bits: [i64; 4] = if l.over { [4, 8, 2, 1] } else { [1, 2, 8, 4] }
+        for c in 0..4 { if f.cut[c] { corners += bits[c] } }
+        let count: i64 = 0
+        let said = ""
+        if f.drawings != NOWHERE_THERE {
+            let j = f.drawings + 2
+            while j < b.d.n[f.drawings].after { count += 1; j = b.d.n[j].after }
+            said = b.d.raw(f.drawings).to_owned()
+        }
+        faces.push(PadFace {
+            form, anchor: if f.anchor == "rect" { 1 } else { 0 }, size: f.size, offset: if l.over { level_point(f.offset) } else { f.offset }
+            round: f.ratio, chamfer: f.chamfer, corners, delta: f.delta, drawings: said, drawn: count
+        })
+    }
+    let spoke = b.d.kid(i, "thermal_bridge_angle")
+    let spoke_angle = if spoke != NOWHERE_THERE { b.d.real(spoke, 0) } else {
+        let f = b.face_of(i, NOWHERE_THERE)
+        if f.form == "circle" { 45.0 } else if f.form == "custom" && f.anchor != "rect" { if b.version <= 20211014 { 90.0 } else { 45.0 } } else { 90.0 }
+    }
+    let joined = b.d.kid(i, "zone_connect")
+    let width = if b.d.kid(i, "thermal_bridge_width") != NOWHERE_THERE { "thermal_bridge_width" } else { "thermal_width" }
+    let on = b.pad_layers(i)
+    let lone = b.d.flag(i, "remove_unused_layers")
+    PadKey {
+        attribute: match kind { "thru_hole" => 0, "smd" => 1, "connect" => 2, "np_thru_hole" => 3, _ => 4 }
+        mode: if b.d.kid(i, "padstack") == NOWHERE_THERE { 0 } else if b.d.string(b.d.kid(i, "padstack"), "mode") == "front_inner_back" { 1 } else { 2 }
+        on: if l.over { b.turned_over(on) } else { on }, turned: std.f64.round(turn(l.pad_turn(b.d.real(b.d.kid(i, "at"), 2), file_part) + l.part.angle) * 10.0).to_i64()
+        margins: [b.pad_given(i, "solder_mask_margin"), b.pad_given(i, "solder_paste_margin")], paste_given: ratio != NOWHERE_THERE && !(old && r == 0.0), paste_ratio: r, tents
+        rings: if !lone { 0 } else if b.d.flag(i, "keep_end_layers") { 2 } else { 1 }, hull: if b.d.string(b.d.kid(i, "options"), "clearance") == "convexhull" { 1 } else { 0 }
+        drill: if drilled { hole } else { P { x: 0, y: 0 } }, drill_form: if !drilled { 0 } else if slot { 2 } else { 1 }, drill_from: if drilled && l.over { 2 } else { 0 }, drill_to: if drilled && !l.over { 2 } else { 0 }, faces
+        ties: [
+            if joined == NOWHERE_THERE { (false, 0) } else { (true, std.f64.round(b.d.real(joined, 0)).to_i64()) }
+            if b.d.given(i, width) is .Some(n) { (true, n) } else { (false, 0) }, if b.d.given(i, "thermal_gap") is .Some(n) { (true, n) } else { (false, 0) }, b.pad_given(i, "clearance")
+        ], spoke_angle
+    }
+}
+
+fn gencad_layer(layer: u64) -> str {
+    match layer {
+        0 => "TOP"
+        2 => "BOTTOM"
+        5 => "SILKSCREEN_TOP"
+        7 => "SILKSCREEN_BOTTOM"
+        1 => "SOLDERMASK_TOP"
+        3 => "SOLDERMASK_BOTTOM"
+        13 => "SOLDERPASTE_TOP"
+        15 => "SOLDERPASTE_BOTTOM"
+        _ => {
+            let title = layer_file_name(layer)
+            if is_copper(layer) { "INNER${layer / 2 - 1}" } else if title.contains(".CrtYd") || title.contains(".Fab") { title.replace(".", "_") } else { title }
+        }
+    }
+}
+
+fn copper_bits(m: Mask) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..64 {
+        let on = m.has(63 - i) && is_copper(63 - i)
+        if on || out.len() > 0 { out.push_byte(if on { '1' } else { '0' }) }
+    }
+    out.into_str_lossy()
+}
+
+struct Gencad { out: std.bytes.Bytes, origin: P }
+
+fn Gencad.say(mut g: Gencad, s: str) { g.out.push_str(s); g.out.push_byte('\n') }
+
+fn Gencad.line(mut g: Gencad, a: P, z: P) { g.say("LINE ${inches(a.x)} ${inches(a.y)} ${inches(z.x)} ${inches(z.y)}") }
+
+fn Gencad.arc(mut g: Gencad, a: P, z: P, o: P) { g.say("ARC ${inches(a.x)} ${inches(a.y)} ${inches(z.x)} ${inches(z.y)} ${inches(o.x)} ${inches(o.y)}") }
+
+fn Gencad.map(g: Gencad, p: P) -> P { P { x: p.x - g.origin.x, y: g.origin.y - p.y } }
+
+fn P.by(p: P, x: i64, y: i64) -> P { P { x: p.x + x, y: p.y + y } }
+
+// GENCAD_EXPORTER::writePadShape.
+fn BoardPlot.gencad_pad(b: BoardPlot, mut g: Gencad, name: str, i: u64, entry: u64, over: bool, angle: f64) fails { Unsupported } {
+    let f = b.face_of(i, entry)
+    let drill = inches(b.hole(i).0.x)
+    let off = if over { f.offset } else { level_point(f.offset) }
+    let (dx, dy) = (f.size.x / 2, f.size.y / 2)
+    match form_number(f) {
+        0 => {
+            g.say("PAD $name ROUND $drill")
+            g.say("CIRCLE ${inches(off.x)} ${inches(off.y)} ${shortest(f.size.x.to_f64() / (INCH * 2.0))}")
+        },
+        1 => {
+            g.say("PAD $name RECTANGULAR $drill")
+            g.say("RECTANGLE ${inches(off.x - dx)} ${inches(off.y - dy)} ${shortest(dx.to_f64() / (INCH / 2.0))} ${shortest(dy.to_f64() / (INCH / 2.0))}")
+        },
+        2 | 4 => {
+            let least = low(f.size.x, f.size.y)
+            let r = if f.form == "oval" { least / 2 } else { near(least.to_f64() * f.ratio) }
+            let (x, y) = (f.size.x / 2 - r, f.size.y / 2 - r)
+            g.say("PAD $name POLYGON $drill")
+            g.arc(off.by(-x - r, -y), off.by(-x, -y - r), off.by(-x, -y))
+            if x > 0 { g.line(off.by(-x, -y - r), off.by(x, -y - r)) }
+            g.arc(off.by(x, -y - r), off.by(x + r, -y), off.by(x, -y))
+            if y > 0 { g.line(off.by(x + r, y), off.by(x + r, -y)) }
+            g.arc(off.by(x + r, y), off.by(x, y + r), off.by(x, y))
+            if x > 0 { g.line(off.by(-x, y + r), off.by(x, y + r)) }
+            g.arc(off.by(-x, y + r), off.by(-x - r, y), off.by(-x, y))
+            if y > 0 { g.line(off.by(-x - r, -y), off.by(-x - r, y)) }
+        },
+        3 => {
+            g.say("PAD $name POLYGON $drill")
+            let (p, q) = (f.delta.x / 2, (if over { -f.delta.y } else { f.delta.y }) / 2)
+            let ends: [P; 4] = [P { x: -dx + q, y: dy + p }, P { x: dx - q, y: dy - p }, P { x: dx + q, y: -dy + p }, P { x: -dx - q, y: -dy - p }]
+            for k in 0..4 { g.line(off.by(ends[k].x, -ends[k].y), off.by(ends[(k + 1) % 4].x, -ends[(k + 1) % 4].y)) }
+        },
+        5 => {
+            g.say("PAD $name POLYGON $drill")
+            let least = low(f.size.x, f.size.y).to_f64()
+            let cut: [bool; 4] = if over { [f.cut[3], f.cut[2], f.cut[1], f.cut[0]] } else { f.cut }
+            let ring = soft_box(P { x: 0, y: 0 }, f.size.x, f.size.y, angle, near(least * f.ratio), cut, high(0, near(f.chamfer * least)), b.error)
+            for k in 0..ring.len() { g.line(level_point(ring[k]), level_point(ring[(k + 1) % ring.len()])) }
+        },
+        _ => {
+            g.say("PAD $name POLYGON $drill")
+            for poly in b.custom_polys(f, f.size, true, over)?.polys {
+                let ring = poly[0]
+                for k in 0..ring.len() {
+                    let (a, z) = (ring[k], ring[(k + 1) % ring.len()])
+                    g.line(off.by(a.x, -a.y), off.by(z.x, -z.y))
+                }
+            }
+        },
+    }
+}
+
+// What hash_fp_item goes by, for a pad.
+fn BoardPlot.pad_print(b: BoardPlot, k: u64, x: u64, i: u64, l: Laid, key: PadKey) -> str fails { Unsupported } {
+    let s = "P${key.attribute}"
+    for f in key.faces {
+        s = "$s/${f.form},${f.size.x},${f.size.y},${f.offset.x},${f.offset.y}"
+        if f.form == 5 { s = "$s,${f.corners},${f.chamfer}" }
+        if f.form == 3 { s = "$s,${f.delta.x},${f.delta.y}" }
+        if f.form == 4 { s = "$s,${near(low(f.size.x, f.size.y).to_f64() * f.round)}" }
+        if f.form == 6 { s = "$s,${f.anchor},${f.drawings}" }
+    }
+    if key.attribute == 0 || key.attribute == 3 { s = "$s|${key.drill.x},${key.drill.y},${key.drill_form}" }
+    if key.rings != 0 { for layer in 0..64 { if b.copper.has(layer) { s = "$s${if b.has_copper(k, x, layer)? { "+" } else { "-" }}" } } }
+    let at = l.own(b.d.spot(i, "at"))
+    "$s|${key.on.lo},${key.on.hi}|${at.x},${at.y}|${turn(l.pad_turn(b.d.real(b.d.kid(i, "at"), 2), b.parts[k].angle) + l.part.angle)}"
+}
+
+// The same for a drawing or a text of a part.
+fn BoardPlot.drawing_print(b: BoardPlot, k: u64, t: Thing, l: Laid) -> str {
+    let i = t.node
+    let kind = b.d.name(i)
+    let on = if l.over { b.turned_over(t.on) } else { t.on }
+    let s = std.bytes.Bytes.new()
+    s.push_str("$kind|${on.lo},${on.hi}")
+    if kind == "fp_text" {
+        let (at, angle) = b.gencad_text(k, i, l)
+        let (w, h) = b.text_size(i)
+        let j = b.d.kid(b.d.kid(i, "effects"), "justify")
+        let f = b.d.kid(b.d.kid(i, "effects"), "font")
+        let mirrored = b.d.flag(j, "mirror") != (l.over && (is_front_side(layer_number(b.d.string(i, "layer"))) || is_back_side(layer_number(b.d.string(i, "layer")))))
+        s.push_str("|${b.d.said(i, 1)}|$w,$h,$mirrored,${b.d.flag(f, "bold")},${b.d.flag(f, "italic")},${b.d.flag(j, "left")},${b.d.flag(j, "right")},${b.d.flag(j, "top")},${b.d.flag(j, "bottom")}|${at.x},${at.y},${turn(angle)}")
+        return s.into_str_lossy()
+    }
+    let pts: Vec<P> = []
+    if kind == "fp_poly" || kind == "fp_curve" { pts = b.d.outline(i) } else {
+        for name in ["start", "center", "mid", "end"] { if b.d.kid(i, name) != NOWHERE_THERE { pts.push(b.d.spot(i, name)) } }
+    }
+    let seen: Vec<P> = []
+    for p in pts { seen.push(l.own(p)) }
+    // A flipped arc has traded its ends.
+    if l.over && kind == "fp_arc" { seen.reverse() }
+    let last = if kind == "fp_poly" { 0 } else if seen.is_empty() { 0 } else { seen.len() - 1 }
+    if last > 0 && (seen[0].x > seen[last].x || seen[0].y > seen[last].y) {
+        let p = seen[0]
+        seen[0] = seen[last]
+        seen[last] = p
+    }
+    if kind == "fp_rect" {
+        if l.rect(seen[0], seen[last]) is .Some(r) { seen = [r.0, r.1] } else { seen.push(P { x: 1, y: 1 }) }
+    }
+    // KiCad looks at the start of a polygon too, which is always the board's origin.
+    if kind == "fp_poly" { seen.push(l.part.local(P { x: 0, y: 0 })) }
+    for p in seen { s.push_str("|${p.x},${p.y}") }
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        let name = b.d.name(now)
+        if name == "uuid" || name == "tstamp" || name == "start" || name == "center" || name == "mid" || name == "end" || name == "pts" || name == "layer" || name == "layers" { continue }
+        s.push_byte('|')
+        s.push_str(b.d.raw(now))
+    }
+    s.into_str_lossy()
+}
+
+/// Where a text of a part is within it, and its angle on the board, once the part is laid.
+fn BoardPlot.gencad_text(b: BoardPlot, k: u64, i: u64, l: Laid) -> (P, f64) {
+    let file = b.d.spot(i, "at")
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    let own = if b.version < 20260616 { b.parts[k].local(b.parts[k].old_text(file)) } else { file }
+    (l.own(own), if l.over { turn(180.0 - turn(angle)) } else { turn(angle) })
+}
+
+/// The board's area as KiCad joins its outline, or the box about it where that is open.
+fn BoardPlot.board_area(mut b: BoardPlot) -> PolySet fails { Unsupported } {
+    let whole = b.edge_polys()?
+    if whole.polys.is_empty() {
+        let r = b.edge_area()?
+        whole.add([P { x: r.x, y: r.y }, P { x: r.x, y: r.bottom() }, P { x: r.right(), y: r.bottom() }, P { x: r.right(), y: r.y }])
+    }
+    whole.with(.Subtract, PolySet.new()).simplified()
+}
+
+// GENCAD_EXPORTER::footprintWriteShape.
+fn BoardPlot.gencad_silk(b: BoardPlot, mut g: Gencad, k: u64, l: Laid) {
+    for t in b.parts[k].shapes {
+        let i = t.node
+        let layer = layer_number(b.d.string(i, "layer"))
+        if layer != F_SILK && layer != B_SILK { continue }
+        let kind = b.d.name(i)
+        let a = level_point(l.own(b.d.spot(i, "start")))
+        let z = level_point(l.own(b.d.spot(i, "end")))
+        if kind == "fp_line" { g.line(a, z) } else if kind == "fp_rect" {
+            let .Some(r) = l.rect(level_point(a), level_point(z)) else { continue }
+            a = level_point(r.0)
+            z = level_point(r.1)
+            g.line(a, z)
+            g.line(P { x: z.x, y: a.y }, z)
+            g.line(z, P { x: a.x, y: z.y })
+            g.line(P { x: a.x, y: z.y }, a)
+        } else if kind == "fp_circle" {
+            let o = level_point(l.own(b.d.spot(i, "center")))
+            g.say("CIRCLE ${inches(o.x)} ${inches(o.y)} ${inches(near(distance(z, o)))}")
+        } else if kind == "fp_arc" {
+            let (p, m, e, _) = b.arc_of(i, k)
+            let ends: Vec<P> = []
+            for q in [p, m, e] {
+                let own = b.parts[k].local(q)
+                ends.push(l.part.world(if l.over { level_point(own) } else { own }))
+            }
+            // An arc runs clockwise as seen, and GenCAD has it the other way.
+            let turn_way = (ends[1].x - ends[0].x).to_f64() * (ends[2].y - ends[0].y).to_f64() - (ends[1].y - ends[0].y).to_f64() * (ends[2].x - ends[0].x).to_f64()
+            let c = whole_center(ends[0], ends[1], ends[2])
+            let o = level_point(l.part.local(P { x: near(c.x), y: near(c.y) }))
+            let (from, to) = (level_point(l.part.local(ends[0])), level_point(l.part.local(ends[2])))
+            if turn_way > 0.0 { g.arc(to, from, o) } else { g.arc(from, to, o) }
+        }
+    }
+}
+
+struct GencadVia { node: u64, on: Mask, drill: i64, wide: Vec<(u64, i64)> }
+
+fn GencadVia.stem(v: GencadVia, width: i64) -> str { "V$width.${v.drill}.${copper_bits(v.on)}" }
+
+fn GencadVia.name(v: GencadVia) -> str {
+    let s = "VIA"
+    for w in v.wide { s = "$s${w.1}." }
+    "$s${v.drill}.${copper_bits(v.on)}"
+}
+
+fn GencadVia.widest(v: GencadVia) -> i64 {
+    let most: i64 = 0
+    for w in v.wide { most = high(most, w.1) }
+    most
+}
+
+fn BoardPlot.gencad_via(b: BoardPlot, t: Thing) -> GencadVia {
+    let wide: Vec<(u64, i64)> = []
+    for e in b.pad_entries(t.node) { wide.push((e.0, b.via_width(t.node, e.0))) }
+    GencadVia { node: t.node, on: t.on, drill: b.d.length(t.node, "drill"), wide }
+}
+
+fn via_order(a: GencadVia, b: GencadVia) -> std.Ordering {
+    if a.drill != b.drill { return a.drill.cmp(b.drill) }
+    if a.on.hi != b.on.hi { return a.on.hi.cmp(b.on.hi) }
+    if a.on.lo != b.on.lo { return a.on.lo.cmp(b.on.lo) }
+    for k in 0..std.num.min(a.wide.len(), b.wide.len()) { if a.wide[k].0 != b.wide[k].0 { return a.wide[k].0.cmp(b.wide[k].0) } }
+    if a.wide.len() != b.wide.len() { return a.wide.len().cmp(b.wide.len()) }
+    for k in 0..a.wide.len() { if a.wide[k].1 != b.wide[k].1 { return a.wide[k].1.cmp(b.wide[k].1) } }
+    a.drill.cmp(b.drill)
+}
+
+fn BoardPlot.shape_stem(b: BoardPlot, number: u64, i: u64, layer: u64, over: bool) -> str {
+    if b.d.kid(i, "padstack") == NOWHERE_THERE { return "P$number" }
+    "P${number}_${layer_file_name(if over { other_side(layer, b.stack) } else { layer })}"
+}
+
+/// The board as a GenCAD 1.4 file.
+pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOptions) -> str fails { Unsupported } {
+    let setup = b.d.kid(0, "setup")
+    let g = Gencad { out: std.bytes.Bytes.new(), origin: if o.use_drill_origin { b.d.spot(setup, "aux_axis_origin") } else { P { x: 0, y: 0 } } }
+    let zero = g.map(P { x: 0, y: 0 })
+    let rev = b.fill(b.title.lookup("REVISION") ?? "", NOWHERE_THERE, 0, 0)?
+    let date = b.fill(b.title.lookup("ISSUE_DATE") ?? "", NOWHERE_THERE, 0, 0)?
+    g.say("$$HEADER\nGENCAD 1.4\nUSER \"KiCad $build\"\nDRAWING \"$path\"\nREVISION \"$rev $date\"\nUNITS INCH")
+    g.say(if o.store_origin_coord { "ORIGIN ${inches(zero.x)} ${inches(zero.y)}" } else { "ORIGIN 0 0" })
+    g.say("INTERTRACK 0\n$$ENDHEADER\n\n$$BOARD")
+    for poly in b.board_area()?.polys { for ring in poly { for k in 0..ring.len() {
+        let (a, z) = (g.map(ring[k]), g.map(ring[(k + 1) % ring.len()]))
+        g.line(a, z)
+    } } }
+    g.say("$$ENDBOARD\n\n$$PADS")
+
+    let laid: Vec<Laid> = []
+    for k in 0..b.parts.len() { laid.push(b.laid_part(k)) }
+    let pads: Vec<(u64, u64)> = []
+    let keys: Vec<PadKey> = []
+    // Where the pads of each part begin.
+    let firsts: Vec<u64> = []
+    for k in 0..b.parts.len() {
+        firsts.push(pads.len())
+        for t in b.parts[k].pads {
+            pads.push((k, t.node))
+            keys.push(b.pad_key(k, t.node, laid[k]))
+        }
+    }
+    let order = std_sorted(pads.len(), .Pads { keys: keys.clone() })
+    let vias: Vec<GencadVia> = []
+    for t in b.vias { vias.push(b.gencad_via(t)) }
+    vias.sort_by { x, y => via_order(x, y) }
+    let stacks: Vec<GencadVia> = []
+    for v in vias { if stacks.is_empty() || via_order(stacks[stacks.len() - 1], v) != .Equal { stacks.push(v.clone()) } }
+    for v in stacks {
+        let told: Set<str> = Set.new()
+        for w in v.wide { if told.insert(v.stem(w.1)) { g.say("PAD ${v.stem(w.1)} ROUND ${inches(v.drill)}\nCIRCLE 0 0 ${shortest(w.1.to_f64() / (INCH * 2.0))}") } }
+    }
+    let number: Vec<u64> = []
+    for _ in pads { number.push(0) }
+    let distinct: Vec<u64> = []
+    for x in order {
+        if !distinct.is_empty() && pad_order(keys[distinct[distinct.len() - 1]], keys[x]) == 0 {
+            number[x] = distinct.len()
+            continue
+        }
+        distinct.push(x)
+        number[x] = distinct.len()
+        let (k, i) = pads[x]
+        let l = laid[k]
+        let entries = b.pad_entries(i)
+        for e in entries {
+            let on = if l.over { other_side(e.0, b.stack) } else { e.0 }
+            b.gencad_pad(mut g, b.shape_stem(distinct.len(), i, e.0, l.over), i, e.1, l.over, turn(l.pad_turn(b.d.real(b.d.kid(i, "at"), 2), b.parts[k].angle) + l.part.angle))?
+        }
+    }
+    g.say("\n$$ENDPADS\n\n$$PADSTACKS")
+    let upward: Vec<u64> = []
+    if b.copper.has(B_CU) { upward.push(B_CU) }
+    for k in 1..32 { if b.copper.has(64 - 2 * k + 2) && 64 - 2 * k + 2 > 2 && 64 - 2 * k + 2 < 64 { upward.push(64 - 2 * k + 2) } }
+    if b.copper.has(F_CU) { upward.push(F_CU) }
+    for v in stacks {
+        g.say("PADSTACK ${v.name()} ${inches(v.drill)}")
+        for layer in upward { if v.on.has(layer) { g.say("PAD ${v.stem(b.via_width(v.node, entry_layer(b, v.node, layer)))} ${gencad_layer(layer)} 0 0") } }
+    }
+    for n in 0..distinct.len() {
+        let (k, i) = pads[distinct[n]]
+        let on = keys[distinct[n]].on
+        let over = laid[k].over
+        let drill = inches(b.hole(i).0.x)
+        g.say("PADSTACK PAD${n + 1} $drill")
+        for layer in upward {
+            if !on.has(layer) { continue }
+            let own = entry_layer(b, i, if over { other_side(layer, b.stack) } else { layer })
+            g.say("PAD ${b.shape_stem(n + 1, i, own, over)} ${gencad_layer(layer)} 0 0")
+        }
+        if !o.flip_bottom_pads { continue }
+        g.say("PADSTACK PAD${n + 1}F $drill")
+        for layer in 0..64 {
+            if !on.has(layer) || !b.enabled.has(layer) { continue }
+            let own = entry_layer(b, i, if over { other_side(layer, b.stack) } else { layer })
+            let to = if layer == F_CU || layer == B_CU || !is_copper(layer) { gencad_layer(layer) } else { "INNER${b.stack - 1 - (layer / 2 - 1)}" }
+            g.say("PAD ${b.shape_stem(n + 1, i, own, over)} $to 0 0")
+        }
+    }
+    g.say("$$ENDPADSTACKS\n\n$$ARTWORKS\n$$ENDARTWORKS\n\n$$SHAPES")
+
+    let names: Vec<str> = []
+    let prints: Map<str, str> = Map.new()
+    let devices: Vec<str> = []
+    for k in 0..b.parts.len() {
+        let l = laid[k]
+        let p = b.parts[k]
+        let name = p.reference.clone()
+        let id = b.d.word(p.node, 0)
+        if !o.unique_footprints {
+            let all: Vec<str> = []
+            for t in p.shapes { all.push(b.drawing_print(k, t, l)) }
+            for t in p.texts { if b.d.name(t.node) == "fp_text" && b.d.word(t.node, 0) == "user" || b.d.name(t.node) == "dimension" { all.push(b.drawing_print(k, t, l)) } }
+            for x in 0..p.pads.len() { all.push(b.pad_print(k, x, p.pads[x].node, l, keys[firsts[k] + x])?) }
+            all.sort()
+            let print = std.text.join(all, "\n")
+            name = id.clone()
+            let known = prints.lookup(name.clone())
+            let suffix: u64 = 0
+            while known is .Some(one) && one != print {
+                name = "${id}_$suffix"
+                suffix += 1
+                known = prints.lookup(name.clone())
+            }
+            names.push(name.clone())
+            if known is .Some(_) { continue }
+            prints.insert(name.clone(), print)
+            devices.push("\nDEVICE \"DEV_${in_quotes(name)}\"\nPART \"${in_quotes(p.value)}\"\nPACKAGE \"${in_quotes(id)}\"\n")
+        } else { names.push(name.clone()) }
+        let attr = b.d.kid(p.node, "attr")
+        let through = b.d.flag(attr, "through_hole") || b.version < 20200826 && !b.d.flag(attr, "smd") && !b.d.flag(attr, "virtual")
+        g.say("\nSHAPE \"${in_quotes(name)}\"\nINSERT ${if through { "TH" } else { "SMD" }}")
+        b.gencad_silk(mut g, k, l)
+        let pins: Set<str> = Set.new()
+        for x in 0..p.pads.len() {
+            let i = p.pads[x].node
+            let pin = b.d.word(i, 0)
+            if b.d.word(i, 1) == "np_thru_hole" || !keys[firsts[k] + x].on.copper() || pin.is_empty() { pin = "none" }
+            if o.unique_pins {
+                let first = pin.clone()
+                let suffix: u64 = 0
+                while pins.contains(pin) {
+                    pin = "${first}_$suffix"
+                    suffix += 1
+                }
+                let _ = pins.insert(pin.clone())
+            }
+            let at = level_point(l.own(b.d.spot(i, "at")))
+            let angle = l.pad_turn(b.d.real(b.d.kid(i, "at"), 2), p.angle)
+            // KiCad comes to it by way of the angle on the board.
+            angle = turn(turn(angle + l.part.angle) - l.part.angle)
+            g.say("PIN \"${in_quotes(pin)}\" PAD${number[firsts[k] + x]}${if o.flip_bottom_pads && l.over { "F" } else { "" }} ${inches(at.x)} ${inches(at.y)} TOP ${plain_angle(angle)} 0")
+        }
+    }
+    g.say("$$ENDSHAPES\n\n$$COMPONENTS")
+    for k in 0..b.parts.len() {
+        let l = laid[k]
+        let p = b.parts[k]
+        let mirror = if l.over { "MIRRORX" } else { "0" }
+        let at = g.map(p.at)
+        g.say("\nCOMPONENT \"${in_quotes(p.reference)}\"\nDEVICE \"DEV_${in_quotes(names[k])}\"\nPLACE ${inches(at.x)} ${inches(at.y)}\nLAYER ${if l.over { "BOTTOM" } else { "TOP" }}")
+        g.say("ROTATION ${if l.over { plain_angle(p.angle) } else { shortest(l.part.angle + 0.0) }}\nSHAPE \"${in_quotes(names[k])}\" $mirror ${if l.over { "FLIP" } else { "0" }}")
+        for role in ["Reference", "Value"] {
+            let found = false
+            for t in p.texts {
+                let i = t.node
+                let label = b.d.word(i, 0)
+                if found || !(b.d.name(i) == "property" && label == role || b.d.name(i) == "fp_text" && label == role.lower()) { continue }
+                found = true
+                let (spot, angle) = b.gencad_text(k, i, l)
+                let layer = layer_number(b.d.string(i, "layer"))
+                let shown = b.fill(b.d.said(i, 1), k, if layer < 128 { layer } else { 0 }, 0)?
+                let (label_of, pen) = b.label(i, shown, P { x: 0, y: 0 }, 0.0)?
+                let area = if b.is_outlined(i) {
+                    let .Some(r) = b.font_box(i, shown, P { x: 0, y: 0 }) else { fail Unsupported { what: "the area of an outline font" } }
+                    r
+                } else { b.font.text_box(label_of, pen, true) }
+                g.say("TEXT ${inches(spot.x)} ${inches(-spot.y)} ${inches(label_of.w)} ${plain_angle(angle)} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"${in_quotes(b.d.said(i, 1))}\" 0 0 ${inches(area.w)} ${inches(area.h)}")
+            }
+        }
+        g.say("SHEET \"RefDes: ${p.reference}, Value: ${p.value}\"")
+    }
+    g.say("$$ENDCOMPONENTS\n\n$$DEVICES")
+    devices.sort()
+    for d in devices { g.out.push_str(d) }
+    g.say("$$ENDDEVICES\n\n$$SIGNALS")
+
+    let codes = b.net_numbers()
+    let nets: Vec<(i64, str)> = []
+    for name in codes.keys() { if codes.lookup(name.clone()) is .Some(c) && c > 0 { nets.push((c, name.clone())) } }
+    nets.sort_by { x, y => x.0.cmp(y.0) }
+    let nodes: Map<str, Vec<u64>> = Map.new()
+    let nodes_of: Vec<str> = []
+    for x in 0..pads.len() {
+        let net = b.net_of(pads[x].1)
+        nodes_of.push(net.clone())
+    }
+    let by_net: Map<str, u64> = Map.new()
+    let lists: Vec<Vec<u64>> = []
+    for x in 0..pads.len() {
+        if by_net.lookup(nodes_of[x]) is .Some(at) { lists[at].push(x) } else {
+            by_net.insert(nodes_of[x].clone(), lists.len())
+            lists.push([x])
+        }
+    }
+    for n in nets {
+        // FindNet stops at as many numbers as there are nets.
+        if n.0 >= codes.len().to_i64() { continue }
+        g.say("SIGNAL \"${in_quotes(n.1)}\"")
+        let .Some(at) = by_net.lookup(n.1) else { continue }
+        for x in lists[at] {
+            let pin = if b.d.word(pads[x].1, 1) == "np_thru_hole" { "" } else { b.d.word(pads[x].1, 0) }
+            g.say("NODE \"${in_quotes(b.parts[pads[x].0].reference)}\" \"${in_quotes(pin)}\"")
+        }
+    }
+    g.say("$$ENDSIGNALS\n\n$$TRACKS")
+    let runs: Vec<(Thing, bool)> = []
+    for t in b.tracks { runs.push((t, false)) }
+    for t in b.vias { runs.push((t, true)) }
+    runs.sort_by { x, y => x.0.node.cmp(y.0.node) }
+    let rows: Vec<[i64; 3]> = []
+    let widths: Set<i64> = Set.new()
+    let sizes: Vec<i64> = []
+    for r in runs {
+        let i = r.0.node
+        let net = codes.lookup(b.net_of(i)) ?? 0
+        if r.1 { rows.push([net, b.gencad_via(r.0).widest(), 0]) } else {
+            let w = b.d.length(i, "width")
+            if widths.insert(w) { sizes.push(w) }
+            rows.push([net, w, layer_number(b.d.string(i, "layer")).to_i64()])
+        }
+    }
+    sizes.sort()
+    for w in sizes { g.say("TRACK TRACK$w ${inches(w)}") }
+    g.say("$$ENDTRACKS\n\n$$ROUTES")
+    let way = std_sorted(runs.len(), .Rows { rows: rows.clone() })
+    let (net, width, layer) = (-1i64, -1i64, -1i64)
+    let count: u64 = 1
+    for x in way {
+        let (t, is_via) = runs[x]
+        let i = t.node
+        if net != rows[x][0] {
+            net = rows[x][0]
+            let name = b.net_of(i)
+            g.say("ROUTE \"${if name.is_empty() { "_noname_" } else { in_quotes(name) }}\"")
+        }
+        if width != rows[x][1] {
+            width = rows[x][1]
+            g.say("TRACK TRACK$width")
+        }
+        if is_via {
+            let v = b.gencad_via(t)
+            let at = g.map(b.d.spot(i, "at"))
+            g.say("VIA ${v.name()} ${inches(at.x)} ${inches(at.y)} ALL ${inches(v.drill)} via$count")
+            count += 1
+            continue
+        }
+        if layer != rows[x][2] {
+            layer = rows[x][2]
+            g.say("LAYER ${gencad_layer(layer.to_u64())}")
+        }
+        let (a, z) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
+        if b.d.name(i) == "arc" {
+            let m = b.d.spot(i, "mid")
+            let c = whole_center(a, m, z)
+            let o = g.map(P { x: near(c.x), y: near(c.y) })
+            let clockwise = (m.x - a.x).to_f64() * (z.y - a.y).to_f64() - (m.y - a.y).to_f64() * (z.x - a.x).to_f64() > 0.0
+            let (from, to) = (g.map(if clockwise { z } else { a }), g.map(if clockwise { a } else { z }))
+            g.arc(from, to, o)
+        } else {
+            let (from, to) = (g.map(a), g.map(z))
+            g.line(from, to)
+        }
+    }
+    g.say("$$ENDROUTES\n")
+    g.out.into_str_lossy()
+}
+
+test "GenCAD as KiCad writes it" {
+    // The file KiCad 10.99.0-bp.17.4 makes with `-f --use-drill-origin --store-origin-coord`.
+    let board = r#"(kicad_pcb (version 20260616) (generator "pcbnew") (generator_version "10.99")
+	(general (thickness 1.6)) (paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (13 "F.Paste" user) (15 "B.Paste" user) (25 "Edge.Cuts" user))
+	(setup (aux_axis_origin 10 20))
+	(gr_rect (start 0 0) (end 25.4 25.4) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+	(footprint "R:A" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (at 12.7 12.7 90) (attr smd)
+		(property "Reference" "R1" (at 0 -1 90) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000002") (effects (font (size 1 1) (thickness 0.15))))
+		(property "Value" "10k" (at 0 1 90) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000003") (effects (font (size 1 1) (thickness 0.15))))
+		(fp_rect (start -1 -0.5) (end 1 0.5) (stroke (width 0.1) (type solid)) (fill no) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000004"))
+		(pad "1" smd rect (at -0.8 0 90) (size 0.8 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (net "VCC") (uuid "00000000-0000-4000-8000-000000000005"))
+		(pad "2" smd roundrect (at 0.8 0 90) (size 0.8 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "GND") (uuid "00000000-0000-4000-8000-000000000006")))
+	(footprint "R:A" (layer "B.Cu") (uuid "00000000-0000-4000-8000-000000000011") (at 5 6 30) (attr through_hole)
+		(property "Reference" "R2" (at 0 1 30) (layer "B.SilkS") (uuid "00000000-0000-4000-8000-000000000012") (effects (font (size 1 1) (thickness 0.15)) (justify mirror)))
+		(property "Value" "22k" (at 0 -1 30) (layer "B.SilkS") (uuid "00000000-0000-4000-8000-000000000013") (effects (font (size 1 1) (thickness 0.15)) (justify mirror)))
+		(fp_line (start -1 -0.5) (end 1 0.5) (stroke (width 0.1) (type solid)) (layer "B.SilkS") (uuid "00000000-0000-4000-8000-000000000014"))
+		(fp_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (stroke (width 0.1) (type solid)) (fill yes) (layer "B.SilkS") (uuid "00000000-0000-4000-8000-000000000015"))
+		(pad "1" thru_hole oval (at -0.8 0.1 30) (size 1.6 1) (drill 0.5) (layers "*.Cu" "*.Mask") (net "VCC") (uuid "00000000-0000-4000-8000-000000000016"))
+		(pad "2" smd roundrect (at 1.8 0 30) (size 0.8 0.6) (layers "B.Cu" "B.Mask" "B.Paste") (roundrect_rratio 0) (chamfer_ratio 0.3) (chamfer top_left) (net "GND") (uuid "00000000-0000-4000-8000-000000000017")))
+	(segment (start 11.9 12.7) (end 20 12.7) (width 0.254) (layer "F.Cu") (net "VCC") (uuid "00000000-0000-4000-8000-000000000021"))
+	(arc (start 1 1) (mid 2 2) (end 3 1) (width 0.2) (layer "B.Cu") (net "VCC") (uuid "00000000-0000-4000-8000-000000000022"))
+	(via (at 20 12.7) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "VCC") (uuid "00000000-0000-4000-8000-000000000023"))
+)"#
+    let wanted = r#"$HEADER
+GENCAD 1.4
+USER "KiCad 10.99.0-bp.17.4"
+DRAWING "t.kicad_pcb"
+REVISION " "
+UNITS INCH
+ORIGIN -0.3937007874015748 0.7874015748031497
+INTERTRACK 0
+$ENDHEADER
+
+$BOARD
+LINE 0.6062992125984252 -0.2125984251968504 -0.3937007874015748 -0.2125984251968504
+LINE -0.3937007874015748 -0.2125984251968504 -0.3937007874015748 0.7874015748031497
+LINE -0.3937007874015748 0.7874015748031497 0.6062992125984252 0.7874015748031497
+LINE 0.6062992125984252 0.7874015748031497 0.6062992125984252 -0.2125984251968504
+$ENDBOARD
+
+$PADS
+PAD V800000.400000.101 ROUND 0.015748031496062992
+CIRCLE 0 0 0.015748031496062992
+PAD P1 POLYGON 0.01968503937007874
+ARC -0.031496062992125984 0 -0.011811023622047244 -0.01968503937007874 -0.011811023622047244 0
+LINE -0.011811023622047244 -0.01968503937007874 0.011811023622047244 -0.01968503937007874
+ARC 0.011811023622047244 -0.01968503937007874 0.031496062992125984 0 0.011811023622047244 0
+ARC 0.031496062992125984 0 0.011811023622047244 0.01968503937007874 0.011811023622047244 0
+LINE -0.011811023622047244 0.01968503937007874 0.011811023622047244 0.01968503937007874
+ARC -0.011811023622047244 0.01968503937007874 -0.031496062992125984 0 -0.011811023622047244 0
+PAD P2 RECTANGULAR 0
+RECTANGLE -0.015748031496062992 -0.011811023622047244 0.031496062992125984 0.023622047244094488
+PAD P3 POLYGON 0
+ARC -0.015748031496062992 -0.005905511811023622 -0.00984251968503937 -0.011811023622047244 -0.00984251968503937 -0.005905511811023622
+LINE -0.00984251968503937 -0.011811023622047244 0.00984251968503937 -0.011811023622047244
+ARC 0.00984251968503937 -0.011811023622047244 0.015748031496062992 -0.005905511811023622 0.00984251968503937 -0.005905511811023622
+LINE 0.015748031496062992 0.005905511811023622 0.015748031496062992 -0.005905511811023622
+ARC 0.015748031496062992 0.005905511811023622 0.00984251968503937 0.011811023622047244 0.00984251968503937 0.005905511811023622
+LINE -0.00984251968503937 0.011811023622047244 0.00984251968503937 0.011811023622047244
+ARC -0.00984251968503937 0.011811023622047244 -0.015748031496062992 0.005905511811023622 -0.00984251968503937 0.005905511811023622
+LINE -0.015748031496062992 -0.005905511811023622 -0.015748031496062992 0.005905511811023622
+PAD P4 POLYGON 0
+LINE -0.00773267716535433 0.018102677165354332 0.019543700787401575 0.0023546456692913388
+LINE 0.019543700787401575 0.0023546456692913388 0.00773267716535433 -0.018102677165354332
+LINE 0.00773267716535433 -0.018102677165354332 -0.013406535433070866 -0.0058979527559055115
+LINE -0.013406535433070866 -0.0058979527559055115 -0.016000393700787402 0.00378255905511811
+LINE -0.016000393700787402 0.00378255905511811 -0.00773267716535433 0.018102677165354332
+
+$ENDPADS
+
+$PADSTACKS
+PADSTACK VIA800000.400000.101 0.015748031496062992
+PAD V800000.400000.101 BOTTOM 0 0
+PAD V800000.400000.101 TOP 0 0
+PADSTACK PAD1 0.01968503937007874
+PAD P1 BOTTOM 0 0
+PAD P1 TOP 0 0
+PADSTACK PAD1F 0.01968503937007874
+PAD P1 TOP 0 0
+PAD P1 SOLDERMASK_TOP 0 0
+PAD P1 BOTTOM 0 0
+PAD P1 SOLDERMASK_BOTTOM 0 0
+PADSTACK PAD2 0
+PAD P2 TOP 0 0
+PADSTACK PAD2F 0
+PAD P2 TOP 0 0
+PAD P2 SOLDERMASK_TOP 0 0
+PAD P2 SOLDERPASTE_TOP 0 0
+PADSTACK PAD3 0
+PAD P3 TOP 0 0
+PADSTACK PAD3F 0
+PAD P3 TOP 0 0
+PAD P3 SOLDERMASK_TOP 0 0
+PAD P3 SOLDERPASTE_TOP 0 0
+PADSTACK PAD4 0
+PAD P4 TOP 0 0
+PADSTACK PAD4F 0
+PAD P4 TOP 0 0
+PAD P4 SOLDERMASK_TOP 0 0
+PAD P4 SOLDERPASTE_TOP 0 0
+$ENDPADSTACKS
+
+$ARTWORKS
+$ENDARTWORKS
+
+$SHAPES
+
+SHAPE "R:A"
+INSERT SMD
+LINE 0.03937007874015748 0.01968503937007874 -0.03937007874015748 -0.01968503937007874
+LINE -0.03937007874015748 0.01968503937007874 -0.03937007874015748 -0.01968503937007874
+LINE -0.03937007874015748 -0.01968503937007874 0.03937007874015748 -0.01968503937007874
+LINE 0.03937007874015748 -0.01968503937007874 0.03937007874015748 0.01968503937007874
+PIN "1" PAD2 -0.031496062992125984 0 TOP 0 0
+PIN "2" PAD3 0.031496062992125984 0 TOP 0 0
+
+SHAPE "R:A_0"
+INSERT TH
+LINE -0.03937007874015748 -0.01968503937007874 0.03937007874015748 0.01968503937007874
+PIN "1" PAD1F -0.031496062992125984 0.0039370472440944885 TOP 0 0
+PIN "2" PAD4F 0.07086614173228346 0 TOP 0 0
+$ENDSHAPES
+
+$COMPONENTS
+
+COMPONENT "R1"
+DEVICE "DEV_R:A"
+PLACE 0.1062992125984252 0.2874015748031496
+LAYER TOP
+ROTATION 90
+SHAPE "R:A" 0 0
+TEXT 0 0.03937007874015748 0.03937007874015748 90 0 SILKSCREEN_TOP "R1" 0 0 0.08670791338582677 0.06679133858267716
+TEXT 0 -0.03937007874015748 0.03937007874015748 90 0 SILKSCREEN_TOP "10k" 0 0 0.11670417322834646 0.06679133858267716
+SHEET "RefDes: R1, Value: 10k"
+
+COMPONENT "R2"
+DEVICE "DEV_R:A_0"
+PLACE -0.1968503937007874 0.5511811023622047
+LAYER BOTTOM
+ROTATION 30
+SHAPE "R:A_0" MIRRORX FLIP
+TEXT 0 0.03937007874015748 0.03937007874015748 150 MIRRORX SILKSCREEN_BOTTOM "R2" 0 0 0.08670791338582677 0.06679133858267716
+TEXT 0 -0.03937007874015748 0.03937007874015748 150 MIRRORX SILKSCREEN_BOTTOM "22k" 0 0 0.11670417322834646 0.06679133858267716
+SHEET "RefDes: R2, Value: 22k"
+$ENDCOMPONENTS
+
+$DEVICES
+
+DEVICE "DEV_R:A"
+PART "10k"
+PACKAGE "R:A"
+
+DEVICE "DEV_R:A_0"
+PART "22k"
+PACKAGE "R:A"
+$ENDDEVICES
+
+$SIGNALS
+SIGNAL "VCC"
+NODE "R1" "1"
+NODE "R2" "1"
+SIGNAL "GND"
+NODE "R1" "2"
+NODE "R2" "2"
+$ENDSIGNALS
+
+$TRACKS
+TRACK TRACK200000 0.007874015748031496
+TRACK TRACK254000 0.01
+$ENDTRACKS
+
+$ROUTES
+ROUTE "VCC"
+TRACK TRACK200000
+LAYER BOTTOM
+ARC -0.3543307086614173 0.7480314960629921 -0.2755905511811024 0.7480314960629921 -0.31496062992125984 0.7480314960629921
+TRACK TRACK254000
+LAYER TOP
+LINE 0.07480314960629922 0.2874015748031496 0.3937007874015748 0.2874015748031496
+TRACK TRACK800000
+VIA VIA800000.400000.101 0.3937007874015748 0.2874015748031496 ALL 0.015748031496062992 via1
+$ENDROUTES
+
+"#
+    provide { std.sys.MemFs() } {
+        let b = board_from(board, "t.kicad_pcb", BoardOptions { frame: false, drill: 0, gerber: true })?
+        let got = b.gencad("t.kicad_pcb", "10.99.0-bp.17.4", GencadOptions { flip_bottom_pads: true, use_drill_origin: true, store_origin_coord: true })?
+        let (x, y) = (got.split("\n"), wanted.split("\n"))
+        for k in 0..std.num.min(x.len(), y.len()) { assert x[k] == y[k] }
+        assert x.len() == y.len()
+    }
+}

@@ -41,6 +41,17 @@ CASES = {
     "pcb_export_copper_json": ({}, NAMED + [{"merge_polygons": False}, {"max_error_mm": 0.05}, {"check_zones": True}]),
     "pcb_drc": ({}, NAMED + [{"format": "json"}, {"units": "in"}, {"units": "mils"}, {"severity": 32}, {"severity": 16}, {"severity": 48}, {"severity": 52}, {"fail_on_error": False}, {"parity": False},
         {"report_all_track_errors": True}, {"refill_zones": True}]),
+    "pcb_export_ps": (L, [{}, {"scale": 2.0}, {"scale": 0.0}, {"gen_mode": "single"}, {"gen_mode": "single", "output_filename": "one.ps"}, {"track_width_correction": 0.1}, {"x_scale_factor": 1.1, "y_scale_factor": 0.9},
+        {"force_a4": True}, {"color_theme": "_builtin_classic"}] + PLOT),
+    "pcb_export_stackup": ({}, NAMED + [{"output_format": f, **c} for f in ("csv", "json") for c in [{}, {"units": "in"}] + [{"include_" + w: False} for w in
+        ("color", "material", "thickness", "epsilon_r", "loss_tangent", "finish", "board_options")]]),
+    "pcb_export_gencad": ({}, NAMED + [{w: True} for w in ("flip_bottom_pads", "use_individual_shapes", "store_origin_coords", "use_drill_origin", "use_unique_pins")]),
+    "pcb_export_hyperlynx": ({}, NAMED),
+    "pcb_export_specctra_dsn": ({}, NAMED),
+    "pcb_export_idf": ({}, NAMED + [{"units": "mils"}] + [{"origin": o, "user_origin.x": 10.0, "user_origin.y": 20.0} for o in ("drill", "grid", "center", "user")]
+        + [{"include_unspecified": False}, {"include_dnp": False}, {"calculate_height_from_models": False}, {"part_number_field": "MPN"}]),
+    "pcb_export_stats": ({}, NAMED + [{"output_format": f, **c} for f in ("report", "json", 0, 1) for c in [{}, {"units": "in"}, {"units": "mm"}]] + [{w: True} for w in
+        ("exclude_footprints_without_pads", "subtract_holes_from_board", "subtract_holes_from_copper")]),
     "sch_erc": ({}, NAMED + [{"format": "json"}, {"units": "in"}, {"units": "mils"}, {"severity": 32}, {"severity": 16}, {"severity": 52}, {"fail_on_error": False}]),
     "sch_export_netlist": ({}, NAMED + [{"format": f} for f in ("kicad", "xml", "allegro", "pads", "cadstar", "orcadpcb2", "spice", "spicemodel")]
         + [{"format": "spice", "spice.save_all_" + w: True} for w in ("voltages", "currents", "events", "dissipations")]
@@ -54,9 +65,10 @@ CASES = {
     "sch_export_pythonbom": ({}, NAMED),
 }
 SCH_PLOT = [{"plot_drawing_sheet": False}, {"black_and_white": True}, {"show_hop_over": True}, {"page_size": "A4"}, {"page_size": "A"}, {"use_background_color": False}, {"min_pen_width": 3000},
-            {"plot_all": False}, {"color_theme": "_builtin_classic"}, {"color_theme": "user"}]
-for kind in ("svg", "pdf", "dxf"):
-    CASES["sch_export_plot_" + kind] = ({}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}] + SCH_PLOT
+            {"plot_all": False}, {"color_theme": "_builtin_classic"}, {"color_theme": "user"},
+            {"drawing_sheet": "/none.kicad_wks"}, {"variant_name": "Variant A"}, {"variant_name": "Variant A", "variant_names": ["None such"]}] + VARIANTS
+for kind in ("svg", "pdf", "dxf", "ps"):
+    CASES["sch_export_plot_" + kind] = ({"format": "post"} if kind == "ps" else {}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}] + SCH_PLOT
         + ([{"pdf_property_popups": False}, {"pdf_hierarchical_links": False}, {"pdf_metadata": False}] if kind == "pdf" else []))
 
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.
@@ -66,11 +78,17 @@ KNOWN = [("pcb_drc", None, "the wording and lengths of the report"),
          ("pcb_export_pos", "format", "the corner a Gerber courtyard starts from")]
 
 DATES = [rb"\d{4}-\d\d-\d\d[T ,]+\d\d:\d\d(:\d\d)?([+-]\d\d:?\d\d|Z)?", rb"\d{4}/\d\d/\d\d[ -]\d\d:\d\d:\d\d", rb"/CreationDate ?\([^)]*\)", rb"\d{2}-\w{3}-\d{4}\s+\d\d:\d\d(:\d\d)?",
-         rb"\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4}", rb"D:\d{14}[^)]*", rb"\w+day \d\d \w+ \d{4} \d\d:\d\d:\d\d( \w\w)?", rb"\d{4}-\d\d-\d\d \d\d:\d\d"]
+         rb"\w{3} \d\d \w{3} \d{4} \d\d:\d\d:\d\d [AP]M \w+", rb"\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4}", rb"D:\d{14}[^)]*", rb"\w+day \d\d \w+ \d{4} \d\d:\d\d:\d\d( \w\w)?", rb"\d{4}-\d\d-\d\d \d\d:\d\d"]
 
 # Who wrote a file, and what is worked out from its bytes.
 SELF = [rb"%TF\.GenerationSoftware.*|%TF\.CreationDate.*|%TF\.MD5,.*|G04 Created by .*|G04 #@! TF\.(GenerationSoftware|CreationDate|MD5).*",
-        rb"; (DRILL file|#@! TF\.(CreationDate|GenerationSoftware)).*", rb"### (Footprint positions|Printed by) .*", rb"M02\*"]
+        rb'\(pcb "?[^\s"]*"?', rb'\+blood', rb"; (DRILL file|#@! TF\.(CreationDate|GenerationSoftware)).*", rb"### (Footprint positions|Printed by) .*", rb"M02\*"]
+
+def printed(data):
+    """What PostScript draws, as coarse pictures: KiCad sets colours and pens over again where nothing changes."""
+    pics = subprocess.run(["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=ppmraw", "-r40", "-sOutputFile=-", "-"], input=data, check=True, capture_output=True).stdout
+    said = [l for l in data.split(b"\n") if l.startswith((b"%%BoundingBox", b"%%Pages", b"%%DocumentMedia", b"%%Orientation"))]
+    return [pics], said, 0
 
 def pages(data):
     """What a PDF shows: its pages as coarse pictures, its title and the number of its menus and links."""
@@ -91,14 +109,17 @@ def alike(a, b):
 
 def plain(data):
     if data[:4] == b"%PDF": return pages(data)
+    if data[:4] == b"%!PS": return printed(data)
     for d in SELF: data = re.sub(d, b"", data)
     for d in DATES: data = re.sub(d, b"DATE", data)
-    if data[:1] == b"{":
+    try: tree = json.loads(data) if data[:1] == b"{" else None
+    except ValueError: tree = None
+    if tree is not None:
         def even(v):
             if isinstance(v, dict): return {k: even(w) for k, w in sorted(v.items()) if k not in ("GenerationSoftware", "CreationDate", "date", "kicad_version", "generator")}
             if isinstance(v, list): return sorted((even(w) for w in v), key=lambda w: json.dumps(w))
             return round(v, 4) if isinstance(v, float) else v
-        data = json.dumps(even(json.loads(data)), indent=0).encode()
+        data = json.dumps(even(tree), indent=0).encode()
     # KiCad lists the units of a part in the order of their addresses.
     data = re.sub(rb"<tstamps>[^<]*</tstamps>|\(tstamps( *\s*\"[0-9a-f-]+\")+", lambda m: b" ".join(sorted(re.findall(rb"[0-9a-f-]{36}", m[0]))), data)
     return b"\n".join(l for l in data.replace(b"\r\n", b"\n").split(b"\n") if l.strip())
