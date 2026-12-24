@@ -75,9 +75,11 @@ for kind in ("svg", "pdf", "dxf", "ps"):
 KNOWN = [("pcb_drc", None, "the wording and lengths of the report"), 
          ("pcb_export_drill", "map_format", "the drawing of maps that are not PDF"),
          ("pcb_export_dxf", "subtract_solder_mask_from_silk", "KiCad loses the silkscreen when it draws in outlines"),
+         ("pcb_export_idf", "units", "KiCad loses a job with units or an origin when it reads the file"),
+         ("pcb_export_idf", "origin", "KiCad loses a job with units or an origin when it reads the file"),
          ("pcb_export_pos", "format", "the corner a Gerber courtyard starts from")]
 
-DATES = [rb"\d{4}-\d\d-\d\d[T ,]+\d\d:\d\d(:\d\d)?([+-]\d\d:?\d\d|Z)?", rb"\d{4}/\d\d/\d\d[ -]\d\d:\d\d:\d\d", rb"/CreationDate ?\([^)]*\)", rb"\d{2}-\w{3}-\d{4}\s+\d\d:\d\d(:\d\d)?",
+DATES = [rb"\d{4}-\d\d-\d\d[T ,]+\d\d:\d\d(:\d\d)?([+-]\d\d:?\d\d|Z)?", rb"\d{4}/\d\d/\d\d?[ .-]\d\d?:\d\d?:\d\d?", rb"/CreationDate ?\([^)]*\)", rb"\d{2}-\w{3}-\d{4}\s+\d\d:\d\d(:\d\d)?",
          rb"\w{3} \d\d \w{3} \d{4} \d\d:\d\d:\d\d [AP]M \w+", rb"\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4}", rb"D:\d{14}[^)]*", rb"\w+day \d\d \w+ \d{4} \d\d:\d\d:\d\d( \w\w)?", rb"\d{4}-\d\d-\d\d \d\d:\d\d"]
 
 # Who wrote a file, and what is worked out from its bytes.
@@ -168,7 +170,8 @@ def compare(cli, pro, kind, base, change):
             x, y = a[1][n].split(b"\n"), b[1][n].split(b"\n")
             at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             why.append(f"{n}:{at + 1} {x[at][:60] if at < len(x) else 'end'} != {y[at][:60] if at < len(y) else 'end'}")
-    if a[0] == b[0] and a[1].keys() == b[1].keys() and any(k == kind and (w is None or w in change) for k, w, _ in KNOWN): return "KNOWN", "; ".join(why[:1])
+    lost = kind == "pcb_export_idf" and not a[1]
+    if a[0] == b[0] and (a[1].keys() == b[1].keys() or lost) and any(k == kind and (w is None or w in change) for k, w, _ in KNOWN): return "KNOWN", "; ".join(why[:1])
     return "DIFF", "; ".join(why[:3]) + (f" (+{len(why) - 3})" if len(why) > 3 else "")
 
 def main():

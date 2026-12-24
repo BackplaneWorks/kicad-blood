@@ -6,6 +6,19 @@ priv const INCH: f64 = 25400000.0
 /// Every copper layer there could be, which `*.Cu` stands for.
 priv const COPPER_32: Mask = Mask { lo: 0x5555555555555555, hi: 0 }
 
+/// The nodes of a board, whose text ends with it: KiCad reads no further, whatever comes there.
+pub fn board_nodes(mut text: str) -> Vec<kicad_sexpr.Node> fails { Unsupported } {
+    kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
+        if at >= text.len() || text.byte(at) == ')' || text.byte(at) == '(' { fail Unsupported { what: "board file" } }
+        text = text[0..at].clone()
+        let whole = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
+        if whole.is_empty() || whole[0].after != whole.len() { fail Unsupported { what: "board file" } }
+        whole
+    } }
+}
+
+fn Mask.and(a: Mask, b: Mask) -> Mask { Mask { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+
 pub struct GencadOptions {
     pub flip_bottom_pads: bool = false
     pub unique_pins: bool = false
@@ -25,6 +38,8 @@ pub struct PadFace {
     corners: i64
     delta: P
     drawings: str
+    /// What EDA_SHAPE::Compare goes through in each drawing, with how far two may be apart to pass for the same.
+    parts: Vec<(i64, i64)>
     drawn: i64
 }
 
@@ -110,7 +125,10 @@ fn pad_order(a: PadKey, b: PadKey) -> i64 {
         let rest = first_given(a.ties.slice(2, 4), b.ties.slice(2, 4))
         if rest != 0 { return rest }
         if x.drawn != y.drawn { return x.drawn - y.drawn }
-        if x.drawings != y.drawings { return if x.drawings > y.drawings { 1 } else { -1 } }
+        for n in 0..std.num.min(x.parts.len(), y.parts.len()) {
+            let gap = x.parts[n].0 - y.parts[n].0
+            if gap > x.parts[n].1 || gap < -x.parts[n].1 { return gap }
+        }
     }
     0
 }
@@ -147,9 +165,52 @@ fn BoardPlot.turned_over(b: BoardPlot, m: Mask) -> Mask {
 /// A part as the exporter sees it: all of them on the front, those of the back flipped over a level line.
 struct Laid { part: Part, over: bool }
 
+// EDA_ANGLE::Normalize180, which leaves an angle within reach as it is to the last bit.
+fn nearest_turn(a: f64) -> f64 {
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
+}
+
+/// The order KiCad's table of a pad's layers goes in: that of an unordered map of the C++ library, for keys put in
+/// one after the other.
+fn hashed_order(keys: [u64]) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let shelves: u64 = 13
+    for key in keys {
+        if list.len() + 1 > shelves {
+            shelves = if shelves == 13 { 29 } else { 59 }
+            let old = list.clone()
+            list = []
+            for k in old { shelve(mut list, k, shelves) }
+        }
+        shelve(mut list, key, shelves)
+    }
+    list
+}
+
+// A key goes before the others of its shelf, or before all when it is the first there.
+fn shelve(mut list: Vec<u64>, key: u64, shelves: u64) {
+    let at: u64 = 0
+    for k in 0..list.len() {
+        if list[k] % shelves == key % shelves {
+            at = k
+            break
+        }
+    }
+    list.push(key)
+    let k = list.len() - 1
+    while k > at {
+        list[k] = list[k - 1]
+        k -= 1
+    }
+    list[at] = key
+}
+
 fn BoardPlot.laid_part(b: BoardPlot, k: u64) -> Laid {
     let p = b.parts[k]
-    let own = Part { angle: half_turn(if p.back { -half_turn(p.angle) } else { p.angle }), ..p.clone() }
+    let own = Part { angle: nearest_turn(if p.back { -nearest_turn(p.angle) } else { p.angle }), ..p.clone() }
     Laid { part: own, over: p.back }
 }
 
@@ -183,7 +244,11 @@ fn BoardPlot.pad_entries(b: BoardPlot, i: u64) -> Vec<(u64, u64)> {
         let layer = layer_number(b.d.word(e, 0))
         if layer != F_CU { out.push((layer, e)) }
     }
-    out
+    let keys: Vec<u64> = []
+    for e in out { keys.push(e.0) }
+    let ordered: Vec<(u64, u64)> = []
+    for key in hashed_order(keys) { for e in out { if e.0 == key { ordered.push(e) } } }
+    ordered
 }
 
 // The layer whose entry a pad or a via has on `layer`.
@@ -210,6 +275,34 @@ fn form_number(f: Land) -> i64 {
 fn BoardPlot.pad_given(b: BoardPlot, i: u64, name: str) -> (bool, i64) {
     if b.d.given(i, name) is .Some(n) { if !(b.version <= 20240201 && n == 0) { return (true, n) } }
     (false, 0)
+}
+
+fn BoardPlot.primitive_facts(b: BoardPlot, i: u64, over: bool, mut out: Vec<(i64, i64)>) {
+    let kind = b.d.name(i)
+    let points: Vec<P> = []
+    let form: i64 = 4
+    if kind == "gr_poly" { points = [P { x: 0, y: 0 }, P { x: 0, y: 0 }] } else if kind == "gr_circle" {
+        form = 3
+        points = [b.d.spot(i, "center"), b.d.spot(i, "end")]
+    } else {
+        form = match kind { "gr_line" => 0, "gr_rect" => 1, "gr_arc" => 2, _ => 5 }
+        points = [b.d.spot(i, "start"), b.d.spot(i, "end")]
+    }
+    let more: Vec<P> = if form == 4 || form == 5 { b.d.outline(i) } else if form == 2 { [b.d.spot(i, "mid")] } else { [] }
+    for p in points {
+        out.push((p.x, 2))
+        out.push((if over { -p.y } else { p.y }, 2))
+    }
+    out.push((form, 0))
+    if form == 1 { out.push((b.d.length(i, "radius"), 0)) }
+    if form == 4 { out.push((more.len().to_i64(), 0)) }
+    for p in more {
+        out.push((p.x, 2))
+        out.push((if over { -p.y } else { p.y }, 2))
+    }
+    let width = b.d.length(i, "width")
+    out.push((width, 2))
+    out.push((if b.is_filled(i, kind[3..kind.len()], width, false) { 2 } else { 1 }, 0))
 }
 
 fn BoardPlot.pad_key(b: BoardPlot, k: u64, i: u64, l: Laid) -> PadKey {
@@ -239,14 +332,19 @@ fn BoardPlot.pad_key(b: BoardPlot, k: u64, i: u64, l: Laid) -> PadKey {
         for c in 0..4 { if f.cut[c] { corners += bits[c] } }
         let count: i64 = 0
         let said = ""
+        let parts: Vec<(i64, i64)> = []
         if f.drawings != NOWHERE_THERE {
             let j = f.drawings + 2
-            while j < b.d.n[f.drawings].after { count += 1; j = b.d.n[j].after }
+            while j < b.d.n[f.drawings].after {
+                count += 1
+                if b.d.n[j].list { b.primitive_facts(j, l.over, mut parts) }
+                j = b.d.n[j].after
+            }
             said = b.d.raw(f.drawings).to_owned()
         }
         faces.push(PadFace {
             form, anchor: if f.anchor == "rect" { 1 } else { 0 }, size: f.size, offset: if l.over { level_point(f.offset) } else { f.offset }
-            round: f.ratio, chamfer: f.chamfer, corners, delta: f.delta, drawings: said, drawn: count
+            round: f.ratio, chamfer: f.chamfer, corners, delta: f.delta, drawings: said, parts, drawn: count
         })
     }
     let spoke = b.d.kid(i, "thermal_bridge_angle")
@@ -439,12 +537,22 @@ fn BoardPlot.gencad_text(b: BoardPlot, k: u64, i: u64, l: Laid) -> (P, f64) {
 
 /// The board's area as KiCad joins its outline, or the box about it where that is open.
 fn BoardPlot.board_area(mut b: BoardPlot) -> PolySet fails { Unsupported } {
-    let whole = b.edge_polys()?
+    let whole = b.edge_polys(true)?
     if whole.polys.is_empty() {
-        let r = b.edge_area()?
+        let r = b.rough_outline()?
         whole.add([P { x: r.x, y: r.y }, P { x: r.x, y: r.bottom() }, P { x: r.right(), y: r.bottom() }, P { x: r.right(), y: r.y }])
     }
     whole.with(.Subtract, PolySet.new()).simplified()
+}
+
+// What KiCad takes for the board without a closed outline: the box of its edges, that of all there is on layers that
+// get made, or a millimetre each way about nothing.
+fn BoardPlot.rough_outline(mut b: BoardPlot) -> Box fails { Unsupported } {
+    let r = b.edge_box()? ?? Box { x: 0, y: 0, w: 0, h: 0 }
+    // Copper, adhesive, paste, silkscreen and mask.
+    if r.w == 0 || r.h == 0 { r = b.area_on(COPPER_32.with(Mask { lo: 0xAAAA, hi: 0 }))? }
+    if r.w == 0 || r.h == 0 { r = r.grown(1000000) }
+    r
 }
 
 // GENCAD_EXPORTER::footprintWriteShape.
@@ -573,6 +681,14 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
         let (k, i) = pads[x]
         let l = laid[k]
         let entries = b.pad_entries(i)
+        if l.over && entries.len() > 1 && b.d.string(b.d.kid(i, "padstack"), "mode") != "front_inner_back" {
+            // Turning a pad over puts its layers in the table anew.
+            let keys: Vec<u64> = []
+            for e in entries { keys.push(other_side(e.0, b.stack)) }
+            let turned: Vec<(u64, u64)> = []
+            for key in hashed_order(keys) { for e in entries { if other_side(e.0, b.stack) == key { turned.push(e) } } }
+            entries = turned
+        }
         for e in entries {
             let on = if l.over { other_side(e.0, b.stack) } else { e.0 }
             b.gencad_pad(mut g, b.shape_stem(distinct.len(), i, e.0, l.over), i, e.1, l.over, turn(l.pad_turn(b.d.real(b.d.kid(i, "at"), 2), b.parts[k].angle) + l.part.angle))?
@@ -611,7 +727,9 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
 
     let names: Vec<str> = []
     let prints: Map<str, str> = Map.new()
-    let devices: Vec<str> = []
+    // KiCad names a shape by its looks: the last part with a shape of its own but the same looks names them all.
+    let looks: Vec<str> = []
+    let called: Map<str, str> = Map.new()
     for k in 0..b.parts.len() {
         let l = laid[k]
         let p = b.parts[k]
@@ -632,14 +750,12 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
                 suffix += 1
                 known = prints.lookup(name.clone())
             }
-            names.push(name.clone())
+            looks.push(print.clone())
             if known is .Some(_) { continue }
-            prints.insert(name.clone(), print)
-            devices.push("\nDEVICE \"DEV_${in_quotes(name)}\"\nPART \"${in_quotes(p.value)}\"\nPACKAGE \"${in_quotes(id)}\"\n")
+            prints.insert(name.clone(), print.clone())
+            called.insert(print, name.clone())
         } else { names.push(name.clone()) }
-        let attr = b.d.kid(p.node, "attr")
-        let through = b.d.flag(attr, "through_hole") || b.version < 20200826 && !b.d.flag(attr, "smd") && !b.d.flag(attr, "virtual")
-        g.say("\nSHAPE \"${in_quotes(name)}\"\nINSERT ${if through { "TH" } else { "SMD" }}")
+        g.say("\nSHAPE \"${in_quotes(name)}\"\nINSERT ${if b.is_through(k) { "TH" } else { "SMD" }}")
         b.gencad_silk(mut g, k, l)
         let pins: Set<str> = Set.new()
         for x in 0..p.pads.len() {
@@ -661,6 +777,14 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
             angle = turn(turn(angle + l.part.angle) - l.part.angle)
             g.say("PIN \"${in_quotes(pin)}\" PAD${number[firsts[k] + x]}${if o.flip_bottom_pads && l.over { "F" } else { "" }} ${inches(at.x)} ${inches(at.y)} TOP ${plain_angle(angle)} 0")
         }
+    }
+    let devices: Vec<str> = []
+    let listed: Set<str> = Set.new()
+    for k in 0..looks.len() {
+        let name = called.lookup(looks[k]) ?? ""
+        names.push(name.clone())
+        if !listed.insert(name.clone()) { continue }
+        devices.push("\nDEVICE \"DEV_${in_quotes(name)}\"\nPART \"${in_quotes(b.parts[k].value)}\"\nPACKAGE \"${in_quotes(b.d.word(b.parts[k].node, 0))}\"\n")
     }
     g.say("$$ENDSHAPES\n\n$$COMPONENTS")
     for k in 0..b.parts.len() {
@@ -687,6 +811,8 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
                 } else { b.font.text_box(label_of, pen, true) }
                 g.say("TEXT ${inches(spot.x)} ${inches(-spot.y)} ${inches(label_of.w)} ${plain_angle(angle)} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"${in_quotes(b.d.said(i, 1))}\" 0 0 ${inches(area.w)} ${inches(area.h)}")
             }
+            // Every part has both texts in KiCad, empty ones of its usual size where the file has none.
+            if !found { g.say("TEXT 0 0 0.05 ${if l.over { "180" } else { "0" }} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"\" 0 0 0.01875 0.02193751968503937") }
         }
         g.say("SHEET \"RefDes: ${p.reference}, Value: ${p.value}\"")
     }
@@ -737,7 +863,9 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
         if r.1 { rows.push([net, b.gencad_via(r.0).widest(), 0]) } else {
             let w = b.d.length(i, "width")
             if widths.insert(w) { sizes.push(w) }
-            rows.push([net, w, layer_number(b.d.string(i, "layer")).to_i64()])
+            // A track on the mask as well names both layers.
+            let layer = if b.d.kid(i, "layer") != NOWHERE_THERE { layer_number(b.d.string(i, "layer")) } else if r.0.on.has(F_CU) { F_CU } else if r.0.on.has(B_CU) { B_CU } else { layer_number(b.d.string(i, "layers")) }
+            rows.push([net, w, layer.to_i64()])
         }
     }
     sizes.sort()
@@ -784,6 +912,12 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
     }
     g.say("$$ENDROUTES\n")
     g.out.into_str_lossy()
+}
+
+test "layers go in the order of a hash table" {
+    assert hashed_order([0, 4, 6, 2]) == [2, 6, 4, 0]
+    // The seventh and the first share a shelf of thirteen.
+    assert hashed_order([0, 4, 26]) == [4, 26, 0]
 }
 
 test "GenCAD as KiCad writes it" {
@@ -978,4 +1112,11 @@ $ENDROUTES
         for k in 0..std.num.min(x.len(), y.len()) { assert x[k] == y[k] }
         assert x.len() == y.len()
     }
+}
+
+test "a board ends with its last bracket" {
+    let text = "(kicad_pcb (version 1))\n</content>\n"
+    assert board_nodes(mut text)?.len() == 5 && text == "(kicad_pcb (version 1))\n"
+    let broken = "(kicad_pcb (version 1)"
+    assert (try board_nodes(mut broken)).ok() is .None
 }

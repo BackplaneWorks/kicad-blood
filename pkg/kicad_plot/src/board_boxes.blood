@@ -92,6 +92,14 @@ fn arc_box(a: P, m: P, e: P) -> Box {
     out
 }
 
+// Whether a drawing is filled. Old files say so with a width of nothing.
+fn BoardPlot.is_filled(b: BoardPlot, i: u64, form: str, width: i64, on_edge: bool) -> bool {
+    let fill = b.d.kid(i, "fill")
+    if fill == NOWHERE_AT_ALL { return width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on_edge }
+    let v = if b.d.kid(fill, "type") != NOWHERE_AT_ALL { b.d.string(fill, "type") } else { b.d.word(fill, 0) }
+    v == "yes" || v == "solid" || v.contains("hatch")
+}
+
 fn BoardPlot.shape_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("fp_") || kind.starts_with("gr_") { kind[3..kind.len()].clone() } else { kind.clone() }
@@ -132,6 +140,9 @@ fn BoardPlot.shape_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsup
         for k in 0..pts.len() { pts[k] = b.placed(part, pts[k]) }
         box_around(pts)
     } else { fail Unsupported { what: "the area of $kind" } }
+    let on_edge = b.d.layers(i, b.copper).has(EDGE_CUTS)
+    // A line without a width that fills nothing gets KiCad's usual one.
+    if width <= 0 && !b.is_filled(i, form, width, on_edge) { width = 100000 }
     if b.tight && width > 0 { return area.grown(if form == "arc" || form == "circle" { near(width.to_f64() / 2.0) + 1 } else { (width + 1) / 2 }) }
     area.grown(high(0, width) / 2)
 }
@@ -529,22 +540,26 @@ fn BoardPlot.image_box(b: BoardPlot, i: u64) -> Box fails { Unsupported } {
 }
 
 /// BOARD::ComputeBoundingBox: everything on a layer the project shows, the page of a plot fitted to its board.
-pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
+pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } { b.area_on(Mask { lo: 18446744073709551615, hi: 18446744073709551615 })? }
+
+// The same for what is on `made` too.
+fn BoardPlot.area_on(mut b: BoardPlot, made: Mask) -> Box fails { Unsupported } {
+    let on = b.seen.and(made)
     let all: Vec<Box> = []
     let letters: Vec<u64> = []
-    for x in 0..b.maps.len() { if b.maps[x].on.meets(b.seen) { if b.map_box(b.maps[x].node)? is .Some(r) { all.push(r) } } }
+    for x in 0..b.maps.len() { if b.maps[x].on.meets(on) { if b.map_box(b.maps[x].node)? is .Some(r) { all.push(r) } } }
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
-        if !t.on.meets(b.seen) { continue }
+        if !t.on.meets(on) { continue }
         if b.d.name(t.node) == "gr_text" && b.is_outlined(t.node) {
             if (try b.words_box(t.node, NOWHERE_AT_ALL)).ok() is .Some(r) { all.push(r) } else { letters.push(t.node) }
             continue
         }
         all.push(if b.d.name(t.node) == "gr_text" { b.words_box(t.node, NOWHERE_AT_ALL)? } else if b.d.name(t.node) == "dimension" { b.dimension_box(t.node)? } else { b.shape_box(t.node, NOWHERE_AT_ALL)? })
     }
-    for k in 0..b.parts.len() { if b.seen.has(if b.parts[k].back { B_CU } else { F_CU }) { all.push(b.part_box(k, true)?) } }
+    for k in 0..b.parts.len() { if on.has(if b.parts[k].back { B_CU } else { F_CU }) { all.push(b.part_box(k, true)?) } }
     for t in b.tracks {
-        if !t.on.meets(b.seen) { continue }
+        if !t.on.meets(on) { continue }
         let width = b.d.length(t.node, "width")
         let a = b.d.spot(t.node, "start")
         let e = b.d.spot(t.node, "end")
@@ -553,12 +568,12 @@ pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
         all.push(Box { w: r.w + 1, h: r.h + 1, ..r })
     }
     for t in b.vias {
-        if !t.on.meets(b.seen) { continue }
+        if !t.on.meets(on) { continue }
         let r = spot_box(b.d.spot(t.node, "at")).grown((high(b.via_most(t.node), b.d.length(t.node, "drill")) + 1) / 2)
         all.push(Box { w: r.w + 1, h: r.h + 1, ..r })
     }
     for t in b.zones {
-        if !t.on.meets(b.seen) { continue }
+        if !t.on.meets(on) { continue }
         let line = b.d.outline(b.d.kid(t.node, "polygon"))
         if !line.is_empty() { all.push(box_around(line)) }
     }
@@ -566,8 +581,9 @@ pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
     while i < b.d.n[0].after {
         if b.d.n[i].list {
             let kind = b.d.name(i)
-            if kind == "image" && b.d.layers(i, b.copper).meets(b.seen) { all.push(b.image_box(i)?) }
-            if kind == "point" || kind == "gr_point" {
+            if kind == "image" && b.d.layers(i, b.copper).meets(on) { all.push(b.image_box(i)?) }
+            // Points belong to no layer that gets made.
+            if (kind == "point" || kind == "gr_point") && made.has(EDGE_CUTS) {
                 let p = b.d.spot(i, "at")
                 let size = b.d.length(i, "size")
                 all.push(Box { x: p.x - size / 2, y: p.y - size / 2, w: size, h: size })
