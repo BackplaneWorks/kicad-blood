@@ -1,0 +1,309 @@
+/// Native `sym export svg` (exports symbols from a `.kicad_sym` library to SVG via `kicad_plot`).
+namespace kicad_cli.sym_svg
+
+priv struct SymEntry {
+    name: str
+    extends: str
+    raw: str
+    units: u64
+    styles: u64
+    props_raw: Vec<str>
+    ref_val: str
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn sanitize_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_unit_style(sub_name: str) -> (u64, u64) {
+    // Sub-symbol names end in "_<unit>_<style>" (e.g., "OpAmp_1_1").
+    let n = sub_name.len()
+    let i = n
+    while i > 0 && sub_name.byte(i - 1) != '_' { i -= 1 }
+    if i == 0 { return (0, 0) }
+    let style = std.num.parse_u64(sub_name[i..n].clone()) catch { _ => return (0, 0) }
+    let j = i - 1
+    while j > 0 && sub_name.byte(j - 1) != '_' { j -= 1 }
+    if j == 0 { return (0, 0) }
+    let unit = std.num.parse_u64(sub_name[j..i - 1].clone()) catch { _ => return (0, 0) }
+    (unit, style)
+}
+
+priv fn parse_lib(src: str) -> Vec<SymEntry> {
+    let out: Vec<SymEntry> = []
+    let nodes = try { kicad_sexpr.parse(src)? } catch { _ => return out }
+    if nodes.len() < 2 || !nodes[0].list { return out }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let now = j
+        j = nodes[j].after
+        if !nodes[now].list || now + 2 >= nodes[now].after { continue }
+        let head = src[nodes[now + 1].start..nodes[now + 1].end].clone()
+        if head != "symbol" { continue }
+        let name = unquote(src[nodes[now + 2].start..nodes[now + 2].end].clone())
+        let extends = ""
+        let max_unit: u64 = 1
+        let max_style: u64 = 1
+        let props_raw: Vec<str> = []
+        let ref_val = "U"
+        let k = now + 3
+        while k < nodes[now].after {
+            let ck = k
+            k = nodes[k].after
+            if !nodes[ck].list || ck + 1 >= nodes[ck].after { continue }
+            let ch = src[nodes[ck + 1].start..nodes[ck + 1].end].clone()
+            if ch == "extends" && ck + 2 < nodes[ck].after {
+                extends = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+            } else if ch == "symbol" && ck + 2 < nodes[ck].after {
+                let sub = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+                let (u, s) = parse_unit_style(sub)
+                if u > max_unit { max_unit = u }
+                if s > max_style { max_style = s }
+            } else if ch == "property" && ck + 3 < nodes[ck].after {
+                let pname = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+                let pval = unquote(src[nodes[ck + 3].start..nodes[ck + 3].end].clone())
+                if pname == "Reference" && !pval.is_empty() { ref_val = pval }
+                props_raw.push(src[nodes[ck].start..nodes[ck].end].clone())
+            }
+        }
+        let raw = src[nodes[now].start..nodes[now].end].clone()
+        out.push(SymEntry { name, extends, raw, units: max_unit, styles: max_style, props_raw, ref_val })
+    }
+    out
+}
+
+priv fn strip_hide(s: str) -> str {
+    s.replace("(hide yes)", "").replace("(hide)", "")
+}
+
+priv fn canvas_bbox(c: kicad_plot.Canvas) -> kicad_plot.Box {
+    let min_x: i64 = 9_223_372_036_854_775_807
+    let min_y: i64 = 9_223_372_036_854_775_807
+    let max_x: i64 = -9_223_372_036_854_775_807
+    let max_y: i64 = -9_223_372_036_854_775_807
+    let any = false
+    for op in c.ops {
+        let pad = op.pen.width / 2
+        match op.shape {
+            .Path(pts) | .Poly(pts) | .Chain(pts) | .Trace(pts) => {
+                for p in pts {
+                    if p.x - pad < min_x { min_x = p.x - pad }
+                    if p.y - pad < min_y { min_y = p.y - pad }
+                    if p.x + pad > max_x { max_x = p.x + pad }
+                    if p.y + pad > max_y { max_y = p.y + pad }
+                    any = true
+                }
+            },
+            .Rect(a, b) => {
+                let x0 = if a.x < b.x { a.x } else { b.x }
+                let x1 = if a.x > b.x { a.x } else { b.x }
+                let y0 = if a.y < b.y { a.y } else { b.y }
+                let y1 = if a.y > b.y { a.y } else { b.y }
+                if x0 - pad < min_x { min_x = x0 - pad }
+                if y0 - pad < min_y { min_y = y0 - pad }
+                if x1 + pad > max_x { max_x = x1 + pad }
+                if y1 + pad > max_y { max_y = y1 + pad }
+                any = true
+            },
+            .Circle(center, r) => {
+                let rr = r + pad
+                if center.x - rr < min_x { min_x = center.x - rr }
+                if center.y - rr < min_y { min_y = center.y - rr }
+                if center.x + rr > max_x { max_x = center.x + rr }
+                if center.y + rr > max_y { max_y = center.y + rr }
+                any = true
+            },
+            .Arc(center, r, _, _) => {
+                let rr = r.to_i64() + pad
+                let cx = center.x.to_i64()
+                let cy = center.y.to_i64()
+                if cx - rr < min_x { min_x = cx - rr }
+                if cy - rr < min_y { min_y = cy - rr }
+                if cx + rr > max_x { max_x = cx + rr }
+                if cy + rr > max_y { max_y = cy + rr }
+                any = true
+            },
+            .Bezier(a, b, d, e) => {
+                for p in [a, b, d, e] {
+                    if p.x - pad < min_x { min_x = p.x - pad }
+                    if p.y - pad < min_y { min_y = p.y - pad }
+                    if p.x + pad > max_x { max_x = p.x + pad }
+                    if p.y + pad > max_y { max_y = p.y + pad }
+                    any = true
+                }
+            },
+            _ => {},
+        }
+    }
+    let margin = (c.per_mm * 1.27).to_i64()
+    if !any {
+        let m = (c.per_mm * 10.0).to_i64()
+        return kicad_plot.Box { x: -m / 2, y: -m / 2, w: m, h: m }
+    }
+    kicad_plot.Box {
+        x: min_x - margin,
+        y: min_y - margin,
+        w: (max_x - min_x) + 2 * margin,
+        h: (max_y - min_y) + 2 * margin,
+    }
+}
+
+priv fn build_synthetic_sch(sym: SymEntry, parent_opt: Option<SymEntry>, unit: u64, style: u64, include_hidden_pins: bool, include_hidden_fields: bool) -> str {
+    let o = std.bytes.Bytes.with_capacity(sym.raw.len() + 1024)
+    o.push_str("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"00000000-0000-0000-0000-000000000001\")\n")
+    o.push_str("  (paper \"A4\")\n  (lib_symbols\n")
+    if parent_opt is .Some(par) {
+        let p_raw = if include_hidden_pins { strip_hide(par.raw) } else { par.raw.clone() }
+        o.push_str("    $p_raw\n")
+    }
+    let s_raw = if include_hidden_pins { strip_hide(sym.raw) } else { sym.raw.clone() }
+    o.push_str("    $s_raw\n  )\n")
+    o.push_str("  (symbol (lib_id \"${sym.name}\") (at 0 0 0) (unit $unit) (convert $style) (in_bom yes) (on_board yes) (dnp no)\n")
+    o.push_str("    (uuid \"00000000-0000-0000-0000-000000000002\")\n")
+    for p in sym.props_raw {
+        let pr = if include_hidden_fields { strip_hide(p) } else { p.clone() }
+        o.push_str("    $pr\n")
+    }
+    o.push_str("    (instances (project \"\" (path \"/00000000-0000-0000-0000-000000000001\" (reference \"${sym.ref_val}\") (unit $unit))))\n")
+    o.push_str("  )\n)\n")
+    o.into_str_lossy()
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let out_dir = ""
+    let filter_sym = ""
+    let theme_name = ""
+    let bw = false
+    let hidden_pins = false
+    let hidden_fields = false
+    let input_path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_dir = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if (a == "-s" || a == "--symbol") && i + 1 < args.len() {
+            filter_sym = args[i + 1].clone()
+            i += 2
+        } else if (a == "-t" || a == "--theme") && i + 1 < args.len() {
+            theme_name = args[i + 1].clone()
+            i += 2
+        } else if a == "--black-and-white" {
+            bw = true
+            i += 1
+        } else if a == "--include-hidden-pins" {
+            hidden_pins = true
+            i += 1
+        } else if a == "--include-hidden-fields" {
+            hidden_fields = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            return 254
+        } else if !a.starts_with("-") {
+            input_path = kicad_cli.paths.portable(a)
+            i += 1
+        } else {
+            return 254
+        }
+    }
+    if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
+    if !theme_name.is_empty() { return 254 }
+    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
+    let syms = parse_lib(raw)
+    if syms.is_empty() { std.sys.Stdio.eprintln("No symbols found in $input_path"); return 1 }
+    let by_name: Map<str, u64> = Map.new()
+    for idx in 0..syms.len() { by_name.insert(syms[idx].name.clone(), idx) }
+
+    let selected: Vec<u64> = []
+    for idx in 0..syms.len() {
+        if filter_sym.is_empty() || syms[idx].name == filter_sym { selected.push(idx) }
+    }
+    if selected.is_empty() {
+        std.sys.Stdio.eprintln("Symbol '$filter_sym' not found in $input_path")
+        return 1
+    }
+
+    let dir = if out_dir.is_empty() { "." } else { out_dir }
+    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("symsvg")
+    let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
+
+    let font = kicad_plot.Font.new()
+    let options = kicad_plot.SchematicOptions { background: false, frame: false }
+    let written: u64 = 0
+    for idx in selected {
+        let sym = syms[idx]
+        let par_opt: Option<SymEntry> = if !sym.extends.is_empty() {
+            if by_name.lookup(sym.extends) is .Some(pi) { .Some(syms[pi].clone()) } else { .None }
+        } else { .None }
+        let units = if par_opt is .Some(p) { if p.units > sym.units { p.units } else { sym.units } } else { sym.units }
+        let styles = if par_opt is .Some(p) { if p.styles > sym.styles { p.styles } else { sym.styles } } else { sym.styles }
+        let safe = sanitize_filename(sym.name)
+        for u in 1..=units {
+            for s in 1..=styles {
+                let sch_text = build_synthetic_sch(sym, par_opt, u, s, hidden_pins, hidden_fields)
+                std.sys.write_text(tmp_sch, sch_text) catch { _ => return 1 }
+                let plotted = kicad_plot.plot_schematic_in(tmp_sch, options, mut font) catch { _ => {
+                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
+                    return 254
+                } }
+                if plotted.is_empty() { continue }
+                let canvas = plotted[0].canvas.clone()
+                if bw { canvas.without_colors() }
+                let bbox = canvas_bbox(canvas)
+                let suffix = if s == 2 { "_demorgan" } else if s > 2 { "_alt$s" } else { "" }
+                let leaf = "${safe}_unit$u$suffix.svg"
+                let out_path = kicad_cli.paths.join(dir, leaf)
+                let page = kicad_plot.SvgPage {
+                    name: leaf.clone(),
+                    creator: "Eeschema-SVG",
+                    date: "2026-01-01T00:00:00",
+                    view: bbox,
+                    boxed: true,
+                }
+                let bytes = kicad_plot.write_svg(canvas, page, mut font)
+                std.sys.Fs.write(out_path, bytes.into_vec()) catch { _ => {
+                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
+                    return 1
+                } }
+                written += 1
+            }
+        }
+    }
+    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
+    if written == 0 { return 1 }
+    0
+}
+
+test "sym export svg parses symbol library units, styles, and generates synthetic schematic" {
+    let lib = r#"(kicad_symbol_lib (version 20241209)
+      (symbol "R_Test"
+        (property "Reference" "R" (at 0 2 0))
+        (property "Value" "R_Test" (at 0 -2 0))
+        (symbol "R_Test_0_1" (rectangle (start -1 -2) (end 1 2) (stroke (width 0.254))))
+        (symbol "R_Test_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")))))"#
+    let syms = parse_lib(lib)
+    assert syms.len() == 1 && syms[0].name == "R_Test" && syms[0].units == 1 && syms[0].styles == 1
+    let sch = build_synthetic_sch(syms[0], .None, 1, 1, false, false)
+    assert sch.contains("(lib_id \"R_Test\")") && sch.contains("(unit 1)")
+    assert sanitize_filename("A/B:C") == "A B C"
+}
