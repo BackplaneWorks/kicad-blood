@@ -194,7 +194,17 @@ The [routing API](pkg/pcbnew/ROUTER.md) supports collision highlighting, walk-ar
 
 The table records the earlier C ABI baseline. In separate five-run engine measurements (`6a12399`), QPP median syntax parsing took 50.5 ms, geometry construction 102.1 ms and spatial indexing 3.33 ms. Indexing alone took 0.262 ms on FCC and 0.473 ms on FM1. A QPP delete, query and reinsertion took 26.8 µs using stable slots (`940aa46`).
 
-**Open gaps** include the 25 ms QPP cold-start target, keeping the FFI index current through edits, binding whole-line selection to the transport, and broader comparisons of interactive routing and custom rules. The FFI snapshot still reparses after a revision change. The isolated index timings exclude that work.
+The opt-in C ABI opens `kb_doc_open_routable` and `kb_doc_open_bytes_routable` reuse the scene syntax tree to build the editor document and routing geometry together (`ff6a0a5`, `171f53f`). Ordinary opens still load geometry lazily. The [open comparison](pkg/router_probe/open_compare.py) ran seven alternating pairs per board on CPU 4 with the release shared library built at `363e60f`. Each fresh handle queried the first front copper track returned by the live 17.4 API. Both modes returned byte-identical hit lists containing that UUID and preserved the original board bytes.
+
+| Board | Default open | Default first query | Default total | Routable open | Routable first query | Routable total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| QPP | 102.378 | 124.603 | 229.457 | 159.370 | 2.363 | 161.750 |
+| FCC | 6.968 | 7.989 | 14.956 | 12.351 | 0.193 | 12.543 |
+| FM1 | 11.867 | 17.165 | 29.306 | 22.074 | 0.524 | 22.593 |
+
+Times are independent medians in milliseconds for the in-memory opens and an anonymous `route.board_hits` request without project or custom rules. Totals include scene construction and exclude file I/O, oracle setup and serialization checks. The routable handle meets the 25 ms QPP first-query goal. Opening plus querying still exceeds 25 ms.
+
+The FFI retains the snapshot across eligible single-track and via translations (`5856fd0`). Other edits, including insertion and deletion, can still force a reparse. Whole-line selection through IPC and broader interactive routing and custom rule comparisons remain open.
 
 ### Eeschema symlib, annotator, netlist/BOM/SPICE & PCB stackup/ratsnest/update
 
