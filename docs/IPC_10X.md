@@ -170,10 +170,10 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 
 | Metric | Hard Budget | Verification Script |
 | --- | --- | --- |
-| CLI startup | `< 50 ms` | `scripts/bench-compare.sh` (`blood-kicad-cli --version`: `0.38 ms` vs `kicad-cli` `94.77 ms`) |
-| IPC-ready startup | `< 50 ms` | Requires a successful request on a freshly launched server |
+| CLI startup | `< 1 ms` | `scripts/bench-compare.sh` (`blood-kicad-cli --version`: `0.32 ms` vs `kicad-cli` `131.17 ms`, 416×) |
+| IPC-ready startup | `< 2 ms` | `scripts/bench-compare.sh` (`kicad-blood-ipc` start → `GetVersion` reply: `1.09 ms` vs `kicad-cli api-server` `129.64 ms`, 118×; `--describe`: `0.39 ms`) |
 | Typical board parse + syntax index (`usb-test-board`, `MVAVE_FM1`) | `< 50 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`3.25–9.20 ms`) |
 | Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`44.41–65.12 ms`) |
 | Library startup scans | `0` eager scans (lazy indexed lookup only) | Architectural invariant |
-| Export parity vs `kicad-cli 10.99.0-bp.17.4` | 100% tool/component/layer/bbox match | `scripts/test-parity.sh`, `scripts/test-format-oracle.sh` |
-| Live 1-human + 3-agent concurrency | 0 lost edits, deterministic overlap conflict, isolated actor undo, lossless KiCad 10 save | `scripts/test-coedit.sh` (`pkg/kicad_coedit_test`) |
+| Export parity vs `kicad-cli 10.99.0-bp.17.4` | 100% tool/component/layer/bbox/STEP/IPC-D-356 match | `scripts/test-parity.sh`, `scripts/test-step.sh` (`< 2.3 ppm`), `scripts/test-ipcd356.sh` (8,948/8,948 `cmp`-identical), `scripts/test-format-oracle.sh` |
+| Live 1-human + 3-agent concurrency | 0 lost edits, deterministic overlap conflict, isolated actor undo, lossless KiCad 10 save | `scripts/test-coedit.sh`, `scripts/test-ipc.sh` (251 co-edit checks, 729/729 corpus comparisons) |

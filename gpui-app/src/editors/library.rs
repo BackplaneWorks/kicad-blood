@@ -1,25 +1,19 @@
 //! What the symbol and footprint editors share: the open file with its undo history, geometry on KiCad's
 //! nodes, hit-testing, and the GPUI view. `symbol_editor` and `footprint_editor` say how each format draws,
 //! which tools it has and which fields its items carry.
-use super::{
-    footprint_editor::FootprintKind,
-    sexpr::{self, Sexpr, atom, list, num, quote},
-    symbol_editor::SymbolKind,
-};
+use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
-    canvas::{self, Item, Rect, Scene, Shape, Viewport, XY},
-    theme::Theme,
-};
-use gpui::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollWheelEvent, SharedString, Window, div,
-    prelude::*, px, uniform_list,
+    canvas::{self, Item, Rect, Shape, XY},
+    ui::icons::Icon,
 };
 use std::{
     collections::BTreeSet,
     hash::{BuildHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
+
+mod view;
+pub use view::{LibraryEditor, LibraryEvent};
 
 /// Where a node sits inside its symbol or footprint: `outer` is 0 for a direct child, else the index of the
 /// unit that holds it; `inner` is the index within that list. Neither inner index is ever 0 (the keyword).
@@ -48,7 +42,50 @@ pub enum Tool {
     Line,
     Rect,
     Circle,
+    Arc,
+    Polygon,
     Text,
+    /// Click pins or pads in turn to number them.
+    Number,
+    /// Click the point that becomes the origin.
+    Origin,
+}
+
+impl Tool {
+    pub fn icon(self, symbols: bool) -> Icon {
+        match self {
+            Self::Select => Icon::Select,
+            Self::Pin if symbols => Icon::Pin,
+            Self::Pin => Icon::Pad,
+            Self::Line => Icon::Line,
+            Self::Rect => Icon::Rectangle,
+            Self::Circle => Icon::Circle,
+            Self::Arc => Icon::Arc,
+            Self::Polygon => Icon::Polygon,
+            Self::Text => Icon::Text,
+            Self::Number => Icon::Annotate,
+            Self::Origin => Icon::Origin,
+        }
+    }
+
+    /// What the next click does, given how many points are placed.
+    pub fn hint(self, placed: usize) -> &'static str {
+        match (self, placed) {
+            (Self::Select, _) => "",
+            (Self::Pin | Self::Text, _) => "Click to place",
+            (Self::Line | Self::Polygon, 0) => "Click the first point",
+            (Self::Line | Self::Polygon, _) => "Click the next point, double-click or Enter to finish",
+            (Self::Rect, 0) => "Click a corner",
+            (Self::Rect, _) => "Click the opposite corner",
+            (Self::Circle, 0) => "Click the centre",
+            (Self::Circle, _) => "Click the edge",
+            (Self::Arc, 0) => "Click the start",
+            (Self::Arc, 1) => "Click the end",
+            (Self::Arc, _) => "Click a point on the arc",
+            (Self::Number, _) => "Click each one in order",
+            (Self::Origin, _) => "Click the new origin",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +95,12 @@ pub enum FieldKind {
     Choice(&'static [&'static str]),
     /// `(key yes)`, a bare `key`, or absent.
     Flag,
+    /// A number the file leaves out until it is set. Setting it to nothing takes it out again.
+    Optional,
+    /// One word among the items of the list at `path`. Words of the same group replace each other.
+    Word(&'static str, &'static [&'static str]),
+    /// `(key token)` chosen by label. The empty token means the list is absent.
+    Named(&'static [(&'static str, &'static str)]),
 }
 
 /// One editable value: argument `index` of the list reached through `path`.
@@ -71,25 +114,83 @@ pub struct Field {
 }
 
 pub fn field(node: &Sexpr, label: &str, path: &[&'static str], index: usize, kind: FieldKind) -> Option<Field> {
-    let value = if kind == FieldKind::Flag {
-        let holder = node.at(&path[..path.len() - 1])?;
-        if holder.flag(path[path.len() - 1]) { "yes".into() } else { "no".into() }
-    } else {
-        let at = node.at(path)?;
-        let written = at.arg(index);
-        if kind == FieldKind::Number && written.is_empty() { "0".into() } else { written }
+    let yes = |on| if on { "yes".to_string() } else { "no".to_string() };
+    let value = match kind {
+        FieldKind::Flag => yes(node.at(&path[..path.len() - 1]).is_some_and(|h| h.flag(path[path.len() - 1]))),
+        FieldKind::Word(word, _) => yes(node.at(path).is_some_and(|n| n.items()[1..].iter().any(|w| w.text() == word))),
+        FieldKind::Optional => node.at(path).map(|n| n.arg(index)).unwrap_or_default(),
+        FieldKind::Named(options) => {
+            let token = node.at(path).map(|n| n.arg(index));
+            let found = options.iter().find(|o| token.as_deref().unwrap_or("") == o.0);
+            // A bare `(key)` means the first real choice.
+            let found = if token.as_deref() == Some("") { options.iter().find(|o| !o.0.is_empty()) } else { found };
+            found.map_or_else(|| token.unwrap_or_default(), |o| o.1.into())
+        }
+        FieldKind::Number => {
+            let written = node.at(path)?.arg(index);
+            if written.is_empty() { "0".into() } else { written }
+        }
+        FieldKind::Text | FieldKind::Choice(_) => node.at(path)?.arg(index),
     };
     Some(Field { label: label.into(), path: path.to_vec(), index, kind, value })
 }
 
+/// The child list `key` of `node`, made if absent. It goes with the settings KiCad writes before the drawing.
+fn ensure<'a>(node: &'a mut Sexpr, key: &str) -> &'a mut Sexpr {
+    if node.get(key).is_none() {
+        let content = |n: &Sexpr| matches!(n.key(), "property" | "pad" | "symbol" | "uuid" | "zone" | "model") || n.key().starts_with("fp_");
+        let at = node.items().iter().position(content).unwrap_or(node.items().len());
+        node.items_mut().insert(at, list(key, []));
+    }
+    node.get_mut(key).expect("it was just made")
+}
+
 pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String> {
     let missing = || format!("{} is no longer there", f.label);
+    if let FieldKind::Word(word, group) = f.kind {
+        let n = f.path.iter().fold(node, |n, k| ensure(n, k));
+        let items = n.items_mut();
+        // `layers` holds quoted names, `attr` bare words.
+        let new = if word.contains('.') { quote(word) } else { atom(word) };
+        let old = |i: &Sexpr| i.text() == word || (value == "yes" && group.contains(&i.text().as_str()));
+        let keep = items.remove(0);
+        items.retain(|i| !old(i));
+        if value == "yes" {
+            items.push(new);
+        }
+        items.insert(0, keep);
+        return Ok(());
+    }
+    if matches!(f.kind, FieldKind::Optional | FieldKind::Named(_)) {
+        let (key, parents) = f.path.split_last().ok_or_else(missing)?;
+        let token = match f.kind {
+            FieldKind::Named(options) => {
+                let o = options.iter().find(|o| o.1 == value).ok_or_else(|| format!("{value} is not a choice"))?;
+                (!o.0.is_empty()).then(|| atom(o.0))
+            }
+            _ if value.trim().is_empty() => None,
+            _ => {
+                let v: f64 = value.trim().parse().map_err(|_| format!("{} must be a number", f.label))?;
+                if !v.is_finite() || v.abs() > 10_000. {
+                    return Err(format!("{} is out of range", f.label));
+                }
+                Some(num(v))
+            }
+        };
+        let n = parents.iter().fold(node, |n, k| ensure(n, k));
+        match token {
+            Some(t) => {
+                let items = ensure(n, key).items_mut();
+                items.truncate(1);
+                items.push(t);
+            }
+            None => n.items_mut().retain(|c| c.key() != *key),
+        }
+        return Ok(());
+    }
     if f.kind == FieldKind::Flag {
         let (key, parents) = f.path.split_last().ok_or_else(missing)?;
-        let mut n = node;
-        for k in parents {
-            n = n.get_mut(k).ok_or_else(missing)?;
-        }
+        let n = parents.iter().fold(node, |n, k| ensure(n, k));
         n.items_mut().retain(|c| !matches!(c, Sexpr::Atom(a) if a == key));
         if value == "yes" || n.get(key).is_some() {
             n.set(list(key, [atom(if value == "yes" { "yes" } else { "no" })]));
@@ -134,11 +235,56 @@ pub trait Kind {
     fn grid(&self) -> f64;
     fn draw(&self, doc: &LibDoc, cell: &Sexpr, unit: Unit) -> Vec<Item>;
     /// A new node from the clicked points (file coordinates), and the id of the unit it belongs in.
-    fn create(&self, cell: &mut Sexpr, tool: Tool, points: &[XY], unit: Unit) -> Option<u64>;
+    /// `layer` is where a footprint's drawing goes.
+    fn create(&self, cell: &mut Sexpr, tool: Tool, points: &[XY], unit: Unit, layer: &str) -> Option<u64>;
+    /// Where copies go: 0 for the cell itself, else the index of the unit's list, made if absent.
+    fn holder(&self, cell: &mut Sexpr, unit: Unit) -> usize;
+    /// The pins or pads, for the table: id and unit number (0 when shared by all units).
+    fn rows(&self, cell: &Sexpr) -> Vec<(u64, u32)>;
+    /// Labels of the fields the table shows, and their widths.
+    fn columns(&self) -> &'static [(&'static str, f32)];
+    fn check(&self, cell: &Sexpr) -> Vec<Problem>;
     /// The fields of an item, or of the whole symbol or footprint for `None`.
     fn fields(&self, cell: &Sexpr, id: Option<u64>) -> Vec<Field>;
     /// Called on every changed cell, to keep names that must agree in step.
     fn settle(&self, before: &Sexpr, after: &mut Sexpr);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub error: bool,
+    pub text: String,
+    /// The item to select, if it is about one.
+    pub id: Option<u64>,
+}
+
+/// The number of a pin or pad.
+pub fn number(n: &Sexpr) -> Option<String> {
+    match n.key() {
+        "pad" => Some(n.arg(0)),
+        "pin" => Some(n.get("number")?.arg(0)),
+        _ => None,
+    }
+}
+
+pub fn set_number(n: &mut Sexpr, value: &str) {
+    let holder = if n.key() == "pin" { n.get_mut("number") } else { Some(n) };
+    if let Some(slot) = holder.and_then(|h| h.items_mut().get_mut(1)) {
+        *slot = quote(value);
+    }
+}
+
+/// The number after this one: `7` to `8`, `A9` to `A10`. Without digits it gains a 1.
+pub fn following(number: &str) -> String {
+    let head = number.trim_end_matches(|c: char| c.is_ascii_digit());
+    let next = number[head.len()..].parse::<u64>().map_or(1, |n| n.saturating_add(1));
+    format!("{head}{next}")
+}
+
+/// Sorts `A2` before `A10`.
+pub fn natural(s: &str) -> (String, u64) {
+    let head = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    (head.into(), s[head.len()..].parse().unwrap_or(0))
 }
 
 /// The part of a multi-unit symbol on screen.
@@ -158,7 +304,7 @@ enum Change {
 pub struct LibDoc {
     pub path: PathBuf,
     cells: Vec<Sexpr>,
-    symbols: bool,
+    pub symbols: bool,
     undo: Vec<(Change, u64)>,
     redo: Vec<(Change, u64)>,
     state: u64,
@@ -174,6 +320,37 @@ fn digest(bytes: &[u8]) -> u64 {
 }
 
 impl LibDoc {
+    /// Create a library footprint without replacing an existing file, even if a
+    /// different editor has saved to the chosen path since the picker closed.
+    pub fn create_footprint(mut path: PathBuf) -> Result<Self, String> {
+        use std::io::Write;
+        if path.extension().and_then(|s| s.to_str()) != Some("kicad_mod") {
+            path.as_mut_os_string().push(".kicad_mod");
+        }
+        let name = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid footprint name")?;
+        if name.trim().is_empty() || name.starts_with('.') || name.contains([':', '/', '\\', '"', '<', '>', '|', '?', '*'])
+            || name.chars().any(char::is_control)
+        {
+            return Err("Choose a valid footprint name".into());
+        }
+        let property = |key: &str, value: &str, y: f64, layer: &str| list("property", [
+            quote(key), quote(value), list("at", [num(0.), num(y), num(0.)]),
+            list("layer", [quote(layer)]), list("uuid", [uuid()]), font(1.),
+        ]);
+        let text = list("footprint", [
+            quote(name), list("version", [atom("20241229")]), list("generator", [quote("kicad-blood")]),
+            list("layer", [quote("F.Cu")]),
+            property("Reference", "REF**", -2., "F.SilkS"),
+            property("Value", name, 2., "F.Fab"),
+        ]).to_file();
+        let doc = Self::from_text(&path, &text)?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.persist_noclobber(&path).map_err(|e| format!("Cannot create {}: {}", path.display(), e.error))?;
+        Ok(doc)
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         Self::from_text(path, &text)
@@ -297,11 +474,7 @@ impl LibDoc {
         if !self.symbols {
             return Err("A .kicad_mod file holds one footprint".into());
         }
-        let names: BTreeSet<String> = self.parts().into_iter().map(|(_, n)| n).collect();
-        let name = std::iter::once("NewSymbol".to_string())
-            .chain((2..).map(|n| format!("NewSymbol{n}")))
-            .find(|n| !names.contains(n))
-            .expect("an endless supply of names");
+        let name = self.free_name("NewSymbol");
         self.commit(Change::Insert(self.cells.len(), super::symbol_editor::blank(&name)));
         Ok(self.cells.len() - 1)
     }
@@ -316,6 +489,31 @@ impl LibDoc {
         }
         self.commit(Change::Remove(i));
         Ok(())
+    }
+
+    fn free_name(&self, stem: &str) -> String {
+        let names: BTreeSet<String> = self.parts().into_iter().map(|(_, n)| n).collect();
+        std::iter::once(stem.to_string())
+            .chain((2..).map(|n| format!("{stem}{n}")))
+            .find(|n| !names.contains(n))
+            .expect("an endless supply of names")
+    }
+
+    /// A copy of a symbol, or one derived from it: sharing its drawing, with fields of its own.
+    pub fn copy_symbol(&mut self, i: usize, derived: bool) -> Result<usize, String> {
+        let Some(old) = self.cells.get(i).filter(|c| self.symbols && c.key() == "symbol") else {
+            return Err("There is no symbol to copy".into());
+        };
+        let mut new = old.clone();
+        let name = self.free_name(&format!("{}_{}", old.arg(0), if derived { "derived" } else { "copy" }));
+        new.items_mut()[1] = quote(&name);
+        super::symbol_editor::SymbolKind.settle(old, &mut new);
+        if derived && old.get("extends").is_none() {
+            let fields = new.all("property").cloned();
+            new = list("symbol", [quote(&name), list("extends", [quote(&old.arg(0))])].into_iter().chain(fields));
+        }
+        self.commit(Change::Insert(self.cells.len(), new));
+        Ok(self.cells.len() - 1)
     }
 
     /// The symbol this one is derived from: in this file, or beside it in an unpacked `.kicad_symdir` library.
@@ -402,6 +600,43 @@ pub fn transform(n: &mut Sexpr, f: &dyn Fn(XY) -> XY, degrees: f64) {
             }
             "pts" | "arc" | "polygon" => transform(c, f, 0.),
             _ => {}
+        }
+    }
+}
+
+/// Mirror the item in the line through `c`: left to right, or top to bottom when `vertical`.
+pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
+    let axis = usize::from(vertical);
+    let flip = |mut p: XY, about: XY| {
+        p[axis] = 2. * about[axis] - p[axis];
+        p
+    };
+    transform(n, &|p| flip(p, c), 0.);
+    let (pad, pin) = (n.key() == "pad", n.key() == "pin");
+    if let Some(at) = n.get_mut("at").filter(|_| pad || pin) {
+        let a = at.num(2).unwrap_or(0.);
+        let turned = num(if vertical || pad { -a } else { 180. - a }.rem_euclid(360.));
+        at.items_mut().truncate(3);
+        if turned.text() != "0" || !pad {
+            at.items_mut().push(turned);
+        }
+    }
+    if !pad {
+        return;
+    }
+    if let Some(o) = n.get_mut("drill").and_then(|d| d.get_mut("offset")) {
+        if let (Some(x), Some(y)) = (o.num(0), o.num(1)) {
+            o.items_mut().splice(1..3, flip([x, y], [0.; 2]).map(num));
+        }
+    }
+    let (from, to) = if vertical { ("top", "bottom") } else { ("left", "right") };
+    for corner in n.get_mut("chamfer").map(|c| c.items_mut().iter_mut().skip(1)).into_iter().flatten() {
+        let name = corner.text();
+        *corner = atom(&if name.contains(from) { name.replace(from, to) } else { name.replace(to, from) });
+    }
+    for g in n.get_mut("primitives").map(|p| p.items_mut().iter_mut().skip(1)).into_iter().flatten() {
+        if !g.items().is_empty() {
+            transform(g, &|p| flip(p, [0.; 2]), 0.);
         }
     }
 }
@@ -554,7 +789,7 @@ pub fn spin(p: XY, c: XY, degrees: f64) -> XY {
     [c[0] + x * k + y * s, c[1] - x * s + y * k]
 }
 
-fn arc_through(a: XY, m: XY, b: XY, w: f64) -> Shape {
+pub fn arc_through(a: XY, m: XY, b: XY, w: f64) -> Shape {
     let (ax, ay, bx, by) = (m[0] - a[0], m[1] - a[1], b[0] - a[0], b[1] - a[1]);
     let d = 2. * (ax * by - ay * bx);
     if d.abs() < 1e-9 {
@@ -692,730 +927,21 @@ pub fn within(items: &[Item], r: Rect, crossing: bool) -> BTreeSet<u64> {
     if crossing { inside } else { inside.difference(&out).copied().collect() }
 }
 
-enum Drag {
-    Pan(gpui::Point<gpui::Pixels>),
-    Move { from: XY, to: XY },
-    Marquee { from: XY, to: XY, add: bool },
-}
 
-pub enum LibraryEvent {
-    /// The dirty flag, title or open file may have changed.
-    Changed,
-}
-
-/// The symbol or footprint editor. Mount it as a view; it handles its own keys while focused.
-pub struct LibraryEditor {
-    pub doc: LibDoc,
-    kind: Box<dyn Kind>,
-    theme: Theme,
-    focus: FocusHandle,
-    view: Viewport,
-    scene: Scene,
-    current: usize,
-    unit: Unit,
-    selected: BTreeSet<u64>,
-    tool: Tool,
-    points: Vec<XY>,
-    drag: Option<Drag>,
-    editing: Option<(usize, String)>,
-    message: Option<String>,
-    /// Save was refused because the file changed on disk; saving again overwrites it.
-    conflict: bool,
-}
-
-impl EventEmitter<LibraryEvent> for LibraryEditor {}
-
-impl Focusable for LibraryEditor {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl LibraryEditor {
-    pub fn open(path: &Path, cx: &mut App) -> Result<Entity<Self>, String> {
-        let doc = LibDoc::open(path)?;
-        Ok(cx.new(|cx| Self::new(doc, cx)))
-    }
-
-    /// For a document read on a background thread.
-    pub fn new(doc: LibDoc, cx: &mut Context<Self>) -> Self {
-        let kind: Box<dyn Kind> = if doc.symbols { Box::new(SymbolKind) } else { Box::new(FootprintKind) };
-        let current = doc.parts().first().map_or(0, |p| p.0);
-        let mut view = Viewport::default();
-        view.grid_mm = kind.grid();
-        let mut this = Self {
-            doc,
-            kind,
-            theme: Theme::default(),
-            focus: cx.focus_handle(),
-            view,
-            scene: Scene::default(),
-            current,
-            unit: Unit { number: 1, style: 1 },
-            selected: BTreeSet::new(),
-            tool: Tool::Select,
-            points: vec![],
-            drag: None,
-            editing: None,
-            message: None,
-            conflict: false,
-        };
-        this.show(current, cx);
-        this
-    }
-
-    pub fn dirty(&self) -> bool {
-        self.doc.dirty()
-    }
-
-    pub fn title(&self) -> String {
-        let name = self.doc.path.file_name().unwrap_or_default().to_string_lossy();
-        format!("{name}{}", if self.dirty() { " *" } else { "" })
-    }
-
-    /// Show one symbol of the library, by the index `LibDoc::parts` gives.
-    pub fn show(&mut self, cell: usize, cx: &mut Context<Self>) {
-        self.current = cell;
-        self.unit = Unit { number: 1, style: 1 };
-        self.selected.clear();
-        self.cancel();
-        self.refresh(cx);
-        self.view.fit(self.scene.bounds());
-    }
-
-    fn cancel(&mut self) {
-        self.points.clear();
-        self.drag = None;
-        self.editing = None;
-    }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let items = self.doc.cell(self.current).map(|c| self.kind.draw(&self.doc, c, self.unit)).unwrap_or_default();
-        self.selected.retain(|id| items.iter().any(|i| i.id == *id));
-        self.scene = Scene::new(items);
-        self.sync(cx);
-        cx.emit(LibraryEvent::Changed);
-    }
-
-    /// Selection and previews, without redrawing the part itself.
-    fn sync(&mut self, cx: &mut Context<Self>) {
-        self.scene.selected = self.selected.iter().copied().collect();
-        self.scene.overlay = self.overlay();
-        cx.notify();
-    }
-
-    fn overlay(&self) -> Vec<Item> {
-        const GHOST: u32 = 0xcbf1ffc0;
-        let line = |shape| Item { id: 0, layer: 0, color: GHOST, shape };
-        let hair = 1.5 / self.view.px_per_mm();
-        // The origin cross is in millimetres: the zoom is not known until the first layout. No width draws a hairline.
-        let o = self.kind.grid();
-        let mut out = vec![line(Shape::Line([-o, 0.], [o, 0.], 0.)), line(Shape::Line([0., -o], [0., o], 0.))];
-        match &self.drag {
-            Some(Drag::Move { from, to }) if from != to => {
-                let d = [to[0] - from[0], to[1] - from[1]];
-                let picked = self.scene.items().iter().filter(|i| self.selected.contains(&i.id));
-                out.extend(picked.map(|i| Item { shape: super::tools::shifted(&i.shape, d), ..i.clone() }));
-            }
-            Some(Drag::Marquee { from: [x, y], to: [r, b], .. }) => {
-                out.push(line(Shape::Polygon(vec![[*x, *y], [*r, *y], [*r, *b], [*x, *b]], hair)));
-            }
-            _ => {}
-        }
-        if let (Some(&a), Some(c)) = (self.points.last(), self.view.cursor.map(|c| self.view.snap(c))) {
-            match self.tool {
-                Tool::Line => {
-                    out.extend(self.points.windows(2).map(|s| line(Shape::Line(s[0], s[1], hair))));
-                    out.push(line(Shape::Line(a, c, hair)));
-                }
-                Tool::Rect => out.push(line(Shape::Polygon(vec![a, [c[0], a[1]], c, [a[0], c[1]]], hair))),
-                Tool::Circle => {
-                    out.push(line(Shape::Circle(a, (c[0] - a[0]).hypot(c[1] - a[1]).max(hair), hair)))
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-
-    fn attempt<T>(&mut self, cx: &mut Context<Self>, r: Result<T, String>) -> Option<T> {
-        let ok = match r {
-            Ok(v) => {
-                self.message = None;
-                Some(v)
-            }
-            Err(e) => {
-                self.message = Some(e);
-                None
-            }
-        };
-        self.refresh(cx);
-        ok
-    }
-
-    fn edit_selected(&mut self, cx: &mut Context<Self>, f: impl Fn(&mut Sexpr)) {
-        let ids = self.selected.clone();
-        let r = self.doc.edit(&*self.kind, self.current, |cell| {
-            ids.iter().filter_map(|id| node_mut(cell, *id).map(&f)).for_each(drop);
-            Ok(())
-        });
-        self.attempt(cx, r);
-    }
-
-    /// `delta` in canvas millimetres.
-    pub fn move_selected(&mut self, [dx, dy]: XY, cx: &mut Context<Self>) {
-        let dy = dy * self.kind.y();
-        self.edit_selected(cx, |n| transform(n, &|[x, y]| [x + dx, y + dy], 0.));
-    }
-
-    fn pivot(&self) -> Option<XY> {
-        let cell = self.doc.cell(self.current)?;
-        if let (1, Some(id)) = (self.selected.len(), self.selected.first()) {
-            return anchor(node(cell, *id)?);
-        }
-        let [x, y, r, b] = self.scene.selection_bounds()?;
-        let [cx, cy] = self.view.snap([(x + r) / 2., (y + b) / 2.]);
-        Some([cx, cy * self.kind.y()])
-    }
-
-    pub fn rotate_selected(&mut self, degrees: f64, cx: &mut Context<Self>) {
-        let Some(c) = self.pivot() else { return };
-        // `spin` works on a Y-down screen; a Y-up file turns the other way.
-        let turn = degrees * self.kind.y();
-        self.edit_selected(cx, |n| transform(n, &|p| spin(p, c, turn), degrees));
-    }
-
-    pub fn mirror_selected(&mut self, cx: &mut Context<Self>) {
-        let Some([cx0, _]) = self.pivot() else { return };
-        self.edit_selected(cx, |n| {
-            transform(n, &|[x, y]| [2. * cx0 - x, y], 0.);
-            if let ("pin", Some(at)) = (n.key().to_string().as_str(), n.get_mut("at")) {
-                let a = at.num(2).unwrap_or(0.);
-                if a.rem_euclid(180.) == 0. && at.items().len() > 3 {
-                    at.items_mut()[3] = num((180. - a).rem_euclid(360.));
-                }
-            }
-        });
-    }
-
-    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        let ids = std::mem::take(&mut self.selected);
-        let r = self.doc.edit(&*self.kind, self.current, |cell| {
-            if ids.iter().any(|id| node(cell, *id).is_some_and(|n| n.key() == "property")) {
-                return Err("Fields cannot be deleted here, hide them instead".into());
-            }
-            for id in ids.iter().rev() {
-                let (outer, inner) = ((id >> 32) as usize, *id as u32 as usize);
-                let parent = if outer == 0 { &mut *cell } else { &mut cell.items_mut()[outer] };
-                parent.items_mut().remove(inner);
-            }
-            Ok(())
-        });
-        self.attempt(cx, r);
-    }
-
-    pub fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
-        let (ids, g) = (self.selected.clone(), self.view.grid_mm);
-        let r = self.doc.edit(&*self.kind, self.current, |cell| {
-            let mut made = BTreeSet::new();
-            for i in ids {
-                let Some(mut n) = node(cell, i).filter(|n| n.key() != "property").cloned() else { continue };
-                transform(&mut n, &|[x, y]| [x + g, y + g], 0.);
-                for key in ["uuid", "tstamp"] {
-                    if let Some(u) = n.get_mut(key) {
-                        u.items_mut()[1] = uuid();
-                    }
-                }
-                let outer = (i >> 32) as usize;
-                let parent = if outer == 0 { &mut *cell } else { &mut cell.items_mut()[outer] };
-                parent.items_mut().push(n);
-                made.insert(id(outer, parent.items().len() - 1));
-            }
-            Ok(made)
-        });
-        if let Ok(made) = &r {
-            self.selected = made.clone();
-        }
-        self.attempt(cx, r);
-    }
-
-    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        let r = self.doc.save(self.conflict);
-        self.conflict = r.is_err() && !self.conflict && self.doc.path.exists();
-        let r = r.map_err(|e| if self.conflict { format!("{e}. Save again to overwrite it.") } else { e });
-        let ok = self.attempt(cx, r).is_some();
-        if ok {
-            self.message = Some(format!("Saved {}", self.doc.path.display()));
-        }
-        ok
-    }
-
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.cancel();
-        self.selected.clear();
-        self.doc.undo();
-        self.still_there(cx);
-    }
-
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.cancel();
-        self.selected.clear();
-        self.doc.redo();
-        self.still_there(cx);
-    }
-
-    /// Undo can take away the symbol on screen.
-    fn still_there(&mut self, cx: &mut Context<Self>) {
-        let parts = self.doc.parts();
-        if !parts.iter().any(|p| p.0 == self.current) {
-            self.show(parts.last().map_or(0, |p| p.0), cx);
-        } else {
-            self.refresh(cx);
-        }
-    }
-
-    fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        self.cancel();
-        self.tool = tool;
-        if tool != Tool::Select {
-            self.selected.clear();
-        }
-        self.sync(cx);
-    }
-
-    /// Finish the shape under way with the points placed so far.
-    fn finish(&mut self, cx: &mut Context<Self>) {
-        let y = self.kind.y();
-        let points: Vec<XY> = self.points.drain(..).map(|p| [p[0], p[1] * y]).collect();
-        let (tool, unit) = (self.tool, self.unit);
-        let kind = &*self.kind;
-        let r = self.doc.edit(kind, self.current, |cell| Ok(kind.create(cell, tool, &points, unit)));
-        if let Some(Some(id)) = self.attempt(cx, r) {
-            self.selected = [id].into();
-            self.sync(cx);
-        }
-    }
-
-    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
-        self.commit_field(cx);
-        let raw = self.view.pointer(e.position);
-        let at = self.view.snap(raw);
-        if e.button != MouseButton::Left {
-            self.drag = Some(Drag::Pan(e.position));
-            return;
-        }
-        match self.tool {
-            Tool::Select => {
-                let add = e.modifiers.shift || e.modifiers.control;
-                match hit(self.scene.items(), raw, 5. / self.view.px_per_mm()) {
-                    Some(id) => {
-                        if add {
-                            if !self.selected.remove(&id) {
-                                self.selected.insert(id);
-                            }
-                        } else if !self.selected.contains(&id) {
-                            self.selected = [id].into();
-                        }
-                        self.drag = Some(Drag::Move { from: at, to: at });
-                    }
-                    None => {
-                        if !add {
-                            self.selected.clear();
-                        }
-                        self.drag = Some(Drag::Marquee { from: raw, to: raw, add });
-                    }
-                }
-            }
-            Tool::Pin | Tool::Text => {
-                self.points = vec![at];
-                self.finish(cx);
-            }
-            Tool::Rect | Tool::Circle => {
-                if self.points.first() != Some(&at) {
-                    self.points.push(at);
-                }
-                if self.points.len() == 2 {
-                    self.finish(cx);
-                }
-            }
-            Tool::Line => {
-                if e.click_count > 1 && self.points.len() > 1 {
-                    self.finish(cx);
-                } else if self.points.last() != Some(&at) {
-                    self.points.push(at);
-                }
-            }
-        }
-        self.sync(cx);
-    }
-
-    fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.view.pointer(e.position);
-        let at = self.view.snap(raw);
-        match &mut self.drag {
-            Some(Drag::Pan(last)) => {
-                let d = e.position - *last;
-                *last = e.position;
-                self.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
-            }
-            Some(Drag::Move { to, .. }) => *to = at,
-            Some(Drag::Marquee { to, .. }) => *to = raw,
-            None => {}
-        }
-        self.sync(cx);
-    }
-
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match self.drag.take() {
-            Some(Drag::Move { from, to }) if from != to => self.move_selected([to[0] - from[0], to[1] - from[1]], cx),
-            Some(Drag::Marquee { from: [x, y], to: [r, b], add }) => {
-                // As in KiCad: left to right takes what is inside, right to left what it touches.
-                let found = within(self.scene.items(), [x.min(r), y.min(b), x.max(r), y.max(b)], r < x);
-                if !add {
-                    self.selected.clear();
-                }
-                self.selected.extend(found);
-            }
-            _ => {}
-        }
-        self.sync(cx);
-    }
-
-    fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let d = e.delta.pixel_delta(px(40.));
-        self.view.zoom(e.position, (f32::from(d.y) as f64 * 0.005).exp());
-        self.sync(cx);
-    }
-
-    /// Pointer position in the file's own axes, so it agrees with the X and Y fields.
-    fn status(&self) -> String {
-        let [x, y] = self.view.snap(self.view.cursor.unwrap_or_default());
-        // Adding zero turns -0 into 0.
-        format!("X {:.3}   Y {:.3}   Grid {} mm (N)", x + 0., y * self.kind.y() + 0., self.view.grid_mm)
-    }
-
-    fn fields(&self) -> Vec<Field> {
-        let Some(cell) = self.doc.cell(self.current) else { return vec![] };
-        match self.selected.len() {
-            0 => self.kind.fields(cell, None),
-            1 => self.kind.fields(cell, self.selected.first().copied()),
-            _ => vec![],
-        }
-    }
-
-    fn set(&mut self, f: &Field, value: &str, cx: &mut Context<Self>) {
-        let target = self.selected.first().copied();
-        let r = self.doc.edit(&*self.kind, self.current, |cell| match target {
-            Some(id) => set_field(node_mut(cell, id).ok_or("The item is gone")?, f, value),
-            // `property:Name` picks the symbol's or footprint's own field by name.
-            None => match f.path.first().and_then(|p| p.strip_prefix("property:")) {
-                Some("") => {
-                    let named = |n: &&mut Sexpr| n.key() == "property" && n.arg(0) == f.label;
-                    let n = cell.items_mut().iter_mut().find(named).ok_or("The field is gone")?;
-                    n.items_mut()[2] = quote(value);
-                    Ok(())
-                }
-                _ => set_field(cell, f, value),
-            },
-        });
-        self.attempt(cx, r);
-    }
-
-    fn commit_field(&mut self, cx: &mut Context<Self>) {
-        let Some((i, value)) = self.editing.take() else { return };
-        if let Some(f) = self.fields().into_iter().nth(i).filter(|f| f.value != value) {
-            self.set(&f, &value, cx);
-        }
-    }
-
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let k = &e.keystroke;
-        let (ctrl, shift) = (k.modifiers.secondary(), k.modifiers.shift);
-        if let Some((_, value)) = &mut self.editing {
-            match k.key.as_str() {
-                "enter" | "tab" => self.commit_field(cx),
-                "escape" => self.editing = None,
-                "backspace" => {
-                    value.pop();
-                }
-                "v" if ctrl => {
-                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        value.push_str(t.trim_end_matches('\n'));
-                    }
-                }
-                "c" if ctrl => cx.write_to_clipboard(ClipboardItem::new_string(value.clone())),
-                "u" if ctrl => value.clear(),
-                _ if !ctrl => value.push_str(k.key_char.as_deref().unwrap_or("")),
-                _ => {}
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let g = self.view.grid_mm;
-        match (ctrl, k.key.as_str()) {
-            (true, "z") if shift => self.redo(cx),
-            (true, "z") => self.undo(cx),
-            (true, "y") => self.redo(cx),
-            (true, "s") if !shift => drop(self.save(cx)),
-            (true, "d") => self.duplicate_selected(cx),
-            (true, "a") => {
-                self.selected = self.scene.items().iter().map(|i| i.id).filter(|i| *i != 0).collect();
-                self.sync(cx);
-            }
-            (false, "escape") if self.points.is_empty() && self.drag.is_none() => self.set_tool(Tool::Select, cx),
-            (false, "escape") => {
-                self.cancel();
-                self.sync(cx);
-            }
-            (false, "enter" | "end") if self.points.len() > 1 => self.finish(cx),
-            (false, "delete" | "backspace") => self.delete_selected(cx),
-            (false, "r") => self.rotate_selected(if shift { -90. } else { 90. }, cx),
-            (false, "x") if self.kind.y() < 0. => self.mirror_selected(cx),
-            (false, "home" | "f") => {
-                self.view.fit(self.scene.bounds());
-                cx.notify();
-            }
-            (false, "n") => {
-                let steps: &[f64] = if self.kind.y() < 0. { &[1.27, 0.635, 0.254, 2.54] } else { &[0.05, 0.1, 0.25, 0.5, 1.] };
-                let i = steps.iter().position(|s| *s == g).map_or(0, |i| (i + 1) % steps.len());
-                self.view.grid_mm = steps[i];
-                cx.notify();
-            }
-            (false, "left") => self.move_selected([-g, 0.], cx),
-            (false, "right") => self.move_selected([g, 0.], cx),
-            (false, "up") => self.move_selected([0., -g], cx),
-            (false, "down") => self.move_selected([0., g], cx),
-            (false, key) => match self.kind.tools().iter().find(|t| t.2.eq_ignore_ascii_case(key)) {
-                Some(t) => self.set_tool(t.0, cx),
-                None => return,
-            },
-            _ => return,
-        }
-        cx.stop_propagation();
-    }
-
-    fn render_parts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let parts = self.doc.parts();
-        let button = |id: &'static str, label: &'static str| {
-            div().id(id).px_2().py_1().cursor_pointer().text_color(t.accent()).hover(|s| s.bg(t.hover())).child(label)
-        };
-        div()
-            .w(px(200.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(t.panel())
-            .border_r_1()
-            .border_color(t.line())
-            .child(div().px_2().py_1().text_color(t.dim()).child(if parts.len() == 1 { "1 symbol".into() } else { format!("{} symbols", parts.len()) }))
-            .child(
-                uniform_list(
-                    "parts",
-                    parts.len(),
-                    cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
-                        let t = &this.theme;
-                        range
-                            .map(|i| {
-                                let (cell, name) = parts[i].clone();
-                                let on = cell == this.current;
-                                div()
-                                    .id(i)
-                                    .px_2()
-                                    .py(px(3.))
-                                    .cursor_pointer()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .when(on, |d| d.bg(t.active()))
-                                    .hover(|s| s.bg(t.hover()))
-                                    .child(name)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.show(cell, cx)))
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .border_t_1()
-                    .border_color(t.line())
-                    .child(button("new", "New").on_click(cx.listener(|this, _, _, cx| {
-                        let r = this.doc.add_symbol();
-                        if let Some(i) = this.attempt(cx, r) {
-                            this.show(i, cx);
-                        }
-                    })))
-                    .child(button("remove", "Delete").on_click(cx.listener(|this, _, _, cx| {
-                        let r = this.doc.remove_symbol(this.current);
-                        if this.attempt(cx, r).is_some() {
-                            this.still_there(cx);
-                        }
-                    }))),
-            )
-    }
-
-    fn render_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let title = match self.selected.len() {
-            0 => self.doc.cell(self.current).map(|c| c.arg(0)).unwrap_or_default(),
-            1 => {
-                let n = self.doc.cell(self.current).and_then(|c| node(c, *self.selected.first()?));
-                let kind = n.map(|n| n.key().trim_start_matches("fp_").to_string()).unwrap_or_default();
-                kind[..1.min(kind.len())].to_uppercase() + kind.get(1..).unwrap_or("")
-            }
-            n => format!("{n} items selected"),
-        };
-        let rows: Vec<AnyElement> = self
-            .fields()
-            .into_iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let open = self.editing.as_ref().filter(|(at, _)| *at == i).map(|(_, v)| format!("{v}|"));
-                let shown = open.clone().unwrap_or_else(|| if f.value.is_empty() { "-".into() } else { f.value.clone() });
-                div()
-                    .id(("field", i))
-                    .px_2()
-                    .py(px(3.))
-                    .flex()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.hover()))
-                    .when(open.is_some(), |d| d.bg(t.active()))
-                    .child(div().w(px(88.)).flex_shrink_0().text_color(t.dim()).child(f.label.clone()))
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(SharedString::from(shown)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus.focus(window);
-                        this.commit_field(cx);
-                        let next = match &f.kind {
-                            FieldKind::Flag => Some(if f.value == "yes" { "no" } else { "yes" }),
-                            FieldKind::Choice(o) => {
-                                Some(o[o.iter().position(|v| *v == f.value).map_or(0, |i| (i + 1) % o.len())])
-                            }
-                            _ => None,
-                        };
-                        match next {
-                            Some(v) => this.set(&f, v, cx),
-                            None => this.editing = Some((i, f.value.clone())),
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        div()
-            .id("fields")
-            .w(px(260.))
-            .h_full()
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .bg(t.panel())
-            .border_l_1()
-            .border_color(t.line())
-            .child(div().px_2().py_1().bg(t.raise()).overflow_hidden().child(title))
-            .children(rows)
-    }
-}
-
-impl Render for LibraryEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let symbols = self.doc.symbols;
-        let units = self.doc.cell(self.current).map_or(1, |c| super::symbol_editor::units(&self.doc, c));
-        let parts = symbols.then(|| self.render_parts(cx).into_any_element());
-        let fields = self.render_fields(cx).into_any_element();
-        let t = &self.theme;
-        let mut bar = div().flex().items_center().px_1().bg(t.panel()).border_b_1().border_color(t.line());
-        for (i, (tool, label, key)) in self.kind.tools().iter().enumerate() {
-            let on = *tool == self.tool;
-            bar = bar.child(
-                div()
-                    .id(("tool", i))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(t.active()).text_color(t.accent()))
-                    .hover(|s| s.bg(t.hover()))
-                    .child(format!("{label} ({key})"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus.focus(window);
-                        this.set_tool(*tool, cx);
-                    })),
-            );
-        }
-        if units > 1 {
-            bar = bar.child(
-                div()
-                    .id("unit")
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.hover()))
-                    .child(format!("Unit {} of {units}", self.unit.number))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.unit.number = this.unit.number % units + 1;
-                        this.selected.clear();
-                        this.cancel();
-                        this.refresh(cx);
-                    })),
-            );
-        }
-        bar = bar.child(div().flex_1()).child(div().px_2().text_color(t.dim()).child(self.title()));
-        let middle = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden()
-            .cursor(CursorStyle::Crosshair)
-            .child(canvas::render(&self.view, &self.scene))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_scroll_wheel(cx.listener(Self::scroll))
-            .when_some(self.message.clone(), |d, m| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_2()
-                        .right_2()
-                        .bottom_2()
-                        .px_2()
-                        .py_1()
-                        .bg(t.raise())
-                        .border_1()
-                        .border_color(t.line())
-                        .text_color(t.warn())
-                        .child(m),
-                )
-            });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(t.bg())
-            .text_color(t.text())
-            .text_size(px(12.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .child(bar)
-            .child(div().flex().flex_1().min_h_0().children(parts).child(middle).child(fields))
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .bg(t.panel())
-                    .border_t_1()
-                    .border_color(t.line())
-                    .text_color(t.dim())
-                    .child(self.status()),
-            )
-    }
+#[cfg(test)]
+#[test]
+fn create_footprint_uses_filename_and_preserves_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Header_2.54");
+    let doc = LibDoc::create_footprint(path.clone()).unwrap();
+    assert!(!doc.dirty());
+    assert_eq!(doc.path, dir.path().join("Header_2.54.kicad_mod"));
+    let reopened = LibDoc::open(&doc.path).unwrap();
+    assert_eq!(reopened.parts(), [(0, "Header_2.54".into())]);
+    let fields: Vec<_> = reopened.cell(0).unwrap().all("property").map(|p| p.arg(1)).collect();
+    assert_eq!(fields, ["REF**", "Header_2.54"]);
+    let existing = std::fs::read(&doc.path).unwrap();
+    assert!(LibDoc::create_footprint(path).is_err());
+    assert_eq!(existing, std::fs::read(doc.path).unwrap());
+    assert!(LibDoc::create_footprint(dir.path().join("a:b")).is_err());
 }

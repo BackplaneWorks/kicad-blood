@@ -22,15 +22,8 @@ pub fn protel_extension(layer: str, copper_layers: i64) -> str {
     if layer == "F.Paste" { return "gtp" }
     if layer == "B.Paste" { return "gbp" }
     if layer == "Edge.Cuts" { return "gm1" }
-    if layer == "In1.Cu" { return "g1" }
-    if layer == "In2.Cu" { return "g2" }
-    if layer == "In3.Cu" { return "g3" }
-    if layer == "In4.Cu" { return "g4" }
-    if layer == "In5.Cu" { return "g5" }
-    if layer == "In6.Cu" { return "g6" }
-    if layer == "In7.Cu" { return "g7" }
-    if layer == "In8.Cu" { return "g8" }
-    if copper_layers > 0 { return "gbr" }
+    let n = kicad_cli.model.physical_layer(layer, copper_layers)
+    if n > 1 && n < copper_layers { return "g${n - 1}" }
     "gbr"
 }
 
@@ -47,12 +40,8 @@ pub fn gerber_filename(board_name: str, layer: str, copper_layers: i64, protel_e
 pub fn x2_file_function(layer: str, copper_layers: i64) -> str {
     if layer == "F.Cu" { return "Copper,L1,Top" }
     if layer == "B.Cu" { return "Copper,L${copper_layers},Bot" }
-    if layer == "In1.Cu" { return "Copper,L2,Inr" }
-    if layer == "In2.Cu" { return "Copper,L3,Inr" }
-    if layer == "In3.Cu" { return "Copper,L4,Inr" }
-    if layer == "In4.Cu" { return "Copper,L5,Inr" }
-    if layer == "In5.Cu" { return "Copper,L6,Inr" }
-    if layer == "In6.Cu" { return "Copper,L7,Inr" }
+    let n = kicad_cli.model.physical_layer(layer, copper_layers)
+    if n > 1 && n < copper_layers { return "Copper,L${n},Inr" }
     if layer == "F.Mask" { return "Soldermask,Top" }
     if layer == "B.Mask" { return "Soldermask,Bot" }
     if layer == "F.Paste" { return "Paste,Top" }
@@ -121,7 +110,16 @@ fn push_coord(mut out: std.bytes.Bytes, x_nm: i64, y_nm: i64, d_op: str) {
     out.push_str("*\n")
 }
 
+fn round_nm(v: f64) -> i64 {
+    if v < 0.0 { (v - 0.5).to_i64() } else { (v + 0.5).to_i64() }
+}
+
 fn push_arc_3pt(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) {
+    push_coord(mut out, x1, y1, "D02")
+    arc_to(mut out, x1, y1, mx, my, x2, y2)
+}
+
+fn arc_to(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) {
     // Work in Gerber Y-up coordinates
     let ax = x1.to_f64()
     let ay = (-y1).to_f64()
@@ -130,28 +128,42 @@ fn push_arc_3pt(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2
     let cx = x2.to_f64()
     let cy = (-y2).to_f64()
 
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    // Solve relative to the start to avoid cancellation far from the origin.
+    let dx = bx - ax
+    let dy = by - ay
+    let ex = cx - ax
+    let ey = cy - ay
+    let d = 2.0 * (dx * ey - dy * ex)
     if d > -1.0 && d < 1.0 {
-        // Collinear fallback
-        push_coord(mut out, x1, y1, "D02")
         push_coord(mut out, mx, my, "D01")
         push_coord(mut out, x2, y2, "D01")
         return
     }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-
-    let i_off = (ux - ax).to_i64()
-    let j_off = (uy - ay).to_i64()
+    let b2 = dx * dx + dy * dy
+    let c2 = ex * ex + ey * ey
+    let ux = ax + (b2 * ey - c2 * dy) / d
+    let uy = ay + (c2 * dx - b2 * ex) / d
+    // KiCad's snapArcCenter tries a 100 nm then 10 nm grid. Accept a
+    // candidate only when all three radii agree to within one nanometre.
+    for grid in [100.0f64, 10.0] {
+        let x = std.f64.floor(ux / grid + 0.5) * grid
+        let y = -std.f64.floor(-uy / grid + 0.5) * grid
+        let r1 = std.f64.sqrt((x-ax)*(x-ax) + (y-ay)*(y-ay))
+        let r2 = std.f64.sqrt((x-bx)*(x-bx) + (y-by)*(y-by))
+        let r3 = std.f64.sqrt((x-cx)*(x-cx) + (y-cy)*(y-cy))
+        if std.num.max(r1, std.num.max(r2, r3)) - std.num.min(r1, std.num.min(r2, r3)) <= 1.0 {
+            ux = x
+            uy = y
+            break
+        }
+    }
+    let i_off = round_nm(ux) - x1
+    let j_off = round_nm(uy) + y1
 
     // Cross product of (B-A) x (C-A) determines CCW (>0 -> G03) vs CW (<0 -> G02)
     let cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     let g_dir = if cross < 0.0 { "G02*" } else { "G03*" }
 
-    push_coord(mut out, x1, y1, "D02")
     out.push_str("G75*\n")
     out.push_str(g_dir)
     out.push_byte(10)
@@ -164,6 +176,56 @@ fn push_arc_3pt(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2
     out.push_byte(74) // J
     out.push_i64(j_off)
     out.push_str("D01*\nG01*\n")
+}
+
+fn graphic_polygon(mut out: std.bytes.Bytes, poly: kicad_cli.model.GrPoly) {
+    if poly.pts.len() < 2 { return }
+    if poly.fill { out.push_str("G36*\n") }
+    let first = poly.pts[0]
+    push_coord(mut out, first.x, first.y, "D02")
+    let k: u64 = 0
+    for i in 1..poly.pts.len() {
+        let a = poly.pts[i-1]
+        let b = poly.pts[i]
+        if k < poly.arcs.len() && poly.arcs[k].0 == i {
+            let mid = poly.arcs[k].1
+            arc_to(mut out, a.x, a.y, mid.x, mid.y, b.x, b.y)
+            k += 1
+        } else { push_coord(mut out, b.x, b.y, "D01") }
+    }
+    push_coord(mut out, first.x, first.y, "D01")
+    if poly.fill { out.push_str("G37*\n") }
+}
+
+// Emit four exact clockwise quarter arcs, preserving cutouts as closed
+// contours. A zero-length lead stroke matches the round cap at the seam.
+fn push_round_rect(mut out: std.bytes.Bytes, rect: kicad_cli.model.GrRect) {
+    let l = std.num.min(rect.x1, rect.x2)
+    let r = std.num.max(rect.x1, rect.x2)
+    let t = std.num.min(rect.y1, rect.y2)
+    let b = std.num.max(rect.y1, rect.y2)
+    let d = std.num.min(rect.radius_nm, std.num.min(r - l, b - t) / 2)
+    let xs = [l + d, r - d, r, r, r - d, l + d, l, l]
+    let ys = [t, t, t + d, b - d, b, b, b - d, t + d]
+    let di = [d, 0, -d, 0]
+    let dj = [0i64, -d, 0, d]
+    if rect.fill { out.push_str("G36*\n") }
+    push_coord(mut out, l, t + d, "D02")
+    if !rect.fill { push_coord(mut out, l, t + d, "D01") }
+    for i in 0..4 {
+        let k = 2 * i
+        out.push_str("G75*\nG02*\nX")
+        out.push_i64(xs[k])
+        out.push_byte(89)
+        out.push_i64(-ys[k])
+        out.push_byte(73)
+        out.push_i64(di[i])
+        out.push_byte(74)
+        out.push_i64(dj[i])
+        out.push_str("D01*\nG01*\n")
+        push_coord(mut out, xs[k+1], ys[k+1], "D01")
+    }
+    if rect.fill { out.push_str("G37*\n") }
 }
 
 fn push_region_poly(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt]) {
@@ -194,222 +256,21 @@ fn push_rotated_rect_region(mut out: std.bytes.Bytes, cx: i64, cy: i64, sx: i64,
     push_region_poly(mut out, pts)
 }
 
-fn push_glyph_seg(mut out: std.bytes.Bytes, ox: i64, oy: i64, ang: i64, sx: i64, sy: i64, x0: i64, y0: i64, x1: i64, y1: i64) {
-    // Glyph cell is 4 wide (0..4) x 6 tall (0..6, y=0 top, y=6 bottom in KiCad Y-down)
-    let lx0 = (x0 * sx) / 4
-    let ly0 = ((y0 - 3) * sy) / 6
-    let lx1 = (x1 * sx) / 4
-    let ly1 = ((y1 - 3) * sy) / 6
-    let p0 = kicad_cli.model.transform_fp_pt(ox, oy, ang, lx0, ly0)
-    let p1 = kicad_cli.model.transform_fp_pt(ox, oy, ang, lx1, ly1)
-    push_coord(mut out, p0.x, p0.y, "D02")
-    push_coord(mut out, p1.x, p1.y, "D01")
-}
-
-fn push_stroke_char(mut out: std.bytes.Bytes, ox: i64, oy: i64, ang: i64, sx: i64, sy: i64, ch: u8) {
-    let c = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
-    if c == 48 { // 0
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 0)
-    } else if c == 49 { // 1
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 0, 2, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 1, 2, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 6, 3, 6)
-    } else if c == 50 { // 2
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 51 { // 3
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 52 { // 4
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-    } else if c == 53 { // 5
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-    } else if c == 54 { // 6
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 0, 3)
-    } else if c == 55 { // 7
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 1, 6)
-    } else if c == 56 { // 8
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-    } else if c == 57 { // 9
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 65 { // A
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 2, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 4, 3, 4)
-    } else if c == 66 { // B
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 3, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 0, 4, 1)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 1, 3, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 3, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 3, 4, 5)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 5, 3, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 6, 0, 6)
-    } else if c == 67 { // C
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 68 { // D
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 3, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 0, 4, 2)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 2, 4, 4)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 4, 3, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 6, 0, 6)
-    } else if c == 69 { // E
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 3, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 70 { // F
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 3, 3)
-    } else if c == 71 { // G
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 2, 3)
-    } else if c == 72 { // H
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-    } else if c == 73 { // I
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 0, 2, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 0, 3, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 6, 3, 6)
-    } else if c == 74 { // J
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 5)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 5, 2, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 6, 0, 5)
-    } else if c == 75 { // K
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 6)
-    } else if c == 76 { // L
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 77 { // M
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 2, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 3, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-    } else if c == 78 { // N
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 4, 0)
-    } else if c == 79 { // O
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-    } else if c == 80 { // P
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 0, 3)
-    } else if c == 81 { // Q
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 4, 4, 6)
-    } else if c == 82 { // R
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 3, 4, 6)
-    } else if c == 83 { // S
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 3, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 0, 6)
-    } else if c == 84 { // T
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 0, 2, 6)
-    } else if c == 85 { // U
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 6, 4, 0)
-    } else if c == 86 { // V
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 2, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 6, 4, 0)
-    } else if c == 87 { // W
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 1, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 6, 2, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 3, 3, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 3, 6, 4, 0)
-    } else if c == 88 { // X
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 6)
-    } else if c == 89 { // Y
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 2, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 2, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 3, 2, 6)
-    } else if c == 90 { // Z
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 0, 4, 0)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 4, 0, 0, 6)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c == 45 { // -
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-    } else if c == 43 { // +
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 3, 4, 3)
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 1, 2, 5)
-    } else if c == 46 { // .
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 2, 5, 2, 6)
-    } else if c == 47 { // /
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 0)
-    } else if c == 95 { // _
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 0, 6, 4, 6)
-    } else if c != 32 {
-        // Fallback small bar for other punctuation
-        push_glyph_seg(mut out, ox, oy, ang, sx, sy, 1, 3, 3, 3)
+fn push_stroke_text(mut out: std.bytes.Bytes, t: kicad_cli.model.GrText) {
+    let at = kicad_scene.Pt { x: t.x, y: t.y }
+    let style = kicad_scene.TextStyle {
+        width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
+        angle: t.angle_mdeg * 1000, spacing: 1000000, flags: t.flags,
     }
-}
-
-fn push_stroke_text(mut out: std.bytes.Bytes, text: str, cx: i64, cy: i64, ang: i64, sx: i64, sy: i64) {
-    let n = text.len()
-    if n == 0 { return }
-    let adv = (sx * 13) / 10
-    let total_w = adv * n.to_i64()
-    let start_x = -(total_w / 2)
-    let i: u64 = 0
-    while i < n {
-        let local_x = start_x + adv * i.to_i64()
-        let p = kicad_cli.model.transform_fp_pt(cx, cy, ang, local_x, 0)
-        push_stroke_char(mut out, p.x, p.y, ang, sx, sy, text.byte(i))
-        i = i + 1
+    let strokes = kicad_scene.stroke_text(t.text, at, style)
+    for run in strokes.runs {
+        let start = run.first.to_u64()
+        let end = start + run.count.to_u64()
+        for i in start..end {
+            let pt = strokes.points[i]
+            let op = if run.count == 1 { "D03" } else if i == start { "D02" } else { "D01" }
+            push_coord(mut out, pt.x, pt.y, op)
+        }
     }
 }
 
@@ -423,11 +284,20 @@ fn default_stroke_func(layer: str) -> str {
     "NonConductor"
 }
 
-fn pad_aper_func(kind: str, layer: str) -> str {
+fn pad_aper_func(p: kicad_cli.model.Pad, layer: str) -> str {
     if !is_copper_layer(layer) { return "NonConductor" }
-    if kind == "smd" { return "SMDPad,CuDef" }
-    if kind == "thru_hole" { return "ComponentPad" }
-    "SMDPad,CuDef"
+    let outer = layer == "F.Cu" || layer == "B.Cu"
+    if p.kind == "np_thru_hole" { return "WasherPad" }
+    if p.fabrication == "pad_prop_heatsink" { return "HeatsinkPad" }
+    if p.fabrication == "pad_prop_castellated" { return "CastellatedPad" }
+    if p.fabrication == "pad_prop_fiducial_glob" { return "FiducialPad,Global" }
+    if p.fabrication == "pad_prop_fiducial_loc" { return "FiducialPad,Local" }
+    if outer && p.fabrication == "pad_prop_bga" { return "BGAPad,CuDef" }
+    if outer && p.fabrication == "pad_prop_testpoint" { return "TestPad" }
+    if outer && p.kind == "connect" { return "ConnectorPad" }
+    if outer && p.kind == "smd" { return "SMDPad,CuDef" }
+    if p.kind == "thru_hole" { return "ComponentPad" }
+    "Conductor"
 }
 
 fn emit_dcode(mut body: std.bytes.Bytes, mut active: u64, code: u64) {
@@ -476,6 +346,70 @@ fn round_params(p: kicad_cli.model.Pad, sx: i64, sy: i64, margin: i64) -> str {
     try { params.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
+// Build a single outline aperture in pad-relative Gerber coordinates.
+// For holes or unfilled primitives retain the constituent plotting path.
+fn custom_outline(p: kicad_cli.model.Pad) -> str {
+    if p.custom_polys.is_empty() && p.custom_circles.is_empty() { return "" }
+    let shapes: Vec<Vec<pcbnew.polygon.Point>> = []
+    if !p.circle_anchor {
+        let corners: Vec<pcbnew.polygon.Point> = []
+        for pt in pcbnew.polygon.rectangle(-p.sx/2, -p.sy/2, p.sx/2, p.sy/2) {
+            let q = kicad_cli.model.transform_fp_pt(0, 0, p.angle_mdeg, pt.x, pt.y)
+            corners.push(pcbnew.polygon.point(q.x, -q.y))
+        }
+        shapes.push(move corners)
+    }
+    for poly in p.custom_polys {
+        if !poly.fill || poly.pts.len() < 3 { return "" }
+        let pts: Vec<pcbnew.polygon.Point> = []
+        for pt in poly.pts { pts.push(pcbnew.polygon.point(pt.x - p.x, p.y - pt.y)) }
+        let expanded = pcbnew.polygon.offset([move pts], poly.width_nm/2, 4)
+        shapes = pcbnew.polygon.boolean(shapes, expanded, .Union)
+    }
+    let pi: f64 = 3.141592653589793
+    let n = p.custom_circles.len() + (if p.circle_anchor { 1 } else { 0 })
+    for i in 0..n {
+        let x: i64 = 0
+        let y: i64 = 0
+        let radius = p.sx / 2
+        if i < p.custom_circles.len() {
+            let c = p.custom_circles[i]
+            if !c.fill { return "" }
+            x = c.cx - p.x
+            y = p.y - c.cy
+            let dx = (c.ex - c.cx).to_f64()
+            let dy = (c.ey - c.cy).to_f64()
+            radius = round_nm(std.f64.sqrt(dx*dx + dy*dy)) + c.width_nm / 2
+        }
+        if radius <= 0 { return "" }
+        // Chordal error below 5 um, with a quadrant-symmetric vertex count.
+        let steps: u64 = 8
+        while steps < 1024 && radius.to_f64() * (1.0 - std.f64.cos(pi/steps.to_f64())) > 5000.0 {
+            steps += 4
+        }
+        let pts: Vec<pcbnew.polygon.Point> = []
+        for k in 0..steps {
+            let a = (2.0*k.to_f64() + 1.0)*pi/steps.to_f64()
+            pts.push(pcbnew.polygon.point(x + round_nm(radius.to_f64()*std.f64.cos(a)),
+                                          y + round_nm(radius.to_f64()*std.f64.sin(a))))
+        }
+        shapes = pcbnew.polygon.boolean(shapes, [move pts], .Union)
+    }
+    if shapes.len() != 1 || shapes[0].len() < 3 || shapes[0].len() > 5000 { return "" }
+    let pts = shapes[0]
+    let out = std.bytes.Bytes.new()
+    out.push_str("4,1,${pts.len()}")
+    for i in 0..(pts.len()+1) {
+        let pt = pts[i % pts.len()]
+        out.push_byte(44)
+        kicad_cli.model.push_nm_mm(mut out, pt.x, 6)
+        out.push_byte(44)
+        kicad_cli.model.push_nm_mm(mut out, pt.y, 6)
+    }
+    out.push_str(",0")
+    out.to_str() ?? ""
+}
+
 pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
     let tab = new_aperture_table()
     let body = std.bytes.Bytes.with_capacity(65536)
@@ -509,16 +443,23 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         i = i + 1
     }
 
-    // 3. Vias (on copper layers)
-    if is_copper_layer(layer) {
-        i = 0
-        while i < board.vias.len() {
-            let code = intern_aperture(mut tab, "C", board.vias[i].size_nm, 0, "ViaPad")
+    // Vias span only the drilled layer pair. Untented openings are
+    // exposed only on mask layers reached by the corresponding via.
+    let ordinal = kicad_cli.model.physical_layer(layer, board.copper_layers)
+    if ordinal != 0 || layer == "F.Mask" || layer == "B.Mask" {
+        for via in board.vias {
+            let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
+            if layer == "F.Mask" {
+                if first != 1 || via.tent_front { continue }
+            } else if layer == "B.Mask" {
+                if last != board.copper_layers || via.tent_back { continue }
+            } else if ordinal < first || ordinal > last { continue }
+            let code = intern_aperture(mut tab, "C", via.size_nm, 0, "ViaPad")
             emit_dcode(mut body, mut active_d, code)
-            if opts.x2 && opts.netlist { net_attr(mut body, board.vias[i].net) }
-            push_coord(mut body, board.vias[i].x, board.vias[i].y, "D03")
-            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
-            i = i + 1
+            let tag = opts.x2 && opts.netlist && ordinal != 0
+            if tag { net_attr(mut body, via.net) }
+            push_coord(mut body, via.x, via.y, "D03")
+            if tag { body.push_str("%TD*%\n") }
         }
     }
 
@@ -536,7 +477,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                 let sy = p.sy + 2 * margin
                 if sx <= 0 || sy <= 0 { j = j + 1; continue }
                 let shape = if p.circle_anchor { "circle" } else { p.shape.clone() }
-                let af = pad_aper_func(p.kind, layer)
+                let af = pad_aper_func(p, layer)
                 let ang = p.angle_mdeg % 360000
                 if ang < 0 { ang = ang + 360000 }
                 if opts.x2 && opts.netlist && is_copper_layer(layer) {
@@ -550,6 +491,15 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                     }
                     body.push_str("*%\n")
                     net_attr(mut body, p.net)
+                }
+                let outline = if p.shape == "custom" && margin == 0 { custom_outline(p) } else { "" }
+                if !outline.is_empty() {
+                    let code = intern_aperture(mut tab, outline, 1, 1, af)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, p.x, p.y, "D03")
+                    if opts.x2 && opts.netlist && is_copper_layer(layer) { body.push_str("%TD*%\n") }
+                    j += 1
+                    continue
                 }
                 if shape == "roundrect" && p.rratio_ppb > 0 {
                     let params = round_params(p, sx, sy, margin)
@@ -669,7 +619,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                 let t = board.footprints[i].texts[j]
                 let code = intern_aperture(mut tab, "C", t.thickness_nm, 0, stroke_fn)
                 emit_dcode(mut body, mut active_d, code)
-                push_stroke_text(mut body, t.text, t.x, t.y, t.angle_mdeg, t.size_x_nm, t.size_y_nm)
+                push_stroke_text(mut body, t)
             }
             j = j + 1
         }
@@ -677,7 +627,13 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         while j < board.footprints[i].rects.len() {
             if board.footprints[i].rects[j].layer == layer {
                 let r = board.footprints[i].rects[j]
-                if r.fill {
+                if r.radius_nm > 0 && r.x1 != r.x2 && r.y1 != r.y2 {
+                    if !r.fill {
+                        let code = intern_aperture(mut tab, "C", r.width_nm, 0, stroke_fn)
+                        emit_dcode(mut body, mut active_d, code)
+                    }
+                    push_round_rect(mut body, r)
+                } else if r.fill {
                     let pts = Vec.with_capacity<kicad_cli.model.Pt>(4)
                     pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y1 })
                     pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y1 })
@@ -699,20 +655,17 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         j = 0
         while j < board.footprints[i].polys.len() {
             if board.footprints[i].polys[j].layer == layer {
-                if board.footprints[i].polys[j].fill {
-                    push_region_poly(mut body, board.footprints[i].polys[j].pts)
-                } else if board.footprints[i].polys[j].pts.len() >= 2 {
+                if !board.footprints[i].polys[j].fill {
                     let code = intern_aperture(mut tab, "C", board.footprints[i].polys[j].width_nm, 0, stroke_fn)
                     emit_dcode(mut body, mut active_d, code)
-                    let k: u64 = 0
-                    push_coord(mut body, board.footprints[i].polys[j].pts[0].x, board.footprints[i].polys[j].pts[0].y, "D02")
-                    k = 1
-                    while k < board.footprints[i].polys[j].pts.len() {
-                        push_coord(mut body, board.footprints[i].polys[j].pts[k].x, board.footprints[i].polys[j].pts[k].y, "D01")
-                        k = k + 1
-                    }
-                    push_coord(mut body, board.footprints[i].polys[j].pts[0].x, board.footprints[i].polys[j].pts[0].y, "D01")
                 }
+                let etched = opts.x2 && board.footprints[i].polys[j].fill && is_copper_layer(layer)
+                if etched {
+                    body.push_str("%TA.AperFunction,EtchedComponent*%\n")
+                    if opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
+                }
+                graphic_polygon(mut body, board.footprints[i].polys[j])
+                if etched { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
@@ -743,7 +696,13 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     while i < board.gr_rects.len() {
         if board.gr_rects[i].layer == layer {
             let r = board.gr_rects[i]
-            if r.fill {
+            if r.radius_nm > 0 && r.x1 != r.x2 && r.y1 != r.y2 {
+                if !r.fill {
+                    let code = intern_aperture(mut tab, "C", r.width_nm, 0, stroke_fn)
+                    emit_dcode(mut body, mut active_d, code)
+                }
+                push_round_rect(mut body, r)
+            } else if r.fill {
                 let pts = Vec.with_capacity<kicad_cli.model.Pt>(4)
                 pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y1 })
                 pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y1 })
@@ -792,19 +751,11 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     i = 0
     while i < board.gr_polys.len() {
         if board.gr_polys[i].layer == layer {
-            if board.gr_polys[i].fill {
-                push_region_poly(mut body, board.gr_polys[i].pts)
-            } else if board.gr_polys[i].pts.len() >= 2 {
+            if !board.gr_polys[i].fill {
                 let code = intern_aperture(mut tab, "C", board.gr_polys[i].width_nm, 0, stroke_fn)
                 emit_dcode(mut body, mut active_d, code)
-                push_coord(mut body, board.gr_polys[i].pts[0].x, board.gr_polys[i].pts[0].y, "D02")
-                let k: u64 = 1
-                while k < board.gr_polys[i].pts.len() {
-                    push_coord(mut body, board.gr_polys[i].pts[k].x, board.gr_polys[i].pts[k].y, "D01")
-                    k = k + 1
-                }
-                push_coord(mut body, board.gr_polys[i].pts[0].x, board.gr_polys[i].pts[0].y, "D01")
             }
+            graphic_polygon(mut body, board.gr_polys[i])
         }
         i = i + 1
     }
@@ -815,7 +766,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
             let t = board.gr_texts[i]
             let code = intern_aperture(mut tab, "C", t.thickness_nm, 0, stroke_fn)
             emit_dcode(mut body, mut active_d, code)
-            push_stroke_text(mut body, t.text, t.x, t.y, t.angle_mdeg, t.size_x_nm, t.size_y_nm)
+            push_stroke_text(mut body, t)
         }
         i = i + 1
     }
@@ -824,13 +775,16 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     i = 0
     while i < board.zones.len() {
         if board.zones[i].layer == layer {
-            if opts.x2 && opts.netlist { net_attr(mut body, board.zones[i].net) }
+            if opts.x2 && is_copper_layer(layer) {
+                body.push_str("%TA.AperFunction,Conductor*%\n")
+                if opts.netlist { net_attr(mut body, board.zones[i].net) }
+            }
             let j: u64 = 0
             while j < board.zones[i].polys.len() {
                 push_region_poly(mut body, board.zones[i].polys[j])
                 j = j + 1
             }
-            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
+            if opts.x2 && is_copper_layer(layer) { body.push_str("%TD*%\n") }
         }
         i = i + 1
     }
@@ -872,6 +826,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         }
         m = m + 1
     }
+    for def in tab.defs {
+        if def.kind.starts_with("4,1,") { out.push_str("%AMFreePoly${def.code}*\n${def.kind}*%\n") }
+    }
     let a: u64 = 0
     while a < tab.defs.len() {
         let d = tab.defs[a]
@@ -880,8 +837,12 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         }
         out.push_str("%ADD")
         out.push_u64(d.code)
-        out.push_str(d.kind)
-        if d.kind.starts_with("RoundRect,") {
+        if d.kind.starts_with("4,1,") {
+            out.push_str("FreePoly${d.code}")
+        } else { out.push_str(d.kind) }
+        if d.kind.starts_with("4,1,") {
+            // No parameters: all vertices have already been transformed.
+        } else if d.kind.starts_with("RoundRect,") {
             out.push_byte(48)
         } else {
             out.push_byte(44) // ','

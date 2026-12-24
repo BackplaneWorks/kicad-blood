@@ -31,7 +31,9 @@ fi
 
 echo "==> Types and unit tests"
 blood check pkg/kicad_ipc pkg/kicad_ipc_server
-blood test kicad_ipc --engine native
+# Let Blood select the VM for deterministic fiber tests. The native engine
+# refuses those tests because it executes fiber_spawn inline.
+blood test kicad_ipc
 echo "==> Release build"
 blood build kicad_ipc_server.main.main --release -o "$BIN"
 echo "==> The .proto lists the commands served"
@@ -41,6 +43,9 @@ echo "==> Same answers as kicad-cli api-server"
 printf '%s\0' "${BOARDS[@]}" | xargs -0 -P4 -I{} python3 pkg/kicad_ipc/test/oracle_diff.py "$BIN" {}
 echo "==> API discovery and descriptor closure"
 python3 pkg/kicad_ipc/test/describe.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/hierarchy.py "$BIN" "${BOARDS[@]}"
 echo "==> A person and agents on one board"
 python3 pkg/kicad_ipc/test/coedit_test.py "$BIN" "$COEDIT"
 echo "IPC checks passed"

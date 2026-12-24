@@ -9,6 +9,7 @@ use gpui::{App, MouseButton, SharedString, Window, div, prelude::*, px};
 
 use super::sexpr::{self, Sexpr};
 use crate::theme::Theme;
+use crate::ui::icons::{Icon, icon};
 
 /// A hierarchical sheet pin declared on a `(sheet ...)` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,16 +405,21 @@ pub fn render_breadcrumb_bar(
     theme: &Theme,
     on_action: &HierarchyCallback,
 ) -> impl IntoElement {
-    let nav_btn = |label: &'static str, enabled: bool, action: HierarchyAction| {
+    let nav_btn = |img: Icon, label: &'static str, enabled: bool, action: HierarchyAction| {
         let cb = on_action.clone();
+        let tint = if enabled { theme.text() } else { theme.faint() };
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
             .px(px(6.0))
             .py(px(2.0))
             .bg(if enabled { theme.raise() } else { theme.panel() })
             .border_1()
             .border_color(theme.line())
             .text_size(px(10.0))
-            .text_color(if enabled { theme.text() } else { theme.faint() })
+            .text_color(tint)
             .when(enabled, |el| {
                 el.cursor_pointer()
                     .hover(|s| s.bg(theme.hover()))
@@ -421,7 +427,8 @@ pub fn render_breadcrumb_bar(
                         cb(action.clone(), window, cx);
                     })
             })
-            .child(label)
+            .child(icon(img).size(px(12.0)).text_color(tint))
+            .when(!label.is_empty(), |el| el.child(label))
     };
 
     let mut crumbs = div().flex().flex_row().items_center().gap_1();
@@ -512,17 +519,29 @@ pub fn render_breadcrumb_bar(
                 .items_center()
                 .gap_1()
                 .child(nav_btn(
-                    if state.sidebar_open { "Sheets ▾" } else { "Sheets ▸" },
+                    Icon::Hierarchy,
+                    "Sheets",
                     true,
                     HierarchyAction::ToggleSidebar,
                 ))
-                .child(nav_btn("←", state.can_go_back(), HierarchyAction::GoBack))
                 .child(nav_btn(
-                    "→",
+                    Icon::ChevronLeft,
+                    "",
+                    state.can_go_back(),
+                    HierarchyAction::GoBack,
+                ))
+                .child(nav_btn(
+                    Icon::ChevronRight,
+                    "",
                     state.can_go_forward(),
                     HierarchyAction::GoForward,
                 ))
-                .child(nav_btn("↑ Up", state.can_leave(), HierarchyAction::LeaveSheet))
+                .child(nav_btn(
+                    Icon::SheetLeave,
+                    "Up",
+                    state.can_leave(),
+                    HierarchyAction::LeaveSheet,
+                ))
                 .child(div().w(px(6.0)))
                 .child(crumbs),
         )
@@ -551,6 +570,10 @@ pub fn render_breadcrumb_bar(
                 })
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .px(px(6.0))
                         .py(px(1.0))
                         .bg(theme.raise())
@@ -563,10 +586,15 @@ pub fn render_breadcrumb_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_sheet(HierarchyAction::PlaceSheet, window, cx);
                         })
-                        .child("+ Sheet (S)"),
+                        .child(icon(Icon::Sheet).size(px(12.0)).text_color(theme.dim()))
+                        .child("Sheet (S)"),
                 )
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .px(px(6.0))
                         .py(px(1.0))
                         .bg(theme.raise())
@@ -579,7 +607,8 @@ pub fn render_breadcrumb_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_pin(HierarchyAction::PlaceSheetPin, window, cx);
                         })
-                        .child("+ Sheet Pin"),
+                        .child(icon(Icon::SheetPin).size(px(12.0)).text_color(theme.dim()))
+                        .child("Sheet Pin"),
                 ),
         )
 }
@@ -662,14 +691,17 @@ pub fn render_hierarchy_sidebar(
                             .gap_1()
                             .overflow_hidden()
                             .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(if active {
-                                        theme.accent()
-                                    } else {
-                                        theme.faint()
-                                    })
-                                    .child(if node.depth == 0 { "◆" } else { "└" }),
+                                icon(if node.depth == 0 {
+                                    Icon::Schematic
+                                } else {
+                                    Icon::Sheet
+                                })
+                                .size(px(12.0))
+                                .text_color(if active {
+                                    theme.accent()
+                                } else {
+                                    theme.faint()
+                                }),
                             )
                             .child(
                                 div()
@@ -717,6 +749,10 @@ pub fn render_hierarchy_sidebar(
         .border_color(theme.line())
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
                 .px_2()
                 .py(px(5.0))
                 .bg(theme.raise())
@@ -724,6 +760,7 @@ pub fn render_hierarchy_sidebar(
                 .border_color(theme.line())
                 .text_size(px(10.0))
                 .text_color(theme.dim())
+                .child(icon(Icon::Hierarchy).size(px(12.0)).text_color(theme.dim()))
                 .child("SCHEMATIC HIERARCHY"),
         )
         .child(list)

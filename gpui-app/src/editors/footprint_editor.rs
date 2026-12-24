@@ -1,8 +1,8 @@
 //! Footprint format (`.kicad_mod`): drawing, tools and fields for `library::LibraryEditor`.
 use super::{
-    library::{Field, FieldKind, Kind, LibDoc, Pen, Tool, Unit, effects, field, font, id, spin, stroke_width, uuid},
+    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, spin, stroke_width, uuid},
     sexpr::{Sexpr, atom, list, num, quote},
-    symbol_editor::next_number,
+    symbol_editor::{OWN_FIELDS, next_number},
 };
 use crate::{
     canvas::{Item, Shape, XY},
@@ -16,7 +16,9 @@ const NUMBER: u32 = 0xffffffff;
 const PAD_TYPES: &[&str] = &["smd", "thru_hole", "np_thru_hole", "connect"];
 /// Shapes that need nothing but a size. A custom or trapezoid pad keeps its shape until it is replaced.
 const PAD_SHAPES: &[&str] = &["roundrect", "rect", "circle", "oval"];
-const LAYERS: &[&str] = &["F.SilkS", "F.Fab", "F.CrtYd", "F.Cu", "B.SilkS", "B.Fab", "B.CrtYd", "B.Cu", "Edge.Cuts"];
+pub const LAYERS: &[&str] = &["F.SilkS", "F.Fab", "F.CrtYd", "F.Cu", "B.SilkS", "B.Fab", "B.CrtYd", "B.Cu", "Edge.Cuts", "Dwgs.User", "Cmts.User"];
+const PAD_LAYERS: &[&str] = &["*.Cu", "F.Cu", "B.Cu", "*.Mask", "F.Mask", "B.Mask", "F.Paste", "B.Paste"];
+const CONNECTION: &[(&str, &str)] = &[("", "from zone"), ("0", "none"), ("1", "thermal"), ("2", "solid"), ("3", "thermal for holes")];
 
 pub struct FootprintKind;
 
@@ -103,7 +105,11 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         let long = size[0].max(size[1]);
         let fit = (long * 0.8 / crate::canvas::text_width(&number).max(0.1)).min(least * 0.6).min(1.);
         let turn = (angle + if tall { 90. } else { 0. }).rem_euclid(180.);
+        let first = pen.items.len();
         pen.text(key, NUMBER, c, &number, fit, turn, &[]);
+        for item in &mut pen.items[first..] {
+            item.layer = crate::canvas::PAD_NUMBER_LAYER;
+        }
     }
 }
 
@@ -115,7 +121,11 @@ impl Kind for FootprintKind {
             (Tool::Line, "Line", "L"),
             (Tool::Rect, "Rectangle", "B"),
             (Tool::Circle, "Circle", "C"),
+            (Tool::Arc, "Arc", "A"),
+            (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
+            (Tool::Number, "Number pads in order", "U"),
+            (Tool::Origin, "Set origin", "O"),
         ]
     }
 
@@ -174,14 +184,21 @@ impl Kind for FootprintKind {
         pen.items
     }
 
-    fn create(&self, cell: &mut Sexpr, tool: Tool, p: &[XY], _: Unit) -> Option<u64> {
+    fn create(&self, cell: &mut Sexpr, tool: Tool, p: &[XY], _: Unit, layer: &str) -> Option<u64> {
         let a = *p.first()?;
         let at = |k: &str, p: XY| list(k, p.map(num));
         let mut made = Vec::new();
         let finish = |key: &str, shape: Vec<Sexpr>, closed: bool| {
-            let stroke = list("stroke", [list("width", [num(0.12)]), list("type", [atom("solid")])]);
+            // KiCad's default line width for the layer.
+            let width = match layer {
+                l if l.ends_with("CrtYd") || l == "Edge.Cuts" => 0.05,
+                l if l.ends_with("SilkS") => 0.12,
+                l if l.ends_with("Cu") => 0.2,
+                _ => 0.1,
+            };
+            let stroke = list("stroke", [list("width", [num(width)]), list("type", [atom("solid")])]);
             let fill = closed.then(|| list("fill", [atom("no")]));
-            let tail = [list("layer", [quote("F.SilkS")]), list("uuid", [uuid()])];
+            let tail = [list("layer", [quote(layer)]), list("uuid", [uuid()])];
             list(key, shape.into_iter().chain([stroke]).chain(fill).chain(tail))
         };
         match tool {
@@ -206,9 +223,15 @@ impl Kind for FootprintKind {
             }
             Tool::Rect if p.len() == 2 => made.push(finish("fp_rect", vec![at("start", a), at("end", p[1])], true)),
             Tool::Circle if p.len() == 2 => made.push(finish("fp_circle", vec![at("center", a), at("end", p[1])], true)),
+            Tool::Arc if p.len() == 3 => {
+                made.push(finish("fp_arc", vec![at("start", a), at("mid", p[2]), at("end", p[1])], false))
+            }
+            Tool::Polygon if p.len() > 2 => {
+                made.push(finish("fp_poly", vec![list("pts", p.iter().map(|p| at("xy", *p)))], true))
+            }
             Tool::Text => {
                 let head = [atom("user"), quote("Text"), list("at", [num(a[0]), num(a[1]), num(0.)])];
-                let tail = [list("layer", [quote("F.SilkS")]), list("uuid", [uuid()]), font(1.)];
+                let tail = [list("layer", [quote(layer)]), list("uuid", [uuid()]), font(1.)];
                 made.push(list("fp_text", head.into_iter().chain(tail)));
             }
             _ => {}
@@ -226,6 +249,73 @@ impl Kind for FootprintKind {
         out
     }
 
+    fn holder(&self, _: &mut Sexpr, _: Unit) -> usize {
+        0
+    }
+
+    fn rows(&self, cell: &Sexpr) -> Vec<(u64, u32)> {
+        cell.items().iter().enumerate().filter(|(_, n)| n.key() == "pad").map(|(i, _)| (id(0, i), 0)).collect()
+    }
+
+    fn columns(&self) -> &'static [(&'static str, f32)] {
+        &[("Number", 70.), ("Type", 110.), ("Shape", 90.), ("X", 70.), ("Y", 70.), ("Angle", 60.), ("Width", 70.), ("Height", 70.), ("Drill", 60.)]
+    }
+
+    fn check(&self, cell: &Sexpr) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let mut say = |error, text: String, id| out.push(Problem { error, text, id });
+        let attr = |w: &str| cell.get("attr").is_some_and(|a| a.items().iter().any(|i| i.text() == w));
+        let pads: Vec<_> = cell.items().iter().enumerate().filter(|(_, n)| n.key() == "pad").collect();
+        let any = |t: &str| pads.iter().any(|(_, p)| p.arg(1) == t);
+        if attr("smd") && any("thru_hole") {
+            say(false, "It is marked SMD but has through-hole pads".into(), None);
+        }
+        if attr("through_hole") && any("smd") && !any("thru_hole") {
+            say(false, "It is marked through hole but has only SMD pads".into(), None);
+        }
+        for (i, p) in &pads {
+            let (n, key) = (p.arg(0), Some(id(0, *i)));
+            let on = |test: &dyn Fn(&str) -> bool| p.get("layers").is_some_and(|l| l.items()[1..].iter().any(|l| test(&l.text())));
+            let hole = p.get("drill").map(|d| if d.arg(0) == "oval" { [d.num(1), d.num(2).or(d.num(1))] } else { [d.num(0); 2] });
+            let hole = hole.and_then(|[x, y]| Some([x?, y?]));
+            let size = p.xy("size").unwrap_or([0.; 2]);
+            match p.arg(1).as_str() {
+                "thru_hole" if hole.is_none() => say(true, format!("Through-hole pad {n} has no hole"), key),
+                "thru_hole" if hole.is_some_and(|h| h[0] >= size[0] || h[1] >= size[1]) => {
+                    say(false, format!("The hole in pad {n} leaves no copper around it"), key)
+                }
+                "np_thru_hole" if hole.is_none() => say(true, "A mounting hole has no drill size".into(), key),
+                "smd" if hole.is_some() => say(true, format!("SMD pad {n} has a hole"), key),
+                "smd" if on(&|l| l == "F.Cu") && on(&|l| l == "B.Cu") => {
+                    say(true, format!("SMD pad {n} is on both sides"), key)
+                }
+                "smd" if on(&|l| l == "F.Cu") && on(&|l| l == "B.Mask" || l == "B.Paste")
+                    || p.arg(1) == "smd" && on(&|l| l == "B.Cu") && on(&|l| l == "F.Mask" || l == "F.Paste") =>
+                {
+                    say(false, format!("Pad {n} has its mask or paste on the other side"), key)
+                }
+                _ => {}
+            }
+        }
+        let mut courtyards = 0;
+        for side in ["F.CrtYd", "B.CrtYd"] {
+            let parts: Vec<_> = cell.items().iter().enumerate()
+                .filter(|(_, n)| n.key().starts_with("fp_") && n.get("layer").is_some_and(|l| l.arg(0) == side)).collect();
+            courtyards += parts.len();
+            // Every end of a line or arc must meet exactly one other.
+            let ends: Vec<_> = parts.iter().filter(|(_, n)| matches!(n.key(), "fp_line" | "fp_arc"))
+                .flat_map(|(i, n)| ["start", "end"].into_iter().filter_map(|k| Some((*i, n.xy(k)?)))).collect();
+            let near = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.005;
+            if let Some((i, _)) = ends.iter().find(|(_, p)| ends.iter().filter(|(_, q)| near(*p, *q)).count() != 2) {
+                say(true, format!("The courtyard on {side} is not a closed outline"), Some(id(0, *i)));
+            }
+        }
+        if courtyards == 0 && !attr("allow_missing_courtyard") {
+            say(false, "There is no courtyard".into(), None);
+        }
+        out
+    }
+
     fn fields(&self, cell: &Sexpr, at: Option<u64>) -> Vec<Field> {
         use FieldKind::*;
         let Some(at) = at else {
@@ -238,7 +328,22 @@ impl Kind for FootprintKind {
                 kind: Text,
                 value: p.arg(1),
             });
-            return head.into_iter().flatten().chain(props).collect();
+            const TYPES: &[&str] = &["smd", "through_hole"];
+            let word = |l, w, group| field(cell, l, &["attr"], 0, Word(w, group));
+            let settings = [
+                word("SMD", "smd", TYPES),
+                word("Through hole", "through_hole", TYPES),
+                word("Not in schematic", "board_only", &[]),
+                word("Not in position files", "exclude_from_pos_files", &[]),
+                word("Not in BOM", "exclude_from_bom", &[]),
+                word("No courtyard", "allow_missing_courtyard", &[]),
+                word("Do not populate", "dnp", &[]),
+                field(cell, "Clearance", &["clearance"], 0, Optional),
+                field(cell, "Mask margin", &["solder_mask_margin"], 0, Optional),
+                field(cell, "Paste margin", &["solder_paste_margin"], 0, Optional),
+                field(cell, "Zone connection", &["zone_connect"], 0, Named(CONNECTION)),
+            ];
+            return head.into_iter().flatten().chain(props).chain(settings.into_iter().flatten()).collect();
         };
         let Some(n) = super::library::node(cell, at) else { return vec![] };
         let f = |l: &str, p: &[&'static str], i, k| field(n, l, p, i, k);
@@ -263,8 +368,30 @@ impl Kind for FootprintKind {
                     Some(_) => out.push(f("Drill", &["drill"], 0, Number)),
                     None => {}
                 }
+                out.extend([
+                    f("Clearance", &["clearance"], 0, Optional),
+                    f("Mask margin", &["solder_mask_margin"], 0, Optional),
+                    f("Paste margin", &["solder_paste_margin"], 0, Optional),
+                    f("Zone connection", &["zone_connect"], 0, Named(CONNECTION)),
+                    f("Thermal gap", &["thermal_gap"], 0, Optional),
+                    f("Thermal spoke", &["thermal_bridge_width"], 0, Optional),
+                    f("Length in package", &["die_length"], 0, Optional),
+                ]);
+                out.extend(PAD_LAYERS.iter().map(|l| f(l, &["layers"], 0, Word(l, &[]))));
+            }
+            "model" => {
+                out.push(f("Path", &[], 0, Text));
+                for (l, k) in [("Offset", "offset"), ("Scale", "scale"), ("Rotation", "rotate")] {
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        out.push(f(&format!("{l} {axis}"), &[k, "xyz"], i, Number));
+                    }
+                }
+                out.push(f("Hidden", &["hide"], 0, Flag));
             }
             "fp_text" | "property" => {
+                if n.key() == "property" && !OWN_FIELDS.contains(&n.arg(0).as_str()) {
+                    out.push(f("Name", &[], 0, Text));
+                }
                 out.push(f("Text", &[], 1, Text));
                 out.extend(xy);
                 out.extend([
@@ -282,6 +409,9 @@ impl Kind for FootprintKind {
                 }
                 out.push(f("Line width", &["stroke", "width"], 0, Number).or_else(|| f("Line width", &["width"], 0, Number)));
                 out.push(f("Layer", &["layer"], 0, Choice(LAYERS)));
+                if matches!(n.key(), "fp_rect" | "fp_circle" | "fp_poly") {
+                    out.push(f("Filled", &["fill"], 0, Flag));
+                }
             }
         }
         out.into_iter().flatten().collect()
@@ -332,6 +462,15 @@ mod tests {
     }
 
     #[test]
+    fn pad_numbers_share_the_pad_id_but_not_its_selection_colour() {
+        let d = doc();
+        let items = FootprintKind.draw(&d, d.cell(0).unwrap(), UNIT);
+        let id = pad(&d, [-1., 0.]).unwrap();
+        assert!(items.iter().any(|i| i.id == id && i.layer == crate::canvas::PAD_NUMBER_LAYER
+            && matches!(&i.shape, Shape::Text(_, n, _, _) if n == "1")));
+    }
+
+    #[test]
     fn a_turned_pad_is_picked_where_it_is_drawn() {
         let d = doc();
         assert!(pad(&d, [1.9, 0.]).is_some());
@@ -342,7 +481,7 @@ mod tests {
     #[test]
     fn a_new_pad_copies_the_last_and_goes_before_the_model() {
         let mut d = doc();
-        let made = d.edit(&FootprintKind, 0, |c| Ok(FootprintKind.create(c, Tool::Pin, &[[3., 0.]], UNIT))).unwrap();
+        let made = d.edit(&FootprintKind, 0, |c| Ok(FootprintKind.create(c, Tool::Pin, &[[3., 0.]], UNIT, "F.SilkS"))).unwrap();
         let n = node(d.cell(0).unwrap(), made.unwrap()).unwrap();
         assert!(n.compact().starts_with(r#"(pad "3" smd rect (at 3 0 90) (size 1 2) (layers "F.Cu" "F.Mask") (uuid ""#));
         assert_eq!(d.cell(0).unwrap().items().last().unwrap().key(), "model");
@@ -360,6 +499,66 @@ mod tests {
         let f = kind(&d);
         d.edit(&FootprintKind, 0, |c| set_field(node_mut(c, p).unwrap(), &f, "smd")).unwrap();
         assert!(node(d.cell(0).unwrap(), p).unwrap().get("drill").is_none());
+    }
+
+    #[test]
+    fn attributes_layers_and_margins_come_and_go() {
+        let mut d = doc();
+        let set = |d: &mut LibDoc, at: Option<u64>, label: &str, value: &str| {
+            let f = FootprintKind.fields(d.cell(0).unwrap(), at).into_iter().find(|f| f.label == label).unwrap();
+            d.edit(&FootprintKind, 0, |c| set_field(match at { Some(i) => node_mut(c, i).unwrap(), None => c }, &f, value)).unwrap();
+        };
+        set(&mut d, None, "SMD", "yes");
+        set(&mut d, None, "Not in BOM", "yes");
+        set(&mut d, None, "Through hole", "yes");
+        assert_eq!(d.cell(0).unwrap().get("attr").unwrap().compact(), "(attr exclude_from_bom through_hole)");
+        set(&mut d, None, "Zone connection", "solid");
+        set(&mut d, None, "Clearance", "0.2");
+        set(&mut d, None, "Zone connection", "from zone");
+        let c = d.cell(0).unwrap();
+        assert!(c.get("zone_connect").is_none() && c.get("clearance").unwrap().arg(0) == "0.2");
+        let p = pad(&d, [-1., 0.]).unwrap();
+        set(&mut d, Some(p), "F.Paste", "yes");
+        let n = node(d.cell(0).unwrap(), p).unwrap();
+        assert_eq!(n.get("layers").unwrap().compact(), r#"(layers "F.Cu" "F.Mask" "F.Paste")"#);
+    }
+
+    #[test]
+    fn checks_find_an_open_courtyard_and_a_missing_hole() {
+        let mut d = doc();
+        let texts = |d: &LibDoc| FootprintKind.check(d.cell(0).unwrap()).into_iter().map(|p| p.text).collect::<Vec<_>>();
+        assert_eq!(texts(&d), ["There is no courtyard"]);
+        let draw = |d: &mut LibDoc, tool, p: &[XY]| {
+            d.edit(&FootprintKind, 0, |c| Ok(FootprintKind.create(c, tool, p, UNIT, "F.CrtYd"))).unwrap();
+        };
+        draw(&mut d, Tool::Line, &[[-3., -3.], [3., -3.], [3., 3.]]);
+        assert_eq!(texts(&d), ["The courtyard on F.CrtYd is not a closed outline"]);
+        draw(&mut d, Tool::Line, &[[3., 3.], [-3., 3.], [-3., -3.]]);
+        assert!(texts(&d).is_empty());
+        let made = d.cell(0).unwrap().all("fp_line").last().unwrap().compact();
+        assert!(made.contains("(width 0.05)") && made.contains(r#"(layer "F.CrtYd")"#));
+    }
+
+    #[test]
+    fn a_mirrored_pad_covers_the_mirror_of_what_it_covered() {
+        let text = r#"(footprint "T" (pad "1" smd roundrect (at 2 1 30) (size 2 1) (drill (offset 0.3 0.2)) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.4) (chamfer top_left)))"#;
+        let d = LibDoc::from_text(Path::new("t.kicad_mod"), text).unwrap();
+        let mut m = d.cell(0).unwrap().clone();
+        let points = |c: &Sexpr| match &FootprintKind.draw(&d, c, UNIT)[0].shape {
+            Shape::Polygon(p, _) => {
+                let mut p: Vec<_> = p.iter().map(|p| p.map(|v| (v * 1e6).round() as i64)).collect();
+                p.sort();
+                p.dedup();
+                p
+            }
+            _ => panic!(),
+        };
+        for vertical in [false, true] {
+            let mut want: Vec<_> = points(&m).iter().map(|[x, y]| if vertical { [*x, -y] } else { [-x, *y] }).collect();
+            want.sort();
+            crate::editors::library::mirror(node_mut(&mut m, id(0, 2)).unwrap(), [0., 0.], vertical);
+            assert_eq!(points(&m), want);
+        }
     }
 
     #[test]

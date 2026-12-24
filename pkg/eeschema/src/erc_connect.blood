@@ -16,13 +16,20 @@ priv struct World {
     sheet_names: Vec<str>
     /// Fields of the sheet symbol above each sheet.
     sheet_fields: Vec<Vec<Field>>
+    /// Symbol fields indexed by reference, for `${REF:FIELD}` lookups.
+    ref_fields: Map<str, Vec<Field>>
 }
 
 priv fn World.lookup(w: World, scope: Scope, token: str, depth: u64) -> Option<str> {
     if scope.label {
         if token == "NET_NAME" || token == "SHORT_NET_NAME" || token == "NET_CLASS" { return .Some("") }
         if token == "OP" || token.starts_with("OP.") { return .Some("--") }
-        if token == "CONNECTION_TYPE" || token == "INTERSHEET_REFS" { return .Some("") }
+        if token == "CONNECTION_TYPE" { return .Some("") }
+        if token == "INTERSHEET_REFS" {
+            let page = w.sheets[scope.sheet].page.clone()
+            let inner = if w.settings.intersheets_ref_own_page && !page.is_empty() { page } else { "" }
+            return .Some("${w.settings.intersheets_ref_prefix}$inner${w.settings.intersheets_ref_suffix}")
+        }
     }
     let key = upper(token)
     for f in scope.fields {
@@ -48,13 +55,40 @@ priv fn World.lookup(w: World, scope: Scope, token: str, depth: u64) -> Option<s
     if token == "SHEETPATH" { return .Some(w.sheets[i].human_path.clone()) }
     if token == "SHEETNAME" { return .Some(w.sheet_names[i].clone()) }
     if token == "PROJECTNAME" { return .Some(w.project.clone()) }
-    for known in ["FILENAME", "FILEPATH", "VARIANT", "VARIANTNAME", "VARIANT_DESC", "ISSUE_DATE",
-                  "CURRENT_DATE", "REVISION", "TITLE", "COMPANY", "EXCLUDE_FROM_BOM",
+    if token == "TITLE" { return .Some(w.sheets[i].title_block.title.clone()) }
+    if token == "ISSUE_DATE" { return .Some(w.sheets[i].title_block.date.clone()) }
+    if token == "REVISION" { return .Some(w.sheets[i].title_block.rev.clone()) }
+    if token == "COMPANY" { return .Some(w.sheets[i].title_block.company.clone()) }
+    if token == "PAPER" { return .Some(w.sheets[i].paper.clone()) }
+    if token == "FILEPATH" { return .Some(w.sheets[i].file.clone()) }
+    if token == "FILENAME" {
+        let parts = w.sheets[i].file.split("/")
+        return .Some(if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() })
+    }
+    if token.starts_with("COMMENT") && token.len() == 8 {
+        let n = std.text.parse_u64(token[7..8]) ?? 0
+        for c in w.sheets[i].title_block.comments { if c.0 == n { return .Some(c.1.clone()) } }
+        return .Some("")
+    }
+    // Cross-symbol field reference: `${REF:FIELD}`
+    if (try std.text.find_from(token, ":", 0)).ok() is .Some(colon) {
+        let ref_name = token[0..colon].clone()
+        let fld_name = token[(colon + 1)..token.len()].clone()
+        if w.ref_fields.lookup(ref_name) is .Some(flds) {
+            let fkey = upper(fld_name)
+            for f in flds {
+                if f.name == fld_name || upper(f.name) == fkey {
+                    return .Some(w.expand(f.text, Scope { fields: flds.clone(), sheet: scope.sheet, label: false }, depth + 1))
+                }
+            }
+        }
+    }
+    for known in ["VARIANT", "VARIANTNAME", "VARIANT_DESC",
+                  "CURRENT_DATE", "EXCLUDE_FROM_BOM",
                   "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "OP", "UNIT", "SYMBOL_LIBRARY",
                   "SYMBOL_NAME", "SYMBOL_DESCRIPTION", "SYMBOL_KEYWORDS", "SHORT_REFERENCE"] {
         if token == known { return .Some("") }
     }
-    if token.starts_with("COMMENT") && token.len() == 8 { return .Some("") }
     w.settings.text_vars.lookup(token)
 }
 
@@ -394,12 +428,14 @@ priv fn select_driver(m: Model, claims: Vec<Claim>) -> u64 {
 
 priv fn add_sheets(
     screens: Vec<Screen>, by_file: Map<str, u64>, screen: u64, uuid_path: str, human: str, name: str,
-    id: str, parent: u64, page: str, ancestors: Vec<u64>, mut out: Vec<Sheet>, mut names: Vec<str>,
+    id: str, parent: u64, page: str, ref_suffix: str, ancestors: Vec<u64>, mut out: Vec<Sheet>, mut names: Vec<str>,
 ) {
     let me = out.len()
     out.push(Sheet {
         uuid_path: uuid_path.clone(), human_path: human.clone(), screen, parent, id: id.clone(),
-        depth: ancestors.len() + 1, page: page.clone(),
+        depth: ancestors.len() + 1, page: page.clone(), ref_suffix: ref_suffix.clone(),
+        file: screens[screen].file.clone(), paper: screens[screen].paper.clone(),
+        title_block: screens[screen].title_block.clone(),
     })
     names.push(name.clone())
     let line = ancestors.clone()
@@ -427,7 +463,8 @@ priv fn add_sheets(
             for p in screens[0].old_pages { if p.0 == "$short/" || p.0 == short { page = p.1.clone() } }
         }
         let title = unescape(c.name)
-        add_sheets(screens, by_file, target, child_path, "$human$title/", title, c.id, me, page, line, mut out, mut names)
+        let suf = if ref_suffix.is_empty() { c.ref_suffix.clone() } else if c.ref_suffix.is_empty() { ref_suffix.clone() } else { "$ref_suffix${c.ref_suffix}" }
+        add_sheets(screens, by_file, target, child_path, "$human$title/", title, c.id, me, page, suf, line, mut out, mut names)
     }
 }
 
@@ -1373,6 +1410,15 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
             info.power = p.power != 0
             info.footprint_filters = p.filters.clone()
             info.duplicate_pins_are_jumpers = p.jumpers
+            info.pin_maps = p.pin_maps.clone()
+            info.assoc_footprints = p.assoc_footprints.clone()
+            info.jumper_groups = p.jumper_groups.clone()
+            info.variants = y.variants.clone()
+            info.unreleased = p.unreleased
+            let pnums: Set<str> = Set.new()
+            for pin in p.pins {
+                if pnums.insert(pin.number.clone()) { info.pin_numbers.push(pin.number.clone()) }
+            }
             for u in 1..(p.units + 1) {
                 let unit = UnitInfo { name: unit_label(w.settings, p, u, false) }
                 for pin in p.pins {
@@ -1409,7 +1455,7 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
     for c in s.sheets {
         let fields = w.shown_fields(c.fields, "", sheet, false)
         add_field_checks(mut m, sheet, c.id, c.at, fields)
-        m.sheet_symbols.push(SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name), fields })
+        m.sheet_symbols.push(SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name), ref_suffix: c.ref_suffix.clone(), fields })
     }
     for t in s.texts {
         if !t.text.contains(r"${") { continue }
@@ -1426,9 +1472,24 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     for i in 0..screens.len() { by_file.insert(screens[i].file.clone(), i) }
     let sheets: Vec<Sheet> = []
     let names: Vec<str> = []
-    let root_page = "1"
-    for p in screens[0].old_pages { if p.0 == "/" { root_page = p.1.clone() } }
-    add_sheets(screens, by_file, 0, "/${screens[0].id}", "/", "", screens[0].id, NONE, root_page, [], mut sheets, mut names)
+    if settings.top_level_sheets.len() > 1 {
+        let added: u64 = 0
+        for tls in settings.top_level_sheets {
+            let f = child_file(screens[0].file, tls.filename)
+            let .Some(sc) = by_file.lookup(f) else { continue }
+            let pg = "${added + 1}"
+            for p in screens[sc].old_pages { if p.0 == "/" && !p.1.is_empty() { pg = p.1.clone() } }
+            let label = if tls.name.is_empty() { "" } else { tls.name.clone() }
+            let human = if label.is_empty() { "/" } else { "/$label/" }
+            add_sheets(screens, by_file, sc, "/${screens[sc].id}", human, label, screens[sc].id, NONE, pg, "", [], mut sheets, mut names)
+            added += 1
+        }
+    }
+    if sheets.is_empty() {
+        let root_page = "1"
+        for p in screens[0].old_pages { if p.0 == "/" { root_page = p.1.clone() } }
+        add_sheets(screens, by_file, 0, "/${screens[0].id}", "/", "", screens[0].id, NONE, root_page, "", [], mut sheets, mut names)
+    }
     let order: Vec<u64> = []
     for i in 0..sheets.len() { order.push(i) }
     order.sort_by { a, b =>
@@ -1437,7 +1498,7 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     }
     let place: Vec<u64> = Vec.filled(sheets.len(), 0)
     for i in 0..order.len() { place[order[i]] = i }
-    let w = World { screens: move screens, settings: settings.clone(), project: project.clone(), sheets: [], sheet_names: [], sheet_fields: [] }
+    let w = World { screens: move screens, settings: settings.clone(), project: project.clone(), sheets: [], sheet_names: [], sheet_fields: [], ref_fields: Map.new() }
     for i in order {
         let s = sheets[i].clone()
         if s.parent != NONE { s.parent = place[s.parent] }
@@ -1453,6 +1514,17 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     for i in 0..w.sheets.len() { children.insert(w.sheets[i].uuid_path.clone(), i) }
     let old: Map<str, u64> = Map.new()
     for i in 0..w.screens[0].old_symbols.len() { old.insert(w.screens[0].old_symbols[i].path.clone(), i) }
+    // Pre-index symbol fields by reference for `${REF:FIELD}` lookups.
+    for i in 0..w.sheets.len() {
+        let sc = w.screens[w.sheets[i].screen]
+        for y in sc.symbols {
+            let part = sc.parts.get_view(y.part)
+            let who = w.placed(y, part, i, old)
+            if !who.reference.is_empty() && !w.ref_fields.contains(who.reference) {
+                w.ref_fields.insert(who.reference.clone(), y.fields.clone())
+            }
+        }
+    }
     let aliases: Map<str, Vec<str>> = Map.new()
     for n in settings.bus_aliases.keys() { aliases.insert(n.clone(), settings.bus_aliases.lookup(n) ?? []) }
     for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } }

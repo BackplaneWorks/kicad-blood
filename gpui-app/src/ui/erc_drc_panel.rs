@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
 /// Whether the panel is showing Schematic ERC or PCB DRC results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,53 +123,92 @@ pub fn render_erc_drc_panel(
         ViolationKind::Erc => UiAction::RunErc,
         ViolationKind::Drc => UiAction::RunDrc,
     };
+    let t = *theme;
     let cb_run = on_action.clone();
+    let cb_close = on_action.clone();
 
-    let mut filter_bar = div().flex().flex_row().items_center().gap_1();
-    for f in [
+    let mut filter_bar = div().flex().flex_row().items_center().flex_shrink_0().gap_1();
+    for (idx, f) in [
         ViolationFilter::All,
         ViolationFilter::Errors,
         ViolationFilter::Warnings,
         ViolationFilter::Unconnected,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let active = state.filter == f;
         let cb = on_action.clone();
         filter_bar = filter_bar.child(
             div()
+                .id(("erc-drc-filter", idx))
                 .px_2()
                 .py(px(2.0))
                 .cursor_pointer()
+                .whitespace_nowrap()
                 .bg(if active { theme.active() } else { theme.bg() })
                 .border_1()
                 .border_color(if active { theme.accent() } else { theme.line() })
                 .text_size(px(10.0))
                 .text_color(if active { theme.text() } else { theme.dim() })
+                .hover(|s| s.bg(theme.hover()))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SetViolationFilter(f), window, cx);
                 })
                 .child(f.label()),
         );
     }
+    filter_bar = filter_bar.child(
+        div()
+            .id("erc-drc-close")
+            .ml_1()
+            .p(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(theme.bg())
+            .border_1()
+            .border_color(theme.line())
+            .hover(|s| s.bg(theme.hover()))
+            .tooltip(tooltip("Close Violations Panel", None, t))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cb_close(UiAction::TogglePanel(PanelId::ErcDrc), window, cx);
+            })
+            .child(icon(Icon::Close).size(px(12.0)).text_color(theme.dim())),
+    );
 
     let visible = state.filtered();
-    let mut rows = div().flex_1().flex().flex_col().overflow_hidden();
+    let total_visible = visible.len();
+    let mut rows = div()
+        .id("erc-drc-rows-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
 
     if visible.is_empty() {
         rows = rows.child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .px_3()
                 .py_3()
                 .text_size(px(11.0))
                 .text_color(theme.ok())
+                .child(icon(Icon::Success).size(px(14.0)).text_color(theme.ok()))
                 .child("0 violations matching current filter."),
         );
     } else {
-        for v in visible.into_iter().take(40) {
+        for v in visible.into_iter().take(500) {
             let selected = state.selected_id == Some(v.id);
-            let sev_color = match v.severity {
-                ViolationSeverity::Error => theme.danger(),
-                ViolationSeverity::Warning => theme.warn(),
-                ViolationSeverity::Unconnected => theme.info(),
+            let (sev_icon, sev_color) = match v.severity {
+                ViolationSeverity::Error => (Icon::Error, theme.danger()),
+                ViolationSeverity::Warning => (Icon::Warning, theme.warn()),
+                ViolationSeverity::Unconnected => (Icon::Unconnected, theme.info()),
             };
             let coord = if use_mils {
                 format!(
@@ -191,6 +230,7 @@ pub fn render_erc_drc_panel(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2()
                     .py(px(3.0))
                     .cursor_pointer()
@@ -210,22 +250,29 @@ pub fn render_erc_drc_panel(
                             .flex()
                             .flex_row()
                             .items_center()
+                            .min_w_0()
                             .gap_2()
+                            .child(icon(sev_icon).size(px(13.0)).text_color(sev_color))
                             .child(
                                 div()
                                     .w(px(46.0))
+                                    .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(sev_color)
                                     .child(v.severity.label()),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(theme.faint())
                                     .child(SharedString::from(v.code.clone())),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .text_color(theme.text())
                                     .child(SharedString::from(v.message.clone())),
@@ -233,18 +280,54 @@ pub fn render_erc_drc_panel(
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(theme.dim())
-                            .child(SharedString::from(coord)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .when_some(v.sheet.clone(), |el, sheet| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .bg(theme.bg())
+                                        .border_1()
+                                        .border_color(theme.line())
+                                        .text_size(px(9.0))
+                                        .text_color(theme.faint())
+                                        .child(SharedString::from(sheet)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.dim())
+                                    .child(SharedString::from(coord)),
+                            ),
                     ),
+            );
+        }
+        if total_visible > 500 {
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(10.0))
+                    .text_color(theme.faint())
+                    .child(SharedString::from(format!(
+                        "Showing first 500 of {} violations",
+                        total_visible
+                    ))),
             );
         }
     }
 
     div()
-        .h(px(172.0))
+        .h(px(184.0))
+        .flex_shrink_0()
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(theme.panel())
         .border_t_1()
         .border_color(theme.line())
@@ -254,6 +337,7 @@ pub fn render_erc_drc_panel(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_2()
                 .py_1()
                 .bg(theme.raise())
@@ -264,40 +348,87 @@ pub fn render_erc_drc_panel(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_shrink_0()
                         .gap_3()
                         .child(
                             div()
+                                .id("erc-drc-run")
                                 .px_2()
                                 .py(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .bg(theme.accent())
                                 .cursor_pointer()
+                                .whitespace_nowrap()
                                 .text_size(px(11.0))
                                 .text_color(theme.on_accent())
+                                .tooltip(tooltip(run_label, None, t))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_run(run_action.clone(), window, cx);
                                 })
+                                .child(
+                                    icon(match state.kind {
+                                        ViolationKind::Erc => Icon::Erc,
+                                        ViolationKind::Drc => Icon::Drc,
+                                    })
+                                    .size(px(13.0))
+                                    .text_color(theme.on_accent()),
+                                )
                                 .child(run_label),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(if err_count > 0 {
                                     theme.danger()
                                 } else {
                                     theme.ok()
                                 })
+                                .child(
+                                    icon(if err_count > 0 {
+                                        Icon::Error
+                                    } else {
+                                        Icon::Success
+                                    })
+                                    .size(px(12.0))
+                                    .text_color(if err_count > 0 {
+                                        theme.danger()
+                                    } else {
+                                        theme.ok()
+                                    }),
+                                )
                                 .child(SharedString::from(format!("Errors: {}", err_count))),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(theme.warn())
+                                .child(icon(Icon::Warning).size(px(12.0)).text_color(theme.warn()))
                                 .child(SharedString::from(format!("Warnings: {}", warn_count))),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(theme.info())
+                                .child(
+                                    icon(Icon::Unconnected)
+                                        .size(px(12.0))
+                                        .text_color(theme.info()),
+                                )
                                 .child(SharedString::from(format!(
                                     "Unconnected: {}",
                                     unconn_count

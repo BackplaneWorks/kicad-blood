@@ -6,7 +6,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Typed value for a property field in the inspector.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +193,7 @@ pub fn render_properties_panel(
         .border_t_1()
         .border_color(theme.line());
 
+    let t = *theme;
     let header_title = match &state.selected {
         Some(sel) if sel.selection_count > 1 => {
             format!("Properties · {} selected", sel.selection_count)
@@ -203,13 +204,20 @@ pub fn render_properties_panel(
 
     panel = panel.child(
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
             .px_2()
             .py_1()
             .bg(theme.raise())
             .border_b_1()
             .border_color(theme.line())
+            .overflow_hidden()
+            .whitespace_nowrap()
             .text_size(px(11.0))
             .text_color(theme.text())
+            .child(icon(Icon::Properties).size(px(13.0)).text_color(theme.accent()))
             .child(SharedString::from(header_title)),
     );
 
@@ -233,6 +241,7 @@ pub fn render_properties_panel(
         .flex()
         .flex_col();
 
+    let mut field_idx = 0usize;
     for (group_name, fields) in state.grouped_fields() {
         list = list.child(
             div()
@@ -247,6 +256,8 @@ pub fn render_properties_panel(
         );
 
         for field in fields {
+            let idx = field_idx;
+            field_idx += 1;
             let value_str = field.value.display(use_mils);
             let next = if field.read_only {
                 None
@@ -261,8 +272,11 @@ pub fn render_properties_panel(
             let interactive = next.is_some() || prompt_seed.is_some();
 
             let mut val_el = div()
+                .id(("prop-val", idx))
                 .px_1()
                 .py(px(1.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(11.0))
                 .text_color(if interactive {
                     theme.accent()
@@ -278,6 +292,8 @@ pub fn render_properties_panel(
                     .bg(theme.raise())
                     .border_1()
                     .border_color(theme.line())
+                    .hover(|s| s.bg(theme.hover()).border_color(theme.accent()))
+                    .tooltip(tooltip(format!("Cycle {}", field.label), None, t))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cb(
                             UiAction::SetProperty {
@@ -297,6 +313,8 @@ pub fn render_properties_panel(
                     .bg(theme.raise())
                     .border_1()
                     .border_color(theme.line())
+                    .hover(|s| s.bg(theme.hover()).border_color(theme.accent()))
+                    .tooltip(tooltip(format!("Edit {}", field.label), None, t))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cb(
                             UiAction::EditProperty {
@@ -316,12 +334,16 @@ pub fn render_properties_panel(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2()
                     .py(px(3.0))
                     .border_b_1()
                     .border_color(theme.bg())
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(11.0))
                             .text_color(theme.dim())
                             .child(SharedString::from(field.label.clone())),

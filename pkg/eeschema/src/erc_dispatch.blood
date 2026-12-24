@@ -16,6 +16,122 @@ namespace eeschema.erc
 /// One ERC run.
 pub struct ErcRun { pub model: Model, pub settings: Settings, pub report: Report }
 
+/// Persistent incremental ERC cache across edits of a schematic hierarchy.
+/// Caches parsed+repaired `Screen`s by content hash, parsed `.kicad_pro` settings,
+/// and the last full `ErcRun` when all inputs are unchanged.
+pub struct ErcCache {
+    pub project_hash: str = ""
+    pub has_project: bool = false
+    pub settings: Settings = Settings.new()
+    pub screens: Map<str, (str, Screen)> = Map.new()
+    pub last_sig: str = ""
+    pub last_run: Option<ErcRun> = .None
+    pub screen_hits: u64 = 0
+    pub screen_misses: u64 = 0
+    pub run_hits: u64 = 0
+}
+
+pub fn ErcCache.new() -> ErcCache { ErcCache {} }
+
+/// Loads a root sheet and all subsheets, reusing cached `Screen`s whose text hash is unchanged.
+priv fn load_screens_cached(
+    mut cache: ErcCache, root: str, texts: Map<str, str>, settings: Settings,
+) -> (Vec<Screen>, str) needs { std.sys.Fs } fails { BadSheet } {
+    let out: Vec<Screen> = []
+    let norm_root = std.path.normalize(root)
+    let queue: Vec<str> = [norm_root.clone()]
+    for tls in settings.top_level_sheets {
+        let f = child_file(norm_root, tls.filename)
+        if f != norm_root { queue.push(f) }
+    }
+    let seen: Set<str> = Set.new()
+    let sig = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < queue.len() {
+        let file = queue[i].clone()
+        i += 1
+        if !seen.insert(file.clone()) { continue }
+        let found = texts.lookup(file)
+        if found.is_none() { found = (try std.sys.Fs.read_text(file)).ok() }
+        let .Some(text) = found else {
+            if i == 1 { fail BadSheet { file, at: 0 } }
+            continue
+        }
+        let h = id_from_name(text)
+        sig.push_str("$file=$h;")
+        let s: Option<Screen> = .None
+        if cache.screens.get_view(file) is .Some(entry) {
+            if entry.0 == h {
+                s = .Some(entry.1.clone())
+                cache.screen_hits += 1
+            }
+        }
+        let screen = match s {
+            .Some(sc) => sc
+            .None => {
+                cache.screen_misses += 1
+                let parsed = Screen.parse(file, text)?
+                cache.screens.insert(file.clone(), (h, parsed.clone()))
+                parsed
+            }
+        }
+        for c in screen.sheets { queue.push(child_file(file, c.file)) }
+        out.push(move screen)
+    }
+    if !out.is_empty() && out[0].version < 20221002 { old_values(mut out) }
+    if !out.is_empty() && out[0].version < 20230221 { for k in 0..out.len() { out[k].repair_power() } }
+    (out, sig.to_str() ?? "")
+}
+
+/// Checks the design under a root sheet, reusing cached screens/settings/runs across edits.
+pub fn run_erc_cached(mut cache: ErcCache, path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> ErcRun
+    needs { std.sys.Fs } fails { BadSheet }
+{
+    let project = project_file(path)
+    let found = texts.lookup(project)
+    if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
+    let has_project = found.is_some()
+    let proj_hash = if found is .Some(t) { id_from_name(t) } else { "" }
+    let settings = if proj_hash == cache.project_hash && has_project == cache.has_project {
+        cache.settings.clone()
+    } else {
+        let parsed = Settings.new()
+        if found is .Some(text) {
+            parsed = Settings.parse(text) catch { std.json.Bad { .. } => { fail BadSheet { file: project, at: 0 } } }
+        }
+        cache.project_hash = proj_hash.clone()
+        cache.has_project = has_project
+        cache.settings = parsed.clone()
+        parsed
+    }
+    let loaded = load_screens_cached(mut cache, path, texts, settings)?
+    let screens = loaded.0
+    let home_sig = if home is .Some(h) { "${h.config}|${h.stock}" } else { "" }
+    let full_sig = "$proj_hash|$home_sig|${loaded.1}"
+    if full_sig == cache.last_sig {
+        if cache.last_run is .Some(prev) {
+            cache.run_hits += 1
+            return prev.clone()
+        }
+    }
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    let name = if file.ends_with(".kicad_sch") { file[0..(file.len() - 10)].clone() } else { file }
+    let model = Model.build(move screens, settings, name)
+    if home is .Some(h) {
+        let dir = std.path.parent(path) catch { _ => "." }
+        model.check_libraries(h, dir, has_project, settings.symbol_parity)
+        if !settings.drawing_sheet.is_empty() {
+            model.check_drawing_sheet(h, dir, settings.drawing_sheet, settings)
+        }
+    }
+    let rep = report(model, settings, check(model, settings))
+    let res = ErcRun { model, settings, report: rep }
+    cache.last_sig = full_sig
+    cache.last_run = .Some(res.clone())
+    res
+}
+
 /// The project file beside a root sheet.
 fn project_file(root: str) -> str {
     if root.ends_with(".kicad_sch") { "${root[0..(root.len() - 10)]}.kicad_pro" } else { "$root.kicad_pro" }
@@ -33,7 +149,7 @@ pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> Er
     if found is .Some(text) {
         settings = Settings.parse(text) catch { std.json.Bad { .. } => { fail BadSheet { file: project, at: 0 } } }
     }
-    let screens = load_screens_with(path, texts)?
+    let screens = load_screens_with_settings(path, texts, settings)?
     let parts = path.split("/")
     let file = parts[parts.len() - 1].clone()
     let name = if file.ends_with(".kicad_sch") { file[0..(file.len() - 10)].clone() } else { file }
@@ -41,6 +157,9 @@ pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> Er
     if home is .Some(h) {
         let dir = std.path.parent(path) catch { _ => "." }
         model.check_libraries(h, dir, has_project, settings.symbol_parity)
+        if !settings.drawing_sheet.is_empty() {
+            model.check_drawing_sheet(h, dir, settings.drawing_sheet, settings)
+        }
     }
     let report = report(model, settings, check(model, settings))
     ErcRun { model, settings, report }
@@ -131,6 +250,19 @@ priv fn text_map(v: std.json.Value, name: str) -> Map<str, str> {
     out
 }
 
+/// Answers the ERC ops using a persistent `ErcCache`, or None for another op.
+pub fn dispatch_cached(mut cache: ErcCache, op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    let name = op.replace("kiapi.backplane.v2.", "")
+    if name != "SchRunErc" && name != "StreamIncrementalErc" { return .None }
+    let v = std.json.Value.parse(input)?
+    let home: Option<LibraryHome> = .None
+    if v.get_view("libraries") is .Some(l) { home = .Some(LibraryHome.new(json_text(l, "config"), json_text(l, "data"))) }
+    let r = run_erc_cached(mut cache, json_text(v, "path"), text_map(v, "texts"), home) catch {
+        BadSheet { file, at } => return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(file)},\"byte\":$at}")
+    }
+    format_dispatch_reply(name, v, r)
+}
+
 /// Answers the ERC ops, or None for another op.
 pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
     let name = op.replace("kiapi.backplane.v2.", "")
@@ -141,6 +273,10 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails {
     let r = run_erc(json_text(v, "path"), text_map(v, "texts"), home) catch {
         BadSheet { file, at } => return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(file)},\"byte\":$at}")
     }
+    format_dispatch_reply(name, v, r)
+}
+
+priv fn format_dispatch_reply(name: str, v: std.json.Value, r: ErcRun) -> Option<str> {
     let sheet: Option<str> = .None
     if !json_text(v, "sheet_path").is_empty() {
         let path = json_text(v, "sheet_path")
@@ -149,10 +285,14 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails {
         if !known { return .Some("{\"ok\":false,\"error\":\"no such sheet\",\"sheet_path\":${std.json.encode(path)}}") }
         sheet = .Some(path)
     }
+    let stream = name == "StreamIncrementalErc"
+    if !stream && json_text(v, "format") == "rpt" {
+        let rpt = r.report.rpt(r.model, r.settings, "")
+        return .Some("{\"ok\":true,\"errors\":${r.report.errors},\"warnings\":${r.report.warnings},\"exclusions\":${r.report.exclusions},\"report\":${std.json.encode(rpt)}}")
+    }
     let all = r.sent(sheet)
     let o = std.bytes.Bytes.new()
     o.push_str("{\"ok\":true,\"errors\":${r.report.errors},\"warnings\":${r.report.warnings},\"exclusions\":${r.report.exclusions}")
-    let stream = name == "StreamIncrementalErc"
     let known = text_map(v, "known")
     o.push_str(if stream { ",\"changed\":[" } else { ",\"violations\":[" })
     let first = true

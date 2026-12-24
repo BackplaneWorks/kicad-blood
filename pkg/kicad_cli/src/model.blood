@@ -67,6 +67,8 @@ pub struct TrackArc {
 }
 
 pub struct Via {
+    pub tent_front: bool
+    pub tent_back: bool
     pub x: i64
     pub y: i64
     pub size_nm: i64
@@ -118,6 +120,8 @@ pub struct GrCircle {
 }
 
 pub struct GrPoly {
+    // Destination vertex index and through-point for curved edges.
+    pub arcs: Vec<(u64, Pt)> = []
     pub pts: Vec<Pt>
     pub width_nm: i64
     pub layer: str
@@ -125,6 +129,7 @@ pub struct GrPoly {
 }
 
 pub struct GrText {
+    pub flags: u32 = 0
     pub text: str
     pub x: i64
     pub y: i64
@@ -138,6 +143,7 @@ pub struct GrText {
 pub struct Pad {
     pub num: str
     pub pin_function: str
+    pub fabrication: str
     pub kind: str
     pub shape: str
     pub x: i64
@@ -188,6 +194,8 @@ pub struct ZoneFill {
 }
 
 pub struct BoardModel {
+    pub aux_x: i64 = 0
+    pub aux_y: i64 = 0
     // Inner copper and dielectric only. Zero if no stackup is declared.
     pub substrate_nm: i64 = 0
     pub name: str
@@ -430,6 +438,33 @@ pub fn layer_matches(pattern: str, target: str) -> bool {
     false
 }
 
+// Physical layer numbering starts at 1, independent of KiCad layer IDs.
+pub fn physical_layer(layer: str, count: i64) -> i64 {
+    if layer == "F.Cu" { return 1 }
+    if layer == "B.Cu" { return count }
+    if layer.starts_with("In") && layer.ends_with(".Cu") && layer.len() > 5 {
+        let n = parse_i64_loose(layer[2..layer.len() - 3])
+        if n > 0 && n < count - 1 { return n + 1 }
+    }
+    0
+}
+
+pub fn via_span(v: Via, count: i64) -> (i64, i64) {
+    if v.layers.len() < 2 { return (1, count) }
+    let a = physical_layer(v.layers[0], count)
+    let b = physical_layer(v.layers[1], count)
+    if a > b { (b, a) } else { (a, b) }
+}
+
+fn tented(src: str, nodes: [kicad_sexpr.Node], parent: u64, side: str, inherited: bool) -> bool {
+    if find_child(src, nodes, parent, "tenting") is .Some(t) {
+        let value = child_arg(src, nodes, t, side, 0)
+        if value == "yes" { return true }
+        if value == "no" { return false }
+    }
+    inherited
+}
+
 pub fn pad_on_layer(pad: Pad, target: str) -> bool {
     let i: u64 = 0
     while i < pad.layers.len() {
@@ -615,6 +650,31 @@ fn parse_fill_bool(src: str, nodes: [kicad_sexpr.Node], parent: u64) -> bool {
     f == "yes" || f == "solid"
 }
 
+fn graphic_path(src: str, nodes: [kicad_sexpr.Node], item: u64, x: i64, y: i64, angle: i64) -> (Vec<Pt>, Vec<(u64, Pt)>) {
+    let pts: Vec<Pt> = []
+    let arcs: Vec<(u64, Pt)> = []
+    let .Some(idx) = find_child(src, nodes, item, "pts") else { return (pts, arcs) }
+    let i = idx + 2
+    while i < nodes[idx].after {
+        if nodes[i].list {
+            let head = list_head(src, nodes, i)
+            if head == "xy" {
+                pts.push(transform_fp_pt(x, y, angle, mm_to_nm(nth_arg(src,nodes,i,0)), mm_to_nm(nth_arg(src,nodes,i,1))))
+            } else if head == "arc" {
+                for field in ["start","mid","end"] {
+                    let pt = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src,nodes,i,field,0)), mm_to_nm(child_arg(src,nodes,i,field,1)))
+                    if field == "mid" { arcs.push((pts.len(),pt)) }
+                    else if field != "start" || pts.is_empty() || pts[pts.len()-1].x != pt.x || pts[pts.len()-1].y != pt.y {
+                        pts.push(pt)
+                    }
+                }
+            }
+        }
+        i = nodes[i].after
+    }
+    (pts, arcs)
+}
+
 fn parse_pts_list(src: str, nodes: [kicad_sexpr.Node], pts_idx: u64) -> Vec<Pt> {
     let pts = Vec.new<Pt>()
     let cur = pts_idx + 1
@@ -712,6 +772,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
     let root_end = nodes[0].after
     if cur < root_end && !nodes[cur].list { cur = nodes[cur].after } // skip kicad_pcb
 
+    let tent_front = true
+    let tent_back = true
     let cu_count: i64 = 0
     while cur < root_end {
         if nodes[cur].list {
@@ -722,6 +784,10 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 board.generator = nth_arg(src, nodes, cur, 0)
             } else if h == "setup" {
                 board.substrate_nm = substrate(src, nodes, cur)
+                board.aux_x = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 0))
+                board.aux_y = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 1))
+                tent_front = tented(src, nodes, cur, "front", true)
+                tent_back = tented(src, nodes, cur, "back", true)
             } else if h == "general" {
                 let th = child_arg(src, nodes, cur, "thickness", 0)
                 if !th.is_empty() { board.thickness_nm = mm_to_nm(th) }
@@ -781,7 +847,10 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                         lc = nodes[lc].after
                     }
                 }
-                board.vias.push(Via { x: vx, y: vy, size_nm: sz, drill_nm: dr, layers: vlayers, net: net, kind: kind })
+                board.vias.push(Via {
+                    tent_front: tented(src, nodes, cur, "front", tent_front),
+                    tent_back: tented(src, nodes, cur, "back", tent_back),
+                    x: vx, y: vy, size_nm: sz, drill_nm: dr, layers: vlayers, net: net, kind: kind })
             } else if h == "gr_line" {
                 let x1 = mm_to_nm(child_arg(src, nodes, cur, "start", 0))
                 let y1 = mm_to_nm(child_arg(src, nodes, cur, "start", 1))
@@ -822,11 +891,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 let w = parse_stroke_width(src, nodes, cur)
                 let fill = parse_fill_bool(src, nodes, cur)
-                let pts = Vec.new<Pt>()
-                if find_child(src, nodes, cur, "pts") is .Some(pidx) {
-                    pts = parse_pts_list(src, nodes, pidx)
-                }
-                board.gr_polys.push(GrPoly { pts: pts, width_nm: w, layer: lay, fill: fill })
+                let (pts, arcs) = graphic_path(src, nodes, cur, 0, 0, 0)
+                board.gr_polys.push(GrPoly { pts: pts, arcs: arcs, width_nm: w, layer: lay, fill: fill })
             } else if h == "gr_text" {
                 if !is_text_hidden(src, nodes, cur) {
                     let txt = nth_arg(src, nodes, cur, 0)
@@ -838,7 +904,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     if !txt.is_empty() && !lay.is_empty() {
                         board.gr_texts.push(GrText {
                             text: txt, x: tx, y: ty, angle_mdeg: tang,
-                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
+                            flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
                         })
                     }
                 }
@@ -933,7 +999,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
                             text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
-                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
+                            flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
                         })
                     }
                 }
@@ -952,7 +1018,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
                             text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
-                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
+                            flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
                         })
                     }
                 }
@@ -1046,6 +1112,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let pnet = net_name(src, nodes, cur, nets)
                 fp.pads.push(Pad {
                     num: pnum,
+                    fabrication: child_arg(src, nodes, cur, "property", 0),
                     pin_function: child_arg(src, nodes, cur, "pinfunction", 0),
                     kind: pkind,
                     shape: pshape,
@@ -1097,16 +1164,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let fl = child_arg(src, nodes, cur, "layer", 0)
                 let w = parse_stroke_width(src, nodes, cur)
                 let fill = parse_fill_bool(src, nodes, cur)
-                let pts = Vec.new<Pt>()
-                if find_child(src, nodes, cur, "pts") is .Some(pidx) {
-                    let raw = parse_pts_list(src, nodes, pidx)
-                    let j: u64 = 0
-                    while j < raw.len() {
-                        pts.push(transform_fp_pt(fx, fy, fang, raw[j].x, raw[j].y))
-                        j = j + 1
-                    }
-                }
-                fp.polys.push(GrPoly { pts: pts, width_nm: w, layer: fl, fill: fill })
+                let (pts, arcs) = graphic_path(src, nodes, cur, fx, fy, fang)
+                fp.polys.push(GrPoly { pts: pts, arcs: arcs, width_nm: w, layer: fl, fill: fill })
             }
         }
         cur = nodes[cur].after
@@ -1148,6 +1207,28 @@ priv fn is_text_hidden(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
         c = nodes[c].after
     }
     false
+}
+
+priv fn text_flags(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> u32 {
+    let .Some(effects) = find_child(src, nodes, idx, "effects") else { return 0 }
+    let flags: u32 = 0
+    if find_child(src, nodes, effects, "justify") is .Some(j) {
+        let i = j + 2
+        while i < nodes[j].after {
+            let word = atom_str(src, nodes, i)
+            if word == "left" { flags |= kicad_scene.LEFT }
+            if word == "right" { flags |= kicad_scene.RIGHT }
+            if word == "top" { flags |= kicad_scene.TOP }
+            if word == "bottom" { flags |= kicad_scene.BOTTOM }
+            if word == "mirror" { flags |= kicad_scene.MIRROR }
+            i = nodes[i].after
+        }
+    }
+    if find_child(src, nodes, effects, "font") is .Some(font) {
+        if child_arg(src, nodes, font, "bold", 0) == "yes" { flags |= kicad_scene.BOLD }
+        if child_arg(src, nodes, font, "italic", 0) == "yes" { flags |= kicad_scene.ITALIC }
+    }
+    flags
 }
 
 priv fn parse_font_size(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> Pt {

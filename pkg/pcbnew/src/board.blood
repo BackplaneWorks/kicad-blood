@@ -72,6 +72,7 @@ pub struct Pad {
     pub size: pcbnew.geom.P
     pub offset: pcbnew.geom.P
     pub drill: pcbnew.geom.P
+    pub die_length: i64 = 0
     pub pin_function: str = ""
     pub pin_type: str = ""
     pub prop: str = ""
@@ -223,6 +224,10 @@ pub struct Board {
     pub vias_filled: bool = false
     /// Copper and dielectrics of the stackup, top to bottom; empty when the file has none.
     pub stack: Vec<Slab>
+    /// Outer surfaces and internal foil midplanes, in stack order.
+    pub copper_z: Vec<i64>
+    pub use_height: bool = true
+    pub max_error: i64 = 5000
     pub mask_bridges_in_fp: bool = false
     pub setup: Setup
 }
@@ -791,6 +796,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill }
     if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
+    p.die_length = length(d, i, "die_length")
     p.pin_function = string(d, i, "pinfunction")
     p.pin_type = string(d, i, "pintype")
     p.prop = string(d, i, "property")
@@ -848,11 +854,20 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
 
 priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
     let out: Vec<pcbnew.geom.P> = []
+    append_points(mut out,d,i)
+    move out
+}
+
+// Filled pours often account for most of the coordinates on a dense
+// board. Decode into their final point pool, without a temporary ring.
+priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
     let k = kid(d, i, "pts")
-    if k == NONE { return out }
+    if k == NONE { return }
     let j = k + 2
     while j < d.n[k].after {
-        if head(d, j) == "arc" {
+        if d.n[j].after == j+4 && !d.n[j+2].list && !d.n[j+3].list && head(d,j) == "xy" {
+            out.push(pcbnew.geom.pt(nm(raw(d,j+2)),nm(raw(d,j+3))))
+        } else if head(d, j) == "arc" {
             let a = point(d, kid(d, j, "start"))
             out.push(a)
             pcbnew.geom.arc_points(mut out, a, point(d, kid(d, j, "mid")), point(d, kid(d, j, "end")))
@@ -861,7 +876,6 @@ priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
         }
         j = d.n[j].after
     }
-    out
 }
 
 /// Adds the prims of one graphic. Returns its form, whether it is filled, and its start and end.
@@ -1042,7 +1056,7 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
         while j < d.n[rc].after {
             if d.n[j].list && head(d, j) == "polygon" {
                 let from = b.geo.pts.len()
-                for p in poly_points(d, j) { b.geo.pts.push(p) }
+                append_points(mut b.geo.pts,d,j)
                 if b.geo.pts.len() > from + 2 { let _ = b.geo.seal(from, 0, true, true) }
             }
             j = d.n[j].after
@@ -1098,7 +1112,9 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             let ring: Vec<pcbnew.geom.P> = []
             let from = b.geo.pts.len()
             for p in poly_points(d, j) {
-                let q = place(f, p)
+                // Before FIRST_FP_AFFINE_TRANSFORM footprint zone vertices
+                // were stored in board coordinates, unlike pads and lines.
+                let q = if f.fp != NONE && b.version < 20260616 { p } else { place(f, p) }
                 ring.push(q)
                 b.geo.pts.push(q)
             }
@@ -1115,7 +1131,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             let m = mask_of(d, j, copper_mask(b.copper))
             if m == 0 { m = it.layers }
             let from = b.geo.pts.len()
-            for p in poly_points(d, j) { b.geo.pts.push(p) }
+            append_points(mut b.geo.pts,d,j)
             if b.geo.pts.len() > from + 2 {
                 let id = b.geo.seal(from, 0, true, true)
                 let n = it.shapes.len()
@@ -1255,13 +1271,29 @@ pub fn parse(src: str) -> Board fails { Bad } {
         if prefix.is_empty() || prefix[0].after != prefix.len() { fail Bad { why: "syntax error at byte $at" } }
         prefix
     } }
-    let d = Doc { src: src.clone(), n: move nodes, codes: Map.new() }
+    let built = build_parsed(src.clone(),move nodes)?
+    move built.board
+}
+
+/// Return the input buffers to the caller for scene generation or
+/// kicad_doc.open_parsed. All three consumers can share one syntax pass.
+pub struct Built { pub board: Board, pub src: str, pub nodes: Vec<kicad_sexpr.Node> }
+
+/// Requires the unmodified nodes produced by kicad_sexpr.parse(src).
+pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built fails { Bad } {
+    if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
+        fail Bad { why: "invalid board syntax tree" }
+    }
+    let d = Doc { src: move src, n: move nodes, codes: Map.new() }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
-        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: [], stack: []
+        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: [], stack: [], copper_z: []
         setup: Setup { severities: Map.new(), exclusions: [] }
     }
+    // A plain (xy x y) tuple occupies four nodes. Reserve for large
+    // pours once to avoid relocating the point pool during expansion.
+    if d.n.len() > 100000 { b.geo.pts.reserve(d.n.len()/4) }
     for i in 0..64 { b.names.push(layer_name(i)) }
     let ver = kid_arg(d, 0, "version")
     if ver != NONE { b.version = std.num.parse_u64(raw(d, ver)) ?? 0 }
@@ -1289,10 +1321,17 @@ pub fn parse(src: str) -> Board fails { Bad } {
         b.vias_filled = string(d, su, "filling") == "yes"
         let layers = kid(d, su, "stackup")
         if layers != NONE {
+            let depth: i64 = 0
             let j = layers + 2
             while j < d.n[layers].after {
                 if d.n[j].list && head(d, j) == "layer" {
                     let t = string(d, j, "type")
+                    let height = length(d, j, "thickness")
+                    if t == "copper" {
+                        let name = word(d, j, 0)
+                        b.copper_z.push(depth + (if name == "F.Cu" { 0 } else if name == "B.Cu" { height } else { height / 2 }))
+                        depth += height
+                    } else if word(d, j, 0).starts_with("dielectric") { depth += height }
                     if t == "copper" { b.stack.push(.Copper) } else if t == "core" { b.stack.push(.Core) } else if word(d, j, 0).starts_with("dielectric") { b.stack.push(.Prepreg) }
                 }
                 j = d.n[j].after
@@ -1371,7 +1410,7 @@ pub fn parse(src: str) -> Board fails { Bad } {
         pj = d.n[pj].after
     }
     letter(mut b, false)
-    b
+    Built { board:move b,src:move d.src,nodes:move d.n }
 }
 
 // ---- text ----
@@ -1558,6 +1597,8 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("rules") is .Some(r) {
+        b.max_error = mm_field(r, "max_error", b.max_error)
+        if r.get_view("use_height_for_length_calcs") is .Some(h) { b.use_height = h.as_bool() ?? true }
         b.setup.clearance = mm_field(r, "min_clearance", b.setup.clearance)
         b.setup.connection = mm_field(r, "min_connection", b.setup.connection)
         b.setup.edge = mm_field(r, "min_copper_edge_clearance", b.setup.edge)

@@ -131,6 +131,18 @@ priv fn number_or(s: str, missing: u64) -> u64 { std.text.parse_u64(s) ?? missin
 
 pub struct PinAlt { pub name: str, pub etype: PinType, pub shape: str }
 
+pub struct TitleBlock {
+    pub title: str = ""
+    pub date: str = ""
+    pub rev: str = ""
+    pub company: str = ""
+    pub comments: Vec<(u64, str)> = []
+}
+
+pub struct PinMapEntry { pub pin: str, pub pad: str }
+pub struct PinMap { pub name: str, pub entries: Vec<PinMapEntry> }
+pub struct AssocFootprint { pub footprint: str, pub map: str }
+
 /// A pin of the library copy inside a sheet file. Positions have Y up.
 pub struct LibPin {
     pub number: str
@@ -156,6 +168,9 @@ pub struct LibPart {
     pub jumper_groups: Vec<Vec<str>>
     pub filters: Vec<str>
     pub texts: Vec<str>
+    pub pin_maps: Vec<PinMap>
+    pub assoc_footprints: Vec<AssocFootprint>
+    pub unreleased: bool = false
     pub body: SymbolBody
 }
 
@@ -177,6 +192,7 @@ pub struct RawSymbol {
     pub fields: Vec<Field>
     pub pins: Vec<RawPin>
     pub instances: Vec<RawInstance>
+    pub variants: Vec<(str, str)> = []
 }
 
 pub struct RawSheet {
@@ -184,6 +200,7 @@ pub struct RawSheet {
     pub at: Point
     pub name: str
     pub file: str
+    pub ref_suffix: str = ""
     pub fields: Vec<Field>
     pub pins: Vec<RawLabel>
     /// (parent path, page number)
@@ -208,6 +225,8 @@ pub struct Screen {
     pub file: str
     pub id: str
     pub version: u64
+    pub paper: str = ""
+    pub title_block: TitleBlock = TitleBlock {}
     pub parts: Map<str, LibPart>
     pub symbols: Vec<RawSymbol>
     pub sheets: Vec<RawSheet>
@@ -265,6 +284,7 @@ priv fn read_lib_pin(s: Src, i: u64, unit: u64, style: u64) -> LibPin {
 priv fn read_part(s: Src, list: u64) -> LibPart {
     let part = LibPart {
         name: s.arg(list, 0), pins: [], unit_names: Map.new(), jumper_groups: [], filters: [], texts: [],
+        pin_maps: [], assoc_footprints: [],
         body: read_body(s, list),
     }
     if s.child(list, "power") is .Some(p) {
@@ -275,6 +295,10 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         if s.is(i, "property") && s.arg(i, 0) == "ki_fp_filters" {
             for f in s.arg(i, 1).split(" ") { if !f.is_empty() { part.filters.push(f.clone()) } }
         }
+        if s.is(i, "property") && (s.arg(i, 0) == "ki_status" || s.arg(i, 0) == "Status") {
+            let st = lower(s.arg(i, 1))
+            if st == "draft" || st == "unreleased" || st == "preliminary" || st == "wip" { part.unreleased = true }
+        }
         if s.is(i, "jumper_pin_groups") {
             for g in s.args(i) {
                 let names: Vec<str> = []
@@ -284,6 +308,29 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
                     k += 1
                 }
                 part.jumper_groups.push(names)
+            }
+        }
+        if s.is(i, "associated_footprints") {
+            for fp in s.args(i) {
+                if !s.is(fp, "footprint") { continue }
+                let fp_name = s.arg(fp, 0)
+                let map_name = s.value(fp, "map")
+                if !fp_name.is_empty() && !map_name.is_empty() {
+                    part.assoc_footprints.push(AssocFootprint { footprint: fp_name, map: map_name })
+                }
+            }
+        }
+        if s.is(i, "pin_maps") {
+            for pm in s.args(i) {
+                if !s.is(pm, "pin_map") { continue }
+                let pm_name = s.arg(pm, 0)
+                let entries: Vec<PinMapEntry> = []
+                for e in s.args(pm) {
+                    if s.is(e, "entry") {
+                        entries.push(PinMapEntry { pin: s.arg(e, 0), pad: s.arg(e, 1) })
+                    }
+                }
+                part.pin_maps.push(PinMap { name: pm_name, entries })
             }
         }
         if s.is(i, "text") || s.is(i, "text_box") { part.texts.push(s.arg(i, 0)) }
@@ -345,6 +392,15 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
         if s.is(i, "pin") {
             y.pins.push(RawPin { number: s.arg(i, 0), id: s.id(i), alt: s.value(i, "alternate") })
         }
+        if s.is(i, "variants") {
+            for v in s.args(i) {
+                if s.is(v, "variant") {
+                    let vname = s.arg(v, 0)
+                    let vlib = s.value(v, "lib_id")
+                    if !vname.is_empty() && !vlib.is_empty() { y.variants.push((vname, vlib)) }
+                }
+            }
+        }
     }
     y
 }
@@ -379,6 +435,7 @@ priv fn read_sheet(s: Src, list: u64) -> RawSheet {
         if f.name == "Sheetname" || f.name == "Sheet name" { sh.name = f.text.clone() }
         if f.name == "Sheetfile" || f.name == "Sheet file" { sh.file = f.text.clone() }
     }
+    sh.ref_suffix = s.value(list, "ref_suffix")
     for i in s.args(list) {
         if s.is(i, "pin") {
             let pin = read_label(s, i, .SheetPin)
@@ -430,7 +487,24 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
     for i in s.args(0) {
         if !s.nodes[i].list || i + 1 >= s.nodes[i].after { continue }
         let head = s.atom(i + 1)
-        if head == "lib_symbols" {
+        if head == "paper" {
+            out.paper = s.arg(i, 0)
+        } else if head == "title_block" {
+            let tb = TitleBlock {
+                title: s.value(i, "title"),
+                date: s.value(i, "date"),
+                rev: s.value(i, "rev"),
+                company: s.value(i, "company"),
+                comments: [],
+            }
+            for k in s.args(i) {
+                if s.is(k, "comment") {
+                    let idx = number_or(s.arg(k, 0), 0)
+                    if idx > 0 { tb.comments.push((idx, s.arg(k, 1))) }
+                }
+            }
+            out.title_block = tb
+        } else if head == "lib_symbols" {
             for k in s.args(i) {
                 let part = read_part(s, k)
                 out.parts.insert(part.name.clone(), part)
@@ -509,7 +583,7 @@ pub fn child_file(parent: str, file: str) -> str {
 }
 
 /// Files before 2022-10-02 keep each symbol's value in a table in the root sheet.
-priv fn old_values(mut all: Vec<Screen>) {
+fn old_values(mut all: Vec<Screen>) {
     let values: Map<str, str> = Map.new()
     for i in all[0].old_symbols {
         let parts = i.path.split("/")
@@ -528,13 +602,25 @@ priv fn old_values(mut all: Vec<Screen>) {
 
 /// Reads a root sheet and every sheet under it.
 pub fn load_screens(root: str) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
-    load_screens_with(root, Map.new())?
+    load_screens_with_settings(root, Map.new(), Settings.new())?
 }
 
 /// The same, with unsaved texts by path that win over the files.
 pub fn load_screens_with(root: str, texts: Map<str, str>) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
+    load_screens_with_settings(root, texts, Settings.new())?
+}
+
+/// Loads the root sheet, any extra top-level sheets declared in `settings`, and all child sheets.
+pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Settings) -> Vec<Screen>
+    needs { std.sys.Fs } fails { BadSheet }
+{
     let out: Vec<Screen> = []
-    let queue: Vec<str> = [std.path.normalize(root)]
+    let norm_root = std.path.normalize(root)
+    let queue: Vec<str> = [norm_root.clone()]
+    for tls in settings.top_level_sheets {
+        let f = child_file(norm_root, tls.filename)
+        if f != norm_root { queue.push(f) }
+    }
     let seen: Set<str> = Set.new()
     let i: u64 = 0
     while i < queue.len() {

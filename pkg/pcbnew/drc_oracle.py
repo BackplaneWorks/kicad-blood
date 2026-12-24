@@ -2,6 +2,8 @@
 """Compares pcbnew.drc with `kicad-cli pcb drc` over a folder of boards.
 
 usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME]
+Set KICAD_SHARE to the oracle's share/kicad directory. KICAD_FP_TABLE
+optionally points to a global fp-lib-table instead of the template table.
 CORPUS/<name>/ holds x.kicad_pcb (or any one board), its project and rules, and
 drc.json from: kicad-cli pcb drc --format json --severity-all --all-track-errors.
 Violations match on type and the set of item uuids, counted with repeats.
@@ -22,7 +24,7 @@ def one(d):
     pcb = [p for p in glob.glob(d + "/*.kicad_pcb") if not p.endswith("-bak")]
     if not pcb or not os.path.exists(d + "/drc.json"): return d, None, "no board or report", 0
     t = time.time()
-    try: r = subprocess.run([A.probe, pcb[0]], capture_output=True, text=True, timeout=120)
+    try: r = subprocess.run([A.probe, os.path.realpath(pcb[0])], capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired: return d, None, "timeout", 120
     dt = time.time() - t
     if r.returncode: return d, None, f"exit {r.returncode} {(r.stdout + r.stderr)[-200:]}", dt

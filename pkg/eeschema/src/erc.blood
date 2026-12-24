@@ -680,6 +680,9 @@ priv fn pin_types(m: Model, s: Settings, only: Option<Set<str>>, mut o: Out) {
             let hides = if m.facts[pins[i]].pin is .Some(p) { p.invisible } else { false }
             if (hid && !hides) || (power != (types[chosen] == PinType.PowerIn) && power == (types[i] == PinType.PowerIn)) { chosen = i }
         }
+        if !driven && !s.chains.is_empty() {
+            driven = chain_driven(m, s, c.name, power)
+        }
         if chosen == NONE || driven || flagged { continue }
         if power && first_power != NONE { chosen = first_power }
         let f = m.facts[pins[chosen]]
@@ -1119,6 +1122,183 @@ priv fn libraries(m: Model, s: Settings, mut o: Out) {
     }
 }
 
+priv fn shares_jumper_group(groups: Vec<Vec<str>>, a: str, b: str) -> bool {
+    for g in groups {
+        if g.contains(a) && g.contains(b) { return true }
+    }
+    false
+}
+
+priv fn pin_maps(m: Model, s: Settings, mut o: Out) {
+    let check_stale = s.enabled(.PinMapStalePin)
+    let check_dup = s.enabled(.PinMapDuplicatePad)
+    let check_bad = s.enabled(.PinMapBadPad)
+    let check_unmapped = s.enabled(.PinMapUnmappedPin)
+    if !check_stale && !check_dup && !check_bad && !check_unmapped { return }
+    for y in m.symbols {
+        if y.pin_maps.is_empty() { continue }
+        let pin_set: Set<str> = Set.new()
+        for pn in y.pin_numbers { pin_set.insert(pn.clone()) }
+        for pm in y.pin_maps {
+            if check_stale {
+                for e in pm.entries {
+                    if !pin_set.contains(e.pin) {
+                        o.add(.PinMapStalePin, y.sheet, y.at, [y.id.clone()], true,
+                            "Pin map '${pm.name}' references unknown symbol pin '${e.pin}'")
+                    }
+                }
+            }
+            if check_unmapped {
+                let mapped: Set<str> = Set.new()
+                for e in pm.entries { mapped.insert(e.pin.clone()) }
+                for pn in y.pin_numbers {
+                    if !mapped.contains(pn) {
+                        o.add(.PinMapUnmappedPin, y.sheet, y.at, [y.id.clone()], true,
+                            "Pin map '${pm.name}' does not map symbol pin '$pn'")
+                    }
+                }
+            }
+            if check_dup {
+                let pad_to_pin: Map<str, str> = Map.new()
+                let has_entry: Set<str> = Set.new()
+                for e in pm.entries { has_entry.insert(e.pin.clone()) }
+                for pn in y.pin_numbers {
+                    if !has_entry.contains(pn) { pad_to_pin.insert(pn.clone(), pn.clone()) }
+                }
+                for e in pm.entries {
+                    let pads = expand_pins(e.pad) ?? [e.pad.clone()]
+                    for pad in pads {
+                        if pad_to_pin.lookup(pad) is .Some(prev) {
+                            if prev != e.pin && !shares_jumper_group(y.jumper_groups, prev, e.pin) {
+                                o.add(.PinMapDuplicatePad, y.sheet, y.at, [y.id.clone()], true,
+                                    "Symbol pins '$prev' and '${e.pin}' both map to pad '$pad'")
+                            }
+                        } else {
+                            pad_to_pin.insert(pad.clone(), e.pin.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if check_bad {
+            for af in y.assoc_footprints {
+                let .Some(fp_pads) = m.footprint_pads.get_view(af.footprint) else { continue }
+                if fp_pads.is_empty() { continue }
+                for pm in y.pin_maps {
+                    if pm.name != af.map { continue }
+                    for e in pm.entries {
+                        let pads = expand_pins(e.pad) ?? [e.pad.clone()]
+                        for pad in pads {
+                            if !fp_pads.contains(pad) {
+                                o.add(.PinMapBadPad, y.sheet, y.at, [y.id.clone()], true,
+                                    "Pin map '${pm.name}' references pad '$pad' not present on footprint '${af.footprint}'")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn chain_driven(m: Model, s: Settings, net_name: str, power: bool) -> bool {
+    let peers: Set<str> = Set.new()
+    for ch in s.chains {
+        if ch.1.contains(net_name) {
+            for n in ch.1 { if n != net_name { peers.insert(n.clone()) } }
+        }
+    }
+    if peers.is_empty() { return false }
+    for comp in m.components {
+        if comp.bundle || !peers.contains(comp.name) { continue }
+        for k in comp.islands {
+            for i in m.islands[k].items {
+                if m.facts[i].pin is .Some(p) {
+                    if drives(p.etype, power) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn reused_sheet_suffixes(m: Model, s: Settings, mut o: Out) {
+    // Check DuplicateSheetSuffix across instances sharing a screen.
+    let by_screen: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.sheets.len() {
+        Map.push_entry(mut by_screen, m.sheets[i].screen, i)
+    }
+    let sheet_sym_by_id: Map<str, u64> = Map.new()
+    for i in 0..m.sheet_symbols.len() { sheet_sym_by_id.insert(m.sheet_symbols[i].id.clone(), i) }
+    for sc_sheets in by_screen.values_view() {
+        if sc_sheets.len() < 2 { continue }
+        let first_by_suf: Map<str, u64> = Map.new()
+        for si in sc_sheets {
+            let suf = m.sheets[si].ref_suffix.clone()
+            if suf.is_empty() && !s.reused_sheet_suffixes { continue }
+            if first_by_suf.lookup(suf) is .Some(prev) {
+                let a = m.sheets[si]
+                let b = m.sheets[prev]
+                if sheet_sym_by_id.lookup(a.id) is .Some(ai) {
+                    if sheet_sym_by_id.lookup(b.id) is .Some(bi) {
+                        let sa = m.sheet_symbols[ai]
+                        let sb = m.sheet_symbols[bi]
+                        o.add_pair(.DuplicateSheetSuffix, sa.sheet, sa.at, sa.id, sb.id, sb.sheet, "")
+                    }
+                }
+            } else {
+                first_by_suf.insert(suf, si)
+            }
+        }
+    }
+    // Check RefSuffixMismatch when reused_sheet_suffixes mode is enabled.
+    if !s.reused_sheet_suffixes { return }
+    let first_ref_by_screen_sym: Map<(u64, str), (str, str)> = Map.new()
+    for y in m.symbols {
+        if y.reference.starts_with("#") || y.power || y.reference.ends_with("?") { continue }
+        let sh = m.sheets[y.sheet]
+        if !sh.ref_suffix.is_empty() && !y.reference.ends_with(sh.ref_suffix) {
+            o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true,
+                "Reference ${y.reference} was saved without the suffix ${sh.ref_suffix}")
+            continue
+        }
+        let base = if !sh.ref_suffix.is_empty() && y.reference.len() > sh.ref_suffix.len() {
+            y.reference[0..(y.reference.len() - sh.ref_suffix.len())].clone()
+        } else {
+            y.reference.clone()
+        }
+        let key = (sh.screen, y.id.clone())
+        if first_ref_by_screen_sym.lookup(key) is .Some(first) {
+            if first.0 != base {
+                o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true,
+                    "Reference ${y.reference} does not share the base of ${first.1}")
+            }
+        } else {
+            first_ref_by_screen_sym.insert(key, (base, y.reference.clone()))
+        }
+    }
+}
+
+priv fn sim_and_variants(m: Model, s: Settings, mut o: Out) {
+    for y in m.symbols {
+        if y.unreleased && s.enabled(.LibPartNotReleased) {
+            o.add(.LibPartNotReleased, y.sheet, y.at, [y.id.clone()], true,
+                "Symbol '${y.reference}' references unreleased library part '${y.lib_id}'")
+        }
+        if s.enabled(.SimulationModelIssues) {
+            for msg in y.sim_issues {
+                o.add(.SimulationModelIssues, y.sheet, y.at, [y.id.clone()], true, msg)
+            }
+        }
+        for vi in y.variant_issues {
+            let rule = if vi.1 { Rule.VariantSymbolInvalid } else { Rule.VariantSymbolIncompatible }
+            if s.enabled(rule) {
+                o.add(rule, y.sheet, y.at, [y.id.clone()], true, vi.0)
+            }
+        }
+    }
+}
+
 /// Runs every enabled check. The list is unordered; `report` puts it in KiCad's order.
 pub fn check(m: Model, s: Settings) -> Vec<Violation> {
     let o = Out { found: [] }
@@ -1145,6 +1325,9 @@ pub fn check(m: Model, s: Settings) -> Vec<Violation> {
     if s.enabled(.SingleGlobalLabel) { single_globals(m, mut o) }
     texts(m, s, mut o)
     libraries(m, s, mut o)
+    pin_maps(m, s, mut o)
+    reused_sheet_suffixes(m, s, mut o)
+    sim_and_variants(m, s, mut o)
     let out: Vec<Violation> = []
     for v in o.found { if s.enabled(v.rule) { out.push(v.clone()) } }
     out

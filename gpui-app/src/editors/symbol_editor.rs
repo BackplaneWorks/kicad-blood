@@ -1,6 +1,6 @@
 //! Symbol library format (`.kicad_sym`): drawing, tools and fields for `library::LibraryEditor`.
 use super::{
-    library::{Field, FieldKind, Kind, LibDoc, Pen, Tool, Unit, effects, field, font, id, stroke_width},
+    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, number, stroke_width},
     sexpr::{Sexpr, atom, list, num, quote},
 };
 use crate::canvas::{Item, Shape, XY};
@@ -23,10 +23,13 @@ pub const PIN_SHAPES: &[&str] = &[
     "non_logic",
 ];
 
+/// Fields every symbol and footprint has.
+pub const OWN_FIELDS: &[&str] = &["Reference", "Value", "Footprint", "Datasheet", "Description"];
+
 pub struct SymbolKind;
 
 /// The unit and body style in a child symbol's name, `LM358_2_1`.
-fn unit_of(child: &Sexpr) -> Option<Unit> {
+pub fn unit_of(child: &Sexpr) -> Option<Unit> {
     let name = child.arg(0);
     let mut end = name.rsplitn(3, '_');
     let (style, number) = (end.next()?.parse().ok()?, end.next()?.parse().ok()?);
@@ -214,7 +217,11 @@ impl Kind for SymbolKind {
             (Tool::Line, "Line", "L"),
             (Tool::Rect, "Rectangle", "B"),
             (Tool::Circle, "Circle", "C"),
+            (Tool::Arc, "Arc", "A"),
+            (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
+            (Tool::Number, "Number pins in order", "U"),
+            (Tool::Origin, "Set origin", "O"),
         ]
     }
 
@@ -248,7 +255,7 @@ impl Kind for SymbolKind {
         pen.items
     }
 
-    fn create(&self, cell: &mut Sexpr, tool: Tool, p: &[XY], unit: Unit) -> Option<u64> {
+    fn create(&self, cell: &mut Sexpr, tool: Tool, p: &[XY], unit: Unit, _: &str) -> Option<u64> {
         if cell.get("extends").is_some() {
             return None;
         }
@@ -286,6 +293,14 @@ impl Kind for SymbolKind {
                 let r = (p[1][0] - a[0]).hypot(p[1][1] - a[1]);
                 list("circle", [xy("center", a), list("radius", [num(r)])].into_iter().chain(style(0.254, "none")))
             }
+            Tool::Arc if p.len() == 3 => {
+                let points = [xy("start", a), xy("mid", p[2]), xy("end", p[1])];
+                list("arc", points.into_iter().chain(style(0.254, "none")))
+            }
+            Tool::Polygon if p.len() > 2 => {
+                let pts = list("pts", p.iter().chain([&a]).map(|p| xy("xy", *p)));
+                list("polyline", std::iter::once(pts).chain(style(0.254, "background")))
+            }
             Tool::Text => list("text", [quote("Text"), list("at", [num(a[0]), num(a[1]), num(0.)]), font(1.27)]),
             _ => return None,
         };
@@ -300,6 +315,71 @@ impl Kind for SymbolKind {
         Some(id(outer, at))
     }
 
+    fn holder(&self, cell: &mut Sexpr, unit: Unit) -> usize {
+        holder(cell, unit)
+    }
+
+    fn rows(&self, cell: &Sexpr) -> Vec<(u64, u32)> {
+        let parts = cell.items().iter().enumerate().filter_map(|(o, c)| Some((o, c, unit_of(c).filter(|_| c.key() == "symbol")?)));
+        parts
+            .flat_map(|(o, c, u)| {
+                let pins = c.items().iter().enumerate().filter(|(_, n)| n.key() == "pin");
+                pins.map(move |(i, _)| (id(o, i), u.number))
+            })
+            .collect()
+    }
+
+    fn columns(&self) -> &'static [(&'static str, f32)] {
+        &[("Number", 70.), ("Name", 150.), ("Type", 110.), ("Shape", 110.), ("X", 70.), ("Y", 70.), ("Angle", 60.), ("Length", 60.), ("Hidden", 60.)]
+    }
+
+    fn check(&self, cell: &Sexpr) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let mut say = |error, text: String, id| out.push(Problem { error, text, id });
+        let reference = cell.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)).unwrap_or_default();
+        if reference.is_empty() {
+            say(false, "The reference is empty".into(), None);
+        } else if reference.ends_with(|c: char| c.is_ascii_digit() || c == '?') {
+            say(false, format!("The reference prefix {reference} ends in a digit or ?"), None);
+        }
+        if cell.get("extends").is_some() {
+            return out;
+        }
+        let pins: Vec<_> = self.rows(cell).into_iter().filter_map(|(id, unit)| {
+            let style = unit_of(&cell.items()[(id >> 32) as usize])?.style;
+            Some((id, unit, style, super::library::node(cell, id)?))
+        }).collect();
+        let jumpers = cell.flag("duplicate_pin_numbers_are_jumpers");
+        let mut seen: std::collections::HashMap<String, (u32, u32)> = Default::default();
+        for &(id, unit, style, pin) in &pins {
+            let n = number(pin).unwrap_or_default();
+            if let Some(&(u, s)) = seen.get(&n) {
+                // The same pin drawn again in the other body style is not a duplicate.
+                if !jumpers && !n.is_empty() && (s == style || s == 0 || style == 0) {
+                    let place = if u == unit { String::new() } else { format!(" (units {u} and {unit})") };
+                    say(true, format!("Pin number {n} is used more than once{place}"), Some(id));
+                }
+            } else {
+                seen.insert(n.clone(), (unit, style));
+            }
+            let off = |v: f64| ((v / 1.27).round() * 1.27 - v).abs() > 1e-6;
+            if pin.xy("at").is_some_and(|p| off(p[0]) || off(p[1])) {
+                say(false, format!("Pin {n} is off the 1.27 mm grid, so wires will miss it"), Some(id));
+            }
+        }
+        if cell.get("power").is_some() {
+            match &pins[..] {
+                [(id, _, _, pin)] => {
+                    if !matches!(pin.arg(0).as_str(), "power_in" | "power_out") {
+                        say(false, "A power symbol's pin should be a power input or output".into(), Some(*id));
+                    }
+                }
+                pins => say(true, format!("A power symbol should have one pin, not {}", pins.len()), None),
+            }
+        }
+        out
+    }
+
     fn fields(&self, cell: &Sexpr, at: Option<u64>) -> Vec<Field> {
         use FieldKind::*;
         let Some(at) = at else {
@@ -311,9 +391,20 @@ impl Kind for SymbolKind {
                 kind: Text,
                 value: p.arg(1),
             });
-            let flags = [("In BOM", "in_bom"), ("On board", "on_board"), ("Power symbol", "power")];
-            let flags = flags.into_iter().filter_map(|(l, k)| field(cell, l, &[k], 0, Flag)).take(2);
-            return name.into_iter().chain(props).chain(flags).collect();
+            let mut settings = vec![
+                field(cell, "In BOM", &["in_bom"], 0, Flag),
+                field(cell, "On board", &["on_board"], 0, Flag),
+                field(cell, "Not simulated", &["exclude_from_sim"], 0, Flag),
+            ];
+            if cell.get("extends").is_none() {
+                settings.extend([
+                    field(cell, "Power symbol", &["power"], 0, Named(&[("", "no"), ("global", "global"), ("local", "local")])),
+                    field(cell, "Hide pin names", &["pin_names", "hide"], 0, Flag),
+                    field(cell, "Hide numbers", &["pin_numbers", "hide"], 0, Flag),
+                    field(cell, "Name offset", &["pin_names", "offset"], 0, Optional),
+                ]);
+            }
+            return name.into_iter().chain(props).chain(settings.into_iter().flatten()).collect();
         };
         let Some(n) = super::library::node(cell, at) else { return vec![] };
         let f = |l: &str, p: &[&'static str], i, k| field(n, l, p, i, k);
@@ -335,6 +426,9 @@ impl Kind for SymbolKind {
                 ]);
             }
             "property" => {
+                if !OWN_FIELDS.contains(&n.arg(0).as_str()) {
+                    out.push(f("Name", &[], 0, Text));
+                }
                 out.push(f("Value", &[], 1, Text));
                 out.extend(xy);
                 out.extend([
@@ -385,7 +479,7 @@ impl Kind for SymbolKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editors::library::{hit, node, node_mut, set_field, spin, transform};
+    use crate::editors::library::{hit, mirror, node, node_mut, set_field, spin, transform};
     use std::path::Path;
 
     const LIB: &str = r#"(kicad_symbol_lib (version 20251024) (generator "t") (symbol "A" (property "Reference" "U" (at 0 5.08 0) (effects (font (size 1.27 1.27)))) (property "Value" "A" (at 0 -5.08 0) (effects (font (size 1.27 1.27)))) (symbol "A_0_1" (rectangle (start -5.08 2.54) (end 5.08 -2.54) (stroke (width 0.254) (type default)) (fill (type background)))) (symbol "A_1_1" (pin input line (at -7.62 1.27 0) (length 2.54) (name "~{EN}" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))) (symbol "B" (extends "A") (property "Value" "B" (at 0 0 0) (effects (font (size 1.27 1.27))))))"#;
@@ -431,7 +525,7 @@ mod tests {
     fn new_pins_number_themselves_and_turn_with_the_file_axis() {
         let mut d = doc();
         let a = d.parts()[0].0;
-        let pin = d.edit(&SymbolKind, a, |c| Ok(SymbolKind.create(c, Tool::Pin, &[[7.62, 0.]], UNIT))).unwrap().unwrap();
+        let pin = d.edit(&SymbolKind, a, |c| Ok(SymbolKind.create(c, Tool::Pin, &[[7.62, 0.]], UNIT, ""))).unwrap().unwrap();
         assert_eq!(node(d.cell(a).unwrap(), pin).unwrap().get("number").unwrap().arg(0), "2");
         d.edit(&SymbolKind, a, |c| {
             // 90 degrees counter-clockwise about the origin puts a point on the right at the top.
@@ -440,6 +534,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(node(d.cell(a).unwrap(), pin).unwrap().get("at").unwrap().compact(), "(at 0 7.62 90)");
+    }
+
+    #[test]
+    fn settings_are_written_the_way_kicad_reads_them() {
+        let mut d = doc();
+        let a = d.parts()[0].0;
+        let set = |d: &mut LibDoc, label: &str, value: &str| {
+            let f = SymbolKind.fields(d.cell(a).unwrap(), None).into_iter().find(|f| f.label == label).unwrap();
+            d.edit(&SymbolKind, a, |c| set_field(c, &f, value)).unwrap();
+        };
+        let before = d.text();
+        set(&mut d, "Power symbol", "global");
+        set(&mut d, "Hide pin names", "yes");
+        set(&mut d, "Name offset", "1");
+        let s = d.cell(a).unwrap().compact();
+        assert!(s.starts_with(r#"(symbol "A" (power global) (pin_names (hide yes) (offset 1)) (property"#), "{s}");
+        set(&mut d, "Power symbol", "no");
+        assert!(d.cell(a).unwrap().get("power").is_none());
+        while d.undo() {}
+        assert_eq!(d.text(), before);
+    }
+
+    #[test]
+    fn checks_find_duplicate_and_off_grid_pins() {
+        let mut d = doc();
+        let a = d.parts()[0].0;
+        assert_eq!(SymbolKind.check(d.cell(a).unwrap()), []);
+        let pin = d.edit(&SymbolKind, a, |c| {
+            let pin = SymbolKind.create(c, Tool::Pin, &[[7., 0.]], UNIT, "").unwrap();
+            crate::editors::library::set_number(node_mut(c, pin).unwrap(), "1");
+            Ok(pin)
+        }).unwrap();
+        let found = SymbolKind.check(d.cell(a).unwrap());
+        assert_eq!(found.iter().map(|p| (p.error, p.id)).collect::<Vec<_>>(), [(true, Some(pin)), (false, Some(pin))]);
+    }
+
+    #[test]
+    fn mirroring_turns_only_the_pins_that_point_that_way() {
+        let mut pin = crate::editors::sexpr::parse("(pin input line (at -5 2 0))").unwrap();
+        mirror(&mut pin, [0., 0.], false);
+        assert_eq!(pin.compact(), "(pin input line (at 5 2 180))");
+        mirror(&mut pin, [0., 0.], true);
+        assert_eq!(pin.compact(), "(pin input line (at 5 -2 180))");
     }
 
     #[test]

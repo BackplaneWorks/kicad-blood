@@ -147,9 +147,10 @@ fn bridge(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio
     }
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} export {gerbers,drill,pos,bom,python-bom,svg,dxf,pdf,step,stl,glb,copper-json,ipcd356} [options] INPUT\nSet BLOOD_KICAD_BRIDGE to a companion kicad-cli for additional commands and flags.\n"
+        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} {export,upgrade} | sch erc [options] INPUT\nNative exports: gerbers, drill, pos, bom, python-bom, svg, dxf, pdf, step, stl, glb, copper-json, ipcd356\nSet BLOOD_KICAD_BRIDGE to a companion kicad-cli for additional commands and flags.\n"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
         return 0
     }
@@ -161,15 +162,26 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
         return 0
     }
+    if args.len() == 3 && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" && !args[2].starts_with("-") {
+        let pcb = args[0] == "pcb"
+        let text = std.sys.Fs.read_text(args[2]) catch { _ => return bridge(args) }
+        if !kicad_cli.upgrade.is_current(text, pcb) { return bridge(args) }
+        // KiCad reports this on stderr.
+        std.sys.Stdio.eprintln(if pcb { "Board file was not updated" } else { "Schematic file was not updated" })
+        return 0
+    }
     if args.len() < 4 || args[1] != "export" {
         return bridge(args)
     }
     let domain = args[0]
     let fmt = args[2]
     let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg"
-    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356")
+    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
     let sch = domain == "sch" && (shared || fmt == "python-bom")
     if !pcb && !sch { return bridge(args) }
+    // These do not match KiCad yet (test/parity/interchange_diff.py), and a fab
+    // would build from what they say. The variable is for that test.
+    if (fmt == "ipc2581" || fmt == "odb") && std.sys.Env.var("BLOOD_KICAD_UNVERIFIED") is .None { return bridge(args) }
     let out_path = ""
     let layers_arg = ""
     let format_arg = "csv"
@@ -404,6 +416,22 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let opts = kicad_cli.ipcd356.IpcD356Options { metric: !inches && units_arg == "mm" && false }
             let d356 = kicad_cli.ipcd356.export_ipcd356(board, opts)
             if !write_or_err(dest, d356) { return 1 }
+            return 0
+        }
+
+        if fmt == "ipc2581" {
+            let dest = if out_path.is_empty() { "${stem}.xml" } else { out_path.clone() }
+            let xml = kicad_cli.ipc2581.export_ipc2581(board, kicad_cli.ipc2581.Ipc2581Options {})
+            if !write_or_err(dest, xml) { return 1 }
+            return 0
+        }
+
+        if fmt == "odb" {
+            let dest = if out_path.is_empty() { "${stem}.odb" } else { out_path.clone() }
+            if !kicad_cli.odb.export_odb_dir(board, dest) {
+                std.sys.Stdio.eprintln("error: failed to export ODB++ to ${dest}")
+                return 1
+            }
             return 0
         }
     }

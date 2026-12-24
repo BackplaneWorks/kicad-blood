@@ -32,8 +32,9 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | Exact Nanometer 2D Geometry | `pkg/kicad_geom` | `i64` nm points, segments, arcs, beziers, polygons with holes, bboxes, transforms, R-tree spatial index | In Progress |
 | Document, Transactions & Co-Edit | `pkg/kicad_doc` | UUID-indexed document model, transaction log, undo/redo stack, actor attribution, `ISC_DEFERRED`/`IDS_DEFERRED` deferred-merge notices | In Progress |
 | C-ABI FFI Library | `pkg/kicad_ffi`, `ffi/tests` | `cdylib`/`staticlib` exporting handles, edit commands, queries, zero-copy 2D display lists, hit-testing | In Progress |
-| Backplane KiCad IPC Server | `pkg/kicad_ipc`, `scripts/test-ipc.sh` | NNG SP unix-socket framing (`REQ0`/`REP0`), `ApiRequest`/`ApiResponse` + `google.protobuf.Any` protobuf codec, command dispatch, `--describe` manifest | In Progress |
-| CLI Exports (`blood-kicad-cli`) | `pkg/kicad_cli` | Gerber X2/RS-274X, Excellon drill, POS/CPL, BOM CSV/XML, SVG, DXF, PDF | In Progress |
+| Backplane KiCad IPC Server | `pkg/kicad_ipc`, `pkg/kicad_ipc_server`, `scripts/test-ipc.sh` | NNG SP unix-socket framing (`REQ0`/`REP0`), `ApiRequest`/`ApiResponse` + `google.protobuf.Any`, descriptor-driven `DescribeApi`/`DescribeTypes`/`SearchApi`, `--describe` manifest, 20 advertised capabilities (+ `api-descriptor`/`api-introspection`), 42 v2 RPCs, 729/729 corpus comparisons, 9-project `GetSchematicHierarchy`, 257 co-edit checks, `VerifyPlan` + assembly mates/electrical/STEP (`1.09–1.2 ms` startup) | Verified (Core + Co-Edit + Rules + Routing + Replicate/Lib + Hierarchy + Plan/Assembly); Partial on Sim/OpenEMS/Footprint+Sch `GetItems`/`UpdateItems` |
+| CLI Exports (`blood-kicad-cli`) | `pkg/kicad_cli` | Native Gerber X2/RS-274X (31/31 copper/mask/paste/profile identical at 1 nm + Unicode Newstroke), Excellon drill, POS/CPL, BOM CSV/XML, DXF, STEP (`<2.3 ppm`), binary STL, glTF 2.0 GLB, OpenEMS `copper-json`, byte-identical IPC-D-356A (8,948 test points), native hierarchical `sch erc` (11/11), plus `BLOOD_KICAD_BRIDGE` for `ipc2581`/`odb`/`jobset run`/legacy `upgrade` | Verified (`0.32–0.39 ms` `--version`; `test-parity.sh` + `test-ipcd356.sh` + `test-cli-erc.sh` + `test-step.sh` green) |
+| Full Unicode / Newstroke Scene Font | `pkg/kicad_scene` | All 23,929 KiCad `newstroke_font.cpp` glyphs (2,953 non-CJK + 20,976 CJK `U+4E00..U+9FFF`), zero `?` fallbacks, `~{}`/`_{}`/`^{}`/`{var}` markup, exact `text_bounds` picking (`15879b3`) | Verified (`11/11` native + `11/11` VM, `test-core.sh` `44/44`) |
 | Differential Parity Harness | `scripts/test-parity.sh`, `test/parity/` | Automated comparison of `blood-kicad-cli` vs `kicad-cli 10.99.0-bp.17.4` on real boards | In Progress |
 
 ---
@@ -70,36 +71,61 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 
 | Export Command | Format / Spec | Module | Oracle Tested | Status |
 | --- | --- | --- | --- | --- |
-| `pcb export gerbers` | Gerber X2 / RS-274X (`%TF.*`, `%TA.*`, `%AD`, `D01`/`D02`/`D03`) | `pkg/kicad_cli/src/gerber.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | In Progress |
-| `pcb export drill` | Excellon metric/inch (`M48`, `FMAT,2`, `T*C*`, PTH/NPTH split or merged, oval `G85` slots, X2 comments) | `pkg/kicad_cli/src/drill.blood` | `Quad_Power_Profiler` (7 tools: PTH via/comp + NPTH) | Implemented (`blood test` passing) |
-| `pcb export pos` | CSV (`Ref,Val,Package,PosX,PosY,Rot,Side`) & ASCII table (`mm`/`in`, side filter, Y-negated) | `pkg/kicad_cli/src/pos.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
-| `pcb export bom` | CSV (`"Refs","Value","Footprint","Qty","DNP"`, grouping & DNP) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
-| `sch export bom` | Schematic BOM CSV (hierarchical sheet traversal, grouping) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
-| `sch export python-bom` | Legacy KiCad XML BOM (`<export version="E">`, `<design>`, `<components>`) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
-| `pcb export dxf` | AutoCAD DXF (`AC1009`/`R12`, `HEADER`, `TABLES`, `ENTITIES`: `LINE`, `ARC`, `CIRCLE`) | `pkg/kicad_cli/src/dxf.blood` | `Quad_Power_Profiler` (`Edge.Cuts`, `F.Cu`) | Implemented (`blood test` passing) |
-| `pcb export svg` / `sch export svg` | SVG 1.1 vector plot | `pkg/kicad_cli/src/svg.blood` | `Quad_Power_Profiler` | In Progress |
-| `pcb export pdf` / `sch export pdf` | PDF 1.4 vector plot | `pkg/kicad_cli/src/pdf.blood` | `Quad_Power_Profiler` | In Progress |
-| `pcb export copper-json` | Merged copper polygons + stackup Z-heights (OpenEMS) | Future (Wing 2 + CLI) | — | Planned |
-| `pcb export ipc2581` / `odb` / `ipcd356` | Fab/netlist interchange formats | Future (Wing 2 + CLI) | — | Planned |
-| `pcb export step` / `glb` / `stl` | 3D geometry exports | Future (Wing 3 / `step2glb`) | — | Planned |
+| `pcb export gerbers` | Gerber X2 / RS-274X (`%TF.*`, `%TA.*`, rounded/custom pads, mask/paste margins, named X2 nets, `--no-netlist`, Unicode Newstroke) | `pkg/kicad_cli/src/gerber.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`234a155`, `4113271`: 31/31 copper/mask/paste/profile plots identical at 1 nm; silkscreen geometry parity still open) |
+| `pcb export drill` | Excellon metric/inch (`M48`, `FMAT,2`, `T*C*`, PTH/NPTH split or merged, oval `G85` slots, X2 comments) | `pkg/kicad_cli/src/drill.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `pcb export pos` | CSV (`Ref,Val,Package,PosX,PosY,Rot,Side`) & ASCII table (`mm`/`in`, side filter, Y-negated) | `pkg/kicad_cli/src/pos.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `pcb export bom` | CSV (`"Refs","Value","Footprint","Qty","DNP"`, grouping & DNP) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `sch export bom` | Schematic BOM CSV (hierarchical sheet traversal, grouping) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `sch export python-bom` | Legacy KiCad XML BOM (`<export version="E">`, `<design>`, `<components>`) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `pcb export dxf` | AutoCAD DXF (`AC1009`/`R12`, `HEADER`, `TABLES`, `ENTITIES`: `LINE`, `ARC`, `CIRCLE`) | `pkg/kicad_cli/src/dxf.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`test-parity.sh` passing) |
+| `pcb export svg` / `sch export svg` | SVG 1.1 vector plot | `pkg/kicad_cli/src/svg.blood` / `pkg/kicad_plot` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | In Progress (`pkg/kicad_plot` full plotter in flight) |
+| `pcb export pdf` / `sch export pdf` | PDF 1.4 vector plot | `pkg/kicad_cli/src/pdf.blood` / `pkg/kicad_plot` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | In Progress (`pkg/kicad_plot` full plotter in flight) |
+| `pcb export copper-json` | OpenEMS copper polygons + stackup Z-heights + vias (`schema_version: 1`) | `pkg/kicad_cli/src/copper_json.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Implemented (`b04d23b`; exact stackup/vias/bbox on FCC, unmerged polygons) |
+| `pcb export ipcd356` | IPC-D-356A 80-col bare-board test netlist (`NNAME` aliases, `317`/`327`, aux origin, tenting) | `pkg/kicad_cli/src/ipcd356.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`48608d7`, `scripts/test-ipcd356.sh` `cmp`-identical on 8,948 test points) |
+| `pcb export ipc2581` | IPC-2581C XML (routed to `BLOOD_KICAD_BRIDGE` by default; `BLOOD_KICAD_UNVERIFIED=1` runs partial native emitter for `test/parity/interchange_diff.py`) | `pkg/kicad_cli/src/ipc2581.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Bridged (`3a385a7`; native emitter partial, missing full BOM grouping/packages/padstacks/arcs) |
+| `pcb export odb` | ODB++ v8.1 (routed to `BLOOD_KICAD_BRIDGE` by default; `BLOOD_KICAD_UNVERIFIED=1` runs partial native emitter for `test/parity/interchange_diff.py`) | `pkg/kicad_cli/src/odb.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Bridged (`3a385a7`; native emitter partial, missing `eda/data`, netlists, layer naming & zip/tgz) |
+| `pcb export step` / `stl` / `glb` | AP214 STEP substrate (`<2.3 ppm` vol / `<10 µm` bbox), binary STL, glTF 2.0 GLB | `pkg/kicad_cli/src/{step,mesh3d}.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`scripts/test-step.sh` passing STEP `<2.3 ppm` + GLB + STL) |
+| `pcb upgrade` / `sch upgrade` | Current KiCad 10 files handled natively (`48889e2`); older format versions routed to `BLOOD_KICAD_BRIDGE` (126-file oracle in `test-parity.sh`) | `pkg/kicad_cli/src/jobset.blood` | 126 QA + real files (`upgrade_diff.py`) | Bridged (5/126 current files native, 121/126 older formats bridged) |
+| `jobset run` | `.kicad_jobset` execution (routed to `BLOOD_KICAD_BRIDGE`) | `pkg/kicad_cli/src/main.blood` | `scripts/test-cli-bridge.sh` | Bridged (`3a385a7`) |
+| `sch erc` | Native hierarchical ERC with project settings, JSON & `.rpt` reports, severity filters, units, exit codes | `pkg/kicad_cli/src/erc.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | Verified (`1d74436`, `scripts/test-cli-erc.sh` 11/11 checks passing) |
+| `pcb drc` / `sch export netlist` | Opt-in `BLOOD_KICAD_BRIDGE` fallback (`pcbnew.drc` & `eeschema.erc` available natively via IPC/FFI) | `pkg/kicad_cli/src/main.blood` | `scripts/test-cli-bridge.sh` | Bridged |
 
 ---
 
 ## 6. Backplane Fork Capabilities Matrix (`10.99.0-bp.17.4`)
 
-Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backplane_KiCad/api/proto/backplane/*.proto` (15 proto services):
+Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backplane_KiCad/api/proto/backplane/*.proto` (15 proto services). `kicad-blood-ipc --describe` advertises only capabilities verified in full (currently 20 + `api-descriptor`/`api-introspection` when descriptor is configured):
 
 | Proto / Area | Capabilities (`api-server --describe`) | Target Package | Status |
 | --- | --- | --- | --- |
-| Core Headless IPC | `api-server`, `headless-pcb`, `headless-sch`, `export-v10`, `parent-pid`, `capabilities`, `idle-exit`, `shutdown`, `api-descriptor`, `api-introspection`, `headless-no-lock`, `no-load-migration`, `global-tables-seeded` | `pkg/kicad_ipc`, `pkg/kicad_doc` | In Progress |
-| Co-Edit & Attribution (`coedit.proto`) | `coedit`, `task-gate-reads`, `api-handler-order`, `api-field-fixes` (`ISC_DEFERRED`, `IDS_DEFERRED`, actor undo isolation, notices) | `pkg/kicad_doc`, `pkg/kicad_ipc` | In Progress |
-| Routing & Optimization (`sketch_route.proto`, `optimize_tracks.proto`) | `sketch-route`, `sketch-route-width`, `sketch-route-2`, `optimize-tracks` | `pkg/pcbnew`, `pkg/kicad_ipc` | In Progress |
-| Floorplan & Placement (`plan.proto`, `replicate_layout.proto`) | `routing-plan`, `plan-keys`, `plan-view-api`, `plan-select`, `replicate-layout` | `pkg/pcbnew`, `gpui-app/` | Planned |
-| Rules & DRC (`drc`, `.kicad_dru`) | `rules-merge`, `rules-insert-position`, `drc-zone-guard` | `pkg/pcbnew`, `pkg/kicad_sexpr` | Planned |
-| Library & Symbols (`footprint_library.proto`) | `symbol-from-libid`, `footprint-partial-update`, `footprint-library`, `library-authoring`, `sch-workflow` | `pkg/kicad_sexpr`, `pkg/eeschema`, `pkg/pcbnew` | Planned |
-| Board Structure & Rigid-Flex (`structure.proto`, `rigid_flex.proto`, `assembly.proto`, `multiboard.proto`) | `board-structure`, `rigid-flex`, `assembly`, `multiboard` | `pkg/pcbnew`, `pkg/kicad_doc` | Planned |
-| Simulation (`sim.proto`, `openems.proto`) | `sim-run`, `sim-run-points-cap`, `sim-thin-minmax`, `sim-frame`, `em-sim-frame`, `openems` | Wing 2 + External (`ngspice`/`openEMS`) | Planned |
-| Embedded Host UI (`embed.proto`, `lifecycle.proto`) | `embed-autopanels`, `embed-gl-fallback`, `comment-key-63`, `runaction-frame`, `pcb-sync-3d` | `gpui-app/` (`KicadBloodPane` replaces wx embed) | In Progress |
+| Core Headless IPC | `api-server`, `parent-pid`, `capabilities`, `idle-exit`, `shutdown`, `api-descriptor`, `api-introspection`, `headless-no-lock` (`headless-pcb`, `headless-sch`, `export-v10`, `no-load-migration`, `global-tables-seeded`) | `pkg/kicad_ipc`, `pkg/kicad_ipc_server` | Verified (`e9132f9`, `9ae4e31`, `99972a1`: 729/729 oracle diffs, 9-project `GetSchematicHierarchy`, `DescribeApi`/`DescribeTypes`/`SearchApi`, `1.09–1.2 ms` startup; `FootprintInstance` + `KOT_SCH_*` `GetItems`/`UpdateItems` wiring in flight) |
+| Co-Edit & Attribution (`coedit.proto`) | `coedit`, `task-gate-reads`, `api-handler-order`, `api-field-fixes` (`ISC_DEFERRED`, `IDS_DEFERRED`, actor undo isolation, notices) | `pkg/kicad_doc`, `pkg/kicad_ipc` | Verified (`1ba640c`: `scripts/test-ipc.sh` 257 co-edit checks + `scripts/test-coedit.sh` green) |
+| Routing & Optimization (`sketch_route.proto`, `optimize_tracks.proto`) | `sketch-route`, `sketch-route-width`, `sketch-route-2`, `optimize-tracks` | `pkg/pcbnew`, `pkg/kicad_ipc/src/routes.blood` | Verified (`0246eef`, `9fe537b`, `7d012aa` DRC-checked v2 `CommitRoute`) |
+| Rules & DRC (`coedit.proto`, `.kicad_dru`) | `rules-merge`, `rules-insert-position`, `drc-zone-guard` | `pkg/pcbnew`, `pkg/kicad_ipc/src/custom_rules.blood` | Verified (`0bf443f`: reads, upserts, insert-before/first, removals, per-client 3-way `Set` merge on QPP/FCC/FM1; advanced rule options open) |
+| Floorplan & Placement (`plan.proto`, `replicate_layout.proto`) | `routing-plan`, `plan-keys`, `plan-view-api`, `plan-select`, `replicate-layout` | `pkg/kicad_ipc/src/{backplane_meta,replicate_lib}.blood` | Partial (`1846717`, `3242b74`, `9fe537b`, `335c3c1`: `ReplicateLayout`, plan editing, & live `VerifyPlan` wired; `RoutePlan` returns `UNIMPLEMENTED`) |
+| Library & Symbols (`footprint_library.proto`) | `footprint-library`, `library-authoring` (`symbol-from-libid`, `footprint-partial-update`, `sch-workflow`) | `pkg/pcbnew`, `pkg/kicad_ipc/src/replicate_lib.blood` | Partial (`1846717`, `4669aa6`, `3242b74`: `SaveFootprintToLibrary` wired; `sch-workflow`/`symbol-from-libid` in progress) |
+| Board Structure & Rigid-Flex (`structure.proto`, `rigid_flex.proto`, `assembly.proto`, `multiboard.proto`) | `board-structure`, `rigid-flex`, `assembly`, `multiboard` | `pkg/kicad_ipc/src/{backplane_meta,assembly_electrical}.blood` | Partial (`15b0123`, `9fe537b`, `4739044`, `3595499`, `335c3c1`: structure, rigid-flex, multiboard, assembly components/mates/linked electrical snapshots/multi-instance STEP wired & live-tested; `ApplyMultiBoardEco` returns `UNIMPLEMENTED`) |
+| Simulation (`sim.proto`, `openems.proto`) | `sim-run`, `sim-run-points-cap`, `sim-thin-minmax`, `sim-frame`, `em-sim-frame`, `openems` | `pkg/kicad_ipc/src/openems_sim.blood` | Partial (`77b64c1`, `3242b74`: settings/models/setup wired; external `ngspice`/`openEMS` solver execution excluded until verified) |
+| Embedded Host UI (`embed.proto`, `lifecycle.proto`) | `embed-autopanels`, `embed-gl-fallback`, `comment-key-63`, `runaction-frame`, `pcb-sync-3d` | `pkg/kicad_ipc/src/embed.blood`, `gpui-app/` | In Progress (`KicadBloodPane` + `kb_ipc_dispatch` live embedded server) |
+
+### Wing 2 Measured Wall-Clock Benchmarks (`scripts/bench-compare.sh --markdown`, `2f6ecde`, median of 3 cold runs)
+
+| Benchmark | `kicad-cli 10.99.0-bp.17.4` | `kicad-blood` | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold CLI `--version` | 131.17 ms | 0.32 ms | 416.2× |
+| IPC `--describe` manifest | 126.87 ms | 0.39 ms | 327.9× |
+| IPC `start -> first reply` | 129.64 ms | 1.09 ms | 118.4× |
+| Export gerbers (QPP / FCC / FM1) | 819.0 / 349.1 / 351.1 ms | 219.8 / 60.2 / 77.0 ms | 3.7–5.8× |
+| Export drill (QPP / FCC / FM1) | 865.0 / 264.5 / 275.5 ms | 190.6 / 25.4 / 29.1 ms | 4.5–10.4× |
+| Export pos CSV (QPP / FCC / FM1) | 812.3 / 302.8 / 243.8 ms | 183.2 / 29.1 / 38.3 ms | 4.4–10.4× |
+| Export BOM CSV (QPP / FCC / FM1) | 944.9 / 321.1 / 335.1 ms | 178.5 / 33.3 / 37.7 ms | 5.3–9.7× |
+| Export DXF (QPP / FCC / FM1) | 902.9 / 390.1 / 397.7 ms | 207.1 / 27.8 / 43.2 ms | 4.4–14.0× |
+| Export SVG (QPP / FCC / FM1) | 930.1 / 455.8 / 380.4 ms | 186.1 / 28.3 / 32.2 ms | 5.0–16.1× |
+| Export PDF (QPP / FCC / FM1) | 1962.7 / 467.4 / 395.9 ms | 172.3 / 27.6 / 29.4 ms | 11.4–17.0× |
+| Export STEP (QPP / FCC / FM1) | 1017.1 / 454.3 / 450.8 ms | 133.9 / 30.1 / 30.7 ms | 7.6–15.1× |
+| Export `copper-json` (QPP / FCC / FM1) | 7395.2 / 574.9 / 637.6 ms | 281.7 / 42.1 / 63.7 ms | 10.0–26.3× |
+| Export `IPC-2581` (QPP / FCC / FM1) | 7744.5 / 1120.9 / 1911.5 ms | 322.1 / 33.7 / 38.1 ms | 24.0–50.2× |
+| Export `IPC-D-356` (QPP / FCC / FM1) | 1063.4 / 276.2 / 414.6 ms | 185.3 / 33.2 / 61.2 ms | 5.7–8.3× |
 
 ---
 

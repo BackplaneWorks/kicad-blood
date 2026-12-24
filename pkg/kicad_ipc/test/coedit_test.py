@@ -2,6 +2,7 @@
 KiCad opens what was saved.
 
 usage: python3 coedit_test.py SERVER_BINARY PROJECT.kicad_pcb"""
+from decimal import Decimal
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from kipc import *
 
@@ -137,6 +138,25 @@ def board(server, root, path):
     q = b.ask("CommitRoute", base_seq=r["seq"], input=leg(600000000))
     ok("route into a claim", q["status"] != "OK" and q["seq"] == r["seq"], q)
     q = b.ask("CommitRoute", base_seq=r["seq"], input=leg(650000000))
+    ok("off-board route fails DRC", q["status"] == "DRC_ERROR" and q["seq"] == r["seq"] and q["issues"], q)
+    ok("failed route stays out of the document", b.ask("GetItem", uuids=[fresh(16)])["missing"] == [fresh(16)])
+
+    # Reconnect a real straight track. Avoid the tracks edited elsewhere in this test.
+    source = next(seg for seg in segs[40:] if '(layer "F.Cu")' in seg["sexpr"]
+                  and '(net "' in seg["sexpr"] and '(locked yes)' not in seg["sexpr"])
+    raw = source["sexpr"]
+    nm = lambda value: int(Decimal(value) * 1000000)
+    def endpoint(key):
+        x, y = re.search(r'\(' + key + r' ([-.\d]+) ([-.\d]+)\)', raw).groups()
+        return {"x": nm(x), "y": nm(y)}
+    reconnect = leg(0)
+    reconnect["names"][0]["name"] = json.loads(re.search(r'\(net ("(?:[^"\\]|\\.)*")\)', raw).group(1))
+    connection = reconnect["connections"][0]
+    connection.update(start=endpoint("start"), finish=endpoint("end"))
+    connection["trace"]["width"] = nm(re.search(r'\(width ([.\d]+)\)', raw).group(1))
+    gap = b.ask("AtomicCommit", base_seq=r["seq"], edits=[{"id": source["id"], "delete": True}])
+    ok("open gap", gap["status"] == "OK", gap)
+    q = b.ask("CommitRoute", base_seq=gap["seq"], input=reconnect)
     ok("route commits", q["status"] == "OK" and q["touched_uuids"] == [fresh(16)], q)
     u = b.ask("UndoActor")
     ok("route undone", u["status"] == "OK" and b.ask("GetItem", uuids=[fresh(16)])["missing"] == [fresh(16)], u)
