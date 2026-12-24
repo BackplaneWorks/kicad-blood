@@ -2,7 +2,10 @@ namespace pcbnew.parts
 
 // Nodes are shared by position and copper layer, including across nets.
 priv struct ChainNode {
-    edges: Vec<(u64, f64)> = []
+    at: pcbnew.geom.P
+    layer: u64
+    // Destination, distance or delay, and source board item.
+    edges: Vec<(u64, f64, u64)> = []
     parent: u64 = NONE
     distance: f64 = 0.0
 }
@@ -19,14 +22,18 @@ priv fn anchor(mut g: ChainGraph, p: pcbnew.geom.P, layer: u64) -> u64 {
     if g.ids.get_view(key) is .Some(n) { return n.to_owned() }
     let n = g.nodes.len()
     g.ids.insert(move key, n)
-    g.nodes.push(ChainNode {})
+    g.nodes.push(ChainNode { at: p, layer })
     n
 }
 
 priv fn connect(mut g: ChainGraph, a: u64, b: u64, cost: f64) {
+    route_edge(mut g, a, b, cost, NONE)
+}
+
+priv fn route_edge(mut g: ChainGraph, a: u64, b: u64, cost: f64, source: u64) {
     if a == b { return }
-    g.nodes[a].edges.push((b, cost))
-    g.nodes[b].edges.push((a, cost))
+    g.nodes[a].edges.push((b, cost, source))
+    g.nodes[b].edges.push((a, cost, source))
 }
 
 // Explore the entire connected component. A cycle anywhere in it makes
@@ -63,10 +70,17 @@ priv fn bridge_rate(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str) -> f
 }
 
 priv fn chain_measure(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, timed: bool, aggregate: f64) -> f64 {
-    let factor = if timed { bridge_rate(s, b, chain) / 1000000.0 } else { 1.0 }
     let graph = ChainGraph {}
+    let fallback = build_chain(mut graph, s, b, chain, timed)
+    trunk(mut graph) ?? (aggregate + fallback)
+}
+
+// Return the legacy bridge contribution separately. Stubs use per-net
+// totals when there is no unique trunk and never include that allowance.
+priv fn build_chain(mut graph: ChainGraph, s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, timed: bool) -> f64 {
+    let factor = if timed { bridge_rate(s, b, chain) / 1000000.0 } else { 1.0 }
     let complete = b.chain_ends.contains(chain)
-    let fallback = aggregate
+    let fallback = 0.0
     for fp in b.fps {
         let longest = 0.0
         for i in fp.first..fp.first + fp.count {
@@ -132,7 +146,7 @@ priv fn chain_measure(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, ti
                 let x = anchor(mut graph, it.at, pcbnew.board.stack_layer(b, k))
                 let y = anchor(mut graph, it.at, pcbnew.board.stack_layer(b, k + 1))
                 let ratio = if total > 0 { barrel_height(b, k, k + 1).to_f64() / total.to_f64() } else { 1.0 / (last - first).to_f64() }
-                connect(mut graph, x, y, cost * ratio)
+                route_edge(mut graph, x, y, cost * ratio, i)
             }
         } else {
             let layer = pcbnew.drc.low(it.layers)
@@ -143,11 +157,11 @@ priv fn chain_measure(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, ti
                 cost = 0.0
                 if id != NONE { cost = line_delay(s.rules.timings[id], layer, length(b, i)).to_f64() }
             }
-            if it.kind == .Arc { connect(mut graph, x, y, cost) }
+            if it.kind == .Arc { route_edge(mut graph, x, y, cost, i) }
             else { split_line(mut graph, b, runs, i, x, y, cost) }
         }
     }
-    trunk(mut graph) ?? fallback
+    fallback
 }
 
 // Split straight tracks at interior T contacts. An endpoint touching the
@@ -185,11 +199,11 @@ priv fn split_line(mut g: ChainGraph, b: pcbnew.board.Board, runs: [u64], i: u64
     let from = 0.0
     for c in cuts {
         if prev == c.1 { continue }
-        connect(mut g, prev, c.1, (c.0 - from) * cost)
+        route_edge(mut g, prev, c.1, (c.0 - from) * cost, i)
         prev = c.1
         from = c.0
     }
-    connect(mut g, prev, y, (1.0 - from) * cost)
+    route_edge(mut g, prev, y, (1.0 - from) * cost, i)
 }
 
 test "chain trunk splits copper contacts and rejects reachable cycles" {
@@ -213,4 +227,84 @@ test "chain trunk splits copper contacts and rejects reachable cycles" {
     connect(mut cyclic, t, z, 1.0)
     assert trunk(mut cyclic).is_none()
     assert (trunk(mut g) ?? 0.0) == 395.0
+}
+
+priv fn stub_marker(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
+                    rule: u64, l: pcbnew.rules.Limit, measured: f64, at: pcbnew.geom.P, layer: u64, items: Vec<u64>) {
+    let limit: i64 = -1
+    if l.max is .Some(m) { if measured > m.to_f64() { limit = m } }
+    if l.min is .Some(m) { if measured < m.to_f64() { limit = m } }
+    if limit < 0 { return }
+    pcbnew.drc.add(mut log, b, s, pcbnew.drc.Violation {
+        kind: "net_chain_stub_length", severity: "", items: items.clone(), at, layer,
+        actual: pcbnew.geom.round(measured), limit, rule
+    })
+}
+
+// Each subtree attached to the trunk is a separate stub. Count every
+// edge once even when its source track was split at several T contacts.
+priv fn graph_stubs(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
+                    rule: u64, l: pcbnew.rules.Limit, g: ChainGraph) {
+    let branch = g.end
+    let next = NONE
+    loop {
+        for root in g.nodes[branch].edges {
+            if root.0 == next || root.0 == g.nodes[branch].parent { continue }
+            let items: Vec<u64> = []
+            if root.2 != NONE { items.push(root.2) }
+            let total = root.1
+            let queue = [root.0].to_vec()
+            let head: u64 = 0
+            while head < queue.len() {
+                let n = queue[head]
+                head += 1
+                for e in g.nodes[n].edges {
+                    if e.0 == g.nodes[n].parent { continue }
+                    total += e.1
+                    if e.2 != NONE { items.push(e.2) }
+                    queue.push(e.0)
+                }
+            }
+            stub_marker(mut log, s, b, rule, l, total, g.nodes[branch].at, g.nodes[branch].layer, items)
+        }
+        if branch == g.start { break }
+        next = branch
+        branch = g.nodes[branch].parent
+    }
+}
+
+priv fn check_stubs(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
+                    groups: Vec<Connection>, rule: u64, l: pcbnew.rules.Limit) {
+    let valid: Map<str, bool> = Map.new()
+    for group in groups {
+        let chain = b.nets[group.net].chain
+        if valid.get_view(chain) is .Some(ok) {
+            if ok.to_owned() { continue }
+        } else {
+            let g = ChainGraph {}
+            if b.chain_ends.contains(chain) {
+                let _ = build_chain(mut g, s, b, chain, l.flags & 2 != 0)
+            }
+            if trunk(mut g) is .Some(_) {
+                graph_stubs(mut log, s, b, rule, l, g)
+                valid.insert(chain.clone(), true)
+                continue
+            }
+            valid.insert(chain.clone(), false)
+        }
+        // Legacy fallback excludes terminal nets even if the specific pad
+        // was outside this rule's item filter.
+        let terminal = false
+        if b.chain_ends.get_view(chain) is .Some(ends) {
+            for it in b.items {
+                if it.kind == .Pad && it.net == group.net && (it.uuid == ends[0] || it.uuid == ends[1]) {
+                    terminal = true
+                    break
+                }
+            }
+        }
+        if terminal { continue }
+        let first = b.items[group.members[0]]
+        stub_marker(mut log, s, b, rule, l, group.route, first.at, pcbnew.drc.low(first.layers), group.members)
+    }
 }
