@@ -1,0 +1,657 @@
+/// `sch upgrade` for the files of KiCad 7 and later, without KiCad.
+/// Everything here is learned from what KiCad writes, and an item it was
+/// never seen to write is refused, not passed on.
+namespace kicad_cli.upgrade;
+
+const OLDEST_SHEET: str = "20230121"
+// The first formats, by KiCad's own reading of small sheets, in which ...
+/// ... "~" is a text and not an empty one,
+const TILDE_KEPT: str = "20250318"
+/// ... a variant's `in_bom` says what it means and not the opposite.
+const VARIANT_BOM_RIGHT: str = "20260306"
+
+/// The children of an item in the order KiCad writes them; .None for one not known.
+priv fn sheet_order(parent: str, head: str) -> Option<str> {
+    .Some(match head {
+        "symbol" => match parent {
+            "lib_symbols" => "extends power body_styles pin_numbers pin_names exclude_from_sim in_bom on_board in_pos_files duplicate_pin_numbers_are_jumpers jumper_pin_groups property associated_footprints pin_maps symbol embedded_fonts",
+            "part" => "unit_name drawings",
+            _ => "lib_name lib_id at mirror unit body_style exclude_from_sim in_bom on_board in_pos_files dnp passthrough fields_autoplaced uuid property pin instances custom_property",
+        },
+        "property" => if parent == "part" { "at show_name do_not_autoplace hide effects" } else { "at hide show_name do_not_autoplace effects" },
+        "effects" => "hide font justify href",
+        "font" => "face size thickness bold color italic",
+        "stroke" => "width type color",
+        "fill" => "type color",
+        "arc" => "start mid end stroke start_shape end_shape fill uuid",
+        "bezier" => "pts stroke fill uuid",
+        "circle" => "center radius stroke fill uuid locked",
+        "rectangle" => "start end stroke fill uuid locked",
+        "polyline" => "pts stroke fill start_shape end_shape uuid",
+        "start_shape" | "end_shape" => "length width stroke",
+        "pts" => "xy",
+        "wire" => "pts stroke uuid custom_property",
+        "bus" => "pts stroke uuid",
+        "bus_entry" => "at size stroke uuid",
+        "junction" => "at diameter color uuid custom_property",
+        "no_connect" => "at uuid",
+        "text" => "exclude_from_sim at hide effects uuid",
+        "text_box" => "exclude_from_sim at size margins stroke fill effects uuid",
+        "label" | "hierarchical_label" | "global_label" => "shape at fields_autoplaced effects uuid property",
+        "netclass_flag" => "length shape at fields_autoplaced effects uuid property",
+        "rule_area" => "exclude_from_sim in_bom on_board dnp polyline",
+        "pin" => "at length hide name number uuid alternate effects custom_property",
+        "name" | "number" => "effects",
+        "pin_numbers" => "hide",
+        "pin_names" => "offset hide",
+        "sheet" => "at size exclude_from_sim in_bom on_board dnp fields_autoplaced stroke fill uuid property pin instances custom_property",
+        "instances" => "project",
+        "project" => "path",
+        "path" => "page reference unit variant",
+        "variant" => "name dnp exclude_from_sim in_bom in_pos_files field on_board symbol_override",
+        "field" => "name value",
+        "sheet_instances" => "path",
+        "title_block" => "title date rev company comment",
+        "image" => "at scale uuid data",
+        "group" => "uuid locked members",
+        "table" => "column_count border separators column_widths row_heights uuid cells",
+        "border" => "external header stroke",
+        "separators" => "rows cols stroke",
+        "cells" => "table_cell",
+        "table_cell" => "exclude_from_sim at size margins span fill effects uuid",
+        "lib_symbols" => "symbol",
+        "associated_footprints" => "footprint",
+        "footprint" => "map",
+        "pin_maps" => "pin_map",
+        "pin_map" => "entry",
+        _ => return .None,
+    })
+}
+
+/// What KiCad adds to an item that does not say it, in the order of `sheet_order`.
+priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    match t.head() {
+        "symbol" => {
+            if parent == "part" { return out }
+            let part = parent == "lib_symbols"
+            if part && t.find("extends") is .Some(_) { return out }
+            if !part { out.push(node("body_style", "1")) }
+            out.push(node("exclude_from_sim", "no"))
+            out.push(node("in_bom", "yes"))
+            out.push(node("on_board", "yes"))
+            out.push(node("in_pos_files", "yes"))
+            if part { out.push(node("duplicate_pin_numbers_are_jumpers", "no")); out.push(node("embedded_fonts", "no")) } else { out.push(node("dnp", "no")) }
+        }
+        "sheet" => { out.push(node("exclude_from_sim", "no")); out.push(node("in_bom", "yes")); out.push(node("on_board", "yes")); out.push(node("dnp", "no")) }
+        "rule_area" => { out.push(node("exclude_from_sim", "no")); out.push(node("in_bom", "yes")); out.push(node("on_board", "yes")); out.push(node("dnp", "no")) }
+        "property" => { out.push(node("show_name", "no")); out.push(node("do_not_autoplace", "no")); out.push(plain_effects()) }
+        "text" | "text_box" | "table_cell" => if parent != "symbol" && parent != "part" { out.push(node("exclude_from_sim", "no")) },
+        _ => {}
+    }
+    out
+}
+
+/// What the items of a file need to know about it.
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool }
+
+/// One item and all in it as KiCad writes them now.
+priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let head = t.head()
+    let items = t.items()
+    if head == "data" || head == "jumper_pin_groups" { return t.clone() }
+    let children: Vec<kicad_sexpr.Tree> = []
+    let words: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(match head { "convert" => "body_style", "directive_label" => "netclass_flag", _ => head })]
+    for i in 1..items.len() {
+        let x = items[i]
+        if x is .Atom(word) {
+            if word == "hide" || ((word == "bold" || word == "italic") && head == "font") || (word == "fields_autoplaced" || word == "locked") && head != "members" {
+                if word == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
+                children.push(flag(word)); continue }
+            if head == "uuid" || head == "project" || head == "path" || head == "page" { words.push(quoted_atom(x)); continue }
+            words.push(kicad_sexpr.atom(match head { "color" => without_zeros(word), "at" | "xy" | "start" | "mid" | "end" | "center" => if word.contains(".") { from_steps(steps(word)) } else { tidy(word) }, _ => tidy(word) }))
+            continue
+        }
+        let name = x.head()
+        if name == "id" && head == "property" { continue }
+        if name == "effects" && x.items().len() == 1 { continue }
+        if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
+        if (name == "fields_autoplaced" || name == "hide") && x.items().len() == 1 { children.push(flag(name)); continue }
+        let y = sheet_item(x, if parent == "lib_symbols" { "part" } else { head }, on)?
+        // A hidden text says so itself.
+        if name == "effects" && y.find("hide") is .Some(h) {
+            if h.arg(0) == "yes" { children.push(flag("hide")) }
+            y = y.without(["hide"])
+            if y.items().len() == 1 { continue }
+        }
+        if name == "hide" && x.arg(0) == "no" { continue }
+        if (name == "bold" || name == "italic") && x.arg(0) == "no" { continue }
+        if name == "passthrough" && x.arg(0) == "default" { continue }
+        children.push(move y)
+    }
+    if head == "font" && on.wide_bold { children = thinner(children) }
+    if head == "power" && words.len() == 1 { words.push(kicad_sexpr.atom("global")) }
+    if on.tilde_empty && head == "name" && words.len() == 2 && words[1].raw() == "\"~\"" { words[1] = kicad_sexpr.quoted("") }
+    if head == "property" && words.len() == 3 {
+        if on.tilde_empty && words[2].raw() == "\"~\"" { words[2] = kicad_sexpr.quoted("") }
+        if words[1].raw() == "\"ki_description\"" { words[1] = kicad_sexpr.quoted("Description") }
+        if words[1].raw() == "\"Sheet name\"" { words[1] = kicad_sexpr.quoted("Sheetname") }
+        if words[1].raw() == "\"Sheet file\"" { words[1] = kicad_sexpr.quoted("Sheetfile") }
+        if words[1].raw() == "\"Net Class\"" { words[1] = kicad_sexpr.quoted("Netclass") }
+    }
+    if (head == "name" || head == "number") && parent == "pin" && words.len() == 2 { words[1] = kicad_sexpr.quoted(kicad_sexpr.unquote(words[1].raw()).replace(" ", "_")) }
+    if head == "page" && words.len() == 2 && kicad_sexpr.unquote(words[1].raw()).is_empty() { words[1] = kicad_sexpr.quoted("#") }
+    // Places reached from this very sheet belong to the project it lies in.
+    if head == "project" && words.len() == 2 {
+        for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.items()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.items()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
+    }
+    if parent == "part" && head == "symbol" { children = drawings(children)? }
+    if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
+    if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols")? }
+    if head == "directive_label" {
+        for c in children { if is_list(c, "property") && c.arg(0) != "Netclass" && c.arg(0) != "Component Class" { fail NoUpgrade { what: "a net class label in another language" } } }
+    }
+    if head == "text_box" && t.find("margins") is .None { children = with_margins(children) }
+    if head == "global_label" { children = with_references(children, t) }
+    if head == "symbol" && parent == "kicad_sch" { children = places_sorted(own_variants(first_place(in_simulation(children)), on.bom_turned)) }
+    if children.is_empty() && sheet_order(parent, words[0].raw()) is .None { return .List(move words) }
+    let order = sheet_order(parent, words[0].raw()) ?? fail NoUpgrade { what: "a $head item with parts of its own" }
+    let all = words.clone()
+    for c in children { all.push(c.clone()) }
+    let made: kicad_sexpr.Tree = .List(move all)
+    for d in sheet_defaults(parent, made) { if made.find(d.head()) is .None { children.push(d.clone()) } }
+    let known = " $order "
+    if parent == "part" && head == "symbol" { known = " unit_name arc circle polyline rectangle bezier text pin " }
+    for c in children { if !known.contains(" ${c.head()} ") { fail NoUpgrade { what: "a ${c.head()} in a $head" } } }
+    let names: Vec<str> = []
+    for w in order.split(" ") { names.push(w.clone()) }
+    for c in arranged(children, names, []) { words.push(c.clone()) }
+    .List(move words)
+}
+
+/// Bold text had its stroke widened in the file until August 2026.
+priv fn thinner(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let bold = false
+    for x in items { if is_list(x, "bold") { bold = true } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { out.push(if bold && is_list(x, "thickness") { node("thickness", from_steps(steps("${number(x.arg(0)) / 1.6}"))) } else { x.clone() }) }
+    out
+}
+
+/// A placed symbol shows the reference it has in its first place.
+priv fn first_place(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let name = ""
+    let unit = ""
+    for x in items {
+        if !is_list(x, "instances") { continue }
+        for p in x.items() { if is_list(p, "project") { for q in p.items() { if name.is_empty() && is_list(q, "path") { if q.find("reference") is .Some(r) { name = r.items()[1].raw(); unit = q.value("unit", 0) } } } } }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if !unit.is_empty() && is_list(x, "unit") { out.push(node("unit", unit)); continue }
+        if name.is_empty() || !is_list(x, "property") || x.arg(0) != "Reference" { out.push(x.clone()); continue }
+        let parts = x.items()
+        let row: Vec<kicad_sexpr.Tree> = []
+        for i in 0..parts.len() { row.push(if i == 2 { kicad_sexpr.atom(name) } else { parts[i].clone() }) }
+        out.push(.List(move row))
+    }
+    out
+}
+
+/// Schematics count in ten-thousandths of a millimetre.
+priv fn steps(s: str) -> i64 { let v = number(s) * 10000.0; (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i64() }
+priv fn from_steps(v: i64) -> str { length(v.to_f64() / 10000.0) }
+
+/// Library arcs in the one direction KiCad keeps, half circles a little less than half.
+priv fn library_arc(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let start = t.find("start") ?? return t.clone()
+    let mid = t.find("mid") ?? return t.clone()
+    let end = t.find("end") ?? return t.clone()
+    let x = number(start.arg(0))
+    let y = number(start.arg(1))
+    let across = number(end.arg(0)) - x
+    let up = number(end.arg(1)) - y
+    if (number(mid.arg(0)) - x) * up - (number(mid.arg(1)) - y) * across <= 0.0 { return t.clone() }
+    let turned = t.with("start", kicad_sexpr.atoms("start", [end.arg(0), end.arg(1)])).with("end", kicad_sexpr.atoms("end", [start.arg(0), start.arg(1)]))
+    let half_x = x + across / 2.0
+    let half_y = y + up / 2.0
+    let out_x = number(mid.arg(0)) - half_x
+    let out_y = number(mid.arg(1)) - half_y
+    let high = std.f64.sqrt(out_x * out_x + out_y * out_y)
+    let chord = std.f64.sqrt(across * across + up * up) / 2.0
+    if high - chord > 0.0002 || chord - high > 0.0002 { return turned }
+    // tan(179.5 / 4)
+    let less = 0.995646 * chord / high
+    turned.with("mid", kicad_sexpr.atoms("mid", [from_steps(steps("${half_x + out_x * less}")), from_steps(steps("${half_y + out_y * less}"))]))
+}
+
+/// Where KiCad sorts a drawing of a library symbol: arcs and circles by their centre, others by their first point.
+priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
+    let at: (f64, f64) = (0.0, 0.0)
+    match t.head() {
+        "circle" => at = (number(t.value("center", 0)), number(t.value("center", 1))),
+        "text" => at = (number(t.value("at", 0)), number(t.value("at", 1))),
+        "polyline" | "bezier" => {
+            if t.find("pts") is .Some(p) { if p.items().len() > 1 { let q = p.items()[1].clone(); at = (number(q.arg(0)), number(q.arg(1))) } }
+        }
+        "arc" => {
+            let ax = number(t.value("start", 0)); let ay = number(t.value("start", 1))
+            let bx = number(t.value("mid", 0)) - ax; let by = number(t.value("mid", 1)) - ay
+            let cx = number(t.value("end", 0)) - ax; let cy = number(t.value("end", 1)) - ay
+            let d = 2.0 * (bx * cy - by * cx)
+            if d == 0.0 { fail NoUpgrade { what: "an arc without a bend" } }
+            let b = bx * bx + by * by
+            let c = cx * cx + cy * cy
+            at = (ax + (cy * b - by * c) / d, ay + (bx * c - cx * b) / d)
+        }
+        _ => at = (number(t.value("start", 0)), number(t.value("start", 1))),
+    }
+    let right = (at.0 * 10000.0 + 1000000000000.5).to_i64()
+    let down = (1000000000000.5 - at.1 * 10000.0).to_i64()
+    "${wide(right.to_u64(), 14)}${wide(down.to_u64(), 14)}"
+}
+
+/// The drawings of one unit in KiCad's order: shapes, texts, then pins by number.
+priv fn drawings(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+    let keys: Vec<str> = []
+    let made: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        let key = ""
+        if is_list(x, "unit_name") { key = "0" }
+        else if is_list(x, "pin") {
+            let number = x.value("number", 0)
+            key = "3${natural(number)}"
+        } else if is_list(x, "text") {
+            if x.find("hide") is .Some(_) { fail NoUpgrade { what: "a hidden text in a library symbol, which KiCad loses" } }
+            key = "2${drawing_key(x)?}"
+        } else {
+            if is_list(x, "arc") { x = library_arc(x) }
+            if is_list(x, "polyline") { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
+            key = "1${drawing_key(x)?}"
+        }
+        keys.push("$key ${wide(i, 7)}")
+        made.push(move x)
+    }
+    keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for k in keys { out.push(made[whole_number(k[k.len() - 7..k.len()])].clone()) }
+    out
+}
+
+/// KiCad reads an outline that ends in the same point twice as one that goes back to its start.
+priv fn ends_closed(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let pts = t.find("pts") ?? return t.clone()
+    let rows = pts.items().clone()
+    let n = rows.len()
+    if n < 4 || rows[n - 1].pretty() != rows[n - 2].pretty() { return t.clone() }
+    rows[n - 1] = rows[1].clone()
+    t.with("pts", .List(move rows))
+}
+
+/// `Sim.Enable` was a field before symbols could say so themselves.
+priv fn in_simulation(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let off = false
+    for x in items { if is_list(x, "property") && x.arg(0) == "Sim.Enable" && x.arg(1) == "0" { off = true } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if off && (is_list(x, "exclude_from_sim") || (is_list(x, "property") && x.arg(0) == "Sim.Enable")) { continue }
+        out.push(x.clone())
+    }
+    if off { out.push(flag("exclude_from_sim")) }
+    out
+}
+
+/// Variants only with what differs from the symbol itself.
+priv fn own_variants(items: [kicad_sexpr.Tree], turned: bool) -> Vec<kicad_sexpr.Tree> {
+    let base: Map<str, str> = Map.new()
+    for d in [("dnp", "no"), ("exclude_from_sim", "no"), ("in_bom", "yes"), ("on_board", "yes"), ("in_pos_files", "yes")] { base.insert(d.0.clone(), d.1.clone()) }
+    for x in items { if base.contains(x.head()) { base.insert(x.head(), x.arg(0)) } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { out.push(if is_list(x, "instances") { less_variants(x, base, turned) } else { x.clone() }) }
+    out
+}
+
+priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if !is_list(x, "variant") { out.push(less_variants(x, base, turned)); continue }
+        let kept: Vec<kicad_sexpr.Tree> = []
+        for y in x.items() {
+            let z = if turned && is_list(y, "in_bom") { node("in_bom", if y.arg(0) == "yes" { "no" } else { "yes" }) } else { y.clone() }
+            let same = base.get(z.head()) catch { _ => "" }
+            if z is .List(_) && !same.is_empty() && z.arg(0) == same { continue }
+            kept.push(move z)
+        }
+        if kept.len() > 2 { out.push(.List(move kept)) }
+    }
+    .List(move out)
+}
+
+/// The space between a text box and its text, which files did not say at first.
+priv fn with_margins(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let tall = 1.27
+    let line: f64 = 0.0
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if is_list(x, "effects") { if x.find("font") is .Some(f) { tall = number(f.value("size", 0)) } }
+        if is_list(x, "stroke") { line = number(x.value("width", 0)) }
+        out.push(x.clone())
+    }
+    let gap = from_steps(steps("${line / 2.0 + tall * 0.75}"))
+    out.push(kicad_sexpr.atoms("margins", [gap.clone(), gap.clone(), gap.clone(), gap]))
+    out
+}
+
+/// Every global label has the field for the sheets it leads to.
+priv fn with_references(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let have = false
+    let p: kicad_sexpr.Tree = .List([kicad_sexpr.atom("property"), kicad_sexpr.quoted("Intersheetrefs"), kicad_sexpr.quoted("$${INTERSHEET_REFS}"),
+        kicad_sexpr.atoms("at", [tidy(t.value("at", 0)), tidy(t.value("at", 1)), "0"]), flag("hide"), node("show_name", "no"), node("do_not_autoplace", "no"), plain_effects()])
+    for x in items { if is_list(x, "property") && x.arg(0) == "Intersheetrefs" { have = true } }
+    if !have { out.push(move p) }
+    for x in items { out.push(x.clone()) }
+    out
+}
+
+priv fn places_sorted(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if !is_list(x, "instances") { out.push(x.clone()); continue }
+        let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("instances")]
+        for y in by_place(x.items()) { row.push(y.clone()) }
+        out.push(.List(move row))
+    }
+    out
+}
+
+/// A colour keeps all its digits.
+priv fn without_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while n > 0 && s[n - 1..n] == "0" { n -= 1 }
+    if n > 0 && s[n - 1..n] == "." { n -= 1 }
+    s[0..n].clone()
+}
+
+/// The places a symbol is used in: near the root first, then by id, one block for a project and root.
+priv fn by_place(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let keys: Vec<str> = []
+    let places: Vec<(str, str, kicad_sexpr.Tree)> = []
+    for p in items {
+        if p is .Atom(_) { continue }
+        for x in p.items() {
+            if !is_list(x, "path") { continue }
+            let path = kicad_sexpr.unquote(x.items()[1].raw())
+            let deep: u64 = 0
+            for c in path.split("/") { if !c.is_empty() { deep += 1 } }
+            let root = if path.len() > 37 { path[0..37].clone() } else { path.clone() }
+            keys.push("${wide(deep, 4)}$path ${wide(places.len(), 7)}")
+            places.push((p.items()[1].raw(), root, x.clone()))
+        }
+    }
+    keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = []
+    let row: Vec<kicad_sexpr.Tree> = []
+    let last: (str, str) = ("", "")
+    for k in keys {
+        let one = places[whole_number(k[k.len() - 7..k.len()])].clone()
+        if row.is_empty() || one.0 != last.0 || one.1 != last.1 {
+            if !row.is_empty() { out.push(.List(row.clone())) }
+            row = [kicad_sexpr.atom("project"), kicad_sexpr.atom(one.0)]
+            last = (one.0.clone(), one.1.clone())
+        }
+        row.push(one.2.clone())
+    }
+    if !row.is_empty() { out.push(.List(move row)) }
+    out
+}
+
+/// The five fields every symbol has, in that order in front of the others, and no name twice.
+priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let names: [str] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+    let fixed: Map<str, kicad_sexpr.Tree> = Map.new()
+    let more: Vec<kicad_sexpr.Tree> = []
+    let seen: Map<str, bool> = Map.new()
+    for x in items {
+        if !is_list(x, "property") { out.push(x.clone()); continue }
+        let own = ""
+        for n in names { if x.arg(0).lower() == n.lower() { own = n.clone() } }
+        if !own.is_empty() && !fixed.contains(own) {
+            fixed.insert(own.clone(), named(x, own, x.arg(1).trim()))
+            continue
+        }
+        if !own.is_empty() && part { fail NoUpgrade { what: "a library symbol with two $own fields" } }
+        let name = x.arg(0)
+        let n: u64 = 0
+        while seen.contains(name) || (!own.is_empty() && n == 0) { n += 1; name = "${x.arg(0)}_$n" }
+        seen.insert(name.clone(), true)
+        more.push(if n == 0 { x.clone() } else { named(x, name, x.arg(1)) })
+    }
+    for i in 0..names.len() {
+        if fixed.contains(names[i]) { out.push(fixed.get(names[i]) catch { _ => continue }); continue }
+        if t.find("extends") is .Some(_) { continue }
+        let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(names[i]), kicad_sexpr.quoted("")]
+        p.push(if part { kicad_sexpr.atoms("at", ["0", "0", "0"]) } else { kicad_sexpr.atoms("at", [tidy(t.value("at", 0)), tidy(t.value("at", 1)), "0"]) })
+        p.push(node("show_name", "no"))
+        p.push(node("do_not_autoplace", "no"))
+        if part && i > 1 { p.push(node("hide", "yes")) }
+        p.push(plain_effects())
+        out.push(.List(move p))
+    }
+    for x in more { out.push(x.clone()) }
+    out
+}
+
+/// The field `t` under another name and text.
+priv fn named(t: kicad_sexpr.Tree, name: str, text: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(text)]
+    let items = t.items()
+    for i in 3..items.len() { out.push(items[i].clone()) }
+    .List(move out)
+}
+
+/// A library symbol names every unit in every body style, also those without a drawing.
+priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree> {
+    let base = name.clone()
+    for i in 0..name.len() { if name.byte(i) == ':' { base = name[i + 1..name.len()].clone(); break } }
+    let units: u64 = 1
+    let bodies: u64 = 1
+    let keyed: Map<str, kicad_sexpr.Tree> = Map.new()
+    let keys: Vec<str> = []
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if !is_list(x, "symbol") { out.push(x.clone()); continue }
+        let bits = x.arg(0).split("_")
+        if bits.len() < 3 { out.push(x.clone()); continue }
+        let unit = whole_number(bits[bits.len() - 2])
+        let body = whole_number(bits[bits.len() - 1])
+        if unit > units { units = unit }
+        if body > bodies { bodies = body }
+        let key = "${wide(unit, 5)}${wide(body, 5)}"
+        keyed.insert(key.clone(), x.clone())
+        keys.push(key)
+    }
+    for u in 1..=units { for b in 1..=bodies {
+        let key = "${wide(u, 5)}${wide(b, 5)}"
+        if keyed.contains(key) { continue }
+        keyed.insert(key.clone(), kicad_sexpr.strings("symbol", ["${base}_${u}_$b"]))
+        keys.push(key)
+    } }
+    if bodies > 1 {
+        let said = false
+        for x in out { if is_list(x, "body_styles") { said = true } }
+        if !said { out.push(node("body_styles", "demorgan")) }
+    }
+    keys.sort()
+    for k in keys { out.push(keyed.get(k) catch { _ => continue }) }
+    out
+}
+
+/// Where KiCad writes an item: by kind, then by id.
+priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
+    let id = kicad_sexpr.unquote(t.value("uuid", 0))
+    if t.head() == "rule_area" { if t.find("polyline") is .Some(p) { id = kicad_sexpr.unquote(p.value("uuid", 0)) } }
+    let corners: u64 = 0
+    if t.find("pts") is .Some(p) { corners = p.items().len() - 1 }
+    let kind: u64 = match t.head() {
+        "version" => 0, "generator" => 1, "generator_version" => 2, "uuid" => 3, "paper" => 4, "title_block" => 5, "lib_symbols" => 6,
+        "arc" | "bezier" | "circle" | "rectangle" => 10,
+        "polyline" => if corners == 2 && t.find("fill") is .None { 16 } else { 10 },
+        "text" => 11, "text_box" => 12, "junction" => 13, "no_connect" => 14, "bus_entry" => 15, "wire" | "bus" => 16,
+        "image" => 17, "table" => 18, "label" => 19, "global_label" => 20, "hierarchical_label" => 21, "rule_area" => 22, "netclass_flag" => 23,
+        "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, _ => 99,
+    }
+    if kind < 10 { "0$kind" } else { "$kind$id" }
+}
+
+/// The schematic `src` in KiCad's newest format. `project` is the name of the project
+/// file beside it, empty without one.
+pub fn upgrade_schematic(src: str, project: str) -> str fails { NoUpgrade } {
+    let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let version = whole.value("version", 0)
+    if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
+    if version.len() != 8 || version < OLDEST_SHEET || version >= SCHEMATIC_FORMAT { fail NoUpgrade { what: "schematic format $version" } }
+    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT }
+    let keyed: Map<str, u64> = Map.new()
+    let rows: Vec<kicad_sexpr.Tree> = [node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["eeschema"]), kicad_sexpr.strings("generator_version", ["10.99"])]
+    for x in whole.items() {
+        if x is .Atom(_) { continue }
+        match x.head() {
+            "version" | "generator" | "generator_version" => {}
+            "embedded_fonts" => if x.arg(0) == "yes" { fail NoUpgrade { what: "embedded fonts" } },
+            "lib_symbols" => rows.push(library(sheet_item(x, "kicad_sch", on)?)),
+            _ => rows.push(sheet_item(x, "kicad_sch", on)?),
+        }
+    }
+    if whole.find("lib_symbols") is .None { rows.push(.List([kicad_sexpr.atom("lib_symbols")])) }
+    if whole.find("paper") is .None { rows.push(kicad_sexpr.strings("paper", ["A4"])) }
+    if whole.find("uuid") is .None { rows.push(made_id("sheet")) }
+    for i in 0..rows.len() {
+        let head = rows[i].head()
+        if head == "image" && resized_picture(rows[i]) { fail NoUpgrade { what: "a picture whose resolution KiCad now reads differently" } }
+        if whole_number(sheet_place(rows[i])[0..2]) < 10 || head == "rule_area" || head == "sheet_instances" || rows[i].find("uuid") is .Some(_) { continue }
+        let last: [str] = match head { "table" => ["cells"], "image" => ["data"], "global_label" | "label" | "hierarchical_label" | "netclass_flag" | "symbol" | "sheet" => ["property", "pin", "instances", "custom_property"], _ => ["custom_property"] }
+        let old = rows[i].items().clone()
+        old.push(made_id("$head/$i"))
+        rows[i] = .List(arranged(old, [], last))
+    }
+    // The id of a pin or cell used before is counted up.
+    let used: Map<str, bool> = Map.new()
+    for i in 0..rows.len() { if is_list(rows[i], "symbol") || is_list(rows[i], "table") { rows[i] = pins_apart(rows[i], mut used) } }
+    let keys: Vec<str> = []
+    for i in 0..rows.len() {
+        let key = sheet_place(rows[i])
+        if key.starts_with("99") { fail NoUpgrade { what: "a ${rows[i].head()} on a sheet" } }
+        if key.len() < 3 && keyed.contains(key) { fail NoUpgrade { what: "two ${rows[i].head()} on a sheet" } }
+        let full = "$key ${wide(i, 7)}"
+        keyed.insert(key, i)
+        keys.push(full)
+    }
+    keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_sch")]
+    for k in keys { out.push(rows[whole_number(k[k.len() - 7..k.len()])].clone()) }
+    kicad_sexpr.Tree.List(move out).pretty()
+}
+
+priv fn pins_apart(t: kicad_sexpr.Tree, mut used: Map<str, bool>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if is_list(x, "cells") { out.push(pins_apart(x, mut used)); continue }
+        if (!is_list(x, "pin") && !is_list(x, "table_cell")) || x.find("uuid") is .None { out.push(x.clone()); continue }
+        let id = x.value("uuid", 0)
+        let changed = false
+        while used.contains(id) { id = counted_up(id); changed = true }
+        used.insert(id.clone(), true)
+        out.push(if changed { x.with("uuid", kicad_sexpr.strings("uuid", [id])) } else { x.clone() })
+    }
+    .List(move out)
+}
+
+/// The id after `id`, as a number in hexadecimal.
+priv fn counted_up(id: str) -> str {
+    let digits = "0123456789abcdef"
+    let tail = ""
+    let i = id.len()
+    while i > 0 {
+        i -= 1
+        let c = id[i..i + 1]
+        if c == "-" { tail = "-$tail"; continue }
+        if c == "f" { tail = "0$tail"; continue }
+        for d in 0..15 { if digits[d..d + 1] == c { return "${id[0..i]}${digits[d + 1..d + 2]}$tail" } }
+        return id.clone()
+    }
+    tail
+}
+
+/// The parts of a sheet's own library by name.
+priv fn library(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let keys: Vec<str> = []
+    let items = t.items()
+    for i in 1..items.len() { keys.push("${items[i].arg(0)}\n${wide(i, 7)}") }
+    keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+    for k in keys { out.push(items[whole_number(k[k.len() - 7..k.len()])].clone()) }
+    .List(move out)
+}
+
+priv fn sheet_from(version: str, items: str) -> kicad_sexpr.Tree {
+    let text = upgrade_schematic("(kicad_sch (version $version) (generator \"eeschema\") (uuid \"10000000-0000-0000-0000-000000000000\") (paper \"A4\") $items)", "mine") catch { _ => { assert false; "" } }
+    kicad_sexpr.tree(text) catch { _ => .List([]) }
+}
+
+priv fn refused_sheet(items: str) -> bool {
+    let _ = upgrade_schematic("(kicad_sch (version 20250114) (uuid \"10000000-0000-0000-0000-000000000000\") $items)", "") catch { _ => return true }
+    false
+}
+
+test "sheet items sort by kind and id" {
+    let t = sheet_from("20250114", "(wire (pts (xy 0 0) (xy 1 0)) (stroke (width 0) (type default)) (uuid \"b0000000-0000-0000-0000-000000000000\")) (wire (pts (xy 0 0) (xy 2 0)) (stroke (width 0) (type default)) (uuid \"a0000000-0000-0000-0000-000000000000\")) (junction (at 0 0) (diameter 0) (color 0 0 0 0) (uuid \"c0000000-0000-0000-0000-000000000000\"))")
+    let heads = ""
+    for x in t.items() { if x is .List(_) { heads.push("${x.head()}${if x.value("uuid", 0).is_empty() { "" } else { x.value("uuid", 0)[0..1] }} ") } }
+    assert heads == "version generator generator_version uuid paper lib_symbols junctionc wirea wireb "
+}
+
+priv fn pin_text(n: str) -> str { "(pin passive line (at 0 0 0) (length 2) (name \"~\") (number \"$n\"))" }
+
+test "library symbols name every unit and body, pins by number" {
+    let t = sheet_from("20250114", "(lib_symbols (symbol \"a:B\" (symbol \"B_2_1\" ${pin_text("10")} ${pin_text("9")})))")
+    let lib = t.find("lib_symbols") ?? .List([])
+    let b = lib.find("symbol") ?? .List([])
+    let units: Vec<kicad_sexpr.Tree> = []
+    for x in b.items() { if is_list(x, "symbol") { units.push(x.clone()) } }
+    assert units.len() == 2 && units[0].arg(0) == "B_1_1" && units[1].arg(0) == "B_2_1"
+    assert units[1].items()[2].value("number", 0) == "9"
+    let first = units[1].items()[2].find("name") ?? .List([])
+    assert first.arg(0).is_empty()
+}
+
+test "a place under this sheet takes the project's name, others keep theirs" {
+    let t = sheet_from("20250114", "(symbol (lib_id \"a:B\") (at 1 1 0) (unit 1) (uuid \"20000000-0000-0000-0000-000000000000\") (property \"Reference\" \"R1\" (at 0 0 0)) (property \"Sim.Enable\" \"0\" (at 0 0 0)) (instances (project \"far\" (path \"/30000000-0000-0000-0000-000000000000/40000000-0000-0000-0000-000000000000\" (reference \"R7\") (unit 2))) (project \"old\" (path \"/10000000-0000-0000-0000-000000000000\" (reference \"R2\") (unit 1)))))")
+    let s = t.find("symbol") ?? .List([])
+    assert s.value("unit", 0) == "2" && s.value("exclude_from_sim", 0) == "yes"
+    let places = s.find("instances") ?? .List([])
+    assert places.items()[1].arg(0) == "mine" && places.items()[2].arg(0) == "far"
+    for x in s.items() { if is_list(x, "property") { assert x.arg(0) != "Sim.Enable" && (x.arg(0) != "Reference" || x.arg(1) == "R7") } }
+}
+
+test "variants lose what the symbol says too, and once had in_bom turned round" {
+    let base: [kicad_sexpr.Tree] = [node("in_bom", "yes"), kicad_sexpr.tree("(instances (project \"p\" (path \"/x\" (variant (name \"A\") (in_bom no)) (variant (name \"B\") (in_bom yes)))))") catch { _ => .List([]) }]
+    assert own_variants(base, false)[1].pretty().contains("\"A\"") && !own_variants(base, false)[1].pretty().contains("\"B\"")
+    assert own_variants(base, true)[1].pretty().contains("\"B\"") && !own_variants(base, true)[1].pretty().contains("\"A\"")
+}
+
+test "ids count up in hexadecimal" {
+    assert counted_up("00000000-0000-0000-0000-00000000000f") == "00000000-0000-0000-0000-000000000010"
+    assert counted_up("00000000-0000-0000-0009-ffffffffffff") == "00000000-0000-0000-000a-000000000000"
+}
+
+test "what KiCad would lose is refused" {
+    assert refused_sheet("(bus_alias \"A\" (members \"B\"))")
+    assert refused_sheet("(net_chain \"A\" (nets \"B\"))")
+    assert refused_sheet("(lib_symbols (symbol \"a:B\" (symbol \"B_1_1\" (text \"x\" (at 0 0 0) (effects (font (size 1 1)) (hide yes))))))")
+    assert !refused_sheet("")
+}
