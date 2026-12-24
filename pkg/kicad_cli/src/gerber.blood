@@ -4,6 +4,7 @@ namespace kicad_cli.gerber;
 pub struct GerberOptions {
     pub x2: bool
     pub protel_ext: bool
+    pub netlist: bool = true
     pub precision: u64
 }
 
@@ -34,7 +35,7 @@ pub fn protel_extension(layer: str, copper_layers: i64) -> str {
 }
 
 pub fn layer_filename_tag(layer: str) -> str {
-    layer.replace(".", "_")
+    layer.replace(".SilkS", ".Silkscreen").replace(".", "_")
 }
 
 pub fn gerber_filename(board_name: str, layer: str, copper_layers: i64, protel_ext: bool) -> str {
@@ -438,6 +439,43 @@ fn emit_dcode(mut body: std.bytes.Bytes, mut active: u64, code: u64) {
     }
 }
 
+// Gerber attribute fields cannot contain delimiter bytes, including those
+// in user-supplied net names and pin functions.
+fn field(value: str) -> str {
+    value.replace("\\", "\\005C").replace(",", "\\002C").replace("*", "\\002A").replace("%", "\\0025").replace("\n", "\\000A").replace("\r", "\\000D")
+}
+
+fn net_attr(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("%TO.N,")
+    out.push_str(field(name))
+    out.push_str("*%\n")
+}
+
+// Flash one aperture for the entire rounded rectangle. The four corner
+// centres are in Gerber (Y up) coordinates relative to the pad centre.
+fn round_params(p: kicad_cli.model.Pad, sx: i64, sy: i64, margin: i64) -> str {
+    let small = if p.sx < p.sy { p.sx } else { p.sy }
+    let ratio = if p.rratio_ppb > 500000000 { 500000000 } else { p.rratio_ppb }
+    let radius = (small * ratio + 500000000) / 1000000000 + margin
+    if radius < 0 { radius = 0 }
+    let x = sx / 2 - radius
+    let y = sy / 2 - radius
+    let xs = [-x, x, x, -x]
+    let ys = [y, y, -y, -y]
+    let params = std.bytes.Bytes.new()
+    kicad_cli.model.push_nm_mm(mut params, radius, 6)
+    let i: u64 = 0
+    while i < 4 {
+        let pt = kicad_cli.model.transform_fp_pt(0, 0, p.angle_mdeg, xs[i], ys[i])
+        params.push_byte(88)
+        kicad_cli.model.push_nm_mm(mut params, pt.x, 6)
+        params.push_byte(88)
+        kicad_cli.model.push_nm_mm(mut params, -pt.y, 6)
+        i = i + 1
+    }
+    try { params.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
 pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
     let tab = new_aperture_table()
     let body = std.bytes.Bytes.with_capacity(65536)
@@ -450,8 +488,10 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         if board.segments[i].layer == layer {
             let code = intern_aperture(mut tab, "C", board.segments[i].width_nm, 0, "Conductor")
             emit_dcode(mut body, mut active_d, code)
+            if opts.x2 && opts.netlist { net_attr(mut body, board.segments[i].net) }
             push_coord(mut body, board.segments[i].x1, board.segments[i].y1, "D02")
             push_coord(mut body, board.segments[i].x2, board.segments[i].y2, "D01")
+            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
         }
         i = i + 1
     }
@@ -462,7 +502,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         if board.arcs[i].layer == layer {
             let code = intern_aperture(mut tab, "C", board.arcs[i].width_nm, 0, "Conductor")
             emit_dcode(mut body, mut active_d, code)
+            if opts.x2 && opts.netlist { net_attr(mut body, board.arcs[i].net) }
             push_arc_3pt(mut body, board.arcs[i].x1, board.arcs[i].y1, board.arcs[i].mx, board.arcs[i].my, board.arcs[i].x2, board.arcs[i].y2)
+            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
         }
         i = i + 1
     }
@@ -473,7 +515,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         while i < board.vias.len() {
             let code = intern_aperture(mut tab, "C", board.vias[i].size_nm, 0, "ViaPad")
             emit_dcode(mut body, mut active_d, code)
+            if opts.x2 && opts.netlist { net_attr(mut body, board.vias[i].net) }
             push_coord(mut body, board.vias[i].x, board.vias[i].y, "D03")
+            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             i = i + 1
         }
     }
@@ -485,34 +529,91 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         while j < board.footprints[i].pads.len() {
             let skip_npth = is_copper_layer(layer) && board.footprints[i].pads[j].kind == "np_thru_hole"
             if !skip_npth && kicad_cli.model.pad_on_layer(board.footprints[i].pads[j], layer) {
-                let shape = board.footprints[i].pads[j].shape
-                let af = pad_aper_func(board.footprints[i].pads[j].kind, layer)
-                let ang = board.footprints[i].pads[j].angle_mdeg % 360000
+                let p = board.footprints[i].pads[j]
+                let margin = if layer.ends_with(".Mask") { p.mask_margin }
+                    else if layer.ends_with(".Paste") { p.paste_margin } else { 0 }
+                let sx = p.sx + 2 * margin
+                let sy = p.sy + 2 * margin
+                if sx <= 0 || sy <= 0 { j = j + 1; continue }
+                let shape = if p.circle_anchor { "circle" } else { p.shape.clone() }
+                let af = pad_aper_func(p.kind, layer)
+                let ang = p.angle_mdeg % 360000
                 if ang < 0 { ang = ang + 360000 }
-                if shape == "circle" {
-                    let code = intern_aperture(mut tab, "C", board.footprints[i].pads[j].sx, 0, af)
+                if opts.x2 && opts.netlist && is_copper_layer(layer) {
+                    body.push_str("%TO.P,")
+                    body.push_str(field(board.footprints[i].refdes))
+                    body.push_byte(44)
+                    body.push_str(field(p.num))
+                    if !p.pin_function.is_empty() {
+                        body.push_byte(44)
+                        body.push_str(field(p.pin_function))
+                    }
+                    body.push_str("*%\n")
+                    net_attr(mut body, p.net)
+                }
+                if shape == "roundrect" && p.rratio_ppb > 0 {
+                    let params = round_params(p, sx, sy, margin)
+                    let code = intern_aperture(mut tab, "RoundRect,${params}X", 1, 1, af)
                     emit_dcode(mut body, mut active_d, code)
-                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                    push_coord(mut body, p.x, p.y, "D03")
+                } else if shape == "circle" {
+                    let code = intern_aperture(mut tab, "C", sx, 0, af)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, p.x, p.y, "D03")
                 } else if ang == 0 || ang == 180000 {
                     let kind = if shape == "oval" { "O" } else { "R" }
-                    let code = intern_aperture(mut tab, kind, board.footprints[i].pads[j].sx, board.footprints[i].pads[j].sy, af)
+                    let code = intern_aperture(mut tab, kind, sx, sy, af)
                     emit_dcode(mut body, mut active_d, code)
-                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                    push_coord(mut body, p.x, p.y, "D03")
                 } else if ang == 90000 || ang == 270000 {
                     let kind = if shape == "oval" { "O" } else { "R" }
-                    let code = intern_aperture(mut tab, kind, board.footprints[i].pads[j].sy, board.footprints[i].pads[j].sx, af)
+                    let code = intern_aperture(mut tab, kind, sy, sx, af)
                     emit_dcode(mut body, mut active_d, code)
-                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                    push_coord(mut body, p.x, p.y, "D03")
                 } else {
                     push_rotated_rect_region(
                         mut body,
-                        board.footprints[i].pads[j].x,
-                        board.footprints[i].pads[j].y,
-                        board.footprints[i].pads[j].sx,
-                        board.footprints[i].pads[j].sy,
+                        p.x,
+                        p.y,
+                        sx,
+                        sy,
                         ang,
                     )
                 }
+                for c in p.custom_circles {
+                    let dx = (c.ex - c.cx).to_f64()
+                    let dy = (c.ey - c.cy).to_f64()
+                    let radius = std.f64.sqrt(dx * dx + dy * dy).to_i64()
+                    let width = c.width_nm + 2 * margin
+                    if c.fill && 2 * radius + width > 0 {
+                        let code = intern_aperture(mut tab, "C", 2 * radius + width, 0, af)
+                        emit_dcode(mut body, mut active_d, code)
+                        push_coord(mut body, c.cx, c.cy, "D03")
+                    } else if !c.fill && width > 0 && radius > 0 {
+                        let code = intern_aperture(mut tab, "C", width, 0, af)
+                        emit_dcode(mut body, mut active_d, code)
+                        push_coord(mut body, c.cx + radius, c.cy, "D02")
+                        body.push_str("G75*\nG03*\nX")
+                        body.push_i64(c.cx + radius)
+                        body.push_byte(89)
+                        body.push_i64(-c.cy)
+                        body.push_byte(73)
+                        body.push_i64(-radius)
+                        body.push_str("J0D01*\nG01*\n")
+                    }
+                }
+                for poly in p.custom_polys {
+                    if poly.fill { push_region_poly(mut body, poly.pts) }
+                    let width = poly.width_nm + 2 * margin
+                    if width > 0 && poly.pts.len() >= 2 {
+                        let code = intern_aperture(mut tab, "C", width, 0, af)
+                        emit_dcode(mut body, mut active_d, code)
+                        let last = poly.pts[poly.pts.len() - 1]
+                        push_coord(mut body, last.x, last.y, "D02")
+                        for pt in poly.pts { push_coord(mut body, pt.x, pt.y, "D01") }
+                    }
+                }
+                if opts.x2 && opts.netlist && is_copper_layer(layer) { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
@@ -723,11 +824,13 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     i = 0
     while i < board.zones.len() {
         if board.zones[i].layer == layer {
+            if opts.x2 && opts.netlist { net_attr(mut body, board.zones[i].net) }
             let j: u64 = 0
             while j < board.zones[i].polys.len() {
                 push_region_poly(mut body, board.zones[i].polys[j])
                 j = j + 1
             }
+            if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
         }
         i = i + 1
     }
@@ -751,23 +854,45 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     out.push_str("%LPD*%\n")
     out.push_str("G01*\n")
     out.push_str("G04 APERTURE LIST*\n")
+    let m: u64 = 0
+    while m < tab.defs.len() {
+        if tab.defs[m].kind.starts_with("RoundRect,") {
+            out.push_str(r#"%AMRoundRect*
+4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*
+1,1,$1+$1,$2,$3*
+1,1,$1+$1,$4,$5*
+1,1,$1+$1,$6,$7*
+1,1,$1+$1,$8,$9*
+20,1,$1+$1,$2,$3,$4,$5,0*
+20,1,$1+$1,$4,$5,$6,$7,0*
+20,1,$1+$1,$6,$7,$8,$9,0*
+20,1,$1+$1,$8,$9,$2,$3,0*%
+"#)
+            break
+        }
+        m = m + 1
+    }
     let a: u64 = 0
     while a < tab.defs.len() {
         let d = tab.defs[a]
-        if opts.x2 {
+        if opts.x2 && (is_copper_layer(layer) || layer == "Edge.Cuts") {
             out.push_str("%TA.AperFunction,${d.aper_func}*%\n")
         }
         out.push_str("%ADD")
         out.push_u64(d.code)
         out.push_str(d.kind)
-        out.push_byte(44) // ','
-        kicad_cli.model.push_nm_mm(mut out, d.p1_nm, 6)
-        if d.kind != "C" {
-            out.push_byte(88) // 'X'
-            kicad_cli.model.push_nm_mm(mut out, d.p2_nm, 6)
+        if d.kind.starts_with("RoundRect,") {
+            out.push_byte(48)
+        } else {
+            out.push_byte(44) // ','
+            kicad_cli.model.push_nm_mm(mut out, d.p1_nm, 6)
+            if d.kind != "C" {
+                out.push_byte(88) // 'X'
+                kicad_cli.model.push_nm_mm(mut out, d.p2_nm, 6)
+            }
         }
         out.push_str("*%\n")
-        if opts.x2 {
+        if opts.x2 && (is_copper_layer(layer) || layer == "Edge.Cuts") {
             out.push_str("%TD*%\n")
         }
         a = a + 1

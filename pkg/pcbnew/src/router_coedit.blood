@@ -94,6 +94,7 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
     if r.op == "shove" && r.path.is_empty() { return .None }
     let d = pcbnew.coedit.OperationDelta.new(actor_id, base_seq, "Route")
     let created: Vec<Segment> = []
+    let mids: Vec<Option<Point>> = []
     if r.op == "optimize-tracks" || r.op == "meander" {
         if r.path.len() != r.replace_ids.len() { return .None }
         for i in 0..r.path.len() {
@@ -107,16 +108,42 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
             created = move path
         },
         "shove" => {
-            let hits = highlight(r.path, r.world)
-            let .Some(result) = shove(r.path, r.world, r.margin, r.budget) else { return .None }
-            for i in hits {
+            let .Some(result) = propagate(r.path, r.world, r.margin, r.budget) else { return .None }
+            let vias: Vec<u64> = []
+            for i in result.removed {
                 if i >= r.world_ids.len() { return .None }
+                if r.world[i].a == r.world[i].b {
+                    vias.push(i)
+                    continue
+                }
                 d.push_item(item_delta(r.world[i], r.world_ids[i], ""))
             }
-            // shove orders new tracks, unchanged world, then replacements.
             created = r.path.clone()
-            let start = r.path.len() + r.world.len() - hits.len()
-            for i in start..result.len() { created.push(result[i]) }
+            let next: u64 = 0
+            for s in result.added {
+                if s.a != s.b {
+                    created.push(s)
+                    continue
+                }
+                let i = vias[next]
+                next += 1
+                let old = item_delta(r.world[i],r.world_ids[i],"")
+                let edit = item_delta(s,r.world_ids[i],"(at ${coord(s.a)})")
+                edit.kind = "move_via"
+                edit.bbox = old.bbox.union(edit.bbox)
+                d.push_item(edit)
+            }
+        },
+        "diff-pair" if r.radius_nm > 0 => {
+            let .Some(pair) = pair_request(r) else { return .None }
+            for s in pair.positive {
+                created.push(s.span)
+                mids.push(s.mid)
+            }
+            for s in pair.negative {
+                created.push(s.span)
+                mids.push(s.mid)
+            }
         },
         "diff-pair" => {
             let .Some(pair) = diff_pair(r.path, Point { x: r.dx, y: r.dy }, r.net, r.gap, r.world) else { return .None }
@@ -124,12 +151,27 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
             for s in pair.negative { created.push(s) }
         },
         "optimize-tracks" => { created = optimize_tracks(r.path, r.world) ?? [] },
-        "meander" if r.path.len() == 1 => { created = meander(r.path[0], r.extra, r.count, r.world) ?? [] },
+        "meander" => { created = tune_request(r) ?? [] },
         _ => { return .None },
     }
     if created.is_empty() { return .None }
     let .Some(raw) = additions(created, r.ids, r.names, r.layers, r.drill) else { return .None }
-    for i in 0..created.len() { d.push_item(item_delta(created[i], raw[i].id, raw[i].sexpr)) }
+    for i in 0..created.len() {
+        let edit = item_delta(created[i],raw[i].id,raw[i].sexpr)
+        if !mids.is_empty() {
+            if mids[i] is .Some(m) {
+                edit.kind = "arc"
+                // Keep the validated width, layer, escaped net and UUID suffix.
+                let s = created[i]
+                let prefix = "(segment (start ${coord(s.a)}) (end ${coord(s.b)})"
+                if !raw[i].sexpr.starts_with(prefix) { return .None }
+                let arc = "(arc (start ${coord(s.a)}) (mid ${coord(m)}) (end ${coord(s.b)})"
+                arc.push(raw[i].sexpr[prefix.len()..raw[i].sexpr.len()])
+                edit.sexpr = move arc
+            }
+        }
+        d.push_item(edit)
+    }
     if d.touched_uuids.len() != d.deltas.len() { return .None }
     let conflicts = pcbnew.coedit.check_delta_conflicts(d, reg)
     if pcbnew.coedit.has_hard_conflict(conflicts) || (!r.allow_soft && !conflicts.is_empty()) { return .None }
@@ -160,10 +202,17 @@ pub fn commit_route(mut doc: kicad_doc.Document, prior: Vec<pcbnew.coedit.Operat
     for item in d.deltas {
         let b = item.bbox
         boxes.push(kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: item.layer_mask })
-        if item.op == .Delete {
+        if item.kind == "move_via" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            let nodes = kicad_sexpr.parse(text) ?? []
+            if nodes.len() < 3 || token(text,nodes[1]) != "via" || kicad_sexpr.child(text,nodes,0,"locked").is_some() { return "INVALID_ITEM" }
+            let .Some(at) = kicad_sexpr.child(text,nodes,0,"at") else { return "INVALID_ITEM" }
+            edits.push(kicad_doc.raw(item.uuid,kicad_sexpr.replace(text,nodes[at],item.sexpr)))
+        } else if item.op == .Delete {
             let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""
-            if !text.starts_with("(segment") { return "INVALID_ITEM" }
+            if !text.starts_with("(segment") || text.contains("(locked") { return "INVALID_ITEM" }
             edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None })
         } else {
             if kicad_doc.item(doc, item.uuid).is_some() { return "UUID_CONFLICT" }

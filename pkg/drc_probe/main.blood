@@ -30,6 +30,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
         if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1]) }
         let base: view str = args[0][0..args[0].len() - 10]
         let text = std.sys.Fs.read_text(args[0]) ?? ""
@@ -45,6 +46,7 @@ pub fn main() -> u8 {
         let t3 = std.sys.Clock.now()
         let out = std.bytes.Bytes.new()
         for v in r.found {
+            if v.excluded { out.push_str("#excluded ${v.kind} ${v.at.x} ${v.at.y}\n") }
             out.push_str("${v.kind} ${v.severity} ${v.at.x} ${v.at.y} ${v.layer} ${v.actual} ${v.limit}")
             for i in v.items { out.push_str(" ${b.items[i].uuid}") }
             out.push_str("\n")
@@ -63,7 +65,7 @@ priv fn line(b: pcbnew.board.Board, v: pcbnew.drc.Violation) -> str {
     let ids: Vec<str> = []
     for i in v.items { ids.push("$i:${b.items[i].kind}") }
     ids.sort()
-    let out = "${v.kind} ${v.severity} ${v.layer} ${v.actual}"
+    let out = "${v.kind} ${v.severity} ${v.layer} ${v.actual} ${v.excluded}"
     for x in ids { out = "$out $x" }
     out
 }
@@ -161,4 +163,85 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
     out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n")
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     0
+}
+
+/// Compare a single insertion or deletion against a fresh full check.
+/// Shift surviving references before testing staleness, dropping removed ones.
+priv fn same(b: pcbnew.board.Board, s: pcbnew.drc.State, full: Vec<pcbnew.drc.Violation>, old: Vec<pcbnew.drc.Violation>, k: u64, area: pcbnew.geom.Box2, insert: bool) -> bool needs { std.tasks.Tasks } {
+    let items: Vec<u64> = []
+    if insert { items.push(k) }
+    let run = pcbnew.drc.affected(s, b, .Some(pcbnew.drc.Change { items: items.clone(), area }))
+    let want: Vec<str> = []
+    let got: Vec<str> = []
+    for v in full { want.push(line(b, v)) }
+    for v in old {
+        let next = v.clone()
+        let removed = false
+        for j in 0..next.items.len() {
+            let id = next.items[j]
+            if id < k { continue }
+            if insert { next.items[j] += 1 }
+            else if id == k { removed = true }
+            else { next.items[j] -= 1 }
+        }
+        if !removed && !pcbnew.drc.stale(run, s, b, next) { got.push(line(b, next)) }
+    }
+    for v in pcbnew.drc.check(s, b, .Some(pcbnew.drc.Change { items, area })).found { got.push(line(b, v)) }
+    got.sort()
+    want.sort()
+    got == want
+}
+
+/// PROBE BOARD COUNT splice: remove evenly sampled routed objects from the
+/// source one at a time and add them back in their original position.
+pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let base: view str = path[0..path.len() - 10]
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    let a = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+    if !project.is_empty() { pcbnew.board.read_project(mut a, project) catch { std.json.Bad { .. } => { return 5 } } }
+    let sa = pcbnew.drc.prepare(mut a, project, dru)
+    let original = pcbnew.drc.check(sa, a, .None).found
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
+        kicad_sexpr.parse(text[0..at]) catch { kicad_sexpr.Bad { .. } => { return 4 } }
+    } }
+    // Routing objects are loaded in source order. Older boards have no UUIDs.
+    let loaded: Vec<u64> = []
+    for k in 0..a.items.len() {
+        if a.items[k].kind is .Track | .Via | .Arc { loaded.push(k) }
+    }
+    let routes: Vec<u64> = []
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if nodes[i].list && i + 1 < nodes[i].after {
+            let token = nodes[i + 1]
+            let head: view str = text[token.start..token.end]
+            if head == "segment" || head == "via" || head == "arc" { routes.push(i) }
+        }
+        i = nodes[i].after
+    }
+    if routes.len() != loaded.len() { return 6 }
+    let n = std.num.min(routes.len(), std.num.parse_u64(count) ?? 10)
+    let errors: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for j in 0..n {
+        let slot = (2 * j + 1) * routes.len() / (2 * n)
+        let idx = routes[slot]
+        let edited = kicad_sexpr.replace(text, nodes[idx], "")
+        let b = pcbnew.board.parse(edited) catch { pcbnew.board.Bad { .. } => { return 4 } }
+        if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return 5 } } }
+        if b.items.len() + 1 != a.items.len() { return 6 }
+        let k = loaded[slot]
+        let area = a.items[k].bb
+        let sb = pcbnew.drc.prepare(mut b, project, dru)
+        let reduced = pcbnew.drc.check(sb, b, .None).found
+        if !same(b, sb, reduced, original, k, area, false) { errors += 1
+            out.push_str("delete ${a.items[k].uuid}\n") }
+        if !same(a, sa, original, reduced, k, area, true) { errors += 1
+            out.push_str("add ${a.items[k].uuid}\n") }
+    }
+    out.push_str("#delete $n add $n differences $errors\n")
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    if errors == 0 { 0 } else { 1 }
 }

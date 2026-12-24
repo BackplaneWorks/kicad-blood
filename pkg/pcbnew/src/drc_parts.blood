@@ -334,7 +334,62 @@ priv fn notes(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.d
 // ---- differential pairs ----
 
 /// Two parallel tracks of a pair where they run side by side.
-struct Run2 { p: u64, n: u64, gap: i64 }
+struct Run2 { p: u64, n: u64, gap: i64, coupled: f64 }
+
+/// Intersect unsigned angular intervals, unwrapping the second at the
+/// first arc's start. Reversing either route leaves the overlap unchanged.
+priv fn overlap(a: f64, sweep: f64, b: f64, other: f64) -> (f64, f64) {
+    let tau = 6.283185307179586
+    let start = a + std.f64.min(0.0, sweep)
+    let x = b + std.f64.min(0.0, other)
+    while x < start { x += tau }
+    while x >= start + tau { x -= tau }
+    let lo = start
+    let hi = start
+    for from in [x - tau, x] {
+        let left = std.f64.max(start, from)
+        let right = std.f64.min(start + sweep.abs(), from + other.abs())
+        if right - left > hi - lo { lo = left
+            hi = right }
+    }
+    (lo, hi)
+}
+
+priv fn radial(c: pcbnew.geom.P, radius: f64, angle: f64) -> pcbnew.geom.P {
+    pcbnew.geom.pt(c.x + pcbnew.geom.round(radius * angle.cos()), c.y + pcbnew.geom.round(radius * angle.sin()))
+}
+
+priv fn arcs(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
+    let x = b.items[p]
+    let y = b.items[n]
+    if x.layers & y.layers == 0 { return .None }
+    let .Some(a) = pcbnew.geom.arc_center(x.at, x.mid, x.end) else { return .None }
+    let .Some(c) = pcbnew.geom.arc_center(y.at, y.mid, y.end) else { return .None }
+    let d = pcbnew.geom.norm(a.0, c.0)
+    let max_r = std.f64.max(a.1, c.1)
+    if d >= x.width.to_f64() || d > max_r * 0.5 || (a.1 - c.1).abs() > max_r * 0.5 { return .None }
+    let span = overlap(pcbnew.geom.angle_of(a.0, x.at), pcbnew.geom.arc_sweep(x.at, x.mid, x.end, a.0),
+        pcbnew.geom.angle_of(c.0, y.at), pcbnew.geom.arc_sweep(y.at, y.mid, y.end, c.0))
+    let angle = span.1 - span.0
+    if angle <= 0.00001745329252 || angle * std.f64.min(a.1, c.1) < 1.0 { return .None }
+    let pa = radial(a.0, a.1, span.0)
+    let pb = radial(a.0, a.1, span.1)
+    let na = radial(c.0, c.1, span.0)
+    let nb = radial(c.0, c.1, span.1)
+    let mid = (span.0 + span.1) * 0.5
+    if blocked(s, b, p, n, radial(a.0, a.1, mid), radial(c.0, c.1, mid), [pa, pb, na, nb]) { return .None }
+    let best = std.f64.min(pcbnew.geom.norm(pa, na), pcbnew.geom.norm(pb, nb))
+    // Interior extrema occur along the line joining the circle centres.
+    let axis = pcbnew.geom.angle_of(a.0, c.0)
+    for t in [axis, axis + 3.141592653589793] {
+        let u = t
+        while u < span.0 { u += 6.283185307179586 }
+        while u >= span.0 + 6.283185307179586 { u -= 6.283185307179586 }
+        if u <= span.1 { best = std.f64.min(best, pcbnew.geom.norm(radial(a.0, a.1, u), radial(c.0, c.1, u))) }
+    }
+    .Some(Run2 { p, n, gap: best.to_i64() - (x.width + y.width) / 2, coupled: angle * c.1 })
+}
+
 
 priv fn positive(name: str) -> bool {
     let i = name.len()
@@ -390,16 +445,24 @@ priv fn abreast(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> O
     let pb = along(x.at, d, ts[2], l)
     let na = onto(y.at, y.end, pa)
     let nb = onto(y.at, y.end, pb)
-    let best = pcbnew.geom.point_seg(pa, na, nb)
+    // Compare all four projections after rounding to integer nanometres.
+    // Tie order matters because the winning connector is checked for obstacles.
     let from = pa
-    let h = pcbnew.geom.point_seg(pb, na, nb)
-    if h.d < best.d {
-        best = h
-        from = pb
+    let to = pcbnew.geom.point_seg(pa, na, nb).at
+    let best = pcbnew.geom.norm(from, to)
+    for pair in [(pb, pcbnew.geom.point_seg(pb, na, nb).at),
+                 (pcbnew.geom.point_seg(na, pa, pb).at, na),
+                 (pcbnew.geom.point_seg(nb, pa, pb).at, nb)] {
+        let d0 = pcbnew.geom.norm(pair.0, pair.1)
+        if d0 < best {
+            best = d0
+            from = pair.0
+            to = pair.1
+        }
     }
-    let gap = best.d.sqrt().to_i64() - (x.width + y.width) / 2
-    if blocked(s, b, p, n, from, best.at, [pa, pb, na, nb]) { return .None }
-    .Some(Run2 { p, n, gap })
+    let gap = best.to_i64() - (x.width + y.width) / 2
+    if blocked(s, b, p, n, from, to, [pa, pb, na, nb]) { return .None }
+    .Some(Run2 { p, n, gap, coupled: side_by_side(b, p, n) })
 }
 
 /// Is there other copper between the two tracks?
@@ -424,9 +487,13 @@ priv fn blocked(
         }
         if !near { continue }
         if o.kind is .Track | .Arc | .Via {
-            let touches = false
-            for t in tips { if pcbnew.drc.near_point(b, sp, t, 0) { touches = true } }
-            if touches { continue }
+            if b.items[p].kind == .Arc {
+                if o.net == b.items[p].net || o.net == b.items[n].net { continue }
+            } else {
+                let touches = false
+                for t in tips { if pcbnew.drc.near_point(b, sp, t, 0) { touches = true } }
+                if touches { continue }
+            }
         } else if o.kind == .Pad {
             let leaves = false
             for t in [p, n] {
@@ -448,7 +515,12 @@ pub fn pairs(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
     let ps: Vec<Vec<u64>> = []
     let ns: Vec<Vec<u64>> = []
     let known: Map<str, u64> = Map.new()
+    let tuning: Map<str, bool> = Map.new()
+    for g in b.groups {
+        if g.tuning { for id in g.members { tuning.insert(id.clone(), true) } }
+    }
     for i in s.paired {
+        if !tuning.is_empty() && tuning.contains(b.items[i].uuid) { continue }
         if !pcbnew.drc.paired(r, b, i) { continue }
         let it = b.items[i]
         let mate = s.rules.nets[it.net].mate
@@ -457,7 +529,7 @@ pub fn pairs(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
         let gap = pcbnew.rules.find(s.rules, b, .PairGap, i, NONE, l)
         if gap.severity == .Ignore { continue }
         let loose = pcbnew.rules.find(s.rules, b, .Uncoupled, i, NONE, l)
-        let key = "${if plus { it.net } else { mate }} ${gap.rule} ${if loose.any { loose.rule } else { NONE }}"
+        let key = "${if plus { it.net } else { mate }} ${if gap.rule == NONE { "" } else { s.rules.rules[gap.rule].name.clone() }} ${if loose.any { loose.rule } else { NONE }}"
         let at: u64 = NONE
         if known.get_view(key) is .Some(k) { at = k.to_owned() }
         if at == NONE {
@@ -494,12 +566,15 @@ priv fn bundle(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.
     let joined = 0.0
     for p in ps {
         for n in ns {
-            if b.items[p].kind != .Track || b.items[n].kind != .Track { continue }
-            let got: Option<Run2> = abreast(s, b, p, n)
+            let got: Option<Run2> = if b.items[p].kind == .Track && b.items[n].kind == .Track {
+                abreast(s, b, p, n)
+            } else if b.items[p].kind == .Arc && b.items[n].kind == .Arc {
+                arcs(s, b, p, n)
+            } else { .None }
             if got is .Some(c) {
                 let low = if q.gap.min is .Some(m) { m >= 0 && c.gap < m - eps } else { false }
                 let high = if q.gap.max is .Some(m) { m >= 0 && c.gap > m + eps } else { false }
-                if low || high { bad.push(c) } else { joined += side_by_side(b, p, n) }
+                if low || high { bad.push(c) } else { joined += c.coupled }
             }
         }
     }
@@ -556,4 +631,13 @@ priv fn side_by_side(b: pcbnew.board.Board, p: u64, n: u64) -> f64 {
     let t0 = std.num.max(0, std.num.min(l, dot(d, pcbnew.geom.sub(y.at, x.at))))
     let t1 = std.num.max(0, std.num.min(l, dot(d, pcbnew.geom.sub(y.end, x.at))))
     (t1 - t0).to_f64().abs() / l.to_f64().sqrt()
+}
+
+test "coupling clips a reverse arc across the angular origin" {
+    let a = overlap(-0.4, 0.9, 0.3, -0.4)
+    assert (a.1 - a.0 - 0.4).abs() < 0.000001
+    let b = overlap(6.0, 0.5, 0.0, 1.0)
+    assert (b.1 - b.0 - 0.216814692820414).abs() < 0.000001
+    let c = overlap(0.0, 1.0, 1.0, 0.5)
+    assert c.0 == c.1
 }

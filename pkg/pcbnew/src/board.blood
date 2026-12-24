@@ -169,7 +169,7 @@ pub struct Footprint {
 
 pub struct Net { pub name: str, pub class: u64 = 0 }
 
-pub struct Group { pub name: str, pub members: Vec<str> }
+pub struct Group { pub name: str, pub tuning: bool = false, pub members: Vec<str> }
 
 /// Values of `board.design_settings` in the project file, in nanometres.
 pub struct Setup {
@@ -658,10 +658,16 @@ priv fn chamfered(mut b: Board, c: pcbnew.geom.P, hx: i64, hy: i64, deg: f64, cu
     b.geo.seal(f, 0, true, true)
 }
 
+/// The KiCad loader pins both axes of an invalid pad to one micrometre.
+priv fn pad_size(d: Doc, node: u64) -> pcbnew.geom.P {
+    let size = point(d, kid(d, node, "size"))
+    if size.x <= 0 || size.y <= 0 { pcbnew.geom.pt(1000, 1000) } else { size }
+}
+
 /// Builds the copper of one pad layer from `node`, which holds size, offset and the rest.
 priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.geom.P, deg: f64) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
-    let size = point(d, kid(d, node, "size"))
+    let size = pad_size(d, node)
     let off = pcbnew.geom.pt(0, 0)
     let dr = kid(d, node, "drill")
     if dr != NONE && kid(d, dr, "offset") != NONE { off = point(d, kid(d, dr, "offset")) }
@@ -753,7 +759,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.locked = flag(d, i, "locked")
     it.clearance = maybe_length(d, i, "clearance")
     it.mask_margin = maybe_length(d, i, "solder_mask_margin")
-    let drill = pcbnew.geom.pt(0, 0)
+    // A missing through-hole drill is represented by a 1 nm pilot in KiCad.
+    let drill = if kind == .Plated { pcbnew.geom.pt(1, 1) } else { pcbnew.geom.pt(0, 0) }
     let dr = kid(d, i, "drill")
     if dr != NONE && (kind == .Plated || kind == .Unplated) {
         let nums: Vec<i64> = []
@@ -772,7 +779,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
         it.hb = pcbnew.geom.add(it.at, v)
         it.hr = std.num.max(r, 1)
     }
-    let size = point(d, kid(d, i, "size"))
+    let size = pad_size(d, i)
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill }
     if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
@@ -1214,7 +1221,15 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
 }
 
 pub fn parse(src: str) -> Board fails { Bad } {
-    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => fail Bad { why: "syntax error at byte $at" } }
+    // pcbnew stops after the board expression. Accept trailing non-list
+    // debris only if the preceding prefix parses as a complete document.
+    // Keep the source bytes intact for all span lookups.
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => {
+        if at >= src.len() || src.byte(at) == ')' || src.byte(at) == '(' { fail Bad { why: "syntax error at byte $at" } }
+        let prefix = kicad_sexpr.parse(src[0..at]) catch { kicad_sexpr.Bad { .. } => fail Bad { why: "syntax error at byte $at" } }
+        if prefix.is_empty() || prefix[0].after != prefix.len() { fail Bad { why: "syntax error at byte $at" } }
+        prefix
+    } }
     let d = Doc { src: src.clone(), n: move nodes }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
@@ -1285,8 +1300,9 @@ pub fn parse(src: str) -> Board fails { Bad } {
                 it.layers = mask_of(d, j, copper_mask(b.copper))
                 it.end = it.at
                 let _ = put(mut b, move it)
-            } else if h == "group" {
-                let g = Group { name: word(d, j, 0), members: [] }
+            } else if h == "group" || (h == "generated" && string(d, j, "type") == "tuning_pattern") {
+                let tuning = h == "generated"
+                let g = Group { name: if tuning { string(d, j, "name") } else { word(d, j, 0) }, tuning, members: [] }
                 let m = kid(d, j, "members")
                 if m != NONE {
                     let k = m + 2
@@ -1536,10 +1552,94 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     if ds.get_view("drc_exclusions") is .Some(x) {
         for i in 0..x.len() {
             if x.at_view(i) is .Some(e) {
-                // Newer files keep [key, comment] pairs.
+                if e.get_view("marker") is .Some(marker) {
+                    if marker_key(marker) is .Some(key) { b.setup.exclusions.push(move key) }
+                    continue
+                }
+                // Legacy key or [key, comment].
                 let first = if e.is_array() { e.at_view(0) } else { Option<view std.json.Value>.Some(e) }
-                if first is .Some(k) { b.setup.exclusions.push(k.as_str() ?? "") }
+                if first is .Some(k) { if legacy_key(k.as_str() ?? "") is .Some(key) { b.setup.exclusions.push(move key) } }
             }
         }
     }
+}
+
+/// Protobuf names differ from the rule keys used by DRC reports.
+priv fn exclusion_rule(code: str) -> str {
+    let key = std.text.ascii_lower_str(code.replace("DRCET_", ""))
+    match key {
+        "allowed_items" => "items_not_allowed"
+        "text_on_edgecuts" => "text_on_edge_cuts"
+        "edge_clearance" => "copper_edge_clearance"
+        "dangling_via" => "via_dangling"
+        "dangling_track" => "track_dangling"
+        "drilled_holes_too_close" => "hole_to_hole"
+        "drilled_holes_colocated" => "holes_co_located"
+        "overlapping_footprints" => "courtyards_overlap"
+        "pth_in_courtyard" => "pth_inside_courtyard"
+        "npth_in_courtyard" => "npth_inside_courtyard"
+        "disabled_layer_item" => "item_on_disabled_layer"
+        "duplicate_footprint" => "duplicate_footprints"
+        "schematic_parity" => "footprint_symbol_mismatch"
+        "footprint_filters" => "footprint_filters_mismatch"
+        "schematic_fields_parity" => "footprint_symbol_field_mismatch"
+        "soldermask_bridge" => "solder_mask_bridge"
+        "silk_mask_clearance" => "silk_over_copper"
+        "silk_clearance" => "silk_overlap"
+        "net_chain_stub_too_long" => "net_chain_stub_length"
+        "net_chain_return_path_break" => "net_chain_return_path"
+        "via_count_out_of_range" => "too_many_vias"
+        "dp_gap_out_of_range" => "diff_pair_gap_out_of_range"
+        "dp_uncoupled_length_too_long" => "diff_pair_uncoupled_length_too_long"
+        "pad_th_with_no_hole" => "through_hole_pad_without_hole"
+        "unmirrored_text_on_back_layer" => "nonmirrored_text_on_back_layer"
+        "tuning_profile_implicit_rules" => "tuning_profile_track_geometries"
+        "text_thickness" => "line_width"
+        _ => key.clone()
+    }
+}
+
+/// Identity follows PCB_MARKER::ToProto and DRC_EXCLUSION::GetSortKey.
+/// Comments, severity and violating rule do not participate.
+pub fn exclusion_key(kind: str, x: i64, y: i64, ids: Vec<str>, layer: str) -> str {
+    let key = "$kind|$x|$y"
+    for id in ids {
+        if !id.is_empty() && id != "00000000-0000-0000-0000-000000000000" { key.push("|$id") }
+    }
+    if kind == "copper_sliver" || kind == "generic_warning" || kind == "generic_error" || kind == "starved_thermal" {
+        key.push(if layer.is_empty() { "|F.Cu" } else { "|$layer" })
+    }
+    key
+}
+
+priv fn legacy_key(raw_key: str) -> Option<str> {
+    let parts = raw_key.split("|")
+    if parts.len() < 5 { return .None }
+    let kind = parts[0]
+    let ids: Vec<str> = [parts[3].clone(), parts[4].clone()]
+    let layer = "F.Cu"
+    if kind == "copper_sliver" || kind == "generic_warning" || kind == "generic_error" {
+        layer = parts[4].clone()
+        ids = [parts[3].clone()]
+    } else if kind == "unconnected_items" && parts.len() >= 7 {
+        ids = [parts[5].clone(), parts[6].clone()]
+    } else if kind == "starved_thermal" && parts.len() == 6 { layer = parts[5].clone() }
+    .Some(exclusion_key(kind, std.text.parse_i64(parts[1]) ?? 0, std.text.parse_i64(parts[2]) ?? 0, ids, layer))
+}
+
+priv fn marker_key(marker: view std.json.Value) -> Option<str> {
+    let .Some(code) = marker.get_view("error_type") else { return .None }
+    let .Some(pos) = marker.get_view("position") else { return .None }
+    let x = if pos.get_view("x_nm") is .Some(v) { std.text.parse_i64(v.as_str() ?? "") ?? v.as_i64() ?? 0 } else { 0 }
+    let y = if pos.get_view("y_nm") is .Some(v) { std.text.parse_i64(v.as_str() ?? "") ?? v.as_i64() ?? 0 } else { 0 }
+    let ids: Vec<str> = []
+    if marker.get_view("items") is .Some(items) {
+        for j in 0..items.len() {
+            if items.at_view(j) is .Some(item) {
+                if item.get_view("value") is .Some(id) { ids.push(id.as_str() ?? "") }
+            }
+        }
+    }
+    let layer = if marker.get_view("layer") is .Some(l) { (l.as_str() ?? "").replace("BL_", "").replace("_", ".") } else { "" }
+    .Some(exclusion_key(exclusion_rule(code.as_str() ?? ""), x, y, ids, layer))
 }

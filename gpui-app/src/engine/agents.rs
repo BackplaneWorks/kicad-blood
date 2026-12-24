@@ -104,6 +104,7 @@ struct Entry {
     compare: bool,
     state: State,
     claims: Vec<Claim>,
+    merges: Vec<MergeNotice>,
 }
 
 struct Desk {
@@ -121,7 +122,7 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
-    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![] };
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![] };
     lock(&DESK).docs.push(entry);
 }
 pub(super) fn withdraw(doc: u64) {
@@ -204,7 +205,9 @@ pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
         };
         if let Some(answer) = done {
             if !apart {
-                list_claims(a);
+                let client = part(request, 1).and_then(|h| part(h, 2))
+                    .and_then(|b| std::str::from_utf8(b).ok()).filter(|s| !s.is_empty()).unwrap_or("agent");
+                list_claims(a, client);
             }
             drop(turn);
             if matches!(answer, Answer::Reply(_)) {
@@ -325,13 +328,62 @@ fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Opt
     }
 }
 
-fn list_claims(a: Api) {
+/// A separate, bounded view of the agents' notices. Never consume GetNotices.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct MergeNotice {
+    pub actor: String,
+    pub kind: String,
+    pub item: String,
+    pub revision: u64,
+}
+
+impl super::Document {
+    pub(crate) fn merge_history(&self) -> Vec<MergeNotice> {
+        let handle = self.engine.handle();
+        lock(&DESK).docs.iter().find(|d| d.doc == handle)
+            .map(|d| d.merges.clone()).unwrap_or_default()
+    }
+}
+
+fn record(history: &mut Vec<MergeNotice>, notices: Vec<MergeNotice>) {
+    let skip = notices.len().saturating_sub(64);
+    for notice in notices.into_iter().skip(skip) {
+        if !history.contains(&notice) {
+            history.push(notice);
+        }
+    }
+    history.drain(..history.len().saturating_sub(64));
+}
+
+fn list_claims(a: Api, client: &str) {
     let (server, person, docs) = {
         let desk = lock(&DESK);
         let docs: Vec<_> = desk.docs.iter().filter(|d| matches!(d.state, State::Attached)).map(|d| (d.doc, d.path.clone())).collect();
         (desk.server, desk.person.clone(), docs)
     };
     for (doc, path) in docs {
+        // Read before replying, even if the agent will immediately clear its queue.
+        // A different client may have released the hold on an earlier edit.
+        let mut actors = vec![client.to_owned()];
+        if let Some(d) = lock(&DESK).docs.iter().find(|d| d.doc == doc) {
+            for (i, n) in d.merges.iter().enumerate() {
+                if n.kind == "deferred" && !actors.contains(&n.actor)
+                    && !d.merges[i+1..].iter().any(|m| m.actor == n.actor && m.item == n.item) {
+                    actors.push(n.actor.clone());
+                }
+            }
+        }
+        for actor in actors {
+            let Ok(raw) = read(0, |p, n, r| unsafe {
+                a.kb_notices(doc, actor.as_ptr(), actor.len(), 0, p, n, r)
+            }) else { continue };
+            let Ok(rows) = serde_json::from_slice::<Vec<MergeNotice>>(&raw) else { continue };
+            if !rows.is_empty() {
+                if let Some(d) = lock(&DESK).docs.iter_mut().find(|d| d.doc == doc) {
+                    record(&mut d.merges, rows);
+                }
+            }
+        }
         let input = json!({ "doc_id": path }).to_string();
         let request = call(&person, "kiapi.backplane.v2.ListClaims", &field(1, input.as_bytes()));
         let Ok(Some(Answer::Reply(reply))) = dispatch(a, server, &request, Duration::ZERO) else { continue };
@@ -428,6 +480,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_history_survives_repeated_reads_and_is_bounded() {
+        let mut history = vec![];
+        let row = |revision| MergeNotice { actor: "agent".into(), kind: "deferred".into(), item: "a".into(), revision };
+        record(&mut history, vec![row(0), row(0)]);
+        assert_eq!(history.len(), 1);
+        record(&mut history, (1..=100).map(row).collect());
+        assert_eq!(history.len(), 64);
+        assert_eq!(history.last(), Some(&row(100)));
+    }
+
+    #[test]
     fn requests_are_named_and_answers_read() {
         let request = call("agent:a", "kiapi.backplane.v2.RunSketchRoute", &field(1, b"{}"));
         assert_eq!(kind(&request), Some("kiapi.backplane.v2.RunSketchRoute"));
@@ -470,4 +533,18 @@ mod tests {
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), ["person", "agent"]);
     }
+}
+
+/// KiCad v1 DeleteItems for one held board item. Only used in an isolated test process.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_delete_held(uuid: &str) {
+    let board = field(1, &field(1, &[8, 3]));
+    let item = field(2, &field(1, uuid.as_bytes()));
+    let request = call("agent-layout", "kiapi.common.commands.DeleteItems", &[board, item].concat());
+    let Answer::Reply(reply) = answer(&request, Duration::ZERO).unwrap() else {
+        panic!("expected a deferred delete reply");
+    };
+    let body = part(part(&reply, 3).unwrap(), 2).unwrap();
+    let row = part(body, 3).unwrap();
+    assert!(row.ends_with(&[16, 100]), "expected IDS_DEFERRED: {reply:?}");
 }

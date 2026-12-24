@@ -2,10 +2,11 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
-/// Newstroke advance in multiples of the requested text height.
-pub use paint::text_width;
+mod text;
 pub use paint::{Prepared, capture_png, prepare};
 pub use presence::Presence;
+/// Newstroke advance in multiples of the requested text height.
+pub use text::text_width;
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{FrameStats, Rect, Viewport, XY};
@@ -80,7 +81,12 @@ impl Item {
                 v.iter().copied().map(at).reduce(union).unwrap_or_default(),
                 w * 0.5,
             ),
-            Shape::Text(p, s, h, _) => pad(at(*p), h * (paint::text_width(s) * 0.5 + 1.)),
+            Shape::Text(p, s, h, _) => pad(
+                at(*p),
+                h * (text::text_width(s) * 0.5
+                    + 1.
+                    + 0.8 * s.lines().count().saturating_sub(1) as f64),
+            ),
             Shape::Rect([x, y], [w, h], angle, _) => {
                 let (s, c) = angle.to_radians().sin_cos();
                 let u = 0.5 * (w * c.abs() + h * s.abs());

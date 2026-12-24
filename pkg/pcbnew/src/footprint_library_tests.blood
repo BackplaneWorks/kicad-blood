@@ -1,0 +1,98 @@
+namespace pcbnew.footprint_library;
+
+priv fn board(version: str, placed: str, layer: str) -> str {
+    let s = "(kicad_pcb (version $version) (generator_version \"10.0\")\n(footprint \"L:R\" (locked yes) (layer \"$layer.Cu\") (uuid \"u1\") $placed (path \"/x\") (sheetname \"/\") "
+    s.push("(property \"Reference\" \"R7\" (at 0 -1 90) (layer \"$layer.SilkS\") (uuid \"t1\") (effects (font (size 1 1)) (justify left mirror))) ")
+    s.push("(property \"Value\" \"1k\" (at 0 1 90) (layer \"$layer.Fab\") (uuid \"t2\") (effects (font (size 1 1)))) ")
+    s.push("(fp_arc (start 1 2) (mid 2 3) (end 3 2) (layer \"$layer.SilkS\") (uuid \"a\")) ")
+    s.push("(pad \"1\" smd roundrect (at -0.5 0.25 90) (size 1 2) (layers \"$layer.Cu\" \"$layer.Mask\") (chamfer top_left) (net \"GND\") (pinfunction \"A\") (uuid \"p\")) ")
+    s.push("(zone (net \"GND\") (layer \"$layer.Cu\") (polygon (pts (xy 10 20) (xy 11 20) (xy 10 22))))))\n")
+    s
+}
+
+priv fn only(text: str) -> kicad_sexpr.Tree {
+    kicad_sexpr.tree(text) catch { kicad_sexpr.Bad { .. } => kicad_sexpr.atom("bad") }
+}
+
+priv fn footprint(text: str) -> str {
+    let nodes = kicad_sexpr.parse(text) ?? []
+    let j = kicad_sexpr.child(text, nodes, 0, "footprint") ?? 0
+    text[nodes[j].start..nodes[j].end].clone()
+}
+
+test "a rotated front footprint loses its place and nets" {
+    let src = footprint(board("20260206", "(at 10 20 90)", "F"))
+    let t = only(entry(src, 20260206, "10.0", "N", .None)?)
+    assert t.arg(0) == "N" && t.value("version", 0) == "20260206"
+    for gone in ["locked", "uuid", "at", "path", "sheetname"] { assert t.find(gone).is_none() }
+    assert field(t, "Reference") == "REF**" && field(t, "Value") == "N"
+    let .Some(p) = t.find("pad") else { assert false; return }
+    assert p.find("net").is_none() && p.find("pinfunction").is_none()
+    let .Some(at) = p.find("at") else { assert false; return }
+    assert at.items().len() == 3 && at.arg(0) == "-0.5"
+    // The outline was in board coordinates.
+    let .Some(z) = t.find("zone") else { assert false; return }
+    let pts = (z.find("polygon") ?? z).find("pts") ?? z
+    assert z.find("net").is_none() && pts.items()[1].arg(0) == "0" && pts.items()[2].arg(1) == "1"
+    assert pts.items()[3].arg(0) == "-2"
+}
+
+test "a back footprint comes to the front" {
+    let placed = "(transform (translate 10 20) (rotate 0) (scale 1 1))"
+    let whole = only(entry(footprint(board("20261031", placed, "B")), 20261031, "10.99", "N", .None)?)
+    assert whole.head() == "kicad_footprint_lib"
+    let t = whole.find("footprint") ?? whole
+    assert t.value("layer", 0) == "F.Cu"
+    let arc = t.find("fp_arc") ?? t
+    assert arc.value("start", 0) == "3" && arc.value("start", 1) == "-2" && arc.value("mid", 1) == "-3"
+    assert arc.value("layer", 0) == "F.SilkS"
+    let p = t.find("pad") ?? t
+    assert p.value("at", 1) == "-0.25" && p.value("at", 2) == "270" && p.value("chamfer", 0) == "bottom_left"
+    assert p.value("layers", 1) == "F.Mask"
+    // Its outline is in the footprint's own frame in this format.
+    let pts = ((t.find("zone") ?? t).find("polygon") ?? t).find("pts") ?? t
+    assert pts.items()[1].arg(0) == "10" && pts.items()[1].arg(1) == "-20"
+    let r = t.find("property") ?? t
+    let just = (r.find("effects") ?? t).find("justify") ?? t
+    assert just.items().len() == 2 && just.arg(0) == "left"
+}
+
+test "saving follows the tables and never replaces by accident" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/a.pretty")?
+        std.sys.write_text("/p/b.kicad_pcb", board("20260206", "(at 10 20)", "F"))?
+        std.sys.write_text("/p/fp-lib-table", "(fp_lib_table (lib (name \"A\")(type \"KiCad\")(uri \"$${KIPRJMOD}/a.pretty\")) (lib (name \"Off\")(type \"KiCad\")(uri \"/x\")(disabled)))")?
+        let r = SaveRequest { board: "/p/b.kicad_pcb", footprint_id: "u1", library: "A", env: Map.new<str, str>() }
+        r.relink_board_footprint = true
+        r.name = "new"
+        let a = save(r)
+        assert a.saved && a.library_nickname == "A" && a.file_path == "/p/a.pretty/new.kicad_mod"
+        assert a.relinked.starts_with("(footprint \"A:new\" (locked yes)")
+        let kept = std.sys.Fs.read_text(a.file_path)?
+        let b = save(r)
+        assert !b.saved && b.already_exists && b.error.is_empty()
+        assert std.sys.Fs.read_text(a.file_path)? == kept
+        r.overwrite = true
+        assert save(r).saved
+        // A path that is in the table answers with its nickname.
+        r.library = "a.pretty"
+        assert save(r).library_nickname == "A"
+        r.library = "c.pretty"
+        assert !save(r).error.is_empty() && !std.sys.Fs.exists("/p/c.pretty")?
+        r.create_library_if_missing = true
+        let c = save(r)
+        assert c.saved && c.library_nickname.is_empty() && c.relinked.is_empty()
+        for lib in ["Off", "Nope", ""] {
+            r.library = lib.clone()
+            assert !save(r).error.is_empty()
+        }
+        r.library = "A"
+        for name in ["../x", "a:b", "a/b"] {
+            r.name = name.clone()
+            assert !save(r).saved
+        }
+        r.name = "ok"
+        r.footprint_id = "nobody"
+        assert save(r).error.contains("not found on board")
+    }
+}

@@ -30,9 +30,9 @@ impl CameraShot {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hero => "Hero",
+            Self::Hero => "Iso",
             Self::Top => "Top",
-            Self::Bottom => "Bot",
+            Self::Bottom => "Bottom",
             Self::Front => "Front",
             Self::Back => "Back",
             Self::Left => "Left",
@@ -111,24 +111,12 @@ impl StudioBackdrop {
             Self::Transparent => Self::Dark,
         }
     }
-
-    /// Top and bottom vertical gradient colors in `[R, G, B]` (0..=255) for the built-in 3D preview.
-    pub fn gradient_rgb(self) -> ([u8; 3], [u8; 3]) {
-        match self {
-            Self::Dark => ([20, 23, 30], [11, 13, 18]),
-            Self::Light => ([236, 239, 244], [208, 214, 224]),
-            Self::Kicad => ([46, 56, 72], [24, 30, 40]),
-            Self::Transparent => ([18, 20, 26], [18, 20, 26]),
-        }
-    }
 }
 
 /// Rendering backend mode for the 3D pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderMode {
-    /// Instant pure-Rust interactive 3D preview from board geometry (60fps, zero startup latency).
-    Instant,
-    /// SexyRendr wgpu deferred PBR (`backplane-sexcrandr --headless --realtime`).
+    /// SexyRendr wgpu deferred PBR (`backplane-sexcrandr --headless`).
     SexcrandrRealtime,
     /// SexyRendr wgpu compute path tracer + OIDN (`backplane-sexcrandr --headless --pathtrace --oidn`).
     SexcrandrPathTrace,
@@ -137,33 +125,8 @@ pub enum RenderMode {
 impl RenderMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Instant => "Instant 3D",
             Self::SexcrandrRealtime => "SexyRendr PBR",
             Self::SexcrandrPathTrace => "Path Trace",
-        }
-    }
-}
-
-/// Soldermask finish preset for the built-in 3D PCB preview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MaskColor {
-    Green,
-    MatteBlack,
-    Blue,
-    Red,
-    White,
-    Purple,
-}
-
-impl MaskColor {
-    pub fn rgb(self) -> [f32; 3] {
-        match self {
-            Self::Green => [0.07, 0.34, 0.16],
-            Self::MatteBlack => [0.08, 0.09, 0.10],
-            Self::Blue => [0.07, 0.20, 0.48],
-            Self::Red => [0.52, 0.09, 0.09],
-            Self::White => [0.86, 0.87, 0.85],
-            Self::Purple => [0.24, 0.11, 0.38],
         }
     }
 }
@@ -233,8 +196,7 @@ impl OrbitCamera {
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, viewport_h_px: f32) {
         let basis = self.basis();
         let h = viewport_h_px.max(1.0);
-        let world_per_px =
-            2.0 * self.distance_mm * (self.fov_deg.to_radians() * 0.5).tan() / h;
+        let world_per_px = 2.0 * self.distance_mm * (self.fov_deg.to_radians() * 0.5).tan() / h;
         let sx = -dx_px * world_per_px;
         let sy = dy_px * world_per_px;
         for i in 0..3 {

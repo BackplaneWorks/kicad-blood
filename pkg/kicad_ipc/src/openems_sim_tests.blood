@@ -1,0 +1,106 @@
+namespace kicad_ipc
+
+priv fn sim_call(kind: str) -> Call {
+    Call { kind: kind.clone(), client: "human", actor: "", arrived: 0, now: 1 }
+}
+
+test "openems.proto lists devices, persists settings, exports XML + Touchstone, and guards GUI" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let bpath = "/ems-board.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)))"
+        std.sys.Fs.write(bpath, std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, bpath).is_none()
+
+        // ListOpenEmsDevices returns CPU device
+        let rdev = dispatch_openems_sim(s, sim_call("kiapi.backplane.openems.ListOpenEmsDevices"), [])
+        assert rdev is .Some(_)
+        if rdev is .Some(rep) {
+            assert rep.code == OK && text(rep.body.view_of(), 3) == "cpu"
+        }
+
+        // SetOpenEmsSettings with custom port & frequency range
+        let st = std.bytes.Bytes.new()
+        put_double(mut st, 5, 1.0)
+        put_double(mut st, 6, 5.0)
+        put_int(mut st, 7, 11)
+        let pt = std.bytes.Bytes.new()
+        put_text(mut pt, 1, "P1")
+        put_double(mut pt, 6, 50.0)
+        put_message(mut st, 17, pt)
+        let req = std.bytes.Bytes.new()
+        put_message(mut req, 2, st)
+        let rset = dispatch_openems_sim(s, sim_call("kiapi.backplane.openems.SetOpenEmsSettings"), req.view_of())
+        if rset is .Some(rep) { assert rep.code == OK }
+
+        // ExportOpenEms writes XML + Touchstone
+        let exp = std.bytes.Bytes.new()
+        put_text(mut exp, 3, "/out.xml")
+        put_text(mut exp, 4, "/out.s1p")
+        let rexp = dispatch_openems_sim(s, sim_call("kiapi.backplane.openems.ExportOpenEms"), exp.view_of())
+        if rexp is .Some(rep) {
+            assert rep.code == OK && text(rep.body.view_of(), 14) == "/out.xml"
+        }
+        let xml = std.sys.Fs.read_text("/out.xml") ?? ""
+        assert xml.contains("<openEMS>") && xml.contains("P1")
+        let s1p = std.sys.Fs.read_text("/out.s1p") ?? ""
+        assert s1p.contains("# GHz S RI R 50")
+
+        // OpenOpenEmsFrame returns UNIMPLEMENTED in headless mode
+        let rframe = dispatch_openems_sim(s, sim_call("kiapi.backplane.openems.OpenOpenEmsFrame"), [])
+        if rframe is .Some(rep) { assert rep.code == UNIMPLEMENTED }
+    }
+}
+
+test "sim.proto models, workbook setup, netlist, point cap, and min-max envelope thinning" {
+    // Min-max thinning preserves a sharp spike inside a large waveform
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..100 {
+        xs.push(i.to_f64())
+        ys.push(if i == 37 { 99.0 } else if i == 62 { -88.0 } else { 0.0 })
+    }
+    let (tx, ty) = thin_minmax(xs, ys, 12)
+    assert tx.len() <= 12 && tx.len() == ty.len()
+    let saw_hi = false
+    let saw_lo = false
+    for v in ty {
+        if v > 98.0 { saw_hi = true }
+        if v < -87.0 { saw_lo = true }
+    }
+    assert saw_hi && saw_lo
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let spath = "/sim-test.kicad_sch"
+        let sch = r#"(kicad_sch (version 20261130) (uuid "00000000-0000-4000-8000-000000000001") (symbol (lib_id "Device:R") (at 10 10 0) (uuid "00000000-0000-4000-8000-000000000002") (property "Reference" "R1" (at 10 10 0)) (property "Value" "10k" (at 10 12 0))))"#
+        std.sys.Fs.write(spath, std.bytes.of_str(sch)) ?? ()
+        let s = server("")
+        assert preload(mut s, spath).is_none()
+
+        // GetSimulationModels extracts R1
+        let rm = dispatch_openems_sim(s, sim_call("kiapi.backplane.sim.GetSimulationModels"), [])
+        if rm is .Some(rep) {
+            assert rep.code == OK && int(rep.body.view_of(), 2) == 1
+        }
+
+        // SetSimulationSetup -> GetSimulationSetup persists workbook
+        let ss = std.bytes.Bytes.new()
+        put_text(mut ss, 2, ".tran 1u 10m")
+        put_text(mut ss, 4, "V(/out)")
+        let rss = dispatch_openems_sim(s, sim_call("kiapi.backplane.sim.SetSimulationSetup"), ss.view_of())
+        if rss is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 3) == 1 }
+
+        // RunSimulation honors max_points (TH_MIN_MAX) and max_run_points cap
+        let rr = std.bytes.Bytes.new()
+        put_text(mut rr, 2, ".tran 1u 10m")
+        put_uint(mut rr, 12, 12)
+        put_uint(mut rr, 15, 50) // < 200 run_vals -> SIM_POINT_LIMIT (5)
+        let rrun = dispatch_openems_sim(s, sim_call("kiapi.backplane.sim.RunSimulation"), rr.view_of())
+        if rrun is .Some(rep) {
+            assert rep.code == OK
+            assert uint(rep.body.view_of(), 1) == 5 // SIM_POINT_LIMIT
+            assert uint(rep.body.view_of(), 20) == 1 // TH_MIN_MAX
+            assert int(rep.body.view_of(), 12) <= 12
+        }
+    }
+}
