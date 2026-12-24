@@ -1,0 +1,76 @@
+namespace kicad_coedit_test.memory;
+
+// Linux RSS diagnostic. All edits are in memory, no document is saved.
+// Pass --retain to keep parsed documents plus undo histories until exit.
+// --models builds the PCB or ERC model of each edited revision.
+// The server, scene, IPC and serialization layers are outside this measurement.
+priv fn report(stage: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => return }
+    for line in status.split("\n") {
+        if line.starts_with("VmRSS:") || line.starts_with("VmHWM:") {
+            std.sys.Stdio.eprintln("${stage} ${line}")
+        }
+    }
+}
+
+priv struct Session {
+    docs: Vec<kicad_doc.Source> = [],
+    boards: Vec<pcbnew.board.Board> = [],
+    sheets: Vec<eeschema.erc.Model> = [],
+}
+
+priv fn exercise(path: str, retain: bool, models: bool, mut session: Session) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    let src = kicad_doc.open(text) catch { _ => return false }
+    report("opened")
+    for id in kicad_doc.ids(src.doc) {
+        let .Some(it) = kicad_doc.item(src.doc,id) else { continue }
+        let .Some(raw) = it.fields.lookup("sexpr") else { continue }
+        if !(raw.starts_with("(segment") || raw.starts_with("(wire") || raw.starts_with("(sheet")) { continue }
+        let edit = kicad_doc.raw(id,"${raw[0..raw.len()-1]} )")
+        let outcome = kicad_doc.atomic(mut src.doc,0,"probe","spacing",[move edit])
+        if outcome.status != "OK" { return false }
+        let rendered = kicad_doc.render(src) ?? ""
+        if rendered.len() != text.len()+1 { return false }
+        report("rendered")
+        if models {
+            if path.ends_with(".kicad_pcb") {
+                let b = pcbnew.board.parse(rendered) catch { _ => return false }
+                if retain { session.boards.push(move b) }
+            } else {
+                let texts: Map<str,str> = Map.new()
+                texts.insert(path.clone(),rendered.clone())
+                let screens = eeschema.erc.load_screens_with(path,texts) catch { _ => return false }
+                let model = eeschema.erc.Model.build(move screens,eeschema.erc.Settings.new(),"probe")
+                if retain { session.sheets.push(move model) }
+            }
+            report("model")
+        }
+        if !kicad_doc.undo(mut src.doc,"probe") || (kicad_doc.render(src) ?? "") != text { return false }
+        if retain { session.docs.push(move src) }
+        return true
+    }
+    false
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let session = Session {}
+    let models = args.contains("--models")
+    let keep = args.contains("--retain")
+    let processed: u64 = 0
+    for path in args {
+        if path == "--models" || path == "--retain" || path == "--memory" { continue }
+        if !exercise(path,keep,models,mut session) {
+            std.sys.Stdio.eprintln("failed ${path}")
+            return 1
+        }
+        processed += 1
+        report("after ${path}")
+    }
+    if processed == 0 {
+        std.sys.Stdio.eprintln("usage: kicad_coedit_test --memory [--models] [--retain] FILE...")
+        return 2
+    }
+    std.sys.Stdio.eprintln("processed ${processed}, retained ${session.docs.len()} documents, ${session.boards.len()} boards and ${session.sheets.len()} schematics")
+    0
+}
