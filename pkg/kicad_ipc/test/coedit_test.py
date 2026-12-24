@@ -267,6 +267,7 @@ def board(server, root, path):
         files[f] = a.ask("Export", format=f)["files"]
         ok("export " + f, files[f] and all(x["contents"] for x in files[f]), f)
     ok("exports hold the edit", any("X500000000Y-610000000" in x["contents"] for x in files["gerbers"]))
+    dxf = a.ask("Export", format="dxf", layers=["F.Cu", "Edge.Cuts"])["files"][0]["contents"]
     a.ask("QueryStackupImpedance", want="AS_BUSY")
 
     st, words, *_ = a.send("kiapi.common.commands.SaveDocument", ld(1, b"\x08\x03"))
@@ -274,6 +275,9 @@ def board(server, root, path):
     stop(p, a)
     saved = open(path).read()
     ok("all saved", all(i in saved for i in ids) and "0.242" in saved)
+    out = os.path.join(root, "saved.dxf")
+    r = subprocess.run([CLI, "pcb", "export", "dxf", "--mode-single", "--output-units", "mm", "-l", "F.Cu,Edge.Cuts", "-o", out, path], capture_output=True, text=True)
+    ok("live DXF is KiCad's of the saved board", r.returncode == 0 and open(out).read() == dxf, r.stderr)
     r = subprocess.run([CLI, "pcb", "export", "pos", path, "-o", os.path.join(root, "pos.csv")], capture_output=True, text=True)
     ok("KiCad opens the board", r.returncode == 0, r.stderr)
     r = subprocess.run([CLI, "pcb", "upgrade", "--force", path], capture_output=True, text=True)

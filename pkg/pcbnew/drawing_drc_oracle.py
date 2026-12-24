@@ -145,7 +145,7 @@ for n, (b, want, got) in enumerate(done):
         c = tally[what, key[0]]
         c['kicad'] += len(w); c['same'] += min(len(w), len(g))
         why = 'missing' if len(w) > len(g) else 'extra' if len(g) > len(w) else ''
-        if not why and any(x[0] is not None and abs(x[0] - y[0]) > .001 and not (key[0] in ('silk_overlap', 'silk_over_copper') and y[0] < x[0]) for x, y in zip(sorted(w, key=str), sorted(g, key=str))): why = 'distance'
+        if not why and any(x[0] is not None and abs(x[0] - y[0]) > .001 for x, y in zip(sorted(w, key=str), sorted(g, key=str))): why = 'distance'
         if why == 'extra' and count[key[0]] >= 199: why = ''
         if not why and len(w) == len(g) and all(x[2] for x in w) and sorted(x[2] for x in w) != sorted(x[2] for x in g): why = 'place'
         if not why: continue

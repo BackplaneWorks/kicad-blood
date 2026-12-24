@@ -581,9 +581,14 @@ priv fn drop_edits(d: Open, c: Call, raw: str, drops: [str]) -> Vec<kicad_doc.Ed
     out
 }
 
-priv fn append_drop_section(d: Open, c: Call, raw: str, drops: [str], mut out: Vec<kicad_doc.Edit>) fails { kicad_sexpr.Bad } {
+priv fn route_codes(d: Open) -> Map<str, str> {
     let codes: Map<str, str> = Map.new()
     for k in d.numbered.keys_view() { if d.numbered.get_view(k) is .Some(name) { codes.insert(name.to_owned(), k.clone()) } }
+    codes
+}
+
+priv fn append_drop_section(d: Open, c: Call, raw: str, drops: [str], mut out: Vec<kicad_doc.Edit>) fails { kicad_sexpr.Bad } {
+    let codes = route_codes(d)
     let id = kicad_doc.section_id("teardrops")
     let regions: Vec<kicad_doc.Region> = []
     let before: u64 = 0
@@ -924,6 +929,8 @@ priv fn pending_copper(d: Open, edits: [kicad_doc.Edit]) -> bool {
 /// publish ordinary pours here: a commit is not a request to refill zones.
 priv fn redraw_commit(mut d: Open, c: Call, mut edits: Vec<kicad_doc.Edit>) -> Option<Reply> needs { std.sys.Fs } {
     if d.kind != DOC_PCB { return .None }
+    // What is not remade here stays, as in KiCad.
+    d.src.drops_settled = true
     if !pending_copper(d, edits) { return .None }
     let touched: Vec<str> = []
     for e in edits {
@@ -947,6 +954,18 @@ priv fn redraw_commit(mut d: Open, c: Call, mut edits: Vec<kicad_doc.Edit>) -> O
         pcbnew.zone_io.drops_after_edit(before, after, project, dru, touched) catch { _ => return .Some(refuse(INTERNAL, "cannot redraw teardrops")) }
     }
     if made is .Some(change) {
+        if !change.nets.is_empty() {
+            let codes = route_codes(d)
+            for n in change.nets {
+                // Use the preview so renaming a new or moved item preserves its geometry.
+                let id = n.uuid.lower()
+                let .Some(it) = kicad_doc.item(staged.doc, id) else { return .Some(refuse(INTERNAL, "missing propagated route")) }
+                let .Some(raw) = it.fields.get_view("sexpr") else { return .Some(refuse(INTERNAL, "missing route text")) }
+                let renamed = kicad_doc.route_net_text(raw, n.net, codes) catch { _ => return .Some(refuse(INTERNAL, "cannot write propagated net")) }
+                edits.push(edit(d, id, .Some(renamed)))
+            }
+        }
+        if !change.drops_changed { return .None }
         for id in change.gone { edits.push(edit(d, id.lower(), .None)) }
         append_drop_section(d, c, before, change.section, mut edits) catch { _ => return .Some(refuse(INTERNAL, "cannot replace teardrops")) }
     }
