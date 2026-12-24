@@ -64,6 +64,8 @@ python3 pkg/kicad_ipc/test/sch_netlist.py "$BIN" \
     "$P/usb-test-board/usb-test-board.kicad_pcb" \
     "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb" \
     "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+echo "==> Memory of one long session"
+python3 pkg/kicad_ipc/test/memory_test.py "$BIN" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 echo "==> A person and agents on one board"
 python3 pkg/kicad_ipc/test/coedit_test.py "$BIN" "$COEDIT"
 echo "IPC checks passed"
