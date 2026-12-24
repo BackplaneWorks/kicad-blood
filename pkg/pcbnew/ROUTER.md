@@ -773,7 +773,7 @@ the ordinary walk on the same drag and displacement of foreign copper.
 
 ```sh
 blood build router_probe.fanout.main -o "$TMPDIR/fanout"
-python3 pkg/router_probe/fanout_reopen.py --drc --cli "$KICAD_CLI" "$TMPDIR/fanout" "$BASE"
+python3 pkg/router_probe/fanout_reopen.py --exact-drc --cli "$KICAD_CLI" "$TMPDIR/fanout" "$BASE"
 ```
 
 The helper runs `pcb downgrade --dry-run`. No downgraded board is
@@ -782,21 +782,26 @@ to an older format. The dry run establishes that KiCad can load the
 rendered bytes. QPP reports 60 footprint simulation exclusions that
 would be lost on downgrade.
 
-With `--drc`, the helper also runs KiCad `pcb drc --severity-all
+With `--drc` or `--exact-drc`, the helper also runs KiCad `pcb drc --severity-all
 --all-track-errors` on the original board and on the refilled edit.
 KiCad reads the stored pours without refilling. The temporary board
 alias retains the original basename and links to sibling project and
 rule files, footprint table, local `.pretty` directories and worksheets.
-Dependencies outside that layout may resolve differently. The comparison
-counts each finding by section, rule type, severity, exclusion, layer
-and sorted item UUIDs. It ignores positions and message text.
+Dependencies outside that layout may resolve differently.
 
-KiCad 10.99.0-bp.17.4 matched the original report for a via drag and
+- `--drc` counts each finding by section, rule type, severity, exclusion,
+  layer and sorted item UUIDs.
+- `--exact-drc` compares complete finding records, including marker and
+  item positions, descriptions, exclusion comments and item order.
+  Both modes preserve duplicate counts and ignore the order of findings
+  within a section and metadata such as the report date.
+
+KiCad 10.99.0-bp.17.4 matched all original finding records for a via drag and
 a `via-push-lead` edit on each of FCC, FM1 and QPP. FCC retained 33
 findings including eight active errors. FM1 and QPP had none.
 The four connected QPP RUN offsets above and a 0.2 mm wide QPP
 F.Cu GND shove at x = 91.2 mm from y = 71.2 to 71.6 mm also passed
-with zero findings. In total, all 11 edits loaded and matched.
+with zero findings. In total, all 11 edits loaded and passed `--exact-drc`.
 
 These probes leave the fixtures on disk unchanged. The recorded gestures
 check final geometry where available. They do not establish equivalence
