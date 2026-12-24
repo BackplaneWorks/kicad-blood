@@ -94,6 +94,9 @@ pub struct Change {
     /// All net names of edited or deleted copper before the change.
     /// Supply Some([]) for insertions. None rechecks every open net.
     pub prior_nets: Option<Vec<str>> = .None
+    /// True only for translations with no insertions, removals, layer
+    /// changes or other edits. Allows decorative shapes to move independently.
+    pub translation_only: bool = false
 }
 
 /// Electrical contacts between same-net copper.
@@ -630,6 +633,13 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
             if b.net_ids.get_view(name) is .Some(id) { run.air.insert(id.to_owned(), true) }
         }
     }
+    // A moved silk or drawing primitive on a footprint changes neither
+    // pad contacts nor courtyards. Keep spatial rule dependencies broad.
+    let drawing = c.translation_only && !c.removed_area && !c.items.is_empty() && !s.spatial
+    let coupled = pcbnew.board.ALL_CU | EDGES | MASKS | pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD)
+    for i in c.items {
+        if b.items[i].kind != .Shape || b.items[i].layers & coupled != 0 { drawing = false }
+    }
     let broad = c.removed_area
     let poured = false
     for i in c.items {
@@ -640,7 +650,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         area = pcbnew.geom.box_union(area, it.bb)
         if it.kind is .Zone | .Footprint { broad = true }
         if it.kind == .Zone { poured = true }
-        if it.fp == NONE { continue }
+        if drawing || it.fp == NONE { continue }
         // Net ties, courtyards and pad numbers tie the parts of a footprint together.
         let fp = b.fps[it.fp]
         run.hot[fp.item] = true
@@ -656,6 +666,10 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     far = std.num.max(far, std.num.max(s.far.yard, std.num.max(s.far.silk, 0) + s.swell))
     far = std.num.max(far, s.swell * 2 + std.num.max(b.mask_min_width, b.setup.mask_to_copper))
     // Items that did not change themselves but whose rules or copper may have.
+    if drawing {
+        run.area = pcbnew.geom.box_grow(area, far + EPS)
+        return run
+    }
     let first = area
     for i in pcbnew.boxes.query(s.whole, pcbnew.geom.box_grow(first, far + EPS)) {
         if run.hot[i] { continue }
@@ -758,10 +772,15 @@ pub fn both(kind: str, i: u64, j: u64, at: pcbnew.geom.P, layer: u64) -> Violati
     Violation { kind: kind.clone(), severity: "", items: [i, j], at, layer }
 }
 
-/// Runs the checks over the whole board, or lists the current state of every
-/// violation the change can affect: exactly those of a whole run that are `stale`.
-/// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
-pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
+pub struct Schedule {
+    pub run: Run
+    pub jobs: Vec<Job>
+    on: Vec<u64>
+    around: Vec<u64>
+    pads: Vec<u64>
+}
+
+pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Schedule {
     let run = affected(s, b, change)
     // Changed items lead pair checks; items around them are looked at on their own.
     let on: Vec<u64> = []
@@ -803,10 +822,21 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
             from = end
         }
     }
-    let parts = std.tasks.par_map_dynamic(jobs, 1, |j: Job| -> Vec<Violation> {
-        let list: [u64] = if j.part == PAIRS { s.pair_sets[j.from] } else if j.part == POURS || j.part == HOLES { on } else if j.part == THERMALS { pads } else { around }
-        work(run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
-    })
+    Schedule { run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
+}
+
+pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
+    let list: [u64] = if j.part == PAIRS { s.pair_sets[j.from] } else if j.part == POURS || j.part == HOLES { plan.on } else if j.part == THERMALS { plan.pads } else { plan.around }
+    work(plan.run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
+}
+
+/// Runs the checks over the whole board, or lists the current state of every
+/// violation the change can affect: exactly those of a whole run that are `stale`.
+/// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
+pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
+    let plan = schedule(s, b, change)
+    let run = plan.run
+    let parts = std.tasks.par_map_dynamic(plan.jobs, 1, |j: Job| -> Vec<Violation> { execute(plan, s, b, j) })
     let found: Vec<Violation> = []
     for p in parts { for v in p { if stale(run, s, b, v) {
         let row = v.clone()
@@ -843,7 +873,7 @@ const NOT_CHECKED: [str; 8] = [
 
 /// One kind of check over a stretch of its item list.
 @derive(Copy)
-struct Job { part: u64, from: u64, end: u64 }
+pub struct Job { pub part: u64, from: u64, end: u64 }
 
 const PARTS: u64 = 22
 const HOLES: u64 = 2
