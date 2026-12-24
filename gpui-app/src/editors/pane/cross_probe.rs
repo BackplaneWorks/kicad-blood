@@ -51,7 +51,7 @@ impl Sheet {
         nets.map(|p| p.1).find(|n| !n.is_empty())
     }
     /// The net stands out, all of it in view. False when there is nothing of it here.
-    fn go_to_net(&mut self, net: &str) -> Result<bool, String> {
+    pub(super) fn go_to_net(&mut self, net: &str) -> Result<bool, String> {
         if self.doc.net_items(net)?.is_empty() {
             return Ok(false);
         }
@@ -61,7 +61,7 @@ impl Sheet {
         }
         Ok(true)
     }
-    fn go_to(&mut self, parts: Vec<Address>) -> Result<(), String> {
+    pub(super) fn go_to(&mut self, parts: Vec<Address>) -> Result<(), String> {
         self.select(parts)?;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         if let Some(bounds) = self.scene.selection_bounds() {
@@ -150,7 +150,7 @@ impl KicadBloodPane {
         Ok((!notes.is_empty()).then(|| notes.join(". ")))
     }
     /// A copy of the sheet that was on screen has the same items, with other nets.
-    fn show_active_copy(&mut self) -> Result<(), String> {
+    pub(super) fn show_active_copy(&mut self) -> Result<(), String> {
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         if let (Some(sheet), Some((file, (project, path)))) = (self.sheets.get_mut(&EditorMode::Schematic), copy)
             && is_file(&file, sheet.doc.path())

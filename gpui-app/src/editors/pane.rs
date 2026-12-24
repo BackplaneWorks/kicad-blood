@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 mod notices;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
+mod find;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -576,6 +577,7 @@ enum Ask {
     Text,
     Part,
     SaveAs,
+    Find,
     /// The item's editable properties, and which one is showing. Tab moves on.
     Property { id: u64, fields: Vec<(String, String)>, index: usize },
     /// A setting of the tool in hand.
@@ -593,6 +595,9 @@ struct Prompt {
 }
 impl Prompt {
     fn matches(&self) -> Vec<&String> {
+        if self.ask == Ask::Find && self.typed {
+            return find::ranked(&self.choices, &self.value);
+        }
         let want = if self.typed { self.value.trim().to_lowercase() } else { String::new() };
         self.choices.iter().filter(|c| c.to_lowercase().contains(&want)).collect()
     }
@@ -656,6 +661,7 @@ pub struct KicadBloodPane {
     watching_plan: bool,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
+    found: find::Found,
     ipc: IpcBridge,
     transactions: HashMap<u64, Transaction>,
     transaction_count: u64,
@@ -858,6 +864,7 @@ impl KicadBloodPane {
             watching_plan: false,
             viewer: None,
             prompt: None,
+            found: Default::default(),
             ipc,
             transactions: HashMap::new(),
             transaction_count: 0,
@@ -2029,7 +2036,7 @@ impl KicadBloodPane {
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
-        let (value, ask) = (prompt.answer(), prompt.ask);
+        let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
         if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_)) {
             return;
         }
@@ -2039,6 +2046,10 @@ impl KicadBloodPane {
             Ask::Text => Mode::Text(value),
             Ask::Part => place(value),
             Ask::Option(option) => return self.set_option(&option, &value),
+            Ask::Find => {
+                let result = self.find(typed, value, cx);
+                return self.say(result);
+            }
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2345,6 +2356,8 @@ impl KicadBloodPane {
             }
             UpdatePcb => self.open_update_pcb_dialog(),
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
+            Find => self.open_find()?,
+            FindNext => self.find_next(cx)?,
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
@@ -3331,6 +3344,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.plan" => return Some(Act(UiAction::TogglePanel(ui::PanelId::Plan))),
         "view.plan_view" => Command::PlanView,
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "edit.find" => Command::Find,
+        "edit.find_next" => Command::FindNext,
         "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
@@ -3545,6 +3560,7 @@ impl Render for KicadBloodPane {
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint (library:name)".to_string(),
                 Ask::SaveAs => "Save as".to_string(),
+                Ask::Find => "Find".to_string(),
                 Ask::Property { fields, index, .. } => fields[*index].0.clone(),
                 Ask::Option(option) => option.label().to_string(),
             };
@@ -3554,7 +3570,6 @@ impl Render for KicadBloodPane {
             let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(found.len().saturating_sub(ROWS));
             let list = found.iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
                 let name = (*name).clone();
-                let pick = name.clone();
                 div()
                     .id(("choice", i))
                     .px_2()
@@ -3565,7 +3580,7 @@ impl Render for KicadBloodPane {
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if let Some(prompt) = &mut this.prompt {
-                            (prompt.value, prompt.typed, prompt.at) = (pick.clone(), true, None);
+                            prompt.at = Some(i);
                         }
                         this.answer(window, cx);
                         this.sync();
