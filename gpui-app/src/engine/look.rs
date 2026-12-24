@@ -2,11 +2,14 @@
 //! those of its net's classes. Dashed lines of a board are here too.
 use super::*;
 use sexpr::Sexpr;
+use std::collections::HashSet;
 
 /// Behind everything on the canvas.
 const PAPER: u32 = 0x0b0f14;
 /// The line of a class or item that names none.
 const LINE: f64 = 0.1524;
+/// How far KiCad draws free text of a schematic above its place, whatever its size.
+const RAISED: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
@@ -17,6 +20,8 @@ pub(super) struct Look {
     width: Option<f64>,
     /// `solid`, `dash`, `dot`, `dash_dot` or `dash_dot_dot`, by number as in a project.
     style: Option<u8>,
+    /// Free text, which KiCad draws a little above its place.
+    raised: bool,
 }
 
 /// The settings of a net class that say how its wires look.
@@ -36,8 +41,14 @@ pub(super) struct Looks {
     /// Which class nets of such a name are in, and which net by itself.
     patterns: Vec<(String, regex::Regex)>,
     assigned: HashMap<String, Vec<String>>,
+    /// The classes that labels on the sheet give.
+    flags: Vec<(String, String)>,
     /// Every wire, junction and label on a net, with what its classes make of it.
     nets: HashMap<u64, Class>,
+    /// Bus entries that lead to a wire, whose colour they have then.
+    entries: HashSet<u64>,
+    /// The words of sheet pins, and of labels on a bus, that have a colour of their own.
+    words: HashMap<(u64, u64), Option<u32>>,
     /// The revision and the copy of the sheet that `nets` was read for.
     pub(super) read: Option<(u64, Option<(String, String)>)>,
     /// The drawing changed though the sheet did not.
@@ -123,7 +134,8 @@ impl Looks {
     }
     fn classes_of(&self, net: &str) -> impl Iterator<Item = &(String, Class)> {
         let by_name = self.patterns.iter().filter(|(_, p)| p.is_match(net)).map(|(class, _)| class);
-        let of: Vec<&String> = self.assigned.get(net).into_iter().flatten().chain(by_name).collect();
+        let by_label = self.flags.iter().filter(|(n, _)| n == net).map(|(_, class)| class);
+        let of: Vec<&String> = self.assigned.get(net).into_iter().flatten().chain(by_name).chain(by_label).collect();
         self.classes.iter().filter(move |(name, _)| name == "Default" || of.contains(&name))
     }
     /// What all the classes of a net together say.
@@ -149,6 +161,7 @@ impl Look {
             words: n.at(&["effects", "font"]).and_then(picked),
             width: stroke.and_then(|s| s.get("width")?.num(0)).filter(|&w| w > 0.),
             style: style.and_then(|s| ["solid", "dash", "dot", "dash_dot", "dash_dot_dot"].iter().position(|k| *k == s)).map(|k| k as u8),
+            raised: n.key() == "text",
         }
     }
 }
@@ -223,6 +236,8 @@ impl Doc {
         let tree = sexpr::parse(&String::from_utf8_lossy(&self.render()?)).map_err(|e| e.to_string())?;
         let known = |n: &&Sexpr| !matches!(n.key(), "symbol" | "lib_symbols" | "sheet_instances");
         self.looks.own = tree.items().iter().filter(known).filter_map(|n| {
+            // The outline of a rule area is a shape inside it.
+            let n = if n.key() == "rule_area" { n.get("polyline")? } else { n };
             let look = Look::read(n);
             (look != Look::default()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, look))
         }).collect();
@@ -262,19 +277,48 @@ impl Doc {
         }
         // Set first, so that a sheet whose nets cannot be read is not tried over and over.
         self.looks.read = now;
-        let mut nets = HashMap::new();
+        let (mut nets, mut entries, mut words) = (HashMap::new(), HashSet::new(), HashMap::new());
         if self.classes_show() {
-            let items = self.sheet_items()?;
-            let mut known: HashMap<&str, Class> = HashMap::new();
-            for (id, net) in &items {
-                let all = *known.entry(net).or_insert_with(|| self.looks.class_of(net));
-                nets.insert(*id, all);
+            let mut looks = std::mem::take(&mut self.looks);
+            let mut on_bus: Vec<u64> = vec![];
+            let found = self.drawn_nets().map(|(of, sheet)| {
+                looks.flags = sheet.flags.clone();
+                let mut known: HashMap<&str, Class> = HashMap::new();
+                for (id, net) in of.iter().chain(sheet.entries.iter().map(|(id, net)| (id, net))) {
+                    nets.insert(*id, *known.entry(net).or_insert_with(|| looks.class_of(net)));
+                }
+                // A bus is drawn as its nets are if they are all in the same classes.
+                let together = |inside: &[String]| {
+                    let names = |net: &String| looks.classes_of(net).map(|c| &c.0).collect::<Vec<_>>();
+                    let first = inside.first()?;
+                    inside.iter().all(|n| names(n) == names(first)).then(|| looks.class_of(first))
+                };
+                for (ids, inside) in &sheet.buses {
+                    nets.extend(together(inside).into_iter().flat_map(|class| ids.iter().map(move |&id| (id, class))));
+                    on_bus.extend(ids);
+                }
+                // No colour here stands for that of a bus.
+                words.extend(sheet.sheet_pins.iter().filter_map(|(&pin, (inside, bus))| {
+                    let color = together(inside).and_then(|c| c.color);
+                    (*bus || color.is_some()).then_some((pin, color))
+                }));
+                entries.extend(sheet.entries.iter().map(|e| e.0));
+            });
+            self.looks = looks;
+            found?;
+            for id in on_bus {
+                let (Ok(t), color) = (self.get(id), nets.get(&id).and_then(|c: &Class| c.color)) else { continue };
+                if t.kind == KB_ITEM_LABEL {
+                    words.insert((t.uuid_hi, t.uuid_lo), color);
+                }
             }
         }
-        if self.looks.nets == nets {
+        if (&self.looks.nets, &self.looks.entries, &self.looks.words) == (&nets, &entries, &words) {
             return Ok(false);
         }
         self.looks.nets = nets;
+        self.looks.entries = entries;
+        self.looks.words = words;
         self.looks.redrawn = true;
         self.refresh()?;
         Ok(true)
@@ -296,7 +340,16 @@ impl Doc {
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
         let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_default() } else { Class::default() };
         if shape.is_text() {
-            return vec![(shape, own.words.or(class.color).unwrap_or(layer))];
+            let shape = match shape {
+                Shape::Strokes(mut lines, pen, height, words) if own.raised => {
+                    lines.iter_mut().flatten().for_each(|p| p[1] -= RAISED);
+                    Shape::Strokes(lines, pen, height, words)
+                }
+                shape => shape,
+            };
+            let bus = || self.layers.iter().find(|l| l.id == KB_LAYER_BUS as i32).map_or(layer, |l| l.color);
+            let words = self.looks.words.get(&(t.uuid_hi, t.uuid_lo)).map(|c| c.unwrap_or_else(bus));
+            return vec![(shape, own.words.or(class.color).or(words).unwrap_or(layer))];
         }
         match t.kind {
             // The box around a label keeps the colour of its kind.
@@ -308,7 +361,10 @@ impl Doc {
             return vec![(shape, own.fill.unwrap_or(layer))];
         }
         let color = own.color.or(class.color).unwrap_or(layer);
-        let wide = if t.kind == KB_ITEM_BUS { class.bus } else { class.wire };
+        let entry = self.looks.entries.contains(&id);
+        let wire = || self.layers.iter().find(|l| l.id == KB_LAYER_WIRE as i32).map_or(layer, |l| l.color);
+        let color = if entry && own.color.or(class.color).is_none() { wire() } else { color };
+        let wide = if t.kind == KB_ITEM_BUS && !entry { class.bus } else { class.wire };
         let shape = match (shape, own.width.or(wide)) {
             (Shape::Line(a, b, _), Some(w)) if wired => Shape::Line(a, b, w),
             (shape, _) => shape,
