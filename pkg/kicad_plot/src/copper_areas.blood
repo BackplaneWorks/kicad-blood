@@ -1,0 +1,361 @@
+/// The copper of a board as areas: what each net has on a layer, its vias, and the layers the board is made of.
+namespace kicad_plot
+
+priv const NO_ENTRY: u64 = 18446744073709551615
+
+pub struct NetCopper { pub net: str, pub area: PolySet }
+
+pub struct ViaBarrel { pub net: str, pub at: P, pub width: i64, pub drill: i64, pub from: u64, pub to: u64, pub kind: str }
+
+/// A sheet of the board, from the front. Dielectrics have no layer but a number, and may be made of several sheets.
+pub struct Sheet {
+    pub layer: Option<u64>
+    pub number: u64 = 0
+    pub part: u64 = 0
+    pub parts: u64 = 1
+    pub kind: str
+    pub material: str
+    pub thickness: i64
+    pub epsilon: f64
+    pub loss: f64
+}
+
+/// The copper layers of the board, the back first.
+pub fn BoardPlot.copper_upward(b: BoardPlot) -> Vec<u64> {
+    let out: Vec<u64> = [B_CU]
+    for k in 0..30 { if b.copper.has(62 - 2 * k) { out.push(62 - 2 * k) } }
+    out.push(F_CU)
+    out
+}
+
+// The sheets of one line of the stackup in the file, over what KiCad starts with.
+fn BoardPlot.given_sheets(b: BoardPlot, i: u64, plain: Sheet) -> Vec<Sheet> {
+    let out: Vec<Sheet> = [plain.clone()]
+    // The defaults of a line the file has are those of its kind, not of the board.
+    if plain.kind == "dielectric" { out[0].thickness = 0 }
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list {
+            if b.d.raw(now) == "addsublayer" { out.push(Sheet { material: "", thickness: 0, epsilon: 1.0, loss: 0.0, ..plain.clone() }) }
+            continue
+        }
+        let last = out.len() - 1
+        match b.d.name(now) {
+            "thickness" => out[last].thickness = b.d.size(now, 0),
+            "material" => out[last].material = b.d.word(now, 0),
+            "epsilon_r" => out[last].epsilon = b.d.real(now, 0),
+            "loss_tangent" => out[last].loss = b.d.real(now, 0),
+            _ => {}
+        }
+    }
+    let count = out.len()
+    for k in 0..count {
+        out[k].part = k
+        out[k].parts = count
+    }
+    out
+}
+
+/// Copper, dielectrics and solder masks from the front to the back, as KiCad fits the stackup of the file to the board.
+pub fn BoardPlot.sheets(b: BoardPlot) -> Vec<Sheet> {
+    let mask = Sheet { layer: .Some(F_MASK), kind: "soldermask", material: "Not specified", thickness: 10000, epsilon: 3.3, loss: 0.0 }
+    let layers = b.copper_upward()
+    layers.reverse()
+    let n = layers.len().to_i64()
+    let thick = b.d.given(b.d.kid(0, "general"), "thickness") ?? 1600000
+    let left = thick - 35000 * n
+    if b.enabled.has(F_MASK) { left -= 10000 }
+    if b.enabled.has(B_MASK) { left -= 10000 }
+    let plain: Vec<Sheet> = []
+    if b.enabled.has(F_MASK) { plain.push(mask.clone()) }
+    for k in 0..layers.len() {
+        plain.push(Sheet { layer: .Some(layers[k]), kind: "copper", material: "", thickness: 35000, epsilon: 1.0, loss: 0.0 })
+        if k + 1 < layers.len() {
+            plain.push(Sheet { layer: .None, number: k + 1, kind: "dielectric", material: "FR4", thickness: left / high(1, n - 1), epsilon: 4.5, loss: 0.02 })
+        }
+    }
+    if b.enabled.has(B_MASK) { plain.push(Sheet { layer: .Some(B_MASK), ..mask.clone() }) }
+    let by_layer: Map<u64, u64> = Map.new()
+    let by_number: Map<u64, u64> = Map.new()
+    let stackup = b.d.kid(b.d.kid(0, "setup"), "stackup")
+    if stackup != NO_ENTRY {
+        let j = stackup + 2
+        while j < b.d.n[stackup].after {
+            let now = j
+            j = b.d.n[j].after
+            if !b.d.n[now].list || b.d.name(now) != "layer" { continue }
+            let name = b.d.word(now, 0)
+            if name.starts_with("dielectric") {
+                by_number.insert(by_number.len() + 1, now)
+                continue
+            }
+            if b.layer_of(name) is .Some(id) { if by_layer.lookup(id) is .None { by_layer.insert(id, now) } }
+        }
+    }
+    let out: Vec<Sheet> = []
+    for s in plain {
+        let own = if s.layer is .Some(id) { by_layer.lookup(id) } else { by_number.lookup(s.number) }
+        if own is .Some(i) { for x in b.given_sheets(i, s) { out.push(x.clone()) } } else { out.push(s.clone()) }
+    }
+    out
+}
+
+// Whether a via has its ring on a copper layer it goes through.
+fn BoardPlot.via_is_ringed(b: BoardPlot, i: u64, layer: u64) -> bool fails { Unsupported } {
+    if !b.may_drop(i, layer, b.via_ends(i)) { return true }
+    let forced = b.d.kid(i, "zone_layer_connections")
+    forced != NO_ENTRY && named_kids(b.d, forced, b.copper).has(layer) || b.via_is_met(i, layer)?
+}
+
+/// Every via that goes through one of the layers, in file order.
+pub fn BoardPlot.barrels(b: BoardPlot, layers: [u64]) -> Vec<ViaBarrel> {
+    let out: Vec<ViaBarrel> = []
+    for t in b.vias {
+        let here = false
+        for l in layers { if t.on.has(l) { here = true } }
+        if !here { continue }
+        let (from, to) = (NO_ENTRY, F_CU)
+        for l in b.copper_upward() {
+            if !t.on.has(l) { continue }
+            if from == NO_ENTRY { from = l }
+            to = l
+        }
+        let kind = "through"
+        for word in ["blind", "buried", "micro"] { if b.d.flag(t.node, word) { kind = word.clone() } }
+        out.push(ViaBarrel {
+            net: b.net_of(t.node), at: b.d.spot(t.node, "at"), width: b.via_width(t.node, to), drill: b.d.length(t.node, "drill"), from: to, to: from, kind
+        })
+    }
+    out
+}
+
+/// The numbers KiCad gives the nets: those of the file, or in new files their order of appearance.
+pub fn BoardPlot.net_numbers(b: BoardPlot) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let used: Set<i64> = Set.new()
+    out.insert("", 0)
+    used.insert(0)
+    let next = 0i64
+    for i in 0..b.d.n.len() {
+        if !b.d.n[i].list || b.d.name(i) != "net" { continue }
+        let first = b.d.arg(i, 0)
+        if first == NO_ENTRY { continue }
+        let numbered = b.d.arg(i, 1) != NO_ENTRY
+        // A lone number refers to a net the file has listed.
+        if !numbered && !b.d.raw(first).starts_with("\"") && (std.num.parse_i64(b.d.word(i, 0)) catch { _ => -1 }) >= 0 { continue }
+        let name = b.barred(b.d.word(i, if numbered { 1 } else { 0 }))
+        if out.lookup(name) is .Some(_) { continue }
+        let code = if numbered { std.num.parse_i64(b.d.word(i, 0)) catch { _ => -1 } } else { -1 }
+        // Numbers are given out without gaps.
+        if code != used.len().to_i64() {
+            next += 1
+            while used.contains(next) { next += 1 }
+            code = next
+        }
+        used.insert(code)
+        out.insert(name, code)
+    }
+    out
+}
+
+/// The name of a layer in files, whatever the board calls it.
+pub fn layer_code(id: u64) -> str { layer_file_name(id) }
+
+/// The box of the outline's drawings, or of the whole board when it has none.
+pub fn BoardPlot.edge_area(mut b: BoardPlot) -> Box fails { Unsupported } {
+    let all: Vec<Box> = []
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        let kind = b.d.name(t.node)
+        if t.on.has(EDGE_CUTS) && kind.starts_with("gr_") && kind != "gr_text" && !is_text_box(kind) { all.push(b.shape_box(t.node, NO_ENTRY)?) }
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].shapes.len() {
+            let t = b.parts[k].shapes[x]
+            let kind = b.d.name(t.node)
+            if t.on.has(EDGE_CUTS) && kind.starts_with("fp_") && !is_text_box(kind) { all.push(b.shape_box(t.node, k)?) }
+        }
+    }
+    if all.is_empty() { return b.area()? }
+    let r = all[0]
+    for k in 1..all.len() { r = r.join(all[k]) }
+    if r.w == 0 && r.h == 0 { b.area()? } else { r }
+}
+
+struct NetAreas { places: Map<str, u64>, all: Vec<NetCopper>, wanted: Vec<str> }
+
+// The areas of a net to add to; nothing for one that was not asked for.
+fn NetAreas.place(mut s: NetAreas, net: str) -> Option<u64> {
+    if !s.wanted.is_empty() && !s.wanted.contains(net) { return .None }
+    if s.places.lookup(net) is .Some(k) { return .Some(k) }
+    s.places.insert(net.clone(), s.all.len())
+    s.all.push(NetCopper { net: net.clone(), area: PolySet.new() })
+    .Some(s.all.len() - 1)
+}
+
+/// Opens the bridges to the holes of areas that may have holes of their own already.
+pub fn PolySet.reopened(s: PolySet) -> PolySet {
+    let out = PolySet.new()
+    for poly in s.polys {
+        let ring = straightened(poly[0])
+        let rings: Vec<Vec<P>> = without_bridges(ring) ?? []
+        if rings.is_empty() {
+            let one: Vec<Vec<P>> = [ring]
+            for k in 1..poly.len() { one.push(poly[k].clone()) }
+            out.polys.push(one)
+            continue
+        }
+        let most: u64 = 0
+        for k in 0..rings.len() { if magnitude(twice_area(rings[k])) > magnitude(twice_area(rings[most])) { most = k } }
+        let one: Vec<Vec<P>> = [rings[most].clone()]
+        for k in 0..rings.len() { if k != most { one.push(rings[k].clone()) } }
+        out.polys.push(one)
+    }
+    (move out).simplified()
+}
+
+// The holes level with an area. Those beside it stay, as where joining looks at the sides of an
+// area depends on every corner at that height.
+fn PolySet.level_with(holes: PolySet, spots: [Box], area: PolySet) -> PolySet {
+    let out = PolySet.new()
+    if area.polys.is_empty() { return out }
+    let whole = box_around(area.polys[0][0])
+    for p in area.polys { whole = whole.join(box_around(p[0])) }
+    for i in 0..spots.len() {
+        let r = spots[i]
+        if r.y > whole.y + whole.h || whole.y > r.y + r.h { continue }
+        out.polys.push(holes.polys[i].clone())
+    }
+    out
+}
+
+// A drawing or text on copper. Dimensions, tables and the fields of parts are not copper to KiCad here.
+fn BoardPlot.copper_item(mut b: BoardPlot, t: Thing, part: u64, layer: u64, fine: i64, mut s: NetAreas) fails { Unsupported } {
+    let kind = b.d.name(t.node).to_owned()
+    if kind == "dimension" || kind == "table" || kind == "target" || kind == "property" { return }
+    let words = kind == "gr_text" || kind == "fp_text"
+    if kind == "fp_text" && b.d.word(t.node, 0) != "user" { return }
+    let is_box = is_text_box(kind)
+    let net = if words || is_box || kind == "barcode" { "" } else { b.net_of(t.node) }
+    let .Some(at) = s.place(net) else { return }
+    let out = PolySet.new()
+    if words { b.text_areas(t.node, b.d.said(t.node, if kind == "fp_text" { 1 } else { 0 }), part, layer, mut out)? } else if is_box {
+        if b.has_border(t.node) {
+            let width = b.d.length(b.d.kid(t.node, "stroke"), "width")
+            let r = b.frame_of(t.node, part)?
+            for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, b.error, 0) }
+        }
+        b.text_areas(t.node, b.d.said(t.node, 0), part, layer, mut out)?
+    } else if kind == "barcode" { b.item_areas(t, part, layer, mut out)? } else {
+        let d = b.read_drawn(t.node, t.on, part, false, true)?
+        let hatch = b.hatch_kind(t.node)
+        if hatch is .Some(_) { d.solid = false }
+        out.drawn(d, 0, b.error, true)?
+        if hatch is .Some(_) {
+            let coarse = b.error
+            b.error = fine
+            out.append(b.hatch_ink(t.node, t.on, part)?)
+            b.error = coarse
+        }
+    }
+    s.all[at].area.append(out)
+}
+
+/// What each net has on a copper layer, by the order of their names: joined and drilled through,
+/// or piece by piece. Curves stay within `error` of what they are.
+pub fn BoardPlot.net_copper(mut b: BoardPlot, layer: u64, wanted: [str], joined: bool, error: i64) -> Vec<NetCopper> fails { Unsupported } {
+    // Custom pads and hatches keep to the board's own error.
+    let fine = b.error
+    b.error = error
+    let s = NetAreas { places: Map.new(), all: [], wanted: wanted.to_vec() }
+    let holes = PolySet.new()
+    let ways: Vec<Thing> = []
+    for t in b.tracks { if t.on.has(layer) { ways.push(t) } }
+    for t in b.vias { if t.on.has(layer) { ways.push(t) } }
+    ways.sort_by(|p, q| p.node.cmp(q.node))
+    for t in ways {
+        let is_via = b.d.name(t.node) == "via"
+        if is_via {
+            let drill = b.d.length(t.node, "drill")
+            let at = b.d.spot(t.node, "at")
+            if drill > 0 { holes.oval(at, at, drill, error, 0) }
+        }
+        let .Some(k) = s.place(b.net_of(t.node)) else { continue }
+        if is_via {
+            let width = if b.via_is_ringed(t.node, layer)? { b.via_width(t.node, layer) } else { b.d.length(t.node, "drill") }
+            s.all[k].area.circle(b.d.spot(t.node, "at"), width / 2, error, 0)
+            continue
+        }
+        let width = b.d.length(t.node, "width")
+        let (p, q) = (b.d.spot(t.node, "start"), b.d.spot(t.node, "end"))
+        if b.d.name(t.node) == "arc" { s.all[k].area.arc(p, b.d.spot(t.node, "mid"), q, width, error, true) } else { s.all[k].area.oval(p, q, width, error, 0) }
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            let pad = b.parts[k].pads[x]
+            let i = pad.node
+            let bare = b.d.word(i, 1) == "np_thru_hole"
+            let (hole, _) = b.hole(i)
+            if hole.x > 1 && hole.y > 1 && (bare || pad.on.has(layer)) {
+                let at = b.parts[k].world(b.d.spot(i, "at"))
+                let half = low(hole.x / 2, hole.y / 2)
+                let arm = spin_about(P { x: hole.x / 2 - half, y: hole.y / 2 - half }, P { x: 0, y: 0 }, b.d.real(b.d.kid(i, "at"), 2))
+                holes.oval(minus(at, arm), plus(at, arm), half * 2, error, 0)
+            }
+            if bare || !pad.on.has(layer) { continue }
+            let .Some(net) = s.place(b.net_of(i)) else { continue }
+            let f = b.face(i, layer)
+            if f.form != "custom" {
+                b.pad_polys(k, x, layer, 0, mut s.all[net].area)?
+                continue
+            }
+            let angle = b.d.real(b.d.kid(i, "at"), 2)
+            b.error = fine
+            let one = b.custom_polys(f, f.size, true)?
+            b.error = error
+            one.place(angle, plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle)))
+            s.all[net].area.append(one)
+        }
+        let items: Vec<Thing> = []
+        for t in b.parts[k].texts { if t.on.has(layer) { items.push(t) } }
+        for t in b.parts[k].shapes { if t.on.has(layer) { items.push(t) } }
+        items.sort_by(|p, q| p.node.cmp(q.node))
+        for t in items { b.copper_item(t, k, layer, fine, mut s)? }
+    }
+    for t in b.zones {
+        if !t.on.has(layer) || b.d.kid(t.node, "keepout") != NO_ENTRY { continue }
+        let .Some(net) = s.place(b.net_of(t.node)) else { continue }
+        let one = PolySet.new()
+        let j = t.node + 2
+        while j < b.d.n[t.node].after {
+            let now = j
+            j = b.d.n[j].after
+            if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
+            let own = b.d.string(now, "layer")
+            if own.is_empty() || layer_number(own) == layer { one.add(b.d.outline(now)) }
+        }
+        if b.old_fill(t.node) is .Some(old) { one = old }
+        if !one.polys.is_empty() { s.all[net].area.append(one.reopened()) }
+    }
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        if t.on.has(layer) { b.copper_item(t, NO_ENTRY, layer, fine, mut s)? }
+    }
+    b.error = fine
+    let out = std.mem.take(mut s.all)
+    out.sort_by(|p, q| p.net.cmp(q.net))
+    if joined {
+        let drilled = (move holes).simplified()
+        let spots: Vec<Box> = []
+        for h in drilled.polys { spots.push(box_around(h[0])) }
+        for k in 0..out.len() {
+            let one = std.mem.take(mut out[k].area.polys)
+            let area = PolySet { polys: move one }.simplified()
+            if !drilled.polys.is_empty() { area = area.with(.Subtract, drilled.level_with(spots, area)) }
+            out[k].area = area.reopened()
+        }
+    }
+    move out
+}

@@ -56,7 +56,7 @@ for kind in ("svg", "pdf", "dxf"):
         + ([{"pdf_property_popups": False}, {"pdf_hierarchical_links": False}, {"pdf_metadata": False}] if kind == "pdf" else []))
 
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.
-KNOWN = [("pcb_drc", None, "the wording and lengths of the report"), ("pcb_export_copper_json", None, "curves and materials"),
+KNOWN = [("pcb_drc", None, "the wording and lengths of the report"), 
          ("pcb_export_drill", "map_format", "the drawing of maps that are not PDF"), ("pcb_export_svg", "black_and_white", "drill marks are missing"),
          ("pcb_export_dxf", "subtract_solder_mask_from_silk", "KiCad loses the silkscreen when it draws in outlines"),
          ("pcb_export_pos", "format", "the corner a Gerber courtyard starts from")]

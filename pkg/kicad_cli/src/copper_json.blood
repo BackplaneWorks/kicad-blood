@@ -1,21 +1,452 @@
-/// Native OpenEMS merged copper-json exporter (`pcb export copper-json`, schema_version 1).
-/// Delegates directly to `pcbnew.openems.export_copper_json` for real merged copper polygons,
-/// stackup Z-heights, dielectric metadata, via cylinders, board outline, and drill subtraction.
+/// `pcb export copper-json`: the copper of each net on each layer, the vias, the stackup and the
+/// outline of a board for field solvers, written as KiCad writes them.
 namespace kicad_cli.copper_json;
 
-pub fn export_copper_json(
-    src: str,
-    _board: kicad_cli.model.BoardModel,
-    board_file: str,
-    filter_layers: [str],
-) -> str {
-    let layers: Vec<str> = []
-    for l in filter_layers { layers.push(l.clone()) }
-    let opts = pcbnew.openems.Options {
-        layers: move layers,
-        nets: [],
-        merge_polygons: true,
-        max_error_mm: 0.01,
+// JSON as KiCad lays it out: keys in order, each value on a line of its own.
+priv struct Json { out: std.bytes.Bytes, depth: u64, first: bool }
+
+priv fn Json.line(mut j: Json) {
+    j.out.push_byte(10)
+    for _ in 0..j.depth { j.out.push_str("  ") }
+}
+
+priv fn Json.item(mut j: Json) {
+    if !j.first { j.out.push_byte(44) }
+    j.first = false
+    j.line()
+}
+
+priv fn Json.open(mut j: Json, mark: str) {
+    j.out.push_str(mark)
+    j.depth += 1
+    j.first = true
+}
+
+priv fn Json.close(mut j: Json, mark: str) {
+    j.depth -= 1
+    if !j.first { j.line() }
+    j.first = false
+    j.out.push_str(mark)
+}
+
+priv fn Json.key(mut j: Json, name: str) {
+    j.item()
+    j.out.push_byte(34)
+    j.out.push_str(name)
+    j.out.push_str("\": ")
+}
+
+priv fn Json.text(mut j: Json, s: str) {
+    j.out.push_byte(34)
+    for c in std.bytes.of_str(s) {
+        match c {
+            34 => j.out.push_str("\\\""),
+            92 => j.out.push_str("\\\\"),
+            8 => j.out.push_str("\\b"),
+            9 => j.out.push_str("\\t"),
+            10 => j.out.push_str("\\n"),
+            12 => j.out.push_str("\\f"),
+            13 => j.out.push_str("\\r"),
+            _ => if c < 32 {
+                j.out.push_str("\\u00")
+                j.out.push_byte(48 + c / 16)
+                j.out.push_byte(if c % 16 < 10 { 48 + c % 16 } else { 87 + c % 16 })
+            } else { j.out.push_byte(c) }
+        }
     }
-    pcbnew.openems.export_copper_json(src, board_file, opts)
+    j.out.push_byte(34)
+}
+
+// Nanometres as millimetres.
+priv fn Json.mm(mut j: Json, nm: i64) { kicad_cli.json_number.push(mut j.out, nm.to_f64() / 1000000.0) }
+
+priv fn Json.ring(mut j: Json, ring: [kicad_plot.P]) {
+    j.open("[")
+    for p in ring {
+        j.item()
+        j.open("[")
+        j.item()
+        j.mm(p.x)
+        j.item()
+        j.mm(p.y)
+        j.close("]")
+    }
+    j.close("]")
+}
+
+priv fn Json.areas(mut j: Json, s: kicad_plot.PolySet) {
+    j.open("[")
+    for poly in s.polys {
+        if poly[0].len() < 3 { continue }
+        j.item()
+        j.open("{")
+        j.key("holes")
+        j.open("[")
+        for k in 1..poly.len() {
+            if poly[k].len() < 3 { continue }
+            j.item()
+            j.ring(poly[k])
+        }
+        j.close("]")
+        j.key("outline")
+        j.ring(poly[0])
+        j.close("}")
+    }
+    j.close("]")
+}
+
+priv struct Height { bottom: i64, top: i64, middle: i64, thick: i64 }
+
+// The middle of a sheet, rounded in millimetres as KiCad does.
+priv fn between(a: i64, b: i64) -> i64 {
+    std.f64.round(0.5 * (a.to_f64() / 1000000.0 + b.to_f64() / 1000000.0) * 1000000.0).to_i64()
+}
+
+priv fn Json.height(mut j: Json, h: Height) {
+    j.key("z_bottom_mm")
+    j.mm(h.bottom)
+    j.key("z_center_mm")
+    j.mm(h.middle)
+    j.key("z_top_mm")
+    j.mm(h.top)
+}
+
+// The outline of the board with its cutouts, y downwards.
+priv fn board_area(board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
+    let rings: Vec<Vec<kicad_plot.P>> = []
+    for loop_ in kicad_cli.ipc2581.extract_edge_loops(board) {
+        let ring: Vec<kicad_plot.P> = []
+        for p in loop_ { ring.push(kicad_plot.P { x: p.x, y: -p.y }) }
+        rings.push(move ring)
+    }
+    let around: Vec<Vec<u64>> = []
+    for i in 0..rings.len() {
+        let list: Vec<u64> = []
+        for k in 0..rings.len() { if k != i && holds(rings[k], rings[i][0]) { list.push(k) } }
+        around.push(move list)
+    }
+    let crossed: Vec<bool> = []
+    for i in 0..rings.len() {
+        let met = false
+        for k in 0..rings.len() { if k != i && !met { met = cross(rings[i], rings[k]) } }
+        crossed.push(met)
+    }
+    let out = kicad_plot.PolySet.new()
+    if crossed.contains(true) {
+        // Cutouts that run into each other become one.
+        let cuts = kicad_plot.PolySet.new()
+        let islands = kicad_plot.PolySet.new()
+        for i in 0..rings.len() {
+            let depth = around[i].len()
+            if depth == 0 || depth % 2 == 0 && !crossed[i] { out.polys.push([rings[i].clone()]) }
+            if depth == 0 { continue }
+            if depth % 2 == 1 || crossed[i] { cuts.polys.push([rings[i].clone()]) } else { islands.polys.push([rings[i].clone()]) }
+        }
+        if !cuts.polys.is_empty() { out = out.with(.Subtract, (move cuts).simplified()) }
+        if !islands.polys.is_empty() { out = out.with(.Union, (move islands).simplified()) }
+        return out.reopened()
+    }
+    for i in 0..rings.len() {
+        if around[i].len() % 2 == 1 { continue }
+        let poly: Vec<Vec<kicad_plot.P>> = [rings[i].clone()]
+        for k in 0..rings.len() { if around[k].len() == around[i].len() + 1 && around[k].contains(i) { poly.push(rings[k].clone()) } }
+        out.polys.push(move poly)
+    }
+    out.reopened()
+}
+
+// Whether two rings cross.
+priv fn cross(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[(i + 1) % a.len()])
+        for k in 0..b.len() {
+            let (r, s) = (b[k], b[(k + 1) % b.len()])
+            if std.num.max(p.x, q.x) < std.num.min(r.x, s.x) || std.num.max(r.x, s.x) < std.num.min(p.x, q.x) { continue }
+            if std.num.max(p.y, q.y) < std.num.min(r.y, s.y) || std.num.max(r.y, s.y) < std.num.min(p.y, q.y) { continue }
+            if side(p, q, r) * side(p, q, s) < 0.0 && side(r, s, p) * side(r, s, q) < 0.0 { return true }
+        }
+    }
+    false
+}
+
+priv fn side(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> f64 {
+    std.f64.signum((b.x - a.x).to_f64() * (p.y - a.y).to_f64() - (b.y - a.y).to_f64() * (p.x - a.x).to_f64())
+}
+
+priv fn holds(ring: [kicad_plot.P], p: kicad_plot.P) -> bool {
+    let inside = false
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[j])
+        if (a.y > p.y) != (b.y > p.y) && p.x.to_f64() < (b.x - a.x).to_f64() * (p.y - a.y).to_f64() / (b.y - a.y).to_f64() + a.x.to_f64() { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+pub struct Request {
+    pub input: str = ""
+    pub out: str = ""
+    pub layers: str = ""
+    pub nets: Vec<str> = []
+    pub joined: bool = true
+    pub error_mm: f64 = 0.01
+}
+
+// Nothing for an option we leave to KiCad.
+priv fn read_request(args: [str]) -> Option<Request> {
+    let r = Request {}
+    let i: u64 = 3
+    while i < args.len() {
+        let (name, value, has) = (args[i].clone(), "", false)
+        if name.starts_with("--") && name.contains("=") {
+            let at = name.find("=") catch { _ => 0 }
+            value = name[at + 1..name.len()].clone()
+            name = name[0..at].clone()
+            has = true
+        }
+        i += 1
+        if name == "--no-merge" && !has {
+            r.joined = false
+            continue
+        }
+        if !name.starts_with("-") {
+            if !r.input.is_empty() { return .None }
+            r.input = name
+            continue
+        }
+        if !has {
+            if i >= args.len() { return .None }
+            value = args[i].clone()
+            i += 1
+        }
+        match name {
+            "-o" | "--output" => r.out = value,
+            "-l" | "--layers" => r.layers = value,
+            "--nets" => for n in value.split(",") { if !n.trim().is_empty() { r.nets.push(n.trim().clone()) } },
+            "--max-error-mm" => {
+                let v = std.num.parse_f64(value) catch { _ => return .None }
+                if v <= 0.0 { return .None }
+                r.error_mm = v
+            }
+            _ => return .None
+        }
+    }
+    if r.input.is_empty() || !r.input.ends_with(".kicad_pcb") { return .None }
+    .Some(move r)
+}
+
+pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: str) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+    b.settle_nets(project)
+    let codes = b.net_numbers()
+    let board = kicad_cli.model.parse_board(src, r.input)
+    let coarse = std.num.max(r.error_mm, 0.0001)
+    let error = std.num.max(1, std.f64.round(coarse * 1000000.0).to_i64())
+    let layers = b.copper_upward()
+    if !r.layers.is_empty() {
+        let .Some(named) = b.pick(r.layers) else { fail kicad_plot.Unsupported { what: "these layers" } }
+        let kept: Vec<u64> = []
+        for l in named { if layers.contains(l) { kept.push(l) } }
+        if kept.is_empty() { fail kicad_plot.Unsupported { what: "these layers" } }
+        layers = move kept
+    }
+    let sheets = b.sheets()
+    let heights: Vec<Height> = []
+    let copper: Map<u64, Height> = Map.new()
+    let z = 0i64
+    for k in 0..sheets.len() {
+        let s = sheets[sheets.len() - 1 - k].clone()
+        let thick = std.num.max(0, s.thickness)
+        let h = Height { bottom: z, top: z + thick, middle: between(z, z + thick), thick }
+        z += thick
+        if s.kind == "copper" { if s.layer is .Some(l) { copper.insert(l, h.clone()) } }
+        heights.push(move h)
+    }
+    let total = if z > 0 { z } else { board.thickness_nm }
+    let outline = board_area(board)
+    let j = Json { out: std.bytes.Bytes.new(), depth: 0, first: true }
+    j.open("{")
+    j.key("board_bbox_mm")
+    let (x0, y0, x1, y1) = (9223372036854775807i64, 9223372036854775807i64, -9223372036854775807i64, -9223372036854775807i64)
+    for poly in outline.polys {
+        for p in poly[0] {
+            x0 = std.num.min(x0, p.x)
+            y0 = std.num.min(y0, p.y)
+            x1 = std.num.max(x1, p.x)
+            y1 = std.num.max(y1, p.y)
+        }
+    }
+    if x0 > x1 {
+        let a = b.edge_area()?
+        x0 = a.x
+        y0 = a.y
+        x1 = a.x + a.w
+        y1 = a.y + a.h
+    }
+    if x0 == x1 && y0 == y1 { j.out.push_str("null") } else {
+        j.open("{")
+        j.key("max_x")
+        j.mm(x1)
+        j.key("max_y")
+        j.mm(y1)
+        j.key("min_x")
+        j.mm(x0)
+        j.key("min_y")
+        j.mm(y0)
+        j.close("}")
+    }
+    j.key("board_file")
+    j.text(kicad_plot.base_name(r.input))
+    j.key("board_outline")
+    j.areas(outline)
+    j.key("board_thickness_mm")
+    j.mm(total)
+    j.key("coord_system")
+    j.text("kicad_pcb")
+    j.key("filters")
+    j.open("{")
+    j.key("layers")
+    j.open("[")
+    for l in layers {
+        j.item()
+        j.text(kicad_plot.layer_title(l))
+    }
+    j.close("]")
+    j.key("max_error_mm")
+    kicad_cli.json_number.push(mut j.out, coarse)
+    j.key("merged")
+    j.out.push_str("${r.joined}")
+    j.key("nets")
+    j.open("[")
+    for n in r.nets {
+        j.item()
+        j.text(n)
+    }
+    j.close("]")
+    j.close("}")
+    j.key("layers")
+    j.open("[")
+    for l in layers {
+        j.item()
+        j.open("{")
+        j.key("canonical_name")
+        j.text(kicad_plot.layer_title(l))
+        j.key("name")
+        j.text(b.title_of(l))
+        j.key("nets")
+        j.open("[")
+        for n in b.net_copper(l, r.nets, r.joined, error)? {
+            let drawn = false
+            for poly in n.area.polys { if poly[0].len() >= 3 { drawn = true } }
+            if !drawn { continue }
+            j.item()
+            j.open("{")
+            j.key("net")
+            j.text(n.net)
+            j.key("net_code")
+            j.out.push_str("${codes.lookup(n.net) ?? 0}")
+            j.key("polygons")
+            j.areas(n.area)
+            j.close("}")
+        }
+        j.close("]")
+        let h = copper.lookup(l) ?? Height { bottom: 0, top: 0, middle: 0, thick: 0 }
+        j.key("thickness_mm")
+        j.mm(h.thick)
+        j.height(h)
+        j.close("}")
+    }
+    j.close("]")
+    j.key("schema_version")
+    j.out.push_str("1")
+    j.key("stackup")
+    j.open("[")
+    for k in 0..sheets.len() {
+        let s = sheets[k].clone()
+        let h = heights[sheets.len() - 1 - k].clone()
+        j.item()
+        j.open("{")
+        if s.kind != "copper" {
+            j.key("epsilon_r")
+            kicad_cli.json_number.push(mut j.out, s.epsilon)
+        }
+        j.key("layer_id")
+        if s.layer is .Some(l) { j.text(kicad_plot.layer_code(l)) } else { j.out.push_str("null") }
+        if s.kind != "copper" {
+            j.key("loss_tangent")
+            kicad_cli.json_number.push(mut j.out, s.loss)
+        }
+        j.key("material")
+        j.text(s.material)
+        j.key("name")
+        if s.layer is .Some(l) { j.text(b.title_of(l)) } else { j.text("Dielectric ${s.number}${if s.parts > 1 { " (${s.part + 1}/${s.parts})" } else { "" }}") }
+        j.key("thickness_mm")
+        j.mm(h.thick)
+        j.key("type")
+        j.text(s.kind)
+        j.height(h)
+        j.close("}")
+    }
+    j.close("]")
+    j.key("units")
+    j.text("mm")
+    j.key("vias")
+    j.open("[")
+    for v in b.barrels(layers) {
+        if !r.nets.is_empty() && !r.nets.contains(v.net) { continue }
+        j.item()
+        j.open("{")
+        j.key("diameter_mm")
+        j.mm(v.width)
+        j.key("drill_mm")
+        j.mm(v.drill)
+        j.key("end_layer")
+        j.text(kicad_plot.layer_title(v.to))
+        j.key("net")
+        j.text(v.net)
+        j.key("net_code")
+        j.out.push_str("${codes.lookup(v.net) ?? 0}")
+        j.key("start_layer")
+        j.text(kicad_plot.layer_title(v.from))
+        j.key("via_type")
+        j.text(v.kind)
+        j.key("x_mm")
+        j.mm(v.at.x)
+        j.key("y_mm")
+        j.mm(v.at.y)
+        j.key("z_end_mm")
+        j.mm(if copper.lookup(v.to) is .Some(h) { h.bottom } else { 0 })
+        j.key("z_start_mm")
+        j.mm(if copper.lookup(v.from) is .Some(h) { h.top } else { total })
+        j.close("}")
+    }
+    j.close("]")
+    j.close("}")
+    j.out.push_byte(10)
+    move j.out
+}
+
+/// Runs the command. What we leave to KiCad comes back as the bridge's code, with the reason said.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
+    let path = kicad_cli.paths.portable(r.input)
+    let src = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.BRIDGE }
+    let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let out = std.bytes.Bytes.new()
+    try {
+        let b = kicad_cli.plot.gerber_board(path)?
+        out = write_board(r, src, mut b, project)?
+        for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
+    } catch { kicad_plot.Unsupported { what } => {
+        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
+        return kicad_cli.plot.BRIDGE
+    } }
+    let dest = kicad_cli.paths.portable(if r.out.is_empty() { "${kicad_plot.base_name(r.input[0..r.input.len() - 10])}_copper.json" } else { r.out.clone() })
+    let dir = std.path.parent(dest) catch { _ => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+    std.sys.Fs.write_atomic(dest, out) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to create file '$dest'.")
+        return 6
+    } }
+    0
 }
