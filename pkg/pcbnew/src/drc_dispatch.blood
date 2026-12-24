@@ -133,6 +133,7 @@ priv struct PreparedDrc {
     path: str
     text: str
     project: str
+    legacy: str
     rules: str
     sheet: Option<str>
     board: pcbnew.board.Board
@@ -248,6 +249,13 @@ pub fn dispatch_cached(mut cache: DrcCache, op: str, input: str) -> Option<str> 
     dispatch_live(mut cache, name, v, text)
 }
 
+// Match direct board preparation when the only project file is an
+// older INI project. An explicit project field overrides disk settings.
+priv fn legacy_source(v: std.json.Value, base: str, project: str) -> str needs { std.sys.Fs } {
+    if base.is_empty() || !project.is_empty() || v.get_view("project").is_some() { return "" }
+    (try std.sys.Fs.read_text("$base.pro")).ok() ?? ""
+}
+
 /// Run against an open document without encoding its board as JSON.
 /// The caller supplies current text on each call and retains the cache.
 pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -257,11 +265,12 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     if text.is_empty() { return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(path)}}") }
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
+    let legacy = legacy_source(v, base, project)
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
     let area = drc_scope(v)
     if !cache.entries.is_empty() {
         let prior = cache.entries[0]
-        if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules &&
+        if prior.path == path && prior.text == text && prior.project == project && prior.legacy == legacy && prior.rules == rules &&
             prior.sheet == drawing_sheet_source(prior.board, path) {
             return reuse_scope(mut cache, name, v, area)
         }
@@ -274,7 +283,7 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
         pcbnew.board.read_project(mut b, project) catch {
             std.json.Bad { .. } => return .Some("{\"ok\":false,\"error\":\"malformed project\",\"file\":${std.json.encode("$base.kicad_pro")}}")
         }
-    }
+    } else if !legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, legacy) }
     let sheet = load_drawing_sheet(mut b, text, path)
     let s = if !cache.entries.is_empty() && cache.entries[0].path == path {
         prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
@@ -282,7 +291,7 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let report = scoped_check(s, b, area)
     let core = rows(b, s, report)
     cache.entries.clear()
-    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, rules: move rules,
+    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, legacy: move legacy, rules: move rules,
         sheet: move sheet, board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
     cache.preparations += 1
     reply(name, v, mut cache.entries[0], 0)
@@ -300,7 +309,7 @@ pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.V
     if prior.path != path { return .None }
     let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
-    if prior.project != project { return .None }
+    if prior.project != project || prior.legacy != legacy_source(v, base, project) { return .None }
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
     if prior.rules != rules || prior.sheet != drawing_sheet_source(prior.board, path) { return .None }
     reuse_scope(mut cache, name, v, drc_scope(v))
