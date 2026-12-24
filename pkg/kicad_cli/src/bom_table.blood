@@ -38,6 +38,7 @@ pub struct Style {
     pub mark: bool = false
 }
 
+const VARIANT: str = r"${VARIANT}"
 const QUANTITY: str = r"${QUANTITY}"
 const ITEM_NUMBER: str = r"${ITEM_NUMBER}"
 const MANDATORY: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
@@ -55,6 +56,10 @@ struct Item {
     /// With the unit letter.
     full: str
     attributes: [bool; 5]
+    /// What the column for parts left off the board says. In a variant it may differ from the flag.
+    off_board: bool
+    /// Fields that the chosen variant gives another text.
+    varied: Vec<(str, str)> = []
 }
 
 pub struct Table {
@@ -69,6 +74,9 @@ pub struct Table {
     templates: Vec<str> = []
     /// Whether rows of the table last written had nothing to tell them apart by. They come as the parts are drawn.
     tied: bool = false
+    /// The variant's name and description, both empty for none or an unknown one.
+    variant: str = ""
+    variant_about: str = ""
 }
 
 struct Row { items: Vec<u64>, number: u64 = 0 }
@@ -138,6 +146,12 @@ fn Table.item_cmp(t: Table, a: u64, b: u64) -> Ordering {
 
 fn Item.package(i: Item) -> str { "${i.prefix}\u{1}${i.number}\u{1}${i.suffix}" }
 
+/// A field's text in the variant.
+fn Item.text_of(i: Item, f: eeschema.erc.Field) -> str {
+    if f.name != "Reference" { for v in i.varied { if v.0 == f.name { return v.1.clone() } } }
+    f.text.clone()
+}
+
 fn Item.unnumbered(i: Item) -> bool { i.number == "?" }
 
 /// Reads a schematic with all its sheets.
@@ -168,7 +182,7 @@ pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschem
         if number == "?" { suffix = "" }
         items.push(Item {
             symbol: k, prefix, number, full: "${y.with_unit}$suffix", suffix,
-            attributes: [y.dnp, !y.in_bom, !y.on_board, y.no_sim, unplaced.contains(y.id)],
+            attributes: [y.dnp, !y.in_bom, !y.on_board, y.no_sim, unplaced.contains(y.id)], off_board: !y.on_board,
         })
     }
     let t = Table { model: move model, settings: move settings, project: base, root, items: move items, secret }
@@ -272,6 +286,16 @@ fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) 
 
 fn flag_of(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
 
+/// Gives every part the flags and fields it has in a variant.
+fn Table.show_variant(mut t: Table, mut all: kicad_cli.netlist.Variants, name: str) needs { std.sys.Fs } fails { Unsupported } {
+    for k in 0..t.items.len() {
+        let .Some(v) = all.symbol(t.model, t.items[k].symbol, name) else { fail Unsupported { what: "a variant that takes back what a rule area may set" } }
+        t.items[k].attributes = v.flags
+        t.items[k].off_board = v.off_board
+        t.items[k].varied = v.fields.clone()
+    }
+}
+
 // Values.
 
 fn Table.sheet_field(t: Table, sheet: u64, token: str) -> Option<str> {
@@ -299,7 +323,7 @@ fn Table.variable(t: Table, i: Item, token: str, depth: u64) -> Option<str> fail
         if f.text.replace(" ", "").upper() == "$${${f.name.upper()}}" { return .Some(token.clone()) }
         if f.name.upper() == token.upper() {
             if f.name == "Reference" { return .Some(i.full.clone()) }
-            return .Some(t.expand(i, eeschema.erc.unescape(f.text), depth + 1)?)
+            return .Some(t.expand(i, eeschema.erc.unescape(i.text_of(f)), depth + 1)?)
         }
     }
     if ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME", "SYMBOL_IS_POWER", "SYMBOL_IS_LOCAL_POWER"].to_vec().contains(token) { return .Some("") }
@@ -347,7 +371,8 @@ fn Table.variable(t: Table, i: Item, token: str, depth: u64) -> Option<str> fail
         "SHEETNAME" => return .Some(t.root.clone()),
         "PROJECTNAME" => return .Some(t.project.clone()),
         "FILENAME" => return .Some(if (try file.rfind("/")).ok() is .Some(k) { file[k + 1..file.len()].clone() } else { file }),
-        "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" => return .Some(""),
+        "VARIANT" | "VARIANTNAME" => return .Some(t.variant.clone()),
+        "VARIANT_DESC" => return .Some(t.variant_about.clone()),
         "FILEPATH" => fail Unsupported { what: "the variable $token" },
         _ => {}
     }
@@ -386,14 +411,14 @@ fn Table.raw(t: Table, i: Item, name: str) -> Option<str> {
     for f in y.fields {
         if f.name != name { continue }
         if t.secret.contains("${y.id}/$name") { return .None }
-        return .Some(f.text.clone())
+        return .Some(i.text_of(f))
     }
     .None
 }
 
 /// What a part shows in a column.
 fn Table.shown(t: Table, i: Item, name: str) -> str fails { Unsupported } {
-    if attribute(name) is .Some(k) { return if i.attributes[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
+    if attribute(name) is .Some(k) { return if (if k == 2 { i.off_board } else { i.attributes[k] }) { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
     let text = t.raw(i, name) ?? ""
     if generated(name) { text = name.clone() }
     t.expand(i, text, 0)?
@@ -915,6 +940,7 @@ struct Request {
     table: Preset = Preset {}
     text: Style = Style {}
     defined: Vec<(str, str)> = []
+    variants: Vec<str> = []
 }
 
 // Nothing for an option we leave to KiCad.
@@ -956,6 +982,7 @@ fn read_request(args: [str]) -> Option<Request> needs { std.sys.Stdio } {
                 let at = value.find("=") catch { _ => return .None }
                 r.defined.push((value[0..at].clone(), value[at + 1..value.len()].clone()))
             }
+            "--variant" => r.variants.push(value),
             "--preset" => r.preset = value,
             "--format-preset" => r.style = value,
             "--fields" => { r.fields = words(value); r.own_fields = true }
@@ -977,20 +1004,29 @@ fn read_request(args: [str]) -> Option<Request> needs { std.sys.Stdio } {
             _ => return .None
         }
     }
-    if r.input.is_empty() || !r.input.ends_with(".kicad_sch") || r.out.contains(r"${") { return .None }
+    if r.input.is_empty() || !r.input.ends_with(".kicad_sch") || r.out.replace(VARIANT, "").contains(r"${") { return .None }
     .Some(move r)
 }
 
 /// Runs the command. What we leave to KiCad comes back as the bridge's code, with the reason said.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
+    let each = r.out.contains(VARIANT)
+    if r.variants.len() > 1 && !r.out.is_empty() && !each {
+        std.sys.Stdio.eprintln(r"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant.")
+        return 1
+    }
+    // Without a place for the name in the path only the first one is written.
+    let names: Vec<str> = r.variants.clone()
+    if names.is_empty() { names.push("") }
+    if !each { names.truncate(1) }
     let path = kicad_cli.paths.portable(r.input)
     if (try std.sys.Fs.stat(path)).ok().is_none() {
         std.sys.Stdio.eprintln("Input file does not exist or is not accessible")
         return 3
     }
     let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
-    let text = ""
+    let texts: Vec<str> = []
     try {
         let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()))?
         for w in t.warnings() { std.sys.Stdio.eprintln(w) }
@@ -1016,34 +1052,47 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, 
             }
             s = found
         }
-        let columns = t.columns.clone()
-        text = t.write(p, s)?
-        if t.tied {
-            // The order they are drawn in takes a while to work out, and few tables need it.
-            let how = kicad_plot.SchematicOptions { places: .Some(kicad_cli.plot.places_here()) }
-            if (try kicad_plot.symbol_order(path, how)).ok() is .Some(drawn) {
-                t.follow(drawn)
-                t.columns = move columns
-                text = t.write(p, s)?
+        let all = if r.variants.is_empty() { kicad_cli.netlist.no_variants() } else { kicad_cli.netlist.variants_of(t.model, project, path, .Some(kicad_cli.erc.packaged_home())) }
+        let drawn: Option<Map<str, Vec<str>>> = .None
+        for name in names {
+            if !r.variants.is_empty() {
+                // Texts of sheets name the first variant in every file.
+                if all.about(names[0]) is .Some(d) { t.variant = names[0].clone(); t.variant_about = d }
+                t.show_variant(mut all, name)?
             }
+            let columns = t.columns.clone()
+            let text = t.write(p, s)?
+            if t.tied && drawn.is_none() {
+                // The order they are drawn in takes a while to work out, and few tables need it.
+                let how = kicad_plot.SchematicOptions { places: .Some(kicad_cli.plot.places_here()) }
+                drawn = (try kicad_plot.symbol_order(path, how)).ok()
+                if drawn is .Some(d) {
+                    t.follow(d)
+                    t.columns = move columns
+                    text = t.write(p, s)?
+                }
+            }
+            texts.push(text)
         }
     } catch { Unsupported { what } => {
         if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
     let name = "${kicad_plot.base_name(path[0..path.len() - 10])}.csv"
-    let dest = kicad_cli.paths.portable(if r.out.is_empty() { name.clone() } else { r.out.clone() })
-    if dest.ends_with("/") { dest = "$dest$name" }
-    else if (try std.sys.Fs.stat(dest)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir { dest = "$dest/$name" }
-    let dir = std.path.parent(dest) catch { _ => "" }
-    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {
-        std.sys.Stdio.eprintln("Failed to create output directory")
-        return 4
-    } } }
-    if !kicad_cli.paths.publish(dest, text) {
-        std.sys.Stdio.eprintln("Unable to open destination '$dest'")
-        return 3
+    for k in 0..names.len() {
+        let dest = kicad_cli.paths.portable(if r.out.is_empty() { name.clone() } else { r.out.replace(VARIANT, names[k]) })
+        if dest.ends_with("/") { dest = "$dest$name" }
+        else if (try std.sys.Fs.stat(dest)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir { dest = "$dest/$name" }
+        let dir = std.path.parent(dest) catch { _ => "" }
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {
+            std.sys.Stdio.eprintln("Failed to create output directory")
+            return 4
+        } } }
+        if !kicad_cli.paths.publish(dest, texts[k]) {
+            std.sys.Stdio.eprintln("Unable to open destination '$dest'")
+            return 3
+        }
+        let _ = try std.sys.Stdio.write_out("Wrote bill of materials to '$dest'.\n")
     }
-    let _ = try std.sys.Stdio.write_out("Wrote bill of materials to '$dest'.\n")
     0
 }
