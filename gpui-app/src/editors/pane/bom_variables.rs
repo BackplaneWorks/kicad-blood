@@ -199,7 +199,7 @@ impl Table {
 
     pub(super) fn resolved(&self, p: usize, c: usize) -> Cow<'_, str> {
         let raw = self.of_part(p, c);
-        if !raw.contains("${") {
+        if !raw.contains("${") && !raw.contains("@{") {
             return Cow::Borrowed(raw);
         }
         // Keep a self-referential project variable from multiplying output
@@ -222,7 +222,8 @@ impl Table {
         if overflow.get() {
             Cow::Borrowed(raw)
         } else {
-            Cow::Owned(value)
+            let file = self.parts[p].symbols.first().map_or(&self.root, |&i| &self.symbols[i].file);
+            Cow::Owned(crate::engine::evaluate_text(value, file))
         }
     }
 
@@ -243,6 +244,24 @@ mod tests {
     use super::super::{collect_project, sexpr};
     use super::{PathBuf, Table, Variables};
     use serde_json::json;
+
+    #[test]
+    #[ignore = "Blood EvaluateText dispatch"]
+    fn export_evaluates_formulas_without_replacing_field_sources() {
+        let file = PathBuf::from("root.kicad_sch");
+        let sheet = sexpr::parse(
+            r#"(kicad_sch (symbol (uuid "x") (property "Reference" "R1")
+                (property "Value" "@{3*4}k")))"#,
+        ).unwrap();
+        let sheets = vec![(file.clone(), sheet)];
+        let (symbols, parts) = collect_project(&sheets, |_| vec!["/root".into()], "root", &json!({}));
+        let mut table = Table::new(file, symbols, parts,
+            &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"}]}));
+        table.arrange();
+        assert_eq!(table.resolved(0, 1), "12k");
+        assert!(table.csv().contains("12k"));
+        assert_eq!(table.of_part(0, 1), "@{3*4}k");
+    }
 
     #[test]
     fn export_uses_selected_variant_even_while_drafting_another() {
