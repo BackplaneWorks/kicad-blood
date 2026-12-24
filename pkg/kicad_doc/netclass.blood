@@ -1,0 +1,426 @@
+/// Which net classes a net belongs to, from the `net_settings` of a project file. Follows KiCad's NET_SETTINGS.
+namespace kicad_doc.netclass
+
+/// The settings a net needs; whatever its classes leave open comes from Default.
+pub const KEYS: [str; 10] = [
+    "clearance", "track_width", "via_diameter", "via_drill", "microvia_diameter", "microvia_drill", "diff_pair_width", "diff_pair_gap"
+    "wire_width", "bus_width"
+]
+/// KiCad's own Default, in the units of the project file (mm; mils for wires and buses).
+priv const GIVEN: [f64; 10] = [0.2, 0.2, 0.6, 0.3, 0.3, 0.1, 0.2, 0.25, 6.0, 12.0]
+
+/// Signs that KiCad's matchers read as more than themselves.
+priv const SPECIAL: str = r".*+?^${}()|[]/\"
+const HIGHEST: i64 = 2147483647
+
+pub struct Class {
+    pub name: str
+    pub priority: i64 = -1
+    pub profile: str = ""
+    /// One for each of `KEYS`.
+    pub values: Vec<Option<f64>>
+}
+
+struct Pattern {
+    text: str
+    class: str
+    /// Without any sign that the matchers give a meaning to.
+    plain: bool
+    shape: Option<kicad_doc.regex.Regex>
+}
+
+pub struct Settings {
+    pub classes: Vec<Class>
+    /// Index of the Default class.
+    pub base: u64 = 0
+    patterns: Vec<Pattern>
+    labels: Map<str, Vec<str>>
+    /// Patterns that use an expression this does not follow. They match as wildcards only.
+    pub strange: Vec<str>
+}
+
+priv fn text_of(v: view std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn bare(name: str) -> Class {
+    let values: Vec<Option<f64>> = []
+    for _ in KEYS { values.push(.None) }
+    Class { name: name.clone(), values }
+}
+
+/// `root` is the whole project file.
+pub fn read(root: std.json.Value) -> Settings {
+    let s = Settings { classes: [], patterns: [], labels: Map.new(), strange: [] }
+    let base = bare("Default")
+    base.priority = HIGHEST
+    for k in 0..KEYS.len() { base.values[k] = .Some(GIVEN[k]) }
+    s.classes.push(move base)
+    let .Some(ns) = root.get_view("net_settings") else { return s }
+    // Without a version KiCad takes the file as it is.
+    let version: i64 = 5
+    if ns.get_view("meta") is .Some(m) { if m.get_view("version") is .Some(v) { version = v.as_i64() ?? 5 } }
+    if version < 0 { version = 5 }
+    let listed: Vec<(str, str)> = []
+    if ns.get_view("classes") is .Some(cs) {
+        for i in 0..cs.len() {
+            let .Some(c) = cs.at_view(i) else { continue }
+            let x = bare(text_of(c, "name"))
+            if x.name == "Default" { for k in 0..KEYS.len() { x.values[k] = .Some(GIVEN[k]) } }
+            if version < 4 { x.priority = if x.name == "Default" { HIGHEST } else { s.classes.len().to_i64() } } else if c.get_view("priority") is .Some(p) { x.priority = p.as_i64() ?? -1 }
+            if version >= 5 { x.profile = text_of(c, "tuning_profile") }
+            for k in 0..KEYS.len() { if c.get_view(KEYS[k]) is .Some(v) { if v.as_f64() is .Some(f) { x.values[k] = .Some(f) } } }
+            if version < 3 {
+                if c.get_view("nets") is .Some(ns_) {
+                    for j in 0..ns_.len() {
+                        if ns_.at_view(j) is .Some(e) {
+                            let net = e.as_str() ?? ""
+                            listed.push((if version < 1 { overbars(net) } else { net }, x.name.clone()))
+                        }
+                    }
+                }
+            }
+            if x.name == "Default" { s.classes[0] = move x } else {
+                // The last of several classes with one name counts.
+                let at = s.classes.find_index { y => y.name == x.name } ?? s.classes.len()
+                if at < s.classes.len() { s.classes[at] = move x } else { s.classes.push(move x) }
+            }
+        }
+    }
+    if version >= 3 {
+        if ns.get_view("netclass_patterns") is .Some(ps) {
+            for i in 0..ps.len() { if ps.at_view(i) is .Some(p) { listed.push((text_of(p, "pattern"), text_of(p, "netclass"))) } }
+        }
+    }
+    for q in listed { for m in members(q.0) { s.add(m, q.1) } }
+    if ns.get_view("netclass_assignments") is .Some(q) {
+        if q is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let names: Vec<str> = []
+                if values[i].is_array() {
+                    for k in 0..values[i].len() { if values[i].at_view(k) is .Some(e) { names.push(e.as_str() ?? "") } }
+                } else if (values[i].as_str() ?? "") != "" { names.push(values[i].as_str() ?? "") }
+                s.labels.insert(keys[i].clone(), move names)
+            }
+        }
+    }
+    s
+}
+
+/// A class as boards before KiCad 6 hold it, complete with KiCad's own values, and the nets it lists.
+pub fn Settings.define(mut s: Settings, name: str, clearance: Option<f64>, track: Option<f64>, nets: Vec<str>) {
+    let c = bare(name)
+    for k in 0..KEYS.len() { c.values[k] = .Some(GIVEN[k]) }
+    if clearance.is_some() { c.values[0] = clearance }
+    if track.is_some() { c.values[1] = track }
+    if name == "Default" {
+        c.priority = HIGHEST
+        s.classes[s.base] = move c
+        return
+    }
+    s.classes.push(move c)
+    for n in nets { for m in members(n) { s.add(m, name) } }
+}
+
+priv fn Settings.add(mut s: Settings, pattern: str, class: str) {
+    for p in s.patterns { if p.text == pattern && p.class == class { return } }
+    let plain = !pattern.is_empty()
+    for i in 0..pattern.len() { for k in 0..SPECIAL.len() { if pattern.byte(i) == SPECIAL.byte(k) { plain = false } } }
+    let shape: Option<kicad_doc.regex.Regex> = .None
+    if !plain {
+        let open = if pattern.starts_with("^") { "" } else { "^" }
+        let close = if pattern.ends_with("$") { "" } else { "$" }
+        shape = kicad_doc.regex.compile("$open$pattern$close")
+        if shape is .Some(r) && r.strange && !s.strange.contains(pattern) { s.strange.push(pattern.clone()) }
+    }
+    s.patterns.push(Pattern { text: pattern.clone(), class: class.clone(), plain, shape })
+}
+
+/// `*` stands for any text, `?` for one letter.
+pub fn wild(p: str, t: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = p.len() + 1
+    let mark: u64 = 0
+    while j < t.len() {
+        if i < p.len() && p.byte(i) != '*' && (p.byte(i) == '?' || p.byte(i) == t.byte(j)) {
+            j += 1
+            // A letter beyond ASCII takes several bytes.
+            if p.byte(i) == '?' { while j < t.len() && (t.byte(j) & 192) == 128 { j += 1 } }
+            i += 1
+        } else if i < p.len() && p.byte(i) == '*' {
+            star = i
+            mark = j
+            i += 1
+        } else if star <= p.len() {
+            i = star + 1
+            mark += 1
+            j = mark
+        } else { return false }
+    }
+    while i < p.len() && p.byte(i) == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Names of the classes given to `net`, in no particular order, without looking at its bus members.
+priv fn Settings.given(s: Settings, net: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if s.labels.get_view(net) is .Some(all) { for k in 0..all.len() { if !names.contains(all[k]) { names.push(all[k].clone()) } } }
+    let spelled: Vec<u32> = kicad_doc.regex.letters(net)
+    for p in s.patterns {
+        if names.contains(p.class) { continue }
+        let hit = if p.plain { p.text == net } else { wild(p.text, net) }
+        if !hit { if p.shape is .Some(r) { hit = r.begins(spelled) } }
+        if hit { names.push(p.class.clone()) }
+    }
+    names
+}
+
+/// The classes of a net, the strongest first, as indices into `classes`. `extra` names classes that come from elsewhere,
+/// such as labels on a sheet or a net chain. Default is among them when it has to fill something in.
+pub fn Settings.of(mut s: Settings, net: str, extra: Vec<str>) -> Vec<u64> {
+    if net.is_empty() { return [s.base] }
+    let names = s.given(net)
+    for x in extra { if !x.is_empty() && !names.contains(x) { names.push(x.clone()) } }
+    if names.is_empty() {
+        // The members of a bus lend it their class if they all share one.
+        let parts = members(net)
+        if parts.len() == 1 && parts[0] == net { return [s.base] }
+        let first: Vec<u64> = []
+        for k in 0..parts.len() {
+            let own = s.of(parts[k], [])
+            if k == 0 { first = move own } else if own != first { return [s.base] }
+        }
+        return if first.is_empty() { [s.base] } else { first }
+    }
+    let out: Vec<u64> = []
+    for n in names {
+        let at = s.classes.find_index { c => c.name == n } ?? s.classes.len()
+        if at == s.classes.len() {
+            // A class that nobody has set up counts by its name alone.
+            let c = bare(n)
+            c.priority = HIGHEST - 1
+            s.classes.push(move c)
+        }
+        out.push(at)
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && s.before(out[j], out[j - 1]) {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    let full = s.classes[s.base].profile.is_empty()
+    for i in out { if !s.classes[i].profile.is_empty() { full = true } }
+    for k in 0..KEYS.len() {
+        let has = false
+        for i in out { if s.classes[i].values[k].is_some() { has = true } }
+        if !has { full = false }
+    }
+    if !full { out.push(s.base) }
+    out
+}
+
+priv fn Settings.before(s: Settings, a: u64, b: u64) -> bool {
+    let x = s.classes[a]
+    let y = s.classes[b]
+    if x.priority != y.priority { return x.priority < y.priority }
+    x.name < y.name
+}
+
+/// The name of a net's class: those of all its classes, joined by commas.
+pub fn Settings.title(s: Settings, of: Vec<u64>) -> str {
+    let out = ""
+    for k in 0..of.len() { out = if k == 0 { s.classes[of[k]].name.clone() } else { "$out,${s.classes[of[k]].name}" } }
+    out
+}
+
+/// The first of the classes that sets `KEYS[k]` decides.
+pub fn Settings.value(s: Settings, of: Vec<u64>, k: u64) -> Option<f64> {
+    for i in of { if s.classes[i].values[k].is_some() { return s.classes[i].values[k] } }
+    .None
+}
+
+/// `~RESET~` of files before KiCad 6 as `~{RESET}`.
+pub fn overbars(old: str) -> str {
+    if old == "~" { return old.clone() }
+    let out = std.bytes.Bytes.new()
+    let on = false
+    let i: u64 = 0
+    while i < old.len() {
+        let c = old.byte(i)
+        if c == '~' {
+            if i + 1 < old.len() && old.byte(i + 1) == '~' {
+                if i + 2 < old.len() && old.byte(i + 2) == '{' { out.push_str("~~{}") } else {
+                    out.push_str("~")
+                    i += 1
+                }
+                i += 1
+                continue
+            }
+            if i + 1 < old.len() && old.byte(i + 1) == '{' { return old.clone() }
+            out.push_str(if on { "}" } else { "~{" })
+            on = !on
+            i += 1
+            continue
+        }
+        if on && (c == ' ' || c == '}' || c == ')') {
+            out.push_str("}")
+            on = false
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if on { out.push_str("}") }
+    out.into_str_lossy()
+}
+
+// ---- buses ----
+
+/// The nets of `D[0..7]` or `USB{DP DM}`; any other name stands for itself.
+pub fn members(name: str) -> Vec<str> {
+    if vector(name) is .Some(all) { return all }
+    if group(name) is .Some(all) {
+        let out: Vec<str> = []
+        for m in all { for x in members(m) { out.push(x.clone()) } }
+        return out
+    }
+    [name.clone()]
+}
+
+priv fn mark(c: u8) -> bool { c == '_' || c == '^' || c == '~' }
+
+priv fn escaped(s: str, at: u64) -> bool {
+    let n: u64 = 0
+    while at > n && s.byte(at - 1 - n) == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+/// One letter of a bus name: quotes and escaped blanks are taken care of. True when it was used up.
+priv fn quoted(s: str, mut i: u64, mut open: bool, mut out: std.bytes.Bytes) -> bool {
+    let c = s.byte(i)
+    if c == '"' && !escaped(s, i) {
+        open = !open
+        i += 1
+        return true
+    }
+    if open || (c == '\\' && i + 1 < s.len() && s.byte(i + 1) == ' ') {
+        if c == '\\' && i + 1 < s.len() { i += 1 }
+        out.push_byte(s.byte(i))
+        i += 1
+        return true
+    }
+    false
+}
+
+priv fn digits(s: str, mut i: u64) -> (u64, u64, bool) {
+    let from = i
+    let v: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && i - from < 18 {
+        v = v * 10 + (s.byte(i) - '0').to_u64()
+        i += 1
+    }
+    (v, i - from, i - from > 1 && s.byte(from) == '0')
+}
+
+priv fn vector(s: str) -> Option<Vec<str>> {
+    let front = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let open = false
+    let wraps = false
+    let i: u64 = 0
+    while i < s.len() {
+        if quoted(s, mut i, mut open, mut front) { continue }
+        let c = s.byte(i)
+        if c == '{' {
+            if i == 0 || !mark(s.byte(i - 1)) { return .None }
+            depth += 1
+        } else if c == '}' { depth -= 1 } else if c == ' ' || c == ']' { return .None } else if c == '[' { break }
+        front.push_byte(c)
+        i += 1
+    }
+    let head = front.into_str_lossy()
+    if depth > 0 {
+        let at = head.len()
+        while at > 0 && head.byte(at - 1) != '{' { at -= 1 }
+        // `D_{[1..2]}` marks the numbers only, `~{BE[0..3]}` the whole name.
+        if at > 1 && mark(head.byte(at - 2)) { if at == head.len() { head = head[0..at - 2].clone() } else { wraps = true } }
+    }
+    i += 1
+    if i >= s.len() { return .None }
+    let (a, m, p) = digits(s, mut i)
+    if m == 0 || i + 2 > s.len() || s.byte(i) != '.' || s.byte(i + 1) != '.' { return .None }
+    i += 2
+    let (z, n, q) = digits(s, mut i)
+    if n == 0 || i >= s.len() || s.byte(i) != ']' { return .None }
+    i += 1
+    let tail = std.bytes.Bytes.new()
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '}' {
+            depth -= 1
+            if wraps { tail.push_byte(c) }
+        } else if c == '+' || c == '-' || c == 'P' || c == 'N' { tail.push_byte(c) } else { return .None }
+        i += 1
+    }
+    if depth != 0 || a == z { return .None }
+    let end = tail.into_str_lossy()
+    let wide = if p || q { std.num.max(m, n) } else { 0 }
+    let out: Vec<str> = []
+    for k in std.num.min(a, z)..(std.num.max(a, z) + 1) {
+        let number = "$k"
+        while number.len() < wide { number = "0$number" }
+        out.push("$head$number$end")
+    }
+    .Some(out)
+}
+
+priv fn group(s: str) -> Option<Vec<str>> {
+    let front = std.bytes.Bytes.new()
+    let depth: i64 = 0
+    let open = false
+    let i: u64 = 0
+    while i < s.len() {
+        if quoted(s, mut i, mut open, mut front) { continue }
+        let c = s.byte(i)
+        if c == '{' {
+            if i == 0 || !mark(s.byte(i - 1)) { break }
+            depth += 1
+        } else if c == '}' { depth -= 1 } else if c == ' ' || c == '[' || c == ']' { return .None }
+        i += 1
+    }
+    if depth != 0 { return .None }
+    i += 1
+    if i >= s.len() { return .None }
+    open = false
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    while i < s.len() {
+        if quoted(s, mut i, mut open, mut now) { continue }
+        let c = s.byte(i)
+        i += 1
+        if c == '{' {
+            if i < 2 || !mark(s.byte(i - 2)) { return .None }
+            depth += 1
+        } else if c == '}' {
+            if depth == 0 {
+                keep(mut out, mut now)
+                return .Some(out)
+            }
+            depth -= 1
+        } else if c == ' ' || c == ',' {
+            keep(mut out, mut now)
+            continue
+        }
+        now.push_byte(c)
+    }
+    .None
+}
+
+/// Members read again as names need their blanks escaped, and nets spell a slash out.
+priv fn keep(mut out: Vec<str>, mut now: std.bytes.Bytes) {
+    let t = now.into_str_lossy()
+    now = std.bytes.Bytes.new()
+    if !t.is_empty() { out.push(t.replace(" ", "\\ ").replace("/", "{slash}")) }
+}
