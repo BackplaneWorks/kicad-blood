@@ -109,7 +109,7 @@ impl Viewport {
         self.stats.get()
     }
 
-    pub(super) fn measure(&self, frame: Rect) {
+    pub(crate) fn measure(&self, frame: Rect) {
         self.frame.set(frame);
     }
     /// Apply an absolute remote camera atomically. Invalid inputs leave

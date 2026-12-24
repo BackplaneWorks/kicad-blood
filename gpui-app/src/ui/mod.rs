@@ -188,7 +188,9 @@ pub struct UiState {
     pub selection_filter: SelectionFilterState,
     pub command_palette: CommandPaletteState,
     pub export_dialog: ExportDialogState,
+    /// The check of the page on screen, and the other page's.
     pub erc_drc: ErcDrcPanelState,
+    other_check: ErcDrcPanelState,
     pub status_bar: StatusBarState,
     pub show_layers: bool,
     pub show_properties: bool,
@@ -206,6 +208,7 @@ impl Default for UiState {
             command_palette: CommandPaletteState::default(),
             export_dialog: ExportDialogState::default(),
             erc_drc: ErcDrcPanelState::default(),
+            other_check: ErcDrcPanelState { kind: ViolationKind::Erc, ..Default::default() },
             status_bar: StatusBarState::default(),
             show_layers: true,
             show_properties: true,
@@ -216,6 +219,16 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn show_check(&mut self, kind: ViolationKind) {
+        if self.erc_drc.kind != kind {
+            std::mem::swap(&mut self.erc_drc, &mut self.other_check);
+        }
+    }
+    /// Drops the results of a document that is no longer open.
+    pub fn forget_check(&mut self, kind: ViolationKind) {
+        let check = if self.erc_drc.kind == kind { &mut self.erc_drc } else { &mut self.other_check };
+        *check = ErcDrcPanelState { kind, filter: check.filter, ..Default::default() };
+    }
     /// Apply pure UI-local state transitions for a `UiAction`.
     /// Returns `true` if the action mutated UI state (callers also forward engine mutations to Blood).
     pub fn apply_local(&mut self, action: &UiAction) -> bool {

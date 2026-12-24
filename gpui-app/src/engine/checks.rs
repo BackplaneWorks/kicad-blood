@@ -117,7 +117,7 @@ pub struct Report {
     /// Whether that text was the root sheet, or a board.
     root: bool,
     schematic: bool,
-    revision: u64,
+    pub revision: u64,
 }
 
 impl Document {
@@ -130,7 +130,10 @@ impl Document {
     }
     /// Whether the document has changed since the check began.
     pub fn outdates(&self, report: &Report) -> bool {
-        report.revision != self.engine.revision()
+        self.changed_since(report.revision)
+    }
+    pub fn changed_since(&self, revision: u64) -> bool {
+        revision != self.engine.revision()
     }
     pub fn markers(&mut self, report: &Report) -> Result<Vec<Marker>, String> {
         markers(self, report)

@@ -568,6 +568,19 @@ fn op_name(edit: &Edit) -> &'static str {
     }
 }
 
+/// The project file beside `path`, unless the folder has several.
+fn only_project(path: &Path) -> Option<PathBuf> {
+    let files = path.parent()?.read_dir().ok()?.flatten().map(|f| f.path());
+    let mut projects = files.filter(|p| p.extension().is_some_and(|e| e == "kicad_pro"));
+    projects.next().filter(|_| projects.next().is_none())
+}
+fn check_kind(mode: EditorMode) -> Option<ui::ViolationKind> {
+    match mode {
+        EditorMode::Schematic => Some(ui::ViolationKind::Erc),
+        EditorMode::Pcb => Some(ui::ViolationKind::Drc),
+        _ => None,
+    }
+}
 fn editor_for(path: &Path) -> Result<EditorMode, String> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("kicad_pcb") => Ok(EditorMode::Pcb),
@@ -795,8 +808,8 @@ impl KicadBloodPane {
                                 }
                             }
                             // Findings about the document this one replaced.
-                            if (mode == EditorMode::Schematic) == (this.ui.erc_drc.kind == ui::ViolationKind::Erc) {
-                                this.ui.erc_drc.violations.clear();
+                            if let Some(kind) = check_kind(mode) {
+                                this.ui.forget_check(kind);
                             }
                             last = Some(mode);
                         }
@@ -849,6 +862,10 @@ impl KicadBloodPane {
             }
         }
         self.ui.apply_local(&UiAction::SwitchMode(mode));
+        if let Some(kind) = check_kind(mode) {
+            self.ui.show_check(kind);
+        }
+        self.open_partner(mode, cx);
         self.title(cx);
         if let Some(sheet) = self.sheets.get_mut(&mode) {
             self.ui.layers.layers = sheet
@@ -870,6 +887,25 @@ impl KicadBloodPane {
             self.open_3d(cx);
         }
         self.sync();
+    }
+
+    /// Opens the project's schematic or board when its page is shown and nothing is open there.
+    fn open_partner(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+        let (other, extension) = match mode {
+            EditorMode::Schematic => (EditorMode::Pcb, "kicad_sch"),
+            EditorMode::Pcb => (EditorMode::Schematic, "kicad_pcb"),
+            _ => return,
+        };
+        if self.sheets.contains_key(&mode) || self.loading.is_some() {
+            return;
+        }
+        let Some(open) = self.sheets.get(&other).map(|s| s.doc.path().to_owned()) else { return };
+        // A sub-sheet has no board of its own name. Its project does.
+        let project = only_project(&open);
+        let found = [Some(open), project].into_iter().flatten().map(|p| p.with_extension(extension)).find(|p| p.is_file());
+        if let Some(path) = found {
+            self.open(path, None, cx);
+        }
     }
 
     /// Counting nets walks the whole board, so it waits until the Nets tab is on screen.
@@ -1128,6 +1164,10 @@ impl KicadBloodPane {
             self.ui.toolbar.dirty = sheet.doc.dirty();
         }
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet.doc.steps();
+        let check = &mut self.ui.erc_drc;
+        if check_kind(mode) == Some(check.kind) {
+            check.outdated = check.checked.is_some_and(|r| sheet.doc.changed_since(r));
+        }
         if let Err(e) = caught {
             self.message = Some(e);
         }
@@ -1339,7 +1379,7 @@ impl KicadBloodPane {
         .detach();
     }
     fn show_report(&mut self, mode: EditorMode, report: &Report) -> Result<usize, String> {
-        let kind = if mode == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
+        let kind = check_kind(mode).ok_or("Only schematics and boards are checked")?;
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.markers(report)?;
         sheet.scene.markers = found
@@ -1348,7 +1388,10 @@ impl KicadBloodPane {
             .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
             .collect();
         let count = found.len();
-        self.ui.erc_drc.kind = kind;
+        let outdated = sheet.doc.outdates(report);
+        self.ui.show_check(kind);
+        self.ui.erc_drc.checked = Some(report.revision);
+        self.ui.erc_drc.outdated = outdated;
         self.ui.erc_drc.selected_id = None;
         self.ui.erc_drc.violations = found
             .into_iter()
@@ -2653,6 +2696,13 @@ impl Render for KicadBloodPane {
         }
         self.time_document(window, cx);
         self.follow_later(cx);
+        if let Some(sheet) = self.sheets.get(&self.mode()) {
+            // A document just opened has not been on the canvas, so it does not know the size yet.
+            if let Some(frame) = self.canvas_frame.get() {
+                sheet.view.measure(frame);
+            }
+            self.ui.status_bar.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
+        }
         let overlay = self.prompt.is_some()
             || self.ui.command_palette.is_open
             || self.ui.export_dialog.is_open
@@ -2688,9 +2738,12 @@ impl Render for KicadBloodPane {
         let mut middle = div().relative().flex_1().h_full().overflow_hidden().bg(theme.canvas_bg());
         if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             let frame = self.canvas_frame.clone();
-            let measure = move |b: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+            let measure = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
                 let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|p| f32::from(p) as f64);
-                frame.set(Some([x, y, w, h]));
+                // The zoom readout follows a fitted view, whose scale is known once this has a size.
+                if frame.replace(Some([x, y, w, h])) != Some([x, y, w, h]) {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
             };
             middle = middle.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().size_full());
         }
