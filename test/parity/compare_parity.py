@@ -5,6 +5,7 @@ import csv
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -104,16 +105,33 @@ def main():
 
     failures = []
 
-    # 1. Cold launch latency benchmark
-    blood_times = [run_timed([blood_cli, "--version"])[0] for _ in range(5)]
-    oracle_times = [run_timed([ORACLE_CLI, "--version"])[0] for _ in range(5)]
-    b_med = sorted(blood_times)[2]
-    o_med = sorted(oracle_times)[2]
-    print(f"=== Startup Latency (5 runs median) ===")
-    print(f"  blood-kicad-cli --version : {b_med:6.2f} ms (budget < 50.00 ms)")
-    print(f"  kicad-cli --version       : {o_med:6.2f} ms ({o_med / max(b_med, 0.01):.1f}x slower)")
-    if b_med >= 50.0:
-        failures.append(f"startup latency {b_med:.2f}ms >= 50ms budget")
+    # New process on each invocation. Keep the first run and every outlier.
+    # Spread samples across the oracle launches to expose scheduling jitter.
+    blood_times, oracle_times = [], []
+    control_times = []
+    for _ in range(5):
+        elapsed, version, _ = run_timed([ORACLE_CLI, "--version"])
+        oracle_times.append(elapsed)
+        for _ in range(21):
+            elapsed, actual, _ = run_timed([blood_cli, "--version"])
+            blood_times.append(elapsed)
+            if actual != version:
+                raise RuntimeError(f"--version returned {actual!r}, expected {version!r}")
+            if os.path.isfile("/usr/bin/true"):
+                control_times.append(run_timed(["/usr/bin/true"])[0])
+
+    b_med = statistics.median(blood_times)
+    o_med = statistics.median(oracle_times)
+    p95 = sorted(blood_times)[len(blood_times) * 95 // 100]
+    print("=== Startup Latency (wall time, new processes) ===")
+    print(f"  blood-kicad-cli --version : {b_med:.3f} ms median of {len(blood_times)} "
+          f"(budget < 1 ms), p95 {p95:.3f} ms, max {max(blood_times):.3f} ms")
+    print(f"  kicad-cli --version       : {o_med:.3f} ms median of {len(oracle_times)}")
+    if control_times:
+        print(f"  /usr/bin/true control     : {statistics.median(control_times):.3f} ms median "
+              "(diagnostic only, no subtraction)")
+    if b_med >= 1.0:
+        failures.append(f"startup latency median {b_med:.3f} ms >= 1 ms budget")
 
     with tempfile.TemporaryDirectory(prefix="parity-", dir=bp_tmp) as tmp:
         root = Path(tmp)
