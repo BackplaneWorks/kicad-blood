@@ -760,6 +760,9 @@ impl Doc {
                 self.known_layer(layer)?;
                 batch.put.push(plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?);
             }
+            Edit::Plate { what, ends, text, height, width, cells, .. } if self.kind == KB_DOC_SCHEMATIC => {
+                batch.put.push(plates::sheet_plate(*what, *ends, text, *height, *width, *cells)?);
+            }
             Edit::Text { at, text: words, .. } => batch.put.push(list(
                 "text",
                 [

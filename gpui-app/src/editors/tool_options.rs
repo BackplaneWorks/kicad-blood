@@ -398,8 +398,8 @@ pub fn render(
         Mode::Plate(p, _) => Some(Some(*p)),
         _ => None,
     };
-    if let Some(now) = written.filter(|_| board) {
-        let kinds = WRITTEN.iter().map(|&(k, image, tip)| {
+    if let Some(now) = written {
+        let kinds = WRITTEN.iter().filter(|(kind, _, _)| board || *kind != Some(Plate::Barcode)).map(|&(k, image, tip)| {
             icon_button(id(&Written(k)), image, tip, "", k == now, theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Written(k)))

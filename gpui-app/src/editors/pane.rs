@@ -1898,6 +1898,8 @@ impl KicadBloodPane {
                         ui::format_coord(p - n, status.use_mils)
                     ),
                     None => match sheet.tools.mode() {
+                        Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
+                        Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
                         _ => self.ui.toolbar.active_tool.status_hint().to_string(),
@@ -2704,10 +2706,11 @@ impl KicadBloodPane {
                 self.ask(Ask::Text, "");
             }
             TextBox | Table | Barcode => {
-                if self.mode() != EditorMode::Pcb {
-                    return Err("Open a board first".into());
+                match self.mode() {
+                    EditorMode::Pcb => self.board_sizes()?,
+                    EditorMode::Schematic if !matches!(command, Barcode) => { self.sheet()?; }
+                    _ => return Err("Open a board first".into()),
                 }
-                self.board_sizes()?;
                 match command {
                     Table => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Table, String::new())),
                     TextBox => self.ask(Ask::Option(Opt::Written(Some(Plate::TextBox))), ""),

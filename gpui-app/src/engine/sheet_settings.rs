@@ -317,6 +317,9 @@ impl Doc {
     }
     pub(super) fn sheet_settings(&self, n: &Sexpr) -> Vec<(String, String, bool)> {
         let (units, styles) = self.ways(n);
+        if n.key() == "table" {
+            return plates::properties(n).into_iter().map(|(k, v)| (k, v, true)).collect();
+        }
         let mut all = settings(n, units, styles);
         let (project, here) = self.copy();
         if let Some(unit) = instances::reference_unit(n, project, here).and_then(|r| r.1)
@@ -357,6 +360,9 @@ impl Doc {
     }
     fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         let (project, here) = self.copy();
+        if n.key() == "table" && plates::set(n, key, value)? {
+            return Ok(());
+        }
         if n.key() == "symbol" && key == "Reference" {
             return instances::rename(n, project, here, value);
         }
