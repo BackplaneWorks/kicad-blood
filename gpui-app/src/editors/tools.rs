@@ -169,6 +169,8 @@ pub enum Edit {
     SetProperty { id: u64, key: String, value: String },
     /// Several at once, in one step of the history: item, setting, value. Boards only.
     SetProperties { changes: Vec<(u64, String, String)> },
+    /// What is on a layer goes to another, by name. Boards only; footprints stay.
+    SwapLayers { to: std::collections::BTreeMap<String, String> },
     Annotate,
     FillZones,
     UpdateFromSchematic { path: std::path::PathBuf },

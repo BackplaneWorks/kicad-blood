@@ -791,7 +791,7 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
             if !(it.kind is .Track | .Arc | .Via | .Pad) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
             let f = pcbnew.rules.find(s.rules, b, kind, i, NONE, pcbnew.drc.low(it.layers))
             let rule = f.rule
-            if rule == NONE || f.severity == .Ignore || f.flags & 2 != 0 { continue }
+            if rule == NONE || f.severity == .Ignore { continue }
             let k = by_rule[rule].len()
             if index[rule].get_view(it.net) is .Some(id) {
                 k = id.to_owned()
@@ -800,9 +800,16 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
                 index[rule].insert(it.net, k)
             }
             by_rule[rule][k].members.push(i)
+            if f.flags & 2 != 0 {
+                let id = s.rules.nets[it.net].timing
+                if id != NONE {
+                    by_rule[rule][k].route += delay(s, b, i, id).to_f64()
+                }
+                continue
+            }
             if it.kind == .Via {
                 by_rule[rule][k].vias += 1
-                by_rule[rule][k].route += via_height(s, b, i).to_f64()
+                by_rule[rule][k].route += via_run(s, b, i, NONE).to_f64()
             }
             if it.kind == .Pad { by_rule[rule][k].route += b.pads[it.sub].die_length.to_f64() }
             if it.kind is .Track | .Arc { by_rule[rule][k].route += clipped_length(s, b, i) }
@@ -846,9 +853,21 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
     }
 }
 
+priv fn delay(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, id: u64) -> i64 {
+    let it = b.items[i]
+    if it.kind == .Pad { return b.pads[it.sub].die_delay }
+    if it.kind == .Via { return via_run(s, b, i, id) }
+    for rate in s.rules.timings[id].rates {
+        if rate.0 == pcbnew.drc.low(it.layers) {
+            return (rate.1.to_f64() * (clipped_length(s, b, i) / 1000000.0)).to_i64()
+        }
+    }
+    0
+}
+
 /// Count only the traversed barrel. A same-side stub has no vertical run.
-priv fn via_height(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> i64 {
-    if !b.use_height || b.copper < 2 { return 0 }
+priv fn via_run(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, timing: u64) -> i64 {
+    if (!b.use_height && timing == NONE) || b.copper < 2 { return 0 }
     let layers: u64 = 0
     let pad = NONE
     for j in s.links.near[i] {
@@ -874,8 +893,27 @@ priv fn via_height(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> i64 {
         }
     }
     if first == NONE || first == last { return 0 }
-    if b.copper_z.len() == b.copper { return b.copper_z[last] - b.copper_z[first] }
-    pcbnew.geom.round(b.thickness.to_f64() * (last - first).to_f64() / (b.copper - 1).to_f64())
+    let height = if b.copper_z.len() == b.copper { b.copper_z[last] - b.copper_z[first] } else {
+        pcbnew.geom.round(b.thickness.to_f64() * (last - first).to_f64() / (b.copper - 1).to_f64())
+    }
+    if timing == NONE { return height }
+    let t = s.rules.timings[timing]
+    if !t.overrides.is_empty() {
+        let top = NONE
+        let bottom = NONE
+        for k in 0..b.copper {
+            let layer = pcbnew.board.stack_layer(b, k)
+            if pcbnew.board.has(b.items[i].layers, layer) {
+                if top == NONE { top = layer }
+                bottom = layer
+            }
+        }
+        for o in t.overrides {
+            if o.0 == pcbnew.board.stack_layer(b, first) && o.1 == pcbnew.board.stack_layer(b, last)
+                && o.2 == top && o.3 == bottom { return o.4 }
+        }
+    }
+    (t.via.to_f64() * (height.to_f64() / 1000000.0)).to_i64()
 }
 
 /// Replace a straight run inside terminal copper with the direct path
@@ -888,6 +926,20 @@ priv fn clipped_length(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> f6
         if j >= b.items.len() { continue }
         let other = b.items[j]
         if !(other.kind is .Pad | .Via) { continue }
+        // KiCad optimises a merged trace only when it ends at the pad
+        // centre. An off-centre endpoint alone must keep its drawn length.
+        if other.kind == .Pad && it.at != other.at && it.end != other.at {
+            let centred = false
+            for k in s.links.near[j] {
+                if k >= b.items.len() { continue }
+                let line = b.items[k]
+                if line.kind is .Track | .Arc && line.layers == it.layers && (line.at == other.at || line.end == other.at) {
+                    centred = true
+                    break
+                }
+            }
+            if !centred { continue }
+        }
         let span = pcbnew.drc.on_layer(b, j, layer)
         let start = pcbnew.drc.near_point(b, span, it.at, 0)
         let end = pcbnew.drc.near_point(b, span, it.end, 0)

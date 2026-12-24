@@ -73,18 +73,57 @@ previews alone do not verify the complete board or commit changes.
 ## Verification
 
 From the workspace root, run `blood test pkg/pcbnew/src/router*tests.blood`
-and `blood check pkg/pcbnew/src/router*.blood pkg/router_probe/src/*.blood`. With blood on PATH and KICAD_CLI set to the fork,
-run python3 router_oracle.py BOARD.kicad_pcb ... from pkg/pcbnew. The
-driver reads tab-indented boards with UUIDs, matching projects and uniform
-clearance. It compares straight track UUID pairs against clearance and
-shorting_items reports, applying 500 nm DRC epsilon and explicit P/N and
-+/- narrow pair gaps. Custom clearance rules and exclusions are unsupported.
+and `blood check pkg/pcbnew pkg/router_probe`. With Blood on PATH and
+`KICAD_CLI` set to the fork, run
+`python3 pkg/pcbnew/router_oracle.py BOARD.kicad_pcb ...`. The driver
+requires tab-indented straight tracks with UUIDs and uniform clearance.
+Standalone boards without a project use KiCad's default 0.2 mm clearance.
+The comparison uses `--all-track-errors` to include multiple violations
+on one track. It compares unordered UUID pairs for clearance and shorts,
+applying the default 500 nm DRC epsilon and explicit P/N and +/- narrow
+pair gaps. Custom clearance rules and exclusions are unsupported. A board
+with no eligible pairs fails the check. A report at the CLI limit emits
+a warning and still requires exact equality to pass.
 
-At `d5bad8c`, all 78 router tests passed on the VM and native backend
-(five cached native results). Against
-CLI 10.99.0-bp.17.4 candidate counts were 4,902 QPP, 835 usb-test-board,
-3,118 FM1 and 38 issue23868. Both sides reported zero violations for these
-pairs. Positive cases are unit tests only. Router parity remains unverified.
+At `d5bad8c`, all 78 router tests passed on VM and native (five native
+results cached). With the updated driver, KiCad 10.99.0-bp.17.4 and Blood
+agreed on 218 violating pairs across 11,510 candidates on 15 uncapped
+boards. The set included FCC, FM1, QPP, issue23868, issue8909, issue24835,
+issue24951, stacked_pad_clearance/bb-ch340t, teardrop_qfn_thermal_pad_zone
+and six odbpp fixtures (layer_name_collisions, net_name_collision,
+pad_backdrill, pad_roles, reverse_backdrill and slot_machining).
+
+Four further boards reached the board-wide clearance limit of 499.
+Issue22475 and issue22826 matched the emitted track pairs. Blood found
+all 52 reported pairs on stickhub-extra-via and all 324 on issue832, plus
+105 and 606 additional pairs respectively. These two comparisons fail.
+The capped reports cannot establish the status of the additional pairs.
+These checks cover straight-track collisions only.
+
+### Independent geometry check
+
+For a second comparison on Linux, compile the test helper against the
+fork's KiMath sources. From the workspace root with wxWidgets installed,
+set `KICAD_CLI` as above and pass one or more board paths as arguments.
+
+```sh
+ref=.ref/Backplane_KiCad
+out=$(mktemp -d)
+touch "$out/config.h"
+g++ -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    $(wx-config --cxxflags) -I"$out" -I"$ref/libs/kimath/include" -I"$ref/include" \
+    pkg/router_probe/segment_oracle.cpp "$ref/libs/kimath/src/geometry/seg.cpp" \
+    "$ref/libs/kimath/src/math/util.cpp" $(wx-config --libs base) -o "$out/seg-oracle"
+KIMATH_ORACLE="$out/seg-oracle" python3 pkg/pcbnew/router_oracle.py "$@"
+```
+
+The `libs/kimath` Git tree at reference commit `b4f63751` matches the
+17.4 runtime's recorded source commit `aa7c2c72` (tree `d23c2190`).
+Using the same clearance inputs, KiMath and Blood agreed on all 17,193
+candidates across the 19 boards above, including all 1,320 hits. This
+confirms the geometry of the 711 additional hits independently of report
+limits. The helper does not evaluate design rules. The two strict CLI
+comparisons still return failure even when every geometry check agrees.
 
 ## Atomic IPC previews
 
