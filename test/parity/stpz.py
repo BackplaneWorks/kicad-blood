@@ -1,4 +1,5 @@
 """Check STEPZ framing, lossless native payload and KiCad substrate geometry."""
+from datetime import datetime
 import gzip
 import os
 from pathlib import Path
@@ -18,14 +19,22 @@ def check(cli, board, tmp):
                                 env=env, cwd=tmp, capture_output=True)
         assert result.returncode == 2, result
     for flags in (["--board-only"], ["--board-only", "--drill-origin"]):
+        payloads = []
         for exe, name, fmt in [(cli, "plain", "step"), (cli, "mine", "stpz"),
                                (ORACLE_CLI, "oracle", "stpz")]:
             output = tmp / f"{name}.{fmt}"
+            start = datetime.now().replace(microsecond=0)
             subprocess.run([exe, "pcb", "export", fmt, *flags, "--force", "-o", output, board],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             if fmt == "stpz":
                 output.with_suffix(".step").write_bytes(gzip.decompress(output.read_bytes()))
-        assert (tmp / "plain.step").read_bytes() == (tmp / "mine.step").read_bytes()
+            data = output.with_suffix(".step").read_bytes()
+            prefix = b"FILE_NAME('" + output.name.encode() + b"','"
+            pos = data.index(prefix) + len(prefix)
+            stamp = datetime.fromisoformat(data[pos:pos + 19].decode())
+            assert start <= stamp <= datetime.now(), stamp
+            payloads.append(data[:pos - len(prefix)] + data[pos + 19:])
+        assert payloads[0] == payloads[1]
         report = subprocess.check_output([tmp / "verify", tmp / "mine.step", tmp / "oracle.step"],
                                          text=True)
         volume = float(re.search(r"oracle.step volume_mm3=(\S+)", report)[1])
