@@ -1946,6 +1946,10 @@ impl Session for Doc {
                 return Err(e);
             }
         }
+        if let Err(e) = self.stage_drops(tx) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         status("commit", unsafe {
             a.kb_tx_commit(self.h, tx, &mut self.rev)
         })?;
