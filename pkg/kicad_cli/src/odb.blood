@@ -234,6 +234,14 @@ priv fn push_orient(mut out: std.bytes.Bytes, angle_mdeg: i64) {
     kicad_cli.model.push_nm_mm(mut out, m * 1000, 3)
 }
 
+// Unplated mounting holes can have a copper land larger than the drill.
+// Keep the copper feature and the net's FID indices in lockstep.
+priv fn bare_npth(pad: kicad_cli.model.Pad) -> bool {
+    if pad.kind != "np_thru_hole" || pad.offset_x != 0 || pad.offset_y != 0 { return false }
+    let dy = if pad.drill_y_nm > 0 { pad.drill_y_nm } else { pad.drill_nm }
+    (pad.shape == "circle" || pad.shape == "oval") && pad.sx <= pad.drill_nm && pad.sy <= dy
+}
+
 priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
     for l in pad.layers {
         let cl = canon_layer(l)
@@ -854,7 +862,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     }
     for fp in board.footprints {
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" || !pad_on_layer(pad, lay_name) { continue }
+            if bare_npth(pad) || !pad_on_layer(pad, lay_name) { continue }
             if pad.shape == "custom" || pad.shape == "trapezoid" {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
@@ -1142,34 +1150,80 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
     (finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body), open_chain)
 }
 
-priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill_r: i64) -> bool {
+// Compute custom copper once per drill span. A custom pad's anchor alone
+// misses vias that land on a protruding polygon.
+priv struct ViaLand {
+    center: kicad_cli.model.Pt
+    angle_mdeg: i64
+    sx: i64
+    sy: i64
+    shape: str
+    rratio_ppb: i64
+    paths: Vec<Vec<pcbnew.polygon.Point>>
+}
+
+priv fn via_lands(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> Vec<ViaLand> {
+    let out: Vec<ViaLand> = []
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" { continue }
-            if !pad_on_layer(pad, "F.Cu") && !pad_on_layer(pad, "B.Cu") { continue }
-            let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.x, vy - pad.y)
-            let hw = pad.sx / 2
-            let hh = pad.sy / 2
-            let dx = abs_i64(lp.x).to_f64()
-            let dy = abs_i64(lp.y).to_f64()
-            let r = drill_r.to_f64()
-            if pad.shape == "circle" {
-                let lim = hw.to_f64() + r
-                if dx * dx + dy * dy <= lim * lim { return true }
-            } else if pad.shape == "roundrect" || pad.shape == "oval" {
-                // An oval is a capsule with semicircular ends. A hole can
-                // intersect its bounding box while missing both end caps.
-                let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
-                    else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
-                let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
-                let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
-                let lim = cr + r
-                if ix * ix + iy * iy <= lim * lim { return true }
-            } else {
-                let ix = std.f64.max(dx - hw.to_f64(), 0.0)
-                let iy = std.f64.max(dy - hh.to_f64(), 0.0)
-                if ix * ix + iy * iy <= r * r { return true }
-            }
+            if !(layer.first == 1 && pad_on_layer(pad, "F.Cu")) &&
+               !(layer.last == board.copper_layers && pad_on_layer(pad, "B.Cu")) { continue }
+            let paths = if pad.shape == "custom" { kicad_cli.ipc2581.custom_pad_paths(pad, 0) } else { [] }
+            out.push(ViaLand { center:kicad_cli.model.land_center(pad), angle_mdeg:pad.angle_mdeg,
+                sx:pad.sx, sy:pad.sy, shape:pad.shape.clone(), rratio_ppb:pad.rratio_ppb, paths:move paths })
+        }
+    }
+    move out
+}
+
+priv fn touches_land(paths: Vec<Vec<pcbnew.polygon.Point>>, x: i64, y: i64, r: f64) -> bool {
+    if pcbnew.polygon.contains(paths, pcbnew.polygon.point(x,y)) { return true }
+    for ring in paths {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i+1)%ring.len()]
+            let dx = (b.x-a.x).to_f64()
+            let dy = (b.y-a.y).to_f64()
+            let px = (x-a.x).to_f64()
+            let py = (y-a.y).to_f64()
+            let t = std.f64.min(1.0, std.f64.max(0.0, (px*dx+py*dy)/std.f64.max(1.0,dx*dx+dy*dy)))
+            let ex = px-t*dx
+            let ey = py-t*dy
+            if ex*ex+ey*ey <= r*r { return true }
+        }
+    }
+    false
+}
+
+priv fn is_via_in_pad(lands: [ViaLand], vx: i64, vy: i64, drill_r: i64) -> bool {
+    for pad in lands {
+        let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.center.x, vy - pad.center.y)
+        if pad.shape == "custom" {
+            if touches_land(pad.paths, lp.x, lp.y, drill_r.to_f64()) { return true }
+            continue
+        }
+        let hw = pad.sx / 2
+        let hh = pad.sy / 2
+        let dx = abs_i64(lp.x).to_f64()
+        let dy = abs_i64(lp.y).to_f64()
+        let r = drill_r.to_f64()
+        if pad.shape == "circle" {
+            let lim = hw.to_f64() + r
+            if dx * dx + dy * dy <= lim * lim { return true }
+        } else if pad.shape == "roundrect" || pad.shape == "oval" {
+            // An oval is a capsule with semicircular ends. A hole can
+            // intersect its bounding box while missing both end caps.
+            let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
+                else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
+            let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
+            let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
+            let lim = cr + r
+            if ix * ix + iy * iy <= lim * lim { return true }
+        } else {
+            let ix = std.f64.max(dx - hw.to_f64(), 0.0)
+            let iy = std.f64.max(dy - hh.to_f64(), 0.0)
+            if ix * ix + iy * iy <= r * r { return true }
         }
     }
     false
@@ -1239,6 +1293,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
             }
         }
     }
+    let lands = via_lands(board, layer)
     for via in board.vias {
         let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
         if lo != layer.first || hi != layer.last { continue }
@@ -1248,7 +1303,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser)) }
         let top_type = via_protection(via, lo == 1 && via.tent_front)
         let bottom_type = via_protection(via, hi == board.copper_layers && via.tent_back)
-        let vip = is_via_in_pad(board, via.x, via.y, via.drill_nm / 2)
+        let vip = is_via_in_pad(lands, via.x, via.y, via.drill_nm / 2)
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
         if !top_type.is_empty() { body.push_str(",1="); body.push_u64(sym_intern(mut via_geoms, top_type)) }
@@ -2150,15 +2205,11 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         let side_ch = if is_bot { "B" } else { "T" }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" {
-                net_lines[0].push("SNT TOP $side_ch $cmp_i $pin_i\n")
-                pin_i += 1
-                continue
-            }
-            let nid = net_id.lookup(pad.net) ?? 0
+            let npth = pad.kind == "np_thru_hole"
+            let nid = if npth { 0 } else { net_id.lookup(pad.net) ?? 0 }
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
-                if pad_on_layer(pad, c) {
+                if !bare_npth(pad) && pad_on_layer(pad, c) {
                     let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
                     let n_feats: u64 = if pad.shape == "custom" {
                         let cnt: u64 = 0
@@ -2173,7 +2224,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
                     }
                 }
             }
-            if pad.drill_nm > 0 {
+            if !npth && pad.drill_nm > 0 {
                 let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[0].name)
                 net_lines[nid].push("FID H $li $hole\n")
                 hole += 1
