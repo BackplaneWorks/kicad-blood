@@ -29,7 +29,8 @@ def check(cli, board, legacy=False):
             assert want["f.fab: line"]
             if board.stem == "StickHub":
                 keys.extend(sorted(k for k in want.keys() | got.keys() if k.startswith(("f.mask: ", "b.mask: "))))
-                keys.append("matrix")
+                keys.extend(["matrix", "eda packages"])
+                assert want["eda packages"]
                 assert want["f.mask: surface"] and want["f.mask: line"]
             if board.stem == "constraints":
                 keys.append("misc/metadata.xml")
