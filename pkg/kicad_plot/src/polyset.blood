@@ -205,8 +205,38 @@ fn comes_before(a: P, b: P, by_x: bool) -> bool {
     if by_x { a.x < b.x || a.x == b.x && a.y < b.y } else { a.y < b.y || a.y == b.y && a.x < b.x }
 }
 
+// Whether a point lies inside any outline. `boxes` are what `boxes_of` gives; the outline `first` is tried before others.
+fn PolySet.covers(s: PolySet, boxes: [Bounds], first: u64, p: P) -> bool {
+    if in_ring(s.polys[first][0], boxes[first], p) { return true }
+    for i in 0..boxes.len() { if i != first && in_ring(s.polys[i][0], boxes[i], p) { return true } }
+    false
+}
+
+// As `inside` has it for one outline. A ray from beside its box meets no side, or as many one way as the other.
+fn in_ring(ring: [P], box: Bounds, p: P) -> bool {
+    if p.y > box.bottom || p.y <= box.top || p.x >= box.right || p.x < box.left || ring.len() < 3 { return false }
+    let into = false
+    let a = ring[ring.len() - 1]
+    for b in ring {
+        if (a.y >= p.y) != (b.y >= p.y) {
+            // Sides wholly to one side of it need no sum.
+            if p.x < a.x && p.x < b.x { into = !into } else if p.x < a.x || p.x < b.x {
+                if p.x - a.x < rescale(b.x - a.x, p.y - a.y, b.y - a.y) { into = !into }
+            }
+        }
+        a = b
+    }
+    into
+}
+
+fn PolySet.boxes_of(s: PolySet) -> Vec<Bounds> {
+    let out: Vec<Bounds> = Vec.with_capacity(s.polys.len())
+    for poly in s.polys { out.push(bounds_of(poly[0])) }
+    out
+}
+
 // Whether two sides along one line, taken together, have nothing on either side: a waist of no width.
-fn PolySet.is_waist(s: PolySet, a: P, b: P, c: P, d: P) -> bool {
+fn PolySet.is_waist(s: PolySet, boxes: [Bounds], which: u64, a: P, b: P, c: P, d: P) -> bool {
     let by_x = size_of(b.x - a.x) >= size_of(b.y - a.y)
     let four: [P; 4] = [a, b, c, d]
     for i in 1..4 {
@@ -223,7 +253,7 @@ fn PolySet.is_waist(s: PolySet, a: P, b: P, c: P, d: P) -> bool {
     if long <= 25 { return false }
     let mid = P { x: half_of(four[1].x + four[2].x), y: half_of(four[1].y + four[2].y) }
     let side = stretched(P { x: -way.y, y: way.x }, 10)
-    !s.inside(plus(mid, side)) && !s.inside(minus(mid, side))
+    !s.covers(boxes, which, plus(mid, side)) && !s.covers(boxes, which, minus(mid, side))
 }
 
 fn spread_bits(v: u64) -> u64 {
@@ -290,29 +320,53 @@ fn tree_order(ring: [P]) -> Vec<u64> {
     place
 }
 
+// Squares laid over an outline.
+@derive(Copy)
+priv struct Net { left: i64, top: i64, wide: i64, tall: i64, columns: i64 }
+
+fn Net.column(n: Net, x: i64) -> i64 { (x - n.left) / n.wide }
+fn Net.row(n: Net, y: i64) -> i64 { (y - n.top) / n.tall }
+
+// The columns and rows the box around a side touches.
+fn Net.squares(n: Net, a: P, b: P) -> Bounds {
+    Bounds { left: n.column(low(a.x, b.x)), right: n.column(high(a.x, b.x)), top: n.row(low(a.y, b.y)), bottom: n.row(high(a.y, b.y)) }
+}
+
 // The first two sides of an outline that pinch it, if any.
-fn PolySet.pinch(s: PolySet, which: u64) -> Option<(u64, u64)> {
+fn PolySet.pinch(s: PolySet, boxes: [Bounds], which: u64) -> Option<(u64, u64)> {
     let ring = s.polys[which][0]
     let n = ring.len()
     if n < 4 { return .None }
-    // Sides are looked up by the level strips they pass through.
-    let area = bounds_of(ring)
-    let strips = high(1, std.f64.sqrt(n.to_f64()).to_i64())
-    let pitch = (area.bottom - area.top) / strips + 1
-    // Those of strip `k` are in `held` from `first[k]` up to `first[k + 1]`.
-    let first: Vec<u64> = []
-    for _ in 0..(strips + 2) { first.push(0) }
+    // Sides are looked up by the squares their boxes touch, of a net with about as many as there are sides.
+    let area = boxes[which]
+    let rows = high(1, std.f64.sqrt(n.to_f64()).to_i64())
+    let net = Net { left: area.left, top: area.top, wide: (area.right - area.left) / rows + 1, tall: (area.bottom - area.top) / rows + 1, columns: rows }
+    let sum: u64 = 0
     for i in 0..n {
-        let (p, q) = (ring[i].y, ring[if i + 1 == n { 0 } else { i + 1 }].y)
-        for k in ((low(p, q) - area.top) / pitch)..=((high(p, q) - area.top) / pitch) { first[k.to_u64() + 2] += 1 }
+        let k = net.squares(ring[i], ring[if i + 1 == n { 0 } else { i + 1 }])
+        sum += ((k.right - k.left + 1) * (k.bottom - k.top + 1)).to_u64()
+    }
+    // Long slanted sides touch too many: strips do for those.
+    if sum > 6 * n + 64 {
+        net.wide = area.right - area.left + 1
+        net.columns = 1
+    }
+    // Those of square `k` are in `held` from `first[k]` up to `first[k + 1]`.
+    let first: Vec<u64> = Vec.filled((net.columns * rows + 2).to_u64(), 0)
+    for i in 0..n {
+        let k = net.squares(ring[i], ring[if i + 1 == n { 0 } else { i + 1 }])
+        for y in k.top..=k.bottom { for x in k.left..=k.right { first[(y * net.columns + x).to_u64() + 2] += 1 } }
     }
     for k in 2..first.len() { first[k] += first[k - 1] }
     let held: Vec<u64> = Vec.filled(first[first.len() - 1], 0)
     for i in 0..n {
-        let (p, q) = (ring[i].y, ring[if i + 1 == n { 0 } else { i + 1 }].y)
-        for k in ((low(p, q) - area.top) / pitch)..=((high(p, q) - area.top) / pitch) {
-            held[first[k.to_u64() + 1]] = i
-            first[k.to_u64() + 1] += 1
+        let k = net.squares(ring[i], ring[if i + 1 == n { 0 } else { i + 1 }])
+        for y in k.top..=k.bottom {
+            for x in k.left..=k.right {
+                let at = (y * net.columns + x).to_u64() + 1
+                held[first[at]] = i
+                first[at] += 1
+            }
         }
     }
     let found: Vec<u64> = []
@@ -324,18 +378,21 @@ fn PolySet.pinch(s: PolySet, which: u64) -> Option<(u64, u64)> {
         let b = ring[after]
         let (l, r, t, u) = (low(a.x, b.x), high(a.x, b.x), low(a.y, b.y), high(a.y, b.y))
         found.clear()
-        let from = (t - area.top) / pitch
-        for k in from..=((u - area.top) / pitch) {
-            for at in first[k.to_u64()]..first[k.to_u64() + 1] {
-                let j = held[at]
-                if j == i || j == after || j == before { continue }
-                let c = ring[j]
-                let d = ring[if j + 1 == n { 0 } else { j + 1 }]
-                if high(c.x, d.x) < l || low(c.x, d.x) > r || high(c.y, d.y) < t || low(c.y, d.y) > u { continue }
-                // A side in several strips counts in the first one shared.
-                if k > from && (low(c.y, d.y) - area.top) / pitch < k { continue }
-                if same(a, c) && same(b, d) || same(a, d) && same(b, c) { continue }
-                if along(a, b, c, d) { found.push(j) }
+        let own = net.squares(a, b)
+        for y in own.top..=own.bottom {
+            for x in own.left..=own.right {
+                let k = (y * net.columns + x).to_u64()
+                for at in first[k]..first[k + 1] {
+                    let j = held[at]
+                    if j == i || j == after || j == before { continue }
+                    let c = ring[j]
+                    let d = ring[if j + 1 == n { 0 } else { j + 1 }]
+                    if high(c.x, d.x) < l || low(c.x, d.x) > r || high(c.y, d.y) < t || low(c.y, d.y) > u { continue }
+                    // A side in several squares counts in the first one shared.
+                    if x > own.left && net.column(low(c.x, d.x)) < x || y > own.top && net.row(low(c.y, d.y)) < y { continue }
+                    if same(a, c) && same(b, d) || same(a, d) && same(b, c) { continue }
+                    if along(a, b, c, d) { found.push(j) }
+                }
             }
         }
         if found.is_empty() { continue }
@@ -343,7 +400,7 @@ fn PolySet.pinch(s: PolySet, which: u64) -> Option<(u64, u64)> {
             if order.is_empty() { order = tree_order(ring) }
             found.sort_by(|x, y| if order[x] == order[y] { x.cmp(y) } else { order[x].cmp(order[y]) })
         }
-        for j in found { if s.is_waist(a, b, ring[j], ring[(j + 1) % n]) { return .Some((i, j)) } }
+        for j in found { if s.is_waist(boxes, which, a, b, ring[j], ring[(j + 1) % n]) { return .Some((i, j)) } }
     }
     .None
 }
@@ -362,16 +419,20 @@ fn from_to(ring: [P], a: u64, b: u64) -> Vec<P> {
 
 // Parts outlines at waists of no width. Those `whole` says have none are passed by.
 fn PolySet.part(mut s: PolySet, whole: [bool]) {
+    if whole.len() == s.polys.len() && whole.all({ w => w }) { return }
+    let boxes = s.boxes_of()
     let i: u64 = 0
     while i < s.polys.len() {
         if i < whole.len() && whole[i] {
             i += 1
             continue
         }
-        while s.pinch(i) is .Some(at) {
+        while s.pinch(boxes, i) is .Some(at) {
             let n = s.polys[i][0].len()
             let one = from_to(s.polys[i][0], (at.0 + 1) % n, at.1)
             let two = from_to(s.polys[i][0], (at.1 + 1) % n, at.0)
+            boxes[i] = bounds_of(one)
+            boxes.push(bounds_of(two))
             s.polys[i][0] = one
             s.polys.push([two])
         }
@@ -388,8 +449,10 @@ pub fn PolySet.simplified(move s: PolySet) -> PolySet {
 /// Each of the sets as `simplified` leaves it, worked out side by side.
 pub fn all_simplified(move sets: Vec<PolySet>) -> Vec<PolySet> needs { std.tasks.Tasks } {
     let jobs: Vec<(u64, u64)> = []
+    let boxes: Vec<Vec<Bounds>> = []
+    for s in sets { boxes.push(s.boxes_of()) }
     for k in 0..sets.len() { for i in 0..sets[k].polys.len() { jobs.push((k, i)) } }
-    let whole = std.tasks.par_map_dynamic(jobs, 64, |job: (u64, u64)| -> bool { sets[job.0].pinch(job.1) is .None })
+    let whole = std.tasks.par_map_dynamic(jobs, 64, |job: (u64, u64)| -> bool { sets[job.0].pinch(boxes[job.0], job.1) is .None })
     let first: u64 = 0
     for k in 0..sets.len() {
         let n = sets[k].polys.len()
@@ -502,4 +565,21 @@ test "sets joined side by side are as they are one by one" {
             for i in 0..one.polys.len() { for r in 0..one.polys[i].len() { for j in 0..one.polys[i][r].len() { assert same(one.polys[i][r][j], all[k].polys[i][r][j]) } } }
         }
     }
+}
+
+test "a point is inside by boxes where it is without them" {
+    let s = PolySet.new()
+    let seed: u64 = 99
+    for k in 0..12i64 {
+        let ring: Vec<P> = []
+        for _ in 0..7 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let x = (seed / 65536 % 40).to_i64()
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            ring.push(P { x: x + 9 * k, y: (seed / 65536 % 40).to_i64() })
+        }
+        s.add(ring)
+    }
+    let boxes = s.boxes_of()
+    for x in -2..150i64 { for y in -2..43i64 { assert s.inside(P { x, y }) == s.covers(boxes, 5, P { x, y }) } }
 }
