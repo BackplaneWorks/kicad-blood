@@ -55,21 +55,8 @@ priv fn mm_pair(limit: i64, actual: i64) -> (str, str) {
     (a, b)
 }
 
-priv fn message_of(s: pcbnew.drc.State, v: pcbnew.drc.Violation) -> str {
-    let message = v.kind.replace("_", " ")
-    if !v.description.is_empty() { message = v.description.clone() }
-    else if v.kind == "silk_over_copper" && v.limit <= 0 && v.actual <= 0 { message = "Silkscreen clipped by solder mask" }
-    else if v.kind == "line_width" && v.actual < 0 { message = "Line width out of range (TrueType font characters with insufficient stroke weight)" }
-    else if v.limit >= 0 {
-        let (req, act) = mm_pair(v.limit, v.actual)
-        message.push(" (required $req mm; actual $act mm)")
-    }
-    // These count spokes, vias and dielectrics.
-    if v.kind == "starved_thermal" || v.kind == "microvia_stack_depth" || v.kind == "microvia_spans_dielectrics" {
-        message = "${v.kind.replace("_", " ")} (required ${v.limit}; actual ${v.actual})"
-    }
-    if v.rule != pcbnew.board.NONE { message.push(", rule ${s.rules.rules[v.rule].name}") }
-    message
+priv fn message_of(b: pcbnew.board.Board, s: pcbnew.drc.State, v: pcbnew.drc.Violation) -> str {
+    pcbnew.drc.words(b, s, v)
 }
 
 priv fn parity_participant(b: pcbnew.board.Board, by_uuid: Map<str, u64>, id: str, px_nm: i64, py_nm: i64) -> u64 {
@@ -224,7 +211,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
         if !keep { continue }
         let code = v.kind
-        let msg = message_of(state, v)
+        let msg = message_of(b, state, v)
         if want_json {
             let layer_s = if v.layer < 64 { pcbnew.board.layer_name(v.layer) } else { "" }
             let ax = v.at.x
@@ -543,7 +530,7 @@ priv fn violation_less(s: pcbnew.drc.State, b: pcbnew.board.Board, a: pcbnew.drc
         if ua != uc { return ua < uc }
     }
     if na != nc { return na < nc }
-    message_of(s, a) < message_of(s, c)
+    message_of(b, s, a) < message_of(b, s, c)
 }
 
 /// Violation codes emitted by KiCad's deferred/parallel providers, where `flushPendingViolations`
@@ -711,4 +698,25 @@ test "pcb drc preserves exclusion comments in both project formats" {
     let map = exclusion_comments(src, ["a","b"])
     assert map.lookup("a") == .Some("first") && map.lookup("b") == .Some("second")
     assert exclusion_comments(src, ["b"]).is_empty()
+}
+
+test "pcb drc message_of delegates to pcbnew.drc.words" {
+    let pcb = "(kicad_pcb (version 20240108) (generator pcbnew)\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))\n  (net 0 \"\") (net 1 \"A\") (net 2 \"B\")\n  (segment (start 0 0) (end 5 0) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"11111111-1111-1111-1111-111111111111\"))\n  (segment (start 0 0.25) (end 5 0.25) (width 0.2) (layer \"F.Cu\") (net 2) (uuid \"22222222-2222-2222-2222-222222222222\"))\n)\n"
+    let b = pcbnew.board.parse(pcb) catch { _ => { assert false; return } }
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = pcbnew.drc.prepare(mut b, "", "")
+        let v_unconn = pcbnew.drc.Violation { kind: "unconnected_items", severity: "error", at: pcbnew.geom.P { x: 0, y: 0 }, layer: 0, items: [] }
+        assert message_of(b, s, v_unconn) == "Missing connection between items"
+        let r = pcbnew.drc.check_default(s, b)
+        let saw_clr = false
+        for v in r.found {
+            let m = message_of(b, s, v)
+            assert m == pcbnew.drc.words(b, s, v)
+            if v.kind == "clearance" {
+                assert m.starts_with("Clearance violation (")
+                saw_clr = true
+            }
+        }
+        assert saw_clr
+    }
 }

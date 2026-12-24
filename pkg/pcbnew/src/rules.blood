@@ -113,6 +113,10 @@ pub struct NetRule {
     pub pair_gap: i64
     /// Net on the other side of a differential pair, or `NONE`.
     pub mate: u64 = NONE
+    /// The class each of those values comes from.
+    pub clearance_from: str = "Default"
+    pub track_from: str = "Default"
+    pub gap_from: str = "Default"
 }
 
 @derive(Copy, Eq)
@@ -144,6 +148,8 @@ pub struct Timing {
 pub struct Rules {
     pub timings: Vec<Timing> = []
     pub missing_profiles: Vec<(str, str)>
+    /// Net classes KiCad cannot write into a rule, which leaves their limits out.
+    pub unusable: Vec<str>
     pub conflicting_chains: Vec<str>
     pub rules: Vec<Rule>
     pub nets: Vec<NetRule>
@@ -719,7 +725,7 @@ priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, clas
         _ => .Ignore
     }
     for c in classes {
-        if c.profile.is_empty() { continue }
+        if c.profile.is_empty() || c.name.ends_with("\\") { continue }
         for i in 0..all.len() {
             let .Some(profile) = all.at_view(i) else { continue }
             let .Some(name) = profile.get_view("profile_name") else { continue }
@@ -810,6 +816,7 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         }
     }
     for h in 0..all.classes.len() { r.class_clearance = std.num.max(r.class_clearance, millimetres(all.value([h], 0))) }
+    for c in all.classes { if c.name.ends_with("\\") { r.unusable.push(c.name.clone()) } }
     for c in all.classes {
         if c.name != "Default" && !c.profile.is_empty() && !defined.contains(c.profile) {
             r.missing_profiles.push((c.name.clone(), c.profile.clone()))
@@ -842,6 +849,14 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         }
         let clearance = millimetres(all.value(own, 0))
         let gap = millimetres(all.value(own, 7))
+        if all.title(own).ends_with("\\") {
+            clearance = 0
+            gap = 0
+            for h in own {
+                let name = all.classes[h].name.clone()
+                if name.ends_with("\\") && !r.unusable.contains(name) { r.unusable.push(move name) }
+            }
+        }
         if gap < clearance { r.has_pair_gap = true }
         let mate = NONE
         if mate_name(net) is .Some(m) {
@@ -849,8 +864,14 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         }
         let classes: Vec<str> = []
         for h in own { classes.push(all.classes[h].name.clone()) }
-        r.nets.push(NetRule { name: all.title(own), timing, classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate })
+        r.nets.push(NetRule { name: all.title(own), timing, classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate, clearance_from: class_giving(all, own, 0), track_from: class_giving(all, own, 1), gap_from: class_giving(all, own, 7) })
     }
+}
+
+/// The first class of a net that sets a value.
+priv fn class_giving(all: kicad_doc.netclass.Settings, own: Vec<u64>, k: u64) -> str {
+    for h in own { if all.classes[h].values[k].is_some() { return all.classes[h].name.clone() } }
+    "Default"
 }
 
 priv fn millimetres(v: Option<f64>) -> i64 { pcbnew.geom.round((v ?? 0.0) * 1.0e6) }
@@ -989,7 +1010,7 @@ priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Va
 
 priv fn blank_rules() -> Rules {
     let r = Rules {
-        rules: [], nets: [], index: [], notes: [], missing_profiles: [], conflicting_chains: [], nodes: [], areas: [], front: [], back: []
+        rules: [], nets: [], index: [], notes: [], missing_profiles: [], unusable: [], conflicting_chains: [], nodes: [], areas: [], front: [], back: []
         bad_courtyard: [], component_classes: [], keepouts: [], ties: []
     }
     for _ in 0..40 { r.index.push([]) }
@@ -1582,7 +1603,19 @@ pub fn coupled(r: Rules, b: pcbnew.board.Board, x: u64, y: u64) -> bool {
 priv fn bare_copper(b: pcbnew.board.Board, i: u64) -> bool {
     let it = b.items[i]
     if it.layers & pcbnew.board.ALL_CU == 0 { return true }
+    if it.kind == .Pad {
+        // PAD::IsOnCopperLayer: an unplated pad whose hole takes all of its copper, on any layer.
+        let p = b.pads[it.sub]
+        if p.kind != .Unplated { return false }
+        let gone = p.offset.x == 0 && p.offset.y == 0 && all_hole(p.shape, p.size, p.drill)
+        if !p.normal { for q in it.shapes { if q.offset.x == 0 && q.offset.y == 0 && all_hole(q.form, q.box, p.drill) { gone = true } } }
+        return gone
+    }
     it.kind == .Zone && b.zones[it.sub].rule_area
+}
+
+priv fn all_hole(form: pcbnew.board.PadShape, size: pcbnew.geom.P, drill: pcbnew.geom.P) -> bool {
+    size.x <= drill.x && (form == .Circle || (form == .Oval && size.y <= drill.y))
 }
 
 /// A pad's own clearance, or its footprint's.
@@ -1597,6 +1630,39 @@ priv fn own_clearance(b: pcbnew.board.Board, i: u64) -> Option<i64> {
 /// KiCad's `EvalRules`: the constraint of kind `k` between `x` and `y` (`NONE` for a single item).
 pub fn find(r: Rules, b: pcbnew.board.Board, k: Ct, x: u64, y: u64, layer: u64) -> Found {
     find_case(r, b, Case { kind: k, a: x, b: y, layer })
+}
+
+/// Where the clearance comes from that no written rule gives: the name KiCad has for it.
+pub fn giver(r: Rules, b: pcbnew.board.Board, hole: bool, x: u64, y: u64) -> str {
+    let su = b.setup
+    let pair = y != NONE
+    if pair {
+        let p: i64 = if bare_copper(b,y) { 0 } else { own_clearance(b,x) ?? 0 }
+        let q: i64 = if bare_copper(b,x) { p } else { own_clearance(b,y) ?? p }
+        let v = std.num.max(p, q)
+        if v != 0 {
+            if v < (if hole { su.hole_clearance } else { su.clearance }) { return if hole { "board minimum hole" } else { "board minimum" } }
+            let i = if q > p { y } else { x }
+            return if b.items[i].clearance.is_some() { "pad" } else { "footprint ${b.fps[b.items[i].fp].reference}" }
+        }
+    }
+    if hole { return "board setup constraints hole" }
+    let out = ""
+    let least: i64 = -1
+    for i in [x, y] {
+        if i == NONE || !connected(b, i) { continue }
+        let n = r.nets[b.items[i].net]
+        if n.clearance > least { least = n.clearance; out = "netclass '${n.clearance_from}'" }
+    }
+    if r.has_pair_gap && pair && connected(b, x) && connected(b, y) && coupled(r, b, x, y) {
+        let n = r.nets[b.items[x].net]
+        if n.pair_gap < n.clearance { least = n.pair_gap; out = "netclass '${n.gap_from}' diff pair" }
+    }
+    for i in [x, y] {
+        if i == NONE || b.items[i].kind != .Zone { continue }
+        if b.items[i].clearance is .Some(v) { if v > least { least = v; out = "zone" } }
+    }
+    if least < su.clearance { "board minimum" } else { out }
 }
 
 pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
@@ -1631,8 +1697,10 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
         // mounting hole can still impose its own clearance on a trace.
         let p: Option<i64> = if bare_copper(b,y) { .None } else { own_clearance(b,x) }
         let q: Option<i64> = if bare_copper(b,x) { .None } else { own_clearance(b,y) }
-        let v = std.num.max(p ?? 0, q ?? 0)
-        if v > 0 {
+        // Even one below nothing counts, and then the board's minimum holds.
+        let v = p ?? 0
+        if q is .Some(w) && w > v { v = w }
+        if v != 0 {
             let floor = if k == .Clearance { su.clearance } else { su.hole_clearance }
             return Found { min: .Some(std.num.max(v, floor)), any: true }
         }
@@ -1660,7 +1728,7 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
         .Spokes => { out.min = .Some(su.spokes) }
         .TrackWidth => {
             out.min = .Some(su.track)
-            out.opt = .Some(r.nets[b.items[x].net].track)
+            if !r.nets[b.items[x].net].name.ends_with("\\") { out.opt = .Some(r.nets[b.items[x].net].track) }
         }
         .ViaDiameter => { out.min = .Some(if micro(b, x) { su.uvia_diameter } else { su.via }) }
         .HoleSize => { out.min = .Some(if micro(b, x) { su.uvia_drill } else { su.hole }) }
@@ -1669,7 +1737,7 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
         .PairGap => {
             let nx = r.nets[b.items[x].net]
             out.min = .Some(su.clearance)
-            out.opt = .Some(nx.pair_gap)
+            if !nx.name.ends_with("\\") { out.opt = .Some(nx.pair_gap) }
         }
         _ => {}
     }

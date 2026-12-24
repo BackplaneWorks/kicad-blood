@@ -1,6 +1,6 @@
 """Compares the net classes of random projects with KiCad.
 netclass_oracle.py KICAD_CLI PROBE BOARDS SEED. PROBE is drc_probe.check. Every board holds parallel tracks of oddly named nets;
-rules ask for class names, and the tracks lie closer than some clearances. Classes leave settings out at random, patterns are
+rules ask for class names, and the tracks lie closer than some clearances; one class has a name no rule can hold. Classes leave settings out at random, patterns are
 wildcards, expressions and buses, and projects come in all versions of their format. DUMP=DIR keeps the boards."""
 import collections,json,os,random,re,shutil,subprocess,sys,tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +8,7 @@ K,P,N,S=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4])
 NETS=['/MOSI','/MISO','/CLK','/CS-0','/CS-12','/CS','N1','N12','D0','D3','D07','USB_D+','USB_D-','+3V3','+3V3A','GND','gnd','/A/D[1]','Net-(U1-VBUS)','Net-(J3-Pin_1)',
       '/SIG_1','/SIG_{1}','~{RST}','~RST~','a b','ABN','ABP','{slash}X','X.Y','XaY','N$1','D[0..3]','G{N1 N12}','MOSI','/A//MOSI','(A','A|B','\u03a9x','D~{A}']
 CLASSES=['Default','HS','Power','A','B b','Zed']
+ODD='Tail\\'  # KiCad cannot write this one into a rule and says so
 KEYS=['clearance','track_width','via_diameter','via_drill','microvia_diameter','microvia_drill','diff_pair_width','diff_pair_gap','wire_width','bus_width']
 ATOMS=['A','B','D','N','1','3','/','MOSI','USB','.','\\d','\\w','[A-Z]','[^/]','[0-9]','[+-]','\\+','_','(1|3)','(?:MO|MI)','V','S','-','\\.','[[:digit:]]','~','x','\\b','\\s','[\\d+]','(?i)','(?!M)','(?=/)','|','^','$',')','(','[','{','}']
 def pattern(r):
@@ -21,7 +22,7 @@ def pattern(r):
     return out
 def project(r):
     v=r.choice([5]*6+[None,0,1,2,3,4]); cs=[]
-    for n in CLASSES:
+    for n in CLASSES+[ODD]:
         if r.random()<.25: continue
         c={'name':n}
         if r.random()<.8: c['priority']=r.choice([0,0,1,2,2147483647,-1])
@@ -32,7 +33,7 @@ def project(r):
         if r.random()<.2: c['tuning_profile']=r.choice(['','P1'])
         cs.append(c)
     r.shuffle(cs)
-    names=CLASSES+['Ghost','Aaa']
+    names=CLASSES+['Ghost','Aaa',ODD]
     ns={'classes':cs,'netclass_patterns':[{'pattern':pattern(r),'netclass':r.choice(names)} for _ in range(r.randint(0,7))]}
     if v is not None: ns['meta']={'version':v}
     a={}
@@ -59,11 +60,13 @@ def one(k):
         ids=tuple(sorted(int(i['uuid'][-12:],16) for i in v['items']))
         if v['type']=='assertion_failure': a[('r'+re.search(r'r(\d+)',v['description'])[1],ids)]+=1
         if v['type']=='clearance': a[('clearance',ids)]+=1
+        if v['type']=='generic_warning': a[('generic_warning',ids)]+=1
     o=subprocess.run([P,d+'/x.kicad_pcb','rules'],capture_output=True,text=True).stdout
     c=collections.Counter()
     for l in o.split('\n'):
         w=l.split()
         if l.startswith('assertion_failure'): c[(w[-1],(int(w[-2][-12:],16),))]+=1
+        if l.startswith('generic_warning'): c[('generic_warning',())]+=1
         if l.startswith('clearance'): c[('clearance',tuple(sorted(int(x[-12:],16) for x in w if x.startswith('00000000-'))))]+=1
     return k,a,c,nets,ask,pro
 if __name__=='__main__':
@@ -79,7 +82,7 @@ if __name__=='__main__':
             if bad>12: continue
             print('board',k)
             for w,m in (('KiCad only',a-c),('ours only',c-a)):
-                for (rule,ids) in list(m)[:5]: print('  ',w,ask[int(rule[1:])] if rule!='clearance' else rule,[nets[i] for i in ids])
+                for (rule,ids) in list(m)[:5]: print('  ',w,ask[int(rule[1:])] if rule[0]=='r' else rule,[nets[i] for i in ids])
             ns=pro['net_settings']; print('   version',ns.get('meta'),'patterns',[(p['pattern'],p['netclass']) for p in ns['netclass_patterns']],'assigned',ns['netclass_assignments'])
     if not os.environ.get('DUMP'): shutil.rmtree(ROOT,ignore_errors=True)
     print(N,'boards',tot,'findings',bad,'differ',unread,'unread')

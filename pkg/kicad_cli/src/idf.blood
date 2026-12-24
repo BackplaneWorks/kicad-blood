@@ -2,6 +2,7 @@
 namespace kicad_cli.idf
 
 pub struct IdfOptions {
+    pub date: str = ""
     pub thou: bool = false
     pub origin: str = "center" // "center" | "grid" | "drill" | "user"
     pub user_x_nm: i64 = 0
@@ -50,6 +51,10 @@ priv fn fmt_deg(deg: f64) -> str {
     let d = deg
     while d > 180.0 { d -= 360.0 }
     while d < -180.0 { d += 360.0 }
+    fmt_angle(d)
+}
+
+priv fn fmt_angle(d: f64) -> str {
     let neg = d < 0.0
     let a = (std.f64.abs(d) * 1000.0 + 0.5).to_i64()
     if a == 0 { return "0.000" }
@@ -142,14 +147,96 @@ priv fn push_slot_loop(mut emn: std.bytes.Bytes, loop_id: u64, cx_nm: i64, cy_nm
     emn.push_str("$loop_id ${fmt_val_f(p0x, thou)} ${fmt_val_f(p0y, thou)} -180.000\n")
 }
 
-priv fn default_height_nm(lib_id: str) -> i64 {
-    let low = lib_id.lower()
-    if low.contains("0201") { return 300_000 }
-    if low.contains("0402") { return 500_000 }
-    if low.contains("0603") { return 800_000 }
-    if low.contains("0805") { return 1_250_000 }
-    if low.contains("1206") { return 1_600_000 }
-    1_000_000
+// Preserve the exact Edge.Cuts primitives of a single closed chain. If it
+// branches, has gaps, or contains other shapes, use the polygon builder.
+struct Edge { a: pcbnew.geom.P, b: pcbnew.geom.P, angle: f64 }
+
+priv fn edge_chain(b: pcbnew.board.Board, mask: u64, ox: i64, oy: i64, thou: bool) -> str {
+    let edges: Vec<Edge> = []
+    for it in b.items {
+        if it.kind != .Shape || (it.layers & mask) == 0 { continue }
+        let shape = b.shapes[it.sub]
+        let angle = 0.0
+        if shape.form == .Arc {
+            let mid = shape.stored_mid ?? it.mid
+            let .Some(pair) = pcbnew.geom.arc_center(it.at,mid,it.end) else { return "" }
+            angle = -pcbnew.geom.arc_sweep(it.at,mid,it.end,pair.0) * 180.0 / PI
+        } else if shape.form != .Line { return "" }
+        if it.at != it.end { edges.push(Edge { a: it.at, b: it.end, angle }) }
+        if edges.len() > 2048 { return "" }
+    }
+    if edges.len() < 3 { return "" }
+    let chain: Vec<Edge> = [edges[0]]
+    let used: Set<u64> = Set.new()
+    used.insert(0)
+    while chain.len() < edges.len() {
+        let here = chain[chain.len()-1].b
+        let next = edges.len()
+        for i in 0..edges.len() {
+            if edges[i].a != here && edges[i].b != here { continue }
+            if used.contains(i) { continue }
+            if next < edges.len() { return "" }
+            next = i
+        }
+        if next == edges.len() { return "" }
+        used.insert(next)
+        let e = edges[next]
+        if e.a == here { chain.push(e.clone()) }
+        else { chain.push(Edge { a: e.b, b: e.a, angle: -e.angle }) }
+    }
+    if chain[chain.len()-1].b != chain[0].a { return "" }
+    let start: u64 = 0
+    let area = 0.0
+    for i in 0..chain.len() {
+        let e = chain[i]
+        let p = chain[start].a
+        if e.a.x < p.x || (e.a.x == p.x && e.a.y < p.y) { start = i }
+        area += e.b.x.to_f64()*e.a.y.to_f64() - e.a.x.to_f64()*e.b.y.to_f64()
+        if e.angle != 0.0 {
+            // Twice the signed area between the arc and its chord.
+            let theta = e.angle * PI / 180.0
+            let chord = pcbnew.geom.norm(e.a,e.b)
+            let radius = chord / (2.0 * std.f64.sin(theta / 2.0))
+            area += radius * radius * (theta - std.f64.sin(theta))
+        }
+    }
+    if area == 0.0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = chain[start].a
+    out.push_str("0 ${fmt_val(first.x-ox,thou)} ${fmt_val(oy-first.y,thou)} 0\n")
+    for j in 0..chain.len() {
+        let i = if area > 0.0 { start+j } else { start+chain.len()-1-j }
+        let e = chain[i % chain.len()]
+        let p = if area > 0.0 { e.b } else { e.a }
+        let angle = if area > 0.0 { e.angle } else { -e.angle }
+        let arc = if angle == 0.0 { "0" } else { fmt_angle(angle) }
+        out.push_str("0 ${fmt_val(p.x-ox,thou)} ${fmt_val(oy-p.y,thou)} $arc\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn output_base(path: str) -> str {
+    let leaf = kicad_cli.paths.leaf(path)
+    let i = leaf.len()
+    while i > 1 {
+        i -= 1
+        if leaf.byte(i) == '.' { return path[0..path.len()-leaf.len()+i].clone() }
+    }
+    path.clone()
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + offset * 1000000000 })
+    // KiCad IDF's wxDateTime::GetMonth is zero based.
+    let month = (std.num.parse_i64(s[5..7]) ?? 1) - 1
+    let mm = "${100+month}"
+    let day = std.num.parse_i64(s[8..10]) ?? 0
+    let hour = std.num.parse_i64(s[11..13]) ?? 0
+    let minute = std.num.parse_i64(s[14..16]) ?? 0
+    let second = std.num.parse_i64(s[17..19]) ?? 0
+    "${s[0..4]}/${mm[1..3]}/$day.$hour:$minute:$second"
 }
 
 priv fn field_of(fp: pcbnew.board.Footprint, name: str) -> str {
@@ -229,7 +316,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
 
     let emn = std.bytes.Bytes.with_capacity(8192)
     emn.push_str(".HEADER\n")
-    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" 2026/01/01.00:00:00 1\n")
+    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" ${opts.date} 1\n")
     emn.push_str("${quote_idf(board_name)} $unit_str\n")
     emn.push_str(".END_HEADER\n\n")
 
@@ -239,7 +326,9 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
     emn.push_str("${fmt_val(thick, opts.thou)}\n")
     let outline_polys = pcbnew.structure.board_outline(b)
     let next_loop: u64 = 1
-    if !outline_polys.is_empty() {
+    let outline = edge_chain(b,edge_mask,off_x,off_y,opts.thou)
+    if !outline.is_empty() { emn.push_str(outline) }
+    else if !outline_polys.is_empty() {
         for pi in 0..outline_polys.len() {
             let poly = outline_polys[pi]
             push_poly_loop(mut emn, if pi == 0 { 0 } else { next_loop }, poly.outline, pi == 0, off_x, off_y, opts.thou)
@@ -273,6 +362,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
 
     // Drilled holes: circular through-hole pads only (export_idf.cpp does not emit vias).
     emn.push_str(".DRILLED_HOLES\n")
+    let drills: Vec<(str,u64,str)> = []
     for it in b.items {
         if it.kind != .Pad { continue }
         let p = b.pads[it.sub]
@@ -286,20 +376,26 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
             if fp.reference.is_empty() || fp.reference == "~" {
                 if fp.value.is_empty() || fp.value == "~" { "BOARD" } else { "NOREFDES" }
             } else {
-                maybe_quote_ref(fp.reference)
+                quote_idf(fp.reference)
             }
         } else {
             "BOARD"
         }
-        let pintype = if p.number.is_empty() || p.number == "0" || p.number == "~" || p.kind == .Unplated { "MTG" } else { "PIN" }
-        emn.push_str("${fmt_val(p.drill.x, opts.thou)} ${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} $plate $crefdes $pintype ECAD\n")
+        let pintype = if p.number.is_empty() || p.number == "0" || p.number == "~" || p.kind == .Unplated || p.oblong { "MTG" } else { "PIN" }
+        let dia = if opts.thou { fmt_val(p.drill.x,true) } else {
+            let v = fmt_val(((p.drill.x+500)/1000)*1000,false)
+            v[0..v.len()-2].clone()
+        }
+        drills.push((crefdes.clone(),drills.len(),"$dia ${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} $plate $crefdes $pintype ECAD\n"))
     }
+    drills.sort_by { a,c => a.0.cmp(c.0).then(a.1.cmp(c.1)) }
+    for row in drills { emn.push_str(row.2) }
     emn.push_str(".END_DRILLED_HOLES\n\n")
 
     // Placements & unique library entries (courtyard outlines in local coords).
     let emp = std.bytes.Bytes.with_capacity(8192)
     emp.push_str(".HEADER\n")
-    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" 2026/01/01.00:00:00 1\n")
+    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" ${opts.date} 1\n")
     emp.push_str(".END_HEADER\n\n")
 
     let f_crtyd_bit = pcbnew.board.bit(pcbnew.board.F_CRTYD)
@@ -316,7 +412,10 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
 
     let seen_pkg: Set<str> = Set.new()
     let places = std.bytes.Bytes.with_capacity(4096)
-    for fi in 0..b.fps.len() {
+    let order: Vec<u64> = []
+    for fi in 0..b.fps.len() { order.push(fi) }
+    order.sort_by { a,c => b.fps[a].reference.cmp(b.fps[c].reference).then(a.cmp(c)) }
+    for fi in order {
         let fp = b.fps[fi]
         if opts.no_dnp && fp.dnp { continue }
         let is_tht = fp.attr.contains("through_hole")
@@ -330,11 +429,14 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
         let refdes = if fp.reference.is_empty() || fp.reference == "~" { "NOREF_$fi" } else { maybe_quote_ref(fp.reference) }
         let pkg = if fp.lib_id.is_empty() { "FOOTPRINT_$fi" } else { fp.lib_id.clone() }
         let pnum = field_of(fp, opts.part_number_field)
-        let x = f_it.at.x - off_x
-        let y = -(f_it.at.y - off_y)
+        // KiCad scales both positions before subtracting the origin.
+        let scale = if opts.thou { 1.0 / 25400.0 } else { 0.000001 }
+        let x = f_it.at.x.to_f64()*scale - off_x.to_f64()*scale
+        let y = off_y.to_f64()*scale - f_it.at.y.to_f64()*scale
         let side = if fp.back { "BOTTOM" } else { "TOP" }
         places.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $refdes\n")
-        places.push_str("${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} 0.000 ${fmt_deg(f_it.deg)} $side ECAD\n")
+        let z = if opts.thou { "0.0" } else { "0.000" }
+        places.push_str("${fmt_val_f(x, opts.thou)} ${fmt_val_f(y, opts.thou)} $z ${fmt_deg(f_it.deg)} $side ECAD\n")
 
         let key = "$pkg\u{0000}$pnum"
         if seen_pkg.insert(key) {
@@ -345,7 +447,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
             if !fp_crtyd[fi].is_empty() {
                 let r = pcbnew.outline.courtyard(b, fp_crtyd[fi])
                 if !r.rings.is_empty() && r.rings[0].len() >= 3 {
-                    let ring = r.rings[0]
+                    let ring = pcbnew.outline.shrink(r.rings[0], if r.open.is_empty() { 5000 } else { 0 })
                     let rad = f_it.deg * PI / 180.0
                     let ca = std.f64.cos(rad)
                     let sa = std.f64.sin(rad)
@@ -353,8 +455,8 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
                     for pt in ring {
                         let dx = (pt.x - f_it.at.x).to_f64()
                         let dy = (pt.y - f_it.at.y).to_f64()
-                        let lx = (dx * ca - dy * sa).to_i64()
-                        let ly = (dx * sa + dy * ca).to_i64()
+                        let lx = pcbnew.geom.round(dx * ca - dy * sa)
+                        let ly = pcbnew.geom.round(dx * sa + dy * ca)
                         local_pts.push(pcbnew.polygon.point(lx, ly))
                     }
                     push_poly_loop(mut emp, 0, local_pts, true, 0, 0, opts.thou)
@@ -400,10 +502,10 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
     IdfOutput { emn: emn.into_str_lossy(), emp: emp.into_str_lossy() }
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let out_path = ""
     let input_path = ""
-    let opts = IdfOptions {}
+    let opts = IdfOptions { date: stamp() }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -420,10 +522,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             opts.origin = args[i + 1].lower()
             i += 2
         } else if a == "--user-origin-x" && i + 1 < args.len() {
-            opts.user_x_nm = ((std.num.parse_f64(args[i + 1]) ?? 0.0) * 1_000_000.0).to_i64()
+            opts.user_x_nm = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_i64()
             i += 2
         } else if a == "--user-origin-y" && i + 1 < args.len() {
-            opts.user_y_nm = ((std.num.parse_f64(args[i + 1]) ?? 0.0) * 1_000_000.0).to_i64()
+            opts.user_y_nm = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_i64()
             i += 2
         } else if a == "--no-unspecified" {
             opts.no_unspecified = true
@@ -449,14 +551,27 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
     let leaf = kicad_cli.paths.leaf(input_path)
     let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
-    let emn_path = if !out_path.is_empty() { out_path } else { "$stem.emn" }
-    let emp_path = if emn_path.ends_with(".emn") { "${emn_path[0..emn_path.len() - 4]}.emp" } else { "$emn_path.emp" }
+    let base = if out_path.is_empty() { stem } else { output_base(out_path) }
+    let emn_path = "$base.emn"
+    let emp_path = "$base.emp"
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
+    if opts.origin == "grid" || opts.origin == "drill" {
+        let nodes = kicad_sexpr.parse(raw) catch { _ => return 1 }
+        let key = if opts.origin == "grid" { "grid_origin" } else { "aux_axis_origin" }
+        if !nodes.is_empty() && kicad_sexpr.child(raw,nodes,0,"setup") is .Some(setup) {
+            if kicad_sexpr.child(raw,nodes,setup,key) is .Some(i0) && i0+3 < nodes[i0].after {
+                opts.user_x_nm = kicad_sexpr.fixed(raw[nodes[i0+2].start..nodes[i0+2].end],6) ?? 0
+                opts.user_y_nm = kicad_sexpr.fixed(raw[nodes[i0+3].start..nodes[i0+3].end],6) ?? 0
+            }
+        }
+        opts.origin = "user"
+    }
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
     let heights = explicit_heights(raw)
     if !opts.explicit_height {
         let dir = kicad_cli.paths.parent(input_path)
-        let mh = kicad_cli.models3d_glb.odb_heights(raw, dir)
+        // IDF only extrudes the named model. ODB++ also uses STEP companions.
+        let mh = kicad_cli.models3d_glb.odb_heights(raw, dir, true)
         for k in mh.keys() {
             if heights.lookup(k) is .None {
                 if mh.lookup(k) is .Some(v) && v > 0 { heights.insert(k.clone(), v) }
@@ -467,6 +582,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if !kicad_cli.paths.write_export(emn_path, res.emn) { return 1 }
     if !kicad_cli.paths.write_export(emp_path, res.emp) { return 1 }
     0
+}
+
+test "pcb export idf preserves large sweeps and replaces only the last extension" {
+    assert output_base("sub.dir/board.old.out") == "sub.dir/board.old"
+    assert output_base("sub.dir/board") == "sub.dir/board"
+    assert fmt_angle(-270.0) == "-270.000"
+    assert fmt_deg(-270.0) == "90.000"
 }
 
 test "pcb export idf writes valid IDFv3 emn and emp sections with center origin" {
@@ -482,7 +604,7 @@ test "pcb export idf writes valid IDFv3 emn and emp sections with center origin"
     let b = pcbnew.board.parse(src)?
     let out = export_idf(b, "demo.kicad_pcb", explicit_heights(src), IdfOptions {})
     assert out.emn.contains("BOARD_FILE 3.0") && out.emn.contains(".BOARD_OUTLINE UNOWNED\n1.60000")
-    assert out.emn.contains(".DRILLED_HOLES\n0.30000") && out.emn.contains("PTH C1 PIN ECAD")
+    assert out.emn.contains(".DRILLED_HOLES\n0.300 ") && out.emn.contains("PTH \"C1\" PIN ECAD")
     assert out.emn.contains("\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" C1\n0.00000 0.00000 0.000 90.000 TOP ECAD")
     assert out.emp.contains("LIBRARY_FILE 3.0") && out.emp.contains(".ELECTRICAL\n\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" MM 0.50000")
 }
