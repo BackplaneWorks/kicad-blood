@@ -109,7 +109,9 @@ impl Doc {
         let (mut all, mut frames) = (vec![], vec![]);
         // KiCad shows them at 60 % on a board, so that copper stands out.
         let shade = if self.kind == KB_DOC_BOARD { 0.6 } else { 1. };
-        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| t.kind == KB_ITEM_IMAGE) {
+        // Footprint tracing images have scene owners but are visible only in
+        // the footprint editor. Do not add hit targets or Fit bounds here.
+        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| t.kind == KB_ITEM_IMAGE && t.parent == KB_NONE) {
             let Ok(source) = self.source(*t) else { continue };
             let key = mark(&source);
             let placed = match was.known.get(&key) {
@@ -281,6 +283,42 @@ mod tests {
         assert!(first.inside([10. + long / 2., 5.])[1].abs() > first.print.mm[1] / 2.);
         assert!(first.corners().iter().all(|c| ((c[1] - 5.).abs() - long).abs() < 1e-9));
     }
+    #[test]
+    #[ignore = "requires the Blood shared library with footprint image transforms"]
+    fn footprint_image_owner_moves_without_painting_on_board() {
+        library().unwrap();
+        let mut png = vec![];
+        image::RgbaImage::new(30, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let payload = data(&png).compact();
+        let board = format!(r#"(kicad_pcb (version 20260306) (generator "test")
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (37 "F.SilkS" user))
+            (footprint "Trace" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111")
+                (at 10 20)
+                (image (at 13 24) (layer "F.SilkS") (rotate 90) {payload}
+                    (uuid "22222222-2222-4222-8222-222222222222")))
+            (image (at 5 6) (layer "F.SilkS") {payload}
+                (uuid "33333333-3333-4333-8333-333333333333")))"#);
+        let mut doc = Doc::default();
+        status("open", unsafe { api().kb_doc_open_bytes(board.as_ptr(), board.len(), &mut doc.h) }).unwrap();
+        doc.refresh().unwrap();
+        let id = doc.ids[doc.items.iter().position(|t| t.kind == KB_ITEM_FOOTPRINT).unwrap()];
+        let original = doc.source(doc.get(id).unwrap()).unwrap();
+        assert_eq!(doc.items.iter().filter(|t| t.kind == KB_ITEM_IMAGE).count(), 2);
+        let scene = doc.scene().unwrap();
+        assert_eq!(scene.pictures.len(), 1);
+        assert_eq!(scene.pictures[0].center, [5., 6.]);
+        assert_eq!(doc.pictures_at([13., 24.], 0.).count(), 0);
+        doc.apply("", &Edit::Move { ids: vec![id], delta: [2., -1.] }).unwrap();
+        doc.apply("", &Edit::Rotate { ids: vec![id], center: [12., 19.], degrees: 90. }).unwrap();
+        let fp = doc.expression(doc.get(id).unwrap()).unwrap();
+        let pic = fp.get("image").unwrap();
+        assert_eq!(pic.xy("at"), Some([16., 16.]));
+        assert_eq!(setting(pic, "rotate", 0.), 180.);
+        doc.undo("").unwrap();
+        doc.undo("").unwrap();
+        assert_eq!(doc.source(doc.get(id).unwrap()).unwrap(), original);
+    }
+
     #[test]
     fn tracing_picture_is_only_in_the_footprint_editor() {
         let mut png = vec![];
