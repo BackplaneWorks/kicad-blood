@@ -25,7 +25,69 @@ pub enum Graphic {
     Line(XY, XY),
     Rect(XY, XY),
     Circle(XY, f64),
+    /// Start, a point on the way, end.
+    Arc(XY, XY, XY),
     Poly(Vec<XY>),
+}
+
+/// Which way a schematic item is mirrored on itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mirror {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+/// What a rule area keeps out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keepout {
+    pub tracks: bool,
+    pub vias: bool,
+    pub pads: bool,
+    pub copper: bool,
+    pub footprints: bool,
+}
+impl Default for Keepout {
+    fn default() -> Self {
+        Self { tracks: true, vias: true, pads: true, copper: true, footprints: false }
+    }
+}
+
+/// A new zone's settings, starting from KiCad's defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZoneSpec {
+    pub net: String,
+    pub name: String,
+    /// Further layers it covers.
+    pub layers: Vec<String>,
+    pub priority: u32,
+    pub clearance: f64,
+    pub min_thickness: f64,
+    pub thermal_gap: f64,
+    pub thermal_bridge: f64,
+    /// Pads join it without thermal spokes.
+    pub solid: bool,
+    /// A rule area instead of copper.
+    pub keepout: Option<Keepout>,
+}
+impl Default for ZoneSpec {
+    fn default() -> Self {
+        Self {
+            net: String::new(),
+            name: String::new(),
+            layers: vec![],
+            priority: 0,
+            clearance: 0.5,
+            min_thickness: 0.25,
+            thermal_gap: 0.5,
+            thermal_bridge: 0.5,
+            solid: false,
+            keepout: None,
+        }
+    }
 }
 
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
@@ -38,7 +100,13 @@ pub enum Edit {
     Drag { ids: Vec<u64>, delta: XY },
     Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
     /// PCB: to the other side. Schematic: mirror left to right.
-    Flip { ids: Vec<u64>, center: XY },
+    Flip {
+        ids: Vec<u64>,
+        center: XY,
+        /// Schematics only: boards flip left to right.
+        #[serde(default)]
+        mirror: Mirror,
+    },
     Delete { ids: Vec<u64> },
     Duplicate { ids: Vec<u64>, delta: XY },
     PlaceSymbol { lib_id: String, at: XY, angle: f64 },
@@ -48,7 +116,12 @@ pub enum Edit {
     NoConnect { at: XY },
     Label { at: XY, text: String, kind: LabelKind },
     Route { legs: Vec<Leg>, vias: Vec<XY>, width: f64, via_size: f64, via_drill: f64 },
-    Zone { layer: String, points: Vec<XY> },
+    Zone {
+        layer: String,
+        points: Vec<XY>,
+        #[serde(default)]
+        spec: ZoneSpec,
+    },
     Graphic { layer: String, width: f64, shape: Graphic },
     Text { layer: String, at: XY, text: String, height: f64 },
     SetProperty { id: u64, key: String, value: String },
@@ -62,6 +135,7 @@ pub enum GraphicKind {
     Line,
     Rect,
     Circle,
+    Arc,
     Poly,
 }
 
@@ -133,6 +207,8 @@ pub struct Tools {
     pub graphic_width: f64,
     pub text_height: f64,
     pub rules: RouteRules,
+    /// Settings for the next zone.
+    pub zone: ZoneSpec,
     /// Angle for the next placed part.
     pub angle: f64,
     /// Straight run first, then the bend (`/` swaps).
@@ -152,6 +228,7 @@ impl Default for Tools {
             graphic_width: 0.1,
             text_height: 1.0,
             rules: RouteRules::default(),
+            zone: ZoneSpec::default(),
             angle: 0.,
             straight_first: true,
             cursor: [0.; 2],
@@ -199,6 +276,26 @@ pub fn elbow45(a: XY, b: XY, straight_first: bool) -> Vec<XY> {
         }
     }
     out
+}
+
+fn angle_of(center: XY, p: XY) -> f64 {
+    (p[1] - center[1]).atan2(p[0] - center[0])
+}
+/// How far `to` is from `from` turning one way, from 0 to a full turn.
+fn turn(from: f64, to: f64, up: bool) -> f64 {
+    (if up { to - from } else { from - to }).rem_euclid(std::f64::consts::TAU)
+}
+/// The arc about `center` from `start` towards `toward`: the short way round, or the long way.
+pub fn arc_through(center: XY, start: XY, toward: XY, short: bool) -> Option<[XY; 3]> {
+    let r = dist(center, start);
+    let (from, to) = (angle_of(center, start), angle_of(center, toward));
+    let ahead = turn(from, to, true);
+    if r < 1e-6 || dist(center, toward) < 1e-6 || !(1e-6..std::f64::consts::TAU - 1e-6).contains(&ahead) {
+        return None;
+    }
+    let sweep = if (ahead <= std::f64::consts::PI) == short { ahead } else { ahead - std::f64::consts::TAU };
+    let on = |a: f64| [center[0] + r * a.cos(), center[1] + r * a.sin()];
+    Some([start, on(from + sweep / 2.), on(to)])
 }
 
 /// Drop repeated points and the middle point of collinear runs that keep their direction.
@@ -286,11 +383,11 @@ impl Tools {
         }
         vec![Edit::Rotate { ids: self.ids(), center: center.unwrap_or(self.cursor), degrees }]
     }
-    pub fn flip(&mut self, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
+    pub fn flip(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> Vec<Edit> {
         if !self.ensure_selection(doc) {
             return vec![];
         }
-        vec![Edit::Flip { ids: self.ids(), center: center.unwrap_or(self.cursor) }]
+        vec![Edit::Flip { ids: self.ids(), center: center.unwrap_or(self.cursor), mirror }]
     }
     pub fn delete(&mut self, doc: &mut dyn Picker) -> Vec<Edit> {
         if self.busy() {
@@ -426,6 +523,26 @@ impl Tools {
                 self.add_vertex(at);
                 vec![]
             }
+            Mode::Graphic(GraphicKind::Arc) => {
+                let picked = match &self.phase {
+                    Phase::Path { points } => points.clone(),
+                    _ => vec![],
+                };
+                match picked[..] {
+                    [center, start] => match arc_through(center, start, at, self.straight_first) {
+                        Some([a, m, b]) => {
+                            self.phase = Phase::Idle;
+                            let shape = Graphic::Arc(a, m, b);
+                            vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }]
+                        }
+                        None => vec![],
+                    },
+                    _ => {
+                        self.add_vertex(at);
+                        vec![]
+                    }
+                }
+            }
             Mode::Graphic(kind) => {
                 let Phase::Path { points } = &self.phase else {
                     self.phase = Phase::Path { points: vec![at] };
@@ -534,7 +651,7 @@ impl Tools {
                 }
                 let layer = self.layer.clone();
                 vec![if self.mode == Mode::Zone {
-                    Edit::Zone { layer, points }
+                    Edit::Zone { layer, points, spec: self.zone.clone() }
                 } else {
                     Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) }
                 }]
@@ -617,6 +734,29 @@ impl Tools {
                     Mode::Graphic(GraphicKind::Circle) => {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
                         vec![item(color(&self.layer), shape)]
+                    }
+                    Mode::Graphic(GraphicKind::Arc) => {
+                        let bent = path.get(1).and_then(|&s| arc_through(path[0], s, self.cursor, self.straight_first));
+                        let radius = run(&[path[0], *path.get(1).unwrap_or(&self.cursor)], hair, HINT);
+                        match bent {
+                            Some([a, m, b]) => {
+                                // Close enough to read as round while it is being drawn.
+                                let (r, from) = (dist(path[0], a), angle_of(path[0], a));
+                                let half = turn(from, angle_of(path[0], m), true);
+                                let sweep = if half < std::f64::consts::PI { 2. * half } else { 2. * (half - std::f64::consts::TAU) };
+                                let mut arc: Vec<XY> = (0..=48)
+                                    .map(|k| {
+                                        let t = from + sweep * k as f64 / 48.;
+                                        [path[0][0] + r * t.cos(), path[0][1] + r * t.sin()]
+                                    })
+                                    .collect();
+                                arc.push(b);
+                                let mut out = run(&arc, self.graphic_width.max(hair), color(&self.layer));
+                                out.extend(radius);
+                                out
+                            }
+                            None => radius,
+                        }
                     }
                     Mode::Measure => {
                         if path.len() == 1 {
@@ -793,7 +933,7 @@ mod tests {
             assert!(click(&mut t, p, 1, NONE).is_empty());
         }
         let made = click(&mut t, [0., 0.], 1, NONE);
-        assert_eq!(made, [Edit::Zone { layer: "F.Cu".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]] }]);
+        assert_eq!(made, [Edit::Zone { layer: "F.Cu".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]], spec: ZoneSpec::default() }]);
         click(&mut t, [0., 0.], 1, NONE);
         assert!(t.finish().is_empty());
     }

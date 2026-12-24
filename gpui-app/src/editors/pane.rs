@@ -10,7 +10,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
+use super::tools::{Edit, GraphicKind, LabelKind, Mirror, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::engine::{Child, Document, LayerInfo, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
@@ -1694,7 +1694,8 @@ impl KicadBloodPane {
             Duplicate => tools.pick_up(false, true, &mut pick),
             Rotate => edits = tools.rotate(90., center, &mut pick),
             RotateBack => edits = tools.rotate(-90., center, &mut pick),
-            Flip => edits = tools.flip(center, &mut pick),
+            Flip => edits = tools.flip(center, Mirror::Horizontal, &mut pick),
+            FlipVertical => edits = tools.flip(center, Mirror::Vertical, &mut pick),
             Wire => tools.set_mode(Mode::Wire { bus: false }),
             Bus => tools.set_mode(Mode::Wire { bus: true }),
             Junction => tools.set_mode(Mode::Junction),

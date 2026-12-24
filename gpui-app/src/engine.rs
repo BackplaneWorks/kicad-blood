@@ -308,6 +308,8 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn start_fill(&mut self) -> Result<Fill, String>;
+    fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
@@ -703,8 +705,7 @@ impl Document {
 
 pub mod agents;
 mod blood;
-pub use blood::Child;
-pub use blood::Reader;
+pub use blood::{Child, Fill, Filled, Reader};
 mod checks;
 use blood::open_session;
 pub use checks::{Check, Report};

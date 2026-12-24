@@ -1,0 +1,1077 @@
+//! Edits that rewrite whole items: flip, duplicate, drag, zones, graphics, text and properties.
+//! Each becomes one Blood transaction, so one undo. The rules follow KiCad's `Flip` methods.
+use super::*;
+use crate::editors::{
+    library::uuid,
+    sexpr::{Sexpr, atom, list, num, quote},
+    tools::{Graphic, Mirror, ZoneSpec, elbow45, elbow90},
+};
+use std::collections::{BTreeMap, HashSet};
+
+/// The items an edit writes and the ones it removes.
+#[derive(Default)]
+pub(super) struct Batch {
+    pub put: Vec<Sexpr>,
+    pub gone: Vec<Raw>,
+    /// Which of `put` the person should end up holding; all of them when empty.
+    pub made: Vec<usize>,
+}
+
+fn same(a: XY, b: XY) -> bool {
+    (a[0] - b[0]).hypot(a[1] - b[1]) < 2e-6
+}
+
+/// The key of a point in a list, for items that are not footprints.
+const POINTS: [&str; 6] = ["at", "start", "mid", "end", "center", "xy"];
+
+/// Apply `f` to every point of an item. Offsets inside a zone's layer properties are not points.
+fn map_points(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
+    let Sexpr::List(items) = n else { return };
+    for c in items.iter_mut() {
+        if POINTS.contains(&c.key()) {
+            if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+                let p = f([x, y]);
+                let v = c.items_mut();
+                v[1] = num(p[0]);
+                v[2] = num(p[1]);
+            }
+        } else if !matches!(c.key(), "hatch_position" | "effects" | "stroke") {
+            map_points(c, f);
+        }
+    }
+}
+fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
+    if n.key() == "footprint" {
+        for c in n.items_mut() {
+            match c.key() {
+                "at" => {
+                    if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+                        let p = f([x, y]);
+                        c.items_mut()[1] = num(p[0]);
+                        c.items_mut()[2] = num(p[1]);
+                    }
+                }
+                "transform" => {
+                    if let Some(p) = c.xy("translate") {
+                        c.set(list("translate", f(p).map(num)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+    n.items_mut().retain(|c| c.key() != "render_cache");
+    map_points(n, f);
+}
+pub(super) fn shift(n: &mut Sexpr, [dx, dy]: XY) {
+    move_to(n, &|p| [p[0] + dx, p[1] + dy]);
+}
+
+/// An angle as KiCad writes a text's or a pad's, from 0 up to a full turn.
+fn turned(a: f64) -> Sexpr {
+    // Tidy the noise of subtracting floats first.
+    num(((a * 1e6).round() / 1e6).rem_euclid(360.))
+}
+/// A footprint's own angle, which it writes from -180 to 180.
+fn half_turned(a: f64) -> Sexpr {
+    let a = ((a * 1e6).round() / 1e6).rem_euclid(360.);
+    num(if a > 180. { a - 360. } else { a })
+}
+fn set_angle(at: &mut Sexpr, a: Sexpr) {
+    let v = at.items_mut();
+    v.truncate(3);
+    v.push(a);
+}
+fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
+    if let Some(at) = n.get_mut("at") {
+        let a = turned(f(at.num(2).unwrap_or(0.)));
+        set_angle(at, a);
+    }
+}
+
+/// The layer on the other side. Inner copper mirrors within the stack.
+fn other_side(name: &str, copper: usize) -> String {
+    if let Some(rest) = name.strip_prefix("F.") {
+        return format!("B.{rest}");
+    }
+    if let Some(rest) = name.strip_prefix("B.") {
+        return format!("F.{rest}");
+    }
+    let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse::<usize>().ok());
+    match inner {
+        Some(n) if copper >= 4 && n >= 1 && n + 2 <= copper => format!("In{}.Cu", copper - 1 - n),
+        _ => name.to_string(),
+    }
+}
+fn two_sided(name: &str) -> bool {
+    name.starts_with("F.") || name.starts_with("B.")
+}
+/// Where a layer comes in KiCad's own order, for the pair a via spans.
+fn depth(name: &str) -> usize {
+    match name {
+        "F.Cu" => 0,
+        "B.Cu" => usize::MAX,
+        _ => name.trim_start_matches("In").trim_end_matches(".Cu").parse().unwrap_or(1),
+    }
+}
+fn flip_layers(n: &mut Sexpr, copper: usize) {
+    let via = matches!(n.key(), "via" | "backdrill" | "tertiary_drill");
+    let Sexpr::List(items) = n else { return };
+    for c in items.iter_mut() {
+        match c.key() {
+            "layer" | "layers" => {
+                for l in c.items_mut().iter_mut().skip(1) {
+                    if let Sexpr::Atom(a) = l {
+                        // `knockout` sits here too, unquoted.
+                        if a.starts_with('"') {
+                            let name = l.text();
+                            *l = quote(&other_side(&name, copper));
+                        }
+                    }
+                }
+                if via && c.items().len() == 3 && depth(&c.arg(0)) > depth(&c.arg(1)) {
+                    c.items_mut().swap(1, 2);
+                }
+            }
+            "tenting" | "covering" | "plugging" => {
+                for side in c.items_mut().iter_mut().skip(1) {
+                    let to = match side {
+                        Sexpr::Atom(a) => match a.as_str() {
+                            "front" => atom("back"),
+                            "back" => atom("front"),
+                            _ => continue,
+                        },
+                        Sexpr::List(v) => {
+                            v[0] = match v[0].text().as_str() {
+                                "front" => atom("back"),
+                                "back" => atom("front"),
+                                _ => continue,
+                            };
+                            continue;
+                        }
+                    };
+                    *side = to;
+                }
+            }
+            "front_post_machining" => c.items_mut()[0] = atom("back_post_machining"),
+            "back_post_machining" => c.items_mut()[0] = atom("front_post_machining"),
+            _ => flip_layers(c, copper),
+        }
+    }
+}
+/// Text is read from the side it is on, so moving it over mirrors it.
+fn flip_text(n: &mut Sexpr) {
+    if !n.get("layer").is_some_and(|l| two_sided(&l.arg(0))) {
+        return;
+    }
+    let Some(effects) = n.get_mut("effects") else { return };
+    match effects.get_mut("justify") {
+        Some(j) => {
+            let was = j.items().len();
+            j.items_mut().retain(|w| w.text() != "mirror");
+            if j.items().len() == was {
+                j.items_mut().push(atom("mirror"));
+            }
+            if j.items().len() == 1 {
+                effects.items_mut().retain(|c| c.key() != "justify");
+            }
+        }
+        None => {
+            // Before `hide`, after the font, as KiCad writes it.
+            let at = effects.items().iter().position(|c| c.key() == "font").map_or(1, |i| i + 1);
+            effects.items_mut().insert(at, list("justify", [atom("mirror")]));
+        }
+    }
+}
+fn swap_ends(n: &mut Sexpr) {
+    if let (Some(a), Some(b)) = (n.xy("start"), n.xy("end")) {
+        n.set(list("start", b.map(num)));
+        n.set(list("end", a.map(num)));
+    }
+}
+/// A pad keeps its copper but is seen from below: everything in its own frame mirrors in y.
+fn flip_pad(pad: &mut Sexpr) {
+    let up = |p: XY| [p[0], -p[1]];
+    let mut stack = vec![pad];
+    while let Some(n) = stack.pop() {
+        for c in n.items_mut().iter_mut().filter(|c| !c.items().is_empty()) {
+            match c.key() {
+                "offset" | "rect_delta" | "trapezoid_delta" => {
+                    if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+                        c.items_mut()[1] = num(x);
+                        c.items_mut()[2] = num(-y);
+                    }
+                }
+                "chamfer" => {
+                    let on: HashSet<String> = c.items()[1..].iter().map(Sexpr::text).collect();
+                    let v = c.items_mut();
+                    v.truncate(1);
+                    for (corner, from) in [
+                        ("top_left", "bottom_left"),
+                        ("top_right", "bottom_right"),
+                        ("bottom_left", "top_left"),
+                        ("bottom_right", "top_right"),
+                    ] {
+                        if on.contains(from) {
+                            v.push(atom(corner));
+                        }
+                    }
+                }
+                "primitives" => {
+                    for shape in c.items_mut().iter_mut().filter(|c| !c.items().is_empty()) {
+                        map_points(shape, &up);
+                        if shape.key() == "gr_arc" {
+                            swap_ends(shape);
+                        }
+                    }
+                }
+                "drill" | "padstack" | "layer" => stack.push(c),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
+fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
+    if let Some(odd) = fp.items().iter().find(|c| matches!(c.key(), "barcode" | "table" | "dimension" | "image")) {
+        return Err(format!("Footprints with a {} cannot be flipped yet", odd.key()));
+    }
+    move_to(fp, &|p| [2. * x - p[0], p[1]]);
+    let half = |a: f64| 180. - a;
+    if let Some(r) = fp.get_mut("transform").and_then(|t| t.get_mut("rotate")) {
+        let a = half_turned(half(r.num(0).unwrap_or(0.)));
+        r.items_mut().truncate(1);
+        r.items_mut().push(a);
+    } else {
+        map_angle(fp, half);
+    }
+    flip_layers(fp, copper);
+    let up = |p: XY| [p[0], -p[1]];
+    for c in fp.items_mut().iter_mut().filter(|c| !c.items().is_empty()) {
+        match c.key().to_string().as_str() {
+            "pad" => {
+                if let Some(at) = c.get_mut("at") {
+                    let (px, py) = (at.num(0).unwrap_or(0.), at.num(1).unwrap_or(0.));
+                    let a = half(at.num(2).unwrap_or(0.));
+                    let mut v = vec![num(px), num(-py)];
+                    let a = turned(a);
+                    if a.text() != "0" {
+                        v.push(a);
+                    }
+                    *at = list("at", v);
+                }
+                flip_pad(c);
+            }
+            "property" | "fp_text" => {
+                c.items_mut().retain(|c| c.key() != "render_cache");
+                map_points(c, &up);
+                map_angle(c, |a| -a);
+                flip_text(c);
+            }
+            "fp_text_box" => {
+                c.items_mut().retain(|c| c.key() != "render_cache");
+                map_points(c, &up);
+                if let Some(a) = c.get_mut("angle") {
+                    let v = turned(-a.num(0).unwrap_or(0.));
+                    a.items_mut()[1] = v;
+                }
+                flip_text(c);
+            }
+            "zone" => {
+                map_points(c, &up);
+                flip_hatch(c, 0.);
+            }
+            "fp_arc" => {
+                map_points(c, &up);
+                swap_ends(c);
+            }
+            k if k.starts_with("fp_") || k == "point" => map_points(c, &up),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+/// Hatching mirrors about an axis at `axis` degrees.
+fn flip_hatch(zone: &mut Sexpr, axis: f64) {
+    let Some(fill) = zone.get_mut("fill") else { return };
+    let turn = |n: &mut Sexpr| {
+        let a = num((2. * axis - n.num(0).unwrap_or(0.)).rem_euclid(180.));
+        n.items_mut()[1] = a;
+    };
+    if let Some(h) = fill.get_mut("hatch_orientation") {
+        turn(h);
+    }
+    if let Some(o) = fill.get_mut("thieving").and_then(|t| t.get_mut("orientation")) {
+        turn(o);
+    }
+}
+/// Any other board item, left to right about `x`.
+fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
+    let kind = n.key().to_string();
+    if matches!(kind.as_str(), "table" | "barcode" | "group" | "generated" | "image") {
+        return Err(format!("A {kind} cannot be flipped yet"));
+    }
+    move_to(n, &|p| [2. * x - p[0], p[1]]);
+    flip_layers(n, copper);
+    match kind.as_str() {
+        "gr_text" => {
+            map_angle(n, |a| -a);
+            flip_text(n);
+        }
+        "gr_text_box" => {
+            if let Some(a) = n.get_mut("angle") {
+                let v = turned(-a.num(0).unwrap_or(0.));
+                a.items_mut()[1] = v;
+            }
+            flip_text(n);
+        }
+        "gr_arc" => swap_ends(n),
+        "zone" => flip_hatch(n, 90.),
+        "dimension" => {
+            let vertical = n.get("orientation").is_some_and(|o| o.num(0) == Some(1.));
+            let across = n.get("type").is_some_and(|t| t.arg(0) == "aligned" || vertical);
+            if across {
+                if let Some(h) = n.get("height").and_then(|h| h.num(0)) {
+                    n.set(list("height", [num(-h)]));
+                }
+            }
+            if let Some(t) = n.get_mut("gr_text") {
+                map_angle(t, |a| 180. - a);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// A schematic item mirrored on itself about `at`.
+fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
+    let flip = |c: XY| move |p: XY| match how {
+        Mirror::Horizontal => [2. * c[0] - p[0], p[1]],
+        Mirror::Vertical => [p[0], 2. * c[1] - p[1]],
+    };
+    match n.key().to_string().as_str() {
+        "symbol" => {
+            let from = n.xy("at").ok_or("Missing symbol position")?;
+            let to = flip(at)(from);
+            shift(n, [to[0] - from[0], to[1] - from[1]]);
+            // Reversed twice about different axes is half a turn.
+            let (this, other) = if how == Mirror::Horizontal { ("y", "x") } else { ("x", "y") };
+            match n.get("mirror").map(|m| m.arg(0)) {
+                Some(m) if m == this => n.items_mut().retain(|c| c.key() != "mirror"),
+                Some(m) if m == other => {
+                    n.items_mut().retain(|c| c.key() != "mirror");
+                    map_angle(n, |a| a + 180.);
+                }
+                _ => {
+                    let i = n.items().iter().position(|c| c.key() == "at").map_or(1, |i| i + 1);
+                    n.items_mut().insert(i, list("mirror", [atom(this)]));
+                }
+            }
+        }
+        "wire" | "bus" | "bus_entry" | "junction" | "no_connect" | "polyline" | "circle" | "rectangle" => {
+            map_points(n, &flip(at));
+            if n.key() == "bus_entry" {
+                let size = n.xy("size").ok_or("Missing bus entry size")?;
+                let [w, h] = if how == Mirror::Horizontal { [-size[0], size[1]] } else { [size[0], -size[1]] };
+                n.set(list("size", [num(w), num(h)]));
+            }
+        }
+        "arc" => {
+            map_points(n, &flip(at));
+            swap_ends(n);
+        }
+        "label" | "global_label" | "hierarchical_label" | "text" => {
+            let from = n.xy("at").ok_or("Missing label position")?;
+            let to = flip(at)(from);
+            shift(n, [to[0] - from[0], to[1] - from[1]]);
+            let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
+            let lies = angle % 180. == 0.;
+            if lies == (how == Mirror::Horizontal) {
+                let a = num((angle + 180.) % 360.);
+                if let Some(at) = n.get_mut("at") {
+                    set_angle(at, a);
+                }
+                if let Some(e) = n.get_mut("effects") {
+                    let right = e.get("justify").is_some_and(|j| j.items().iter().any(|w| w.text() == "right"));
+                    e.items_mut().retain(|c| c.key() != "justify");
+                    e.items_mut().push(list("justify", [atom(if right { "left" } else { "right" })]));
+                }
+            }
+        }
+        k => return Err(format!("A {k} cannot be mirrored yet")),
+    }
+    Ok(())
+}
+
+fn stroke(width: f64) -> Sexpr {
+    list("stroke", [list("width", [num(width)]), list("type", [atom("default")])])
+}
+pub(super) fn fresh() -> Sexpr {
+    list("uuid", [uuid()])
+}
+fn point(key: &str, p: XY) -> R<Sexpr> {
+    for x in p {
+        units(x)?;
+    }
+    Ok(list(key, p.map(num)))
+}
+fn points(v: &[XY]) -> R<Sexpr> {
+    Ok(list("pts", v.iter().map(|&p| point("xy", p)).collect::<R<Vec<_>>>()?))
+}
+fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
+    let (key, mut body) = match shape {
+        Graphic::Line(a, b) => ("gr_line", vec![point("start", *a)?, point("end", *b)?]),
+        Graphic::Rect(a, b) => ("gr_rect", vec![point("start", *a)?, point("end", *b)?]),
+        Graphic::Circle(c, r) => ("gr_circle", vec![point("center", *c)?, point("end", [c[0] + r, c[1]])?]),
+        Graphic::Arc(a, m, b) => ("gr_arc", vec![point("start", *a)?, point("mid", *m)?, point("end", *b)?]),
+        Graphic::Poly(v) => ("gr_poly", vec![points(v)?]),
+    };
+    if !width.is_finite() || width < 0. {
+        return Err("Invalid line width".into());
+    }
+    body.push(stroke(width));
+    if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..)) {
+        body.push(list("fill", [atom("no")]));
+    }
+    body.extend([list("layer", [quote(layer)]), fresh()]);
+    Ok(list(key, body))
+}
+fn text(layer: &str, at: XY, text: &str, height: f64) -> R<Sexpr> {
+    if height.is_nan() || height <= 0. {
+        return Err("Invalid text height".into());
+    }
+    let [x, y] = at;
+    units(x)?;
+    units(y)?;
+    let mut effects = list(
+        "effects",
+        [list("font", [list("size", [num(height), num(height)]), list("thickness", [num(height * 0.15)])])],
+    );
+    if layer.starts_with("B.") {
+        effects.items_mut().push(list("justify", [atom("mirror")]));
+    }
+    Ok(list(
+        "gr_text",
+        [quote(text), list("at", [num(x), num(y), num(0.)]), list("layer", [quote(layer)]), fresh(), effects],
+    ))
+}
+fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
+    if outline.len() < 3 {
+        return Err("A zone needs three corners".into());
+    }
+    let mut n = vec![];
+    if !spec.net.is_empty() && spec.keepout.is_none() {
+        n.push(list("net", [quote(&spec.net)]));
+    }
+    let mut layers = vec![layer.to_string()];
+    layers.extend(spec.layers.iter().filter(|l| *l != layer).cloned());
+    n.push(list(if layers.len() > 1 { "layers" } else { "layer" }, layers.iter().map(|l| quote(l))));
+    n.push(fresh());
+    if !spec.name.is_empty() {
+        n.push(list("name", [quote(&spec.name)]));
+    }
+    n.push(list("hatch", [atom(if spec.keepout.is_some() { "full" } else { "edge" }), num(0.5)]));
+    if spec.priority > 0 {
+        n.push(list("priority", [num(spec.priority.into())]));
+    }
+    let gap = list("clearance", [num(if spec.keepout.is_some() { 0. } else { spec.clearance })]);
+    n.push(list("connect_pads", if spec.solid { vec![atom("yes"), gap] } else { vec![gap] }));
+    n.push(list("min_thickness", [num(spec.min_thickness)]));
+    if let Some(no) = &spec.keepout {
+        let says = |key, no: bool| list(key, [atom(if no { "not_allowed" } else { "allowed" })]);
+        n.push(list(
+            "keepout",
+            [
+                says("tracks", no.tracks),
+                says("vias", no.vias),
+                says("pads", no.pads),
+                says("copperpour", no.copper),
+                says("footprints", no.footprints),
+            ],
+        ));
+        n.push(list("placement", [list("enabled", [atom("no")]), list("sheetname", [quote("")])]));
+    }
+    n.push(list(
+        "fill",
+        [
+            list("thermal_gap", [num(spec.thermal_gap)]),
+            list("thermal_bridge_width", [num(spec.thermal_bridge)]),
+            list("island_removal_mode", [num(0.)]),
+        ],
+    ));
+    n.push(list("polygon", [points(outline)?]));
+    Ok(list("zone", n))
+}
+
+/// A number the person typed, in mm unless it says otherwise.
+fn length(value: &str) -> R<f64> {
+    let v = value.trim();
+    let (n, unit) = v.split_at(v.find(|c: char| c.is_ascii_alphabetic() || c == '"').unwrap_or(v.len()));
+    let n: f64 = n.trim().parse().map_err(|_| format!("{value} is not a length"))?;
+    let mm = match unit.trim() {
+        "" | "mm" => n,
+        "mil" | "mils" => n * 0.0254,
+        "in" | "\"" => n * 25.4,
+        "um" => n / 1e3,
+        u => return Err(format!("{u} is not a unit of length")),
+    };
+    units(mm)?;
+    Ok(mm)
+}
+fn positive(value: &str) -> R<f64> {
+    length(value).and_then(|v| if v > 0. { Ok(v) } else { Err("It must be more than zero".into()) })
+}
+fn yes(value: &str) -> R<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        _ => Err(format!("{value} is neither yes nor no")),
+    }
+}
+
+impl Doc {
+    fn copper(&self) -> usize {
+        self.layers.iter().filter(|l| l.copper).count()
+    }
+    fn known_layer(&self, name: &str) -> R<()> {
+        self.layers.iter().any(|l| l.name == name).then_some(()).ok_or_else(|| format!("The board has no layer {name}"))
+    }
+    /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.
+    fn named_nets(&self) -> R<()> {
+        let Some(t) = self.items.iter().find(|t| t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE))
+        else {
+            return Ok(());
+        };
+        match self.expression(*t)?.get("net").and_then(|n| n.items().get(1)) {
+            Some(Sexpr::Atom(a)) if !a.starts_with('"') => {
+                Err("This board is in an older format. Save it once in KiCad 10 to add nets here".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The edits this module knows, or `None` for the others.
+    pub(super) fn rewrite(&mut self, edit: &Edit) -> R<Option<Batch>> {
+        let board = self.kind == KB_DOC_BOARD;
+        let mut batch = Batch::default();
+        match edit {
+            Edit::Flip { ids, center, mirror } => {
+                let copper = self.copper();
+                for t in self.owners(ids)? {
+                    let mut n = self.expression(t)?;
+                    match (board, n.key() == "footprint") {
+                        (true, true) => flip_footprint(&mut n, center[0], copper)?,
+                        (true, false) => flip_item(&mut n, center[0], copper)?,
+                        _ => mirror_symbolic(&mut n, *center, *mirror)?,
+                    }
+                    batch.put.push(n);
+                }
+            }
+            Edit::Duplicate { ids, delta } => {
+                for t in self.owners(ids)? {
+                    let mut n = self.expression(t)?;
+                    if n.key() == "group" {
+                        return Err("Duplicate the group's items, not the group".into());
+                    }
+                    shift(&mut n, *delta);
+                    super::placement::renew(&mut n);
+                    if board {
+                        // The copy is no longer the part the schematic knows.
+                        n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
+                    } else if n.key() == "symbol" {
+                        super::placement::unnumber(&mut n);
+                    }
+                    batch.put.push(n);
+                }
+            }
+            Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,
+            Edit::Zone { layer, points, spec } if board => {
+                self.known_layer(layer)?;
+                spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
+                if spec.keepout.is_none() && !layer.ends_with(".Cu") {
+                    return Err("Choose a copper layer for the zone".into());
+                }
+                self.named_nets()?;
+                batch.put.push(zone(layer, points, spec)?);
+            }
+            Edit::Graphic { layer, width, shape } if board => {
+                self.known_layer(layer)?;
+                batch.put.push(graphic(layer, *width, shape)?);
+            }
+            Edit::Text { layer, at, text: words, height } if board => {
+                self.known_layer(layer)?;
+                batch.put.push(text(layer, *at, words, *height)?);
+            }
+            Edit::Text { at, text: words, .. } => batch.put.push(list(
+                "text",
+                [
+                    quote(words),
+                    list("exclude_from_sim", [atom("no")]),
+                    list("at", [num(at[0]), num(at[1]), num(0.)]),
+                    list("effects", [list("font", [list("size", [num(1.27), num(1.27)])])]),
+                    fresh(),
+                ],
+            )),
+            Edit::SetProperty { id, key, value } if board => {
+                let t = self.get(*id)?;
+                let mut n = self.expression(t)?;
+                self.set_board_property(&mut n, key, value)?;
+                batch.put.push(n);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(batch))
+    }
+    fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
+        if ids.is_empty() {
+            return Err("No items selected".into());
+        }
+        ids.iter().map(|&id| self.get(id)).collect()
+    }
+
+    /// Commit a batch as one undoable step. Gives the ids of what it wrote.
+    pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
+        let a = api();
+        let mut keys = vec![];
+        for n in &batch.put {
+            let key = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+            if keys.contains(&key) {
+                return Err("Duplicate item UUID".into());
+            }
+            keys.push(key);
+        }
+        let mut tx = 0;
+        status("begin", unsafe {
+            a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
+        })?;
+        let staged = (|| {
+            for t in &batch.gone {
+                status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
+            }
+            for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
+                let text = n.compact();
+                status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+            }
+            status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
+        })();
+        if let Err(e) = staged {
+            // A refused commit leaves the transaction open; one that failed may already have closed it.
+            unsafe { a.kb_tx_rollback(self.h, tx) };
+            return Err(e);
+        }
+        self.refresh()?;
+        let made: Vec<_> = if batch.made.is_empty() {
+            keys
+        } else {
+            batch.made.iter().map(|&i| keys[i]).collect()
+        };
+        Ok(made.iter().filter_map(|k| self.stable.get(k).copied()).collect())
+    }
+
+    /// Move items and keep what was joined to them joined. A stretched track or wire is bent so
+    /// that it still runs at 45 or 90 degrees.
+    fn drag(&mut self, ids: &[u64], delta: XY) -> R<Batch> {
+        let board = self.kind == KB_DOC_BOARD;
+        let moved: HashSet<u64> = ids.iter().copied().collect();
+        let mut batch = Batch::default();
+        for t in self.owners(ids)? {
+            let mut n = self.expression(t)?;
+            shift(&mut n, delta);
+            batch.made.push(batch.put.len());
+            batch.put.push(n);
+        }
+        // Where something can be joined to what moves.
+        let slack = 1000;
+        let boxes: Vec<_> = self
+            .items
+            .iter()
+            .zip(&self.ids)
+            .filter(|(_, id)| moved.contains(id))
+            .map(|(t, _)| [t.x0 - slack, t.y0 - slack, t.x1 + slack, t.y1 + slack])
+            .collect();
+        let candidates: Vec<(usize, Raw)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_WIRE | KB_ITEM_BUS)
+                    && !moved.contains(&self.ids[*i])
+                    && boxes.iter().any(|b| t.x0 <= b[2] && t.x1 >= b[0] && t.y0 <= b[3] && t.y1 >= b[1])
+            })
+            .map(|(i, t)| (i, *t))
+            .collect();
+        for (i, t) in candidates {
+            let mut n = self.expression(t)?;
+            let ends = if board {
+                n.xy("start").zip(n.xy("end"))
+            } else {
+                n.get("pts").and_then(|p| {
+                    let v: Vec<XY> = p.all("xy").filter_map(|x| Some([x.num(0)?, x.num(1)?])).collect();
+                    (v.len() == 2).then(|| (v[0], v[1]))
+                })
+            };
+            let Some((a, b)) = ends else { continue };
+            let net = self.text_at(t.net_off, t.net_len)?;
+            let joined = |p: XY| -> R<bool> {
+                for h in self.hits(p, 0.0005)? {
+                    let h = h as usize;
+                    let other = self.items.get(h).ok_or("Invalid hit")?;
+                    let electric = if board {
+                        // A pad or a track end on this track's own layer and net.
+                        (match other.kind {
+                            KB_ITEM_PAD | KB_ITEM_VIA => true,
+                            KB_ITEM_TRACK => other.layer == t.layer,
+                            _ => false,
+                        }) && self.text_at(other.net_off, other.net_len)? == net
+                    } else {
+                        matches!(other.kind, KB_ITEM_PIN | KB_ITEM_SHEET_PIN | KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL)
+                    };
+                    if h != i && electric && moved.contains(&self.ids[h]) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            let to = |p: XY| [p[0] + delta[0], p[1] + delta[1]];
+            let path = match (joined(a)?, joined(b)?) {
+                (false, false) => continue,
+                (true, true) => {
+                    shift(&mut n, delta);
+                    batch.put.push(n);
+                    continue;
+                }
+                // Bend beside the end that moved, so the far one leaves as it did.
+                (true, false) => bend(b, a, to(a), board).into_iter().rev().collect::<Vec<_>>(),
+                (false, true) => bend(a, b, to(b), board),
+            };
+            if n.key() == "arc" {
+                return Err("A curved track is attached; move it or delete it first".into());
+            }
+            if path.len() < 2 {
+                batch.gone.push(t);
+                continue;
+            }
+            for (k, leg) in path.windows(2).enumerate() {
+                let mut piece = n.clone();
+                if board {
+                    piece.set(point("start", leg[0])?);
+                    piece.set(point("end", leg[1])?);
+                } else {
+                    piece.set(points(leg)?);
+                }
+                if k > 0 {
+                    piece.set(fresh());
+                }
+                batch.put.push(piece);
+            }
+        }
+        Ok(batch)
+    }
+
+    fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+        if let Some(field) = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == key) {
+            *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
+            return Ok(());
+        }
+        let kind = n.key().to_string();
+        let part = kind == "footprint";
+        match key {
+            "X" | "Y" => {
+                let v = length(value)?;
+                let from = anchor(n).ok_or("This item has no single position")?;
+                shift(n, if key == "X" { [v - from[0], 0.] } else { [0., v - from[1]] });
+            }
+            "Angle" => {
+                let v: f64 = value.trim().trim_end_matches('°').parse().map_err(|_| format!("{value} is not an angle"))?;
+                units(v)?;
+                if part {
+                    set_footprint_angle(n, v)
+                } else {
+                    map_angle(n, |_| v)
+                }
+            }
+            "Layer" if part => return Err("Flip the footprint to change its side".into()),
+            "Layer" => {
+                self.known_layer(value)?;
+                if matches!(kind.as_str(), "segment" | "arc" | "zone") && !value.ends_with(".Cu") && n.get("keepout").is_none() {
+                    return Err(format!("{value} is not copper"));
+                }
+                n.items_mut().retain(|c| c.key() != "layers");
+                n.set(list("layer", [quote(value)]));
+            }
+            "Net" => {
+                self.named_nets()?;
+                if value.is_empty() {
+                    n.items_mut().retain(|c| c.key() != "net");
+                } else {
+                    let known = self.items.iter().any(|t| t.net_len > 0 && self.text_at(t.net_off, t.net_len) == Ok(value));
+                    if !known {
+                        return Err(format!("The board has no net {value}"));
+                    }
+                    let net = list("net", [quote(value)]);
+                    if n.get("net").is_some() { n.set(net) } else { n.items_mut().insert(1, net) }
+                }
+            }
+            "Width" if matches!(kind.as_str(), "segment" | "arc") => n.set(list("width", [num(positive(value)?)])),
+            "Width" => {
+                let v = length(value)?;
+                n.get_mut("stroke").ok_or("This item has no line width")?.set(list("width", [num(v)]));
+            }
+            "Size" | "Drill" if kind == "via" => {
+                let v = positive(value)?;
+                let of = |k: &str| n.get(k).and_then(|s| s.num(0)).unwrap_or(0.);
+                let (size, drill) = if key == "Size" { (v, of("drill")) } else { (of("size"), v) };
+                if drill >= size {
+                    return Err("The drill must be smaller than the via".into());
+                }
+                n.set(list(if key == "Size" { "size" } else { "drill" }, [num(v)]));
+            }
+            "Text" => n.items_mut()[1] = quote(value),
+            "Text height" => {
+                let v = positive(value)?;
+                n.get_mut("effects").and_then(|e| e.get_mut("font")).ok_or("This text has no font")?.set(list("size", [num(v), num(v)]));
+                n.items_mut().retain(|c| c.key() != "render_cache");
+            }
+            "Locked" => {
+                n.items_mut().retain(|c| c.key() != "locked" && c.text() != "locked");
+                if yes(value)? {
+                    // Text and footprints put it after their name.
+                    let at = n.items().iter().position(|c| !c.items().is_empty()).unwrap_or(1);
+                    n.items_mut().insert(at, list("locked", [atom("yes")]));
+                }
+            }
+            "Zone name" => {
+                n.items_mut().retain(|c| c.key() != "name");
+                if !value.is_empty() {
+                    let at = n.items().iter().position(|c| c.key() == "hatch").unwrap_or(1);
+                    n.items_mut().insert(at, list("name", [quote(value)]));
+                }
+            }
+            "Priority" => {
+                let v: u32 = value.trim().parse().map_err(|_| "The priority is a whole number")?;
+                n.items_mut().retain(|c| c.key() != "priority");
+                if v > 0 {
+                    let at = n.items().iter().position(|c| c.key() == "connect_pads").unwrap_or(1);
+                    n.items_mut().insert(at, list("priority", [num(v.into())]));
+                }
+            }
+            "Clearance" => {
+                let v = length(value)?;
+                n.get_mut("connect_pads").ok_or("Not a copper zone")?.set(list("clearance", [num(v)]));
+            }
+            "Minimum width" => n.set(list("min_thickness", [num(positive(value)?)])),
+            "Thermal gap" | "Thermal spoke width" => {
+                let v = positive(value)?;
+                let k = if key == "Thermal gap" { "thermal_gap" } else { "thermal_bridge_width" };
+                n.get_mut("fill").ok_or("Not a copper zone")?.set(list(k, [num(v)]));
+            }
+            "Pad connection" => {
+                let word = match value.trim().to_ascii_lowercase().as_str() {
+                    "thermal" => None,
+                    "solid" => Some("yes"),
+                    "none" => Some("no"),
+                    "thermal for through holes" => Some("thru_hole_only"),
+                    _ => return Err("Use thermal, solid, none or thermal for through holes".into()),
+                };
+                let c = n.get_mut("connect_pads").ok_or("Not a copper zone")?.items_mut();
+                c.retain(|w| !matches!(w, Sexpr::Atom(_)));
+                c.insert(0, atom("connect_pads"));
+                if let Some(w) = word {
+                    c.insert(1, atom(w));
+                }
+            }
+            _ => return Err(format!("{key} cannot be changed here")),
+        }
+        Ok(())
+    }
+
+    /// What a board item offers for editing beyond its fields, in the order a person reads it.
+    pub(super) fn board_properties(&self, n: &Sexpr) -> Vec<(String, String, bool)> {
+        let kind = n.key();
+        let mut out: Vec<(String, String, bool)> = vec![];
+        let mut add = |k: &str, v: String| out.push((k.into(), v, true));
+        let of = |n: &Sexpr, k: &str| n.get(k).map(|c| c.arg(0));
+        if let Some([x, y]) = anchor(n) {
+            add("X", num(x).text());
+            add("Y", num(y).text());
+        }
+        if matches!(kind, "footprint" | "gr_text") {
+            let a = n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2));
+            add("Angle", num(a.unwrap_or(0.)).text());
+        }
+        if kind != "footprint" && kind != "via" {
+            if let Some(l) = of(n, "layer") {
+                add("Layer", l);
+            }
+        }
+        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && n.get("keepout").is_none() {
+            add("Net", of(n, "net").unwrap_or_default());
+        }
+        match kind {
+            "segment" | "arc" => add("Width", of(n, "width").unwrap_or_default()),
+            "via" => {
+                add("Size", of(n, "size").unwrap_or_default());
+                add("Drill", of(n, "drill").unwrap_or_default());
+            }
+            "gr_text" => {
+                add("Text", n.arg(0));
+                if let Some(h) = n.at(&["effects", "font", "size"]) {
+                    add("Text height", h.arg(0));
+                }
+            }
+            "zone" => {
+                add("Zone name", of(n, "name").unwrap_or_default());
+                add("Priority", of(n, "priority").unwrap_or("0".into()));
+                if n.get("keepout").is_none() {
+                    let pads = n.get("connect_pads");
+                    add("Clearance", pads.and_then(|c| of(c, "clearance")).unwrap_or("0".into()));
+                    add("Minimum width", of(n, "min_thickness").unwrap_or_default());
+                    let how = match pads.map(|c| c.arg(0)).as_deref() {
+                        Some("yes") => "solid",
+                        Some("no") => "none",
+                        Some("thru_hole_only") => "thermal for through holes",
+                        _ => "thermal",
+                    };
+                    add("Pad connection", how.into());
+                    if let Some(fill) = n.get("fill") {
+                        add("Thermal gap", of(fill, "thermal_gap").unwrap_or_default());
+                        add("Thermal spoke width", of(fill, "thermal_bridge_width").unwrap_or_default());
+                    }
+                }
+            }
+            k if k.starts_with("gr_") => {
+                if let Some(w) = n.at(&["stroke", "width"]) {
+                    add("Width", w.arg(0));
+                }
+            }
+            _ => {}
+        }
+        add("Locked", if n.flag("locked") { "yes" } else { "no" }.into());
+        out
+    }
+}
+
+/// The path from `fixed` to `to`, where the straight run from `fixed` to `from` used to end.
+/// It leaves `fixed` the way it did before whenever that is one of the two ways to go.
+fn bend(fixed: XY, from: XY, to: XY, board: bool) -> Vec<XY> {
+    let was = [from[0] - fixed[0], from[1] - fixed[1]];
+    let mut best: Option<(f64, Vec<XY>)> = None;
+    for first in [true, false] {
+        let mut path = vec![fixed];
+        path.extend(if board { elbow45(fixed, to, first) } else { elbow90(fixed, to, first) });
+        path.dedup_by(|a, b| same(*a, *b));
+        let score = path.get(1).map_or(1., |p| {
+            let d = [p[0] - fixed[0], p[1] - fixed[1]];
+            let len = d[0].hypot(d[1]) * was[0].hypot(was[1]);
+            if len > 0. { (d[0] * was[0] + d[1] * was[1]) / len } else { 0. }
+        });
+        if best.as_ref().is_none_or(|b| score > b.0 + 1e-9) {
+            best = Some((score, path));
+        }
+    }
+    best.map(|b| b.1).unwrap_or_default()
+}
+
+/// The point an item is placed by. A line or an outline has none.
+fn anchor(n: &Sexpr) -> Option<XY> {
+    n.get("transform").and_then(|t| t.xy("translate")).or_else(|| n.xy("at")).or_else(|| n.xy("center"))
+}
+/// Pads and texts store their angle on the board, so they turn with the footprint.
+fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
+    let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
+    let by = angle - was;
+    if let Some(t) = fp.get_mut("transform") {
+        t.set(list("rotate", [half_turned(angle)]));
+    } else {
+        map_angle(fp, |_| angle);
+    }
+    for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text")) {
+        map_angle(c, |a| a + by);
+        c.items_mut().retain(|c| c.key() != "render_cache");
+    }
+}
+
+/// Join each hole to the outline around it, so that one closed contour holds the whole area.
+/// KiCad stores a pour this way. Rings are in nm; outlines turn one way and holes the other.
+pub(super) fn fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
+    let area = |r: &[[i64; 2]]| -> i128 {
+        (0..r.len())
+            .map(|i| {
+                let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                a[0] as i128 * b[1] as i128 - b[0] as i128 * a[1] as i128
+            })
+            .sum()
+    };
+    let rings: Vec<_> = rings.into_iter().filter(|r| r.len() > 2).map(|r| (area(&r), r)).collect();
+    // The biggest ring of all cannot be a hole.
+    let Some(sign) = rings.iter().max_by_key(|r| r.0.abs()).map(|r| r.0.signum()) else { return vec![] };
+    let (mut outer, holes): (Vec<_>, Vec<_>) = rings.into_iter().partition(|r| r.0.signum() == sign);
+    // Smallest first, so that a hole goes to the innermost outline around it.
+    outer.sort_by_key(|r| r.0.abs());
+    let mut out: Vec<Vec<[i64; 2]>> = outer.into_iter().map(|r| r.1).collect();
+    let shells = out.clone();
+    let mut grouped: BTreeMap<usize, Vec<Vec<[i64; 2]>>> = BTreeMap::new();
+    for (_, hole) in holes {
+        if let Some(i) = shells.iter().position(|s| holds(s, &hole)) {
+            grouped.entry(i).or_default().push(hole);
+        }
+    }
+    for (i, mut holes) in grouped {
+        for h in &mut holes {
+            let left = (0..h.len()).min_by_key(|&k| (h[k][0], h[k][1])).unwrap_or(0);
+            h.rotate_left(left);
+        }
+        // Left to right: whatever lies left of a hole is then already part of the contour.
+        holes.sort_by_key(|h| h[0]);
+        let ring = &mut out[i];
+        for h in holes {
+            let [x, y] = h[0];
+            let mut best: Option<(f64, usize)> = None;
+            for k in 0..ring.len() {
+                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+                if (a[1] > y) == (b[1] > y) && a[1] != y {
+                    continue;
+                }
+                let at = if a[1] == b[1] {
+                    a[0].max(b[0]) as f64
+                } else if (a[1] - y).signum() * (b[1] - y).signum() > 0 {
+                    continue;
+                } else {
+                    a[0] as f64 + (y - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64
+                };
+                if at <= x as f64 && best.is_none_or(|b| at > b.0) {
+                    best = Some((at, k));
+                }
+            }
+            let Some((at, k)) = best else { continue };
+            let join = [at.round() as i64, y];
+            let mut path = vec![join];
+            path.extend(&h);
+            path.extend([h[0], join]);
+            ring.splice(k + 1..k + 1, path);
+        }
+        ring.dedup();
+    }
+    out
+}
+fn holds(shell: &[[i64; 2]], hole: &[[i64; 2]]) -> bool {
+    // A hole may touch its outline, so let most of its corners decide.
+    let inside = |p: [i64; 2]| {
+        let mut odd = false;
+        for i in 0..shell.len() {
+            let (a, b) = (shell[i], shell[(i + 1) % shell.len()]);
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x = a[0] as f64 + (p[1] - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64;
+                odd ^= (p[0] as f64) < x;
+            }
+        }
+        odd
+    };
+    hole.iter().filter(|p| inside(**p)).count() * 2 > hole.len()
+}
+
+#[cfg(test)]
+#[path = "board_edits_tests.rs"]
+mod tests;
