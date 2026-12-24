@@ -36,6 +36,9 @@ pub enum Command {
     Sheet,
     SheetPin,
     AllSheetPins,
+    /// Pins of a sheet with no label inside go away.
+    CleanSheetPins,
+    NetClass,
     NextUnit,
     /// The slanted end of a wire on a bus.
     BusEntry,

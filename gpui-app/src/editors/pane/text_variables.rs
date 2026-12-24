@@ -207,7 +207,7 @@ impl KicadBloodPane {
         }
     }
     /// Draws again what the project file says, in all that is open.
-    fn reread_project(&mut self) -> Result<(), String> {
+    pub(super) fn reread_project(&mut self) -> Result<(), String> {
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
             sheet.doc.reread_project()?;
             sheet.refresh()?;

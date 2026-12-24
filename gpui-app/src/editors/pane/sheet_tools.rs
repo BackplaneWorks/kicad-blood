@@ -12,6 +12,13 @@ fn with_ending(file: &str) -> String {
     if file.to_ascii_lowercase().ends_with(".kicad_sch") { file } else { format!("{file}.kicad_sch") }
 }
 
+/// The pins of `sheet` that have no label inside. Capitals do not count here, as in KiCad.
+fn spare_pins(sheet: &Sexpr, inside: &Sexpr) -> Vec<String> {
+    let labels: std::collections::BTreeSet<String> = inside.all("hierarchical_label").map(|l| l.arg(0).to_lowercase()).collect();
+    let mut out: Vec<String> = sheet.all("pin").map(|p| p.arg(0)).filter(|p| !labels.contains(&p.to_lowercase())).collect();
+    out.dedup();
+    out
+}
 /// The labels of `inside` that have no pin on `sheet`, with their shapes.
 fn unplaced(sheet: &Sexpr, inside: &Sexpr) -> Vec<(String, String)> {
     let mut seen: std::collections::BTreeSet<String> = sheet.all("pin").map(|p| p.arg(0)).collect();
@@ -80,15 +87,31 @@ impl KicadBloodPane {
     }
     /// The labels inside that still need a pin.
     fn inside(&mut self, sheet: &Sexpr) -> Result<Vec<(String, String)>, String> {
+        Ok(self.sheet_inside(sheet)?.map_or(vec![], |inside| unplaced(sheet, &inside)))
+    }
+    /// The sheet that a sheet symbol stands for, as it is in the editor or else on disk.
+    fn sheet_inside(&mut self, sheet: &Sexpr) -> Result<Option<Sexpr>, String> {
         let named = sheet.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1)).unwrap_or_default();
         let file = self.sheet()?.doc.path().parent().unwrap_or(Path::new("")).join(named);
         let open = self.open_schematics().find(|s| is_file(&file, s.doc.path())).map(|s| s.doc.text()).transpose()?;
         let text = match open {
             Some(text) => text,
-            None if !file.is_file() => return Ok(vec![]),
+            None if !file.is_file() => return Ok(None),
             None => std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?,
         };
-        Ok(unplaced(sheet, &sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?))
+        sexpr::parse(&text).map(Some).map_err(|e| format!("{}: {e}", file.display()))
+    }
+    /// Pins that no label inside the sheet goes with are deleted.
+    pub(super) fn clean_sheet_pins(&mut self) -> Result<(), String> {
+        let (id, sheet) = self.sheet_for_pins()?;
+        let inside = self.sheet_inside(&sheet)?.ok_or("The file of this sheet is not there, so its pins cannot be checked")?;
+        let names = spare_pins(&sheet, &inside);
+        if names.is_empty() {
+            return Err("Every pin of this sheet has its label inside".into());
+        }
+        let count = sheet.all("pin").filter(|p| names.contains(&p.arg(0))).count();
+        self.message = Some(format!("{count} sheet pin{} deleted: {}", if count == 1 { "" } else { "s" }, names.iter().map(|n| n.replace("{slash}", "/")).collect::<Vec<_>>().join(", ")));
+        self.apply(&[Edit::DropPins { id, names }]).map(|_| ())
     }
     pub(super) fn ask_sheet_pin(&mut self) -> Result<(), String> {
         let (_, sheet) = self.sheet_for_pins()?;
@@ -172,7 +195,7 @@ impl KicadBloodPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_for, unplaced, with_ending};
+    use super::{file_for, spare_pins, unplaced, with_ending};
     use crate::editors::sexpr::parse;
     use core::prelude::v1::test;
 
@@ -186,5 +209,11 @@ mod tests {
         let sheet = parse(r#"(sheet (pin "A" input))"#).unwrap();
         let inside = parse(r#"(kicad_sch (hierarchical_label "B" (shape output)) (hierarchical_label "A" (shape input)) (hierarchical_label "B" (shape output)) (label "C"))"#).unwrap();
         assert_eq!(unplaced(&sheet, &inside), [("B".to_owned(), "output".to_owned())]);
+    }
+    #[test]
+    fn pins_without_a_label_are_spare() {
+        let sheet = parse(r#"(sheet (pin "A" input) (pin "b" input) (pin "C" input))"#).unwrap();
+        let inside = parse(r#"(kicad_sch (hierarchical_label "A") (hierarchical_label "B") (label "C"))"#).unwrap();
+        assert_eq!(spare_pins(&sheet, &inside), ["C"]);
     }
 }

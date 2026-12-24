@@ -58,6 +58,8 @@ mod chosen_footprint;
 mod placing;
 #[path = "pane/several.rs"]
 mod several;
+#[path = "pane/net_classes.rs"]
+mod net_classes;
 #[path = "pane/relabel.rs"]
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
@@ -643,6 +645,9 @@ enum Ask {
     SheetFile { name: String },
     /// The labels inside the sheet that have no pin yet, with their shapes.
     SheetPin { inside: Vec<(String, String)> },
+    /// The pattern of nets that get a class, out of all of these.
+    ClassNets { nets: Vec<String> },
+    ClassName { pattern: String },
     /// One of the nets in the bus at `at`.
     Unfold { at: XY, nets: Vec<String> },
     Text,
@@ -693,7 +698,7 @@ impl Prompt {
                 let old = self.value.trim();
                 return lines.iter().zip(&self.choices).filter(|(l, _)| l.text.contains(old)).map(|(_, c)| c).collect();
             }
-            Ask::With { .. } => return self.choices.iter().collect(),
+            Ask::With { .. } | Ask::ClassNets { .. } => return self.choices.iter().collect(),
             _ => {}
         }
         let want = if self.typed { self.value.trim().to_lowercase() } else { String::new() };
@@ -701,7 +706,7 @@ impl Prompt {
     }
     /// The choice Enter takes. Emptied, it means none at all.
     fn choice(&self) -> Option<usize> {
-        if matches!(self.ask, Ask::Replace(_) | Ask::With { .. }) {
+        if matches!(self.ask, Ask::Replace(_) | Ask::With { .. } | Ask::ClassNets { .. }) {
             return None;
         }
         let value = self.value.trim();
@@ -717,6 +722,9 @@ impl Prompt {
     }
     /// What would become of each text, as the new one is typed.
     fn preview(&mut self) {
+        if let Ask::ClassNets { nets } = &self.ask {
+            self.choices = net_classes::matching(nets, self.value.trim());
+        }
         if let Ask::With { old, lines } = &self.ask {
             let new = self.value.trim();
             self.choices = lines.iter().map(|l| l.changed(old, new)).collect();
@@ -913,6 +921,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Sheet { .. } => "sheet",
         Edit::SheetPin { .. } => "sheet_pin",
         Edit::SheetPins { .. } => "sheet_pins",
+        Edit::DropPins { .. } => "drop_sheet_pins",
         Edit::Route { .. } => "route",
         Edit::RoutePair { .. } => "route_pair",
         Edit::Reshape { .. } => "tune_length",
@@ -2252,6 +2261,7 @@ impl KicadBloodPane {
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
+            Ask::ClassName { .. } => self.class_names().into_iter().chain(["Default".to_owned()]).collect(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
             Ask::PlanSplit { id } => self.plan_nets(id),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
@@ -2322,6 +2332,11 @@ impl KicadBloodPane {
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::ClassNets { .. } => return self.ask_class_name(value),
+            Ask::ClassName { pattern } => {
+                let result = self.assign_class(&pattern, &value);
+                return self.say(result);
+            }
             Ask::Picture => {
                 let result = self.hold_picture(std::path::Path::new(value.trim()));
                 return self.say(result);
@@ -2588,7 +2603,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. } | Ask::ClassName { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2725,6 +2740,8 @@ impl KicadBloodPane {
             Sheet => self.ask_sheet()?,
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
+            CleanSheetPins => self.clean_sheet_pins()?,
+            NetClass => self.ask_class()?,
             NextUnit => self.place_next_unit()?,
             BusEntry => {
                 self.schematic_only()?;
@@ -3978,6 +3995,8 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.sheet" => Command::Sheet,
         "tool.sheet_pin" => Command::SheetPin,
         "tool.sheet_pins" => Command::AllSheetPins,
+        "edit.clean_sheet_pins" => Command::CleanSheetPins,
+        "edit.net_class" => Command::NetClass,
         "tool.next_unit" => Command::NextUnit,
         "tool.bus_entry" => Command::BusEntry,
         "tool.unfold_bus" => Command::Unfold,
@@ -4214,6 +4233,8 @@ impl Render for KicadBloodPane {
                 Ask::SheetName => "Name of the sheet".to_string(),
                 Ask::SheetFile { name } => format!("File of {name}"),
                 Ask::SheetPin { .. } => "Pin of the sheet".to_string(),
+                Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
+                Ask::ClassName { pattern } => format!("Net class for {pattern}"),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
                 Ask::Text => "Text".to_string(),
                 Ask::Picture => "Picture file".to_string(),
@@ -4252,7 +4273,7 @@ impl Render for KicadBloodPane {
                         cx.stop_propagation();
                         let Some(prompt) = &mut this.prompt else { return };
                         // These rows only show what would change.
-                        if matches!(prompt.ask, Ask::Replace(_) | Ask::With { .. }) {
+                        if matches!(prompt.ask, Ask::Replace(_) | Ask::With { .. } | Ask::ClassNets { .. }) {
                             return;
                         }
                         prompt.at = Some(i);

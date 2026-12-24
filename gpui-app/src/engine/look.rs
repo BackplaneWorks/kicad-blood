@@ -80,7 +80,7 @@ pub(super) struct Looks {
 }
 
 /// A net class pattern as KiCad reads it: `*` and `?` for the whole name, or else an expression.
-fn pattern(text: &str) -> Option<regex::Regex> {
+pub(crate) fn pattern(text: &str) -> Option<regex::Regex> {
     let plain = regex::escape(text).replace(r"\*", ".*").replace(r"\?", ".");
     let whole = |p: &str| regex::Regex::new(&format!("^(?s:{p})$")).ok();
     // An expression that is wrong counts for nothing beside the plain reading.

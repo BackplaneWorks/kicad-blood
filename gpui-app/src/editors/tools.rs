@@ -260,6 +260,8 @@ pub enum Edit {
     },
     /// A pin on the nearest edge of the sheet at `at`.
     SheetPin { at: XY, name: String, shape: String },
+    /// These pins of a sheet go away.
+    DropPins { id: u64, names: Vec<String> },
     /// Pins for these labels and shapes, lined up on a sheet's sides.
     SheetPins { id: u64, labels: Vec<(String, String)> },
     /// Another library symbol for placed parts. Number, value and own fields stay.
