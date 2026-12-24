@@ -516,11 +516,22 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
 
 // Fracture in board coordinates before flipping Y for ODB. The contour
 // seam matters because ODB records it twice, in both OB and the first OS.
-priv fn graphic_shape(p: kicad_cli.model.GrPoly) -> kicad_plot.PolySet {
+priv fn graphic_shape(p: kicad_cli.model.GrPoly, error: i64) -> kicad_plot.PolySet {
     let shape = kicad_plot.PolySet.new()
     let pts: Vec<kicad_plot.P> = []
     for pt in kicad_cli.ipc2581.expand_poly_pts(p) { pts.push(kicad_plot.P { x: pt.x, y: pt.y }) }
     shape.add(pts)
+    if p.fill && (p.layer == "F.Mask" || p.layer == "B.Mask") && p.width_nm > 0 {
+        // KiCad uses the stroke itself as the minimum mask web here.
+        // Include the outside chord error when inflating either outline.
+        let radius = p.width_nm / 2
+        let more = radius - 1
+        let exact = shape.grown(radius + error, .Round, error)
+        if more <= 0 { return (move exact).fractured() }
+        let wide = shape.grown(radius + error + more, .Round, error)
+        let closed = (move wide).simplified().grown(-more, .Square, error)
+        return closed.with(.Union, exact).fractured()
+    }
     (move shape).fractured()
 }
 
@@ -572,9 +583,9 @@ priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64,
     }
 }
 
-priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly) {
+priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly, error: i64) {
     if p.pts.len() < 3 { return }
-    let shape = graphic_shape(p)
+    let shape = graphic_shape(p, error)
     for poly in shape.polys {
         let pts: Vec<kicad_cli.model.Pt> = []
         // KiCad rotates a chain beginning inside an arc back to its start.
@@ -680,7 +691,7 @@ priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) ->
 }
 
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
-                            board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64) {
+                            board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
@@ -703,7 +714,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     }
     for p in board.gr_polys {
         if canon_layer(p.layer) != lay { continue }
-        emit_poly_graphic(mut body, mut syms, mut feat_count, p)
+        emit_poly_graphic(mut body, mut syms, mut feat_count, p, error)
     }
     for t in board.gr_texts {
         if canon_layer(t.layer) != lay { continue }
@@ -767,7 +778,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
                 let nets = tie_nets(fp,p)
                 if nets.len() > 1 { ties.push(Tie { layer: lay.clone(), index: feat_count, nets: move nets }) }
             }
-            emit_poly_graphic(mut body, mut syms, mut feat_count, p)
+            emit_poly_graphic(mut body, mut syms, mut feat_count, p, error)
         }
         for t in fp.texts {
             if canon_layer(t.layer) != lay { continue }
@@ -876,7 +887,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n", strings, body)
 }
 
-priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str) -> str {
+priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(8192)
@@ -900,7 +911,7 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
         }
     }
     let ties: Vec<Tie> = []
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2, error)
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .string\n", strings, body)
 }
 
@@ -1887,6 +1898,15 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
     move out
 }
 
+pub fn mask_error(input: str) -> i64 needs { std.sys.Fs } {
+    let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }
+    if !input.ends_with(".kicad_pcb") { return setup.max_error }
+    let text = std.sys.Fs.read_text("${input[0..input.len()-10]}.kicad_pro") catch { _ => return setup.max_error }
+    let project = std.json.Value.parse(text) catch { _ => return setup.max_error }
+    pcbnew.board.apply_project_setup(mut setup, project)
+    std.num.max(1, setup.max_error)
+}
+
 // The component envelope respects the project's visible field layers.
 pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> needs { std.sys.Fs } {
     let hidden: Set<str> = Set.new()
@@ -2306,7 +2326,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     (count, cbuf.to_str() ?? "")
 }
 
-pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new()) -> bool needs { std.sys.Fs } {
+pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
     let span = drill_span(board)
@@ -2477,7 +2497,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0) }
+        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2521,15 +2541,10 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0) }
+        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
-    }
-    if has_bot_parts {
-        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_bot", "")
-        row += 1
-        if !write_empty_layer(layers_dir, "comp_+_bot", "UNITS=MM\n") { return false }
     }
     // 5. Drills + rout
     let (np_count, np_feats, np_tools) = build_drill_nonplated(board)
@@ -2619,6 +2634,11 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
     }
 
+    if has_bot_parts {
+        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_bot", "")
+        row += 1
+        if !write_empty_layer(layers_dir, "comp_+_bot", "UNITS=MM\n") { return false }
+    }
     // Top & Bottom components
     for side in [("comp_+_top", "F.Cu", false), ("comp_+_bot", "B.Cu", true)] {
         let (cnt, content) = build_components_file(board, side.1, side.2, heights)
@@ -3329,11 +3349,11 @@ priv fn product_name(stem: str) -> str {
     if name.is_empty() { "odb" } else { name }
 }
 
-pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new()) -> bool needs { std.sys.Fs } {
+pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
     let stage = kicad_cli.job_archive.stage(dest)
     if stage.is_empty() { return false }
     let root = kicad_cli.paths.join(stage, product_name(stem))
-    let success = export_odb_dir(board, root, heights, hidden)
+    let success = export_odb_dir(board, root, heights, hidden, error)
     kicad_cli.job_archive.finish(stage, dest, success, true)
 }
 
