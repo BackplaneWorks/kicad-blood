@@ -1,0 +1,51 @@
+namespace kicad_plot
+
+/// Measure substitute glyphs without replacing the shapes used for board clearance.
+/// Run after preparing the DRC state. Keep cached outlines for matching families.
+pub fn drc_fonts(mut s: pcbnew.drc.State, b: pcbnew.board.Board, places: FontPlaces) needs { std.sys.Fs } {
+    s.font_strokes = Map.new()
+    if !b.texts.any({ t => t.visible && t.outline_font }) { return }
+    let .Some(book) = open_font_book(places) else { return }
+    let faces: Map<str, u64> = Map.new()
+    let fonts: Vec<TextFont> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Text | .Field | .TextBox | .Dimension) { continue }
+        let t = b.texts[it.sub]
+        if !t.visible || !t.outline_font || t.family.is_empty() || t.cache.len == 0 { continue }
+        let f = pcbnew.rules.find(s.rules,b,.LineWidth,i,pcbnew.board.NONE,pcbnew.drc.low(it.layers))
+        let width = f.min ?? 0
+        if width <= 0 || f.severity == .Ignore { continue }
+        let st = t.style
+        let key = face_key(t.family,t.bold,st.italic)
+        if !faces.contains(key) {
+            faces.insert(key.clone(),0)
+            let .Some(pick) = book.pick(t.family,t.bold,st.italic) else { continue }
+            if pick.same { continue }
+            let .Some(font) = pick.open() else { continue }
+            fonts.push(move font)
+            faces.insert(key.clone(),fonts.len())
+        }
+        let face = faces.lookup(key) ?? 0
+        if face == 0 { continue }
+        let at = t.anchor ?? it.at
+        let label = FontLabel {
+            at:P { x:at.x,y:at.y }, angle:st.deg, w:st.width, h:st.height, spacing:st.spacing
+            hjust:if st.h == .Left { -1 } else if st.h == .Right { 1 } else { 0 }
+            vjust:if st.v == .Top { -1 } else if st.v == .Bottom { 1 } else { 0 }
+            mirror:st.mirrored
+        }
+        let parts = (try fonts[face-1].pieces(pcbnew.board.shown(b,i),label)).ok() ?? continue
+        let geo = pcbnew.geom.Geo.new()
+        for g in parts {
+            if g.bar || g.pts.len() < 3 { continue }
+            let first = geo.pts.len()
+            for p in g.pts { geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
+            let _ = geo.seal(first,0,true,true)
+        }
+        if !geo.prims.is_empty() {
+            let span = pcbnew.geom.Span { first:0, len:geo.prims.len() }
+            s.font_strokes.insert(i,pcbnew.drc.collapsed(geo,span,width))
+        }
+    }
+}
