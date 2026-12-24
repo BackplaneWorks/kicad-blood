@@ -20,6 +20,7 @@ priv fn check_review(spec: std.json.Value) -> str {
     for key in ["width", "height"] {
         if spec.get_view(key).is_some() && (ju(spec,key) == 0 || ju(spec,key) > 8192) { return "$key must be 1..8192" }
     }
+    if ju(spec,"width") * ju(spec,"height") > 33554432 { return "review view exceeds 32 megapixels" }
     if spec.get_view("dim_others") is .Some(v) {
         let dim = v.as_f64() ?? -1.0
         if dim < 0.0 || dim > 1.0 { return "dim_others must be between 0 and 1" }
@@ -69,4 +70,46 @@ priv fn review_focus(mut d: Open, c: Call, rpc: str, v: std.json.Value, mut agai
     d.review_actor = c.client.clone()
     d.review_revision += 1
     review_state(d, c, true)
+}
+
+priv fn review_render(d: Open, c: Call, v: std.json.Value) -> Reply needs { std.sys.Fs } {
+    let spec = review_options(v)
+    if spec.is_object() && v.get_view("spec").is_none() && v.get_view("format").is_some() {
+        spec = without_key(spec,"format")
+    }
+    if spec.is_object() && spec.len() == 0 && v.get_view("spec").is_none() && d.review_spec != "null" {
+        spec = std.json.Value.parse(d.review_spec) ?? std.json.Value.Null
+    }
+    let err = check_review(spec)
+    if !err.is_empty() { return refuse(BAD, err) }
+    for key in ["nets", "refs", "layers"] {
+        let raw = js(spec,key)
+        if !raw.is_empty() {
+            let parts: Vec<str> = []
+            for name in raw.split(",") { parts.push(name.trim().clone()) }
+            spec = asm_with(spec,key,std.json.Value.parse(std.json.encode(parts)) ?? std.json.Value.Null)
+        }
+    }
+    let fmt = js(v,"format")
+    if !fmt.is_empty() { spec = asm_with(spec,"format",.Str { value: fmt.clone() }) }
+    let format = js(spec,"format")
+    if !format.is_empty() && format != "svg" && format != "png" { return refuse(BAD, "format must be svg or png") }
+    for request in jl(spec,"nets") {
+        let eq = request.find("=") catch { _ => continue }
+        {
+            let color = request[eq+1..request.len()].trim().lower()
+            if color.len() != 7 || !color.starts_with("#") { return refuse(BAD, "net color must be #RRGGBB") }
+            for i in 1..7 {
+                let b = color.byte(i)
+                if (b < '0' || b > '9') && (b < 'a' || b > 'f') { return refuse(BAD, "net color must be #RRGGBB") }
+            }
+        }
+    }
+    let src = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render live document") }
+    let rendered = kicad_cli.review_view.render_review_json(std.json.encode(spec),src,d.path,d.kind == DOC_SCH)
+    // Append the serialized renderer result without decoding the large SVG again.
+    let seq = kicad_doc.sequence(d.src.doc)
+    let prefix = "{\"doc_id\":${std.json.encode(d.path)},\"seq\":$seq,\"revision\":${d.review_revision},"
+    prefix.push(rendered[1..rendered.len()])
+    answer(c, prefix)
 }
