@@ -1,11 +1,33 @@
 namespace kicad_doc
 
-// UUID-less pad/via teardrops are generated copper. Keep the original bytes
+// UUID-less teardrops are generated copper. Keep the original bytes
 // and derive visibility from active edits so actor undo restores them exactly.
 priv fn generated_drop(s: str, ns: [kicad_sexpr.Node], i: u64) -> bool {
     let .Some(a) = kicad_sexpr.child(s, ns, i, "attr") else { return false }
+    kicad_sexpr.child(s, ns, a, "teardrop").is_some()
+}
+
+/// One that widens a track towards a pad or via, not towards other tracks.
+priv fn at_padvia(s: str, ns: [kicad_sexpr.Node]) -> bool {
+    let .Some(a) = kicad_sexpr.child(s, ns, 0, "attr") else { return false }
     let .Some(t) = kicad_sexpr.child(s, ns, a, "teardrop") else { return false }
     drop_token(s, ns, t, "type") == "padvia"
+}
+
+/// The teardrops of a refill, which the document holds as one item `(teardrops (zone ..) ..)` that no
+/// file has. They take the place of every one the file came with, and undoing the item brings those back.
+priv fn made_drops(s: str) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(s)?
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 2
+    while i < ns[0].after {
+        if !ns[i].list || !generated_drop(s, ns, i) || kicad_sexpr.child(s, ns, i, "uuid").is_some() { fail kicad_sexpr.Bad { at: ns[i].start } }
+        out.push_str("\n\t")
+        out.push_str(s[ns[i].start..ns[i].end])
+        i = ns[i].after
+    }
+    out.push_str("\n")
+    out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
 }
 
 priv fn drop_token(s: str, ns: [kicad_sexpr.Node], i: u64, name: str) -> str {
@@ -127,7 +149,7 @@ priv fn stale_drops(src: Source) -> Set<u64> {
             if !s.contains(key.0) || !s.contains(key.1) { continue }
             let ns = kicad_sexpr.parse(s) ?? []
             if !ns.is_empty() && drop_token(s, ns, 0, "net") == key.0 &&
-                drop_token(s, ns, 0, "layer") == key.1 && drop_hit(s, ns, chain) {
+                drop_token(s, ns, 0, "layer") == key.1 && at_padvia(s, ns) && drop_hit(s, ns, chain) {
                 let _ = stale.insert(span.start)
             }
         }
@@ -159,4 +181,20 @@ test "a deleted branch invalidates only nearby generated copper and actor undo r
     assert render(src)? == text
     assert redo(mut src.doc, "agent:a")
     assert render(src)? == after
+}
+
+test "made teardrops take the place of those in the file as one step, and undo brings them back" {
+    let id = section_id("teardrops")
+    let drop = "(zone (net \"N\") (layer \"F.Cu\") (attr (teardrop (type track_end))) (polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0))))"
+    let mask = "(zone (layer \"F.Mask\") (attr (teardrop (type padvia))) (polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0))))"
+    let zone = "(zone (net \"N\") (layer \"F.Cu\") (polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0))))"
+    let text = "(kicad_pcb $drop$mask$zone)"
+    let src = open(text)?
+    assert is_section_id(id) && count(src.doc) == 0
+    let new = drop.replace("2 0", "3 0")
+    assert atomic(mut src.doc, sequence(src.doc), "", "teardrops", [raw(id, "(teardrops $new$new)")]).status == "OK"
+    assert render(src)? == "(kicad_pcb $zone\n\t$new\n\t$new\n)" && count(src.doc) == 0
+    assert atomic(mut src.doc, sequence(src.doc), "", "teardrops", [raw(id, "(teardrops)")]).status == "OK"
+    assert render(src)? == "(kicad_pcb $zone\n)"
+    assert undo(mut src.doc, "") && undo(mut src.doc, "") && render(src)? == text
 }
