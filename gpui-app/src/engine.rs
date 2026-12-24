@@ -1215,7 +1215,7 @@ pub use blood::pivots::Pivot;
 pub use blood::sheet_drag::Pulled;
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

@@ -105,7 +105,30 @@ priv fn with_fields(input: str, add: str) -> str {
     if inner.trim() == "}" { "{$add}" } else { "{$add,$inner" }
 }
 
-priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+// Preserve explicit request overrides, including an empty root to disable checks.
+priv fn library_input(input: str, v: std.json.Value, home: Option<eeschema.erc.LibraryHome>, pcb: bool) -> str needs { std.sys.Fs } {
+    let .Some(h) = home else { return input.clone() }
+    if !pcb {
+        if v.get_view("libraries").is_some() { return input.clone() }
+        return with_fields(input, "\"libraries\":{\"config\":${std.json.encode(h.config)},\"data\":${std.json.encode(h.stock)}}")
+    }
+    if v.get_view("library_root").is_some() || v.get_view("global_table").is_some() { return input.clone() }
+    let fields = "\"library_root\":${std.json.encode(h.stock)}"
+    let table = kicad_cli.erc.global_table(h, "fp-lib-table")
+    fields.push(",\"global_table\":${std.json.encode(table)}")
+    if v.get_view("env").is_none() {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        for k in h.vars.keys_view() {
+            if h.vars.get_view(k) is .Some(value) { w.field_str(k, value) }
+        }
+        w.end_object()
+        fields.push(",\"env\":${w.finish()}")
+    }
+    with_fields(input, fields)
+}
+
+priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value, home: Option<eeschema.erc.LibraryHome>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let out: Option<str> = .None
     let path = std.json.encode(d.path)
     if rpc == "QueryNetPoursAndIslands" {
@@ -126,7 +149,7 @@ priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Rep
         if d.kind == DOC_PCB && d.version < 20200922 { now = kicad_cli.plot.known_layers(now) }
         // Supply glyphs only to the checker. Never write them into the live document.
         if kicad_cli.plot.lettered(d.path, now, js(v, "variant")) is .Some(full) { now = move full }
-        let full = with_fields(input, "\"path\":$path,\"text\":${std.json.encode(now)}")
+        let full = with_fields(library_input(input, v, home, true), "\"path\":$path,\"text\":${std.json.encode(now)}")
         provide { std.tasks.Tasks.Deterministic } {
             out = pcbnew.drc.dispatch(rpc, full) catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
         }
@@ -134,13 +157,14 @@ priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Rep
     }
     if rpc == "SchRunErc" || rpc == "StreamIncrementalErc" {
         let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
-        let full = with_fields(input, "\"path\":$path,\"texts\":{$path:${std.json.encode(now)}}")
+        let full = with_fields(library_input(input, v, home, false), "\"path\":$path,\"texts\":{$path:${std.json.encode(now)}}")
         out = eeschema.erc.dispatch(rpc, full) catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
         return answer(c, out ?? "null")
     }
     if modified(d) { return refuse(BUSY, "$rpc reads the saved files, and this document has unsaved changes; save it first") }
     if rpc == "SchExportNetlist" {
-        let said = kicad_cli.netlist.netlist_reply(d.path, Map.new()) catch { eeschema.erc.BadSheet { file, .. } => return refuse(BAD, "$file cannot be read") }
+        let selected = home ?? kicad_cli.erc.library_home()
+        let said = kicad_cli.netlist.netlist_reply_with_home(d.path, Map.new(), selected) catch { eeschema.erc.BadSheet { file, .. } => return refuse(BAD, "$file cannot be read") }
         return answer(c, "{$said}")
     }
     let full = with_fields(input, "\"path\":$path,\"pcb\":$path,\"schematic\":$path")
@@ -310,4 +334,25 @@ priv fn export(d: Open, c: Call, v: std.json.Value) -> Reply needs { std.sys.Fs,
     }
     let notes = if format == "gerbers" { "\"warnings\":${std.json.encode(warnings)}," } else { "" }
     answer(c, "{${notes}\"files\":${std.json.encode(files)},\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+}
+
+test "IPC library defaults respect overrides and use bundled tables before first launch" {
+    provide { std.sys.MemFs() } {
+        let h = eeschema.erc.LibraryHome.new("/config", "/bundle")
+        let home: Option<eeschema.erc.LibraryHome> = .Some(h)
+        let empty = std.json.Value.parse("{}")?
+        let pcb = std.json.Value.parse(library_input("{}", empty, home, true))?
+        assert js(pcb, "library_root") == "/bundle"
+        assert js(pcb, "global_table") == "/bundle/template/fp-lib-table"
+        let .Some(env) = pcb.get_view("env") else { assert false; return }
+        assert js(env, "KICAD10_FOOTPRINT_DIR") == "/bundle/footprints"
+        let sch = std.json.Value.parse(library_input("{}", empty, home, false))?
+        let .Some(libs) = sch.get_view("libraries") else { assert false; return }
+        assert js(libs, "data") == "/bundle"
+        let explicit = "{\"libraries\":{},\"library_root\":\"\"}"
+        let settings = std.json.Value.parse(explicit)?
+        assert library_input(explicit, settings, home, true) == explicit
+        assert library_input(explicit, settings, home, false) == explicit
+        assert library_input("{}", empty, .None, true) == "{}"
+    }
 }

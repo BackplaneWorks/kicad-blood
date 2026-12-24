@@ -55,7 +55,7 @@ pub(crate) fn expand(text: &str, find: &dyn Fn(&str) -> Option<String>) -> Strin
 }
 
 /// A text of a file with `{slash}` and the like written out. `${}`, `~{}`, `^{}` and `_{}` stay.
-pub(super) fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let (mut out, mut rest) = (String::new(), text);
     while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);

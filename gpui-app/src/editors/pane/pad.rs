@@ -114,7 +114,7 @@ impl Form {
         let f = v.face(layer);
         let names: Vec<String> = self.pads.looks.iter().enumerate().map(|(i, l)| {
             let name = if l.number.is_empty() { format!("{} without a number", i + 1) } else { l.number.clone() };
-            if l.net.is_empty() { name } else { format!("{name} · {}", l.net) }
+            if l.net.is_empty() { name } else { format!("{name} · {}", crate::engine::net_shown(&l.net)) }
         }).collect();
         let (hole, joined) = (pads::KINDS[v.kind].2, pads::KINDS[v.kind].3);
         if names.len() > 1 {
