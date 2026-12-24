@@ -60,14 +60,13 @@ priv fn between(x: i64, a: i64, b: i64) -> bool {
     (a <= x && x <= b) || (b <= x && x <= a)
 }
 
-// Compute round(x*n/d) by long division. Avoid the 96-bit intermediate.
-// n in [0,d], board span <= 1e9 nm on either axis.
-priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
-    if x < 0 { return -scaled(-x, n, d) }
+// x*n/d and what is left over, by long division. Avoid the 96-bit intermediate.
+// x >= 0, n in [0,d], board span <= 1e9 nm on either axis.
+priv fn divided(x: i64, n: i64, d: i64) -> (i64, i64) {
     // Local crossings usually fit in one native multiply. Keep the long
     // division for board-spanning segments where the product needs 96 bits.
-    if n == 0 { return 0 }
-    if x <= (std.i64.MAX - d / 2) / n { return (x * n + d / 2) / d }
+    if n == 0 { return (0, 0) }
+    if x <= std.i64.MAX / n { return (x * n / d, x * n % d) }
     let q: i64 = 0
     let r: i64 = 0
     let bit: i64 = 1073741824
@@ -77,11 +76,75 @@ priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
         r %= d
         bit /= 2
     }
-    q + (if r * 2 >= d { 1 } else { 0 })
+    (q, r)
 }
 
+/// The place n/d of the way from a to b; a half goes to the even number.
 priv fn interpolate(a: i64, b: i64, n: i64, d: i64) -> i64 {
-    if a <= b { a + scaled(b - a, n, d) } else { b + scaled(a - b, d - n, d) }
+    let (q, r) = if a <= b { divided(b - a, n, d) } else { divided(a - b, d - n, d) }
+    let at = std.num.min(a, b) + q
+    if r > d - r || (r == d - r && at % 2 != 0) { at + 1 } else { at }
+}
+
+/// std::nearbyint: a half goes to the even number.
+priv fn even(v: f64) -> i64 {
+    let f = std.f64.floor(v)
+    let n = f.to_i64()
+    if v - f > 0.5 || (v - f == 0.5 && n % 2 != 0) { n + 1 } else { n }
+}
+
+/// `v` as Clipper has it, unless edges next to parallel carry it off from the exact `safe`.
+priv fn close(v: f64, safe: i64) -> i64 {
+    let n = even(v)
+    if n - safe > 1 || safe - n > 1 { safe } else { n }
+}
+
+/// The ends of an edge, the lower on the board first, of a level one the left.
+priv fn upward(e: Edge) -> (Point, Point) {
+    if e.b.y > e.a.y || (e.b.y == e.a.y && e.b.x < e.a.x) { (e.b, e.a) } else { (e.a, e.b) }
+}
+
+/// Is `p` within half a nanometre of the line through `a` and `b`?
+priv fn beside_line(p: Point, a: Point, b: Point, len: f64) -> bool { cross(sub(b, a), sub(p, a)).to_f64().abs() <= 0.5 * len }
+
+/// Clipper's place for the crossing of two edges whose exact one rounds to `safe`. Exact halves are common where tracks
+/// run at 45 degrees, and there its floating point decides.
+priv fn crossing(e: Edge, f: Edge, safe: Point) -> Point {
+    let (ea, eb) = upward(e)
+    let (fa, fb) = upward(f)
+    // A level edge is met by the other's place at that height.
+    if ea.y == eb.y { return point(close(fa.x.to_f64() + even((fb.x - fa.x).to_f64() / (fb.y - fa.y).to_f64() * (ea.y - fa.y).to_f64()).to_f64(), safe.x), ea.y) }
+    if fa.y == fb.y { return point(close(ea.x.to_f64() + even((eb.x - ea.x).to_f64() / (eb.y - ea.y).to_f64() * (fa.y - ea.y).to_f64()).to_f64(), safe.x), fa.y) }
+    // The edge on the left below the crossing comes first.
+    let first = cross(sub(eb, ea), sub(fb, fa)) < 0
+    let (a, b, c, d) = if first { (ea, eb, fa, fb) } else { (fa, fb, ea, eb) }
+    let dx1 = (b.x - a.x).to_f64()
+    let dy1 = (b.y - a.y).to_f64()
+    let dx2 = (d.x - c.x).to_f64()
+    let dy2 = (d.y - c.y).to_f64()
+    let det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0 { return safe }
+    let t = ((a.x - c.x).to_f64() * dy2 - (a.y - c.y).to_f64() * dx2) / det
+    if t <= 0.0 || t >= 1.0 { return safe }
+    let p = point(close(a.x.to_f64() + t * dx1, safe.x), close(a.y.to_f64() + t * dy1, safe.y))
+    // An end that lies on the other line as nearly as can be is the crossing.
+    let best = p
+    let least: i64 = 3
+    for k in 0..4u64 {
+        let q = [a, b, c, d][k]
+        let dx = (q.x - p.x).abs()
+        let dy = (q.y - p.y).abs()
+        let sum = dx + dy
+        if dx > 1 || dy > 1 || sum >= least { continue }
+        let one = std.f64.hypot(dx1, dy1)
+        let two = std.f64.hypot(dx2, dy2)
+        if one < 8.0 || two < 8.0 { break }
+        if if k < 2 { beside_line(q, c, d, two) } else { beside_line(q, a, b, one) } {
+            best = q
+            least = sum
+        }
+    }
+    best
 }
 
 priv fn pt_lt(a: Point, b: Point) -> bool {
@@ -144,13 +207,11 @@ priv fn split_pair(e: Edge, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mu
     }
     // Proper interior crossing: compute one canonical snapped point so both edges share it.
     let sign: i64 = if d < 0 { -1 } else { 1 }
-    let p = if edge_lt(e, f) {
-        point(interpolate(e.a.x, e.b.x, n * sign, d * sign),
-              interpolate(e.a.y, e.b.y, n * sign, d * sign))
+    let p = crossing(e, f, if edge_lt(e, f) {
+        point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign))
     } else {
-        point(interpolate(f.a.x, f.b.x, m * sign, d * sign),
-              interpolate(f.a.y, f.b.y, m * sign, d * sign))
-    }
+        point(interpolate(f.a.x, f.b.x, m * sign, d * sign), interpolate(f.a.y, f.b.y, m * sign, d * sign))
+    })
     if p != e.a && p != e.b { add_cut(mut head, mut pts, mut next, idx, p) }
     if p != f.a && p != f.b { add_cut(mut head, mut pts, mut next, j, p) }
     true
@@ -645,7 +706,7 @@ priv fn snap_round(edges: Vec<Edge>, dirty: [bool]) -> Vec<Edge> {
             let m = cross(w, u)
             if !between(n, 0, d) || !between(m, 0, d) { continue }
             let sign: i64 = if d < 0 { -1 } else { 1 }
-            marks.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign)))
+            marks.push(crossing(e, f, point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign))))
         }
     }
     marks.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
@@ -1085,15 +1146,148 @@ pub fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
 /// loop). Sharp returning corners fall back to the detour via `p` whose
 /// negative-winding loop drops out in the positive union.
 priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
-    parallel_ring(simplify_ring(path), distance, steps, strategy, outside, fixed_step)
+    parallel_ring(simplify_ring(path), distance, steps, strategy, outside, fixed_step, false)
 }
 
-/// The ring must be clean, but for spikes: a line out to a point and back.
-priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
+/// What becomes of the corners a growing ring closes up on: 1 stands for `count` points from `first` on, 2 for one
+/// that was settled together with a corner before it. 0 is left to the caller.
+priv struct Inner {
+    kinds: Vec<u8> = []
+    first: Vec<u64> = []
+    count: Vec<u64> = []
+    points: Vec<Point> = []
+    start: u64 = 0
+}
+
+/// Where the line through a moved side meets the next one's, and how far along either that is.
+priv fn sides_meet(e: Edge, f: Edge) -> Option<(Point, f64, f64)> {
+    let ux = (e.b.x - e.a.x).to_f64()
+    let uy = (e.b.y - e.a.y).to_f64()
+    let vx = (f.b.x - f.a.x).to_f64()
+    let vy = (f.b.y - f.a.y).to_f64()
+    let det = ux * vy - uy * vx
+    if det >= 0.0 { return .None }
+    let wx = (f.a.x - e.a.x).to_f64()
+    let wy = (f.a.y - e.a.y).to_f64()
+    let t = (wx * vy - wy * vx) / det
+    .Some((point(e.a.x + std.f64.round(ux * t).to_i64(), e.a.y + std.f64.round(uy * t).to_i64()), t, (wx * uy - wy * ux) / det))
+}
+
+/// Growing takes a bit off either end of a side at an inner corner. Where the sides are long enough for that,
+/// the corner is where the two moved sides meet. Copper that was shrunk with cut corners has a short side at each,
+/// which growing back takes away to a few nanometres, or altogether: then its neighbours meet instead. The moved
+/// sides end on whole nanometres, as Clipper's do, which leaves the same points as its loops would.
+priv fn inner_corners(ring: [Point], distance: i64, strategy: CornerStrategy) -> Inner {
+    let n = ring.len()
+    if distance <= 0 || strategy != .Round || n < 3 { return Inner {} }
+    let d = distance.to_f64()
+    let sides: Vec<Point> = Vec.with_capacity(n)
+    let lengths: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = sub(ring[if i + 1 == n { 0 } else { i + 1 }], ring[i])
+        sides.push(v)
+        lengths.push(std.f64.hypot(v.x.to_f64(), v.y.to_f64()))
+    }
+    // What the corner takes off both its sides; less than nothing if it is no inner one or too sharp.
+    let takes: Vec<f64> = Vec.with_capacity(n)
+    let any = false
+    for i in 0..n {
+        let h = if i == 0 { n - 1 } else { i - 1 }
+        let turn = cross(sides[h], sides[i])
+        let dot = sides[h].x * sides[i].x + sides[h].y * sides[i].y
+        // tan(sweep / 2) = |turn| / (length * length + dot)
+        if turn < 0 && dot.to_f64() > -0.5 * lengths[h] * lengths[i] {
+            takes.push(d * (-turn).to_f64() / (lengths[h] * lengths[i] + dot.to_f64()))
+            any = true
+        } else { takes.push(-1.0) }
+    }
+    if !any { return Inner {} }
+    let gone: Vec<bool> = Vec.with_capacity(n)
+    let bad: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { bad.push(false) }
+    let whole = false
+    let start: u64 = 0
+    for i in 0..n {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        let left = lengths[i] - std.f64.max(takes[i], 0.0) - std.f64.max(takes[j], 0.0)
+        if left < -20.0 {
+            bad[i] = true
+            bad[j] = true
+        }
+        gone.push(left <= 20.0 && left >= -20.0 && takes[i] >= 0.0 && takes[j] >= 0.0)
+        if !gone[i] && !whole { whole = true; start = j }
+    }
+    if !whole { return Inner {} }
+    let moved: Vec<Edge> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = sides[i].y.to_f64() / lengths[i] * d
+        let y = -sides[i].x.to_f64() / lengths[i] * d
+        let z = ring[if i + 1 == n { 0 } else { i + 1 }]
+        moved.push(Edge { a: point(std.f64.round(ring[i].x.to_f64() + x).to_i64(), std.f64.round(ring[i].y.to_f64() + y).to_i64()),
+            b: point(std.f64.round(z.x.to_f64() + x).to_i64(), std.f64.round(z.y.to_f64() + y).to_i64()), second: false })
+    }
+    let kinds: Vec<u8> = Vec.with_capacity(n)
+    let first: Vec<u64> = Vec.with_capacity(n)
+    let count: Vec<u64> = Vec.with_capacity(n)
+    let points: Vec<Point> = Vec.with_capacity(n)
+    for _ in 0..n { kinds.push(0); first.push(0); count.push(0) }
+    let at: u64 = 0
+    while at < n {
+        let i = (start + at) % n
+        let run: u64 = 0
+        let good = takes[i] >= 0.0 && !bad[i]
+        while at + run + 1 < n && gone[(i + run) % n] {
+            run += 1
+            let j = (i + run) % n
+            if takes[j] < 0.0 || bad[j] { good = false }
+        }
+        if good {
+            // The sides that are left, and where each meets the one before.
+            let kept: Vec<u64> = [(i + n - 1) % n]
+            let met: Vec<Point> = []
+            let along: Vec<f64> = []
+            for k in 0..run + 1 {
+                let side = (i + k) % n
+                while good {
+                    let .Some(hit) = sides_meet(moved[kept[kept.len() - 1]], moved[side]) else { good = false; break }
+                    if along.is_empty() || hit.1 > along[along.len() - 1] {
+                        met.push(hit.0)
+                        along.push(hit.2)
+                        kept.push(side)
+                        break
+                    }
+                    // Its ends have changed places.
+                    let _ = kept.pop() catch { NotFound { .. } => { break } }
+                    let _ = met.pop() catch { NotFound { .. } => { break } }
+                    let _ = along.pop() catch { NotFound { .. } => { break } }
+                }
+            }
+            if good {
+                first[i] = points.len()
+                for p in met { if points.len() == first[i] || points[points.len() - 1] != p { points.push(p) } }
+                count[i] = points.len() - first[i]
+                kinds[i] = 1
+                for k in 1..run + 1 { kinds[(i + k) % n] = 2 }
+            }
+        }
+        at += run + 1
+    }
+    Inner { kinds: move kinds, first: move first, count: move count, points: move points, start }
+}
+
+/// The ring must be clean, but for spikes: a line out to a point and back. `regrown` is for copper that was shrunk
+/// before; an obstacle keeps every point that KiCad counts.
+priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64, regrown: bool) -> Vec<Point> {
     let result: Vec<Point> = []
     let pi: f64 = 3.141592653589793
     let n = clean.len()
-    for i in 0..n {
+    let corners = if regrown { inner_corners(clean, distance, strategy) } else { Inner {} }
+    for at in 0..n {
+        let i = (corners.start + at) % n
+        if !corners.kinds.is_empty() && corners.kinds[i] != 0 {
+            for k in corners.first[i]..corners.first[i] + corners.count[i] { result.push(corners.points[k]) }
+            continue
+        }
         let p = clean[i]
         let u = sub(p, clean[(i+n-1)%n])
         let v = sub(clean[(i+1)%n], p)
@@ -1208,7 +1402,7 @@ pub fn inflate(paths: Vec<Vec<Point>>, distance: i64, max_error: i64, strategy: 
         return [parallel(base[0], distance, 2, strategy, false, step)]
     }
     let shifted: Vec<Vec<Point>> = []
-    for path in base { shifted.push(parallel(path, distance, 2, strategy, false, step)) }
+    for path in base { shifted.push(parallel_ring(simplify_ring(path), distance, 2, strategy, false, step, normalized)) }
     clip_paths(shifted, [], .Union, true)
 }
 
@@ -1273,7 +1467,7 @@ pub fn inflate_spiked(paths: Vec<Vec<Point>>, spikes: Vec<(u64, Point, Point)>, 
                 }
             }
         }
-        shifted.push(parallel_ring(ring, distance, 2, .Round, false, step))
+        shifted.push(parallel_ring(ring, distance, 2, .Round, false, step, true))
     }
     clip_paths(shifted, [], .Union, true)
 }

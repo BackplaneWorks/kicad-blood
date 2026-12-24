@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "via_spans.rs"]
+mod via_spans;
 #[path = "pair.rs"]
 mod pair;
 #[path = "nets.rs"]
@@ -1059,6 +1061,9 @@ impl Session for Doc {
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
     }
+    fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> R<bool> {
+        self.span_fits(net, at, span)
+    }
     fn start_fill(&mut self) -> R<Fill> {
         Doc::start_fill(self)
     }
@@ -1603,14 +1608,14 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
-        if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
-            let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
+        if let (Edit::Route { legs, vias, spans, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let (net, path, nodes) = self.route(legs, vias, spans, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
                 self.shove(&[(&net, &path)], *via_drill, nodes)?
             } else {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
-            self.split_at_joints(&net, legs, vias, &mut batch)?;
+            self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {

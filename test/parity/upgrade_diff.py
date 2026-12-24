@@ -13,6 +13,10 @@ WORK = Path("/home/user/Documents/i2cjak")
 REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
         "usb-test-board/usb-test-board", "MVAVE_FM1/boards/fm1_main/fm1_main"]
 
+# KiCad writes these texts anew as it upgrades: dimension labels in the running
+# computer's number style, a table of the layer stack, letter outlines.
+KNOWN = {"fw16_MCIO8i", "modern_metadata", "issue14549"}
+
 
 def version(path):
     m = re.search(rb"\(version\s+\"?(\d+)", path.read_bytes()[:400])
@@ -27,9 +31,10 @@ def cases():
         for f in sorted(QA.rglob(f"*.kicad_{kind}"), key=lambda f: f.stat().st_size):
             seen.setdefault(version(f), f)
         out += seen.values()
-    # A spread of the boards KiCad 9 and 10 saved, which upgrade without KiCad.
-    for wanted in (20241229, 20260206):
-        boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and version(f) == wanted)
+    # A spread of the boards KiCad 6 to 10 and the builds between saved, which
+    # upgrade without KiCad.
+    for first, last in ((20210722, 20211014), (20211015, 20221018), (20221019, 20240108), (20240109, 20241228), (20241229, 20241229), (20241230, 20260205), (20260206, 20260206), (20260207, 99999999)):
+        boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and first <= version(f) <= last and f.stem not in KNOWN)
         out += [f for f in boards[::4] if f not in out]
     return out
 
