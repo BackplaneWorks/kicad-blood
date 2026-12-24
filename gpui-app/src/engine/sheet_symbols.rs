@@ -89,6 +89,7 @@ fn shape(g: &Graphic, width: f64) -> R<Sexpr> {
         }
         Graphic::Rect(a, b) => ("rectangle", vec![at("start", *a), at("end", *b)]),
         Graphic::Circle(c, r) => ("circle", vec![at("center", *c), list("radius", [num(*r)])]),
+        Graphic::Ellipse(o) => (if o.part.is_some() { "ellipse_arc" } else { "ellipse" }, ellipses::nodes(o)),
         Graphic::Curve(v) => ("bezier", vec![list("pts", v.map(|p| at("xy", p)))]),
         Graphic::Arc(a, m, b) => ("arc", vec![at("start", *a), at("mid", *m), at("end", *b)]),
     };

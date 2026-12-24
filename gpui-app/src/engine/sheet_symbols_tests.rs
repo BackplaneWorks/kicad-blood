@@ -1,5 +1,5 @@
 use super::*;
-use crate::editors::tools::LabelKind;
+use crate::editors::{corners::Oval, tools::LabelKind};
 
 #[test]
 fn a_pin_goes_to_the_nearest_edge() {
@@ -56,6 +56,8 @@ fn a_sheet_with_everything_drawn() {
         Graphic::Rect([120., 70.], [150., 80.]),
         Graphic::Circle([135., 95.], 6.),
         Graphic::Arc([120., 110.], [135., 104.], [150., 110.]),
+        Graphic::Ellipse(Oval { center: [135., 160.], long: 15., short: 5., turn: 30., part: None }),
+        Graphic::Ellipse(Oval { center: [135., 175.], long: 15., short: 5., turn: 0., part: Some([10., 200.]) }),
         Graphic::Curve([[120., 140.], [130., 130.], [140., 150.], [150., 140.]]),
         Graphic::Poly(vec![[120., 120.], [150., 120.], [135., 130.]]),
     ].into_iter().enumerate() {

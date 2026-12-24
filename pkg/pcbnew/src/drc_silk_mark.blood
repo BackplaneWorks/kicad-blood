@@ -1,6 +1,48 @@
 namespace pcbnew.drc
 
-/// The middles of a search tree's boxes lie within these.
+/// The search tree of a layer: the middles of its boxes lie within `box`, and `place` tells where each piece stands in
+/// it. Trees too big for std::sort keep equal pieces in order and need no places.
+priv struct SilkTree { box: pcbnew.geom.Box2, place: Map<u64, u64> }
+
+const PIECES: u64 = 1048576
+
+priv fn silk_tree(s: State, b: pcbnew.board.Board, layer: u64) -> SilkTree {
+    let out = SilkTree { box: tree_bounds(s, b, layer), place: Map.new() }
+    // KiCad goes through tracks, drawings, zones and then each footprint's fields, pads, drawings and zones.
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.shapes.is_empty() || !pcbnew.board.has(it.layers | on_mask(b, i), layer) { continue }
+        if (it.kind == .Zone && b.zones[it.sub].rule_area) || (it.kind == .Field && hidden_text(b, i)) { continue }
+        let rank: u64 = match it.kind {
+            .Track | .Arc | .Via => 0
+            .Field => if it.fp == NONE { 1 } else { 0 }
+            .Pad => 1
+            .Zone => 3
+            _ => 2
+        }
+        rows.push((if it.fp == NONE { rank } else { 4 + it.fp * 4 + rank }, i))
+    }
+    rows.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let names: Vec<u64> = []
+    let keys: Vec<u64> = []
+    for r in rows {
+        let list = item_leaves(s, b, r.1, layer)
+        if names.len() + list.len() >= 2048 { return out }
+        for k in 0..list.len() {
+            let p = middle(list[k].bb)
+            keys.push(hilbert_distance(edge_axis(p.x, out.box.x0, out.box.x1), edge_axis(p.y, out.box.y0, out.box.y1)))
+            names.push(r.1 * PIECES + k)
+        }
+    }
+    let n: u64 = 0
+    for k in kicad_geom.order.tree(keys) {
+        out.place.insert(names[k], n)
+        n += 1
+    }
+    move out
+}
+
 priv fn tree_bounds(s: State, b: pcbnew.board.Board, layer: u64) -> pcbnew.geom.Box2 {
     let out = pcbnew.geom.box_empty()
     let seen = false
@@ -30,26 +72,31 @@ priv fn item_leaves(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<
     move out
 }
 
-priv fn curve_order(leaves: [pcbnew.parts.Leaf], bounds: pcbnew.geom.Box2) -> Vec<(u64, u64)> {
+/// The pieces of item `i` as they come in the tree.
+priv fn curve_order(leaves: [pcbnew.parts.Leaf], i: u64, tree: SilkTree) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     for k in 0..leaves.len() {
+        if tree.place.contains(i * PIECES + k) {
+            out.push((tree.place.get(i * PIECES + k) ?? 0, k))
+            continue
+        }
         let p = middle(leaves[k].bb)
-        out.push((hilbert_distance(edge_axis(p.x, bounds.x0, bounds.x1), edge_axis(p.y, bounds.y0, bounds.y1)), k))
+        out.push((hilbert_distance(edge_axis(p.x, tree.box.x0, tree.box.x1), edge_axis(p.y, tree.box.y0, tree.box.y1)), k))
     }
     out.sort_by { a, z => a.0.cmp(z.0).then(a.1.cmp(z.1)) }
     move out
 }
 
 /// Where KiCad reports silkscreen item `i` on layer `first` against item `j` on layer `l`.
-priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk_box: pcbnew.geom.Box2, other_box: pcbnew.geom.Box2) -> Option<pcbnew.geom.P> {
+priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk: SilkTree, other: SilkTree) -> Option<pcbnew.geom.P> {
     let left = item_leaves(s, b, i, first)
     let right = item_leaves(s, b, j, l)
     let o = b.items[j]
     let drilled = o.kind == .Via && !pcbnew.board.has(b.vias[o.sub].open, if first == 5 { 1 } else { 3 })
     let bore = if drilled { pcbnew.parts.leaves(b, j, o.hole, true) } else { [] }
     let near = std.num.max(s.far.silk, reach)
-    let x = curve_order(left, silk_box)
-    let y = curve_order(right, other_box)
+    let x = curve_order(left, i, silk)
+    let y = curve_order(right, j, other)
     if first != l {
         for p in x { for q in y {
             if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(left[p.1].bb, near), right[q.1].bb) { continue }
@@ -85,14 +132,12 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
         for l in [silk_side(b, v), v.layer] { if !layers.contains(l) { layers.push(l) } }
     }
     if on.is_empty() { return }
-    let boxes = std.tasks.par_map_dynamic(layers, 1, |l: u64| -> pcbnew.geom.Box2 { tree_bounds(s, b, l) })
+    let trees = std.tasks.par_map_dynamic(layers, 1, |l: u64| -> SilkTree { silk_tree(s, b, l) })
     let rows: [Violation] = found
     let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
         let v = rows[i]
         let first = silk_side(b, v)
-        let x = boxes[layers.index_of(first) ?? 0]
-        let y = boxes[layers.index_of(v.layer) ?? 0]
-        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), x, y) ?? v.at
+        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), trees[layers.index_of(first) ?? 0], trees[layers.index_of(v.layer) ?? 0]) ?? v.at
     })
     for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
 }

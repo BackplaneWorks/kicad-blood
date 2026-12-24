@@ -3,9 +3,10 @@ namespace pcbnew.parts
 // Where KiCad puts the marker of two shapes that come too close. Its SHAPE::Collide has a routine of its own
 // for every pair of shapes, each with its own choice of point, so the shapes are named here as KiCad names them.
 
-/// SHAPE_RECT, SHAPE_CIRCLE, SHAPE_SIMPLE, SHAPE_SEGMENT and SHAPE_ARC, in the order the pairs are looked up.
+/// SHAPE_RECT, SHAPE_CIRCLE, SHAPE_SIMPLE, SHAPE_SEGMENT, SHAPE_ARC and SHAPE_POLY_SET, in the order the pairs are
+/// looked up.
 @derive(Copy, Eq)
-enum Make { Box, Disc, Ring, Stroke, Bend }
+enum Make { Box, Disc, Ring, Stroke, Bend, Area }
 
 /// A box runs from `a` to `z`, a disc has its centre in `a`; `w` is a radius for a disc and a full width otherwise.
 struct Body {
@@ -15,6 +16,10 @@ struct Body {
     w: i64 = 0
     pts: Vec<pcbnew.geom.P> = []
     q: Curve
+    /// Of an area, its outlines with their holes and its triangles.
+    polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    tiles: Vec<pcbnew.geom.P> = []
+    boxes: Vec<pcbnew.geom.Box2> = []
 }
 
 /// How far apart, in whole nanometres rounded down, and the point reported.
@@ -29,6 +34,15 @@ priv fn stroke_body(a: pcbnew.geom.P, z: pcbnew.geom.P, w: i64) -> Body { Body {
 priv fn ring_body(move pts: Vec<pcbnew.geom.P>) -> Body {
     let a = pts[0]
     Body { make: .Ring, a, z: a, pts, q: no_curve(a, a) }
+}
+priv fn area_body(move polys: Vec<Vec<Vec<pcbnew.geom.P>>>) -> Body {
+    let cut = pcbnew.triangles.cut_set(polys.clone())
+    let f = fill(cut.meshes, true, cut.whole)
+    let bb = pcbnew.geom.box_empty()
+    for poly in polys { for p in poly[0] { bb = pcbnew.geom.box_add(bb, p, 0) } }
+    let a = pcbnew.geom.pt(bb.x0, bb.y0)
+    let z = pcbnew.geom.pt(bb.x1, bb.y1)
+    Body { make: .Area, a, z, polys, tiles: move f.points, boxes: move f.boxes, q: no_curve(a, z) }
 }
 /// A straight arc takes part as a stroke, as KiCad has it.
 priv fn bend_body(q: Curve) -> Body {
@@ -350,6 +364,8 @@ fn Span2.slimmed(s: Span2, w: i64, o: i64) -> Span2 {
 
 /// collideSingleShapes.
 priv fn collide(p: Body, o: Body, reach: i64) -> Option<Touch> {
+    if p.make == .Area { return area_touch(p, o, reach) }
+    if o.make == .Area { return area_touch(o, p, reach) }
     if p.make.rank() > o.make.rank() { return collide(o, p, reach) }
     let half = o.w / 2
     match (p.make, o.make) {
@@ -415,8 +431,71 @@ priv fn collide(p: Body, o: Body, reach: i64) -> Option<Touch> {
     }
 }
 
+/// SHAPE_POLY_SET::Collide. Discs and strokes are held against the outlines, all else against the triangles.
+priv fn area_touch(p: Body, o: Body, reach: i64) -> Option<Touch> {
+    if o.make is .Disc | .Stroke {
+        let extra = if o.make == .Disc { o.w } else { o.w / 2 }
+        let z = if o.make == .Disc { o.a } else { o.z }
+        let best = (NEVER, o.a)
+        for poly in p.polys {
+            let h = area_line(poly, o.a, z)
+            if h.0 < best.0 { best = h }
+        }
+        if !near_enough(best.0, reach + extra) { return .None }
+        return .Some(Touch { d: std.num.max(0, root(best.0) - extra), at: best.1 })
+    }
+    area_best(p, [o.clone()], reach)
+}
+
+priv fn area_tiles(p: Body, others: [Body], reach: i64) -> Option<pcbnew.geom.P> {
+    let .Some(h) = area_best(p, others, reach) else { return .None }
+    .Some(h.at)
+}
+
+/// The nearest triangle of an area, the first of equals.
+priv fn area_best(p: Body, others: [Body], reach: i64) -> Option<Touch> {
+    let near = pcbnew.geom.box_empty()
+    for o in others { near = pcbnew.geom.box_union(near, o.bounds()) }
+    near = pcbnew.geom.box_grow(near, reach)
+    let best: Option<Touch> = .None
+    let least = NEVER
+    for k in 0..p.boxes.len() {
+        if !pcbnew.geom.box_hits(near, p.boxes[k]) { continue }
+        let tile = ring_body(p.tiles[3 * k..3 * k + 3].to_vec())
+        for o in others { if collide(o, tile, reach) is .Some(h) { if h.d < least {
+            least = h.d
+            best = .Some(h)
+        } } }
+    }
+    best
+}
+
+/// SHAPE_POLY_SET::SquaredDistanceToPolygon of a line or, where its ends are one, a point.
+priv fn area_line(rings: [Vec<pcbnew.geom.P>], a: pcbnew.geom.P, z: pcbnew.geom.P) -> (i64, pcbnew.geom.P) {
+    if area_holds(rings, a) && area_holds(rings, z) {
+        return (0, pcbnew.geom.pt(even_half(a.x + z.x), even_half(a.y + z.y)))
+    }
+    let best = (NEVER, a)
+    for ring in rings { for i in 0..ring.len() {
+        let u = ring[i]
+        let v = ring[(i + 1) % ring.len()]
+        let h = if a == z { let f = foot(u, v, a, false); (square(pcbnew.geom.sub(f, a)), f) } else { nearest(u, v, a, z) }
+        if h.0 < best.0 { best = h }
+        if best.0 <= 0 { return best }
+    } }
+    best
+}
+
+priv fn area_holds(rings: [Vec<pcbnew.geom.P>], p: pcbnew.geom.P) -> bool {
+    for i in 0..rings.len() { if within_ring(rings[i], p) != (i == 0) { return false } }
+    !rings.is_empty()
+}
+
+// VECTOR2I divided by two, halves away from zero.
+priv fn even_half(v: i64) -> i64 { v / 2 + v % 2 }
+
 fn Make.rank(m: Make) -> u64 {
-    match m { .Box => 0, .Disc => 1, .Ring => 2, .Stroke => 3, .Bend => 4 }
+    match m { .Box => 0, .Disc => 1, .Ring => 2, .Stroke => 3, .Bend => 4, .Area => 5 }
 }
 
 /// The arc a prim stands for.
@@ -432,6 +511,7 @@ priv fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool
     let it = b.items[i]
     let hole = bore || it.kind != .Via && (span.first == it.hole.first && span.len == it.hole.len || (it.machined_hole != NONE && span.first == it.machined_hole))
     if it.kind == .Track { return [stroke_body(it.at, it.end, it.width)] }
+    if pcbnew.knockout.is_one(b, i) { return [area_body(pcbnew.knockout.rings(pcbnew.knockout.of(b, i)))] }
     for k in 0..span.len {
         let q = b.geo.prims[span.first + k]
         if q.len == 0 { continue }
@@ -653,7 +733,12 @@ pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcb
     let best = NEVER
     let at: Option<pcbnew.geom.P> = .None
     let others = bodies(b, j, y, bore)
-    for p in bodies(b, i, x, false) { for q in others {
+    let first = bodies(b, i, x, false)
+    // An area takes on a shape of several pieces by its triangles, whatever the pieces are.
+    if !bore && first.len() == 1 && first[0].make == .Area && b.items[j].kind is .Pad | .Shape | .Text | .Field | .TextBox | .Dimension | .Other {
+        if !(others.any { q => q.make == .Area }) { return area_tiles(first[0], others, reach) }
+    }
+    for p in first { for q in others {
         if collide(p, q, reach) is .Some(h) { if h.d < best {
             best = h.d
             at = .Some(h.at)

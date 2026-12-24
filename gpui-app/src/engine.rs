@@ -466,6 +466,7 @@ trait Session {
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
+    fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
@@ -1005,6 +1006,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.zones()
     }
+    /// What these turn about, or mirror at.
+    pub fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String> {
+        let _turn = self.turn()?;
+        self.engine.pivot(ids, turn)
+    }
     /// The points of a zone or a drawing. None for what has none to take hold of.
     pub fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String> {
         let _turn = self.turn()?;
@@ -1132,6 +1138,7 @@ pub use blood::units::{Unit, placed_units};
 pub(crate) use blood::unit_letter;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
+pub use blood::pivots::Pivot;
 pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};

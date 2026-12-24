@@ -403,6 +403,10 @@ impl Scene {
     pub fn lit_bounds(&self) -> Option<Rect> {
         (0..self.items.len()).filter(|&i| self.stands_out(i)).filter_map(|i| self.boxes.get(i).copied()).reduce(union)
     }
+    pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
+        let on: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        self.items.iter().zip(self.boxes.iter()).filter(|(i, _)| on.contains(&i.id)).map(|(_, b)| *b).reduce(union)
+    }
     pub fn selection_bounds(&self) -> Option<Rect> {
         self.items
             .iter()

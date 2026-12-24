@@ -100,6 +100,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
                 Graphic::Arc(a, m, b) => vec![*a, *m, *b],
                 Graphic::Circle([x, y], r) => vec![[x - r, y - r], [x + r, y + r]],
                 Graphic::Curve(points) => points.to_vec(),
+                Graphic::Ellipse(o) => o.line(),
                 Graphic::Poly(points) => points.clone(),
             },
         ),
