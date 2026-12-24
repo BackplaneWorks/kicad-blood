@@ -1446,8 +1446,8 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, p
         let body = b.to_str() ?? ""
         return (false, intern_std(mut d, "TRAPEZOID", body, body))
     }
-    let sx = std.num.max(pad.sx + extra.x * 2, 1000)
-    let sy = std.num.max(pad.sy + extra.y * 2, 1000)
+    let sx = if pad.sx + extra.x * 2 > 0 { pad.sx + extra.x * 2 } else { 1000 }
+    let sy = if pad.sy + extra.y * 2 > 0 { pad.sy + extra.y * 2 } else { 1000 }
     if pad.chamfer_ppb > 0 && !pad.chamfers.is_empty() {
         let cut = round_i64(std.num.min(sx, sy).to_f64() * pad.chamfer_ppb.to_f64() / 1000000000.0)
         let b = std.bytes.Bytes.new()
@@ -1649,13 +1649,31 @@ priv fn sort_str_pairs(mut arr: Vec<(str, str)>) {
     }
 }
 
+/// The pen most of a courtyard's lines have, the thinnest of those that tie.
+priv fn courtyard_pen(fp: kicad_cli.model.Footprint, layer: str) -> i64 {
+    let all: Vec<i64> = []
+    for x in fp.rects { if canon_layer(x.layer) == layer { all.push(x.width_nm) } }
+    for x in fp.polys { if canon_layer(x.layer) == layer { all.push(x.width_nm) } }
+    for x in fp.circles { if canon_layer(x.layer) == layer { all.push(x.width_nm) } }
+    for x in fp.lines { if canon_layer(x.layer) == layer { all.push(x.width_nm) } }
+    for x in fp.arcs { if canon_layer(x.layer) == layer { all.push(x.width_nm) } }
+    if all.is_empty() { return 50000 }
+    let best = all[0]
+    let most: u64 = 0
+    for w in all {
+        let n: u64 = 0
+        for v in all { if v == w { n += 1 } }
+        if n > most || (n == most && w < best) { best = w; most = n }
+    }
+    best
+}
+
 priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, unflip: bool) -> (Vec<kicad_cli.model.Pt>, i64) {
     let segs: Vec<Seg2> = []
-    let width: i64 = 50000
+    let width = courtyard_pen(fp, target_lay)
     for r in fp.rects {
         let rl = canon_layer(r.layer)
         if rl != target_lay { continue }
-        width = r.width_nm
         let p1 = fp_local_pt(fp, r.x1, r.y1, unflip)
         let p2 = fp_local_pt(fp, r.x2, r.y2, unflip)
         let x0 = std.num.min(p1.x, p2.x); let x1 = std.num.max(p1.x, p2.x)
@@ -1667,7 +1685,6 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
     for p in fp.polys {
         let pl = canon_layer(p.layer)
         if pl != target_lay || p.pts.len() < 3 { continue }
-        width = p.width_nm
         let exp = expand_poly_pts(p)
         let ring: Vec<kicad_cli.model.Pt> = []
         for pt in exp {
@@ -1679,7 +1696,6 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
     for c in fp.circles {
         let cl = canon_layer(c.layer)
         if cl != target_lay { continue }
-        width = c.width_nm
         let lc = fp_local_pt(fp, c.cx, c.cy, unflip)
         let le = fp_local_pt(fp, c.ex, c.ey, unflip)
         let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
@@ -1696,7 +1712,6 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
     for l in fp.lines {
         let ll = canon_layer(l.layer)
         if ll != target_lay { continue }
-        width = l.width_nm
         let p1 = fp_local_pt(fp, l.x1, l.y1, unflip)
         let p2 = fp_local_pt(fp, l.x2, l.y2, unflip)
         if !pts_near(p1.x, -p1.y, p2.x, -p2.y) {
@@ -1706,7 +1721,6 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
     for a in fp.arcs {
         let al = canon_layer(a.layer)
         if al != target_lay { continue }
-        width = a.width_nm
         let p1 = fp_local_pt(fp, a.x1, a.y1, unflip)
         let pm = fp_local_pt(fp, a.mx, a.my, unflip)
         let p2 = fp_local_pt(fp, a.x2, a.y2, unflip)
@@ -2070,7 +2084,20 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
         for v in curve_points(c.pts) { let q = fp_local_pt(fp, v.x, v.y, unflip); around_circle(mut pts, q.x, q.y, c.width_nm / 2, 8) }
     }
     for p in fp.polys {
-        for v in expand_poly_pts(p) { let q = fp_local_pt(fp, v.x, v.y, unflip); around_circle(mut pts, q.x, q.y, p.width_nm / 2, 8) }
+        let ring: Vec<kicad_plot.P> = []
+        for v in expand_poly_pts(p) { let q = fp_local_pt(fp, v.x, v.y, unflip); ring.push(kicad_plot.P { x: q.x, y: q.y }) }
+        if p.fill && p.width_nm > 0 && ring.len() > 2 {
+            // A filled outline grows by its pen and the 20 um a hull may be off.
+            let whole = kicad_plot.PolySet.new()
+            whole.add(ring)
+            for poly in whole.grown(p.width_nm / 2 + 20000, .Round, 20000).polys { for v in poly[0] { pts.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } }
+        } else if p.fill { for v in ring { pts.push(kicad_cli.model.Pt { x: v.x, y: v.y }) }
+        } else {
+            for i in 0..ring.len() {
+                let a = ring[i]; let b = ring[(i + 1) % ring.len()]
+                for q in [a, b] { around_circle(mut pts, q.x, q.y, drawn_width(p.width_nm) / 2, 8, std.f64.atan2((b.y - a.y).to_f64(), (b.x - a.x).to_f64())) }
+            }
+        }
     }
     for t in fp.texts {
         if t.is_field { continue }
@@ -2083,7 +2110,12 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
         let lower = if t.given_pen_nm < 0 { 0 } else { round_i64((t.thickness_nm - t.given_pen_nm).to_f64() * 0.052) }
         hull_text(mut pts, txt, at, tang, style, lower)
     }
+    let lands: Vec<kicad_cli.model.Pad> = []
     for pad in fp.pads {
+        lands.push(pad.clone())
+        for l in pad.lands { lands.push(kicad_cli.model.pad_on(pad, if l.layer == "Inner" { "In1.Cu" } else { l.layer })) }
+    }
+    for pad in lands {
         // Corners in the pad's frame, then turned into the part's.
         let own: Vec<kicad_cli.model.Pt> = []
         let x = pad.sx / 2; let y = pad.sy / 2
@@ -3836,4 +3868,17 @@ test "an arc's corners in a package outline stand outside it, and its ends are h
     let pts: Vec<kicad_cli.model.Pt> = []
     around_arc(mut pts, 0, 0, 125000.0, 0.0, 3.141592653589793 / 2.0)
     assert(pts.len() == 3 && round_i64(std.f64.hypot(pts[0].x.to_f64(), pts[0].y.to_f64())) == 129410)
+}
+
+priv fn yard_line(a: str, b: str, w: str) -> str { "(fp_line (start $a) (end $b) (stroke (width $w) (type solid)) (layer \"F.CrtYd\"))" }
+
+test "a courtyard is named for the pen most of its lines have, and a hull takes in every layer's land" {
+    let board = kicad_cli.model.parse_board("(kicad_pcb (version 20260101) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (footprint \"lib:N\" (layer \"F.Cu\") (at 0 0) ${yard_line("0 0", "4 0", "0.05")}${yard_line("4 0", "4 4", "0.06")}${yard_line("4 4", "0 4", "0.06")}${yard_line("0 4", "0 0", "0.05")}${yard_line("0 0", "1 1", "0.06")} (pad \"1\" thru_hole rect (at 0 0) (size 1 -1) (drill 0.3) (layers \"*.Cu\") (padstack (mode front_inner_back) (layer \"B.Cu\" (shape rect) (size 3 3))))))", "pen")
+    let fp = board.footprints[0]
+    assert courtyard_pen(fp, "F.Courtyard") == 60000
+    assert fp.pads[0].sx == 1000 && fp.pads[0].sy == 1000
+    let far: i64 = 0
+    fp.lines = []
+    for p in package_hull(fp, false, false, false) { far = std.num.max(far, p.x) }
+    assert far == 1500000
 }

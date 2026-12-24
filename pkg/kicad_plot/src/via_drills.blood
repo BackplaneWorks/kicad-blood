@@ -1,0 +1,123 @@
+/// The holes of vias that give none themselves: their net class says how large they are.
+namespace kicad_plot
+
+/// Where the list that opens at `from` ends, one past its bracket.
+fn list_end(b: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let i = from
+    while i < b.len() {
+        let c = b.byte(i)
+        if quoted {
+            if c == 92 { i += 1 } else if c == 34 { quoted = false }
+        } else if c == 34 { quoted = true
+        } else if c == 40 { depth += 1
+        } else if c == 41 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// Whether some via has no hole of its own. Most boards have none, and need no reading here.
+fn undrilled(text: str) -> bool {
+    let i: u64 = 0
+    while i + 5 < text.len() {
+        if text.byte(i) != 40 || text.byte(i + 1) != 118 || text.byte(i + 2) != 105 || text.byte(i + 3) != 97 || text.byte(i + 4) > 32 { i += 1; continue }
+        let end = list_end(text, i)
+        let via = text[i..end]
+        if !via.contains("(drill ") || via.contains("(drill 0)") { return true }
+        i = end
+    }
+    false
+}
+
+fn mm_nm(s: str) -> i64 { near(number(s) * 1000000.0) }
+
+fn word_of(text: str, n: kicad_sexpr.Node) -> str { kicad_sexpr.unquote(text[n.start..n.end].clone()) }
+
+fn given_word(text: str, nodes: [kicad_sexpr.Node], list: u64, name: str) -> str {
+    let k = list + 2
+    while k < nodes[list].after {
+        if entry_name(text, nodes, k) == name && k + 2 < nodes[k].after { return word_of(text, nodes[k + 2]) }
+        k = nodes[k].after
+    }
+    ""
+}
+
+/// The board `text` with a hole in every via, as KiCad drills it. The net classes that old boards
+/// carry come before those of the project.
+pub fn with_via_drills(text: str, project: str) -> str {
+    if !undrilled(text) { return text.clone() }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return text.clone() }
+    if nodes.is_empty() || !nodes[0].list { return text.clone() }
+    let numbered: Map<str, str> = Map.new()
+    let class_of: Map<str, (i64, i64)> = Map.new()
+    let default: (i64, i64) = (300000, 100000)
+    let legacy = false
+    let vias: Vec<u64> = []
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let word = entry_name(text, nodes, i)
+        if word == "net" && i + 3 < nodes[i].after {
+            numbered.insert(word_of(text, nodes[i + 2]), word_of(text, nodes[i + 3]))
+        } else if word == "net_class" && i + 2 < nodes[i].after {
+            legacy = true
+            let holes = (mm_nm(given_word(text, nodes, i, "via_drill")), mm_nm(given_word(text, nodes, i, "uvia_drill")))
+            if word_of(text, nodes[i + 2]) == "Default" { default = holes }
+            let k = i + 2
+            while k < nodes[i].after {
+                if entry_name(text, nodes, k) == "add_net" && k + 2 < nodes[k].after {
+                    class_of.insert(word_of(text, nodes[k + 2]), holes)
+                }
+                k = nodes[k].after
+            }
+        } else if word == "via" { vias.push(i) }
+        i = nodes[i].after
+    }
+    let classes = read_drawing(if legacy { "" } else { project }) catch { _ => Drawing { classes: [], patterns: [], assigned: Map.new(), looks: Map.new(), found: [] } }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4096)
+    let from: u64 = 0
+    for v in vias {
+        let micro = false
+        let written: Option<u64> = .None
+        let k = v + 2
+        while k < nodes[v].after {
+            if !nodes[k].list && text[nodes[k].start..nodes[k].end] == "micro" { micro = true }
+            if entry_name(text, nodes, k) == "drill" { written = .Some(k) }
+            k = nodes[k].after
+        }
+        if mm_nm(given_word(text, nodes, v, "drill")) > 0 { continue }
+        let net = given_word(text, nodes, v, "net")
+        if numbered.lookup(net) is .Some(name) { net = name.clone() }
+        let hole = if legacy {
+            let own = class_of.lookup(net) ?? default
+            if micro { own.1 } else { own.0 }
+        } else { classes.via_hole(net, micro) }
+        let put = " (drill ${millionths(hole.to_f64() / 1000000.0, 6)})"
+        if written is .Some(w) {
+            out.push_str(text[from..nodes[w].start])
+            from = nodes[w].end
+        }
+        let end = nodes[v].end - 1
+        out.push_str(text[from..end])
+        out.push_str(put)
+        from = end
+    }
+    out.push_str(text[from..text.len()])
+    out.to_str() ?? text.clone()
+}
+
+test "a via without a hole takes that of its net class" {
+    let pro = r#"{"net_settings":{"classes":[{"name":"Default","via_drill":0.41,"microvia_drill":0.11},{"name":"P","via_drill":0.52,"priority":0}],"netclass_patterns":[{"netclass":"P","pattern":"B"}]}}"#
+    let vias = r#"(via (at 1 1) (net 1)) (via (at 2 1) (drill 0) (net "B")) (via micro (net 1)) (via (drill 0.7) (net 1))"#
+    let nets = r#"(kicad_pcb (net 1 "A(") (net 2 "B") "#
+    assert with_via_drills("$nets$vias)", pro) == r#"(kicad_pcb (net 1 "A(") (net 2 "B") (via (at 1 1) (net 1) (drill 0.410000)) (via (at 2 1)  (net "B") (drill 0.520000)) (via micro (net 1) (drill 0.110000)) (via (drill 0.7) (net 1)))"#
+    assert with_via_drills("$nets(via (net 1)))", "").contains("(drill 0.300000)")
+    let old = "(kicad_pcb (net 1 A) (net 2 B) (net_class Default \"\" (via_drill 0.61) (uvia_drill 0.17)) (net_class Q \"\" (via_drill 0.72) (uvia_drill 0.18) (add_net B)) (via (net 1)) (via (net 2)))"
+    let made = with_via_drills(old, pro)
+    assert made.contains("(via (net 1) (drill 0.610000))") && made.contains("(via (net 2) (drill 0.720000))")
+    assert with_via_drills("(kicad_pcb (via (drill 0.3)))", pro) == "(kicad_pcb (via (drill 0.3)))"
+}
