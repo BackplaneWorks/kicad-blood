@@ -198,6 +198,10 @@ pub struct BoardPlot {
     embedded: bool
     dash_ratio: f64
     gap_ratio: f64
+    /// The layers, and among them the values and references, the project shows.
+    seen: Mask
+    values_seen: bool
+    refs_seen: bool
     /// Whether each part drew something on the page.
     drew: Vec<bool>
 }
@@ -217,7 +221,8 @@ fn silent_in_part(kind: view str) -> bool {
         "embedded_fonts", "embedded_files", "duplicate_pad_numbers_are_jumpers", "zone", "group", "net_tie_pad_groups", "locked", "placed"
         "clearance", "solder_mask_margin", "solder_paste_margin", "solder_paste_ratio", "solder_paste_margin_ratio", "zone_connect"
         "thermal_width", "thermal_gap", "private_layers", "component_classes", "version", "generator", "generator_version", "stackup"
-        "image", "point", "fp_point", "autoplace_cost90", "autoplace_cost180", "properties", "component_class", "variants", "jumper_pad_groups"
+        "image", "point", "fp_point", "autoplace_cost90", "autoplace_cost180", "properties", "component_class", "variants", "jumper_pad_groups", "height"
+        "custom_property", "variant"
     ] { if kind == s { return true } }
     false
 }
@@ -257,6 +262,20 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         if kind == "pad" { p.pads.push(item) } else if kind == "property" || kind == "fp_text" {
             let label = b.d.word(now, 0)
             let text = b.d.word(now, 1)
+            if kind == "property" && b.version < 20230620 {
+                if label == "ki_keywords" || label == "ki_locked" || label.starts_with("Sheet") && (
+                    label == "Sheetfile" || label == "Sheet file" || label == "Sheetname" || label == "Sheet name"
+                ) { continue }
+                if label == "ki_description" { label = "Description" }
+            }
+            if label == "ki_fp_filters" || kind == "property" && label == "Footprint" { continue }
+            if kind == "fp_text" && label == "user" && b.is_hidden(now) {
+                // KiCad has no hidden texts any more: this is a field named by how many there are.
+                let count: u64 = 4
+                for f in p.fields { if f.0 != "Reference" && f.0 != "Value" && f.0 != "Datasheet" && f.0 != "Description" { count += 1 } }
+                p.fields.push(("Field$count", text))
+                continue
+            }
             let role = if kind == "fp_text" && label == "reference" { "Reference" } else if kind == "fp_text" && label == "value" { "Value" } else { label.clone() }
             if role == "Reference" {
                 p.reference = text.clone()
@@ -267,7 +286,17 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
             } else if kind == "property" {
                 if b.d.kid(now, "at") != NOWHERE { p.texts.push(item) }
             } else { loose.push(item) }
-            if kind == "property" || role != label { p.fields.push((role, text)) }
+            if kind == "property" || role != label {
+                // A field given twice keeps its first place and its last text.
+                let known = false
+                for f in 0..p.fields.len() {
+                    if p.fields[f].0 == role {
+                        p.fields[f] = (role.clone(), text.clone())
+                        known = true
+                    }
+                }
+                if !known { p.fields.push((role, text)) }
+            }
         } else { p.shapes.push(item) }
     }
     for t in second { first.push(t) }
@@ -310,6 +339,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
             }
         }
     }
+    let (seen, values_seen, refs_seen) = shown_things((try std.sys.Fs.read_text("$stem.kicad_prl")).ok() ?? "")
     let rules = (try std.sys.Fs.read_text("$stem.kicad_dru")).ok() ?? ""
     let dir = std.path.parent(path) catch { _ => "." }
     let sizes: (str, f64, f64) = if root.find("paper") is .Some(_) { paper_size(root)? } else { ("A4", 11693.0, 8268.0) }
@@ -375,7 +405,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
         embedded: d.flag(0, "embedded_fonts")
-        dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], d: move d
+        dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
     }
     k = 2
     while k < b.d.n[0].after {
@@ -462,6 +492,9 @@ pub fn BoardPlot.heading(b: BoardPlot) -> Heading fails { Unsupported } {
     h
 }
 
+/// The text variables of the project.
+pub fn BoardPlot.variables(b: BoardPlot) -> Map<str, str> { b.vars.clone() }
+
 fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64) -> Option<str> fails { Unsupported } {
     if key == "LAYER" { return .Some(b.titles[layer].clone()) }
     if part != NOWHERE {
@@ -513,12 +546,8 @@ fn BoardPlot.fill(b: BoardPlot, s: str, part: u64, layer: u64, depth: u64) -> st
     out.into_str_lossy()
 }
 
-// Draws the text of `i`, which reads `raw` and belongs to part `part`.
-fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
-    let shown = b.fill(raw, part, layer, 0)?
-    if shown.is_empty() { return }
-    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
-    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+// Where a text stands on the board, and its angle there.
+fn BoardPlot.text_place(b: BoardPlot, i: u64, part: u64) -> (P, f64) {
     let at = b.d.spot(i, "at")
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     if part != NOWHERE { at = if b.version < 20260616 { b.parts[part].old_text(at) } else { b.parts[part].world(at) } }
@@ -526,9 +555,17 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         while angle > 90.0 { angle -= 180.0 }
         while angle <= -90.0 { angle += 180.0 }
     } else { angle = turn(angle) + 0.0 }
-    let fx = b.d.kid(i, "effects")
-    let f = b.d.kid(fx, "font")
-    let j = b.d.kid(fx, "justify")
+    (at, angle)
+}
+
+// Draws the text of `i`, which reads `raw` and belongs to part `part`.
+fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
+    let shown = b.fill(raw, part, layer, 0)?
+    if shown.is_empty() { return }
+    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
+    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+    let (at, angle) = b.text_place(i, part)
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
         let saved = b.d.kid(i, "render_cache")
@@ -549,13 +586,22 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         }
         return
     }
+    let (t, pen) = b.label(i, shown, at, angle)?
+    if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
+}
+
+// A stroked text and its pen.
+fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Label, i64) fails { Unsupported } {
+    let fx = b.d.kid(i, "effects")
+    let f = b.d.kid(fx, "font")
+    let j = b.d.kid(fx, "justify")
     if b.d.kid(f, "line_spacing") != NOWHERE && shown.contains("\n") { fail Unsupported { what: "line spacing" } }
     let size = b.d.kid(f, "size")
     let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
     let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
     let bold = b.d.flag(f, "bold")
     let t = Label {
-        text: shown, at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
+        text: shown.clone(), at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
         vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
         mirror: b.d.flag(j, "mirror")
     }
@@ -563,7 +609,7 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let thick = b.d.length(f, "thickness")
     if bold && thick > 1 && b.version < 20260826 { thick = high(2, near(thick.to_f64() / 1.6)) }
     let pen = text_pen(thick, w, h, bold, 0)
-    if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
+    (t, pen)
 }
 
 fn Part.world(p: Part, q: P) -> P {
@@ -594,7 +640,6 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         let role = b.d.word(t.node, 0)
         let field = kind == "property" || role == "reference" || role == "value"
         if field && b.is_hidden(t.node) { continue }
-        if !field && b.is_hidden(t.node) { fail Unsupported { what: "hidden footprint text" } }
         let is_ref = role == "Reference" || role == "reference"
         let is_value = role == "Value" || role == "value"
         if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
@@ -1074,7 +1119,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         if b.d.name(t.node) == "gr_text" {
             let raw = b.d.word(t.node, 0)
             b.draw_text(mut c, t.node, raw, NOWHERE, layer)?
-        } else { b.shape(mut c, t.node, t.on, NOWHERE, layer)? }
+        } else if b.d.name(t.node) == "dimension" { b.dimension(mut c, t.node, layer)? } else { b.shape(mut c, t.node, t.on, NOWHERE, layer)? }
     }
     for k in 0..b.parts.len() { b.part_texts(mut c, k, layer)? }
     for k in 0..b.parts.len() {
@@ -1167,6 +1212,7 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
             on = on.with(only(layer))
         }
         b.drill_marks(mut c, on)
+        if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
     }
     if b.o.mono {
         for i in 0..c.ops.len() {
