@@ -779,10 +779,16 @@ pub fn cut(ring: Vec<pcbnew.geom.P>) -> Option<Mesh> { cut_holed([ring.clone()])
 
 /// Cut an outline and the holes that come after it. Every hole is joined to the outline by a bridge first.
 pub fn cut_holed(rings: Vec<Vec<pcbnew.geom.P>>) -> Option<Mesh> {
+    let (m, whole) = attempt_cut(rings)
+    if whole { .Some(move m) } else { .None }
+}
+
+/// The triangles of an outline with its holes, and whether they are all of them.
+priv fn attempt_cut(rings: Vec<Vec<pcbnew.geom.P>>) -> (Mesh, bool) {
     let s = cutter(rings)
-    if s.w <= 0.0 || s.h <= 0.0 { return .Some(Mesh { spots: [], corners: [] }) }
+    if s.w <= 0.0 || s.h <= 0.0 { return (Mesh { spots: [], corners: [] }, true) }
     let start = s.take(rings[0], 0)
-    if start == NONE || s.prev[start] == s.next[start] { return .Some(Mesh { spots: s.spots.clone(), corners: [] }) }
+    if start == NONE || s.prev[start] == s.next[start] { return (Mesh { spots: s.spots.clone(), corners: [] }, true) }
     let base = rings[0].len()
     let holes: Vec<u64> = []
     for i in 1..rings.len() {
@@ -797,10 +803,10 @@ pub fn cut_holed(rings: Vec<Vec<pcbnew.geom.P>>) -> Option<Mesh> {
     s.thread(start)
     v = s.straighten(start)
     if v != NONE { start = v }
-    if !s.clip(start, 0) { return .None }
+    let whole = s.clip(start, 0)
     let corners = s.out.clone()
-    refine(s.spots, mut corners)
-    .Some(Mesh { spots: s.spots.clone(), corners })
+    if whole { refine(s.spots, mut corners) }
+    (Mesh { spots: s.spots.clone(), corners }, whole)
 }
 
 /// Join the holes to the outline from left to right, each at its leftmost corner.
@@ -920,21 +926,166 @@ priv fn twice(r: [pcbnew.geom.P]) -> f64 {
     sum
 }
 
-/// Cut an outline. One that touches itself comes out with triangles over each other, so it is taken apart first.
-pub fn cut_touching(ring: Vec<pcbnew.geom.P>) -> Vec<Mesh> {
-    let whole = twice(ring).abs()
-    if cut(ring) is .Some(m) {
-        let share = if whole > 0.0 { m.area() / whole } else { 1.0 }
-        if share >= 0.99 && share <= 1.01 { return [move m] }
-    }
+/// Triangles as SHAPE_POLY_SET keeps them. When not all outlines could be cut KiCad goes on with those it has.
+pub struct Cut { pub meshes: Vec<Mesh>, pub whole: bool }
+
+/// Cut a set of outlines, each followed by its holes, as SHAPE_POLY_SET::CacheTriangulation does. An outline that
+/// touches itself comes out with triangles over each other, so it is taken apart first. If that is not enough, every
+/// outline is cleaned of crossings and cut anew.
+pub fn cut_set(polys: Vec<Vec<Vec<pcbnew.geom.P>>>) -> Cut {
     let out: Vec<Mesh> = []
-    for part in apart(ring) { if cut(part) is .Some(m) { out.push(m) } }
+    let fine = true
+    for poly in polys {
+        if !fine { break }
+        if poly.len() > 1 {
+            if cut_holed(poly.clone()) is .Some(m) {
+                out.push(move m)
+                continue
+            }
+            let some = cut_list(fractured(poly))
+            fine = some.whole
+            out.append_move(some.meshes)
+            continue
+        }
+        let whole = twice(poly[0]).abs()
+        if cut(poly[0].clone()) is .Some(m) {
+            let share = if whole > 0.0 { m.area() / whole } else { 1.0 }
+            if share >= 0.99 && share <= 1.01 {
+                out.push(move m)
+                continue
+            }
+        }
+        for part in apart([poly[0].clone()]) {
+            if cut(part.clone()) is .Some(m) { out.push(move m) } else {
+                fine = false
+                break
+            }
+        }
+    }
+    if fine && !out.is_empty() { return Cut { meshes: move out, whole: true } }
+    let again: Vec<Mesh> = []
+    fine = true
+    for poly in polys {
+        let some = cut_list(fractured(poly))
+        again.append_move(some.meshes)
+        if !some.whole {
+            fine = false
+            break
+        }
+    }
+    if fine { return Cut { meshes: move again, whole: true } }
+    // Last of all, everything together.
+    let all = kicad_geom.clip.PolySet.new()
+    for poly in polys { all.append(loose(poly)) }
+    cut_list(apart(outlines((move all).fractured())))
+}
+
+priv fn loose(poly: Vec<Vec<pcbnew.geom.P>>) -> kicad_geom.clip.PolySet {
+    let rings: Vec<Vec<kicad_geom.clip.P>> = []
+    for r in poly {
+        let ring: Vec<kicad_geom.clip.P> = []
+        for i in 0..r.len() { if i == 0 || i + 1 < r.len() || r[i] != r[0] { ring.push(kicad_geom.clip.P { x: r[i].x, y: r[i].y }) } }
+        rings.push(move ring)
+    }
+    kicad_geom.clip.PolySet { polys: [move rings] }
+}
+
+/// SHAPE_POLY_SET::Deflate of an outline and its holes with acute corners kept, the way KiCad draws a rule area in
+/// before it asks what lies in it. All rings come in one list.
+pub fn inset(poly: Vec<Vec<pcbnew.geom.P>>, by: i64) -> Vec<Vec<pcbnew.geom.P>> {
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    if poly.is_empty() { return out }
+    for whole in loose(poly).grown(-by, .Miter, 20000).polys {
+        for r in whole {
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in r { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            out.push(move ring)
+        }
+    }
     move out
 }
 
-/// Split an outline wherever one of its corners lies on one of its sides, unless that sets a hole free.
-priv fn apart(ring: Vec<pcbnew.geom.P>) -> Vec<Vec<pcbnew.geom.P>> {
-    let parts: Vec<Vec<pcbnew.geom.P>> = [ring.clone()]
+priv fn outlines(s: kicad_geom.clip.PolySet) -> Vec<Vec<pcbnew.geom.P>> {
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    for poly in s.polys {
+        let ring: Vec<pcbnew.geom.P> = []
+        for p in poly[0] { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+        out.push(move ring)
+    }
+    move out
+}
+
+priv fn fractured(poly: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> { apart(outlines(loose(poly).fractured())) }
+
+/// Cut outlines without holes one after another. The first that fails has them all smoothed and is tried once more;
+/// the triangles of a failed try stay.
+priv fn cut_list(move list: Vec<Vec<pcbnew.geom.P>>) -> Cut {
+    let out: Vec<Mesh> = []
+    let smoothed = false
+    let whole = false
+    let k: u64 = 0
+    while k < list.len() {
+        let (m, good) = attempt_cut([list[k].clone()])
+        out.push(move m)
+        if good {
+            whole = true
+            k += 1
+            continue
+        }
+        whole = false
+        if smoothed { break }
+        smoothed = true
+        for i in k..list.len() { list[i] = smooth(list[i]) }
+    }
+    Cut { meshes: move out, whole }
+}
+
+/// SHAPE_LINE_CHAIN::Simplify with KiCad's tolerance for triangulation: leave out corners that lie within it of the
+/// line between those kept.
+priv fn smooth(r: Vec<pcbnew.geom.P>) -> Vec<pcbnew.geom.P> {
+    let n = r.len()
+    if n < 3 { return r.clone() }
+    let out: Vec<pcbnew.geom.P> = []
+    let from: u64 = 0
+    while from < n {
+        out.push(r[from])
+        let to = (from + 2) % n
+        let easy = true
+        while easy && to != from {
+            let k = (from + 1) % n
+            while k != to {
+                if !beside(r[k], r[from], r[to], 50) {
+                    easy = false
+                    break
+                }
+                k = (k + 1) % n
+            }
+            if easy { to = (to + 1) % n }
+        }
+        if to == (from + 2) % n {
+            from += 1
+            continue
+        }
+        let last = (to + n - 1) % n
+        if last <= from { break }
+        from = last
+    }
+    if out.len() == 1 { out.push(r[n - 1]) }
+    out
+}
+
+/// TestSegmentHit.
+priv fn beside(p: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P, d: i64) -> bool {
+    let (x0, x1) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x))
+    let (y0, y1) = (std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+    if y0 - p.y > d || p.y - y1 > d || x0 - p.x > d || p.x - x1 > d { return false }
+    if a.x == b.x && p.y > y0 && p.y < y1 { return (a.x - p.x).abs() <= d }
+    if a.y == b.y && p.x > x0 && p.x < x1 { return (a.y - p.y).abs() <= d }
+    pcbnew.parts.away(a, b, p) < (d + 1) * (d + 1)
+}
+
+/// Split outlines wherever one of their corners lies on one of their sides, unless that sets a hole free.
+priv fn apart(move parts: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> {
     let at: u64 = 0
     while at < parts.len() {
         while touching(parts[at]) is .Some((v, e)) {
@@ -951,10 +1102,12 @@ priv fn run(r: [pcbnew.geom.P], from: u64, to: u64) -> Vec<pcbnew.geom.P> {
     let out: Vec<pcbnew.geom.P> = []
     let k = from
     loop {
-        out.push(r[k])
+        if out.is_empty() || out[out.len() - 1] != r[k] { out.push(r[k]) }
         if k == to { break }
         k = (k + 1) % r.len()
     }
+    // Closing the outline drops a last point that comes back to the first.
+    if out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
     move out
 }
 
@@ -962,9 +1115,16 @@ priv fn run(r: [pcbnew.geom.P], from: u64, to: u64) -> Vec<pcbnew.geom.P> {
 priv fn touching(r: Vec<pcbnew.geom.P>) -> Option<(u64, u64)> {
     let n = r.len()
     if n < 4 { return .None }
+    let order: Vec<u64> = []
+    if n < 32 { for e in 0..n { order.push(e) } } else {
+        // Longer outlines are looked through in the order of KiCad's index of their sides.
+        let boxes: Vec<pcbnew.geom.Box2> = []
+        for e in 0..n { boxes.push(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), r[e], 0), r[(e + 1) % n], 0)) }
+        order = pcbnew.drc.packed(boxes)
+    }
     for v in 0..n {
         let p = r[v]
-        for e in 0..n {
+        for e in order {
             if e == v || e == (v + n - 1) % n { continue }
             let a = r[e]
             let b = r[(e + 1) % n]
@@ -982,12 +1142,12 @@ priv fn touching(r: Vec<pcbnew.geom.P>) -> Option<(u64, u64)> {
 
 /// A zone's fill on one layer.
 pub fn cut_fill(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Vec<Mesh> {
-    let out: Vec<Mesh> = []
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
     for k in 0..x.len {
         let q = g.prims[x.first + k]
         let ring: Vec<pcbnew.geom.P> = []
         for e in 0..q.len { ring.push(g.pts[q.first + e]) }
-        for m in move cut_touching(ring) { out.push(move m) }
+        polys.push([move ring])
     }
-    move out
+    cut_set(polys).meshes
 }

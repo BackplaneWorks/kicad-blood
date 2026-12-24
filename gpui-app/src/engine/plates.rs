@@ -29,6 +29,9 @@ pub(super) fn name(n: &Sexpr) -> Option<&'static str> {
         "barcode" => "barcode",
         "target" => "target",
         "point" => "point",
+        "drill_map" => "drill map",
+        "drill_chart" => "drill chart",
+        "stackup_table" => "stackup table",
         _ => return None,
     })
 }
@@ -180,6 +183,10 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
     Ok(true)
 }
 
+/// Place the cells of a board table by its sizes, from its first corner on.
+pub(super) fn layout(table: &mut Sexpr) -> R<()> {
+    layout_table(table, None)
+}
 fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {

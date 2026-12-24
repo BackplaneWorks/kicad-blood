@@ -16,6 +16,8 @@ struct FontFile {
     map_kind: u64
     up: i64
     down: i64
+    /// The shape that is asked for, of a variable font.
+    vary: Vec<Vary>
 }
 
 /// A font at one size, and the interpreter for its programs.
@@ -26,6 +28,8 @@ pub struct SizedFont {
     scale: i64
     asked: i64
     hinted: bool
+    /// Letters are wanted in the font's own units.
+    bare: bool
     /// Its letters are fitted without programs: what is known for that, once it is needed.
     programs: bool
     auto: Vec<AutoFit>
@@ -59,9 +63,10 @@ fn tag_of(name: str) -> u64 {
 // Where a table starts and how long it is, nothing for one that isn't there.
 fn FontFile.table(f: FontFile, name: str) -> (u64, u64) { (try f.tables.get(tag_of(name))).ok() ?? (0, 0) }
 
-// `face` is the number of a font in a file that holds several.
-fn read_font(move d: Vec<u8>, face: u64) -> FontFile fails { Unsupported } {
-    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0 }
+// `number` is that of a font in a file that holds several, and above 16 bits that of a shape.
+fn read_font(move d: Vec<u8>, number: u64) -> FontFile fails { Unsupported } {
+    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0, vary: [] }
+    let face = number & 0xFFFF
     let start = if f.u32(0) == 0x74746366 && face < f.u32(8) { f.u32(12 + 4 * face) } else if face == 0 { 0 } else { fail Unsupported { what: NO_FONT } }
     if f.u32(start) != 0x00010000 && f.u32(start) != 0x74727565 { fail Unsupported { what: NO_FONT } }
     for i in 0..f.u16(start + 4) {
@@ -72,8 +77,7 @@ fn read_font(move d: Vec<u8>, face: u64) -> FontFile fails { Unsupported } {
     let (head, _) = f.table("head")
     let (maxp, _) = f.table("maxp")
     let (hhea, _) = f.table("hhea")
-    let (vary, _) = f.table("fvar")
-    if head == 0 || maxp == 0 || hhea == 0 || vary != 0 || f.table("glyf").0 == 0 || f.table("loca").0 == 0 { fail Unsupported { what: NO_FONT } }
+    if head == 0 || maxp == 0 || hhea == 0 || f.table("glyf").0 == 0 || f.table("loca").0 == 0 { fail Unsupported { what: NO_FONT } }
     f.flags = f.u16(head + 16)
     f.upem = f.u16(head + 18).to_i64()
     f.wide_places = f.u16(head + 50) != 0
@@ -96,6 +100,12 @@ fn read_font(move d: Vec<u8>, face: u64) -> FontFile fails { Unsupported } {
         f.map = at
         f.map_kind = kind
     }
+    if f.table("fvar").0 != 0 {
+        let .Some(v) = f.shape_of(number >> 16) else { fail Unsupported { what: NO_FONT } }
+        f.vary.push(v)
+        f.up += f.measure_delta("hasc")
+        f.down += f.measure_delta("hdsc")
+    } else if number >= 0x10000 { fail Unsupported { what: NO_FONT } }
     if f.upem == 0 || best == 0 { fail Unsupported { what: NO_FONT } }
     move f
 }
@@ -162,6 +172,7 @@ pub fn size_font(move d: Vec<u8>, points: i64, face: u64 = 0) -> SizedFont fails
     let scale = if f.flags & 8 != 0 { div_fix(ppem * 64, f.upem) } else { asked }
     let values: Vec<i64> = []
     for i in 0..cvt_size / 2 { values.push(f.i16(cvt + 2 * i)) }
+    f.vary_values(mut values)
     let (maxp, _) = f.table("maxp")
     let full = f.u32(maxp) >= 0x10000
     let stack = if full { f.u16(maxp + 24) } else { 0 }
@@ -169,7 +180,7 @@ pub fn size_font(move d: Vec<u8>, points: i64, face: u64 = 0) -> SizedFont fails
     let twilight = if full { f.u16(maxp + 16) } else { 0 }
     let made = hinter_of(f.d[fpgm..fpgm + font_size], f.d[prep..prep + prep_size], values, stack, store, twilight, f.glyphs, scale, ppem)
     let .Some(h) = made else { fail Unsupported { what: NO_FONT } }
-    SizedFont { f: move f, h: move h, scale, asked, hinted: true, programs: font_size != 0 || prep_size > 7, auto: [], known: Map.new() }
+    SizedFont { f: move f, h: move h, scale, asked, hinted: true, bare: false, programs: font_size != 0 || prep_size > 7, auto: [], known: Map.new() }
 }
 
 // The four extra points of a letter: its left and right ends, and its top and bottom.
@@ -192,7 +203,7 @@ fn SizedFont.units_up_down(s: SizedFont) -> (i64, i64) {
             down = -s.f.u16(os2 + 76).to_i64()
         }
     }
-    (up, down)
+    (up + s.f.measure_delta("hasc"), down + s.f.measure_delta("hdsc"))
 }
 
 /// The same in 26.6 pixels, whole pixels each.
@@ -253,12 +264,36 @@ fn SizedFont.load(mut s: SizedFont, g: u64, depth: u64, mut o: Outline) -> Phant
         }
     }
     let p = Phantoms { left: left - bearing, right: left - bearing + advance, mid: advance / 2, top: high_at, low: high_at - tall }
-    if count > 0 { return s.simple(at + 10, at + size, count.to_u64(), p, mut o)? }
+    if count > 0 { return s.simple(g, at + 10, at + size, count.to_u64(), p, mut o)? }
+    let parts: Vec<i64> = []
+    if !s.f.vary.is_empty() && s.f.vary[0].named {
+        let xs: Vec<i64> = []
+        let ys: Vec<i64> = []
+        let rings: Vec<u64> = []
+        let kids: Vec<u64> = []
+        if count < 0 { s.f.part_places(at + 10, at + size, mut xs, mut ys, mut kids) }
+        let n = xs.len()
+        for i in 0..n { rings.push(i) }
+        for (a, b) in [(p.left, 0i64), (p.right, 0), (p.mid, p.top), (p.mid, p.low)] {
+            xs.push(a)
+            ys.push(b)
+        }
+        let (dx, dy) = s.f.point_moves(g, xs, ys, rings)?
+        for i in 0..n + 4 {
+            xs[i] += short((dx[i] + 0x8000) >> 16)
+            ys[i] += short((dy[i] + 0x8000) >> 16)
+        }
+        for i in 0..n {
+            parts.push(xs[i])
+            parts.push(ys[i])
+        }
+        p = Phantoms { left: xs[n], right: xs[n + 1], mid: xs[n + 2], top: ys[n + 2], low: ys[n + 3] }
+    }
     let q = Phantoms { left: mul_fix(p.left, s.scale), right: mul_fix(p.right, s.scale), mid: mul_fix(p.mid, s.scale), top: mul_fix(p.top, s.scale), low: mul_fix(p.low, s.scale) }
-    if count == 0 { q } else { s.compound(at + 10, at + size, depth, q, mut o)? }
+    if count == 0 { q } else { s.compound(at + 10, at + size, depth, q, parts, mut o)? }
 }
 
-fn SizedFont.simple(mut s: SizedFont, from: u64, limit: u64, rings: u64, p: Phantoms, mut o: Outline) -> Phantoms fails { Unsupported } {
+fn SizedFont.simple(mut s: SizedFont, g: u64, from: u64, limit: u64, rings: u64, p: Phantoms, mut o: Outline) -> Phantoms fails { Unsupported } {
     let bad = Unsupported { what: NO_FONT }
     s.h.clear_points()
     let at = from
@@ -310,8 +345,23 @@ fn SizedFont.simple(mut s: SizedFont, from: u64, limit: u64, rings: u64, p: Phan
     s.h.point(p.mid, p.top, 0)
     s.h.point(p.mid, p.low, 0)
     let base = s.h.twilight
+    let whole: Vec<i64> = []
+    if !s.f.vary.is_empty() && s.f.vary[0].named {
+        let (dx, dy) = s.f.point_moves(g, s.h.ux[base..base + n + 4], s.h.uy[base..base + n + 4], s.h.ends)?
+        for i in 0..n + 4 {
+            whole.push(s.h.ux[base + i] * 64 + ((dx[i] + 0x200) >> 10))
+            whole.push(s.h.uy[base + i] * 64 + ((dy[i] + 0x200) >> 10))
+            s.h.ux[base + i] += short((dx[i] + 0x8000) >> 16)
+            s.h.uy[base + i] += short((dy[i] + 0x8000) >> 16)
+        }
+    }
     for i in base..base + n + 4 {
-        let (x, y) = (mul_fix(s.h.ux[i], s.scale), mul_fix(s.h.uy[i], s.scale))
+        // A shape asked for by its number keeps parts of a unit, but not when it is not scaled.
+        let (x, y) = if whole.is_empty() || s.bare {
+            (mul_fix(s.h.ux[i], s.scale), mul_fix(s.h.uy[i], s.scale))
+        } else {
+            ((mul_fix(whole[2 * (i - base)], s.scale) + 32) >> 6, (mul_fix(whole[2 * (i - base) + 1], s.scale) + 32) >> 6)
+        }
         s.h.ox[i] = x
         s.h.oy[i] = y
         s.h.cx[i] = x
@@ -347,8 +397,9 @@ fn SizedFont.fit(mut s: SizedFont, code: [u8], composite: bool) -> Phantoms {
     Phantoms { left: s.h.cx[k], right: s.h.cx[k + 1], mid: s.h.cx[k + 2], top: s.h.cy[k + 2], low: s.h.cy[k + 3] }
 }
 
-fn SizedFont.compound(mut s: SizedFont, from: u64, limit: u64, depth: u64, p: Phantoms, mut o: Outline) -> Phantoms fails { Unsupported } {
+fn SizedFont.compound(mut s: SizedFont, from: u64, limit: u64, depth: u64, p: Phantoms, parts: [i64], mut o: Outline) -> Phantoms fails { Unsupported } {
     let bad = Unsupported { what: NO_FONT }
+    let part_no: u64 = 0
     let (start, first_ring) = (o.x.len(), o.ends.len())
     let at = from
     let now = p
@@ -370,6 +421,11 @@ fn SizedFont.compound(mut s: SizedFont, from: u64, limit: u64, depth: u64, p: Ph
             if flags & 2 != 0 && b > 127 { b -= 256 }
             at += 2
         }
+        if !parts.is_empty() && flags & 2 != 0 {
+            a = short(parts[2 * part_no])
+            b = short(parts[2 * part_no + 1])
+        }
+        part_no += 1
         let (xx, xy, yx, yy): (i64, i64, i64, i64) = (0x10000, 0, 0, 0x10000)
         let scaled = flags & 0xC8 != 0
         if flags & 8 != 0 {
@@ -439,4 +495,25 @@ fn SizedFont.compound(mut s: SizedFont, from: u64, limit: u64, depth: u64, p: Ph
         o.on[i] = s.h.tags[k] & 1 != 0
     }
     q
+}
+
+// Where the parts of a letter that is made of others go, and which letters they are, with 65536 added
+// for those that give it their width.
+fn FontFile.part_places(f: FontFile, from: u64, limit: u64, mut x: Vec<i64>, mut y: Vec<i64>, mut kids: Vec<u64>) {
+    let (at, flags): (u64, u64) = (from, 0x20)
+    while flags & 0x20 != 0 && at + 6 <= limit {
+        flags = f.u16(at)
+        kids.push(f.u16(at + 2) + if flags & 0x200 != 0 { 65536u64 } else { 0u64 })
+        at += 4
+        if flags & 1 != 0 {
+            x.push(if flags & 2 != 0 { f.i16(at) } else { f.u16(at).to_i64() })
+            y.push(if flags & 2 != 0 { f.i16(at + 2) } else { f.u16(at + 2).to_i64() })
+            at += 4
+        } else {
+            x.push(if flags & 2 != 0 { f.i8(at) } else { f.u8(at).to_i64() })
+            y.push(if flags & 2 != 0 { f.i8(at + 1) } else { f.u8(at + 1).to_i64() })
+            at += 2
+        }
+        at += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0u64 }
+    }
 }

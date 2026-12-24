@@ -670,11 +670,16 @@ ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
 When a landing hits another net's microvia column, the router can move
-one blocking stack with its own generator and attached leads. It samples
-eight directions in 0.1 mm coordinate steps within 2 mm, trying at most
-32 fanout plans. It can miss valid positions between samples. With custom
-rules the pair check uses the full search radius as a clearance floor.
-A chain of blocking stacks still prevents a shove.
+a blocking stack with its own generator and attached leads. It samples
+eight directions in 0.1 mm coordinate steps within 2 mm. It tries up to
+32 candidate positions per direct blocker. Stacks blocking the landing
+can move in different directions. Each can push a chain of stacks by
+its own offset. The limit is eight blocking stacks across all chains.
+Each chain avoids the others' old sites and previously accepted
+destinations. Each stack retains its own generator. The router does
+not backtrack or reroute a lead shared by two blockers. The search can
+miss valid positions between samples. With custom rules the pair check
+uses the full search radius as a clearance floor.
 
 ## Replaying router fixtures
 

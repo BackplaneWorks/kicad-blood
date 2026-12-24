@@ -498,10 +498,11 @@ impl Doc {
         id
     }
 
-    fn drawn_from(bytes: &[u8]) -> R<Self> {
+    pub(super) fn drawn_from(bytes: &[u8]) -> R<Self> {
         library()?;
         let mut doc = Doc::default();
         status("read the clipboard", unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut doc.h) })?;
+        doc.drills.keep = true;
         doc.refresh()?;
         Ok(doc)
     }

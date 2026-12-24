@@ -450,6 +450,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             }
         }
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
+        "drill_chart" | "stackup_table" => return Err("Drill charts and stackup tables cannot be flipped yet".into()),
         "image" => pictures::mirror(n, Mirror::Horizontal)?,
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
@@ -542,13 +543,14 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
         Graphic::Rect(a, b) => ("gr_rect", vec![point("start", *a)?, point("end", *b)?]),
         Graphic::Circle(c, r) => ("gr_circle", vec![point("center", *c)?, point("end", [c[0] + r, c[1]])?]),
         Graphic::Arc(a, m, b) => ("gr_arc", vec![point("start", *a)?, point("mid", *m)?, point("end", *b)?]),
+        Graphic::Curve(v) => ("gr_curve", vec![points(v)?]),
         Graphic::Poly(v) => ("gr_poly", vec![points(v)?]),
     };
     if !width.is_finite() || width < 0. {
         return Err("Invalid line width".into());
     }
     body.push(stroke(width));
-    if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..)) {
+    if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..) | Graphic::Curve(..)) {
         body.push(list("fill", [atom("no")]));
     }
     body.extend([list("layer", [quote(layer)]), fresh()]);
@@ -760,7 +762,7 @@ impl Doc {
                 batch.put.push(n);
             }
             Edit::SheetPins { id, labels } if !board => batch = self.sheet_pins(*id, labels)?,
-            Edit::Graphic { shape, .. } if !board => batch = self.sheet_shape(shape)?,
+            Edit::Graphic { shape, width, .. } if !board => batch = self.sheet_shape(shape, *width)?,
             Edit::ChangeText { ids, to, grid } if !board => batch = self.change_texts(ids, *to, *grid)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
@@ -779,6 +781,7 @@ impl Doc {
             Edit::TidyDrawings { how, .. } if board => batch = self.tidy_drawings(*how)?,
             Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
+            Edit::Redraw { id, figure, also } => batch = self.redraw_on_sheet(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height, pen } if board => {
                 self.known_layer(layer)?;
                 batch.put.push(text(layer, *at, words, *height, *pen)?);
@@ -1044,7 +1047,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || drills::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1206,7 +1209,7 @@ impl Doc {
                 add(key, value);
             }
         }
-        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)) {
+        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(drills::properties(n)) {
             add(&key, value);
         }
         match kind {

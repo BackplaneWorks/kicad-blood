@@ -1,0 +1,469 @@
+/// The shapes of a variable TrueType font, worked out as FreeType does: where a named shape is on
+/// the font's axes, and how far points, control values and widths move there.
+namespace kicad_plot
+
+/// A shape of a variable font.
+struct Vary {
+    /// Its place on each axis, from -1 to 1 in 16.16, and whether that is not the usual shape.
+    spot: Vec<i64>
+    live: bool
+    /// It was asked for by its number, which has its points rounded in another way.
+    named: bool
+}
+
+/// One group of changes: how much of it counts, and the points it moves, or all of them.
+struct Tweak { apply: i64, all: bool, points: Vec<u64>, dx: Vec<i64>, dy: Vec<i64> }
+
+fn FontFile.i32(f: FontFile, at: u64) -> i64 {
+    let v = f.u32(at).to_i64()
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+fn FontFile.i8(f: FontFile, at: u64) -> i64 {
+    let v = f.u8(at).to_i64()
+    if v > 127 { v - 256 } else { v }
+}
+
+/// The shape with a number, 0 for the usual one; nothing when the font does not have it.
+fn FontFile.shape_of(f: FontFile, number: u64) -> Option<Vary> {
+    let (fvar, size) = f.table("fvar")
+    let (axes, step) = (f.u16(fvar + 8), f.u16(fvar + 10))
+    let (count, each) = (f.u16(fvar + 12), f.u16(fvar + 14))
+    let from = fvar + f.u16(fvar + 4)
+    let good = size >= 20 && f.u32(fvar) == 0x10000 && step == 20 && axes != 0 && axes <= 0x3FFE && (each == 4 + 4 * axes || each == 6 + 4 * axes) && count <= 0x7EFF && f.u16(fvar + 4) + step * axes + each * count <= size
+    let v = Vary { spot: [], live: false, named: number != 0 && good }
+    for _ in 0..axes { v.spot.push(0) }
+    if !good || number == 0 { return if number == 0 { .Some(v) } else { .None } }
+    // The usual shape has a number of its own when no named one is the same.
+    let usual = false
+    for k in 0..count {
+        let same = true
+        for i in 0..axes { if f.u32(from + 20 * axes + each * k + 4 + 4 * i) != f.u32(from + 20 * i + 8) { same = false } }
+        if same { usual = true }
+    }
+    if number > (if usual { count } else { count + 1 }) { return .None }
+    if number <= count {
+        for i in 0..axes {
+            let a = from + 20 * i
+            let (least, mid, most) = (f.i32(a + 4), f.i32(a + 8), f.i32(a + 12))
+            if least > mid || mid > most {
+                least = mid
+                most = mid
+            }
+            let c = f.i32(from + 20 * axes + each * (number - 1) + 4 + 4 * i)
+            v.spot[i] = if c > mid { if c >= most { 0x10000 } else { div_fix(c - mid, most - mid) } } else if c < mid { if c <= least { -0x10000 } else { div_fix(c - mid, mid - least) } } else { 0 }
+        }
+        f.bend_axes(mut v)
+    }
+    for c in v.spot { if c != 0 { v.live = true } }
+    .Some(v)
+}
+
+// Table avar: the axes are not even.
+fn FontFile.bend_axes(f: FontFile, mut v: Vary) {
+    let (avar, size) = f.table("avar")
+    let kind = f.u32(avar)
+    if avar == 0 || kind != 0x10000 && kind != 0x20000 || f.u32(avar + 4) != v.spot.len() { return }
+    let at = avar + 8
+    for i in 0..v.spot.len() {
+        let n = f.u16(at)
+        if n * 4 > size { return }
+        let c = v.spot[i]
+        for j in 1..n {
+            let r = at + 2 + 4 * j
+            let (a, to_a, b, to_b) = (f.i16(r - 4) * 4, f.i16(r - 2) * 4, f.i16(r) * 4, f.i16(r + 2) * 4)
+            if c < b {
+                v.spot[i] = mul_div(c - a, to_b - to_a, b - a) + to_a
+                break
+            }
+        }
+        at += 2 + 4 * n
+    }
+    if kind < 0x20000 || f.u32(at + 4) == 0 { return }
+    let store = avar + f.u32(at + 4)
+    if !f.good_store(store, v.spot.len()) { return }
+    let out: Vec<i64> = []
+    for i in 0..v.spot.len() {
+        let (outer, inner) = if f.u32(at) != 0 { f.mapped(avar + f.u32(at), i) } else { (0u64, i) }
+        out.push(high(-0x10000, low(0x10000, v.spot[i] + 4 * f.item_delta(store, v.spot, outer, inner))))
+    }
+    v.spot = out.clone()
+}
+
+fn FontFile.good_store(f: FontFile, at: u64, axes: u64) -> bool { f.u16(at) == 1 && f.u16(at + 6) != 0 && f.u16(at + f.u32(at + 2)) == axes }
+
+// Which changes belong to a letter or axis.
+fn FontFile.mapped(f: FontFile, at: u64, i: u64) -> (u64, u64) {
+    let how = f.u8(at + 1)
+    let (count, from) = if f.u8(at) == 0 { (f.u16(at + 2), at + 4) } else { (f.u32(at + 2), at + 6) }
+    if count == 0 { return (0, i) }
+    let size = ((how >> 4) & 3) + 1
+    let k = if i >= count { count - 1 } else { i }
+    let v: u64 = 0
+    for b in 0..size { v = v * 256 + f.u8(from + size * k + b) }
+    if v == 0xFFFFFFFF { return (0xFFFF, 0xFFFF) }
+    let bits = (how & 15) + 1
+    (v >> bits, v & ((1u64 << bits) - 1))
+}
+
+// How much of a change counts at a place, in 16.16, for a region of a store.
+fn FontFile.region(f: FontFile, at: u64, spot: [i64]) -> i64 {
+    let much: i64 = 0x10000
+    for j in 0..spot.len() {
+        let (a, b, c) = (f.i16(at + 6 * j) * 4, f.i16(at + 6 * j + 2) * 4, f.i16(at + 6 * j + 4) * 4)
+        let n = spot[j]
+        if b == 0 || b == n || a < 0 && c > 0 || a > b || b > c { continue }
+        if n <= a || n >= c { return 0 }
+        much = if n < b { mul_div(much, n - a, b - a) } else { mul_div(much, c - n, c - b) }
+    }
+    much
+}
+
+// The sum of a store's changes at a place, in 16.16.
+fn FontFile.item_sum(f: FontFile, store: u64, spot: [i64], outer: u64, inner: u64) -> i64 {
+    if outer == 0xFFFF && inner == 0xFFFF || outer >= f.u16(store + 6) { return 0 }
+    let at = store + f.u32(store + 8 + 4 * outer)
+    let regions = store + f.u32(store + 2)
+    let (wide, count) = (f.u16(at + 2) & 0x7FFF, f.u16(at + 4))
+    let step: u64 = if f.u16(at + 2) & 0x8000 != 0 { 2 } else { 1 }
+    if inner >= f.u16(at) || wide > count { return 0 }
+    let p = at + 6 + 2 * count + inner * step * (wide + count)
+    let sum: i64 = 0
+    for m in 0..count {
+        let size = if m < wide { 2 * step } else { step }
+        let much = f.region(regions + 4 + 6 * spot.len() * f.u16(at + 6 + 2 * m), spot)
+        if much != 0 { sum += much * if size == 4 { f.i32(p) } else if size == 2 { f.i16(p) } else { f.i8(p) } }
+        p += size
+    }
+    sum
+}
+
+fn FontFile.item_delta(f: FontFile, store: u64, spot: [i64], outer: u64, inner: u64) -> i64 { (f.item_sum(store, spot, outer, inner) + 0x8000) >> 16 }
+
+/// How much a measure of the whole font changes, by its name in table MVAR.
+fn FontFile.measure_delta(f: FontFile, name: str) -> i64 {
+    let (at, _) = f.table("MVAR")
+    if f.vary.is_empty() || !f.vary[0].live || at == 0 || f.u16(at) != 1 { return 0 }
+    let store = at + f.u16(at + 10)
+    if !f.good_store(store, f.vary[0].spot.len()) { return 0 }
+    for i in 0..f.u16(at + 8) {
+        let r = at + 12 + 8 * i
+        if f.u32(r) == tag_of(name) { return f.item_delta(store, f.vary[0].spot, f.u16(r + 4), f.u16(r + 6)) }
+    }
+    0
+}
+
+// The points a group moves, and where its data goes on. No points at all when all of them, .None
+// when the data breaks off.
+fn FontFile.packed_points(f: FontFile, from: u64, limit: u64) -> (Option<Vec<u64>>, u64) {
+    let out: Vec<u64> = []
+    let p = from + 1
+    let n = f.u8(from)
+    if n == 0 { return (.Some(out), p) }
+    if n & 0x80 != 0 {
+        n = (n & 0x7F) * 256 + f.u8(p)
+        p += 1
+    }
+    let start = p
+    let last: u64 = 0
+    while out.len() < n {
+        if p >= limit { return (.None, start) }
+        let run = f.u8(p)
+        p += 1
+        let size: u64 = if run & 0x80 != 0 { 2 } else { 1 }
+        let count = low((run & 0x7F).to_i64() + 1, (n - out.len()).to_i64()).to_u64()
+        if size * count > limit - p { return (.None, start) }
+        for _ in 0..count {
+            last = (last + if size == 2 { f.u16(p) } else { f.u8(p) }) & 0xFFFF
+            out.push(last)
+            p += size
+        }
+    }
+    (.Some(out), p)
+}
+
+fn FontFile.packed_deltas(f: FontFile, from: u64, limit: u64, n: u64) -> (Option<Vec<i64>>, u64) {
+    let out: Vec<i64> = []
+    let p = from
+    while out.len() < n {
+        if p >= limit { return (.None, from) }
+        let run = f.u8(p)
+        p += 1
+        let count = low((run & 0x3F).to_i64() + 1, (n - out.len()).to_i64()).to_u64()
+        let size: u64 = if run & 0x80 != 0 { 0 } else if run & 0x40 != 0 { 2 } else { 1 }
+        if size * count > limit - p { return (.None, from) }
+        for _ in 0..count {
+            out.push(if size == 0 { 0 } else if size == 2 { f.i16(p) << 16 } else { f.i8(p) << 16 })
+            p += size
+        }
+    }
+    (.Some(out), p)
+}
+
+// The groups of changes that count at a shape, of a letter or of the control values. `head` is
+// where their list starts and `base` what its places are counted from.
+fn FontFile.tweaks(f: FontFile, base: u64, head: u64, size: u64, points: u64, both: bool) -> Vec<Tweak> fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    let out: Vec<Tweak> = []
+    let spot = f.vary[0].spot.clone()
+    let axes = spot.len()
+    let (gvar, _) = f.table("gvar")
+    let (shared_count, shared_at) = if gvar != 0 && f.u32(gvar) == 0x10000 { (f.u16(gvar + 6), gvar + f.u32(gvar + 8)) } else { (0u64, 0u64) }
+    let limit = base + size
+    let count = f.u16(head)
+    if f.u16(head + 2) > size || (count & 0xFFF) * 4 > size { fail bad }
+    let data = base + f.u16(head + 2)
+    let common: Option<Vec<u64>> = .None
+    if count & 0x8000 != 0 {
+        let (c, next) = f.packed_points(data, limit)
+        common = c.clone()
+        data = next
+    }
+    let p = head + 4
+    for _ in 0..count & 0xFFF {
+        if p + 4 > limit { fail bad }
+        let (long, which) = (f.u16(p), f.u16(p + 2))
+        p += 4
+        let peak = p
+        if which & 0x8000 != 0 { p += 2 * axes } else if (which & 0xFFF) < shared_count { peak = shared_at + 2 * axes * (which & 0xFFF) } else { fail bad }
+        let edge = p
+        if which & 0x4000 != 0 { p += 4 * axes }
+        if p > limit { fail bad }
+        let apply: i64 = 0x10000
+        for i in 0..axes {
+            let (top, n) = (f.i16(peak + 2 * i) * 4, spot[i])
+            if top == 0 || top == n && n != 0 { continue }
+            if n == 0 {
+                apply = 0
+                break
+            }
+            if which & 0x4000 == 0 {
+                apply = if top > n && n > 0 || top < n && n < 0 { mul_div(apply, n, top) } else { 0 }
+            } else {
+                let (a, b) = (f.i16(edge + 2 * i) * 4, f.i16(edge + 2 * axes + 2 * i) * 4)
+                apply = if n <= a || n >= b { 0 } else if n < top { mul_div(apply, n - a, top - a) } else { mul_div(apply, b - n, b - top) }
+            }
+            if apply == 0 { break }
+        }
+        if apply != 0 {
+            let at = data
+            let list = common.clone()
+            if which & 0x2000 != 0 {
+                let (own, next) = f.packed_points(at, limit)
+                list = own.clone()
+                at = next
+            }
+            let some = list.clone() ?? []
+            let n = if some.is_empty() { points } else { some.len() }
+            let (dx, next) = f.packed_deltas(at, limit, n)
+            let dy: Option<Vec<i64>> = .Some([])
+            if both { dy = f.packed_deltas(next, limit, n).0 }
+            if list != .None && dx is .Some(x) { if dy is .Some(y) { out.push(Tweak { apply, all: some.is_empty(), points: some.clone(), dx: x.clone(), dy: y.clone() }) } }
+        }
+        data += long
+    }
+    out
+}
+
+/// How far the points of a letter move, in 16.16 of the font's units; its four extra points come last.
+fn FontFile.point_moves(f: FontFile, g: u64, x: [i64], y: [i64], ends: [u64]) -> (Vec<i64>, Vec<i64>) fails { Unsupported } {
+    let n = x.len()
+    let sum: [Vec<i64>; 2] = [[], []]
+    for _ in 0..n {
+        sum[0].push(0)
+        sum[1].push(0)
+    }
+    let v = f.vary[0].clone()
+    let (gvar, all) = f.table("gvar")
+    if !v.live { return (sum[0].clone(), sum[1].clone()) }
+    if gvar == 0 || g >= f.u16(gvar + 12) { return (sum[0].clone(), sum[1].clone()) }
+    if f.u32(gvar) != 0x10000 || f.u16(gvar + 4) != v.spot.len() { fail Unsupported { what: NO_FONT } }
+    let list = gvar + 20
+    let (a, b) = if f.u16(gvar + 14) & 1 != 0 { (f.u32(list + 4 * g), f.u32(list + 4 * g + 4)) } else { (2 * f.u16(list + 2 * g), 2 * f.u16(list + 2 * g + 2)) }
+    let from = f.u32(gvar + 16)
+    if b > a && from + b <= all {
+        for t in f.tweaks(gvar + from + a, gvar + from + a, b - a, n, true)? {
+            if t.all {
+                for i in 0..n {
+                    sum[0][i] += mul_fix(t.dx[i], t.apply)
+                    sum[1][i] += mul_fix(t.dy[i], t.apply)
+                }
+                continue
+            }
+            let was: [Vec<i64>; 2] = [[], []]
+            let moved: Vec<bool> = []
+            for i in 0..n {
+                was[0].push(x[i] << 16)
+                was[1].push(y[i] << 16)
+                moved.push(false)
+            }
+            let now: [Vec<i64>; 2] = [was[0].clone(), was[1].clone()]
+            for k in 0..t.points.len() {
+                let i = t.points[k]
+                if i >= n { continue }
+                moved[i] = true
+                now[0][i] += mul_fix(t.dx[k], t.apply)
+                now[1][i] += mul_fix(t.dy[k], t.apply)
+            }
+            fill_in(was, mut now, moved, ends)
+            for i in 0..n {
+                sum[0][i] += now[0][i] - was[0][i]
+                sum[1][i] += now[1][i] - was[1][i]
+            }
+        }
+    }
+    (sum[0].clone(), sum[1].clone())
+}
+
+// Moves the points a group says nothing of along with those round them.
+fn fill_in(was: [Vec<i64>; 2], mut now: [Vec<i64>; 2], moved: [bool], ends: [u64]) {
+    let p: u64 = 0
+    for end in ends {
+        let start = p
+        let known: Vec<u64> = []
+        while p <= end {
+            if moved[p] { known.push(p) }
+            p += 1
+        }
+        if known.is_empty() { continue }
+        let (a, z) = (known[0], known[known.len() - 1])
+        if a == z {
+            for d in 0..2 {
+                let by = now[d][a] - was[d][a]
+                for i in start..end + 1 { if i != a { now[d][i] += by } }
+            }
+            continue
+        }
+        for k in 1..known.len() { between_two(was, mut now, known[k - 1] + 1, known[k], known[k - 1], known[k]) }
+        between_two(was, mut now, z + 1, end + 1, z, a)
+        between_two(was, mut now, start, a, z, a)
+    }
+}
+
+fn between_two(was: [Vec<i64>; 2], mut now: [Vec<i64>; 2], from: u64, to: u64, a: u64, b: u64) {
+    for d in 0..2 {
+        let (i, j) = if was[d][a] > was[d][b] { (b, a) } else { (a, b) }
+        let (in1, in2, out1, out2) = (was[d][i], was[d][j], now[d][i], now[d][j])
+        if in1 == in2 && out1 != out2 { continue }
+        let scale = if in1 != in2 { div_fix(out2 - out1, in2 - in1) } else { 0 }
+        for k in from..to {
+            let v = was[d][k]
+            now[d][k] = if v <= in1 { v + out1 - in1 } else if v >= in2 { v + out2 - in2 } else { out1 + mul_fix(v - in1, scale) }
+        }
+    }
+}
+
+/// Changes the control values as table cvar says.
+fn FontFile.vary_values(f: FontFile, mut values: Vec<i64>) {
+    let (cvar, size) = f.table("cvar")
+    if f.vary.is_empty() || !f.vary[0].live || cvar == 0 || f.u32(cvar) != 0x10000 { return }
+    let sum: Vec<i64> = []
+    for _ in values { sum.push(0) }
+    let list = (try f.tweaks(cvar, cvar + 4, size, values.len(), false)).ok() ?? []
+    for t in list {
+        for k in 0..t.dx.len() {
+            let i = if t.all { k } else { t.points[k] }
+            if i < sum.len() { sum[i] += mul_fix(t.dx[k], t.apply) }
+        }
+    }
+    for i in 0..values.len() { values[i] = (values[i] * 64 + ((sum[i] + 0x200) >> 10)) / 64 }
+}
+
+/// Where the table of a feature is, which a variable font may replace at some shapes.
+fn FontFile.feature_at(f: FontFile, base: u64, k: u64) -> u64 {
+    let list = base + f.u16(base + 6)
+    let usual = list + f.u16(list + 6 + 6 * k)
+    if f.vary.is_empty() || f.u32(base) < 0x10001 || f.u32(base + 10) == 0 { return usual }
+    let all = base + f.u32(base + 10)
+    for r in 0..f.u32(all + 4) {
+        let set = all + f.u32(all + 8 + 8 * r)
+        let fits = true
+        if set != all {
+            for c in 0..f.u16(set) {
+                let at = set + f.u32(set + 2 + 4 * c)
+                let axis = f.u16(at + 2)
+                let v = if axis < f.vary[0].spot.len() { f.vary[0].spot[axis] >> 2 } else { 0i64 }
+                if f.u16(at) != 1 || v < f.i16(at + 4) || v > f.i16(at + 6) { fits = false }
+            }
+        }
+        if !fits { continue }
+        let at = all + f.u32(all + 12 + 8 * r)
+        if at == all { return usual }
+        for s in 0..f.u16(at + 4) { if f.u16(at + 6 + 6 * s) == k { return at + f.u32(at + 8 + 6 * s) } }
+        return usual
+    }
+    usual
+}
+
+/// The sum of a store's changes as HarfBuzz has it: with parts of a unit, at a place in 2.14.
+fn FontFile.item_real(f: FontFile, store: u64, outer: u64, inner: u64) -> f64 {
+    if outer == 0xFFFF && inner == 0xFFFF || outer >= f.u16(store + 6) { return 0.0 }
+    let at = store + f.u32(store + 8 + 4 * outer)
+    let regions = store + f.u32(store + 2)
+    let spot = f.vary[0].spot
+    let (wide, count) = (f.u16(at + 2) & 0x7FFF, f.u16(at + 4))
+    let step: u64 = if f.u16(at + 2) & 0x8000 != 0 { 2 } else { 1 }
+    if inner >= f.u16(at) || wide > count { return 0.0 }
+    let p = at + 6 + 2 * count + inner * step * (wide + count)
+    let sum: f64 = 0.0
+    for m in 0..count {
+        let size = if m < wide { 2 * step } else { step }
+        let r = regions + 4 + 6 * spot.len() * f.u16(at + 6 + 2 * m)
+        let much: f64 = 1.0
+        for j in 0..spot.len() {
+            let (a, b, c, n) = (f.i16(r + 6 * j), f.i16(r + 6 * j + 2), f.i16(r + 6 * j + 4), spot[j] >> 2)
+            if b == 0 || b == n || a < 0 && c > 0 || a > b || b > c { continue }
+            much = much * if n <= a || n >= c { 0.0 } else if n < b { (n - a).to_f64() / (b - a).to_f64() } else { (c - n).to_f64() / (c - b).to_f64() }
+        }
+        sum += much * (if size == 4 { f.i32(p) } else if size == 2 { f.i16(p) } else { f.i8(p) }).to_f64()
+        p += size
+    }
+    sum
+}
+
+/// How much a distance in GPOS changes at a shape, or nothing when its table is of another kind.
+fn FontFile.place_delta(f: FontFile, at: u64) -> Option<f64> {
+    if f.u16(at + 4) != 0x8000 { return .None }
+    let (gdef, _) = f.table("GDEF")
+    if f.vary.is_empty() || !f.vary[0].live || gdef == 0 || f.u32(gdef) < 0x10003 || f.u32(gdef + 14) == 0 { return .Some(0.0) }
+    .Some(f.item_real(gdef + f.u32(gdef + 14), f.u16(at), f.u16(at + 2)))
+}
+
+/// The advance of a letter of a shape asked for by its number, which FreeType takes from how its points
+/// move, never from table HVAR: in 26.6 pixels at a scale, or in the font's units when that is 0.
+fn FontFile.named_advance(f: FontFile, g: u64, scale: i64, depth: u64 = 0) -> i64 {
+    let (at, size) = f.place_of(g)
+    let count: i64 = if size >= 10 { f.i16(at) } else { 0 }
+    let (wide, bearing) = f.width_of(g)
+    let left = if count == 0 { 0 } else { f.i16(at + 2) } - bearing
+    let n: u64 = 0
+    let kids: Vec<u64> = []
+    if count > 0 { n = f.u16(at + 10 + 2 * (count.to_u64() - 1)) + 1 } else if count < 0 {
+        let xs: Vec<i64> = []
+        let ys: Vec<i64> = []
+        f.part_places(at + 10, at + size, mut xs, mut ys, mut kids)
+        n = xs.len()
+    }
+    for k in 0..kids.len() {
+        // The last part that says so gives its own.
+        let kid = kids[kids.len() - 1 - k]
+        if kid >= 65536 && depth < 8 && scale != 0 { return f.named_advance(kid - 65536, scale, depth + 1) }
+    }
+    let none: Vec<i64> = []
+    for _ in 0..n + 4 { none.push(0) }
+    let (dx, _) = f.point_moves(g, none, none, []) catch { _ => (none.clone(), none.clone()) }
+    let (a, b) = (dx[n], dx[n + 1])
+    if count <= 0 || scale == 0 {
+        let (x, y) = (left + short((a + 0x8000) >> 16), left + wide + short((b + 0x8000) >> 16))
+        return if scale == 0 { y - x } else { mul_fix(y, scale) - mul_fix(x, scale) }
+    }
+    ((mul_fix((left + wide) * 64 + ((b + 0x200) >> 10), scale) + 32) >> 6) - ((mul_fix(left * 64 + ((a + 0x200) >> 10), scale) + 32) >> 6)
+}
+
+test "points between two that move go along" {
+    let was: [Vec<i64>; 2] = [[0, 50 << 16, 100 << 16, 200 << 16], [0, 0, 0, 0]]
+    let now: [Vec<i64>; 2] = [[0, 50 << 16, 150 << 16, 200 << 16], [0, 0, 0, 0]]
+    fill_in(was, mut now, [true, false, true, false], [3])
+    assert now[0][1] == 75 << 16
+    assert now[0][3] == 250 << 16
+}

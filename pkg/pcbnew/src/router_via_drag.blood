@@ -605,8 +605,7 @@ priv fn stack_heads(snap: Snapshot,moving: Vec<u64>,offset: Point,net: u64) -> O
     .Some(move heads)
 }
 
-// Resolve a single blocking column. Use the same membership checks for
-// both columns and keep the second generator out of the first one's delta.
+// Find the first foreign microvia on the proposed landing or bridge.
 priv fn column_hit(mut state: RuleBoard,heads: Vec<(Segment,u64)>) -> Option<u64> {
     for h in heads {
         let .Some(hits) = query_blockers_for(mut state.board,state.index,h.0,false,h.1) else { return .None }
@@ -648,28 +647,57 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
     let start = snap.board.items[seed].at
     let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
     let .Some(left) = stack_heads(snap,first.moving,offset,snap.board.items[seed].net) else { return .None }
-    snap.configured[0].index.moving = first.moving.clone()
-    let hit = column_hit(mut snap.configured[0],left)
-    snap.configured[0].index.moving.clear()
-    let .Some(id) = hit else { return .None }
-    let .Some(second) = stack_members(snap,id) else { return .None }
-    for i in second.moving {
-        if snap.board.items[i].locked || snap.board.items[i].net != snap.board.items[id].net { return .None }
-    }
+    // Collect all directly obstructing stacks before routing the primary
+    // column. Only hide leads whose replacement is verified below.
     let hidden = first.moving.clone()
-    for i in second.moving { hidden.push(i) }
-    // The foreign column's incident tracks leave their original sites
-    // too. Only accept a plan that actually replaces every hidden lead.
-    let incident: Vec<u64> = []
-    snap.configured[0].index.moving = second.moving.clone()
-    for i in second.moving {
-        if second.bridges.contains(i) { continue }
-        if via_spokes(snap.configured[0],i) is .Some(ids) {
-            for j in ids { incident.push(j); hidden.push(j) }
+    let blockers: Vec<(u64,StackMembers,Vec<u64>)> = []
+    loop {
+        snap.configured[0].index.moving = hidden.clone()
+        let hit = column_hit(mut snap.configured[0],left)
+        snap.configured[0].index.moving.clear()
+        let .Some(id) = hit else { break }
+        if blockers.len() >= 8 { return .None }
+        let .Some(group) = stack_members(snap,id) else { return .None }
+        for i in group.moving {
+            if hidden.contains(i) || snap.board.items[i].locked || snap.board.items[i].net != snap.board.items[id].net { return .None }
+            hidden.push(i)
         }
+        let incident: Vec<u64> = []
+        snap.configured[0].index.moving = group.moving.clone()
+        for i in group.moving {
+            if group.bridges.contains(i) { continue }
+            if via_spokes(snap.configured[0],i) is .Some(ids) {
+                for j in ids { incident.push(j); hidden.push(j) }
+            }
+        }
+        snap.configured[0].index.moving.clear()
+        blockers.push((id,move group,move incident))
     }
-    snap.configured[0].index.moving.clear()
+    if blockers.is_empty() { return .None }
     let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owner,hidden) else { return .None }
+    let branches = BranchSites {
+        copper:column_copper(snap.board,left,plan.tracks.changed),
+        reserved:move hidden,remaining:8-blockers.len(),
+    }
+    for (id,group,incident) in blockers {
+        if !place_blocker(mut snap,id,project,rules,first,group,incident,mut branches,mut plan) { return .None }
+    }
+    .Some(move plan)
+}
+
+// Reserve every direct blocker before attempting downstream chains.
+// Only successful chains consume the shared budget.
+priv struct BranchSites {
+    copper: Vec<(Segment,i64)>,
+    reserved: Vec<u64>,
+    remaining: u64,
+}
+
+// Each branch avoids the other original sites and all previously
+// accepted destinations. Abandon the whole preview if any branch fails.
+priv fn place_blocker(mut snap: Snapshot,id: u64,project: str,rules: str,first: StackMembers,
+                      second: StackMembers,incident: Vec<u64>,mut branches: BranchSites,
+                      mut plan: ViaDrag) -> bool {
     // The ordering of hidden items decides who owns a shared landing.
     let reverse = second.moving.clone()
     for i in first.moving { reverse.push(i) }
@@ -677,7 +705,7 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
     let net = snap.board.items[id].net
     // Sample cardinal and diagonal translations in increasing steps.
     // Bound displacement to 2 mm and limit expensive fanout retries.
-    let fixed = column_copper(snap.board,left,plan.tracks.changed)
+    let chained: Vec<Point> = []
     let retries: u64 = 0
     for k in 1..21i64 {
         let d = k*100000
@@ -686,28 +714,123 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
             let shift_by = Point { x,y }
             let .Some(right) = stack_heads(snap,second.moving,shift_by,net) else { continue }
             let moved = column_copper(snap.board,right,[])
-            if !columns_clear(mut snap.configured[0],fixed,moved) { continue }
-            if retries >= 32 { return .None }
+            if !columns_clear(mut snap.configured[0],branches.copper,moved) { continue }
+            if retries >= 32 { break }
             retries += 1
             let target = shift(shift_by,origin.x,origin.y)
-            let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owner,reverse) else { continue }
+            let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owner,reverse) else {
+                // A keepout, invalid drill or fixed track alone cannot
+                // be resolved by moving another column.
+                if branches.remaining == 0 { continue }
+                snap.configured[0].index.moving = reverse.clone()
+                let next = column_hit(mut snap.configured[0],right)
+                snap.configured[0].index.moving.clear()
+                if next.is_some() { chained.push(shift_by) }
+                continue
+            }
             for i in incident {
-                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
+                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return false }
             }
             let leads = column_copper(snap.board,[],other.tracks.changed)
-            if !columns_clear(mut snap.configured[0],fixed,leads) { continue }
-            plan.companions.push(other.via.clone())
-            for edit in other.companions { plan.companions.push(edit.clone()) }
-            if other.generator is .Some(g) { plan.companions.push(g.clone()) }
-            for uuid in other.tracks.removed { plan.tracks.removed.push(uuid.clone()) }
-            for leg in other.tracks.original { plan.tracks.original.push(leg) }
-            for leg in other.tracks.changed { plan.tracks.changed.push(leg) }
-            plan.tracks.considered += other.tracks.considered
-            plan.tracks.optimized += other.tracks.optimized
-            return .Some(move plan)
+            if !columns_clear(mut snap.configured[0],branches.copper,leads) { continue }
+            // A lead joining two blockers needs both ends rerouted
+            // together. Never replace it twice.
+            for uuid in other.tracks.removed {
+                if plan.tracks.removed.contains(uuid) { return false }
+            }
+            for span in moved { branches.copper.push(span) }
+            for span in leads { branches.copper.push(span) }
+            merge_column(mut plan,other)
+            return true
+        }
+        if retries >= 32 { break }
+    }
+    // Prefer a free site before moving additional stacks. Every stack
+    // downstream travels by the same offset, preserving the row pitch.
+    for delta in chained {
+        if column_chain(mut snap,id,delta,project,rules,first.moving,second,mut branches,incident,plan.tracks.removed) is .Some(extra) {
+            merge_column(mut plan,extra)
+            return true
         }
     }
-    .None
+    false
+}
+
+priv fn merge_column(mut plan: ViaDrag,other: ViaDrag) {
+    plan.companions.push(other.via.clone())
+    for edit in other.companions { plan.companions.push(edit.clone()) }
+    if other.generator is .Some(g) { plan.companions.push(g.clone()) }
+    for uuid in other.tracks.removed { plan.tracks.removed.push(uuid.clone()) }
+    for leg in other.tracks.original { plan.tracks.original.push(leg) }
+    for leg in other.tracks.changed { plan.tracks.changed.push(leg) }
+    plan.tracks.considered += other.tracks.considered
+    plan.tracks.optimized += other.tracks.optimized
+}
+
+priv struct ColumnMove {
+    seed: u64,
+    members: StackMembers,
+    heads: Vec<(Segment,u64)>,
+    target: Point,
+}
+
+// Discover the complete row before planning leads. The moving set
+// excludes previous sites from the spatial query and prevents cycles.
+priv fn column_chain(mut snap: Snapshot,id: u64,delta: Point,project: str,rules: str,
+                     primary: Vec<u64>,second: StackMembers,mut branches: BranchSites,
+                     incident: Vec<u64>,removed: Vec<str>) -> Option<ViaDrag> {
+    let row: Vec<ColumnMove> = []
+    let hidden = primary.clone()
+    let seed = id
+    loop {
+        if row.len() > branches.remaining { return .None }
+        let members = if seed == id { second.clone() } else {
+            let .Some(group) = stack_members(snap,seed) else { return .None }
+            move group
+        }
+        for i in members.moving {
+            if hidden.contains(i) || (seed != id && branches.reserved.contains(i)) { return .None }
+            hidden.push(i)
+        }
+        let origin = snap.board.items[seed].at
+        let .Some(heads) = stack_heads(snap,members.moving,delta,snap.board.items[seed].net) else { return .None }
+        snap.configured[0].index.moving = hidden.clone()
+        let next = column_hit(mut snap.configured[0],heads)
+        snap.configured[0].index.moving.clear()
+        row.push(ColumnMove { seed,members:move members,heads:move heads,target:shift(delta,origin.x,origin.y) })
+        let .Some(hit) = next else { break }
+        seed = hit
+    }
+    if row.len() < 2 { return .None }
+    let copper = branches.copper.clone()
+    let combined: Vec<ViaDrag> = []
+    for entry in row {
+        let m = entry.members
+        let order = m.moving.clone()
+        for i in hidden { if !m.moving.contains(i) { order.push(i) } }
+        let .Some(part) = stack_plan(mut snap,entry.seed,entry.target,project,rules,m.moving,m.bridges,m.owner,order) else { return .None }
+        for uuid in part.tracks.removed {
+            if removed.contains(uuid) || (!combined.is_empty() && combined[0].tracks.removed.contains(uuid)) { return .None }
+        }
+        if entry.seed == id {
+            for i in incident {
+                if !part.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
+            }
+        }
+        let spans = column_copper(snap.board,entry.heads,part.tracks.changed)
+        if !columns_clear(mut snap.configured[0],copper,spans) { return .None }
+        for span in spans { copper.push(span) }
+        if combined.is_empty() { combined.push(move part) }
+        else { merge_column(mut combined[0],part) }
+    }
+    let result = combined.pop() ?? return .None
+    branches.copper = move copper
+    branches.remaining -= row.len()-1
+    for entry in row {
+        if entry.seed == id { continue }
+        for i in entry.members.moving { branches.reserved.push(i) }
+    }
+    .Some(move result)
 }
 
 priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
