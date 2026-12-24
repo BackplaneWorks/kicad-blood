@@ -97,4 +97,10 @@ if __name__ == "__main__":
     if stick.is_file():
         # Legacy model variables, project-relative paths and artwork-only footprints.
         boards.extend([Path(os.path.relpath(stick)), stick.resolve()])
+    # Tall VRML parts and STEP coordinates offset by -128 mm expose
+    # rounding differences when projecting in metres instead of mm.
+    for name in ("ecc83/ecc83-pp", "ecc83/ecc83-pp_v2", "cm5_minima/CM5_MINIMA_3"):
+        board = demos / (name + ".kicad_pcb")
+        if board.is_file():
+            boards.append(board)
     sys.exit(int(sum(check(sys.argv[1], pcb) for pcb in boards) > 0))
