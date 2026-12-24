@@ -127,16 +127,19 @@ board_sections(project / f"{project.name}.kicad_pcb")
 
 
 def page_sections(path):
-    """Apply both Page Settings fields in one undoable in-memory edit."""
+    """Apply page settings and the schematic root page in one undoable edit."""
     doc = U()
     assert lib.kb_doc_open(*s(str(path)), c.byref(doc)) == OK
     try:
         before = text(doc)
         changes = []
-        for name, replacement in (
+        sections = [
             ("paper", '(paper "A5")'),
             ("title_block", '(title_block (title "Page Ω") (comment 9 "Revision check"))'),
-        ):
+        ]
+        if path.suffix == ".kicad_sch":
+            sections.append(("sheet_instances", '(sheet_instances (path "/" (page "42")))'))
+        for name, replacement in sections:
             hi, lo = U(), U()
             assert lib.kb_section_id(*s(name), c.byref(hi), c.byref(lo)) == OK
             key = hi.value << 64 | lo.value
@@ -150,7 +153,7 @@ def page_sections(path):
             else:
                 assert rc == -7 and "(" + name + " " not in before
             changes.append((key, replacement))
-        assert changes[0][0] != changes[1][0]
+        assert len({key for key, _ in changes}) == len(sections)
         assert tx(doc, "page", *changes) == OK
         after = text(doc)
         for key, replacement in changes:
@@ -162,12 +165,13 @@ def page_sections(path):
             assert buf.raw.decode() == replacement and after.count(replacement) == 1
         assert lib.kb_undo(doc, *s("page")) == OK and text(doc) == before
         assert lib.kb_redo(doc, *s("page")) == OK and text(doc) == after
-        print(f"{path.name}: paper and Unicode title block round-tripped in one undo step")
+        print(f"{path.name}: {len(sections)} page sections round-tripped in one undo step")
     finally:
         assert lib.kb_doc_close(doc) == OK
 
 
 page_sections(project / f"{project.name}.kicad_pcb")
+page_sections(project / f"{project.name}.kicad_sch")
 page_sections(project / sheet)
 for extra in sys.argv[5:]:
     page_sections(Path(extra))

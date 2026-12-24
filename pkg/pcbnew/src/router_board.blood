@@ -412,6 +412,8 @@ pub struct Snapshot {
     priv index: BoardIndex,
     priv limits: BoardLimits,
     priv configured: Vec<RuleBoard> = [],
+    priv local_index: Vec<BoardIndex> = [],
+    priv local_rules: str = "",
 }
 
 pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
@@ -423,6 +425,24 @@ pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
 pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
     let q = std.json.decode<BoardQuery>(input)?
     if !valid_query(q) { return .None }
+    if configured(q) && !snap.configured.is_empty() && matches_query(snap.configured[0],q) {
+        return configured_preview(mut snap.configured[0],walk_mode,move q)
+    }
+    if configured(q) && q.project.is_empty() && !q.shove {
+        // Ordinary rule queries only append temporary candidate geometry.
+        // Keep one index, without cloning the entire editable board.
+        if snap.local_rules != q.rules || snap.local_index.is_empty() ||
+           snap.local_index[0].limits != limits_of(q) || snap.local_index[0].drill != q.drill {
+            if pcbnew.rules.route_local(snap.board,q.rules) is .Some(r) {
+                if !r.notes.is_empty() { return .None }
+                snap.local_index = [compiled_index(snap.board,q,r)]
+                snap.local_rules = q.rules.clone()
+            } else { snap.local_index.clear() }
+        }
+        if !snap.local_index.is_empty() {
+            return query_shape(mut snap.board,snap.local_index[0],walk_mode,move q)
+        }
+    }
     if !prepare_snapshot(mut snap,q) { return .None }
     if configured(q) { return configured_preview(mut snap.configured[0],walk_mode,move q) }
     query_shape(mut snap.board, snap.index, walk_mode, move q)
@@ -430,11 +450,15 @@ pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Opti
 
 priv fn configured(q: BoardQuery) -> bool { !q.rules.is_empty() || !q.project.is_empty() || q.drill > 0 }
 
+priv fn matches_query(state: RuleBoard,q: BoardQuery) -> bool {
+    state.rules == q.rules && state.project == q.project && state.index.drill == q.drill &&
+        state.index.limits == limits_of(q)
+}
+
 priv fn prepare_snapshot(mut snap: Snapshot,q: BoardQuery) -> bool {
     let limits = limits_of(q)
     if !q.rules.is_empty() || !q.project.is_empty() || q.drill > 0 {
-        if snap.configured.is_empty() || snap.configured[0].rules != q.rules ||
-           snap.configured[0].project != q.project || snap.configured[0].index.drill != q.drill || snap.configured[0].index.limits != limits {
+        if snap.configured.is_empty() || !matches_query(snap.configured[0],q) {
             let .Some(state) = configure(snap.board,q) else { return false }
             snap.configured = [move state]
         }
@@ -536,6 +560,7 @@ pub fn translate_snapshot(mut snap: Snapshot,i: u64,uuid: str,d: pcbnew.geom.P) 
     let bb = pcbnew.geom.box_slide(it.bb,d)
     if bb.x0 < -2147483648 || bb.y0 < -2147483648 || bb.x1 > 2147483647 || bb.y1 > 2147483647 { return false }
     slide_conductor(mut snap.board,i,d)
+    if !snap.local_index.is_empty() { let _ = update_slots(mut snap.local_index[0],snap.board,[i],[]) }
     if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,[i],[]) }
     if !snap.configured.is_empty() {
         if pcbnew.rules.remote(snap.configured[0].index.compiled[0]) {
@@ -581,6 +606,10 @@ pub struct OpenBoard {
 /// kicad_doc.open_parsed. Nodes must come from kicad_sexpr.parse(text).
 pub fn open_parsed_board(move text: str,move nodes: Vec<kicad_sexpr.Node>) -> OpenBoard fails { pcbnew.board.Bad } {
     let built = pcbnew.board.build_parsed(move text,move nodes)?
+    // The document and snapshot have independent lifetimes. Property rules
+    // reconstruct a page using the original item node numbers, so they
+    // need the exact input bytes even after the document has been edited.
+    built.board.source = built.src.clone()
     let source = kicad_doc.open_parsed(move built.src,built.nodes) catch {
         kicad_sexpr.Bad { at } => fail pcbnew.board.Bad { why:"invalid document at byte $at" }
     }

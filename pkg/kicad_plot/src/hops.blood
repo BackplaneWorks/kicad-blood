@@ -1,0 +1,120 @@
+/// Where wires and buses hop over the ones they cross without a connection.
+namespace kicad_plot
+
+/// A wire or bus as it lies on the sheet.
+@derive(Copy)
+struct Crossing { a: P, b: P, bus: bool, pen: i64 }
+
+/// A point where a line stays straight has no radius.
+@derive(Copy)
+priv struct Hop { at: P, r: f64 }
+
+/// A straight run, or the three points of an arc.
+struct Stretch { pts: Vec<P>, arc: bool }
+
+fn cross(a: P, b: P) -> i64 { a.x * b.y - a.y * b.x }
+
+// SEG::Intersect without the ends of either.
+fn meeting_point(a: P, b: P, c: P, d: P) -> Option<P> {
+    let e = minus(b, a)
+    let f = minus(d, c)
+    let ac = minus(c, a)
+    let whole = cross(f, e)
+    if whole == 0 { return .None }
+    let q = cross(f, ac)
+    let p = cross(e, ac)
+    if whole < 0 {
+        whole = -whole
+        q = -q
+        p = -p
+    }
+    if q <= 0 || q >= whole || p <= 0 || p >= whole { return .None }
+    .Some(P { x: c.x + rescale(p, f.x, whole), y: c.y + rescale(p, f.y, whole) })
+}
+
+fn on_line(p: P, a: P, b: P) -> bool {
+    cross(minus(b, a), minus(p, a)) == 0 && low(a.x, b.x) <= p.x && p.x <= high(a.x, b.x) && low(a.y, b.y) <= p.y && p.y <= high(a.y, b.y)
+}
+
+fn between(p: P, l: Crossing) -> bool { !is_at(p, l.a) && !is_at(p, l.b) && on_line(p, l.a, l.b) }
+
+fn far(a: P, b: P) -> i64 {
+    let d = minus(b, a)
+    d.x * d.x + d.y * d.y
+}
+
+// The shallower of two lines hops; a vertical one never does.
+fn hops_over(a: Crossing, b: Crossing) -> bool {
+    if a.a.x == a.b.x { return false }
+    if b.a.x == b.b.x { return true }
+    let s = (a.b.y - a.a.y).to_f64() / (a.b.x - a.a.x).to_f64()
+    let t = (b.b.y - b.a.y).to_f64() / (b.b.x - b.a.x).to_f64()
+    if std.f64.abs(s) == std.f64.abs(t) { s < t } else { std.f64.abs(s) < std.f64.abs(t) }
+}
+
+fn put_hop(mut hops: Vec<Hop>, from: P, at: P, r: f64) {
+    for i in 0..hops.len() {
+        if far(from, hops[i].at) != far(from, at) { continue }
+        hops[i].r = if r == 0.0 || hops[i].r == 0.0 { 0.0 } else { std.f64.max(hops[i].r, r) }
+        return
+    }
+    hops.push(Hop { at, r })
+}
+
+/// SCH_LINE::BuildWireWithHopShape for line `n` of `lines`; `taps` are the ends of bus entries and the junctions.
+fn hopped(lines: [Crossing], n: u64, taps: [P], size: f64) -> Vec<Stretch> {
+    let me = lines[n]
+    let plain: Vec<Stretch> = [Stretch { pts: [me.a, me.b], arc: false }]
+    if size <= 0.0 || me.a.x == me.b.x { return plain }
+    let hops: Vec<Hop> = []
+    for i in 0..lines.len() {
+        if i == n { continue }
+        let one = lines[i]
+        for p in [one.a, one.b] { if between(p, me) { put_hop(mut hops, me.a, p, 0.0) } }
+        if !hops_over(me, one) { continue }
+        let .Some(at) = meeting_point(me.a, me.b, one.a, one.b) else { continue }
+        if is_at(at, me.a) || is_at(at, me.b) || is_at(at, one.a) || is_at(at, one.b) { continue }
+        put_hop(mut hops, me.a, at, if me.bus || one.bus { size + (me.pen + one.pen).to_f64() / 2.0 } else { size })
+    }
+    if hops.is_empty() { return plain }
+    for p in taps { if between(p, me) { put_hop(mut hops, me.a, p, 0.0) } }
+    hops.sort_by() { x, y => far(me.a, x.at).cmp(far(me.a, y.at)) }
+    let way = minus(me.b, me.a)
+    let angle = std.f64.atan2(way.y.to_f64(), way.x.to_f64())
+    let dx = std.f64.cos(angle)
+    let dy = std.f64.sin(angle)
+    let side = if way.y < 0 || way.y == 0 && way.x < 0 { -1.0 } else { 1.0 }
+    let out: Vec<Stretch> = []
+    let start = me.a
+    for i in 0..hops.len() {
+        let at = hops[i].at
+        if hops[i].r == 0.0 { continue }
+        let r = hops[i].r
+        let near_by = if i == 0 { whole_length(at, me.a) } else { whole_length(at, hops[i - 1].at) / (if hops[i - 1].r > 0.0 { 2.0 } else { 1.0 }) }
+        r = std.f64.min(r, near_by)
+        let next = if i + 1 == hops.len() { whole_length(at, me.b) } else { whole_length(at, hops[i + 1].at) / (if hops[i + 1].r > 0.0 { 2.0 } else { 1.0 }) }
+        r = std.f64.min(r, next)
+        if r <= hops[i].r - size { continue }
+        let off = P { x: near(r * dx), y: near(r * dy) }
+        let from = minus(at, off)
+        let to = plus(at, off)
+        if !is_at(start, from) { out.push(Stretch { pts: [start, from], arc: false }) }
+        out.push(Stretch { pts: [from, plus(at, P { x: near(side * r * dy), y: near(-side * r * dx) }), to], arc: true })
+        start = to
+    }
+    if !is_at(start, me.b) { out.push(Stretch { pts: [start, me.b], arc: false }) }
+    out
+}
+
+fn whole_length(a: P, b: P) -> f64 { near(distance(a, b)).to_f64() }
+
+test "a wire hops over a vertical one, but not at a junction" {
+    let lines = [
+        Crossing { a: P { x: 0, y: 0 }, b: P { x: 100000, y: 0 }, bus: false, pen: 1524 }
+        Crossing { a: P { x: 50000, y: -50000 }, b: P { x: 50000, y: 50000 }, bus: false, pen: 1524 }
+    ]
+    let s = hopped(lines, 0, [], 2590.8)
+    assert s.len() == 3 && s[1].arc && s[1].pts[0].x == 47409 && s[1].pts[1].y == -2591
+    assert hopped(lines, 1, [], 2590.8).len() == 1
+    assert hopped(lines, 0, [P { x: 50000, y: 0 }], 2590.8).len() == 1
+}

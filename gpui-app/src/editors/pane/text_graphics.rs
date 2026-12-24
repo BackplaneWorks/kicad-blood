@@ -442,6 +442,7 @@ impl Form {
         match self.kind {
             Kind::Ink => self.ink.outcome = Some(self.ink_outcome()),
             Kind::Import => self.settle_import(),
+            Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
             _ => {}
         }
     }

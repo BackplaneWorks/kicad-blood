@@ -982,13 +982,32 @@ priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Va
     }
 }
 
-/// Builds everything rule lookups need. `project` and `dru` may be empty.
-pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
+priv fn blank_rules() -> Rules {
     let r = Rules {
         rules: [], nets: [], index: [], notes: [], missing_profiles: [], conflicting_chains: [], nodes: [], areas: [], front: [], back: []
         bad_courtyard: [], component_classes: [], keepouts: [], ties: []
     }
     for _ in 0..40 { r.index.push([]) }
+    move r
+}
+
+/// For router find/worst queries without a project. The board index
+/// handles keepouts. Conditions needing outlines or connectivity must
+/// fall back to full preparation. Never extend this result with load().
+pub fn route_local(b: pcbnew.board.Board,dru: str) -> Option<Rules> {
+    let r = blank_rules()
+    let root = std.json.Value.parse("{}") ?? std.json.Value.Null
+    assign(mut r,b,root)
+    for i in 0..b.items.len() { r.ties.push(tie_nets(b,i)) }
+    assign_components(mut r,b,root)
+    load(mut r,b,dru)
+    if spatial(r) || remote(r) { return .None }
+    .Some(move r)
+}
+
+/// Builds everything rule lookups need. `project` and `dru` may be empty.
+pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
+    let r = blank_rules()
     let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
     assign(mut r, b, root)
     for i in 0..b.items.len() {
@@ -1150,7 +1169,16 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
             if n.who == 3 { return if n.text == "layer" { Val.Layer { id: c.layer } } else { Val.Undef } }
             let it = subject(b, n, c)
             if it == NONE { return .Undef }
-            if n.column != NONE { return r.columns[n.column][it].clone() }
+            if n.column != NONE {
+                if it < r.columns[n.column].len() { return r.columns[n.column][it].clone() }
+                // Interactive routing appends temporary conductors after
+                // preparation. They have geometry but no source fields.
+                if it < b.items.len() && b.items[it].node == NONE && (b.items[it].kind is .Track | .Via | .Arc) {
+                    let v = written(r,Page { s:"",n:[] },b,it,n.text)
+                    if !(v is .Absent) { return v }
+                }
+                return .Undef
+            }
             property(r, b, it, n.text, c)
         }
         .Call => {
@@ -1240,6 +1268,14 @@ priv fn own(r: Rules, b: pcbnew.board.Board, i: u64, p: str) -> Val {
         "layer top" => if it.kind == .Via { Val.Layer { id: first_layer(if it.layers == 4 { it.layers } else { it.layers & ~4u64 }) } } else { Val.Absent }
         "layer bottom" => if it.kind == .Via { Val.Layer { id: if pcbnew.board.has(it.layers, 2) { 2 } else { 63 - lead(it.layers) } } } else { Val.Absent }
         "locked" => if it.kind == .Pad { Val.Absent } else { yes(it.locked) }
+        "diameter" => if it.kind == .Via { num(it.width) } else { Val.Absent }
+        "hole" => if it.kind == .Via { num(b.vias[it.sub].drill) } else { Val.Absent }
+        "width" => match it.kind {
+            .Track | .Arc => num(it.width)
+            .Field | .Text | .TextBox | .Dimension => num(b.texts[it.sub].style.width)
+            .Shape => if b.shapes[it.sub].form == .Rect && !crooked(b,i) { num(it.end.x-it.at.x) } else { Val.Undef }
+            _ => Val.Absent
+        }
         "position x" | "position y" => {
             if cell || (it.kind is .Track | .Arc) { return .Absent }
             let at = it.at

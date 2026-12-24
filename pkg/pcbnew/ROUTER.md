@@ -343,6 +343,39 @@ after undo and redo. Changes to copper, hole, edge or cached_pours rebuild
 the index on the existing geometry. Different net names, paths and
 keepouts are evaluated anew. Closing the handle drops the snapshot.
 
+`open_parsed_board` builds the editable document and router snapshot from
+one syntax tree. Each retains its own source bytes so the router can
+resolve custom properties after open. Temporary tracks and vias use their
+proposed widths, diameters and drills in property conditions.
+
+Seven alternating QPP runs of `router_probe.open.main` on CPU 14 measured
+median shared-open peak RSS of 364,048 KiB with retained source and
+334,868 KiB without. The plain first query after open took 4.35 ms with
+retained source (median), excluding a 209.50 ms median open. The query
+covered the segment at (119, 70.4) to (119, 72.4) mm on F.Cu. A separate
+run adding a 1 mm clearance for `B.Width == 0.2mm` returned nine identical
+hits on shared and lazy opens. That shared first query took 113 ms with
+rule preparation included before the optimization below.
+
+For collision and walk previews without a project, `snapshot_preview`
+can compile the rule index directly against the open board. Area,
+courtyard, stack and path predicates still use full preparation. The local
+index follows translations and is replaced when limits, drill or rules
+change. Targets and barcodes can still require a syntax pass for width.
+
+Five alternating QPP samples per condition compared the first query
+after shared open on CPU 14 with the previous implementation. Each rule
+required 1 mm clearance. Every pair returned byte-identical hits.
+
+| Condition | Hits | Previous median (ms) | Local median (ms) |
+| --- | ---: | ---: | ---: |
+| `B.Width == 0.2mm` | 9 | 99.47 | 4.23 |
+| `B.NetName == '/Channel 2/RUN'` | 6 | 53.76 | 6.02 |
+| `B.Diameter == 0.6mm` | 5 | 116.22 | 6.13 |
+
+These engine timings exclude file I/O and opening the document. They do
+not imply the same speed for queries with project settings or shove.
+
 A release probe built with `blood build router_probe.obstacles.main` checked
 each existing straight track as anonymous copper against its own layer.
 Single-run measurements in milliseconds on this machine:

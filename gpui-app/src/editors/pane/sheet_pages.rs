@@ -9,6 +9,17 @@ fn block(root: &Sexpr, uuid: &str) -> Option<Sexpr> {
     root.all("sheet").find(|s| s.get("uuid").is_some_and(|u| u.arg(0) == uuid)).cloned()
 }
 
+/// The page list of the top sheet with this page for itself. Others that old files have there stay.
+fn top_page(root: &Sexpr, page: &str) -> Sexpr {
+    let own = sexpr::list("path", [sexpr::quote("/"), sexpr::list("page", [sexpr::quote(page)])]);
+    let mut all = root.get("sheet_instances").cloned().unwrap_or_else(|| sexpr::list("sheet_instances", []));
+    match all.items_mut().iter_mut().find(|n| n.key() == "path" && n.arg(0) == "/") {
+        Some(old) => *old = own,
+        None => all.items_mut().push(own),
+    }
+    all
+}
+
 /// What a page can be called: anything in one line that no other sheet has.
 fn allowed(tree: &HierarchyTree, instance: &str, page: &str) -> Result<(), String> {
     if page.is_empty() || page.chars().any(char::is_control) {
@@ -48,9 +59,6 @@ impl KicadBloodPane {
         };
         let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
         let node = tree.find_by_path(&instance).ok_or("That sheet is not in the schematic")?;
-        if instance == "/" {
-            return Err("The page of the top sheet cannot be changed here yet".into());
-        }
         let (name, page) = (node.name.clone(), node.page.clone());
         self.ask(Ask::SheetPage { instance, name }, page);
         Ok(())
@@ -64,6 +72,13 @@ impl KicadBloodPane {
             return Ok(());
         }
         let (uuid, name) = (node.sheet_uuid.clone(), node.name.clone());
+        if instance == "/" {
+            self.on_sheets(&[tree.root_file.clone()], |_, doc| {
+                let root = sexpr::parse(&doc.text()?).map_err(|e| e.to_string())?;
+                doc.put_sections("Sheet page number", &[top_page(&root, page)])
+            })?;
+            return self.show_page(&name, page);
+        }
         let parent = tree.parent_of(instance).ok_or("The top sheet is in no other")?;
         let (file, path) = (parent.file.clone(), tree.kicad_instance_path(parent));
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -72,13 +87,16 @@ impl KicadBloodPane {
             let sheet = block(&root, &uuid).ok_or("The sheet is gone")?;
             doc.rewrite("Sheet page number", &[with_page(&sheet, &project, &path, page)])
         })?;
+        self.show_page(&name, page)
+    }
+    fn show_page(&mut self, name: &str, page: &str) -> Result<(), String> {
         self.reread_tree()?;
         self.message = Some(format!("{name} is page {page}"));
         self.sync();
         Ok(())
     }
     /// The tree of the sheets as they are now, saved or not.
-    fn reread_tree(&mut self) -> Result<(), String> {
+    pub(super) fn reread_tree(&mut self) -> Result<(), String> {
         let Some(root) = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()) else { return Ok(()) };
         let mut open = vec![];
         for sheet in self.open_schematics() {
@@ -130,6 +148,14 @@ mod tests {
         let there = place(&tree, "/b").unwrap();
         assert_eq!([there.page, there.count, there.name, there.path], ["A3", "3", "Nb", "/Nb/"]);
         assert_eq!(place(&tree, "/").unwrap().inner.len(), 2);
+    }
+
+    #[test]
+    fn the_top_page_leaves_the_others() {
+        let says = |text: &str| super::top_page(&parse(text).unwrap(), "C").compact();
+        let old = says(r#"(kicad_sch (sheet_instances (path "/" (page "1")) (path "/a/" (page "2"))))"#);
+        assert_eq!(old, r#"(sheet_instances (path "/" (page "C")) (path "/a/" (page "2")))"#);
+        assert_eq!(says("(kicad_sch)"), r#"(sheet_instances (path "/" (page "C")))"#);
     }
 
     /// Prints the texts of every sheet of KICAD_TEST_FILE that say where they are.

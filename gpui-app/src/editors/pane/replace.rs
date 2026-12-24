@@ -129,7 +129,7 @@ impl KicadBloodPane {
         }
         Ok(out)
     }
-    /// Change these sheets, open or not: all of them or none. Each gets one undo step.
+    /// Change these sheets, open or not: all of them or none, in one undo step.
     pub(super) fn on_sheets(&mut self, files: &[PathBuf], mut change: impl FnMut(&PathBuf, &mut Document) -> Result<(), String>) -> Result<(), String> {
         for file in files {
             if !self.open_schematics().any(|s| is_file(file, s.doc.path())) {
@@ -137,22 +137,30 @@ impl KicadBloodPane {
                 self.parked_schematics.insert(file.clone(), sheet);
             }
         }
-        let mut done: Vec<&PathBuf> = vec![];
-        for file in files {
-            let sheet = self.open_schematics().find(|s| is_file(file, s.doc.path())).ok_or("A sheet was closed meanwhile")?;
-            if let Err(e) = change(file, &mut sheet.doc) {
-                let mut why = format!("{}: {e}. Nothing was changed", file.display());
-                for file in done {
-                    let undone = self.open_schematics().find(|s| is_file(file, s.doc.path())).map(|s| s.doc.undo().and_then(|_| s.refresh()));
-                    if let Some(Err(e)) = undone {
-                        why = format!("{why}, but {} could not be put back: {e}", file.display());
-                    }
+        crate::engine::steps::together(|| {
+            let mut done: Vec<&PathBuf> = vec![];
+            for file in files {
+                let sheet = self.open_schematics().find(|s| is_file(file, s.doc.path())).ok_or("A sheet was closed meanwhile")?;
+                let before = sheet.doc.history().last();
+                let changed = change(file, &mut sheet.doc);
+                // One that already is as asked has no step to take back.
+                if sheet.doc.history().last() != before {
+                    done.push(file);
                 }
-                return Err(why);
+                if let Err(e) = changed {
+                    let mut why = format!("{}: {e}. Nothing was changed", file.display());
+                    for file in done {
+                        let undone = self.open_schematics().find(|s| is_file(file, s.doc.path())).map(|s| s.doc.take_back().and_then(|_| s.refresh()));
+                        if let Some(Err(e)) = undone {
+                            why = format!("{why}, but {} could not be put back: {e}", file.display());
+                        }
+                    }
+                    return Err(why);
+                }
+                sheet.refresh()?;
             }
-            sheet.refresh()?;
-            done.push(file);
-        }
+            Ok(())
+        })?;
         self.refresh(EditorMode::Schematic)
     }
     fn lines(&mut self) -> Result<Vec<Line>, String> {
@@ -196,7 +204,7 @@ impl KicadBloodPane {
         self.message = warning;
         Ok(())
     }
-    /// On all sheets or none. Each keeps its own undo step, and Save writes them all.
+    /// On all sheets or none. One undo step, and Save writes them all.
     pub(super) fn replace(&mut self, old: &str, new: &str) -> Result<(), String> {
         if new.is_empty() {
             return Err(format!("Nothing was replaced. Type what to put for {old}"));
@@ -214,7 +222,7 @@ impl KicadBloodPane {
         self.on_sheets(&files, |file, doc| doc.rewrite("Replace text", &edits[file]))?;
         let s = |n: usize| if n == 1 { "" } else { "s" };
         self.message = Some(format!(
-            "Replaced {old} with {new} in {count} place{} on {} sheet{}. Undo works on each sheet by itself",
+            "Replaced {old} with {new} in {count} place{} on {} sheet{}",
             s(count), files.len(), s(files.len()),
         ));
         Ok(())

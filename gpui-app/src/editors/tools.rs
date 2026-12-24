@@ -166,6 +166,8 @@ pub enum Edit {
     },
     /// Zones without their copper. Boards only.
     Unfill { ids: Vec<u64> },
+    /// Deletes the first and gives the others new ends.
+    CleanUp { gone: Vec<u64>, grown: Vec<(u64, [XY; 2])> },
     Dimension { layer: String, shape: Box<Dimension> },
     /// Other points for a zone or a drawing, and with `also` a second one like it. Boards only.
     Redraw {
