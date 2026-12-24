@@ -35,3 +35,51 @@ test "absent profile table still reports undefined named class profiles" {
     assert r.missing_profiles.len() == 1
     assert r.missing_profiles[0].0 == "A"
 }
+
+test "time limits and profile rates use attoseconds even when geometry checks are ignored" {
+    let .Ok(b) = try pcbnew.board.parse("(kicad_pcb)") else {
+        assert false
+        return
+    }
+    let r = pcbnew.rules.prepare(mut b,
+        r#"{"tuning_profiles":{"tuning_profiles_impedance_geometric":[{"profile_name":"P",
+        "enable_time_domain_tuning":true,"via_prop_delay":1200000,
+        "via_overrides":[{"signal_layer_from":"F.Cu","signal_layer_to":"In1.Cu",
+        "via_layer_from":"F.Cu","via_layer_to":"B.Cu","delay":4000000}]}]}}"#,
+        "(version 1) (rule timing (constraint length (min 500fs) (opt 1ps) (max 0.002ns)))")
+    assert r.timings[0].via == 1200000
+    let o = r.timings[0].overrides[0]
+    assert o.0 == 0 && o.1 == 4 && o.2 == 0 && o.3 == 2 && o.4 == 4000000
+    let limit = r.rules[0].limits[0]
+    assert limit.min == .Some(500000)
+    assert limit.opt == .Some(1000000)
+    assert limit.max == .Some(2000000)
+}
+
+test "timed length and skew report measured delays on distinct layers" {
+    provide { std.tasks.PoolTasks } {
+        let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20260531)
+            (layers (0 F.Cu signal) (2 B.Cu signal))
+            (segment (start 0 0) (end 2 0) (width 0.2) (layer F.Cu) (net "A") (uuid "a"))
+            (segment (start 0 1) (end 2 1) (width 0.2) (layer B.Cu) (net "B") (uuid "b")))"#) else {
+            assert false
+            return
+        }
+        let project = r#"{"net_settings":{"classes":[{"name":"Default","tuning_profile":"P"}]},
+            "tuning_profiles":{"tuning_profiles_impedance_geometric":[{"profile_name":"P",
+            "layer_entries":[{"signal_layer":"F.Cu","delay":1000000},{"signal_layer":"B.Cu","delay":2000000}]}]}}"#
+        let s = pcbnew.drc.prepare(mut b, project, "(version 1) (rule L (constraint length (max 3ps))) (rule S (constraint skew (max 1ps)))")
+        let count: u64 = 0
+        for v in pcbnew.drc.check(s, b, .None).found {
+            if v.kind == "length_out_of_range" {
+                assert v.actual == 4000000 && v.limit == 3000000
+                count += 1
+            }
+            if v.kind == "skew_out_of_range" {
+                assert v.actual == 2000000 && v.limit == 1000000
+                count += 2
+            }
+        }
+        assert count == 3
+    }
+}
