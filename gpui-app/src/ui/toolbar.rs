@@ -561,6 +561,16 @@ pub(crate) fn top_bar(
                         false,
                         true,
                     ))
+                    .child(action_btn(
+                        "tb-assign",
+                        Icon::PlaceFootprint,
+                        None,
+                        "Assign Footprints",
+                        None,
+                        UiAction::ExecuteCommand("tools.assign_footprints".into()),
+                        false,
+                        true,
+                    ))
                 })
                 .when(state.mode == EditorMode::Pcb, |el| {
                     el.child(action_btn(

@@ -608,6 +608,10 @@ fn library_folders(kind: &str) -> Vec<PathBuf> {
 }
 /// `Library:Footprint` for all there are: the project's and the person's own libraries, then KiCad's.
 pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {
+    footprint_files(folder).into_iter().map(|f| f.0).collect()
+}
+/// The same with their files.
+pub(crate) fn footprint_files(folder: &Path) -> Vec<(String, PathBuf)> {
     let table = |dir: &Path| crate::editors::project::table(dir, "fp-lib-table");
     let mut libraries = table(folder);
     libraries.extend(crate::engine::checks::home().into_iter().flat_map(|h| table(&h.0)));
@@ -620,7 +624,7 @@ pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {
     libraries.retain(|l| seen.insert(l.0.clone()));
     let parts = |(name, dir): (String, PathBuf)| {
         let files = fs::read_dir(dir).into_iter().flatten().flatten();
-        let mut parts: Vec<String> = files.filter_map(|e| Some(format!("{name}:{}", e.file_name().to_str()?.strip_suffix(".kicad_mod")?))).collect();
+        let mut parts: Vec<(String, PathBuf)> = files.filter_map(|e| Some((format!("{name}:{}", e.file_name().to_str()?.strip_suffix(".kicad_mod")?), e.path()))).collect();
         parts.sort();
         parts
     };
