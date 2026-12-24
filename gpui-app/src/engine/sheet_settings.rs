@@ -188,7 +188,8 @@ fn settings(n: &Sexpr, units: u32, styles: u32) -> Vec<(&'static str, String)> {
     }
     for (key, name, other) in COUNTS {
         // Older files do not know all of them.
-        let there = n.get(name).is_some() || matches!((n.key(), name), ("symbol", "in_bom" | "on_board"));
+        let there = (n.key() == "rule_area" && name != "in_pos_files")
+            || n.get(name).is_some() || matches!((n.key(), name), ("symbol", "in_bom" | "on_board"));
         if there {
             out.push((key, if n.get(name).is_none_or(|c| c.arg(0) != "no") != other && n.get(name).is_some() { "yes" } else { "no" }.into()));
         }
@@ -212,7 +213,7 @@ fn change(n: &mut Sexpr, key: &str, value: &str, units: u32, styles: u32) -> R<b
     };
     if let Some((_, name, other)) = COUNTS.iter().find(|c| c.0 == key) {
         let said = if (value == "yes") != *other { "yes" } else { "no" };
-        let later: Vec<&str> = COUNTS.iter().map(|c| c.1).skip_while(|c| *c != *name).skip(1).chain(["locked", "fields_autoplaced", "stroke", "uuid"]).collect();
+        let later: Vec<&str> = COUNTS.iter().map(|c| c.1).skip_while(|c| *c != *name).skip(1).chain(["locked", "fields_autoplaced", "stroke", "uuid", "polyline"]).collect();
         put(n, list(name, [atom(said)]), &later);
         return Ok(true);
     }
@@ -434,3 +435,19 @@ pub(super) fn free(n: &Sexpr) -> (bool, bool) {
 #[cfg(test)]
 #[path = "sheet_settings_tests.rs"]
 mod tests;
+
+#[test]
+fn legacy_rule_area_flags_stay_outside_the_outline() {
+    let mut area = sexpr::parse("(rule_area (polyline (pts)))").unwrap();
+    for (key, name, inverted) in COUNTS {
+        if name == "in_pos_files" {
+            assert!(!change(&mut area, key, "yes", 1, 1).unwrap());
+            continue;
+        }
+        assert!(settings(&area, 1, 1).contains(&(key, "no".into())));
+        assert!(change(&mut area, key, "yes", 1, 1).unwrap());
+        assert_eq!(area.get(name).unwrap().arg(0), if inverted { "no" } else { "yes" });
+        assert!(area.at(&["polyline", name]).is_none());
+    }
+    assert_eq!(area.items().last().unwrap().key(), "polyline");
+}

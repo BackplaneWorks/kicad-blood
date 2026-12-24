@@ -38,7 +38,16 @@ pub(super) fn make(points: &[XY]) -> R<Sexpr> {
             board_edits::fresh(),
         ],
     );
-    Ok(list("rule_area", [outline]))
+    Ok(list(
+        "rule_area",
+        [
+            list("exclude_from_sim", [atom("no")]),
+            list("in_bom", [atom("yes")]),
+            list("on_board", [atom("yes")]),
+            list("dnp", [atom("no")]),
+            outline,
+        ],
+    ))
 }
 
 #[cfg(test)]
@@ -76,6 +85,31 @@ mod tests {
             .unwrap();
         let id = added[0];
         let created = doc.text().unwrap();
+        for key in [
+            "Exclude from simulation",
+            "Exclude from parts list",
+            "Exclude from board",
+            "Do not populate",
+        ] {
+            let flag = |doc: &mut Document| {
+                doc.properties(id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|f| f.0 == key)
+                    .unwrap()
+                    .1
+            };
+            assert_eq!(flag(&mut doc), "no");
+            doc.apply(&Edit::SetProperty {
+                id,
+                key: key.into(),
+                value: "yes".into(),
+            })
+            .unwrap();
+            assert_eq!(flag(&mut doc), "yes");
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == created);
+        }
         let style = |doc: &mut Document| {
             doc.properties(id)
                 .unwrap()
