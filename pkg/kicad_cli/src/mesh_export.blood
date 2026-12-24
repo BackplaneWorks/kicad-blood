@@ -1,0 +1,108 @@
+namespace kicad_cli.models3d_glb
+
+pub struct Selection {
+    pub patterns: Vec<str> = []
+    pub excluded: Set<str> = Set.new()
+}
+
+pub fn selected(sel: Selection, part: pcbnew.models3d.Model3DPlacement) -> bool {
+    if sel.excluded.contains(if part.footprint_uuid.is_empty() { part.reference.clone() } else { part.footprint_uuid.clone() }) { return false }
+    if sel.patterns.is_empty() { return true }
+    for pat in sel.patterns {
+        if kicad_cli.review_view.glob_match(pat, part.reference) { return true }
+    }
+    false
+}
+
+priv struct XYZ { x: f64, y: f64, z: f64 }
+
+// glTF uses metres with Y up. Undo the axis change after placing the part.
+priv fn placed(p: [f32], i: u32, m: [f64]) -> XYZ {
+    let j = i.to_u64()*3
+    let x = p[j].to_f64()
+    let y = p[j+1].to_f64()
+    let z = p[j+2].to_f64()
+    XYZ {
+        x: 1000.0*(m[0]*x+m[4]*y+m[8]*z+m[12]),
+        y: -1000.0*(m[2]*x+m[6]*y+m[10]*z+m[14]),
+        z: 1000.0*(m[1]*x+m[5]*y+m[9]*z+m[13])
+    }
+}
+
+priv fn channel(v: f32) -> i64 {
+    if v < 0.0 { return 0 }
+    if v > 1.0 { return 255 }
+    (v * 255.0 + 0.5).to_i64()
+}
+
+priv fn triangles(meshes: [Vec<GlbPrim>], nodes: [(str,u64,Vec<f64>)], ply: bool) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    let faces = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let surface: u64 = 0
+    for node in nodes {
+        for pr in meshes[node.1] {
+            if pr.lines { continue }
+            surface += 1
+            let rgb = "${channel(pr.r)} ${channel(pr.g)} ${channel(pr.b)}"
+            let i: u64 = 0
+            while i+2 < pr.indices.len() {
+                let a = placed(pr.positions.view_of(),pr.indices[i],node.2.view_of())
+                let b = placed(pr.positions.view_of(),pr.indices[i+1],node.2.view_of())
+                let c = placed(pr.positions.view_of(),pr.indices[i+2],node.2.view_of())
+                i += 3
+                let nx = (b.y-a.y)*(c.z-a.z)-(b.z-a.z)*(c.y-a.y)
+                let ny = (b.z-a.z)*(c.x-a.x)-(b.x-a.x)*(c.z-a.z)
+                let nz = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+                let len = std.f64.sqrt(nx*nx+ny*ny+nz*nz)
+                if len == 0.0 { continue }
+                let n = "${nx/len} ${ny/len} ${nz/len}"
+                if ply {
+                    faces.push_str("3 ${count*3} ${count*3+1} ${count*3+2} $surface\n")
+                    for v in [a,b,c] { data.push_str("${v.x} ${v.y} ${v.z} $n $rgb\n") }
+                } else {
+                    data.push_str(" facet normal $n\n   outer loop\n")
+                    for v in [a,b,c] { data.push_str("     vertex ${v.x} ${v.y} ${v.z}\n") }
+                    data.push_str("   endloop\n endfacet\n")
+                }
+                count += 1
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if count == 0 { return out }
+    if ply {
+        out.push_str("ply\nformat ascii 1.0\nelement vertex ${count*3}\n")
+        out.push_str("property float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\n")
+        out.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\nelement face $count\nproperty list uchar uint vertex_indices\nproperty uint SurfaceID\nend_header\n")
+        out.push_bytes(data.view_of())
+        out.push_bytes(faces.view_of())
+    } else {
+        out.push_str("solid \n")
+        out.push_bytes(data.view_of())
+        out.push_str("endsolid\n")
+    }
+    out
+}
+
+test "placed mesh exports convert metres and Y up to millimetres and Z up" {
+    let m: Vec<Vec<GlbPrim>> = [[GlbPrim {
+        positions: [0.0,0.0,0.0, 1.0,0.0,0.0, 0.0,0.0,-1.0],
+        normals: [], indices: [0,1,2], r: 1.0, g: 0.0, b: 0.0,
+        a: 1.0, metallic: 0.0, roughness: 0.0
+    }]]
+    let nodes: Vec<(str,u64,Vec<f64>)> = [("A",0,[1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.5,0.25,-0.5,1.0])]
+    let ply = triangles(m.view_of(),nodes.view_of(),true).to_str() ?? ""
+    assert ply.contains("element vertex 3\n") && ply.contains("element face 1\n")
+    assert ply.contains("500.0 1500.0 250.0") && ply.ends_with("3 0 1 2 1\n")
+    let stl = triangles(m.view_of(),nodes.view_of(),false).to_str() ?? ""
+    assert stl.contains("vertex 1500.0 500.0 250.0") && stl.ends_with("endsolid\n")
+}
+
+// The default stack has two 35 µm outer foils and two 10 µm mask layers.
+// The body excludes both. Explicit stacks already carry the substrate sum.
+pub fn prepare_body(mut board: kicad_cli.model.BoardModel) {
+    if board.substrate_nm == 0 && board.thickness_nm > 90000 {
+        board.substrate_nm = board.thickness_nm - 90000
+    }
+}
