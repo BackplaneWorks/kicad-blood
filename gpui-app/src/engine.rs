@@ -462,12 +462,14 @@ trait Session {
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
     fn counting(&mut self, path: &Path) -> Result<statistics::Counting, String>;
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
+    fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
+    fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
@@ -980,6 +982,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.all_copper_pieces()
     }
+    /// The pads and vias that can have teardrops.
+    pub fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String> {
+        let _turn = self.turn()?;
+        self.engine.drop_sites()
+    }
     pub fn lines(&mut self) -> Result<Vec<Line>, String> {
         let _turn = self.turn()?;
         self.engine.lines()
@@ -1012,6 +1019,11 @@ impl Document {
     pub fn zones(&mut self) -> Result<Vec<ZoneLine>, String> {
         let _turn = self.turn()?;
         self.engine.zones()
+    }
+    /// What comes along when these are dragged on a sheet.
+    pub fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String> {
+        let _turn = self.turn()?;
+        self.engine.pulled(ids)
     }
     /// What these turn about, or mirror at.
     pub fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String> {
@@ -1129,7 +1141,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
-pub use blood::statistics;
+pub use blood::{statistics, teardrops};
 pub(crate) use blood::look::pattern as net_pattern;
 /// The nets that a bus of this name has by itself, without aliases.
 pub(crate) fn bus_members(name: &str) -> Vec<String> {
@@ -1149,6 +1161,7 @@ pub(crate) use blood::ellipses;
 pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
 pub use blood::pivots::Pivot;
+pub use blood::sheet_drag::Pulled;
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;

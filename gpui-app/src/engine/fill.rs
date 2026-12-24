@@ -1,6 +1,6 @@
 //! Pour every layer on one detached board. Install all layers of each zone together
 //! in a single undoable edit after checking the live revision.
-use super::board_edits::{Batch, fracture};
+use super::board_edits::{Batch, fracture, identity};
 use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use serde_json::json;
@@ -24,6 +24,9 @@ struct BoardFill {
     rules: bool,
     base_seq: u64,
     replacements: Vec<Replacement>,
+    /// The text of all the teardrops the board is to have. None when it has none to do with them.
+    #[serde(default)]
+    drops: Option<Vec<String>>,
 }
 #[derive(serde::Deserialize)]
 struct Replacement {
@@ -48,6 +51,7 @@ pub struct Filled {
     revision: u64,
     zones: BTreeMap<String, BTreeMap<usize, Pour>>,
     layers: Vec<String>,
+    pub(super) drops: Option<Vec<String>>,
     /// The project's rules were applied to every zone.
     pub ruled: bool,
 }
@@ -91,11 +95,47 @@ impl Drop for Copy {
     }
 }
 
+// Old engines accept an unknown "teardrops" request field and return ordinary
+// pours. Installing those would silently leave missing or obsolete copper.
+const NEED_DROPS: &str = "Update the Blood engine to rebuild teardrops. No zones were changed";
+
 impl Fill {
+    // Only for older libraries. Match pcbnew.teardrops.in_use, including the
+    // project-only settings for track ends and T-junctions.
+    fn needs_teardrops(&self) -> R<bool> {
+        let tracks = self.project.as_deref().and_then(|s| serde_json::from_str(s).ok()).is_some_and(|p| {
+            [teardrops::TRACK, teardrops::JUNCTION].iter().any(|&i| teardrops::Style::of_project(&p, i).on)
+        });
+        let text = String::from_utf8_lossy(&self.text);
+        if !tracks && !text.match_indices("teardrop").any(|(i, _)| !text[..i].ends_with("legacy_")) {
+            return Ok(false);
+        }
+        let board = sexpr::parse(&text).map_err(|_| "Cannot check the board for teardrops")?;
+        let flag = |n: &Sexpr, key: &str| n.get(key).is_some_and(|f| f.arg(0) != "no")
+            || n.items().iter().skip(1).any(|a| a.items().is_empty() && a.text() == key);
+        if board.get("general").is_some_and(|g| flag(g, "legacy_teardrops")) {
+            return Ok(false);
+        }
+        if board.all("zone").any(|z| z.get("attr").is_some_and(|a| a.get("teardrop").is_some())) {
+            return Ok(board.get("version").and_then(|v| v.num(0)).unwrap_or(0.) >= 20230517.);
+        }
+        let enabled = |n: &Sexpr| n.get("teardrops").is_some_and(|t| flag(t, "enabled"));
+        let sites = tracks || board.all("via").any(enabled)
+            || board.all("footprint").chain(board.all("module")).any(|f| f.all("pad").any(enabled));
+        Ok(sites)
+    }
+
     pub fn run(self) -> R<Filled> {
         library()?;
+        let supported = sections::section_id("teardrops").is_ok();
+        if !supported && self.needs_teardrops()? {
+            return Err(NEED_DROPS.into());
+        }
         if let Some(filled) = self.parallel()? {
             return Ok(filled);
+        }
+        if supported && self.needs_teardrops()? {
+            return Err(NEED_DROPS.into());
         }
         self.legacy()
     }
@@ -108,6 +148,7 @@ impl Fill {
             "base_seq": info.revision,
             "project": self.project.as_deref().unwrap_or_default(),
             "dru": self.dru.as_deref().unwrap_or_default(),
+            "teardrops": true,
         });
         let Some(reply) = copy.query::<BoardFill>("RefillBoard", &input, 8 << 20)? else {
             return Ok(None);
@@ -131,10 +172,10 @@ impl Fill {
                 return Err(format!("Repeated fill for {uuid} on {layer}"));
             }
         }
-        if zones.is_empty() {
+        if zones.is_empty() && reply.drops.is_none() {
             return Err("The board has no copper zones".into());
         }
-        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), ruled: reply.rules })
+        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), drops: reply.drops, ruled: reply.rules })
     }
 
     /// Older libraries only expose per-zone rings.
@@ -206,7 +247,7 @@ impl Fill {
                 .collect();
             all.into_iter().try_for_each(|t| t.join().map_err(|_| "Filling failed unexpectedly".to_string())?)
         })?;
-        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, ruled: ruled.into_inner() })
+        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, drops: None, ruled: ruled.into_inner() })
     }
 }
 
@@ -320,10 +361,14 @@ impl Doc {
                 batch.put.push(n);
             }
         }
-        if batch.put.is_empty() {
+        let mut keys = batch.put.iter().map(|n| identity(n).and_then(|i| uuid_words(&i.arg(0))).ok_or("The zone has no UUID")).collect::<Result<Vec<_>, _>>()?;
+        if let Some(drops) = &filled.drops {
+            self.put_drops(drops, &mut batch, &mut keys)?;
+        }
+        if batch.put.is_empty() && batch.gone.is_empty() {
             return Ok(vec![]);
         }
-        self.commit_batch(actor, "Fill zones", batch)
+        self.commit_keyed(actor, "Fill zones", batch, keys, sections::board_item)
     }
 }
 
@@ -405,4 +450,45 @@ fn zone_edge_convention_survives_edits_until_refill() {
     zone_flags(&mut zone, 20250209);
     assert_eq!(zone.get("filled_areas_thickness").unwrap().arg(0), "no");
     assert_eq!(zone.get("fill").unwrap().arg(0), "");
+}
+
+#[test]
+fn older_fill_engines_must_not_silently_skip_generated_copper() {
+    let needs = |version: u32, items: &str, target: &str| Fill {
+        text: format!("(kicad_pcb (version {version}) {items})").into_bytes(),
+        layers: vec![], revision: 0, dru: None,
+        project: Some(json!({"board":{"design_settings":{"teardrop_parameters":[
+            {"td_target_name":target,"td_enabled":true}
+        ]}}}).to_string()),
+    }.needs_teardrops().unwrap();
+    let zone = "(zone (attr (teardrop (type padvia))))";
+    assert!(needs(20250101, zone, ""));
+    assert!(!needs(20230101, zone, ""));
+    assert!(!needs(20250101, "(general (legacy_teardrops yes))", "td_track_end"));
+    assert!(needs(20250101, "(via (teardrops (enabled yes)))", ""));
+    assert!(needs(20250101, "(footprint F (pad 1 (teardrops (enabled))))", ""));
+    assert!(!needs(20250101, "(via (teardrops (enabled no)))", "td_round_shape"));
+    assert!(needs(20250101, "", "td_track_end"));
+    assert!(needs(20250101, "", "td_t_junction"));
+}
+
+#[test]
+#[ignore = "KB_TEST_BOARD with ordinary pours and no enabled teardrops, e.g. interf_u"]
+fn refill_requires_teardrop_support_only_when_in_use() {
+    let mut doc = Document::open(&std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let ordinary = doc.start_fill().unwrap().run().unwrap();
+    assert!(!ordinary.zones.is_empty());
+    let mut fill = doc.start_fill().unwrap();
+    fill.project = Some(json!({"board":{"design_settings":{"teardrop_parameters":[
+        {"td_target_name":"td_track_end","td_enabled":true}
+    ]}}}).to_string());
+    if sections::section_id("teardrops").is_ok() {
+        assert!(fill.run().unwrap().drops.is_some());
+    } else {
+        // This same library would otherwise report a successful pour.
+        assert!(fill.parallel().unwrap().unwrap().drops.is_none());
+        assert_eq!(fill.run().err().as_deref(), Some(NEED_DROPS));
+    }
+    assert!(before == doc.text().unwrap());
 }

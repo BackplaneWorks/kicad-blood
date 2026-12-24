@@ -53,6 +53,8 @@ mod drill_charts;
 mod stackup_table;
 #[path = "statistics.rs"]
 pub mod statistics;
+#[path = "teardrops.rs"]
+pub mod teardrops;
 #[path = "pictures.rs"]
 pub(crate) mod pictures;
 #[path = "figures.rs"]
@@ -61,6 +63,8 @@ pub(crate) mod figures;
 pub(crate) mod ellipses;
 #[path = "pivots.rs"]
 pub mod pivots;
+#[path = "sheet_drag.rs"]
+pub mod sheet_drag;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]
@@ -343,6 +347,10 @@ impl Profile {
 }
 
 pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    Ok(Box::new(open_doc(path)?))
+}
+
+fn open_doc(path: &Path) -> R<Doc> {
     let mut profile = Profile::start();
     library()?;
     profile.mark("engine_load");
@@ -382,7 +390,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     doc.refresh()?;
     doc.fonts.none = false;
     agents::offer(h, path, stamp);
-    Ok(Box::new(doc))
+    Ok(doc)
 }
 
 impl Doc {
@@ -834,6 +842,10 @@ impl Doc {
         let mut found = read(16, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
         })?;
+        if self.kind == KB_DOC_BOARD {
+            // A teardrop is made with the pours and has no name to edit it by; what it lies on does.
+            found.retain(|&i| !self.items.get(i as usize).is_some_and(|t| t.kind == KB_ITEM_ZONE && t.uuid_hi | t.uuid_lo == 0));
+        }
         if !self.dimensions.is_empty() {
             found.retain(|&i| !self.ids.get(i as usize).is_some_and(|id| self.dimensions.contains_key(id)));
             let on = self.dimensions.iter().filter(|(_, d)| d.touches([mm(x), mm(y)], mm(t)));
@@ -1060,6 +1072,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::TidyDrawings { .. } => "Clean up graphics",
+        Edit::Teardrops { .. } => "Edit teardrops",
         Edit::Text { .. } => "Add text",
         Edit::Plate { what, .. } => match what {
             crate::editors::tools::Plate::TextBox => "Draw text box",
@@ -1568,6 +1581,9 @@ impl Session for Doc {
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
+    fn drop_sites(&mut self) -> R<Vec<teardrops::Site>> {
+        Doc::drop_sites(self)
+    }
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
     }
@@ -1588,6 +1604,9 @@ impl Session for Doc {
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
+    }
+    fn pulled(&mut self, ids: &[u64]) -> R<sheet_drag::Pulled> {
+        Doc::pulled(self, ids)
     }
     fn pivot(&mut self, ids: &[u64], turn: bool) -> R<pivots::Pivot> {
         Doc::pivot(self, ids, turn)
@@ -1768,6 +1787,9 @@ impl Session for Doc {
         }
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
+        }
+        if let Edit::Teardrops { sites, change } = edit {
+            return self.set_teardrops(actor, sites, change);
         }
         if let Edit::Arrange { moves, copies, renumber } = edit {
             return self.arrange(actor, moves, copies, *renumber);

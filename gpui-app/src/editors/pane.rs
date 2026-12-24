@@ -171,7 +171,8 @@ impl Pick<'_> {
     fn allowed(&mut self, id: u64) -> bool {
         let kind = self.doc.kind(id);
         let (kind, locked) = self.ok(kind);
-        self.error.is_none() && self.filter.allows_kind(&kind, locked)
+        // Teardrops are made with the pours: they have no name, and nothing to edit.
+        self.error.is_none() && self.filter.allows_kind(&kind, locked) && (kind != "zone" || self.doc.uuid(id).is_ok())
     }
 }
 impl Picker for Pick<'_> {
@@ -971,6 +972,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::CopyZone { .. } => "copy_zone",
         Edit::CleanUp { .. } => "clean_up",
         Edit::TidyDrawings { .. } => "clean_up_graphics",
+        Edit::Teardrops { .. } => "edit_teardrops",
         Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
@@ -3325,8 +3327,17 @@ impl KicadBloodPane {
             self.sync();
             return cx.notify();
         }
+        let schematic = self.mode() == EditorMode::Schematic;
         let Ok(sheet) = self.sheet() else { return };
+        sheet.tools.keeps_wires = schematic;
         sheet.tools.moved(at, threshold);
+        if let Some(ids) = sheet.tools.dragged() {
+            match sheet.doc.pulled(&ids) {
+                Ok(pulled) => sheet.tools.pull(pulled),
+                Err(why) => self.message = Some(why),
+            }
+        }
+        let Ok(sheet) = self.sheet() else { return };
         if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);
@@ -4001,6 +4012,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
         "edit.cleanup_graphics" => return Some(Bulk(bulk::Kind::Neaten)),
         "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
+        "edit.teardrops" => return Some(Bulk(bulk::Kind::Drops)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,

@@ -66,6 +66,11 @@ fn what_moves_takes_its_dots_along() {
     let part = ids(&mut doc, &[9]);
     undone(&mut doc, &Edit::Move { ids: part.clone(), delta: [-2., 0.] }, &[[58., 50.], [65., 50.]]);
     undone(&mut doc, &Edit::Rotate { ids: part.clone(), center: [60., 44.92], degrees: 180. }, &[[60., 50.], [65., 50.]]);
+    // Dragged along the wire it was on, and a copy, which is written anew.
+    doc.apply(&Edit::Move { ids: part.clone(), delta: [-2., 0.] }).unwrap();
+    undone(&mut doc, &Edit::Drag { ids: part.clone(), delta: [-3., 0.] }, &[[55., 50.], [65., 50.]]);
+    undone(&mut doc, &Edit::Duplicate { ids: part.clone(), delta: [-4., 0.], numbers: None }, &[[54., 50.], [58., 50.], [65., 50.]]);
+    doc.undo().unwrap();
     // A quarter turn puts the third wire upright through nothing, then onto the long one.
     let three = ids(&mut doc, &[3]);
     let turn = Edit::Rotate { ids: three, center: [42.5, 37.5], degrees: 90. };

@@ -564,7 +564,7 @@ fn point(key: &str, p: XY) -> R<Sexpr> {
     }
     Ok(list(key, p.map(num)))
 }
-fn points(v: &[XY]) -> R<Sexpr> {
+pub(super) fn points(v: &[XY]) -> R<Sexpr> {
     Ok(list("pts", v.iter().map(|&p| point("xy", p)).collect::<R<Vec<_>>>()?))
 }
 fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
@@ -962,6 +962,10 @@ impl Doc {
     /// that it still runs at 45 or 90 degrees.
     fn drag(&mut self, ids: &[u64], delta: XY) -> R<Batch> {
         let board = self.kind == KB_DOC_BOARD;
+        if self.kind == KB_DOC_SCHEMATIC {
+            self.owners(ids)?;
+            return self.drag_on_sheet(ids, delta);
+        }
         let moved: HashSet<u64> = ids.iter().copied().collect();
         let mut batch = Batch::default();
         for t in self.owners(ids)? {
@@ -1081,7 +1085,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1252,6 +1256,9 @@ impl Doc {
             "via" => {
                 add("Size", of(n, "size").unwrap_or_default());
                 add("Drill", of(n, "drill").unwrap_or_default());
+                for (key, value) in teardrops::properties(n) {
+                    add(&key, value);
+                }
             }
             "gr_text" => {
                 add("Text", n.arg(0));
@@ -1293,7 +1300,7 @@ impl Doc {
 
 /// The path from `fixed` to `to`, where the straight run from `fixed` to `from` used to end.
 /// It leaves `fixed` the way it did before whenever that is one of the two ways to go.
-fn bend(fixed: XY, from: XY, to: XY, board: bool) -> Vec<XY> {
+pub(super) fn bend(fixed: XY, from: XY, to: XY, board: bool) -> Vec<XY> {
     let was = [from[0] - fixed[0], from[1] - fixed[1]];
     let mut best: Option<(f64, Vec<XY>)> = None;
     for first in [true, false] {

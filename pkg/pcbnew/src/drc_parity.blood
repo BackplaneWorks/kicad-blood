@@ -135,6 +135,12 @@ priv fn fp_item_name(fpid: str) -> str {
     fpid.clone()
 }
 
+// COMPONENT::GetNet prefers the first explicit name on shared unit pins.
+// Empty and automatically generated names are fallbacks in netlist order.
+priv fn explicit_net(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("unconnected-(") && !name.starts_with("Net-(")
+}
+
 /// Parse KiCad S-expression `.net` (version E) netlist into schematic components
 /// and their pin->net maps.
 priv fn parse_netlist(src: str) -> Vec<SchComp> {
@@ -166,10 +172,6 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     sc.value = node_atom(src, nodes, k + 2)
                                 } else if kh == "footprint" && k + 2 < nodes[k].after {
                                     sc.fpid = node_atom(src, nodes, k + 2)
-                                } else if kh == "datasheet" && k + 2 < nodes[k].after {
-                                    set_comp_field(mut sc, "Datasheet", node_atom(src, nodes, k + 2))
-                                } else if kh == "description" && k + 2 < nodes[k].after {
-                                    set_comp_field(mut sc, "Description", node_atom(src, nodes, k + 2))
                                 } else if kh == "property" {
                                     let pname = ""
                                     let pval = ""
@@ -187,9 +189,8 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     else if pname == "exclude_from_sim" { sc.exclude_from_sim = true }
                                     else if pname == "exclude_from_board" { sc.exclude_from_board = true }
                                     else if pname == "ki_fp_filters" { sc.fp_filters = split_filters(pval) }
-                                    else if !pname.is_empty() && pname != "exclude_from_pos_files" && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" {
-                                        set_comp_field(mut sc, pname, pval)
-                                    }
+                                    // Other properties may come from the sheet. Only
+                                    // the component's fields list owns symbol fields.
                                 } else if kh == "fields" {
                                     let f = k + 2
                                     while f < nodes[k].after {
@@ -250,9 +251,11 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     }
                                     if !nref.is_empty() && !npin.is_empty() {
                                         if (try comp_idx.get(nref)) is .Ok(ci) {
-                                            if !comps[ci].pins.contains(npin) {
-                                                // A second symbol with the same reference cannot
-                                                // replace the first connection for this pin.
+                                            if (try comps[ci].pins.get(npin)) is .Ok(previous) {
+                                                if !explicit_net(previous) && explicit_net(net_name) {
+                                                    comps[ci].pins.insert(move npin, net_name.clone())
+                                                }
+                                            } else {
                                                 comps[ci].pin_order.push(npin.clone())
                                                 comps[ci].pins.insert(move npin, net_name.clone())
                                             }
@@ -278,9 +281,12 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
     let nodes = kicad_sexpr.parse(src) catch { _ => return fps }
     if nodes.is_empty() || !nodes[0].list { return fps }
 
-    // Legacy net id -> name table (for KiCad 7/8/9 boards where pads carry `(net N "name")`)
+    let version: u64 = 0
     let j: u64 = 2
     while j < nodes[0].after {
+        if nodes[j].list && node_head(src, nodes, j) == "version" && j + 2 < nodes[j].after {
+            version = std.num.parse_u64(node_atom(src, nodes, j + 2)) ?? 0
+        }
         if nodes[j].list && (node_head(src, nodes, j) == "footprint" || node_head(src, nodes, j) == "module") {
             let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
                 node_atom(src, nodes, j + 2)
@@ -291,6 +297,9 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                 board_only: false, dnp: false, exclude_from_bom: false, exclude_from_sim: false,
                 fields: Map.new(), pads: [],
             }
+            // KiCad creates both mandatory fields even in legacy footprints.
+            fp.fields.insert("Datasheet", "")
+            fp.fields.insert("Description", "")
             let k = j + 3
             while k < nodes[j].after {
                 if nodes[k].list {
@@ -324,6 +333,8 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                     } else if kh == "property" && k + 3 < nodes[k].after {
                         let pname = node_atom(src, nodes, k + 2)
                         let pval = node_atom(src, nodes, k + 3)
+                        // Before PCB fields, the symbol description had a reserved key.
+                        if version < 20230620 && pname == "ki_description" { pname = "Description" }
                         if pname == "Reference" { fp.ref_des = pval.clone() }
                         else if pname == "Value" { fp.value = pval.clone() }
                         else if pname != "Component Class" {
@@ -561,7 +572,6 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                         break
                     }
                 } else {
-                    if fname == "Datasheet" && is_blank_datasheet(fval) { continue }
                     findings.push(Finding {
                         code: "footprint_symbol_field_mismatch",
                         severity: field_sev.clone(),

@@ -61,6 +61,13 @@ def default_boards():
             out.append(path)
         else:
             print('MISSING', path)
+    # Rigid-flex boards with their layers of material, bends and fabrication notes.
+    for f in ('reinforced-flex', 'rigid-flex-bridge', 'two-bend-u-fold'):
+        path = f'{os.path.dirname(top)}/.ref/Backplane_KiCad/demos/backplane-structure/{f}.kicad_pcb'
+        if os.path.exists(path):
+            out.append(path)
+        else:
+            print('MISSING', path)
     return sorted(out)
 
 

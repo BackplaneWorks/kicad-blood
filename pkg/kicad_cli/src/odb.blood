@@ -1190,13 +1190,18 @@ priv struct RoutElem {
     y2: i64
 }
 
-priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> (str, bool) {
-    let open_chain = false
-    let syms = sym_new()
-    let body = std.bytes.Bytes.with_capacity(4096)
-    let feat_count: u64 = 0
-    let zero_sym = sym_intern(mut syms, "r0.0")
+// Full circles are separate closed contours. Keep their exact center and
+// radius, since reducing them to profile chords changes the cutter path.
+priv fn collect_rout_circles(mut out: Vec<(i64, i64, i64)>, circles: [kicad_cli.model.GrCircle]) {
+    for c in circles {
+        if c.layer != "Edge.Cuts" { continue }
+        let r = round_i64(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64()))
+        if r > 100 { out.push((c.cx, c.cy, r)) }
+    }
+}
 
+priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, bool) {
+    let open_chain = false
     // Collect Edge.Cuts lines & arcs and chain them into closed loops
     let elems: Vec<RoutElem> = []
     for l in board.gr_lines {
@@ -1250,6 +1255,20 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
             }
         }
     }
+    // Connector cutouts may complete an otherwise open board contour.
+    // Footprint graphics in the model are already in board coordinates.
+    for fp in board.footprints {
+        for l in fp.lines {
+            if l.layer == "Edge.Cuts" && !pts_near(l.x1, l.y1, l.x2, l.y2) {
+                elems.push(RoutElem { is_arc: false, x1: l.x1, y1: l.y1, mx: 0, my: 0, x2: l.x2, y2: l.y2 })
+            }
+        }
+        for a in fp.arcs {
+            if a.layer == "Edge.Cuts" {
+                elems.push(RoutElem { is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
+            }
+        }
+    }
     let used: Vec<bool> = []
     for _ in 0..elems.len() { used.push(false) }
     let chains: Vec<Vec<RoutElem>> = []
@@ -1300,35 +1319,123 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
         }
     }
 
-    let chain_id: u64 = 1
-    // Invalid outlines have no contour chains, but slots are still routed.
     for ci in 0..chains.len() {
-        if open_chain || merged { break }
-        let want_cw = ci == 0
-        let is_cw = chain_areas[ci] < 0.0
-        let need_rev = want_cw != is_cw
-        let attr = ";0=$chain_id"
-        if need_rev {
+        if (ci == 0) != (chain_areas[ci] < 0.0) {
+            let rev: Vec<RoutElem> = []
             let k = chains[ci].len()
             while k > 0 {
                 k -= 1
                 let e = chains[ci][k]
-                if e.is_arc {
-                    if e.has_center { push_arc_exact(mut body, e.x2, e.y2, e.x1, e.y1, e.cx, e.cy, !e.cw, zero_sym, attr) }
-                    else { push_arc_rec(mut body, e.x2, e.y2, e.mx, e.my, e.x1, e.y1, zero_sym, attr) }
-                } else { push_line_rec(mut body, e.x2, e.y2, e.x1, e.y1, zero_sym, attr) }
-                feat_count += 1
+                rev.push(RoutElem { is_arc: e.is_arc, has_center: e.has_center, cx: e.cx, cy: e.cy, cw: !e.cw,
+                    x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
             }
-        } else {
-            for e in chains[ci] {
-                if e.is_arc {
-                    if e.has_center { push_arc_exact(mut body, e.x1, e.y1, e.x2, e.y2, e.cx, e.cy, e.cw, zero_sym, attr) }
-                    else { push_arc_rec(mut body, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, zero_sym, attr) }
-                } else { push_line_rec(mut body, e.x1, e.y1, e.x2, e.y2, zero_sym, attr) }
-                feat_count += 1
-            }
+            chains[ci] = move rev
+        }
+    }
+    (move chains, open_chain)
+}
+
+// A joined connector arc must use the same center for routing and the
+// profile. Compute the two bearings in degrees before subtracting them:
+// KiCad truncates the number of steps in a full circle, so rounding the
+// sweep even slightly can change every chord of a nominal quarter-turn.
+priv fn profile_arc(mut ring: Vec<kicad_cli.model.Pt>, e: RoutElem) {
+    let .Some((cx, cy, cw)) = arc_center_cw(e.x1, e.y1, e.mx, e.my, e.x2, e.y2) else { return }
+    let rad = 3.141592653589793 / 180.0
+    let x = (e.x1 - cx).to_f64()
+    let y = (e.y1 + cy).to_f64()
+    let radius = std.f64.hypot(x, y)
+    let start = kicad_plot.bearing(x, y)
+    let sweep = kicad_plot.bearing((e.x2 - cx).to_f64(), (e.y2 + cy).to_f64()) - start
+    if cw && sweep < 0.0 { sweep += 360.0 }
+    if !cw && sweep > 0.0 { sweep -= 360.0 }
+    let span = std.f64.abs(sweep)
+    if radius < 2500.0 || radius * (1.0 - std.f64.cos(span * rad / 2.0)) < 2500.0 { return }
+    let r = std.f64.floor(radius)
+    let step = std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - 5000.0 / r) / rad)
+    let n = std.num.max(2, round_i64(span / step))
+    let full = std.f64.floor(n.to_f64() * 360.0 / span)
+    let reach = radius + round_i64(r * (1.0 / std.f64.cos(180.0 * rad / full) - 1.0)).to_f64() / 2.0
+    for i in 0..n {
+        let a = (start + sweep * (i.to_f64() + 0.5) / n.to_f64()) * rad
+        ring.push(kicad_cli.model.Pt { x: cx + round_i64(reach * std.f64.cos(a)), y: cy - round_i64(reach * std.f64.sin(a)) })
+    }
+}
+
+// KiCad fits each arc through the next edge's start. Use the joined
+// chains when line/arc endpoints do not coincide. Other shapes have
+// their own contour builders in the common profile reader.
+priv fn routed_profile(board: kicad_cli.model.BoardModel, mut chains: Vec<Vec<RoutElem>>, open_chain: bool) -> Vec<Vec<kicad_cli.model.Pt>> {
+    let gap = false
+    for ch in chains {
+        for i in 0..ch.len() {
+            let n = ch[(i + 1) % ch.len()]
+            if ch[i].x2 != n.x1 || ch[i].y2 != n.y1 { gap = true }
+        }
+    }
+    if open_chain || !gap { return kicad_cli.ipc2581.extract_edge_loops(board) }
+    for r in board.gr_rects { if r.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+    for p in board.gr_polys { if p.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+    for c in board.gr_circles { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+    for c in board.gr_curves { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+    for fp in board.footprints {
+        for r in fp.rects { if r.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+        for p in fp.polys { if p.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+        for c in fp.circles { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+        for c in fp.curves { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
+    }
+    let loops: Vec<Vec<kicad_cli.model.Pt>> = []
+    for ch in mut chains {
+        let ring: Vec<kicad_cli.model.Pt> = []
+        for i in 0..ch.len() {
+            let n = ch[(i + 1) % ch.len()].clone()
+            ch[i].x2 = n.x1
+            ch[i].y2 = n.y1
+            let e = ch[i]
+            ring.push(kicad_cli.model.Pt { x: e.x1, y: -e.y1 })
+            if e.is_arc { profile_arc(mut ring, e) }
+        }
+        loops.push(move ring)
+    }
+    move loops
+}
+
+priv fn build_rout_features(board: kicad_cli.model.BoardModel, chains: [Vec<RoutElem>], open_chain: bool, merged: bool) -> str {
+    let syms = sym_new()
+    let body = std.bytes.Bytes.with_capacity(4096)
+    let feat_count: u64 = 0
+    let zero_sym = sym_intern(mut syms, "r0.0")
+
+    let chain_id: u64 = 1
+    // Invalid outlines have no contour chains, but slots are still routed.
+    for ch in chains {
+        if open_chain || merged { break }
+        let attr = ";0=$chain_id"
+        for e in ch {
+            if e.is_arc {
+                if e.has_center { push_arc_exact(mut body, e.x1, e.y1, e.x2, e.y2, e.cx, e.cy, e.cw, zero_sym, attr) }
+                else { push_arc_rec(mut body, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, zero_sym, attr) }
+            } else { push_line_rec(mut body, e.x1, e.y1, e.x2, e.y2, zero_sym, attr) }
+            feat_count += 1
         }
         chain_id += 1
+    }
+
+    if !open_chain && !merged {
+        let circles: Vec<(i64, i64, i64)> = []
+        collect_rout_circles(mut circles, board.gr_circles)
+        for fp in board.footprints { collect_rout_circles(mut circles, fp.circles) }
+        // Clipped holes are visited from the bottom of the board up.
+        circles.sort_by { a, b =>
+            let bottom = (b.1 + b.2).cmp(a.1 + a.2)
+            if a.1 + a.2 == b.1 + b.2 { a.0.cmp(b.0) } else { bottom }
+        }
+        for c in circles {
+            let right = c.0 + c.2
+            push_arc_exact(mut body, right, c.1, right, c.1, c.0, c.1, false, zero_sym, ";0=$chain_id")
+            chain_id += 1
+            feat_count += 1
+        }
     }
 
     // Plated/non-plated oval slots each get their own incrementing .rout_chain ID
@@ -1349,8 +1456,8 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
             chain_id += 1
         }
     }
-    if feat_count == 0 { return ("UNITS=MM\nF 0\n", open_chain) }
-    (finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body), open_chain)
+    if feat_count == 0 { return "UNITS=MM\nF 0\n" }
+    finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body)
 }
 
 // Compute custom copper once per drill span. A custom pad's anchor alone
@@ -2833,7 +2940,8 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         build_metadata_xml(board, has_plated_slots, has_top_silk, has_bot_silk)) { return false }
 
     // steps/pcb/profile
-    let loops = kicad_cli.ipc2581.extract_edge_loops(board)
+    let (chains, open_chain) = rout_chains(board)
+    let loops = routed_profile(board, mut chains, open_chain)
     let prof = std.bytes.Bytes.new()
     prof.push_str("UNITS=MM\nF 1\nS P 0 ;;\n")
     // Clip the holes together with the outer outline so the path order and
@@ -2848,6 +2956,29 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     let shape = kicad_plot.PolySet.new()
     if !contours.is_empty() { shape.polys.push(move contours) }
     let profile = (move shape).simplified()
+    // Several disjoint circular footprint holes alone give KiCad no board
+    // contour to route. Its profile encloses the holes at their stroke bounds.
+    let fallback = false
+    if loops.len() > 1 && profile.polys.len() == loops.len() {
+        let bb = kicad_cli.model.bbox_empty()
+        let holes: u64 = 0
+        for fp in board.footprints {
+            for c in fp.circles {
+                if c.layer != "Edge.Cuts" { continue }
+                let radius = round_i64(std.f64.hypot((c.ex-c.cx).to_f64(), (c.ey-c.cy).to_f64())) + c.width_nm / 2
+                bb = kicad_cli.model.bbox_include(bb, c.cx - radius, c.cy - radius)
+                bb = kicad_cli.model.bbox_include(bb, c.cx + radius, c.cy + radius)
+                holes += 1
+            }
+        }
+        if holes == loops.len() && bb.valid {
+            let frame = kicad_plot.PolySet.new()
+            frame.add([kicad_plot.P { x: bb.min_x, y: bb.min_y }, kicad_plot.P { x: bb.max_x, y: bb.min_y },
+                       kicad_plot.P { x: bb.max_x, y: bb.max_y }, kicad_plot.P { x: bb.min_x, y: bb.max_y }])
+            profile = frame.with(.Subtract, profile)
+            fallback = true
+        }
+    }
     // The profile is the largest resulting island. Intersecting cutouts
     // can create extra islands during clipping and invalidate routing.
     let largest: u64 = 0
@@ -2884,7 +3015,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
             cutouts.push(move hole)
         }
     }
-    let (routing, open_chain) = build_rout_features(board, merged)
+    let routing = build_rout_features(board, chains, open_chain, merged || fallback)
     if open_chain {
         // KiCad uses the stroked Edge.Cuts extent for a broken outline.
         let bb = kicad_cli.model.edge_bbox(board, true)

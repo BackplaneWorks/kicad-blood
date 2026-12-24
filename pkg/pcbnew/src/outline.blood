@@ -27,8 +27,88 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
 /// The board's outline drawn with KiCad's chords, or nothing where KiCad finds it open or crossing itself.
 pub fn sound(b: pcbnew.board.Board, ids: [u64]) -> Option<Vec<Vec<pcbnew.geom.P>>> {
     let joined = join_shapes(b, ids, 20000, false, b.setup.max_error)
-    if !joined.open.is_empty() || joined.rings.is_empty() || tangled(joined.rings) { return .None }
-    .Some(joined.rings)
+    if !joined.open.is_empty() || joined.rings.is_empty() { return .None }
+    let rings = settle(joined.rings)
+    if tangled(rings) { return .None }
+    .Some(rings)
+}
+
+/// How KiCad makes one area of the board's contours. Where contours cross, nesting says nothing: each one inside or
+/// partly inside another is cut out, and only islands that cross nothing are put back. Others are left as they are.
+pub fn settle(rings: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> {
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    for ring in rings {
+        let bb = pcbnew.geom.box_empty()
+        for p in ring { bb = pcbnew.geom.box_add(bb, p, 0) }
+        boxes.push(bb)
+    }
+    let crossing: Vec<bool> = []
+    for _ in rings { crossing.push(false) }
+    let any = false
+    for i in 0..rings.len() {
+        for j in i + 1..rings.len() {
+            if crossing[i] && crossing[j] || !pcbnew.geom.box_hits(boxes[i], boxes[j]) || !rings_meet(rings[i], boxes[i], rings[j], boxes[j]) { continue }
+            crossing[i] = true
+            crossing[j] = true
+            any = true
+        }
+    }
+    if !any { return rings.clone() }
+    let whole = kicad_geom.clip.PolySet.new()
+    let cut = kicad_geom.clip.PolySet.new()
+    let islands = kicad_geom.clip.PolySet.new()
+    for i in 0..rings.len() {
+        if rings[i].is_empty() { continue }
+        let above: u64 = 0
+        for j in 0..rings.len() { if j != i && encloses(rings[j], rings[i][0]) { above += 1 } }
+        let hole = above > 0 && (above % 2 == 1 || crossing[i])
+        let path: Vec<kicad_geom.clip.P> = []
+        for p in rings[i] { path.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        if hole { cut.add(path) } else {
+            whole.add(path)
+            if above > 0 { islands.add(path) }
+        }
+    }
+    let area = whole.with(.Subtract, (move cut).simplified())
+    if !islands.polys.is_empty() { area = area.with(.Union, (move islands).simplified()) }
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    for poly in area.polys { for ring in poly {
+        let path: Vec<pcbnew.geom.P> = []
+        for p in ring { path.push(pcbnew.geom.pt(p.x, p.y)) }
+        out.push(move path)
+    } }
+    out
+}
+
+/// Do two contours have a point in common?
+priv fn rings_meet(a: [pcbnew.geom.P], abb: pcbnew.geom.Box2, b: [pcbnew.geom.P], bbb: pcbnew.geom.Box2) -> bool {
+    let near: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    for j in 0..b.len() {
+        let u = b[j]
+        let v = b[(j + 1) % b.len()]
+        if pcbnew.geom.box_hits(abb, pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), u, 0), v, 0)) { near.push((u, v)) }
+    }
+    if near.is_empty() { return false }
+    for i in 0..a.len() {
+        let u = a[i]
+        let v = a[(i + 1) % a.len()]
+        if !pcbnew.geom.box_hits(bbb, pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), u, 0), v, 0)) { continue }
+        for s in near { if pcbnew.parts.meet(u, v, s.0, s.1) is .Some(_) { return true } }
+    }
+    false
+}
+
+/// SHAPE_LINE_CHAIN::PointInside.
+priv fn encloses(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
+    if ring.len() < 3 { return false }
+    let odd = false
+    for i in 0..ring.len() {
+        let u = ring[i]
+        let v = ring[(i + 1) % ring.len()]
+        if (u.y >= p.y) == (v.y >= p.y) { continue }
+        if p.x - u.x < pcbnew.parts.rescale(v.x - u.x, p.y - u.y, v.y - u.y) { odd = !odd }
+    }
+    odd
 }
 
 /// checkSelfIntersections: do two sides meet anywhere but end to end?
@@ -82,12 +162,13 @@ pub fn cut_open(b: pcbnew.board.Board, ids: [u64]) -> Vec<Vec<pcbnew.geom.P>> {
     let joined = join_shapes(b, ids, 20000, false, b.setup.max_error)
     let out: Vec<Vec<pcbnew.geom.P>> = []
     if !joined.open.is_empty() { return out }
+    let whole = settle(joined.rings)
     // KiCad's joining lines run to the left and those of `fracture` to the right, hence the half turn.
     // It also makes the lower of two leftmost corners the one KiCad starts from.
     let rings: Vec<Vec<pcbnew.polygon.Point>> = []
-    for ring in joined.rings {
+    for ring in whole {
         let nested = false
-        for other in joined.rings { if other.len() > 2 && ring.len() > 2 && contains(other, ring) { nested = !nested } }
+        for other in whole { if other.len() > 2 && ring.len() > 2 && contains(other, ring) { nested = !nested } }
         let path: Vec<pcbnew.polygon.Point> = []
         for p in ring {
             let q = pcbnew.polygon.point(-p.x, -p.y)
@@ -131,7 +212,7 @@ pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
     join_shapes(b, ids, 20000, true, 5000)
 }
 
-priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: i64) -> Rings {
+fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: i64) -> Rings {
     let out = Rings { owners: [], rings: [], open: [] }
     let runs: Vec<Vec<pcbnew.geom.P>> = []
     let owners: Vec<u64> = []
@@ -423,7 +504,7 @@ pub fn store(mut g: pcbnew.geom.Geo, rings: [Vec<pcbnew.geom.P>], inset: i64) ->
 }
 
 /// Is `inner` a different ring whose first point lies inside `outer`?
-priv fn contains(outer: [pcbnew.geom.P], inner: [pcbnew.geom.P]) -> bool {
+fn contains(outer: [pcbnew.geom.P], inner: [pcbnew.geom.P]) -> bool {
     let q = inner[0]
     if outer[0] == q { return false }
     let odd = false

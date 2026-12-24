@@ -13,6 +13,7 @@ pub(super) struct Counted {
     /// The column that the holes are in order of, and whether the least is first.
     order: (usize, bool),
     json: bool,
+    chosen: Option<Unit>,
     note: String,
     scroll: ScrollHandle,
 }
@@ -23,14 +24,18 @@ pub(super) enum Command {
     CopperHoles,
     Order(usize),
     Json,
+    Units(Unit),
     Copy,
     Save,
     Close,
 }
 
-fn unit(mils: bool, json: bool) -> Unit {
+fn unit(mils: bool, chosen: Option<Unit>, json: bool) -> Unit {
     // KiCad's CLI offers inches and mm for JSON reports.
-    if !mils { Unit::Mm } else if json { Unit::Inch } else { Unit::Mils }
+    match chosen.unwrap_or(if mils { Unit::Mils } else { Unit::Mm }) {
+        Unit::Mils if json => Unit::Inch,
+        u => u,
+    }
 }
 fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -42,7 +47,7 @@ impl KicadBloodPane {
             return Err("Board Statistics works on boards".into());
         }
         let source = Arc::new(self.sheet()?.doc.counting()?);
-        self.statistics = Some(Counted { source, found: None, asked: 0, order: (0, false), json: false, note: String::new(), scroll: ScrollHandle::new() });
+        self.statistics = Some(Counted { source, found: None, asked: 0, order: (0, false), json: false, chosen: None, note: String::new(), scroll: ScrollHandle::new() });
         self.count_board(cx);
         Ok(())
     }
@@ -71,7 +76,7 @@ impl KicadBloodPane {
         let path = self.sheet()?.doc.path().to_owned();
         let state = self.statistics.as_ref().ok_or("Report closed")?;
         let found = state.found.as_ref().ok_or("Still counting")?.as_ref().map_err(String::clone)?;
-        let unit = unit(self.ui.status_bar.use_mils, state.json);
+        let unit = unit(self.ui.status_bar.use_mils, state.chosen, state.json);
         let title = name(&path);
         let report = if state.json { found.json_report(unit, &title, &title) } else { found.report(unit, &title, &title) };
         Ok((path, report))
@@ -95,6 +100,13 @@ impl KicadBloodPane {
                 if let Some(s) = self.statistics.as_mut() {
                     s.order = (column, s.order != (column, true));
                     s.arrange();
+                }
+                return;
+            }
+            Command::Units(u) => {
+                if let Some(s) = self.statistics.as_mut() {
+                    s.chosen = Some(u);
+                    s.note.clear();
                 }
                 return;
             }
@@ -163,7 +175,7 @@ impl Counted {
 
 pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
     let t = *t;
-    let unit = unit(mils, s.json);
+    let unit = unit(mils, s.chosen, s.json);
     let click = |command| cx.listener(move |this, _: &MouseDownEvent, _, cx| this.statistics_command(command, cx));
     let switch = |id: &'static str, label: &'static str, on: bool, command| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(if on { t.text() } else { t.dim() })
@@ -241,6 +253,14 @@ pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &
             .child(div().flex().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_b_1().border_color(t.line())
                 .child(icon(Icon::Table).size(px(15.)).text_color(t.accent()))
                 .child(div().flex_1().text_size(px(12.)).text_color(t.text()).child("Board Statistics"))
+                .children([("mm", Unit::Mm), ("in", Unit::Inch), ("mils", Unit::Mils)].into_iter()
+                    .filter(|(_, u)| !s.json || *u != Unit::Mils)
+                    .map(|(label, u)| {
+                        div().id(label).px_2().py_1().flex_shrink_0().cursor_pointer()
+                            .when(unit == u, |d| d.bg(t.accent()).text_color(t.on_accent()))
+                            .when(unit != u, |d| d.text_color(t.text()).hover(move |h| h.bg(t.hover())))
+                            .on_mouse_down(MouseButton::Left, click(Command::Units(u))).child(label)
+                    }))
                 .child(div().id("statistics-close").p(px(3.)).cursor_pointer().hover(move |s| s.bg(t.hover())).tooltip(tooltip("Close", Some("Esc"), t))
                     .on_mouse_down(MouseButton::Left, click(Command::Close)).child(icon(Icon::Close).size(px(13.)).text_color(t.dim()))))
             .child(div().flex().flex_wrap().flex_shrink_0().gap_4().px_4().py_2().border_b_1().border_color(t.line())
@@ -250,8 +270,18 @@ pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &
             .child(body)
             .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_t_1().border_color(t.line())
                 .child(div().flex_1().min_w_0().truncate().text_color(t.dim()).child(SharedString::from(s.note.clone())))
-                .child(switch("statistics-json", if mils { "JSON (in)" } else { "JSON" }, s.json, Command::Json))
+                .child(switch("statistics-json", "JSON", s.json, Command::Json))
                 .child(button("statistics-copy", Icon::Copy, "Copy report", "Ctrl+C", Command::Copy))
                 .child(button("statistics-save", Icon::Save, "Save report", "Ctrl+S", Command::Save))),
     )
+}
+
+#[core::prelude::v1::test]
+fn report_units_follow_the_editor_until_chosen() {
+    assert_eq!(unit(false, None, false), Unit::Mm);
+    assert_eq!(unit(true, None, false), Unit::Mils);
+    assert_eq!(unit(true, None, true), Unit::Inch);
+    assert_eq!(unit(false, Some(Unit::Inch), false), Unit::Inch);
+    assert_eq!(unit(true, Some(Unit::Mm), true), Unit::Mm);
+    assert_eq!(unit(false, Some(Unit::Mils), true), Unit::Inch);
 }
