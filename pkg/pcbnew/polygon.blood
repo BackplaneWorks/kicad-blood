@@ -787,252 +787,38 @@ priv fn edge_box(e: Edge) -> kicad_geom.Box {
 priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, positive_only: bool) -> Vec<Vec<Point>> {
     if subject.is_empty() && (op == .Difference || op == .Intersection) { return [] }
     if clip.is_empty() && op == .Intersection { return [] }
-    let count: u64 = 0
-    for path in subject { count += path.len() }
-    for path in clip { count += path.len() }
-    let edges: Vec<Edge> = Vec.with_capacity(count)
-    collect_edges(subject, false, mut edges)
-    collect_edges(clip, true, mut edges)
-    if edges.is_empty() { return [] }
-    let (pieces, dirty, snapped) = fragments_sweep(edges, [], false)
-    // Snapping can place another vertex on a fragment. Only re-test dirty (newly split) edges.
-    if snapped {
-        for _ in 0..4 {
-            let prev_len = pieces.len()
-            let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true)
-            pieces = move refined
-            dirty = move next_dirty
-            if !more || pieces.len() == prev_len { snapped = false; break }
-        }
-        // Two edges a nanometre apart can cross again just beyond every
-        // snapped crossing, and rounds would creep along them without end.
-        for _ in 0..8 {
-            if !snapped { break }
-            let (rounded, bent) = snap_round_near(pieces, dirty)
-            let (refined, next_dirty, more) = fragments_sweep(rounded, bent, true)
-            pieces = move refined
-            dirty = move next_dirty
-            snapped = more
-        }
-        if snapped { pieces = snap_round(pieces, dirty) }
+    let c = kicad_geom.clip.Clip.new(false)
+    let any = false
+    for path in subject {
+        if path.len() < 3 { continue }
+        let ring: Vec<kicad_geom.clip.P> = Vec.with_capacity(path.len())
+        for p in path { ring.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        c.add(ring, false)
+        any = true
     }
-    let m = pieces.len()
-    let x2_lo: Vec<i64> = Vec.with_capacity(m)
-    let x2_hi: Vec<i64> = Vec.with_capacity(m)
-    let y2_lo: Vec<i64> = Vec.with_capacity(m)
-    let y2_hi: Vec<i64> = Vec.with_capacity(m)
-    let mid_x: Vec<i64> = Vec.with_capacity(m)
-    let mid_y: Vec<i64> = Vec.with_capacity(m)
-    let edge_order: Vec<u64> = Vec.with_capacity(m)
-    let end_order: Vec<u64> = Vec.with_capacity(m)
-    let query_order: Vec<u64> = Vec.with_capacity(m)
-    let min_x2 = 2 * pieces[0].a.x
-    let max_x2 = min_x2
-    for i in 0..m {
-        let e = pieces[i]
-        let ax2 = 2 * e.a.x
-        let bx2 = 2 * e.b.x
-        let ay2 = 2 * e.a.y
-        let by2 = 2 * e.b.y
-        let xl = std.num.min(ax2, bx2)
-        let xh = std.num.max(ax2, bx2)
-        if xl < min_x2 { min_x2 = xl }
-        if xh > max_x2 { max_x2 = xh }
-        x2_lo.push(xl)
-        x2_hi.push(xh)
-        y2_lo.push(std.num.min(ay2, by2))
-        y2_hi.push(std.num.max(ay2, by2))
-        mid_x.push(e.a.x + e.b.x)
-        mid_y.push(e.a.y + e.b.y)
-        edge_order.push(i)
-        end_order.push(i)
-        query_order.push(i)
+    for path in clip {
+        if path.len() < 3 { continue }
+        let ring: Vec<kicad_geom.clip.P> = Vec.with_capacity(path.len())
+        for p in path { ring.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        c.add(ring, true)
+        any = true
     }
-    let scratch: Vec<u64> = Vec.with_capacity(m)
-    coord_sort(mut edge_order, y2_lo, mut scratch)
-    coord_sort(mut end_order, y2_hi, mut scratch)
-    coord_sort(mut query_order, mid_y, mut scratch)
-    let nb: u64 = if m >= 256 { 64 } else { 1 }
-    let shift = bucket_shift(max_x2 - min_x2, nb)
-    let b_lo: Vec<u64> = Vec.with_capacity(m)
-    let b_hi: Vec<u64> = Vec.with_capacity(m)
-    let is_single: Vec<bool> = Vec.with_capacity(m)
-    let in_strict: Vec<bool> = Vec.with_capacity(m)
-    for i in 0..m {
-        let bl = bucket_of(x2_lo[i], min_x2, shift)
-        let bh = bucket_of(x2_hi[i], min_x2, shift)
-        b_lo.push(bl)
-        b_hi.push(bh)
-        is_single.push(bl == bh)
-        in_strict.push(false)
+    if !any { return [] }
+    let how = match op {
+        .Union => kicad_geom.clip.Joining.Union
+        .Intersection => kicad_geom.clip.Joining.Intersect
+        .Difference => kicad_geom.clip.Joining.Subtract
+        .Xor => kicad_geom.clip.Joining.Exclusive
     }
-    let single_buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
-    let strict_a: Vec<i64> = Vec.with_capacity(nb)
-    let strict_b: Vec<i64> = Vec.with_capacity(nb)
-    for _ in 0..nb {
-        single_buckets.push([])
-        strict_a.push(0)
-        strict_b.push(0)
+    let fill = if positive_only { kicad_geom.clip.Fill.Positive } else { kicad_geom.clip.Fill.NonZero }
+    let out: Vec<Vec<Point>> = []
+    for path in c.paths(how, fill) {
+        if path.len() < 3 { continue }
+        let ring: Vec<Point> = Vec.with_capacity(path.len())
+        for p in path { ring.push(point(p.x, p.y)) }
+        out.push(move ring)
     }
-    // Groups of eight buckets bound the work per ray to 14 additions
-    // per operand even for a midpoint at the left edge of the board.
-    let group_a: Vec<i64> = [0,0,0,0,0,0,0,0]
-    let group_b: Vec<i64> = [0,0,0,0,0,0,0,0]
-    let wide_active: Vec<u64> = []
-    let touch_active: Vec<u64> = []
-    let boundary: Vec<Edge> = []
-    let next_enter: u64 = 0
-    let next_strict: u64 = 0
-    let next_exit: u64 = 0
-    for qi in query_order {
-        let my = mid_y[qi]
-        let mx = mid_x[qi]
-        let qb = bucket_of(mx, min_x2, shift)
-        // 1. Add all edges with y2_lo <= my to single_buckets / wide_active, and if single & y2_lo == my to touch_active
-        while next_enter < m && y2_lo[edge_order[next_enter]] <= my {
-            let ei = edge_order[next_enter]
-            next_enter += 1
-            if y2_hi[ei] < my { continue }
-            if is_single[ei] {
-                single_buckets[b_lo[ei]].push(ei)
-                if y2_lo[ei] == my { touch_active.push(ei) }
-            } else {
-                wide_active.push(ei)
-            }
-        }
-        // 2. Add single-bucket edges with y2_lo < my < y2_hi to strict_a/strict_b
-        while next_strict < m && y2_lo[edge_order[next_strict]] < my {
-            let ei = edge_order[next_strict]
-            next_strict += 1
-            if is_single[ei] && y2_hi[ei] > my {
-                let f = pieces[ei]
-                let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                let b = b_lo[ei]
-                if f.second {
-                    strict_b[b] += step
-                    group_b[b / 8] += step
-                } else {
-                    strict_a[b] += step
-                    group_a[b / 8] += step
-                }
-                in_strict[ei] = true
-            }
-        }
-        // 3. Remove single-bucket edges with y2_hi <= my from strict_a/strict_b (and if y2_hi == my add to touch_active)
-        while next_exit < m && y2_hi[end_order[next_exit]] <= my {
-            let ei = end_order[next_exit]
-            next_exit += 1
-            if in_strict[ei] {
-                let f = pieces[ei]
-                let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                let b = b_lo[ei]
-                if f.second {
-                    strict_b[b] -= step
-                    group_b[b / 8] -= step
-                } else {
-                    strict_a[b] -= step
-                    group_a[b / 8] -= step
-                }
-                in_strict[ei] = false
-                if y2_hi[ei] == my { touch_active.push(ei) }
-            }
-        }
-        let e = pieces[qi]
-        let u = sub(e.b, e.a)
-        let lny = u.x
-        let rny = -u.x
-        let la: i64 = 0
-        let lb: i64 = 0
-        let next_group = qb / 8 + 1
-        for b in (qb + 1)..std.num.min(nb, next_group * 8) {
-            la += strict_a[b]
-            lb += strict_b[b]
-        }
-        if nb == 64 {
-            for g in next_group..8 {
-                la += group_a[g]
-                lb += group_b[g]
-            }
-        }
-        let ra = la
-        let rb = lb
-        // Check touching single-bucket edges strictly to the right of qb (and prune stale ones)
-        let tk: u64 = 0
-        while tk < touch_active.len() {
-            let fi = touch_active[tk]
-            if y2_lo[fi] != my && y2_hi[fi] != my {
-                let last = touch_active.len() - 1
-                touch_active[tk] = touch_active[last]
-                let _ = touch_active.pop() catch { NotFound { .. } => { break } }
-                continue
-            }
-            if b_lo[fi] > qb {
-                let f = pieces[fi]
-                // A crossing in a bucket to our right is on the ray
-                // regardless of slope. Only the endpoint tie depends on
-                // which side of the midpoint we sample.
-                if f.a.y != f.b.y {
-                    let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                    let low = y2_lo[fi] == my
-                    if low == (lny >= 0) {
-                        if f.second { lb += step } else { la += step }
-                    }
-                    if low == (rny >= 0) {
-                        if f.second { rb += step } else { ra += step }
-                    }
-                }
-            }
-            tk += 1
-        }
-        // Check single-bucket edges in qb
-        let sk: u64 = 0
-        while sk < single_buckets[qb].len() {
-            let fi = single_buckets[qb][sk]
-            if y2_hi[fi] < my {
-                let last = single_buckets[qb].len() - 1
-                single_buckets[qb][sk] = single_buckets[qb][last]
-                let _ = single_buckets[qb].pop() catch { NotFound { .. } => { break } }
-                continue
-            }
-            if x2_hi[fi] >= mx {
-                let f = pieces[fi]
-                let (dl, dr) = ray_steps(f, mx, my, u)
-                if f.second { lb += dl; rb += dr } else { la += dl; ra += dr }
-            }
-            sk += 1
-        }
-        // Check wide active edges
-        let wk: u64 = 0
-        while wk < wide_active.len() {
-            let fi = wide_active[wk]
-            if y2_hi[fi] < my {
-                let last = wide_active.len() - 1
-                wide_active[wk] = wide_active[last]
-                let _ = wide_active.pop() catch { NotFound { .. } => { break } }
-                continue
-            }
-            if x2_hi[fi] >= mx {
-                let f = pieces[fi]
-                if x2_lo[fi] > mx && y2_lo[fi] < my && my < y2_hi[fi] {
-                    let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                    if f.second { lb += step; rb += step } else { la += step; ra += step }
-                    wk += 1
-                    continue
-                }
-                let (dl, dr) = ray_steps(f, mx, my, u)
-                if f.second { lb += dl; rb += dr } else { la += dl; ra += dr }
-            }
-            wk += 1
-        }
-        let left = eval_op(la, lb, op, positive_only)
-        let right = eval_op(ra, rb, op, positive_only)
-        if left == right { continue }
-        let a = if left { e.a } else { e.b }
-        let b = if left { e.b } else { e.a }
-        let edge = Edge { a, b, second: false }
-        boundary.push(edge)
-    }
-    trace(boundary)
+    out
 }
 
 pub fn area2(paths: Vec<Vec<Point>>) -> i64 {
