@@ -181,6 +181,10 @@ impl Doc {
         let mut input = json!({
             "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
         });
+        if op == "route.board_hits" && !shove {
+            // As much short of a clearance as KiCad's router lets pass: its DRC epsilon, in nm.
+            input["slack"] = json!(500);
+        }
         if let Some(Some((net, path))) = push {
             input["mate_net"] = json!(net);
             input["mate_path"] = json!(path);

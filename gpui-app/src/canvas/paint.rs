@@ -151,13 +151,16 @@ impl Mesh {
             std::array::from_fn(|i| t.offset[i] - self.transform.offset[i] * z),
         )
     }
-    fn covers(&self, t: Transform, [x, y, w, h]: Rect) -> bool {
+    /// Whether this shows all there is of `scene` in the frame: the frame is within what was drawn, or the scene is.
+    fn covers(&self, t: Transform, [x, y, w, h]: Rect, scene: &Scene) -> bool {
         let (z, [a, b]) = self.placement(t);
+        let [right, bottom] = self.size.map(|v| v + MARGIN);
         z == 1.
-            && a - MARGIN <= x
-            && b - MARGIN <= y
-            && a + self.size[0] + MARGIN >= x + w
-            && b + self.size[1] + MARGIN >= y + h
+            && (a - MARGIN <= x && b - MARGIN <= y && a + right >= x + w && b + bottom >= y + h
+                || scene.bounds.is_none_or(|[l, u, r, d]| {
+                    let ([l, u], [r, d]) = (self.transform.project([l, u]), self.transform.project([r, d]));
+                    l >= -MARGIN && u >= -MARGIN && r <= right && d <= bottom
+                }))
     }
     fn paint(&self, w: &mut Window, t: Transform, light: bool) {
         let (zoom, delta) = self.placement(t);
@@ -471,7 +474,7 @@ fn ensure_mesh(
     }
     if !slot
         .as_ref()
-        .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame))
+        .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame, scene))
     {
         let mut transform = Transform {
             scale: t.scale,
@@ -481,7 +484,7 @@ fn ensure_mesh(
         let mut reuse = Vec::new();
         // The last picture stays up while a layer or a class is being switched, too.
         let previous = slot.take().and_then(|c| {
-            if c.same_source(scene) && !c.failed && c.stream.is_none() && c.mesh.covers(t, frame) {
+            if c.same_source(scene) && !c.failed && c.stream.is_none() && c.mesh.covers(t, frame, scene) {
                 transform = c.mesh.transform;
                 size = c.mesh.size;
                 reuse = c.reuse(scene);
@@ -1453,4 +1456,20 @@ fn a_lit_net_leaves_the_other_pads_of_its_footprint() {
     assert_eq!(at(&scene), [[200, 52, 52], [72, 255, 243]]);
     scene.lit_nets.clear();
     assert_eq!(at(&scene), [[200, 52, 52]; 2]);
+}
+
+#[test]
+fn a_picture_with_the_whole_scene_serves_any_pan() {
+    let line = |id, a, b| super::Item { id, layer: 1, color: 0xffffffff, shape: Shape::Line(a, b, 0.01) };
+    let mut scene = Scene::new(vec![line(1, [0., 0.], [10., 5.])]);
+    let frame = [44., 32., 800., 600.];
+    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.] }, size: [800., 600.], chunks: Vec::new() };
+    let at = |scale, x| Transform { scale, offset: [x, 42.] };
+    assert!(mesh.covers(at(20., 54.), frame, &scene));
+    assert!(mesh.covers(at(20., -5000.), frame, &scene), "nothing was left out that the pan could bring in");
+    assert!(!mesh.covers(at(21., 54.), frame, &scene), "another scale needs its own curves");
+    // What lies past the margin was left out, so a far pan needs a new picture and a short one does not.
+    scene.apply_delta(&[], vec![line(2, [100., 0.], [101., 0.])]);
+    assert!(mesh.covers(at(20., 0.), frame, &scene));
+    assert!(!mesh.covers(at(20., -900.), frame, &scene));
 }

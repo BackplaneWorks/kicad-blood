@@ -12,7 +12,7 @@ def board(r):
     n=lambda a,b:round(r.uniform(a,b),r.choice([0,1,2,3,4])); ang=lambda:r.choice([0,0,90,180,270,45,30,-20.5])
     net=lambda:r.choice(['(net "A")','(net "B")',''])
     def text(x,y,layer,k,near=True):
-        h=r.choice([1,1.27,1.5,2,3,5]); w=h*r.choice([1,1,.8,1.3]); t=round(h*r.choice([.1,.15,.2]),4)
+        h=r.choice([1,1.27,1.5,2,3,5,round(r.uniform(.6,4),6)]); w=round(h*r.choice([1,1,.8,1.3,r.uniform(.8,1.3)]),6); t=round(h*r.choice([.1,.15,.2]),4)
         j=[r.choice(['left','right','']),r.choice(['top','bottom','']),'mirror' if layer[0]=='B' and r.random()<.9 else '']; j=' '.join(v for v in j if v)
         return f'(gr_text "{r.choice(["AB","Oo8","O","W1","x_y","B","KiCad","Pt","a\\nQ0"])}" (at {x:.4f} {y:.4f} {ang()}) (layer "{layer}"{" knockout" if k else ""}) (uuid "{U("knockout" if k else "text")}") (effects (font (size {h} {w}) (thickness {t}){" (bold yes)" if r.random()<.2 else ""}{" (italic yes)" if r.random()<.2 else ""}) {"(justify "+j+")" if j else ""}))'
     def pad(x,y,at):

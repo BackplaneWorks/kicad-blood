@@ -38,14 +38,15 @@ pub fn warm_zone_markers(mut s: State, b: pcbnew.board.Board, layers: u64) -> u6
     }
     if pending.is_empty() { return 0 }
     let cut = std.tasks.par_map_dynamic(pending, 1, |span: pcbnew.geom.Span| -> pcbnew.parts.Fill {
-        pcbnew.parts.fill(pcbnew.triangles.cut_fill(b.geo, span))
+        pcbnew.parts.poured(b.geo, span)
     })
     s.marker_fills.append_move(move cut)
     pending.len()
 }
 
-/// Move the markers of clearances against filled zones to where KiCad has them. That takes the triangles of the
-/// fill, so it waits until it is known which fills have a marker at all.
+/// KiCad goes by the triangles of a filled zone, which leave out spikes of its outline. What was found against the
+/// outline is measured again against them here, and dropped if they are not that near. Cutting up a fill takes time, so
+/// it waits until it is known which ones matter.
 priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
     settle_silk(mut found, s, b)
     settle_bridges(mut found, s, b)
@@ -68,25 +69,38 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs
     }
     if on.is_empty() { return }
     let cut = std.tasks.par_map_dynamic(fills, 1, |f: (u64, u64)| -> pcbnew.parts.Fill {
-        pcbnew.parts.fill(pcbnew.triangles.cut_fill(b.geo, copper(b, f.0, pcbnew.board.bit(f.1))))
+        pcbnew.parts.poured(b.geo, copper(b, f.0, pcbnew.board.bit(f.1)))
     })
     let rows: [Violation] = found
-    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> Option<(pcbnew.geom.P, i64)> {
         let v = rows[i]
         let a = v.items[0]
         let z = v.items[1]
         let bit = pcbnew.board.bit(v.layer)
-        if floods(b, a) { return pcbnew.parts.fills_marker(b, copper(b, a, bit), copper(b, z, bit), v.limit) ?? v.at }
+        if floods(b, a) { return .Some(pcbnew.parts.fills_marker(b, copper(b, a, bit), copper(b, z, bit), v.limit) ?? (v.at, v.actual)) }
         let bore = v.kind == "hole_clearance"
         let own = if bore { physical_bore(b, a, v.layer) } else { shape(s, b, a, v.layer) }
         let reach = std.num.max(0i64, v.limit - EPS)
         let k = s.marker_index.get(copper(b,z,bit).first) ?? NONE
-        if k != NONE {
-            return pcbnew.parts.fill_marker(b, a, own, bore, s.marker_fills[k], reach) ?? v.at
-        }
-        pcbnew.parts.fill_marker(b, a, own, bore, cut[index.get(z * 64 + v.layer) ?? 0], reach) ?? v.at
+        let hit = if k != NONE { pcbnew.parts.fill_meet(b, a, own, bore, s.marker_fills[k], reach) }
+            else { pcbnew.parts.fill_meet(b, a, own, bore, cut[index.get(z * 64 + v.layer) ?? 0], reach) }
+        let h = hit?
+        .Some((h.at, std.num.max(0i64, h.d.to_i64())))
     })
-    for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
+    let missed: Vec<u64> = []
+    for k in 0..on.len() {
+        if spots[k] is .Some(p) {
+            move_marker(mut found, b, on[k], p.0)
+            found[on[k]].actual = p.1
+        } else { missed.push(on[k]) }
+    }
+    if missed.is_empty() { return }
+    let kept: Vec<Violation> = []
+    let at: u64 = 0
+    for i in 0..found.len() {
+        if at < missed.len() && missed[at] == i { at += 1 } else { kept.push(found[i].clone()) }
+    }
+    found = move kept
 }
 
 /// Is it a zone tested side by side, not as copper laid along tracks?

@@ -49,7 +49,7 @@ def run(k):
     b = collections.Counter()
     for l in subprocess.run([P, f], capture_output=True, text=True, env={**os.environ, 'WORDS': '1'}).stdout.splitlines():
         l, _, w = l.partition('\t'); q = l.split()
-        if q and q[0] in TYPES and q[0] not in skip and not (q[0] == 'shorting_items' and not w): b[q[0], w or 'Through hole pad has no hole', ' '.join(q[7:9]), '%s,%s' % (q[2], q[3])] += 1
+        if q and q[0] in TYPES and q[0] not in skip and '(nets' not in w: b[q[0], w or 'Through hole pad has no hole', ' '.join(q[7:9]), '%s,%s' % (q[2], q[3])] += 1
     return k, a, b
 same = collections.Counter(); bad = 0
 with ThreadPoolExecutor(int(os.environ.get('JOBS', 6))) as ex:
