@@ -1,0 +1,459 @@
+namespace pcbnew.outline
+
+// The board's outline the way KiCad puts it together (doConvertOutlineToPolygon), and what it finds wrong with it.
+
+/// BOARD::GetOutlinesChainingEpsilon: ends no further apart than this are joined.
+const JOINED: i64 = 10000
+/// The coarse chords testOutline draws curves with.
+const COARSE: i64 = 50000
+
+/// Something wrong with the outline, between two graphics or at one.
+pub struct Problem { pub a: u64, pub b: u64, pub at: pcbnew.geom.P }
+
+/// `sides` tells whose a side is, running the way it was drawn. The side that closes a drawn shape is nobody's.
+struct Contours {
+    rings: Vec<Vec<pcbnew.geom.P>> = []
+    owners: Vec<u64> = []
+    whole: Vec<bool> = []
+    sides: Map<(i64, i64, i64, i64), u64> = Map.new()
+    flaws: Vec<Problem> = []
+}
+
+fn Contours.own(mut c: Contours, a: pcbnew.geom.P, z: pcbnew.geom.P, id: u64) { c.sides.insert((a.x, a.y, z.x, z.y), id) }
+fn Contours.owner(c: Contours, a: pcbnew.geom.P, z: pcbnew.geom.P) -> u64 {
+    if c.sides.get_view((a.x, a.y, z.x, z.y)) is .Some(id) { id.to_owned() } else { pcbnew.geom.NONE }
+}
+fn Contours.sound(c: Contours) -> bool {
+    for w in c.whole { if !w { return false } }
+    true
+}
+
+priv fn apart(a: pcbnew.geom.P, z: pcbnew.geom.P) -> i64 { pcbnew.parts.square(pcbnew.geom.sub(a, z)) }
+
+priv fn is_open(b: pcbnew.board.Board, id: u64) -> bool {
+    let sh = b.shapes[b.items[id].sub]
+    if sh.oval != pcbnew.geom.NONE { return !b.geo.prims[b.items[id].shapes[0].span.first].closed }
+    sh.form is .Line | .Arc | .Curve
+}
+
+/// PCB_TYPE_COLLECTOR visits the graphics of footprints before those of the board.
+priv fn collected(b: pcbnew.board.Board, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for loose in [false, true] { for id in ids { if (b.items[id].fp == pcbnew.geom.NONE) == loose { out.push(id) } } }
+    out
+}
+
+/// EDA_SHAPE::GetStart and GetEnd. An arc always turns the same way; a polygon has no ends and keeps them at the origin.
+priv fn tips(b: pcbnew.board.Board, id: u64) -> (pcbnew.geom.P, pcbnew.geom.P) {
+    let it = b.items[id]
+    if b.shapes[it.sub].form == .Poly { return (pcbnew.geom.pt(0, 0), pcbnew.geom.pt(0, 0)) }
+    if b.shapes[it.sub].form == .Arc && b.shapes[it.sub].oval == pcbnew.geom.NONE {
+        let m = pcbnew.geom.sub(it.mid, it.at)
+        let z = pcbnew.geom.sub(it.end, it.at)
+        if m.x * z.y - m.y * z.x < 0 { return (it.end, it.at) }
+    }
+    (it.at, it.end)
+}
+
+/// A shape that is a contour by itself.
+priv fn closed_ring(b: pcbnew.board.Board, id: u64, err: i64) -> Vec<pcbnew.geom.P> {
+    let it = b.items[id]
+    let sh = b.shapes[it.sub]
+    let ring: Vec<pcbnew.geom.P> = []
+    if sh.form == .Circle && sh.oval == pcbnew.geom.NONE {
+        let start = pcbnew.geom.pt(it.at.x + sh.radius, it.at.y)
+        ring.push(start)
+        pcbnew.board.polygon_arc(mut ring, start, pcbnew.geom.pt(it.at.x - sh.radius, it.at.y), start, err)
+    } else if sh.form == .Rect && sh.radius == 0 && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, 0)) {
+        return [it.at, pcbnew.geom.pt(it.end.x, it.at.y), it.end, pcbnew.geom.pt(it.at.x, it.end.y)]
+    } else {
+        let q = b.geo.prims[it.shapes[0].span.first]
+        for k in 0..q.len { ring.push(b.geo.pts[q.first + k]) }
+    }
+    if ring.len() > 1 && ring[0] == ring[ring.len() - 1] { let _ = ring.pop() catch { _ => pcbnew.geom.pt(0, 0) } }
+    ring
+}
+
+/// processShapeSegment: carries `ring` on along an open shape, from the end nearer to where it stopped.
+/// A closed shape with a corner at the end of a chain gets into it, but adds nothing.
+priv fn carry_on(mut c: Contours, mut ring: Vec<pcbnew.geom.P>, b: pcbnew.board.Board, id: u64, eps: i64, err: i64) {
+    if !is_open(b, id) { return }
+    let from = ring[ring.len() - 1]
+    let it = b.items[id]
+    let sh = b.shapes[it.sub]
+    let run: Vec<pcbnew.geom.P> = []
+    if sh.oval == pcbnew.geom.NONE && sh.form == .Line {
+        run.push(if apart(from, it.at) < apart(from, it.end) { it.end } else { it.at })
+    } else if sh.oval == pcbnew.geom.NONE && sh.form == .Arc {
+        if apart(from, it.at) > eps * eps && apart(from, it.end) > eps * eps { return }
+        pcbnew.board.polygon_arc(mut run, from, it.mid, if apart(from, it.end) < apart(from, it.at) { it.at } else { it.end }, err)
+    } else {
+        if sh.bezier != pcbnew.geom.NONE {
+            let q = b.beziers[sh.bezier]
+            run = pcbnew.bezier.points(q[0], q[1], q[2], q[3], err.to_f64())
+        } else {
+            let q = b.geo.prims[it.shapes[0].span.first]
+            for k in 0..q.len { run.push(b.geo.pts[q.first + k]) }
+        }
+        if run.is_empty() { return }
+        if apart(from, run[0]) >= apart(from, run[run.len() - 1]) { run.reverse() }
+    }
+    let last = from
+    for p in run {
+        if p == last { continue }
+        c.own(last, p, id)
+        ring.push(p)
+        last = p
+    }
+}
+
+/// The nearest other shape with an end at `p`, among those still free and among those used up.
+priv fn neighbours(b: pcbnew.board.Board, ids: [u64], ends: [pcbnew.geom.P], tree: pcbnew.boxes.Tree, used: [bool], from: u64, p: pcbnew.geom.P, eps: i64) -> (u64, u64) {
+    let free = pcbnew.geom.NONE
+    let taken = pcbnew.geom.NONE
+    let near = eps * eps
+    let close = near
+    for e in pcbnew.boxes.query(tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, eps)) {
+        let k = e / 2
+        if k == from { continue }
+        let d = apart(p, ends[e])
+        if used[k] {
+            if d < close || (d == close && taken != pcbnew.geom.NONE && e < taken) { taken = e; close = d }
+        } else if d < near || (d == near && free != pcbnew.geom.NONE && e < free) { free = e; near = d }
+    }
+    (if free == pcbnew.geom.NONE { free } else { free / 2 }, if taken == pcbnew.geom.NONE { taken } else { taken / 2 })
+}
+
+/// Joins the graphics to contours, seeding them in the order given. With `report`, notes what KiCad would complain of.
+fn draw(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool) -> Contours { chained(b, graphics, err, report, false) }
+
+/// With `slots` as buildChainedClosedContour: a chain that does not close gives back all but its first shape,
+/// so that a later one can still find the ring in it.
+priv fn chained(b: pcbnew.board.Board, graphics: [u64], err: i64, report: bool, slots: bool) -> Contours {
+    let ids = collected(b, graphics)
+    let c = Contours {}
+    let ends: Vec<pcbnew.geom.P> = []
+    let entries: Vec<pcbnew.boxes.Entry> = []
+    let used: Vec<bool> = []
+    for id in ids {
+        let (a, z) = tips(b, id)
+        for p in [a, z] {
+            entries.push(pcbnew.boxes.Entry { bb: pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, 0), id: ends.len() })
+            ends.push(p)
+        }
+        used.push(false)
+    }
+    let tree = pcbnew.boxes.pack(move entries)
+    let gaps: Set<u64> = Set.new()
+    for s in 0..ids.len() {
+        if used[s] || b.items[ids[s]].shapes.is_empty() { continue }
+        used[s] = true
+        c.owners.push(ids[s])
+        if !is_open(b, ids[s]) {
+            let ring = closed_ring(b, ids[s], err)
+            for k in 1..ring.len() { c.own(ring[k-1], ring[k], ids[s]) }
+            c.rings.push(move ring)
+            c.whole.push(true)
+            continue
+        }
+        // The chain grows at its back, then at its front.
+        let back: Vec<u64> = []
+        let front: Vec<u64> = []
+        let head = ends[2*s]
+        let tail = ends[2*s+1]
+        let closed = false
+        for forward in [true, false] {
+            if closed { break }
+            let at = s
+            let p = if forward { tail } else { head }
+            loop {
+                let (next, taken) = neighbours(b, ids, ends, tree, used, at, p, JOINED)
+                if next != pcbnew.geom.NONE {
+                    used[next] = true
+                    if forward { back.push(next) } else { front.push(next) }
+                    p = if apart(p, ends[2*next]) < apart(p, ends[2*next+1]) { ends[2*next+1] } else { ends[2*next] }
+                    at = next
+                    continue
+                }
+                if back.len() + front.len() > 0 && apart(p, if forward { head } else { tail }) <= JOINED * JOINED { closed = true }
+                else if taken != pcbnew.geom.NONE && report { c.flaws.push(Problem { a: ids[at], b: ids[taken], at: p }) }
+                break
+            }
+            if forward { tail = p } else { head = p }
+        }
+        if slots && !closed {
+            for k in back { used[k] = false }
+            for k in front { used[k] = false }
+            c.whole.push(false)
+            c.rings.push([])
+            continue
+        }
+        let chain: Vec<u64> = []
+        for k in 0..front.len() { chain.push(front[front.len()-1-k]) }
+        chain.push(s)
+        for k in back { chain.push(k) }
+        c.owners[c.owners.len()-1] = ids[chain[0]]
+        let start = ends[2*chain[0]]
+        if chain.len() > 1 {
+            let u = ends[2*chain[1]]
+            let v = ends[2*chain[1]+1]
+            let far = ends[2*chain[0]+1]
+            if std.num.min(apart(start, u), apart(start, v)) <= std.num.min(apart(far, u), apart(far, v)) { start = far }
+        }
+        let ring: Vec<pcbnew.geom.P> = [start]
+        for k in chain { carry_on(mut c, mut ring, b, ids[k], JOINED, err) }
+        let n = ring.len()
+        if apart(ring[0], ring[n-1]) <= JOINED * JOINED {
+            if n > 2 {
+                if ring[0] != ring[n-1] {
+                    let whose = c.owner(ring[n-2], ring[n-1])
+                    ring[n-1] = ring[0]
+                    c.own(ring[n-2], ring[n-1], whose)
+                }
+                let _ = ring.pop() catch { _ => start }
+            }
+            c.whole.push(true)
+        } else {
+            c.whole.push(false)
+            if report { for p in [ring[0], ring[n-1]] {
+                let all: Vec<End> = []
+                for k in 0..ends.len() { all.push(End { p: ends[k], owner: k / 2 }) }
+                let (one, other) = partners(move all, p)
+                let key = std.num.min(one, other) * ids.len() + std.num.max(one, other)
+                if gaps.insert(key) { c.flaws.push(Problem { a: ids[one], b: ids[other], at: p }) }
+            } }
+        }
+        c.rings.push(move ring)
+    }
+    c
+}
+
+/// Sides that meet other than end to end, ordered and run left to right, with a place for each pair.
+priv fn tangles(rings: [Vec<pcbnew.geom.P>], mut found: Vec<((pcbnew.geom.P, pcbnew.geom.P), (pcbnew.geom.P, pcbnew.geom.P), pcbnew.geom.P)>, first: bool) {
+    let sides: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    for ring in rings {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let z = ring[(i + 1) % ring.len()]
+            if a == z { continue }
+            sides.push(if a.x < z.x || (a.x == z.x && a.y < z.y) { (a, z) } else { (z, a) })
+        }
+    }
+    sides.sort_by { p, q => p.0.x.cmp(q.0.x).then(p.0.y.cmp(q.0.y)).then(p.1.x.cmp(q.1.x)).then(p.1.y.cmp(q.1.y)) }
+    for i in 0..sides.len() {
+        let (a, z) = sides[i]
+        for j in i + 1..sides.len() {
+            let (c, e) = sides[j]
+            if c.x > z.x || (c.x == z.x && c.y > z.y) { break }
+            let same = a == c && z == e
+            if !same && !sides_cross(a, z, c, e) { continue }
+            found.push((sides[i], sides[j], if same { a } else { pcbnew.parts.meet(a, z, c, e) ?? a }))
+            if first { return }
+        }
+    }
+}
+
+/// checkSelfIntersections: do two sides meet anywhere but end to end?
+pub fn tangled(rings: Vec<Vec<pcbnew.geom.P>>) -> bool {
+    let found: Vec<((pcbnew.geom.P, pcbnew.geom.P), (pcbnew.geom.P, pcbnew.geom.P), pcbnew.geom.P)> = []
+    tangles(rings, mut found, true)
+    !found.is_empty()
+}
+
+/// Everything DRC says about the board's edge, in KiCad's order: TestBoardOutlinesGraphicItems, then what
+/// BuildBoardPolygonOutlines runs into.
+pub fn problems(b: pcbnew.board.Board, graphics: [u64]) -> Vec<Problem> {
+    let ids = collected(b, graphics)
+    let out: Vec<Problem> = []
+    let closed: Vec<u64> = []
+    let open: Vec<u64> = []
+    for id in ids {
+        let it = b.items[id]
+        if it.shapes.is_empty() { continue }
+        if is_open(b, id) { open.push(id) } else { closed.push(id) }
+        let sh = b.shapes[it.sub]
+        let size = match sh.form {
+            .Arc => pcbnew.geom.norm(it.at, it.mid) + pcbnew.geom.norm(it.mid, it.end)
+            .Circle => sh.radius.to_f64()
+            .Line | .Rect => pcbnew.geom.norm(it.at, it.end)
+            _ => { continue }
+        }
+        if size <= 1000.0 { out.push(Problem { a: id, b: pcbnew.geom.NONE, at: it.at }) }
+    }
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    let owners: Vec<u64> = []
+    for id in closed {
+        owners.push(id)
+        rings.push(closed_ring(b, id, b.setup.max_error))
+    }
+    let slots = chained(b, open, b.setup.max_error, false, true)
+    for k in 0..slots.rings.len() {
+        // Two lines there and back make a contour too.
+        if !slots.whole[k] || slots.rings[k].len() < 2 { continue }
+        owners.push(slots.owners[k])
+        rings.push(slots.rings[k].clone())
+    }
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let entries: Vec<pcbnew.boxes.Entry> = []
+    for k in 0..rings.len() {
+        boxes.push(ring_box(rings[k]))
+        entries.push(pcbnew.boxes.Entry { bb: boxes[k], id: k })
+    }
+    let tree = pcbnew.boxes.pack(move entries)
+    for i in 0..rings.len() {
+        let near = pcbnew.boxes.query(tree, boxes[i])
+        near.sort()
+        for j in near {
+            if j <= i { continue }
+            let .Some(at) = rings_meet(rings[i], boxes[i], rings[j], boxes[j]) else { continue }
+            out.push(Problem { a: owners[i], b: owners[j], at: marker_position(b, owners[i], owners[j], at) })
+        }
+    }
+    let rest = outside_footprints(b, ids)
+    let c = draw(b, rest, COARSE, true)
+    let flaws = c.flaws.clone()
+    if c.sound() {
+        let found: Vec<((pcbnew.geom.P, pcbnew.geom.P), (pcbnew.geom.P, pcbnew.geom.P), pcbnew.geom.P)> = []
+        tangles(settle(c.rings), mut found, false)
+        for f in found { flaws.push(Problem { a: c.owner(f.0.0, f.0.1), b: c.owner(f.1.0, f.1.1), at: f.2 }) }
+    }
+    let culprits: Option<Problem> = .None
+    for f in flaws {
+        if f.a == pcbnew.geom.NONE && f.b == pcbnew.geom.NONE {
+            if culprits is .None { culprits = .Some(closest_shapes(b, ids)) }
+            if culprits is .Some(p) { out.push(p.clone()) }
+        } else if f.a == pcbnew.geom.NONE || f.b == pcbnew.geom.NONE {
+            out.push(Problem { a: std.num.min(f.a, f.b), b: pcbnew.geom.NONE, at: f.at })
+        } else {
+            out.push(Problem { a: f.a, b: f.b, at: marker_position(b, f.a, f.b, f.at) })
+        }
+    }
+    out
+}
+
+/// The graphics left once cutouts drawn in footprints are taken out: closed by themselves, with a pad beside them or
+/// more than one.
+priv fn outside_footprints(b: pcbnew.board.Board, ids: [u64]) -> Vec<u64> {
+    let rest: Vec<u64> = []
+    let mine: Map<u64, Vec<u64>> = Map.new()
+    for id in ids {
+        let fp = b.items[id].fp
+        if fp == pcbnew.geom.NONE { continue }
+        let own: Vec<u64> = if mine.get_view(fp) is .Some(g) { g.to_owned() } else { [] }
+        own.push(id)
+        mine.insert(fp, move own)
+    }
+    let holes: Set<u64> = Set.new()
+    for fp in mine.keys() {
+        let own: Vec<u64> = if mine.get_view(fp) is .Some(g) { g.to_owned() } else { [] }
+        let c = draw(b, own, COARSE, false)
+        if !c.sound() { continue }
+        let rings = settle(c.rings)
+        if tangled(rings) { continue }
+        let outer: u64 = 0
+        let area = kicad_geom.clip.PolySet.new()
+        for i in 0..rings.len() {
+            let nested = false
+            for j in 0..rings.len() { if i != j && !rings[i].is_empty() && encloses(rings[j], rings[i][0]) { nested = !nested } }
+            if nested { continue }
+            outer += 1
+            area.add(clip_ring(rings[i]))
+        }
+        let beside = false
+        if outer < 2 { for i in 0..b.items.len() {
+            let it = b.items[i]
+            if beside || it.kind != .Pad || it.fp != fp { continue }
+            for sh in it.shapes {
+                let pad = kicad_geom.clip.PolySet.new()
+                for ring in pcbnew.flex_drc.copper(b.geo, sh.span, 0) {
+                    let path: Vec<kicad_geom.clip.P> = []
+                    for p in ring { path.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+                    pad.add(path)
+                }
+                if !pad.polys.is_empty() && area.with(.Intersect, pad).polys.is_empty() { beside = true }
+            }
+        } }
+        if outer > 1 || beside { holes.insert(fp) }
+    }
+    for id in ids { if b.items[id].fp == pcbnew.geom.NONE || !holes.contains(b.items[id].fp) { rest.push(id) } }
+    rest
+}
+
+fn clip_ring(ring: [pcbnew.geom.P]) -> Vec<kicad_geom.clip.P> {
+    let out: Vec<kicad_geom.clip.P> = []
+    for p in ring { out.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+    out
+}
+
+/// findClosestOutlineGap: the first of the closest pairs, to blame when no graphic can be named.
+priv fn closest_shapes(b: pcbnew.board.Board, ids: [u64]) -> Problem {
+    let best = Problem { a: pcbnew.geom.NONE, b: pcbnew.geom.NONE, at: pcbnew.geom.pt(0, 0) }
+    let least: i64 = 9223372036854775807
+    for i in 0..ids.len() {
+        for j in i + 1..ids.len() {
+            let x = b.items[ids[i]].bb
+            let y = b.items[ids[j]].bb
+            let dx = std.num.max(0, std.num.max(x.x0 - y.x1, y.x0 - x.x1))
+            let dy = std.num.max(0, std.num.max(x.y0 - y.y1, y.y0 - x.y1))
+            if std.num.max(dx, dy) - 2 > least { continue }
+            let .Some(s) = pcbnew.parts.near_items(b, ids[i], ids[j]) else { continue }
+            let d = pcbnew.parts.root(s.sq)
+            if d < least {
+                least = d
+                best = Problem { a: ids[i], b: ids[j], at: marker_mid(s.x, s.y) }
+                if d == 0 { best.at = marker_position(b, best.a, best.b, best.at)
+                    return best }
+            }
+        }
+    }
+    if best.a != pcbnew.geom.NONE { best.at = marker_position(b, best.a, best.b, best.at) }
+    best
+}
+
+/// VECTOR2I division rounds half units away from zero.
+priv fn marker_mid(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    pcbnew.geom.pt(pcbnew.geom.round((a.x + b.x).to_f64() / 2.0), pcbnew.geom.round((a.y + b.y).to_f64() / 2.0))
+}
+
+/// The box of a graphic's lines, as SHAPE::BBox has it.
+priv fn line_box(b: pcbnew.board.Board, id: u64) -> pcbnew.geom.Box2 {
+    let it = b.items[id]
+    let sh = b.shapes[it.sub]
+    let w = it.width
+    let arc = if w == 0 { 0 } else { pcbnew.geom.round(w.to_f64() / 2.0) + 1 }
+    let bb = pcbnew.geom.box_empty()
+    if sh.oval == pcbnew.geom.NONE && sh.form == .Circle { return pcbnew.geom.box_add(bb, it.at, sh.radius + arc) }
+    if sh.oval == pcbnew.geom.NONE && sh.form == .Arc {
+        let q = pcbnew.parts.settled_arc(it.at, it.mid, it.end, w)
+        for p in [q.a, q.m, q.z] { bb = pcbnew.geom.box_add(bb, p, 0) }
+        let from = pcbnew.geom.angle_of(q.c, q.a)
+        let sweep = pcbnew.geom.arc_sweep(q.a, q.m, q.z, q.c)
+        if sweep < 0.0 { from += sweep }
+        let right = pcbnew.parts.PI / 2.0
+        let r = pcbnew.geom.round(q.r)
+        let k = std.f64.ceil(from / right).to_i64()
+        while q.r < pcbnew.parts.ENDLESS && k.to_f64() * right <= from + sweep.abs() {
+            let e = ((k % 4) + 4) % 4
+            let arm = if e == 0 { pcbnew.geom.pt(r, 0) } else if e == 1 { pcbnew.geom.pt(0, r) } else if e == 2 { pcbnew.geom.pt(-r, 0) } else { pcbnew.geom.pt(0, -r) }
+            bb = pcbnew.geom.box_add(bb, pcbnew.geom.add(q.c, arm), 0)
+            k += 1
+        }
+        return pcbnew.geom.box_grow(bb, arc)
+    }
+    for k in it.shapes[0].span.first..it.shapes[0].span.first + it.shapes[0].span.len {
+        let q = b.geo.prims[k]
+        for e in 0..q.len { bb = pcbnew.geom.box_add(bb, b.geo.pts[q.first + e], 0) }
+    }
+    pcbnew.geom.box_grow(bb, if sh.form == .Rect && sh.radius > 0 { arc } else { (w + 1) / 2 })
+}
+
+// The centre of what the boxes share, or else halfway between the nearest lines.
+priv fn marker_position(b: pcbnew.board.Board, a: u64, z: u64, fallback: pcbnew.geom.P) -> pcbnew.geom.P {
+    let x = line_box(b, a)
+    let y = line_box(b, z)
+    let lo = pcbnew.geom.pt(std.num.max(x.x0, y.x0), std.num.max(x.y0, y.y0))
+    let hi = pcbnew.geom.pt(std.num.min(x.x1, y.x1), std.num.min(x.y1, y.y1))
+    if hi.x > lo.x && hi.y > lo.y { return pcbnew.geom.pt(lo.x + (hi.x - lo.x) / 2, lo.y + (hi.y - lo.y) / 2) }
+    let .Some(s) = pcbnew.parts.near_items(b, a, z) else { return fallback }
+    marker_mid(s.x, s.y)
+}

@@ -39,7 +39,7 @@ test "cross inside a closed courtyard resolves tied endpoints by partition order
     assert marker_count(runs) == 4
 }
 
-test "outline checks count intersecting pairs, skip tangencies, and flag degenerate arcs" {
+test "outline checks count pairs that cross or touch, and flag degenerate arcs" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
       (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
       (gr_circle (center 10 10) (end 11 10) (layer "Edge.Cuts"))
@@ -47,12 +47,12 @@ test "outline checks count intersecting pairs, skip tangencies, and flag degener
       (gr_circle (center 13.5 10) (end 14.5 10) (layer "Edge.Cuts"))
       (gr_arc (start 15 15) (mid 15 15) (end 15 15) (layer "Edge.Cuts")))"#)?
     let ids: Vec<u64> = [0,1,2,3,4]
-    let rings = join(b,ids,20000)
-    let errors = problems(b,ids,rings)
-    assert errors.len() == 2
+    let errors = problems(b,ids)
+    assert errors.len() == 3
     assert errors[0].a == 4 && errors[0].b == pcbnew.geom.NONE
     assert errors[1].a == 1 && errors[1].b == 2
     assert errors[1].at == pcbnew.geom.pt(10750000,10000000)
+    assert errors[2].a == 2 && errors[2].b == 3 && errors[2].at == pcbnew.geom.pt(12500000,10000000)
 }
 
 test "lone open arc identifies itself as both sides of the gap" {
@@ -60,7 +60,7 @@ test "lone open arc identifies itself as both sides of the gap" {
       (gr_arc (start 105 100) (mid 103.535534 103.535534) (end 100 105)
          (stroke (width 0.1)) (layer "Edge.Cuts")))"#)?
     let ids: Vec<u64> = [0]
-    let errors = problems(b,ids,join(b,ids,20000))
+    let errors = problems(b,ids)
     assert errors.len() == 1
     assert errors[0].a == 0 && errors[0].b == 0
     assert errors[0].at == pcbnew.geom.pt(102500000,102500000)
@@ -71,7 +71,7 @@ test "arc gap marker rounds centreline and stroke separately" {
       (gr_arc (start 72.56 106.53) (mid 73.31 105.78) (end 74.06 106.53)
         (stroke (width 0.05)) (layer "Edge.Cuts"))
       (gr_line (start 100 80) (end 120 80) (stroke (width 0.2)) (layer "Edge.Cuts")))"#)?
-    assert radial_marker(b.items[0],b.items[1]) == .Some(pcbnew.geom.pt(86894365,93027071))
+    assert marker_position(b, 0, 1, pcbnew.geom.pt(0, 0)) == pcbnew.geom.pt(86894365,93027071)
 }
 
 test "an outline is tangled when sides cross or lie on each other, not when they meet end to end" {
@@ -99,4 +99,70 @@ test "cutouts that cross are cut out as one, whatever lies in what, and an islan
     for ring in whole { area += area2(ring) }
     assert std.f64.abs(area) == 2.0 * (10000.0 - 400.0 - 75.0 + 16.0)
     assert !tangled(whole)
+}
+
+/// The edge problems of a 60 x 40 mm board with `more` on it: the ids of the graphics, lower first, and the place.
+priv fn complaints(more: str) -> Vec<str> {
+    let b = pcbnew.board.parse("(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (gr_rect (start 0 0) (end 60 40) (stroke (width 0) (type solid)) (layer \"Edge.Cuts\") (uuid \"1\")) ${more})") catch { _ => return ["unread"] }
+    let ids: Vec<u64> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Shape { ids.push(i) } }
+    let out: Vec<str> = []
+    for p in problems(b, ids) {
+        let u = if p.a == pcbnew.geom.NONE { "-" } else { b.items[p.a].uuid.clone() }
+        let v = if p.b == pcbnew.geom.NONE { "-" } else { b.items[p.b].uuid.clone() }
+        out.push(if u < v { "${u} ${v} ${p.at.x} ${p.at.y}" } else { "${v} ${u} ${p.at.x} ${p.at.y}" })
+    }
+    out.sort()
+    out
+}
+
+// The answers below are those of kicad-cli 10.99.0-bp.17.4.
+
+test "a chain that does not close gives its shapes back, so that the ring in it is still found" {
+    assert complaints(r#"(gr_line (start 10 10) (end 11 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_line (start 11 10) (end 13 12) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "3"))
+        (gr_line (start 13 12) (end 13 8) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "4"))
+        (gr_line (start 13 8) (end 11 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "5"))
+        (gr_rect (start 12 9.5) (end 14 10.5) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "6"))"#)
+        == ["2 3 11000000 10000000", "2 5 11000000 10000000", "3 6 12525000 10225000"]
+}
+
+test "ends join up to ten micrometres apart and no further" {
+    let sides = r#"(gr_line (start 10 10) (end 12 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_line (start 12 12) (end 10 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "4"))"#
+    assert complaints("${sides} (gr_line (start 12.01 10) (end 12 12) (stroke (width 0) (type solid)) (layer \"Edge.Cuts\") (uuid \"3\"))").is_empty()
+    assert complaints("${sides} (gr_line (start 12.010001 10) (end 12 12) (stroke (width 0) (type solid)) (layer \"Edge.Cuts\") (uuid \"3\"))") == ["2 3 12000000 10000000"]
+}
+
+test "a rectangle with its corner at the end of a line is swallowed by the chain" {
+    assert complaints(r#"(gr_line (start 10 10) (end 14 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_rect (start 14 10) (end 16 12) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "3"))"#) == ["2 3 14025000 10025000"]
+}
+
+test "two lines there and back make a contour that can cross others" {
+    assert complaints(r#"(gr_line (start 10 10) (end 14 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_line (start 14 10) (end 10 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "3"))
+        (gr_circle (center 12 10) (end 13 10) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "4"))"#) == ["2 4 12000000 10000000"]
+}
+
+test "an arc whose centre does not fit in 32 bits is a line" {
+    assert complaints(r#"(gr_arc (start 27.768612 16.812753) (mid 27.773385 15.945674) (end 27.778503 15.078598) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_circle (center 27.77 14.5) (end 28.37 14.5) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "3"))"#) == ["2 3 27773557 15089299"]
+}
+
+test "graphics of a turned footprint round once, after the move" {
+    assert complaints(r#"(footprint "t:C" (layer "F.Cu") (uuid "9") (at 23.795548 22.132205 30)
+        (fp_line (start -0.507359 0) (end -0.007359 0) (stroke (width 0.05) (type solid)) (layer "Edge.Cuts") (uuid "2")))"#) == ["1 2 23572668 22260885"]
+}
+
+test "corner arcs are made from centre and start and rounded, not exact" {
+    assert complaints(r#"(gr_rect (start 21.799163 29.421469) (end 22.799163 30.421469) (radius 0.250) (stroke (width 0.05) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (gr_line (start 24.5 31.5) (end 25 33) (stroke (width 0.05) (type solid)) (layer "Edge.Cuts") (uuid "3"))"#) == ["2 3 23627899 30906095"]
+}
+
+test "outlines of a footprint that cross are no cutout" {
+    assert complaints(r#"(footprint "t:C" (layer "F.Cu") (uuid "9") (at 30 20)
+        (fp_rect (start -2 -2) (end 1 1) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "2"))
+        (fp_rect (start -1 -1) (end 2 2) (stroke (width 0) (type solid)) (layer "Edge.Cuts") (uuid "3"))
+        (pad "1" smd rect (at 8 8) (size 1 1) (layers "F.Cu") (uuid "8")))"#) == ["2 3 30000000 20000000"]
 }
