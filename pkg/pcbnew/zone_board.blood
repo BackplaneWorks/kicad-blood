@@ -1972,8 +1972,15 @@ priv fn standing(all: Poured) -> Vec<RefillDone> {
     out
 }
 
+/// Net to write on an existing or newly staged track, arc or via, by its board UUID.
+pub struct NetEdit {
+    pub uuid: str
+    pub net: str
+}
+
 /// What becomes of a board's teardrops when some of its items change.
 pub struct EditedDrops {
+    pub nets: Vec<NetEdit>
     /// For each teardrop in the edited board, in the order of the file, does it stay?
     pub kept: Vec<bool>
     /// The new ones. Until the next refill their copper is their outline.
@@ -2011,15 +2018,33 @@ priv struct Moved { layers: u64, net: u64, bb: pcbnew.geom.Box2 }
 /// KiCad's update of teardrops when an edit is committed: those go whose pad, via or track changed, and those
 /// that changed copper of another net comes near; then what the same tracks, pads and vias ask for is made again,
 /// clear of the rest. Both boards have the teardrops from before the edit and their project settings, but no rules
-/// prepared. `touched` names the items that were edited, added or deleted. None when all stay and none is new.
+/// prepared. `touched` names the items that were edited, added or deleted. None when neither drops nor routed nets change.
 pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, project: str, dru: str, touched: [str]) -> Option<EditedDrops> needs { std.tasks.Tasks } {
-    if after.legacy_drops || (!pcbnew.teardrops.in_use(before) && !pcbnew.teardrops.in_use(after)) { return .None }
+    if !after.legacy_drops && !pcbnew.teardrops.in_use(before) && !pcbnew.teardrops.in_use(after) { return .None }
     let ids: Set<str> = Set.new()
     for id in touched { let _ = ids.insert(id.lower()) }
     let a = before.clone()
-    let _ = pcbnew.drc.settle_nets(mut a, project, dru)
     let b = after.clone()
-    let _ = pcbnew.drc.settle_edited_nets(mut b, project, dru, a.items, touched)
+    let nets: Vec<NetEdit> = []
+    if pcbnew.drc.settle_edited_nets(mut b, project, dru, a.items, touched) {
+        // Compare the staged board with its settled copy. Propagation can reach
+        // untouched neighbours, and net indices are local to each parse.
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.net == after.items[i].net || it.uuid.is_empty() { continue }
+            if it.kind is .Track | .Arc | .Via {
+                nets.push(NetEdit { uuid: it.uuid.clone(), net: b.nets[it.net].name.clone() })
+            }
+        }
+    }
+    // Legacy teardrops stay verbatim, but connectivity still passes on nets.
+    if after.legacy_drops {
+        if nets.is_empty() { return .None }
+        let kept: Vec<bool> = []
+        for _ in drop_items(b) { kept.push(true) }
+        return .Some(EditedDrops { nets: move nets, kept: move kept, made: [] })
+    }
+    let _ = pcbnew.drc.settle_nets(mut a, project, dru)
     // Names of the tracks, and of the pads and vias, whose teardrops are out of date.
     let tracks: Set<str> = Set.new()
     let places: Set<str> = Set.new()
@@ -2115,8 +2140,8 @@ pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, p
     pcbnew.teardrops.rank_around(mut made, taken)
     let all = made.is_empty()
     for k in kept { all = all && k }
-    if all { return .None }
-    .Some(EditedDrops { kept: move kept, made: move made })
+    if all && nets.is_empty() { return .None }
+    .Some(EditedDrops { nets: move nets, kept: move kept, made: move made })
 }
 
 /// Is the middle of `b` in `a`?
