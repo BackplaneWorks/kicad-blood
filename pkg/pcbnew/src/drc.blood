@@ -2093,9 +2093,8 @@ priv fn mask_extra(b: pcbnew.board.Board, i: u64) -> i64 {
 /// Largest distance between an arc and the chords that stand in for it.
 const ARC_ERROR: i64 = 5000
 
-/// Shrink the union so adjoining primitives retain their shared interior,
-/// while narrow tracks disappear and the aperture may split into islands.
-priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i64) -> pcbnew.geom.Span {
+/// KiCad merges custom pad primitives before applying the clearance.
+priv fn custom_contours(b: pcbnew.board.Board, sp: pcbnew.geom.Span, clearance: i64, err: i64) -> Vec<pcbnew.zone_io.Pour> {
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for k in sp.first..sp.first + sp.len {
         let q = b.geo.prims[k]
@@ -2116,9 +2115,15 @@ priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i
             for ring in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move path }) { parts.push(ring.clone()) }
         }
     }
-    let shrunk = pcbnew.polygon.offset(parts, -inset, pcbnew.polygon.arc_steps(inset, ARC_ERROR))
+    // ERROR_OUTSIDE adds the arc tolerance even for negative margins.
+    let by = clearance + err
+    let radius = if by < 0 { -by } else { by }
+    pcbnew.zone_io.fracture(pcbnew.polygon.offset(parts, by, pcbnew.polygon.arc_steps(radius, err)))
+}
+
+priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i64) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
-    for island in pcbnew.zone_io.fracture(shrunk) {
+    for island in custom_contours(b,sp,-inset,ARC_ERROR) {
         let f = b.geo.pts.len()
         for p in island.points { b.geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
         let _ = b.geo.seal(f,0,true,true)
@@ -2496,6 +2501,18 @@ priv fn in_ring(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
     odd
 }
 
+/// Probe the first fractured outline, including custom pad bodies that
+/// extend past the anchor in more than one direction.
+priv fn thermal_outline(b: pcbnew.board.Board, core: pcbnew.geom.Span, gap: i64) -> Vec<pcbnew.geom.P> {
+    if core.len == 1 { return pcbnew.outgrow.ring(b.geo, b.geo.prims[core.first], gap / 2, 20000) }
+    let paths = custom_contours(b,core,gap / 2,20000)
+    let ring: Vec<pcbnew.geom.P> = []
+    if !paths.is_empty() {
+        for p in paths[0].points { ring.push(pcbnew.geom.pt(p.x,p.y)) }
+    }
+    ring
+}
+
 /// Pads tied to a pour by too few spokes.
 priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let n = b.items.len()
@@ -2508,14 +2525,6 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
             if !pcbnew.board.has(s.flash[i], layer) || !pcbnew.board.has(it.layers, layer) { continue }
             let core = on_layer(b, i, layer)
             if core.len == 0 { continue }
-            // The outline of a custom pad is its widest part when that covers the rest.
-            let main = core.first
-            for q in core.first..core.first + core.len {
-                if b.geo.prims[q].bb.x1 - b.geo.prims[q].bb.x0 > b.geo.prims[main].bb.x1 - b.geo.prims[main].bb.x0 { main = q }
-            }
-            let whole = pcbnew.geom.span_box(b.geo, core)
-            let mb = b.geo.prims[main].bb
-            if mb.x0 > whole.x0 || mb.y0 > whole.y0 || mb.x1 < whole.x1 || mb.y1 < whole.y1 { continue }
             let zones: Vec<u64> = []
             let hits = pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(it.bb, THERMAL))
             for f in hits {
@@ -2536,7 +2545,8 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 if need.severity == .Ignore || least <= 0 { continue }
                 let relief = p.thermal_gap
                 if relief == 0 { relief = pcbnew.rules.find(s.rules, b, .ThermalGap, i, z, layer).min ?? zo.thermal_gap }
-                let ring = pcbnew.outgrow.ring(b.geo, b.geo.prims[main], relief / 2, 20000)
+                let ring = thermal_outline(b, core, relief)
+                if ring.is_empty() { continue }
                 let bb = pcbnew.geom.box_empty()
                 for q in ring { bb = pcbnew.geom.box_add(bb, q, 0) }
                 let spokes: u64 = 0
