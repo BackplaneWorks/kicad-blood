@@ -81,7 +81,7 @@ priv fn both_flags(p: Placed, c: Option<Change>) -> ([bool; 5], [bool; 5]) {
 }
 
 /// The library symbol a variant shows instead: the sheet file's copy, or else the library's.
-priv fn Variants.other(mut v: Variants, facts: FileFacts, id: str) -> Option<LibCopy> needs { std.sys.Fs } {
+priv fn other_symbol(mut v: Variants, facts: FileFacts, id: str) -> Option<LibCopy> needs { std.sys.Fs } {
     if facts.copies.lookup(id) is .Some(c) { return .Some(c) }
     if v.others.lookup(id) is .Some(c) { return .Some(c) }
     let h = v.home.clone() ?? eeschema.erc.LibraryHome.new("", "")
@@ -126,7 +126,7 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
     if change is .Some(c) {
         fields = c.fields.clone()
         if !c.other.is_empty() && c.other != y.lib_id {
-            if v.other(facts, c.other) is .Some(o) {
+            if other_symbol(mut v, facts, c.other) is .Some(o) {
                 for f in other_fields(o) {
                     let given = false
                     for g in c.fields { if g.0 == f.0 { given = true } }
@@ -136,6 +136,55 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
         }
     }
     .Some(Varied { flags, off_board, fields })
+}
+
+/// The sheet files as they would be if the variant were the design itself. Nothing when a file is used more than once
+/// and the variant changes one use otherwise than another, or when it renames a power symbol's net.
+priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for y in model.symbols {
+        if !y.power && !y.reference.starts_with("#") { continue }
+        let sh = model.sheets[y.sheet]
+        if (v.facts.lookup(sh.file) ?? FileFacts {}).placed.lookup(y.id) is .Some(p) {
+            if change_of(p.changes, name, sh.uuid_path) is .Some(c) { if !c.fields.is_empty() || !c.other.is_empty() { return .None } }
+        }
+    }
+    for sh in model.sheets {
+        let facts = v.facts.lookup(sh.file) ?? FileFacts {}
+        let src = std.sys.Fs.read_text(sh.file) ?? ""
+        let text = edited_sheet(mut v, src, facts, name, sh.uuid_path)
+        if out.get_view(sh.file) is .Some(had) {
+            if had != text { return .None }
+            continue
+        }
+        out.insert(sh.file.clone(), text)
+    }
+    .Some(move out)
+}
+
+/// A schematic's netlist in a variant. Nothing for what the files alone don't tell.
+priv fn export_variant(path: str, format: str, name: str, home: Option<eeschema.erc.LibraryHome>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    let plain = load(path, Map.new(), ("", ""))?
+    let all = variants_of(plain.model, plain.pro, path, home)
+    let .Some(about) = all.about(name) else { return .Some(export_netlist(path, format, Map.new(), home)?) }
+    if format == "kicadsexpr" {
+        // The board editor takes the variants from the netlist, so only parts that the variant leaves off the board go.
+        let gone: Set<u64> = Set.new()
+        for k in 0..plain.model.symbols.len() {
+            if all.symbol(plain.model, k, name) is .Some(s) { if s.flags[2] { let _ = gone.insert(k) } } else if plain.model.symbols[k].embedded { return .None }
+        }
+        let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
+        let wired = load(path, texts, (name.clone(), about))?.model
+        return .Some(kicad_netlist(plain, path, Map.new(), home, true, .Some(gone), .Some(wired))?)
+    }
+    let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
+    if format == "spice" || format == "spicemodel" {
+        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options {})?
+        if format == "spice" { return .Some(deck) }
+        return .Some(spicemodel_text(load(path, texts, (name.clone(), about))?.model, plain.name, deck))
+    }
+    let l = load(path, texts, (name.clone(), about))?
+    .Some(netlist_of(l, path, format, texts, home)?)
 }
 
 test "a variant sets flags and fields for its own use of a part" {

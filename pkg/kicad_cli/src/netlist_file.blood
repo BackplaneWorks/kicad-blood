@@ -359,3 +359,56 @@ priv fn area_classes(facts: FileFacts, x: i64, y: i64) -> Vec<str> {
     for a in facts.areas { if inside(a.corners, (x, y)) { for n in a.classes { out.push(n.clone()) } } }
     out
 }
+
+/// The text of a sheet file with what a variant changes in the use at `path` written into its symbols and sheets.
+priv fn edited_sheet(mut v: Variants, src: str, facts: FileFacts, name: str, path: str) -> str needs { std.sys.Fs } {
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return src.clone() } }
+    let f = Sheetfile { src: src.clone(), nodes }
+    // place, end, new text
+    let edits: Vec<(u64, u64, str)> = []
+    for i in f.args(0) {
+        let sheet = f.is(i, "sheet")
+        if !sheet && !f.is(i, "symbol") { continue }
+        let id = f.value(i, "uuid")
+        let p = Placed { copy: "" }
+        if sheet { if facts.sheets.lookup(id) is .Some(s) { p = s.flags } } else if facts.placed.lookup(id) is .Some(s) { p = s }
+        let .Some(c) = change_of(p.changes, name, path) else { continue }
+        let (own, new) = both_flags(p, .Some(c.clone()))
+        let words = ["dnp", "in_bom", "on_board", "exclude_from_sim", "in_pos_files"]
+        for k in 0..words.len() {
+            let word = words[k].clone()
+            if own[k] == new[k] { continue }
+            let says = word == "dnp" || word == "exclude_from_sim"
+            let text = "($word ${if new[k] == says { "yes" } else { "no" }})"
+            if kicad_sexpr.child(f.src, f.nodes, i, word) is .Some(at) { edits.push((f.nodes[at].start, f.nodes[at].end, text)) }
+            else { edits.push((f.nodes[i].end - 1, f.nodes[i].end - 1, " $text")) }
+        }
+        if sheet { continue }
+        let fields = c.fields.clone()
+        if !c.other.is_empty() && c.other != f.value(i, "lib_id") {
+            // The first text of a name counts.
+            if other_symbol(mut v, facts, c.other) is .Some(o) { for g in other_fields(o) { fields.push(g.clone()) } }
+        }
+        for k in f.args(i) {
+            if !f.is(k, "property") { continue }
+            let args = f.args(k)
+            let at: u64 = if f.arg(k, 0) == "private" { 2 } else { 1 }
+            if at >= args.len() || f.arg(k, at - 1) == "Reference" { continue }
+            for g in fields {
+                if g.0 != f.arg(k, at - 1) { continue }
+                edits.push((f.nodes[args[at]].start, f.nodes[args[at]].end, kicad_sexpr.quote(g.1)))
+                break
+            }
+        }
+    }
+    edits.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let from: u64 = 0
+    for e in edits {
+        out.push_str(src[from..e.0])
+        out.push_str(e.2)
+        from = e.1
+    }
+    out.push_str(src[from..src.len()])
+    out.to_str() ?? src.clone()
+}
