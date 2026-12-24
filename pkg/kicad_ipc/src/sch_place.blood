@@ -1,0 +1,78 @@
+namespace kicad_ipc
+
+/// The workflow computes new file text. Only submit the symbol and its
+/// definition, so other actors' items, claims and undo records survive.
+priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    if s.docs[root].kind != DOC_SCH { return unhandled(c.kind) }
+    let lib = part(body, 2)
+    let nick = text(lib, 1)
+    let name = text(lib, 2)
+    if nick.is_empty() || name.is_empty() || nick.contains(":") { return refuse(BAD, "expected library nickname and symbol name") }
+    let pos = part(body, 3)
+    let orient = uint(body, 4)
+    if orient > 4 { return refuse(BAD, "invalid symbol orientation") }
+    let angle: i64 = if orient == 0 { 0 } else { (orient.to_i64() - 1) * 90 }
+    let unit: i64 = if has(body, 5) { int(part(body, 5), 1) } else { 1 }
+    let sheet = ""
+    let path = std.path.normalize(s.docs[target].path)
+    // Match the instance as well as its file when a sheet is reused.
+    let requested = part(part(part(body, 1), 1), 3)
+    let wanted = ""
+    for f in every(requested, 1) { wanted.push("/${text(requested[f.from..f.to], 1)}") }
+    let human = norm_human(text(requested, 2))
+    let entries = list_hierarchy_sheets(s.docs[root]) catch { Failed { why } => return refuse(BAD, why) }
+    let human_path = ""
+    for e in entries {
+        if e.file_path != path { continue }
+        if !wanted.is_empty() && !e.uuid_path.ends_with(wanted) { continue }
+        if sheet.is_empty() || (!human.is_empty() && norm_human(e.human_path) == human) {
+            sheet = e.uuid_path.clone()
+            human_path = e.human_path.clone()
+        }
+    }
+    if sheet.is_empty() { return refuse(BAD, "unknown placement sheet") }
+    let instance = std.bytes.Bytes.new()
+    for uuid in sheet.split("/") { if !uuid.is_empty() { put_id(mut instance, 1, uuid) } }
+    put_text(mut instance, 2, human_path)
+    let texts: Map<str,str> = Map.new()
+    for doc in s.docs {
+        if doc.kind != DOC_SCH { continue }
+        let source = kicad_doc.render(doc.src) catch { _ => return refuse(INTERNAL, "cannot render live schematic") }
+        texts.insert(std.path.normalize(doc.path), move source)
+    }
+    let id = fresh_id()
+    let result = eeschema.workflow.place(eeschema.workflow.PlaceRequest {
+        path: s.docs[root].path.clone(), texts: move texts, env: Map.new(), lib_id: "$nick:$name",
+        x: int(pos, 1), y: int(pos, 2), angle, unit, sheet, id: id.clone(), reference: text(body, 6)
+    })
+    if !result.error.is_empty() { return refuse(BAD, result.error) }
+    if result.files.len() != 1 || std.path.normalize(result.files[0].path) != path {
+        return refuse(INTERNAL, "symbol placement changed an unexpected sheet")
+    }
+    let updated = kicad_doc.open(result.files[0].text) catch { _ => return refuse(INTERNAL, "invalid placed schematic") }
+    let .Some(item) = kicad_doc.item(updated.doc, id) else { return refuse(INTERNAL, "missing placed symbol") }
+    let symbol = item.fields.lookup("sexpr") ?? ""
+    let .Some((kind, pb)) = sch_to_proto(symbol, id, "") else { return refuse(INTERNAL, "cannot encode placed symbol") }
+    let nodes = kicad_sexpr.parse(symbol) catch { _ => return refuse(INTERNAL, "invalid symbol") }
+    let definition = ""
+    for key in ["lib_name", "lib_id"] {
+        if kicad_sexpr.child(symbol, nodes, 0, key) is .Some(j) && j + 2 < nodes[j].after {
+            definition = atom(symbol, nodes, j + 2)
+            break
+        }
+    }
+    let key = kicad_doc.definition_id(definition)
+    let .Some(part_item) = kicad_doc.item(updated.doc, key) else { return refuse(INTERNAL, "missing symbol definition") }
+    let value = part_item.fields.lookup("sexpr") ?? ""
+    let edits: Vec<kicad_doc.Edit> = []
+    if seen_by(s.docs[target], c.actor, key) != .Some(value.clone()) {
+        edits.push(edit(s.docs[target], key, .Some(value)))
+    }
+    edits.push(edit(s.docs[target], id, .Some(symbol)))
+    if apply_edits(mut s.docs[target], c, "PlaceSymbolFromLibrary", move edits) is .Some(err) { return err }
+    let reply = std.bytes.Bytes.new()
+    put_part(mut reply, 1, part(body, 1))
+    put_message(mut pb, 2, instance)
+    put_any(mut reply, 2, kind, pb.view_of())
+    good("kiapi.common.commands.PlaceFromLibraryResponse", move reply)
+}

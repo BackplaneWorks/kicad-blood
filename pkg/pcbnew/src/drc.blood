@@ -69,6 +69,7 @@ pub struct State {
     pub paired: Vec<u64>
     /// Does the cluster of this node hold a pad?
     rooted: Vec<bool>
+    members: Vec<Vec<u64>>
     /// Largest distance asked for by any rule.
     far: Far
     /// Do rules depend on where items lie relative to zones or courtyards?
@@ -87,6 +88,9 @@ pub struct Change {
     pub area: pcbnew.geom.Box2
     /// Was a zone or footprint removed? Rules may depend on where it was.
     pub removed_area: bool = false
+    /// All net names of edited or deleted copper before the change.
+    /// Supply Some([]) for insertions. None rechecks every open net.
+    pub prior_nets: Option<Vec<str>> = .None
 }
 
 /// Electrical contacts between same-net copper.
@@ -150,7 +154,7 @@ priv fn geometry_state(mut b: pcbnew.board.Board, project: str, dru: str) -> Sta
     let s = State {
         rules: move rules, pour_limits: [], copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
         all: pcbnew.boxes.pack([]), whole: pcbnew.boxes.pack([]), drills: pcbnew.boxes.pack([]), yards: pcbnew.boxes.pack([])
-        teeth: [], micro: [], paired: [], rooted: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
+        teeth: [], micro: [], paired: [], rooted: [], members: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
     }
     // Deflate copper keepouts before testing filled polygons. Narrow
     // reversals can fold a simple vertex inset across the original
@@ -270,7 +274,14 @@ priv fn roots(mut s: State, b: pcbnew.board.Board) {
         s.links.root[k] = q
         s.rooted.push(false)
     }
-    for i in 0..b.items.len() { if b.items[i].kind == .Pad { s.rooted[s.links.root[i]] = true } }
+    for _ in b.nets { s.members.push([]) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Pad { s.rooted[s.links.root[i]] = true }
+        if it.net != 0 && it.layers & pcbnew.board.ALL_CU != 0 && conductive(b, i) {
+            s.members[it.net].push(i)
+        }
+    }
 }
 
 /// Collects the board edge: closed region for inside tests, thin pieces for distances.
@@ -542,6 +553,8 @@ pub struct Run {
     area: pcbnew.geom.Box2
     /// Nets with a track or via in the area, and their pair mates.
     nets: Map<u64, bool>
+    all_air: bool = true
+    air: Map<u64, bool>
     /// Pads whose thermal spokes the change can affect.
     pads: Map<u64, bool>
 }
@@ -567,7 +580,12 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     if run.whole || v.items.is_empty() { return true }
     let k: view str = v.kind
     // Clusters and via columns reach across the board.
-    if k == "creepage" || k == "unconnected_items" || k == "isolated_copper" || k == "malformed_microvia_stack_span" || k.starts_with("microvia_stack_") { return true }
+    if k == "unconnected_items" {
+        if run.all_air { return true }
+        for i in v.items { if run.air.contains(b.items[i].net) { return true } }
+        return false
+    }
+    if k == "creepage" || k == "isolated_copper" || k == "malformed_microvia_stack_span" || k.starts_with("microvia_stack_") { return true }
     let i = v.items[0]
     if k == "length_out_of_range" || k == "skew_out_of_range" || k == "too_many_vias" { return true }
     if k.starts_with("diff_pair_") { return paired(run, b, i) }
@@ -581,18 +599,26 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
 
 /// Works out what a change affects.
 pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run {
-    let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), pads: Map.new() }
+    let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
     let c = change ?? return run
     // The board edge decides about every item.
     for i in c.items { if b.items[i].kind == .Shape && b.items[i].layers & EDGES != 0 { return run } }
     run.whole = false
     for _ in 0..b.items.len() { run.hot.push(false) }
     let area = c.area
+    if c.prior_nets is .Some(names) && !c.removed_area {
+        run.all_air = false
+        for name in names {
+            if b.net_ids.get_view(name) is .Some(id) { run.air.insert(id.to_owned(), true) }
+        }
+    }
     let broad = c.removed_area
     let poured = false
     for i in c.items {
         let it = b.items[i]
         run.hot[i] = true
+        if it.kind == .Footprint { run.all_air = true }
+        if it.net != 0 { run.air.insert(it.net, true) }
         area = pcbnew.geom.box_union(area, it.bb)
         if it.kind is .Zone | .Footprint { broad = true }
         if it.kind == .Zone { poured = true }
@@ -604,6 +630,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         area = pcbnew.geom.box_union(area, b.items[fp.item].bb)
         for k in fp.first..fp.first + fp.count {
             run.hot[k] = true
+            if b.items[k].net != 0 { run.air.insert(b.items[k].net, true) }
             area = pcbnew.geom.box_union(area, b.items[k].bb)
         }
     }
@@ -1824,7 +1851,7 @@ priv fn clusters(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         if k.teardrop || k.thieving || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
         if !s.rooted[root[n + f]] { add(mut log, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
     }
-    ratsnest(mut log, s, b)
+    ratsnest(mut log, run, s, b)
 }
 
 priv fn fill_layer(b: pcbnew.board.Board, z: Slot) -> u64 {
