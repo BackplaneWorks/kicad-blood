@@ -3,7 +3,7 @@ sliver_oracle.py KICAD_CLI PROBE BOARDS SEED [KIND...]. With kinds (or `all`) tw
 import collections, concurrent.futures as cf, json, math, os, random, subprocess, sys, tempfile, uuid
 from pathlib import Path
 cli, probe, boards, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-KINDS = ['segment', 'track_arc', 'pad_rect', 'pad_round', 'pad_circle', 'line', 'arc', 'circle', 'disc', 'rect', 'plate', 'rounded', 'round_plate', 'poly', 'polyline', 'curve', 'ellipse', 'oval', 'ellipse_arc']
+KINDS = ['segment', 'track_arc', 'pad_rect', 'pad_round', 'pad_circle', 'line', 'arc', 'circle', 'disc', 'rect', 'plate', 'rounded', 'round_plate', 'poly', 'polyline', 'curve', 'ellipse', 'oval', 'ellipse_arc', 'barcode']
 kinds = KINDS if sys.argv[5:] == ['all'] else sys.argv[5:]
 
 def drawn(r, k, cx, cy, layer, ident):
@@ -28,6 +28,8 @@ def drawn(r, k, cx, cy, layer, ident):
         return '(gr_rect (start %.4f %.4f) (end %.4f %.4f) %s %s (fill %s) %s' % (x, y, x + a, y + b, '(radius %g)' % n(.1, .7) if 'round' in k else '', pen, 'yes' if 'plate' in k else 'no', tail)
     if k in ('poly', 'polyline'): return '(gr_poly (pts %s) (stroke (width %g) (type solid)) (fill %s) %s' % (' '.join('(xy %s)' % pt() for _ in range(r.choice([3, 3, 4]))), r.choice([0, .1, .3]) if k == 'poly' else w, 'yes' if k == 'poly' else 'no', tail)
     if k == 'curve': return '(gr_curve (pts %s) %s %s' % (' '.join('(xy %s)' % pt() for _ in range(4)), pen, tail)
+    if k == 'barcode':
+        return '(barcode (at %s %g) (layer "%s") (size %g %g) (text "%s") (text_height %g) (type %s) (ecc_level L) (hide %s) (knockout %s) (margins 0 0) (uuid "%s"))' % (pt(1), r.choice([0, 0, 90, n(0, 360)]), layer, n(3, 8), n(3, 8), r.choice(['AB12', 'x7']), r.choice([.8, 1, 1.5]), r.choice(['qr', 'code39', 'code128', 'datamatrix']), r.choice(['yes', 'no']), r.choice(['yes', 'no', 'no']), ident())
     major = n(1.5, 4); s = '(center %s) (major_radius %g) (minor_radius %g) (rotation_angle %g)' % (pt(2), major, n(.4, 1) * major, n(0, 180))
     if k == 'ellipse_arc': a = n(0, 360); return '(gr_ellipse_arc %s (start_angle %g) (end_angle %g) %s %s' % (s, a, a + n(40, 320), pen, tail)
     return '(gr_ellipse %s %s (fill %s) %s' % (s, pen, 'yes' if k == 'oval' else 'no', tail)

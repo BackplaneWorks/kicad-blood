@@ -7,8 +7,8 @@ from pathlib import Path
 probe, cli = sys.argv[1:3]
 boards = int(sys.argv[3]) if len(sys.argv) > 3 else 40
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else 1
-KINDS = ['ellipse', 'ellipse_arc', 'fp_ellipse', 'fp_ellipse_arc', 'aligned', 'orthogonal', 'radial', 'leader', 'center', 'text_box', 'fp_text_box', 'table', 'barcode']
-kinds = sys.argv[5:] or KINDS[:-1]  # barcodes only when asked for
+KINDS = ['ellipse', 'ellipse_arc', 'fp_ellipse', 'fp_ellipse_arc', 'aligned', 'orthogonal', 'radial', 'leader', 'center', 'text_box', 'fp_text_box', 'table', 'barcode', 'fp_barcode']
+kinds = sys.argv[5:] or KINDS[:-2]  # barcodes only when asked for
 W, N, M = 24, 5, 5
 
 
@@ -60,8 +60,8 @@ class Board:
                 for i in range(cols):
                     t += '(table_cell "%s" (start %s) (end %s) (margins 0.2 0.2 0.2 0.2) (span 1 1) (layer "%s") (uuid "%s") %s)' % (r.choice(['c1', 'x', '']), p(i * cw - 3, j * rh - 2), p(i * cw - 3 + cw, j * rh - 2 + rh), layer, self.id('table_cell'), self.fx())
             t += '))'
-        elif kind == 'barcode':
-            t = '(barcode (at %s %s) (layer "%s") (size %s %s) (text "%s") (text_height 1) (type %s) (ecc_level L) (hide %s) (knockout %s) (margins 0 0) (uuid "%s"))' % (p(0, 0), self.deg(), layer, *(r.choice([(5, 5), (8, 3)])), 'AB12', r.choice(['qr', 'code39', 'code128', 'datamatrix']), r.choice(['yes', 'no']), r.choice(['yes', 'no', 'no']), u)
+        elif kind.endswith('barcode'):
+            t = '(barcode (at %s %s) (layer "%s") (size %s %s) (text "%s") (text_height 1) (type %s) (ecc_level L) (hide %s) (knockout %s) (margins 0 0) (uuid "%s"))' % (p(0, 0), self.deg(), layer, *(r.choice([(5, 5), (8, 3)])), r.choice(['AB12', 'A${LAYER}', '7']), r.choice(['qr', 'code39', 'code128', 'datamatrix', 'microqr']), r.choice(['yes', 'no']), r.choice(['yes', 'no', 'no']), u)
         else:
             a, b = (self.c(3), self.c(3)), (self.c(4), self.c(4))
             t = '(dimension (type %s) (layer "%s") (uuid "%s") (pts (xy %s) (xy %s))' % (kind, layer, u, p(*a), p(*b))
