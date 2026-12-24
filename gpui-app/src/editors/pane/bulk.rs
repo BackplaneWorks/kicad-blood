@@ -676,15 +676,21 @@ impl KicadBloodPane {
             self.bulk.as_ref().map_or(Ok(()), |f| f.keep_drops(&path))?;
         }
         if !matches!(&edit, Edit::Teardrops { sites, .. } if sites.is_empty()) {
-            self.apply(&[edit])?;
+            self.apply(std::slice::from_ref(&edit))?;
         }
+        let net_kept = self.net_kept(std::slice::from_ref(&edit));
         self.message = Some(match kind {
             Kind::Tracks => format!("{}. Run DRC", what.replace("will change", "changed")),
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Drops => what,
-            Kind::Pad | Kind::Own => what.replacen("Changes", "Changed", 1),
+            // With nothing else to change, nothing did.
+            Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
+            Kind::Pad | Kind::Own => {
+                let done = what.replacen("Changes", "Changed", 1);
+                if let Some(kept) = net_kept { format!("{done}. {kept}") } else { done }
+            }
             Kind::Layers if zones => "Layers swapped. B fills the zones that moved".into(),
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),
