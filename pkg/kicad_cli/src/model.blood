@@ -53,6 +53,9 @@ pub struct TrackSegment {
     pub width_nm: i64
     pub layer: str
     pub net: str
+    /// The mask layer it opens, if any, and how much wider than itself on each side.
+    pub mask: str = ""
+    pub mask_margin: i64 = 0
 }
 
 pub struct TrackArc {
@@ -65,6 +68,8 @@ pub struct TrackArc {
     pub width_nm: i64
     pub layer: str
     pub net: str
+    pub mask: str = ""
+    pub mask_margin: i64 = 0
 }
 
 @derive(Copy)
@@ -100,9 +105,8 @@ fn redrills(src: str, nodes: [kicad_sexpr.Node], item: u64) -> Vec<(i64, str, st
 }
 
 pub struct Via {
-    pub remove_unused: bool = false
-    pub keep_ends: bool = false
-    pub zone_layers: Vec<str> = []
+    /// Copper layers where it has no ring.
+    pub bare: Vec<str> = []
     pub front_cut: Machining = Machining {}
     pub back_cut: Machining = Machining {}
     /// What is drilled out again from the front and the back: size, first layer, last layer.
@@ -158,6 +162,7 @@ pub struct GrArc {
 }
 
 pub struct GrRect {
+    pub style: str = ""
     pub net: str = ""
     pub seq: u64 = 0
     // Filled with lines, where `fill` says no.
@@ -173,6 +178,7 @@ pub struct GrRect {
 }
 
 pub struct GrCircle {
+    pub style: str = ""
     pub net: str = ""
     pub seq: u64 = 0
     pub hatch: bool = false
@@ -186,6 +192,7 @@ pub struct GrCircle {
 }
 
 pub struct GrPoly {
+    pub style: str = ""
     pub net: str = ""
     pub seq: u64 = 0
     pub hatch: bool = false
@@ -238,6 +245,8 @@ pub struct LayerLand {
 }
 
 pub struct Pad {
+    /// Copper layers where it has no ring, only its hole.
+    pub bare: Vec<str> = []
     pub lands: Vec<LayerLand> = []
     pub front_cut: Machining = Machining {}
     pub back_cut: Machining = Machining {}
@@ -918,23 +927,41 @@ pub fn parse_board(src: str, name: str) -> BoardModel {
     board_from_nodes(src, name, nodes)
 }
 
-// The loader reconciles track and via nets with connected pads. Apply only
-// changes, keyed by source node so coincident items remain distinct.
-pub fn settled_nets(src: str, project: str) -> Map<u64, str> needs { std.tasks.Tasks } {
-    let changes: Map<u64, str> = Map.new()
-    let all = pcbnew.board.parse(src) catch { _ => return move changes }
-    if !project.is_empty() { pcbnew.board.read_project(mut all, project) catch { _ => return move changes } }
-    let before: Vec<u64> = []
-    for it in all.items { before.push(it.net) }
-    let _ = pcbnew.drc.prepare(mut all, project, "")
-    for i in 0..before.len() {
-        let it = all.items[i]
-        if it.net != before[i] { changes.insert(it.node, all.nets[it.net].name.clone()) }
-    }
-    move changes
+/// What KiCad works out about a board's items once it is loaded, by source node.
+pub struct Settled {
+    /// Tracks and vias whose net differs from the one written.
+    pub nets: Map<u64, str> = Map.new()
+    /// The copper layers where a pad or via that drops unused rings has none.
+    pub bare: Map<u64, Vec<str>> = Map.new()
 }
 
-pub fn checked_board(src: str, name: str, collect_nets: bool = false, settled: Map<u64, str> = Map.new()) -> BoardModel fails { kicad_sexpr.Bad } {
+pub fn settled(src: str, project: str) -> Settled needs { std.tasks.Tasks } {
+    let out = Settled {}
+    let all = pcbnew.board.parse(src) catch { _ => return move out }
+    if !project.is_empty() { pcbnew.board.read_project(mut all, project) catch { _ => return move out } }
+    let before: Vec<u64> = []
+    for it in all.items { before.push(it.net) }
+    let state = pcbnew.drc.prepare(mut all, project, "")
+    for i in 0..before.len() {
+        let it = all.items[i]
+        if it.net != before[i] { out.nets.insert(it.node, all.nets[it.net].name.clone()) }
+        let sheds = match it.kind {
+            .Via => all.vias[it.sub].remove_unused
+            .Pad => all.pads[it.sub].remove_unused && all.pads[it.sub].kind == .Plated
+            _ => false
+        }
+        if !sheds { continue }
+        let gone: Vec<str> = []
+        for l in 0..all.copper {
+            let layer = pcbnew.board.stack_layer(all, l)
+            if it.layers & ~state.flash[i] & pcbnew.board.bit(layer) != 0 { gone.push(pcbnew.board.layer_name(layer)) }
+        }
+        if !gone.is_empty() { out.bare.insert(it.node, move gone) }
+    }
+    move out
+}
+
+pub fn checked_board(src: str, name: str, collect_nets: bool = false, settled: Settled = Settled {}) -> BoardModel fails { kicad_sexpr.Bad } {
     let nodes = checked_root(src, "kicad_pcb")?
     let board = board_from_nodes(src, name, nodes, settled)
     // Named-net files have no top-level net table. KiCad allocates their
@@ -1023,7 +1050,7 @@ priv fn board_text(mut board: BoardModel, src: str, nodes: [kicad_sexpr.Node], c
     }
 }
 
-priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled: Map<u64, str> = Map.new()) -> BoardModel {
+priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled: Settled = Settled {}) -> BoardModel {
     let board = BoardModel {
         name: name.clone(),
         version: 0,
@@ -1089,6 +1116,12 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                                 epsilon: child_arg(src, nodes, j, "epsilon_r", 0), loss: child_arg(src, nodes, j, "loss_tangent", 0),
                                 spec_freq: child_arg(src, nodes, j, "spec_frequency", 0),
                             }
+                            // A stackup written more than once counts once.
+                            if !sheet.layer.starts_with("dielectric") {
+                                let again = false
+                                for x in board.stack { if x.layer == sheet.layer { again = true } }
+                                if again { break }
+                            }
                             sheet.sheets = stack_sheets(src, nodes, j, sheet)
                             board.stack.push(move sheet)
                         }
@@ -1138,9 +1171,10 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let x2 = mm_to_nm(child_arg(src, nodes, cur, "end", 0))
                 let y2 = mm_to_nm(child_arg(src, nodes, cur, "end", 1))
                 let w = mm_to_nm(child_arg(src, nodes, cur, "width", 0))
-                let lay = child_arg(src, nodes, cur, "layer", 0)
-                let net = settled.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
-                board.segments.push(TrackSegment { x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, net: net })
+                let (lay, mask) = track_layers(src, nodes, cur)
+                let mask_margin = margins(src, nodes, cur, defaults).mask
+                let net = settled.nets.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
+                board.segments.push(TrackSegment { x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin })
             } else if h == "arc" {
                 let x1 = mm_to_nm(child_arg(src, nodes, cur, "start", 0))
                 let y1 = mm_to_nm(child_arg(src, nodes, cur, "start", 1))
@@ -1149,15 +1183,16 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let x2 = mm_to_nm(child_arg(src, nodes, cur, "end", 0))
                 let y2 = mm_to_nm(child_arg(src, nodes, cur, "end", 1))
                 let w = mm_to_nm(child_arg(src, nodes, cur, "width", 0))
-                let lay = child_arg(src, nodes, cur, "layer", 0)
-                let net = settled.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
-                board.arcs.push(TrackArc { x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay, net: net })
+                let (lay, mask) = track_layers(src, nodes, cur)
+                let mask_margin = margins(src, nodes, cur, defaults).mask
+                let net = settled.nets.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
+                board.arcs.push(TrackArc { x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin })
             } else if h == "via" {
                 let vx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                 let vy = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
                 let sz = mm_to_nm(child_arg(src, nodes, cur, "size", 0))
                 let dr = mm_to_nm(child_arg(src, nodes, cur, "drill", 0))
-                let net = settled.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
+                let net = settled.nets.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
                 let kind = nth_arg(src, nodes, cur, 0)
                 if kind.is_empty() { kind = "through" }
                 let vlayers = Vec.new<str>()
@@ -1172,20 +1207,10 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 }
                 let fill = child_arg(src,nodes,cur,"filling",0)
                 let cap = child_arg(src,nodes,cur,"capping",0)
-                let zones: Vec<str> = []
-                if find_child(src, nodes, cur, "zone_layer_connections") is .Some(z) {
-                    let k = z + 2
-                    while k < nodes[z].after {
-                        if !nodes[k].list { zones.push(atom_str(src, nodes, k)) }
-                        k = nodes[k].after
-                    }
-                }
                 board.vias.push(Via {
                     redrills: redrills(src, nodes, cur),
                     lands: layer_lands(src, nodes, cur),
-                    remove_unused: child_arg(src, nodes, cur, "remove_unused_layers", 0) == "yes",
-                    keep_ends: child_arg(src, nodes, cur, "keep_end_layers", 0) == "yes",
-                    zone_layers: move zones,
+                    bare: settled.bare.lookup(cur) ?? [],
                     filling: fill == "yes" || (fill != "no" && fill_vias),
                     capping: cap == "yes" || (cap != "no" && cap_vias),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
@@ -1222,7 +1247,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let w = parse_stroke_width(src, nodes, cur)
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 let fill = parse_fill_bool(src, nodes, cur)
-                board.gr_rects.push(GrRect { net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), radius_nm: mm_to_nm(child_arg(src, nodes, cur, "radius", 0)), x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, fill: fill })
+                board.gr_rects.push(GrRect { style: stroke_style(src, nodes, cur), net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), radius_nm: mm_to_nm(child_arg(src, nodes, cur, "radius", 0)), x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, fill: fill })
             } else if h == "gr_circle" {
                 let cx = mm_to_nm(child_arg(src, nodes, cur, "center", 0))
                 let cy = mm_to_nm(child_arg(src, nodes, cur, "center", 1))
@@ -1231,18 +1256,18 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let w = parse_stroke_width(src, nodes, cur)
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 let fill = parse_fill_bool(src, nodes, cur)
-                board.gr_circles.push(GrCircle { net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), cx: cx, cy: cy, ex: ex, ey: ey, width_nm: w, layer: lay, fill: fill })
+                board.gr_circles.push(GrCircle { style: stroke_style(src, nodes, cur), net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), cx: cx, cy: cy, ex: ex, ey: ey, width_nm: w, layer: lay, fill: fill })
             } else if h == "gr_poly" {
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 let w = parse_stroke_width(src, nodes, cur)
                 let fill = parse_fill_bool(src, nodes, cur)
                 let (pts, arcs) = graphic_path(src, nodes, cur, 0, 0, 0)
-                board.gr_polys.push(GrPoly { net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), pts: pts, arcs: arcs, width_nm: w, layer: lay, fill: fill })
+                board.gr_polys.push(GrPoly { style: stroke_style(src, nodes, cur), net: net_name(src, nodes, cur, board.nets), hatch: is_hatched(src, nodes, cur), pts: pts, arcs: arcs, width_nm: w, layer: lay, fill: fill })
             } else if h == "gr_text" || h == "dimension" {
                 board_text(mut board, src, nodes, cur, h)
             } else if h == "footprint" || h == "module" {
                 let dims: Vec<u64> = []
-                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults, mut dims))
+                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults, mut dims, settled))
                 let f = board.footprints.len()-1
                 for d in dims {
                     let index = board.dimensions.len()
@@ -1290,12 +1315,14 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                     }
                 }
                 let teardrop = false
+                let filled = false
                 if find_child(src, nodes, cur, "attr") is .Some(a) { teardrop = find_child(src, nodes, a, "teardrop") is .Some(_) }
                 let zc = cur + 1
                 let zend = nodes[cur].after
                 if zc < zend && !nodes[zc].list { zc = nodes[zc].after }
                 while zc < zend {
                     if nodes[zc].list && list_head(src, nodes, zc) == "filled_polygon" {
+                        filled = true
                         let zlay = child_arg(src, nodes, zc, "layer", 0)
                         if zlay.is_empty() { zlay = child_arg(src, nodes, cur, "layer", 0) }
                         if find_child(src, nodes, zc, "pts") is .Some(pidx) {
@@ -1309,6 +1336,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                     }
                     zc = nodes[zc].after
                 }
+                if teardrop && !filled { board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: child_arg(src, nodes, cur, "layer", 0), net: znet.clone(), polys: [] }) }
             }
         }
         cur = nodes[cur].after
@@ -1366,6 +1394,16 @@ struct Margins {
     mask: i64 = 0
     paste: i64 = 0
     ratio: i64 = 0
+}
+
+/// A track's copper layer, and the mask layer it opens.
+fn track_layers(src: str, nodes: [kicad_sexpr.Node], item: u64) -> (str, str) {
+    let copper = child_arg(src, nodes, item, "layer", 0)
+    let mask = ""
+    for l in word_list(src, nodes, item, "layers") {
+        if l.ends_with(".Cu") { if copper.is_empty() { copper = l.clone() } } else if l.ends_with(".Mask") { mask = l.clone() }
+    }
+    (copper, mask)
 }
 
 fn margins(src: str, nodes: [kicad_sexpr.Node], id: u64, parent: Margins) -> Margins {
@@ -1480,7 +1518,15 @@ pub fn land_radius(p: Pad, extra: Pt) -> i64 {
     std.num.max(0, base + std.num.min(extra.x, extra.y))
 }
 
-fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>) -> Footprint {
+/// Whether a footprint's property is one of the person's own fields.
+priv fn own_field(key: str) -> bool {
+    match key {
+        "Reference" | "Value" | "Datasheet" | "Description" | "Footprint" | "Sheetname" | "Sheetfile" | "Sheet name" | "Sheet file" => false
+        _ => !key.starts_with("ki_")
+    }
+}
+
+fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled) -> Footprint {
     let inherited = margins(src, nodes, fp_idx, defaults)
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
     let lay = child_arg(src, nodes, fp_idx, "layer", 0)
@@ -1550,7 +1596,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let v = nth_arg(src, nodes, cur, 1)
                 if k == "Reference" { fp.refdes = v.clone() }
                 else if k == "Value" { fp.value = v.clone() }
-                else if k == "Description" { fp.descr = v.clone() }
+                else if k == "Description" || k == "ki_description" && fp.descr.is_empty() { fp.descr = v.clone() }
                 else if k == "MPN" || k == "Mfr. No." || k == "Manufacturer_Part_Number" {
                     if fp.mpn.is_empty() { fp.mpn = v.clone() }
                 }
@@ -1585,7 +1631,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 else if k == "user" && is_text_hidden(src, nodes, cur) {
                     // KiCad has no hidden texts any more: this is a field named by how many there are.
                     let count: u64 = 4
-                    for p in fp.props { if p.key != "Reference" && p.key != "Value" && p.key != "Datasheet" && p.key != "Description" && p.key != "Footprint" { count += 1 } }
+                    for p in fp.props { if own_field(p.key) { count += 1 } }
                     fp.props.push(Prop { key: "Field$count", val: v.clone() })
                 }
                 if !is_text_hidden(src, nodes, cur) && !v.is_empty() {
@@ -1733,6 +1779,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
                 let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
+                    bare: settled.bare.lookup(cur) ?? [],
                     redrills: redrills(src, nodes, cur),
                     lands: layer_lands(src, nodes, cur),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
@@ -1793,20 +1840,20 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let w = parse_stroke_width(src, nodes, cur)
                 let fl = child_arg(src, nodes, cur, "layer", 0)
                 let fill = parse_fill_bool(src, nodes, cur)
-                fp.rects.push(GrRect { seq: cur, hatch: is_hatched(src, nodes, cur), radius_nm: mm_to_nm(child_arg(src, nodes, cur, "radius", 0)), x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl, fill: fill })
+                fp.rects.push(GrRect { style: stroke_style(src, nodes, cur), seq: cur, hatch: is_hatched(src, nodes, cur), radius_nm: mm_to_nm(child_arg(src, nodes, cur, "radius", 0)), x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl, fill: fill })
             } else if h == "fp_circle" {
                 let pc = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "center", 0)), mm_to_nm(child_arg(src, nodes, cur, "center", 1)))
                 let pe = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))
                 let w = parse_stroke_width(src, nodes, cur)
                 let fl = child_arg(src, nodes, cur, "layer", 0)
                 let fill = parse_fill_bool(src, nodes, cur)
-                fp.circles.push(GrCircle { seq: cur, hatch: is_hatched(src, nodes, cur), cx: pc.x, cy: pc.y, ex: pe.x, ey: pe.y, width_nm: w, layer: fl, fill: fill })
+                fp.circles.push(GrCircle { style: stroke_style(src, nodes, cur), seq: cur, hatch: is_hatched(src, nodes, cur), cx: pc.x, cy: pc.y, ex: pe.x, ey: pe.y, width_nm: w, layer: fl, fill: fill })
             } else if h == "fp_poly" {
                 let fl = child_arg(src, nodes, cur, "layer", 0)
                 let w = parse_stroke_width(src, nodes, cur)
                 let fill = parse_fill_bool(src, nodes, cur)
                 let (pts, arcs) = graphic_path(src, nodes, cur, fx, fy, fang)
-                fp.polys.push(GrPoly { seq: cur, hatch: is_hatched(src, nodes, cur), pts: pts, arcs: arcs, width_nm: w, layer: fl, fill: fill })
+                fp.polys.push(GrPoly { style: stroke_style(src, nodes, cur), seq: cur, hatch: is_hatched(src, nodes, cur), pts: pts, arcs: arcs, width_nm: w, layer: fl, fill: fill })
             }
         }
         cur = nodes[cur].after
