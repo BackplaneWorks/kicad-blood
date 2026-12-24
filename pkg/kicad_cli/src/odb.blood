@@ -1456,20 +1456,31 @@ priv fn push_ct_rect(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64)
     b.push_str("OE\nCE\n")
 }
 
+priv fn pin_label(pad: kicad_cli.model.Pad, index: u64) -> str {
+    if pad.kind == "np_thru_hole" { return "NPTH$index" }
+    let name = pad.num.trim().replace(" ", "_")
+    if name.is_empty() { "PAD$index" } else { name }
+}
+
+// Both sides share the same package dictionary in steps/pcb/eda/data.
+priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
+    let pname = fp_lib_item_name(fp.lib_id)
+    let kbuf = std.bytes.Bytes.new()
+    kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
+    for pad in fp.pads {
+        let lp = fp_local_pt(fp, pad.x, pad.y)
+        kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
+        kbuf.push_i64(lp.x / 1000); kbuf.push_str(","); kbuf.push_i64(lp.y / 1000)
+        kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
+    }
+    kbuf.to_str() ?? pname.clone()
+}
+
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel) {
     let seen: Map<str, bool> = Map.new()
     for fp in board.footprints {
         let pname = fp_lib_item_name(fp.lib_id)
-        // Key by package name + pad count + first/last local pad positions
-        let kbuf = std.bytes.Bytes.new()
-        kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
-        for pad in fp.pads {
-            let lp = fp_local_pt(fp, pad.x, pad.y)
-            kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
-            kbuf.push_i64(lp.x / 1000); kbuf.push_str(","); kbuf.push_i64(lp.y / 1000)
-            kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
-        }
-        let key = kbuf.to_str() ?? pname.clone()
+        let key = package_key(fp)
         if seen.lookup(key) is .Some(_) { continue }
         seen.insert(move key, true)
 
@@ -1561,7 +1572,7 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         }
         for pi in 0..fp.pads.len() {
             let pad = fp.pads[pi]
-            let pin_name = if pad.num.trim().is_empty() { "PAD$pi" } else { pad.num.trim().replace(" ", "_") }
+            let pin_name = pin_label(pad,pi)
             let ptype = if pad.drill_nm > 0 { "T" } else { "S" }
             let etype = if pad.kind == "np_thru_hole" { "M" } else { "E" }
             let mtype = if pad.kind == "np_thru_hole" { "H" }
@@ -1752,16 +1763,28 @@ test "ODB height field fallback honors metric and imperial units" {
 }
 
 priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str, is_bot: bool, heights: Map<str,i64>) -> (u64, str) {
-    let (_, net_id) = collect_all_nets(board)
+    let (names, net_id) = collect_all_nets(board)
+    // SNT numbering is per net in eda/data, in track, arc, via, pad order.
+    let subnet: Vec<u64> = []
+    for _ in names { subnet.push(0) }
+    for seg in board.segments { subnet[net_id.lookup(seg.net) ?? 0] += 1 }
+    for arc in board.arcs { subnet[net_id.lookup(arc.net) ?? 0] += 1 }
+    for via in board.vias { subnet[net_id.lookup(via.net) ?? 0] += 1 }
     let cbuf = std.bytes.Bytes.with_capacity(16384)
     cbuf.push_str("UNITS=MM\n@0 .comp_mount_type\n@1 .no_pop\n@2 .comp_height\n")
     let pkg_tbl = sym_new()
     let count: u64 = 0
     let mir = if is_bot { "M" } else { "N" }
     for fp in board.footprints {
-        if fp.layer != want_layer { continue }
+        let pidx = sym_intern(mut pkg_tbl, package_key(fp))
+        if fp.layer != want_layer {
+            for pad in fp.pads {
+                let nid = if pad.kind == "np_thru_hole" { 0 } else { net_id.lookup(pad.net) ?? 0 }
+                subnet[nid] += 1
+            }
+            continue
+        }
         let pname = if !fp.lib_id.is_empty() { odb_part_name(fp.lib_id) } else { fp.value.clone() }
-        let pidx = sym_intern(mut pkg_tbl, pname)
         let rot = norm_mdeg(-fp.angle_mdeg)
         let mtype: u64 = if fp.smd { 1 } else if fp.through_hole { 2 } else { 0 }
         cbuf.push_str("CMP "); cbuf.push_u64(pidx); cbuf.push_str(" ")
@@ -1779,29 +1802,34 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         }
         if height > 0 { cbuf.push_str(",2="); push_mm(mut cbuf, height) }
         cbuf.push_str("\n")
-        let has_val_prop = false
+        // KiCad writes one single-line PRP per normalized field name.
+        let keys: Vec<str> = []
+        let fields: Map<str,str> = Map.new()
         for pr in fp.props {
             if pr.key == "Reference" || pr.key == "Footprint" || pr.key == "Sheetfile" || pr.key == "Sheetname" || pr.key.starts_with("ki_") {
                 continue
             }
-            if pr.key == "Value" { has_val_prop = true }
-            cbuf.push_str("PRP "); cbuf.push_str(odb_prop_key(pr.key))
-            cbuf.push_str(" '"); cbuf.push_str(pr.val); cbuf.push_str("'\n")
+            let key = odb_prop_key(pr.key)
+            if !fields.contains(key) { keys.push(key.clone()) }
+            fields.insert(key, pr.val.clone())
         }
-        if !has_val_prop {
-            cbuf.push_str("PRP Value '"); cbuf.push_str(fp.value); cbuf.push_str("'\n")
+        if !fields.contains("Value") { keys.push("Value"); fields.insert("Value",fp.value.clone()) }
+        for key in keys {
+            let value = (fields.lookup(key) ?? "").replace("\r","").replace("\n"," ")
+            cbuf.push_str("PRP "); cbuf.push_str(key)
+            cbuf.push_str(" '"); cbuf.push_str(value); cbuf.push_str("'\n")
         }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" { continue }
-            let nid = net_id.lookup(pad.net) ?? 0
+            let nid = if pad.kind == "np_thru_hole" { 0 } else { net_id.lookup(pad.net) ?? 0 }
             let prot = norm_mdeg(-pad.angle_mdeg)
-            let pnum = if pad.num.is_empty() { "${pin_i + 1}" } else { pad.num.clone() }
+            let pnum = pin_label(pad,pin_i)
             cbuf.push_str("TOP "); cbuf.push_u64(pin_i); cbuf.push_str(" ")
             push_mm(mut cbuf, pad.x); cbuf.push_str(" "); push_mm(mut cbuf, -pad.y)
             cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, prot * 1000, 3)
             cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
-            cbuf.push_u64(nid); cbuf.push_str(" 0 "); cbuf.push_str(pnum); cbuf.push_str("\n")
+            cbuf.push_u64(nid); cbuf.push_str(" "); cbuf.push_u64(subnet[nid]); subnet[nid] += 1
+            cbuf.push_str(" "); cbuf.push_str(pnum); cbuf.push_str("\n")
             pin_i += 1
         }
         count += 1

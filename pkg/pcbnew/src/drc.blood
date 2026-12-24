@@ -780,6 +780,27 @@ priv fn nearby_assignments(s: State, n: u64, seeds: [u64]) -> Vec<u64> {
     result
 }
 
+// Translating a single, uniquely numbered pad cannot move the
+// courtyard or change the annulus of a sibling pad. Retain broader checks
+// for net ties, stacked pads, possible hole/courtyard interactions and spatial rules.
+priv fn local_pad(s: State, b: pcbnew.board.Board, i: u64, area: pcbnew.geom.Box2) -> bool {
+    let it = b.items[i]
+    if it.kind != .Pad || it.fp == NONE { return false }
+    let pad = b.pads[it.sub]
+    let fp = b.fps[it.fp]
+    if pad.number.is_empty() || !fp.net_ties.is_empty() { return false }
+    if it.hr > 0 {
+        for f in pcbnew.boxes.query(s.yards, area) {
+            if f == it.fp { continue }
+            if pcbnew.geom.box_hits(s.rules.front[f].bb, area) || pcbnew.geom.box_hits(s.rules.back[f].bb, area) { return false }
+        }
+    }
+    for k in fp.first..fp.first + fp.count {
+        if k != i && b.items[k].kind == .Pad && b.pads[b.items[k].sub].number == pad.number { return false }
+    }
+    true
+}
+
 /// Works out what a change affects.
 pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run {
     let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
@@ -816,6 +837,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         if it.kind is .Zone | .Footprint { broad = true }
         if it.kind == .Zone { poured = true }
         if drawing || it.fp == NONE { continue }
+        if c.translation_only && c.items.len() == 1 && !c.removed_area && !s.spatial && local_pad(s, b, i, area) { continue }
         // Net ties, courtyards and pad numbers tie the parts of a footprint together.
         let fp = b.fps[it.fp]
         run.hot[fp.item] = true
@@ -990,6 +1012,12 @@ pub struct Schedule {
     pads: Vec<u64>
 }
 
+/// Profile the scope without exposing mutable scheduling data to callers.
+pub fn scope_summary(plan: Schedule) -> str {
+    let box = plan.run.area
+    "bounds ${box.x0} ${box.y0} ${box.x1} ${box.y1} hot ${plan.on.len()} nearby ${plan.around.len()} air ${plan.run.air.len()} all_air ${plan.run.all_air}"
+}
+
 pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Schedule {
     let run = affected(s, b, change)
     // Changed items lead pair checks; items around them are looked at on their own.
@@ -1132,7 +1160,7 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         14 => clusters(mut log, run, s, b)
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
-        18 => slivers(mut log, s, b, on)
+        18 => slivers(mut log, s, b, on, if run.whole { .None } else { .Some(run.area) })
         20 => creepage(mut log, s, b)
         _ => outline_ok(mut log, run, s, b)
     }
@@ -1824,7 +1852,10 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
         meet(mut log, run, s, b, i, j, layer)
     } else if it.kind == .Pad {
-        if o.kind == .Pad && !mine(run, b, i, j) { return }
+        // copper_gaps visits both directions even when only one pad
+        // moved. Use the full check's owner, including mask-only holes
+        // which cannot lead a check on a copper layer.
+        if o.kind == .Pad && !precedes(b, i, j) { return }
         pad_meet(mut log, run, s, b, i, j, layer)
     } else {
         if other_wire || (o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
