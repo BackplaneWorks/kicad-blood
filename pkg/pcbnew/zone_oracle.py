@@ -1,7 +1,8 @@
 """Compare simple solid F.Cu pours to KiCad's checked Gerber regions.
 
 Requires sexpdata and shapely. Build with blood build zone_probe.fill.main -o PATH.
-Only nets with one F.Cu zone qualify. Add --board-engine PROBE
+Only nets with one F.Cu zone qualify. Teardrops count towards that
+limit but require the dedicated teardrop_refill_diff.py comparison. Add --board-engine PROBE
 (blood build zone_probe.board.main -o PROBE) for board-derived obstacles.
 Without it the comparison isolates the outline opening stage.
 """
@@ -25,6 +26,22 @@ def children(node, key):
 
 def value(node, key):
     return next((e[1] for e in children(node, key)), None)
+
+
+def board_zones(root):
+    # read_zone counts all preceding zones, including footprint children,
+    # when assigning zone_io.made_id to an anonymous zone.
+    ordinal = 0
+    for item in root[1:]:
+        if not isinstance(item, list) or not item:
+            continue
+        kind = str(item[0])
+        if kind in ('module', 'footprint'):
+            ordinal += len(children(item, 'zone'))
+        elif kind == 'zone':
+            uid = value(item, 'uuid') or value(item, 'tstamp')
+            yield item, str(uid) if uid else f'5a4f4e45-0000-4000-8000-{ordinal:012d}'
+            ordinal += 1
 
 
 def gerber_regions(text):
@@ -65,17 +82,30 @@ def compare(board, args):
     regions = defaultdict(list)
     for name, shape in gerber_regions(text):
         regions[name].append(shape)
-    zones = children(sexpdata.loads(board.read_text()), 'zone')
-    front = [z for z in zones if value(z, 'layer') == 'F.Cu']
-    nets = Counter(value(z, 'net') for z in front)
-    for z in zones:
+    root = sexpdata.loads(board.read_text())
+    names = {n[1]: n[2] for n in children(root, 'net') if len(n) >= 3}
+
+    def net_name(z):
+        net = value(z, 'net')
+        if isinstance(net, int):
+            return value(z, 'net_name') or names.get(net, '')
+        return net
+
+    zones = list(board_zones(root))
+    front = [(z, uid) for z, uid in zones if value(z, 'layer') == 'F.Cu']
+    nets = Counter(net_name(z) for z, _ in front)
+    for z, _ in zones:
         for layers in children(z, 'layers'):
             if set(layers[1:]) & {'F.Cu', '*.Cu', 'F&B.Cu'}:
-                nets[value(z, 'net')] += 1
+                nets[net_name(z)] += 1
     cases = []
     ids = []
-    for z in front:
-        net = value(z, 'net')
+    drops = 0
+    for z, uid in front:
+        if any(children(attr, 'teardrop') for attr in children(z, 'attr')):
+            drops += 1
+            continue
+        net = net_name(z)
         outlines = children(z, 'polygon')
         if net not in regions or nets[net] != 1 or len(outlines) != 1:
             continue
@@ -85,15 +115,22 @@ def compare(board, args):
         if not 3 <= len(points) <= 12:
             continue
         ring = [dict(x=round(x*1e6), y=round(y*1e6)) for _, x, y in points]
-        ids.append(value(z, "uuid"))
+        ids.append(uid)
         cases.append((net, dict(outline=[ring], minimum=round(value(z, 'min_thickness')*1e6))))
+    if drops:
+        print(board.name, 'F.Cu teardrops outside solid-zone comparison', drops)
     if not cases:
         print(board.name, 'no eligible regions', len(front), 'single-layer F.Cu zones')
         return
     start = perf_counter()
     if args.board_engine:
-        jobs = subprocess.check_output([args.board_engine.resolve(), board,
-                                        board.with_suffix('.kicad_pro'), *ids], text=True)
+        project = board.with_suffix('.kicad_pro')
+        with tempfile.TemporaryDirectory() as tmp:
+            if not project.exists():
+                project = Path(tmp, 'defaults.json')
+                project.write_text('{}')
+            jobs = subprocess.check_output([args.board_engine.resolve(), board, project, *ids],
+                                           text=True)
     else:
         jobs = ''.join(json.dumps(z)+'\n' for _, z in cases)
     run = subprocess.run([args.engine], input=jobs,
