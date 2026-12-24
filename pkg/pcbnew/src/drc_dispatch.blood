@@ -134,6 +134,7 @@ priv struct PreparedDrc {
     text: str
     project: str
     rules: str
+    sheet: Option<str>
     board: pcbnew.board.Board
     state: State
     reports: Vec<ScopeRows>
@@ -198,14 +199,18 @@ priv fn is_abs_path(p: str) -> bool {
         (p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\'))
 }
 
-priv fn load_drawing_sheet(mut b: pcbnew.board.Board, board_path: str) needs { std.sys.Fs } {
-    if b.sheet_file.is_empty() { return }
+priv fn sheet_path(file: str, board_path: str) -> str {
     let dir = dir_of(board_path)
-    let resolved = b.sheet_file.replace(r"${KIPRJMOD}", dir)
-    if !is_abs_path(resolved) { resolved = "$dir/$resolved" }
-    if (try std.sys.Fs.read_text(resolved)).ok() is .Some(wks) {
-        pcbnew.board.read_drawing_sheet(mut b, wks)
-    }
+    let resolved = file.replace(r"${KIPRJMOD}", dir)
+    if is_abs_path(resolved) { move resolved } else { "$dir/$resolved" }
+}
+
+// A missing file can appear while an editor keeps the same board open.
+// Compare the actual sheet, including absence, just like project and rules.
+priv fn drawing_sheet_source(b: pcbnew.board.Board, board_path: str) -> Option<str> needs { std.sys.Fs } {
+    if b.sheet_file.is_empty() { return .None }
+    let resolved = sheet_path(b.sheet_file, board_path)
+    (try std.sys.Fs.read_text(resolved)).ok()
 }
 
 /// Answers the DRC ops, or None for another op.
@@ -238,7 +243,8 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let area = drc_scope(v)
     if !cache.entries.is_empty() {
         let prior = cache.entries[0]
-        if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules {
+        if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules &&
+            prior.sheet == drawing_sheet_source(prior.board, path) {
             return reuse_scope(mut cache, name, v, area)
         }
     }
@@ -251,7 +257,8 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
             std.json.Bad { .. } => return .Some("{\"ok\":false,\"error\":\"malformed project\",\"file\":${std.json.encode("$base.kicad_pro")}}")
         }
     }
-    load_drawing_sheet(mut b, path)
+    let sheet = drawing_sheet_source(b, path)
+    if sheet is .Some(wks) { pcbnew.board.read_drawing_sheet(mut b, wks) }
     let s = if !cache.entries.is_empty() && cache.entries[0].path == path {
         prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
     } else { prepare(mut b, project, rules) }
@@ -259,14 +266,14 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let core = rows(b, s, report)
     cache.entries.clear()
     cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, rules: move rules,
-        board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
+        sheet: move sheet, board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
     cache.preparations += 1
     reply(name, v, mut cache.entries[0], 0)
 }
 
 /// Query a specific successful preparation of this open document. The owner
 /// must discard its token when the document changes. A stale token, a changed
-/// project or rules, or supplied replacement text requires dispatch_live.
+/// project, rules or sheet, or supplied replacement text requires dispatch_live.
 pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
     if cache.entries.is_empty() || token != cache.preparations || v.get_view("text").is_some() { return .None }
     let name = op.replace("kiapi.backplane.v2.", "")
@@ -278,7 +285,7 @@ pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.V
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
     if prior.project != project { return .None }
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
-    if prior.rules != rules { return .None }
+    if prior.rules != rules || prior.sheet != drawing_sheet_source(prior.board, path) { return .None }
     reuse_scope(mut cache, name, v, drc_scope(v))
 }
 
