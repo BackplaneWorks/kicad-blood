@@ -1838,6 +1838,10 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None if sheet.tools.in_line().is_some() => {
+                    let (name, at, of) = sheet.tools.in_line().expect("just looked");
+                    format!("Click to place {name} ({at} of {of}) · Tab skip, Enter or double-click stop, Esc leave the rest")
+                }
                 None if sheet.tools.tuned().is_some() => {
                     let t = sheet.tools.tuned().expect("just looked");
                     let mm = |v| ui::format_coord(v, status.use_mils);
@@ -2589,6 +2593,8 @@ impl KicadBloodPane {
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
             RepeatLast => self.repeat_last()?,
+            GrabUnconnected => self.grab_unconnected()?,
+            MoveEach => self.move_each()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -2719,6 +2725,7 @@ impl KicadBloodPane {
             Cancel => tools.cancel(),
             Finish => edits = tools.finish(),
             StepBack => tools.step_back(),
+            Skip => _ = tools.skip(),
             Delete => edits = tools.delete(&mut pick),
             Move => tools.pick_up(false, false, &mut pick),
             Drag => tools.pick_up(true, false, &mut pick),
@@ -2740,6 +2747,9 @@ impl KicadBloodPane {
                 tools.guide(cursor, &mut pick);
             }
             Via => tools.via(cursor, &mut pick),
+            // While a track is drawn the key puts a via and goes on, as in KiCad.
+            LayerToggle if tools.routing() => tools.via(cursor, &mut pick),
+            LayerToggle => tools.layer = if tools.layer == FRONT { BACK } else { FRONT }.into(),
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
@@ -3726,6 +3736,9 @@ fn palette(id: &str) -> Option<Entry> {
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
         "edit.repeat" => Command::RepeatLast,
+        "select.grab" => Command::GrabUnconnected,
+        "tool.move_each" => Command::MoveEach,
+        "layer.toggle" => Command::LayerToggle,
         "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
