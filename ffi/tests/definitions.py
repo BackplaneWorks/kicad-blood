@@ -84,3 +84,43 @@ with tempfile.TemporaryDirectory() as tmp:
     assert text(doc) == start
     assert lib.kb_doc_close(doc) == OK
     print(f"{sheet}: new definition placed, KiCad lists {parts(after)} parts, undone to the original text")
+
+
+def board_sections(board):
+    """Exercise the same document transactions Board Setup uses, without saving."""
+    doc = U()
+    assert lib.kb_doc_open(*s(str(board)), c.byref(doc)) == OK
+    try:
+        before = text(doc)
+        changes = []
+        after = before
+        for name in ("general", "layers", "setup"):
+            hi, lo = U(), U()
+            assert lib.kb_section_id(*s(name), c.byref(hi), c.byref(lo)) == OK
+            key = hi.value << 64 | lo.value
+            assert key and key != definition(name)
+            n = U()
+            args = (doc, U(0), hi, lo)
+            assert lib.kb_item_sexpr(*args, None, Z(0), c.byref(n)) == SMALL
+            buf = c.create_string_buffer(n.value)
+            assert lib.kb_item_sexpr(*args, buf, Z(n.value), c.byref(n)) == OK
+            original = buf.raw.decode()
+            assert original.startswith("(" + name) and before.count(original) == 1
+            # Change only whitespace so each replacement remains valid for any stackup.
+            replacement = original[:-1] + "  )"
+            changes.append((key, replacement))
+            after = after.replace(original, replacement)
+        assert tx(doc, "setup", *changes) == OK
+        assert text(doc) == after != before
+        assert lib.kb_undo(doc, *s("setup")) == OK and text(doc) == before
+        assert lib.kb_redo(doc, *s("setup")) == OK and text(doc) == after
+        for raw, expected in ((b"", -13), (b"footprint", -13), (b"\xff", -2)):
+            hi, lo = U(1), U(2)
+            assert lib.kb_section_id(raw, Z(len(raw)), c.byref(hi), c.byref(lo)) == expected
+            assert hi.value == lo.value == 0
+        print("Board header sections read, committed, undone and redone")
+    finally:
+        assert lib.kb_doc_close(doc) == OK
+
+
+board_sections(project / f"{project.name}.kicad_pcb")
