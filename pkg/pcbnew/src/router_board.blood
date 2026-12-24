@@ -180,6 +180,15 @@ priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Opti
         let gap = if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap(b,idx.compiled[0],slot,e,s.trace.clearance) }
         if gap < 0 { continue }
+        if !via && e.kind == .Clearance && b.items[e.item].kind == .Track {
+            let other = b.items[e.item]
+            let track = Segment {
+                a:Point { x:other.at.x,y:other.at.y },b:Point { x:other.end.x,y:other.end.y },
+                trace:Trace { net:e.net,width:other.width,layers:e.layers }
+            }
+            if segment_hit(s,track,gap) { found.push((i,gap)) }
+            continue
+        }
         let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], gap)
         if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push((i,gap)) }
     }
@@ -213,16 +222,45 @@ priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segme
     .Some(move hits)
 }
 
-// Refine only around actual hits. A filled shape supplies a conservative
-// bounding capsule for the next detour. Validate every final leg against
-// the original primitives, including shapes absent from the first pass.
+// Walk and shove both work with capsules. A stroke or disk already is
+// one. For polygons first try the capsule inside the bounds, then use
+// the enclosing capsule if the exact geometry still blocks a leg.
+priv fn obstacle_proxy(b: pcbnew.board.Board,e: Obstacle,gap: i64,wide: bool) -> Option<Segment> {
+    let p = b.geo.prims[e.prim]
+    if !wide && p.bow == pcbnew.geom.NONE && (p.len == 1 || p.len == 2) && p.r > 0 {
+        let a = b.geo.pts[p.first]
+        let z = b.geo.pts[p.first+p.len-1]
+        return .Some(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },
+            trace:Trace { net:0,width:2*p.r,layers:e.layers,clearance:gap } })
+    }
+    let box = p.bb
+    let guard = Guard { actor_id:"",layers:e.layers,area:Area {
+        min_x:box.x0,min_y:box.y0,max_x:box.x1,max_y:box.y1 } }
+    let .Some(proxy) = fence(guard) else { return .None }
+    proxy.trace.clearance = gap
+    if !wide {
+        let half = proxy.trace.width/2
+        if box.x1-box.x0 >= box.y1-box.y0 {
+            proxy.a.x += half
+            proxy.b.x = std.num.max(proxy.a.x,proxy.b.x-half)
+        } else {
+            proxy.a.y += half
+            proxy.b.y = std.num.max(proxy.a.y,proxy.b.y-half)
+        }
+    }
+    .Some(proxy)
+}
+
+// Validate every final leg against the original board geometry.
 pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
                   leases: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
     if !valid_point(c.start) || !valid_point(c.finish) || !valid_trace(c.trace) || c.start == c.finish { return .None }
     let proxies = leases.clone()
     let seen: Set<u64> = Set.new()
+    let wide: Set<u64> = Set.new()
     for _ in 0..budget {
         let .Some(path) = walk(c.start, c.finish, c.trace, proxies, margin, budget) else { return .None }
+        let pass: Set<u64> = Set.new()
         let blocked = false
         let added = false
         for s in path {
@@ -230,15 +268,11 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
             for hit in found {
                 let i = hit.0
                 blocked = true
-                if !seen.insert(i) { continue }
+                if !pass.insert(i) { continue }
+                let known = !seen.insert(i)
+                if known && !wide.insert(i) { continue }
                 added = true
-                let e = idx.entries[i]
-                let p = b.geo.prims[e.prim]
-                let box = p.bb
-                let guard = Guard { actor_id: "", layers: e.layers,
-                    area: Area { min_x: box.x0, min_y: box.y0, max_x: box.x1, max_y: box.y1 } }
-                let .Some(proxy) = fence(guard) else { return .None }
-                proxy.trace.clearance = hit.1
+                let .Some(proxy) = obstacle_proxy(b,idx.entries[i],hit.1,known) else { return .None }
                 proxies.push(proxy)
             }
         }
