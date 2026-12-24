@@ -41,6 +41,8 @@ mod back_annotate;
 mod change_symbol;
 #[path = "pane/clipboard.rs"]
 mod clipboard;
+#[path = "pane/new_copies.rs"]
+mod new_copies;
 #[path = "pane/routing.rs"]
 mod routing;
 pub use routing::Sort as ViaSort;
@@ -1598,7 +1600,7 @@ impl KicadBloodPane {
     // Edits
 
     /// The person's edits. An agent's region under one is taken over.
-    fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
+    fn apply_edits(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         if edits.is_empty() {
             return Ok(vec![]);
         }
