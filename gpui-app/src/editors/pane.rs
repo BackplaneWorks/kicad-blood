@@ -305,7 +305,7 @@ impl Sheet {
     /// Take in what agents did through the KiCad API. True when the canvas changed.
     fn catch_up(&mut self) -> Result<bool, String> {
         let news = self.doc.take_news();
-        let changed = self.doc.revision() != self.shown;
+        let changed = self.doc.take_redrawn() | (self.doc.revision() != self.shown);
         if changed {
             self.refresh()?;
         }
@@ -1669,7 +1669,7 @@ impl KicadBloodPane {
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
             match sheet.doc.behind() {
-                Ok(behind) => self.behind = behind,
+                Ok(behind) => self.behind = behind || sheet.doc.classes_stale(),
                 Err(e) => caught = Err(e),
             }
         } else {
@@ -2836,10 +2836,19 @@ impl KicadBloodPane {
         if self.reading || !std::mem::take(&mut self.behind) {
             return;
         }
-        let Some(sheet) = self.sheets.get(&mode) else { return };
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        // Net class colours can wait until the person has finished an edit.
+        let colours_only = !sheet.doc.behind().unwrap_or(true);
         self.reading = true;
-        let reader = sheet.doc.reader();
         cx.spawn(async move |this, cx| {
+            if colours_only {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+            }
+            let Ok(Some(reader)) = this.update(cx, |this, _| {
+                let sheet = this.sheets.get(&mode);
+                this.reading = sheet.is_some();
+                sheet.map(|s| s.doc.reader())
+            }) else { return };
             let began = Instant::now();
             let read = cx.background_executor().spawn(async move { reader.read() }).await;
             let took = began.elapsed();

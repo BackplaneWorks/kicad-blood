@@ -47,6 +47,8 @@ mod ratsnest;
 pub use ratsnest::{Loose, Unrouted};
 #[path = "board_text.rs"]
 mod board_text;
+#[path = "look.rs"]
+mod look;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -150,6 +152,7 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 struct Doc {
     h: u64,
     fonts: board_text::Fonts,
+    looks: look::Looks,
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
@@ -370,6 +373,7 @@ impl Doc {
         profile.mark("scene_arrays");
         let named = self.named()?;
         profile.mark("references");
+        self.read_looks()?;
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -434,12 +438,15 @@ impl Doc {
                     text = format!("{new}{unit}");
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
-                    out.push((Item { id, layer, color: if cut { 0x10161eff } else { color }, shape }, p.item));
+                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
+                        out.push((Item { id, layer, color, shape }, p.item));
+                    }
                 }
                 continue;
             }
             let mut emit = |shape| {
-                out.push((Item { id, layer, color, shape }, p.item))
+                let shapes = self.styled(&p, id, color, shape);
+                out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)))
             };
             let a = xy(p.x0, p.y0);
             let b = xy(p.x1, p.y1);
@@ -646,6 +653,10 @@ impl Reader {
         self.doc.refresh()?;
         self.changes = self.doc.since(self.base)?;
         self.unsaved = self.doc.unsaved()?;
+        // The sheet is drawn all the same, in the colours known so far.
+        if let Err(e) = self.doc.show_classes() {
+            log::warn!("Net class colours: {e}");
+        }
         Ok(self)
     }
 }
@@ -862,6 +873,15 @@ impl Session for Doc {
         }
         Ok(true)
     }
+    fn show_classes(&mut self) -> R<bool> {
+        Doc::show_classes(self)
+    }
+    fn classes_stale(&self) -> bool {
+        Doc::classes_stale(self)
+    }
+    fn take_redrawn(&mut self) -> bool {
+        std::mem::take(&mut self.looks.redrawn)
+    }
     fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
         Doc::review(self, focus)
     }
@@ -1046,6 +1066,8 @@ impl Session for Doc {
         doc.page = self.page.clone();
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
+        doc.fonts = self.fonts.clone();
+        doc.looks = self.looks.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
@@ -1066,6 +1088,9 @@ impl Session for Doc {
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
         self.owners = std::mem::take(&mut doc.owners);
+        self.fonts = std::mem::take(&mut doc.fonts);
+        self.looks = std::mem::take(&mut doc.looks);
+        self.sheet_nets = std::mem::take(&mut doc.sheet_nets);
         Some((changes, unsaved))
     }
     fn take_over(&mut self) -> R<String> {

@@ -399,6 +399,15 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn show_classes(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn classes_stale(&self) -> bool {
+        false
+    }
+    fn take_redrawn(&mut self) -> bool {
+        false
+    }
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
@@ -702,6 +711,20 @@ impl Document {
     pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
+    }
+    /// Gives the wires of a schematic the colours of their net classes as they are now. True when
+    /// the scene has to be read again.
+    pub fn show_classes(&mut self) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_classes()
+    }
+    /// Whether a `reader` has to work out the net class colours of a schematic again.
+    pub fn classes_stale(&self) -> bool {
+        self.engine.classes_stale()
+    }
+    /// Whether such a reader changed the drawing since this was last asked.
+    pub fn take_redrawn(&mut self) -> bool {
+        self.engine.take_redrawn()
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
         self.engine.scene()
