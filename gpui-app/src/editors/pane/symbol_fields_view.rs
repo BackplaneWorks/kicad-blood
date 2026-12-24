@@ -175,6 +175,11 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                     } else if reference {
                         d = d.pl(px(if row.inner { 28. } else { 21. }));
                     }
+                    if marks && row.parts.iter().all(|&p| table.parts[p].inherited.value(&column.name).is_some()) {
+                        return d.tooltip(tooltip("Set by a parent sheet", None, t))
+                            .child(ticked(true, t.dim()))
+                            .child(icon(Icon::Lock).size(px(10.)).text_color(t.dim()));
+                    }
                     match writing {
                         Some(text) => d.child(typed(text, &t)),
                         None if marks => d.child(match (mixed, text.is_empty()) {

@@ -32,6 +32,82 @@ fn flag(value: &Sexpr, key: &str, on: &str, legacy: bool) -> bool {
     (value.arg(0) == on) ^ (legacy && key == BOM)
 }
 
+/// The first four MARKS are DNP, BOM, board and simulation. Position
+/// file exclusion belongs to the symbol alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Inherited([bool; 4]);
+impl Inherited {
+    pub(super) fn value(self, column: &str) -> Option<&'static str> {
+        MARKS
+            .iter()
+            .zip(self.0)
+            .find_map(|(mark, on)| (on && mark.column == column).then_some(mark.says))
+    }
+    pub(super) fn common(self, other: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] && other.0[i]))
+    }
+}
+
+/// Each sheet block is in the parent file. Index its settings by the
+/// full path to the child, then fold ancestor settings from the root down.
+pub(super) fn sheet_flags(
+    sheets: &[(PathBuf, Sexpr)],
+    copies: &impl Fn(&Path) -> Vec<String>,
+    project: &str,
+    variant: &str,
+) -> HashMap<String, Inherited> {
+    let mut direct = HashMap::new();
+    for (file, sheet) in sheets {
+        let parents = copies(file);
+        let legacy = sheet
+            .get("version")
+            .and_then(|v| v.num(0))
+            .is_some_and(|v| v < 20260306.);
+        for block in sheet.all("sheet") {
+            let Some(uuid) = block.get("uuid").map(|u| u.arg(0)) else {
+                continue;
+            };
+            for parent in &parents {
+                let parent = parent.trim_end_matches('/');
+                let overrides = if variant.is_empty() {
+                    None
+                } else {
+                    block
+                        .get("instances")
+                        .into_iter()
+                        .flat_map(|n| n.all("project"))
+                        .flat_map(|owner| owner.all("path").map(move |p| (owner, p)))
+                        .filter(|(_, p)| p.arg(0).trim_end_matches('/') == parent)
+                        .min_by_key(|(o, _)| o.arg(0) != project)
+                        .and_then(|(_, p)| p.all("variant").find(|v| named(v, variant)))
+                };
+                let flags = Inherited(std::array::from_fn(|i| {
+                    let m = &MARKS[i];
+                    if let Some(value) = overrides.and_then(|v| v.get(m.key)) {
+                        flag(value, m.column, m.on, legacy)
+                    } else {
+                        block.get(m.key).is_some_and(|v| v.arg(0) == m.on)
+                    }
+                }));
+                direct.insert(format!("{parent}/{uuid}"), flags);
+            }
+        }
+    }
+    let mut paths = direct.keys().cloned().collect::<Vec<_>>();
+    paths.sort_unstable();
+    for path in paths {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            if let Some(above) = direct.get(parent).copied() {
+                let flags = direct.get_mut(&path).unwrap();
+                for (f, inherited) in flags.0.iter_mut().zip(above.0) {
+                    *f |= inherited;
+                }
+            }
+        }
+    }
+    direct
+}
+
 pub(super) fn read(
     file: &Path,
     sheet: &Sexpr,
@@ -317,5 +393,110 @@ mod tests {
         if let Some(csv) = std::env::var_os("KB_VARIANT_CSV") {
             assert_eq!(t.csv(), std::fs::read_to_string(csv).unwrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod inherited_tests {
+    use super::super::{BOM, DNP, collect_variant, schematic_hierarchy, sexpr};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ancestors_and_repeated_sheets_do_not_stamp_symbol_values() {
+        let root = sexpr::parse(
+            r#"(kicad_sch (version 20260722)
+            (sheet (uuid "a") (dnp yes) (exclude_from_sim yes) (on_board no)
+             (instances (project "p" (path "/r" (variant (name "Alt") (dnp no))))))
+            (sheet (uuid "b")))"#,
+        )
+        .unwrap();
+        let middle = sexpr::parse(
+            r#"(kicad_sch (version 20260722)
+            (sheet (uuid "c") (instances (project "p"
+               (path "/r/a" (variant (name "Alt") (in_bom no)))
+               (path "/r/b" (variant (name "Alt") (dnp yes)))))))"#,
+        )
+        .unwrap();
+        let child=sexpr::parse(r#"(kicad_sch (version 20260722)
+            (symbol (uuid "x") (property "Reference" "R1") (property "Value" "1K")
+                (instances (project "p" (path "/r/a/c" (reference "R1")) (path "/r/b/c" (reference "R2"))))))"#).unwrap();
+        let sheets = vec![
+            ("leaf".into(), child),
+            ("parent".into(), middle),
+            ("root".into(), root),
+        ];
+        let copies = |file: &Path| match file.to_str().unwrap() {
+            "root" => vec!["/r".into()],
+            "parent" => vec!["/r/a".into(), "/r/b".into()],
+            _ => vec!["/r/a/c".into(), "/r/b/c".into()],
+        };
+        let build = |variant: &str| {
+            let (symbols, parts) = collect_variant(&sheets, copies, "p", &json!({}), variant);
+            let mut t = Table::new("p".into(), symbols, parts, &json!({"group_symbols":false}));
+            t.variant = variant.into();
+            t
+        };
+        let mut t = build("");
+        let dnp = t.columns.iter().position(|c| c.name == DNP).unwrap();
+        assert_eq!(t.of_part(0, dnp), "DNP");
+        assert_eq!(t.of_part(1, dnp), "");
+        t.put(0, dnp, "");
+        assert!(t.written(&sheets).unwrap().is_empty());
+        assert!(t.parts[0].inherited.value("${EXCLUDE_FROM_SIM}").is_some());
+        assert!(
+            t.parts[0]
+                .inherited
+                .value("${EXCLUDE_FROM_BOARD}")
+                .is_some()
+        );
+        let t = build("Alt");
+        assert_eq!(t.of_part(0, dnp), "");
+        assert_eq!(t.of_part(1, dnp), "DNP");
+        assert!(t.parts[0].inherited.value(BOM).is_some());
+        assert!(!t.csv().contains("R1"));
+        assert!(t.csv().contains("R2"));
+    }
+
+    #[test]
+    #[ignore = "KICAD_TEST_SHEET is KiCad test_issue24663_sheet_dnp.kicad_sch"]
+    fn parent_dnp_in_bom() {
+        let file = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+        let tree = schematic_hierarchy::HierarchyTree::from_root(&file).unwrap();
+        let sheets: Vec<_> = tree
+            .unique_files()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.clone(),
+                    sexpr::parse(&std::fs::read_to_string(f).unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        let (symbols, parts) = collect_variant(
+            &sheets,
+            |f| {
+                tree.find_by_file(f)
+                    .into_iter()
+                    .map(|n| tree.kicad_instance_path(n))
+                    .collect()
+            },
+            file.file_stem().unwrap().to_str().unwrap(),
+            &json!({}),
+            "",
+        );
+        let mut t = Table::new(
+            file,
+            symbols,
+            parts,
+            &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"},{"name":DNP}]}),
+        );
+        assert_eq!(
+            t.csv(),
+            "\"Reference\",\"Value\",\"DNP\"\n\"R1\",\"R\",\"DNP\"\n"
+        );
+        t.views.exclude_dnp = true;
+        t.arrange();
+        assert_eq!(t.csv(), "\"Reference\",\"Value\",\"DNP\"\n");
     }
 }
