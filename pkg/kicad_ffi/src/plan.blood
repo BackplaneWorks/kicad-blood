@@ -1,0 +1,91 @@
+/// The routing plan over the C ABI. Plan bookkeeping needs no document:
+///
+///   plan.propose, plan.update, plan.approve, plan.stop, plan.select
+///   plan.get_derived {plan, board_nets?, stackup_layers?}
+///
+/// Two of them read the open board when sent to it:
+///
+///   plan.get_derived {plan}           nets and copper layers are the board's
+///   plan.verify {current, client?}    DRC errors, missing connections and
+///                                     lengths (vias included) are measured
+///
+/// plan.route_step is refused. The engine's version counts nets as routed
+/// without drawing them. Route with route.stage, commit, and report what was
+/// routed with plan.update.
+namespace kicad_ffi
+
+priv fn plan(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "plan.route_step" {
+        return .Some("{\"ok\":false,\"error\":\"plan.route_step draws no copper: use route.stage, commit, then report the counts with plan.update\"}")
+    }
+    if op == "plan.verify" {
+        return .Some("{\"ok\":false,\"error\":\"plan.verify measures the board: send it to an open document\"}")
+    }
+    pcbnew.plan.dispatch(op, input)?
+}
+
+priv fn plan_doc(v: std.json.Value, name: str) -> pcbnew.plan.PlanDoc fails { Refusal } {
+    let .Some(p) = v.get_view(name) else { fail Refusal { why: "$name is missing" } }
+    std.json.decode<pcbnew.plan.PlanDoc>(p.encode()) catch { std.json.Bad { .. } => fail Refusal { why: "$name is not a plan" } }
+}
+
+priv fn plan_derived(text: str, v: std.json.Value) -> str fails { Refusal } {
+    let p = plan_doc(v, "plan")?
+    let b = parsed(text)?
+    let names: Vec<str> = []
+    for n in b.nets { if !n.name.is_empty() { names.push(n.name.clone()) } }
+    let layers: Vec<str> = []
+    if pcbnew.board.has(b.enabled, 0) { layers.push(pcbnew.board.layer_name(0)) }
+    let id: u64 = 4
+    while id < 64 {
+        if pcbnew.board.has(b.enabled, id) { layers.push(pcbnew.board.layer_name(id)) }
+        id += 2
+    }
+    if pcbnew.board.has(b.enabled, 2) { layers.push(pcbnew.board.layer_name(2)) }
+    std.json.encode(pcbnew.plan.compute_derived(p, names, layers))
+}
+
+priv fn plan_verify(text: str, v: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+    let p = plan_doc(v, "current")?
+    let b = parsed(text)?
+    let ask = "{\"path\":${std.json.encode(jtext(v, "path"))}}"
+    let raw = drc("PcbRunDrc", text, ask, v)?
+    let report = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail Refusal { why: "DRC gave no report" } }
+    if !jflag(report, "ok", false) { fail Refusal { why: "DRC failed: ${jtext(report, "error")}" } }
+    let .Some(list) = report.get_view("violations") else { fail Refusal { why: "DRC gave no report" } }
+
+    let net_of: Map<str, u64> = Map.new()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.net != 0 && pcbnew.rules.connected(b, i) { net_of.insert(it.uuid.clone(), it.net) }
+    }
+    let bad: Vec<u64> = []
+    let open: Vec<u64> = []
+    for _ in 0..b.nets.len() {
+        bad.push(0)
+        open.push(0)
+    }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let missing = jtext(x, "code") == "unconnected_items"
+        if !missing && (jtext(x, "severity") != "error" || jflag(x, "excluded", false)) { continue }
+        let nets: Vec<u64> = []
+        for u in jlist(x, "uuids") { if net_of.lookup(u) is .Some(n) { if !nets.contains(n) { nets.push(n) } } }
+        for n in nets { if missing { open[n] += 1 } else { bad[n] += 1 } }
+    }
+
+    let metrics: Vec<pcbnew.plan.NetMetric> = []
+    for g in p.groups {
+        for n in g.nets {
+            // The engine takes a net without a measurement for a clean one.
+            let .Some(id) = b.net_ids.lookup(n) else {
+                metrics.push(pcbnew.plan.NetMetric { net: n.clone(), unrouted_count: 1 })
+                continue
+            }
+            let l = pcbnew.ratsnest.compute_board_length_skew(b, [id.to_i64()], b.thickness, 6.0)
+            metrics.push(pcbnew.plan.NetMetric { net: n.clone(), length_mm: l[0].total_length_nm.to_f64() / 1.0e6, drc_count: bad[id], unrouted_count: open[id] })
+        }
+    }
+    let who = jtext(v, "client")
+    std.json.encode(pcbnew.plan.verify_plan(p, metrics, if who.is_empty() { "agent:plan" } else { who }))
+}
