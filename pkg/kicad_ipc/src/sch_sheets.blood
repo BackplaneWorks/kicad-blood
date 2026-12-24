@@ -213,6 +213,83 @@ priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 ne
     s.docs.len() - 1
 }
 
+/// Locate the project's root `.kicad_sch` for an open schematic sheet `d`.
+/// Walks up to 4 parent directories from `d.dir` looking for `<name>.kicad_pro`
+/// paired with `<name>.kicad_sch`.
+priv fn project_root_schematic(d: Open) -> Option<str> needs { std.sys.Fs } {
+    let cur = d.dir.clone()
+    for _ in 0u64..4 {
+        let entries = std.sys.Fs.list(cur) catch { _ => break }
+        for ent in entries {
+            if ent.name.ends_with(".kicad_pro") {
+                let s = stem(ent.name)
+                let cand = std.path.normalize(std.path.join(cur, "$s.kicad_sch"))
+                if std.sys.Fs.exists(cand) ?? false { return .Some(cand) }
+            }
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = move parent
+    }
+    .None
+}
+
+/// Anchor an implicit `DOC_SCH` lookup to the project's root `.kicad_sch`
+/// (lazily opening it if Desktop only attached a child sheet first).
+pub fn schematic_root_index(mut s: Server, file: str) -> Option<u64> needs { std.sys.Fs, std.sys.Random } {
+    if !file.is_empty() {
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind == DOC_SCH && s.docs[i].file == file { return .Some(i) }
+        }
+        return .None
+    }
+    let first: Option<u64> = .None
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind == DOC_SCH { first = .Some(i); break }
+    }
+    let .Some(fi) = first else { return .None }
+    if project_root_schematic(s.docs[fi]) is .Some(root_path) {
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind == DOC_SCH && std.path.normalize(s.docs[i].path) == root_path {
+                return .Some(i)
+            }
+        }
+        if (try open_doc(DOC_SCH, root_path)) is .Ok(root_doc) {
+            for tx in s.docs[fi].txs {
+                root_doc.txs.push(Tx {
+                    actor: tx.actor.clone(),
+                    id: tx.id.clone(),
+                    base: kicad_doc.sequence(root_doc.src.doc),
+                    edits: [],
+                })
+            }
+            s.docs.push(move root_doc)
+            return .Some(s.docs.len() - 1)
+        }
+    }
+    .Some(fi)
+}
+
+/// Find a sheet entry in `root`'s hierarchy matching `path`.
+priv fn find_sheet_in_hierarchy(root: Open, path: str) -> Option<SheetEntry> needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    let sheets = list_hierarchy_sheets(root) catch { _ => return .None }
+    for e in sheets {
+        if e.file_path == norm { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Encode a `SheetEntry` as `kiapi.common.types.SheetPath` (field 1 = repeated KIID, field 2 = human path).
+priv fn encode_sheet_path(entry: SheetEntry) -> std.bytes.Bytes {
+    let sp = std.bytes.Bytes.new()
+    for seg in entry.uuid_path.split("/") {
+        if !seg.is_empty() { put_id(mut sp, 1, seg) }
+    }
+    if !entry.human_path.is_empty() { put_text(mut sp, 2, entry.human_path) }
+    sp
+}
+
 /// Return the `s.docs` indices of all currently open schematic sheets belonging
 /// to `root_idx`'s hierarchy (always including `root_idx`, never spilling into
 /// unrelated open schematic roots).
