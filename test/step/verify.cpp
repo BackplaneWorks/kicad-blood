@@ -5,6 +5,7 @@
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Reader.hxx>
+#include <Interface_Static.hxx>
 #include <TopExp_Explorer.hxx>
 #include <array>
 #include <cmath>
@@ -47,7 +48,11 @@ int main(int argc, char **argv) try {
     if (argc != 3) return 2;
     if (std::string(argv[1]) == "--solids") {
         STEPControl_Reader reader;
-        if (reader.ReadFile(argv[2]) != IFSelect_RetDone || reader.TransferRoots() < 1)
+        // Use the same transfer precision as STEP_PCB_MODEL::readSTEP.
+        if (reader.ReadFile(argv[2]) != IFSelect_RetDone ||
+            !Interface_Static::SetIVal("read.precision.mode", 1) ||
+            !Interface_Static::SetRVal("read.precision.val", 1.e-4) ||
+            reader.TransferRoots() < 1)
             throw std::runtime_error("cannot import STEP");
         const auto shape = reader.OneShape();
         std::cout << std::setprecision(15);
@@ -55,7 +60,7 @@ int main(int argc, char **argv) try {
             Bnd_Box box;
             BRepBndLib::AddOptimal(it.Current(), box, false, false);
             GProp_GProps props;
-            BRepGProp::VolumeProperties(it.Current(), props);
+            BRepGProp::VolumeProperties(it.Current(), props, 1.e-8);
             std::array<double, 6> v;
             box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
             std::cout << "SOLID " << props.Mass();
