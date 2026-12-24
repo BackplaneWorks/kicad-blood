@@ -1,0 +1,420 @@
+/// RoutePlan and VerifyPlan: the plan's corridors become tracks, its planes zones,
+/// and what is routed is judged by the board's own connections and design rules.
+namespace kicad_ipc
+
+/// What still wants a track, as KiCad's ratsnest has it: poured copper connects too.
+/// `pad_nets` are the nets whose gap ends on a pad, `nets` those with any gap.
+priv struct Loose { pads: Set<str>, pad_nets: Set<str>, nets: Set<str> }
+
+/// KiCad's job "nets in several pieces" of the design rule check.
+priv const RATSNEST_JOB: u64 = 14
+
+priv fn loose_ends(text: str) -> Loose fails { Failed } {
+    let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { why } => fail Failed { why: "cannot parse board: $why" } }
+    let out = Loose { pads: Set.new(), pad_nets: Set.new(), nets: Set.new() }
+    // Without the project: no severity or exclusion there may hide a connection.
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = pcbnew.drc.prepare(mut b, "", "")
+        let plan = pcbnew.drc.schedule(s, b, .None)
+        for j in plan.jobs {
+            if j.part != RATSNEST_JOB { continue }
+            for v in pcbnew.drc.execute(plan, s, b, j) {
+                if v.kind != "unconnected_items" { continue }
+                for i in v.items {
+                    let it = b.items[i]
+                    if it.net >= b.nets.len() { continue }
+                    let _ = out.nets.insert(b.nets[it.net].name.clone())
+                    if it.kind != .Pad { continue }
+                    let _ = out.pads.insert(it.uuid.clone())
+                    let _ = out.pad_nets.insert(b.nets[it.net].name.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The status the person gave this layer, "proposed" when none.
+priv fn plan_layer_status(p: Plan, layer: str) -> str {
+    for x in plan_rows(p, "layers") { if js(x, "layer") == layer { return js(x, "status") } }
+    "proposed"
+}
+
+priv fn plan_approved(p: Plan, x: std.json.Value) -> bool {
+    if js(x, "status") != "approved" || plan_layer_status(p, js(x, "layer")) == "rejected" { return false }
+    for g in plan_rows(p, "groups") { if js(g, "id") == js(x, "group") && js(g, "status") == "rejected" { return false } }
+    true
+}
+
+/// The row to route next: one being routed, else the first approved in order.
+priv fn next_corridor(p: Plan, only: Vec<str>) -> Option<u64> {
+    let rows = plan_rows(p, "corridors")
+    let best: Option<u64> = .None
+    for i in 0..rows.len() {
+        if !only.is_empty() && !only.contains(js(rows[i], "id")) { continue }
+        let going = js(rows[i], "status") == "routing"
+        if !going && !plan_approved(p, rows[i]) { continue }
+        if best is .Some(k) {
+            let was = js(rows[k], "status") == "routing"
+            if was != going { if was { continue } } else if ji(rows[i], "order") >= ji(rows[k], "order") { continue }
+        }
+        best = Option.Some(i)
+    }
+    best
+}
+
+priv fn plan_nm(v: std.json.Value) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    for i in 0..v.len() {
+        let .Some(p) = v.at_view(i) else { continue }
+        let xy: Vec<i64> = []
+        for n in 0u64..2 { if p.at_view(n) is .Some(z) { xy.push(pcbnew.geom.round((z.as_f64() ?? 0.0) * 1000000.0)) } }
+        if xy.len() == 2 { out.push(Pos { x: xy[0], y: xy[1] }) }
+    }
+    out
+}
+
+/// Pads of the corridor's group by net: those of its parts, all when it names none.
+priv fn corridor_pads(b: pcbnew.board.Board, p: Plan, corridor: std.json.Value) -> Map<str, Vec<str>> {
+    let nets: Vec<str> = []
+    for g in plan_rows(p, "groups") { if js(g, "id") == js(corridor, "group") { nets = jl(g, "nets"); break } }
+    let refs = jl(corridor, "from")
+    for r in jl(corridor, "to") { refs.push(r.clone()) }
+    let out: Map<str, Vec<str>> = Map.new()
+    for it in b.items {
+        if it.kind != .Pad || it.net == 0 || it.net >= b.nets.len() { continue }
+        let net = b.nets[it.net].name
+        if !nets.contains(net) { continue }
+        if !refs.is_empty() && (it.fp >= b.fps.len() || !refs.contains(b.fps[it.fp].reference)) { continue }
+        let list = out.lookup(net) ?? []
+        list.push(it.uuid.clone())
+        out.insert(net.clone(), move list)
+    }
+    out
+}
+
+priv fn open_pads(l: Loose, pads: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if pads.len() < 2 { return out }
+    for id in pads { if l.pads.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// Per corridor and plane {state, routed, total, unrouted, drc, problems, problem_count}.
+/// KiCad's audit of the plan is not made here: `problems` stays empty.
+priv fn plan_progress(p: Plan, l: Loose) -> str {
+    let o = std.json.object()
+    for array in ["corridors", "planes"] {
+        for x in plan_rows(p, array) {
+            let st = js(x, "status")
+            let (routed, total, open) = (0i64, 0i64, 0i64)
+            if array == "corridors" {
+                if x.get_view("progress") is .Some(g) { routed = ji(g, "routed"); total = ji(g, "total") }
+                if st == "routed" || st == "verified" {
+                    for g in plan_rows(p, "groups") {
+                        if js(g, "id") != js(x, "group") { continue }
+                        for net in jl(g, "nets") { if l.pad_nets.contains(net) { open += 1 } }
+                    }
+                }
+            }
+            let r = std.json.object()
+            r.push("drc", std.json.Value.from_i64(0))
+            r.push("problem_count", std.json.Value.from_i64(open))
+            r.push("problems", json_list([]))
+            r.push("routed", std.json.Value.from_i64(routed))
+            r.push("state", string_value(if st == "proposed" && jb(x, "edited") { "edited" } else { st }))
+            r.push("total", std.json.Value.from_i64(total))
+            r.push("unrouted", std.json.Value.from_i64(open))
+            o.push(js(x, "id"), r.finish())
+        }
+    }
+    let out = ""
+    write_json(mut out, o.finish(), -1, false)
+    out
+}
+
+priv fn zone_default(v: std.json.Value, k: str, or: f64) -> f64 { json_at(v, k).as_f64() ?? or }
+priv fn zone_mm(v: std.json.Value, k: str, or: f64) -> str { kicad_scene.millimetres(pcbnew.geom.round(zone_default(v, k, or) * 1000000.0)) }
+
+/// A zone as KiCad makes one: what the plan does not say comes from the project's zone defaults.
+priv fn plan_zone(x: std.json.Value, id: str, defaults: std.json.Value) -> str {
+    let pads = match zone_default(defaults, "pad_connection", 1.0).to_i64() { 0 => " no", 2 => " yes", 3 => " thru_hole_only", _ => "" }
+    let style = match zone_default(defaults, "border_display_style", 2.0).to_i64() { 0 => "none", 1 => "full", _ => "edge" }
+    let z = "(zone (net ${quoted(js(x, "net"))}) (layer ${quoted(js(x, "layer"))}) (uuid \"$id\") (name ${quoted("plan:${js(x, "id")}")}) (hatch $style ${zone_mm(defaults, "border_hatch_pitch", 0.5)})"
+    if ji(x, "priority") > 0 { z.push(" (priority ${ji(x, "priority")})") }
+    z.push(" (connect_pads$pads (clearance ${zone_mm(defaults, "min_clearance", 0.5)})) (min_thickness ${zone_mm(defaults, "min_thickness", 0.25)}) (fill yes")
+    let hatched = zone_default(defaults, "fill_mode", 0.0).to_i64() == 1
+    if hatched { z.push(" (mode hatch)") }
+    z.push(" (thermal_gap ${zone_mm(defaults, "thermal_relief_gap", 0.5)}) (thermal_bridge_width ${zone_mm(defaults, "thermal_relief_spoke_width", 0.5)})")
+    let corner = zone_default(defaults, "corner_smoothing", 0.0).to_i64()
+    if corner == 1 || corner == 2 { z.push(" (smoothing ${if corner == 1 { "chamfer" } else { "fillet" }}) (radius ${zone_mm(defaults, "corner_radius", 0.0)})") }
+    let islands = zone_default(defaults, "remove_islands", 0.0).to_i64()
+    z.push(" (island_removal_mode $islands)")
+    if islands == 2 { z.push(" (island_area_min ${zone_default(defaults, "min_island_area", 10.0)})") }
+    if hatched {
+        z.push(" (hatch_thickness ${zone_mm(defaults, "hatch_thickness", 1.0)}) (hatch_gap ${zone_mm(defaults, "hatch_gap", 1.5)}) (hatch_orientation ${zone_default(defaults, "hatch_orientation", 0.0)})")
+        let level = zone_default(defaults, "hatch_smoothing_level", 0.0).to_i64()
+        if level > 0 { z.push(" (hatch_smoothing_level $level) (hatch_smoothing_value ${zone_default(defaults, "hatch_smoothing_value", 0.1)})") }
+        z.push(" (hatch_border_algorithm hatch_thickness) (hatch_min_hole_area 0.15)")
+    }
+    z.push(")")
+    let rings = json_at(x, "outline")
+    for i in 0..rings.len() {
+        let .Some(ring) = rings.at_view(i) else { continue }
+        z.push(" (polygon (pts")
+        for p in plan_nm(ring) { z.push(" (xy ${kicad_scene.millimetres(p.x)} ${kicad_scene.millimetres(p.y)})") }
+        z.push("))")
+    }
+    z.push(")")
+    z
+}
+
+/// The new zones with their copper, poured against the board and one another.
+priv fn pour_new(d: Open, project: str, zones: [(str, str, str)]) -> Vec<kicad_doc.Edit> needs { std.sys.Fs } fails { Failed } {
+    let edits: Vec<kicad_doc.Edit> = []
+    if zones.is_empty() { return edits }
+    let raw = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render board" } }
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) != ')' { end -= 1 }
+    if end == 0 { fail Failed { why: "cannot render board" } }
+    let whole = raw[0..end - 1].clone()
+    for z in zones { whole.push("\n"); whole.push(z.2) }
+    whole.push("\n)\n")
+    let b = pcbnew.board.parse(whole) catch { pcbnew.board.Bad { why } => fail Failed { why: "cannot parse board: $why" } }
+    if !project.is_empty() { let _ = try pcbnew.board.read_project(mut b, project) }
+    let rules = pcbnew.rules.prepare(mut b, project, std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? "")
+    for z in zones {
+        let text = z.2.clone()
+        let layer = pcbnew.board.layer_id(z.1)
+        let near = pcbnew.zone_board.index(b, layer)
+        if pcbnew.zone_board.prepare_with_rules(b, rules, near, z.0) is .Some(job) {
+            let pours = pcbnew.zone_io.fracture(pcbnew.polygon.fill(job))
+            text = pcbnew.zone_io.patch(text, z.0, z.1, pours) catch { _ => text.clone() }
+        }
+        edits.push(edit(d, z.0.clone(), .Some(text)))
+    }
+    edits
+}
+
+/// Corridors done: the approved planes become zones, in one step.
+priv fn pour_planes(mut d: Open, c: Call, before: Plan, only: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let p = before.clone()
+    let reply = std.bytes.Bytes.new()
+    let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
+    let defaults = std.json.object().finish()
+    if !project.is_empty() {
+        defaults = std.json.Value.parse(project) ?? defaults
+        for k in ["board", "design_settings", "defaults", "zones"] { defaults = json_at(defaults, k) }
+    }
+    let zones: Vec<(str, str, str)> = []
+    let rows = plan_rows(p, "planes")
+    for x in mut rows {
+        if (!only.is_empty() && !only.contains(js(x, "id"))) || !plan_approved(p, x) { continue }
+        let layer = layer_number(js(x, "layer"))
+        let fits = layer != 0 && d.layers.contains(layer) && api_layer_to_board(layer) != pcbnew.board.NO_LAYER
+        if !fits || js(x, "net").is_empty() || !d.net_seen.contains(js(x, "net")) || json_at(x, "outline").len() == 0 {
+            x = with_status(x, "failed")
+            continue
+        }
+        let id = fresh_id()
+        zones.push((id.clone(), js(x, "layer"), plan_zone(x, id, defaults)))
+        put_text(mut reply, 7, id)
+        x = with_status(x, "routed")
+    }
+    p.rows.insert("planes", move rows)
+    let edits = pour_new(d, project, zones) catch { Failed { why } => return refuse(INTERNAL, why) }
+    if apply_edits(mut d, c, "Plan: plane regions", move edits) is .Some(err) { return err }
+    commit_plan(d.path, before, mut p, plan_actor(c), "route", []) catch { Failed { why } => return refuse(INTERNAL, why) }
+    d.plan_routing = ""
+    d.plan_tried = Map.new()
+    put_bool(mut reply, 1, true)
+    good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+}
+
+/// One step: up to max_nets connections' nets of one corridor, or the planes when none is left.
+priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if tx_of(d, c.actor).is_some() { return refuse(BUSY, "finish the active edit before routing a plan") }
+    let before = load_plan(d.path) catch { Failed { why } => return refuse(BAD, why) }
+    let p = before.clone()
+    let reply = std.bytes.Bytes.new()
+    // Back to planning: the corridor this routing worked on is a proposal again.
+    if !d.plan_routing.is_empty() {
+        for x in plan_rows(p, "corridors") {
+            if js(x, "id") != d.plan_routing || js(x, "status") != "proposed" { continue }
+            d.plan_routing = ""
+            d.plan_tried = Map.new()
+            put_bool(mut reply, 1, true)
+            put_bool(mut reply, 2, true)
+            return good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+        }
+    }
+    let only: Vec<str> = []
+    for f in every(body, 2) { only.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
+    let .Some(at) = next_corridor(p, only) else { return pour_planes(mut d, c, before, only) }
+    let row = plan_rows(p, "corridors")[at].clone()
+    let id = js(row, "id")
+    d.plan_routing = id.clone()
+
+    let source = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+    let board = pcbnew.board.parse(source) catch { pcbnew.board.Bad { why } => return refuse(BAD, "cannot parse board: $why") }
+    let pads = corridor_pads(board, p, row)
+    let nets = pads.keys()
+    nets.sort()
+    let loose = loose_ends(source) catch { Failed { why } => return refuse(INTERNAL, why) }
+    let tried = d.plan_tried.lookup(id) ?? []
+    let most = if int(body, 3) > 0 { int(body, 3).to_u64() } else { 4 }
+    let request = std.bytes.Bytes.new()
+    let batch: u64 = 0
+    for net in nets {
+        let open = open_pads(loose, pads.lookup(net) ?? [])
+        if open.is_empty() || tried.contains(net) || batch >= most { continue }
+        for pad in open { put_id(mut request, 2, pad) }
+        tried.push(net.clone())
+        batch += 1
+    }
+    if batch > 0 {
+        let guide = std.bytes.Bytes.new()
+        for pt in plan_nm(json_at(row, "path")) {
+            let node = std.bytes.Bytes.new()
+            put_vec2(mut node, 1, pt.x, pt.y)
+            put_message(mut guide, 1, node)
+        }
+        put_message(mut request, 3, guide)
+        let layer = layer_number(js(row, "layer"))
+        if layer != 0 && d.layers.contains(layer) && api_layer_to_board(layer) != pcbnew.board.NO_LAYER { put_uint(mut request, 4, layer) }
+        put_uint(mut request, 7, uint(body, 4))
+        let result = sketch_route(mut d, c, request.view_of())
+        if result.code != OK { return result }
+        let data = result.body.view_of()
+        for f in every(data, 8) { put_text(mut reply, 7, text(data[f.from..f.to], 1)) }
+        // Count again on the board as it is now.
+        let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+        loose = loose_ends(now) catch { Failed { why } => return refuse(INTERNAL, why) }
+    }
+    let (routed, failed, remaining) = (0i64, 0i64, false)
+    for net in nets {
+        if open_pads(loose, pads.lookup(net) ?? []).is_empty() { routed += 1 }
+        else if tried.contains(net) { failed += 1 }
+        else { remaining = true }
+    }
+    d.plan_tried.insert(id.clone(), if remaining { tried } else { [] })
+    let total = nets.len().to_i64()
+    let g = std.json.object()
+    for (k, n) in [("failed", failed), ("routed", routed), ("total", total)] { g.push(k, std.json.Value.from_i64(n)) }
+    row = with_status(row, if remaining { "routing" } else if failed > 0 { "failed" } else { "routed" })
+    // KiCad writes no progress for a corridor without nets.
+    if total > 0 { row = asm_with(row, "progress", g.finish()) }
+    set_plan_row(mut p, "corridors", at, move row)
+    commit_plan(d.path, before, mut p, plan_actor(c), "progress", [id.clone()]) catch { Failed { why } => return refuse(INTERNAL, why) }
+    put_text(mut reply, 3, id)
+    put_int(mut reply, 4, routed)
+    put_int(mut reply, 5, total)
+    put_int(mut reply, 6, failed)
+    put_text(mut reply, 8, plan_progress(p, loose))
+    good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+}
+
+/// The turn from one direction to another, -180 to 180 degrees, in radians.
+priv fn turn(c: pcbnew.geom.P, from: pcbnew.geom.P, to: pcbnew.geom.P) -> f64 {
+    let a = std.f64.atan2((to.y - c.y).to_f64(), (to.x - c.x).to_f64()) - std.f64.atan2((from.y - c.y).to_f64(), (from.x - c.x).to_f64())
+    let half = 3.141592653589793
+    if a > half { a - 2.0 * half } else if a <= -half { a + 2.0 * half } else { a }
+}
+
+/// As KiCad measures it: an arc about its centre in whole nanometres.
+priv fn copper_length(it: pcbnew.board.Item) -> f64 {
+    if it.kind == .Arc {
+        if pcbnew.geom.arc_center(it.at, it.mid, it.end) is .Some(c) {
+            let a = turn(c.0, it.at, it.mid) + turn(c.0, it.mid, it.end)
+            return pcbnew.geom.norm(c.0, it.at) * std.f64.max(a, -a)
+        }
+    }
+    pcbnew.geom.norm(it.at, it.end)
+}
+
+/// Each group against its nets' connections, errors, length and skew. KiCad counts the
+/// markers its last check left; here the check is run on the board as it is now.
+priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let before = load_plan(d.path) catch { Failed { why } => return refuse(BAD, why) }
+    let source = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+    let loose = loose_ends(source) catch { Failed { why } => return refuse(INTERNAL, why) }
+    let b = pcbnew.board.parse(source) catch { pcbnew.board.Bad { why } => return refuse(BAD, "cannot parse board: $why") }
+    let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
+    let rules = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? ""
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => return refuse(BAD, "the project file is malformed") } }
+    let marks: Map<str, i64> = Map.new()
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = pcbnew.drc.prepare(mut b, project, rules)
+        for v in pcbnew.drc.check(s, b, .None).found {
+            if v.excluded || v.severity != "error" || v.kind == "unconnected_items" { continue }
+            for n in 0..std.num.min(v.items.len(), 2) {
+                let it = b.items[v.items[n]]
+                if it.net == 0 || it.net >= b.nets.len() { continue }
+                let net = b.nets[it.net].name
+                marks.insert(net.clone(), (marks.lookup(net) ?? 0) + 1)
+            }
+        }
+    }
+    let there: Set<str> = Set.new()
+    for n in b.nets { let _ = there.insert(n.name.clone()) }
+    let lengths: Map<str, f64> = Map.new()
+    for it in b.items {
+        if (it.kind != .Track && it.kind != .Arc) || it.net >= b.nets.len() { continue }
+        let net = b.nets[it.net].name
+        lengths.insert(net.clone(), (lengths.lookup(net) ?? 0.0) + copper_length(it))
+    }
+    let p = before.clone()
+    let verified: Vec<str> = []
+    let report = std.json.object()
+    let corridors = plan_rows(p, "corridors")
+    for g in plan_rows(p, "groups") {
+        let (open, drc) = (0i64, 0i64)
+        let lo: Option<f64> = .None
+        let hi = 0.0
+        for net in jl(g, "nets") {
+            if !there.contains(net) { continue }
+            if loose.nets.contains(net) { open += 1 }
+            drc += marks.lookup(net) ?? 0
+            let l = lengths.lookup(net) ?? 0.0
+            lo = Option.Some(if lo is .Some(x) { std.f64.min(x, l) } else { l })
+            hi = std.f64.max(hi, l)
+        }
+        let low = (lo ?? 0.0) / 1000000.0
+        let high = hi / 1000000.0
+        let skew = (hi - (lo ?? 0.0)) / 1000000.0
+        let most = json_at(g, "max_length").as_f64() ?? 0.0
+        let apart = json_at(g, "max_skew").as_f64() ?? 0.0
+        let ok = open == 0 && drc == 0 && (most <= 0.0 || high <= most) && (apart <= 0.0 || skew <= apart)
+        let r = std.json.object()
+        r.push("drc", std.json.Value.from_i64(drc))
+        r.push("max_length", std.json.Value.from_f64(high))
+        r.push("min_length", std.json.Value.from_f64(low))
+        r.push("ok", std.json.Value.Bool { value: ok })
+        r.push("skew", std.json.Value.from_f64(skew))
+        r.push("unrouted", std.json.Value.from_i64(open))
+        report.push(js(g, "id"), r.finish())
+        for x in mut corridors {
+            if js(x, "group") != js(g, "id") { continue }
+            let st = js(x, "status")
+            if ok && (st == "routed" || st == "verified") {
+                x = with_status(x, "verified")
+                verified.push(js(x, "id"))
+            } else if !ok && st == "verified" { x = with_status(x, "routed") }
+        }
+    }
+    p.rows.insert("corridors", move corridors)
+    let planes = plan_rows(p, "planes")
+    for x in mut planes {
+        if js(x, "status") != "routed" || (marks.lookup(js(x, "net")) ?? 0) != 0 { continue }
+        x = with_status(x, "verified")
+        verified.push(js(x, "id"))
+    }
+    p.rows.insert("planes", move planes)
+    commit_plan(d.path, before, mut p, plan_actor(c), "verify", verified) catch { Failed { why } => return refuse(INTERNAL, why) }
+    let o = std.bytes.Bytes.new()
+    for id in verified { put_part(mut o, 1, std.bytes.of_str(id)) }
+    let out = ""
+    write_json(mut out, report.finish(), -1, false)
+    put_text(mut o, 2, out)
+    good("kiapi.backplane.plan.VerifyPlanResponse", move o)
+}

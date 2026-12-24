@@ -253,14 +253,23 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     // From before the file is read, so that a change during the read is noticed.
     let stamp = Stamp::of(path);
     let mut h = 0;
+    let routable = path.extension().is_some_and(|e| e == "kicad_pcb");
     let code = if let Some(name) = path.to_str() {
         if name.contains('\0') {
             return Err("Invalid path".into());
         }
-        unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+        if routable {
+            unsafe { api().kb_doc_open_routable(name.as_ptr(), name.len(), &mut h) }
+        } else {
+            unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+        }
     } else {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
+        if routable {
+            unsafe { api().kb_doc_open_bytes_routable(bytes.as_ptr(), bytes.len(), &mut h) }
+        } else {
+            unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
+        }
     };
     status("open", code).map_err(|e| format!("{}: {e}", path.display()))?;
     profile.mark("blood_open");
