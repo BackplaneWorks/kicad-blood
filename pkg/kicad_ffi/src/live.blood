@@ -287,10 +287,6 @@ priv fn lengths(text: str, v: std.json.Value) -> str fails { Refusal } {
     o
 }
 
-/// A point airwires may start from, and the piece of copper it belongs to.
-@derive(Copy)
-priv struct Anchor { at: pcbnew.geom.P, item: u64, root: u64 }
-
 /// Shortest set of lines that would join the pieces of each net.
 priv fn ratsnest(text: str, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { Refusal } {
     let b = parsed(text)?
@@ -301,71 +297,51 @@ priv fn ratsnest(text: str, v: std.json.Value) -> str needs { std.tasks.Tasks } 
         let .Some(id) = b.net_ids.lookup(n) else { fail Refusal { why: "no such net: $n" } }
         want.insert(id)
     }
-    let nets: Vec<Vec<Anchor>> = []
-    for _ in 0..b.nets.len() { nets.push([]) }
-    for i in 0..b.items.len() {
-        let it = b.items[i]
-        if it.net == 0 || it.kind == .Zone || !pcbnew.rules.connected(b, i) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
-        if some && !want.contains(it.net) { continue }
-        let root = s.links.root[i]
-        nets[it.net].push(Anchor { at: it.at, item: i, root })
-        if it.kind is .Track | .Arc { nets[it.net].push(Anchor { at: it.end, item: i, root }) }
+    // DRC treats [] as all nets. QueryRatsnest distinguishes an omitted
+    // filter from an explicitly empty selection. Keep board order and dedupe.
+    let ids: Vec<u64> = []
+    if some {
+        for net in 1..b.nets.len() {
+            if want.contains(net) { ids.push(net) }
+        }
+        if ids.is_empty() { return r#"{"ok":true,"airwires":[],"unrouted_count":0,"total_length_nm":0}"# }
     }
     let o = std.bytes.Bytes.new()
     o.push_str("{\"ok\":true,\"airwires\":[")
     let count: u64 = 0
     let total: f64 = 0.0
-    for net in 1..nets.len() {
-        let all: [Anchor] = nets[net].view_of()
-        if all.len() < 2 { continue }
-        let one = true
-        for a in all { if a.root != all[0].root { one = false } }
-        if one { continue }
-        // Prim over pieces: joining a piece brings all its anchors in at once.
-        let best: Vec<f64> = []
-        let from: Vec<u64> = []
-        let inside: Vec<bool> = []
-        for _ in 0..all.len() {
-            best.push(1.0e300)
-            from.push(0)
-            inside.push(false)
-        }
-        let root = all[0].root
-        let more = true
-        while more {
-            for k in 0..all.len() {
-                if inside[k] || all[k].root != root { continue }
-                inside[k] = true
-                for j in 0..all.len() {
-                    if inside[j] || all[j].root == root { continue }
-                    let dx = (all[j].at.x - all[k].at.x).to_f64()
-                    let dy = (all[j].at.y - all[k].at.y).to_f64()
-                    let d = dx * dx + dy * dy
-                    if d < best[j] {
-                        best[j] = d
-                        from[j] = k
-                    }
-                }
-            }
-            more = false
-            let next: u64 = 0
-            for j in 0..all.len() {
-                if !inside[j] && (!more || best[j] < best[next]) {
-                    next = j
-                    more = true
-                }
-            }
-            if !more { break }
-            let p = all[from[next]]
-            let q = all[next]
-            let len = std.f64.sqrt(best[next])
-            if count > 0 { o.push_str(",") }
-            o.push_str("{\"net\":${std.json.encode(b.nets[net].name)},\"net_id\":$net,\"from_nm\":{\"x\":${p.at.x},\"y\":${p.at.y}},\"to_nm\":{\"x\":${q.at.x},\"y\":${q.at.y}},\"from_uuid\":${std.json.encode(b.items[p.item].uuid)},\"to_uuid\":${std.json.encode(b.items[q.item].uuid)},\"length_nm\":${len.to_i64()}}")
-            count += 1
-            total += len
-            root = q.root
-        }
+    for wire in pcbnew.drc.ratsnest_edges(s, b, ids) {
+        let net = wire.net
+        let p = wire.from_at
+        let q = wire.to_at
+        let dx = (q.x - p.x).to_f64()
+        let dy = (q.y - p.y).to_f64()
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if count > 0 { o.push_str(",") }
+        o.push_str("{\"net\":${std.json.encode(b.nets[net].name)},\"net_id\":$net,\"from_nm\":{\"x\":${p.x},\"y\":${p.y}},\"to_nm\":{\"x\":${q.x},\"y\":${q.y}},\"from_uuid\":${std.json.encode(b.items[wire.from_item].uuid)},\"to_uuid\":${std.json.encode(b.items[wire.to_item].uuid)},\"length_nm\":${len.to_i64()}}")
+        count += 1
+        total += len
     }
     o.push_str("],\"unrouted_count\":$count,\"total_length_nm\":${total.to_i64()}}")
     o.to_str() ?? "{}"
+}
+
+test "QueryRatsnest propagates netless track endpoints and respects the net selection" {
+    provide { std.tasks.PoolTasks } {
+        let src = r#"(kicad_pcb (version 20240108)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+            (net 0 "") (net 1 "SIG")
+            (footprint "A" (layer "F.Cu") (at 0 0)
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))
+                (pad "2" smd rect (at 10 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")))
+            (segment (start 0 0) (end 4 0) (width 0.2) (layer "F.Cu") (net 0)))"#
+        let all = ratsnest(src, std.json.Value.parse("{}")?)?
+        let filtered = ratsnest(src, std.json.Value.parse(r#"{"nets":["SIG","SIG"]}"#)?)?
+        assert all == filtered
+        let report = std.json.Value.parse(all)?
+        assert jint(report, "unrouted_count", -1) == 1
+        assert jint(report, "total_length_nm", -1) == 6000000
+        let empty = ratsnest(src, std.json.Value.parse(r#"{"nets":[]}"#)?)?
+        assert jint(std.json.Value.parse(empty)?, "unrouted_count", -1) == 0
+    }
 }
