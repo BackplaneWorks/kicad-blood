@@ -157,6 +157,19 @@ From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fi
 | usb test board | 2/2 | 3 | 2/2 | 1 | 0.0454% | 19.8 ms | 415.0 ms | **0** (all 4 F.Cu zones refilled; 0 triangulation warnings) |
 | MVAVE FM1 | 1/1 | 59 | 1/1 | 0 | 0.0729% | 486.0 ms (154 ms pre-`preDeflate` in-process fill) | 516.3 ms | **0** (F.Cu GND refilled; 0 triangulation warnings) |
 
+#### FM1 in-process fill at `230d330`
+
+The table above records an earlier board batch and CLI export. The following measurements time only `pcbnew.polygon.fill`, including the minimum-thickness opening. Parsing, indexing, preparation, fracture and serialization are outside the timer. KiCad area and region counts come from 10.99.0-bp.17.4 Gerbers exported with `--check-zones`.
+
+| Plane | Regions, Blood / KiCad | Blood mm² | KiCad mm² | Absolute area error | Median pinned (20 fills) | Median unpinned (12 fills) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| F.Cu GND | 59 / 59 | 10344.76872 | 10345.01018 | 0.00233% | 143.5 ms | 174.5 ms |
+| B.Cu GND | 53 / 53 | 10825.19068 | 10825.90818 | 0.00663% | 66 ms | 66 ms |
+
+On a Ryzen 9 9950X3D under variable load, the front plane exceeded the 150 ms target in the unpinned run. Region counts and total areas do not establish identical polygon boundaries.
+
+Build `blood build zone_probe.bench.main --release -o BENCH` and run `./BENCH BOARD PROJECT LAYER UUID...`. Repeat the same UUID five times per invocation in four processes pinned to CPU 4, or twelve times in one unpinned process. Take the median of `fill_ms` per layer. FM1 uses `7285586a-ae24-4438-9255-c55c5c9ac2d8` on F.Cu and `de24c559-2b25-4ebd-87ad-9e44032492f2` on B.Cu.
+
 Stored copper geometry verification (`zone_io_oracle.py`) matched **1,941/1,941** cached copper regions across 16 layers (QPP 1,750, FCC 74, FM1 117; 0 stored-only, 0 Gerber-only). All three refilled/fractured boards reopened cleanly in live `kicad-cli 10.99.0-bp.17.4` (`pcb export gerbers` + `pcb drc`) with 0 errors and 0 triangulation warnings.
 
 ### Routing, tuning and document commits
