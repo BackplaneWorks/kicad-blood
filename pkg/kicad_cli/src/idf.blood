@@ -17,27 +17,129 @@ pub struct IdfOutput {
     pub emp: str
 }
 
+priv const PI: f64 = 3.14159265358979323846
+
 priv fn fmt_val(nm: i64, thou: bool) -> str {
-    let val = if thou { nm.to_f64() / 25_400.0 } else { nm.to_f64() / 1_000_000.0 }
+    if thou {
+        let val = nm.to_f64() / 25_400.0
+        let neg = val < 0.0
+        let a = (std.f64.abs(val) * 10.0 + 0.5).to_i64()
+        "${if neg && a != 0 { "-" } else { "" }}${a / 10}.${a % 10}"
+    } else {
+        let val = nm.to_f64() / 1_000_000.0
+        let neg = val < 0.0
+        let a = (std.f64.abs(val) * 100000.0 + 0.5).to_i64()
+        let frac = "${100000 + (a % 100000)}"
+        "${if neg && a != 0 { "-" } else { "" }}${a / 100000}.${frac[1..6]}"
+    }
+}
+
+priv fn fmt_val_f(val: f64, thou: bool) -> str {
     let neg = val < 0.0
-    let a = (std.f64.abs(val) * 100000.0 + 0.5).to_i64()
-    let frac = "${100000 + (a % 100000)}"
-    "${if neg && a != 0 { "-" } else { "" }}${a / 100000}.${frac[1..6]}"
+    if thou {
+        let a = (std.f64.abs(val) * 10.0 + 0.5).to_i64()
+        "${if neg && a != 0 { "-" } else { "" }}${a / 10}.${a % 10}"
+    } else {
+        let a = (std.f64.abs(val) * 100000.0 + 0.5).to_i64()
+        let frac = "${100000 + (a % 100000)}"
+        "${if neg && a != 0 { "-" } else { "" }}${a / 100000}.${frac[1..6]}"
+    }
 }
 
 priv fn fmt_deg(deg: f64) -> str {
     let d = deg
-    while d < 0.0 { d += 360.0 }
-    while d >= 360.0 { d -= 360.0 }
-    let a = (d * 1000.0 + 0.5).to_i64()
-    if a == 0 || a == 360_000 { return "0.000" }
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    let neg = d < 0.0
+    let a = (std.f64.abs(d) * 1000.0 + 0.5).to_i64()
+    if a == 0 { return "0.000" }
     let frac = "${1000 + (a % 1000)}"
-    "${a / 1000}.${frac[1..4]}"
+    "${if neg { "-" } else { "" }}${a / 1000}.${frac[1..4]}"
 }
 
 priv fn quote_idf(s: str) -> str {
     let clean = s.replace("\"", "'").replace("\n", " ").replace("\r", " ")
     "\"$clean\""
+}
+
+priv fn maybe_quote_ref(s: str) -> str {
+    let clean = s.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+    if clean.contains(" ") || clean.is_empty() { "\"$clean\"" } else { clean }
+}
+
+priv fn ring_signed_area_yup(pts: [pcbnew.polygon.Point]) -> f64 {
+    if pts.len() < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    let j = pts.len() - 1
+    for i in 0..pts.len() {
+        // Y is negated when converting KiCad Y-down to IDF Y-up.
+        let x0 = pts[j].x.to_f64()
+        let y0 = -pts[j].y.to_f64()
+        let x1 = pts[i].x.to_f64()
+        let y1 = -pts[i].y.to_f64()
+        sum += x0 * y1 - x1 * y0
+        j = i
+    }
+    sum * 0.5
+}
+
+priv fn push_poly_loop(mut emn: std.bytes.Bytes, loop_id: u64, pts: [pcbnew.polygon.Point], want_ccw: bool, off_x: i64, off_y: i64, thou: bool) {
+    if pts.len() < 3 { return }
+    let ccw = ring_signed_area_yup(pts) > 0.0
+    let n = pts.len()
+    if ccw == want_ccw {
+        for i in 0..n {
+            let p = pts[i]
+            emn.push_str("$loop_id ${fmt_val(p.x - off_x, thou)} ${fmt_val(-(p.y - off_y), thou)} 0\n")
+        }
+        let p0 = pts[0]
+        emn.push_str("$loop_id ${fmt_val(p0.x - off_x, thou)} ${fmt_val(-(p0.y - off_y), thou)} 0\n")
+    } else {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let p = pts[i]
+            emn.push_str("$loop_id ${fmt_val(p.x - off_x, thou)} ${fmt_val(-(p.y - off_y), thou)} 0\n")
+        }
+        let p0 = pts[n - 1]
+        emn.push_str("$loop_id ${fmt_val(p0.x - off_x, thou)} ${fmt_val(-(p0.y - off_y), thou)} 0\n")
+    }
+}
+
+priv fn push_slot_loop(mut emn: std.bytes.Bytes, loop_id: u64, cx_nm: i64, cy_nm: i64, dx_nm: i64, dy_nm: i64, deg: f64, off_x: i64, off_y: i64, thou: bool) {
+    let scale = if thou { 1.0 / 25_400.0 } else { 1.0 / 1_000_000.0 }
+    let drill = dx_nm.to_f64() * scale
+    let dlen = dy_nm.to_f64() * scale
+    let ang = deg
+    if dlen < drill {
+        let tmp = drill
+        drill = dlen
+        dlen = tmp
+    } else {
+        ang += 90.0
+    }
+    let straight = dlen - drill
+    let r = drill * 0.5
+    let hl = straight * 0.5
+    let rad = ang * PI / 180.0
+    let ca = std.f64.cos(rad)
+    let sa = std.f64.sin(rad)
+    let cx = (cx_nm - off_x).to_f64() * scale
+    let cy = -(cy_nm - off_y).to_f64() * scale
+    // Four corners of the stadium slot (CW cutout loop with -180.000 end arcs).
+    let p0x = cx + hl * ca - (-r) * sa
+    let p0y = cy + hl * sa + (-r) * ca
+    let p1x = cx + (-hl) * ca - (-r) * sa
+    let p1y = cy + (-hl) * sa + (-r) * ca
+    let p2x = cx + (-hl) * ca - r * sa
+    let p2y = cy + (-hl) * sa + r * ca
+    let p3x = cx + hl * ca - r * sa
+    let p3y = cy + hl * sa + r * ca
+    emn.push_str("$loop_id ${fmt_val_f(p0x, thou)} ${fmt_val_f(p0y, thou)} 0\n")
+    emn.push_str("$loop_id ${fmt_val_f(p1x, thou)} ${fmt_val_f(p1y, thou)} 0\n")
+    emn.push_str("$loop_id ${fmt_val_f(p2x, thou)} ${fmt_val_f(p2y, thou)} -180.000\n")
+    emn.push_str("$loop_id ${fmt_val_f(p3x, thou)} ${fmt_val_f(p3y, thou)} 0\n")
+    emn.push_str("$loop_id ${fmt_val_f(p0x, thou)} ${fmt_val_f(p0y, thou)} -180.000\n")
 }
 
 priv fn default_height_nm(lib_id: str) -> i64 {
@@ -59,7 +161,7 @@ priv fn field_of(fp: pcbnew.board.Footprint, name: str) -> str {
 
 pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> IdfOutput {
     let unit_str = if opts.thou { "THOU" } else { "MM" }
-    // Collect Edge.Cuts bounding box for center origin + outline loops.
+    // Collect Edge.Cuts bounding box for center origin + exact outline polygons.
     let min_x: i64 = 9_223_372_036_854_775_807
     let min_y: i64 = 9_223_372_036_854_775_807
     let max_x: i64 = -9_223_372_036_854_775_807
@@ -94,84 +196,84 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> I
     emn.push_str("${quote_idf(board_name)} $unit_str\n")
     emn.push_str(".END_HEADER\n\n")
 
-    // Board outline
+    // Board outline: exact Edge.Cuts polygon(s) + cutouts + oblong pad slots.
     let thick = if b.thickness > 0 { b.thickness } else { 1_600_000 }
     emn.push_str(".BOARD_OUTLINE UNOWNED\n")
     emn.push_str("${fmt_val(thick, opts.thou)}\n")
-    if has_edge {
+    let outline_polys = pcbnew.structure.board_outline(b)
+    let next_loop: u64 = 1
+    if !outline_polys.is_empty() {
+        for pi in 0..outline_polys.len() {
+            let poly = outline_polys[pi]
+            push_poly_loop(mut emn, if pi == 0 { 0 } else { next_loop }, poly.outline, pi == 0, off_x, off_y, opts.thou)
+            if pi > 0 { next_loop += 1 }
+            for h in poly.holes {
+                push_poly_loop(mut emn, next_loop, h, false, off_x, off_y, opts.thou)
+                next_loop += 1
+            }
+        }
+    } else if has_edge {
         let x0 = min_x - off_x
         let x1 = max_x - off_x
         let y0 = -(max_y - off_y)
         let y1 = -(min_y - off_y)
-        emn.push_str("0 ${fmt_val(x0, opts.thou)} ${fmt_val(y0, opts.thou)} 0\n")
-        emn.push_str("0 ${fmt_val(x1, opts.thou)} ${fmt_val(y0, opts.thou)} 0\n")
         emn.push_str("0 ${fmt_val(x1, opts.thou)} ${fmt_val(y1, opts.thou)} 0\n")
         emn.push_str("0 ${fmt_val(x0, opts.thou)} ${fmt_val(y1, opts.thou)} 0\n")
         emn.push_str("0 ${fmt_val(x0, opts.thou)} ${fmt_val(y0, opts.thou)} 0\n")
+        emn.push_str("0 ${fmt_val(x1, opts.thou)} ${fmt_val(y0, opts.thou)} 0\n")
+        emn.push_str("0 ${fmt_val(x1, opts.thou)} ${fmt_val(y1, opts.thou)} 0\n")
+    }
+    // Oblong pad slots become board cutout loops (matching export_idf.cpp:851-876).
+    for it in b.items {
+        if it.kind != .Pad { continue }
+        let p = b.pads[it.sub]
+        if p.drill.x > 0 && p.drill.y > 0 && p.oblong && p.drill.x != p.drill.y {
+            push_slot_loop(mut emn, next_loop, it.at.x, it.at.y, p.drill.x, p.drill.y, it.deg, off_x, off_y, opts.thou)
+            next_loop += 1
+        }
     }
     emn.push_str(".END_BOARD_OUTLINE\n\n")
 
-    // Drilled holes (circular vias + circular pads)
-    let holes = std.bytes.Bytes.with_capacity(2048)
+    // Drilled holes: circular through-hole pads only (export_idf.cpp does not emit vias).
+    emn.push_str(".DRILLED_HOLES\n")
     for it in b.items {
-        if it.kind == .Via {
-            let v = b.vias[it.sub]
-            if v.drill > 0 {
-                let x = it.at.x - off_x
-                let y = -(it.at.y - off_y)
-                holes.push_str("${fmt_val(v.drill, opts.thou)} ${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} PTH BOARD VIA\n")
+        if it.kind != .Pad { continue }
+        let p = b.pads[it.sub]
+        if p.drill.x <= 0 || p.drill.y <= 0 { continue }
+        if p.oblong && p.drill.x != p.drill.y { continue }
+        let x = it.at.x - off_x
+        let y = -(it.at.y - off_y)
+        let plate = if p.kind == .Unplated { "NPTH" } else { "PTH" }
+        let crefdes = if it.fp != pcbnew.board.NONE {
+            let fp = b.fps[it.fp]
+            if fp.reference.is_empty() || fp.reference == "~" {
+                if fp.value.is_empty() || fp.value == "~" { "BOARD" } else { "NOREFDES" }
+            } else {
+                maybe_quote_ref(fp.reference)
             }
-        } else if it.kind == .Pad {
-            let p = b.pads[it.sub]
-            if p.drill.x > 0 && p.drill.y > 0 && !p.oblong && p.drill.x == p.drill.y {
-                let x = it.at.x - off_x
-                let y = -(it.at.y - off_y)
-                let plate = if p.kind == .Unplated { "NPTH" } else { "PTH" }
-                let owner = if p.kind == .Unplated { "BOARD MTG" } else { "BOARD PIN" }
-                holes.push_str("${fmt_val(p.drill.x, opts.thou)} ${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} $plate $owner\n")
-            }
+        } else {
+            "BOARD"
         }
+        let pintype = if p.number.is_empty() || p.number == "0" || p.number == "~" || p.kind == .Unplated { "MTG" } else { "PIN" }
+        emn.push_str("${fmt_val(p.drill.x, opts.thou)} ${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} $plate $crefdes $pintype ECAD\n")
     }
-    if !holes.is_empty() {
-        emn.push_str(".DRILLED_HOLES\n")
-        emn.push_bytes(holes.view_of())
-        emn.push_str(".END_DRILLED_HOLES\n\n")
-    }
+    emn.push_str(".END_DRILLED_HOLES\n\n")
 
-    // Placements & unique library entries
+    // Placements & unique library entries (courtyard outlines in local coords).
     let emp = std.bytes.Bytes.with_capacity(8192)
     emp.push_str(".HEADER\n")
     emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" 2026/01/01.00:00:00 1\n")
     emp.push_str(".END_HEADER\n\n")
 
-    // Compute per-footprint bounding box from its child pads/items in local coordinates.
-    let fp_w: Vec<i64> = []
-    let fp_h: Vec<i64> = []
-    for _ in 0..b.fps.len() { fp_w.push(1_000_000); fp_h.push(1_000_000) }
-    for fi in 0..b.fps.len() {
-        let f_it = b.items[b.fps[fi].item]
-        let lx0: i64 = 0
-        let ly0: i64 = 0
-        let lx1: i64 = 0
-        let ly1: i64 = 0
-        let any = false
-        for it in b.items {
-            if it.fp != fi { continue }
-            let dx0 = it.bb.x0 - f_it.at.x
-            let dy0 = it.bb.y0 - f_it.at.y
-            let dx1 = it.bb.x1 - f_it.at.x
-            let dy1 = it.bb.y1 - f_it.at.y
-            if !any { lx0 = dx0; ly0 = dy0; lx1 = dx1; ly1 = dy1; any = true }
-            else {
-                if dx0 < lx0 { lx0 = dx0 }
-                if dy0 < ly0 { ly0 = dy0 }
-                if dx1 > lx1 { lx1 = dx1 }
-                if dy1 > ly1 { ly1 = dy1 }
-            }
-        }
-        if any && lx1 > lx0 && ly1 > ly0 {
-            fp_w[fi] = lx1 - lx0
-            fp_h[fi] = ly1 - ly0
+    let f_crtyd_bit = pcbnew.board.bit(pcbnew.board.F_CRTYD)
+    let b_crtyd_bit = pcbnew.board.bit(pcbnew.board.B_CRTYD)
+    let fp_crtyd: Vec<Vec<u64>> = []
+    for _ in 0..b.fps.len() { fp_crtyd.push([]) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Shape && it.fp != pcbnew.board.NONE {
+            let want = if b.fps[it.fp].back { b_crtyd_bit } else { f_crtyd_bit }
+            if (it.layers & want) != 0 { fp_crtyd[it.fp].push(i) }
         }
     }
 
@@ -183,29 +285,71 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> I
         let is_tht = fp.attr.contains("through_hole")
         let is_smd = fp.attr.contains("smd")
         if opts.no_unspecified && !is_tht && !is_smd { continue }
-        let refdes = if fp.reference.is_empty() { "NOREF_$fi" } else { fp.reference.clone() }
+        let refdes = if fp.reference.is_empty() || fp.reference == "~" { "NOREF_$fi" } else { maybe_quote_ref(fp.reference) }
         let pkg = if fp.lib_id.is_empty() { "FOOTPRINT_$fi" } else { fp.lib_id.clone() }
         let pnum = field_of(fp, opts.part_number_field)
         let f_it = b.items[fp.item]
         let x = f_it.at.x - off_x
         let y = -(f_it.at.y - off_y)
         let side = if fp.back { "BOTTOM" } else { "TOP" }
-        places.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} ${quote_idf(refdes)}\n")
-        places.push_str("${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} 0.0 ${fmt_deg(f_it.deg)} $side PLACED\n")
+        places.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $refdes\n")
+        places.push_str("${fmt_val(x, opts.thou)} ${fmt_val(y, opts.thou)} 0.000 ${fmt_deg(f_it.deg)} $side ECAD\n")
 
         let key = "$pkg\u{0000}$pnum"
         if seen_pkg.insert(key) {
-            let hx = fp_w[fi] / 2
-            let hy = fp_h[fi] / 2
+            let section = if is_tht || is_smd { "ELECTRICAL" } else { "MECHANICAL" }
             let h_nm = default_height_nm(pkg)
-            emp.push_str(".ELECTRICAL\n")
+            emp.push_str(".$section\n")
             emp.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $unit_str ${fmt_val(h_nm, opts.thou)}\n")
-            emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
-            emp.push_str("0 ${fmt_val(-hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
-            emp.push_str("0 ${fmt_val(-hx, opts.thou)} ${fmt_val(-hy, opts.thou)} 0\n")
-            emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(-hy, opts.thou)} 0\n")
-            emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
-            emp.push_str(".END_ELECTRICAL\n\n")
+            let wrote_crtyd = false
+            if !fp_crtyd[fi].is_empty() {
+                let r = pcbnew.outline.courtyard(b, fp_crtyd[fi])
+                if !r.rings.is_empty() && r.rings[0].len() >= 3 {
+                    let ring = r.rings[0]
+                    let rad = f_it.deg * PI / 180.0
+                    let ca = std.f64.cos(rad)
+                    let sa = std.f64.sin(rad)
+                    let local_pts: Vec<pcbnew.polygon.Point> = []
+                    for pt in ring {
+                        let dx = (pt.x - f_it.at.x).to_f64()
+                        let dy = (pt.y - f_it.at.y).to_f64()
+                        let lx = (dx * ca - dy * sa).to_i64()
+                        let ly = (dx * sa + dy * ca).to_i64()
+                        local_pts.push(pcbnew.polygon.point(lx, ly))
+                    }
+                    push_poly_loop(mut emp, 0, local_pts, true, 0, 0, opts.thou)
+                    wrote_crtyd = true
+                }
+            }
+            if !wrote_crtyd {
+                let lx0: i64 = 0
+                let ly0: i64 = 0
+                let lx1: i64 = 0
+                let ly1: i64 = 0
+                let any = false
+                for it in b.items {
+                    if it.fp != fi { continue }
+                    let dx0 = it.bb.x0 - f_it.at.x
+                    let dy0 = it.bb.y0 - f_it.at.y
+                    let dx1 = it.bb.x1 - f_it.at.x
+                    let dy1 = it.bb.y1 - f_it.at.y
+                    if !any { lx0 = dx0; ly0 = dy0; lx1 = dx1; ly1 = dy1; any = true }
+                    else {
+                        if dx0 < lx0 { lx0 = dx0 }
+                        if dy0 < ly0 { ly0 = dy0 }
+                        if dx1 > lx1 { lx1 = dx1 }
+                        if dy1 > ly1 { ly1 = dy1 }
+                    }
+                }
+                let hx = if any && lx1 > lx0 { (lx1 - lx0) / 2 } else { 500_000 }
+                let hy = if any && ly1 > ly0 { (ly1 - ly0) / 2 } else { 500_000 }
+                emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
+                emp.push_str("0 ${fmt_val(-hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
+                emp.push_str("0 ${fmt_val(-hx, opts.thou)} ${fmt_val(-hy, opts.thou)} 0\n")
+                emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(-hy, opts.thou)} 0\n")
+                emp.push_str("0 ${fmt_val(hx, opts.thou)} ${fmt_val(hy, opts.thou)} 0\n")
+            }
+            emp.push_str(".END_$section\n\n")
         }
     }
     if !places.is_empty() {
@@ -283,12 +427,12 @@ test "pcb export idf writes valid IDFv3 emn and emp sections with center origin"
       (footprint "Capacitor_SMD:C_0402_1005Metric" (layer "F.Cu") (at 10 5 90) (attr smd)
         (property "Reference" "C1") (property "Value" "100nF")
         (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu"))
-        (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu")))
-      (via (at 15 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")))"#
+        (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu"))
+        (pad "3" thru_hole circle (at 5 0) (size 1.0 1.0) (drill 0.3) (layers "*.Cu"))))"#
     let b = pcbnew.board.parse(src)?
     let out = export_idf(b, "demo.kicad_pcb", IdfOptions {})
     assert out.emn.contains("BOARD_FILE 3.0") && out.emn.contains(".BOARD_OUTLINE UNOWNED\n1.60000")
-    assert out.emn.contains(".DRILLED_HOLES\n0.30000 5.00000 0.00000 PTH BOARD VIA")
-    assert out.emn.contains("\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" \"C1\"\n0.00000 0.00000 0.0 90.000 TOP PLACED")
+    assert out.emn.contains(".DRILLED_HOLES\n0.30000") && out.emn.contains("PTH C1 PIN ECAD")
+    assert out.emn.contains("\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" C1\n0.00000 0.00000 0.000 90.000 TOP ECAD")
     assert out.emp.contains("LIBRARY_FILE 3.0") && out.emp.contains(".ELECTRICAL\n\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" MM 0.50000")
 }
