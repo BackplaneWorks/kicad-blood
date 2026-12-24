@@ -55,6 +55,8 @@ echo "==> Footprint preservation and FlipItems geometry"
 python3 pkg/kicad_ipc/test/footprint_test.py "$BIN" "$COEDIT"
 echo "==> Zones read, edited and saved as KiCad does"
 python3 pkg/kicad_ipc/test/zone_test.py "$BIN" "${BOARDS[@]}"
+echo "==> 3D models checked and set as KiCad does"
+python3 pkg/kicad_ipc/test/pcb_sync_live.py "$BIN"
 python3 pkg/kicad_ipc/test/flip.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/hierarchy.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/sch_netlist.py "$BIN" \

@@ -125,7 +125,7 @@ priv struct Call { kind: str, client: str, actor: str, arrived: u64, now: u64 }
 
 /// Answer one request. Times are monotonic milliseconds; `arrived` is when
 /// the request first came in, for those that wait.
-pub fn handle(mut s: Server, req: [u8], arrived: u64, now: u64) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub fn handle(mut s: Server, req: [u8], arrived: u64, now: u64) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
     if fields(req).is_none() { return Answer { bytes: envelope(s, refuse(BAD, "request could not be parsed")) } }
     let header = part(req, 1)
     let token = text(header, 1)
@@ -226,26 +226,27 @@ priv fn note_net(mut d: Open, name: str) {
 
 priv fn last_at(s: str, sep: str) -> Option<u64> { (try s.rfind(sep)).ok() }
 
-/// True for POSIX `/...`, Windows drive-absolute `C:\...` / `C:/...`, and UNC `\\...` / `//...` paths.
-pub fn is_abs_path(p: str) -> bool {
-    if p.starts_with("/") || p.starts_with("\\") { return true }
-    if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') {
-        let c = p.byte(0)
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-    }
-    false
+/// A file as this server names it. A Windows drive or share path gets forward
+/// slashes, which Windows also takes; any other path stays as it came, for a
+/// backslash is an ordinary letter in a Unix file name.
+priv fn file_path(path: str) -> str {
+    let p = kicad_cli.paths.portable(path)
+    if path.starts_with("\\\\") || (!p.starts_with("/") && kicad_cli.paths.absolute(p)) { p } else { path.clone() }
+}
+
+/// True for POSIX `/...`, Windows `C:\...` and `C:/...`, and shares `\\...`.
+pub fn is_abs_path(path: str) -> bool { kicad_cli.paths.absolute(file_path(path)) }
+
+/// `file` as named by a document in `dir`.
+priv fn file_from(dir: str, file: str) -> str {
+    let f = file_path(file)
+    if is_abs_path(f) { return std.path.normalize(f) }
+    let windows = !dir.starts_with("/") && is_abs_path(dir) || dir.starts_with("//")
+    std.path.normalize(std.path.join(dir, if windows { kicad_cli.paths.portable(f) } else { f }))
 }
 
 priv fn cut(path: str) -> (str, str) {
-    let f = last_at(path, "/")
-    let b = last_at(path, "\\")
-    let sep: Option<u64> = match (f, b) {
-        (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }),
-        (.Some(x), .None) => .Some(x),
-        (.None, .Some(y)) => .Some(y),
-        (.None, .None) => .None,
-    }
-    if sep is .Some(i) { (path[0..i + 1].clone(), path[i + 1..path.len()].clone()) } else { ("", path.clone()) }
+    if last_at(path, "/") is .Some(i) { (path[0..i + 1].clone(), path[i + 1..path.len()].clone()) } else { ("", path.clone()) }
 }
 
 priv fn stem(file: str) -> str { if last_at(file, ".") is .Some(i) { file[0..i].clone() } else { file.clone() } }
@@ -429,7 +430,8 @@ priv fn held(d: Open, actor: str, id: str, deleting: bool) -> bool {
 
 /// Open a file named on the command line, or the board and schematic of a
 /// project. The reason when that fails.
-pub fn preload(mut s: Server, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+pub fn preload(mut s: Server, named: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let path = file_path(named)
     let base = if path.ends_with(".kicad_pro") { path[0..path.len() - 10].clone() } else { "" }
     let paths: Vec<str> = []
     if base.is_empty() { paths.push(path.clone()) } else {
@@ -452,8 +454,8 @@ test "is_abs_path, cut, and preload accept Windows drive and UNC paths" {
     assert is_abs_path("\\\\server\\share\\board.kicad_pcb")
     assert !is_abs_path("relative/board.kicad_pcb")
     assert !is_abs_path("C:relative.kicad_pcb")
-    let (d, f) = cut("C:\\Users\\dev\\Test board.kicad_pcb")
-    assert d == "C:\\Users\\dev\\" && f == "Test board.kicad_pcb"
+    let (d, f) = cut(file_path("C:\\Users\\dev\\Test board.kicad_pcb"))
+    assert d == "C:/Users/dev/" && f == "Test board.kicad_pcb"
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#
         let win_path = "C:/Users/dev/Test board.kicad_pcb"

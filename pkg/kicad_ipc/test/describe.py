@@ -1,5 +1,5 @@
 """Compare live command discovery, type declarations and descriptor closure."""
-import fcntl
+import time, fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +16,16 @@ BP = "kiapi.backplane."
 def snapshot(path):
     stat = path.stat()
     return stat.st_ino, stat.st_mtime_ns, path.read_bytes()
+
+
+def opened(side, reference, payload):
+    """OpenDocument; only the reference server gets time to start up."""
+    end = time.monotonic() + (15 if reference else 0)
+    while True:
+        r = side.ask(C + "OpenDocument", payload)
+        if r[0] != "AS_NOT_READY" or time.monotonic() >= end:
+            return r
+        time.sleep(0.025)
 
 
 def check_locks(server, board):
@@ -51,7 +61,7 @@ def check_locks(server, board):
                         if held:
                             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     before = snapshot(path)
-                    status, msg, _, response = side.ask(C + "OpenDocument", bytes([8, kind]) + ld(2, str(path)))
+                    status, msg, _, response = opened(side, tag == "ref", bytes([8, kind]) + ld(2, str(path)))
                     assert status == "AS_OK", (tag, msg)
                     record = one(response, 100)
                     if content is not None:
@@ -87,7 +97,7 @@ def run(server, board):
         local = Side("native", [server], root, board)
         try:
             for side in (ref, local):
-                assert side.ask(C + "OpenDocument", b"\x08\x03" + ld(2, side.path))[0] == "AS_OK"
+                assert opened(side, side is ref, b"\x08\x03" + ld(2, side.path))[0] == "AS_OK"
 
             def both(command, payload):
                 answers = [side.ask(BP + command, payload) for side in (ref, local)]
