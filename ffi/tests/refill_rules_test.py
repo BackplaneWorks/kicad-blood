@@ -60,6 +60,18 @@ def check(lib, path):
         call(board, dict(request, project="{"), -3)
         preview = call(board, request)
         assert preview["base_seq"] == 0 and preview["rules"] is True
+        assert preview.get("drops") is None
+        call(board, dict(request, teardrops=True, uuids=base["uuids"]), -13)
+        # An empty list means remove all prior drops. A missing result would
+        # leave stale copper on the board when the editor applies the preview.
+        settings = {"board": {"design_settings": {"teardrop_parameters": [
+            {"td_target_name": "td_track_end", "td_enabled": True}
+        ]}}}
+        rebuild = dict(base_seq=0, teardrops=True, project=json.dumps(settings))
+        rebuilt = call(board, rebuild)
+        assert isinstance(rebuilt["drops"], list)
+        assert all("(attr (teardrop" in drop for drop in rebuilt["drops"])
+        assert serialized() == data
         changes = preview["replacements"]
         by_key = {(r["uuid"], r["layer"]): r["pours"] for r in changes}
         assert changes and len(changes) == len(by_key)
