@@ -102,7 +102,7 @@ priv fn utf8(b: [u8]) -> Option<str> {
     try { Option.Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => Option.None }
 }
 
-priv fn start(move text: str, mut doc: u64) -> i32 {
+priv fn start(move text: str, preseed_router: bool, mut doc: u64) -> i32 {
     // One parse and one copy of the text serve both: on large boards most of
     // the time goes to memory, not to reading tokens.
     let nodes = try { kicad_sexpr.parse(text)? } catch { kicad_sexpr.Bad { .. } => return E_PARSE }
@@ -110,9 +110,19 @@ priv fn start(move text: str, mut doc: u64) -> i32 {
         kicad_scene.Unsupported { .. } => return E_FORMAT,
     }
     let kicad_scene.Built { scene, src, nodes: tree } = move built
-    let source = try { kicad_doc.open_parsed(move src, tree)? } catch { kicad_sexpr.Bad { .. } => return E_PARSE }
+    let routing: Vec<RouteSnapshot> = []
+    let source = if preseed_router && scene.kind == kicad_scene.BOARD {
+        let bundle = try { pcbnew.router.open_parsed_board(move src, move tree)? } catch {
+            pcbnew.board.Bad { .. } => return E_PARSE,
+        }
+        let pcbnew.router.OpenBoard { source, routing: snap } = move bundle
+        routing.push(RouteSnapshot { seq: 0, snapshot: move snap })
+        move source
+    } else {
+        try { kicad_doc.open_parsed(move src, tree)? } catch { kicad_sexpr.Bad { .. } => return E_PARSE }
+    }
     let s = Session {
-        source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "", conflicts: Map.new(),
+        routing: move routing, source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "", conflicts: Map.new(),
     }
     match std.hot.try_box_new_shared_with_key<Session>(move s, KEY) {
         .Ok(h) => {
@@ -128,7 +138,16 @@ priv fn start(move text: str, mut doc: u64) -> i32 {
 pub fn c_open_bytes(text: [u8], mut doc: u64) -> i32 {
     doc = 0
     let .Some(s) = utf8(text) else { return E_UTF8 }
-    start(move s, mut doc)
+    start(move s, false, mut doc)
+}
+
+/// Open a document already in memory and, when it is a board, build its
+/// retained router snapshot from the same parsed S-expression tree.
+@export("kb_doc_open_bytes_routable")
+pub fn c_open_bytes_routable(text: [u8], mut doc: u64) -> i32 {
+    doc = 0
+    let .Some(s) = utf8(text) else { return E_UTF8 }
+    start(move s, true, mut doc)
 }
 
 @export("kb_doc_open")
@@ -140,7 +159,23 @@ pub fn c_open(path: [u8], mut doc: u64) -> i32 {
             std.sys.IoError { .. } => return E_IO,
             std.Malformed { .. } => return E_UTF8,
         }
-        start(move s, mut doc)
+        start(move s, false, mut doc)
+    }
+}
+
+/// Open a document from disk and, when it is a board, build its retained
+/// router snapshot from the same parsed S-expression tree (avoiding a second
+/// full-board parse on the first routing preview).
+@export("kb_doc_open_routable")
+pub fn c_open_routable(path: [u8], mut doc: u64) -> i32 {
+    doc = 0
+    let .Some(p) = utf8(path) else { return E_UTF8 }
+    provide { std.sys.SystemFs } {
+        let s = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => return E_IO,
+            std.Malformed { .. } => return E_UTF8,
+        }
+        start(move s, true, mut doc)
     }
 }
 
