@@ -565,6 +565,9 @@ pub struct KicadBloodPane {
     theme: Theme,
     ui: UiState,
     sheets: HashMap<EditorMode, Sheet>,
+    /// Other open `.kicad_sch` sheets kept alive (preserving dirty edits, undo stacks, viewports,
+    /// and Blood handles) so switching or editing across a multi-sheet hierarchy never refuses.
+    parked_schematics: HashMap<PathBuf, Sheet>,
     /// The symbol and footprint editors, which bring their own chrome and keys.
     libraries: HashMap<EditorMode, Entity<LibraryEditor>>,
     project: Entity<ProjectManager>,
@@ -757,6 +760,7 @@ impl KicadBloodPane {
             theme: Theme::default(),
             ui: UiState::default(),
             sheets: HashMap::new(),
+            parked_schematics: HashMap::new(),
             libraries: HashMap::new(),
             project,
             refocus: false,
@@ -806,12 +810,19 @@ impl KicadBloodPane {
     }
     /// Documents with unsaved changes.
     pub fn unsaved(&mut self, cx: &App) -> Vec<PathBuf> {
-        let sheets = self.sheets.values_mut().filter_map(|s| s.doc.dirty().then(|| s.doc.path().to_owned()));
+        let sheets = self
+            .sheets
+            .values_mut()
+            .chain(self.parked_schematics.values_mut())
+            .filter_map(|s| s.doc.dirty().then(|| s.doc.path().to_owned()));
         let libraries = self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone());
         sheets.chain(libraries).collect()
     }
     pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.sheets.values_mut().try_for_each(|s| if s.doc.dirty() { s.doc.save() } else { Ok(()) })?;
+        self.sheets
+            .values_mut()
+            .chain(self.parked_schematics.values_mut())
+            .try_for_each(|s| if s.doc.dirty() { s.doc.save() } else { Ok(()) })?;
         for library in self.libraries.values() {
             library.update(cx, |l, cx| {
                 if !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) }
@@ -853,14 +864,78 @@ impl KicadBloodPane {
 
     // Documents
 
+    /// Swap an already-open parked `.kicad_sch` into the active `EditorMode::Schematic` slot
+    /// without dropping or refusing unsaved edits on the previously active sheet.
+    fn activate_parked_schematic(&mut self, path: &Path) -> bool {
+        if self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .is_some_and(|s| s.doc.path() == path)
+        {
+            self.hierarchy.sync_open_file(path);
+            return true;
+        }
+        let key = self
+            .parked_schematics
+            .keys()
+            .find(|k| k.as_path() == path || k.file_name() == path.file_name() && path.parent().is_none())
+            .cloned();
+        let Some(key) = key else {
+            return false;
+        };
+        if let Some(next) = self.parked_schematics.remove(&key) {
+            if let Some(prev) = self.sheets.insert(EditorMode::Schematic, next) {
+                let prev_path = prev.doc.path().to_path_buf();
+                self.parked_schematics.insert(prev_path, prev);
+            }
+            self.hierarchy.sync_open_file(path);
+            return true;
+        }
+        false
+    }
+
+    /// Synchronously activate (or load and park the previous) `.kicad_sch` sheet for cross-probing.
+    fn activate_schematic_sync(
+        &mut self,
+        path: &Path,
+        instance_path: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.activate_parked_schematic(path) {
+            let loaded = Sheet::load(path, self.canvas_frame.get())?;
+            if let Some(prev) = self.sheets.insert(EditorMode::Schematic, Sheet::new(loaded)) {
+                let prev_path = prev.doc.path().to_path_buf();
+                if prev_path != path {
+                    self.parked_schematics.insert(prev_path, prev);
+                }
+            }
+        }
+        if let Some(inst) = instance_path {
+            let _ = self.hierarchy.enter_sheet(inst);
+        } else {
+            self.hierarchy.sync_open_file(path);
+        }
+        Ok(())
+    }
+
     /// Opens off the UI thread. A project opens its schematic and its board.
     pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path) {
+            self.message = None;
+            self.enter(EditorMode::Schematic, cx);
+            if let Some(reply) = reply {
+                reply.reply_ok(json!({ "path": path }));
+            }
+            return cx.notify();
+        }
         self.receive(Preload::start(path, self.canvas_frame.get()), reply, cx);
     }
     fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         let Preload { path, paths, asked, thread } = early;
         let modes: Vec<_> = paths.iter().filter_map(|p| editor_for(p).ok()).collect();
-        let unsaved = modes.into_iter().find(|&m| self.unsaved_in(m, cx));
+        // Multi-sheet schematic editing: never refuse opening another `.kicad_sch` while one is dirty.
+        let unsaved = modes
+            .into_iter()
+            .find(|&m| m != EditorMode::Schematic && self.unsaved_in(m, cx));
         if let Some(mode) = unsaved {
             let e = format!("Save the open {} first", mode.label());
             self.message = Some(e.clone());
@@ -904,17 +979,34 @@ impl KicadBloodPane {
                             last = Some(mode);
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
-                            // An agent may have worked on it while the new one was being read.
-                            if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()) {
-                                errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
-                                continue;
-                            }
-                            if let Some(old) = this.sheets.get_mut(&mode) {
-                                old.doc.withdraw();
-                            }
-                            if let Some(old) = this.sheets.insert(mode, Sheet::new(*loaded)) {
-                                // Freeing a large document is slow enough to miss a frame.
-                                cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+                            let new_path = loaded.0.path().to_path_buf();
+                            if mode == EditorMode::Schematic {
+                                // Park any other open schematic sheet instead of refusing dirty edits.
+                                if let Some(old) = this.sheets.remove(&EditorMode::Schematic) {
+                                    let old_path = old.doc.path().to_path_buf();
+                                    if old_path != new_path {
+                                        this.parked_schematics.insert(old_path, old);
+                                    } else {
+                                        let mut old = old;
+                                        old.doc.withdraw();
+                                        cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+                                    }
+                                }
+                                this.parked_schematics.remove(&new_path);
+                                this.sheets.insert(mode, Sheet::new(*loaded));
+                            } else {
+                                // An agent may have worked on it while the new one was being read.
+                                if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()) {
+                                    errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
+                                    continue;
+                                }
+                                if let Some(old) = this.sheets.get_mut(&mode) {
+                                    old.doc.withdraw();
+                                }
+                                if let Some(old) = this.sheets.insert(mode, Sheet::new(*loaded)) {
+                                    // Freeing a large document is slow enough to miss a frame.
+                                    cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+                                }
                             }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
@@ -2552,6 +2644,17 @@ impl KicadBloodPane {
             CameraGet | CameraSet { .. } | CameraFit | SelectionGet | SelectionSet { .. } | HighlightSet { .. }
                 | HighlightClear | MarkersSet { .. } | MarkersClear | SubscribeEvents { .. }
         );
+        // If IPC names a parked schematic sheet, swap it into the active Schematic slot transparently.
+        if let Some(doc_name) = document.as_deref() {
+            let parked_match = self
+                .parked_schematics
+                .keys()
+                .find(|p| Path::new(doc_name) == p.as_path() || p.file_name().is_some_and(|f| f == doc_name))
+                .cloned();
+            if let Some(parked_path) = parked_match {
+                let _ = self.activate_parked_schematic(&parked_path);
+            }
+        }
         let target = self.target(document.as_deref(), changes);
         macro_rules! sheet {
             () => {{
@@ -2603,7 +2706,44 @@ impl KicadBloodPane {
                 Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids, "children": children }))
             }
             SelectionSet { ids } => {
-                sheet!().select(ids)?;
+                let mode = target?;
+                let first_try = self
+                    .sheets
+                    .get_mut(&mode)
+                    .ok_or("That document is not open")?
+                    .select(ids.clone());
+                if let Err(err) = first_try {
+                    // Root-to-child schematic cross-probing (including multi-instance sheets):
+                    if mode == EditorMode::Schematic && ids.len() == 1 {
+                        if let Address::Name(raw) = &ids[0] {
+                            let (ref_part, _pin_part) = raw
+                                .split_once('.')
+                                .map_or((raw.as_str(), None), |(r, p)| (r, Some(p)));
+                            let found = self
+                                .hierarchy
+                                .tree
+                                .as_ref()
+                                .and_then(|t| t.resolve_reference(ref_part).into_iter().next());
+                            if let Some(loc) = found {
+                                self.activate_schematic_sync(&loc.sheet_file, Some(&loc.instance_path))?;
+                                let sheet = self
+                                    .sheets
+                                    .get_mut(&EditorMode::Schematic)
+                                    .ok_or("That document is not open")?;
+                                // Try original address first, then symbol UUID fallback for multi-instance refs.
+                                let selected = sheet.select(ids.clone()).or_else(|_| {
+                                    sheet.select(vec![Address::Name(loc.symbol_uuid.clone())])
+                                });
+                                selected?;
+                                if let Some(bounds) = sheet.scene.selection_bounds() {
+                                    sheet.view.fit(bounds);
+                                }
+                                return done();
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
@@ -3577,7 +3717,7 @@ impl KicadBloodPane {
                 self.refocus = true;
             }
             SpiceSimAction::SetAnalysis(a) => {
-                self.spice_sim.analysis = a;
+                self.spice_sim.set_analysis(a);
             }
             SpiceSimAction::ToggleTrace(idx) => {
                 if let Some(res) = self.spice_sim.result.as_mut() {
