@@ -3,7 +3,7 @@
 #   test-plot.sh [BLOOD_CLI]   builds the CLI when none is given
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CASES=(pcb-svg pcb-svg-back pcb-pdf pcb-pdf-pages sch-svg sch-svg-bare sch-pdf sch-pdf-bare sch-pdf-menus)
+CASES=(pcb-svg pcb-svg-back pcb-pdf pcb-pdf-pages pcb-pdf-menus sch-svg sch-svg-bare sch-pdf sch-pdf-bare sch-pdf-menus)
 bin=${1:-}
 if [ -z "$bin" ]; then
     tmp=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/plot.XXXXXXXX")
