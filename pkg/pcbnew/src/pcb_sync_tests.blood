@@ -121,3 +121,47 @@ test "expand_path resolves KIPRJMOD, env variables, relative paths and flags unr
     let (p7, u7) = expand_path("\\\\server\\share\\U1.step", "C:\\proj", env)
     assert !u7 && p7 == "\\\\server\\share\\U1.step"
 }
+
+test "sha256_hex and zstd_raw_frame match FIPS 180-4 and RFC 8878" {
+    let abc = std.bytes.of_str("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let z = zstd_raw_frame(abc.view_of())
+    assert z.len() == 15
+    assert z[0] == 0x28u8 && z[1] == 0xB5u8 && z[2] == 0x2Fu8 && z[3] == 0xFDu8
+    assert z[4] == 0xA0u8 && z[5] == 3u8
+    assert z[12] == 97u8 && z[13] == 98u8 && z[14] == 99u8
+}
+
+test "EmbedBoard3DModels scopes rewrite to selected footprint and Verify flags any missing model" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write("/proj/shared.step", std.bytes.of_str("ISO-10303-21;\nEND-ISO-10303-21;\n"))?
+        let pcb = r#"(kicad_pcb (version 20261031)
+	(footprint "R:R_0603" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111")
+		(property "Reference" "R1" (at 0 0 0))
+		(model "${KIPRJMOD}/shared.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+		(model "${KIPRJMOD}/missing.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+	)
+	(footprint "R:R_0603" (layer "F.Cu") (uuid "22222222-2222-4222-8222-222222222222")
+		(property "Reference" "R2" (at 5 0 0))
+		(model "${KIPRJMOD}/shared.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+	)
+)"#
+        // Bug (c): R1 has 1 valid + 1 missing model -> MUST be flagged as M3DS_MISSING_FILE
+        let v = verify_board_3d_models(Verify3DRequest { pcb: pcb.clone(), board_dir: "/proj", only_problems: true })
+        assert v.footprints.len() == 1
+        assert v.footprints[0].reference == "R1"
+        assert v.footprints[0].overall_status == "M3DS_MISSING_FILE"
+
+        // Bug (a)+(b): Embed for R1 only -> R1 rewritten with |base64(zstd)| + checksum, R2 untouched!
+        let em = embed_board_3d_models(Embed3DRequest { pcb: pcb.clone(), board_dir: "/proj", references: ["R1"] })
+        assert em.embedded_count == 1 && em.missing_count == 1
+        assert em.pcb.contains("(checksum \"")
+        assert em.pcb.contains("|KLUv/")
+        // R1 now uses kicad-embed://shared.step, while R2 still references ${KIPRJMOD}/shared.step
+        let v_after = verify_board_3d_models(Verify3DRequest { pcb: em.pcb.clone(), board_dir: "/proj" })
+        assert v_after.footprints.len() == 2
+        assert v_after.footprints[0].models[0].model.filename == "kicad-embed://shared.step"
+        assert v_after.footprints[1].models[0].model.filename == r#"${KIPRJMOD}/shared.step"#
+    }
+}

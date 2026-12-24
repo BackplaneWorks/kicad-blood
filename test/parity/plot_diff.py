@@ -16,7 +16,7 @@ digit, in the same order and the same direction. PDF:
 the same comparison on each page's drawing operators, with the glyphs they draw, and the
 links, menus, bookmarks and document facts.
 """
-import collections, concurrent.futures as cf, hashlib, os, re, shutil, subprocess, sys, tempfile, zlib
+import collections, concurrent.futures as cf, fractions, hashlib, os, re, shutil, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 import numpy as np
@@ -41,8 +41,11 @@ CASES = {
     "sch-pdf-menus": lambda b, out: ["sch", "export", "pdf", "--exclude-pdf-hierarchical-links", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "pcb-svg": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-svg-back": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", MORE, "-o", f"{out}/", f"{b}.kicad_pcb"],
-    "pcb-pdf": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Cu,F.Mask,F.Silkscreen,Edge.Cuts",
+    "pcb-pdf": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "--no-property-popups", "-l", "F.Cu,F.Mask,F.Silkscreen,Edge.Cuts",
                                "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-pages": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--no-property-popups", "--ibt", "-l", MORE,
+                                     "--cl", "Edge.Cuts", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
 # A pixel differs when a channel is off by more than this, out of 255.
@@ -60,7 +63,7 @@ RING = re.compile(r'(<path style="fill:#[^"]*stroke:none;[^"]*"\s*d="M )([^A-Za-
 
 def corners(points):
     """The points of a closed ring that are not in the middle of a straight side."""
-    p = [tuple(int(v.replace(".", "")) for v in q.split(",")) for q in points]
+    p = [tuple(fractions.Fraction(v) for v in q.split(",")) for q in points]
     keep = [i for i in range(len(p)) if p[i] != p[i - 1]]
     p, points = [p[i] for i in keep], [points[i] for i in keep]
     out = []
@@ -146,6 +149,15 @@ def pdf_fonts(objects):
     return out
 
 
+def pdf_ring(line):
+    """A filled outline without an edge, starting at its smallest point."""
+    m = re.fullmatch(r"((?:\S+ \S+ [ml] ){3,})h f", line)
+    if not m:
+        return line
+    points = [p.replace(" ", ",") for p in re.findall(r"(\S+ \S+) [ml] ", m[1])]
+    return " ".join(from_first(points)) + " h f"
+
+
 def pdf_words(line, fonts):
     """The line with every shown byte replaced by its character and drawing."""
     def shown(m):
@@ -187,7 +199,7 @@ def pdf_shapes(path):
             elif op:
                 points.append(images[line] if op == "Do" else pdf_words(line, fonts))
             if op in ("S", "s", "f", "f*", "B", "b", "B*", "b*", "n", "ET", "Do", "Q", "h"):
-                out[f"{n} {sorted(state.items())}\n" + "\n".join(points)] += 1
+                out[f"{n} {sorted(state.items())}\n" + "\n".join(pdf_ring(l) if op == "f" else l for l in points)] += 1
                 points = []
         notes = re.search(r"/Annots (\d+)", dic)
         for k in re.findall(r"(\d+) 0 R", objects[int(notes[1])][0]) if notes else []:
