@@ -968,6 +968,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
         Edit::Autoplace { .. } => "Autoplace fields",
+        Edit::ChangeText { .. } => "Change to",
+        Edit::SwapPlaces { .. } => "Swap",
+        Edit::Unfold { .. } => "Unfold from bus",
         Edit::Sheet { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
         Edit::SheetPins { .. } => "Add sheet pins",
@@ -1097,6 +1100,9 @@ impl Session for Doc {
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)
+    }
+    fn bus_nets(&mut self, id: u64, near: XY) -> R<(XY, Vec<String>)> {
+        Doc::bus_nets(self, id, near)
     }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
@@ -1677,6 +1683,7 @@ impl Session for Doc {
                 | Edit::PlaceUnit { .. }
                 | Edit::PlaceFootprint { .. }
                 | Edit::Label { .. }
+                | Edit::BusEntry { .. }
         ) {
             return self.insert(actor, edit);
         }
@@ -1722,7 +1729,7 @@ impl Session for Doc {
             return self.apply(actor, &moved);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
-            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. });
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;

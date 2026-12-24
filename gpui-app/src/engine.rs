@@ -368,6 +368,7 @@ trait Session {
     fn ghost(&mut self, edit: &Edit) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
+    fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -525,6 +526,11 @@ impl Document {
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {
         let _turn = agents::person();
         self.engine.unit_of(id)
+    }
+    /// The nets in a bus as its sheet names them, and the point of it nearest to `near`.
+    pub fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String> {
+        let _turn = agents::person();
+        self.engine.bus_nets(id, near)
     }
     /// What a setting of a schematic's item can be, when it is one of a few.
     pub fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {

@@ -2,6 +2,9 @@
 use super::*;
 use crate::editors::tools::Mirror;
 
+#[path = "relabel.rs"]
+mod relabel;
+
 /// What a project says about the space around labels, and its usual line.
 pub(in crate::engine::blood) struct Ratios {
     offset: f64,

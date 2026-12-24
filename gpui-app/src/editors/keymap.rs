@@ -37,6 +37,12 @@ pub enum Command {
     SheetPin,
     AllSheetPins,
     NextUnit,
+    /// The slanted end of a wire on a bus.
+    BusEntry,
+    /// A net out of the bus selected, with its label.
+    Unfold,
+    SwapPlaces,
+    ChangeText(super::tools::Becomes),
     Junction,
     NoConnect,
     Text,
@@ -211,6 +217,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, true, false, "insert") if kind == Pcb => RemoveCorner,
         (false, false, false, "o") if kind == Pcb => SelectUnconnected,
         (false, false, false, "o") if kind == Schematic => AutoplaceFields,
+        (false, false, false, "z") if kind == Schematic => BusEntry,
+        (false, false, false, "c") if kind == Schematic => Unfold,
+        (false, false, true, "s") if kind == Schematic => SwapPlaces,
         (false, true, false, "o") if kind == Pcb => GrabUnconnected,
         (true, false, false, "m") if kind == Pcb => MoveEach,
         (false, true, false, "m") if kind == Pcb => MoveExactly,

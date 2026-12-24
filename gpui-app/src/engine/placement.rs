@@ -4,7 +4,7 @@ use super::*;
 use crate::editors::{
     library::uuid,
     sexpr::{Sexpr, atom, list, num, quote},
-    tools::{LabelKind, Leg},
+    tools::Leg,
 };
 use serde_json::json;
 
@@ -34,7 +34,7 @@ fn position([x, y]: XY, angle: f64) -> R<Sexpr> {
     }
     Ok(list("at", [num(x), num(y), num(angle)]))
 }
-fn wire(points: &[XY], bus: bool) -> R<Vec<Sexpr>> {
+pub(super) fn wire(points: &[XY], bus: bool) -> R<Vec<Sexpr>> {
     let mut out = Vec::new();
     for pair in points.windows(2) {
         let a = point("xy", pair[0])?;
@@ -235,33 +235,14 @@ impl Doc {
             Edit::NoConnect { at } if self.kind == KB_DOC_SCHEMATIC => {
                 vec![list("no_connect", [point("at", *at)?, fresh()])]
             }
-            Edit::Label { at, text, kind: LabelKind::Flag } if self.kind == KB_DOC_SCHEMATIC => vec![self.class_flag(*at, text)],
-            Edit::Label { at, text, kind } if self.kind == KB_DOC_SCHEMATIC => {
-                let name = match kind {
-                    LabelKind::Local => "label",
-                    LabelKind::Global => "global_label",
-                    LabelKind::Hier => "hierarchical_label",
-                    LabelKind::Flag => "netclass_flag",
-                };
-                let mut label = list(
-                    name,
-                    [
-                        quote(&sheet_settings::filed_name(text)),
-                        position(*at, 0.)?,
-                        list(
-                            "effects",
-                            [
-                                list("font", [list("size", [num(1.27), num(1.27)])]),
-                                list("justify", [atom("left")]),
-                            ],
-                        ),
-                        fresh(),
-                    ],
-                );
-                if name != "label" {
-                    label.items_mut().insert(2, list("shape", [atom("input")]))
-                }
-                vec![label]
+            Edit::Label { at, text, kind, turn } if self.kind == KB_DOC_SCHEMATIC => {
+                position(*at, *turn)?;
+                vec![self.new_label(*kind, text, *at, *turn)]
+            }
+            Edit::BusEntry { at, size } if self.kind == KB_DOC_SCHEMATIC => {
+                point("at", *at)?;
+                point("size", *size)?;
+                vec![self.entry(*at, *size)]
             }
             _ => return Err("Unsupported placement for this document".into()),
         };
@@ -282,7 +263,7 @@ impl Doc {
             keys.push(pair);
         }
         let label = nodes[0].key();
-        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. }) {
+        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::BusEntry { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. }) {
             let (mut put, mut its) = (nodes.clone(), keys.clone());
             if let Some((def, key)) = &definition {
                 put.push(def.clone());
@@ -819,8 +800,8 @@ fn insert_and_reopen() {
         Edit::NoConnect { at: [25., 25.] },
         Edit::Label {
             at: [10., 10.],
-            kind: LabelKind::Local,
-            text: "TEST".into(),
+            kind: crate::editors::tools::LabelKind::Local,
+            text: "TEST".into(), turn: 0.,
         },
         Edit::Wire {
             points: vec![[35., 20.], [40., 20.]],

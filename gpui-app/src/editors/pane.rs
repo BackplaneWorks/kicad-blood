@@ -12,7 +12,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
+use super::tools::{Becomes, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
@@ -58,6 +58,8 @@ mod chosen_footprint;
 mod placing;
 #[path = "pane/several.rs"]
 mod several;
+#[path = "pane/relabel.rs"]
+mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
 #[path = "pane/history.rs"]
@@ -641,6 +643,8 @@ enum Ask {
     SheetFile { name: String },
     /// The labels inside the sheet that have no pin yet, with their shapes.
     SheetPin { inside: Vec<(String, String)> },
+    /// One of the nets in the bus at `at`.
+    Unfold { at: XY, nets: Vec<String> },
     Text,
     Part,
     /// Another footprint for these parts, which go by `names`.
@@ -900,6 +904,10 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Junction { .. } => "junction",
         Edit::NoConnect { .. } => "no_connect",
         Edit::Label { .. } => "label",
+        Edit::BusEntry { .. } => "bus_entry",
+        Edit::Unfold { .. } => "unfold_bus",
+        Edit::ChangeText { .. } => "change_text",
+        Edit::SwapPlaces { .. } => "swap",
         Edit::Sheet { .. } => "sheet",
         Edit::SheetPin { .. } => "sheet_pin",
         Edit::SheetPins { .. } => "sheet_pins",
@@ -1573,7 +1581,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
@@ -1855,7 +1863,7 @@ impl KicadBloodPane {
         }
         self.ui.toolbar.active_tool = match sheet.tools.mode() {
             Mode::Select => ToolKind::Select,
-            Mode::Wire { bus: false } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
+            Mode::Wire { bus: false } | Mode::BusEntry | Mode::Unfold { .. } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
             Mode::Wire { bus: true } => ToolKind::Bus,
             Mode::Route => ToolKind::RouteTrack,
             Mode::Pair => ToolKind::RoutePair,
@@ -1898,6 +1906,8 @@ impl KicadBloodPane {
                         ui::format_coord(p - n, status.use_mils)
                     ),
                     None => match sheet.tools.mode() {
+                        Mode::BusEntry => "Bus entry · Click where the bus is, R turns".into(),
+                        Mode::Unfold { net, .. } => format!("{} · Click where its label goes, R turns it, then draw on", net.replace("{slash}", "/")),
                         Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
                         Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
                         Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
@@ -2239,6 +2249,7 @@ impl KicadBloodPane {
             Ask::ViaTo { .. } => self.other_copper(),
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
+            Ask::Unfold { nets, .. } => nets.clone(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
             Ask::PlanSplit { id } => self.plan_nets(id),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
@@ -2309,6 +2320,13 @@ impl KicadBloodPane {
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::Unfold { nets, .. } if !nets.contains(&value) => return self.say(Err(format!("{value} is not in this bus"))),
+            Ask::Unfold { at, .. } => {
+                if let Ok(sheet) = self.sheet() {
+                    sheet.tools.selection.clear();
+                }
+                Mode::Unfold { net: value, at, label: None }
+            }
             Ask::SheetName => return self.ask_sheet_file(value),
             Ask::SheetFile { name } => {
                 let result = self.draw_sheet(name, &value);
@@ -2564,7 +2582,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2702,6 +2720,13 @@ impl KicadBloodPane {
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
             NextUnit => self.place_next_unit()?,
+            BusEntry => {
+                self.schematic_only()?;
+                self.sheet()?.tools.set_mode(Mode::BusEntry);
+            }
+            Unfold => self.ask_unfold()?,
+            SwapPlaces => self.swap_places()?,
+            ChangeText(to) => self.change_texts(to)?,
             Text => {
                 self.board_sizes()?;
                 self.ask(Ask::Text, "");
@@ -3947,6 +3972,15 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.sheet_pin" => Command::SheetPin,
         "tool.sheet_pins" => Command::AllSheetPins,
         "tool.next_unit" => Command::NextUnit,
+        "tool.bus_entry" => Command::BusEntry,
+        "tool.unfold_bus" => Command::Unfold,
+        "edit.swap" => Command::SwapPlaces,
+        "edit.to_label" => Command::ChangeText(Becomes::Label(LabelKind::Local)),
+        "edit.to_global_label" => Command::ChangeText(Becomes::Label(LabelKind::Global)),
+        "edit.to_hier_label" => Command::ChangeText(Becomes::Label(LabelKind::Hier)),
+        "edit.to_class_flag" => Command::ChangeText(Becomes::Label(LabelKind::Flag)),
+        "edit.to_text" => Command::ChangeText(Becomes::Text),
+        "edit.to_text_box" => Command::ChangeText(Becomes::TextBox),
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,
@@ -4172,6 +4206,7 @@ impl Render for KicadBloodPane {
                 Ask::SheetName => "Name of the sheet".to_string(),
                 Ask::SheetFile { name } => format!("File of {name}"),
                 Ask::SheetPin { .. } => "Pin of the sheet".to_string(),
+                Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
                 Ask::Text => "Text".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
@@ -4850,7 +4885,7 @@ mod tests {
             let entry = palette(&command.id);
             assert!(entry.is_some(), "{} does nothing", command.id);
             // A page's key must open that page.
-            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.")) {
+            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.") && !command.id.starts_with("edit.")) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
                     panic!("{} is not a page", command.id)
                 };

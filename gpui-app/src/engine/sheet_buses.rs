@@ -69,7 +69,7 @@ impl Buses {
         }
         let labels = ["label", "global_label", "hierarchical_label"].into_iter().flat_map(|k| tree.all(k));
         let pins = tree.all("sheet").flat_map(|s| s.all("pin"));
-        let mut named: BTreeMap<usize, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        let mut named: BTreeMap<usize, (Vec<String>, Vec<(usize, String)>)> = BTreeMap::new();
         for (i, (uuid, _)) in buses.iter().enumerate() {
             named.entry(group[i]).or_default().0.push(uuid.clone());
         }
@@ -78,7 +78,9 @@ impl Buses {
             if let Some(i) = buses.iter().position(|b| on(p, b.1)) {
                 let bus = named.entry(group[i]).or_default();
                 bus.0.push(id(label));
-                bus.1.push(label.arg(0));
+                // KiCad takes a label's name before a pin's.
+                let rank = ["global_label", "label", "hierarchical_label"].iter().position(|k| *k == label.key()).unwrap_or(3);
+                bus.1.push((rank, label.arg(0)));
             }
         }
         // An entry leads to a wire, or straight to a label.
@@ -113,10 +115,20 @@ impl Buses {
             let classes: Vec<String> = n.all("property").filter(|p| p.arg(0) == "Netclass").map(|p| p.arg(1)).filter(|c| !c.is_empty()).collect();
             under.into_iter().flat_map(|l| classes.iter().map(|c| (l.clone(), c.clone()))).collect()
         }).collect();
-        // Any of its names says what is on a bus; the first in the alphabet, so that it stays the same.
-        let named = named.into_values().filter_map(|(ids, names)| Some((ids, names.into_iter().min()?))).collect();
+        // Of the names that come first the first in the alphabet, as KiCad has it.
+        let named = named.into_values().filter_map(|(ids, names)| Some((ids, names.into_iter().min()?.1))).collect();
         Self { named, entries, pins, flags }
     }
+}
+
+#[test]
+fn a_label_names_a_bus_before_a_pin() {
+    let tree = sexpr::parse(
+        r#"(kicad_sch (bus (pts (xy 0 0) (xy 20 0)) (uuid "b")) (label "m{A}" (at 0 0 0) (uuid "l"))
+            (sheet (at 20 -5) (size 10 10) (uuid "s") (pin "W{A}" input (at 20 0 180) (uuid "p"))))"#,
+    )
+    .unwrap();
+    assert_eq!(Buses::read(&tree).named[0].1, "m{A}");
 }
 
 #[test]
