@@ -13,8 +13,8 @@ pub struct Studio {
     child: Child,
     commands: mpsc::Sender<String>,
     pub scene: Scene,
-    #[cfg(target_os = "linux")]
-    dock: Option<x11::Dock>,
+    #[cfg(any(target_os = "linux", windows))]
+    dock: Option<platform::Dock>,
     visible: bool,
 }
 
@@ -35,10 +35,16 @@ impl Studio {
         let mut cmd = scene.bridge.command()?;
         let png = scene.dir.path().join("studio.png");
         #[cfg(target_os = "linux")]
+        cmd.env("SDL_VIDEODRIVER", "x11");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW suppresses the console only.
+        }
+        #[cfg(any(target_os = "linux", windows))]
         cmd.env("BACKPLANE_SEXCRANDR_EMBED", "1")
-            .env("SDL_VIDEODRIVER", "x11")
             .env("BACKPLANE_STUDIO_COPY", &png);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         cmd.env("BACKPLANE_STUDIO_LIVE", "1");
         let mut child = cmd
             .arg("--scene")
@@ -59,7 +65,7 @@ impl Studio {
             }
         });
         let (tx, events) = async_channel::bounded(16);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         tx.try_send(Event::Ready).ok();
         let scratch = scene.dir.clone();
         std::thread::spawn(move || {
@@ -103,7 +109,7 @@ impl Studio {
                 child,
                 commands,
                 scene,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 dock: None,
                 visible: false,
             },
@@ -127,7 +133,7 @@ impl Studio {
         if !self.visible {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(dock) = &self.dock {
             dock.hide();
         }
@@ -135,10 +141,10 @@ impl Studio {
         let _ = self.commands.send("0".into());
     }
     pub fn place(&mut self, b: Bounds<Pixels>, window: &Window) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             if self.dock.is_none() {
-                self.dock = Some(x11::Dock::adopt(self.child.id(), window)?);
+                self.dock = Some(platform::Dock::adopt(self.child.id(), window)?);
             }
             let scale = window.scale_factor();
             if self.dock.as_mut().unwrap().place(b, scale, !self.visible)? {
@@ -160,8 +166,30 @@ impl Drop for Studio {
     }
 }
 
+#[cfg(windows)]
+#[path = "win32.rs"]
+mod platform;
+
+#[cfg(any(target_os = "linux", windows))]
+fn physical_rect(b: Bounds<Pixels>, scale: f32) -> Result<[i32; 4]> {
+    let [x, y, r, d] =
+        [b.left(), b.top(), b.right(), b.bottom()].map(|p| (f32::from(p) * scale).round());
+    ensure!(
+        [x, y, r, d]
+            .iter()
+            .all(|n| n.is_finite() && n.abs() < 32768.),
+        "Invalid studio bounds"
+    );
+    Ok([
+        x as i32,
+        y as i32,
+        (r - x).max(1.) as i32,
+        (d - y).max(1.) as i32,
+    ])
+}
+
 #[cfg(target_os = "linux")]
-mod x11 {
+mod platform {
     use super::*;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use x11rb::{
@@ -254,17 +282,16 @@ mod x11 {
             let _ = self.conn.flush();
         }
         pub fn place(&mut self, b: Bounds<Pixels>, s: f32, show: bool) -> Result<bool> {
-            let [x, y, r, d] = [b.left(), b.top(), b.right(), b.bottom()]
-                .map(|p| (f32::from(p) * s).round() as i32);
-            let rect = [x, y, r, d];
+            let rect = physical_rect(b, s)?;
+            let [x, y, width, height] = rect;
             if self.last != Some(rect) || show {
                 self.conn.configure_window(
                     self.id,
                     &ConfigureWindowAux::new()
                         .x(x)
                         .y(y)
-                        .width((r - x).max(1) as u32)
-                        .height((d - y).max(1) as u32),
+                        .width(width as u32)
+                        .height(height as u32),
                 )?;
                 if show {
                     self.conn.map_window(self.id)?;
@@ -275,4 +302,15 @@ mod x11 {
             Ok(std::mem::replace(&mut self.scale, s) != s)
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn native_child_edges_match_at_fractional_scales() {
+    use gpui::{point, px, size};
+    let b = Bounds::new(point(px(1.), px(35.)), size(px(801.), px(517.)));
+    assert_eq!(physical_rect(b, 1.).unwrap(), [1, 35, 801, 517]);
+    assert_eq!(physical_rect(b, 1.25).unwrap(), [1, 44, 1002, 646]);
+    assert_eq!(physical_rect(b, 1.5).unwrap(), [2, 53, 1201, 775]);
+    assert!(physical_rect(b, f32::NAN).is_err());
 }
