@@ -8,7 +8,13 @@ use super::{
 };
 use gpui::{prelude::*, *};
 
+#[cfg(feature = "studio-smoke")]
+#[path = "stream_smoke.rs"]
+pub mod stream_smoke;
+
 pub struct Viewer3dView {
+    #[cfg(feature = "studio-smoke")]
+    smoke: Option<async_channel::Sender<Event>>,
     pub(crate) theme: crate::theme::Theme,
     board: Board3dSummary,
     studio: Option<Studio>,
@@ -28,6 +34,8 @@ pub struct Viewer3dView {
 impl Viewer3dView {
     pub fn new(board: Board3dSummary) -> Self {
         Self {
+            #[cfg(feature = "studio-smoke")]
+            smoke: None,
             theme: Default::default(),
             board,
             studio: None,
@@ -143,6 +151,13 @@ impl Viewer3dView {
                             Event::State(..) | Event::Escape | Event::Loaded | Event::Frame(..)
                         ) {
                             this.status.clear();
+                        }
+                        #[cfg(feature = "studio-smoke")]
+                        if let Some(tx) = &this.smoke {
+                            if matches!(event, Event::Copy(_) | Event::Save(_) | Event::Failed) {
+                                let _ = tx.try_send(event);
+                                return;
+                            }
                         }
                         match event {
                             Event::Loaded => {

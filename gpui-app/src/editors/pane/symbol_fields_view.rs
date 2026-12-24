@@ -1,5 +1,6 @@
 //! How the Symbol Fields Table looks.
 use super::*;
+use super::formats::{Command as Fmt, Field};
 use super::presets::Command as View;
 use ui::{Icon, icon, tooltip};
 
@@ -196,7 +197,12 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
 
     let groups = table.rows.iter().filter(|r| !r.inner).count();
     let parts: usize = table.rows.iter().filter(|r| !r.inner).map(|r| r.parts.len()).sum();
-    let count = if parts == groups { format!("{parts} parts") } else { format!("{parts} parts in {groups} rows") };
+    let count = match (parts, groups) {
+        (1, _) => "1 part".to_owned(),
+        (_, 1) => format!("{parts} parts in 1 row"),
+        _ if parts == groups => format!("{parts} parts"),
+        _ => format!("{parts} parts in {groups} rows"),
+    };
     let pending = table.pending();
     let switch = |id: &'static str, label: &'static str, on: bool, action| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(t.dim()).on_mouse_down(MouseButton::Left, click(action)).child(tick(on)).child(label)
@@ -268,6 +274,29 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                             .tooltip(tooltip("Change which fields the filter searches", None, t)))
                         .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
+                .when(table.formats.open, |d| {
+                    let field = |id, label: &'static str, field, width| {
+                        div().flex().items_center().gap_1().text_color(t.dim()).child(label)
+                            .child(box_(id, Icon::Table, width, Action::Format(Fmt::Edit(field)), now(Typing::Format(field)),
+                                table.formats.text(field), true)
+                                .tooltip(tooltip(if field == Field::Name { "Use a new name to save a copy" } else { r"Enter a separator or leave blank. Use \t for tab." }, None, t)))
+                    };
+                    let (tabs, lines, mark) = table.formats.flags();
+                    d.child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1()
+                        .border_b_1().border_color(t.line())
+                        .child(field("fmt-name", "Format", Field::Name, 145.))
+                        .child(field("fmt-columns", "Columns", Field::Columns, 66.))
+                        .child(field("fmt-quotes", "Quotes", Field::Quotes, 62.))
+                        .child(field("fmt-refs", "Refs", Field::References, 66.))
+                        .child(field("fmt-range", "Range", Field::Range, 62.))
+                        .child(switch("fmt-tabs", "Keep tabs", tabs, Action::Format(Fmt::Tabs)))
+                        .child(switch("fmt-lines", "Keep line breaks", lines, Action::Format(Fmt::Lines)))
+                        .child(switch("fmt-mark", "UTF-8 BOM", mark, Action::Format(Fmt::Mark)))
+                        .child(button("fmt-save", Icon::Save, "Save format", Action::Format(Fmt::Save), false, table.views.can_save())
+                            .tooltip(tooltip("Save or update this named format and make it the project default", None, t)))
+                        .child(button("fmt-delete", Icon::Delete, if table.formats.deleting { "Confirm delete" } else { "Delete format" },
+                            Action::Format(Fmt::Delete), false, table.views.can_save())))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -286,7 +315,7 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                         )
                         .child(
                             div().flex_1().min_w_0().flex().flex_col().child(head)
-                                .when(table.rows.is_empty(), |d| d.child(div().p_2().text_color(t.dim()).child("No part has this in a column on show")))
+                                .when(table.rows.is_empty(), |d| d.child(div().p_2().text_color(t.dim()).child("No parts match the current filters")))
                                 .child(list.flex_1().min_h_0()),
                         ),
                 )
@@ -302,7 +331,12 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                         .border_t_1()
                         .border_color(t.line())
                         .child(div().flex_1().min_w_0().truncate().text_color(color).child(SharedString::from(note)))
-                        .child(button("fields-export", Icon::Export, "Export CSV", Action::Export, false, true))
+                        .child(button("fmt-toggle", Icon::Settings, "", Action::Format(Fmt::Toggle), table.formats.open, true)
+                            .tooltip(tooltip("Edit export format", None, t)))
+                        .child(box_("fields-format", Icon::ChevronRight, 128., Action::NextFormat, None, table.formats.current().name.clone(), true)
+                            .cursor_pointer().flex_shrink_0()
+                            .tooltip(tooltip(table.formats.current().description(), None, t)))
+                        .child(button("fields-export", Icon::Export, "Export", Action::Export, false, true))
                         .child(button("fields-undo", Icon::Undo, "Undo", Action::Undo, false, !table.past.is_empty()))
                         .child(button("fields-apply", Icon::Check, "Apply", Action::Apply, true, pending > 0)),
                 ),

@@ -22,6 +22,11 @@ pub struct Viewport {
     pub lines: bool,
     pub cursor: Option<XY>,
     pub origin: XY,
+    /// Where the grid starts and where drill files count from, on a board.
+    pub grid_at: XY,
+    pub drill_at: XY,
+    /// Where a click goes when that is not the nearest grid point.
+    pub magnet: Option<XY>,
 }
 
 impl Default for Viewport {
@@ -39,6 +44,9 @@ impl Default for Viewport {
             lines: false,
             cursor: None,
             origin: [0.; 2],
+            grid_at: [0.; 2],
+            drill_at: [0.; 2],
+            magnet: None,
         }
     }
 }
@@ -170,7 +178,7 @@ impl Viewport {
     pub fn snap(&self, p: XY) -> XY {
         let g = self.grid_mm;
         if g.is_finite() && g > 0. {
-            p.map(|v| (v / g).round() * g)
+            std::array::from_fn(|i| ((p[i] - self.grid_at[i]) / g).round() * g + self.grid_at[i])
         } else {
             p
         }
@@ -265,6 +273,8 @@ mod tests {
         let mut v = Viewport::default();
         assert_eq!(v.snap([-1.26, 0.25]), [-1.5, 0.5]);
         assert_eq!(v.grid_step(), Some(20.));
+        v.grid_at = [0.1, -0.2];
+        assert_eq!(v.snap([-1.26, 0.25]), [-1.4, 0.3]);
         v.mil = true;
         v.grid_mm = 0.254;
         assert!(v.status().contains("10.0000 mil"));
