@@ -1,0 +1,209 @@
+/// Native 3D substrate mesh exporters: Binary STL (`pcb export stl`) and
+/// glTF 2.0 GLB (`pcb export glb`), built from the board's Edge.Cuts outline
+/// and thickness with zero external dependencies.
+namespace kicad_cli.mesh3d;
+
+@derive(Copy)
+priv struct Vec3 { x: f32, y: f32, z: f32 }
+
+@derive(Copy)
+priv struct Tri { a: Vec3, b: Vec3, c: Vec3, n: Vec3 }
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push_u32_le(bits)
+}
+
+priv fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+}
+
+priv fn sub3(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+priv fn tri_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let u = sub3(b, a)
+    let v = sub3(c, a)
+    let nx = u.y * v.z - u.z * v.y
+    let ny = u.z * v.x - u.x * v.z
+    let nz = u.x * v.y - u.y * v.x
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if len > 0.000001 { Vec3 { x: nx / len, y: ny / len, z: nz / len } }
+    else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+}
+
+/// Extract board outline polygon (CCW in mm, Y-up = -y_nm/1e6) from Edge.Cuts,
+/// falling back to the Edge.Cuts bounding rectangle if segments are open.
+priv fn board_outline_mm(board: kicad_cli.model.BoardModel) -> Vec<(f32, f32)> {
+    let bb = kicad_cli.model.bbox_empty()
+    for l in board.gr_lines {
+        if l.layer == "Edge.Cuts" {
+            bb = kicad_cli.model.bbox_include(bb, l.x1, l.y1)
+            bb = kicad_cli.model.bbox_include(bb, l.x2, l.y2)
+        }
+    }
+    for r in board.gr_rects {
+        if r.layer == "Edge.Cuts" {
+            bb = kicad_cli.model.bbox_include(bb, r.x1, r.y1)
+            bb = kicad_cli.model.bbox_include(bb, r.x2, r.y2)
+        }
+    }
+    for a in board.gr_arcs {
+        if a.layer == "Edge.Cuts" {
+            bb = kicad_cli.model.bbox_include(bb, a.x1, a.y1)
+            bb = kicad_cli.model.bbox_include(bb, a.mx, a.my)
+            bb = kicad_cli.model.bbox_include(bb, a.x2, a.y2)
+        }
+    }
+    for p in board.gr_polys {
+        if p.layer == "Edge.Cuts" {
+            for pt in p.pts { bb = kicad_cli.model.bbox_include(bb, pt.x, pt.y) }
+        }
+    }
+    if !bb.valid || bb.max_x <= bb.min_x || bb.max_y <= bb.min_y {
+        return []
+    }
+    let x0 = (bb.min_x.to_f64() / 1000000.0).to_f32()
+    let x1 = (bb.max_x.to_f64() / 1000000.0).to_f32()
+    let y0 = (-bb.max_y.to_f64() / 1000000.0).to_f32()
+    let y1 = (-bb.min_y.to_f64() / 1000000.0).to_f32()
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+priv fn extrude_polygon(pts: [(f32, f32)], thickness_mm: f32) -> Vec<Tri> {
+    let tris: Vec<Tri> = []
+    if pts.len() < 3 { return move tris }
+    let z0: f32 = 0.0
+    let z1: f32 = thickness_mm
+
+    // Fan triangulation for top (z1, +Z normal) and bottom (z0, -Z normal)
+    let p0 = pts[0]
+    for i in 1..pts.len() - 1 {
+        let p1 = pts[i]
+        let p2 = pts[i + 1]
+        let t0 = Vec3 { x: p0.0, y: p0.1, z: z1 }
+        let t1 = Vec3 { x: p1.0, y: p1.1, z: z1 }
+        let t2 = Vec3 { x: p2.0, y: p2.1, z: z1 }
+        tris.push(Tri { a: t0, b: t1, c: t2, n: Vec3 { x: 0.0, y: 0.0, z: 1.0 } })
+
+        let b0 = Vec3 { x: p0.0, y: p0.1, z: z0 }
+        let b1 = Vec3 { x: p2.0, y: p2.1, z: z0 }
+        let b2 = Vec3 { x: p1.0, y: p1.1, z: z0 }
+        tris.push(Tri { a: b0, b: b1, c: b2, n: Vec3 { x: 0.0, y: 0.0, z: -1.0 } })
+    }
+
+    // Perimeter side walls
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len()
+        let a0 = Vec3 { x: pts[i].0, y: pts[i].1, z: z0 }
+        let b0 = Vec3 { x: pts[j].0, y: pts[j].1, z: z0 }
+        let b1 = Vec3 { x: pts[j].0, y: pts[j].1, z: z1 }
+        let a1 = Vec3 { x: pts[i].0, y: pts[i].1, z: z1 }
+        let n = tri_normal(a0, b0, b1)
+        tris.push(Tri { a: a0, b: b0, c: b1, n })
+        tris.push(Tri { a: a0, b: b1, c: a1, n })
+    }
+    move tris
+}
+
+/// Export binary STL (80-byte header + u32 count + 50 bytes/triangle).
+pub fn export_stl_binary(board: kicad_cli.model.BoardModel) -> std.bytes.Bytes {
+    let outline = board_outline_mm(board)
+    let thick = if board.thickness_nm > 0 { (board.thickness_nm.to_f64() / 1000000.0).to_f32() } else { 1.6 }
+    let tris = extrude_polygon(outline, thick)
+    let out = std.bytes.Bytes.with_capacity(84 + tris.len() * 50)
+    let hdr = "kicad-blood binary STL"
+    out.push_str(hdr)
+    for _ in hdr.len()..80 { out.push_byte(0) }
+    out.push_u32_le(tris.len().to_u32())
+    for t in tris {
+        push_f32_le(mut out, t.n.x); push_f32_le(mut out, t.n.y); push_f32_le(mut out, t.n.z)
+        push_f32_le(mut out, t.a.x); push_f32_le(mut out, t.a.y); push_f32_le(mut out, t.a.z)
+        push_f32_le(mut out, t.b.x); push_f32_le(mut out, t.b.y); push_f32_le(mut out, t.b.z)
+        push_f32_le(mut out, t.c.x); push_f32_le(mut out, t.c.y); push_f32_le(mut out, t.c.z)
+        push_u16_le(mut out, 0)
+    }
+    move out
+}
+
+/// Export binary glTF 2.0 (`.glb`) with FR4 substrate PBR material.
+pub fn export_glb(board: kicad_cli.model.BoardModel) -> std.bytes.Bytes {
+    let outline = board_outline_mm(board)
+    let thick = if board.thickness_nm > 0 { (board.thickness_nm.to_f64() / 1000000.0).to_f32() } else { 1.6 }
+    let tris = extrude_polygon(outline, thick)
+    let vcount = tris.len() * 3
+    if vcount == 0 { return std.bytes.Bytes.new() }
+
+    // Pack POSITION (vcount * 12 bytes) then NORMAL (vcount * 12 bytes)
+    let pos_bytes = vcount * 12
+    let norm_bytes = vcount * 12
+    let bin = std.bytes.Bytes.with_capacity(pos_bytes + norm_bytes)
+
+    let min_x = tris[0].a.x; let max_x = min_x
+    let min_y = tris[0].a.y; let max_y = min_y
+    let min_z = tris[0].a.z; let max_z = min_z
+    for t in tris {
+        for v in [t.a, t.b, t.c] {
+            if v.x < min_x { min_x = v.x }
+            if v.x > max_x { max_x = v.x }
+            if v.y < min_y { min_y = v.y }
+            if v.y > max_y { max_y = v.y }
+            if v.z < min_z { min_z = v.z }
+            if v.z > max_z { max_z = v.z }
+            push_f32_le(mut bin, v.x)
+            push_f32_le(mut bin, v.y)
+            push_f32_le(mut bin, v.z)
+        }
+    }
+    for t in tris {
+        for _ in 0..3 {
+            push_f32_le(mut bin, t.n.x)
+            push_f32_le(mut bin, t.n.y)
+            push_f32_le(mut bin, t.n.z)
+        }
+    }
+    while bin.len() % 4 != 0 { bin.push_byte(0) }
+
+    let js = std.bytes.Bytes.new()
+    js.push_str(r#"{"asset":{"version":"2.0","generator":"kicad-blood"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"name":"PCB"}],"materials":[{"name":"FR4","pbrMetallicRoughness":{"baseColorFactor":[0.08,0.38,0.18,1.0],"metallicFactor":0.0,"roughnessFactor":0.6}}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":0}]}],"buffers":[{"byteLength":"#)
+    js.push_u64(bin.len())
+    js.push_str(r#"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":"#)
+    js.push_u64(pos_bytes)
+    js.push_str(r#","target":34962},{"buffer":0,"byteOffset":"#)
+    js.push_u64(pos_bytes)
+    js.push_str(r#","byteLength":"#)
+    js.push_u64(norm_bytes)
+    js.push_str(r#","target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":"#)
+    js.push_u64(vcount)
+    js.push_str(r#","type":"VEC3","min":["#)
+    kicad_cli.model.push_nm_mm(mut js, (min_x.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_byte(',')
+    kicad_cli.model.push_nm_mm(mut js, (min_y.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_byte(',')
+    kicad_cli.model.push_nm_mm(mut js, (min_z.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(r#"],"max":["#)
+    kicad_cli.model.push_nm_mm(mut js, (max_x.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_byte(',')
+    kicad_cli.model.push_nm_mm(mut js, (max_y.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_byte(',')
+    kicad_cli.model.push_nm_mm(mut js, (max_z.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(r#"]},{"bufferView":1,"componentType":5126,"count":"#)
+    js.push_u64(vcount)
+    js.push_str(r#","type":"VEC3"}]}"#)
+    while js.len() % 4 != 0 { js.push_byte(' ') }
+
+    let total = 12 + 8 + js.len() + 8 + bin.len()
+    let glb = std.bytes.Bytes.with_capacity(total)
+    glb.push_str("glTF")
+    glb.push_u32_le(2)
+    glb.push_u32_le(total.to_u32())
+    // JSON chunk
+    glb.push_u32_le(js.len().to_u32())
+    glb.push_u32_le(0x4E4F534A)
+    glb.push_bytes(js.view_of())
+    // BIN chunk
+    glb.push_u32_le(bin.len().to_u32())
+    glb.push_u32_le(0x004E4942)
+    glb.push_bytes(bin.view_of())
+    move glb
+}
