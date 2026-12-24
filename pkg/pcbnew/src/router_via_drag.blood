@@ -450,8 +450,17 @@ priv fn staggered_members(b: pcbnew.board.Board,g: pcbnew.board.Group,vias: Vec<
 // Explicit whole-column gesture. The single-via API still refuses stacks.
 // Resolve the same landing order and drill overlap used by stacked-via DRC.
 pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
+    stack_preview(mut snap,seed,cursor,project,rules,false)
+}
+
+pub fn preview_stack_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
+    stack_preview(mut snap,seed,cursor,project,rules,true)
+}
+
+priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,shove: bool) -> Option<ViaDrag> {
     if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
     let start = snap.board.items[seed].at
+    if snap.board.items[seed].kind != .Via || start == plane(cursor) { return .None }
     let net = snap.board.items[seed].net
     let vias: Vec<u64> = []
     for i in 0..snap.board.items.len() {
@@ -494,14 +503,90 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
             snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
         owner = g.stack_item
     }
+    let plain = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,moving)
+    if !shove || plain.is_some() || net == 0 { return move plain }
+    let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
+    let heads: Vec<(Segment,u64)> = []
+    for i in moving {
+        let it = snap.board.items[i]
+        if it.locked || it.net != net || it.machined_hole != pcbnew.board.NONE { return .None }
+        let a = shift(offset,it.at.x,it.at.y)
+        let b = if it.kind == .Via { a } else { shift(offset,it.end.x,it.end.y) }
+        let trace = Trace { net:net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width }
+        if !valid_point(a) || !valid_point(b) || !valid_trace(trace) { return .None }
+        if it.kind == .Via {
+            for shape in it.shapes { if shape.size != it.width { return .None } }
+        }
+        heads.push((Segment { a,b,trace },i))
+    }
+    // Each landing has its own source slot, layer pair and drill. The
+    // bridge is a fixed part of the translated generator during shove.
+    let q = BoardQuery { net:snap.board.nets[net].name.clone(),path:[],project:project.clone(),
+        rules:rules.clone(),drill:snap.board.vias[snap.board.items[seed].sub].drill,
+        via_kind:"micro",copper:0,edge:0,hole:0,cached_pours:.Some(false) }
+    if q.drill <= 0 || !prepare_snapshot(mut snap,q) { return .None }
+    snap.configured[0].index.moving = moving.clone()
+    let request = stack_world(mut snap.configured[0],q,heads)
+    snap.configured[0].index.moving.clear()
+    let .Some(r) = request else { return .None }
+    let .Some(change) = displaced(r) else { return .None }
+    if change.removed.is_empty() || change.added.is_empty() { return .None }
+    let hidden = moving.clone()
+    for k in change.removed {
+        let leg = r.world[k]
+        if leg.a == leg.b || leg.trace.net == net.to_i64() { return .None }
+        let .Some(i) = shove_source(snap.board,snap.configured[0].index,leg,r.world_ids[k]) else { return .None }
+        if snap.board.items[i].kind != .Track { return .None }
+        hidden.push(i)
+    }
+    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,hidden) else { return .None }
+    if !stack_clear(mut snap.configured[0],heads,plan.tracks.changed,change.added) { return .None }
+    for k in change.removed {
+        plan.tracks.removed.push(r.world_ids[k].clone())
+        plan.tracks.original.push(r.world[k])
+        plan.tracks.considered += 1
+    }
+    for leg in change.added { plan.tracks.changed.push(leg) }
+    .Some(move plan)
+}
+
+priv fn stack_world(mut state: RuleBoard,q: BoardQuery,heads: Vec<(Segment,u64)>) -> Option<Request> {
+    shove_fanout(mut state.board,state.index,q,heads)
+}
+
+priv fn stack_clear(mut state: RuleBoard,heads: Vec<(Segment,u64)>,leads: Vec<Segment>,added: Vec<Segment>) -> bool {
+    let kind = state.index.via_kind
+    state.index.via_kind = .Micro
+    let clear = true
+    for leg in added {
+        if leg.a == leg.b { clear = false; break }
+        for h in heads {
+            let it = state.board.items[h.1]
+            let drill = if it.kind == .Via { state.board.vias[it.sub].drill } else { 0 }
+            if !lanes_clear_drilled(mut state.board,state.index,h.0,leg,0,drill,0) { clear = false; break }
+        }
+        if !clear { break }
+        for lead in leads {
+            if !lanes_clear(mut state.board,state.index,lead,leg,0) { clear = false; break }
+        }
+        if !clear { break }
+    }
+    state.index.via_kind = kind
+    clear
+}
+
+priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,hidden: Vec<u64>) -> Option<ViaDrag> {
+    let start = snap.board.items[seed].at
+    let net = snap.board.items[seed].net
     // The vias precede the bridges in moving. Resolve all external
     // leads before checking which bridge contacts can move with them.
-    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving,false) else { return .None }
+    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,hidden,false) else { return .None }
     for i in moving {
         if i == seed { continue }
         if bridges.contains(i) {
             let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
-            snap.configured[0].index.moving = moving.clone()
+            snap.configured[0].index.moving = hidden.clone()
             let result = bridge_edit(mut snap.configured[0],i,offset,mut plan.tracks)
             snap.configured[0].index.moving.clear()
             let .Some(edit) = result else { return .None }
@@ -511,7 +596,7 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         if snap.board.items[i].net != net { return .None }
         let at = snap.board.items[i].at
         let target = shift(cursor,at.x-start.x,at.y-start.y)
-        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,moving,false) else { return .None }
+        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,hidden,false) else { return .None }
         plan.companions.push(member.via.clone())
         for id in member.tracks.removed {
             // Refuse ambiguous ownership of a shared-layer trace.
