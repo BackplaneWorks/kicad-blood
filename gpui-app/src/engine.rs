@@ -92,7 +92,7 @@ impl Stamp {
             meta.ino(),
         ))
     }
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         Self::from(&fs::metadata(path).ok()?)
     }
 }
@@ -402,6 +402,8 @@ trait Session {
     fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
         Err("Only a schematic has these".into())
     }
+    fn remote_keys(&self) -> BTreeSet<String>;
+    fn show_remote(&mut self, fields: HashMap<String, String>) -> Result<bool, String>;
     fn show_place(&mut self, place: Place) -> Result<bool, String>;
     fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
@@ -833,6 +835,17 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.item_nets()
     }
+    pub(crate) fn field_revision(&mut self) -> Result<u64, String> {
+        let _turn = self.turn()?;
+        self.engine.current()
+    }
+    pub(crate) fn remote_keys(&self) -> BTreeSet<String> {
+        self.engine.remote_keys()
+    }
+    pub(crate) fn show_remote(&mut self, fields: HashMap<String, String>) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_remote(fields)
+    }
     /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
     pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
         let _turn = self.turn()?;
@@ -1196,7 +1209,7 @@ pub use blood::pivots::Pivot;
 pub use blood::sheet_drag::Pulled;
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, expand as expand_text, evaluate as evaluate_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

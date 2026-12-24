@@ -254,6 +254,8 @@ struct Doc {
     /// Where that copy is, and whether a text on it says so.
     place: text_vars::Place,
     placed: std::cell::Cell<bool>,
+    remote_keys: std::cell::RefCell<BTreeSet<String>>,
+    remote: std::sync::Arc<HashMap<String, String>>,
     // Only detached previews carry a variant and the root project file.
     assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
@@ -428,6 +430,7 @@ impl Doc {
         self.rev = info.revision;
         self.redo_count = info.redo_count;
         self.scene = None;
+        self.remote_keys.get_mut().clear();
         self.items = read(info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
         })?;
@@ -1229,6 +1232,16 @@ impl Session for Doc {
     fn item_nets(&mut self) -> R<Vec<(String, String)>> {
         self.sheet_item_nets()
     }
+    fn remote_keys(&self) -> BTreeSet<String> {
+        self.remote_keys.borrow().clone()
+    }
+    fn show_remote(&mut self, fields: HashMap<String, String>) -> R<bool> {
+        if *self.remote == fields {
+            return Ok(false);
+        }
+        self.remote = std::sync::Arc::new(fields);
+        self.refresh().map(|()| true)
+    }
     fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
             return Ok(false);
@@ -1446,6 +1459,7 @@ impl Session for Doc {
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
         doc.place = self.place.clone();
+        doc.remote = self.remote.clone();
         doc.fonts = self.fonts.clone();
         doc.looks = self.looks.clone();
         doc.pictures = self.pictures.clone();
@@ -1455,10 +1469,11 @@ impl Session for Doc {
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place {
+        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place || doc.remote != self.remote {
             return None;
         }
         self.placed.set(doc.placed.get());
+        self.remote_keys = std::mem::take(&mut doc.remote_keys);
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;
