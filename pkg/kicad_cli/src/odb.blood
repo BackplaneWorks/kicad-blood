@@ -807,8 +807,22 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         feat_count += 1
     }
     for r in board.gr_rects {
-        if canon_layer(r.layer) != lay { continue }
-        emit_rect_graphic(mut body, mut syms, mut feat_count, r)
+        if canon_layer(r.layer) == lay {
+            emit_rect_graphic(mut body, mut syms, mut feat_count, r)
+        } else if r.mask == lay && (r.layer == "F.Cu" || r.layer == "B.Cu") {
+            let opening = r.clone()
+            let width = r.width_nm + 2 * r.mask_margin
+            opening.width_nm = std.num.max(0, width)
+            // After the outline vanishes the excess contraction shrinks the fill.
+            if width < 0 {
+                opening.x1 = std.num.min(r.x1, r.x2) - width
+                opening.y1 = std.num.min(r.y1, r.y2) - width
+                opening.x2 = std.num.max(r.x1, r.x2) + width
+                opening.y2 = std.num.max(r.y1, r.y2) + width
+                if opening.x2 <= opening.x1 || opening.y2 <= opening.y1 { continue }
+            }
+            emit_rect_graphic(mut body, mut syms, mut feat_count, opening)
+        }
     }
     for c in board.gr_circles {
         if canon_layer(c.layer) != lay { continue }
@@ -925,24 +939,33 @@ priv fn push_track_arc(mut body: std.bytes.Bytes, arc: kicad_cli.model.TrackArc,
     }
 }
 
+// Mask openings use the same centreline as copper. Only copper features
+// participate in the EDA subnet index.
+priv fn emit_tracks(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64,
+                    board: kicad_cli.model.BoardModel, lay_name: str, mask: bool) {
+    for seg in board.segments {
+        if (if mask { seg.mask } else { seg.layer }) != lay_name { continue }
+        let width = seg.width_nm + (if mask { 2 * seg.mask_margin } else { 0 })
+        let sym = sym_intern(mut syms, "r${fmt_um(width)}")
+        push_line_rec(mut body, seg.x1, seg.y1, seg.x2, seg.y2, sym, ";;")
+        feat_count += 1
+    }
+    for arc in board.arcs {
+        if (if mask { arc.mask } else { arc.layer }) != lay_name { continue }
+        let width = arc.width_nm + (if mask { 2 * arc.mask_margin } else { 0 })
+        let sym = sym_intern(mut syms, "r${fmt_um(width)}")
+        push_track_arc(mut body, arc, sym)
+        feat_count += 1
+    }
+}
+
 priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
     let feat_count: u64 = 0
 
-    for seg in board.segments {
-        if seg.layer != lay_name { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(seg.width_nm)}")
-        push_line_rec(mut body, seg.x1, seg.y1, seg.x2, seg.y2, sym, ";;")
-        feat_count += 1
-    }
-    for arc in board.arcs {
-        if arc.layer != lay_name { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(arc.width_nm)}")
-        push_track_arc(mut body, arc, sym)
-        feat_count += 1
-    }
+    emit_tracks(mut body, mut syms, mut feat_count, board, lay_name, false)
     for via in board.vias {
         if !via_ring(board, via, lay_name) { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
@@ -1004,6 +1027,9 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
                 feat_count += 1
             }
         }
+    }
+    if lay_name.ends_with(".Mask") {
+        emit_tracks(mut body, mut syms, mut feat_count, board, lay_name, true)
     }
     let ties: Vec<Tie> = []
     emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2, error)
