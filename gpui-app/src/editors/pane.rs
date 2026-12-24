@@ -45,6 +45,8 @@ mod routing;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/text_variables.rs"]
+mod text_variables;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -771,6 +773,7 @@ pub struct KicadBloodPane {
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
     fields: Option<symbol_fields::Table>,
+    variables: Option<text_variables::Variables>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
@@ -978,6 +981,7 @@ impl KicadBloodPane {
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
+            variables: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
             placing: None,
@@ -2276,6 +2280,9 @@ impl KicadBloodPane {
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.variables.is_some() {
+            return self.variables_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
         if self.bulk.is_some() {
             return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
@@ -2752,6 +2759,12 @@ impl KicadBloodPane {
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Variables) => {
+                        let opened = self.open_variables();
                         self.say(opened);
                         cx.notify();
                         return;
@@ -3592,6 +3605,7 @@ enum Entry {
     PageSettings,
     Fields,
     Bulk(bulk::Kind),
+    Variables,
     Zone(zones::Order),
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
@@ -3612,6 +3626,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
+        "tools.text_variables" => return Some(Variables),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -3777,6 +3792,7 @@ impl Render for KicadBloodPane {
             || self.spice_sim.is_open
             || self.page_settings.is_some()
             || self.bulk.is_some()
+            || self.variables.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -4077,6 +4093,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
+            .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
             .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {

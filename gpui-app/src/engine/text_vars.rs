@@ -1,0 +1,314 @@
+//! `${NAME}` in the texts of boards and sheets: what the engine leaves, which is all but the
+//! fields of the text's own part, in KiCad's order: other parts, the file, the title block, the
+//! project's own variables.
+use super::*;
+use crate::editors::sexpr::Sexpr;
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// KiCad goes this deep too.
+const DEEPEST: usize = 10;
+
+/// `text` with each name `find` knows replaced, inner ones first. The others stay as they are.
+pub(crate) fn expand(text: &str, find: &dyn Fn(&str) -> Option<String>) -> String {
+    fn once(text: &str, find: &dyn Fn(&str) -> Option<String>, deep: usize) -> (String, bool) {
+        let (mut out, mut rest, mut found) = (String::new(), text, false);
+        while let Some(i) = rest.find("${") {
+            // With a backslash before it, it is meant as it stands.
+            let plain = rest[..i].ends_with('\\');
+            let mut open = 0;
+            let end = rest[i..].char_indices().find_map(|(k, c)| {
+                match c {
+                    '{' => open += 1,
+                    '}' => open -= 1,
+                    _ => {}
+                }
+                (c == '}' && open == 0).then_some(i + k)
+            });
+            let Some(end) = end else { break };
+            out.push_str(&rest[..i]);
+            let token = &rest[i + 2..end];
+            let token = if !plain && token.contains("${") && deep < DEEPEST { once(token, find, deep + 1).0 } else { token.to_owned() };
+            match find(&token).filter(|_| !plain) {
+                // These are for the checks alone.
+                _ if !plain && ["ERC_WARNING", "ERC_ERROR", "DRC_WARNING", "DRC_ERROR"].iter().any(|k| token.starts_with(k)) => found = true,
+                Some(value) => {
+                    out.push_str(&value);
+                    found = true;
+                }
+                None => out.push_str(&format!("${{{token}}}")),
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        (out, found)
+    }
+    let mut now = text.to_owned();
+    for _ in 0..DEEPEST {
+        let (next, found) = once(&now, find, 0);
+        now = next;
+        if !found || !now.contains("${") {
+            break;
+        }
+    }
+    now.replace("\\${", "${")
+}
+
+/// A text of a file with `{slash}` and the like written out. `${}`, `~{}`, `^{}` and `_{}` stay.
+pub(super) fn plain(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let mut open = 0;
+        let end = rest[i..].char_indices().find_map(|(k, c)| {
+            open += i32::from(c == '{') - i32::from(c == '}');
+            (open == 0).then_some(i + k)
+        });
+        let Some(end) = end else {
+            out.push('{');
+            rest = &rest[i + 1..];
+            continue;
+        };
+        let token = &rest[i + 1..end];
+        let known = match token {
+            _ if rest[..i].ends_with(['$', '~', '^', '_']) => None,
+            "dblquote" => Some("\""),
+            "quote" => Some("'"),
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "backslash" => Some("\\"),
+            "slash" => Some("/"),
+            "bar" => Some("|"),
+            "comma" => Some(","),
+            "colon" => Some(":"),
+            "space" => Some(" "),
+            "dollar" => Some("$"),
+            "tab" => Some("\t"),
+            "return" => Some("\n"),
+            "brace" => Some("{"),
+            _ => None,
+        };
+        match known {
+            Some(c) => out.push_str(c),
+            None => out.push_str(&format!("{{{}}}", plain(token))),
+        }
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+/// What the names mean in one file.
+#[derive(Default)]
+pub(super) struct Vars {
+    names: HashMap<String, String>,
+    /// The parts by their number in small letters, and by their id.
+    parts: HashMap<String, u32>,
+}
+
+/// Today where the computer is, as KiCad writes it.
+fn today() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    #[cfg(unix)]
+    let now = {
+        let mut local = unsafe { std::mem::zeroed::<libc::tm>() };
+        let seconds = now as libc::time_t;
+        let known = unsafe { !libc::localtime_r(&seconds, &mut local).is_null() };
+        now + if known { local.tm_gmtoff as i64 } else { 0 }
+    };
+    let [y, m, d] = date(now.div_euclid(86400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+/// Year, month and day of a day counted from 1970.
+fn date(day: i64) -> [i64; 3] {
+    // Years counted from March, so that a leap day comes last.
+    let z = day + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    [yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1]
+}
+
+/// What a project calls its own. Any value counts by its text.
+pub(crate) fn of_project(project: &Value) -> Vec<(String, String)> {
+    let mut all: Vec<_> = project["text_variables"].as_object().into_iter().flatten()
+        .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect();
+    all.sort();
+    all
+}
+
+/// What `name` of a part says.
+fn of_part(n: &Sexpr, reference: Option<String>, name: &str) -> Option<String> {
+    let property = |name: &str| n.all("property").find(|p| p.arg(0).eq_ignore_ascii_case(name)).map(|p| p.arg(1));
+    // Boards before KiCad 8 have these two as texts.
+    let old = |name: &str| n.all("fp_text").find(|t| t.arg(0) == name).map(|t| t.arg(1));
+    let library = n.items().get(1).filter(|_| n.key() == "footprint").map(|_| n.arg(0));
+    // A pad or a pin named in brackets.
+    if let Some((what, pad)) = name.strip_suffix(')').and_then(|t| t.split_once('(')) {
+        let pad = n.all("pad").find(|p| p.arg(0) == pad)?;
+        let net = || pad.get("net").map(|t| if t.items().len() > 2 { t.arg(1) } else { t.arg(0) }).unwrap_or_default();
+        return match what {
+            "NET_NAME" => Some(net()),
+            "SHORT_NET_NAME" => Some(net().rsplit('/').next().unwrap_or_default().to_owned()),
+            "PIN_NAME" => Some(pad.get("pinfunction").map(|f| f.arg(0)).unwrap_or_default()),
+            _ => None,
+        };
+    }
+    match name {
+        "REFERENCE" => reference.or_else(|| property("Reference")).or_else(|| old("reference")),
+        "VALUE" => property("Value").or_else(|| old("value")),
+        "LAYER" => n.get("layer").map(|l| l.arg(0)),
+        "FOOTPRINT_LIBRARY" => library.map(|l| l.split_once(':').map_or(String::new(), |l| l.0.to_owned())),
+        "FOOTPRINT_NAME" => library.map(|l| l.split_once(':').map_or(l.clone(), |l| l.1.to_owned())),
+        _ => property(name),
+    }
+}
+
+fn assembly_vars(names: &mut HashMap<String, String>, schematic: bool, config: &Value, variant: &str) {
+    let description = config["schematic"]["variants"].as_array().into_iter().flatten()
+        .find(|v| !variant.is_empty() && v["name"] == variant)
+        .and_then(|v| v["description"].as_str()).unwrap_or_default();
+    names.insert("VARIANT".into(), variant.into());
+    names.insert("VARIANT_DESC".into(), description.into());
+    if schematic {
+        names.insert("VARIANTNAME".into(), variant.into());
+    }
+}
+
+impl Doc {
+    pub(super) fn layer_name(&self, id: i32) -> &str {
+        self.layers.iter().find(|l| l.id == id).map_or("", |l| l.name.as_str())
+    }
+    pub(super) fn vars(&self) -> Vars {
+        let mut names: HashMap<String, String> = HashMap::new();
+        let project = self.copy().0.to_owned();
+        let default_file = self.folder.join(format!("{project}.kicad_pro"));
+        let (variant, file) = self.assembly.as_ref()
+            .map_or(("", &default_file), |(name, file)| (name.as_str(), file));
+        let config: Value = fs::read(file).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        names.extend(of_project(&config));
+        assembly_vars(&mut names, self.kind == KB_DOC_SCHEMATIC, &config, variant);
+        names.insert("PROJECTNAME".into(), project.clone());
+        names.insert("CURRENT_DATE".into(), today());
+        // An empty title block says that they are empty, not that they are unknown.
+        for name in ["TITLE", "ISSUE_DATE", "REVISION", "COMPANY"].map(str::to_owned).into_iter().chain((1..=9).map(|i| format!("COMMENT{i}"))) {
+            names.insert(name, String::new());
+        }
+        if let Ok(block) = self.section("title_block") {
+            for (key, name) in [("title", "TITLE"), ("date", "ISSUE_DATE"), ("rev", "REVISION"), ("company", "COMPANY")] {
+                if let Some(n) = block.get(key) {
+                    names.insert(name.into(), n.arg(0));
+                }
+            }
+            names.extend(block.all("comment").map(|c| (format!("COMMENT{}", c.arg(0)), c.arg(1))));
+        }
+        // The project here is the file's own name, also of a sheet in another project.
+        let path = self.folder.join(format!("{}.{}", self.project, if self.kind == KB_DOC_BOARD { "kicad_pcb" } else { "kicad_sch" }));
+        names.insert("FILENAME".into(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        names.insert("FILEPATH".into(), path.display().to_string());
+        let mut parts = HashMap::new();
+        for (i, t) in self.items.iter().enumerate() {
+            if matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL) {
+                parts.insert(uuid_text(t.uuid_hi, t.uuid_lo), i as u32);
+            }
+        }
+        Vars { names, parts }
+    }
+
+    /// A text as it is shown. `layer` is the board's layer it is on.
+    pub(super) fn spelled(&self, text: &str, layer: &str, vars: &std::cell::OnceCell<Vars>) -> String {
+        expand(text, &|name| {
+            if name == "LAYER" && self.kind == KB_DOC_BOARD {
+                return Some(layer.to_owned());
+            }
+            let vars = vars.get_or_init(|| self.vars());
+            let Some((part, field)) = name.split_once(':') else { return vars.names.get(name).cloned() };
+            let of = |i: u32| {
+                let n = self.expression(self.items[i as usize]).ok()?;
+                let reference = self.reference(&n).or_else(|| n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)));
+                Some((n, reference))
+            };
+            let found = match vars.parts.get(&part.to_lowercase()) {
+                Some(&i) => of(i),
+                // By number, which few texts do.
+                None => vars.parts.values().filter_map(|&i| of(i)).find(|(_, r)| r.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(part))),
+            };
+            match found {
+                Some((n, r)) => Some(of_part(&n, r.clone(), field).unwrap_or_else(|| format!("<Unresolved: {}:{field}>", r.unwrap_or_default()))),
+                None if self.kind == KB_DOC_BOARD => Some(format!("<Unresolved: {name}>")),
+                // The part may be on another sheet.
+                None => None,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{date, expand, of_part, of_project};
+    use crate::editors::sexpr::parse;
+
+    #[test]
+    fn names_are_written_out() {
+        let find = |n: &str| match n {
+            "A" => Some("one".to_owned()),
+            "B" => Some("${A} and ${C}".to_owned()),
+            "N" => Some("A".to_owned()),
+            "LOOP" => Some("${LOOP}!".to_owned()),
+            _ => None,
+        };
+        let says = |t: &str| expand(t, &find);
+        assert_eq!(says("x ${A}, ${B}"), "x one, one and ${C}");
+        assert_eq!(says("${${N}} \\${A} ${unclosed"), "one ${A} ${unclosed");
+        assert_eq!(says("${DRC_ERROR too wide}ok"), "ok");
+        assert!(says("${LOOP}").len() < 30);
+    }
+    #[test]
+    fn marks_are_written_out() {
+        assert_eq!(super::plain("1{dblquote} a{slash}b ~{RST{slash}X} ${A} {odd} {open"), "1\" a/b ~{RST/X} ${A} {odd} {open");
+        let old = parse(r#"(module "A:B" (fp_text reference "U1") (fp_text value "V"))"#).unwrap();
+        assert_eq!(of_part(&old, None, "REFERENCE").unwrap(), "U1");
+    }
+    #[test]
+    fn days_are_dates() {
+        assert_eq!([0, 59, 19782, 20811].map(date), [[1970, 1, 1], [1970, 3, 1], [2024, 2, 29], [2026, 12, 24]]);
+    }
+    #[test]
+    fn parts_say_what_they_are() {
+        let n = parse(r#"(footprint "R_SMD:R_0402" (layer "B.Cu") (property "Reference" "R7") (property "MPN" "X1") (pad "2" smd rect (net 5 "/a/SDA") (pinfunction "B")))"#).unwrap();
+        let says = |name| of_part(&n, None, name);
+        assert_eq!([says("REFERENCE"), says("mpn"), says("FOOTPRINT_NAME"), says("SHORT_NET_NAME(2)")].map(Option::unwrap), ["R7", "X1", "R_0402", "SDA"]);
+        assert_eq!(says("NOTHING"), None);
+        assert_eq!(of_project(&serde_json::json!({"text_variables": {"B": "2", "A": 1}})), [("A".into(), "1".into()), ("B".into(), "2".into())]);
+    }
+
+    /// Prints every text of KICAD_TEST_FILE as it is shown.
+    #[test]
+    #[ignore = "KICAD_TEST_FILE"]
+    fn texts_as_shown() {
+        use crate::canvas::Shape;
+        let mut doc = crate::engine::Document::open(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
+        for item in doc.scene().unwrap().items() {
+            if let Shape::Strokes(_, _, _, t) | Shape::Text(_, t, ..) = &item.shape {
+                println!("SHOWN {}", serde_json::to_string(t).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn assembly_tokens_have_kicad_scope_and_empty_base() {
+    let config = serde_json::json!({"schematic":{"variants":[
+        {"name":"Alt","description":"Low power"},{"name":"A","description":"Standard"}
+    ]}});
+    for (schematic, variant, expected) in [
+        (true, "Alt", "Alt/Alt/Low power"),
+        (true, "", "//"),
+        (false, "", "/${VARIANTNAME}/"),
+    ] {
+        let mut names = HashMap::new();
+        assembly_vars(&mut names, schematic, &config, variant);
+        assert_eq!(expand("${VARIANT}/${VARIANTNAME}/${VARIANT_DESC}", &|key| names.get(key).cloned()), expected);
+    }
+}

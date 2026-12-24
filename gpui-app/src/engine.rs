@@ -408,6 +408,7 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn reread_project(&mut self) -> Result<(), String>;
     fn show_classes(&mut self) -> Result<bool, String> {
         Ok(false)
     }
@@ -725,6 +726,11 @@ impl Document {
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other
     /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
+    /// Draws again with what the project file says now.
+    pub fn reread_project(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        self.engine.reread_project()
+    }
     pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
@@ -969,7 +975,7 @@ pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
-pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

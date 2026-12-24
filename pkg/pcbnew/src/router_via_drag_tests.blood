@@ -437,7 +437,7 @@ test "generated stack preserves the offset origin and requires the owner lease" 
     assert kicad_doc.render(doc)? == after
 }
 
-test "generated columns reject locked owners, explicit paths and incomplete ownership" {
+test "generated columns reject locked owners, unbridged paths and incomplete ownership" {
     let src = generated_column()
     for raw in [src.replace("(origin","(locked yes) (origin"),src.replace("(origin","(hops (pts (xy 0 0))) (origin"),
                 src.replace("(members","(members \"extra\""),src.replace("(type via_stack)","(type via_stitch)"),
@@ -446,4 +446,85 @@ test "generated columns reject locked owners, explicit paths and incomplete owne
         let snap = snapshot(move b)
         assert preview_stack_drag(mut snap,0,pt(2000000,2000000),"","").is_none()
     }
+}
+
+priv fn staggered_column(extra: str) -> str {
+    let bridge = r#"(segment (start 1 1) (end 2 1) (width 0.2) (layer "In1.Cu")
+        (net "A") (uuid "10000000-0000-4000-8000-000000000004"))"#
+    generated_column().replace("(via micro (at 1 1) (size 0.6) (drill 0.3) (layers \"In1.Cu\"", "(via micro (at 2 1) (size 0.6) (drill 0.3) (layers \"In1.Cu\"")
+        .replace("(generated","$bridge $extra (generated")
+        .replace("(members","(members \"10000000-0000-4000-8000-000000000004\"")
+        .replace("(style \"stacked\")","(style \"staggered\") (hops (pts (xy 1 1) (xy 2 1)))")
+}
+
+test "staggered column translates its bridge and hop points with byte-exact undo" {
+    let src = staggered_column("")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(plan) = preview_stack_drag(mut snap,0,pt(1000000,3000000),"","") else { assert false; return }
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],reg) else { assert false; return }
+    assert delta.touched_uuids.len() == 4
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let text = kicad_doc.render(doc)?
+    assert text.contains("(xy 1.000000 3.000000) (xy 2.000000 3.000000)")
+    assert text.contains("(start 1.000000 3.000000) (end 2.000000 3.000000)")
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "staggered stack refuses a tapped bridge" {
+    let src = staggered_column(r#"(segment (start 1.5 1) (end 1.5 0) (width 0.1) (layer "In1.Cu") (net "A") (uuid "tap"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_stack_drag(mut snap,0,pt(1000000,3000000),"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
+}
+
+priv fn staggered_fanout() -> str {
+    staggered_column(r#"(segment (start -2 1) (end 1 1) (width 0.2) (layer "In1.Cu") (net "A")
+        (uuid "10000000-0000-4000-8000-000000000005"))
+        (segment (start 2 1) (end 6 1) (width 0.2) (layer "In2.Cu") (net "A")
+        (uuid "10000000-0000-4000-8000-000000000006"))"#)
+}
+
+test "staggered stack drags both external leads from either via and keeps the bridge" {
+    let src = staggered_fanout()
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    for i in 0..2u64 {
+        let target = pt(snap.board.items[i].at.x+1000000,1000000)
+        let .Some(plan) = preview_stack_drag(mut snap,i,target,"","") else { assert false; return }
+        assert plan.tracks.removed.len() == 2 && plan.tracks.changed.len() == 2
+        for leg in plan.tracks.changed {
+            if leg.trace.layers == 16 {
+                assert leg.a == pt(-2000000,1000000) && leg.b == pt(2000000,1000000)
+            } else {
+                assert leg.trace.layers == 64
+                assert leg.a == pt(6000000,1000000) && leg.b == pt(3000000,1000000)
+            }
+        }
+        let ids: Vec<str> = ["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002"]
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+        assert delta.touched_uuids.len() == 8
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let text = kicad_doc.render(doc)?
+        assert text.contains("(start 2.000000 1.000000) (end 3.000000 1.000000)")
+        let after = pcbnew.board.parse(text)?
+        assert after.groups[0].members.len() == 3
+        assert after.groups[0].members.contains("10000000-0000-4000-8000-000000000004")
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+}
+
+test "staggered drag refuses a locked external lead from the opposite via" {
+    let src = staggered_fanout().replace("(start -2 1)","(locked yes) (start -2 1)")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_stack_drag(mut snap,1,pt(3000000,1000000),"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
 }
