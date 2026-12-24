@@ -1,0 +1,292 @@
+//! PCB groups have UUIDs and locks but no geometry. Keep the visible item
+//! selectable by its own id, and resolve inherited locks to the group that
+//! owns them so Unlock doesn't rewrite an unrelated member property.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Groups {
+    parent: HashMap<u64, u64>,
+    count: HashMap<u64, usize>,
+}
+
+impl Groups {
+    pub(super) fn read(doc: &Doc) -> R<Self> {
+        let mut groups = Self::default();
+        for (i, &raw) in doc.items.iter().enumerate() {
+            if raw.kind != KB_ITEM_GROUP
+                || raw.parent != KB_NONE
+                || (raw.uuid_hi, raw.uuid_lo) == (0, 0)
+            {
+                continue;
+            }
+            let id = doc.ids[i];
+            let node = doc.expression(raw)?;
+            let Some(members) = node.get("members") else {
+                continue;
+            };
+            groups
+                .count
+                .insert(id, members.items().len().saturating_sub(1));
+            for j in 1..members.items().len() {
+                if let Some(member) =
+                    uuid_words(&members.arg(j - 1)).and_then(|k| doc.stable.get(&k))
+                    && doc.index.contains_key(member)
+                    && *member != id
+                {
+                    groups.parent.insert(*member, id);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Find the nearest group containing the entire selection. When expanding
+    /// an already selected group, step out by one nesting level.
+    pub(super) fn enclosing(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
+        let Some(&first) = ids.first() else {
+            return Ok(None);
+        };
+        if self.count.is_empty() {
+            return Ok(None);
+        }
+        let selected: BTreeSet<_> = ids.iter().copied().collect();
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&member, &parent) in &self.parent {
+            children.entry(parent).or_default().push(member);
+        }
+        let mut current = if self.count.contains_key(&first) {
+            Some(first)
+        } else {
+            self.parent.get(&first).copied()
+        };
+        let mut visited = BTreeSet::new();
+        let mut last = None;
+        while let Some(group) = current {
+            if !visited.insert(group) {
+                return Err("Circular group membership".into());
+            }
+            let mut pending = vec![group];
+            let mut all = BTreeSet::new();
+            let mut leaves = vec![];
+            while let Some(id) = pending.pop() {
+                if !all.insert(id) {
+                    return Err("Circular group membership".into());
+                }
+                if let Some(&count) = self.count.get(&id) {
+                    let direct = children.get(&id).map(Vec::as_slice).unwrap_or_default();
+                    if direct.len() != count {
+                        return Err("This group has missing members".into());
+                    }
+                    pending.extend_from_slice(direct);
+                } else {
+                    leaves.push(id);
+                }
+            }
+            if selected.is_subset(&all) {
+                leaves.sort_unstable();
+                let complete = leaves.iter().all(|id| selected.contains(id));
+                if !expand || !complete {
+                    return Ok(Some((group, leaves)));
+                }
+                last = Some((group, leaves));
+            }
+            current = self.parent.get(&group).copied();
+        }
+        Ok(last)
+    }
+
+    /// Delete the non-drawing owners of fully selected groups in the same
+    /// transaction. Explicitly included owners (Cut) are only sent once.
+    pub(super) fn deletion(&self, ids: &[u64]) -> Vec<u64> {
+        if self.count.is_empty() {
+            return ids.to_vec();
+        }
+        let mut selected = BTreeSet::new();
+        let mut out: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| selected.insert(id))
+            .collect();
+        let mut pending = out.clone();
+        let mut remaining = self.count.clone();
+        while let Some(id) = pending.pop() {
+            if let Some(parent) = self.parent.get(&id)
+                && let Some(n) = remaining.get_mut(parent)
+            {
+                *n = n.saturating_sub(1);
+                if *n == 0 && selected.insert(*parent) {
+                    pending.push(*parent);
+                    out.push(*parent);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn contains_member(&self, id: u64) -> bool {
+        self.parent.contains_key(&id)
+    }
+
+    fn locked_parent(&self, mut id: u64, locked: impl Fn(u64) -> bool) -> Option<u64> {
+        // Cyclic membership in a damaged document must never stall the editor.
+        for _ in 0..self.count.len() {
+            id = *self.parent.get(&id)?;
+            if locked(id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+impl Doc {
+    pub(super) fn inherited_lock(&self, id: u64) -> Option<u64> {
+        self.groups.locked_parent(id, |owner| {
+            self.get(owner).is_ok_and(|t| t.flags & KB_FLAG_LOCKED != 0)
+        })
+    }
+
+    fn group_label(&self, id: u64) -> R<String> {
+        let raw = self.get(id)?;
+        let name = self.text_at(raw.name_off, raw.name_len)?;
+        Ok(if name.is_empty() {
+            format!("Unnamed · {:08x}", raw.uuid_hi >> 32)
+        } else {
+            name.to_owned()
+        })
+    }
+
+    pub(super) fn group_fields(&self, id: u64, fields: &mut Properties) -> R<()> {
+        if let Some(count) = self.groups.count.get(&id) {
+            fields.retain(|f| !matches!(f.0.as_str(), "X" | "Y" | "Angle" | "Net"));
+            if let Some(name) = fields.iter_mut().find(|f| f.0 == "Name") {
+                name.1 = self.group_label(id)?;
+            }
+            fields.push(("Members".into(), count.to_string(), false));
+        }
+        if let Some(&parent) = self.groups.parent.get(&id) {
+            let label = self.group_label(parent)?;
+            fields.push(("Group".into(), label, false));
+            if self.inherited_lock(id).is_some() {
+                if let Some(lock) = fields.iter_mut().find(|f| f.0 == "Locked") {
+                    lock.1 = "yes".into();
+                }
+                fields.push(("Locked by".into(), "Group".into(), false));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_selection_walks_outwards_without_splitting_groups() {
+        let mut g = Groups {
+            parent: HashMap::from([(1, 10), (2, 10), (10, 11), (3, 11)]),
+            count: HashMap::from([(10, 2), (11, 2)]),
+        };
+        assert_eq!(g.enclosing(&[1], true).unwrap(), Some((10, vec![1, 2])));
+        assert_eq!(
+            g.enclosing(&[1, 2], true).unwrap(),
+            Some((11, vec![1, 2, 3]))
+        );
+        assert_eq!(g.enclosing(&[1, 2], false).unwrap(), Some((10, vec![1, 2])));
+        assert_eq!(g.enclosing(&[1, 4], true).unwrap(), None);
+        assert_eq!(g.deletion(&[1, 2, 3]), [1, 2, 3, 10, 11]);
+        assert_eq!(g.deletion(&[1]), [1]);
+        g.parent.insert(11, 10);
+        assert!(g.enclosing(&[1], true).is_err());
+    }
+
+    #[test]
+    fn nearest_group_lock_and_cycles() {
+        let mut g = Groups {
+            parent: HashMap::from([(1, 2), (2, 3)]),
+            count: HashMap::from([(2, 1), (3, 1)]),
+        };
+        assert_eq!(g.locked_parent(1, |id| id == 3), Some(3));
+        assert_eq!(g.locked_parent(1, |_| true), Some(2));
+        g.parent.insert(3, 2);
+        assert_eq!(g.locked_parent(1, |_| false), None);
+    }
+
+    #[test]
+    #[ignore = "KICAD_TEST_GROUP_BOARD points to multichannel_mixer and Blood supports group owners"]
+    fn group_owner_locks_members_and_unlocks_as_one() {
+        let mut doc = Document::open(&PathBuf::from(
+            std::env::var_os("KICAD_TEST_GROUP_BOARD").unwrap(),
+        ))
+        .unwrap();
+        let before = doc.text().unwrap();
+        let root = sexpr::parse(&before).unwrap();
+        let g = root.all("group").next().unwrap();
+        let owner = doc.find(&g.get("uuid").unwrap().arg(0)).unwrap();
+        let members = g.get("members").unwrap();
+        let ids: Vec<_> = (1..members.items().len())
+            .map(|j| doc.find(&members.arg(j - 1)).unwrap())
+            .collect();
+        let (parent, selection) = doc.parent_group(&ids[..1], true).unwrap().unwrap();
+        assert_eq!(owner, parent);
+        assert_eq!(
+            selection.iter().copied().collect::<BTreeSet<_>>(),
+            ids.iter().copied().collect()
+        );
+        doc.apply(&Edit::Move {
+            ids: selection.clone(),
+            delta: [1., 2.],
+        })
+        .unwrap();
+        assert_eq!(
+            doc.parent_group(&selection, false).unwrap(),
+            Some((owner, selection.clone()))
+        );
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        doc.apply(&Edit::Delete { ids: selection }).unwrap();
+        assert!(doc.find(&g.get("uuid").unwrap().arg(0)).is_err());
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        assert_eq!(doc.kind(owner).unwrap(), ("group".into(), false));
+        assert!(
+            doc.properties(owner)
+                .unwrap()
+                .iter()
+                .any(|f| f.0 == "Members" && f.1 == ids.len().to_string())
+        );
+        assert_eq!(
+            clipboard::Clip::parse(&doc.copy_out(&[owner], [0.; 2]).unwrap())
+                .unwrap()
+                .left_out,
+            0
+        );
+        doc.apply(&Edit::SetProperty {
+            id: owner,
+            key: "Locked".into(),
+            value: "yes".into(),
+        })
+        .unwrap();
+        assert!(doc.kind(owner).unwrap().1);
+        assert!(ids.iter().all(|&i| doc.kind(i).unwrap().1));
+        assert!(
+            doc.properties(ids[0])
+                .unwrap()
+                .iter()
+                .any(|f| f.0 == "Locked by")
+        );
+        doc.apply(&Edit::SetProperties {
+            changes: ids
+                .iter()
+                .map(|&i| (i, "Locked".into(), "no".into()))
+                .collect(),
+        })
+        .unwrap();
+        assert!(!doc.kind(owner).unwrap().1);
+        assert!(ids.iter().all(|&i| !doc.kind(i).unwrap().1));
+        doc.undo().unwrap();
+        assert!(doc.kind(owner).unwrap().1);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+}

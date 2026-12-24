@@ -276,7 +276,7 @@ fn whole_group_cut_paste_and_undo() {
     assert_eq!(Clip::parse(&copied).unwrap().items.len(), ids.len());
     doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
     let made = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [2., 3.], taken: None }).unwrap();
-    assert!(made.len() >= leaves.len());
+    assert_eq!(made.len(), leaves.len(), "only visible members should be selected");
     let new: HashSet<_> = made.iter().map(|&i| doc.uuid(i).unwrap()).collect();
     let after = sexpr::parse(&doc.text().unwrap()).unwrap();
     let assignments = |root: &Sexpr, keys: &HashSet<String>| {
@@ -385,4 +385,13 @@ fn moved_repeated_sheet_keeps_child_references_and_board_links() {
     doc.undo().unwrap();
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+fn legacy_group_id_is_renewed_on_paste() {
+    let mut clip = Clip::parse(&BOARD.replace("(uuid \"e\")", "(id \"e\")")).unwrap();
+    renew(&mut clip.items);
+    let group = clip.items.iter().find(|n| n.key() == "group").unwrap();
+    assert_eq!(group.get("uuid").unwrap().arg(0).len(), 36);
+    assert_eq!(group.get("members").unwrap().arg(0), clip.items[0].get("uuid").unwrap().arg(0));
 }

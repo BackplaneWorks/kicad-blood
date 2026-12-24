@@ -377,3 +377,61 @@ test "compressed positions retain anchor multiplicity when choosing a component 
     assert tree[0].length == 1 && tree[1].length == 100
     assert nodes[tree[1].a].item == 0 && nodes[tree[1].z].item == 1024
 }
+
+test "airwire columns preserve signed y order and sorted anchor ties across the packed range" {
+    let nodes: Vec<AirNode> = []
+    for i in 0..257 {
+        let y = if i == 4 { -72057594037927936 } else if i == 5 { 72057594037927935 }
+            else if i == 200 { 72057594037927936 } else { (i % 7).to_i64() - 4 }
+        nodes.push(AirNode { pos: pcbnew.geom.pt(i.to_i64(), y), group: i, item: i })
+    }
+    let grid = air_grid(nodes)
+    assert grid.ids.len() == 257
+    assert grid.ids[0] == 4 && grid.ids[127] == 5 && grid.ids[255] == 200
+    for col in grid.columns {
+        for i in col.first+1..col.end {
+            let a = grid.ids[i-1]
+            let b = grid.ids[i]
+            assert nodes[a].pos.y < nodes[b].pos.y || (nodes[a].pos.y == nodes[b].pos.y && a < b)
+        }
+    }
+}
+
+test "early connectivity keeps serial report order, excluded orientation and dirty scope" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal))
+          (segment (start 0 0) (end 1 0) (width 0.2) (layer F.Cu) (net "A") (uuid "left"))
+          (segment (start 2 0) (end 3 0) (width 0.2) (layer F.Cu) (net "A") (uuid "right"))
+          (segment (start 0 5) (end 1 5) (width 0.2) (layer F.Cu) (net "B") (uuid "far"))
+          (segment (start 2 5) (end 3 5) (width 0.2) (layer F.Cu) (net "B") (uuid "other")))"#)?
+        let s = prepare(mut b, "", "(version 1) (rule narrow (constraint track_width (min 0.3mm)))")
+        b.setup.exclusions.push("unconnected_items|2000000|0|right|left")
+        let change = Change { items: [0], area: b.items[0].bb, prior_nets: .Some(["A"]), translation_only: true }
+        for whole in [false, true] {
+            let scope: Option<Change> = if whole { .None } else { .Some(change.clone()) }
+            let plan = schedule(s, b, scope)
+            let rows = check(s, b, scope).found
+            let n: u64 = 0
+            let air: u64 = 0
+            let excluded_air: u64 = 0
+            for job in plan.jobs {
+                for v in execute(plan, s, b, job) {
+                    if !stale(plan.run, s, b, v) { continue }
+                    assert n < rows.len()
+                    assert rows[n].kind == v.kind && rows[n].at == v.at && rows[n].items == v.items
+                    assert rows[n].excluded == excluded(b, v)
+                    if v.kind == "unconnected_items" {
+                        air += 1
+                        if rows[n].excluded {
+                            excluded_air += 1
+                            assert rows[n].items[0] == 1
+                        }
+                    }
+                    n += 1
+                }
+            }
+            assert n == rows.len() && excluded_air == 1
+            assert air == (if whole { 2 } else { 1 })
+        }
+    }
+}

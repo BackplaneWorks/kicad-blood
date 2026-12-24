@@ -1291,6 +1291,112 @@ pub fn arc_outline(c: Point, radius: f64, from: f64, span: f64, pen: i64, max_er
     [ring]
 }
 
+/// ARC_CHORD_PARAMS: KiCad draws an arc as if its mid point stood over the
+/// middle of the chord. One drawn by three free points comes out a bit flatter
+/// or rounder than it is. Gives its centre, radius, first angle and turn.
+pub fn chord_arc(a: Point, m: Point, z: Point) -> Option<(Point, f64, f64, f64)> {
+    let dx = (z.x - a.x).to_f64()
+    let dy = (z.y - a.y).to_f64()
+    let chord = std.f64.sqrt(dx * dx + dy * dy)
+    if chord <= 0.0 { return .None }
+    let turn = (m.x - a.x).to_f64() * dy - (m.y - a.y).to_f64() * dx
+    let sagitta = std.f64.abs(turn) / chord
+    if sagitta <= 1.0 { return .None }
+    let half = chord / 2.0
+    let radius = (half * half + sagitta * sagitta) / (2.0 * sagitta)
+    let side = if turn < 0.0 { -1.0 } else { 1.0 }
+    let off = (radius - sagitta) * side
+    let cx = (a.x + z.x).to_f64() * 0.5 - dy / chord * off
+    let cy = (a.y + z.y).to_f64() * 0.5 + dx / chord * off
+    let span = 2.0 * std.f64.asin(std.f64.min(half / radius, 1.0))
+    if sagitta > radius { span = 6.283185307179586 - span }
+    .Some((point(std.f64.round(cx).to_i64(), std.f64.round(cy).to_i64()), radius,
+        std.f64.atan2(a.y.to_f64() - cy, a.x.to_f64() - cx), span * side))
+}
+
+/// The convex outline around all points of the rings.
+pub fn convex_hull(rings: Vec<Vec<Point>>) -> Vec<Point> {
+    let pts: Vec<Point> = []
+    for ring in rings { for p in ring { pts.push(p) } }
+    if pts.len() < 3 { return pts }
+    pts.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+    let out: Vec<Point> = []
+    for p in pts {
+        while out.len() >= 2 && cross(sub(out[out.len() - 1], out[out.len() - 2]), sub(p, out[out.len() - 2])) <= 0 { out.truncate(out.len() - 1) }
+        out.push(p)
+    }
+    let floor = out.len() + 1
+    let i = pts.len() - 1
+    while i > 0 {
+        i -= 1
+        while out.len() >= floor && cross(sub(out[out.len() - 1], out[out.len() - 2]), sub(pts[i], out[out.len() - 2])) <= 0 { out.truncate(out.len() - 1) }
+        out.push(pts[i])
+    }
+    if out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
+}
+
+/// SHAPE_POLY_SET::Chamfer and Fillet: cuts or rounds every corner, never
+/// using up more than half of an edge.
+pub fn smooth_corners(rings: Vec<Vec<Point>>, fillet: bool, distance: i64, max_error: i64) -> Vec<Vec<Point>> {
+    if distance <= 0 { return rings.clone() }
+    let all: Vec<Vec<Point>> = []
+    for ring in rings {
+        let out: Vec<Point> = []
+        for i in 0..ring.len() {
+            let p = ring[i]
+            let u = sub(ring[(i + ring.len() - 1) % ring.len()], p)
+            let v = sub(ring[(i + 1) % ring.len()], p)
+            if u.x + v.x == 0 && u.y + v.y == 0 { continue }
+            let xa = u.x.to_f64()
+            let ya = u.y.to_f64()
+            let xb = v.x.to_f64()
+            let yb = v.y.to_f64()
+            let la = std.f64.sqrt(xa * xa + ya * ya)
+            let lb = std.f64.sqrt(xb * xb + yb * yb)
+            if la == 0.0 || lb == 0.0 { continue }
+            if !fillet {
+                let d = std.f64.min(distance.to_f64(), std.f64.min(0.5 * la, 0.5 * lb))
+                out.push(point(p.x + std.f64.round(d * xa / la).to_i64(), p.y + std.f64.round(d * ya / la).to_i64()))
+                out.push(point(p.x + std.f64.round(d * xb / lb).to_i64(), p.y + std.f64.round(d * yb / lb).to_i64()))
+                continue
+            }
+            let cosine = (xa * xb + ya * yb) / (la * lb)
+            if cosine <= -1.0 || cosine >= 1.0 { continue }
+            let slope = std.f64.sqrt(2.0 / (1.0 + cosine) - 1.0)
+            let radius = std.f64.min(distance.to_f64(), std.f64.min(0.5 * la * slope, 0.5 * lb * slope))
+            if radius <= 0.0 { continue }
+            let hx = xa / la + xb / lb
+            let hy = ya / la + yb / lb
+            let h = std.f64.sqrt(hx * hx + hy * hy)
+            let k = radius / std.f64.sqrt(0.5 * (1.0 - cosine))
+            let xc = p.x.to_f64() + k * hx / h
+            let yc = p.y.to_f64() + k * hy / h
+            let along = radius / slope
+            let xs = p.x.to_f64() + along * xa / la - xc
+            let ys = p.y.to_f64() + along * ya / la - yc
+            let xe = p.x.to_f64() + along * xb / lb - xc
+            let ye = p.y.to_f64() + along * yb / lb - yc
+            let span = std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, (xs * xe + ys * ye) / (radius * radius))))
+            let n = arc_segments(std.f64.round(radius).to_i64(), max_error, span)
+            let step = span / n.to_f64()
+            let from = std.f64.atan2(-ys, xs)
+            if xa * yb - ya * xb <= 0.0 { step = -step }
+            let last = point(std.f64.round(xc + xs).to_i64(), std.f64.round(yc + ys).to_i64())
+            out.push(last)
+            for j in 0..n {
+                let angle = from + (j + 1).to_f64() * step
+                let q = point(std.f64.round(xc + std.f64.cos(angle) * radius).to_i64(), std.f64.round(yc - std.f64.sin(angle) * radius).to_i64())
+                if q == last { continue }
+                out.push(q)
+                last = q
+            }
+        }
+        if out.len() >= 3 { all.push(move out) }
+    }
+    all
+}
+
 /// CornerListToPolygon with the error outside: a convex outline grown by
 /// `radius`, whose corners are cut where the arc's chords cross the sides.
 pub fn rounded_outline(corners: Vec<Point>, radius: i64, max_error: i64) -> Vec<Point> {

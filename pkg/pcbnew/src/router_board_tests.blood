@@ -217,3 +217,77 @@ test "api kitchen sink QR hull follows the rotated Gerber symbol bounds" {
     s.b.x -= 2000
     assert board_hits(mut b,idx,[s]).is_empty()
 }
+
+test "board track queries round projected points the same as direct collision checks" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0.247031 0.13513) (end 0.587104 0.640705) (width 0.1) (layer "F.Cu") (net "N") (uuid "near"))
+        (segment (start 0.681831 0.346576) (end 0.550846 1.294648) (width 0.1) (layer "B.Cu") (net "N") (uuid "far")))"#)?
+    let idx = board_index(b,clearance())
+    let s = Segment { a:pt(0,0),b:pt(505575,-340073),trace:Trace { net:0,width:200000,layers:1 } }
+    assert board_hits(mut b,idx,[s]).len() == 1
+    s.b = pt(948072,130985)
+    s.trace.layers = 4
+    assert board_hits(mut b,idx,[s]).is_empty()
+}
+
+test "a configured lane pair preserves integer endpoint projections" {
+    let b = pcbnew.board.parse(rule_fixture())?
+    let a = Segment { a:pt(0,0),b:pt(505575,-340073),trace:Trace { net:b.net_ids.get("D+")?.to_i64(),width:200000,layers:1 } }
+    let z = Segment { a:pt(247031,135130),b:pt(587104,640705),trace:Trace { net:b.net_ids.get("D-")?.to_i64(),width:100000,layers:1 } }
+    let q = BoardQuery { net:"D+",path:[a],copper:0,edge:0,hole:0,rules:"(version 1) (rule pair (constraint clearance (min 0.1mm)) (constraint diff_pair_gap (min 0.1mm)))" }
+    let .Some(state) = configure(b,q) else { assert false; return }
+    assert !lanes_clear(mut state.board,state.index,a,z,100000)
+    a.b = pt(948072,130985)
+    z.a = pt(681831,346576)
+    z.b = pt(550846,1294648)
+    assert lanes_clear(mut state.board,state.index,a,z,100000)
+}
+
+test "walk can pass a diagonal endpoint from inside the track bounding box" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end 10 10) (width 0.2) (layer "F.Cu") (net "N") (uuid "diag")))"#)?
+    let idx = board_index(b,clearance())
+    let c = Connection { start:pt(8000000,9800000),finish:pt(12000000,9800000),
+        trace:Trace { net:0,width:200000,layers:1 },offset:pt(0,0) }
+    let route = board_walk(mut b,idx,c,[],1000000,32) ?? []
+    assert route.len() > 1
+    assert route[0].a == c.start && route[route.len()-1].b == c.finish
+    assert board_hits(mut b,idx,route).is_empty()
+}
+
+test "walk clears a round pad without blocking the approach beside its rim" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "test" (at 0 0) (layer "F.Cu") (uuid "part")
+          (pad "1" smd circle (at 0 0) (size 2 2) (layers "F.Cu") (net "N") (uuid "circle"))))"#)?
+    let idx = board_index(b,clearance())
+    let c = Connection { start:pt(-1600000,0),finish:pt(1600000,0),
+        trace:Trace { net:0,width:200000,layers:1 },offset:pt(0,0) }
+    let route = board_walk(mut b,idx,c,[],2000000,32) ?? []
+    assert route.len() > 1
+    assert route[0].a == c.start && route[route.len()-1].b == c.finish
+    assert board_hits(mut b,idx,route).is_empty()
+}
+
+test "walk hull tolerance uses obstacle length and leaves explicit hit tests strict" {
+    let text = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end LENGTH 0) (width 0.2) (layer "F.Cu") (net "N") (uuid "bar")))"#
+    // At exactly clearance/10 KiCad builds the short-segment hull.
+    for length in ["0.010000","0.010001"] {
+        let b = pcbnew.board.parse(text.replace("LENGTH",length))?
+        let idx = board_index(b,clearance())
+        let tolerance: i64 = if length == "0.010000" { 1 } else { 5 }
+        for under in [tolerance,tolerance+1] {
+            let y = 300000-under
+            let c = Connection { start:pt(-1000000,y),finish:pt(1000000,y),
+                trace:Trace { net:0,width:200000,layers:1 },offset:pt(0,0) }
+            // One pass allows no retry, so only direct routes succeed.
+            let route = board_walk(mut b,idx,c,[],1000000,1) ?? []
+            assert route.len() == (if under == tolerance { 1u64 } else { 0u64 })
+            assert board_hits(mut b,idx,[Segment { a:c.start,b:c.finish,trace:c.trace }]).len() == 1
+        }
+    }
+}

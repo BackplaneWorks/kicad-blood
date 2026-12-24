@@ -3,6 +3,9 @@ use super::*;
 use crate::editors::{schematic_review::SheetConnectivity, sexpr::Sexpr};
 use std::collections::HashSet;
 
+#[path = "sheet_buses.rs"]
+mod sheet_buses;
+
 #[derive(Default)]
 pub(super) struct SheetNets {
     /// The revision and the copy these were read for, and the sheets of the project as they were.
@@ -11,6 +14,14 @@ pub(super) struct SheetNets {
     items: BTreeMap<String, Vec<u64>>,
     /// How many pins of parts on this sheet each has.
     pins: HashMap<String, usize>,
+    /// Each bus and its labels, with the nets in it.
+    pub(super) buses: Vec<(Vec<u64>, Vec<String>)>,
+    /// Each bus entry with its net.
+    pub(super) entries: Vec<(u64, String)>,
+    /// The nets of each sheet pin, by UUID as it is no item of its own, and whether it is on a bus.
+    pub(super) sheet_pins: HashMap<(u64, u64), (Vec<String>, bool)>,
+    /// The classes that labels on this sheet give to nets.
+    pub(super) flags: Vec<(String, String)>,
 }
 
 /// Every symbol as it is in one copy only, so that a wire has one net and not one for each copy.
@@ -23,6 +34,52 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
             *value = sexpr::quote(&own);
         }
     }
+}
+
+/// Every definition of a bus alias in the text of a sheet.
+fn aliases_in(text: &str) -> Vec<Sexpr> {
+    let one = |from: &str| {
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        for (i, c) in from.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '(' if !quoted => depth += 1,
+                ')' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return sexpr::parse(&from[..=i]).ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    text.match_indices("(bus_alias ").filter_map(|(i, _)| one(&text[i..])).collect()
+}
+
+/// KiCad knows a bus alias on every sheet of a project, whichever sheet it is in.
+fn borrow_aliases(tree: &mut Sexpr, folder: &Path) {
+    let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0)).collect();
+    let files = folder.read_dir().into_iter().flatten().flatten().map(|f| f.path());
+    let mut files: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "kicad_sch")).collect();
+    files.sort();
+    for text in files.iter().filter_map(|p| fs::read_to_string(p).ok()) {
+        for alias in aliases_in(&text) {
+            if known.insert(alias.arg(0)) {
+                tree.items_mut().push(alias);
+            }
+        }
+    }
+}
+
+#[test]
+fn aliases_are_found_in_a_sheet() {
+    let found = aliases_in(r#"(kicad_sch (bus_alias "D)P" (members "A" "B\")")) (wire) (bus_alias "I2C" (members "SCL")))"#);
+    assert_eq!(found.iter().map(|a| a.arg(0)).collect::<Vec<_>>(), ["D)P", "I2C"]);
+    assert_eq!(found[0].get("members").unwrap().arg(0), "A");
 }
 
 /// The nets in a bus: `D[0..3]`, `{SCL SDA}`, `USB{DP DM}` (its nets are `USB.DP` and `USB.DM`) or
@@ -176,11 +233,14 @@ impl Doc {
             let (file, mut tree, netlist) = review::schematic_netlist(self, file)?;
             let (project, here) = self.copy();
             only_this_copy(&mut tree, project, here);
+            borrow_aliases(&mut tree, &self.folder);
             let known = netlist.as_ref().map(|n| Project::new(n, &tree, here));
             let name = self.project.clone();
             let sheet = SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())?;
             let mut found = SheetNets { key, ..Default::default() };
-            for (uuid, net) in one_each(&sheet, known.as_ref()) {
+            let ones = one_each(&sheet, known.as_ref());
+            self.find_buses(&tree, &sheet, &ones, known.as_ref(), &mut found);
+            for (uuid, net) in ones {
                 let Some(id) = uuid_words(uuid).and_then(|k| self.stable.get(&k)).copied() else { continue };
                 // A sheet's frame touches as many nets as it has pins.
                 if self.get(id).is_ok_and(|t| t.kind != KB_ITEM_SHEET) {
@@ -198,9 +258,57 @@ impl Doc {
     pub(super) fn sheet_net(&mut self, id: u64) -> R<Option<String>> {
         Ok(self.sheet_nets()?.of.get(&id).cloned())
     }
-    /// Every item that is on a net, with the net's name.
-    pub(super) fn sheet_items(&mut self) -> R<Vec<(u64, String)>> {
-        Ok(self.sheet_nets()?.of.iter().map(|(&id, net)| (id, net.clone())).collect())
+    /// The nets of the buses, bus entries and class labels, by way of the wires they lead to.
+    fn find_buses(&self, tree: &Sexpr, sheet: &SheetConnectivity, ones: &HashMap<&str, String>, project: Option<&Project>, found: &mut SheetNets) {
+        let buses = sheet_buses::Buses::read(tree);
+        let id = |uuid: &str| uuid_words(uuid).and_then(|k| self.stable.get(&k)).copied();
+        let texts = |n: &Sexpr| n.items().iter().skip(1).map(Sexpr::text).collect::<Vec<_>>();
+        let aliases = tree.all("bus_alias").filter_map(|a| Some((a.arg(0), texts(a.get("members")?)))).collect();
+        // A net goes by its label's name here, and by the project's name in the classes.
+        let net = |name: String| {
+            // A sheet's frame is on as many nets as it has pins.
+            let one = |u: &String| id(u).is_some_and(|i| self.get(i).is_ok_and(|t| t.kind != KB_ITEM_SHEET));
+            let drawn = sheet.net_uuids.get(&name).into_iter().flatten().filter(|u| one(u)).find_map(|u| ones.get(u.as_str()).cloned());
+            let within = || project.and_then(|p| p.sheet.as_ref()).map(|s| format!("{}/{name}", s.trim_end_matches('/')));
+            drawn.or_else(|| project.and_then(|p| p.meant(&name))).or_else(within).unwrap_or(name.clone())
+        };
+        for (uuids, name) in buses.named {
+            let ids = uuids.iter().filter_map(|u| id(u)).collect();
+            let inside: Vec<String> = members(&name, &aliases).into_iter().map(net).collect();
+            // Pins are the ones that are not known as items.
+            let pins = uuids.iter().filter(|u| id(u).is_none()).filter_map(|u| uuid_words(u));
+            found.sheet_pins.extend(pins.map(|p| (p, (inside.clone(), true))));
+            found.buses.push((ids, inside));
+        }
+        for (entry, wire) in buses.entries {
+            found.entries.extend(id(&entry).zip(ones.get(wire.as_str()).cloned()));
+        }
+        for (pin, wire) in buses.pins {
+            if let Some((pin, net)) = uuid_words(&pin).zip(ones.get(wire.as_str())) {
+                found.sheet_pins.insert(pin, (vec![net.clone()], false));
+            }
+        }
+        // A pin straight on a part's pin or another sheet's has no wire to ask.
+        for pin in tree.all("sheet").flat_map(|s| s.all("pin")).filter_map(|p| p.get("uuid")).map(|u| u.arg(0)) {
+            if let Some((pin, net)) = uuid_words(&pin).zip(ones.get(pin.as_str())) {
+                found.sheet_pins.entry(pin).or_insert_with(|| (vec![net.clone()], false));
+            }
+        }
+        for (line, class) in buses.flags {
+            match (ones.get(line.as_str()), id(&line)) {
+                (Some(net), _) => found.flags.push((net.clone(), class)),
+                (None, Some(line)) => {
+                    let nets = found.buses.iter().filter(|b| b.0.contains(&line)).flat_map(|b| b.1.clone()).collect::<Vec<_>>();
+                    found.flags.extend(nets.into_iter().map(|net| (net, class.clone())));
+                }
+                _ => {}
+            }
+        }
+    }
+    /// The nets of this sheet, to be read once more only if something changed.
+    pub(super) fn drawn_nets(&mut self) -> R<(&HashMap<u64, String>, &SheetNets)> {
+        let nets = self.sheet_nets()?;
+        Ok((&nets.of, nets))
     }
     pub(super) fn sheet_net_items(&mut self, net: &str) -> R<Vec<u64>> {
         Ok(self.sheet_nets()?.items.get(net).cloned().unwrap_or_default())

@@ -409,7 +409,7 @@ test "a split hatch keeps both same-net bridges and trims the shared edge" {
     assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(5050000,5000000))
 }
 
-test "fully isolated zone preserves its pour while partially connected multilayer zone prunes isolated layer" {
+test "a layer that is all islands keeps its pour whatever the zone has on other layers" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
       (zone (net "GND") (layer "B.Cu") (uuid "solo") (connect_pads yes (clearance 0.15))
@@ -422,15 +422,13 @@ test "fully isolated zone preserves its pour while partially connected multilaye
     let b_idx = index(b, pcbnew.board.B_CU)
     let .Some(solo_job) = prepare(b, b_idx, "solo") else { assert false
         return }
-    assert solo_job.preserve_if_all_isolated
     let solo_cu = pcbnew.polygon.fill(solo_job)
     assert pcbnew.polygon.contains(solo_cu, pcbnew.polygon.point(2000000, 2000000))
 
     let .Some(dual_b_job) = prepare(b, b_idx, "dual") else { assert false
         return }
-    assert !dual_b_job.preserve_if_all_isolated
     let dual_b_cu = pcbnew.polygon.fill(dual_b_job)
-    assert dual_b_cu.is_empty()
+    assert pcbnew.polygon.contains(dual_b_cu, pcbnew.polygon.point(12000000, 2000000))
 }
 
 test "same-net track spanning a zone connects crossed island even when endpoints are outside" {
@@ -566,4 +564,256 @@ test "bare NPTH holes use drill clearance while plated barrels and annuli keep c
     assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(5000000, 3700000))
     assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(8000000, 3700000))
     assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(11000000, 3850000))
+}
+
+/// How far our copper is from the area kicad-cli 10.99.0-bp.17.4 pours, in square micrometres.
+priv fn area_error(b: pcbnew.board.Board, r: pcbnew.rules.Rules, zone: str, square_nm: i64) -> i64 {
+    let .Some(job) = prepare_with_rules(b, r, index(b, 0), zone) else { return 1000000000 }
+    let off = pcbnew.polygon.area2(pcbnew.polygon.fill(job)) / 2 - square_nm
+    std.num.max(off, -off) / 1000000
+}
+
+test "round corners and a filled circle on Edge.Cuts keep copper as far off as KiCad" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_rect (start 0 0) (end 20 12) (radius 2) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+  (gr_circle (center 10 6) (end 11 6) (stroke (width 0.1) (type solid)) (fill yes) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000009") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy -1 -1) (xy 21 -1) (xy 21 13) (xy -1 13))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000009", 199927784000000) < 1000
+}
+
+test "an outline that crosses itself clips nothing but drops the copper off the board" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_line (start 0 0) (end 10 8) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000020"))
+  (gr_line (start 10 8) (end 10 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000021"))
+  (gr_line (start 10 0) (end 0 8) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000022"))
+  (gr_line (start 0 8) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000023"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000009") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy -2 -2) (xy 12 -2) (xy 12 10) (xy -2 10))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000009", 21809195000000) < 1000
+}
+
+test "a zone beside a higher one is pruned twice and stays square over its own net" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))
+  (zone (net "B") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 2) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy 4 4) (xy 16 4) (xy 16 14) (xy 12 14) (xy 12 9) (xy 8 9) (xy 8 14) (xy 4 14))))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000003") (hatch edge 0.5) (priority 2) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy 8.4 9.4) (xy 11.6 9.4) (xy 11.6 14) (xy 8.4 14))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000001", 274146500000000) < 1000
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000002", 99972811000000) < 1000
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000003", 14720000000000) < 1000
+}
+
+test "zone corners are rounded and chamfered as KiCad does" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (smoothing fillet) (radius 1) (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 8 0) (xy 8 8) (xy 0 8))))
+  (zone (net "B") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (smoothing chamfer) (radius 0.8) (island_removal_mode 1))
+    (polygon (pts (xy 10 0) (xy 18 0) (xy 18 8) (xy 14 8) (xy 14 4) (xy 10 4))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000001", 63121024000000) < 1000
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000002", 46394217000000) < 1000
+}
+
+test "custom pads grow as one area with the pens of their drawings" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (via (at 3 3) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (keep_end_layers no) (free yes) (net "B") (uuid "00000000-0000-4000-8000-000000000003"))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 8 3)
+    (pad "1" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "B") (options (clearance outline) (anchor rect))
+      (primitives (gr_poly (pts (xy 0 0) (xy 1.5 0) (xy 1.5 1) (xy 1 1) (xy 1 0.4) (xy 0 0.4)) (width 0.1) (fill yes))) (uuid "00000000-0000-4000-8000-000000000005"))
+    (pad "2" smd custom (at 0 3) (size 0.5 0.5) (layers "F.Cu") (net "B") (options (clearance convexhull) (anchor circle))
+      (primitives (gr_poly (pts (xy 0 0) (xy 1.5 0) (xy 1.5 1) (xy 1 1) (xy 1 0.4) (xy 0 0.4)) (width 0.1) (fill yes))) (uuid "00000000-0000-4000-8000-000000000006")))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000009") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 8) (xy 0 8))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    assert area_error(b, rules, "00000000-0000-4000-8000-000000000009", 89727781000000) < 1000
+}
+
+priv fn piece_counts(source: str) -> str fails { pcbnew.board.Bad } {
+    let b = pcbnew.board.parse(source)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let all: Set<str> = Set.new()
+    let out = ""
+    for f in refill_board_serial(b, rules, all) { out = "${out}${f.layer_name}:${f.pours.len()} " }
+    out.trim()
+}
+
+test "copper that reaches no pad over any layer is an island, unless its whole layer is" {
+    // Piece counts from kicad-cli 10.99.0-bp.17.4.
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "B.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000051"))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (zone (net "A") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:1 B.Cu:2"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (via (at 5 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000061"))
+  (zone (net "A") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:2 B.Cu:1"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (zone (net "A") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:2 B.Cu:1"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:1"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 2) (island_area_min 50))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:2"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5)  (priority 1) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 12 2) (xy 18 2) (xy 18 30) (xy 12 30))))
+)"#)? == "F.Cu:1 F.Cu:1"
+    assert piece_counts(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (zone (net "A") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+)"#)? == "F.Cu:1 B.Cu:1"
+}
+
+test "a lower zone takes the place of a higher zone's island" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000010") (at 3 5) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000011")))
+  (footprint "T" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000020") (at 12 30) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "C") (uuid "00000000-0000-4000-8000-000000000021")))
+  (segment (start 10 -1) (end 10 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5)  (priority 2) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+  (zone (net "C") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5)  (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)  (island_removal_mode 0))
+    (polygon (pts (xy -5 -5) (xy 25 -5) (xy 25 35) (xy -5 35))))
+)"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let all: Set<str> = Set.new()
+    for f in refill_board_serial(b, rules, all) {
+        let sum: i64 = 0
+        for p in f.pours { sum += pcbnew.polygon.area2([p.points.clone()]) / 2 }
+        let want = if f.uuid.ends_with("1") { 95479500000000 } else { 1085872400000000 }
+        assert std.num.max(sum - want, want - sum) < 1000000000
+    }
+}
+
+/// Refills the board and compares the copper of the zone ending in 1 with KiCad's, in nm².
+priv fn pours_match(source: str, want: i64, slack: i64) fails { pcbnew.board.Bad } {
+    let b = pcbnew.board.parse(source)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let all: Set<str> = Set.new()
+    let sum: i64 = 0
+    for f in refill_board_serial(b, rules, all) {
+        if !f.uuid.ends_with("1") { continue }
+        for p in f.pours { sum += pcbnew.polygon.area2([p.points.clone()]) / 2 }
+    }
+    assert std.num.max(sum - want, want - sum) < slack
+}
+
+test "a hatch rings a higher zone and relieves its vias, whatever its border setting" {
+    pours_match(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (segment (start 5 2) (end 5 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1) (hatch_thickness 0.5) (hatch_gap 1) (hatch_orientation 0) (hatch_border_algorithm hatch_thickness) (hatch_min_hole_area 0.3))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+  (zone (net "C") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 1) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 9 3) (xy 12 3) (xy 12 7) (xy 9 7))))
+)"#, 112595561000000, 1000000000)?
+    pours_match(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (segment (start 5 2) (end 5 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1) (hatch_thickness 0.5) (hatch_gap 1) (hatch_orientation 0) (hatch_border_algorithm min_thickness) (hatch_min_hole_area 0.3))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+  (zone (net "C") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 1) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 9 3) (xy 12 3) (xy 12 7) (xy 9 7))))
+)"#, 112595561000000, 1000000000)?
+    pours_match(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (via (at 15 5) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000060"))
+  (segment (start 5 2) (end 5 11) (width 0.5) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000050"))
+  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1) (hatch_thickness 0.5) (hatch_gap 1) (hatch_orientation 0) (hatch_border_algorithm hatch_thickness) (hatch_min_hole_area 0.3))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 0 10))))
+  (zone (net "C") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 1) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 9 3) (xy 12 3) (xy 12 7) (xy 9 7))))
+)"#, 113809128000000, 3000000000)?
+}
+
+test "a large zone is pruned again only in the squares near a higher one" {
+    let source = r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))"#
+    for i in 0..196 {
+        source = "${source}(via (at ${3 + i % 14 * 2} ${3 + i / 14 * 2}) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net \"B\") (uuid \"00000000-0000-4000-8000-000000000${100 + i}\"))\n"
+    }
+    let tail = r#"  (zone (net "A") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 32 0) (xy 32 32) (xy 0 32))))
+  (zone (net "C") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 1) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 27 27) (xy 31 27) (xy 31 31) (xy 27 31))))
+)"#
+    pours_match("${source}${tail}", 784614122000000, 300000000)?
 }

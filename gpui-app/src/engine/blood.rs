@@ -31,10 +31,14 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "arrange.rs"]
+pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
 #[path = "connection.rs"]
 pub(crate) mod connection;
+#[path = "groups.rs"]
+mod groups;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
@@ -161,6 +165,7 @@ struct Doc {
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
+    groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
     kind: u32,
@@ -358,6 +363,7 @@ impl Doc {
             };
             self.ids.push(id)
         }
+        self.groups = groups::Groups::read(self)?;
         let layers = read(info.layer_count, |p, n, r| unsafe {
             a.kb_scene_layers(h, p, n, r)
         })?;
@@ -411,6 +417,8 @@ impl Doc {
             let kind = self.items[p.item as usize].kind;
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
+                    // The cross over a part that is not to be fitted.
+                    KB_LAYER_NOTES if kind == KB_ITEM_SYMBOL => 6,
                     KB_LAYER_NOTES | KB_LAYER_SHEET => 0,
                     KB_LAYER_WIRE | KB_LAYER_BUS => 1,
                     KB_LAYER_SYMBOL if p.flags & KB_FLAG_BACKGROUND != 0 => 2,
@@ -463,10 +471,6 @@ impl Doc {
                 }
                 continue;
             }
-            let mut emit = |shape| {
-                let shapes = self.styled(&p, id, color, shape);
-                out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)))
-            };
             let a = xy(p.x0, p.y0);
             let b = xy(p.x1, p.y1);
             let w = mm(p.width);
@@ -475,10 +479,41 @@ impl Doc {
             } else {
                 w.max(0.001)
             };
+            // The line around a filled shape. Copper of a zone has none, and a drawing on a sheet that
+            // names no width has the usual one.
+            let edge = match p.flags & KB_FLAG_FILLED != 0 && p.kind != KB_PRIM_TEXT {
+                true if info.kind == KB_DOC_BOARD && kind == KB_ITEM_ZONE => 0.,
+                true if w == 0. && matches!(layer as u32, KB_LAYER_SYMBOL | KB_LAYER_NOTES) => look::LINE,
+                true => w,
+                false => 0.,
+            };
+            let mut edges = vec![];
+            let mut emit = |shape: Shape| {
+                let border = match &shape {
+                    Shape::Polygon(v, _) => Some(Shape::Polygon(v.clone(), edge)),
+                    Shape::Circle(c, r, _) => Some(Shape::Circle(*c, *r, edge)),
+                    _ => None,
+                };
+                edges.extend(border.filter(|_| edge > 0.));
+                let shapes = self.styled(&p, id, color, shape);
+                out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)))
+            };
             match p.kind {
                 KB_PRIM_LINE => emit(Shape::Line(a, b, w)),
                 KB_PRIM_CIRCLE => emit(Shape::Circle(a, b[0], stroke)),
-                KB_PRIM_ARC => emit(arc(a, b, xy(p.x2, p.y2), w)),
+                KB_PRIM_ARC => {
+                    let shape = arc(a, b, xy(p.x2, p.y2), if edge > 0. { edge } else { w });
+                    if p.flags & KB_FLAG_FILLED != 0 {
+                        // Filled as far as the line between its ends, which has no line of its own.
+                        if let Some((v, _)) = look::outline(&shape) {
+                            emit(Shape::Polygon(v, 0.));
+                        }
+                        edges.clear();
+                        edges.extend((edge > 0.).then_some(shape));
+                    } else {
+                        emit(shape);
+                    }
+                }
                 KB_PRIM_TEXT => {
                     let text = self.text_at(p.first, p.count)?.to_owned();
                     let angle = mm(p.x2);
@@ -509,18 +544,22 @@ impl Doc {
                     if p.kind == KB_PRIM_POLYGON {
                         emit(Shape::Polygon(v, stroke))
                     } else if p.kind == KB_PRIM_BEZIER && v.len() == 4 {
-                        let mut prev = v[0];
-                        for i in 1..=32 {
-                            let t = i as f64 / 32.;
+                        let curve: Vec<XY> = (0..=32).map(|i| {
+                            let t = f64::from(i) / 32.;
                             let u = 1. - t;
-                            let next = [0, 1].map(|k| {
+                            [0, 1].map(|k| {
                                 u * u * u * v[0][k]
                                     + 3. * u * u * t * v[1][k]
                                     + 3. * u * t * t * v[2][k]
                                     + t * t * t * v[3][k]
-                            });
-                            emit(Shape::Line(prev, next, w));
-                            prev = next;
+                            })
+                        }).collect();
+                        let lines = |w| curve.windows(2).map(|c| Shape::Line(c[0], c[1], w)).collect::<Vec<_>>();
+                        if p.flags & KB_FLAG_FILLED != 0 {
+                            emit(Shape::Polygon(curve.clone(), 0.));
+                            edges = if edge > 0. { lines(edge) } else { vec![] };
+                        } else {
+                            lines(w).into_iter().for_each(emit);
                         }
                     } else {
                         for pair in v.windows(2) {
@@ -529,6 +568,16 @@ impl Doc {
                     }
                 }
                 k => return Err(format!("Unsupported Blood primitive {k}")),
+            }
+            if !edges.is_empty() {
+                let line = kicad_scene_Prim { flags: p.flags & !(KB_FLAG_FILLED | KB_FLAG_BACKGROUND), ..p };
+                let color = *colors.get(&layer).unwrap_or(&0x9ca3afff);
+                // Over the fills of the other parts of a symbol too.
+                let out = &mut passes[if pass == 2 { 3 } else { pass }];
+                for shape in edges {
+                    let shapes = self.styled(&line, id, color, shape);
+                    out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
+                }
             }
         }
         if info.kind == KB_DOC_BOARD {
@@ -717,6 +766,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_TRACK => "track",
         KB_ITEM_VIA => "via",
         KB_ITEM_ZONE => "zone",
+        KB_ITEM_GROUP => "group",
         KB_ITEM_SYMBOL => "symbol",
         KB_ITEM_WIRE => "wire",
         KB_ITEM_BUS => "bus",
@@ -1103,6 +1153,7 @@ impl Session for Doc {
         self.refs = None;
         self.rev = doc.rev;
         self.kind = doc.kind;
+        self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
@@ -1223,8 +1274,31 @@ impl Session for Doc {
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
     }
+    fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
+        Doc::spots(self, ids, parts)
+    }
+    fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::facing(self, ids)
+    }
     fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, bulk::NetSizes>> {
         Doc::net_sizes(self, path, nets)
+    }
+    fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> R<Option<u64>> {
+        if let Some(id) = self.hit_matching(at, tolerance, scene, |id| self.groups.contains_member(id))? {
+            return Ok(Some(id));
+        }
+        // The origin of a two-pad part can be in empty space between pads.
+        // Accept that anchor only if the footprint has a visible shape.
+        let nearby = self.items.iter().zip(&self.ids).filter_map(|(t, &id)| {
+            if t.kind != KB_ITEM_FOOTPRINT || !self.groups.contains_member(id) { return None; }
+            let distance = (mm(t.at_x) - at[0]).hypot(mm(t.at_y) - at[1]);
+            (distance <= tolerance).then_some((distance, id))
+        });
+        Ok(nearby.filter(|&(_, id)| scene.items().iter().enumerate().any(|(i, item)| item.id == id && scene.shows(i)))
+            .min_by(|a,b| a.0.total_cmp(&b.0)).map(|(_,id)| id))
+    }
+    fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
+        self.groups.enclosing(ids, expand)
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
@@ -1288,7 +1362,9 @@ impl Session for Doc {
     }
     fn kind(&mut self, id: u64) -> R<(String, bool)> {
         let t = self.get(id)?;
-        let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
+        let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
+            true
+        } else if t.uuid_hi == 0 && t.uuid_lo == 0 {
             false
         } else if let Some(&value) = self.locked.get(&id) {
             value
@@ -1370,6 +1446,9 @@ impl Session for Doc {
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
         }
+        if let Edit::Arrange { moves, copies, renumber } = edit {
+            return self.arrange(actor, moves, copies, *renumber);
+        }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
         }
@@ -1403,9 +1482,14 @@ impl Session for Doc {
         if let Some(batch) = self.rewrite(edit)? {
             return self.commit_batch(actor, op_label(edit), batch);
         }
+        let deletion;
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
+            Edit::Delete { ids } if self.kind == KB_DOC_BOARD => {
+                deletion = self.groups.deletion(ids);
+                ("Delete", &deletion)
+            }
             Edit::Delete { ids } => ("Delete", ids),
             Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
             _ => {
@@ -1492,6 +1576,7 @@ impl Session for Doc {
                 let own = self.board_properties(&node);
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 fields.extend(own);
+                self.group_fields(id, &mut fields)?;
             }
             for f in node.all("property") {
                 if f.items().len() > 2 && f.items()[1].items().is_empty() {

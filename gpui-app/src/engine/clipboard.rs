@@ -41,7 +41,13 @@ impl Clip {
             "net" => {
                 nets.insert(n.arg(0), n.arg(1));
             }
-            _ if n.get("uuid").is_some() => items.push(n.clone()),
+            _ if identity(n).is_some() => {
+                let mut item = n.clone();
+                if item.key() == "group" && item.get("uuid").is_none() && let Some(id) = item.get_mut("id") {
+                    *id = list("uuid", [quote(&id.arg(0))]);
+                }
+                items.push(item);
+            }
             _ => {}
         };
         for root in all.items().iter().skip(1) {
@@ -358,10 +364,15 @@ fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     out
 }
 
+// Older group records use (id ...) instead of (uuid ...).
+fn identity(n: &Sexpr) -> Option<&Sexpr> {
+    n.get("uuid").or_else(|| if n.key() == "group" { n.get("id") } else { None })
+}
+
 /// Include descendants of selected groups and the metadata of every completely
 /// selected group. A partial selection never pulls in an unselected sibling.
 fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
-    let uuid = |n: &Sexpr| n.get("uuid").map(|u| u.arg(0));
+    let uuid = |n: &Sexpr| identity(n).map(|u| u.arg(0));
     let groups: Vec<_> = board.all("group").filter_map(|g| {
         let members = g.get("members")?;
         let names: Vec<_> = (1..members.items().len()).map(|i| members.arg(i-1)).collect();
@@ -411,7 +422,7 @@ impl crate::engine::Document {
             for group in board.all("group") {
                 let Some(m) = group.get("members") else { continue };
                 if (1..m.items().len()).any(|i| selected.contains(&m.arg(i-1)))
-                    && !group.get("uuid").is_some_and(|u| selected.contains(&u.arg(0))) {
+                    && !identity(group).is_some_and(|u| selected.contains(&u.arg(0))) {
                     return Err("Select the entire group to cut it".into());
                 }
             }
@@ -453,7 +464,10 @@ impl Doc {
             include_groups(&whole, &mut items)?;
             // Older Blood scenes omit non-drawing group owners. Index only
             // copied groups, until the next refresh, so Cut can delete by UUID.
-            for group in items.iter().filter(|n| n.key() == "group") {
+            for group in items.iter_mut().filter(|n| n.key() == "group") {
+                if group.get("uuid").is_none() && let Some(id) = group.get_mut("id") {
+                    *id = list("uuid", [quote(&id.arg(0))]);
+                }
                 let key = group.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("Invalid group UUID")?;
                 let next = self.stable.len() as u64 + 1;
                 let id = *self.stable.entry(key).or_insert(next);
@@ -513,7 +527,10 @@ impl Doc {
         }
         for n in clip.items {
             keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
-            batch.made.push(batch.put.len());
+            // A non-drawing group must not be moved a second time with its members.
+            if n.key() != "group" {
+                batch.made.push(batch.put.len());
+            }
             batch.put.push(n);
         }
         let filed = |n: &Sexpr| match n.key() {

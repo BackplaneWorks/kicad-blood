@@ -83,14 +83,13 @@ priv fn collapse_refs(refs: [str]) -> str {
 
 priv fn row_field(row: BomRow, name: str) -> str {
     if name == "Reference" { return row.refdes.clone() }
-    if name == "Value" { return row.value.clone() }
+    if name == "Value" { return if row.value == "~" { "" } else { row.value.clone() } }
     if name == "Footprint" { return row.footprint.clone() }
-    if name == "Datasheet" { return row.datasheet.clone() }
+    if name == "Datasheet" { return if row.datasheet == "~" { "" } else { row.datasheet.clone() } }
     if name == r#"${DNP}"# || name == "DNP" { return if row.dnp { "DNP" } else { "" } }
     for p in row.props {
-        if p.key == name { return p.val.clone() }
+        if p.key == name { return if p.val == "~" { "" } else { p.val.clone() } }
     }
-    if name == "MPN" { return row.mpn.clone() }
     ""
 }
 
@@ -220,6 +219,53 @@ pub fn export_sch_bom_csv_spec(sch: kicad_cli.model.SchModel, spec: BomSpec) -> 
         }
     }
     render_bom_csv_spec(rows, spec)
+}
+
+/// Export schematic BOM CSV directly from a root `.kicad_sch` path using
+/// `eeschema.erc.Model` (which handles KiCad 6/7 `(symbol_instances ...)`,
+/// multi-sheet hierarchies, variable expansion, and `(in_bom no)`).
+pub fn export_sch_bom_csv_from_path(path: str, spec: BomSpec) -> Option<str> needs { std.sys.Fs } {
+    let proj_path = if path.ends_with(".kicad_sch") {
+        "${path[0..path.len() - 10]}.kicad_pro"
+    } else {
+        "$path.kicad_pro"
+    }
+    let slash = path.rfind("/") ?? path.len()
+    let base = if slash < path.len() { path[slash + 1..path.len()].clone() } else { path.clone() }
+    let dot = base.rfind(".") ?? base.len()
+    let proj_name = if dot < base.len() && dot > 0 { base[0..dot].clone() } else { base }
+    let settings = eeschema.erc.Settings.new()
+    if (try std.sys.Fs.read_text(proj_path)).ok() is .Some(src) {
+        settings = eeschema.erc.Settings.parse(src) catch { _ => eeschema.erc.Settings.new() }
+    }
+    let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => return .None }
+    if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" {
+        settings.top_level_sheets[0].uuid = ""
+    }
+    let model = eeschema.erc.Model.build(move screens, settings, proj_name)
+    let seen: Set<str> = Set.new()
+    let rows: Vec<BomRow> = []
+    for sym in model.symbols {
+        if sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
+        if spec.exclude_dnp && sym.dnp { continue }
+        if !seen.insert(sym.reference.clone()) { continue }
+        let ds = ""
+        let props: Vec<kicad_cli.model.Prop> = []
+        for f in sym.fields {
+            if f.name == "Datasheet" { ds = f.shown.clone() }
+            props.push(kicad_cli.model.Prop { key: f.name.clone(), val: f.shown.clone() })
+        }
+        rows.push(BomRow {
+            refdes: sym.reference.clone(),
+            value: sym.value.clone(),
+            footprint: sym.footprint.clone(),
+            datasheet: ds,
+            mpn: "",
+            dnp: sym.dnp,
+            props: move props,
+        })
+    }
+    .Some(render_bom_csv_spec(rows, spec))
 }
 
 pub fn export_pcb_bom_csv_spec(board: kicad_cli.model.BoardModel, spec: BomSpec) -> str {

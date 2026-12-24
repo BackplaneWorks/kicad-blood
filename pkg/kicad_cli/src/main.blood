@@ -14,25 +14,7 @@ fn basename_stem(path: str) -> str {
 fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
     let out = Vec.new<str>()
     if s.is_empty() {
-        // Default to all copper layers on the board + paste + silkscreen + soldermask + Edge.Cuts
-        let i: u64 = 0
-        while i < board.layers.len() {
-            if board.layers[i].name.ends_with(".Cu") {
-                out.push(board.layers[i].name.clone())
-            }
-            i = i + 1
-        }
-        if out.is_empty() {
-            out.push("F.Cu")
-            out.push("B.Cu")
-        }
-        out.push("F.Paste")
-        out.push("B.Paste")
-        out.push("F.SilkS")
-        out.push("B.SilkS")
-        out.push("F.Mask")
-        out.push("B.Mask")
-        out.push("Edge.Cuts")
+        for layer in board.layers { out.push(layer.name.clone()) }
         return out
     }
     let parts = s.split(",")
@@ -40,7 +22,23 @@ fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
     while i < parts.len() {
         let t = parts[i].trim()
         if t.starts_with("In") && t.ends_with(".Cu") && kicad_cli.model.physical_layer(t, board.copper_layers) == 0 { i += 1; continue }
-        if !t.is_empty() { out.push(t.replace(".Silkscreen", ".SilkS")) }
+        if !t.is_empty() {
+            for l in board.layers {
+                let display = kicad_cli.gerber.display_name(l.name)
+                let group = match t {
+                    "*" => true,
+                    "F&B.Cu" => l.name == "F.Cu" || l.name == "B.Cu",
+                    "*In.Cu" => l.name.starts_with("In") && l.name.ends_with(".Cu"),
+                    "*.Cu" | "*.Adhes" | "*.Adhesive" | "*.SilkS" | "*.Silkscreen" | "*.Mask" |
+                    "*.Paste" | "*.CrtYd" | "*.Courtyard" | "*.Fab" =>
+                        l.name.ends_with(t[1..t.len()]) || display.ends_with(t[1..t.len()]),
+                    _ => false,
+                }
+                if (t == l.name || t == display || t == l.label || group) && !out.contains(l.name) {
+                    out.push(l.name.clone())
+                }
+            }
+        }
         i = i + 1
     }
     out
@@ -166,8 +164,19 @@ fn bridge_reason(args: [str], reason: str) -> u8 needs { std.sys.Process, std.sy
 }
 
 fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if args.len() >= 2 && args[0] == "pcb" && args[1] == "structure" {
+        return kicad_cli.gerber.structure_command(args[2..args.len()])
+    }
     // `-h` is left alone: `pcb render` takes a height by it.
     if args.len() >= 2 && std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .Some(_) { for a in args { if a == "--help" { return bridge(args) } } }
+    // Keep unverified fabrication data out of normal exports, including
+    // calls with flags that would otherwise delegate to a companion CLI.
+    if args.len() >= 3 && args[0] == "pcb" && args[1] == "export" && args[2] == "odb" {
+        if (std.sys.Env.var("BLOOD_KICAD_UNVERIFIED") ?? "") != "1" {
+            std.sys.Stdio.eprintln("ODB++ export is unverified. Set BLOOD_KICAD_UNVERIFIED=1 for testing only.")
+            return 2
+        }
+    }
     if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "drc" {
         let rc = kicad_cli.drc.run(args[2..args.len()])
@@ -321,6 +330,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let units_arg = if fmt == "pos" { "in" } else { "mm" }
     let side_arg = "both"
     let board_params = false
+    let subtract = false
     let common_arg = ""
     let gerber_precision: u64 = 6
     let no_x2 = false
@@ -439,6 +449,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if a == "--no-x2" {
             no_x2 = true
             i = i + 1
+        } else if a == "--subtract-soldermask" && fmt == "gerbers" {
+            subtract = true
+            i += 1
         } else if a == "--no-netlist" && fmt == "gerbers" {
             no_netlist = true
             i = i + 1
@@ -559,6 +572,15 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 return 1
             }
         }
+        if fmt == "gerbers" {
+            // KiCad enables margin and both courtyard layers on legacy boards.
+            let required: [(i64,str)] = [(27,"Margin"), (29,"B.CrtYd"), (31,"F.CrtYd")]
+            for pair in required {
+                let found = false
+                for l in board.layers { if l.name == pair.1 { found = true; break } }
+                if !found { board.layers.push(kicad_cli.model.LayerDef { id: pair.0, name: pair.1.clone(), kind: "user" }) }
+            }
+        }
         let layers = parse_layers_arg(layers_arg, board)
 
         if fmt == "gerbers" {
@@ -573,30 +595,49 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 drill_origin: pos_origin,
             }
             let common: Vec<str> = []
+            let pdf: Vec<str> = []
             if board_params {
-                let .Some(saved) = kicad_cli.gerber.board_plot(src, board) else { return bridge_reason(args, "saved settings for --board-plot-params") }
+                let .Some(saved) = kicad_cli.gerber.selected_plot(src, board) else { return bridge_reason(args, "saved settings for --board-plot-params") }
                 opts = saved.0
                 layers = saved.1
                 common = saved.2
+                subtract = saved.3
+                pdf = saved.4
+                if !pdf.is_empty() {
+                    std.sys.Stdio.eprintln("warning: saved plot settings select PDF output with Gerber filenames")
+                }
             } else if !common_arg.is_empty() {
                 for name in parse_layers_arg(common_arg, board) {
-                    if !kicad_cli.gerber.supports_overlay(name) { return bridge_reason(args, "overlay layer $name") }
                     if !common.contains(name) { common.push(name.clone()) }
                 }
             }
             let li: u64 = 0
             while li < layers.len() {
                 let lay = layers[li]
-                let gbr = kicad_cli.gerber.export_with_overlays(board, lay, opts, common)
-                let fname = kicad_cli.gerber.gerber_filename(board.name, lay, board.copper_layers, opts.protel_ext)
+                let fname = kicad_cli.gerber.layer_file(board, lay, opts.protel_ext)
                 let full = kicad_cli.paths.join(dir, fname)
-                if !write_or_err(full, gbr) { return 1 }
+                if pdf.is_empty() {
+                    let gbr = kicad_cli.gerber.render_layer(board, lay, opts, common, subtract)
+                    if !write_or_err(full, gbr) { return 1 }
+                } else {
+                    let selection = lay.clone()
+                    for name in common { if name != lay { selection = "$selection,$name" } }
+                    let request = pdf.clone()
+                    for item in ["-l",selection,"-o",full,input_path.clone()] { request.push(item.clone()) }
+                    let rc = kicad_cli.plot.board_pdf(request)
+                    if rc == kicad_cli.plot.BRIDGE { return bridge_reason(args, "saved PDF plot options") }
+                    if rc != 0 { return rc }
+                }
                 li = li + 1
             }
             let project = std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
-            let job = kicad_cli.gerber.job_with_project(board, layers, opts.protel_ext, project)
+            let job = kicad_cli.gerber.layer_job(board, layers, opts.protel_ext, project)
+            let .Some(complete) = kicad_cli.gerber.construction(board,src,input_path,dir,pos_origin,job) else {
+                std.sys.Stdio.eprintln("error: could not export board construction layers")
+                return 1
+            }
             let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
-            if !write_or_err(job_path, job) { return 1 }
+            if !write_or_err(job_path, complete) { return 1 }
             return 0
         }
 

@@ -80,6 +80,18 @@ fn a_sheet_has_its_colours() {
     let changed = doc.show_classes().unwrap();
     println!("note: classes {changed} in {:?}", now.elapsed());
     assert!(!doc.show_classes().unwrap());
+    // Every line with its colour, to be laid beside KiCad's plot.
+    if std::env::var_os("KICAD_TEST_LINES").is_some() {
+        for item in doc.scene().unwrap().items() {
+            if let crate::canvas::Shape::Line([a, b], [c, d], w) = item.shape {
+                println!("LINE {a:.4} {b:.4} {c:.4} {d:.4} {w:.4} {:06x} {}", item.color >> 8, doc.kind(item.id).unwrap().0);
+            }
+            if let crate::canvas::Shape::Strokes(.., words) = &item.shape {
+                let b = item.bounds();
+                println!("TEXT {:.3} {:.3} {:06x} {} {words:?}", (b[0] + b[2]) / 2., (b[1] + b[3]) / 2., item.color >> 8, doc.kind(item.id).unwrap().0);
+            }
+        }
+    }
     let mut all = std::collections::BTreeMap::<u32, usize>::new();
     for item in doc.scene().unwrap().items() {
         *all.entry(item.color).or_default() += 1;

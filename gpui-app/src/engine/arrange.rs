@@ -1,0 +1,318 @@
+//! Items put exactly somewhere, and copies of them in a pattern: KiCad's Move Exactly, Position
+//! Relative and Create Array, each one step of the history. Also what a part still has to be
+//! joined to.
+use super::board_edits::Batch;
+use super::*;
+use crate::editors::{
+    sexpr::{Sexpr, list, num, quote},
+    tools::Place,
+};
+use std::collections::{BTreeSet, HashSet};
+
+/// Where an item is, by the point that KiCad calls its position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+    pub id: u64,
+    pub at: XY,
+    /// Footprints only.
+    pub reference: Option<String>,
+}
+
+/// The centre of the circle through three points, or their middle when they are on a line.
+fn centre(a: XY, b: XY, c: XY) -> XY {
+    let (bx, by, cx, cy) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
+    let d = 2. * (bx * cy - by * cx);
+    if d.abs() < 1e-12 {
+        return [(a[0] + c[0]) / 2., (a[1] + c[1]) / 2.];
+    }
+    let (p, q) = (bx * bx + by * by, cx * cx + cy * cy);
+    [a[0] + (cy * p - by * q) / d, a[1] + (bx * q - cx * p) / d]
+}
+
+/// The point KiCad moves an item by.
+fn position(n: &Sexpr) -> Option<XY> {
+    let own = n.get("transform").and_then(|t| t.xy("translate")).or_else(|| n.xy("at")).or_else(|| n.xy("center"));
+    let three = || Some(centre(n.xy("start")?, n.xy("mid")?, n.xy("end")?));
+    // The first corner of an outline. One of arcs starts with the first arc's start.
+    let corner = |n: &Sexpr| n.get("pts").and_then(|p| p.items().get(1)?.xy("start").or_else(|| p.xy("xy")));
+    own.or_else(three).or_else(|| n.xy("start")).or_else(|| corner(n)).or_else(|| corner(n.get("polygon")?))
+}
+
+/// A rectangle as the outline that KiCad makes of it before turning it by other than quarters.
+fn outline(n: &mut Sexpr) -> Option<()> {
+    let (a, b) = (n.xy("start")?, n.xy("end")?);
+    let (x0, y0, x1, y1) = (a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1]));
+    let r = n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.).min((x1 - x0) / 2.).min((y1 - y0) / 2.);
+    let mut points: Vec<XY> = vec![];
+    if r > 0. {
+        // Near enough that no line is more than 5 um inside its arc.
+        let steps = (std::f64::consts::FRAC_PI_2 / (2. * (1. - (0.005 / r).min(0.5)).acos())).ceil().max(1.) as usize;
+        for (k, (cx, cy)) in [(x0 + r, y0 + r), (x1 - r, y0 + r), (x1 - r, y1 - r), (x0 + r, y1 - r)].into_iter().enumerate() {
+            for i in 0..=steps {
+                let turn = std::f64::consts::FRAC_PI_2 * (k as f64 + 2. + i as f64 / steps as f64);
+                points.push([cx + r * turn.cos(), cy + r * turn.sin()]);
+            }
+        }
+    } else {
+        points = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    }
+    let items = n.items_mut();
+    items.retain(|c| !matches!(c.key(), "end" | "radius"));
+    let at = items.iter().position(|c| c.key() == "start")?;
+    items[at] = list("pts", points.into_iter().map(|p| list("xy", p.map(num))));
+    items[0] = crate::editors::sexpr::atom("gr_poly");
+    Some(())
+}
+
+/// `C7` as `C` and 7. KiCad counts a name without a number from 1.
+fn split(reference: &str) -> (&str, u64) {
+    let stem = reference.trim_end_matches(|c: char| c.is_ascii_digit());
+    (stem, reference[stem.len()..].parse().unwrap_or(0))
+}
+/// The next name after `reference` that nothing has, taken at once.
+fn next_free(reference: &str, taken: &mut HashSet<String>) -> String {
+    let (stem, mut n) = split(reference);
+    loop {
+        n += 1;
+        let name = format!("{stem}{n}");
+        if taken.insert(name.clone()) {
+            return name;
+        }
+    }
+}
+
+fn reference(n: &Sexpr) -> Option<String> {
+    n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))
+}
+
+impl Doc {
+    /// Where these items are, and all footprints when `parts`.
+    pub(super) fn spots(&self, ids: &[u64], parts: bool) -> R<Vec<Spot>> {
+        let wanted: BTreeSet<u64> = ids.iter().copied().collect();
+        let (mut seen, mut out) = (HashSet::new(), vec![]);
+        for (t, &id) in self.items.iter().zip(&self.ids) {
+            let part = t.kind == KB_ITEM_FOOTPRINT;
+            if !(wanted.contains(&id) || parts && part) || !seen.insert(id) {
+                continue;
+            }
+            let n = self.expression(self.get(id)?)?;
+            let Some(at) = position(&n) else { continue };
+            out.push(Spot { id, at, reference: reference(&n).filter(|_| n.key() == "footprint") });
+        }
+        Ok(out)
+    }
+
+    /// Move and turn items, and put copies of them, each as its `Place` says from where the item
+    /// is now.
+    pub(super) fn arrange(&mut self, actor: &str, moves: &[(u64, Place)], copies: &[(u64, Place)], renumber: bool) -> R<Vec<u64>> {
+        if self.kind != KB_DOC_BOARD {
+            return Err("This works on a board".into());
+        }
+        if moves.is_empty() && copies.is_empty() {
+            return Err("Nothing would move".into());
+        }
+        let mut taken: HashSet<String> = HashSet::new();
+        if renumber && !copies.is_empty() {
+            taken = self.spots(&[], true)?.into_iter().filter_map(|s| s.reference).collect();
+        }
+        // What is written anew before it is put in place, and all places by UUID.
+        let (mut batch, mut places) = (Batch::default(), vec![]);
+        for (list, copy) in [(copies, true), (moves, false)] {
+            for (id, place) in list {
+                let t = self.get(*id)?;
+                let mut n = self.expression(t)?;
+                if copy && n.key() == "group" {
+                    return Err("Copy the group's items, not the group".into());
+                }
+                let at = position(&n).ok_or("One of the items has no position")?;
+                let quarter = units(place.degrees)? % 90_000_000 == 0;
+                let shaped = !quarter && n.key() == "gr_rect";
+                if shaped {
+                    outline(&mut n).ok_or("A rectangle has no corners")?;
+                }
+                if !quarter && matches!(n.key(), "gr_text_box" | "image" | "dimension" | "table") {
+                    return Err("Text boxes, pictures, dimensions and tables only turn by 90 degrees".into());
+                }
+                if copy {
+                    placement::renew(&mut n);
+                    if n.key() == "footprint" {
+                        // The copy is no longer the part the schematic knows.
+                        n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
+                        let old = reference(&n).filter(|r| renumber && !r.is_empty());
+                        if let Some(name) = old.map(|r| next_free(&r, &mut taken)) {
+                            let field = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == "Reference");
+                            *field.and_then(|f| f.items_mut().get_mut(2)).ok_or("Missing property value")? = quote(&name);
+                        }
+                    }
+                }
+                let key = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+                places.push((key, at, place));
+                if copy || shaped {
+                    batch.put.push(n);
+                }
+            }
+        }
+        let label = if copies.is_empty() { "Move exactly" } else { "Create array" };
+        let a = api();
+        let mut tx = 0;
+        status("begin", unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
+        let staged = (|| {
+            for n in &batch.put {
+                let (hi, lo) = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+                let text = n.compact();
+                status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+            }
+            for &((hi, lo), at, place) in &places {
+                let [dx, dy] = [units(place.delta[0])?, units(place.delta[1])?];
+                if (dx, dy) != (0, 0) {
+                    status("move", unsafe { a.kb_tx_move(self.h, tx, hi, lo, dx, dy) })?;
+                }
+                let turn = units(place.degrees)? % 360_000_000;
+                if turn != 0 {
+                    let [x, y] = place.about.unwrap_or([at[0] + place.delta[0], at[1] + place.delta[1]]);
+                    status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, turn, units(x)?, units(y)?) })?;
+                }
+            }
+            status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
+        })();
+        if let Err(e) = staged {
+            // A refused commit leaves the transaction open; one that failed may already have closed it.
+            unsafe { a.kb_tx_rollback(self.h, tx) };
+            return Err(e);
+        }
+        self.refresh()?;
+        let mut made: Vec<u64> = places.iter().filter_map(|p| self.stable.get(&p.0).copied()).collect();
+        // What was copied is part of the array, moved or not.
+        for (id, _) in copies {
+            if !made.contains(id) {
+                made.push(*id);
+            }
+        }
+        Ok(made)
+    }
+
+    /// The footprints that these still have to be joined to, by the lines of the ratsnest.
+    pub(super) fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        let from: HashSet<u64> = ids.iter().copied().collect();
+        let mut out = BTreeSet::new();
+        for open in self.unrouted()? {
+            let parts = |p: XY| -> R<Vec<u64>> {
+                let mut found = vec![];
+                for i in self.hits(p, 0.0005)? {
+                    let t = self.items.get(i as usize).ok_or("Invalid hit")?;
+                    if t.kind == KB_ITEM_PAD && self.text_at(t.net_off, t.net_len)? == open.net {
+                        found.push(self.ids[i as usize]);
+                    }
+                }
+                Ok(found)
+            };
+            for [a, b] in &open.lines {
+                let (a, b) = (parts(*a)?, parts(*b)?);
+                for (here, there) in [(&a, &b), (&b, &a)] {
+                    if here.iter().any(|id| from.contains(id)) {
+                        out.extend(there.iter().copied().filter(|id| !from.contains(id)));
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> XY {
+        position(&sexpr::parse(text).unwrap()).unwrap().map(|v| (v * 1e6).round() / 1e6)
+    }
+
+    #[test]
+    fn an_item_is_where_kicad_says() {
+        assert_eq!(at(r#"(footprint "R" (at 3 4 90) (pad "1" smd rect (at 1 0)))"#), [3., 4.]);
+        assert_eq!(at("(segment (start 1 2) (end 5 6))"), [1., 2.]);
+        assert_eq!(at("(gr_circle (center 1 2) (end 3 2))"), [1., 2.]);
+        // An arc goes by its centre, on copper or not.
+        assert_eq!(at("(arc (start 1 0) (mid 0 1) (end -1 0))"), [0., 0.]);
+        assert_eq!(at("(gr_poly (pts (xy 7 8) (xy 9 9)))"), [7., 8.]);
+        assert_eq!(at("(zone (polygon (pts (arc (start 5 5) (mid 6 6) (end 7 5)) (xy 9 9))) (filled_polygon (pts (xy 0 0))))"), [5., 5.]);
+    }
+    #[test]
+    fn a_rectangle_becomes_an_outline() {
+        let turned = |text: &str| {
+            let mut n = sexpr::parse(text).unwrap();
+            outline(&mut n).unwrap();
+            n
+        };
+        let n = turned(r#"(gr_rect (start 4 3) (end 0 0) (stroke (width 0.1)) (layer "F.SilkS"))"#);
+        assert_eq!(n.compact(), r#"(gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 3) (xy 0 3)) (stroke (width 0.1)) (layer "F.SilkS"))"#);
+        let n = turned("(gr_rect (start 0 0) (end 4 3) (radius 1))");
+        let points: Vec<XY> = n.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
+        assert!(points.len() > 12 && points.iter().all(|p| (0. ..=4.).contains(&p[0]) && (0. ..=3.).contains(&p[1])));
+        assert!(n.get("radius").is_none() && n.get("end").is_none());
+    }
+    #[test]
+    fn copies_take_the_next_free_names() {
+        let mut taken: HashSet<String> = ["R1", "R2", "R4", "LOGO"].map(String::from).into();
+        assert_eq!([(); 3].map(|_| next_free("R1", &mut taken)), ["R3", "R5", "R6"]);
+        assert_eq!(next_free("LOGO", &mut taken), "LOGO1");
+    }
+
+    /// On KICAD_TEST_BOARD: a ring of copies of everything of a kind, then moves with a turn, and
+    /// undo to the byte. The board in KICAD_TEST_OUT is for KiCad to read.
+    #[test]
+    #[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+    fn copies_and_turns_on_a_real_board() {
+        let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+        let mut doc = Document::open(&env("KICAD_TEST_BOARD")).unwrap();
+        let before = doc.text().unwrap();
+        let lines = doc.lines().unwrap();
+        let mut ids: Vec<u64> = vec![];
+        for class in [Class::Track, Class::Through, Class::Zone, Class::Shape, Class::Text, Class::Footprint] {
+            ids.extend(lines.iter().filter(|l| l.class == class).take(6).map(|l| l.id));
+        }
+        let spots = doc.spots(&ids, false).unwrap();
+        assert_eq!(spots.len(), ids.len());
+        let ring = |k: usize| Place { delta: [0.; 2], degrees: 30. * k as f64, about: Some([100., 100.]) };
+        let copies: Vec<(u64, Place)> = (1..4).flat_map(|k| ids.iter().map(move |id| (*id, ring(k)))).collect();
+        doc.apply(&Edit::Arrange { moves: vec![], copies: copies.clone(), renumber: true }).unwrap();
+        let after = doc.lines().unwrap();
+        assert_eq!(after.len(), lines.len() + copies.len());
+        let names = |doc: &mut Document| doc.spots(&[], true).unwrap().into_iter().filter_map(|s| s.reference).collect::<Vec<_>>();
+        let (had, has) = (lines.iter().filter(|l| l.class == Class::Footprint).count(), names(&mut doc));
+        assert_eq!(has.len(), had + 18);
+        std::fs::write(env("KICAD_TEST_OUT").join("ring.kicad_pcb"), doc.text().unwrap()).unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        let moves = spots.iter().map(|s| (s.id, Place { delta: [1.5, -2.25], degrees: 45., about: None })).collect();
+        doc.apply(&Edit::Arrange { moves, copies: vec![], renumber: false }).unwrap();
+        for (old, new) in spots.iter().zip(doc.spots(&ids, false).unwrap()) {
+            // Turned about its own position, so that is where the move puts it. An arc's centre is
+            // worked out from rounded points. A round-cornered rectangle becomes an outline, which
+            // goes by another point.
+            let shape = lines.iter().any(|l| l.id == old.id && l.class == Class::Shape);
+            assert!(shape || (new.at[0] - old.at[0] - 1.5).hypot(new.at[1] - old.at[1] + 2.25) < 1e-3, "{old:?} {new:?}");
+        }
+        std::fs::write(env("KICAD_TEST_OUT").join("moved.kicad_pcb"), doc.text().unwrap()).unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        // Without copper but the pads, a part faces parts that it shares a net with, each both ways.
+        let bare = lines.iter().filter(|l| l.class != Class::Footprint && l.class != Class::Shape && l.class != Class::Text).map(|l| l.id).collect();
+        doc.apply(&Edit::Delete { ids: bare }).unwrap();
+        let parts: Vec<u64> = lines.iter().filter(|l| l.class == Class::Footprint).map(|l| l.id).collect();
+        let faced: Vec<(u64, Vec<u64>)> = parts.iter().take(25).map(|id| (*id, doc.facing(&[*id]).unwrap())).collect();
+        assert!(faced.iter().any(|f| !f.1.is_empty()));
+        for (id, there) in &faced {
+            assert!(!there.contains(id));
+            for other in there.iter().take(2) {
+                assert!(doc.facing(&[*other]).unwrap().contains(id));
+            }
+        }
+        eprintln!("result: 25 parts face {}", faced.iter().map(|f| f.1.len()).sum::<usize>());
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        let start = std::time::Instant::now();
+        let all = doc.spots(&[], true).unwrap();
+        eprintln!("result: {} parts read in {:?}", all.len(), start.elapsed());
+    }
+}

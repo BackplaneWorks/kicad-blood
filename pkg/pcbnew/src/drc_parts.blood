@@ -17,6 +17,7 @@ pub fn items(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
 pub fn whole(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
     drawing_sheet(mut log, s, b)
     matched(mut log, s, b)
+    pcbnew.drc.return_paths(mut log, s, b)
     footprint_types(mut log, r, s, b)
     microvias(mut log, r, s, b, on)
     pcbnew.stitch.overlaps(mut log, s, b)
@@ -780,8 +781,9 @@ priv fn skew_reference(a: Connection, b: Connection) -> bool {
 }
 
 priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
-    for kind in [pcbnew.rules.Ct.Length, pcbnew.rules.Ct.Skew, pcbnew.rules.Ct.ViaCount] {
+    for kind in [pcbnew.rules.Ct.Length, pcbnew.rules.Ct.ChainLength, pcbnew.rules.Ct.StubLength, pcbnew.rules.Ct.Skew, pcbnew.rules.Ct.ViaCount] {
         if !pcbnew.rules.has_rules(s.rules, kind) { continue }
+        let chain_ids: Map<str, u64> = Map.new()
         let by_rule: Vec<Vec<Connection>> = []
         let index: Vec<Map<u64, u64>> = []
         for _ in s.rules.rules { by_rule.push([])
@@ -792,12 +794,20 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
             let f = pcbnew.rules.find(s.rules, b, kind, i, NONE, pcbnew.drc.low(it.layers))
             let rule = f.rule
             if rule == NONE || f.severity == .Ignore { continue }
+            if kind == .StubLength && b.nets[it.net].chain.is_empty() { continue }
+            let key = it.net
+            if kind == .ChainLength {
+                let chain = b.nets[it.net].chain
+                if chain.is_empty() { continue }
+                if chain_ids.get_view(chain) is .Some(id) { key = id.to_owned() }
+                else { chain_ids.insert(chain.clone(), key) }
+            }
             let k = by_rule[rule].len()
-            if index[rule].get_view(it.net) is .Some(id) {
+            if index[rule].get_view(key) is .Some(id) {
                 k = id.to_owned()
             } else {
                 by_rule[rule].push(Connection { net: it.net, members: [] })
-                index[rule].insert(it.net, k)
+                index[rule].insert(key, k)
             }
             by_rule[rule][k].members.push(i)
             if f.flags & 2 != 0 {
@@ -823,6 +833,10 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
             }
             for l in s.rules.rules[rule].limits {
                 if l.kind != kind { continue }
+                if kind == .StubLength {
+                    check_stubs(mut log, s, b, by_rule[rule], rule, l)
+                    continue
+                }
                 for k in 0..by_rule[rule].len() {
                     let group = by_rule[rule][k]
                     let ref_id = longest
@@ -831,18 +845,21 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
                         let .Some(other) = index[rule].get_view(mate) else { continue }
                         ref_id = if skew_reference(group, by_rule[rule][other.to_owned()]) { k } else { other.to_owned() }
                     }
+                    let route = if kind == .ChainLength {
+                        chain_measure(s, b, b.nets[group.net].chain, l.flags & 2 != 0, group.route)
+                    } else { group.route }
                     let value = if kind == .ViaCount { group.vias } else if kind == .Skew {
                         pcbnew.geom.round(by_rule[rule][ref_id].route - group.route)
-                    } else { pcbnew.geom.round(group.route) }
+                    } else { pcbnew.geom.round(route) }
                     let limit: i64 = -1
                     if l.max is .Some(m) { if value > m { limit = m } }
                     if l.min is .Some(m) { if value < m && (kind != .Skew || k != ref_id) { limit = m } }
                     if limit < 0 { continue }
                     let first = group.members[0]
                     let last = group.members[group.members.len() - 1]
-                    let tag = if kind == .Skew { "skew_out_of_range" } else if kind == .Length { "length_out_of_range" } else { "too_many_vias" }
+                    let tag = if kind == .Skew { "skew_out_of_range" } else if kind is .Length | .ChainLength { "length_out_of_range" } else { "too_many_vias" }
                     let v = pcbnew.drc.single(tag, last, b.items[first].at, pcbnew.drc.low(b.items[first].layers))
-                    if kind == .Length { v.items = group.members.clone() }
+                    if kind is .Length | .ChainLength { v.items = group.members.clone() }
                     v.actual = value
                     v.limit = limit
                     v.rule = rule
@@ -857,9 +874,13 @@ priv fn delay(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, id: u64) -> i6
     let it = b.items[i]
     if it.kind == .Pad { return b.pads[it.sub].die_delay }
     if it.kind == .Via { return via_run(s, b, i, id) }
-    for rate in s.rules.timings[id].rates {
-        if rate.0 == pcbnew.drc.low(it.layers) {
-            return (rate.1.to_f64() * (clipped_length(s, b, i) / 1000000.0)).to_i64()
+    line_delay(s.rules.timings[id], pcbnew.drc.low(it.layers), clipped_length(s, b, i))
+}
+
+priv fn line_delay(t: pcbnew.rules.Timing, layer: u64, distance: f64) -> i64 {
+    for rate in t.rates {
+        if rate.0 == layer {
+            return (rate.1.to_f64() * (distance / 1000000.0)).to_i64()
         }
     }
     0
@@ -893,11 +914,18 @@ priv fn via_run(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, timing: u64)
         }
     }
     if first == NONE || first == last { return 0 }
-    let height = if b.copper_z.len() == b.copper { b.copper_z[last] - b.copper_z[first] } else {
+    let height = barrel_height(b, first, last)
+    if timing == NONE { return height }
+    barrel_delay(b, i, first, last, height, s.rules.timings[timing])
+}
+
+priv fn barrel_height(b: pcbnew.board.Board, first: u64, last: u64) -> i64 {
+    if b.copper_z.len() == b.copper { b.copper_z[last] - b.copper_z[first] } else {
         pcbnew.geom.round(b.thickness.to_f64() * (last - first).to_f64() / (b.copper - 1).to_f64())
     }
-    if timing == NONE { return height }
-    let t = s.rules.timings[timing]
+}
+
+priv fn barrel_delay(b: pcbnew.board.Board, i: u64, first: u64, last: u64, height: i64, t: pcbnew.rules.Timing) -> i64 {
     if !t.overrides.is_empty() {
         let top = NONE
         let bottom = NONE
