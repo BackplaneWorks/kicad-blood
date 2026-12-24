@@ -59,6 +59,7 @@ struct Symbol {
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
     reference: String,
+    unit_refs: Vec<String>,
     symbols: Vec<usize>,
 }
 
@@ -220,11 +221,17 @@ fn order(a: &str, b: &str) -> std::cmp::Ordering {
     natural(a).partial_cmp(&natural(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(b))
 }
 
-/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+#[cfg(test)]
 fn collect(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(f64, usize)>>::new());
+    collect_project(sheets, copies, project, &serde_json::Value::Null)
+}
+
+/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value) -> (Vec<Symbol>, Vec<Part>) {
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>)>>::new());
     for (file, sheet) in sheets {
         let copies = copies(file);
+        let library = presets::UnitNames::from_sheet(sheet);
         for node in sheet.all("symbol") {
             let own = node.all("property").find(|p| p.arg(0) == REFERENCE).map(|p| p.arg(1)).unwrap_or_default();
             if own.is_empty() || own.starts_with('#') {
@@ -232,18 +239,21 @@ fn collect(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, p
             }
             let i = symbols.len();
             symbols.push(read_symbol(file, node));
+            let id = node.get("lib_name").or_else(|| node.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
             for here in &copies {
-                let reference = crate::engine::reference(node, project, Some(here)).unwrap_or_else(|| own.clone());
-                let unit = node.get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
+                let (reference, instance) = crate::engine::reference_unit(node, project, Some(here)).unwrap_or_else(|| (own.clone(), None));
+                let unit = instance.or_else(|| node.get("unit")?.arg(0).parse().ok()).unwrap_or(1);
+                let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i));
+                parts.entry(key).or_default().push((unit, i, full));
             }
         }
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
-        units.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Part { reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        units.sort_by_key(|u| u.0);
+        let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
+        Part { unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -670,12 +680,12 @@ impl KicadBloodPane {
         let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
         let copies = |file: &Path| tree.find_by_file(file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let (symbols, parts) = collect(&sheets, copies, &project);
+        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
+        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
+        let (symbols, parts) = collect_project(&sheets, copies, &project, &settings["schematic"]);
         if parts.is_empty() {
             return Err("There are no parts in this schematic yet".into());
         }
-        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
-        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
         table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
