@@ -12,12 +12,14 @@ Anonymous missing-edge markers also match on position. --positions TYPE adds exa
 nanometre coordinates to the key for that type (repeatable, or use "all").
 Position matching requires exact item IDs even for edges and airwires.
 The sev column counts severity or exclusion differences on matched items.
-KiCad stops at 199 errors of a type; such a type is only checked for reported
-items that this engine misses and is listed as `capped`.
+KiCad 17.4 caps clearance and unconnected_items at 499 reports each and
+other types at 199. At the cap, every published item must still match.
+Additional Blood findings are counted separately as beyond the cap.
 """
 import argparse, collections, re, concurrent.futures as cf, glob, json, os, subprocess, time
 
-CAP = 199
+# DRC_ENGINE::RunTests applies these limits even with --all-track-errors.
+EXTENDED_CAP_TYPES = {"clearance", "unconnected_items"}
 EDGE_TYPES = ("copper_edge_clearance", "silk_edge_clearance")
 ap = argparse.ArgumentParser()
 ap.add_argument("probe"); ap.add_argument("corpus")
@@ -125,7 +127,7 @@ with cf.ThreadPoolExecutor(A.j) as pool:
                         need -= matched
                         remaining[x] -= matched
                 miss, extra = +miss, +extra
-            capped = sum(ref.get(t, collections.Counter()).values()) >= CAP
+            capped = sum(r.values()) >= (499 if t in EXTENDED_CAP_TYPES else 199)
             c = T[t]; c["kicad"] += sum(r.values()); c["same"] += sum(both.values()); c["miss"] += sum(miss.values())
             if capped: c["capped"] += 1; c["beyond"] += sum(extra.values())
             else: c["extra"] += sum(extra.values())
@@ -140,6 +142,10 @@ with cf.ThreadPoolExecutor(A.j) as pool:
 print(f"{'type':34}{'kicad':>7}{'same':>7}{'miss':>7}{'extra':>7}{'boards':>7}{'capped':>7}{'sev':>5}  (other edge)")
 for t, c in sorted(T.items(), key=lambda x: -x[1]["kicad"]):
     if A.t in (None, t): print(f"{t:34}{c['kicad']:7}{c['same']:7}{c['miss']:7}{c['extra']:7}{c['boards']:7}{c['capped']:7}{c['sev']:5}  {c['other_edge'] or ''}")
+if A.v:
+    for t, c in sorted(T.items()):
+        if c["beyond"] and A.t in (None, t):
+            print("beyond cap", t, c["beyond"])
 print("boards", len(dirs) - failures, "failed", failures, "identical", clean, "slowest", [(round(a, 2), b) for a, b in sorted(slow)[-3:][::-1]])
 if A.v:
     for t in ex:
