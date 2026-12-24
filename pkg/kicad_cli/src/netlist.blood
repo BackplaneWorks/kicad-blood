@@ -93,18 +93,19 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-/// A schematic's netlist in one of the formats of `sch export netlist`.
-/// `texts` holds sheet files that are not on disk as given, by path.
-pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    let proj_path = if path.ends_with(".kicad_sch") {
+/// A schematic with its project.
+priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, pro: str, pro_path: str, name: str, excluded: Set<str> }
+
+priv fn load(path: str, texts: Map<str, str>) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let pro_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
         "$path.kicad_pro"
     }
-    let proj_name = file_stem(path)
+    let name = file_stem(path)
     let settings = eeschema.erc.Settings.new()
     let pro = ""
-    if (try std.sys.Fs.read_text(proj_path)).ok() is .Some(src) {
+    if (try std.sys.Fs.read_text(pro_path)).ok() is .Some(src) {
         pro = src.clone()
         settings = eeschema.erc.Settings.parse(src) catch { _ => eeschema.erc.Settings.new() }
     }
@@ -114,7 +115,24 @@ pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option
     }
     let excluded: Set<str> = Set.new()
     for screen in screens { for sym in screen.symbols { if !sym.on_board { let _ = excluded.insert(sym.id.clone()) } } }
-    let model = eeschema.erc.Model.build(move screens, settings, proj_name)
+    let model = eeschema.erc.Model.build(move screens, settings, name)
+    Loaded { model, settings, pro, pro_path, name, excluded }
+}
+
+/// A schematic's netlist for Allegro. `source` is the path it gives for the schematic.
+pub fn export_allegro(path: str, source: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> AllegroFiles needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    let l = load(path, texts)?
+    let model = l.model.clone()
+    migrate_symbols(mut model, home, path)
+    let more = read_extras(model, l.settings, home, path, l.pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path, at: 0 } }
+    allegro_files(model, more, source, timestamp())
+}
+
+/// A schematic's netlist in one of the formats of `sch export netlist`.
+/// `texts` holds sheet files that are not on disk as given, by path.
+pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    if format == "allegro" { return export_allegro(path, path, texts, home)?.text }
+    let Loaded { model, settings, pro, pro_path: proj_path, name: proj_name, excluded } = load(path, texts)?
 
     if format == "kicadsexpr" || format == "kicadxml" {
         let sexpr = format == "kicadsexpr"
@@ -135,7 +153,6 @@ pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option
     }
     if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
     if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
-    if format == "allegro" { return allegro_text(model, excluded, path, timestamp()) }
     if format == "spice" {
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
         return deck
@@ -170,6 +187,9 @@ fn bare_project(pro: str) -> bool {
         root.opt_field("meta")?.is_none() && root.opt_field("sheets")?.is_none()
     } catch { _ => false }
 }
+
+/// The pads a pin number stands for: `[A1-A3,B2]` has four. A malformed one stands for itself.
+priv fn pad_numbers(number: str) -> Vec<str> { eeschema.erc.expand_pins(number) ?? [number.clone()] }
 
 priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model, true, false) }
 
@@ -229,7 +249,7 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool, bare: bool) -> Vec
                 if fact.reference.is_empty() || fact.reference.starts_with("#") { continue }
                 let pt = pin_type_net_str(pin.etype)
                 if has_nc && pin.etype != .NoConnect { pt = "$pt+no_connect" }
-                let numbers = if expand { eeschema.connectivity.expand_stacked_pin_numbers(pin.number) } else { let one: Vec<str> = [pin.number.clone()]; one }
+                let numbers = if expand { pad_numbers(pin.number) } else { let one: Vec<str> = [pin.number.clone()]; one }
                 for pnum in numbers {
                     let key = "${fact.reference}\u{0}$pnum"
                     if !node_seen.insert(key) { continue }
@@ -311,168 +331,6 @@ priv fn to_upper_ascii(s: str) -> str {
         if c >= 'a' && c <= 'z' { o.push_byte(c - 32) } else { o.push_byte(c) }
     }
     o.to_str() ?? s.clone()
-}
-
-priv fn allegro_sanitize_pkg(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == '_' { end -= 1 }
-    let o = std.bytes.Bytes.with_capacity(end)
-    for i in 0..end {
-        let c = s.byte(i)
-        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-            o.push_byte(c)
-        } else if c >= 'A' && c <= 'Z' {
-            o.push_byte(c + 32)
-        } else {
-            o.push_byte('_')
-        }
-    }
-    o.to_str() ?? s.clone()
-}
-
-priv fn allegro_format_room(human_path: str, root_stem: str) -> str {
-    let p = if human_path == "/" || human_path.is_empty() { root_stem.clone() } else { human_path.clone() }
-    while p.starts_with("/") { p = p[1..p.len()].clone() }
-    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
-    let o = std.bytes.Bytes.with_capacity(p.len())
-    for i in 0..p.len() {
-        let c = p.byte(i)
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
-            o.push_byte(c)
-        } else if c == '/' {
-            o.push_byte('-')
-        } else {
-            o.push_byte('_')
-        }
-    }
-    o.to_str() ?? ""
-}
-
-priv fn allegro_field_val(fields: [eeschema.erc.Field], want_upper: str) -> str {
-    for f in fields {
-        if to_upper_ascii(f.name) == want_upper && !f.shown.is_empty() {
-            return f.shown.clone()
-        }
-    }
-    ""
-}
-
-priv fn allegro_format_text(raw: str) -> str {
-    if raw.is_empty() { return "" }
-    let s = raw.replace("\u{00b5}", "u").replace("\u{03bc}", "u")
-    let o = std.bytes.Bytes.with_capacity(s.len())
-    let need_quote = false
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let ch: u8 = if c == '!' || c == '\'' || c < 32 || c > 126 { '?' } else { c }
-        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '/') {
-            need_quote = true
-        }
-        o.push_byte(ch)
-    }
-    let clean = o.to_str() ?? s
-    if need_quote { "'$clean'" } else { clean }
-}
-
-priv fn allegro_text(model: eeschema.erc.Model, excluded: Set<str>, path: str, now_ts: str) -> str {
-    let o = std.bytes.Bytes.with_capacity(65536)
-    o.push_str("(NETLIST)\n(Source: $path)\n(Date: $now_ts)\n$$PACKAGES\n")
-
-    let root_stem = file_stem(path)
-    // Group non-power on-board components by (ref_prefix, value, footprint)
-    let pkg_groups: Map<str, Vec<str>> = Map.new()
-    let pkg_meta: Map<str, (str, str, str)> = Map.new() // key -> (dev, value, tol)
-    let pkg_keys: Vec<(str, str)> = [] // (dev, key)
-    let room_groups: Map<str, Vec<str>> = Map.new()
-    let room_keys: Vec<str> = []
-    let seen_refs: Set<str> = Set.new()
-    for sym in model.symbols {
-        if sym.reference.is_empty() || sym.reference.starts_with("#") || excluded.contains(sym.id) || sym.all_pins.is_empty() { continue }
-        if !seen_refs.insert(sym.reference.clone()) { continue }
-        let dev = allegro_sanitize_pkg("${sym.value}_${sym.footprint}")
-        let key = "${ref_prefix(sym.reference)}\u{0}${sym.value}\u{0}${sym.footprint}"
-        let tol = allegro_field_val(sym.fields, "TOLERANCE")
-        if tol.is_empty() { tol = allegro_field_val(sym.fields, "TOL") }
-        let val = allegro_field_val(sym.fields, "SPICE_MODEL")
-        if val.is_empty() { val = sym.value.clone() }
-        if pkg_groups.lookup(key) is .Some(refs) {
-            let next_refs = refs.clone()
-            next_refs.push(sym.reference.clone())
-            pkg_groups.insert(key.clone(), move next_refs)
-            if pkg_meta.lookup(key) is .Some(m) && m.2.is_empty() && !tol.is_empty() {
-                pkg_meta.insert(key.clone(), (m.0.clone(), m.1.clone(), tol))
-            }
-        } else {
-            pkg_groups.insert(key.clone(), [sym.reference.clone()])
-            pkg_meta.insert(key.clone(), (dev.clone(), val, tol))
-            pkg_keys.push((dev, key))
-        }
-        let sh = model.sheets[sym.sheet]
-        let room = allegro_format_room(sh.human_path, root_stem)
-        if !room.is_empty() {
-            if room_groups.lookup(room) is .Some(rrefs) {
-                let nr = rrefs.clone()
-                nr.push(sym.reference.clone())
-                room_groups.insert(room, move nr)
-            } else {
-                room_groups.insert(room.clone(), [sym.reference.clone()])
-                room_keys.push(room)
-            }
-        }
-    }
-    pkg_keys.sort_by { a, b =>
-        let c = a.0.cmp(b.0)
-        if c is .Equal { a.1.cmp(b.1) } else { c }
-    }
-    for row in pkg_keys {
-        if pkg_groups.lookup(row.1) is .Some(refs) && pkg_meta.lookup(row.1) is .Some(m) {
-            let sorted_refs = refs.clone()
-            sorted_refs.sort_by { a, b => str_num_cmp(a, b) }
-            o.push_str("! '${m.0}' ! '${m.1}'")
-            if !m.2.is_empty() { o.push_str(" ! '${m.2}'") }
-            o.push_str(" ; ")
-            for i in 0..sorted_refs.len() {
-                if i > 0 { o.push_str(",\n\t") }
-                o.push_str(sorted_refs[i])
-            }
-            o.push_str("\n")
-        }
-    }
-
-    o.push_str("$$A_PROPERTIES\n")
-    room_keys.sort_by { a, b => a.cmp(b) }
-    for rk in room_keys {
-        if room_groups.lookup(rk) is .Some(refs) {
-            let sorted_refs = refs.clone()
-            sorted_refs.sort_by { a, b => str_num_cmp(a, b) }
-            o.push_str("'ROOM' '$rk' ; ")
-            for i in 0..sorted_refs.len() {
-                if i > 0 { o.push_str(",\n\t") }
-                o.push_str(sorted_refs[i])
-            }
-            o.push_str("\n")
-        }
-    }
-
-    o.push_str("$$NETS\n")
-    let nets = net_rows(model)
-    nets.sort_by { a, b => a.name.cmp(b.name) }
-    for nr in nets {
-        let aname = to_upper_ascii(allegro_format_text(nr.name))
-        let nodes = nr.nodes.clone()
-        nodes.sort_by { a, b =>
-            let c = str_num_cmp(a.ref_des, b.ref_des)
-            if c is .Equal { str_num_cmp(a.pin, b.pin) } else { c }
-        }
-        o.push_str("$aname; ")
-        for i in 0..nodes.len() {
-            if i > 0 { o.push_str(",\n\t") }
-            o.push_str("${nodes[i].ref_des}.${nodes[i].pin}")
-        }
-        o.push_str("\n")
-    }
-    o.push_str("$$END\n")
-    o.to_str() ?? ""
 }
 
 priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
@@ -668,7 +526,32 @@ priv fn spice_text(model: eeschema.erc.Model, proj_name: str, is_model: bool) ->
 
 /// CLI entrypoint for `blood-kicad-cli sch export netlist`.
 /// Returns 0 on success, 1 on error, 254 to delegate unsupported formats/variants to bridge.
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn write_allegro(input: str, output: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    // KiCad names the file as it was asked for, also when it is a link.
+    let source = input.clone()
+    if !kicad_cli.paths.absolute(input) { source = kicad_cli.paths.join(kicad_cli.paths.portable(std.path.resolve(".") ?? ""), input) }
+    source = kicad_cli.paths.normalize(source)
+    let files = export_allegro(input, source, Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return 1 }
+    for w in files.warnings { said.push(w.clone()) }
+    let folder = kicad_cli.paths.join(kicad_cli.paths.parent(output), "devices")
+    std.sys.Fs.make_dir_all(folder) catch { _ => { said.push("Failed to create directory 'devices' ."); return 1 } }
+    let whole = true
+    for d in files.devices {
+        if !kicad_cli.paths.publish("$folder/${d.0}.txt", d.1) { said.push("Failed to create file '$folder/${d.0}.txt'."); whole = false }
+    }
+    if !kicad_cli.paths.publish(output, files.text) { said.push("Failed to create file '$output'."); whole = false }
+    if whole { 0 } else { 1 }
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let said: Vec<str> = []
+    let code = export_as_asked(args, mut said)
+    for w in said { std.sys.Stdio.eprintln(w) }
+    code
+}
+
+/// Writes the netlist. `said` takes what the person should hear.
+priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let input = ""
     let output = ""
     let format = "kicadsexpr"
@@ -694,13 +577,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     }
     if format != "kicadsexpr" && format != "kicadxml" && format != "allegro" && format != "orcadpcb2" && format != "pads" && format != "cadstar" && format != "spice" && format != "spicemodel" { return 254 }
     if input.is_empty() { return 1 }
-    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "tel" } else if format == "spice" || format == "spicemodel" { "cir" } else { "net" }
+    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "txt" } else if format == "spice" || format == "spicemodel" { "cir" } else { "net" }
     let name = "${file_stem(input)}.$ext"
     if output.is_empty() { output = name }
     else if output.ends_with("/") { output = std.path.join(output,name) }
     else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
         output = std.path.join(output,name)
     }
+    if format == "allegro" { return write_allegro(input, output, mut said) }
     let text = export_netlist(input, format, Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return 1 }
     if text.is_empty() { return 254 }
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
