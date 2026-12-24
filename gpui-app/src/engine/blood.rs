@@ -35,6 +35,8 @@ pub(crate) mod change_symbol;
 pub(crate) mod bulk;
 #[path = "connection.rs"]
 pub(crate) mod connection;
+#[path = "groups.rs"]
+mod groups;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
@@ -161,6 +163,7 @@ struct Doc {
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
+    groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
     kind: u32,
@@ -358,6 +361,7 @@ impl Doc {
             };
             self.ids.push(id)
         }
+        self.groups = groups::Groups::read(self)?;
         let layers = read(info.layer_count, |p, n, r| unsafe {
             a.kb_scene_layers(h, p, n, r)
         })?;
@@ -760,6 +764,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_TRACK => "track",
         KB_ITEM_VIA => "via",
         KB_ITEM_ZONE => "zone",
+        KB_ITEM_GROUP => "group",
         KB_ITEM_SYMBOL => "symbol",
         KB_ITEM_WIRE => "wire",
         KB_ITEM_BUS => "bus",
@@ -1146,6 +1151,7 @@ impl Session for Doc {
         self.refs = None;
         self.rev = doc.rev;
         self.kind = doc.kind;
+        self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
@@ -1331,7 +1337,9 @@ impl Session for Doc {
     }
     fn kind(&mut self, id: u64) -> R<(String, bool)> {
         let t = self.get(id)?;
-        let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
+        let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
+            true
+        } else if t.uuid_hi == 0 && t.uuid_lo == 0 {
             false
         } else if let Some(&value) = self.locked.get(&id) {
             value
@@ -1535,6 +1543,7 @@ impl Session for Doc {
                 let own = self.board_properties(&node);
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 fields.extend(own);
+                self.group_fields(id, &mut fields)?;
             }
             for f in node.all("property") {
                 if f.items().len() > 2 && f.items()[1].items().is_empty() {

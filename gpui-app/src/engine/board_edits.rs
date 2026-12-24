@@ -556,6 +556,11 @@ impl Doc {
     pub(super) fn rewrite(&mut self, edit: &Edit) -> R<Option<Batch>> {
         let board = self.kind == KB_DOC_BOARD;
         let mut batch = Batch::default();
+        let property_owner = |id, key: &str, value: &str| {
+            if key == "Locked" && yes(value) == Ok(false) {
+                self.inherited_lock(id).unwrap_or(id)
+            } else { id }
+        };
         match edit {
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
@@ -615,7 +620,7 @@ impl Doc {
                 ],
             )),
             Edit::SetProperty { id, key, value } if board => {
-                let t = self.get(*id)?;
+                let t = self.get(property_owner(*id, key, value))?;
                 let mut n = self.expression(t)?;
                 self.set_board_property(&mut n, key, value)?;
                 batch.put.push(n);
@@ -623,11 +628,12 @@ impl Doc {
             Edit::SetProperties { changes } if board => {
                 let mut place: HashMap<u64, usize> = HashMap::new();
                 for (id, key, value) in changes {
-                    let at = match place.get(id) {
+                    let owner = property_owner(*id, key, value);
+                    let at = match place.get(&owner) {
                         Some(&at) => at,
                         None => {
-                            batch.put.push(self.expression(self.get(*id)?)?);
-                            *place.entry(*id).or_insert(batch.put.len() - 1)
+                            batch.put.push(self.expression(self.get(owner)?)?);
+                            *place.entry(owner).or_insert(batch.put.len() - 1)
                         }
                     };
                     self.set_board_property(&mut batch.put[at], key, value)?;
@@ -661,7 +667,8 @@ impl Doc {
     pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
         let mut keys = vec![];
         for n in &batch.put {
-            let key = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+            let identity = n.get("uuid").or_else(|| (n.key() == "group").then(|| n.get("id")).flatten());
+            let key = uuid_words(&identity.ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
             if keys.contains(&key) {
                 return Err("Duplicate item UUID".into());
             }
