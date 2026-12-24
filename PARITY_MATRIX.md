@@ -522,6 +522,8 @@ At `dbf4343`, the release build of `PROBE BOARD 512 route-profile` ran on CPUs 4
 
 All 2,048 accepted updates finished below 10 ms in this run. The probe skipped ten rejected translations without timing the fallback. At `f5f687d`, nine FCC updates exceeded 10 ms, peaking at 22.77 ms. A via extending past a same-net pour can invalidate width checks on multiple layers. Consistent sub-10 ms updates under load and end-to-end edit latency remain open.
 
+A finding next to a pour needs that pour's triangles, and a check used to cut them anew every time: about 80 ms per step on `video-v10`, whose two large pours have 61,140 and 57,566 corners. `keep_cuts` now saves them in the prepared state, and an edited document takes them over for every pour whose contours did not change. Each pour is cut once. `warm_zone_markers` moves that one time to the start of routing. `PROBE BOARD edits N` lengthens N tracks in the text one after another, times the whole answer to each edit and compares the last with a fresh check. With this change an edit took about 10% less on VCU118 (2.5 s, most of it reading and preparing the board again) and on FCC (0.1 s), measured side by side on a busy machine. Three other boards showed no measurable difference.
+
 `PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, seven state hits and six report hits. Single-run timings below used an empty subscriber revision map and an unchanged dirty area from (0, 0) to (1, 1) mm. Snapshot calls skip comparing board text.
 
 | Board | Repeated live dirty (ms) | Repeated snapshot dirty (ms) | Dirty reply bytes | Snapshot full (ms) |
