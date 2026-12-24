@@ -70,7 +70,10 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Junction { at }
         | Edit::NoConnect { at }
         | Edit::Label { at, .. }
+        | Edit::SheetPin { at, .. }
         | Edit::Text { at, .. } => (vec![], vec![*at]),
+        Edit::Sheet { at, size, .. } => (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]]),
+        Edit::SheetPins { id, .. } => (vec![*id], vec![]),
         Edit::Paste { to, .. } => (vec![], vec![*to]),
         Edit::Wire { points, .. } | Edit::Zone { points, .. } => (vec![], points.clone()),
         Edit::Route { legs, vias, .. } => {

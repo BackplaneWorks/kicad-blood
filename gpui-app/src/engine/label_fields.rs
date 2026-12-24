@@ -91,7 +91,7 @@ fn pages(f: &Sexpr) -> bool {
 }
 
 /// The fields of a label, flag or sheet where KiCad puts them.
-pub(super) fn arrange(n: &mut Sexpr, ratios: &Ratios) {
+pub(in crate::engine::blood) fn arrange(n: &mut Sexpr, ratios: &Ratios) {
     let Some(from) = at(n) else { return };
     if n.key() == "sheet" {
         sheet_names(n, from, ratios);

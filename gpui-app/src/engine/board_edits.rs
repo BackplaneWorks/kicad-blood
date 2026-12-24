@@ -709,6 +709,10 @@ impl Doc {
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
+            Edit::Sheet { at, size, name, file, pages } if !board => batch = self.draw_sheet(*at, *size, name, file, pages)?,
+            Edit::SheetPin { at, name, shape } if !board => batch = self.sheet_pin(*at, name, shape)?,
+            Edit::SheetPins { id, labels } if !board => batch = self.sheet_pins(*id, labels)?,
+            Edit::Graphic { shape, .. } if !board => batch = self.sheet_shape(shape)?,
             Edit::Autoplace { ids } if !board => batch = self.autoplace(ids)?,
             Edit::BreakWires { ids, at, to, slice } if !board => batch = self.break_wires(ids, *at, *to, *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,

@@ -75,6 +75,8 @@ mod board_text;
 pub(crate) mod look;
 #[path = "joints.rs"]
 mod joints;
+#[path = "sheet_symbols.rs"]
+mod sheet_symbols;
 #[path = "autoplace.rs"]
 mod autoplace;
 use joints::Doing;
@@ -966,6 +968,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
         Edit::Autoplace { .. } => "Autoplace fields",
+        Edit::Sheet { .. } => "Draw sheet",
+        Edit::SheetPin { .. } => "Add sheet pin",
+        Edit::SheetPins { .. } => "Add sheet pins",
         Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
