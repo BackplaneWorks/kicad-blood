@@ -386,14 +386,27 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
     move b
 }
 
+/// The board `text`, already normalized with its project text and parsed nodes.
+pub fn board_from_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
+    let b = board_as_kept_nodes(move text, move nodes, path, pro, options)?
+    // KiCad brings drill charts up to date whenever it loads a board.
+    if b.with_charts()? is .Some(now) { return board_as_kept(now, path, options)? }
+    move b
+}
+
 fn board_as_kept(move text: str, path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     text = with_via_drills(with_project_margins(with_known_layers(text), pro), pro)
+    let nodes = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
+    board_as_kept_nodes(move text, move nodes, path, pro, options)?
+}
+
+fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
+    let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let world = options.world.clone()
     world.learn(text, path)
     world.learn(pro, path)
-    let nodes = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
     let d = Source { text: move text, n: move nodes }
     if d.name(0) != "kicad_pcb" { fail Unsupported { what: "board file" } }
     let page: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_pcb")]
@@ -481,32 +494,43 @@ fn board_as_kept(move text: str, path: str, options: BoardOptions) -> BoardPlot 
     let have: Option<Vec<FontFace>> = .None
     let book: Option<FontBook> = .None
     let stand_ins: Vec<str> = []
-    for i in 0..d.n.len() {
-        if !d.n[i].list || d.name(i) != "font" || d.kid(i, "face") == NOWHERE { continue }
-        let (family, bold, italic) = (d.string(i, "face"), d.flag(i, "bold"), d.flag(i, "italic"))
-        let key = face_key(family, bold, italic)
-        if !wanted.insert(key.clone()) { continue }
-        if wanted.len() == 1 {
-            if open_font_book(options.places) is .Some(b) {
-                for one in held_fonts(root, 0) { b.add(one.0, one.1) }
-                book = .Some(move b)
+    let i: u64 = 0
+    while i < d.n.len() {
+        if d.n[i].list {
+            let head = d.name(i)
+            if head == "zone" || head == "segment" || head == "arc" || head == "via" || head == "pts" || head == "filled_polygon" {
+                i = d.n[i].after
+                continue
+            }
+            if head == "font" && d.kid(i, "face") != NOWHERE {
+                let (family, bold, italic) = (d.string(i, "face"), d.flag(i, "bold"), d.flag(i, "italic"))
+                let key = face_key(family, bold, italic)
+                if wanted.insert(key.clone()) {
+                    if wanted.len() == 1 {
+                        if open_font_book(options.places) is .Some(b) {
+                            for one in held_fonts(root, 0) { b.add(one.0, one.1) }
+                            book = .Some(move b)
+                        }
+                    }
+                    let picked: Option<FontPick> = .None
+                    if book is .Some(b) { picked = b.pick(family, bold, italic) }
+                    if picked is .Some(p) {
+                        if p.same { faces.insert(key.clone()) }
+                        if p.open() is .Some(t) {
+                            let _ = type_faces.insert(key.clone(), move t)
+                            if !p.same { stand_ins.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+                        }
+                    } else {
+                        if have is .None { have = .Some(installed_faces(options.fonts)) }
+                        for f in have ?? [] {
+                            if !f.fits(family.lower(), bold, italic) || !faces.insert(key.clone()) { continue }
+                            if open_font(f.path, false, false) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
+                        }
+                    }
+                }
             }
         }
-        let picked: Option<FontPick> = .None
-        if book is .Some(b) { picked = b.pick(family, bold, italic) }
-        if picked is .Some(p) {
-            if p.same { faces.insert(key.clone()) }
-            if p.open() is .Some(t) {
-                let _ = type_faces.insert(key.clone(), move t)
-                if !p.same { stand_ins.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
-            }
-            continue
-        }
-        if have is .None { have = .Some(installed_faces(options.fonts)) }
-        for f in have ?? [] {
-            if !f.fits(family.lower(), bold, italic) || !faces.insert(key.clone()) { continue }
-            if open_font(f.path, false, false) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
-        }
+        i += 1
     }
     let b = BoardPlot {
         o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: []
