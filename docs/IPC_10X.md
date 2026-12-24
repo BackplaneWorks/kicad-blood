@@ -89,6 +89,9 @@ Programmatic read/write schematic engine with strict hierarchical discipline (**
 | RPC (`kiapi.backplane.v2.*`) | Purpose |
 | --- | --- |
 | `SchGetHierarchy` | Returns sheet tree (root + child `.kicad_sch` sheets, sheet pins, UUIDs, sheet paths) |
+| `SchHierarchyInstances` | Live sheet instances and counts. Optional `include_symbols` defaults to true and `include_pins` defaults to false. Reused sheets have distinct UUID paths. |
+| `SchResolveSheetInstance` | Select by `sheet_path` (human path, UUID path, unique name or page) for symbols and sorted nets. Ambiguous selectors require a UUID path. |
+| `SchResolveSymbolByRef` | Find all units by `reference`. Both lookup commands include pins unless `include_pins` is false. Use `doc_id` to select the open root. Unsaved changes to open children are included. |
 | `SchUpsertWire` / `SchUpsertBus` | Create/update/delete orthogonal wires, junctions, no-connects, buses, bus entries in nanometer/mil grid |
 | `SchUpsertSheet` | Create/update hierarchical sheet symbols, sheet pins, and backing `.kicad_sch` files |
 | `SchUpsertLocalLabel` | Create/update local net labels and hierarchical labels (rejects `global_label` unless explicitly overridden) |

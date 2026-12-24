@@ -1,0 +1,88 @@
+namespace kicad_ipc
+
+// Read the committed in-memory version of each open sheet, even if its
+// backing file has not yet been saved. Share one definition across instances.
+priv fn read_live_sheet(s: Server, path: str) -> eeschema.schematic.SchematicSheet needs { std.sys.Fs } fails { Failed } {
+    for d in s.docs {
+        if d.kind != DOC_SCH || std.path.normalize(d.path) != path { continue }
+        let src = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render $path" } }
+        return eeschema.schematic.parse_schematic_str(src,path) catch { e => fail Failed { why: e.msg.clone() } }
+    }
+    eeschema.schematic.load_schematic_file(path) catch { e => fail Failed { why: e.msg.clone() } }
+}
+
+priv fn gather_sheet(s: Server, path: str, mut project: eeschema.schematic.SchematicProject,
+                     mut visiting: Set<str>) needs { std.sys.Fs } fails { Failed } {
+    if project.sheets_by_file.contains(path) { return }
+    if !visiting.insert(path.clone()) { fail Failed { why: "recursive sheet at $path" } }
+    if visiting.len() > 33 { fail Failed { why: "sheet nesting exceeds the connectivity engine limit" } }
+    let sheet = read_live_sheet(s,path)?
+    if path == project.root_path { project.root_uuid = sheet.uuid.clone() }
+    let dir = std.path.parent(path) catch { _ => "." }
+    for sub in sheet.sheets {
+        if sub.file.is_empty() { continue }
+        let child = std.path.normalize(std.path.join(dir,sub.file))
+        gather_sheet(s,child,mut project,mut visiting)?
+    }
+    let _ = visiting.remove(path)
+    project.sheets_by_file.insert(path.clone(),move sheet)
+}
+
+priv fn live_hierarchy(s: Server, index: u64, c: Call, rpc: str, v: std.json.Value) -> Reply needs { std.sys.Fs } {
+    for k in ["path","texts","schematic","text"] {
+        if v.get_view(k).is_some() { return refuse(BAD,"select an open schematic with doc_id") }
+    }
+    for k in ["include_pins","include_symbols"] {
+        if v.get_view(k) is .Some(value) && value.as_bool().is_none() { return refuse(BAD,"$k must be boolean") }
+    }
+    let tree = rpc == "SchHierarchyInstances"
+    let by_ref = rpc == "SchResolveSymbolByRef"
+    let selector = js(v,if by_ref { "reference" } else { "sheet_path" })
+    if !tree && selector.trim().is_empty() { return refuse(BAD,"$rpc requires a non-empty selector") }
+    let pins = if v.get_view("include_pins").is_some() { jb(v,"include_pins") } else { !tree }
+    let symbols = !tree || !v.get_view("include_symbols").is_some() || jb(v,"include_symbols")
+    let d = s.docs[index]
+    let path = std.path.normalize(d.path)
+    let project = eeschema.schematic.SchematicProject {
+        root_path: path.clone(), root_uuid: "", project_name: d.project.clone(), sheets_by_file: Map.new()
+        erc_settings: eeschema.schematic.load_erc_settings_from_pro("${d.dir}${d.project}.kicad_pro")
+    }
+    let visiting: Set<str> = Set.new()
+    gather_sheet(s,path,mut project,mut visiting) catch { e => return refuse(BAD,e.why) }
+    let solved = eeschema.connectivity.solve(project)
+    let report = eeschema.hierarchy.from_connectivity(path,solved,symbols,pins)
+    if tree { return answer(c,std.json.encode(report)) }
+    if by_ref {
+        let result = eeschema.hierarchy.SymbolLookupResult { reference: selector.clone() }
+        for sym in report.symbols {
+            if sym.refdes == selector { result.units.push(sym.clone()) }
+        }
+        return answer(c,std.json.encode(result))
+    }
+    let detail = eeschema.hierarchy.SheetInstanceDetail {}
+    let want = selector.trim()
+    for sh in report.sheets {
+        if want == sh.name || want == sh.page || want == sh.uuid_path || want == "${sh.uuid_path}/"
+           || want == sh.human_path || "$want/" == sh.human_path {
+            if detail.sheet.is_some() { return refuse(BAD,"ambiguous sheet selector, use its UUID path") }
+            detail.sheet = .Some(sh.clone())
+        }
+    }
+    let .Some(target) = detail.sheet else {
+        return answer(c,std.json.encode(eeschema.hierarchy.SheetInstanceDetail {
+            ok: false, error: "sheet instance not found: $selector"
+        }))
+    }
+    let seen: Set<str> = Set.new()
+    for sym in solved.instances {
+        if sym.sheet_id != target.id { continue }
+        for pin in sym.pins {
+            if !pin.net_name.is_empty() && seen.insert(pin.net_name.clone()) { detail.nets.push(pin.net_name.clone()) }
+        }
+    }
+    detail.nets.sort_by { a,b => a.cmp(b) }
+    for sym in report.symbols {
+        if sym.sheet_id == target.id { detail.symbols.push(sym.clone()) }
+    }
+    answer(c,std.json.encode(detail))
+}
