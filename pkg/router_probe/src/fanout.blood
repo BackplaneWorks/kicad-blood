@@ -27,6 +27,7 @@ priv fn errors(text: str,project: str,rules: str) -> Option<Vec<str>> needs { st
     if !project.is_empty() {
         pcbnew.board.read_project(mut b,project) catch { std.json.Bad { .. } => { return .None } }
     }
+    b.own_nets = true
     let state = pcbnew.drc.prepare(mut b,project,rules)
     let keys: Vec<str> = []
     for v in pcbnew.drc.check(state,b,.None).found {
@@ -39,10 +40,43 @@ priv fn errors(text: str,project: str,rules: str) -> Option<Vec<str>> needs { st
     .Some(move keys)
 }
 
+priv fn verify(mut doc: kicad_doc.Source, delta: pcbnew.coedit.OperationDelta,
+        text: str, project: str, rules: str, before: Vec<str>, label: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
+    if pcbnew.router.commit_route(mut doc.doc,[],delta,0) != "OK" { return 6 }
+    let .Ok(changed) = try kicad_doc.render(doc) else { return 7 }
+    let .Some(filled) = refill(changed,project,rules) else { return 14 }
+    let .Some(after) = errors(filled,project,rules) else { return 8 }
+    if !kicad_doc.undo(mut doc.doc,"probe") { return 9 }
+    let .Ok(restored) = try kicad_doc.render(doc) else { return 10 }
+    if restored != text { return 11 }
+    std.sys.Stdio.eprintln("$label errors ${before.len()} -> ${after.len()}")
+    for key in after { if !before.contains(key) { std.sys.Stdio.eprintln(key) } }
+    if before != after { return 12 }
+    0
+}
+
+@derive(std.Json)
+priv struct Shove {
+    net: str,
+    path: Vec<pcbnew.router.Segment>,
+    mate_net: str = "",
+    mate_path: Vec<pcbnew.router.Segment> = [],
+    mate_gap: i64 = 0,
+    drill: i64 = 0,
+    copper: i64 = 0,
+    edge: i64 = 0,
+    hole: i64 = 0,
+    margin: i64 = 4000000,
+    shove: bool = true,
+    rules: str = "",
+    project: str = "",
+    ids: Vec<str> = [],
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.len() != 1 { return 1 }
+        if args.len() != 1 && args.len() != 2 { return 1 }
         let base = args[0]
         let text = std.sys.Fs.read_text("${base}.kicad_pcb") ?? ""
         let project = std.sys.Fs.read_text("${base}.kicad_pro") ?? ""
@@ -52,6 +86,18 @@ pub fn main() -> u8 {
         let .Ok(doc) = try kicad_doc.open(text) else { return 4 }
         let reg = pcbnew.coedit.LeaseRegistry.new()
         let snap = pcbnew.router.snapshot(b.clone())
+        if args.len() == 2 {
+            let .Ok(q) = try std.json.decode<Shove>(args[1]) else { return 15 }
+            q.project = project.clone()
+            q.rules = rules.clone()
+            q.ids.clear()
+            let .Ok(reply) = try pcbnew.router.snapshot_preview(mut snap,false,std.json.encode(q)) else { return 16 }
+            let .Ok(plan) = try std.json.decode<pcbnew.router.BoardShove>(reply ?? "") else { return 17 }
+            for j in 0..plan.ids_required { q.ids.push(kicad_doc.definition_id("shove-$j")) }
+            let .Some(delta) = pcbnew.router.plan_board_shove(mut snap,"probe",0,std.json.encode(q),reg) else { return 18 }
+            let label = "shove ${plan.replaced.len()} -> ${q.ids.len()}"
+            return verify(mut doc,delta,text,project,rules,before,label)
+        }
         for i in 0..b.items.len() {
             let item = b.items[i]
             if item.kind != .Via { continue }
@@ -61,17 +107,8 @@ pub fn main() -> u8 {
             let ids: Vec<str> = []
             for j in 0..plan.tracks.changed.len() { ids.push(kicad_doc.definition_id("via-drag-$j")) }
             let .Some(delta) = pcbnew.router.via_drag_delta(snap,plan,"probe",0,ids,reg) else { return 5 }
-            if pcbnew.router.commit_route(mut doc.doc,[],delta,0) != "OK" { return 6 }
-            let .Ok(changed) = try kicad_doc.render(doc) else { return 7 }
-            let .Some(filled) = refill(changed,project,rules) else { return 14 }
-            let .Some(after) = errors(filled,project,rules) else { return 8 }
-            if !kicad_doc.undo(mut doc.doc,"probe") { return 9 }
-            let .Ok(restored) = try kicad_doc.render(doc) else { return 10 }
-            if restored != text { return 11 }
-            std.sys.Stdio.eprintln("${item.uuid} tracks ${plan.tracks.removed.len()} -> ${ids.len()} errors ${before.len()} -> ${after.len()}")
-            for key in after { if !before.contains(key) { std.sys.Stdio.eprintln(key) } }
-            if before != after { return 12 }
-            return 0
+            let label = "${item.uuid} tracks ${plan.tracks.removed.len()} -> ${ids.len()}"
+            return verify(mut doc,delta,text,project,rules,before,label)
         }
         13
     }

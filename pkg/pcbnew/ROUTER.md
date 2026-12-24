@@ -555,6 +555,34 @@ blood run router_probe.fanout.main -- "$BASE"
 | `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
 
+For a shove, give `fanout` a second argument containing a JSON request.
+The probe loads the sibling project and design rules and allocates item
+IDs for the preview. For example, this QPP request detours from the
+existing RUN track at x = 119 mm and reconnects at the other end.
+
+```sh
+blood run router_probe.fanout.main -- "$BASE" '{
+  "net":"/Channel 2/RUN",
+  "path":[
+    {"a":{"x":119000000,"y":70400000},"b":{"x":119400000,"y":70400000},"trace":{"net":0,"width":200000,"layers":1}},
+    {"a":{"x":119400000,"y":70400000},"b":{"x":119400000,"y":72400000},"trace":{"net":0,"width":200000,"layers":1}},
+    {"a":{"x":119400000,"y":72400000},"b":{"x":119000000,"y":72400000},"trace":{"net":0,"width":200000,"layers":1}}
+  ]
+}'
+```
+
+With the QPP fixture, offsets of ±0.4 and ±0.5 mm in this connected
+example all passed with zero errors after refill and byte-exact undo.
+The two positive offsets replaced six items and created eleven each.
+The two negative offsets added the three requested legs only. These
+tests add a parallel path while leaving the original RUN segment in place.
+
+Exit 12 means the error identities changed after refill. An isolated
+test segment can introduce an open on the new item even if all displaced
+copper remains connected. The probe includes that error. It compares
+the rendered, refilled edit to the original board as loaded and checks
+that undo of the route alone restores the input bytes.
+
 These probes leave the fixtures on disk unchanged. The recorded gestures
 check final geometry where available. They do not establish equivalence
 for every intermediate cursor position or for live editor interaction.
