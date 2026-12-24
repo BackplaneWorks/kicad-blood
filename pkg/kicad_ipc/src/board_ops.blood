@@ -518,6 +518,101 @@ priv fn prepare_refill(zone_text: str, legacy: bool) -> str fails { kicad_sexpr.
     out
 }
 
+/// The board's text as `actor` sees it, with the edits of its own open commit.
+priv fn board_for(d: Open, actor: str) -> str fails { kicad_sexpr.Bad } {
+    let text = kicad_doc.render(d.src)?
+    let .Some(t) = tx_of(d, actor) else { return text }
+    if d.txs[t].edits.is_empty() { return text }
+    // Only the last edit of each item counts.
+    let last: Map<str, u64> = Map.new()
+    for i in 0..d.txs[t].edits.len() { last.insert(d.txs[t].edits[i].id.clone(), i) }
+    let edits: Vec<kicad_doc.Edit> = []
+    for i in 0..d.txs[t].edits.len() { if last.lookup(d.txs[t].edits[i].id) == .Some(i) { edits.push(d.txs[t].edits[i].clone()) } }
+    let own = kicad_doc.open(text)?
+    let base = kicad_doc.sequence(own.doc)
+    if kicad_doc.atomic(mut own.doc, base, actor, "view", edits).status != "OK" { fail kicad_sexpr.Bad { at: 0 } }
+    kicad_doc.render(own)?
+}
+
+priv fn teardrop_at(s: str, ns: [kicad_sexpr.Node], i: u64) -> bool {
+    let .Some(a) = kicad_sexpr.child(s, ns, i, "attr") else { return false }
+    kicad_sexpr.child(s, ns, a, "teardrop").is_some()
+}
+
+/// The pads and vias whose rings on inner layers a refill changes, as edits of their items.
+priv fn ring_edits(d: Open, c: Call, raw: str, rings: [pcbnew.zone_board.KeptRings]) -> Vec<kicad_doc.Edit> fails { kicad_sexpr.Bad } {
+    let out: Vec<kicad_doc.Edit> = []
+    let text = pcbnew.zone_io.write_rings(raw, rings)?
+    if text == raw { return out }
+    let old = kicad_sexpr.parse(raw)?
+    let new = kicad_sexpr.parse(text)?
+    let i: u64 = 2
+    let k: u64 = 2
+    while i < old[0].after && k < new[0].after {
+        let item = text[new[k].start..new[k].end]
+        if raw[old[i].start..old[i].end] != item {
+            let at = kicad_sexpr.child(raw, old, i, "uuid") ?? kicad_sexpr.child(raw, old, i, "tstamp") ?? 0
+            if at > 0 && at + 2 < old[at].after {
+                let id = atom(raw, old, at + 2).lower()
+                if seen_by(d, c.actor, id).is_some() { out.push(edit(d, id, .Some(item.clone()))) }
+            }
+        }
+        i = old[i].after
+        k = new[k].after
+    }
+    out
+}
+
+/// The teardrops a refill made in place of all there were: those with an id go as items, those
+/// without are one part of the document.
+priv fn drop_edits(d: Open, c: Call, raw: str, drops: [str]) -> Vec<kicad_doc.Edit> fails { kicad_sexpr.Bad } {
+    let out: Vec<kicad_doc.Edit> = []
+    for id in d.order {
+        let .Some(z) = seen_by(d, c.actor, id) else { continue }
+        if opening(z) != "(zone" { continue }
+        let ns = kicad_sexpr.parse(z)?
+        if teardrop_at(z, ns, 0) { out.push(edit(d, id.clone(), .None)) }
+    }
+    let codes: Map<str, str> = Map.new()
+    for k in d.numbered.keys_view() { if d.numbered.get_view(k) is .Some(name) { codes.insert(name.to_owned(), k.clone()) } }
+    let id = kicad_doc.section_id("teardrops")
+    let regions: Vec<kicad_doc.Region> = []
+    let before: u64 = 0
+    let ns = kicad_sexpr.parse(raw)?
+    let i: u64 = 2
+    while i < ns[0].after {
+        if head(raw, ns, i) == "zone" && teardrop_at(raw, ns, i) && kicad_sexpr.child(raw, ns, i, "uuid").is_none() && kicad_sexpr.child(raw, ns, i, "tstamp").is_none() {
+            regions.push(reach_of(d, raw[ns[i].start..ns[i].end].clone()))
+            before += 1
+        }
+        i = ns[i].after
+    }
+    let text = "(teardrops"
+    for one in drops {
+        let zone = if codes.is_empty() { one.clone() } else { with_code(one, codes)? }
+        regions.push(reach_of(d, zone))
+        text.push(" ")
+        text.push(zone)
+    }
+    text.push(")")
+    if (before == 0 && drops.is_empty()) || seen_by(d, c.actor, id) == .Some(text.clone()) { return out }
+    let e = kicad_doc.raw(id, text)
+    e.regions = move regions
+    out.push(move e)
+    out
+}
+
+/// A generated zone for a file that has its nets by number.
+priv fn with_code(zone: str, codes: Map<str, str>) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(zone)?
+    let .Some(n) = kicad_sexpr.child(zone, ns, 0, "net") else {
+        return "${zone[0..ns[1].end]} (net 0) (net_name \"\")${zone[ns[1].end..zone.len()]}"
+    }
+    let name = atom(zone, ns, n + 2)
+    let .Some(code) = codes.lookup(name) else { fail kicad_sexpr.Bad { at: ns[n].start } }
+    "${zone[0..ns[n].start]}(net $code) (net_name ${kicad_sexpr.quote(name)})${zone[ns[n].end..zone.len()]}"
+}
+
 /// Refill all (or requested) copper zones on the open board using `pcbnew.zone_board.prepare_with_rules` + `pcbnew.polygon.fill`.
 pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let filter: Set<str> = Set.new()
@@ -525,7 +620,7 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
         let zid = text(body[f.from..f.to], 1).lower()
         if !zid.is_empty() { filter.insert(zid) }
     }
-    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let raw = board_for(d, c.actor) catch { _ => return refuse(INTERNAL, "failed to render board") }
     let b = pcbnew.board.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board for zone refill") }
     let proj_path = "${d.dir}${d.project}.kicad_pro"
     let dru_path = "${d.dir}${d.project}.kicad_dru"
@@ -534,8 +629,22 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     if !project.is_empty() {
         let _ = try pcbnew.board.read_project(mut b, project)
     }
-    let rules = pcbnew.rules.prepare(mut b, project, dru)
-    let filled = pcbnew.zone_board.refill_board_parallel(b, rules, filter)
+    // A whole refill makes the teardrops anew, before the pours that give way to them.
+    let filled: Vec<pcbnew.zone_board.ZoneFillResult> = []
+    let rings: Vec<pcbnew.zone_board.KeptRings> = []
+    let drops: Option<Vec<str>> = .None
+    let made: Option<pcbnew.zone_board.Rebuilt> = .None
+    if filter.is_empty() { made = pcbnew.zone_board.refill_rebuilt(b, project, dru) }
+    if made is .Some(all) {
+        drops = .Some(pcbnew.zone_io.drop_texts(b, all.drops) catch { _ => return refuse(INTERNAL, "cannot write teardrops") })
+        filled = all.fills.clone()
+        rings = all.rings.clone()
+    } else {
+        let rules = pcbnew.rules.prepare(mut b, project, dru)
+        let all = pcbnew.zone_board.refill_board_rings(b, rules, filter)
+        filled = all.fills.clone()
+        rings = all.rings.clone()
+    }
 
     // Group filled pours by zone UUID while preserving document order.
     let by_zone: Map<str, Vec<u64>> = Map.new()
@@ -561,8 +670,17 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
         edits.push(edit(d, id.clone(), .Some(updated)))
     }
 
+    if !rings.is_empty() {
+        let more = ring_edits(d, c, raw, rings) catch { _ => return refuse(INTERNAL, "cannot write the kept pad and via rings") }
+        edits.append_move(move more)
+    }
+    if drops is .Some(texts) {
+        let more = drop_edits(d, c, raw, texts) catch { _ => return refuse(INTERNAL, "cannot write teardrops") }
+        edits.append_move(move more)
+    }
+
     let added_ids: Vec<str> = []
-    if filter.is_empty() {
+    if filter.is_empty() && drops.is_none() {
         for z in pcbnew.via_drops.missing(b, raw) {
             let id = fresh_id()
             let marker = if b.version < 20250210 { " (filled_areas_thickness no)" } else { "" }
