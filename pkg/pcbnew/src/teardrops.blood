@@ -260,13 +260,55 @@ priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64, error: i64) -> Vec
     turned(ring, start, -std.f64.atan2(v.y.to_f64(), v.x.to_f64()) * 180.0 / PI)
 }
 
+/// The outlines and holes of a pad's copper on a layer, as polygons that never leave it.
+pub fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew.geom.P>> {
+    let it = b.items[i]
+    for q in it.shapes {
+        if (q.mask & pcbnew.board.bit(layer)) == 0 { continue }
+        if q.span.len != 1 || q.corner >= 0 || b.geo.prims[q.span.first].len != 1 || b.pads[it.sub].shape == .Custom { break }
+        // KiCad starts a round pad half a step from the right and goes round against the clock.
+        let c = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
+        let r = b.geo.prims[q.span.first].r
+        let n = pcbnew.polygon.oval_within(px(c), px(c), r, b.setup.max_error, 16).len()
+        let ring: Vec<pcbnew.geom.P> = []
+        for k in 0..n { ring.push(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(r, 0), (k.to_f64() + 0.5) * 360.0 / n.to_f64()))) }
+        return [ring]
+    }
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    for ring in outline_of(b, anchor(b, i, layer)) {
+        let points: Vec<pcbnew.geom.P> = []
+        for p in ring { points.push(gp(p)) }
+        out.push(points)
+    }
+    out
+}
+
 /// TransformShapeToPolygon with the error inside and no clearance.
 priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = b.items[o.id]
+    for q in it.shapes {
+        if !o.pad || (q.mask & pcbnew.board.bit(o.layer)) == 0 { continue }
+        let middle = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
+        if q.corner >= 0 { return [turned(pcbnew.board.soft_box(q.box.x, q.box.y, q.corner, 0, [false, false, false, false], b.setup.max_error), middle, it.deg)] }
+        if q.unturned.len == 0 { break }
+        // KiCad joins the parts of a custom pad first and turns them after.
+        let out: Vec<Vec<pcbnew.polygon.Point>> = []
+        for ring in joined_parts(b, o, q.unturned) {
+            let local: Vec<pcbnew.geom.P> = []
+            for v in ring { local.push(pcbnew.geom.sub(gp(v), q.offset)) }
+            out.push(turned(local, middle, it.deg))
+        }
+        return out
+    }
+    if o.round { return [pcbnew.polygon.oval_within(px(o.middle), px(o.middle), o.width / 2, b.setup.max_error, 16)] }
+    joined_parts(b, o, on_layer(it, o.layer))
+}
+
+priv fn joined_parts(b: pcbnew.board.Board, o: Anchor, s: pcbnew.geom.Span) -> Vec<Vec<pcbnew.polygon.Point>> {
     let error = b.setup.max_error
-    if o.round { return [pcbnew.polygon.oval_within(px(o.middle), px(o.middle), o.width / 2, error, 16)] }
     let it = b.items[o.id]
     let p = b.pads[it.sub]
-    let s = on_layer(it, o.layer)
+    let least: u64 = if p.shape == .Custom { 0 } else { 16 }
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for k in 0..s.len {
         let q = b.geo.prims[s.first + k]
@@ -283,7 +325,7 @@ priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.P
         let ring: Vec<pcbnew.polygon.Point> = []
         for e in q.first..q.first + q.len { ring.push(px(b.geo.pts[e])) }
         if q.len == 1 {
-            ring = pcbnew.polygon.oval_within(ring[0], ring[0], q.r, error, 16)
+            ring = pcbnew.polygon.oval_within(ring[0], ring[0], q.r, error, least)
         } else if q.len == 2 && !(p.normal && p.shape == .RoundRect) {
             ring = oval(gp(ring[0]), gp(ring[1]), q.r, error)
         } else if q.r > 0 && s.len == 1 && p.normal {
@@ -297,7 +339,11 @@ priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.P
         parts.push(positive(ring))
     }
     if parts.len() < 2 { return parts }
-    pcbnew.polygon.boolean(parts, [], .Union)
+    // The added shapes join each other before they join the pad.
+    let pad = [parts[0].clone()].to_vec()
+    let added: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in 1..parts.len() { added.push(parts[k].clone()) }
+    pcbnew.polygon.boolean(pad, pcbnew.polygon.boolean(added, [], .Union), .Union)
 }
 
 priv fn positive(ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point> {

@@ -53,6 +53,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::UpdateFootprints { ids }
         | Edit::Unfill { ids }
         | Edit::MergeZones { ids }
+        | Edit::Mend { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
         | Edit::PutTogether { ids, .. }

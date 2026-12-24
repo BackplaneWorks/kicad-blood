@@ -9,10 +9,10 @@ use crate::editors::tools::Form;
 
 /// A side of an outline, in whole nanometres: from, over, to.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Side {
-    a: XY,
-    mid: Option<XY>,
-    b: XY,
+pub(super) struct Side {
+    pub a: XY,
+    pub mid: Option<XY>,
+    pub b: XY,
 }
 impl Side {
     fn back(self) -> Self {
@@ -20,12 +20,12 @@ impl Side {
     }
 }
 /// The sides of a closed outline, each beginning where the one before it ends.
-type Ring = Vec<Side>;
+pub(super) type Ring = Vec<Side>;
 
 /// Ends this near to each other, in nm, are in the same place.
 const NEAR: f64 = 100.;
 /// The width of what has none of its own, in mm, as KiCad's new lines and tracks have.
-const LINE: f64 = 0.1;
+pub(super) const LINE: f64 = 0.1;
 const TRACK: f64 = 0.2;
 
 fn straight(v: &[XY]) -> Ring {
@@ -36,7 +36,7 @@ fn around(c: XY, r: f64) -> Ring {
     vec![Side { a: w, mid: Some(n), b: e }, Side { a: e, mid: Some(s), b: w }]
 }
 /// A `pts` with its arcs.
-fn ring(n: &Sexpr) -> R<Ring> {
+pub(super) fn ring(n: &Sexpr) -> R<Ring> {
     const BAD: &str = "Invalid outline";
     let mut sides: Vec<Side> = vec![];
     let mut first = None;
@@ -66,7 +66,7 @@ fn ring(n: &Sexpr) -> R<Ring> {
     }
     Ok(sides)
 }
-fn pts(ring: &Ring) -> Sexpr {
+pub(super) fn pts(ring: &Ring) -> Sexpr {
     let xy = |k: &str, p: XY| list(k, mm_of(p).map(num));
     let mut out = vec![];
     for (i, s) in ring.iter().enumerate() {
@@ -80,13 +80,16 @@ fn pts(ring: &Ring) -> Sexpr {
     list("pts", out)
 }
 /// The corners of a rectangle, round when it says so.
-fn rectangle(n: &Sexpr) -> Option<Ring> {
+pub(super) fn rectangle(n: &Sexpr) -> Option<Ring> {
     let (a, b) = (nm(n.xy("start")?), nm(n.xy("end")?));
-    let ([l, t], [r, d]) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
-    let most = ((r - l) / 2.).min((d - t) / 2.).floor();
-    let k = n.get("radius").and_then(|k| k.num(0)).map_or(0., |k| (k * 1e6).round().min(most));
+    let k = n.get("radius").and_then(|k| k.num(0)).map_or(0., |k| (k * 1e6).round());
+    Some(rounded([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])], k))
+}
+/// The same from its top left to its bottom right, with corners of this radius.
+pub(super) fn rounded([l, t]: XY, [r, d]: XY, k: f64) -> Ring {
+    let k = k.min(((r - l) / 2.).min((d - t) / 2.).floor());
     if k <= 0. {
-        return Some(straight(&[[l, t], [r, t], [r, d], [l, d]]));
+        return straight(&[[l, t], [r, t], [r, d], [l, d]]);
     }
     let h = k * std::f64::consts::FRAC_1_SQRT_2;
     let turn = |c: XY, a: XY, m: XY, b: XY| Side { a: [c[0] + a[0], c[1] + a[1]], mid: Some([c[0] + m[0], c[1] + m[1]].map(f64::round)), b: [c[0] + b[0], c[1] + b[1]] };
@@ -102,7 +105,7 @@ fn rectangle(n: &Sexpr) -> Option<Ring> {
         out.push(c);
         out.extend(Some(Side { a: c.b, mid: None, b: next.a }).filter(|s| s.a != s.b));
     }
-    Some(out)
+    out
 }
 
 /// The closed outlines among lines that end where others begin, and which lines are in them. Each
@@ -231,7 +234,7 @@ fn made_of(n: &Sexpr) -> R<Option<Made>> {
     })
 }
 /// The width of its own line. A filled drawing has none.
-fn width(n: &Sexpr) -> Option<f64> {
+pub(super) fn width(n: &Sexpr) -> Option<f64> {
     let own = match n.key() {
         "segment" | "arc" => n.get("width").and_then(|w| w.num(0)),
         "zone" => None,
@@ -239,6 +242,20 @@ fn width(n: &Sexpr) -> Option<f64> {
     };
     let solid = n.key() != "gr_line" && n.get("fill").is_some_and(|f| matches!(f.arg(0).as_str(), "yes" | "solid"));
     own.filter(|w| *w > 0. && !solid)
+}
+
+/// A line or an arc, drawn or as a track.
+pub(super) fn drawn(s: Side, layer: &str, width: f64, net: Option<Sexpr>, track: bool) -> Sexpr {
+    let end = |k: &str, p: XY| list(k, mm_of(p).map(num));
+    let mut body = vec![end("start", s.a)];
+    body.extend(s.mid.map(|m| end("mid", m)));
+    body.push(end("end", s.b));
+    body.push(if track { list("width", [num(width)]) } else { list("stroke", [list("width", [num(width)]), list("type", [atom("solid")])]) });
+    body.push(list("layer", [quote(layer)]));
+    // As in KiCad, what is drawn is on no net.
+    body.extend(net.filter(|_| track));
+    body.push(placement::fresh());
+    list(match (track, s.mid.is_some()) { (true, false) => "segment", (true, true) => "arc", (_, false) => "gr_line", _ => "gr_arc" }, body)
 }
 
 impl Doc {
@@ -268,18 +285,6 @@ impl Doc {
             }
             items.push((id, self.expression(t)?));
         }
-        let drawn = |s: Side, layer: &str, width: f64, net: Option<Sexpr>, track: bool| {
-            let end = |k: &str, p: XY| list(k, mm_of(p).map(num));
-            let mut body = vec![end("start", s.a)];
-            body.extend(s.mid.map(|m| end("mid", m)));
-            body.push(end("end", s.b));
-            body.push(if track { list("width", [num(width)]) } else { list("stroke", [list("width", [num(width)]), list("type", [atom("solid")])]) });
-            body.push(list("layer", [quote(layer)]));
-            // As in KiCad, what is drawn is on no net.
-            body.extend(net.filter(|_| track));
-            body.push(placement::fresh());
-            list(match (track, s.mid.is_some()) { (true, false) => "segment", (true, true) => "arc", (_, false) => "gr_line", _ => "gr_arc" }, body)
-        };
         let (mut batch, mut gone) = (Batch::default(), vec![]);
         match to {
             Form::Arc => {
