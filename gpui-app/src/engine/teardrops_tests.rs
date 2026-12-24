@@ -127,3 +127,42 @@ fn teardrops_of_boards() {
         eprintln!("{}: {} places, {count:?} teardrops", path.file_name().unwrap().to_string_lossy(), all.len());
     }
 }
+
+/// Boards with teardrops, `:` between them in `KICAD_TEST_BOARDS`: tracks, vias and parts moved and deleted one at a
+/// time, each saved into `KICAD_TEST_OUT` with a list of what was done, for `dropedits.py` to have KiCad do the same.
+#[test]
+#[ignore = "the Blood engine with StageTeardrops, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
+fn teardrops_follow_edits() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let ids: std::collections::BTreeSet<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+        let (mut list, mut slowest) = (vec![], std::time::Duration::ZERO);
+        for (name, class) in [("track", "track"), ("via", "via"), ("part", "footprint")] {
+            let all: Vec<u64> = ids.iter().copied().filter(|&id| doc.kind(id).unwrap().0 == class).collect();
+            for &id in all.iter().step_by(all.len() / 4 + 1) {
+                let uuid = doc.uuid(id).unwrap();
+                for (verb, edit) in [("move", Edit::Move { ids: vec![id], delta: [0.3, 0.2] }), ("delete", Edit::Delete { ids: vec![id] })] {
+                    let steps = doc.revision();
+                    let start = std::time::Instant::now();
+                    doc.apply(&edit).unwrap();
+                    slowest = slowest.max(start.elapsed());
+                    assert_eq!(doc.revision(), steps + 1, "{stem}: {verb} {name} {uuid} took more than one step");
+                    let file = format!("{stem}-{}.kicad_pcb", list.len());
+                    let after = doc.text().unwrap();
+                    fs::write(out.join(&file), &after).unwrap();
+                    list.push(serde_json::json!({ "file": file, "verb": verb, "kind": name, "uuid": uuid }));
+                    doc.undo().unwrap();
+                    assert!(doc.text().unwrap() == before, "{stem}: undoing {verb} {name} {uuid} left something");
+                    doc.redo().unwrap();
+                    assert!(doc.text().unwrap() == after, "{stem}: redoing {verb} {name} {uuid} differs");
+                    doc.undo().unwrap();
+                }
+            }
+        }
+        fs::write(out.join(format!("{stem}.edits")), serde_json::to_vec(&list).unwrap()).unwrap();
+        eprintln!("{stem}: {} edits, the slowest took {slowest:?}", list.len());
+    }
+}
