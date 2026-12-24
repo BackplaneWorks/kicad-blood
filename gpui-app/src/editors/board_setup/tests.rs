@@ -112,6 +112,9 @@ fn saving_writes_only_what_changed_and_never_over_someone_else() {
     std::fs::write(dir.join("a.kicad_pro"), &was).unwrap();
     s.act(Action::Save, &mut doc);
     assert!(!s.is_open && read("a.kicad_pro").unwrap().contains("\"drill\": 0.35"));
+    // The routing tools offer it, without the entry that stands for the net class.
+    assert_eq!(sizes(&dir.join("a.kicad_pcb"), "Via size"), [[0.6, 0.35]]);
+    assert!(sizes(&dir.join("a.kicad_pcb"), "Track width").is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
