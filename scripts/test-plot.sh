@@ -74,10 +74,11 @@ fi
 # that speaks German.
 if python3 -c 'import fontTools' 2> /dev/null && [ -f /usr/share/fonts/truetype/lato/Lato-Black.ttf ]; then
     mkdir -p "$seen/some"
-    python3 "$ROOT/test/parity/font_folder.py" "$seen/some"
     cp /usr/share/fonts/truetype/lato/Lato-Regular.ttf "$seen/some"
     printf '<?xml version="1.0"?><fontconfig><dir>%s/some</dir><cachedir>%s/cache2</cachedir></fontconfig>' "$seen" "$seen" > "$seen/some.conf"
     for tongue in en_US de_DE; do
+        # The German one has fonts that may not be put into a PDF: KiCad draws shapes and hides the words.
+        python3 "$ROOT/test/parity/font_folder.py" "$seen/some" "$([ $tongue = de_DE ] && echo 4 || echo 0)"
         FONTCONFIG_FILE="$seen/some.conf" LC_ALL=$tongue.UTF-8 python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
     done
 fi

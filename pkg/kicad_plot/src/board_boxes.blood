@@ -370,39 +370,68 @@ fn spot_of(p: pcbnew.geom.P) -> P { P { x: p.x, y: p.y } }
 
 // The text of a dimension, which KiCad writes anew each time.
 fn BoardPlot.dimension_text(b: BoardPlot, i: u64) -> str {
-    let saved = b.d.word(b.d.kid(i, "gr_text"), 0)
-    let how = b.d.kid(i, "format")
-    let kind = b.d.string(i, "type")
-    if how == NOWHERE_AT_ALL || kind == "center" { return saved }
-    let units = b.d.string(how, "units")
-    let text = b.d.string(how, "override_value")
-    if b.d.kid(how, "override_value") == NOWHERE_AT_ALL {
-        if kind == "leader" { return saved }
-        let (p, q) = (b.d.at(b.d.arg(b.d.kid(i, "pts"), 0)), b.d.at(b.d.arg(b.d.kid(i, "pts"), 1)))
-        let size = if kind == "orthogonal" { if b.d.string(i, "orientation") == "0" { size_of(q.x - p.x) } else { size_of(q.y - p.y) } } else { near(distance(p, q)) }
-        let digits = number(b.d.string(how, "precision")).to_i64()
-        if digits >= 6 { digits = if units == "0" { digits - 4 } else if units == "1" { high(0, digits - 7) } else { digits - 5 } }
-        let value = size.to_f64() / (if units == "0" { 25400000.0 } else if units == "1" { 25400.0 } else { 1000000.0 })
-        text = fixed_text(value, digits.to_u64())
-        if b.d.flag(how, "suppress_zeroes") && digits > 0 {
-            while text.ends_with("0") {
-                text = text[0..(text.len() - 1)].clone()
-                if text.ends_with(".") {
-                    text = text[0..(text.len() - 1)].clone()
-                    break
-                }
+    pcbnew.dimension.saying(b.dimension_tree(i), b.d.word(b.d.kid(i, "gr_text"), 0))
+}
+
+// KiCad works out where the words of a dimension go whenever it loads one.
+fn BoardPlot.settle_words(mut b: BoardPlot, i: u64) {
+    let k = b.d.kid(i, "gr_text")
+    if k == NOWHERE_AT_ALL { return }
+    let (at, angle) = b.text_place(k, NOWHERE_AT_ALL)
+    let (_, h) = b.text_size(k)
+    let (spot, deg) = pcbnew.dimension.settled(b.dimension_tree(i), h, b.pen_of(k), pcbnew.geom.pt(at.x, at.y), angle)
+    b.settled.insert(k, (spot_of(spot), deg))
+}
+
+// The list of a dimension. Before KiCad 6 its lines were stored, from which its height is worked out.
+fn BoardPlot.dimension_tree(b: BoardPlot, i: u64) -> kicad_sexpr.Tree {
+    let first = b.d.kid(b.d.kid(i, "feature1"), "pts")
+    let second = b.d.kid(b.d.kid(i, "feature2"), "pts")
+    let bar = b.d.kid(b.d.kid(i, "crossbar"), "pts")
+    if first == NOWHERE_AT_ALL || second == NOWHERE_AT_ALL || bar == NOWHERE_AT_ALL { return b.plain_dimension(i) }
+    let (p, q) = (b.d.at(b.d.arg(first, 0)), b.d.at(b.d.arg(second, 0)))
+    let (e, s) = (b.d.at(b.d.arg(bar, 0)), b.d.at(b.d.arg(bar, 1)))
+    let high = distance(p, s).to_i64()
+    if (s.x - p.x).to_f64() * (e.y - s.y).to_f64() - (s.y - p.y).to_f64() * (e.x - s.x).to_f64() > 0.0 { high = -high }
+    let words = b.d.word(b.d.kid(i, "gr_text"), 0)
+    let at: u64 = 0
+    while at < words.len() && (words.byte(at) >= '0' && words.byte(at) <= '9' || words.byte(at) == '.' || words.byte(at) == ',' || words.byte(at) == '-' || words.byte(at) == '+' || words.byte(at) == ' ') { at += 1 }
+    let unit = words[at..words.len()].clone()
+    let units = if unit.starts_with("mi") || unit.starts_with("th") { "1" } else if unit.starts_with("in") || unit.starts_with("\"") { "0" } else { "2" }
+    let text = "(dimension (type aligned) (pts (xy ${mm_text(p.x)} ${mm_text(p.y)}) (xy ${mm_text(q.x)} ${mm_text(q.y)})) (height ${mm_text(high)})
+        (format (units $units) (units_format 1) (precision 4))
+        (style (thickness ${b.d.string(i, "width")}) (arrow_length 1.27) (text_position_mode 0) (extension_height 0.58642) (extension_offset 0) (keep_text_aligned yes)))"
+    let .Some(n) = (try kicad_sexpr.parse(text)).ok() else { return kicad_sexpr.build(b.d.text, b.d.n, i) }
+    kicad_sexpr.build(text, n, 0)
+}
+
+// The list of a dimension as it is, with the flags that KiCad 6 and 7 wrote as bare words spelled out.
+fn BoardPlot.plain_dimension(b: BoardPlot, i: u64) -> kicad_sexpr.Tree {
+    let text = ""
+    let from = b.d.n[i].start
+    for name in ["format", "style"] {
+        let list = b.d.kid(i, name)
+        if list == NOWHERE_AT_ALL { continue }
+        let k = list + 2
+        while k < b.d.n[list].after {
+            if !b.d.n[k].list && (b.d.raw(k) == "suppress_zeroes" || b.d.raw(k) == "keep_text_aligned") && b.d.n[k].start >= from {
+                text = "$text${b.d.text[from..b.d.n[k].start]}(${b.d.raw(k)} yes)"
+                from = b.d.n[k].end
             }
+            k = b.d.n[k].after
         }
     }
-    let unit = if units == "0" { "in" } else if units == "1" { "mils" } else { "mm" }
-    let form = b.d.string(how, "units_format")
-    let tail = if form == "1" { " $unit" } else if form == "2" { " ($unit)" } else { "" }
-    "${b.d.string(how, "prefix")}$text$tail${b.d.string(how, "suffix")}"
+    if text.is_empty() { return kicad_sexpr.build(b.d.text, b.d.n, i) }
+    text = "$text${b.d.text[from..b.d.n[i].end]}"
+    let .Some(n) = (try kicad_sexpr.parse(text)).ok() else { return kicad_sexpr.build(b.d.text, b.d.n, i) }
+    kicad_sexpr.build(text, n, 0)
 }
+
+fn mm_text(nm: i64) -> str { kicad_sexpr.unfixed(nm, 6) }
 
 // What a dimension draws besides its text, and that text's place.
 fn BoardPlot.dimension_art(mut b: BoardPlot, i: u64) -> (pcbnew.dimension.Art, pcbnew.dimension.Words) fails { Unsupported } {
-    let tree = kicad_sexpr.build(b.d.text, b.d.n, i)
+    let tree = b.dimension_tree(i)
     if tree.find("style") is .None { fail Unsupported { what: "dimension of an old board" } }
     let words = pcbnew.dimension.Words { q: pcbnew.geom.box_empty(), at: pcbnew.geom.pt(0, 0), deg: 0.0, width: 0, pen: 0, empty: true }
     let k = b.d.kid(i, "gr_text")

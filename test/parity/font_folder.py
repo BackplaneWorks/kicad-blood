@@ -1,6 +1,8 @@
 """Makes a folder with a font collection, a font of pictures alone and two broken files, out of Lato.
 
-    font_folder.py FOLDER
+    font_folder.py FOLDER [FSTYPE]
+
+FSTYPE 4 makes the collection one that may not be put into a PDF, as that of macOS is.
 """
 import sys
 from fontTools.ttLib import TTFont, TTCollection
@@ -10,6 +12,7 @@ for f,fam,sub,tf,ts in(('Regular','Avenir','Regular',None,None),('Bold','Avenir'
     t=TTFont(L+f+'.ttf'); n=t['name']; n.names=[x for x in n.names if x.nameID not in(1,2,4,6,16,17)]
     for i,s in((1,fam),(2,sub),(4,'Avenir '+f),(6,'Avenir-'+f),(16,tf),(17,ts)):
         if s: n.setName(s,i,3,1,0x409); n.setName(s,i,1,0,0)
+    if len(sys.argv)>2: t['OS/2'].fsType=int(sys.argv[2])
     c.fonts.append(t)
 c.save(out+'/Avenir.ttc')
 d=bytearray(open(L+'Italic.ttf','rb').read())
