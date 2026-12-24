@@ -1,0 +1,89 @@
+namespace pcbnew.drc
+
+// Connectivity is determined by copper and drill geometry, layer masks
+// and conditional padstack rules. UUIDs alone would miss in-place edits.
+priv fn contact_geometry(a: pcbnew.board.Board, x: pcbnew.geom.Span, b: pcbnew.board.Board, y: pcbnew.geom.Span) -> bool {
+    if x.len != y.len { return false }
+    for k in 0..x.len {
+        let p = a.geo.prims[x.first + k]
+        let q = b.geo.prims[y.first + k]
+        if p.len != q.len || p.r != q.r || p.closed != q.closed || p.fill != q.fill { return false }
+        for j in 0..p.len {
+            if a.geo.pts[p.first + j] != b.geo.pts[q.first + j] { return false }
+        }
+    }
+    true
+}
+
+priv fn same_conductor(a: pcbnew.board.Board, i: u64, b: pcbnew.board.Board, j: u64) -> bool {
+    let p = a.items[i]
+    let q = b.items[j]
+    if p.kind != q.kind || conductive(a,i) != conductive(b,j) { return false }
+    if p.kind != .Zone && !conductive(a,i) { return true }
+    if p.net != q.net || p.layers != q.layers || p.hr != q.hr || p.shapes.len() != q.shapes.len() { return false }
+    if p.at != q.at || p.end != q.end || p.mid != q.mid || p.width != q.width { return false }
+    if p.bb.x0 != q.bb.x0 || p.bb.x1 != q.bb.x1 || p.bb.y0 != q.bb.y0 || p.bb.y1 != q.bb.y1 { return false }
+    if p.kind == .Via {
+        let u = a.vias[p.sub]
+        let v = b.vias[q.sub]
+        if u.remove_unused != v.remove_unused || u.keep_ends != v.keep_ends || u.no_zone != v.no_zone ||
+           u.forced != v.forced || u.machined != v.machined || u.free != v.free { return false }
+    }
+    if p.kind == .Pad {
+        let u = a.pads[p.sub]
+        let v = b.pads[q.sub]
+        if u.remove_unused != v.remove_unused || u.keep_ends != v.keep_ends || u.no_zone != v.no_zone ||
+           u.forced != v.forced || u.machined != v.machined { return false }
+    }
+    if !contact_geometry(a,p.hole,b,q.hole) { return false }
+    for k in 0..p.shapes.len() {
+        if p.shapes[k].mask != q.shapes[k].mask || !contact_geometry(a,p.shapes[k].span,b,q.shapes[k].span) { return false }
+    }
+    true
+}
+
+// Replay unaffected edges in original order. A removed bridge can split
+// an entire island, so always derive component roots from the new edges.
+priv fn relink(mut s: State, b: pcbnew.board.Board, old: State, a: pcbnew.board.Board) -> bool {
+    let m = a.items.len()
+    let n = b.items.len()
+    if b.copper != a.copper || s.fills.len() != old.fills.len() || old.links.near.len() != m + old.fills.len() { return false }
+    if n > m + 1 || m > n + 1 { return false }
+    let cut: u64 = 0
+    while cut < n && cut < m && same_conductor(a, cut, b, cut) { cut += 1 }
+    let removed = m >= n && cut < m
+    let inserted = n >= m && cut < n
+    if removed && a.items[cut].kind == .Zone { return false }
+    if inserted && b.items[cut].kind == .Zone { return false }
+    // The suffix includes fill nodes, whose IDs start at the item count.
+    let first_old = if removed { cut + 1 } else { cut }
+    let first_new = if inserted { cut + 1 } else { cut }
+    for i in first_new..n {
+        if !same_conductor(a, first_old + (i - first_new), b, i) { return false }
+    }
+    for i in 0..n + s.fills.len() {
+        s.links.near.push([])
+        s.links.root.push(i)
+    }
+    for i in 0..n + s.fills.len() {
+        // An earlier neighbour owns the new edge. Requery it as well
+        // to preserve the layer-dependent ordering of its contacts.
+        if inserted && i <= cut && conductive(b,i) && (i == cut || pcbnew.geom.box_hits(b.items[i].bb, b.items[cut].bb)) {
+            for j in contacts(s,b,i) {
+                let other = if j < n { j } else { s.fills[j - n].item }
+                join(mut s,i,j,b.items[i].net == b.items[other].net)
+            }
+            continue
+        }
+        if inserted && i == cut { continue }
+        let x = if i < cut { i } else { first_old + (i - first_new) }
+        for y in old.links.near[x] {
+            if y <= x || (removed && y == cut) { continue }
+            let j = if y < cut { y } else { first_new + (y - first_old) }
+            let p = if i < n { i } else { s.fills[i - n].item }
+            let q = if j < n { j } else { s.fills[j - n].item }
+            join(mut s,i,j,b.items[p].net == b.items[q].net)
+        }
+    }
+    true
+}
