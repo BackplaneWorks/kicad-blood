@@ -233,8 +233,8 @@ pub fn Geo.rect(mut g: Geo, c: P, hx: i64, hy: i64, deg: f64, r: i64) -> u64 {
     g.seal(f, r, true, true)
 }
 
-/// Appends an arc through three points, without its start point. Chord error is under 1 um.
-pub fn arc_points(mut out: Vec<P>, a: P, m: P, b: P) {
+/// Appends an arc through three points, without its start point. Chords stay within `error`, half a micrometre unless told.
+pub fn arc_points(mut out: Vec<P>, a: P, m: P, b: P, error: f64 = 500.0) {
     let .Some(c) = arc_center(a, m, b) else {
         out.push(b)
         return
@@ -242,7 +242,7 @@ pub fn arc_points(mut out: Vec<P>, a: P, m: P, b: P) {
     let r = norm(a, c.0)
     let a0 = angle_of(c.0, a)
     let sweep = arc_sweep(a, m, b, c.0)
-    let steps = arc_steps(r, sweep)
+    let steps = arc_steps(r, sweep, error)
     for i in 1..steps {
         let t = a0 + sweep * i.to_f64() / steps.to_f64()
         out.push(P {
@@ -253,10 +253,10 @@ pub fn arc_points(mut out: Vec<P>, a: P, m: P, b: P) {
     out.push(b)
 }
 
-priv fn arc_steps(r: f64, sweep: f64) -> u64 {
+priv fn arc_steps(r: f64, sweep: f64, error: f64 = 500.0) -> u64 {
     let span = if sweep < 0.0 { -sweep } else { sweep }
     if r < 1000.0 { return 4 }
-    let step = 2.0 * std.f64.acos(1.0 - 500.0 / r)
+    let step = 2.0 * std.f64.acos(1.0 - error / r)
     std.num.clamp((span / step).to_u64() + 1, 4, 720)
 }
 
@@ -274,25 +274,104 @@ pub fn arc_sweep(a: P, m: P, b: P, c: P) -> f64 {
     if to_m <= to_b { to_b } else { to_b - tau }
 }
 
+/// Centre and radius of the circle through three points, found like KiCad's CalcArcCenter.
 pub fn arc_center(a: P, m: P, b: P) -> Option<(P, f64)> {
-    if a == b {
-        let c = mid(a, m)
+    let wide = std.num.max(a.x, std.num.max(m.x, b.x)) - std.num.min(a.x, std.num.min(m.x, b.x))
+    let tall = std.num.max(a.y, std.num.max(m.y, b.y)) - std.num.min(a.y, std.num.min(m.y, b.y))
+    if wide < 5 && tall < 5 {
+        let c = pt(third(a.x + m.x + b.x), third(a.y + m.y + b.y))
+        return .Some((c, norm(a, c)))
+    }
+    if touching(a, m) || touching(m, b) {
+        let c = halfway(a, b)
+        return .Some((c, norm(a, c)))
+    }
+    if touching(a, b) {
+        let c = halfway(a, m)
         return .Some((c, norm(a, c)))
     }
     let ax = (m.x - a.x).to_f64()
     let ay = (m.y - a.y).to_f64()
     let bx = (b.x - a.x).to_f64()
     let by = (b.y - a.y).to_f64()
-    let d = 2.0 * (ax * by - ay * bx)
+    let d = 2.0 * cross(ax, ay, bx, by)
     if d > -1.0 && d < 1.0 { return .None }
     let u = ax * ax + ay * ay
     let v = bx * bx + by * by
-    let cx = (by * u - ay * v) / d
-    let cy = (ax * v - bx * u) / d
-    .Some((P { x: a.x + round(cx), y: a.y + round(cy) }, (cx * cx + cy * cy).sqrt()))
+    let cx = cross(u, v, ay, by) / d
+    let cy = cross(v, u, bx, ax) / d
+    let x = a.x.to_f64() + cx
+    let y = a.y.to_f64() + cy
+    // KiCad prefers a centre on a round place when it lies on the circle to within a nanometre.
+    for grid in [100.0f64, 10.0] {
+        let sx = std.f64.floor(x / grid + 0.5) * grid
+        let sy = std.f64.floor(y / grid + 0.5) * grid
+        let ra = far_from(a, sx, sy)
+        let rm = far_from(m, sx, sy)
+        let rb = far_from(b, sx, sy)
+        if std.f64.max(ra, std.f64.max(rm, rb)) - std.f64.min(ra, std.f64.min(rm, rb)) <= 1.0 {
+            return .Some((P { x: round(sx), y: round(sy) }, ra))
+        }
+    }
+    .Some((P { x: round(x), y: round(y) }, (cx * cx + cy * cy).sqrt()))
+}
+
+/// a * d - b * c without losing digits where the two nearly cancel.
+priv fn cross(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let w = b * c
+    std.f64.fma(a, d, -w) + std.f64.fma(-b, c, w)
+}
+
+priv fn third(v: i64) -> i64 { round(v.to_f64() / 3.0) }
+
+priv fn halfway(a: P, b: P) -> P { pt(round((a.x + b.x).to_f64() / 2.0), round((a.y + b.y).to_f64() / 2.0)) }
+
+/// Points less than two nanometres apart are one point to KiCad's arcs.
+priv fn touching(a: P, b: P) -> bool { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) < 4 }
+
+priv fn far_from(p: P, x: f64, y: f64) -> f64 {
+    let dx = x - p.x.to_f64()
+    let dy = y - p.y.to_f64()
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// An arc whose points lie on one line to within a nanometre is a line to KiCad.
+pub fn nearly_straight(a: P, m: P, b: P) -> bool {
+    let ux = (m.x - a.x).to_f64()
+    let uy = (m.y - a.y).to_f64()
+    let vx = (b.x - m.x).to_f64()
+    let vy = (b.y - m.y).to_f64()
+    if ux * vx + uy * vy <= 0.0 { return false }
+    let cross = ux * vy - uy * vx
+    let long = std.f64.max(ux * ux + uy * uy, vx * vx + vy * vy)
+    // The square of the distance rounds to whole square nanometres.
+    cross * cross < 1.5 * long
+}
+
+/// A drawn arc. KiCad keeps its start, centre and angle and works the middle and the end out from them again.
+pub fn Geo.drawn_arc(mut g: Geo, a: P, m: P, b: P, r: i64) -> u64 {
+    let q = rounded_arc(a, m, b)
+    g.arc(q[0], q[1], q[2], r)
+}
+
+/// Start, middle and end of a drawn arc as KiCad works them out again.
+pub fn rounded_arc(a: P, m: P, b: P) -> [P; 3] {
+    let .Some(c) = arc_center(a, m, b) else { return [a, m, b] }
+    let from = signed_bearing(c.0, a)
+    let to = signed_bearing(c.0, b)
+    if to == from { to = from + 360.0 }
+    while to < from { to += 360.0 }
+    let sweep = to - from
+    [a, swung(a, c.0, -sweep / 2.0), swung(a, c.0, -sweep)]
+}
+
+priv fn swung(p: P, c: P, deg: f64) -> P {
+    let q = rotate(sub(p, c), deg)
+    add(q, c)
 }
 
 pub fn Geo.arc(mut g: Geo, a: P, m: P, b: P, r: i64) -> u64 {
+    if nearly_straight(a, m, b) { return g.seg(a, b, r) }
     let f = g.pts.len()
     let run: Vec<P> = [a]
     arc_points(mut run, a, m, b)
@@ -477,7 +556,7 @@ priv fn signed_bearing(c: P, p: P) -> f64 {
     if x == 0 { return if y > 0 { 90.0 } else { -90.0 } }
     if x == y { return if x > 0 { 45.0 } else { -135.0 } }
     if x == -y { return if x > 0 { -45.0 } else { 135.0 } }
-    std.f64.atan2(y.to_f64(), x.to_f64()) / (3.14159265358979323846 / 180.0)
+    kicad_geom.exact.atan2(y.to_f64(), x.to_f64()) / (3.14159265358979323846 / 180.0)
 }
 
 /// The point of the whole circle nearest to `p`, or with `far` the one farthest from it.
