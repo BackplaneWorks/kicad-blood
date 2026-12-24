@@ -148,6 +148,35 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
         desk.closed.push(doc);
     }
 }
+pub(super) fn saved_stamp(doc: u64) -> Option<Stamp> {
+    lock(&DESK).docs.iter().find(|d| d.doc == doc)?.stamp
+}
+
+// A SaveDocument on a schematic root may write several open sheets. Check each
+// changed file against the exact live writer output while still holding the
+// request turn. A rejected request or a third-party rewrite must not silently
+// authorize the next human save to overwrite a different version.
+fn remember_api_saves(a: Api) {
+    let mut desk = lock(&DESK);
+    for entry in &mut desk.docs {
+        if !matches!(entry.state, State::Attached) {
+            continue;
+        }
+        let Some(stamp) = Stamp::of(&entry.path) else { continue };
+        if Some(stamp) == entry.stamp {
+            continue;
+        }
+        let Ok(bytes) = read(0, |p, n, r| unsafe {
+            a.kb_doc_serialize(entry.doc, p, n, r)
+        }) else { continue };
+        if std::fs::read(&entry.path).is_ok_and(|disk| disk == bytes)
+            && Stamp::of(&entry.path) == Some(stamp)
+        {
+            entry.stamp = Some(stamp);
+        }
+    }
+}
+
 /// Whether agents can be editing this document.
 pub(super) fn attached(doc: u64) -> bool {
     lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
@@ -283,6 +312,11 @@ pub(crate) fn answer_from(
         };
         if let Some(answer) = done {
             if !apart {
+                if kind(request) == Some("kiapi.common.commands.SaveDocument")
+                    && matches!(answer, Answer::Reply(_))
+                {
+                    remember_api_saves(a);
+                }
                 if matches!(kind(request), Some("kiapi.backplane.v2.SetReviewFocus" | "kiapi.backplane.v2.ClearReviewFocus"))
                     && let Answer::Reply(bytes) = &answer
                     && let Ok(state) = review_reply(bytes)
@@ -565,6 +599,47 @@ pub(crate) fn kind(request: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated KiCad API server, KB_TEST_BOARD with footprints or symbols and real Blood library"]
+    fn api_save_then_external_rewrite() {
+        use crate::engine::{Document, Edit};
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let path = tmp.path().join(source.file_name().unwrap());
+        let (item_kind, doc_kind) = if path.extension().unwrap() == "kicad_sch" {
+            ("symbol", 1)
+        } else {
+            ("footprint", 3)
+        };
+        fs::copy(&source, &path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let item = doc.scene().unwrap().items().iter()
+            .find(|i| doc.kind(i.id).is_ok_and(|(k, locked)| k == item_kind && !locked))
+            .unwrap().id;
+        let movement = Edit::Move { ids: vec![item], delta: [0.25, 0.] };
+        doc.apply(&movement).unwrap();
+        let req = call("agent:save", "kiapi.common.commands.SaveDocument", &field(1, &[8, doc_kind]));
+        assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
+        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
+        assert!(!doc.written_elsewhere());
+        doc.apply(&movement).unwrap();
+        doc.save().unwrap();
+        doc.apply(&movement).unwrap();
+        let replacement = tmp.path().join("replacement");
+        fs::copy(&source, &replacement).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(doc.written_elsewhere());
+        assert!(doc.save().unwrap_err().contains("Save As"));
+        assert!(doc.dirty());
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&path).unwrap());
+        let copy = tmp.path().join("recovered").with_extension(path.extension().unwrap());
+        doc.save_as(&copy).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), doc.text().unwrap().as_bytes());
+        assert!(!doc.dirty());
+    }
 
     #[test]
     fn notice_history_survives_repeated_reads_and_is_bounded() {
