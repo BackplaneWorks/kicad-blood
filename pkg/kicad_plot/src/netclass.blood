@@ -1,0 +1,165 @@
+/// The parts of a project file that change how a schematic is drawn.
+namespace kicad_plot
+
+struct Class {
+    name: str
+    priority: i64
+    wire: Option<i64>
+    bus: Option<i64>
+    dash: Option<u64>
+    color: Option<Color>
+}
+
+/// How a net's wires are drawn.
+pub struct NetLook {
+    pub classes: str
+    pub wire: i64
+    pub bus: i64
+    pub dash: u64
+    pub color: Option<Color>
+}
+
+pub struct Drawing {
+    classes: Vec<Class>
+    /// (class, pattern)
+    patterns: Vec<(str, str)>
+    assigned: Map<str, Vec<str>>
+    looks: Map<str, u64>
+    found: Vec<NetLook>
+    line: i64 = 1524
+    dash_ratio: f64 = 12.0
+    gap_ratio: f64 = 3.0
+    junction: u64 = 3
+    text_offset: f64 = 0.15
+    pin_symbol: i64 = 6350
+    dnp_marks: bool = true
+    hops: bool = false
+    intersheet: bool = false
+}
+
+fn mils(v: f64) -> i64 { near(v * 254.0) }
+
+/// `rgb(1, 2, 3)` or `rgba(1, 2, 3, 0.5)`.
+fn css_color(s: str) -> Option<Color> {
+    let from = s.find("(") catch { _ => return .None }
+    let end = s.find(")") catch { _ => return .None }
+    let inner = s[(from + 1)..end].clone()
+    let part = inner.split(",")
+    if part.len() < 3 { return .None }
+    let a = if part.len() > 3 { number(part[3].trim()) } else { 1.0 }
+    let c = Color {
+        r: number(part[0].trim()) / 255.0, g: number(part[1].trim()) / 255.0, b: number(part[2].trim()) / 255.0, a
+    }
+    if c.r == 0.0 && c.g == 0.0 && c.b == 0.0 && c.a == 0.0 { .None } else { .Some(c) }
+}
+
+pub fn read_drawing(text: str) -> Drawing fails { std.json.Bad } {
+    let d = Drawing { classes: [], patterns: [], assigned: Map.new(), looks: Map.new(), found: [] }
+    if text.is_empty() { return d }
+    let root = std.json.Cursor.new(text)
+    if root.opt_field("schematic")? is .Some(sch) {
+        if sch.opt_field("drawing")? is .Some(k) {
+            d.line = mils(k.f64_or("default_line_thickness", 6.0)?)
+            d.dash_ratio = k.f64_or("dashed_lines_dash_length_ratio", 12.0)?
+            d.gap_ratio = k.f64_or("dashed_lines_gap_length_ratio", 3.0)?
+            d.junction = k.u64_or("junction_size_choice", 3)?
+            d.text_offset = k.f64_or("text_offset_ratio", 0.15)?
+            d.pin_symbol = mils(k.f64_or("pin_symbol_size", 25.0)?)
+            d.dnp_marks = k.bool_or("show_dnp_markers", true)?
+            d.hops = k.u64_or("hop_over_size_choice", 0)? != 0
+            d.intersheet = k.bool_or("intersheets_ref_show", false)?
+        }
+    }
+    if root.opt_field("net_settings")? is .Some(net) {
+        if net.opt_field("classes")? is .Some(all) {
+            while all.next_elem()? is .Some(c) {
+                let color: Option<Color> = .None
+                if c.opt_str("schematic_color")? is .Some(s) { color = css_color(s) }
+                let wire: Option<i64> = .None
+                if c.opt_f64("wire_width")? is .Some(v) { wire = .Some(mils(v)) }
+                let bus: Option<i64> = .None
+                if c.opt_f64("bus_width")? is .Some(v) { bus = .Some(mils(v)) }
+                d.classes.push(Class {
+                    name: c.str_or("name", "")?, priority: c.i64_or("priority", 2147483647)?, wire, bus
+                    dash: c.opt_u64("line_style")?, color
+                })
+            }
+        }
+        if net.opt_field("netclass_patterns")? is .Some(all) {
+            if !is_null(all) {
+                while all.next_elem()? is .Some(p) {
+                    d.patterns.push((p.str_or("netclass", "")?, p.str_or("pattern", "")?))
+                }
+            }
+        }
+        if net.opt_field("netclass_assignments")? is .Some(all) {
+            if !is_null(all) {
+                while all.next_field()? is .Some(f) {
+                    let names: Vec<str> = []
+                    let one = f.value.as_str() catch { _ => "" }
+                    if !one.is_empty() { names.push(one) } else {
+                        while f.value.next_elem()? is .Some(n) { names.push(n.as_str()?) }
+                    }
+                    d.assigned.insert(f.key_str()?, names)
+                }
+            }
+        }
+    }
+    d
+}
+
+fn is_null(c: std.json.Cursor) -> bool { (try c.as_null()).is_ok() }
+
+fn Drawing.classes_of(d: Drawing, net: str) -> Vec<u64> fails { Unsupported } {
+    let names: Set<str> = Set.new()
+    if d.assigned.lookup(net) is .Some(all) { for n in all { names.insert(n.clone()) } }
+    for p in d.patterns {
+        let (class, pattern) = p
+        if eeschema.erc.wildcard(pattern, net) || regex_match(pattern, net)? == .Some(true) { names.insert(class.clone()) }
+    }
+    let out: Vec<u64> = []
+    for i in 0..d.classes.len() {
+        if d.classes[i].name != "Default" && names.contains(d.classes[i].name) { out.push(i) }
+    }
+    out.sort_by() { a, b =>
+        let x = d.classes[a].priority
+        let y = d.classes[b].priority
+        if x != y { x.cmp(y) } else { d.classes[a].name.cmp(d.classes[b].name) }
+    }
+    out
+}
+
+fn Drawing.merge(d: Drawing, classes: [u64]) -> NetLook {
+    let wire: Option<i64> = .None
+    let bus: Option<i64> = .None
+    let dash: Option<u64> = .None
+    let color: Option<Color> = .None
+    let names = ""
+    let order: Vec<u64> = []
+    for i in classes { order.push(i) }
+    for i in 0..d.classes.len() { if d.classes[i].name == "Default" { order.push(i) } }
+    for i in order {
+        if d.classes[i].name != "Default" { names = "$names,${d.classes[i].name}" }
+        if wire.is_none() { wire = d.classes[i].wire }
+        if bus.is_none() { bus = d.classes[i].bus }
+        if dash.is_none() { dash = d.classes[i].dash }
+        if color.is_none() { color = d.classes[i].color }
+    }
+    NetLook { classes: names, wire: wire ?? 1524, bus: bus ?? 3048, dash: dash ?? SOLID, color }
+}
+
+/// The look of a net, or of a bus with the given member nets.
+pub fn Drawing.look(mut d: Drawing, net: str, members: [str]) -> u64 fails { Unsupported } {
+    if d.looks.lookup(net) is .Some(i) { return i }
+    let own = d.classes_of(net)?
+    if own.is_empty() && !members.is_empty() {
+        let first = d.classes_of(members[0])?
+        let same = true
+        for m in members { if d.classes_of(m)? != first { same = false } }
+        if same { own = first }
+    }
+    let k = d.found.len()
+    d.found.push(d.merge(own))
+    d.looks.insert(net.clone(), k)
+    k
+}

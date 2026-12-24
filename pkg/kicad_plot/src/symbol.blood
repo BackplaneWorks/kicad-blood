@@ -1,0 +1,489 @@
+/// Library symbol bodies: shapes, texts and pins, and how they are drawn.
+namespace kicad_plot
+
+struct Look {
+    page: Color
+    device: Color
+    body: Color
+    pin: Color
+    pin_name: Color
+    pin_number: Color
+    line: i64
+    pin_symbol: i64
+    text_gap: i64
+}
+
+/// A drawn shape of a symbol body or of a sheet.
+struct Figure {
+    /// 'l' polyline, 'r' rectangle, 'c' circle, 'a' arc
+    kind: u8
+    pts: Vec<P>
+    radius: i64 = 0
+    stroke: Stroke
+    /// 'n' none, 'o' outline colour, 'b' body background, 'c' own colour
+    fill: u8
+    fill_color: Option<Color> = .None
+    unit: u64 = 0
+    style: u64 = 0
+}
+
+struct BodyText {
+    text: str
+    at: P
+    upright: bool
+    fx: Effects
+    unit: u64
+    style: u64
+}
+
+struct BodyPin {
+    number: str
+    name: str
+    kind: str
+    shape: str
+    at: P
+    /// 0 right, 1 up, 2 left, 3 down
+    way: u64
+    length: i64
+    hidden: bool
+    name_size: i64
+    number_size: i64
+    /// (name, kind, shape)
+    alts: Vec<(str, str, str)>
+    unit: u64
+    style: u64
+}
+
+struct Body {
+    figures: Vec<Figure>
+    texts: Vec<BodyText>
+    pins: Vec<BodyPin>
+    name_offset: i64 = 5080
+    show_names: bool = true
+    show_numbers: bool = true
+    local_power: bool = false
+}
+
+fn flip(p: P) -> P { P { x: p.x, y: -p.y } }
+
+fn read_points(t: kicad_sexpr.Tree, up: bool) -> Vec<P> fails { Unsupported } {
+    let out: Vec<P> = []
+    let .Some(list) = t.find("pts") else { return out }
+    let .List(items) = list else { return out }
+    for x in items {
+        if x is .Atom(_) { continue }
+        if x.head() != "xy" { fail Unsupported { what: "curved polygon" } }
+        let p = P { x: iu(x.arg(0)), y: iu(x.arg(1)) }
+        if up { p = flip(p) }
+        out.push(p)
+    }
+    out
+}
+
+/// Reads a polyline, rectangle, circle or arc; `up` for library coordinates.
+fn read_figure(t: kicad_sexpr.Tree, up: bool) -> Option<Figure> fails { Unsupported } {
+    let kind = t.head()
+    if t.find("start_ending").is_some() || t.find("end_ending").is_some() || t.find("ending").is_some() {
+        fail Unsupported { what: "line ending" }
+    }
+    let f = Figure { kind: 'l', pts: [], stroke: stroke_of(t), fill: 'n' }
+    if t.find("fill") is .Some(k) {
+        let v = k.value("type", 0)
+        f.fill_color = color_of(k)
+        if v == "outline" { f.fill = 'o' } else if v == "background" { f.fill = 'b' } else if v == "color" { f.fill = 'c' } else if v != "none" && !v.is_empty() {
+            fail Unsupported { what: "hatched fill" }
+        }
+    }
+    if kind == "polyline" {
+        f.pts = read_points(t, up)?
+        let n = f.pts.len()
+        // A filled outline that ends on a repeated point is closed there instead.
+        if up && f.fill != 'n' && n >= 3 && is_at(f.pts[n - 1], f.pts[n - 2]) { f.pts[n - 1] = f.pts[0] }
+    } else if kind == "rectangle" {
+        f.kind = 'r'
+        if iu(t.value("radius", 0)) != 0 { fail Unsupported { what: "rounded rectangle" } }
+        f.pts = [point(t, "start"), point(t, "end")]
+    } else if kind == "circle" {
+        f.kind = 'c'
+        f.pts = [point(t, "center")]
+        f.radius = iu(t.value("radius", 0))
+    } else if kind == "arc" {
+        f.kind = 'a'
+        f.pts = [point(t, "start"), point(t, "mid"), point(t, "end")]
+    } else { return .None }
+    if up && kind != "polyline" { for i in 0..f.pts.len() { f.pts[i] = flip(f.pts[i]) } }
+    if f.kind == 'a' {
+        // An arc is kept in one winding.
+        let c = arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))
+        let o = P { x: near(c.x), y: near(c.y) }
+        let a = f.pts[0]
+        let b = f.pts[2]
+        let sweep = turn(bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64()))
+        let mid = spin_about(a, o, -sweep / 2.0)
+        if apart(real(mid), real(f.pts[1])) > apart(real(mid), real(o)) {
+            f.pts[0] = b
+            f.pts[2] = a
+        }
+    }
+    .Some(f)
+}
+
+// `Name_1_2` is unit 1, body style 2.
+fn unit_of(name: str) -> (u64, u64) {
+    let part = name.split("_")
+    let n = part.len()
+    if n < 3 { return (0, 0) }
+    ((std.num.parse_u64(part[n - 2]) catch { _ => 0 }), (std.num.parse_u64(part[n - 1]) catch { _ => 0 }))
+}
+
+fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64) -> BodyPin fails { Unsupported } {
+    let .List(items) = t else { fail Unsupported { what: "pin" } }
+    let alts: Vec<(str, str, str)> = []
+    for x in items {
+        if x is .Atom(_) { continue }
+        let h = x.head()
+        if h == "alternate" { alts.push((x.arg(0), x.arg(1), x.arg(2))) } else if h != "at" && h != "length" && h != "hide" && h != "name" && h != "number" && h != "uuid" {
+            fail Unsupported { what: "pin $h" }
+        }
+    }
+    let angle = t.value("at", 2)
+    let name = t.find("name") ?? kicad_sexpr.Tree.List([])
+    let number = t.find("number") ?? kicad_sexpr.Tree.List([])
+    let shown = name.arg(0)
+    BodyPin {
+        number: number.arg(0), name: if shown == "~" { "" } else { shown }, kind: t.arg(0), shape: t.arg(1)
+        at: flip(point(t, "at")), way: if angle == "90" { 1 } else if angle == "180" { 2 } else if angle == "270" { 3 } else { 0 }
+        length: iu(t.value("length", 0)), hidden: has_word(t, "hide")
+        name_size: effects_of(name, version)?.w, number_size: effects_of(number, version)?.w, alts, unit, style
+    }
+}
+
+fn read_body(t: kicad_sexpr.Tree, version: u64) -> Body fails { Unsupported } {
+    let b = Body { figures: [], texts: [], pins: [] }
+    if t.find("extends").is_some() { fail Unsupported { what: "derived symbol" } }
+    if t.find("pin_names") is .Some(p) {
+        b.show_names = !has_word(p, "hide")
+        if p.find("offset") is .Some(o) { b.name_offset = iu(o.arg(0)) }
+    }
+    if t.find("pin_numbers") is .Some(p) { b.show_numbers = !has_word(p, "hide") }
+    if t.find("power") is .Some(p) { b.local_power = p.arg(0) == "local" }
+    let .List(items) = t else { return b }
+    for part in items {
+        let whole = part.head() != "symbol"
+        let (unit, style) = unit_of(if whole { "" } else { part.arg(0) })
+        if whole {
+            read_body_item(mut b, part, unit, style, version)?
+        } else if part is .List(kids) {
+            for x in kids { read_body_item(mut b, x, unit, style, version)? }
+        }
+    }
+    b
+}
+
+fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64) fails { Unsupported } {
+    if x is .Atom(_) { return }
+    let kind = x.head()
+    if kind == "text_box" || kind == "bezier" || kind == "ellipse" || kind == "ellipse_arc" { fail Unsupported { what: kind } }
+    if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "text" && kind != "pin" { return }
+    if has_word(x, "private") { return }
+    if kind == "pin" {
+        b.pins.push(read_pin(x, unit, style, version)?)
+    } else if kind == "text" {
+        let fx = effects_of(x, version)?
+        let angle = number(x.value("at", 2))
+        if fx.hide { return }
+        b.texts.push(BodyText {
+            text: x.arg(0), at: flip(point(x, "at")), upright: angle == 900.0 || angle == 2700.0, fx, unit, style
+        })
+    } else if read_figure(x, true)? is .Some(f) {
+        f.unit = unit
+        f.style = style
+        b.figures.push(f)
+    }
+}
+
+fn applies(unit: u64, style: u64, u: u64, s: u64) -> bool { (unit == 0 || u == 0 || unit == u) && (style == 0 || s == 0 || style == s) }
+
+/// SCH_SHAPE::Plot.
+fn draw_figure(mut c: Canvas, f: Figure, back: bool, t: Turn, at: P, layer: Color, look: Look, dim: bool, default_line: i64) {
+    let color = layer
+    let width = if f.stroke.width < 0 { 0 } else if f.stroke.width == 0 { default_line } else { high(f.stroke.width, THIN) }
+    let fill = false
+    let dash = SOLID
+    if back {
+        if f.fill == 'c' { color = f.fill_color ?? layer } else if f.fill == 'b' { color = look.body } else { return }
+        width = 0
+        fill = true
+    } else {
+        color = f.stroke.color ?? layer
+        dash = f.stroke.dash ?? SOLID
+        fill = f.fill == 'o'
+    }
+    if dim { color = faded(color, look.page) }
+    c.pen.color = color
+    c.pen.dash = dash
+    let pts: Vec<P> = []
+    for p in f.pts { pts.push(plus(t.at(p), at)) }
+    if f.kind == 'l' {
+        c.poly(pts, fill, width)
+    } else if f.kind == 'r' {
+        c.rect(pts[0], pts[1], fill, width)
+    } else if f.kind == 'c' {
+        c.circle(pts[0], f.radius * 2, fill, width)
+    } else {
+        let (a, m, b) = plotted_arc(pts[0], pts[1], pts[2])
+        let (o, r, from, sweep) = arc_through(real(a), real(m), real(b))
+        c.arc(o, r, from, sweep, fill, width)
+    }
+    c.pen.dash = SOLID
+}
+
+/// SCH_TEXT::Plot for a text of a symbol body.
+fn draw_body_text(mut c: Canvas, b: BodyText, text: str, t: Turn, at: P, look: Look, dim: bool) {
+    let color = b.fx.color ?? look.device
+    if dim { color = faded(color, look.page) }
+    let width = high(b.fx.pen(look.line), THIN)
+    let level = (t.x1 != 0) != b.upright
+    let turned = if !b.upright { if level { t.x1 < 0 } else { t.x2 > 0 } } else { if level { t.y1 > 0 } else { t.y2 < 0 } }
+    let hj = if turned { -b.fx.hjust } else { b.fx.hjust }
+    let vj = b.fx.vjust
+    if t.x1 * t.y2 - t.x2 * t.y1 < 0 && !b.upright == (t.x1 > 0) { vj = -vj }
+    let lines = text.split("\n")
+    let pitch = near(line_pitch(b.fx.h))
+    let p = plus(t.at(b.at), at)
+    let n = lines.len().to_i64() - 1
+    let shift = if vj == MID { n * pitch / 2 } else if vj == HIGH { n * pitch } else { 0 }
+    if level { p.y -= shift } else { p.x -= shift }
+    for s in lines {
+        let l = b.fx.label(s.clone(), p, if level { 0.0 } else { 90.0 })
+        l.hjust = hj
+        l.vjust = vj
+        c.text(l, color, width)
+        if level { p.y += pitch } else { p.x += pitch }
+    }
+}
+
+fn pin_way(t: Turn, way: u64) -> P {
+    t.at(if way == 0 { P { x: 1, y: 0 } } else if way == 1 { P { x: 0, y: -1 } } else if way == 2 { P { x: -1, y: 0 } } else { P { x: 0, y: 1 } })
+}
+
+/// SCH_PIN::Plot: `name`, `kind` and `shape` are the chosen alternate's.
+fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kind: str, shape: str, t: Turn, at: P, look: Look, dim: bool)
+    fails { Unsupported }
+{
+    if pin.hidden { return }
+    let d = pin_way(t, pin.way)
+    let pos = plus(t.at(pin.at), at)
+    let root = P { x: pos.x + d.x * pin.length, y: pos.y + d.y * pin.length }
+    // KiCad's map runs from the body back to the pin's end.
+    let mx = -d.x
+    let my = -d.y
+    let x = root.x
+    let y = root.y
+    let outer = if look.pin_symbol != 0 { look.pin_symbol } else { pin.number_size / 2 }
+    let inner = if look.pin_symbol != 0 { look.pin_symbol } else if pin.name_size != 0 { pin.name_size / 2 } else { pin.number_size / 2 }
+    c.pen.color = if dim { faded(look.pin, look.page) } else { look.pin }
+    c.pen.width = look.line
+    let flat = my == 0
+    if shape == "inverted" || shape == "inverted_clock" {
+        c.circle(P { x: mx * outer + x, y: my * outer + y }, outer * 2, false, look.line)
+        c.line(P { x: mx * outer * 2 + x, y: my * outer * 2 + y }, pos)
+    } else if shape == "edge_clock_high" {
+        if flat { c.path([P { x, y: y + inner }, P { x: x + mx * inner * 2, y }, P { x, y: y - inner }]) } else {
+            c.path([P { x: x + inner, y }, P { x, y: y + my * inner * 2 }, P { x: x - inner, y }])
+        }
+        c.line(P { x: mx * inner * 2 + x, y: my * inner * 2 + y }, pos)
+    } else { c.line(root, pos) }
+    if shape == "clock" || shape == "inverted_clock" || shape == "clock_low" {
+        if flat { c.path([P { x, y: y + inner }, P { x: x - mx * inner * 2, y }, P { x, y: y - inner }]) } else {
+            c.path([P { x: x + inner, y }, P { x, y: y - my * inner * 2 }, P { x: x - inner, y }])
+        }
+    }
+    let o2 = outer * 2
+    if shape == "input_low" || shape == "clock_low" {
+        if flat { c.path([P { x: x + mx * o2, y }, P { x: x + mx * o2, y: y - o2 }, root]) } else {
+            c.path([P { x, y: y + my * o2 }, P { x: x - o2, y: y + my * o2 }, root])
+        }
+    }
+    if shape == "output_low" {
+        if flat { c.line(P { x, y: y - o2 }, P { x: x + mx * o2, y }) } else { c.line(P { x: x - o2, y }, P { x, y: y + my * o2 }) }
+    } else if shape == "non_logic" {
+        let p = (mx + my) * outer
+        let q = (my - mx) * outer
+        c.line(P { x: x - p, y: y - q }, P { x: x + p, y: y + q })
+        let r = (mx - my) * outer
+        let s = (my + mx) * outer
+        c.line(P { x: x - r, y: y - s }, P { x: x + r, y: y + s })
+    }
+    if kind == "no_connect" {
+        c.line(P { x: pos.x - 3810, y: pos.y - 3810 }, P { x: pos.x + 3810, y: pos.y + 3810 })
+        c.line(P { x: pos.x + 3810, y: pos.y - 3810 }, P { x: pos.x - 3810, y: pos.y + 3810 })
+    }
+
+    let number = pin.number.clone()
+    if number.starts_with("[") && number.ends_with("]") {
+        if number.contains("\\") { fail Unsupported { what: "stacked pin number" } }
+        let inner = number[1..(number.len() - 1)].clone()
+        let part = inner.split(",")
+        let one = "["
+        for i in 0..part.len() {
+            if i > 0 { one.push(",") }
+            one.push(part[i].trim())
+        }
+        one.push("]")
+        let size = pin.number_size
+        if font.limits(one, size, size, near(size.to_f64() / 8.0), false).x > high(pin.length, 12700) && b.show_numbers {
+            one = "["
+            for i in 0..part.len() {
+                if i > 0 { one.push("\n") }
+                one.push(part[i].trim())
+            }
+            one.push("]")
+        }
+        number = one
+    }
+    let with_name = b.show_names && !name.is_empty() && pin.name_size != 0
+    let with_number = b.show_numbers && !number.is_empty() && pin.number_size != 0
+    let gap = look.text_gap + 1016 + look.line
+    let mid = P { x: (root.x + pos.x) / 2, y: (root.y + pos.y) / 2 }
+    let angle = if flat { 0.0 } else { 90.0 }
+    let above = if flat { P { x: mid.x, y: y - gap } } else { P { x: x - gap, y: mid.y } }
+    let below = if flat { P { x: mid.x, y: y + gap } } else { P { x: x + gap, y: mid.y } }
+    let name_color = if dim { faded(look.pin_name, look.page) } else { look.pin_name }
+    let number_color = if dim { faded(look.pin_number, look.page) } else { look.pin_number }
+    let nw = pin.name_size
+    let mw = pin.number_size
+    if with_name && b.name_offset != 0 {
+        let in_at = P { x: x + d.x * b.name_offset, y: y + d.y * b.name_offset }
+        let hj = if d.x > 0 || d.y < 0 { LOW } else { HIGH }
+        c.text(Label { text: name.clone(), at: in_at, angle, w: nw, h: nw, hjust: hj, vjust: MID }, name_color, look.line)
+    } else if with_name {
+        c.text(Label { text: name.clone(), at: above, angle, w: nw, h: nw, hjust: MID, vjust: HIGH }, name_color, look.line)
+    }
+    if !with_number { return }
+    let under = with_name && b.name_offset == 0
+    let spot = if under { below } else { above }
+    let side = if under { LOW } else { HIGH }
+    if !number.contains("\n") {
+        c.text(Label { text: number, at: spot, angle, w: mw, h: mw, hjust: MID, vjust: side }, number_color, look.line)
+        return
+    }
+    if !under {
+        // A mirrored symbol keeps the block on the side it was drawn on.
+        let side_of = if pin.way % 2 == 1 { P { x: -1, y: 0 } } else { P { x: 0, y: -1 } }
+        let m = t.at(side_of)
+        if flat && m.x == 0 && m.y == 1 || !flat && m.y == 0 && m.x == 1 {
+            spot = if flat { P { x: spot.x, y: 2 * pos.y - spot.y } } else { P { x: 2 * pos.x - spot.x, y: spot.y } }
+            side = LOW
+        }
+    }
+    draw_stack(mut c, mut font, number[1..(number.len() - 1)].clone(), spot, flat, side, mw, number_color, look.line)
+}
+
+fn brace(mut c: Canvas, a: P, b: P, off: i64, flat: bool) {
+    let mid = P { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+    let half = if flat { P { x: off / 2, y: 0 } } else { P { x: 0, y: off / 2 } }
+    let full = if flat { P { x: off, y: 0 } } else { P { x: 0, y: off } }
+    let p = plus(a, half)
+    let q = plus(mid, full)
+    let r = plus(b, half)
+    c.line(a, p)
+    c.line(p, q)
+    c.line(q, r)
+    c.line(r, b)
+}
+
+/// The numbers of stacked pins, one a line, between braces.
+fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side: i64, size: i64, color: Color, pen: i64) {
+    let lines = text.split("\n")
+    let n = lines.len().to_i64()
+    let pitch = near(size.to_f64() * 1.3)
+    let first = if side == HIGH { -(2 * n - 1) * pitch / 2 } else if side == LOW { pitch / 2 } else { -(n - 1) * pitch / 2 }
+    first += if flat { at.y } else { at.x }
+    let widest: i64 = 0
+    for i in 0..lines.len() {
+        let s = lines[i].trim().clone()
+        widest = high(widest, font.limits(s, size, size, near(size.to_f64() / 8.0), false).x)
+        let v = first + i.to_i64() * pitch
+        let spot = if flat { P { x: at.x, y: v } } else { P { x: v, y: at.y } }
+        c.text(Label { text: s, at: spot, angle: if flat { 0.0 } else { 90.0 }, w: size, h: size, hjust: MID, vjust: MID }, color, pen)
+    }
+    c.pen.width = pen
+    let wide = size / 3
+    let gap = widest / 2 + wide
+    let from = first - 2 * wide
+    let to = first + (n - 1) * pitch
+    for sign in [-1i64, 1] {
+        let a = if flat { P { x: at.x + sign * gap, y: from } } else { P { x: from, y: at.y + sign * gap } }
+        let b = if flat { P { x: at.x + sign * gap, y: to } } else { P { x: to, y: at.y + sign * gap } }
+        brace(mut c, a, b, sign * wide, flat)
+    }
+}
+
+/// The box of a body in library coordinates. With `pins`, pins count whole; else only their roots.
+fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Look) -> Option<Box> {
+    let all: Vec<Box> = []
+    for f in b.figures {
+        if !applies(f.unit, f.style, unit, style) || f.pts.is_empty() { continue }
+        let pts: Vec<P> = []
+        for p in f.pts { pts.push(p) }
+        if f.kind == 'a' {
+            let (o, r, from, sweep) = arc_through(real(pts[0]), real(pts[1]), real(pts[2]))
+            let lo = if sweep < 0.0 { from + sweep } else { from }
+            let hi = if sweep < 0.0 { from } else { from + sweep }
+            for q in 0..9 {
+                let a = q.to_f64() * 90.0 - 360.0
+                if a < lo || a > hi { continue }
+                let (s, k) = sin_cos_deg(a)
+                pts.push(P { x: near(o.x + r * k), y: near(o.y + r * s) })
+            }
+        }
+        let box = box_of(pts[0], pts[0])
+        for p in pts { box = box.join(box_of(p, p)) }
+        all.push(box.grown(high(f.stroke.width, 0) / 2 + f.radius))
+    }
+    for t in b.texts {
+        if !applies(t.unit, t.style, unit, style) { continue }
+        let angle = if t.upright { 90.0 } else { 0.0 }
+        let box = font.text_box(t.fx.label(t.text.clone(), t.at, angle), t.fx.pen(0), true)
+        let p = spin_about(P { x: box.x, y: box.y }, t.at, angle)
+        let q = spin_about(P { x: box.right(), y: box.bottom() }, t.at, angle)
+        all.push(box_of(p, q))
+    }
+    for p in b.pins {
+        if p.hidden || !applies(p.unit, p.style, unit, style) { continue }
+        let plain = Turn { x1: 1, y1: 0, x2: 0, y2: 1 }
+        let d = pin_way(plain, p.way)
+        let root = P { x: p.at.x + d.x * p.length, y: p.at.y + d.y * p.length }
+        if !pins {
+            all.push(box_of(root, root))
+            continue
+        }
+        let o = if look.pin_symbol != 0 { look.pin_symbol } else { p.number_size / 2 }
+        let n = if look.pin_symbol != 0 { look.pin_symbol } else if p.name_size != 0 { p.name_size / 2 } else { p.number_size / 2 }
+        let r = box_of(P { x: 0, y: 0 }, P { x: p.length, y: 0 })
+        let at = p.length
+        let clock = box_of(P { x: at, y: -n }, P { x: at + n, y: n })
+        let low_box = box_of(P { x: at - o * 2, y: -o * 2 }, P { x: at, y: 0 })
+        let s = p.shape
+        if s == "inverted" || s == "inverted_clock" { r = r.join(box_of(P { x: at - o * 2, y: -o }, P { x: at, y: o })) }
+        if s == "clock" || s == "inverted_clock" || s == "clock_low" || s == "edge_clock_high" { r = r.join(clock) }
+        if s == "input_low" || s == "clock_low" || s == "edge_clock_high" { r = r.join(low_box) }
+        if s == "non_logic" { r = r.join(box_of(P { x: at - o, y: -o }, P { x: at + o, y: o })) }
+        if p.way == 1 { r = box_of(P { x: r.y, y: -r.x }, P { x: r.bottom(), y: -r.right() }) }
+        if p.way == 3 { r = box_of(P { x: r.y, y: r.x }, P { x: r.bottom(), y: r.right() }) }
+        if p.way == 2 { r.x -= r.center().x * 2 }
+        r.x += p.at.x
+        r.y += p.at.y
+        if p.kind != "no_connect" && p.kind != "free" { r = r.join(Box { x: p.at.x - 3810, y: p.at.y - 3810, w: 7620, h: 7620 }) }
+        all.push(r.grown(1))
+    }
+    if all.is_empty() { return .None }
+    let out = all[0]
+    for x in all { out = out.join(x) }
+    .Some(out)
+}
+
+fn Turn.box(t: Turn, b: Box, at: P) -> Box {
+    box_of(plus(t.at(P { x: b.x, y: b.y }), at), plus(t.at(P { x: b.right(), y: b.bottom() }), at))
+}

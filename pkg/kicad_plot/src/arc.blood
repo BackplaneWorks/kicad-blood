@@ -1,0 +1,85 @@
+/// Arcs through three points, as KiCad's trigo and SHAPE_ARC work them out.
+namespace kicad_plot
+
+fn det2(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let w = b * c
+    std.f64.fma(a, d, -w) + std.f64.fma(-b, c, w)
+}
+
+fn apart(a: PF, b: PF) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+/// CalcArcCenter.
+pub fn arc_center(a: PF, m: PF, b: PF) -> PF {
+    let wide = std.f64.max(a.x, std.f64.max(m.x, b.x)) - std.f64.min(a.x, std.f64.min(m.x, b.x))
+    let tall = std.f64.max(a.y, std.f64.max(m.y, b.y)) - std.f64.min(a.y, std.f64.min(m.y, b.y))
+    if wide < 5.0 && tall < 5.0 { return PF { x: (a.x + m.x + b.x) / 3.0, y: (a.y + m.y + b.y) / 3.0 } }
+    if apart(a, m) < 2.0 || apart(m, b) < 2.0 { return PF { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } }
+    if apart(a, b) < 2.0 { return PF { x: (a.x + m.x) / 2.0, y: (a.y + m.y) / 2.0 } }
+    let bx = m.x - a.x
+    let by = m.y - a.y
+    let cx = b.x - a.x
+    let cy = b.y - a.y
+    let b2 = std.f64.fma(bx, bx, by * by)
+    let c2 = std.f64.fma(cx, cx, cy * cy)
+    let d = 2.0 * det2(bx, by, cx, cy)
+    if d == 0.0 {
+        let k = 1.0e17 / std.f64.sqrt(cx * cx + cy * cy)
+        return PF { x: (a.x + b.x) / 2.0 + cy * k, y: (a.y + b.y) / 2.0 - cx * k }
+    }
+    let c = PF { x: a.x + det2(b2, c2, by, cy) / d, y: a.y + det2(c2, b2, cx, bx) / d }
+    if !(std.f64.abs(c.x) < 9007199254740992.0) || !(std.f64.abs(c.y) < 9007199254740992.0) { return c }
+    for grid in [100.0f64, 10.0] {
+        let s = PF { x: std.f64.floor(c.x / grid + 0.5) * grid, y: std.f64.floor(c.y / grid + 0.5) * grid }
+        let ra = apart(s, a)
+        let rm = apart(s, m)
+        let rb = apart(s, b)
+        if std.f64.max(ra, std.f64.max(rm, rb)) - std.f64.min(ra, std.f64.min(rm, rb)) <= 1.0 { return s }
+    }
+    c
+}
+
+/// The direction of a vector in degrees, exact on the axes and diagonals.
+pub fn bearing(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    if y == 0.0 { return if x >= 0.0 { 0.0 } else { -180.0 } }
+    if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
+    if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y, x) * 180.0 / HALF_TURN
+}
+
+pub fn real(p: P) -> PF { PF { x: p.x.to_f64(), y: p.y.to_f64() } }
+
+/// PLOTTER::Arc through three points: centre, radius, start and sweep.
+pub fn arc_through(a: PF, m: PF, b: PF) -> (PF, f64, f64, f64) {
+    let c = arc_center(a, m, b)
+    let from = bearing(a.x - c.x, a.y - c.y)
+    let to = bearing(b.x - c.x, b.y - c.y)
+    let det = (b.x - a.x) * (m.y - a.y) - (b.y - a.y) * (m.x - a.x)
+    let sweep = turn(to - from)
+    if det > 0.0 && sweep > 0.0 { sweep -= 360.0 }
+    // The centre is handed on in whole units, the angles and radius are not.
+    (PF { x: c.x.to_i64().to_f64(), y: c.y.to_i64().to_f64() }, apart(a, c), from, sweep)
+}
+
+/// The three points a schematic arc is plotted through once its centre is on the grid.
+pub fn plotted_arc(a: P, m: P, b: P) -> (P, P, P) {
+    let c = arc_center(real(a), real(m), real(b))
+    let o = P { x: near(c.x), y: near(c.y) }
+    let sweep = if a.x == b.x && a.y == b.y { 360.0 } else {
+        bearing((b.x - o.x).to_f64(), (b.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
+    }
+    let ccw = (b.x - m.x) * (a.y - m.y) - (b.y - m.y) * (a.x - m.x) > 0
+    if ccw && sweep < 0.0 { sweep += 360.0 }
+    if !ccw && sweep > 0.0 { sweep -= 360.0 }
+    (a, spin_about(a, o, -sweep / 2.0), spin_about(a, o, -sweep))
+}
+
+test "a quarter arc keeps its centre and radius" {
+    let (c, r, _, sweep) = arc_through(PF { x: 1000.0, y: 0.0 }, PF { x: 707.0, y: 707.0 }, PF { x: 0.0, y: 1000.0 })
+    assert c.x == 0.0 && c.y == 0.0 && r == 1000.0 && std.f64.abs(sweep) == 90.0
+}

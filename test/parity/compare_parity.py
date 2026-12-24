@@ -200,27 +200,13 @@ def main():
             if max_xy_err > 0.05:
                 failures.append(f"{name}: POS max coordinate diff {max_xy_err:.4f}mm > 0.05mm")
 
-            # 5. SVG, DXF, PDF
-            bt_s, _, _ = run_timed([blood_cli, "pcb", "export", "svg", "-o", str(bdir / "out.svg"), "-l", "F.Cu,Edge.Cuts", pcb_path])
-            ot_s, _, _ = run_timed([ORACLE_CLI, "pcb", "export", "svg", "-o", str(odir / "out.svg"), "-l", "F.Cu,Edge.Cuts", pcb_path])
-            svg_txt = (bdir / "out.svg").read_text()
-            if "<svg " not in svg_txt or "</svg>" not in svg_txt:
-                failures.append(f"{name}: invalid SVG output")
-            print(f"  svg     : blood={bt_s:6.1f}ms  oracle={ot_s:6.1f}ms  size={len(svg_txt)}B")
-
+            # 5. DXF (scripts/test-plot.sh compares SVG and PDF)
             bt_x, _, _ = run_timed([blood_cli, "pcb", "export", "dxf", "-o", str(bdir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
             ot_x, _, _ = run_timed([ORACLE_CLI, "pcb", "export", "dxf", "-o", str(odir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
             dxf_txt = (bdir / "out.dxf").read_text()
             if "ENTITIES" not in dxf_txt or "EOF" not in dxf_txt:
                 failures.append(f"{name}: invalid DXF output")
             print(f"  dxf     : blood={bt_x:6.1f}ms  oracle={ot_x:6.1f}ms  size={len(dxf_txt)}B")
-
-            bt_f, _, _ = run_timed([blood_cli, "pcb", "export", "pdf", "-o", str(bdir / "out.pdf"), "-l", "F.Cu,Edge.Cuts", pcb_path])
-            ot_f, _, _ = run_timed([ORACLE_CLI, "pcb", "export", "pdf", "-o", str(odir / "out.pdf"), "-l", "F.Cu,Edge.Cuts", pcb_path])
-            pdf_txt = (bdir / "out.pdf").read_text(errors="replace")
-            if not pdf_txt.startswith("%PDF-1.4") or "%%EOF" not in pdf_txt:
-                failures.append(f"{name}: invalid PDF output")
-            print(f"  pdf     : blood={bt_f:6.1f}ms  oracle={ot_f:6.1f}ms  size={len(pdf_txt)}B")
 
             # 6. BOM CSV (PCB) & BOM XML (SCH)
             bt_b, _, _ = run_timed([blood_cli, "pcb", "export", "bom", "-o", str(bdir / "pcb-bom.csv"), pcb_path])
@@ -240,11 +226,7 @@ def main():
 
                 bt_bx, _, _ = run_timed([blood_cli, "sch", "export", "python-bom", "-o", str(bdir / "sch-bom.xml"), sch_path])
                 ET.fromstring((bdir / "sch-bom.xml").read_text())
-                bt_ss, _, _ = run_timed([blood_cli, "sch", "export", "svg", "-o", str(bdir / "sch.svg"), sch_path])
-                bt_sp, _, _ = run_timed([blood_cli, "sch", "export", "pdf", "-o", str(bdir / "sch.pdf"), sch_path])
-                if "<svg " not in (bdir / "sch.svg").read_text() or not (bdir / "sch.pdf").read_text(errors="replace").startswith("%PDF-1.4"):
-                    failures.append(f"{name}: invalid schematic SVG/PDF")
-                print(f"  sch-doc : xml={bt_bx:5.1f}ms  svg={bt_ss:5.1f}ms  pdf={bt_sp:5.1f}ms")
+                print(f"  sch-xml : blood={bt_bx:5.1f}ms")
 
     print("\n=== Parity Summary ===")
     if failures:
