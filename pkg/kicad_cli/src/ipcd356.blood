@@ -1,0 +1,248 @@
+/// Native IPC-D-356A bare-board test netlist exporter (`pcb export ipcd356`).
+namespace kicad_cli.ipcd356;
+
+@derive(Copy)
+pub struct IpcD356Options {
+    pub metric: bool = false
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let n = if s.len() > width { width } else { s.len() }
+    for i in 0..n { out.push_byte(s.byte(i)) }
+    for _ in n..width { out.push_byte(' ') }
+}
+
+priv fn push_line80(mut out: std.bytes.Bytes, line: std.bytes.Bytes) {
+    let n = line.len()
+    let take = if n > 80 { 80 } else { n }
+    out.push_bytes(line.view_of()[0..take])
+    for _ in take..80 { out.push_byte(' ') }
+    out.push_byte('\n')
+}
+
+/// Convert nanometers to IPC-D-356A coordinate units:
+///   metric = false (CUST 0): 0.0001 inch = 2540 nm
+///   metric = true  (CUST 1): 0.001 mm    = 1000 nm
+priv fn nm_to_unit(nm: i64, metric: bool) -> i64 {
+    let denom: i64 = if metric { 1000 } else { 2540 }
+    if nm >= 0 { (nm + denom / 2) / denom } else { -((-nm + denom / 2) / denom) }
+}
+
+priv fn push_zero_padded(mut out: std.bytes.Bytes, v: u64, digits: u64) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64(v)
+    let len = buf.len()
+    if len < digits {
+        for _ in 0..digits - len { out.push_byte('0') }
+    }
+    let start = if len > digits { len - digits } else { 0 }
+    out.push_bytes(buf.view_of()[start..len])
+}
+
+priv fn push_signed6(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0 {
+        out.push_byte('-')
+        push_zero_padded(mut out, (-v).to_u64(), 6)
+    } else {
+        out.push_byte('+')
+        push_zero_padded(mut out, v.to_u64(), 6)
+    }
+}
+
+priv fn base36_4(n: u64) -> str {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let o = std.bytes.Bytes.with_capacity(4)
+    let d3 = (n / 46656) % 36
+    let d2 = (n / 1296) % 36
+    let d1 = (n / 36) % 36
+    let d0 = n % 36
+    o.push_byte(digits.byte(d3))
+    o.push_byte(digits.byte(d2))
+    o.push_byte(digits.byte(d1))
+    o.push_byte(digits.byte(d0))
+    o.to_str() ?? "0000"
+}
+
+priv fn ascii(s: str, upper: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if c < 33 || c > 126 { out.push_byte('?') }
+        else if upper && c >= 97 && c <= 122 { out.push_byte(c - 32) }
+        else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct Point {
+    net: str
+    reference: str
+    pin: str
+    kind: str
+    drill: i64
+    access: i64
+    x: i64
+    y: i64
+    sx: i64
+    sy: i64
+    rot: i64
+    mask: i64
+    first: i64 = 0
+    last: i64 = 0
+}
+
+priv fn points(board: kicad_cli.model.BoardModel) -> Vec<Point> {
+    let rows = Vec.new<Point>()
+    let count = board.copper_layers
+    for v in board.vias {
+        let (a,b) = kicad_cli.model.via_span(v, count)
+        let access = if a == 1 && b == count { 0 } else if b == count { count } else { a }
+        let mask: i64 = 0
+        if v.tent_front { mask += 1 }
+        if v.tent_back { mask += 2 }
+        rows.push(Point {
+            net: v.net.clone(), reference: "VIA", pin: "", kind: if access == 0 { "317" } else { "307" },
+            drill: v.drill_nm, access, x: v.x - board.aux_x, y: board.aux_y - v.y,
+            sx: v.size_nm, sy: 0, rot: 0, mask, first: a, last: b
+        })
+    }
+    for fp in board.footprints {
+        for p in fp.pads {
+            let front = kicad_cli.model.pad_on_layer(p, "F.Cu")
+            let back = kicad_cli.model.pad_on_layer(p, "B.Cu")
+            let access: i64 = -1
+            if front && back { access = 0 }
+            else if front { access = 1 }
+            else if back { access = count }
+            else {
+                for layer in p.layers {
+                    let n = kicad_cli.model.physical_layer(layer, count)
+                    if n > 0 && (access < 0 || n < access) { access = n }
+                }
+            }
+            if access < 0 { continue }
+            let mask: i64 = 3
+            if kicad_cli.model.pad_on_layer(p, "F.Mask") { mask -= 1 }
+            if kicad_cli.model.pad_on_layer(p, "B.Mask") { mask -= 2 }
+            let kind = if p.kind == "np_thru_hole" { "367" } else if p.kind == "thru_hole" { "317" } else { "327" }
+            rows.push(Point {
+                net: p.net.clone(), reference: ascii(fp.refdes, false), pin: ascii(p.num, false), kind,
+                drill: std.num.min(p.drill_nm, p.drill_y_nm), access,
+                x: p.x - board.aux_x, y: board.aux_y - p.y, sx: p.sx, sy: if p.shape == "circle" { 0 } else { p.sy },
+                rot: (360 - (p.angle_mdeg / 1000) % 360) % 360, mask
+            })
+        }
+    }
+    rows
+}
+
+// Reserve every case-folded name before assigning aliases, including names
+// which themselves look like an alias. A duplicate needs two distinct codes.
+priv fn aliases(mut out: std.bytes.Bytes, mut rows: Vec<Point>) {
+    let names = Vec.new<str>()
+    let codes = Map.new<str,str>()
+    let counts = Map.new<str,u64>()
+    for r in rows {
+        if r.net.is_empty() || codes.contains(r.net) { continue }
+        names.push(r.net.clone())
+        codes.insert(r.net.clone(), "")
+        let key = ascii(r.net, true)
+        let n = counts.lookup(key) ?? 0
+        counts.insert(move key, n + 1)
+    }
+    names.sort_by { a,b => a.cmp(b) }
+    let index: u64 = 0
+    for name in names {
+        let code = ascii(name, true)
+        if code.len() > 14 || code == "N/C" || (counts.lookup(code) ?? 0) > 1 {
+            code = "M${base36_4(index)}"
+            index += 1
+            while counts.contains(code) {
+                code = "M${base36_4(index)}"
+                index += 1
+            }
+            let line = std.bytes.Bytes.new()
+            line.push_str("P  NNAME${code} ")
+            let raw = ascii(name, false)
+            let start = if raw.len() > 58 { raw.len() - 58 } else { 0 }
+            line.push_str(raw[start..raw.len()])
+            push_line80(mut out, line)
+        }
+        codes.insert(name.clone(), move code)
+    }
+    for i in 0..rows.len() {
+        let name = codes.lookup(rows[i].net) ?? "N/C"
+        rows[i].net = name
+    }
+    rows.sort_by { a,b => a.net.cmp(b.net) }
+}
+
+priv fn size(mut line: std.bytes.Bytes, nm: i64, metric: bool) {
+    let value = std.num.min(nm_to_unit(nm, metric), 9999)
+    push_zero_padded(mut line, value.to_u64(), 4)
+}
+
+priv fn record(mut out: std.bytes.Bytes, p: Point, kind: str, metric: bool) {
+    let line = std.bytes.Bytes.with_capacity(80)
+    line.push_str(kind)
+    push_padded(mut line, p.net, 14)
+    line.push_str("   ")
+    push_padded(mut line, p.reference, 6)
+    line.push_byte(if p.pin.is_empty() { ' ' } else { '-' })
+    push_padded(mut line, p.pin, 4)
+    line.push_byte(if p.pin.is_empty() && kind != "027" { 'M' } else { ' ' })
+    if p.drill > 0 && kind != "027" {
+        line.push_byte('D')
+        size(mut line, p.drill, metric)
+        line.push_byte(if kind == "367" { 'U' } else { 'P' })
+    } else { line.push_str("      ") }
+    line.push_byte('A')
+    push_zero_padded(mut line, p.access.to_u64(), 2)
+    line.push_byte('X')
+    push_signed6(mut line, std.num.max(-999999, std.num.min(999999, nm_to_unit(p.x, metric))))
+    line.push_byte('Y')
+    push_signed6(mut line, std.num.max(-999999, std.num.min(999999, nm_to_unit(p.y, metric))))
+    if kind == "307" {
+        line.push_str("              ")
+    } else {
+        line.push_byte('X')
+        size(mut line, p.sx, metric)
+        line.push_byte('Y')
+        size(mut line, p.sy, metric)
+        line.push_byte('R')
+        push_zero_padded(mut line, p.rot.to_u64(), 3)
+    }
+    line.push_str(" S${p.mask}")
+    if kind == "307" {
+        line.push_byte('L')
+        push_zero_padded(mut line, p.first.to_u64(), 2)
+        line.push_byte('L')
+        push_zero_padded(mut line, p.last.to_u64(), 2)
+    }
+    push_line80(mut out, line)
+}
+
+pub fn export_ipcd356(board: kicad_cli.model.BoardModel, opts: IpcD356Options) -> str {
+    let out = std.bytes.Bytes.new()
+    let units = if opts.metric { "1" } else { "0" }
+    let headers = ["P  JOB   ${board.name}", "P  CODE  00", "P  UNITS CUST ${units}",
+                   "P  arrayDim   N", "P  VER   IPC-D-356A", "P  IMAGE PRIMARY"]
+    for header in headers {
+        let line = std.bytes.Bytes.new()
+        line.push_str(header)
+        push_line80(mut out, line)
+    }
+    let rows = points(board)
+    aliases(mut out, mut rows)
+    for p in rows {
+        record(mut out, p, p.kind, opts.metric)
+        if p.kind == "307" && (p.first == 1 || p.last == board.copper_layers) {
+            record(mut out, p, "027", opts.metric)
+        }
+    }
+    let end = std.bytes.Bytes.new()
+    end.push_str("999")
+    push_line80(mut out, end)
+    out.to_str() ?? ""
+}

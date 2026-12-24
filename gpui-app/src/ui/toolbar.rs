@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{PanelId, UiAction, UiCallback};
+use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
 /// Active KiCad sub-editor view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -26,6 +26,39 @@ impl EditorMode {
             Self::Symbol => "Symbol",
             Self::Footprint => "Footprint",
             Self::Viewer3D => "3D",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Project => "Alt+0",
+            Self::Schematic => "Alt+1",
+            Self::Pcb => "Alt+2",
+            Self::Viewer3D => "Alt+3",
+            Self::Symbol => "Alt+4",
+            Self::Footprint => "Alt+5",
+        }
+    }
+
+    pub fn tooltip_label(self) -> &'static str {
+        match self {
+            Self::Project => "Project Manager",
+            Self::Schematic => "Schematic Editor",
+            Self::Pcb => "PCB Editor",
+            Self::Symbol => "Symbol Editor",
+            Self::Footprint => "Footprint Editor",
+            Self::Viewer3D => "3D Viewer (SexyRendr)",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Project => Icon::Project,
+            Self::Schematic => Icon::Schematic,
+            Self::Pcb => Icon::Pcb,
+            Self::Symbol => Icon::SymbolEditor,
+            Self::Footprint => Icon::FootprintEditor,
+            Self::Viewer3D => Icon::View3d,
         }
     }
 
@@ -64,6 +97,48 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Select => Icon::Select,
+            Self::Move => Icon::Move,
+            Self::Drag => Icon::Drag,
+            Self::Rotate => Icon::RotateCcw,
+            Self::Flip => Icon::Flip,
+            Self::Delete => Icon::Delete,
+            Self::PlaceSymbol => Icon::PlaceSymbol,
+            Self::PlaceFootprint => Icon::PlaceFootprint,
+            Self::Wire => Icon::Wire,
+            Self::Bus => Icon::Bus,
+            Self::Label => Icon::Label,
+            Self::RouteTrack => Icon::RouteTrack,
+            Self::PlaceVia => Icon::Via,
+            Self::DrawZone => Icon::Zone,
+            Self::DrawGraphic => Icon::Line,
+            Self::Measure => Icon::Measure,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Move => "Move",
+            Self::Drag => "Drag",
+            Self::Rotate => "Rotate 90°",
+            Self::Flip => "Flip / Mirror",
+            Self::Delete => "Delete",
+            Self::PlaceSymbol => "Place Symbol",
+            Self::PlaceFootprint => "Place Footprint",
+            Self::Wire => "Draw Wire",
+            Self::Bus => "Draw Bus",
+            Self::Label => "Place Net Label",
+            Self::RouteTrack => "Route Track",
+            Self::PlaceVia => "Place Via",
+            Self::DrawZone => "Add Copper Zone",
+            Self::DrawGraphic => "Draw Graphic",
+            Self::Measure => "Measure Ruler",
+        }
+    }
+
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Select => "Sel",
@@ -183,70 +258,132 @@ impl Default for ToolbarState {
     }
 }
 
+fn sep(theme: &Theme) -> impl IntoElement {
+    div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(theme.line())
+}
+
 /// Render the compact top mode & action bar.
 pub fn render_top_bar(
     state: &ToolbarState,
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
-    let mut mode_tabs = div().flex().flex_row().items_center().gap(px(2.0));
-    for &mode in EditorMode::all() {
+    TopBar(state.clone(), *theme, on_action.clone())
+}
+
+#[derive(gpui::IntoElement)]
+struct TopBar(ToolbarState, Theme, UiCallback);
+
+impl gpui::RenderOnce for TopBar {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        top_bar(&self.0, &self.1, &self.2, f32::from(window.viewport_size().width))
+    }
+}
+
+fn top_bar(
+    state: &ToolbarState,
+    theme: &Theme,
+    on_action: &UiCallback,
+    width: f32,
+) -> impl IntoElement + use<> {
+    let t = *theme;
+    let mut mode_tabs = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(2.0));
+    for (idx, &mode) in EditorMode::all().iter().enumerate() {
         let active = state.mode == mode;
         let cb = on_action.clone();
+        let fg = if active { theme.text() } else { theme.dim() };
+        let ic_color = if active { theme.accent() } else { theme.dim() };
         mode_tabs = mode_tabs.child(
             div()
+                .id(("mode-tab", idx))
                 .px_2()
                 .py(px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .cursor_pointer()
                 .bg(if active { theme.active() } else { theme.panel() })
                 .border_b_2()
                 .border_color(if active { theme.accent() } else { theme.panel() })
                 .text_size(px(11.0))
-                .text_color(if active { theme.text() } else { theme.dim() })
+                .text_color(fg)
                 .hover(|s| s.bg(theme.hover()))
+                .tooltip(tooltip(mode.tooltip_label(), Some(mode.shortcut()), t))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SwitchMode(mode), window, cx);
                 })
-                .child(mode.label()),
+                .child(icon(mode.icon()).size(px(14.0)).text_color(ic_color))
+                .when(active || width >= 1150., |tab| tab.child(mode.label())),
         );
     }
 
-    let action_btn = |label: &'static str, action: UiAction, accent: bool| {
+    let action_btn = |id: &'static str,
+                      glyph: Icon,
+                      label: Option<&'static str>,
+                      tip: &'static str,
+                      shortcut: Option<&'static str>,
+                      action: UiAction,
+                      accent: bool,
+                      enabled: bool| {
         let cb = on_action.clone();
+        let label = label.filter(|_| width >= 860.);
+        let fg = if accent {
+            theme.on_accent()
+        } else if enabled {
+            theme.text()
+        } else {
+            theme.faint()
+        };
         div()
-            .px_2()
-            .py(px(2.0))
+            .id(id)
+            .px(if label.is_some() { px(7.0) } else { px(5.0) })
+            .py(px(3.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .cursor_pointer()
             .bg(if accent { theme.accent() } else { theme.raise() })
             .border_1()
             .border_color(if accent { theme.accent() } else { theme.line() })
             .text_size(px(11.0))
-            .text_color(if accent {
-                theme.on_accent()
-            } else {
-                theme.text()
-            })
-            .hover(|s| s.bg(theme.hover()))
+            .text_color(fg)
+            .hover(|s| s.bg(if accent { theme.accent() } else { theme.hover() }))
+            .tooltip(tooltip(tip, shortcut, t))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb(action.clone(), window, cx);
             })
-            .child(label)
+            .child(icon(glyph).size(px(14.0)).text_color(fg))
+            .when_some(label, |el, text| el.child(text))
     };
 
-    let title = if state.dirty {
-        format!("{} *", state.project_title)
-    } else {
-        state.project_title.clone()
+    let (check_icon, check_label) = match state.mode {
+        EditorMode::Schematic => (Icon::Erc, "ERC"),
+        EditorMode::Pcb => (Icon::Drc, "DRC"),
+        _ => (Icon::Drc, "ERC/DRC"),
     };
 
     div()
-        .h(px(32.0))
+        .h(px(34.0))
         .w_full()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_2()
         .px_2()
+        .id("editor-top-bar")
+        .overflow_x_scroll()
         .bg(theme.panel())
         .border_b_1()
         .border_color(theme.line())
@@ -255,12 +392,32 @@ pub fn render_top_bar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .min_w(px(if width >= 1150. { 550. } else { 315. }))
                 .gap_3()
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .id("editor-title")
+                        .tooltip(tooltip(state.project_title.clone(), None, t))
+                        .max_w(px(210.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_size(px(12.0))
                         .text_color(theme.text())
-                        .child(SharedString::from(title)),
+                        .when(state.dirty, |el| {
+                            el.child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .bg(theme.accent()),
+                            )
+                        })
+                        .child(div().min_w_0().truncate().child(SharedString::from(state.project_title.clone()))),
                 )
                 .child(mode_tabs),
         )
@@ -269,19 +426,123 @@ pub fn render_top_bar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap_1()
-                .child(action_btn("Save", UiAction::Save, false))
-                .child(action_btn("Export", UiAction::OpenExportDialog, false))
-                .child(action_btn("Undo", UiAction::Undo, false))
-                .child(action_btn("Redo", UiAction::Redo, false))
-                .child(action_btn("F8 PCB", UiAction::UpdatePcbFromSchematic, false))
                 .child(action_btn(
-                    "ERC/DRC",
+                    "tb-save",
+                    Icon::Save,
+                    Some("Save"),
+                    "Save Document",
+                    Some("Ctrl+S"),
+                    UiAction::Save,
+                    false,
+                    true,
+                ))
+                .child(action_btn(
+                    "tb-export",
+                    Icon::Export,
+                    Some("Export"),
+                    "Export Manufacturing & Documentation Files",
+                    Some("Ctrl+E"),
+                    UiAction::OpenExportDialog,
+                    false,
+                    true,
+                ))
+                .child(sep(theme))
+                .child(action_btn(
+                    "tb-undo",
+                    Icon::Undo,
+                    None,
+                    "Undo Last Action",
+                    Some("Ctrl+Z"),
+                    UiAction::Undo,
+                    false,
+                    state.can_undo,
+                ))
+                .child(action_btn(
+                    "tb-redo",
+                    Icon::Redo,
+                    None,
+                    "Redo Action",
+                    Some("Ctrl+Shift+Z"),
+                    UiAction::Redo,
+                    false,
+                    state.can_redo,
+                ))
+                .child(sep(theme))
+                .when(state.mode == EditorMode::Schematic, |el| {
+                    el.child(action_btn(
+                        "tb-annotate",
+                        Icon::Annotate,
+                        None,
+                        "Annotate Schematic References",
+                        None,
+                        UiAction::Annotate,
+                        false,
+                        true,
+                    ))
+                })
+                .child(action_btn(
+                    "tb-update-pcb",
+                    Icon::UpdatePcb,
+                    Some("PCB"),
+                    "Update PCB from Schematic",
+                    Some("F8"),
+                    UiAction::UpdatePcbFromSchematic,
+                    false,
+                    true,
+                ))
+                .child(action_btn(
+                    "tb-erc-drc",
+                    check_icon,
+                    Some(check_label),
+                    "Toggle ERC / DRC Violations Panel",
+                    None,
                     UiAction::TogglePanel(PanelId::ErcDrc),
                     false,
+                    true,
                 ))
-                .child(action_btn("Fit", UiAction::ZoomFit, false))
-                .child(action_btn("Cmd (Ctrl+K)", UiAction::OpenCommandPalette, true)),
+                .child(sep(theme))
+                .child(action_btn(
+                    "tb-zoom-out",
+                    Icon::ZoomOut,
+                    None,
+                    "Zoom Out",
+                    Some("-"),
+                    UiAction::ZoomOut,
+                    false,
+                    true,
+                ))
+                .child(action_btn(
+                    "tb-zoom-fit",
+                    Icon::ZoomFit,
+                    None,
+                    "Zoom to Fit Board / Sheet",
+                    Some("Home"),
+                    UiAction::ZoomFit,
+                    false,
+                    true,
+                ))
+                .child(action_btn(
+                    "tb-zoom-in",
+                    Icon::ZoomIn,
+                    None,
+                    "Zoom In",
+                    Some("+"),
+                    UiAction::ZoomIn,
+                    false,
+                    true,
+                ))
+                .child(action_btn(
+                    "tb-cmd",
+                    Icon::Command,
+                    Some("Cmd"),
+                    "Open Command Palette",
+                    Some("Ctrl+K"),
+                    UiAction::OpenCommandPalette,
+                    true,
+                    true,
+                )),
         )
 }
 
@@ -291,43 +552,49 @@ pub fn render_tool_rail(
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
+    let t = *theme;
     let tools = ToolKind::tools_for_mode(state.mode);
     let mut rail = div()
+        .id("tool-rail-scroll")
         .w(px(44.0))
+        .flex_shrink_0()
+        .min_h_0()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .items_center()
         .py_1()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .bg(theme.panel())
         .border_r_1()
         .border_color(theme.line());
 
-    for &tool in tools {
+    for (idx, &tool) in tools.iter().enumerate() {
         let active = state.active_tool == tool;
         let cb = on_action.clone();
+        let ic_color = if active { theme.accent() } else { theme.text() };
         rail = rail.child(
             div()
+                .id(("tool-rail-btn", idx))
                 .w(px(36.0))
-                .py(px(4.0))
+                .py(px(5.0))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(2.0))
+                .flex_shrink_0()
                 .cursor_pointer()
                 .bg(if active { theme.active() } else { theme.panel() })
                 .border_1()
+                .border_l_2()
                 .border_color(if active { theme.accent() } else { theme.panel() })
                 .hover(|s| s.bg(theme.hover()))
+                .tooltip(tooltip(tool.label(), Some(tool.hotkey()), t))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SelectTool(tool), window, cx);
                 })
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(if active { theme.text() } else { theme.dim() })
-                        .child(tool.short_label()),
-                )
+                .child(icon(tool.icon()).size(px(16.0)).text_color(ic_color))
                 .child(
                     div()
                         .max_w_full()
@@ -361,5 +628,14 @@ mod tests {
         assert!(pcb.contains(&ToolKind::RouteTrack));
         assert!(pcb.contains(&ToolKind::PlaceVia));
         assert!(!pcb.contains(&ToolKind::Wire));
+    }
+
+    #[test]
+    fn editor_modes_expose_shortcuts_and_tooltips() {
+        for &mode in EditorMode::all() {
+            assert!(!mode.shortcut().is_empty());
+            assert!(!mode.tooltip_label().is_empty());
+        }
+        assert!(EditorMode::Viewer3D.tooltip_label().contains("SexyRendr"));
     }
 }

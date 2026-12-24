@@ -1,0 +1,782 @@
+/// Native v1 Backplane layout replication & footprint library authoring:
+///   - `kiapi.backplane.ReplicateLayout` (`replicate-layout`)
+///   - `kiapi.backplane.SaveFootprintToLibrary` (`footprint-library`, `library-authoring`)
+/// Exposes `REPLICATE_LIB_RPCS` and `dispatch_replicate_lib` for clean wiring in `v1.blood`.
+namespace kicad_ipc
+
+pub const REPLICATE_LIB_RPCS: [(str, str, bool); 2] = [
+    ("kiapi.backplane.ReplicateLayout", "kiapi.backplane.ReplicateLayoutResponse", true),
+    ("kiapi.backplane.SaveFootprintToLibrary", "kiapi.backplane.SaveFootprintToLibraryResponse", true),
+]
+
+pub fn dispatch_replicate_lib(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
+    if c.kind == "kiapi.backplane.ReplicateLayout" { return .Some(replicate_layout(mut d, c, body)) }
+    if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { return .Some(save_footprint_to_library(mut d, c, body)) }
+    .None
+}
+
+// ---- SaveFootprintToLibrary ----
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let n = s.len()
+    while n > 1 && s.byte(n - 1) == '/' { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn expand_kiprjmod(uri: str, proj_dir: str) -> str {
+    let base = trim_trailing_slash(proj_dir)
+    if uri.starts_with(r#"${KIPRJMOD}/"#) {
+        let rest = uri[12..uri.len()]
+        return "$base/$rest"
+    }
+    if uri == r#"${KIPRJMOD}"# { return base }
+    uri.clone()
+}
+
+/// Look up a footprint library nickname in `<proj_dir>/fp-lib-table`.
+priv fn lookup_fp_lib_table(proj_dir: str, nickname: str) -> Option<str> needs { std.sys.Fs } {
+    if proj_dir.is_empty() || nickname.is_empty() { return .None }
+    let table_path = "${trim_trailing_slash(proj_dir)}/fp-lib-table"
+    let raw = std.sys.Fs.read_text(table_path) catch { _ => return .None }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return .None }
+    if nodes.is_empty() { return .None }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(raw, nodes, j) == "lib" {
+            let lib_name = ""
+            let lib_uri = ""
+            let k = j + 2
+            while k < nodes[j].after {
+                if nodes[k].list {
+                    let h = head(raw, nodes, k)
+                    if h == "name" && k + 2 < nodes[k].after { lib_name = atom(raw, nodes, k + 2) }
+                    else if h == "uri" && k + 2 < nodes[k].after { lib_uri = atom(raw, nodes, k + 2) }
+                }
+                k = nodes[k].after
+            }
+            if lib_name == nickname && !lib_uri.is_empty() {
+                return .Some(expand_kiprjmod(lib_uri, proj_dir))
+            }
+        }
+        j = nodes[j].after
+    }
+    .None
+}
+
+priv fn is_board_instance_fp_field(h: str) -> bool {
+    h == "at" || h == "uuid" || h == "tstamp" || h == "path" ||
+    h == "sheetname" || h == "sheetfile" || h == "locked" || h == "placed" || h == "group"
+}
+
+priv fn is_board_instance_pad_field(h: str) -> bool {
+    h == "net" || h == "uuid" || h == "tstamp"
+}
+
+/// Strip board-instance state from a `(footprint ...)` S-expr to produce a standalone `.kicad_mod`.
+priv fn strip_footprint_to_mod(fp_sexpr: str, entry_name: str) -> Option<str> {
+    let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list || head(fp_sexpr, nodes, 0) != "footprint" { return .None }
+    let o = std.bytes.Bytes.with_capacity(fp_sexpr.len() + 64)
+    o.push_str("(footprint ")
+    o.push_str(quoted(entry_name))
+    o.push_str("\n\t(version 20261031)\n\t(generator \"kicad_blood\")\n")
+    // Skip head ("footprint") and FPID atom (node 2 if non-list)
+    let j: u64 = if 2 < nodes[0].after && !nodes[2].list { 3 } else { 2 }
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = head(fp_sexpr, nodes, j)
+            if is_board_instance_fp_field(h) {
+                j = nodes[j].after
+                continue
+            }
+            if h == "property" && j + 3 < nodes[j].after && atom(fp_sexpr, nodes, j + 2) == "Reference" {
+                // Reset Reference designator value to "REF**"
+                let val_node = nodes[j + 3]
+                o.push_str("\t")
+                o.push_str(fp_sexpr[nodes[j].start..val_node.start])
+                o.push_str("\"REF**\"")
+                o.push_str(fp_sexpr[val_node.end..nodes[j].end])
+                o.push_str("\n")
+                j = nodes[j].after
+                continue
+            }
+            if h == "pad" {
+                o.push_str("\t")
+                let cursor = nodes[j].start
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && is_board_instance_pad_field(head(fp_sexpr, nodes, k)) {
+                        // Trim preceding whitespace before stripped child
+                        let cut_start = nodes[k].start
+                        while cut_start > cursor && (fp_sexpr.byte(cut_start - 1) == ' ' || fp_sexpr.byte(cut_start - 1) == '\t' || fp_sexpr.byte(cut_start - 1) == '\n') {
+                            cut_start -= 1
+                        }
+                        if cut_start > cursor { o.push_str(fp_sexpr[cursor..cut_start]) }
+                        cursor = nodes[k].end
+                    }
+                    k = nodes[k].after
+                }
+                if nodes[j].end > cursor { o.push_str(fp_sexpr[cursor..nodes[j].end]) }
+                o.push_str("\n")
+                j = nodes[j].after
+                continue
+            }
+            o.push_str("\t")
+            o.push_str(fp_sexpr[nodes[j].start..nodes[j].end])
+            o.push_str("\n")
+        }
+        j = nodes[j].after
+    }
+    o.push_str(")\n")
+    .Some(o.to_str() ?? "")
+}
+
+priv fn fp_default_name(fp_sexpr: str) -> str {
+    let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return "" }
+    if nodes.is_empty() || !nodes[0].list { return "" }
+    if 2 < nodes[0].after && !nodes[2].list {
+        let fpid = atom(fp_sexpr, nodes, 2)
+        if !fpid.is_empty() {
+            if last_at(fpid, ":") is .Some(i) { return fpid[i + 1..fpid.len()].clone() }
+            return move fpid
+        }
+    }
+    // Fall back to Value property
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(fp_sexpr, nodes, j) == "property" && j + 3 < nodes[j].after {
+            if atom(fp_sexpr, nodes, j + 2) == "Value" {
+                return atom(fp_sexpr, nodes, j + 3)
+            }
+        }
+        j = nodes[j].after
+    }
+    ""
+}
+
+priv fn relink_fp_sexpr(fp_sexpr: str, new_fpid: str) -> Option<str> {
+    let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list || 2 >= nodes[0].after || nodes[2].list { return .None }
+    let n = nodes[2]
+    let o = std.bytes.Bytes.with_capacity(fp_sexpr.len() + new_fpid.len())
+    o.push_str(fp_sexpr[0..n.start])
+    o.push_str(quoted(new_fpid))
+    o.push_str(fp_sexpr[n.end..fp_sexpr.len()])
+    .Some(o.to_str() ?? "")
+}
+
+priv fn put_lib_id(mut o: std.bytes.Bytes, num: u64, nick: str, entry: str) {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, nick)
+    put_text(mut m, 2, entry)
+    put_message(mut o, num, m)
+}
+
+/// Handle `kiapi.backplane.SaveFootprintToLibrary`.
+pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if d.kind != DOC_PCB { return refuse(BAD, "SaveFootprintToLibrary requires a PCB document") }
+    let fp_id = text(part(body, 2), 1).lower()
+    if fp_id.is_empty() { return refuse(BAD, "SaveFootprintToLibrary requires footprint_id") }
+    let lib_arg = text(body, 3)
+    if lib_arg.is_empty() { return refuse(BAD, "SaveFootprintToLibrary requires library") }
+    let req_name = text(body, 4)
+    let overwrite = uint(body, 5) != 0
+    let create_if_missing = uint(body, 6) != 0
+    let relink = uint(body, 7) != 0
+
+    let .Some(item) = kicad_doc.item(d.src.doc, fp_id) else {
+        return refuse(BAD, "footprint not found on board: $fp_id")
+    }
+    let .Some(fp_sexpr) = item.fields.lookup("sexpr") else {
+        return refuse(INTERNAL, "footprint has no s-expression")
+    }
+    let entry_name = if req_name.is_empty() { fp_default_name(fp_sexpr) } else { req_name.clone() }
+    if entry_name.is_empty() || entry_name.contains("/") || entry_name.contains("..") {
+        return refuse(BAD, "invalid footprint entry name: $entry_name")
+    }
+
+    // Resolve library nickname via fp-lib-table or treat as filesystem path.
+    let nick = ""
+    let lib_dir = ""
+    if lookup_fp_lib_table(d.dir, lib_arg) is .Some(resolved) {
+        nick = lib_arg.clone()
+        lib_dir = move resolved
+    } else {
+        let expanded = expand_kiprjmod(lib_arg, d.dir)
+        lib_dir = if expanded.starts_with("/") || d.dir.is_empty() {
+            move expanded
+        } else {
+            "${trim_trailing_slash(d.dir)}/$expanded"
+        }
+    }
+    lib_dir = trim_trailing_slash(lib_dir)
+
+    let dir_exists = std.sys.Fs.exists(lib_dir) ?? false
+    if !dir_exists {
+        if !create_if_missing {
+            return refuse(BAD, "footprint library directory does not exist: $lib_dir")
+        }
+        let mk_ok = try { std.sys.Fs.make_dir_all(lib_dir)?; true } catch { _ => false }
+        if !mk_ok { return refuse(INTERNAL, "failed to create library directory: $lib_dir") }
+    }
+
+    let file_path = "$lib_dir/$entry_name.kicad_mod"
+    let exists = std.sys.Fs.exists(file_path) ?? false
+    if exists && !overwrite {
+        let o = std.bytes.Bytes.new()
+        put_bool(mut o, 1, false)
+        put_bool(mut o, 2, true)
+        put_lib_id(mut o, 3, nick, entry_name)
+        put_text(mut o, 4, file_path)
+        return good("kiapi.backplane.SaveFootprintToLibraryResponse", move o)
+    }
+
+    let .Some(mod_text) = strip_footprint_to_mod(fp_sexpr, entry_name) else {
+        return refuse(BAD, "item $fp_id is not a valid footprint")
+    }
+    let wrote = try { std.sys.write_text(file_path, mod_text)?; true } catch { _ => false }
+    if !wrote { return refuse(INTERNAL, "failed to write $file_path") }
+
+    if relink && !nick.is_empty() {
+        if relink_fp_sexpr(fp_sexpr, "$nick:$entry_name") is .Some(updated) {
+            if apply_edits(mut d, c, "Relink footprint to library", [edit(d, fp_id, .Some(move updated))]) is .Some(err) {
+                return move err
+            }
+        }
+    }
+
+    let o = std.bytes.Bytes.new()
+    put_bool(mut o, 1, true)
+    put_bool(mut o, 2, false)
+    put_lib_id(mut o, 3, nick, entry_name)
+    put_text(mut o, 4, file_path)
+    good("kiapi.backplane.SaveFootprintToLibraryResponse", move o)
+}
+
+// ---- ReplicateLayout ----
+
+priv const RCK_AUTO: u64 = 0
+priv const RCK_RULE_AREA: u64 = 1
+priv const RCK_SHEET: u64 = 2
+priv const RCK_GROUP: u64 = 3
+priv const RCK_COMPONENT_CLASS: u64 = 4
+
+priv struct RepTargetReq {
+    name: str
+    kind: u64
+    has_offset: bool
+    off_x: i64
+    off_y: i64
+    has_rot: bool
+    rot_deg: f64
+}
+
+priv struct ChannelFp {
+    fp_idx: u64
+    item_idx: u64
+    uuid: str
+    reference: str
+    lib_id: str
+    value: str
+    sheet: str
+    path: str
+    at_x: i64
+    at_y: i64
+    deg: f64
+    locked: bool
+}
+
+priv fn norm_sheet(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let out = if t.starts_with("/") { t.clone() } else { "/$t" }
+    if !out.ends_with("/") { out = "$out/" }
+    out
+}
+
+priv fn sheet_leaf(s: str) -> str {
+    let n = norm_sheet(s)
+    if n.len() <= 1 { return "" }
+    let inner = n[0..n.len() - 1]
+    if last_at(inner, "/") is .Some(i) { inner[i + 1..inner.len()].clone() } else { inner.clone() }
+}
+
+priv fn collect_all_fps(b: pcbnew.board.Board) -> Vec<ChannelFp> {
+    let out: Vec<ChannelFp> = []
+    for fi in 0..b.fps.len() {
+        let fp = b.fps[fi]
+        if fp.item >= b.items.len() { continue }
+        let it = b.items[fp.item]
+        let sh = if !fp.sheet.is_empty() { fp.sheet.clone() } else { fp.fields.lookup("Sheetname") ?? "" }
+        out.push(ChannelFp {
+            fp_idx: fi,
+            item_idx: fp.item,
+            uuid: it.uuid.lower(),
+            reference: fp.reference.clone(),
+            lib_id: fp.lib_id.clone(),
+            value: fp.value.clone(),
+            sheet: move sh,
+            path: fp.path.clone(),
+            at_x: it.at.x,
+            at_y: it.at.y,
+            deg: it.deg,
+            locked: it.locked,
+        })
+    }
+    out
+}
+
+priv fn resolve_channel(b: pcbnew.board.Board, all_fps: [ChannelFp], name: str, kind: u64) -> (u64, Vec<u64>) {
+    let matched: Vec<u64> = []
+    if kind == RCK_AUTO || kind == RCK_RULE_AREA {
+        // Match a rule-area zone by UUID or zone name
+        let nl = name.lower()
+        for zi in 0..b.zones.len() {
+            let z = b.zones[zi]
+            if !z.rule_area { continue }
+            let hit = z.name == name
+            if !hit {
+                for it in b.items {
+                    if it.kind == .Zone && it.sub == zi && it.uuid.lower() == nl { hit = true; break }
+                }
+            }
+            if hit {
+                // Find footprints whose center falls inside the zone's bounding box
+                for it in b.items {
+                    if it.kind == .Zone && it.sub == zi {
+                        for k in 0..all_fps.len() {
+                            let f = all_fps[k]
+                            if f.at_x >= it.bb.x0 && f.at_x <= it.bb.x1 && f.at_y >= it.bb.y0 && f.at_y <= it.bb.y1 {
+                                matched.push(k)
+                            }
+                        }
+                        break
+                    }
+                }
+                return (RCK_RULE_AREA, move matched)
+            }
+        }
+        if kind == RCK_RULE_AREA { return (RCK_RULE_AREA, move matched) }
+    }
+
+    if kind == RCK_AUTO || kind == RCK_SHEET {
+        let want_norm = norm_sheet(name)
+        for k in 0..all_fps.len() {
+            let f = all_fps[k]
+            let fn_norm = norm_sheet(f.sheet)
+            if (!fn_norm.is_empty() && (fn_norm == want_norm || fn_norm.starts_with(want_norm) || sheet_leaf(f.sheet) == name)) ||
+               (!f.path.is_empty() && (f.path == name || f.path.starts_with(want_norm))) {
+                matched.push(k)
+            }
+        }
+        if !matched.is_empty() || kind == RCK_SHEET { return (RCK_SHEET, move matched) }
+    }
+
+    if kind == RCK_AUTO || kind == RCK_GROUP {
+        for g in b.groups {
+            if g.name == name {
+                let ids: Set<str> = Set.new()
+                for m in g.members { let _ = ids.insert(m.lower()) }
+                for k in 0..all_fps.len() {
+                    if ids.contains(all_fps[k].uuid) { matched.push(k) }
+                }
+                return (RCK_GROUP, move matched)
+            }
+        }
+        if kind == RCK_GROUP { return (RCK_GROUP, move matched) }
+    }
+
+    if kind == RCK_AUTO || kind == RCK_COMPONENT_CLASS {
+        for k in 0..all_fps.len() {
+            let fp = b.fps[all_fps[k].fp_idx]
+            if fp.classes.contains(name) { matched.push(k) }
+        }
+        if !matched.is_empty() || kind == RCK_COMPONENT_CLASS { return (RCK_COMPONENT_CLASS, move matched) }
+    }
+
+    (kind, move matched)
+}
+
+priv fn auto_discover_targets(b: pcbnew.board.Board, all_fps: [ChannelFp], src_name: str, src_kind: u64) -> Vec<RepTargetReq> {
+    let out: Vec<RepTargetReq> = []
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(src_name.clone())
+    if src_kind == RCK_SHEET {
+        let src_norm = norm_sheet(src_name)
+        let _ = seen.insert(src_norm.clone())
+        for f in all_fps {
+            let sn = norm_sheet(f.sheet)
+            if sn.is_empty() || sn == "/" || seen.contains(sn) { continue }
+            let _ = seen.insert(sn.clone())
+            out.push(RepTargetReq { name: move sn, kind: RCK_SHEET, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
+        }
+    } else if src_kind == RCK_GROUP {
+        for g in b.groups {
+            if g.name.is_empty() || seen.contains(g.name) { continue }
+            let _ = seen.insert(g.name.clone())
+            out.push(RepTargetReq { name: g.name.clone(), kind: RCK_GROUP, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
+        }
+    } else if src_kind == RCK_COMPONENT_CLASS {
+        for fp in b.fps {
+            for cl in fp.classes {
+                if cl.is_empty() || seen.contains(cl) { continue }
+                let _ = seen.insert(cl.clone())
+                out.push(RepTargetReq { name: cl.clone(), kind: RCK_COMPONENT_CLASS, has_offset: false, off_x: 0, off_y: 0, has_rot: false, rot_deg: 0.0 })
+            }
+        }
+    }
+    move out
+}
+
+priv fn rot_pt(x: i64, y: i64, deg: f64) -> (i64, i64) {
+    if deg == 0.0 { return (x, y) }
+    let rad = deg * 3.141592653589793 / 180.0
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let xf = x.to_f64()
+    let yf = y.to_f64()
+    // KiCad PCB Y-down, CCW positive angle
+    let nx = xf * c + yf * s
+    let ny = -xf * s + yf * c
+    let rx = if nx >= 0.0 { (nx + 0.5).to_i64() } else { (nx - 0.5).to_i64() }
+    let ry = if ny >= 0.0 { (ny + 0.5).to_i64() } else { (ny - 0.5).to_i64() }
+    (rx, ry)
+}
+
+priv fn put_angle(mut o: std.bytes.Bytes, num: u64, deg: f64) {
+    let m = std.bytes.Bytes.new()
+    put_double(mut m, 1, deg)
+    put_message(mut o, num, m)
+}
+
+/// Rewrite a footprint's top-level `(at x y [angle])` in its S-expr.
+priv fn set_fp_at_sexpr(fp_sexpr: str, x_nm: i64, y_nm: i64, deg: f64) -> Option<str> {
+    let nodes = kicad_sexpr.parse(fp_sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(fp_sexpr, nodes, j) == "at" {
+            let at_buf = std.bytes.Bytes.new()
+            at_buf.push_str("(at ")
+            kicad_cli.model.push_nm_mm(mut at_buf, x_nm, 6)
+            at_buf.push_byte(' ')
+            kicad_cli.model.push_nm_mm(mut at_buf, y_nm, 6)
+            if deg != 0.0 {
+                at_buf.push_byte(' ')
+                let scaled = if deg >= 0.0 { (deg * 1000000.0 + 0.5).to_i64() } else { (deg * 1000000.0 - 0.5).to_i64() }
+                kicad_cli.model.push_nm_mm(mut at_buf, scaled, 6)
+            }
+            at_buf.push_byte(')')
+            let o = std.bytes.Bytes.with_capacity(fp_sexpr.len() + 32)
+            o.push_str(fp_sexpr[0..nodes[j].start])
+            o.push_bytes(at_buf.view_of())
+            o.push_str(fp_sexpr[nodes[j].end..fp_sexpr.len()])
+            return .Some(o.to_str() ?? "")
+        }
+        j = nodes[j].after
+    }
+    .None
+}
+
+/// Handle `kiapi.backplane.ReplicateLayout`.
+pub fn replicate_layout(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Random } {
+    if d.kind != DOC_PCB { return refuse(BAD, "ReplicateLayout requires a PCB document") }
+    let source_name = text(body, 2)
+    if source_name.is_empty() { return refuse(BAD, "ReplicateLayout requires source channel name") }
+    let source_kind = uint(body, 3)
+
+    let targets: Vec<RepTargetReq> = []
+    for f in every(body, 4) {
+        let tb = body[f.from..f.to]
+        let has_off = has(tb, 3)
+        let off = part(tb, 3)
+        let has_rot = has(tb, 4)
+        let rot = part(tb, 4)
+        targets.push(RepTargetReq {
+            name: text(tb, 1),
+            kind: uint(tb, 2),
+            has_offset: has_off,
+            off_x: if has_off { int(off, 1) } else { 0 },
+            off_y: if has_off { int(off, 2) } else { 0 },
+            has_rot: has_rot,
+            rot_deg: if has_rot { double(rot, 1) } else { 0.0 },
+        })
+    }
+
+    let copy_placement = if has(body, 5) { uint(body, 5) != 0 } else { true }
+    let copy_tracks = if has(body, 6) { uint(body, 6) != 0 } else { true }
+    let _copy_zones = if has(body, 7) { uint(body, 7) != 0 } else { true }
+    let _copy_drawings = if has(body, 8) { uint(body, 8) != 0 } else { true }
+    let connected_only = uint(body, 9) != 0
+    let include_locked = if has(body, 10) { uint(body, 10) != 0 } else { true }
+    let anchor_ref = text(body, 14)
+    let anchor_id = if has(body, 15) { text(part(body, 15), 1).lower() } else { "" }
+    let dry_run = uint(body, 16) != 0
+
+    let now_text = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be rendered") }
+    let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
+    let all_fps = collect_all_fps(b)
+
+    let (resolved_src_kind, src_indices) = resolve_channel(b, all_fps, source_name, source_kind)
+    if src_indices.is_empty() {
+        return refuse(BAD, "source channel not found or has no footprints: $source_name")
+    }
+
+    if targets.is_empty() {
+        targets = auto_discover_targets(b, all_fps, source_name, resolved_src_kind)
+    }
+
+    // Compute source centroid and bounding box.
+    let sx_min = all_fps[src_indices[0]].at_x
+    let sx_max = sx_min
+    let sy_min = all_fps[src_indices[0]].at_y
+    let sy_max = sy_min
+    let sum_x: i64 = 0
+    let sum_y: i64 = 0
+    for k in src_indices {
+        let f = all_fps[k]
+        if f.at_x < sx_min { sx_min = f.at_x }
+        if f.at_x > sx_max { sx_max = f.at_x }
+        if f.at_y < sy_min { sy_min = f.at_y }
+        if f.at_y > sy_max { sy_max = f.at_y }
+        sum_x += f.at_x
+        sum_y += f.at_y
+    }
+    let src_cx = sum_x / src_indices.len().to_i64()
+    let src_cy = sum_y / src_indices.len().to_i64()
+
+    // Collect source pad nets per (fp_idx, pad_number).
+    let fp_pads: Map<u64, Vec<(str, str)>> = Map.new()
+    for it in b.items {
+        if it.kind == .Pad && it.fp < b.fps.len() && it.sub < b.pads.len() {
+            let pnum = b.pads[it.sub].number.clone()
+            let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+            if fp_pads.remove(it.fp) is .Some(v) {
+                v.push((move pnum, move nname))
+                fp_pads.insert(it.fp, move v)
+            } else {
+                fp_pads.insert(it.fp, [(move pnum, move nname)])
+            }
+        }
+    }
+
+    let edits: Vec<kicad_doc.Edit> = []
+    let succeeded: i64 = 0
+    let failed: i64 = 0
+    let resp = std.bytes.Bytes.new()
+    put_text(mut resp, 1, source_name)
+    put_uint(mut resp, 2, resolved_src_kind)
+    put_bool(mut resp, 3, dry_run)
+
+    let results_buf = std.bytes.Bytes.new()
+
+    for t in targets {
+        let tk = if t.kind == RCK_AUTO { resolved_src_kind } else { t.kind }
+        let (res_tk, tgt_indices) = resolve_channel(b, all_fps, t.name, tk)
+        let mismatches: Vec<str> = []
+        let pairs: Vec<(u64, u64)> = []
+        let used_tgt: Set<u64> = Set.new()
+
+        if tgt_indices.is_empty() {
+            mismatches.push("target channel has no footprints")
+        } else if tgt_indices.len() != src_indices.len() {
+            mismatches.push("footprint count mismatch: source=${src_indices.len()} target=${tgt_indices.len()}")
+        }
+
+        // Match each source footprint to an unused target footprint with same (lib_id, value), then lib_id.
+        for si in src_indices {
+            let sf = all_fps[si]
+            let picked: Option<u64> = .None
+            for ti in tgt_indices {
+                if used_tgt.contains(ti) { continue }
+                let tf = all_fps[ti]
+                if tf.lib_id == sf.lib_id && tf.value == sf.value { picked = .Some(ti); break }
+            }
+            if picked.is_none() {
+                for ti in tgt_indices {
+                    if used_tgt.contains(ti) { continue }
+                    let tf = all_fps[ti]
+                    if tf.lib_id == sf.lib_id { picked = .Some(ti); break }
+                }
+            }
+            if picked is .Some(ti) {
+                let _ = used_tgt.insert(ti)
+                pairs.push((si, ti))
+            } else {
+                mismatches.push("no counterpart in target for ${sf.reference} (${sf.lib_id})")
+            }
+        }
+
+        let ok = mismatches.is_empty() && !pairs.is_empty()
+        let disp_x: i64 = 0
+        let disp_y: i64 = 0
+        let rot_deg: f64 = 0.0
+        let fps_moved: i64 = 0
+        let tracks_created: i64 = 0
+        let created_ids: Vec<str> = []
+        let modified_ids: Vec<str> = []
+
+        if ok {
+            // Find anchor pair (explicit anchor_ref/anchor_id, else first matched pair).
+            let anchor_pair = pairs[0]
+            if !anchor_ref.is_empty() || !anchor_id.is_empty() {
+                for p in pairs {
+                    let sf = all_fps[p.0]
+                    if (!anchor_ref.is_empty() && sf.reference == anchor_ref) ||
+                       (!anchor_id.is_empty() && sf.uuid == anchor_id) {
+                        anchor_pair = p
+                        break
+                    }
+                }
+            }
+            let asf = all_fps[anchor_pair.0]
+            let atf = all_fps[anchor_pair.1]
+
+            if t.has_offset || t.has_rot {
+                rot_deg = t.rot_deg
+                let pivot_x = if !anchor_ref.is_empty() || !anchor_id.is_empty() { asf.at_x } else { src_cx }
+                let pivot_y = if !anchor_ref.is_empty() || !anchor_id.is_empty() { asf.at_y } else { src_cy }
+                let (rpx, rpy) = rot_pt(pivot_x, pivot_y, rot_deg)
+                disp_x = pivot_x - rpx + t.off_x
+                disp_y = pivot_y - rpy + t.off_y
+            } else {
+                rot_deg = atf.deg - asf.deg
+                let (rx, ry) = rot_pt(asf.at_x, asf.at_y, rot_deg)
+                disp_x = atf.at_x - rx
+                disp_y = atf.at_y - ry
+            }
+
+            if !dry_run {
+                // Build source_net -> target_net map from matched pads.
+                let net_map: Map<str, str> = Map.new()
+                let src_nets: Set<str> = Set.new()
+                for p in pairs {
+                    let sf = all_fps[p.0]
+                    let tf = all_fps[p.1]
+                    if fp_pads.get_view(sf.fp_idx) is .Some(spads) {
+                        if fp_pads.get_view(tf.fp_idx) is .Some(tpads) {
+                            for idx_s in 0..spads.len() {
+                                let sp_num = spads[idx_s].0.clone()
+                                let sp_net = spads[idx_s].1.clone()
+                                if sp_net.is_empty() { continue }
+                                let _ = src_nets.insert(sp_net.clone())
+                                for idx_t in 0..tpads.len() {
+                                    if tpads[idx_t].0 == sp_num && !tpads[idx_t].1.is_empty() {
+                                        net_map.insert(sp_net.clone(), tpads[idx_t].1.clone())
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if copy_placement {
+                    for p in pairs {
+                        let sf = all_fps[p.0]
+                        let tf = all_fps[p.1]
+                        if !include_locked && (sf.locked || tf.locked) { continue }
+                        let (rx, ry) = rot_pt(sf.at_x, sf.at_y, rot_deg)
+                        let nx = rx + disp_x
+                        let ny = ry + disp_y
+                        let ndeg = sf.deg + rot_deg
+                        if kicad_doc.item(d.src.doc, tf.uuid) is .Some(item) {
+                            if item.fields.lookup("sexpr") is .Some(sexpr) {
+                                if set_fp_at_sexpr(sexpr, nx, ny, ndeg) is .Some(updated) {
+                                    edits.push(edit(d, tf.uuid.clone(), .Some(move updated)))
+                                    modified_ids.push(tf.uuid.clone())
+                                    fps_moved += 1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if copy_tracks && d.numbered.is_empty() {
+                    let pad_margin: i64 = 5000000 // 5 mm around source channel bbox
+                    for it in b.items {
+                        if it.kind != .Track && it.kind != .Via { continue }
+                        if !include_locked && it.locked { continue }
+                        let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+                        if connected_only && !src_nets.contains(nname) { continue }
+                        let in_box = it.at.x >= sx_min - pad_margin && it.at.x <= sx_max + pad_margin &&
+                                     it.at.y >= sy_min - pad_margin && it.at.y <= sy_max + pad_margin
+                        if !in_box { continue }
+                        let mapped_net = net_map.lookup(nname) ?? nname.clone()
+                        if it.kind == .Track {
+                            let bl = pcbnew.board.NO_LAYER
+                            for l in 0u64..64 {
+                                if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 { bl = l; break }
+                            }
+                            let api_lay = board_layer_to_api(bl)
+                            if api_lay == 0 { continue }
+                            let (ax, ay) = rot_pt(it.at.x, it.at.y, rot_deg)
+                            let (bx, by) = rot_pt(it.end.x, it.end.y, rot_deg)
+                            let nid = fresh_id()
+                            let m = Copper {
+                                kind: TRACE, id: nid.clone(),
+                                start: Pos { x: ax + disp_x, y: ay + disp_y },
+                                end: Pos { x: bx + disp_x, y: by + disp_y },
+                                width: it.width, layer: api_lay, net: move mapped_net,
+                            }
+                            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
+                            created_ids.push(move nid)
+                            tracks_created += 1
+                        } else if it.kind == .Via {
+                            let (vx, vy) = rot_pt(it.at.x, it.at.y, rot_deg)
+                            let drill = if it.sub < b.vias.len() { b.vias[it.sub].drill } else { 300000 }
+                            let nid = fresh_id()
+                            let m = Copper {
+                                kind: VIA, id: nid.clone(),
+                                start: Pos { x: vx + disp_x, y: vy + disp_y },
+                                width: it.width, drill, layer: F_CU, bottom: B_CU, net: move mapped_net,
+                            }
+                            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
+                            created_ids.push(move nid)
+                            tracks_created += 1
+                        }
+                    }
+                }
+            }
+            succeeded += 1
+        } else {
+            failed += 1
+        }
+
+        let tr = std.bytes.Bytes.new()
+        put_text(mut tr, 1, t.name)
+        put_uint(mut tr, 2, res_tk)
+        put_bool(mut tr, 3, ok)
+        if !ok && !mismatches.is_empty() { put_text(mut tr, 4, mismatches[0]) }
+        for mm in mismatches { put_part(mut tr, 5, std.bytes.of_str(mm)) }
+        put_vec2(mut tr, 6, disp_x, disp_y)
+        put_angle(mut tr, 7, rot_deg)
+        for p in pairs {
+            let sf = all_fps[p.0]
+            let tf = all_fps[p.1]
+            let cp = std.bytes.Bytes.new()
+            put_text(mut cp, 1, sf.reference)
+            put_id(mut cp, 2, sf.uuid)
+            put_text(mut cp, 3, tf.reference)
+            put_id(mut cp, 4, tf.uuid)
+            put_message(mut tr, 8, cp)
+        }
+        put_int(mut tr, 9, fps_moved)
+        put_int(mut tr, 10, tracks_created)
+        for id in created_ids { put_id(mut tr, 14, id) }
+        for id in modified_ids { put_id(mut tr, 15, id) }
+        put_message(mut results_buf, 7, tr)
+    }
+
+    if !dry_run && !edits.is_empty() {
+        if apply_edits(mut d, c, "Replicate layout", move edits) is .Some(err) {
+            return move err
+        }
+    }
+
+    put_bool(mut resp, 4, succeeded > 0 && failed == 0)
+    put_int(mut resp, 5, succeeded)
+    put_int(mut resp, 6, failed)
+    resp.push_bytes(results_buf.view_of())
+    good("kiapi.backplane.ReplicateLayoutResponse", move resp)
+}

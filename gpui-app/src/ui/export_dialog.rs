@@ -6,7 +6,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, UiAction, UiCallback, icon};
 
 /// Supported KiCad 10 export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +33,19 @@ impl ExportFormat {
             Self::Step3d,
             Self::Render3dPng,
         ]
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Gerbers => Icon::Plot,
+            Self::ExcellonDrill => Icon::Via,
+            Self::BomCsv => Icon::Bom,
+            Self::PositionCpl => Icon::PlaceFootprint,
+            Self::Pdf => Icon::Print,
+            Self::Svg => Icon::Image,
+            Self::Step3d => Icon::Model3d,
+            Self::Render3dPng => Icon::View3d,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -114,7 +127,14 @@ pub fn render_export_dialog(
     let cb_close_btn = on_action.clone();
     let cb_save_as = on_action.clone();
 
-    let mut grid = div().flex().flex_col().gap_1().p_3();
+    let mut grid = div()
+        .id("export-dialog-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(420.0))
+        .overflow_y_scroll()
+        .gap_1()
+        .p_3();
     for &fmt in ExportFormat::all() {
         let cb = on_action.clone();
         grid = grid.child(
@@ -136,18 +156,26 @@ pub fn render_export_dialog(
                 .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(fmt.icon()).size(px(16.0)).text_color(theme.accent()))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text())
-                                .child(fmt.label()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(theme.faint())
-                                .child(fmt.default_subdir()),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text())
+                                        .child(fmt.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.faint())
+                                        .child(fmt.default_subdir()),
+                                ),
                         ),
                 )
                 .child(
@@ -193,8 +221,13 @@ pub fn render_export_dialog(
                 .border_color(theme.line())
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .text_size(px(12.0))
                         .text_color(theme.text())
+                        .child(icon(Icon::Export).size(px(14.0)).text_color(theme.accent()))
                         .child("Export / Save As (KiCad 10 Lossless)"),
                 )
                 .child(
@@ -205,6 +238,10 @@ pub fn render_export_dialog(
                         .gap_2()
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .px_2()
                                 .py(px(2.0))
                                 .bg(theme.bg())
@@ -213,21 +250,25 @@ pub fn render_export_dialog(
                                 .cursor_pointer()
                                 .text_size(px(10.0))
                                 .text_color(theme.text())
+                                .hover(|s| s.bg(theme.hover()))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_save_as(UiAction::SaveAs, window, cx);
                                 })
+                                .child(icon(Icon::SaveAs).size(px(12.0)).text_color(theme.dim()))
                                 .child("Save As..."),
                         )
                         .child(
                             div()
                                 .cursor_pointer()
-                                .px_1()
-                                .text_size(px(11.0))
-                                .text_color(theme.dim())
+                                .p(px(3.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme.hover()))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_close_btn(UiAction::CloseExportDialog, window, cx);
                                 })
-                                .child("Esc"),
+                                .child(icon(Icon::Close).size(px(12.0)).text_color(theme.dim())),
                         ),
                 ),
         )

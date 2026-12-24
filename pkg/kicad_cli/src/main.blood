@@ -40,7 +40,7 @@ fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
     let i: u64 = 0
     while i < parts.len() {
         let t = parts[i].trim()
-        if !t.is_empty() { out.push(t) }
+        if !t.is_empty() { out.push(t.replace(".Silkscreen", ".SilkS")) }
         i = i + 1
     }
     out
@@ -96,23 +96,141 @@ fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Std
     ok
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn write_bytes_or_err(path: str, move content: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = try {
+        std.sys.Fs.write(path, content.into_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("error: failed to write ${path}")
+    }
+    ok
+}
+
+// Only explicitly configured installations launch a companion CLI. Pass
+// argv directly, preserve diagnostics/status, and prevent recursive launches
+// even if the configured executable is a symlink back to this binary.
+fn bridge(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let .Some(path) = std.sys.Env.var("BLOOD_KICAD_BRIDGE") else {
+        std.sys.Stdio.eprintln("error: unsupported native command or option. Set BLOOD_KICAD_BRIDGE to the companion kicad-cli path.")
+        return 2
+    }
+    if std.sys.Env.var("BLOOD_KICAD_BRIDGE_ACTIVE") is .Some(_) {
+        std.sys.Stdio.eprintln("error: recursive KiCad bridge")
+        return 2
+    }
+    let cmd = std.sys.command(path)
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let env = Vec.new<str>()
+    let entries = std.sys.Env.vars_bytes()
+    for entry in entries {
+        let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        env.push("${key}=${value}")
+    }
+    env.push("BLOOD_KICAD_BRIDGE_ACTIVE=1")
+    cmd.env = .Some(move env)
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot run KiCad bridge $path")
+            return 127
+        }
+    }
+    match result.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} export {gerbers,drill,pos,bom,python-bom,svg,dxf,pdf,step} [options] INPUT\n"
+        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} {export,upgrade} | jobset run [options] INPUT\nNative exports: gerbers, drill, pos, bom, python-bom, svg, dxf, pdf, step, stl, glb, copper-json, ipcd356, ipc2581, odb\nSet BLOOD_KICAD_BRIDGE to a companion kicad-cli for additional commands and flags.\n"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
         return 0
     }
     if args[0] == "--version" || args[0] == "-v" || args[0] == "version" {
-        let msg = "0.1.0-blood (KiCad 10.99.0-bp.17.4 parity)\n"
+        if args.len() > 1 && !(args.len() == 3 && args[1] == "--format" && args[2] == "plain") {
+            return bridge(args)
+        }
+        let msg = "10.99.0-bp.17.4\n"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
         return 0
     }
+    if args.len() >= 3 && args[0] == "jobset" && args[1] == "run" {
+        let jf = ""
+        let out_o = ""
+        let inp = ""
+        let stop_err = false
+        let ji: u64 = 2
+        while ji < args.len() {
+            let a = args[ji]
+            if (a == "-f" || a == "--file") && ji + 1 < args.len() {
+                jf = args[ji + 1].clone()
+                ji = ji + 2
+            } else if (a == "-o" || a == "--output") && ji + 1 < args.len() {
+                out_o = args[ji + 1].clone()
+                ji = ji + 2
+            } else if a == "--stop-on-error" {
+                stop_err = true
+                ji = ji + 1
+            } else if !a.starts_with("-") {
+                inp = a.clone()
+                ji = ji + 1
+            } else {
+                ji = ji + 1
+            }
+        }
+        if jf.is_empty() || inp.is_empty() {
+            std.sys.Stdio.eprintln("error: jobset run requires -f <jobset> <input>")
+            return 2
+        }
+        return kicad_cli.jobset.run_jobset(jf, inp, out_o, stop_err)
+    }
+    if args.len() >= 3 && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" {
+        let out_u = ""
+        let inp_u = ""
+        let ui: u64 = 2
+        while ui < args.len() {
+            let a = args[ui]
+            if (a == "-o" || a == "--output") && ui + 1 < args.len() {
+                out_u = args[ui + 1].clone()
+                ui = ui + 2
+            } else if !a.starts_with("-") {
+                inp_u = a.clone()
+                ui = ui + 1
+            } else {
+                ui = ui + 1
+            }
+        }
+        if inp_u.is_empty() {
+            std.sys.Stdio.eprintln("error: upgrade requires an input file")
+            return 2
+        }
+        let raw_u = std.sys.Fs.read_text(inp_u) catch {
+            _ => { std.sys.Stdio.eprintln("error: failed to read ${inp_u}"); return 1 }
+        }
+        let .Some(upgraded) = kicad_cli.jobset.upgrade_version_header(raw_u, args[0] == "pcb") else {
+            std.sys.Stdio.eprintln("error: invalid ${args[0]} file ${inp_u}")
+            return 1
+        }
+        let dest_u = if out_u.is_empty() { inp_u } else { out_u }
+        if !write_or_err(dest_u, upgraded) { return 1 }
+        return 0
+    }
     if args.len() < 4 || args[1] != "export" {
-        std.sys.Stdio.eprintln("error: expected `<pcb|sch> export <format> [options] <input>`")
-        return 2
+        return bridge(args)
     }
     let domain = args[0]
     let fmt = args[2]
+    let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg"
+    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
+    let sch = domain == "sch" && (shared || fmt == "python-bom")
+    if !pcb && !sch { return bridge(args) }
     let out_path = ""
     let layers_arg = ""
     let format_arg = "csv"
@@ -120,6 +238,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let side_arg = "both"
     let no_x2 = false
     let no_protel = false
+    let no_netlist = false
     let split_pth = false
     let exclude_dnp = false
     let smd_only = false
@@ -136,9 +255,11 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             layers_arg = args[i + 1].clone()
             i = i + 2
         } else if a == "--format" && i + 1 < args.len() {
+            if fmt == "drill" && args[i + 1] == "excellon" { i = i + 2; continue }
+            if fmt != "pos" || (args[i + 1] != "csv" && args[i + 1] != "ascii") { return bridge(args) }
             format_arg = args[i + 1].clone()
             i = i + 2
-        } else if (a == "--units" || a == "-u") && i + 1 < args.len() {
+        } else if (a == "--units" || a == "-u" || (fmt == "drill" && a == "--excellon-units")) && i + 1 < args.len() {
             units_arg = args[i + 1].clone()
             i = i + 2
         } else if a == "--side" && i + 1 < args.len() {
@@ -146,6 +267,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             i = i + 2
         } else if a == "--no-x2" {
             no_x2 = true
+            i = i + 1
+        } else if a == "--no-netlist" && fmt == "gerbers" {
+            no_netlist = true
             i = i + 1
         } else if a == "--no-protel-ext" {
             no_protel = true
@@ -163,10 +287,11 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             group_bom = !args[i + 1].is_empty()
             i = i + 2
         } else if !a.starts_with("-") {
+            if !input_path.is_empty() { return bridge(args) }
             input_path = a.clone()
             i = i + 1
         } else {
-            i = i + 1
+            return bridge(args)
         }
     }
 
@@ -207,6 +332,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let opts = kicad_cli.gerber.GerberOptions {
                 x2: !no_x2 && base_opts.x2,
                 protel_ext: !no_protel && base_opts.protel_ext,
+                netlist: !no_netlist,
                 precision: base_opts.precision,
             }
             let li: u64 = 0
@@ -301,6 +427,60 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 return 1
             }
             if !write_or_err(dest, step_txt) { return 1 }
+            return 0
+        }
+
+        if fmt == "stl" {
+            let dest = if out_path.is_empty() { "${stem}.stl" } else { out_path.clone() }
+            let stl_bytes = kicad_cli.mesh3d.export_stl_binary(board)
+            if stl_bytes.len() < 84 {
+                std.sys.Stdio.eprintln("error: STL requires a valid Edge.Cuts outline")
+                return 1
+            }
+            if !write_bytes_or_err(dest, move stl_bytes) { return 1 }
+            return 0
+        }
+
+        if fmt == "glb" {
+            let dest = if out_path.is_empty() { "${stem}.glb" } else { out_path.clone() }
+            let glb_bytes = kicad_cli.mesh3d.export_glb(board)
+            if glb_bytes.len() < 20 {
+                std.sys.Stdio.eprintln("error: GLB requires a valid Edge.Cuts outline")
+                return 1
+            }
+            if !write_bytes_or_err(dest, move glb_bytes) { return 1 }
+            return 0
+        }
+
+        if fmt == "copper-json" {
+            let dest = if out_path.is_empty() { "${stem}.copper.json" } else { out_path.clone() }
+            let filter_l = if layers_arg.is_empty() { Vec.new<str>() } else { layers }
+            let cj = kicad_cli.copper_json.export_copper_json(src, board, "${stem}.kicad_pcb", filter_l)
+            if !write_or_err(dest, cj) { return 1 }
+            return 0
+        }
+
+        if fmt == "ipcd356" {
+            let dest = if out_path.is_empty() { "${stem}.d356" } else { out_path.clone() }
+            let opts = kicad_cli.ipcd356.IpcD356Options { metric: !inches && units_arg == "mm" && false }
+            let d356 = kicad_cli.ipcd356.export_ipcd356(board, opts)
+            if !write_or_err(dest, d356) { return 1 }
+            return 0
+        }
+
+        if fmt == "ipc2581" {
+            let dest = if out_path.is_empty() { "${stem}.xml" } else { out_path.clone() }
+            let xml = kicad_cli.ipc2581.export_ipc2581(board, kicad_cli.ipc2581.Ipc2581Options {})
+            if !write_or_err(dest, xml) { return 1 }
+            return 0
+        }
+
+        if fmt == "odb" {
+            let dest = if out_path.is_empty() { "${stem}.odb" } else { out_path.clone() }
+            if !kicad_cli.odb.export_odb_dir(board, dest) {
+                std.sys.Stdio.eprintln("error: failed to export ODB++ to ${dest}")
+                return 1
+            }
             return 0
         }
     }

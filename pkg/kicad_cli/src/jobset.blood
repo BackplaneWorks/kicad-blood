@@ -1,0 +1,141 @@
+/// Native KiCad `.kicad_jobset` runner (`jobset run`) and lossless KiCad 10
+/// file format upgrader (`pcb upgrade` / `sch upgrade`).
+namespace kicad_cli.jobset;
+
+/// Upgrade a `.kicad_pcb` or `.kicad_sch` text's `(version ...)` header to KiCad 10
+/// (`20261031` for PCB, `20261130` for SCH) losslessly while preserving all other text.
+pub fn upgrade_version_header(src: str, is_pcb: bool) -> Option<str> {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
+    let root_head = src[nodes[1].start..nodes[1].end]
+    let want_root = if is_pcb { "kicad_pcb" } else { "kicad_sch" }
+    if root_head != want_root { return .None }
+    let target_ver = if is_pcb { "20261031" } else { "20261130" }
+
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && j + 2 < nodes[j].after {
+            let h = src[nodes[j + 1].start..nodes[j + 1].end]
+            if h == "version" {
+                let vn = nodes[j + 2]
+                let o = std.bytes.Bytes.with_capacity(src.len() + 16)
+                o.push_str(src[0..vn.start])
+                o.push_str(target_ver)
+                o.push_str(src[vn.end..src.len()])
+                return .Some(o.to_str() ?? src.clone())
+            }
+        }
+        j = nodes[j].after
+    }
+    .Some(src.clone())
+}
+
+@derive(std.Json)
+priv struct JobItem {
+    r#type: str = ""
+}
+
+@derive(std.Json)
+priv struct JobsetDoc {
+    jobs: Vec<JobItem> = []
+}
+
+priv fn dir_of_path(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+}
+
+priv fn stem_of_pro(path: str) -> str {
+    let parts = path.split("/")
+    let last = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    if last.ends_with(".kicad_pro") { return last[0..last.len() - 10].clone() }
+    if last.ends_with(".kicad_pcb") { return last[0..last.len() - 10].clone() }
+    if last.ends_with(".kicad_sch") { return last[0..last.len() - 10].clone() }
+    last
+}
+
+/// Execute a `.kicad_jobset` JSON file against `input_file` (`.kicad_pro` or `.kicad_pcb`).
+/// Returns 0 if all jobs succeeded, 1 if any job failed.
+pub fn run_jobset(jobset_path: str, input_file: str, output_override: str, stop_on_error: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read_text(jobset_path) catch {
+        _ => { std.sys.Stdio.eprintln("error: failed to read jobset ${jobset_path}"); return 1 }
+    }
+    let doc = std.json.decode<JobsetDoc>(raw) catch {
+        _ => { std.sys.Stdio.eprintln("error: invalid JSON in jobset ${jobset_path}"); return 1 }
+    }
+
+    let proj_dir = dir_of_path(input_file)
+    let stem = stem_of_pro(input_file)
+    let pcb_path = if input_file.ends_with(".kicad_pcb") { input_file.clone() } else { std.path.join(proj_dir, "${stem}.kicad_pcb") }
+    let sch_path = if input_file.ends_with(".kicad_sch") { input_file.clone() } else { std.path.join(proj_dir, "${stem}.kicad_sch") }
+
+    let out_dir = if !output_override.is_empty() { output_override.clone() } else { std.path.join(proj_dir, "jobset_out") }
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => () }
+
+    let pcb_src = std.sys.Fs.read_text(pcb_path) catch { _ => "" }
+    let sch_src = std.sys.Fs.read_text(sch_path) catch { _ => "" }
+
+    let had_err = false
+    for i in 0..doc.jobs.len() {
+        let jtype = doc.jobs[i].r#type.clone()
+        let ok = true
+        if jtype.starts_with("pcb_export_") && !pcb_src.is_empty() {
+            let board = kicad_cli.model.parse_board(pcb_src, stem)
+            if jtype == "pcb_export_gerbers" {
+                let gdir = std.path.join(out_dir, "gerbers")
+                let _ = try { std.sys.Fs.make_dir_all(gdir)? } catch { _ => () }
+                let opts = kicad_cli.gerber.default_options()
+                for l in ["F.Cu", "B.Cu", "Edge.Cuts"] {
+                    let gbr = kicad_cli.gerber.export_layer_gerber(board, l, opts)
+                    let fnm = kicad_cli.gerber.gerber_filename(board.name, l, board.copper_layers, opts.protel_ext)
+                    ok = try { std.sys.write_text(std.path.join(gdir, fnm), gbr)?; ok } catch { _ => false }
+                }
+            } else if jtype == "pcb_export_drill" {
+                let ddir = std.path.join(out_dir, "drill")
+                let _ = try { std.sys.Fs.make_dir_all(ddir)? } catch { _ => () }
+                let res = kicad_cli.drill.export_excellon(board, kicad_cli.drill.DrillOptions { inches: false, split_pth_npth: false, x2: true })
+                ok = try { std.sys.write_text(std.path.join(ddir, "${stem}.drl"), res.merged)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_pos" {
+                let pos = kicad_cli.pos.export_pos(board, kicad_cli.pos.PosOptions { ascii: false, inches: false, side: "both", exclude_dnp: false, smd_only: false })
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}-pos.csv"), pos)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_bom" {
+                let bom = kicad_cli.bom.export_pcb_bom_csv(board, kicad_cli.bom.BomOptions { group: true, exclude_dnp: false, include_mpn: true })
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}-bom.csv"), bom)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_dxf" {
+                let dxf = kicad_cli.dxf.export_dxf(board, kicad_cli.dxf.DxfOptions { inches: false, layers: ["Edge.Cuts"] })
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.dxf"), dxf)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_step" {
+                let stp = kicad_cli.step.export_step_default(board)
+                ok = !stp.is_empty() && (try { std.sys.write_text(std.path.join(out_dir, "${stem}.step"), stp)?; true } catch { _ => false })
+            } else if jtype == "pcb_export_copper_json" {
+                let cj = kicad_cli.copper_json.export_copper_json(pcb_src, board, "${stem}.kicad_pcb", [])
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.copper.json"), cj)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_ipcd356" {
+                let d356 = kicad_cli.ipcd356.export_ipcd356(board, kicad_cli.ipcd356.IpcD356Options { metric: false })
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.d356"), d356)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_ipc2581" {
+                let xml = kicad_cli.ipc2581.export_ipc2581(board, kicad_cli.ipc2581.Ipc2581Options {})
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.xml"), xml)?; true } catch { _ => false }
+            } else if jtype == "pcb_export_odb" {
+                ok = kicad_cli.odb.export_odb_dir(board, std.path.join(out_dir, "${stem}.odb"))
+            }
+        } else if jtype.starts_with("sch_export_") && !sch_src.is_empty() {
+            let sch = kicad_cli.model.parse_schematic(sch_src, stem)
+            if jtype == "sch_export_bom" {
+                let bom = kicad_cli.bom.export_sch_bom_csv(sch, kicad_cli.bom.BomOptions { group: true, exclude_dnp: false, include_mpn: true })
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}-sch-bom.csv"), bom)?; true } catch { _ => false }
+            } else if jtype == "sch_export_svg" {
+                let svg = kicad_cli.svg.export_schematic_svg(sch)
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.svg"), svg)?; true } catch { _ => false }
+            } else if jtype == "sch_export_pdf" {
+                let pdf = kicad_cli.pdf.export_schematic_pdf(sch)
+                ok = try { std.sys.write_text(std.path.join(out_dir, "${stem}.pdf"), pdf)?; true } catch { _ => false }
+            }
+        }
+        if !ok {
+            had_err = true
+            std.sys.Stdio.eprintln("error: jobset job '${jtype}' failed")
+            if stop_on_error { return 1 }
+        }
+    }
+    if had_err { 1 } else { 0 }
+}

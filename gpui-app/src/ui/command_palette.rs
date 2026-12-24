@@ -4,7 +4,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, UiAction, UiCallback, icon};
 
 /// A single executable command in the Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +183,48 @@ pub fn filter_commands<'a>(query: &str, commands: &'a [CommandEntry]) -> Vec<&'a
     scored.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
+fn command_icon(id: &str) -> Icon {
+    match id {
+        "file.save" => Icon::Save,
+        "file.save_as" => Icon::SaveAs,
+        "file.export" => Icon::Export,
+        "file.export_gerbers" => Icon::Plot,
+        "file.export_drill" => Icon::Via,
+        "file.export_bom" => Icon::Bom,
+        "file.export_pos" => Icon::PlaceFootprint,
+        "file.export_step" => Icon::Model3d,
+        "edit.undo" => Icon::Undo,
+        "edit.redo" => Icon::Redo,
+        "view.fit" => Icon::ZoomFit,
+        "view.3d" => Icon::View3d,
+        "view.units" => Icon::UnitsMm,
+        "view.grid_style" => Icon::Grid,
+        "mode.project" => Icon::Project,
+        "mode.schematic" => Icon::Schematic,
+        "mode.pcb" => Icon::Pcb,
+        "mode.symbol" => Icon::SymbolEditor,
+        "mode.footprint" => Icon::FootprintEditor,
+        "tool.select" => Icon::Select,
+        "tool.move" => Icon::Move,
+        "tool.drag" => Icon::Drag,
+        "tool.rotate" => Icon::RotateCcw,
+        "tool.flip" => Icon::Flip,
+        "tool.delete" => Icon::Delete,
+        "tool.place" => Icon::PlaceSymbol,
+        "tool.wire" => Icon::Wire,
+        "tool.bus" => Icon::Bus,
+        "tool.route" => Icon::RouteTrack,
+        "tool.via" => Icon::Via,
+        "tool.zone" => Icon::Zone,
+        "tool.properties" => Icon::Properties,
+        "tools.annotate" => Icon::Annotate,
+        "tools.update_pcb" => Icon::UpdatePcb,
+        "inspect.erc" => Icon::Erc,
+        "inspect.drc" => Icon::Drc,
+        _ => Icon::Command,
+    }
+}
+
 /// Render the Command Palette modal overlay when open.
 pub fn render_command_palette(
     state: &CommandPaletteState,
@@ -196,7 +238,12 @@ pub fn render_command_palette(
     let cb_close = on_action.clone();
     let matches = state.filtered();
 
-    let mut list = div().flex().flex_col().max_h(px(340.0)).overflow_hidden();
+    let mut list = div()
+        .id("command-palette-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(360.0))
+        .overflow_y_scroll();
     if matches.is_empty() {
         list = list.child(
             div()
@@ -207,7 +254,7 @@ pub fn render_command_palette(
                 .child("No matching commands"),
         );
     } else {
-        for (idx, cmd) in matches.iter().take(12).enumerate() {
+        for (idx, cmd) in matches.iter().take(24).enumerate() {
             let selected = idx == state.selected_index;
             let cmd_id = cmd.id.clone();
             let cb = on_action.clone();
@@ -235,6 +282,15 @@ pub fn render_command_palette(
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .child(
+                                icon(command_icon(&cmd.id))
+                                    .size(px(14.0))
+                                    .text_color(if selected {
+                                        theme.accent()
+                                    } else {
+                                        theme.dim()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .px_1()
@@ -290,6 +346,10 @@ pub fn render_command_palette(
                 })
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .px_3()
                         .py_2()
                         .bg(theme.raise())
@@ -301,6 +361,7 @@ pub fn render_command_palette(
                         } else {
                             theme.text()
                         })
+                        .child(icon(Icon::Search).size(px(14.0)).text_color(theme.accent()))
                         .child(SharedString::from(query_display)),
                 )
                 .child(list),

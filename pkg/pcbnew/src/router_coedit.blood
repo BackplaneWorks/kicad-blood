@@ -94,6 +94,7 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
     if r.op == "shove" && r.path.is_empty() { return .None }
     let d = pcbnew.coedit.OperationDelta.new(actor_id, base_seq, "Route")
     let created: Vec<Segment> = []
+    let mids: Vec<Option<Point>> = []
     if r.op == "optimize-tracks" || r.op == "meander" {
         if r.path.len() != r.replace_ids.len() { return .None }
         for i in 0..r.path.len() {
@@ -133,18 +134,44 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
                 d.push_item(edit)
             }
         },
+        "diff-pair" if r.radius_nm > 0 => {
+            let .Some(pair) = pair_request(r) else { return .None }
+            for s in pair.positive {
+                created.push(s.span)
+                mids.push(s.mid)
+            }
+            for s in pair.negative {
+                created.push(s.span)
+                mids.push(s.mid)
+            }
+        },
         "diff-pair" => {
             let .Some(pair) = diff_pair(r.path, Point { x: r.dx, y: r.dy }, r.net, r.gap, r.world) else { return .None }
             for s in pair.positive { created.push(s) }
             for s in pair.negative { created.push(s) }
         },
         "optimize-tracks" => { created = optimize_tracks(r.path, r.world) ?? [] },
-        "meander" if r.path.len() == 1 => { created = meander(r.path[0], r.extra, r.count, r.world) ?? [] },
+        "meander" => { created = tune_request(r) ?? [] },
         _ => { return .None },
     }
     if created.is_empty() { return .None }
     let .Some(raw) = additions(created, r.ids, r.names, r.layers, r.drill) else { return .None }
-    for i in 0..created.len() { d.push_item(item_delta(created[i], raw[i].id, raw[i].sexpr)) }
+    for i in 0..created.len() {
+        let edit = item_delta(created[i],raw[i].id,raw[i].sexpr)
+        if !mids.is_empty() {
+            if mids[i] is .Some(m) {
+                edit.kind = "arc"
+                // Keep the validated width, layer, escaped net and UUID suffix.
+                let s = created[i]
+                let prefix = "(segment (start ${coord(s.a)}) (end ${coord(s.b)})"
+                if !raw[i].sexpr.starts_with(prefix) { return .None }
+                let arc = "(arc (start ${coord(s.a)}) (mid ${coord(m)}) (end ${coord(s.b)})"
+                arc.push(raw[i].sexpr[prefix.len()..raw[i].sexpr.len()])
+                edit.sexpr = move arc
+            }
+        }
+        d.push_item(edit)
+    }
     if d.touched_uuids.len() != d.deltas.len() { return .None }
     let conflicts = pcbnew.coedit.check_delta_conflicts(d, reg)
     if pcbnew.coedit.has_hard_conflict(conflicts) || (!r.allow_soft && !conflicts.is_empty()) { return .None }

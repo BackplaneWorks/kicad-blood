@@ -4,7 +4,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb};
 
 use crate::theme::{Theme, layer_color};
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Grid rendering style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,19 +204,34 @@ pub fn render_status_bar(
         (None, None) => format!("{:.0}%", state.zoom_pct),
     };
 
+    let t = *theme;
+    let ipc_tip: SharedString = match &state.ipc {
+        IpcStatus::Disconnected => "IPC Server Off".into(),
+        IpcStatus::Listening { socket, tx_count } => {
+            if socket.is_empty() {
+                format!("IPC Server Live ({} tx)", tx_count).into()
+            } else {
+                format!("IPC: {} ({} tx)", socket, tx_count).into()
+            }
+        }
+    };
+
     let cb_units = on_action.clone();
     let cb_grid = on_action.clone();
     let cb_style = on_action.clone();
     let cb_fit = on_action.clone();
 
     div()
-        .h(px(24.0))
+        .h(px(26.0))
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_2()
         .px_2()
+        .overflow_hidden()
         .bg(theme.raise())
         .border_t_1()
         .border_color(theme.line())
@@ -226,17 +241,22 @@ pub fn render_status_bar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .gap_3()
                 .when(state.drawing, |el| el.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_shrink_0()
                         .gap_1()
                         .child(
                             div()
                                 .w(px(8.0))
                                 .h(px(8.0))
+                                .flex_shrink_0()
                                 .bg(layer_color(&state.active_layer)),
                         )
                         .child(
@@ -247,17 +267,31 @@ pub fn render_status_bar(
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_color(theme.accent())
                         .child(SharedString::from(state.active_tool.clone())),
                 ))
                 .child(
                     div()
+                        .id("sb-ipc")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(if ipc_live { theme.ok() } else { theme.line() })
                         .text_size(px(10.0))
                         .text_color(if ipc_live { theme.ok() } else { theme.faint() })
+                        .tooltip(tooltip(ipc_tip, None, t))
+                        .child(
+                            icon(if ipc_live { Icon::Plug } else { Icon::PlugOff })
+                                .size(px(11.0))
+                                .text_color(if ipc_live { theme.ok() } else { theme.faint() }),
+                        )
                         .child(SharedString::from(ipc_text)),
                 )
                 .children(state.active_actors.iter().take(4).map(|actor| {
@@ -270,6 +304,7 @@ pub fn render_status_bar(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_shrink_0()
                         .gap_1()
                         .px_1()
                         .bg(theme.panel())
@@ -277,18 +312,28 @@ pub fn render_status_bar(
                         .border_color(rgb(actor.color_rgb))
                         .text_size(px(10.0))
                         .text_color(theme.text())
-                        .child(div().w(px(6.0)).h(px(6.0)).bg(rgb(actor.color_rgb)))
+                        .child(
+                            icon(Icon::Agent)
+                                .size(px(11.0))
+                                .text_color(rgb(actor.color_rgb)),
+                        )
                         .child(SharedString::from(text))
                 }))
                 .when_some(state.takeover_banner.clone(), |el, banner| {
                     el.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .px_1()
+                            .flex_shrink_0()
                             .bg(theme.active())
                             .border_1()
                             .border_color(theme.warn())
                             .text_size(px(10.0))
                             .text_color(theme.warn())
+                            .child(icon(Icon::Takeover).size(px(11.0)).text_color(theme.warn()))
                             .child(SharedString::from(banner)),
                     )
                 }),
@@ -298,54 +343,103 @@ pub fn render_status_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .gap_2()
                 .when(state.drawing, |el| el.child(div().text_color(theme.dim()).child(SharedString::from(coords)))
                 .child(
                     div()
+                        .id("sb-units")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
                         .cursor_pointer()
                         .text_color(theme.text())
+                        .hover(|s| s.bg(theme.hover()))
+                        .tooltip(tooltip("Toggle Units (mm / mil)", Some("Ctrl+U"), t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_units(UiAction::ToggleUnits, window, cx);
                         })
+                        .child(
+                            icon(if state.use_mils {
+                                Icon::UnitsMil
+                            } else {
+                                Icon::UnitsMm
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.dim()),
+                        )
                         .child(unit_text),
                 )
                 .child(
                     div()
+                        .id("sb-grid")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
                         .cursor_pointer()
                         .text_color(theme.text())
+                        .hover(|s| s.bg(theme.hover()))
+                        .tooltip(tooltip("Cycle Grid Spacing", None, t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_grid(UiAction::CycleGrid, window, cx);
                         })
+                        .child(icon(Icon::Grid).size(px(11.0)).text_color(theme.dim()))
                         .child(SharedString::from(grid_text)),
                 )
                 .child(
                     div()
+                        .id("sb-grid-style")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
                         .cursor_pointer()
                         .text_color(theme.dim())
+                        .hover(|s| s.bg(theme.hover()).text_color(theme.text()))
+                        .tooltip(tooltip("Toggle Grid Style (Dots / Lines)", None, t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_style(UiAction::ToggleGridStyle, window, cx);
                         })
+                        .child(
+                            icon(match state.grid_style {
+                                GridStyle::Dots => Icon::GridDots,
+                                GridStyle::Lines => Icon::Grid,
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.dim()),
+                        )
                         .child(state.grid_style.label()),
                 ))
                 .child(
                     div()
+                        .id("sb-fit")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .cursor_pointer()
                         .text_color(theme.faint())
+                        .hover(|s| s.text_color(theme.text()))
+                        .tooltip(tooltip("Zoom to Fit", Some("Home"), t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_fit(UiAction::ZoomFit, window, cx);
                         })
+                        .child(icon(Icon::ZoomFit).size(px(11.0)).text_color(theme.faint()))
                         .child(SharedString::from(perf_text)),
                 ),
         )

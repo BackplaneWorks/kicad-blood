@@ -1,0 +1,1392 @@
+/// Backplane fork metadata & floorplan IPC services:
+///   - structure.proto (`kiapi.backplane.*`)
+///   - rigid_flex.proto (`kiapi.backplane.rigid_flex.*`)
+///   - plan.proto (`kiapi.backplane.plan.*`)
+///   - assembly.proto (`kiapi.backplane.*`)
+///   - multiboard.proto (`kiapi.backplane.assembly.*`)
+///
+/// Fork-only data stays in companion files (`<board>.backplane.json`,
+/// `<board>.kicad_plan`, `<path>.backplane-assembly.json`) so native KiCad 10
+/// board/schematic files remain 100% upstream-compatible.
+namespace kicad_ipc
+
+/// All 44 Backplane metadata/structure/rigid-flex/plan/assembly/multiboard commands.
+/// Format: `(request_type, response_type, requires_open_doc)`.
+pub const BACKPLANE_META_COMMANDS: [(str, str, bool); 44] = [
+    ("kiapi.backplane.GetBoardStructure", "kiapi.backplane.BoardStructureResponse", true),
+    ("kiapi.backplane.SetBoardStructure", "kiapi.backplane.BoardStructureResponse", true),
+    ("kiapi.backplane.ValidateBoardStructure", "kiapi.backplane.BoardStructureResponse", true),
+    ("kiapi.backplane.DeriveBoardStructurePartition", "kiapi.backplane.BoardStructureResponse", true),
+    ("kiapi.backplane.GetViewerConstructionState", "kiapi.backplane.ViewerConstructionStateResponse", true),
+    ("kiapi.backplane.SetViewerConstructionState", "kiapi.backplane.ViewerConstructionStateResponse", true),
+    ("kiapi.backplane.GetConstructionLayerState", "kiapi.backplane.ConstructionLayerStateResponse", true),
+    ("kiapi.backplane.SetConstructionLayerState", "kiapi.backplane.ConstructionLayerStateResponse", true),
+    ("kiapi.backplane.rigid_flex.GetRigidFlexState", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.SetRigidFlexEnabled", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.ListStackupZones", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.CreateStackupZone", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.UpdateStackupZone", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.DeleteStackupZone", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.ListBendLines", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.CreateBendLine", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.UpdateBendLine", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.DeleteBendLine", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.SetFoldPreview", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.rigid_flex.RunRigidFlexDrc", "kiapi.backplane.rigid_flex.RigidFlexResponse", true),
+    ("kiapi.backplane.plan.GetPlan", "kiapi.backplane.plan.PlanResponse", true),
+    ("kiapi.backplane.plan.ProposePlan", "kiapi.backplane.plan.ProposePlanResponse", true),
+    ("kiapi.backplane.plan.UpdatePlan", "kiapi.backplane.plan.UpdatePlanResponse", true),
+    ("kiapi.backplane.plan.ApprovePlan", "kiapi.backplane.plan.PlanResponse", true),
+    ("kiapi.backplane.plan.RoutePlan", "kiapi.backplane.plan.RoutePlanResponse", true),
+    ("kiapi.backplane.plan.StopPlanRouting", "google.protobuf.Empty", true),
+    ("kiapi.backplane.plan.VerifyPlan", "kiapi.backplane.plan.VerifyPlanResponse", true),
+    ("kiapi.backplane.plan.SelectPlanItems", "kiapi.backplane.plan.SelectPlanItemsResponse", true),
+    ("kiapi.backplane.GetAssembly", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.SaveAssembly", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.ListAssemblyComponents", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.MoveAssemblyComponent", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.SyncAssemblyElectrical", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.ResolveAssemblyMates", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.CheckAssemblyCollisions", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.ExportAssemblyStep", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.OpenAssemblyTab", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.ListAssemblyTabs", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.ShowAssembly3D", "kiapi.backplane.AssemblyResponse", false),
+    ("kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.MultiBoardResponse", false),
+    ("kiapi.backplane.assembly.OpenMultiBoardEditor", "kiapi.backplane.assembly.MultiBoardResponse", false),
+    ("kiapi.backplane.assembly.EditMultiBoard", "kiapi.backplane.assembly.MultiBoardResponse", false),
+    ("kiapi.backplane.assembly.ValidateMultiBoard", "kiapi.backplane.assembly.MultiBoardResponse", false),
+    ("kiapi.backplane.assembly.ApplyMultiBoardEco", "kiapi.backplane.assembly.MultiBoardResponse", false),
+]
+
+priv fn companion_path(board_path: str) -> str { "${board_path}.backplane.json" }
+
+priv fn plan_path(board_path: str) -> str {
+    if board_path.ends_with(".kicad_pcb") {
+        let stem = board_path[0..board_path.len() - 10]
+        return "${stem}.kicad_plan"
+    }
+    "${board_path}.kicad_plan"
+}
+
+@derive(std.Json)
+priv struct CompanionDoc {
+    board_structure: str = ""
+    viewer_construction_view: bool = false
+    viewer_folded_view: bool = false
+    construction_active_layer: u64 = 0
+    construction_vis: Vec<bool> = []
+    rigid_flex: RfState = RfState {}
+}
+
+priv fn read_companion(board_path: str) -> CompanionDoc needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(companion_path(board_path)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return CompanionDoc {} }
+    std.json.decode<CompanionDoc>(raw) catch { std.json.Bad { .. } => CompanionDoc {} }
+}
+
+priv fn write_companion(board_path: str, doc: CompanionDoc) -> bool needs { std.sys.Fs } {
+    let out = std.json.encode(doc)
+    std.sys.Fs.write(companion_path(board_path), std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn resolve_board_path(s: Server, body: [u8], field_num: u64) -> Option<str> {
+    let spec = part(body, field_num)
+    let at = if spec.len() == 0 {
+        find_doc(s, DOC_PCB, "")
+    } else {
+        find_doc(s, uint(spec, 1), text(spec, 4))
+    }
+    if at is .Some(i) { .Some(s.docs[i].path.clone()) } else { .None }
+}
+
+// ---- 1. structure.proto (kiapi.backplane.*)
+
+priv fn default_structure_json() -> str {
+    "{\"version\":1,\"regions\":[],\"boundaries\":[],\"bends\":[],\"stiffeners\":[]}"
+}
+
+priv fn validate_structure_json(raw: str) -> (str, bool, Vec<str>, Vec<str>) {
+    let errs: Vec<str> = []
+    let warns: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return (default_structure_json(), true, errs, warns)
+    }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { at, .. } => {
+            errs.push("invalid JSON at byte $at")
+            return (trimmed.clone(), false, errs, warns)
+        }
+    }
+    if !parsed.is_object() {
+        errs.push("board_structure must be a JSON object")
+        return (trimmed.clone(), false, errs, warns)
+    }
+    if parsed.get_view("regions") is .Some(r) {
+        if !r.is_array() { errs.push("regions must be a JSON array") }
+    }
+    if parsed.get_view("bends") is .Some(b) {
+        if !b.is_array() { errs.push("bends must be a JSON array") }
+    }
+    let ok = errs.is_empty()
+    (std.json.encode(parsed), ok, errs, warns)
+}
+
+priv fn encode_structure_reply(json: str, valid: bool, errs: [str], warns: [str]) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, json)
+    put_bool(mut o, 2, valid)
+    for e in errs { put_text(mut o, 3, e) }
+    for w in warns { put_text(mut o, 4, w) }
+    good("kiapi.backplane.BoardStructureResponse", move o)
+}
+
+priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let comp = read_companion(bpath)
+    match c.kind {
+        "kiapi.backplane.GetBoardStructure" => {
+            let cur = if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
+            let (norm, ok, errs, warns) = validate_structure_json(cur)
+            encode_structure_reply(norm, ok, errs, warns)
+        }
+        "kiapi.backplane.ValidateBoardStructure" => {
+            let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
+            encode_structure_reply(norm, ok, errs, warns)
+        }
+        "kiapi.backplane.SetBoardStructure" | "kiapi.backplane.DeriveBoardStructurePartition" => {
+            let input = text(body, 2)
+            let validate_only = uint(body, 3) != 0
+            let src = if input.is_empty() && c.kind == "kiapi.backplane.DeriveBoardStructurePartition" {
+                if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
+            } else { input }
+            let (norm, ok, errs, warns) = validate_structure_json(src)
+            if ok && !validate_only {
+                comp.board_structure = norm.clone()
+                if !write_companion(bpath, comp) { return refuse(INTERNAL, "failed to write companion file") }
+            }
+            encode_structure_reply(norm, ok, errs, warns)
+        }
+        "kiapi.backplane.GetViewerConstructionState" => {
+            let o = std.bytes.Bytes.new()
+            put_bool(mut o, 1, false)
+            put_bool(mut o, 2, comp.viewer_construction_view)
+            put_bool(mut o, 3, comp.viewer_folded_view)
+            good("kiapi.backplane.ViewerConstructionStateResponse", move o)
+        }
+        "kiapi.backplane.SetViewerConstructionState" => {
+            comp.viewer_construction_view = uint(body, 2) != 0
+            comp.viewer_folded_view = uint(body, 3) != 0
+            let _ = write_companion(bpath, comp)
+            let o = std.bytes.Bytes.new()
+            put_bool(mut o, 1, false)
+            put_bool(mut o, 2, comp.viewer_construction_view)
+            put_bool(mut o, 3, comp.viewer_folded_view)
+            good("kiapi.backplane.ViewerConstructionStateResponse", move o)
+        }
+        "kiapi.backplane.GetConstructionLayerState" | "kiapi.backplane.SetConstructionLayerState" => {
+            let active = comp.construction_active_layer
+            let vis: [bool; 5] = [false, true, true, true, true]
+            for l in 1u64..5u64 {
+                if l < comp.construction_vis.len() { vis[l] = comp.construction_vis[l] }
+            }
+            if c.kind == "kiapi.backplane.SetConstructionLayerState" {
+                if has(body, 2) { active = uint(body, 2) }
+                for f in every(body, 3) {
+                    let sub = body[f.from..f.to]
+                    let l = uint(sub, 1)
+                    if l >= 1 && l <= 4 { vis[l] = uint(sub, 2) != 0 }
+                }
+                comp.construction_active_layer = active
+                comp.construction_vis = [vis[0], vis[1], vis[2], vis[3], vis[4]]
+                let _ = write_companion(bpath, comp)
+            }
+            let o = std.bytes.Bytes.new()
+            put_uint(mut o, 1, active)
+            for l in 1u64..5u64 {
+                let m = std.bytes.Bytes.new()
+                put_uint(mut m, 1, l)
+                put_bool(mut m, 2, vis[l])
+                put_message(mut o, 2, m)
+            }
+            good("kiapi.backplane.ConstructionLayerStateResponse", move o)
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+// ---- 2. rigid_flex.proto (kiapi.backplane.rigid_flex.*)
+
+@derive(Copy, std.Json)
+priv struct RfPoint { x_mm: f64, y_mm: f64 }
+
+@derive(std.Json)
+priv struct RfLayer {
+    has_copper: bool = false
+    copper_layer: i64 = 0
+    material: str = ""
+    thickness_mm: f64 = 0.0
+    epsilon_r: f64 = 0.0
+    loss_tangent: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct RfZone {
+    id: str = ""
+    name: str = ""
+    kind: str = "rigid"
+    outline: Vec<RfPoint> = []
+    copper_layers: Vec<i64> = []
+    thickness_mm: f64 = 0.0
+    material: str = ""
+    top: bool = true
+    region_id: str = ""
+    layers: Vec<RfLayer> = []
+    stack_id: str = ""
+}
+
+@derive(std.Json)
+priv struct RfBend {
+    id: str = ""
+    region_id: str = ""
+    start: RfPoint = RfPoint { x_mm: 0.0, y_mm: 0.0 }
+    end: RfPoint = RfPoint { x_mm: 0.0, y_mm: 0.0 }
+    angle_deg: f64 = 0.0
+    radius_mm: f64 = 1.0
+    moving_side_left: bool = false
+    sequence: i64 = 0
+    neutral_axis_mm: f64 = 0.0
+    preview_angle_deg: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct RfState {
+    enabled: bool = false
+    folded: bool = false
+    fraction: f64 = 0.0
+    zones: Vec<RfZone> = []
+    bends: Vec<RfBend> = []
+}
+
+priv struct RfViolation {
+    code: str
+    message: str
+    pos: RfPoint
+    item_ids: Vec<str>
+    layer: i64
+}
+
+priv fn decode_rf_point(b: [u8]) -> RfPoint { RfPoint { x_mm: double(b, 1), y_mm: double(b, 2) } }
+
+priv fn encode_rf_point(p: RfPoint) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_double(mut o, 1, p.x_mm)
+    put_double(mut o, 2, p.y_mm)
+    o
+}
+
+priv fn decode_rf_zone(b: [u8]) -> RfZone {
+    let z = RfZone {
+        id: text(b, 1), name: text(b, 2),
+        kind: if has(b, 3) { text(b, 3) } else { "rigid" },
+        outline: [], copper_layers: [],
+        thickness_mm: double(b, 6), material: text(b, 7),
+        top: if has(b, 8) { uint(b, 8) != 0 } else { true },
+        region_id: text(b, 9), layers: [], stack_id: text(b, 11)
+    }
+    for f in every(b, 4) { z.outline.push(decode_rf_point(b[f.from..f.to])) }
+    for v in uints(b, 5) { z.copper_layers.push(signed(v)) }
+    for f in every(b, 10) {
+        let lb = b[f.from..f.to]
+        z.layers.push(RfLayer {
+            has_copper: has(lb, 1), copper_layer: int(lb, 1),
+            material: text(lb, 2), thickness_mm: double(lb, 3),
+            epsilon_r: double(lb, 4), loss_tangent: double(lb, 5)
+        })
+    }
+    z
+}
+
+priv fn encode_rf_zone(z: RfZone) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, z.id)
+    put_text(mut o, 2, z.name)
+    put_text(mut o, 3, z.kind)
+    for pt in z.outline { put_message(mut o, 4, encode_rf_point(pt)) }
+    for cl in z.copper_layers { put_int(mut o, 5, cl) }
+    put_double(mut o, 6, z.thickness_mm)
+    put_text(mut o, 7, z.material)
+    put_bool(mut o, 8, z.top)
+    put_text(mut o, 9, z.region_id)
+    for ly in z.layers {
+        let lm = std.bytes.Bytes.new()
+        if ly.has_copper { put_int(mut lm, 1, ly.copper_layer) }
+        put_text(mut lm, 2, ly.material)
+        put_double(mut lm, 3, ly.thickness_mm)
+        put_double(mut lm, 4, ly.epsilon_r)
+        put_double(mut lm, 5, ly.loss_tangent)
+        put_message(mut o, 10, lm)
+    }
+    put_text(mut o, 11, z.stack_id)
+    o
+}
+
+priv fn decode_rf_bend(b: [u8]) -> RfBend {
+    RfBend {
+        id: text(b, 1), region_id: text(b, 2),
+        start: decode_rf_point(part(b, 3)), end: decode_rf_point(part(b, 4)),
+        angle_deg: double(b, 5),
+        radius_mm: if has(b, 6) { double(b, 6) } else { 1.0 },
+        moving_side_left: uint(b, 7) != 0,
+        sequence: int(b, 8),
+        neutral_axis_mm: double(b, 9),
+        preview_angle_deg: double(b, 10)
+    }
+}
+
+priv fn encode_rf_bend(b: RfBend) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, b.id)
+    put_text(mut o, 2, b.region_id)
+    put_message(mut o, 3, encode_rf_point(b.start))
+    put_message(mut o, 4, encode_rf_point(b.end))
+    put_double(mut o, 5, b.angle_deg)
+    put_double(mut o, 6, b.radius_mm)
+    put_bool(mut o, 7, b.moving_side_left)
+    put_int(mut o, 8, b.sequence)
+    put_double(mut o, 9, b.neutral_axis_mm)
+    put_double(mut o, 10, b.preview_angle_deg)
+    o
+}
+
+priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) needs { std.sys.Fs } {
+    comp.rigid_flex = st.clone()
+    let _ = write_companion(bpath, comp)
+}
+
+priv fn encode_rf_reply(st: RfState, violations: [RfViolation]) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_bool(mut o, 1, st.enabled)
+    for z in st.zones { put_message(mut o, 2, encode_rf_zone(z)) }
+    for b in st.bends { put_message(mut o, 3, encode_rf_bend(b)) }
+    put_bool(mut o, 4, st.folded)
+    put_double(mut o, 5, st.fraction)
+    put_bool(mut o, 6, false)
+    for v in violations {
+        let vm = std.bytes.Bytes.new()
+        put_text(mut vm, 1, v.code)
+        put_text(mut vm, 2, v.message)
+        put_message(mut vm, 3, encode_rf_point(v.pos))
+        for id in v.item_ids { put_text(mut vm, 4, id) }
+        put_int(mut vm, 5, v.layer)
+        put_message(mut o, 7, vm)
+    }
+    good("kiapi.backplane.rigid_flex.RigidFlexResponse", move o)
+}
+
+priv fn run_rf_drc(st: RfState, min_r_override: f64) -> Vec<RfViolation> {
+    let out: Vec<RfViolation> = []
+    for b in st.bends {
+        let dx = b.end.x_mm - b.start.x_mm
+        let dy = b.end.y_mm - b.start.y_mm
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        let mid = RfPoint { x_mm: (b.start.x_mm + b.end.x_mm) * 0.5, y_mm: (b.start.y_mm + b.end.y_mm) * 0.5 }
+        if len < 0.001 {
+            out.push(RfViolation {
+                code: "RF_DEGENERATE_BEND",
+                message: "Bend line '${b.id}' has zero length",
+                pos: mid, item_ids: [b.id.clone()], layer: 0
+            })
+        }
+        let min_r = min_r_override
+        if min_r <= 0.0 {
+            min_r = 0.2
+            for z in st.zones {
+                if !b.region_id.is_empty() && z.id == b.region_id && z.thickness_mm > 0.0 {
+                    min_r = z.thickness_mm * 6.0
+                }
+            }
+        }
+        if b.radius_mm < min_r {
+            out.push(RfViolation {
+                code: "RF_MIN_BEND_RADIUS",
+                message: "Bend '${b.id}' radius ${b.radius_mm}mm < minimum ${min_r}mm",
+                pos: mid, item_ids: [b.id.clone()], layer: 0
+            })
+        }
+    }
+    out
+}
+
+priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let root = read_companion(bpath)
+    let st = root.rigid_flex.clone()
+    match c.kind {
+        "kiapi.backplane.rigid_flex.GetRigidFlexState"
+        | "kiapi.backplane.rigid_flex.ListStackupZones"
+        | "kiapi.backplane.rigid_flex.ListBendLines" => encode_rf_reply(st, []),
+        "kiapi.backplane.rigid_flex.SetRigidFlexEnabled" => {
+            if has(body, 2) { st.enabled = uint(body, 2) != 0 } else { st.enabled = true }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.CreateStackupZone" => {
+            let z = decode_rf_zone(part(body, 2))
+            if z.id.is_empty() { z.id = "zone-${st.zones.len() + 1}" }
+            st.zones.retain { x => x.id != z.id }
+            st.zones.push(z)
+            st.enabled = true
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.UpdateStackupZone" => {
+            let z = decode_rf_zone(part(body, 2))
+            if z.id.is_empty() { return refuse(BAD, "zone.id is required") }
+            let found = false
+            for i in 0..st.zones.len() {
+                if st.zones[i].id == z.id { st.zones[i] = z.clone(); found = true }
+            }
+            if !found { return refuse(BAD, "stackup zone '${z.id}' not found") }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.DeleteStackupZone" => {
+            let id = text(body, 2)
+            st.zones.retain { x => x.id != id }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.CreateBendLine" => {
+            let b = decode_rf_bend(part(body, 2))
+            if b.id.is_empty() { b.id = "bend-${st.bends.len() + 1}" }
+            st.bends.retain { x => x.id != b.id }
+            st.bends.push(b)
+            st.enabled = true
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.UpdateBendLine" => {
+            let b = decode_rf_bend(part(body, 2))
+            if b.id.is_empty() { return refuse(BAD, "bend.id is required") }
+            let found = false
+            for i in 0..st.bends.len() {
+                if st.bends[i].id == b.id { st.bends[i] = b.clone(); found = true }
+            }
+            if !found { return refuse(BAD, "bend line '${b.id}' not found") }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.DeleteBendLine" => {
+            let id = text(body, 2)
+            st.bends.retain { x => x.id != id }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.SetFoldPreview" => {
+            if has(body, 2) { st.folded = uint(body, 2) != 0 }
+            if has(body, 3) {
+                let frac = double(body, 3)
+                if frac < 0.0 { frac = 0.0 }
+                if frac > 1.0 { frac = 1.0 }
+                st.fraction = frac
+                st.folded = frac > 0.0
+                for b in mut st.bends { b.preview_angle_deg = b.angle_deg * frac }
+            }
+            let bid = text(body, 4)
+            if !bid.is_empty() && has(body, 5) {
+                let ang = double(body, 5)
+                for i in 0..st.bends.len() {
+                    if st.bends[i].id == bid { st.bends[i].preview_angle_deg = ang }
+                }
+            }
+            save_rf(bpath, mut root, st)
+            encode_rf_reply(st, [])
+        }
+        "kiapi.backplane.rigid_flex.RunRigidFlexDrc" => {
+            let min_r = if has(body, 2) { double(body, 2) } else { 0.0 }
+            let vs = run_rf_drc(st, min_r)
+            encode_rf_reply(st, vs)
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+// ---- 3. plan.proto (kiapi.backplane.plan.*)
+
+@derive(std.Json)
+priv struct PlanItem {
+    id: str = ""
+    kind: str = "corridor"
+    layer: str = ""
+    status: str = "proposed"
+    locked: bool = false
+    human_edited: bool = false
+    human_rev: u64 = 0
+    routed: i64 = 0
+    total: i64 = 0
+    data_json: str = "{}"
+}
+
+@derive(std.Json)
+priv struct PlanDoc {
+    version: u64 = 1
+    revision: u64 = 0
+    stopped: bool = false
+    items: Vec<PlanItem> = []
+}
+
+priv fn load_plan(bpath: str) -> PlanDoc needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(plan_path(bpath)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PlanDoc {} }
+    std.json.decode<PlanDoc>(raw) catch { std.json.Bad { .. } => PlanDoc {} }
+}
+
+priv fn save_plan(bpath: str, doc: PlanDoc) needs { std.sys.Fs } {
+    std.sys.Fs.write(plan_path(bpath), std.bytes.of_str(std.json.encode(doc))) ?? ()
+}
+
+priv fn render_plan_json(doc: PlanDoc, include_derived: bool) -> str {
+    let base = std.json.encode(doc)
+    if !include_derived { return base }
+    let approved: u64 = 0
+    let routed: u64 = 0
+    let total_nets: i64 = 0
+    let routed_nets: i64 = 0
+    for it in doc.items {
+        if it.status == "approved" || it.status == "verified" { approved += 1 }
+        if it.status == "routed" || it.status == "verified" { routed += 1 }
+        total_nets += it.total
+        routed_nets += it.routed
+    }
+    let derived = "{\"item_count\":${doc.items.len()},\"approved\":$approved,\"routed\":$routed,\"routed_nets\":$routed_nets,\"total_nets\":$total_nets}"
+    if base.ends_with("}") {
+        return "${base[0..base.len() - 1]},\"derived\":$derived}"
+    }
+    base
+}
+
+priv fn encode_plan_reply(doc: PlanDoc, include_derived: bool) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, render_plan_json(doc, include_derived))
+    put_uint(mut o, 2, doc.revision)
+    put_bool(mut o, 3, false)
+    good("kiapi.backplane.plan.PlanResponse", move o)
+}
+
+priv fn is_agent_client(c: Call) -> bool {
+    c.client.starts_with("agent:") || (!c.actor.is_empty() && c.actor.starts_with("agent:"))
+}
+
+priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let doc = load_plan(bpath)
+    match c.kind {
+        "kiapi.backplane.plan.GetPlan" => encode_plan_reply(doc, uint(body, 2) != 0),
+        "kiapi.backplane.plan.ProposePlan" => {
+            let raw = text(body, 2)
+            let mode = uint(body, 3)
+            let parsed = std.json.Value.parse(raw) catch {
+                std.json.Bad { at, .. } => return refuse(BAD, "plan json invalid at byte $at")
+            }
+            if mode == 1 {
+                doc.items.retain { x => x.locked || x.human_edited || x.status != "proposed" }
+            }
+            let applied: Vec<str> = []
+            let refused: Vec<str> = []
+            let reasons: Map<str, str> = Map.new()
+            let human = !is_agent_client(c)
+            let collections = ["corridors", "planes", "groups", "splits", "notes", "items"]
+            let kinds = ["corridor", "plane", "group", "split", "note", "corridor"]
+            for ci in 0..collections.len() {
+                if parsed.get_view(collections[ci]) is .Some(arr) {
+                    if arr.is_array() {
+                        for ei in 0..arr.len() {
+                            let .Some(el) = arr.at_view(ei) else { continue }
+                            let id = js(el, "id")
+                            if id.is_empty() { id = "${kinds[ci]}-${doc.items.len() + applied.len() + 1}" }
+                            let k = js(el, "kind")
+                            if k.is_empty() { k = kinds[ci].clone() }
+                            let layer = js(el, "layer")
+                            let idx: Option<u64> = .None
+                            for j in 0..doc.items.len() { if doc.items[j].id == id { idx = .Some(j) } }
+                            if idx is .Some(j) {
+                                if doc.items[j].locked {
+                                    refused.push(id.clone())
+                                    reasons.insert(id, "locked")
+                                    continue
+                                }
+                                if !human && doc.items[j].human_edited {
+                                    refused.push(id.clone())
+                                    reasons.insert(id, "human_edited")
+                                    continue
+                                }
+                                doc.items[j].kind = k
+                                if !layer.is_empty() { doc.items[j].layer = layer }
+                                doc.items[j].data_json = std.json.encode(el)
+                                if human { doc.items[j].human_edited = true; doc.items[j].human_rev = doc.revision + 1 }
+                                applied.push(id)
+                            } else {
+                                doc.items.push(PlanItem {
+                                    id: id.clone(), kind: k, layer,
+                                    status: if js(el, "status").is_empty() { "proposed" } else { js(el, "status") },
+                                    locked: jb(el, "locked"),
+                                    human_edited: human,
+                                    human_rev: if human { doc.revision + 1 } else { 0 },
+                                    routed: ji(el, "routed"), total: ji(el, "total"),
+                                    data_json: std.json.encode(el)
+                                })
+                                applied.push(id)
+                            }
+                        }
+                    }
+                }
+            }
+            if !applied.is_empty() || mode == 1 {
+                doc.revision += 1
+                save_plan(bpath, doc)
+            }
+            let o = std.bytes.Bytes.new()
+            put_uint(mut o, 1, doc.revision)
+            for a in applied { put_text(mut o, 2, a) }
+            for r in refused { put_text(mut o, 3, r) }
+            put_text(mut o, 4, std.json.encode(reasons))
+            good("kiapi.backplane.plan.ProposePlanResponse", move o)
+        }
+        "kiapi.backplane.plan.UpdatePlan" => {
+            let base = uint(body, 2)
+            let ops_raw = text(body, 3)
+            let ops_v = std.json.Value.parse(ops_raw) catch {
+                std.json.Bad { at, .. } => return refuse(BAD, "ops JSON invalid at byte $at")
+            }
+            if !ops_v.is_array() { return refuse(BAD, "ops must be a JSON array") }
+            let applied: Vec<str> = []
+            let refused: Vec<str> = []
+            let reasons: Map<str, str> = Map.new()
+            let human = !is_agent_client(c)
+            for oi in 0..ops_v.len() {
+                let .Some(op) = ops_v.at_view(oi) else { continue }
+                let act = js(op, "op")
+                let id = js(op, "id")
+                if act == "add" {
+                    let kind = js(op, "kind")
+                    if kind.is_empty() { kind = "corridor" }
+                    let item_json = if op.get_view("item") is .Some(it) {
+                        if id.is_empty() { id = js(it, "id") }
+                        std.json.encode(it)
+                    } else { "{}" }
+                    if id.is_empty() { id = "$kind-${doc.items.len() + 1}" }
+                    doc.items.push(PlanItem {
+                        id: id.clone(), kind,
+                        layer: if op.get_view("item") is .Some(it) { js(it, "layer") } else { "" },
+                        status: "proposed", locked: false,
+                        human_edited: human, human_rev: if human { doc.revision + 1 } else { 0 },
+                        routed: 0, total: 0, data_json: item_json
+                    })
+                    applied.push(id)
+                    continue
+                }
+                let idx: Option<u64> = .None
+                for j in 0..doc.items.len() { if doc.items[j].id == id { idx = .Some(j) } }
+                let .Some(j) = idx else {
+                    refused.push(id.clone())
+                    reasons.insert(id, "not_found")
+                    continue
+                }
+                if doc.items[j].locked {
+                    refused.push(id.clone())
+                    reasons.insert(id, "locked")
+                    continue
+                }
+                if !human && doc.items[j].human_rev > base {
+                    refused.push(id.clone())
+                    reasons.insert(id, "human_edited_since_base")
+                    continue
+                }
+                if act == "delete" {
+                    let _ = doc.items.try_remove(j)
+                    applied.push(id)
+                } else if act == "status" {
+                    let st = js(op, "status")
+                    if !human && (st == "approved" || st == "verified") {
+                        refused.push(id.clone())
+                        reasons.insert(id, "approval_requires_human")
+                        continue
+                    }
+                    doc.items[j].status = st
+                    applied.push(id)
+                } else if act == "progress" {
+                    doc.items[j].routed = ji(op, "routed")
+                    doc.items[j].total = ji(op, "total")
+                    applied.push(id)
+                } else if act == "set" {
+                    if op.get_view("fields") is .Some(f) {
+                        let l = js(f, "layer")
+                        if !l.is_empty() { doc.items[j].layer = l }
+                        doc.items[j].data_json = std.json.encode(f)
+                    }
+                    if human { doc.items[j].human_edited = true; doc.items[j].human_rev = doc.revision + 1 }
+                    applied.push(id)
+                } else {
+                    refused.push(id.clone())
+                    reasons.insert(id, "unknown_op")
+                }
+            }
+            if !applied.is_empty() {
+                doc.revision += 1
+                save_plan(bpath, doc)
+            }
+            let o = std.bytes.Bytes.new()
+            put_uint(mut o, 1, doc.revision)
+            for a in applied { put_text(mut o, 2, a) }
+            for r in refused { put_text(mut o, 3, r) }
+            put_text(mut o, 4, std.json.encode(reasons))
+            good("kiapi.backplane.plan.UpdatePlanResponse", move o)
+        }
+        "kiapi.backplane.plan.ApprovePlan" => {
+            if is_agent_client(c) { return refuse(BAD, "ApprovePlan is refused for agent:* clients") }
+            let layer = text(body, 2)
+            let ids: Vec<str> = []
+            for f in every(body, 3) {
+                let id = std.bytes.to_str(body[f.from..f.to]) ?? ""
+                if !id.is_empty() { ids.push(id) }
+            }
+            let approve = uint(body, 4) != 0
+            let next_st = if approve { "approved" } else { "proposed" }
+            for i in 0..doc.items.len() {
+                let hit = (!layer.is_empty() && doc.items[i].layer == layer)
+                for id in ids { if doc.items[i].id == id { hit = true } }
+                if layer.is_empty() && ids.is_empty() { hit = true }
+                if hit {
+                    doc.items[i].status = next_st.clone()
+                    doc.items[i].human_edited = true
+                    doc.items[i].human_rev = doc.revision + 1
+                }
+            }
+            doc.revision += 1
+            save_plan(bpath, doc)
+            encode_plan_reply(doc, false)
+        }
+        "kiapi.backplane.plan.RoutePlan" => {
+            refuse(UNIMPLEMENTED, "RoutePlan batch corridor routing is not implemented; use kiapi.backplane.SketchRoute")
+        }
+        "kiapi.backplane.plan.StopPlanRouting" => {
+            doc.stopped = true
+            doc.revision += 1
+            save_plan(bpath, doc)
+            done()
+        }
+        "kiapi.backplane.plan.VerifyPlan" => {
+            // Run real pcbnew.drc (which includes exact unconnected_items airwire detection) on the open board.
+            let btext = ""
+            for d in s.docs {
+                if d.path == bpath {
+                    btext = kicad_doc.render(d.src) catch { _ => "" }
+                    break
+                }
+            }
+            if btext.is_empty() { return refuse(INTERNAL, "open board text unavailable for VerifyPlan") }
+            let drc_errors: i64 = 0
+            let unrouted: i64 = 0
+            let drc_req = "{\"path\":${std.json.encode(bpath)},\"text\":${std.json.encode(btext)}}"
+            let drc_res = ""
+            provide { std.tasks.Tasks.Deterministic } {
+                let dr = pcbnew.drc.dispatch("PcbRunDrc", drc_req) catch { _ => .None }
+                if dr is .Some(r) { drc_res = r }
+            }
+            if drc_res.is_empty() { return refuse(INTERNAL, "DRC engine returned empty response") }
+            let dv = std.json.Value.parse(drc_res) catch { std.json.Bad { .. } => return refuse(INTERNAL, "DRC engine returned invalid JSON") }
+            drc_errors = ji(dv, "errors")
+            if dv.get_view("violations") is .Some(varr) {
+                if varr.is_array() {
+                    for vi in 0..varr.len() {
+                        let .Some(vel) = varr.at_view(vi) else { continue }
+                        if js(vel, "code") == "unconnected_items" { unrouted += 1 }
+                    }
+                }
+            }
+            let clean = drc_errors == 0 && unrouted == 0
+            let o = std.bytes.Bytes.new()
+            let rep = "{"
+            let first = true
+            for i in 0..doc.items.len() {
+                if doc.items[i].status == "routed" || doc.items[i].status == "verified" {
+                    if clean {
+                        doc.items[i].status = "verified"
+                        put_text(mut o, 1, doc.items[i].id)
+                    }
+                    if !first { rep.push(",") }
+                    first = false
+                    rep.push("${std.json.encode(doc.items[i].id)}:{\"ok\":$clean,\"drc\":$drc_errors,\"unrouted\":$unrouted}")
+                }
+            }
+            rep.push("}")
+            if clean {
+                doc.revision += 1
+                save_plan(bpath, doc)
+            }
+            put_text(mut o, 2, rep)
+            good("kiapi.backplane.plan.VerifyPlanResponse", move o)
+        }
+        "kiapi.backplane.plan.SelectPlanItems" => {
+            refuse(UNIMPLEMENTED, "SelectPlanItems is GUI-only and not available in headless mode")
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+// ---- 4. assembly.proto (kiapi.backplane.*)
+
+priv struct AsmCollision { first: str, second: str, clearance_mm: f64 }
+
+priv fn encode_assembly_reply_full(status: u64, path: str, manifest: str, cols: [AsmCollision], err: str, res: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, status)
+    put_text(mut o, 2, path)
+    put_text(mut o, 3, manifest)
+    for col in cols {
+        let cm = std.bytes.Bytes.new()
+        put_text(mut cm, 1, col.first)
+        put_text(mut cm, 2, col.second)
+        put_double(mut cm, 3, col.clearance_mm)
+        put_message(mut o, 4, cm)
+    }
+    put_text(mut o, 5, err)
+    put_text(mut o, 6, res)
+    good("kiapi.backplane.AssemblyResponse", move o)
+}
+
+priv fn encode_assembly_reply(status: u64, path: str, manifest: str, err: str, res: str) -> Reply {
+    encode_assembly_reply_full(status, path, manifest, [], err, res)
+}
+
+priv fn load_assembly_manifest(path: str, inline_json: str) -> str needs { std.sys.Fs } {
+    if !inline_json.is_empty() { return inline_json.clone() }
+    if path.is_empty() { return "{\"version\":1,\"instances\":[],\"mates\":[]}" }
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "{\"version\":1,\"instances\":[],\"mates\":[]}" }
+}
+
+priv fn find_instance_board_path(manifest: str, inst_id: str) -> str {
+    let parsed = std.json.Value.parse(manifest) catch { std.json.Bad { .. } => return "" }
+    if parsed.get_view("instances") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(el) = arr.at_view(i) else { continue }
+                let id = js(el, "id")
+                if inst_id.is_empty() || id == inst_id {
+                    let bp = js(el, "board_path")
+                    if bp.is_empty() { bp = js(el, "board") }
+                    if bp.is_empty() { bp = js(el, "path") }
+                    if !bp.is_empty() { return bp }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn jf(v: std.json.Value, k: str, fallback: f64) -> f64 {
+    if v.get_view(k) is .Some(x) { x.as_f64() ?? fallback } else { fallback }
+}
+
+priv struct AsmBox { id: str, min_x: f64, min_y: f64, max_x: f64, max_y: f64 }
+
+priv fn board_edge_box_mm(bpath: str) -> Option<(f64, f64, f64, f64)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let sc = kicad_scene.build(raw) catch { _ => return .None }
+    let have = false
+    let x0: f64 = 0.0
+    let y0: f64 = 0.0
+    let x1: f64 = 0.0
+    let y1: f64 = 0.0
+    for it in sc.items {
+        let bx0 = it.x0.to_f64() / 1_000_000.0
+        let by0 = it.y0.to_f64() / 1_000_000.0
+        let bx1 = it.x1.to_f64() / 1_000_000.0
+        let by1 = it.y1.to_f64() / 1_000_000.0
+        if !have { x0 = bx0; y0 = by0; x1 = bx1; y1 = by1; have = true }
+        else {
+            if bx0 < x0 { x0 = bx0 }
+            if by0 < y0 { y0 = by0 }
+            if bx1 > x1 { x1 = bx1 }
+            if by1 > y1 { y1 = by1 }
+        }
+    }
+    if have { .Some((x0, y0, x1, y1)) } else { .None }
+}
+
+priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (str, i64, i64, i64) {
+    let ref_des = ""
+    let x: i64 = 0
+    let y: i64 = 0
+    let a: i64 = 0
+    let j = fp_node + 2
+    while j < nodes[fp_node].after {
+        let h = head(btext, nodes, j)
+        if h == "at" && j + 3 < nodes[j].after {
+            x = kicad_scene.nano(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
+            y = kicad_scene.nano(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
+            if j + 4 < nodes[j].after {
+                a = kicad_scene.nano(btext[nodes[j + 4].start..nodes[j + 4].end].clone())
+            }
+        } else if (h == "property" || h == "fp_text") && j + 3 < nodes[j].after {
+            let k = kicad_scene.unquote(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
+            let v = kicad_scene.unquote(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
+            if k == "Reference" || k == "reference" { ref_des = v }
+        }
+        j = nodes[j].after
+    }
+    (ref_des, x, y, a)
+}
+
+priv fn extract_board_components_json(btext: str) -> str {
+    let nodes = kicad_sexpr.parse(btext) catch { _ => return "[]" }
+    let out = "["
+    let first = true
+    for i in 0..nodes.len() {
+        if head(btext, nodes, i) != "footprint" { continue }
+        let (name, at_x, at_y, ang) = parse_fp_pose(btext, nodes, i)
+        if name.is_empty() { continue }
+        let x = at_x.to_f64() / 1_000_000.0
+        let y = at_y.to_f64() / 1_000_000.0
+        let rot = ang.to_f64() / 1_000_000.0
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"reference\":${std.json.encode(name)},\"x_mm\":$x,\"y_mm\":$y,\"rotation_deg\":$rot}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, has_y: bool, ny: f64, has_rot: bool, nrot: f64) -> Option<str> {
+    let nodes = kicad_sexpr.parse(btext) catch { _ => return .None }
+    for i in 0..nodes.len() {
+        if head(btext, nodes, i) != "footprint" { continue }
+        let (name, cur_x, cur_y, cur_a) = parse_fp_pose(btext, nodes, i)
+        if name != ref_des { continue }
+        let fp_slice = btext[nodes[i].start..nodes[i].end].clone()
+        let dx: i64 = if has_x { (nx * 1_000_000.0).to_i64() - cur_x } else { 0 }
+        let dy: i64 = if has_y { (ny * 1_000_000.0).to_i64() - cur_y } else { 0 }
+        let updated = fp_slice
+        if dx != 0 || dy != 0 {
+            updated = kicad_scene.moved(updated, dx, dy, false) catch { _ => return .None }
+        }
+        if has_rot {
+            let da = (nrot * 1_000_000.0).to_i64() - cur_a
+            if da != 0 {
+                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, false, false) catch { _ => return .None }
+            }
+        }
+        let out = btext[0..nodes[i].start].clone()
+        out.push(updated)
+        out.push(btext[nodes[i].end..btext.len()])
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    match c.kind {
+        "kiapi.backplane.OpenAssemblyTab"
+        | "kiapi.backplane.ListAssemblyTabs"
+        | "kiapi.backplane.ShowAssembly3D" => {
+            refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is GUI-only and not available in headless mode")
+        }
+        "kiapi.backplane.GetAssembly" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            encode_assembly_reply(1, p, m, "", "{}")
+        }
+        "kiapi.backplane.SaveAssembly" => {
+            let p = text(body, 1)
+            let m = text(body, 2)
+            if p.is_empty() { return encode_assembly_reply(3, p, m, "path is required", "") }
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let norm = std.json.encode(parsed)
+            std.sys.Fs.write(p, std.bytes.of_str(norm)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write assembly file", "") }
+            encode_assembly_reply(1, p, norm, "", "{\"saved\":true}")
+        }
+        "kiapi.backplane.ListAssemblyComponents" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let inst = text(body, 3)
+            let bpath = find_instance_board_path(m, inst)
+            if bpath.is_empty() {
+                if resolve_board_path(s, body, 4) is .Some(op) { bpath = op }
+            }
+            if bpath.is_empty() { return encode_assembly_reply(1, p, m, "", "{\"components\":[]}") }
+            let btext = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bpath", "") }
+            let comps = extract_board_components_json(btext)
+            encode_assembly_reply(1, p, m, "", "{\"board_path\":${std.json.encode(bpath)},\"components\":$comps}")
+        }
+        "kiapi.backplane.MoveAssemblyComponent" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let inst = text(body, 3)
+            let r = text(body, 4)
+            if r.is_empty() { return encode_assembly_reply(3, p, m, "reference is required", "") }
+            let bpath = find_instance_board_path(m, inst)
+            if bpath.is_empty() {
+                if resolve_board_path(s, body, 8) is .Some(op) { bpath = op }
+            }
+            if bpath.is_empty() { return encode_assembly_reply(3, p, m, "no board found for instance '$inst'", "") }
+            let btext = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bpath", "") }
+            let .Some(updated) = move_footprint_in_pcb(btext, r, has(body, 5), double(body, 5), has(body, 6), double(body, 6), has(body, 7), double(body, 7)) else {
+                return encode_assembly_reply(3, p, m, "footprint '$r' not found in $bpath", "")
+            }
+            std.sys.Fs.write(bpath, std.bytes.of_str(updated)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write $bpath", "") }
+            encode_assembly_reply(1, p, m, "", "{\"instance_id\":${std.json.encode(inst)},\"reference\":${std.json.encode(r)},\"moved\":true}")
+        }
+        "kiapi.backplane.SyncAssemblyElectrical" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let net_counts: Map<str, u64> = Map.new()
+            let inst_count: u64 = 0
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let bp = js(el, "board_path")
+                        if bp.is_empty() { bp = js(el, "board") }
+                        if bp.is_empty() { bp = js(el, "path") }
+                        if bp.is_empty() { continue }
+                        inst_count += 1
+                        let raw = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
+                        let nodes = kicad_sexpr.parse(raw) catch { _ => return encode_assembly_reply(3, p, m, "malformed board $bp", "") }
+                        let seen: Set<str> = Set.new()
+                        for ni in 0..nodes.len() {
+                            if head(raw, nodes, ni) == "net" && ni + 3 < nodes[ni].after {
+                                let nname = kicad_scene.unquote(raw[nodes[ni + 3].start..nodes[ni + 3].end].clone())
+                                if !nname.is_empty() && !seen.contains(nname) {
+                                    seen.insert(nname.clone())
+                                    let prev = net_counts.lookup(nname) ?? 0
+                                    net_counts.insert(nname, prev + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let shared: Vec<str> = []
+            for k in net_counts.keys() {
+                if (net_counts.lookup(k) ?? 0) >= 2 { shared.push(k.clone()) }
+            }
+            if uint(body, 3) != 0 && !p.is_empty() { std.sys.Fs.write(p, std.bytes.of_str(m)) ?? () }
+            encode_assembly_reply(1, p, m, "", "{\"synced\":true,\"instances\":$inst_count,\"shared_nets\":${std.json.encode(shared)}}")
+        }
+        "kiapi.backplane.ResolveAssemblyMates" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let pos_x: Map<str, f64> = Map.new()
+            let pos_y: Map<str, f64> = Map.new()
+            let pos_z: Map<str, f64> = Map.new()
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let id = js(el, "id")
+                        if !id.is_empty() {
+                            pos_x.insert(id.clone(), jf(el, "x_mm", 0.0))
+                            pos_y.insert(id.clone(), jf(el, "y_mm", 0.0))
+                            pos_z.insert(id, jf(el, "z_mm", 0.0))
+                        }
+                    }
+                }
+            }
+            let out = "["
+            let first = true
+            let all_aligned = true
+            if parsed.get_view("mates") is .Some(marr) {
+                if marr.is_array() {
+                    for i in 0..marr.len() {
+                        let .Some(el) = marr.at_view(i) else { continue }
+                        let mid = js(el, "id")
+                        if mid.is_empty() { mid = "mate-$i" }
+                        let a = js(el, "from_instance")
+                        let b = js(el, "to_instance")
+                        let dx = (pos_x.lookup(b) ?? 0.0) - (pos_x.lookup(a) ?? 0.0) - jf(el, "dx_mm", 0.0)
+                        let dy = (pos_y.lookup(b) ?? 0.0) - (pos_y.lookup(a) ?? 0.0) - jf(el, "dy_mm", 0.0)
+                        let dz = std.f64.abs((pos_z.lookup(b) ?? 0.0) - (pos_z.lookup(a) ?? 0.0) - jf(el, "dz_mm", 0.0))
+                        let lat = std.f64.sqrt(dx * dx + dy * dy)
+                        let aligned = lat <= 0.25 && dz <= 0.25
+                        if !aligned { all_aligned = false }
+                        if !first { out.push(",") }
+                        first = false
+                        out.push("{\"id\":${std.json.encode(mid)},\"from\":${std.json.encode(a)},\"to\":${std.json.encode(b)},\"lateral_error_mm\":$lat,\"z_gap_mm\":$dz,\"aligned\":$aligned}")
+                    }
+                }
+            }
+            out.push("]")
+            encode_assembly_reply(1, p, m, "", "{\"resolved\":$all_aligned,\"mates\":$out}")
+        }
+        "kiapi.backplane.CheckAssemblyCollisions" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let boxes: Vec<AsmBox> = []
+            let parsed = std.json.Value.parse(m) catch { std.json.Bad { .. } => std.json.Value.Null }
+            if parsed.is_object() {
+                if parsed.get_view("instances") is .Some(arr) {
+                    if arr.is_array() {
+                        for i in 0..arr.len() {
+                            let .Some(el) = arr.at_view(i) else { continue }
+                            let id = js(el, "id")
+                            if id.is_empty() { id = "inst-$i" }
+                            let ox = jf(el, "x_mm", 0.0)
+                            let oy = jf(el, "y_mm", 0.0)
+                            if el.get_view("bbox") is .Some(bb) {
+                                boxes.push(AsmBox {
+                                    id,
+                                    min_x: ox + jf(bb, "min_x", 0.0),
+                                    min_y: oy + jf(bb, "min_y", 0.0),
+                                    max_x: ox + jf(bb, "max_x", 0.0),
+                                    max_y: oy + jf(bb, "max_y", 0.0)
+                                })
+                            } else {
+                                let bp = js(el, "board_path")
+                                if bp.is_empty() { bp = js(el, "board") }
+                                if !bp.is_empty() {
+                                    if board_edge_box_mm(bp) is .Some(eb) {
+                                        boxes.push(AsmBox { id, min_x: ox + eb.0, min_y: oy + eb.1, max_x: ox + eb.2, max_y: oy + eb.3 })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let cols: Vec<AsmCollision> = []
+            let jout = "["
+            let first = true
+            for i in 0..boxes.len() {
+                for j in i + 1..boxes.len() {
+                    let a = boxes[i]
+                    let b = boxes[j]
+                    let gap_x = std.f64.max(a.min_x - b.max_x, b.min_x - a.max_x)
+                    let gap_y = std.f64.max(a.min_y - b.max_y, b.min_y - a.max_y)
+                    let clr = std.f64.max(gap_x, gap_y)
+                    if clr < 0.0 {
+                        cols.push(AsmCollision { first: a.id.clone(), second: b.id.clone(), clearance_mm: clr })
+                        if !first { jout.push(",") }
+                        first = false
+                        jout.push("{\"first\":${std.json.encode(a.id)},\"second\":${std.json.encode(b.id)},\"clearance_mm\":$clr}")
+                    }
+                }
+            }
+            jout.push("]")
+            encode_assembly_reply_full(1, p, m, cols, "", "{\"collisions\":$jout}")
+        }
+        "kiapi.backplane.ExportAssemblyStep" => {
+            let p = text(body, 1)
+            let m = load_assembly_manifest(p, text(body, 2))
+            let out = text(body, 3)
+            if out.is_empty() { return encode_assembly_reply(3, p, m, "output_path is required", "") }
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let board_paths: Vec<(str, str)> = []
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let bp = js(el, "board_path")
+                        if bp.is_empty() { bp = js(el, "board") }
+                        if bp.is_empty() { bp = js(el, "path") }
+                        if !bp.is_empty() {
+                            let id = js(el, "id")
+                            if id.is_empty() { id = "inst-$i" }
+                            board_paths.push((id, bp))
+                        }
+                    }
+                }
+            }
+            if board_paths.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
+            let combined = ""
+            let exported_count: u64 = 0
+            for pair in board_paths {
+                let btext = std.sys.Fs.read_text(pair.1) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board ${pair.1}", "") }
+                let model = kicad_cli.model.checked_board(btext, pair.0) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board ${pair.1} at byte $at", "") }
+                let step_text = kicad_cli.step.export_step_default(model)
+                if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '${pair.0}' outline is not a valid closed shape for STEP export", "") }
+                if exported_count == 0 { combined = step_text }
+                else { combined.push("\n/* INSTANCE ${pair.0} */\n"); combined.push(step_text) }
+                exported_count += 1
+            }
+            std.sys.Fs.write(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
+            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":$exported_count,\"bytes\":${combined.len()},\"exported\":true}")
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+// ---- 5. multiboard.proto (kiapi.backplane.assembly.*)
+
+priv fn encode_multiboard_reply(src: str, erc: str, imp: str, push: str, net: str, bom: str, man: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, src)
+    put_text(mut o, 2, erc)
+    put_text(mut o, 3, imp)
+    put_text(mut o, 4, push)
+    put_text(mut o, 5, net)
+    put_text(mut o, 6, bom)
+    put_text(mut o, 7, man)
+    good("kiapi.backplane.assembly.MultiBoardResponse", move o)
+}
+
+priv fn find_mb_record_span(src: str, kind: str, id: str) -> Option<(u64, u64)> {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    for i in 0..nodes.len() {
+        let h = head(src, nodes, i)
+        if !kind.is_empty() && h != kind { continue }
+        let rec_slice = src[nodes[i].start..nodes[i].end]
+        if rec_slice.contains("\"$id\"") {
+            return .Some((nodes[i].start, nodes[i].end))
+        }
+    }
+    .None
+}
+
+priv fn validate_multiboard_src(src: str) -> str {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { return "[{\"severity\":\"error\",\"message\":\"empty multiboard source\"}]" }
+    let nodes = kicad_sexpr.parse(trimmed) catch {
+        kicad_sexpr.Bad { at } => return "[{\"severity\":\"error\",\"message\":\"S-expression parse error at byte $at\"}]"
+    }
+    let seen: Set<str> = Set.new()
+    let errs: Vec<str> = []
+    for i in 0..nodes.len() {
+        let h = head(trimmed, nodes, i)
+        if h == "instance" || h == "module" || h == "connection" || h == "mate" {
+            if i + 2 < nodes[i].after {
+                let id = kicad_scene.unquote(trimmed[nodes[i + 2].start..nodes[i + 2].end].clone())
+                if !id.is_empty() {
+                    if seen.contains("$h:$id") {
+                        errs.push("{\"severity\":\"error\",\"message\":\"duplicate $h id '$id'\"}")
+                    } else {
+                        seen.insert("$h:$id")
+                    }
+                }
+            }
+        }
+    }
+    let out = "["
+    for i in 0..errs.len() {
+        if i > 0 { out.push(",") }
+        out.push(errs[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn handle_multiboard(c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    match c.kind {
+        "kiapi.backplane.assembly.OpenMultiBoardEditor" => {
+            refuse(UNIMPLEMENTED, "OpenMultiBoardEditor is GUI-only and not available in headless mode")
+        }
+        "kiapi.backplane.assembly.GetMultiBoard" => {
+            let p = text(body, 2)
+            let src = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
+            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
+        }
+        "kiapi.backplane.assembly.EditMultiBoard" => {
+            let p = text(body, 2)
+            let cur = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
+            let expected = text(body, 6)
+            if !expected.is_empty() && expected != cur {
+                return refuse(MISMATCH, "multiboard source changed since expected_source")
+            }
+            let src = text(body, 3)
+            if src.is_empty() { src = cur }
+            for f in every(body, 4) {
+                let eb = body[f.from..f.to]
+                let act = text(eb, 1)
+                let kind = text(eb, 2)
+                let id = text(eb, 3)
+                let rec = text(eb, 6)
+                if act == "create" {
+                    if rec.is_empty() { return refuse(BAD, "create edit requires record") }
+                    if src.ends_with(")") {
+                        src = "${src[0..src.len() - 1]}\n  $rec\n)"
+                    } else if src.is_empty() {
+                        src = "(kicad_mbasm (version 20261031)\n  $rec\n)"
+                    }
+                } else if act == "delete" {
+                    let .Some((s0, s1)) = find_mb_record_span(src, kind, id) else {
+                        return refuse(BAD, "multiboard record '$kind:$id' not found for delete")
+                    }
+                    let next = src[0..s0].clone()
+                    next.push(src[s1..src.len()])
+                    src = next
+                } else if act == "update" {
+                    if rec.is_empty() { return refuse(BAD, "update edit requires record") }
+                    let .Some((s0, s1)) = find_mb_record_span(src, kind, id) else {
+                        return refuse(BAD, "multiboard record '$kind:$id' not found for update")
+                    }
+                    let next = src[0..s0].clone()
+                    next.push(rec)
+                    next.push(src[s1..src.len()])
+                    src = next
+                } else {
+                    return refuse(UNIMPLEMENTED, "multiboard edit action '$act' is not implemented")
+                }
+            }
+            if uint(body, 5) != 0 && !p.is_empty() {
+                std.sys.Fs.write(p, std.bytes.of_str(src)) catch { std.sys.IoError { .. } => return refuse(INTERNAL, "failed to save multiboard file") }
+            }
+            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
+        }
+        "kiapi.backplane.assembly.ValidateMultiBoard" => {
+            let p = text(body, 2)
+            let src = text(body, 3)
+            if src.is_empty() && !p.is_empty() { src = std.sys.Fs.read_text(p) ?? "" }
+            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
+        }
+        "kiapi.backplane.assembly.ApplyMultiBoardEco" => {
+            refuse(UNIMPLEMENTED, "ApplyMultiBoardEco is not implemented yet")
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+/// Unified dispatcher for all 44 Backplane metadata/structure/rigid-flex/plan/assembly/multiboard RPCs.
+/// Returns `Some(reply)` when `c.kind` belongs to one of these 5 proto families, or `None` otherwise.
+pub fn dispatch_backplane_meta(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs } {
+    if c.kind.starts_with("kiapi.backplane.rigid_flex.") {
+        return .Some(handle_rigid_flex(s, c, body))
+    }
+    if c.kind.starts_with("kiapi.backplane.plan.") {
+        return .Some(handle_plan(s, c, body))
+    }
+    if c.kind.starts_with("kiapi.backplane.assembly.") {
+        return .Some(handle_multiboard(c, body))
+    }
+    match c.kind {
+        "kiapi.backplane.GetBoardStructure"
+        | "kiapi.backplane.SetBoardStructure"
+        | "kiapi.backplane.ValidateBoardStructure"
+        | "kiapi.backplane.DeriveBoardStructurePartition"
+        | "kiapi.backplane.GetViewerConstructionState"
+        | "kiapi.backplane.SetViewerConstructionState"
+        | "kiapi.backplane.GetConstructionLayerState"
+        | "kiapi.backplane.SetConstructionLayerState" => .Some(handle_structure(s, c, body)),
+        "kiapi.backplane.GetAssembly"
+        | "kiapi.backplane.SaveAssembly"
+        | "kiapi.backplane.ListAssemblyComponents"
+        | "kiapi.backplane.MoveAssemblyComponent"
+        | "kiapi.backplane.SyncAssemblyElectrical"
+        | "kiapi.backplane.ResolveAssemblyMates"
+        | "kiapi.backplane.CheckAssemblyCollisions"
+        | "kiapi.backplane.ExportAssemblyStep"
+        | "kiapi.backplane.OpenAssemblyTab"
+        | "kiapi.backplane.ListAssemblyTabs"
+        | "kiapi.backplane.ShowAssembly3D" => .Some(handle_assembly(s, c, body)),
+        _ => .None,
+    }
+}

@@ -8,9 +8,13 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 36] = [
+priv const V1: [(str, str, bool); 43] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
+    ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
+    ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
     ("kiapi.backplane.GetCapabilities", "kiapi.backplane.GetCapabilitiesResponse", false),
+    ("kiapi.backplane.SketchRoute", "kiapi.backplane.SketchRouteResponse", true),
+    ("kiapi.backplane.OptimizeTracks", "kiapi.backplane.OptimizeTracksResponse", true),
     ("kiapi.backplane.Shutdown", "kiapi.backplane.ShutdownResponse", false),
     ("kiapi.backplane.coedit.GetChanges", "kiapi.backplane.coedit.GetChangesResponse", true),
     ("kiapi.backplane.coedit.GetHolds", "kiapi.backplane.coedit.GetHoldsResponse", true),
@@ -23,6 +27,9 @@ priv const V1: [(str, str, bool); 36] = [
     ("kiapi.board.commands.GetBoardLayerByName", "kiapi.board.commands.BoardLayerResponse", true),
     ("kiapi.common.commands.GetPageSettings", "kiapi.common.types.PageSettings", true),
     ("kiapi.common.commands.GetTitleBlockInfo", "kiapi.common.types.TitleBlockInfo", true),
+    ("kiapi.board.commands.GetCustomDesignRules", RULES_REPLY, true),
+    ("kiapi.board.commands.SetCustomDesignRules", RULES_REPLY, true),
+    ("kiapi.backplane.coedit.EditCustomRules", RULES_REPLY, true),
     ("kiapi.board.commands.GetNets", "kiapi.board.commands.NetsResponse", true),
     ("kiapi.common.commands.BeginCommit", "kiapi.common.commands.BeginCommitResponse", true),
     ("kiapi.common.commands.CloseAllDocuments", "google.protobuf.Empty", false),
@@ -47,7 +54,52 @@ priv const V1: [(str, str, bool); 36] = [
     ("kiapi.board.commands.GetVisibleLayers", "", true),
 ]
 
-priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+/// Only expose working headless operations. Acknowledging a job without its
+/// output (for example a STEP file) would let clients proceed on stale data.
+priv fn meta_ready(name: str) -> bool {
+    match cut_dots(name) {
+        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure"
+        | "GetViewerConstructionState" | "SetViewerConstructionState"
+        | "GetConstructionLayerState" | "SetConstructionLayerState"
+        | "GetPlan" | "ProposePlan" | "UpdatePlan" | "ApprovePlan"
+        | "GetAssembly" | "SaveAssembly" | "ListAssemblyComponents" | "CheckAssemblyCollisions"
+        | "GetMultiBoard" | "EditMultiBoard" | "ValidateMultiBoard" => true,
+        _ => name.starts_with("kiapi.backplane.rigid_flex."),
+    }
+}
+
+priv fn simulation_doc(name: str) -> u64 {
+    match cut_dots(name) {
+        "GetOpenEmsSettings" | "SetOpenEmsSettings" => DOC_PCB,
+        "GetSimulationSetup" | "SetSimulationSetup" | "GetSimulationModels" => DOC_SCH,
+        _ => 0,
+    }
+}
+
+priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    for row in OPENEMS_SIM_COMMANDS {
+        if row.0 != c.kind { continue }
+        let required = simulation_doc(c.kind)
+        if required == 0 { return refuse(UNIMPLEMENTED, "no solver is connected for ${cut_dots(c.kind)}") }
+        if uint(part(body, 1), 1) != required { return unhandled(c.kind) }
+        if dispatch_openems_sim(s, c, body) is .Some(reply) { return reply }
+        return unhandled(c.kind)
+    }
+    for row in REPLICATE_LIB_RPCS {
+        if row.0 != c.kind { continue }
+        let spec = part(body, 1)
+        if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(i) = find_doc(s, DOC_PCB, text(spec, 4)) else { return unhandled(c.kind) }
+        if dispatch_replicate_lib(mut s.docs[i], c, body) is .Some(reply) { return reply }
+        return unhandled(c.kind)
+    }
+    for row in BACKPLANE_META_COMMANDS {
+        if row.0 != c.kind { continue }
+        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
+        if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
+        if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
+        return unhandled(c.kind)
+    }
     match c.kind {
         "kiapi.common.commands.Ping" => return done(),
         "kiapi.common.commands.GetVersion" => return version(),
@@ -57,7 +109,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             return done()
         }
         "kiapi.backplane.GetCapabilities" => return capabilities(s),
-        "kiapi.backplane.DescribeApi" => return describe_v1(s, body),
+        "kiapi.backplane.DescribeApi" | "kiapi.backplane.SearchApi" | "kiapi.backplane.DescribeTypes" => return discover(mut s, c.kind, body),
         "kiapi.backplane.Shutdown" => {
             s.stop = true
             return good("kiapi.backplane.ShutdownResponse", std.bytes.Bytes.new())
@@ -120,6 +172,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.common.commands.CreateItems" => write_items(mut s.docs[i], c, body, true),
         "kiapi.common.commands.UpdateItems" => write_items(mut s.docs[i], c, body, false),
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
+        "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
+        "kiapi.backplane.coedit.EditCustomRules" => custom_rules(mut s.docs[i], c, body),
+        "kiapi.backplane.SketchRoute" => sketch_route(mut s.docs[i], c, body),
+        "kiapi.backplane.OptimizeTracks" => optimize_tracks(mut s.docs[i], c, body),
         "kiapi.board.commands.GetNets" => nets(s.docs[i], body),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
@@ -173,13 +229,14 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 14] = [
+pub const CAPABILITIES: [str; 20] = [
     "api-server", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
+    "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
 
 /// Same capability list as the wire response, without opening a listener.
-pub fn manifest() -> str {
+pub fn manifest(descriptor: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("manifestVersion", 2)
@@ -191,9 +248,11 @@ pub fn manifest() -> str {
     w.field_u64("board", 20261031)
     w.field_u64("schematic", 20261130)
     w.end_object()
+    if !descriptor.is_empty() { w.field_str("apiDescriptor", descriptor) }
     w.key("capabilities")
     w.begin_array()
     for name in CAPABILITIES { w.str(name) }
+    if !descriptor.is_empty() { w.str("api-descriptor"); w.str("api-introspection") }
     w.end_array()
     w.end_object()
     w.finish()
@@ -202,8 +261,23 @@ pub fn manifest() -> str {
 /// Commands answered now; those of a document appear once one is open.
 priv fn served(s: Server) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
+    let pcb = find_doc(s, DOC_PCB, "").is_some()
+    if pcb {
+        for row in REPLICATE_LIB_RPCS { out.push((row.0.clone(), row.1.clone())) }
+    }
+    for row in OPENEMS_SIM_COMMANDS {
+        let required = simulation_doc(row.0)
+        if required != 0 && find_doc(s, required, "").is_some() { out.push((row.0.clone(), row.1.clone())) }
+    }
+    for row in BACKPLANE_META_COMMANDS {
+        if meta_ready(row.0) && (!row.2 || pcb) { out.push((row.0.clone(), row.1.clone())) }
+    }
     for row in V1 {
+        if !pcb && (row.0.ends_with("SketchRoute") || row.0.ends_with("OptimizeTracks") || row.0.ends_with("EditCustomRules")) { continue }
         if row.1.is_empty() || (row.2 && s.docs.is_empty()) { continue }
+        if s.descriptor.is_empty() && row.0.ends_with("DescribeTypes") { continue }
+        if s.embedded && host_only(row.0) { continue }
+        if row.0.starts_with(BOARD) && find_doc(s, DOC_PCB, "").is_none() { continue }
         out.push((row.0.clone(), row.1.clone()))
     }
     out
@@ -214,37 +288,15 @@ priv fn capabilities(s: Server) -> Reply {
     put_text(mut o, 1, VERSION)
     put_uint(mut o, 4, 2)
     for c in CAPABILITIES { put_part(mut o, 5, std.bytes.of_str(c)) }
+    if !s.descriptor.is_empty() {
+        put_text(mut o, 5, "api-descriptor")
+        put_text(mut o, 5, "api-introspection")
+    }
     for c in served(s) { put_part(mut o, 6, std.bytes.of_str(c.0)) }
     for c in RPCS { put_part(mut o, 6, std.bytes.of_str("$V2${c.0}")) }
     put_uint(mut o, 7, 20261031)
     put_uint(mut o, 8, 20261130)
     good("kiapi.backplane.GetCapabilitiesResponse", move o)
-}
-
-priv fn put_command(mut o: std.bytes.Bytes, request: str, response: str, handler: str, summary: str) {
-    let m = std.bytes.Bytes.new()
-    put_text(mut m, 1, request)
-    put_text(mut m, 2, response)
-    put_text(mut m, 3, handler)
-    put_text(mut m, 5, summary)
-    put_message(mut o, 1, m)
-}
-
-priv fn describe_v1(s: Server, body: [u8]) -> Reply {
-    let filter = text(body, 1).lower()
-    let o = std.bytes.Bytes.new()
-    let n: u64 = 0
-    for c in served(s) {
-        n += 1
-        if c.0.lower().contains(filter) { put_command(mut o, c.0, c.1, "common", "") }
-    }
-    for r in RPCS {
-        n += 1
-        let name = "$V2${r.0}"
-        if name.lower().contains(filter) { put_command(mut o, name, "${name}Response", "v2", r.1) }
-    }
-    put_uint(mut o, 4, n)
-    good("kiapi.backplane.DescribeApiResponse", move o)
 }
 
 // ---- documents ----

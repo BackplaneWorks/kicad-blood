@@ -24,7 +24,9 @@ fn main() {
         }
     }
     let early = options.path.clone().map(|p| Preload::start(p, None));
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(kicad_blood_gpui::ui::icons::Assets)
+        .run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1500.), px(950.)), cx);
         let window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

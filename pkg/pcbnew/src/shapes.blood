@@ -1,0 +1,175 @@
+namespace pcbnew.shapes
+
+// Polygons with holes on top of `pcbnew.polygon`, with the point tests and the
+// self-intersection test KiCad's SHAPE_POLY_SET uses. Coordinates are nm.
+
+pub const LIMIT: i64 = 500000000
+
+/// Rings as given, in either direction, the last point joined to the first.
+@derive(std.Json)
+pub struct Poly {
+    pub outline: Vec<pcbnew.polygon.Point> = []
+    pub holes: Vec<Vec<pcbnew.polygon.Point>> = []
+}
+
+/// Rings that `pcbnew.polygon.boolean` takes and gives: outlines positive, holes negative.
+pub fn rings(p: Poly) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    let outer = clean(p.outline)
+    if outer.len() < 3 { return out }
+    out.push(turned(outer, true))
+    for h in p.holes {
+        let ring = clean(h)
+        if ring.len() > 2 { out.push(turned(ring, false)) }
+    }
+    out
+}
+
+/// A ring without repeated neighbours.
+pub fn clean(ring: [pcbnew.polygon.Point]) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in ring { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+    while out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Twice the signed area of one ring.
+pub fn twice(ring: [pcbnew.polygon.Point]) -> i64 {
+    let s: i64 = 0
+    if ring.len() < 3 { return s }
+    let o = ring[0]
+    for i in 2..ring.len() {
+        let a = ring[i - 1]
+        let b = ring[i]
+        s += (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+    }
+    s
+}
+
+priv fn turned(ring: Vec<pcbnew.polygon.Point>, up: bool) -> Vec<pcbnew.polygon.Point> {
+    let out = ring.clone()
+    if (twice(out) > 0) != up { out.reverse() }
+    out
+}
+
+/// Area in nm² of rings from `boolean`.
+pub fn area(set: Vec<Vec<pcbnew.polygon.Point>>) -> f64 {
+    let s = 0.0
+    for r in set { s += twice(r).to_f64() / 2.0 }
+    std.f64.abs(s)
+}
+
+/// More than a rounding sliver.
+pub fn solid(set: Vec<Vec<pcbnew.polygon.Point>>) -> bool { !set.is_empty() && area(set) > 1.0 }
+
+pub fn both(a: Vec<Vec<pcbnew.polygon.Point>>, b: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    pcbnew.polygon.boolean(a, b, .Intersection)
+}
+
+pub fn less(a: Vec<Vec<pcbnew.polygon.Point>>, b: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    pcbnew.polygon.boolean(a, b, .Difference)
+}
+
+pub fn join(a: Vec<Vec<pcbnew.polygon.Point>>, b: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    pcbnew.polygon.boolean(a, b, .Union)
+}
+
+/// Splits rings from `boolean` into separate polygons, each hole with the smallest
+/// outline around it.
+pub fn pieces(set: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Poly> {
+    let out: Vec<Poly> = []
+    for r in set { if twice(r) > 0 { out.push(Poly { outline: r.clone() }) } }
+    for r in set {
+        if twice(r) >= 0 { continue }
+        let best = out.len()
+        for i in 0..out.len() {
+            if !around(out[i].outline, r) { continue }
+            if best == out.len() || twice(out[i].outline) < twice(out[best].outline) { best = i }
+        }
+        if best < out.len() { out[best].holes.push(r.clone()) }
+    }
+    out
+}
+
+/// Whether a ring that does not cross `outer` lies in it.
+priv fn around(outer: [pcbnew.polygon.Point], inner: [pcbnew.polygon.Point]) -> bool {
+    for p in inner { if !on_ring(outer, p) { return in_ring(outer, p) } }
+    true
+}
+
+/// KiCad's `PointInside`: a ray to the right, with the crossing rounded to the nm.
+pub fn in_ring(ring: [pcbnew.polygon.Point], p: pcbnew.polygon.Point) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let odd = false
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if (a.y >= p.y) == (b.y >= p.y) { continue }
+        let dy = b.y - a.y
+        let num = (b.x - a.x) * (p.y - a.y)
+        let half = dy / 2
+        let d = if (num < 0) != (dy < 0) { (num - half) / dy } else { (num + half) / dy }
+        if p.x - a.x < d { odd = !odd }
+    }
+    odd
+}
+
+pub fn on_segment(a: pcbnew.polygon.Point, b: pcbnew.polygon.Point, p: pcbnew.polygon.Point) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let px = p.x - a.x
+    let py = p.y - a.y
+    dx * py == dy * px && px * dx + py * dy >= 0 && px * (p.x - b.x) + py * (p.y - b.y) <= 0
+}
+
+pub fn on_ring(ring: [pcbnew.polygon.Point], p: pcbnew.polygon.Point) -> bool {
+    let n = ring.len()
+    for i in 0..n { if on_segment(ring[i], ring[(i + 1) % n], p) { return true } }
+    false
+}
+
+pub fn holds(p: Poly, at: pcbnew.polygon.Point) -> bool {
+    if !in_ring(clean(p.outline), at) { return false }
+    for h in p.holes { if in_ring(clean(h), at) { return false } }
+    true
+}
+
+pub fn on_edge(p: Poly, at: pcbnew.polygon.Point) -> bool {
+    if on_ring(p.outline, at) { return true }
+    for h in p.holes { if on_ring(h, at) { return true } }
+    false
+}
+
+priv fn side(a: pcbnew.polygon.Point, b: pcbnew.polygon.Point, p: pcbnew.polygon.Point) -> i64 {
+    let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+    if c > 0 { 1 } else if c < 0 { -1 } else { 0 }
+}
+
+/// Do two closed segments share a point?
+pub fn touch(a: pcbnew.polygon.Point, b: pcbnew.polygon.Point, c: pcbnew.polygon.Point, d: pcbnew.polygon.Point) -> bool {
+    if side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0 { return true }
+    on_segment(a, b, c) || on_segment(a, b, d) || on_segment(c, d, a) || on_segment(c, d, b)
+}
+
+/// Do any two edges of a clean ring meet, other than neighbours at their corner?
+pub fn tangled(ring: [pcbnew.polygon.Point]) -> bool {
+    let n = ring.len()
+    if n < 4 { return false }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..n { order.push((std.num.min(ring[i].x, ring[(i + 1) % n].x), i)) }
+    order.sort()
+    for i in 0..n {
+        let (_, e) = order[i]
+        let a = ring[e]
+        let b = ring[(e + 1) % n]
+        let reach = std.num.max(a.x, b.x)
+        for j in i + 1..n {
+            let (x, f) = order[j]
+            if x > reach { break }
+            if (e + 1) % n == f || (f + 1) % n == e { continue }
+            if touch(a, b, ring[f], ring[(f + 1) % n]) { return true }
+        }
+    }
+    false
+}

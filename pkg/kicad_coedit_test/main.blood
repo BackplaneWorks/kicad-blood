@@ -1,21 +1,48 @@
 namespace kicad_coedit_test.main;
 
-fn pick_four_segments(doc: kicad_doc.Document) -> Vec<str> {
-    let out = Vec.with_capacity<str>(4)
+fn pick_by_prefix(doc: kicad_doc.Document, prefix: str, skip: Vec<str>) -> Option<str> {
     let all = kicad_doc.ids(doc)
-    let i: u64 = 0
-    while i < all.len() && out.len() < 4 {
-        let id = all[i]
+    for id in all {
+        if skip.contains(id) { continue }
         if kicad_doc.item(doc, id) is .Some(it) {
             if it.fields.lookup("sexpr") is .Some(sx) {
-                if sx.starts_with("(segment") {
-                    out.push(id.clone())
-                }
+                if sx.starts_with(prefix) { return .Some(id.clone()) }
             }
         }
-        i = i + 1
     }
-    out
+    .None
+}
+
+fn replace_token_val(sx: str, token: str, new_val: str) -> str {
+    let pos = try { sx.find(token)? } catch { std.NotFound { .. } => return sx.clone() }
+    let end = try { sx.find_from(")", pos)? } catch { std.NotFound { .. } => return sx.clone() }
+    let prefix = sx[0..pos]
+    let suffix = sx[end..sx.len()]
+    "${prefix}${token}${new_val}${suffix}"
+}
+
+fn bump_mixed_item(sx: str, val: str) -> str {
+    if sx.starts_with("(segment") { return replace_token_val(sx, "(width ", val) }
+    if sx.starts_with("(via") { return replace_token_val(sx, "(size ", val) }
+    if sx.starts_with("(zone") {
+        let r = replace_token_val(sx, "(clearance ", val)
+        if r != sx { return r }
+        return replace_token_val(sx, "(min_thickness ", val)
+    }
+    if sx.starts_with("(footprint") {
+        let pos = try { sx.find("(at ")? } catch { std.NotFound { .. } => return sx.clone() }
+        let end = try { sx.find_from(")", pos)? } catch { std.NotFound { .. } => return sx.clone() }
+        let inner = sx[(pos + 4)..end].trim()
+        let parts = inner.split(" ")
+        if parts.len() >= 2 {
+            let x = parts[0].clone()
+            let y = parts[1].clone()
+            let new_x = if x.contains(".") { "${x}1" } else { "${x}.01" }
+            let rest = if parts.len() >= 3 { " ${parts[2]}" } else { "" }
+            return "${sx[0..pos]}(at ${new_x} ${y}${rest}${sx[end..sx.len()]}"
+        }
+    }
+    replace_token_val(sx, "(width ", val)
 }
 
 fn item_sexpr(doc: kicad_doc.Document, id: str) -> str {
@@ -55,26 +82,31 @@ fn verify_board(in_path: str, out_path: str) -> i64 needs { std.sys.Fs, std.sys.
         kicad_sexpr.Bad { .. } => return fail_msg("failed to parse ${in_path}"),
     }
 
-    let segs = pick_four_segments(src.doc)
-    if segs.len() < 4 {
-        return fail_msg("expected >= 4 segments in ${in_path}")
+    // Pick mixed item kinds: footprint (placement), segment (routing), via/segment (routing), zone (copper refill)
+    let picked: Vec<str> = []
+    let id_h = pick_by_prefix(src.doc, "(footprint", picked) ?? (pick_by_prefix(src.doc, "(segment", picked) ?? "")
+    if !id_h.is_empty() { picked.push(id_h.clone()) }
+    let id_1 = pick_by_prefix(src.doc, "(segment", picked) ?? ""
+    if !id_1.is_empty() { picked.push(id_1.clone()) }
+    let id_2 = pick_by_prefix(src.doc, "(via", picked) ?? (pick_by_prefix(src.doc, "(segment", picked) ?? "")
+    if !id_2.is_empty() { picked.push(id_2.clone()) }
+    let id_3 = pick_by_prefix(src.doc, "(zone", picked) ?? (pick_by_prefix(src.doc, "(segment", picked) ?? "")
+    if !id_3.is_empty() { picked.push(id_3.clone()) }
+    if picked.len() < 4 {
+        return fail_msg("expected >= 4 editable items (footprint/segment/via/zone) in ${in_path}")
     }
-    let id_h = segs[0].clone()
-    let id_1 = segs[1].clone()
-    let id_2 = segs[2].clone()
-    let id_3 = segs[3].clone()
 
     let orig_h = item_sexpr(src.doc, id_h)
     let orig_1 = item_sexpr(src.doc, id_1)
     let orig_2 = item_sexpr(src.doc, id_2)
     let orig_3 = item_sexpr(src.doc, id_3)
 
-    let mod_h = bump_segment_width(orig_h, "0.211")
-    let mod_1 = bump_segment_width(orig_1, "0.222")
-    let mod_2 = bump_segment_width(orig_2, "0.233")
-    let mod_3 = bump_segment_width(orig_3, "0.244")
+    let mod_h = bump_mixed_item(orig_h, "0.211")
+    let mod_1 = bump_mixed_item(orig_1, "0.222")
+    let mod_2 = bump_mixed_item(orig_2, "0.611")
+    let mod_3 = bump_mixed_item(orig_3, "0.244")
     if mod_h == orig_h || mod_1 == orig_1 || mod_2 == orig_2 || mod_3 == orig_3 {
-        return fail_msg("segment width bump produced no change")
+        return fail_msg("mixed item edit produced no change")
     }
 
     // 4 disjoint spatial quadrants (in nm, layer mask 1 = F.Cu)
@@ -128,7 +160,7 @@ fn verify_board(in_path: str, out_path: str) -> i64 needs { std.sys.Fs, std.sys.
     }
 
     // 4. Same-UUID stale conflict detection (agent-2 re-submits id_2 at stale base_seq = 0)
-    let mod_2b = bump_segment_width(orig_2, "0.299")
+    let mod_2b = bump_mixed_item(orig_2, "0.622")
     let stale = kicad_doc.atomic_at(mut src.doc, base_seq, "agent-2", "stale edit", [kicad_doc.raw(id_2.clone(), mod_2b.clone())], [r_2], t0 + 70)
     if stale.status != "STALE" || stale.conflict_id != id_2 {
         return fail_msg("expected STALE conflict on ${id_2}, got ${stale.status} id=${stale.conflict_id}")
@@ -163,7 +195,7 @@ fn verify_board(in_path: str, out_path: str) -> i64 needs { std.sys.Fs, std.sys.
 
     // 7. Cross-actor DEPENDENCY reporting on undo
     let _ = kicad_doc.release_claim(mut src.doc.leases, "agent-2", c2.token)
-    let mod_2c = bump_segment_width(orig_2, "0.255")
+    let mod_2c = bump_mixed_item(orig_2, "0.633")
     let dep_commit = kicad_doc.atomic_at(mut src.doc, rh.seq, "agent-1", "agent-1 builds on id_2", [kicad_doc.raw(id_2.clone(), mod_2c.clone())], [r_2], t0 + 100)
     if dep_commit.status != "OK" {
         return fail_msg("agent-1 follow-up commit failed: ${dep_commit.status}")

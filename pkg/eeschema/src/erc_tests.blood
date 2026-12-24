@@ -194,3 +194,82 @@ test "dispatch: a run, then a stream of changes in unsaved text" {
         assert(json_text(ask("SchRunErc", one, ",\"sheet_path\":\"/no/\"")?, "error") == "no such sheet")
     }
 }
+
+test "pin map, unreleased part, title block, REF:FIELD, rpt report, and ErcCache" {
+    provide { std.sys.Host } {
+        let sch = """
+(kicad_sch (version 20261130) (uuid "r1")
+  (paper "A4")
+  (title_block (title "Amp") (date "2026-12-23") (rev "B") (company "Acme") (comment 1 "C1Note"))
+  (lib_symbols
+    (symbol "Dev:Q"
+      (property "ki_status" "draft" (at 0 0 0))
+      (pin_maps
+        (pin_map "m1"
+          (entry "1" "A")
+          (entry "2" "A")
+          (entry "99" "Z")
+        )
+      )
+      (symbol "Q_1_1"
+        (pin passive line (at 0 2.54 270) (length 1.27) (name "E") (number "1"))
+        (pin passive line (at 0 -2.54 90) (length 1.27) (name "C") (number "2"))
+      )
+    )
+  )
+  (symbol (lib_id "Dev:Q") (at 25.4 25.4 0) (unit 1) (uuid "s1")
+    (property "Reference" "Q1" (at 25.4 25.4 0))
+    (property "Value" "2N2222" (at 25.4 25.4 0))
+    (instances (project "" (path "/r1" (reference "Q1") (unit 1))))
+  )
+  (text "Title=$${TITLE} Rev=$${REVISION} Ref=$${Q1:Value} Note=$${COMMENT1}" (at 10.16 10.16 0) (uuid "t1"))
+  (global_label "EXISTING_GL" (shape input) (at 25.4 22.86 0) (uuid "gl1"))
+)
+"""
+        let s = Settings.new()
+        s.severities[Rule.LibPartNotReleased.index()] = Severity.Warning
+        let sc = Screen.parse("mem.kicad_sch", sch)?
+        let m = Model.build([move sc], s, "proj")
+        let found = check(m, s)
+        let has_stale = false
+        let has_dup = false
+        let has_unrel = false
+        let has_unres = false
+        for v in found {
+            if v.rule == Rule.PinMapStalePin { has_stale = true }
+            if v.rule == Rule.PinMapDuplicatePad { has_dup = true }
+            if v.rule == Rule.LibPartNotReleased { has_unrel = true }
+            if v.rule == Rule.UnresolvedVariable { has_unres = true }
+        }
+        assert(has_stale)
+        assert(has_dup)
+        assert(has_unrel)
+        assert(!has_unres)
+
+        // Verify .rpt report text output format
+        let rep = report(m, s, found)
+        let rpt = rep.rpt(m, s, "2026-12-23")
+        assert(rpt.contains("ERC report (2026-12-23, Encoding UTF8)"))
+        assert(rpt.contains("***** Sheet /"))
+        assert(rpt.contains("[pin_map_stale_pin]"))
+        assert(rpt.contains("[pin_map_duplicate_pad]"))
+        assert(rpt.contains("** ERC messages:"))
+
+        // Verify ErcCache hits on repeat & invalidates on edit
+        let cache = ErcCache.new()
+        let texts: Map<str, str> = Map.new()
+        texts.insert("mem.kicad_sch", sch.clone())
+        let r1 = run_erc_cached(mut cache, "mem.kicad_sch", texts, .None)?
+        assert(cache.screen_misses == 1 && cache.run_hits == 0)
+        let r2 = run_erc_cached(mut cache, "mem.kicad_sch", texts, .None)?
+        assert(cache.screen_hits == 1 && cache.run_hits == 1)
+        assert(r1.report.rows.len() == r2.report.rows.len())
+        // Edit text -> screen cache miss, fresh result matches non-cached run
+        let texts2: Map<str, str> = Map.new()
+        texts2.insert("mem.kicad_sch", sch.replace("2N2222", "2N3904"))
+        let r3 = run_erc_cached(mut cache, "mem.kicad_sch", texts2, .None)?
+        let r3_fresh = run_erc("mem.kicad_sch", texts2, .None)?
+        assert(cache.screen_misses == 2)
+        assert(r3.report.rows.len() == r3_fresh.report.rows.len())
+    }
+}

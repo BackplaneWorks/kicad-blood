@@ -534,3 +534,17 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), ["person", "agent"]);
     }
 }
+
+/// KiCad v1 DeleteItems for one held board item. Only used in an isolated test process.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_delete_held(uuid: &str) {
+    let board = field(1, &field(1, &[8, 3]));
+    let item = field(2, &field(1, uuid.as_bytes()));
+    let request = call("agent-layout", "kiapi.common.commands.DeleteItems", &[board, item].concat());
+    let Answer::Reply(reply) = answer(&request, Duration::ZERO).unwrap() else {
+        panic!("expected a deferred delete reply");
+    };
+    let body = part(part(&reply, 3).unwrap(), 2).unwrap();
+    let row = part(body, 3).unwrap();
+    assert!(row.ends_with(&[16, 100]), "expected IDS_DEFERRED: {reply:?}");
+}

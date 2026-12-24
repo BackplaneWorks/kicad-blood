@@ -158,19 +158,182 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
             if !(same.lookup(pair) ?? true) { m.symbols[i].library_state = .Mismatch }
         }
         let fp = m.symbols[i].footprint.clone()
-        if fp.is_empty() { continue }
-        if !placed.contains(fp) {
-            let part = split_id(fp)
-            let state: FootprintState = .Ok
-            if footprints.lookup(part.0) is .Some(row) {
-                if row.disabled { state = .Disabled }
-                else if !exists(row.uri) { state = .NoLibrary }
-                else if !exists("${row.uri}/${part.1}.kicad_mod") { state = .NoFootprint }
-            } else { state = .NoLibrary }
-            placed.insert(fp.clone(), state)
+        if !fp.is_empty() {
+            if !placed.contains(fp) {
+                let part = split_id(fp)
+                let state: FootprintState = .Ok
+                if footprints.lookup(part.0) is .Some(row) {
+                    if row.disabled { state = .Disabled }
+                    else if !exists(row.uri) { state = .NoLibrary }
+                    else if !exists("${row.uri}/${part.1}.kicad_mod") { state = .NoFootprint }
+                } else { state = .NoLibrary }
+                placed.insert(fp.clone(), state)
+            }
+            m.symbols[i].footprint_state = placed.lookup(fp) ?? .Unchecked
         }
-        m.symbols[i].footprint_state = placed.lookup(fp) ?? .Unchecked
+        for af in m.symbols[i].assoc_footprints {
+            if m.footprint_pads.contains(af.footprint) { continue }
+            let part = split_id(af.footprint)
+            if footprints.lookup(part.0) is .Some(row) {
+                if !row.disabled {
+                    if read_footprint_pads("${row.uri}/${part.1}.kicad_mod") is .Some(pads) {
+                        m.footprint_pads.insert(af.footprint.clone(), pads)
+                    }
+                }
+            }
+        }
+        // Check variant symbol overrides against symbol library table.
+        for vpair in m.symbols[i].variants {
+            let vname = vpair.0.clone()
+            let vlib = vpair.1.clone()
+            if vlib == id { continue }
+            let vpart = split_id(vlib)
+            let vstate = find_symbol(symbols, vpart.0, vpart.1, mut cache)
+            if !(vstate is .Ok) {
+                m.symbols[i].variant_issues.push(("Variant '$vname': symbol '$vlib' not found in libraries", true))
+                continue
+            }
+            if !bodies.contains(vlib) {
+                let body: Option<SymbolBody> = .None
+                if symbols.lookup(vpart.0) is .Some(row) { body = library_body(row, vpart.0, vpart.1, mut cache, 0) }
+                bodies.insert(vlib.clone(), body)
+            }
+            if bodies.get_view(vlib) is .Some(found) {
+                if found is .Some(alt_body) {
+                    if !variant_pins_compatible(m.symbols[i].pin_numbers, alt_body) {
+                        m.symbols[i].variant_issues.push(("Variant '$vname', alternate '$vlib': pin set does not match base symbol", false))
+                    }
+                }
+            }
+        }
+        // Check SPICE simulation model fields when present.
+        let sim_dev = field_text(m.symbols[i].fields, "Sim.Device")
+        if !sim_dev.is_empty() {
+            let sim_lib = field_text(m.symbols[i].fields, "Sim.Library")
+            let sim_name = field_text(m.symbols[i].fields, "Sim.Name")
+            let sim_pins = field_text(m.symbols[i].fields, "Sim.Pins")
+            let known_devs = ["R", "C", "L", "D", "Q", "M", "J", "V", "I", "E", "F", "G", "H", "B", "K", "T", "O", "U", "S", "W", "X", "SW", "CSW", "VSW", "SUBCKT", "SPICE", "VSOURCE", "ISOURCE", "VSWITCH", "CSWITCH", "NMOS", "PMOS", "NPN", "PNP", "NJF", "PJF", "OPAMP", "TRN", "TLINE", "VDMOS", "MESFET", "GAAS", "URC", "LTRA", "CPL", "TXL", "BEHAVIORAL"]
+            let up_dev = upper(sim_dev)
+            let dev_ok = false
+            for d in known_devs { if d == up_dev { dev_ok = true } }
+            if !dev_ok {
+                m.symbols[i].sim_issues.push("Unknown simulation device type '$sim_dev'")
+            }
+            if !sim_lib.is_empty() {
+                let lib_path = home.path(sim_lib, project)
+                if !lib_path.starts_with("/") { lib_path = std.path.normalize(std.path.join(project, lib_path)) }
+                if (try std.sys.Fs.read_text(lib_path)).ok() is .Some(lib_txt) {
+                    if !sim_name.is_empty() {
+                        let target = lower(sim_name)
+                        let found_model = false
+                        for line in lib_txt.split("\n") {
+                            let tr = lower(line.trim())
+                            if tr.starts_with(".subckt") || tr.starts_with(".model") {
+                                let rest = if tr.starts_with(".subckt") { tr[7..tr.len()].trim_start() } else { tr[6..tr.len()].trim_start() }
+                                if rest == target || rest.starts_with("$target ") || rest.starts_with("$target\t") || rest.starts_with("$target(") {
+                                    found_model = true
+                                    break
+                                }
+                            }
+                        }
+                        if !found_model {
+                            m.symbols[i].sim_issues.push("Simulation model '$sim_name' not found in library '$sim_lib'")
+                        }
+                    }
+                } else {
+                    m.symbols[i].sim_issues.push("Simulation library file '$sim_lib' not found")
+                }
+            }
+            if !sim_pins.is_empty() && !m.symbols[i].pin_numbers.is_empty() {
+                for tok in sim_pins.split(" ") {
+                    let t = tok.trim()
+                    if t.is_empty() { continue }
+                    let eq = std.text.find_from(t, ":", 0) catch { _ => continue }
+                    let pnum = t[0..eq].trim()
+                    if !pnum.is_empty() && !m.symbols[i].pin_numbers.contains(pnum) {
+                        m.symbols[i].sim_issues.push("Simulation pin mapping references unknown pin '$pnum'")
+                    }
+                }
+            }
+        }
     }
+}
+
+priv fn variant_pins_compatible(base_pins: Vec<str>, alt: SymbolBody) -> bool {
+    if base_pins.is_empty() { return true }
+    let base_set: Set<str> = Set.new()
+    for p in base_pins { base_set.insert(p.clone()) }
+    let alt_set: Set<str> = Set.new()
+    for p in alt.pins { alt_set.insert(p.number.clone()) }
+    if alt_set.is_empty() { return true }
+    if base_set.len() != alt_set.len() { return false }
+    for p in base_pins { if !alt_set.contains(p) { return false } }
+    true
+}
+
+/// Checks `.kicad_wks` drawing-sheet `tbtext` items for unresolved variables and ERC assertions.
+pub fn Model.check_drawing_sheet(mut m: Model, home: LibraryHome, project: str, wks_file: str, settings: Settings) needs { std.sys.Fs } {
+    if wks_file.is_empty() || m.sheets.is_empty() { return }
+    let path = home.path(wks_file, project)
+    if !path.starts_with("/") { path = std.path.normalize(std.path.join(project, path)) }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => return }
+    let s = Src { text, nodes, ids: Map.new(), version: 0 }
+    if s.nodes.is_empty() { return }
+    let builtins = ["#", "##", "SHEETPATH", "SHEETNAME", "PROJECTNAME", "TITLE", "ISSUE_DATE",
+                    "REVISION", "COMPANY", "PAPER", "FILENAME", "FILEPATH", "KICAD_VERSION",
+                    "CURRENT_DATE", "VARIANT", "VARIANTNAME", "VARIANT_DESC",
+                    "COMMENT1", "COMMENT2", "COMMENT3", "COMMENT4", "COMMENT5",
+                    "COMMENT6", "COMMENT7", "COMMENT8", "COMMENT9"]
+    let idx: u64 = 0
+    for i in s.args(0) {
+        if !s.is(i, "tbtext") { continue }
+        let raw = s.arg(i, 0)
+        if !raw.contains(r"${") { continue }
+        let shown = expand_wks_text(raw, builtins, settings.text_vars)
+        m.texts.push(TextCheck {
+            sheet: 0, item: "~wks$idx", assertion_item: "~wks$idx",
+            text: raw.clone(), shown, at: Point { x: 0, y: 0 }, assertion_at: Point { x: 0, y: 0 },
+        })
+        idx += 1
+    }
+}
+
+priv fn expand_wks_text(text: str, builtins: [str; 26], vars: Map<str, str>) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != '$' || text.byte(i + 1) != '{' || (i > 0 && text.byte(i - 1) == '\\') {
+            i += 1
+            continue
+        }
+        let end = std.text.find_from(text, "}", i + 2) catch { _ => break }
+        out.push(text[from..i])
+        let tok = text[(i + 2)..end].clone()
+        let ok = tok.starts_with("ERC_WARNING") || tok.starts_with("ERC_ERROR") || vars.contains(tok)
+        if !ok { for b in builtins { if b == tok { ok = true } } }
+        if !ok { out.push(r"${"); out.push(tok); out.push("}") }
+        i = end + 1
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn read_footprint_pads(path: str) -> Option<Set<str>> needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => return .None }
+    let s = Src { text, nodes, ids: Map.new(), version: 0 }
+    if s.nodes.is_empty() { return .None }
+    let pads: Set<str> = Set.new()
+    for i in s.args(0) {
+        if s.is(i, "pad") {
+            let num = s.arg(i, 0)
+            if !num.is_empty() { pads.insert(num) }
+        }
+    }
+    .Some(pads)
 }
 
 priv fn find_symbol(

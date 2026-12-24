@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{MouseButton, div, prelude::*, px};
+use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{EditorMode, UiAction, UiCallback};
+use crate::ui::{EditorMode, Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Filterable EDA object categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,6 +143,9 @@ pub fn render_selection_filter(
         _ => FilterCategory::pcb_categories(),
     };
 
+    let t = *theme;
+    let enabled_count = categories.iter().filter(|&&c| state.is_enabled(c)).count();
+    let count_badge = format!("{}/{}", enabled_count, categories.len());
     let cb_all = on_action.clone();
     let cb_none = on_action.clone();
 
@@ -173,17 +176,17 @@ pub fn render_selection_filter(
                 })
                 .child(
                     div()
-                        .w(px(12.0))
-                        .h(px(12.0))
+                        .w(px(14.0))
+                        .h(px(14.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .bg(if on { theme.accent() } else { theme.bg() })
                         .border_1()
                         .border_color(if on { theme.accent() } else { theme.rule() })
-                        .text_size(px(9.0))
-                        .text_color(theme.on_accent())
-                        .child(if on { "x" } else { "" }),
+                        .when(on, |el| {
+                            el.child(icon(Icon::Check).size(px(11.0)).text_color(theme.on_accent()))
+                        }),
                 )
                 .child(
                     div()
@@ -219,9 +222,23 @@ pub fn render_selection_filter(
                 .border_color(theme.line())
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text())
-                        .child("Selection Filter"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(icon(Icon::Filter).size(px(13.0)).text_color(theme.accent()))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text())
+                                .child("Selection Filter"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.faint())
+                                .child(SharedString::from(count_badge)),
+                        ),
                 )
                 .child(
                     div()
@@ -230,9 +247,11 @@ pub fn render_selection_filter(
                         .gap_2()
                         .child(
                             div()
+                                .id("sel-filter-all")
                                 .cursor_pointer()
                                 .text_size(px(10.0))
                                 .text_color(theme.accent())
+                                .tooltip(tooltip("Enable All Filters", None, t))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_all(UiAction::SetAllSelectionFilters(true), window, cx);
                                 })
@@ -240,9 +259,11 @@ pub fn render_selection_filter(
                         )
                         .child(
                             div()
+                                .id("sel-filter-none")
                                 .cursor_pointer()
                                 .text_size(px(10.0))
                                 .text_color(theme.dim())
+                                .tooltip(tooltip("Disable All Filters", None, t))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_none(UiAction::SetAllSelectionFilters(false), window, cx);
                                 })

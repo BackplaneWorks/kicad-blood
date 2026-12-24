@@ -1,0 +1,1 @@
+#define KICOMMON_API

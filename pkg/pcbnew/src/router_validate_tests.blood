@@ -1,0 +1,54 @@
+namespace pcbnew.router;
+
+priv fn checked_fixture() -> str {
+    r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_rect (start 0 0) (end 20 20) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "outline"))
+        (segment (start 5 2) (end 5 6) (width 0.25) (layer "F.Cu") (net "OTHER") (uuid "cross"))
+        (segment (start 3 12) (end 5 12) (width 0.1) (layer "F.Cu") (net "NARROW") (uuid "old")))"#
+}
+
+priv fn propose(y: i64) -> pcbnew.coedit.OperationDelta {
+    let input = r#"{"op":"route.batch","world":[],"connections":[{"start":{"x":2000000,"y":Y},"finish":{"x":8000000,"y":Y},"trace":{"net":1,"width":250000,"layers":1},"offset":{"x":0,"y":0}}],"layers":[{"name":"F.Cu","mask":1}],"names":[{"name":"SIG","net":1}],"ids":["00000000-0000-4000-8000-000000000008"]}"#
+    plan_delta("agent",0,input.replace("Y",std.text.show(y)),pcbnew.coedit.LeaseRegistry.new()) ?? pcbnew.coedit.OperationDelta.new("",0,"")
+}
+
+test "post-edit DRC catches omitted obstacles and leaves no undo record on rejection" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = kicad_doc.open(checked_fixture())?
+        let rejected = commit_checked_route(mut src,[],propose(4000000),1,"","")
+        assert rejected.status == "DRC_ERROR"
+        let crossed = false
+        for issue in rejected.issues {
+            if issue.uuids.contains("cross") { crossed = true }
+            assert !issue.uuids.contains("old")
+        }
+        assert crossed
+        assert kicad_doc.sequence(src.doc) == 0
+        assert !kicad_doc.undo(mut src.doc,"agent")
+        assert kicad_doc.render(src)? == checked_fixture()
+    }
+}
+
+test "custom width blocks publication while existing errors survive a legal commit and undo" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = kicad_doc.open(checked_fixture())?
+        let d = propose(9000000)
+        let rules = r#"(version 1) (rule "supply" (condition "A.NetName == 'SIG'") (constraint track_width (min 0.3mm)))"#
+        let rejected = commit_checked_route(mut src,[],d,1,"",rules)
+        assert rejected.status == "DRC_ERROR"
+        let width = false
+        for issue in rejected.issues {
+            if issue.code == "track_width" && issue.required_nm == 300000 { width = true }
+        }
+        assert width
+        assert kicad_doc.sequence(src.doc) == 0
+        assert commit_checked_route(mut src,[],d,2,"","(rule").status == "INVALID_RULES"
+        assert kicad_doc.sequence(src.doc) == 0
+        let accepted = commit_checked_route(mut src,[],d,3,"",rules.replace("0.3mm","0.25mm"))
+        assert accepted.status == "OK"
+        assert kicad_doc.sequence(src.doc) == 1
+        assert kicad_doc.undo(mut src.doc,"agent")
+        assert kicad_doc.render(src)? == checked_fixture()
+    }
+}

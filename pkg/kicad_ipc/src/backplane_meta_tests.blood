@@ -1,0 +1,275 @@
+namespace kicad_ipc
+
+priv fn meta_call(kind: str, client: str) -> Call {
+    Call { kind: kind.clone(), client: client.clone(), actor: client.clone(), arrived: 0, now: 1 }
+}
+
+priv fn meta_test_server(board_path: str) -> Server needs { std.sys.Fs, std.sys.Random } {
+    let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")))"#
+    std.sys.Fs.write(board_path, std.bytes.of_str(pcb)) ?? ()
+    let s = server("")
+    assert preload(mut s, board_path).is_none()
+    s
+}
+
+test "structure.proto persists board_structure, viewer state, and construction layers" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let bpath = "/meta-struct.kicad_pcb"
+    let s = meta_test_server(bpath)
+
+    // Default GetBoardStructure
+    let r0 = dispatch_backplane_meta(s, meta_call("kiapi.backplane.GetBoardStructure", "human"), [])
+    assert r0 is .Some(_)
+    if r0 is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 2) == 1
+    }
+
+    // Validate invalid JSON -> valid=false with error
+    let bad = std.bytes.Bytes.new()
+    put_text(mut bad, 2, "{bad json")
+    let rbad = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ValidateBoardStructure", "human"), bad.view_of())
+    if rbad is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 2) == 0 && !text(rep.body.view_of(), 3).is_empty()
+    }
+
+    // SetBoardStructure persists to .backplane.json
+    let set = std.bytes.Bytes.new()
+    put_text(mut set, 2, "{\"version\":1,\"regions\":[{\"id\":\"r1\",\"kind\":\"rigid\"}]}")
+    let rset = dispatch_backplane_meta(s, meta_call("kiapi.backplane.SetBoardStructure", "human"), set.view_of())
+    if rset is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 2) == 1 && text(rep.body.view_of(), 1).contains("r1")
+    }
+
+    // Construction layer visibility roundtrip
+    let cl = std.bytes.Bytes.new()
+    put_uint(mut cl, 2, 2) // CL_BEND
+    let vis = std.bytes.Bytes.new()
+    put_uint(mut vis, 1, 3)
+    put_bool(mut vis, 2, false)
+    put_message(mut cl, 3, vis)
+    let rcl = dispatch_backplane_meta(s, meta_call("kiapi.backplane.SetConstructionLayerState", "human"), cl.view_of())
+    if rcl is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 1) == 2
+    }
+    }
+}
+
+test "rigid_flex.proto zones, bend lines, fold preview, and bend-radius DRC" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let bpath = "/meta-rf.kicad_pcb"
+    let s = meta_test_server(bpath)
+
+    // Create flex stackup zone (thickness 0.25mm -> min bend radius 1.5mm)
+    let zm = std.bytes.Bytes.new()
+    put_text(mut zm, 1, "flex1")
+    put_text(mut zm, 3, "flex")
+    put_double(mut zm, 6, 0.25)
+    let cz = std.bytes.Bytes.new()
+    put_message(mut cz, 2, zm)
+    let rz = dispatch_backplane_meta(s, meta_call("kiapi.backplane.rigid_flex.CreateStackupZone", "human"), cz.view_of())
+    if rz is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
+
+    // Create tight bend line (radius 0.5mm < 1.5mm)
+    let bm = std.bytes.Bytes.new()
+    put_text(mut bm, 1, "b1")
+    put_text(mut bm, 2, "flex1")
+    let p0 = std.bytes.Bytes.new()
+    put_double(mut p0, 1, 10.0)
+    put_double(mut p0, 2, 0.0)
+    let p1 = std.bytes.Bytes.new()
+    put_double(mut p1, 1, 10.0)
+    put_double(mut p1, 2, 20.0)
+    put_message(mut bm, 3, p0)
+    put_message(mut bm, 4, p1)
+    put_double(mut bm, 5, 90.0)
+    put_double(mut bm, 6, 0.5)
+    let cb = std.bytes.Bytes.new()
+    put_message(mut cb, 2, bm)
+    let _ = dispatch_backplane_meta(s, meta_call("kiapi.backplane.rigid_flex.CreateBendLine", "human"), cb.view_of())
+
+    // Fold preview at 50% scales preview_angle_deg to 45 deg
+    let fp = std.bytes.Bytes.new()
+    put_bool(mut fp, 2, true)
+    put_double(mut fp, 3, 0.5)
+    let rfp = dispatch_backplane_meta(s, meta_call("kiapi.backplane.rigid_flex.SetFoldPreview", "human"), fp.view_of())
+    if rfp is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 4) == 1
+        assert double(rep.body.view_of(), 5) > 0.49 && double(rep.body.view_of(), 5) < 0.51
+    }
+
+    // RunRigidFlexDrc detects RF_MIN_BEND_RADIUS violation
+    let rdrc = dispatch_backplane_meta(s, meta_call("kiapi.backplane.rigid_flex.RunRigidFlexDrc", "human"), [])
+    if rdrc is .Some(rep) {
+        assert rep.code == OK
+        let vs = every(rep.body.view_of(), 7)
+        assert vs.len() == 1
+        let vbody = rep.body.view_of()[vs[0].from..vs[0].to]
+        assert text(vbody, 1) == "RF_MIN_BEND_RADIUS"
+    }
+    }
+}
+
+test "plan.proto propose, human-priority update, approval gate, route, and verify" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let bpath = "/meta-plan.kicad_pcb"
+    let s = meta_test_server(bpath)
+
+    // Agent proposes corridor c-1
+    let prop = std.bytes.Bytes.new()
+    put_text(mut prop, 2, "{\"corridors\":[{\"id\":\"c-1\",\"layer\":\"F.Cu\",\"total\":4}]}")
+    let rp = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.ProposePlan", "agent:planner"), prop.view_of())
+    if rp is .Some(rep) {
+        assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 && text(rep.body.view_of(), 2) == "c-1"
+    }
+
+    // Agent cannot approve
+    let app = std.bytes.Bytes.new()
+    put_text(mut app, 2, "F.Cu")
+    put_bool(mut app, 4, true)
+    let ra_agent = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.ApprovePlan", "agent:planner"), app.view_of())
+    if ra_agent is .Some(rep) { assert rep.code == BAD }
+
+    // Human approves F.Cu
+    let ra_human = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.ApprovePlan", ""), app.view_of())
+    if ra_human is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 1).contains("approved") }
+
+    // Agent UpdatePlan against stale base=1 is refused because human approved at rev 2
+    let upd = std.bytes.Bytes.new()
+    put_uint(mut upd, 2, 1)
+    put_text(mut upd, 3, "[{\"op\":\"delete\",\"id\":\"c-1\"}]")
+    let ru = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.UpdatePlan", "agent:planner"), upd.view_of())
+    if ru is .Some(rep) {
+        assert rep.code == OK && text(rep.body.view_of(), 3) == "c-1"
+    }
+
+    // RoutePlan returns UNIMPLEMENTED (no fake routing); UpdatePlan sets status to routed for VerifyPlan
+    let rroute = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.RoutePlan", "agent:router"), [])
+    if rroute is .Some(rep) { assert rep.code == UNIMPLEMENTED }
+
+    let mark_r = std.bytes.Bytes.new()
+    put_uint(mut mark_r, 2, 2)
+    put_text(mut mark_r, 3, "[{\"op\":\"status\",\"id\":\"c-1\",\"status\":\"routed\"}]")
+    let _ = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.UpdatePlan", "agent:router"), mark_r.view_of())
+
+    // VerifyPlan runs real DRC (incl. unconnected_items) on the clean board -> marks c-1 verified
+    let rver = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.VerifyPlan", "agent:router"), [])
+    if rver is .Some(rep) {
+        assert rep.code == OK && text(rep.body.view_of(), 1) == "c-1" && text(rep.body.view_of(), 2).contains("\"ok\":true")
+    }
+
+    // VerifyPlan rejects an unrouted board (two pads on same net with no track -> unconnected_items >= 1)
+    let upath = "/meta-plan-unrouted.kicad_pcb"
+    let upcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (net 0 "") (net 1 "SIG") (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000020")) (footprint "R" (layer "F.Cu") (at 5 5) (uuid "00000000-0000-4000-8000-000000000021") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG")) (pad "2" smd rect (at 5 0) (size 1 1) (layers "F.Cu") (net 1 "SIG"))))"#
+    std.sys.Fs.write(upath, std.bytes.of_str(upcb)) ?? ()
+    let su = server("")
+    assert preload(mut su, upath).is_none()
+    let up = std.bytes.Bytes.new()
+    put_text(mut up, 2, "{\"corridors\":[{\"id\":\"c-u\",\"layer\":\"F.Cu\",\"status\":\"routed\"}]}")
+    let _ = dispatch_backplane_meta(su, meta_call("kiapi.backplane.plan.ProposePlan", "agent:planner"), up.view_of())
+    let rver_u = dispatch_backplane_meta(su, meta_call("kiapi.backplane.plan.VerifyPlan", "agent:router"), [])
+    if rver_u is .Some(rep) {
+        assert rep.code == OK && text(rep.body.view_of(), 1).is_empty() && text(rep.body.view_of(), 2).contains("\"ok\":false")
+    }
+
+    // SelectPlanItems returns UNIMPLEMENTED in headless mode
+    let rsel = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.SelectPlanItems", ""), [])
+    if rsel is .Some(rep) { assert rep.code == UNIMPLEMENTED }
+    }
+}
+
+test "assembly.proto and multiboard.proto real components, move, collisions, STEP export, and S-expr edits" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let bpath = "/asm-board.kicad_pcb"
+    let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000010")) (footprint "R_0603" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000011") (at 10 10) (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS")) (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu"))))"#
+    std.sys.Fs.write(bpath, std.bytes.of_str(pcb)) ?? ()
+    let apath = "/meta-sys.backplane-assembly.json"
+    let mbpath = "/meta-sys.kicad_mbasm"
+    let s = server("")
+
+    // SaveAssembly -> GetAssembly
+    let manifest = "{\"version\":1,\"instances\":[{\"id\":\"main\",\"board_path\":\"/asm-board.kicad_pcb\",\"x_mm\":0,\"y_mm\":0,\"bbox\":{\"min_x\":0,\"min_y\":0,\"max_x\":20,\"max_y\":20}},{\"id\":\"sub\",\"x_mm\":10,\"y_mm\":0,\"bbox\":{\"min_x\":0,\"min_y\":0,\"max_x\":20,\"max_y\":20}}]}"
+    let sa = std.bytes.Bytes.new()
+    put_text(mut sa, 1, apath)
+    put_text(mut sa, 2, manifest)
+    let rsa = dispatch_backplane_meta(s, meta_call("kiapi.backplane.SaveAssembly", "human"), sa.view_of())
+    if rsa is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
+
+    // ListAssemblyComponents extracts real R1 footprint
+    let lc = std.bytes.Bytes.new()
+    put_text(mut lc, 1, apath)
+    put_text(mut lc, 3, "main")
+    let rlc = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ListAssemblyComponents", "human"), lc.view_of())
+    if rlc is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 6).contains("\"R1\"") }
+
+    // MoveAssemblyComponent moves R1 to (15, 12) on disk and fails on missing R99
+    let mv = std.bytes.Bytes.new()
+    put_text(mut mv, 1, apath)
+    put_text(mut mv, 3, "main")
+    put_text(mut mv, 4, "R1")
+    put_double(mut mv, 5, 15.0)
+    put_double(mut mv, 6, 12.0)
+    let rmv = dispatch_backplane_meta(s, meta_call("kiapi.backplane.MoveAssemblyComponent", "human"), mv.view_of())
+    if rmv is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
+    let moved_pcb = std.sys.Fs.read_text(bpath) ?? ""
+    assert moved_pcb.contains("(at 15 12)")
+
+    let mv_bad = std.bytes.Bytes.new()
+    put_text(mut mv_bad, 1, apath)
+    put_text(mut mv_bad, 3, "main")
+    put_text(mut mv_bad, 4, "R99")
+    put_double(mut mv_bad, 5, 15.0)
+    let rmv_bad = dispatch_backplane_meta(s, meta_call("kiapi.backplane.MoveAssemblyComponent", "human"), mv_bad.view_of())
+    if rmv_bad is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 3 }
+
+    // CheckAssemblyCollisions detects overlap between main [0..20] and sub [10..30]
+    let cc = std.bytes.Bytes.new()
+    put_text(mut cc, 1, apath)
+    let rcc = dispatch_backplane_meta(s, meta_call("kiapi.backplane.CheckAssemblyCollisions", "human"), cc.view_of())
+    if rcc is .Some(rep) {
+        assert rep.code == OK && every(rep.body.view_of(), 4).len() == 1
+    }
+
+    // ExportAssemblyStep writes a real ISO-10303-21 STEP file to disk
+    let es = std.bytes.Bytes.new()
+    put_text(mut es, 1, apath)
+    put_text(mut es, 3, "/out-asm.step")
+    let res = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ExportAssemblyStep", "human"), es.view_of())
+    if res is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
+    let step_txt = std.sys.Fs.read_text("/out-asm.step") ?? ""
+    assert step_txt.contains("ISO-10303-21;")
+
+    // GUI-only OpenAssemblyTab returns UNIMPLEMENTED
+    let rtab = dispatch_backplane_meta(s, meta_call("kiapi.backplane.OpenAssemblyTab", "human"), [])
+    if rtab is .Some(rep) { assert rep.code == UNIMPLEMENTED }
+
+    // EditMultiBoard create + update + delete + duplicate ERC detection
+    let ed = std.bytes.Bytes.new()
+    put_text(mut ed, 2, mbpath)
+    put_text(mut ed, 3, "(kicad_mbasm (version 20261031))")
+    let e1 = std.bytes.Bytes.new()
+    put_text(mut e1, 1, "create")
+    put_text(mut e1, 6, "(instance \"board1\" (at 0 0))")
+    put_message(mut ed, 4, e1)
+    let e2 = std.bytes.Bytes.new()
+    put_text(mut e2, 1, "update")
+    put_text(mut e2, 2, "instance")
+    put_text(mut e2, 3, "board1")
+    put_text(mut e2, 6, "(instance \"board1\" (at 5 5))")
+    put_message(mut ed, 4, e2)
+    put_bool(mut ed, 5, true)
+    let red = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), ed.view_of())
+    if red is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 1).contains("(at 5 5)") }
+
+    // ValidateMultiBoard catches duplicate instance ids
+    let val = std.bytes.Bytes.new()
+    put_text(mut val, 3, "(kicad_mbasm (instance \"dup\") (instance \"dup\"))")
+    let rval = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ValidateMultiBoard", "human"), val.view_of())
+    if rval is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 2).contains("duplicate instance id") }
+
+    let stale = std.bytes.Bytes.new()
+    put_text(mut stale, 2, mbpath)
+    put_text(mut stale, 6, "(wrong)")
+    let rstale = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), stale.view_of())
+    if rstale is .Some(rep) { assert rep.code == MISMATCH }
+    }
+}

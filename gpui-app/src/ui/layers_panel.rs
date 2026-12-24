@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::theme::{Theme, layer_color_u32};
-use crate::ui::{UiAction, UiCallback};
+use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Active tab in the Appearance Manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -243,25 +243,34 @@ pub fn render_layers_panel(
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
-    let tab_btn = |tab: AppearanceTab, label: &'static str| {
+    let t = *theme;
+    let tab_btn = |id: &'static str, tab: AppearanceTab, glyph: Icon, label: &'static str| {
         let active = state.tab == tab;
         let cb = on_action.clone();
+        let fg = if active { theme.text() } else { theme.dim() };
+        let ic_color = if active { theme.accent() } else { theme.dim() };
         div()
+            .id(id)
             .flex_1()
             .py_1()
-            .px_2()
+            .px_1()
             .flex()
+            .flex_row()
             .items_center()
             .justify_center()
+            .gap_1()
+            .whitespace_nowrap()
             .cursor_pointer()
             .bg(if active { theme.raise() } else { theme.panel() })
             .border_b_2()
             .border_color(if active { theme.accent() } else { theme.line() })
             .text_size(px(11.0))
-            .text_color(if active { theme.text() } else { theme.dim() })
+            .text_color(fg)
+            .hover(|s| s.bg(theme.hover()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb(UiAction::SetAppearanceTab(tab), window, cx);
             })
+            .child(icon(glyph).size(px(13.0)).text_color(ic_color))
             .child(label)
     };
 
@@ -280,18 +289,24 @@ pub fn render_layers_panel(
                 .border_color(theme.line())
                 .bg(theme.bg());
 
-            for preset in [
+            for (idx, preset) in [
                 LayerPreset::All,
                 LayerPreset::FrontOnly,
                 LayerPreset::BackOnly,
                 LayerPreset::CopperOnly,
                 LayerPreset::Assembly,
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let cb = on_action.clone();
                 preset_bar = preset_bar.child(
                     div()
+                        .id(("layer-preset", idx))
                         .px_1()
                         .py(px(2.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .bg(theme.raise())
                         .border_1()
                         .border_color(theme.line())
@@ -299,6 +314,7 @@ pub fn render_layers_panel(
                         .text_size(px(10.0))
                         .text_color(theme.dim())
                         .hover(|s| s.bg(theme.hover()).text_color(theme.text()))
+                        .tooltip(tooltip(format!("Preset: {}", preset.label()), None, t))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb(UiAction::ApplyLayerPreset(preset), window, cx);
                         })
@@ -352,21 +368,33 @@ pub fn render_layers_panel(
                             })
                             .child(
                                 div()
-                                    .w(px(8.0))
-                                    .text_size(px(10.0))
-                                    .text_color(theme.accent())
-                                    .child(if is_active { ">" } else { "" }),
+                                    .w(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when(is_active, |el| {
+                                        el.child(
+                                            icon(Icon::ChevronRight)
+                                                .size(px(12.0))
+                                                .text_color(theme.accent()),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .w(px(10.0))
                                     .h(px(10.0))
+                                    .flex_shrink_0()
                                     .bg(rgb(layer.color))
                                     .border_1()
                                     .border_color(theme.line()),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.0))
                                     .text_color(if layer.visible {
                                         theme.text()
@@ -379,13 +407,11 @@ pub fn render_layers_panel(
                     .child(
                         div()
                             .px_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
                             .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(if layer.visible {
-                                theme.accent()
-                            } else {
-                                theme.faint()
-                            })
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cb_vis(
                                     UiAction::ToggleLayerVisibility(name_for_vis.clone()),
@@ -393,7 +419,19 @@ pub fn render_layers_panel(
                                     cx,
                                 );
                             })
-                            .child(if layer.visible { "ON" } else { "--" }),
+                            .child(
+                                icon(if layer.visible {
+                                    Icon::Eye
+                                } else {
+                                    Icon::EyeOff
+                                })
+                                .size(px(14.0))
+                                .text_color(if layer.visible {
+                                    theme.accent()
+                                } else {
+                                    theme.faint()
+                                }),
+                            ),
                     );
                 list = list.child(row);
             }
@@ -436,13 +474,22 @@ pub fn render_layers_panel(
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .text_color(if obj.visible {
-                                    theme.accent()
-                                } else {
-                                    theme.faint()
-                                })
-                                .child(if obj.visible { "ON" } else { "--" }),
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon(if obj.visible {
+                                        Icon::Eye
+                                    } else {
+                                        Icon::EyeOff
+                                    })
+                                    .size(px(14.0))
+                                    .text_color(if obj.visible {
+                                        theme.accent()
+                                    } else {
+                                        theme.faint()
+                                    }),
+                                ),
                         ),
                 );
             }
@@ -461,6 +508,10 @@ pub fn render_layers_panel(
                 let cb = on_action.clone();
                 list = list.child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .px_2()
                         .py(px(3.0))
                         .border_b_1()
@@ -471,6 +522,7 @@ pub fn render_layers_panel(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb(UiAction::HighlightNet(None), window, cx);
                         })
+                        .child(icon(Icon::Close).size(px(12.0)).text_color(theme.accent()))
                         .child("Clear net highlight"),
                 );
             }
@@ -557,9 +609,9 @@ pub fn render_layers_panel(
             div()
                 .flex()
                 .flex_row()
-                .child(tab_btn(AppearanceTab::Layers, "Layers"))
-                .child(tab_btn(AppearanceTab::Objects, "Objects"))
-                .child(tab_btn(AppearanceTab::Nets, "Nets")),
+                .child(tab_btn("tab-layers", AppearanceTab::Layers, Icon::Layers, "Layers"))
+                .child(tab_btn("tab-objects", AppearanceTab::Objects, Icon::Objects, "Objects"))
+                .child(tab_btn("tab-nets", AppearanceTab::Nets, Icon::Nets, "Nets")),
         )
         .child(body)
 }

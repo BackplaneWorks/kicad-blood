@@ -1,0 +1,248 @@
+/// The rules file lives beside the board. A Set replaces what that client
+/// read. An Edit is a named patch to the current file, independent of Set.
+namespace kicad_ipc
+
+priv const RULES_REPLY: str = "kiapi.board.commands.CustomRulesResponse"
+priv const RULE_KIND: [str; 42] = [
+    "", "clearance", "creepage", "hole_clearance", "hole_to_hole", "edge_clearance", "hole_size",
+    "courtyard_clearance", "silk_clearance", "text_height", "line_width", "track_width",
+    "track_segment_length", "annular_width", "zone_connection", "thermal_relief_gap", "thermal_spoke_width",
+    "min_resolved_spokes", "solder_mask_expansion", "solder_paste_abs_margin", "solder_paste_rel_margin",
+    "disallow", "via_diameter", "length", "skew", "diff_pair_gap", "diff_pair_uncoupled", "diff_pair_intra_skew",
+    "via_count", "physical_clearance", "physical_hole_clearance", "assertion", "connection_width", "track_angle",
+    "via_dangling", "bridged_mask", "solder_mask_sliver", "net_chain_length", "net_chain_stub_length",
+    "net_chain_return_path", "microvia_stack_depth", "hole_aspect_ratio",
+]
+priv const SEVERITIES: [str; 9] = ["", "warning", "error", "exclusion", "ignore", "info", "action", "debug", "undefined"]
+priv const DISALLOW: [str; 12] = ["", "through_via", "micro_via", "blind_via", "buried_via", "track", "pad", "zone", "text", "graphic", "hole", "footprint"]
+priv const CONNECTION: [str; 5] = ["", "", "none", "thermal_reliefs", "solid"]
+priv const LIMITS: [str; 4] = ["", "min", "opt", "max"]
+
+priv fn invalid_rule(reason: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    put_uint(mut out, 1, 3)
+    put_text(mut out, 3, reason)
+    good(RULES_REPLY, move out)
+}
+
+priv fn position_of(names: [str], key: str) -> u64 fails { Unsupported } {
+    for i in 1..names.len() { if names[i] == key && !key.is_empty() { return i } }
+    fail Unsupported { what: "unsupported rule value '$key'" }
+}
+
+priv fn dimension(kind: u64) -> bool {
+    kind != 17 && kind != 28 && kind != 40
+}
+
+priv fn supported_rule(kind: u64) fails { Unsupported } {
+    need(kind > 0 && kind < RULE_KIND.len() && kind != 20 && kind != 33 && kind != 39 && kind != 41, "unsupported constraint type $kind")?
+}
+
+priv fn format_constraint(b: [u8]) -> str fails { Unsupported } {
+    let k = uint(b, 1)
+    supported_rule(k)?
+    need(!has(b, 2) && !has(b, 100) && only(b, [1, 3, 4, 5, 6]), "unsupported constraint fields")?
+    let out = "(constraint ${RULE_KIND[k]}"
+    if k == 31 {
+        need(has(b, 6), "assertion needs an expression")?
+        out.push(" ${quoted(text(b, 6))}")
+    } else if k == 21 {
+        let ids = uints(part(b, 4), 1)
+        need(!ids.is_empty(), "empty disallow")?
+        for id in ids {
+            need(id > 0 && id < DISALLOW.len(), "unknown disallow type")?
+            out.push(" ${DISALLOW[id]}")
+        }
+    } else if k == 14 {
+        let id = uint(b, 5)
+        need(id >= 2 && id < CONNECTION.len(), "unknown zone connection")?
+        out.push(" ${CONNECTION[id]}")
+    } else {
+        let limits = part(b, 3)
+        need(limits.len() > 0 && only(limits, [1, 2, 3]), "expected numeric limits")?
+        for i in 1u64..4 {
+            if !has(limits, i) { continue }
+            let value = int(limits, i)
+            need(value >= -2147483648 && value <= 2147483647, "limit outside int32")?
+            let unit = if dimension(k) { "${kicad_scene.millimetres(value)}mm" } else { "$value" }
+            out.push(" (${LIMITS[i]} $unit)")
+        }
+    }
+    "$out)"
+}
+
+priv fn format_rule(b: [u8]) -> str fails { Unsupported } {
+    let name = text(b, 6)
+    need(!name.is_empty(), "Rules must have a name")?
+    need(only(b, [1, 2, 3, 4, 5, 6, 7]), "unknown rule fields")?
+    let out = "(rule ${quoted(name)}\n"
+    let comments = text(b, 7)
+    need(!comments.contains("\r"), "unexpected carriage return")?
+    if !comments.is_empty() { for line in comments.split("\n") { out.push("\t# $line\n") } }
+    if has(b, 1) { out.push("\t(condition ${quoted(text(b, 1))})\n") }
+    if has(b, 3) {
+        let layer = layer_text(uint(b, 3))
+        need(!layer.is_empty(), "invalid layer")?
+        out.push("\t(layer ${quoted(layer)})\n")
+    } else if has(b, 4) {
+        need(uint(b, 4) == 1 || uint(b, 4) == 2, "invalid layer mode")?
+        out.push(if uint(b, 4) == 1 { "\t(layer outer)\n" } else { "\t(layer inner)\n" })
+    }
+    for f in every(b, 2) {
+        let form = format_constraint(b[f.from..f.to])?
+        out.push("\t$form\n")
+    }
+    let level = uint(b, 5)
+    if level > 0 && level != 8 {
+        need(level < SEVERITIES.len(), "invalid severity")?
+        out.push("\t(severity ${SEVERITIES[level]})\n")
+    }
+    "$out)"
+}
+
+priv fn parse_constraint(r: Reader, at: u64) -> std.bytes.Bytes fails { Unsupported } {
+    let key = word(r, at, 0)
+    let k = position_of(RULE_KIND, if key == "text_thickness" { "line_width" } else { key })?
+    supported_rule(k)?
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, k)
+    if k == 31 { put_text(mut m, 6, word(r, at, 1)) }
+    else if k == 14 { put_uint(mut m, 5, position_of(CONNECTION, word(r, at, 1))?) }
+    else if k == 21 {
+        let ids: Set<u64> = Set.new()
+        for i in at + 3..r.nodes[at].after { let _ = ids.insert(position_of(DISALLOW, atom(r.text, r.nodes, i))?) }
+        let packed = std.bytes.Bytes.new()
+        for j in 1..DISALLOW.len() { if ids.contains(j) { push_varint(mut packed, j) } }
+        let dis = std.bytes.Bytes.new()
+        put_message(mut dis, 1, packed)
+        put_message(mut m, 4, dis)
+    } else {
+        let values = std.bytes.Bytes.new()
+        let j = at + 3
+        while j < r.nodes[at].after {
+            let _ = position_of(LIMITS, head(r.text, r.nodes, j))?
+            j = r.nodes[j].after
+        }
+        for field in 1u64..4 {
+            if kicad_sexpr.child(r.text, r.nodes, at, LIMITS[field]) is .Some(i) {
+                let raw = word(r, i, 0)
+                let number = if raw.ends_with("mm") { raw[0..raw.len() - 2].clone() } else { raw.clone() }
+                let _ = std.num.parse_f64(number) catch { _ => fail Unsupported { what: "unsupported limit $raw" } }
+                let value = if dimension(k) { kicad_scene.nano(number) } else { std.num.parse_i64(number) catch { _ => fail Unsupported { what: "expected count" } } }
+                // These are optional int32s. An explicit zero is significant.
+                push_varint(mut values, field << 3)
+                push_varint(mut values, unsigned(value))
+            }
+        }
+        if values.len() > 0 { put_message(mut m, 3, values) }
+    }
+    m
+}
+
+priv fn parse_rule(form: str) -> std.bytes.Bytes fails { Unsupported } {
+    let code = ""
+    let comments = ""
+    for line in form.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("#") {
+            if !code.is_empty() {
+                if !comments.is_empty() { comments.push("\n") }
+                comments.push(trimmed[1..trimmed.len()].trim())
+            }
+        } else if !trimmed.is_empty() { code.push("$line\n") }
+    }
+    let nodes = kicad_sexpr.parse(code) catch { _ => fail Unsupported { what: "invalid rule" } }
+    let r = Reader { text: move code, nodes: move nodes }
+    need(!r.nodes.is_empty() && head(r.text, r.nodes, 0) == "rule", "invalid rule")?
+    let o = std.bytes.Bytes.new()
+    if kicad_sexpr.child(r.text, r.nodes, 0, "condition") is .Some(i) { put_text(mut o, 1, word(r, i, 0)) }
+    let j: u64 = 3
+    while j < r.nodes[0].after {
+        let key = head(r.text, r.nodes, j)
+        if key == "constraint" { put_message(mut o, 2, parse_constraint(r, j)?) }
+        else { need(key == "layer" || key == "condition" || key == "severity", "unsupported rule clause $key")? }
+        j = r.nodes[j].after
+    }
+    if kicad_sexpr.child(r.text, r.nodes, 0, "layer") is .Some(i) {
+        let layer = word(r, i, 0)
+        if layer != "inner" && layer != "outer" { put_uint(mut o, 3, layer_number(layer)) }
+    }
+    let severity: u64 = 8
+    if kicad_sexpr.child(r.text, r.nodes, 0, "severity") is .Some(i) { severity = position_of(SEVERITIES, word(r, i, 0))? }
+    put_uint(mut o, 5, severity)
+    put_text(mut o, 6, word(r, 0, 0))
+    put_text(mut o, 7, comments)
+    o
+}
+
+priv fn rules_response(src: str) -> Reply fails { Unsupported } {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, if src.is_empty() { 1 } else { 2 })
+    for p in pcbnew.rules_merge.split(src) {
+        if p.key.starts_with("rule ") { put_message(mut o, 2, parse_rule(p.text)?) }
+        else { need(p.key == "version" || p.key == "trailing", "invalid custom rules")? }
+    }
+    good(RULES_REPLY, move o)
+}
+
+priv fn custom_rules(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if d.kind != DOC_PCB { return unhandled(c.kind) }
+    let path = "${d.dir}${d.project}.kicad_dru"
+    let mark = stamp(path)
+    let exists = std.sys.Fs.exists(path) catch { _ => return invalid_rule("could not check rules path") }
+    let disk = if exists { std.sys.Fs.read_text(path) catch { _ => return invalid_rule("could not read rules") } } else { "" }
+    if c.kind.ends_with("GetCustomDesignRules") {
+        let reply = rules_response(disk) catch { Unsupported { what } => return invalid_rule(what) }
+        d.rules_base.insert(c.client.clone(), disk.clone())
+        return reply
+    }
+    let patch = c.kind.ends_with("EditCustomRules")
+    let base = d.rules_base.lookup(c.client) ?? disk.clone()
+    let upserts: Vec<str> = []
+    let removes: Vec<str> = []
+    let supplied: Set<str> = Set.new()
+    let canonical: Map<str, str> = Map.new()
+    if !patch {
+        for p in pcbnew.rules_merge.split(base) {
+            if !p.key.starts_with("rule ") { continue }
+            let b = parse_rule(p.text) catch { Unsupported { what } => return invalid_rule(what) }
+            let form = format_rule(b.view_of()) catch { Unsupported { what } => return invalid_rule(what) }
+            canonical.insert(text(b.view_of(), 6), move form)
+        }
+    }
+    for f in every(body, 2) {
+        let b = body[f.from..f.to]
+        let name = text(b, 6)
+        let rule = format_rule(b) catch { Unsupported { what } => return invalid_rule(if patch { "rule '$name': $what" } else { what }) }
+        let _ = supplied.insert(name.clone())
+        if patch || (canonical.lookup(name) ?? "") != rule { upserts.push(move rule) }
+    }
+    let mode: pcbnew.rules_merge.Insert = .Last
+    let before = text(body, 5)
+    if patch {
+        for f in every(body, 3) { removes.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
+        if uint(body, 4) == 1 { mode = .First }
+        if uint(body, 4) == 2 {
+            mode = .Before
+            let found = false
+            for p in pcbnew.rules_merge.split(disk) { if p.key == "rule $before" { found = true } }
+            if !found || removes.contains(before) {
+                let tail = if found { " after this request's removals" } else { "" }
+                return invalid_rule("insert_before: no rule '$before' in the rules file$tail")
+            }
+        }
+    } else {
+        for name in canonical.keys_view() { if !supplied.contains(name) { removes.push(name.clone()) } }
+    }
+    let belief = pcbnew.rules_merge.edit(base, upserts, removes, mode, before)
+    let conflicts: Vec<pcbnew.rules_merge.Conflict> = []
+    let result = if patch { pcbnew.rules_merge.edit(disk, upserts, removes, mode, before) }
+                 else { pcbnew.rules_merge.merge(base, belief, disk, mut conflicts) }
+    let reply = rules_response(result) catch { Unsupported { what } => return invalid_rule(what) }
+    if result != disk {
+        if stamp(path) != mark { return refuse(BUSY, "the rules file changed during this edit") }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(result)) catch { _ => return invalid_rule("could not write custom rules file") }
+    }
+    d.rules_base.insert(c.client.clone(), move belief)
+    reply
+}

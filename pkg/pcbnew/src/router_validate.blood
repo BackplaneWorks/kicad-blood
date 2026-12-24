@@ -1,0 +1,80 @@
+namespace pcbnew.router;
+
+// Only the additional findings belong to this operation. Preserve counts
+// when separate markers share the same type and participants.
+@derive(std.Json)
+pub struct RouteIssue {
+    pub code: str,
+    pub severity: str,
+    pub uuids: Vec<str>,
+    pub layer: u64,
+    pub at: Point,
+    pub actual_nm: i64,
+    pub required_nm: i64,
+}
+
+@derive(std.Json)
+pub struct RouteReview {
+    pub status: str,
+    pub issues: Vec<RouteIssue> = [],
+    pub not_checked: Vec<str> = [],
+}
+
+priv fn inspect_routes(src: kicad_doc.Source, project: str, rules: str) -> RouteReview needs { std.tasks.Tasks } {
+    let .Ok(text) = try kicad_doc.render(src) else { return RouteReview { status:"INVALID_DOCUMENT" } }
+    let .Ok(b) = try pcbnew.board.parse(text) else { return RouteReview { status:"INVALID_BOARD" } }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b,project) catch { std.json.Bad { .. } => { return RouteReview { status:"INVALID_PROJECT" } } }
+    }
+    let state = pcbnew.drc.prepare(mut b,project,rules)
+    if !state.rules.notes.is_empty() {
+        return RouteReview { status:"INVALID_RULES",not_checked:state.rules.notes.clone() }
+    }
+    let report = pcbnew.drc.check(state,b,.None)
+    let issues: Vec<RouteIssue> = []
+    for v in report.found {
+        if v.excluded || v.severity == "ignore" { continue }
+        let ids: Vec<str> = []
+        for i in v.items { ids.push(b.items[i].uuid.clone()) }
+        ids.sort()
+        issues.push(RouteIssue { code:v.kind.clone(),severity:v.severity.clone(),uuids:move ids,
+            layer:v.layer,at:Point { x:v.at.x,y:v.at.y },actual_nm:v.actual,required_nm:v.limit })
+    }
+    RouteReview { status:"OK",issues:move issues,not_checked:report.skipped.clone() }
+}
+
+// Use under the source writer lock with a plan_delta result. Staging on a
+// private copy preserves the live undo/redo stacks, leases and notices on
+// failure. A successful publish includes exactly the staged transaction.
+pub fn commit_checked_route(mut src: kicad_doc.Source, prior: Vec<pcbnew.coedit.OperationDelta>,
+        delta: pcbnew.coedit.OperationDelta, now: u64, project: str, rules: str) -> RouteReview needs { std.tasks.Tasks } {
+    if delta.deltas.is_empty() { return RouteReview { status:"NO_ROUTE" } }
+    let staged = src.clone()
+    let status = commit_route(mut staged.doc,prior,delta,now)
+    if status != "OK" { return RouteReview { status:move status } }
+    let after = inspect_routes(staged,project,rules)
+    if after.status != "OK" { return move after }
+    let result = RouteReview { status:"OK",not_checked:after.not_checked.clone() }
+    if !after.issues.is_empty() {
+        let before = inspect_routes(src,project,rules)
+        if before.status != "OK" { return move before }
+        let baseline: Map<str,u64> = Map.new()
+        for issue in before.issues {
+            let key = std.json.encode(issue)
+            let count = baseline.lookup(key) ?? 0
+            baseline.insert(move key,count+1)
+        }
+        for issue in after.issues {
+            let key = std.json.encode(issue)
+            let count = baseline.lookup(key) ?? 0
+            if count > 0 {
+                baseline.insert(move key,count-1)
+                continue
+            }
+            if issue.severity == "error" { result.status = "DRC_ERROR" }
+            result.issues.push(issue.clone())
+        }
+    }
+    if result.status == "OK" { src.doc = move staged.doc }
+    move result
+}
