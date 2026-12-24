@@ -56,19 +56,67 @@ pub fn library_check(mut report: Report, b: pcbnew.board.Board, s: State, text: 
                 }
             }
         }
-        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.items[f.item].at, 250000)
-        for j in f.first..f.first + f.count {
-            let item = b.items[j]
-            if item.kind is .Text | .Field | .TextBox { continue }
-            // GetBoundingBox(false) omits annotations on Dwgs, Cmts and Eco.
-            if item.kind == .Shape && (item.layers & 0xaa0000) != 0 { continue }
-            box = pcbnew.geom.box_union(box, item.bb)
-        }
-        let at = pcbnew.geom.pt((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+        let tables = pcbnew.geom.box_empty()
+        if source is .Some(t) { if k < lists.len() { tables = t.table_bounds(lists[k]) } }
+        let at = library_center(b, f, tables, source)
         let v = single(kind, f.item, at, 64)
         v.severity = grade(b, s, v)
         if v.severity == "ignore" { continue }
         v.excluded = excluded(b, v)
         report.found.push(move v)
     }
+}
+
+// FOOTPRINT::GetCenter uses GetBoundingBox(false). Unsided footprints
+// keep their annotations. Fields contribute only if no drawings, pads
+// or zones exist, in which case reference and value may be hidden.
+pub fn library_center(b: pcbnew.board.Board, f: pcbnew.board.Footprint, tables: pcbnew.geom.Box2, source: Option<pcbnew.board.Pattern>) -> pcbnew.geom.P {
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(),b.items[f.item].at,250000)
+    box = pcbnew.geom.box_union(box, tables)
+    let bare = tables.x0 > tables.x1
+    let sided = false
+    // Copper, mask, paste, adhesive, silk, courtyard and fabrication layers.
+    let sides = pcbnew.board.ALL_CU | 0xaaaa | 0xaa0000000
+    for j in f.first..f.first + f.count {
+        let it = b.items[j]
+        if it.kind == .Field { continue }
+        bare = false
+        if (it.layers & sides) != 0 { sided = true; break }
+    }
+    for j in f.first..f.first + f.count {
+        let it = b.items[j]
+        if it.kind == .Text { continue }
+        if it.kind == .Field {
+            if !bare { continue }
+            let t = b.texts[it.sub]
+            if !t.visible && t.name != "Reference" && t.name != "Value" { continue }
+            let q = pcbnew.board.level_box(b, pcbnew.stroke.Font.new(), j)
+            if t.knockout { q = pcbnew.geom.box_grow(q, std.num.max(t.thick / 2, t.style.height / 9)) }
+            for x in [q.x0, q.x1] {
+                for y in [q.y0, q.y1] {
+                    box = pcbnew.geom.box_add(box, pcbnew.geom.rotate_about(pcbnew.geom.pt(x, y), it.at, t.style.deg), 0)
+                }
+            }
+            continue
+        }
+        if sided && (it.kind == .Dimension || (it.layers != 0 && it.layers & ~0xaa0000 == 0)) { continue }
+        let q = it.bb
+        if it.kind == .Pad && b.pads[it.sub].shape == .Custom {
+            if source is .Some(p) { q = pcbnew.geom.box_union(q, p.pad_strokes(it, f)) }
+        }
+        if it.kind == .Shape {
+            let sh = b.shapes[it.sub]
+            let half = std.num.max(0, it.width) / 2
+            if sh.form == .Circle {
+                box = pcbnew.geom.box_add(box, it.at, sh.radius + half)
+                continue
+            }
+            if sh.form == .Arc && !it.shapes.is_empty() && it.shapes[0].span.len == 1 {
+                q = pcbnew.geom.box_grow(pcbnew.geom.arc_box(it.at, it.mid, it.end), half)
+            }
+        }
+        if it.kind == .Zone { q = pcbnew.geom.span_box(b.geo, b.zones[it.sub].area) }
+        box = pcbnew.geom.box_union(box, q)
+    }
+    pcbnew.geom.pt(box.x0 + (box.x1 - box.x0) / 2, box.y0 + (box.y1 - box.y0) / 2)
 }

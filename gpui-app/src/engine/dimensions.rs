@@ -670,8 +670,8 @@ impl Style {
             ],
         }
     }
-    /// A dimension of no length yet.
-    pub fn start(&self, kind: Kind, layer: &str, at: XY) -> Dimension {
+    /// What the board gives new things on a layer: line width, text height and width and pen.
+    pub fn sizes(&self, layer: &str) -> [f64; 4] {
         let class = match layer.rsplit_once('.').map_or(layer, |l| l.1) {
             "SilkS" | "Silkscreen" => 0,
             "Cu" => 1,
@@ -680,7 +680,11 @@ impl Style {
             "Fab" => 4,
             _ => 5,
         };
-        let [width, high, wide, pen] = self.classes[class];
+        self.classes[class]
+    }
+    /// A dimension of no length yet.
+    pub fn start(&self, kind: Kind, layer: &str, at: XY) -> Dimension {
+        let [width, high, wide, pen] = self.sizes(layer);
         let measured = !matches!(kind, Kind::Leader | Kind::Center);
         let or = |own: u8, none: u8| if measured { own } else { none };
         Dimension {

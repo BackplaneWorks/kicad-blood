@@ -519,16 +519,20 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
     body.extend([list("layer", [quote(layer)]), fresh()]);
     Ok(list(key, body))
 }
-fn text(layer: &str, at: XY, text: &str, height: f64) -> R<Sexpr> {
-    if height.is_nan() || height <= 0. {
+fn text(layer: &str, at: XY, text: &str, height: f64, pen: Option<f64>) -> R<Sexpr> {
+    if !(height > 0. && height.is_finite()) {
         return Err("Invalid text height".into());
+    }
+    let pen = pen.unwrap_or(height * 0.15);
+    if !(pen > 0. && pen.is_finite()) {
+        return Err("Invalid text thickness".into());
     }
     let [x, y] = at;
     units(x)?;
     units(y)?;
     let mut effects = list(
         "effects",
-        [list("font", [list("size", [num(height), num(height)]), list("thickness", [num(height * 0.15)])])],
+        [list("font", [list("size", [num(height), num(height)]), list("thickness", [num(pen)])])],
     );
     if layer.starts_with("B.") {
         effects.items_mut().push(list("justify", [atom("mirror")]));
@@ -722,9 +726,13 @@ impl Doc {
             Edit::TidyDrawings { how, .. } if board => batch = self.tidy_drawings(*how)?,
             Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
-            Edit::Text { layer, at, text: words, height } if board => {
+            Edit::Text { layer, at, text: words, height, pen } if board => {
                 self.known_layer(layer)?;
-                batch.put.push(text(layer, *at, words, *height)?);
+                batch.put.push(text(layer, *at, words, *height, *pen)?);
+            }
+            Edit::Plate { layer, what, ends, text, height, pen, width, cells } if board => {
+                self.known_layer(layer)?;
+                batch.put.push(plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?);
             }
             Edit::Text { at, text: words, .. } => batch.put.push(list(
                 "text",
@@ -759,21 +767,8 @@ impl Doc {
                     return Err("No items selected".into());
                 }
             }
-            Edit::SetProperty { id, key, value } if key == "Reference" && self.kind == KB_DOC_SCHEMATIC => {
-                let t = self.get(*id)?;
-                if t.kind != KB_ITEM_SYMBOL {
-                    return Ok(None);
-                }
-                let mut n = self.expression(t)?;
-                let (project, here) = self.copy();
-                instances::rename(&mut n, project, here, value)?;
-                self.resettle(&mut n, &mut None)?;
-                batch.put.push(n);
-            }
-            Edit::SetProperty { id, key, value } if self.kind == KB_DOC_SCHEMATIC => match self.set_on_sheet(*id, key, value)? {
-                Some(n) => batch.put.push(n),
-                None => return Ok(None),
-            },
+            Edit::SetProperty { id, key, value } => batch.put = self.set_on_sheet(&[(*id, key.clone(), value.clone())])?,
+            Edit::SetProperties { changes } => batch.put = self.set_on_sheet(changes)?,
             _ => return Ok(None),
         }
         Ok(Some(batch))

@@ -115,3 +115,34 @@ fn every_setting_of_a_sheet() {
     }
     eprintln!("{tried:#?}");
 }
+
+/// Several items at once, one step of undo. A sheet and its pins are written once.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEET, a scratch copy, and the real Blood library"]
+fn settings_of_several_items() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    let ids: std::collections::BTreeSet<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+    let mut kinds: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+    for id in ids {
+        if let Ok((kind, _)) = doc.kind(id) {
+            kinds.entry(kind).or_default().push(id);
+        }
+    }
+    for (kind, key, value) in [("footprint", "Value", "same"), ("track", "Width", "0.21"), ("symbol", "Value", "same"), ("symbol", "Do not populate", "yes"), ("wire", "Line width", "0.5"), ("label", "Text size", "2"), ("sheet", "Exclude from board", "yes")] {
+        let Some(ids) = kinds.get(kind) else { continue };
+        let now = std::time::Instant::now();
+        let all: Vec<_> = ids.iter().map(|&id| doc.properties(id).unwrap()).collect();
+        let read = now.elapsed();
+        let changes: Vec<_> = ids.iter().zip(all).filter(|(_, p)| p.iter().any(|f| f.0 == key)).map(|(&id, _)| (id, key.to_string(), value.to_string())).collect();
+        let now = std::time::Instant::now();
+        doc.apply(&Edit::SetProperties { changes: changes.clone() }).unwrap();
+        eprintln!("{kind} {key}: {} read in {read:?}, set in {:?}", changes.len(), now.elapsed());
+        for (id, ..) in &changes {
+            assert_eq!(doc.properties(*id).unwrap().into_iter().find(|f| f.0 == key).unwrap().1, value);
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "{kind} {key}");
+    }
+}
