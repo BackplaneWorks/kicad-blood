@@ -1,0 +1,747 @@
+namespace kicad_plot
+
+// What the `vcs…` functions of a text say, read from a Git repository's own files.
+
+const NO_ANSWER: str = "<unknown>"
+
+priv struct GitPack { path: str, index: Vec<u8>, count: u64 }
+
+priv struct GitRepo {
+    /// Where the files are, without a slash at the end; the folder of this work tree, and the shared one.
+    top: str
+    own: str
+    common: str
+    stores: Vec<str>
+    packs: Vec<GitPack>
+    links: bool
+    modes: bool
+}
+
+priv struct GitThing { kind: str, data: Vec<u8> }
+
+priv struct GitCommit {
+    id: str
+    tree: str
+    parents: Vec<str>
+    author: str
+    author_mail: str
+    committer: str
+    committer_mail: str
+    time: i64
+}
+
+priv struct GitEntry { mode: u64, id: str }
+
+priv struct GitTurn { time: i64, at: u64 }
+
+priv fn vcs_stop(move what: str) -> bool fails { Unsupported } { fail Unsupported { what } }
+
+priv fn id_hex(b: [u8], at: u64, n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for k in at..at + n { out.push_byte(digits.byte((b[k] >> 4).to_u64())); out.push_byte(digits.byte((b[k] & 15).to_u64())) }
+    out.to_str() ?? ""
+}
+
+priv fn bytes_of_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let one = 0u8
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let v: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if i % 2 == 0 { one = v * 16 } else { out.push(one + v) }
+    }
+    out
+}
+
+priv fn is_id(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0u64..40 { let c = s.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+priv fn big32(b: [u8], at: u64) -> u64 {
+    if at + 4 > b.len { return 0 }
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+priv fn big16(b: [u8], at: u64) -> u64 { if at + 2 > b.len { 0 } else { (b[at].to_u64() << 8) | b[at + 1].to_u64() } }
+
+priv fn text_at(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+priv fn up_from(path: str) -> str {
+    let i = path.len()
+    while i > 0 { i -= 1; if path.byte(i) == '/' { return path[0..i].clone() } }
+    ""
+}
+
+/// A path with `.`, `..` and doubled slashes taken out.
+priv fn plain_path(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = kept.pop() ?? ""; continue }
+        kept.push(part.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    for k in kept { out.push_str("/"); out.push_str(k) }
+    out.to_str() ?? ""
+}
+
+priv fn git_path(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { .Some(s.kind) } else { .None }
+}
+
+/// The value of a setting of the repository, in lower case, or nothing.
+priv fn git_setting(config: str, section: str, name: str) -> str {
+    let on = false
+    let found = ""
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") { on = line.lower() == "[$section]"; continue }
+        if !on { continue }
+        let i = line.find("=") ?? line.len()
+        if line[0..i].trim().lower() != name { continue }
+        found = if i == line.len() { "true" } else { line[i + 1..line.len()].trim().lower() }
+    }
+    found
+}
+
+/// The repository a folder lies in.
+priv fn repo_of(folder: str) -> Option<GitRepo> needs { std.sys.Fs } fails { Unsupported } {
+    let top = folder.clone()
+    let own = ""
+    while true {
+        let mark = "$top/.git"
+        if kind_at(mark) is .Some(k) {
+            if k == .File {
+                let said = (text_at(mark) ?? "").trim()
+                if !said.starts_with("gitdir:") { return .None }
+                own = plain_path(git_path(top, said[7..said.len()].trim()))
+            } else { own = mark }
+            break
+        }
+        if top.is_empty() { return .None }
+        top = up_from(top)
+    }
+    if text_at("$own/HEAD") is .None { return .None }
+    let common = own.clone()
+    if text_at("$own/commondir") is .Some(c) { common = plain_path(git_path(own, c.trim())) }
+    let config = text_at("$common/config") ?? ""
+    if git_setting(config, "extensions", "refstorage") == "reftable" || git_setting(config, "extensions", "objectformat") == "sha256" { let _ = vcs_stop("this kind of Git repository")? }
+    if !git_setting(config, "core", "worktree").is_empty() || git_setting(config, "core", "bare") == "true" { let _ = vcs_stop("a Git repository with its files elsewhere")? }
+    let stores: Vec<str> = ["$common/objects"]
+    let k: u64 = 0
+    while k < stores.len() && k < 32 {
+        for line in (text_at("${stores[k]}/info/alternates") ?? "").split("\n") {
+            let more = line.trim()
+            if more.is_empty() || more.starts_with("#") { continue }
+            stores.push(plain_path(git_path(stores[k], more)))
+        }
+        k += 1
+    }
+    let packs: Vec<GitPack> = []
+    for s in stores {
+        let there = (try std.sys.Fs.list("$s/pack")).ok() ?? []
+        for e in there {
+            if !e.name.ends_with(".idx") { continue }
+            let index = (try std.sys.Fs.read("$s/pack/${e.name}")).ok() ?? []
+            if index.len() < 1072 || big32(index, 0) != 0xff744f63 || big32(index, 4) != 2 { let _ = vcs_stop("an old Git pack")? }
+            let count = big32(index, 8 + 255 * 4)
+            packs.push(GitPack { path: "$s/pack/${e.name[0..e.name.len() - 4]}.pack", index, count })
+        }
+    }
+    .Some(GitRepo { top, own, common, stores, packs, links: git_setting(config, "core", "symlinks") != "false", modes: git_setting(config, "core", "filemode") != "false" })
+}
+
+priv fn unpacked(data: [u8], size: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let done = (try std.compress.deflate.inflate_zlib_prefix_into(data, std.compress.deflate.Options { max_out: size + 1 }, mut out)).ok()
+    if done is .None { return .None }
+    .Some(out)
+}
+
+/// Where an object stands in a pack.
+priv fn GitPack.find(p: GitPack, id: [u8]) -> Option<u64> {
+    let first = id[0].to_u64()
+    let low = if first == 0 { 0 } else { big32(p.index, 8 + (first - 1) * 4) }
+    let high = big32(p.index, 8 + first * 4)
+    while low < high {
+        let mid = (low + high) / 2
+        let at = 1032 + mid * 20
+        let side: i64 = 0
+        for k in 0u64..20 {
+            if at + k >= p.index.len() { return .None }
+            if p.index[at + k] != id[k] { side = if p.index[at + k] < id[k] { -1 } else { 1 }; break }
+        }
+        if side == 0 {
+            let near = big32(p.index, 1032 + p.count * 24 + mid * 4)
+            if near < 0x80000000 { return .Some(near) }
+            let far = 1032 + p.count * 28 + (near - 0x80000000) * 8
+            return .Some((big32(p.index, far) << 32) | big32(p.index, far + 4))
+        }
+        if side < 0 { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// A base with the changes of a delta made to it.
+priv fn patched(base: [u8], delta: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    let size: u64 = 0
+    for turn in 0u64..2 {
+        let shift: u64 = 0
+        size = 0
+        while i < delta.len {
+            let c = delta[i].to_u64()
+            i += 1
+            if shift < 63 { size |= (c & 127) << shift }
+            shift += 7
+            if c < 128 { break }
+        }
+        if turn == 0 && size != base.len { return .None }
+    }
+    let out: Vec<u8> = []
+    while i < delta.len {
+        let op = delta[i].to_u64()
+        i += 1
+        if op == 0 { return .None }
+        if op < 128 {
+            if i + op > delta.len { return .None }
+            for k in i..i + op { out.push(delta[k]) }
+            i += op
+            continue
+        }
+        let from: u64 = 0
+        let n: u64 = 0
+        for k in 0u64..7 {
+            if (op >> k) & 1 == 0 { continue }
+            if i >= delta.len { return .None }
+            let v = delta[i].to_u64()
+            i += 1
+            if k < 4 { from |= v << (8 * k) } else { n |= v << (8 * (k - 4)) }
+        }
+        if n == 0 { n = 65536 }
+        if from + n > base.len { return .None }
+        for k in from..from + n { out.push(base[k]) }
+    }
+    if out.len() != size { return .None }
+    .Some(out)
+}
+
+priv fn GitRepo.packed(r: GitRepo, p: u64, start: u64, depth: u64) -> Option<GitThing> needs { std.sys.Fs } {
+    if depth > 4096 { return .None }
+    let head = std.bytes.Bytes.new()
+    let zipped = std.bytes.Bytes.new()
+    let kind: u64 = 0
+    let size: u64 = 0
+    let back: u64 = 0
+    let from = ""
+    let read = try {
+        let fd = std.sys.Fs.open(r.packs[p].path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        let _ = std.sys.Fs.read_at(fd, start, 64, mut head)?
+        let b = head.view_of()
+        if b.len < 24 { return .None }
+        let i: u64 = 1
+        let c = b[0].to_u64()
+        kind = (c >> 4) & 7
+        size = c & 15
+        let shift: u64 = 4
+        while c >= 128 && i < 12 { c = b[i].to_u64(); i += 1; size |= (c & 127) << shift; shift += 7 }
+        if kind == 6 {
+            c = b[i].to_u64()
+            i += 1
+            back = c & 127
+            while c >= 128 && i < 24 { c = b[i].to_u64(); i += 1; back = ((back + 1) << 7) | (c & 127) }
+        }
+        if kind == 7 { from = id_hex(b, i, 20); i += 20 }
+        let _ = std.sys.Fs.read_at(fd, start + i, size + size / 256 + 256, mut zipped)?
+    }
+    if read.is_err() { return .None }
+    let .Some(data) = unpacked(zipped.view_of(), size) else { return .None }
+    if data.len() != size { return .None }
+    let name = match kind { 1 => "commit", 2 => "tree", 3 => "blob", 4 => "tag", _ => "" }
+    if !name.is_empty() { return .Some(GitThing { kind: name, data }) }
+    if kind == 6 && back > start || kind != 6 && kind != 7 { return .None }
+    let base = if kind == 6 { r.packed(p, start - back, depth + 1) } else { r.thing(from, depth + 1) }
+    let .Some(b) = base else { return .None }
+    let .Some(whole) = patched(b.data, data) else { return .None }
+    .Some(GitThing { kind: b.kind.clone(), data: whole })
+}
+
+priv fn GitRepo.thing(r: GitRepo, id: str, depth: u64 = 0) -> Option<GitThing> needs { std.sys.Fs } {
+    if !is_id(id) { return .None }
+    let raw = bytes_of_hex(id)
+    for p in 0..r.packs.len() { if r.packs[p].find(raw) is .Some(at) { return r.packed(p, at, depth) } }
+    for s in r.stores {
+        let zipped = (try std.sys.Fs.read("$s/${id[0..2]}/${id[2..40]}")).ok()
+        let .Some(z) = zipped else { continue }
+        let .Some(data) = unpacked(z, 0x7fffffff) else { return .None }
+        let i: u64 = 0
+        while i < data.len() && data[i] != ' ' { i += 1 }
+        let kind = std.bytes.Bytes.new()
+        for k in 0..i { kind.push_byte(data[k]) }
+        while i < data.len() && data[i] != 0 { i += 1 }
+        let rest: Vec<u8> = []
+        for k in i + 1..data.len() { rest.push(data[k]) }
+        return .Some(GitThing { kind: kind.to_str() ?? "", data: rest })
+    }
+    .None
+}
+
+/// A name, an address and a time, as commits write them.
+priv fn git_person(line: str) -> (str, str, i64) {
+    let a = line.find("<") ?? line.len()
+    let b = line.find(">") ?? line.len()
+    if a >= b { return (line.trim().clone(), "", 0) }
+    let words = line[b + 1..line.len()].trim().split(" ")
+    (line[0..a].trim().clone(), line[a + 1..b].trim().clone(), std.num.parse_i64(words[0]) ?? 0)
+}
+
+priv fn GitRepo.commit(r: GitRepo, id: str) -> Option<GitCommit> needs { std.sys.Fs } fails { Unsupported } {
+    let .Some(t) = r.thing(id) else { return .None }
+    if t.kind != "commit" { return .None }
+    let c = GitCommit { id: id.clone(), tree: "", parents: [], author: "", author_mail: "", committer: "", committer_mail: "", time: 0 }
+    let i: u64 = 0
+    while i < t.data.len() && t.data[i] != '\n' {
+        let line = std.bytes.Bytes.new()
+        while i < t.data.len() && t.data[i] != '\n' { line.push_byte(t.data[i]); i += 1 }
+        i += 1
+        let said = line.to_str() catch { _ => { let _ = vcs_stop("a name in an old encoding")?; "" } }
+        if said.starts_with("tree ") { c.tree = said[5..said.len()].clone() }
+        else if said.starts_with("parent ") { c.parents.push(said[7..said.len()].clone()) }
+        else if said.starts_with("author ") { let w = git_person(said[7..said.len()]); c.author = w.0; c.author_mail = w.1 }
+        else if said.starts_with("committer ") { let w = git_person(said[10..said.len()]); c.committer = w.0; c.committer_mail = w.1; c.time = w.2 }
+    }
+    .Some(c)
+}
+
+/// Every reference in the packed list, then every loose one below `under`, by full name.
+priv fn GitRepo.named(r: GitRepo, under: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for line in (text_at("${r.common}/packed-refs") ?? "").split("\n") {
+        if line.len() < 42 || line.byte(0) == '#' || line.byte(0) == '^' { continue }
+        let name = line[41..line.len()].trim()
+        if name.starts_with(under) { out.insert(name.clone(), line[0..40].clone()) }
+    }
+    let dirs: Vec<str> = [under.clone()]
+    while !dirs.is_empty() {
+        let d = dirs.pop() ?? ""
+        for e in (try std.sys.Fs.list("${r.common}/$d")).ok() ?? [] {
+            if e.kind == .Dir { dirs.push("$d${e.name}/"); continue }
+            let id = (text_at("${r.common}/$d${e.name}") ?? "").trim()
+            if is_id(id) { out.insert("$d${e.name}", id.clone()) }
+        }
+    }
+    out
+}
+
+/// The commit in hand, and the name of its branch, both empty where there is none.
+priv fn GitRepo.head(r: GitRepo) -> (str, str) needs { std.sys.Fs } {
+    let said = (text_at("${r.own}/HEAD") ?? "").trim().clone()
+    if !said.starts_with("ref:") { return (if is_id(said) { said } else { "" }, "") }
+    let name = said[4..said.len()].trim().clone()
+    let id = ""
+    for turn in 0u64..5 {
+        let loose = (text_at("${r.own}/$name") ?? text_at("${r.common}/$name") ?? "").trim().clone()
+        if loose.starts_with("ref:") { name = loose[4..loose.len()].trim().clone(); continue }
+        id = if is_id(loose) { loose } else { r.named(name).lookup(name) ?? "" }
+        break
+    }
+    (id, if id.is_empty() { "" } else if name.starts_with("refs/heads/") { name[11..name.len()].clone() } else { name })
+}
+
+priv fn GitRepo.entries(r: GitRepo, tree: str) -> Vec<(str, GitEntry)> needs { std.sys.Fs } {
+    let out: Vec<(str, GitEntry)> = []
+    let .Some(t) = r.thing(tree) else { return out }
+    if t.kind != "tree" { return out }
+    let i: u64 = 0
+    while i < t.data.len() {
+        let mode: u64 = 0
+        while i < t.data.len() && t.data[i] != ' ' { mode = mode * 8 + (t.data[i] - '0').to_u64(); i += 1 }
+        i += 1
+        let name = std.bytes.Bytes.new()
+        while i < t.data.len() && t.data[i] != 0 { name.push_byte(t.data[i]); i += 1 }
+        i += 1
+        if i + 20 > t.data.len() { break }
+        out.push((name.to_str() ?? "", GitEntry { mode, id: id_hex(t.data, i, 20) }))
+        i += 20
+    }
+    out
+}
+
+/// What a tree holds at a path; an empty id for nothing.
+priv fn GitRepo.at_path(r: GitRepo, tree: str, path: str) -> str needs { std.sys.Fs } {
+    let id = tree.clone()
+    for part in path.split("/") {
+        let next = ""
+        for e in r.entries(id) { if e.0 == part { next = e.1.id.clone(); break } }
+        if next.is_empty() { return "" }
+        id = next
+    }
+    id
+}
+
+/// Every commit behind `head`, newest first as far as each child leads to its parents, and of
+/// those of one second the one found first.
+priv fn GitRepo.history(r: GitRepo, head: str) -> Vec<GitCommit> needs { std.sys.Fs } fails { Unsupported } {
+    let out: Vec<GitCommit> = []
+    let seen: Map<str, bool> = Map.new()
+    let cut = text_at("${r.common}/shallow") ?? ""
+    let next: Vec<GitCommit> = []
+    let ids: Vec<str> = [head.clone()]
+    while true {
+        for id in ids {
+            if seen.lookup(id) is .Some(_) { continue }
+            seen.insert(id.clone(), true)
+            let .Some(c) = r.commit(id)? else {
+                if cut.is_empty() { let _ = vcs_stop("a damaged Git repository")? }
+                continue
+            }
+            if !cut.is_empty() && cut.contains(id) { c.parents = [] }
+            let i = next.len()
+            while i > 0 && next[i - 1].time >= c.time { i -= 1 }
+            next.insert(i, c) ?? ()
+        }
+        let .Some(first) = (try next.pop()).ok() else { break }
+        ids = first.parents.clone()
+        out.push(first)
+    }
+    out
+}
+
+// A heap that leaves commits of one second as they fall.
+priv fn heap_push(mut heap: Vec<GitTurn>, x: GitTurn) {
+    heap.push(x.clone())
+    let i = heap.len() - 1
+    while i > 0 && heap[i].time > heap[(i - 1) / 2].time {
+        let t = heap[i].clone()
+        heap[i] = heap[(i - 1) / 2].clone()
+        heap[(i - 1) / 2] = t
+        i = (i - 1) / 2
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<GitTurn>) -> u64 {
+    let first = heap[0].at
+    let last = heap.pop() ?? GitTurn { time: 0, at: 0 }
+    if heap.is_empty() { return first }
+    heap[0] = last
+    let i: u64 = 0
+    while 2 * i + 1 < heap.len() {
+        let k = 2 * i + 1
+        if k + 1 < heap.len() && heap[k + 1].time > heap[k].time { k += 1 }
+        if heap[k].time <= heap[i].time { break }
+        let t = heap[i].clone()
+        heap[i] = heap[k].clone()
+        heap[k] = t
+        i = k
+    }
+    first
+}
+
+/// The commits newest first; with `family`, every child before its parents.
+priv fn in_order(all: [GitCommit], family: bool) -> Vec<u64> {
+    let place: Map<str, u64> = Map.new()
+    let children: Vec<u64> = []
+    for i in 0..all.len { place.insert(all[i].id.clone(), i); children.push(0) }
+    if family { for c in all { for p in c.parents { if place.lookup(p) is .Some(k) { children[k] += 1 } } } }
+    let heap: Vec<GitTurn> = []
+    for i in 0..all.len { if children[i] == 0 { heap_push(mut heap, GitTurn { time: all[i].time, at: i }) } }
+    let out: Vec<u64> = []
+    while !heap.is_empty() {
+        let i = heap_pop(mut heap)
+        out.push(i)
+        if !family { continue }
+        for p in all[i].parents {
+            let .Some(k) = place.lookup(p) else { continue }
+            children[k] -= 1
+            if children[k] == 0 { heap_push(mut heap, GitTurn { time: all[k].time, at: k }) }
+        }
+    }
+    out
+}
+
+/// Whether a name fits a pattern of `*`, `?` and `[…]`.
+priv fn fits(name: str, i0: u64, pattern: str, k0: u64) -> bool {
+    let i = i0
+    let k = k0
+    while k < pattern.len() {
+        let c = pattern.byte(k)
+        if c == '*' {
+            for j in i..name.len() + 1 { if fits(name, j, pattern, k + 1) { return true } }
+            return false
+        }
+        if i >= name.len() { return false }
+        let n = name.byte(i)
+        if c == '[' {
+            let j = k + 1
+            let not = j < pattern.len() && (pattern.byte(j) == '!' || pattern.byte(j) == '^')
+            if not { j += 1 }
+            let hit = false
+            let first = true
+            while j < pattern.len() && (first || pattern.byte(j) != ']') {
+                first = false
+                let low = pattern.byte(j)
+                let high = low
+                if j + 2 < pattern.len() && pattern.byte(j + 1) == '-' && pattern.byte(j + 2) != ']' { high = pattern.byte(j + 2); j += 2 }
+                if n >= low && n <= high { hit = true }
+                j += 1
+            }
+            if j >= pattern.len() { return false }
+            if hit == not { return false }
+            k = j + 1
+        } else if c == '?' { k += 1 } else {
+            if c == '\\' && k + 1 < pattern.len() { k += 1; c = pattern.byte(k) }
+            if c != n { return false }
+            k += 1
+        }
+        i += 1
+    }
+    i == name.len()
+}
+
+/// The closest tag and how many commits stand before it.
+priv fn GitRepo.label(r: GitRepo, head: str, pattern: str, light: bool) -> (str, u64) needs { std.sys.Fs } fails { Unsupported } {
+    let all = r.named("refs/tags/")
+    let names: Vec<str> = []
+    for k in all.keys() { names.push(k.clone()) }
+    names.sort()
+    let at: Map<str, str> = Map.new()
+    for full in names {
+        let name = full[10..full.len()]
+        if !pattern.is_empty() && !fits(name, 0, pattern, 0) { continue }
+        let id = all.lookup(full) ?? ""
+        let whole = false
+        for turn in 0u64..9 {
+            let .Some(t) = r.thing(id) else { break }
+            if t.kind != "tag" { break }
+            whole = true
+            id = if t.data.len() < 47 { "" } else { let b = std.bytes.Bytes.new(); for k in 7u64..47 { b.push_byte(t.data[k]) }; b.to_str() ?? "" }
+        }
+        if whole || light { at.insert(id, name.clone()) }
+    }
+    if at.is_empty() { return (NO_ANSWER, 0) }
+    let past = r.history(head)?
+    let n: u64 = 0
+    for i in in_order(past, true) {
+        if at.lookup(past[i].id) is .Some(name) { return (name.clone(), n) }
+        n += 1
+    }
+    (NO_ANSWER, 0)
+}
+
+/// The commit a file's present state came with. Commits are looked at by their time alone, and one
+/// without the file before it is found says nothing.
+priv fn GitRepo.file_commit(r: GitRepo, folder: str, head: str, path: str) -> Option<GitCommit> needs { std.sys.Fs } fails { Unsupported } {
+    if path.is_empty() || path == "." { return r.commit(head)? }
+    let full = git_path(folder, path)
+    if kind_at(up_from(full)) is .None { return .None }
+    full = plain_path(full)
+    if full.len() <= r.top.len() + 1 || !full.starts_with("${r.top}/") { return .None }
+    let inside = full[r.top.len() + 1..full.len()].clone()
+    let past = r.history(head)?
+    let was = ""
+    let best: Option<u64> = .None
+    let known: Map<str, str> = Map.new()
+    for at in in_order(past, false) {
+        let tree = past[at].tree
+        let now = known.lookup(tree) ?? r.at_path(tree, inside)
+        known.insert(tree.clone(), now.clone())
+        if best is .None {
+            if !now.is_empty() { was = now; best = .Some(at) }
+            continue
+        }
+        if now != was { break }
+        best = .Some(at)
+    }
+    if best is .Some(k) { .Some(past[k].clone()) } else { .None }
+}
+
+priv fn GitRepo.gather(r: GitRepo, tree: str, under: str, mut out: Map<str, GitEntry>) needs { std.sys.Fs } {
+    for e in r.entries(tree) {
+        if e.1.mode == 0o040000 { r.gather(e.1.id, "$under${e.0}/", mut out) } else { out.insert("$under${e.0}", e.1.clone()) }
+    }
+}
+
+priv fn blob_id(data: [u8]) -> str {
+    let h = std.crypto.Sha1.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("blob "); head.push_u64(data.len); head.push_byte(0)
+    h.update(head.view_of())
+    h.update(data)
+    let d = h.finish()
+    id_hex(d, 0, 20)
+}
+
+/// Whether a tracked file is not as the last commit has it, in the index or on disk.
+priv fn GitRepo.changed(r: GitRepo, head: str) -> bool needs { std.sys.Fs } fails { Unsupported } {
+    let tree: Map<str, GitEntry> = Map.new()
+    if !head.is_empty() { if r.commit(head)? is .Some(c) { r.gather(c.tree, "", mut tree) } }
+    let at = "${r.own}/index"
+    let b = (try std.sys.Fs.read(at)).ok() ?? []
+    if b.is_empty() { return !tree.is_empty() }
+    let saved = if (try std.sys.Fs.stat(at)).ok() is .Some(s) { s.modified.ns } else { 0 }
+    for e in (try std.sys.Fs.list(r.own)).ok() ?? [] { if e.name.starts_with("sharedindex.") { let _ = vcs_stop("a split Git index")? } }
+    let version = big32(b, 4)
+    if big32(b, 0) != 0x44495243 || version < 2 || version > 4 { let _ = vcs_stop("this kind of Git index")? }
+    let count = big32(b, 8)
+    let i: u64 = 12
+    let name: Vec<u8> = []
+    let held: u64 = 0
+    for _ in 0..count {
+        if i + 62 > b.len() { let _ = vcs_stop("a damaged Git index")? }
+        let from = i
+        let (seconds, nanos) = (big32(b, i + 8).to_i64(), big32(b, i + 12).to_i64())
+        let (c_seconds, c_nanos) = (big32(b, i).to_i64(), big32(b, i + 4).to_i64())
+        let mode = big32(b, i + 24)
+        let size = big32(b, i + 36)
+        let id = id_hex(b, i + 40, 20)
+        let flags = big16(b, i + 60)
+        i += 62
+        let more: u64 = 0
+        if flags & 0x4000 != 0 { more = big16(b, i); i += 2 }
+        if version == 4 {
+            let c = b[i].to_u64()
+            i += 1
+            let drop = c & 127
+            while c >= 128 && i < b.len() { c = b[i].to_u64(); i += 1; drop = ((drop + 1) << 7) | (c & 127) }
+            for _ in 0..drop { let _ = name.pop() ?? 0u8 }
+        } else { name.clear() }
+        while i < b.len() && b[i] != 0 { name.push(b[i]); i += 1 }
+        i += 1
+        if version < 4 { i = from + (i - 1 - from + 8) / 8 * 8 }
+        // Both sides of a clash, a file only promised, and whole folders.
+        if flags & 0x3000 != 0 || more & 0x2000 != 0 { return true }
+        if mode == 0o040000 { let _ = vcs_stop("a sparse Git index")? }
+        let text = std.bytes.Bytes.new()
+        for c in name { text.push_byte(c) }
+        let path = text.to_str() ?? ""
+        let .Some(e) = tree.lookup(path) else { return true }
+        if e.id != id || e.mode != mode { return true }
+        held += 1
+        if mode == 0o160000 || flags & 0x8000 != 0 || more & 0x4000 != 0 { continue }
+        let full = "${r.top}/$path"
+        let .Some(s) = (try std.sys.Fs.stat(full)).ok() else { return true }
+        let link = mode == 0o120000
+        if s.kind != (if link && r.links { std.sys.FileKind.Symlink } else { std.sys.FileKind.File }) { return true }
+        if s.len & 0xffffffff != size { if r.converts(full)? { continue }; return true }
+        if r.modes && !link && s.mode != 0 && (s.mode & 0o100 != 0) != (mode == 0o100755) { return true }
+        let same = s.modified.ns == seconds * 1000000000 + nanos && s.changed.ns == c_seconds * 1000000000 + c_nanos && s.modified.ns < saved
+        if same { continue }
+        let now = if link && r.links { std.bytes.of_str((try std.sys.Fs.read_link(full)).ok() ?? "") } else { (try std.sys.Fs.read(full)).ok() ?? [] }
+        if blob_id(now) == id { continue }
+        if r.converts(full)? { continue }
+        return true
+    }
+    held != tree.len()
+}
+
+/// Whether Git may store a file in another form than it has on disk.
+priv fn GitRepo.converts(r: GitRepo, full: str) -> bool needs { std.sys.Fs } fails { Unsupported } {
+    let config = text_at("${r.common}/config") ?? ""
+    let ends = git_setting(config, "core", "autocrlf")
+    let found = !ends.is_empty() && ends != "false" || !git_setting(config, "core", "attributesfile").is_empty() || text_at("${r.common}/info/attributes") is .Some(_)
+    let dir = up_from(full)
+    while !found && dir.len() >= r.top.len() {
+        if text_at("$dir/.gitattributes") is .Some(_) { found = true }
+        if dir.is_empty() { break }
+        dir = up_from(dir)
+    }
+    if found { let _ = vcs_stop("changes in a Git repository that converts its files")? }
+    false
+}
+
+priv fn is_yes(s: str) -> bool { (std.num.parse_f64(s) ?? 0.0) != 0.0 }
+
+/// The answer to one of the `vcs…` functions for a board or sheet at `file`.
+pub fn vcs_answer(name: str, args: [str], file: str) -> str needs { std.sys.Fs } fails { Unsupported } {
+    let folder = up_from(plain_path(file.replace("\\", "/")))
+    let first = if args.len > 0 { args[0].clone() } else { "" }
+    let second = if args.len > 1 { args[1].clone() } else { "" }
+    let none = match name { "vcslabeldistance" | "vcsdirty" => "0", "vcsdirtysuffix" => "", _ => NO_ANSWER }
+    let .Some(r) = repo_of(folder)? else { return none }
+    let (head, branch) = r.head()
+    if name == "vcsdirty" || name == "vcsdirtysuffix" {
+        let suffix = if args.len == 0 { "-dirty" } else { first.clone() }
+        let loose = is_yes(if name == "vcsdirty" { first } else { second })
+        let dirty = r.changed(head)?
+        // KiCad counts the lock file it has just made itself.
+        if loose && !dirty { let _ = vcs_stop("untracked files in a Git repository")? }
+        return if name == "vcsdirty" { if dirty { "1" } else { "0" } } else if dirty { suffix } else { "" }
+    }
+    if head.is_empty() { return none }
+    if name == "vcsbranch" { return if branch.is_empty() { NO_ANSWER } else { branch } }
+    if name == "vcsnearestlabel" { return r.label(head, first, is_yes(second))?.0 }
+    if name == "vcslabeldistance" { return "${r.label(head, first, is_yes(second))?.1}" }
+    let of_file = name.starts_with("vcsfile")
+    let .Some(c) = (if of_file { r.file_commit(folder, head, first)? } else { r.commit(head)? }) else { return none }
+    let form = if of_file { second } else { first }
+    match if of_file { name[7..name.len()] } else { name[3..name.len()] } {
+        "identifier" => {
+            let n = if args.len == (if of_file { 2u64 } else { 1u64 }) { (std.num.parse_f64(form) ?? 40.0).to_i64() } else { 40 }
+            c.id[0..(std.num.max(4i64, std.num.min(40i64, n))).to_u64()].clone()
+        }
+        "author" => c.author.clone()
+        "authoremail" => c.author_mail.clone()
+        "committer" => c.committer.clone()
+        "committeremail" => c.committer_mail.clone()
+        "commitdate" => show_date(if c.time >= 0 { c.time / 86400 } else { (c.time - 86399) / 86400 }, form)
+        _ => { let _ = vcs_stop("the text function $name")?; "" }
+    }
+}
+
+priv fn put_git(kind: str, data: [u8]) -> str needs { std.sys.Fs } {
+    let whole = std.bytes.Bytes.new()
+    whole.push_str(kind); whole.push_str(" "); whole.push_u64(data.len); whole.push_byte(0)
+    whole.push_bytes(data)
+    let d = std.crypto.sha1(whole.view_of())
+    let id = id_hex(d, 0, 20)
+    std.sys.Fs.make_dir_all("/w/.git/objects/${id[0..2]}") ?? ()
+    std.sys.Fs.write("/w/.git/objects/${id[0..2]}/${id[2..40]}", std.compress.deflate.deflate_zlib(whole.view_of())) ?? ()
+    id
+}
+
+test "texts tell of the Git repository around a board" {
+    provide { std.sys.MemFs() } {
+        let ask = "/w/sub/x.kicad_pcb"
+        std.sys.Fs.make_dir_all("/w/sub") ?? ()
+        assert vcs_answer("vcsidentifier", [], ask)? == "<unknown>" && vcs_answer("vcsdirty", [], ask)? == "0"
+        std.sys.Fs.make_dir_all("/w/.git/refs/heads/feature") ?? ()
+        std.sys.write_text("/w/.git/HEAD", "ref: refs/heads/feature/x\n") ?? ()
+        assert vcs_answer("vcsbranch", [], ask)? == "<unknown>"
+        // Three commits, the last two in one second; the file changes with the second.
+        let commits: Vec<str> = []
+        for k in 0u64..3 {
+            let blob = put_git("blob", std.bytes.of_str(if k == 0 { "one" } else { "two" }))
+            let tree = std.bytes.Bytes.new()
+            tree.push_str("100644 a.txt"); tree.push_byte(0); tree.push_bytes(bytes_of_hex(blob))
+            let parent = if k == 0 { "" } else { "parent ${commits[k - 1]}\n" }
+            let time: u64 = if k == 0 { 86399 } else { 86400 }
+            commits.push(put_git("commit", std.bytes.of_str("tree ${put_git("tree", tree.view_of())}\n${parent}author Ann $k <a$k@x> 5 +0000\ncommitter Com $k <c$k@x> $time -0800\n\nm\n")))
+        }
+        std.sys.write_text("/w/.git/refs/heads/feature/x", "${commits[2]}\n") ?? ()
+        assert vcs_answer("vcsbranch", [], ask)? == "feature/x" && vcs_answer("vcsauthor", [], ask)? == "Ann 2"
+        assert vcs_answer("vcsidentifier", ["7"], ask)? == commits[2][0..7] && vcs_answer("vcsidentifier", ["2"], ask)? == commits[2][0..4]
+        assert vcs_answer("vcsfileidentifier", ["../a.txt"], ask)? == commits[1] && vcs_answer("vcsfileidentifier", ["../../a.txt"], ask)? == "<unknown>"
+        assert vcs_answer("vcscommitdate", [], ask)? == "1970-01-02" && vcs_answer("vcscommitteremail", [], ask)? == "c2@x"
+        // A plain tag counts only when asked for.
+        let tag = put_git("tag", std.bytes.of_str("object ${commits[0]}\ntype commit\ntag v1\n\nx\n"))
+        std.sys.write_text("/w/.git/packed-refs", "# pack-refs with: peeled\n$tag refs/tags/v1\n^${commits[0]}\n${commits[1]} refs/tags/light\n") ?? ()
+        assert vcs_answer("vcsnearestlabel", [], ask)? == "v1" && vcs_answer("vcslabeldistance", [], ask)? == "2"
+        assert vcs_answer("vcsnearestlabel", ["", "1"], ask)? == "light" && vcs_answer("vcsnearestlabel", ["[!l]*", "1"], ask)? == "v1"
+        assert vcs_answer("vcsnearestlabel", ["w*"], ask)? == "<unknown>"
+        // Nothing in the index is every file taken away.
+        assert vcs_answer("vcsdirty", [], ask)? == "1" && vcs_answer("vcsdirtysuffix", [], ask)? == "-dirty" && vcs_answer("vcsdirtysuffix", ["+"], ask)? == "+"
+    }
+}
+
+test "a delta puts a packed object together" {
+    let base = std.bytes.of_str("hello world")
+    // 11 bytes in, 9 out: the last five of the base, then "!abc".
+    assert patched(base, [11, 9, 0x91, 6, 5, 4, 0x21, 0x61, 0x62, 0x63]) == .Some(std.bytes.of_str("world!abc"))
+    assert patched(base, [12, 9, 0x91, 6, 5]) is .None && patched(base, [11, 9, 0x91, 9, 5]) is .None
+}
