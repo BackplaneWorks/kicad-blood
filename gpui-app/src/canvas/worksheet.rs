@@ -1,11 +1,140 @@
 //! Drawing-sheet geometry lives outside the document's item and hit-test lists.
 use super::{Item, Scene, Shape, XY, text_width};
 use crate::editors::{page_settings::PageSettings, sexpr::Sexpr};
-use std::collections::HashMap;
+use base64::Engine;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Debug)]
+pub(crate) struct Template {
+    root: Sexpr,
+    images: HashMap<usize, Arc<Bitmap>>,
+}
+
+#[derive(Debug)]
+struct Bitmap {
+    pixels: Arc<gpui::RenderImage>,
+    size: [u32; 2],
+    mm: XY,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Logo {
+    image: Arc<Bitmap>,
+    center: XY,
+}
+
+impl Template {
+    pub fn new(root: Sexpr) -> Arc<Self> {
+        // Repeated symbols and page-only edits share one atlas entry for each logo.
+        let images = root
+            .items()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.key() == "bitmap")
+            .filter_map(|(i, n)| Some((i, Arc::new(Bitmap::decode(n)?))))
+            .collect();
+        Arc::new(Self { root, images })
+    }
+}
+
+impl Bitmap {
+    fn decode(node: &Sexpr) -> Option<Self> {
+        let data: String = node
+            .get("data")?
+            .items()
+            .iter()
+            .skip(1)
+            .map(Sexpr::text)
+            .collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 << 20);
+        reader.limits(limits);
+        let raw = reader.decode().ok()?;
+        let scale = node.get("scale").and_then(|v| v.num(0)).unwrap_or(1.);
+        if !scale.is_finite() || scale <= 0. || scale > 1000. {
+            return None;
+        }
+        let mm = [raw.width(), raw.height()].map(|n| n as f64 * scale * 25.4 / 300.);
+        let mut bgra = if raw.width().max(raw.height()) > 1024 {
+            raw.thumbnail(1024, 1024)
+        } else {
+            raw
+        }
+        .into_rgba8();
+        for p in bgra.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        let size = [bgra.width(), bgra.height()];
+        let pixels = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)]));
+        Some(Self { pixels, size, mm })
+    }
+}
+
+impl Logo {
+    fn bounds(&self, t: super::view::Transform) -> super::Rect {
+        let [x, y] = t.project(self.center);
+        let [w, h] = self.image.mm.map(|d| d * t.scale * 0.5);
+        [x - w, y - h, x + w, y + h]
+    }
+    pub(super) fn paint(
+        &self,
+        w: &mut gpui::Window,
+        t: super::view::Transform,
+        frame: super::Rect,
+    ) {
+        use gpui::{Bounds, point, px, size};
+        let [x, y, r, b] = self.bounds(t);
+        let [l, u, width, height] = frame;
+        if r <= l || b <= u || x >= l + width || y >= u + height {
+            return;
+        }
+        let bounds = Bounds::new(
+            point(px(x as f32), px(y as f32)),
+            size(px((r - x) as f32), px((b - y) as f32)),
+        );
+        let _ = w.paint_image(
+            bounds,
+            Default::default(),
+            self.image.pixels.clone(),
+            0,
+            false,
+        );
+    }
+    pub(super) fn raster(&self, surface: &mut image::RgbImage, t: super::view::Transform) {
+        let [l, u, r, b] = self.bounds(t);
+        let Some(bytes) = self.image.pixels.as_bytes(0) else {
+            return;
+        };
+        let [w, h] = self.image.size;
+        // Sample only the visible rectangle, even at maximum zoom.
+        for y in u.round() as u32..(b.round() as u32).min(surface.height()) {
+            let row = (((y as f64 + 0.5 - u) * h as f64 / (b - u)) as u32).min(h - 1);
+            for x in l.round() as u32..(r.round() as u32).min(surface.width()) {
+                let col = (((x as f64 + 0.5 - l) * w as f64 / (r - l)) as u32).min(w - 1);
+                let at = ((row * w + col) * 4) as usize;
+                let alpha = bytes[at + 3] as u32;
+                let pixel = surface.get_pixel_mut(x, y);
+                for k in 0..3 {
+                    pixel[k] =
+                        ((pixel[k] as u32 * (255 - alpha) + bytes[at + 2 - k] as u32 * alpha + 127)
+                            / 255) as u8;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Layout {
-    pub template: Option<Sexpr>,
+    pub template: Option<Arc<Template>>,
     pub project: String,
     pub file: String,
     pub path: String,
@@ -71,6 +200,7 @@ impl Scene {
 
 struct Drawing {
     ink: Vec<Item>,
+    logos: Vec<Logo>,
     color: u32,
 }
 impl Drawing {
@@ -228,7 +358,8 @@ impl Layout {
             .replace("%K", "KiCad Blood")
     }
 
-    fn custom(&self, root: &Sexpr, s: &PageSettings, d: &mut Drawing) {
+    fn custom(&self, template: &Template, s: &PageSettings, d: &mut Drawing) {
+        let root = &template.root;
         let (w, h) = s.dimensions_mm();
         let setup = root.get("setup");
         let val = |n: &Sexpr, k: &str| n.get(k).and_then(|p| p.num(0)).filter(|v| v.is_finite());
@@ -241,7 +372,7 @@ impl Layout {
         );
         let stroke = setup.and_then(|n| val(n, "linewidth")).unwrap_or(0.15);
         let size = setup.and_then(|n| val(n, "textsize")).unwrap_or(1.5);
-        for n in root.items() {
+        for (index, n) in root.items().iter().enumerate() {
             let opt = n.get("option").map(|o| o.arg(0)).unwrap_or_default();
             if (opt == "page1only" && self.page != "1") || (opt == "notonpage1" && self.page == "1")
             {
@@ -268,6 +399,30 @@ impl Layout {
                         break;
                     };
                     d.edge(a, z, width, n.key() == "rect");
+                } else if n.key() == "bitmap" {
+                    let (Some(center), Some(image)) = (pos("pos"), template.images.get(&index))
+                    else {
+                        break;
+                    };
+                    d.logos.push(Logo {
+                        center,
+                        image: image.clone(),
+                    });
+                } else if n.key() == "polygon" {
+                    let Some([x, y]) = pos("pos") else { break };
+                    let (sin, cos) = (-val(n, "rotate").unwrap_or(0.)).to_radians().sin_cos();
+                    for contour in n.all("pts") {
+                        let points: Vec<XY> = contour
+                            .all("xy")
+                            .filter_map(|p| {
+                                let (dx, dy) = (p.num(0)?, p.num(1)?);
+                                Some([x + cos * dx - sin * dy, y + sin * dx + cos * dy])
+                            })
+                            .collect();
+                        if points.len() >= 3 {
+                            d.add(Shape::Polygon(points, 0.));
+                        }
+                    }
                 } else if n.key() == "tbtext" {
                     let Some(at) = pos("pos") else { break };
                     let h = n
@@ -309,15 +464,17 @@ impl Layout {
         }
         let mut d = Drawing {
             ink: Vec::new(),
+            logos: Vec::new(),
             color: if schematic { 0xc38578ff } else { 0x8899acff },
         };
         if let Some(template) = &self.template {
             self.custom(template, settings, &mut d);
         }
-        if d.ink.is_empty() {
+        if d.ink.is_empty() && d.logos.is_empty() {
             d.standard(settings, self);
         }
         scene.worksheet = d.ink.into();
+        scene.logos = d.logos.into();
         scene.paper = schematic.then_some([0., 0., w, h]);
     }
 }
@@ -347,6 +504,56 @@ mod tests {
     }
 
     #[test]
+    fn custom_artwork_rotates_and_blends_in_capture() {
+        use image::ImageEncoder;
+        let mut data = vec![];
+        image::codecs::png::PngEncoder::new(&mut data)
+            .write_image(
+                &[255, 0, 0, 255, 0, 255, 0, 0],
+                2,
+                1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let template = parse(&format!(
+            r#"(kicad_wks
+            (bitmap (pos 10 10 ltcorner) (data "{encoded}"))
+            (polygon (pos 20 20 ltcorner) (rotate 90) (pts (xy 0 0) (xy 5 0) (xy 0 5))))"#
+        ))
+        .unwrap();
+        let layout = Layout {
+            template: Some(Template::new(template)),
+            ..Layout::default()
+        };
+        let mut scene = Scene::default();
+        layout.draw(&mut scene, &PageSettings::default(), true);
+        assert_eq!(scene.logos.len(), 1);
+        assert!(
+            matches!(&scene.worksheet[0].shape,Shape::Polygon(points,_) if points[1]==[30.,25.])
+        );
+        let png = crate::canvas::capture_png(&scene, ([20., 20.], 100.), 40, 20).unwrap();
+        let pixels = image::load_from_memory(&png).unwrap().into_rgb8();
+        assert_eq!(pixels.get_pixel(16, 10).0, [255, 0, 0]);
+        assert_eq!(pixels.get_pixel(24, 10).0, [16, 22, 30]);
+    }
+
+    #[test]
+    #[ignore = "KB_TEST_WKS path and KB_TEST_PNG output"]
+    fn worksheet_logo_capture() {
+        let src = std::fs::read_to_string(std::env::var_os("KB_TEST_WKS").unwrap()).unwrap();
+        let layout = Layout {
+            template: Some(Template::new(parse(&src).unwrap())),
+            ..Layout::default()
+        };
+        let mut scene = Scene::default();
+        layout.draw(&mut scene, &PageSettings::default(), true);
+        assert!(!scene.logos.is_empty());
+        let png = crate::canvas::capture_png(&scene, ([232., 180.], 12.), 1440, 540).unwrap();
+        std::fs::write(std::env::var_os("KB_TEST_PNG").unwrap(), png).unwrap();
+    }
+
+    #[test]
     fn title_only_update_keeps_document_items_and_changes_paper() {
         let mut scene = Scene::default();
         let mut settings = PageSettings::default();
@@ -370,14 +577,14 @@ mod tests {
     #[test]
     fn custom_sheet_repeats_and_anchors_do_not_change_board_fit() {
         let layout = Layout {
-            template: Some(
+            template: Some(Template::new(
                 parse(
                     r#"(kicad_wks
                 (line (start 1 2 ltcorner) (end 1 0 ltcorner) (repeat 50) (incrx 50))
                 (tbtext "${TITLE} %R" (pos 10 5) (justify center)))"#,
                 )
                 .unwrap(),
-            ),
+            )),
             ..Layout::default()
         };
         let mut scene = Scene::default();
