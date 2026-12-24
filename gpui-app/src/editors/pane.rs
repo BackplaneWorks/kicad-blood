@@ -1344,17 +1344,20 @@ impl KicadBloodPane {
                     this.refresh(EditorMode::Pcb)?;
                     Ok(made)
                 });
+                // Applying project rules does not verify the resulting connectivity.
+                let warning = if ruled {
+                    "Zones filled. Run DRC to check connections, thermal reliefs and keepouts."
+                } else {
+                    "Zones filled without project clearance rules. Refill in KiCad and run DRC before fabrication."
+                };
                 match (reply, result) {
                     (Some(reply), Ok(ids)) => {
                         let uuids = this.sheets.get(&EditorMode::Pcb).map(|s| s.uuids(&ids));
-                        reply.reply_ok(json!({ "ids": ids, "uuids": uuids, "project_rules": ruled }));
+                        reply.reply_ok(json!({ "ids": ids, "uuids": uuids, "project_rules": ruled, "warning": warning }));
                     }
                     (Some(reply), Err(e)) => reply.reply_err(e),
                     (None, Err(e)) => this.message = Some(e),
-                    (None, Ok(_)) if !ruled => {
-                        this.message = Some("Zones filled without the project's clearance rules. Run DRC, or fill them again in KiCad before making the board".into());
-                    }
-                    (None, Ok(_)) => {}
+                    (None, Ok(_)) => this.message = Some(warning.into()),
                 }
                 this.sync();
                 cx.notify();
