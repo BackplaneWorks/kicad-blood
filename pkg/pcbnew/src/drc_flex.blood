@@ -1,0 +1,54 @@
+namespace pcbnew.drc
+
+// Version 2 companion files store the construction in extensions.root.
+// Older project exports can use items.root instead.
+priv fn construction(data: std.json.Value) -> Option<std.json.Value> {
+    for name in ["extensions", "items"] {
+        let .Some(group) = data.get_view(name) else { continue }
+        let .Some(root) = group.get_view("root") else { continue }
+        if root.get_view("board_structure") is .Some(value) { return .Some(value.to_owned()) }
+    }
+    .None
+}
+
+/// Use an in-memory construction for unsaved edits, otherwise read the
+/// board companion. Structural violations can span the whole outline.
+pub fn check_structure(mut report: Report, b: pcbnew.board.Board, src: str, path: str, supplied: Option<std.json.Value>) needs { std.sys.Fs } {
+    if supplied is .Some(data) {
+        append_structure(mut report, b, src, data)
+        return
+    }
+    if path.is_empty() { return }
+    let raw = std.sys.Fs.read_text("$path.backplane.json") ?? return
+    let .Ok(meta) = try std.json.Value.parse(raw) else {
+        report.skipped.push("invalid board companion JSON")
+        return
+    }
+    if construction(meta) is .Some(data) { append_structure(mut report, b, src, data) }
+}
+
+priv fn append_structure(mut report: Report, b: pcbnew.board.Board, src: str, data: std.json.Value) {
+    let structure = pcbnew.structure.parse(data) catch {
+        pcbnew.structure.Bad { why } => {
+            report.skipped.push("invalid board_structure: $why")
+            return
+        }
+    }
+    if pcbnew.structure.is_empty(structure) { return }
+    let findings = pcbnew.flex_drc.check(b.clone(), structure, pcbnew.flex_drc.with_teardrops(src), .None)
+    let index: Map<str, u64> = Map.new()
+    for i in 0..b.items.len() { index.insert(b.items[i].uuid.clone(), i) }
+    for row in findings {
+        if row.code == "flex_min_bend_radius" { continue }
+        let grade = severity(b, row.code)
+        if grade == "ignore" { continue }
+        let ids: Vec<u64> = []
+        for uuid in row.items {
+            if index.get_view(uuid) is .Some(i) { ids.push(i.to_owned()) }
+        }
+        let v = Violation { kind: row.code.clone(), description: row.message.clone(), at: row.at,
+            layer: if row.layer < 0 { 64 } else { row.layer.to_u64() }, items: move ids, severity: grade }
+        v.excluded = excluded(b, v)
+        report.found.push(move v)
+    }
+}
