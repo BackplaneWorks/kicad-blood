@@ -494,9 +494,17 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
         let kind = kind_of(item)
         if kind == 0 {
             let h = opening(item)
+            if h == "(footprint" {
+                if !all && !kinds.contains(KOT_FOOTPRINT) { continue }
+                let .Some(pb) = fp_to_proto(item, d.id) else {
+                    return refuse(INTERNAL, "failed to encode footprint $id")
+                }
+                put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
+                continue
+            }
             let asked = all
             for k in kinds { for w in heads(k).split(" ") { if w == h { asked = true } } }
-            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs and vias as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
+            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
             continue
         }
         if !all && !kinds.contains(kind) { continue }
@@ -529,7 +537,16 @@ priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
         let .Some(item) = seen_by(d, c.actor, id) else { continue }
         n += 1
         let kind = kind_of(item)
-        if kind == 0 { return refuse(UNIMPLEMENTED, "item $id is not a track, arc or via; kiapi.backplane.v2.GetItem gives any item as file text") }
+        if kind == 0 {
+            if opening(item) == "(footprint" {
+                let .Some(pb) = fp_to_proto(item, d.id) else {
+                    return refuse(INTERNAL, "failed to encode footprint $id")
+                }
+                put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
+                continue
+            }
+            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
+        }
         match copper_of(d, id, item) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
             .Err(e) => return refuse(UNIMPLEMENTED, e),
@@ -554,6 +571,36 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply n
         let sent = part(any, 2)
         let kind = type_kind(url)
         let row = Row { code: 1, words: "", kind: cut_slash(url), body: sent.to_vec() }
+        if !creating && url.ends_with(FOOTPRINT_TYPE) {
+            let id = text(part(sent, 1), 1).lower()
+            let old = seen_by(d, c.actor, id)
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if old.is_none() {
+                row.code = 4
+                row.words = "an item with UUID $id does not exist"
+            } else if opening(old ?? "") != "(footprint" {
+                row.code = 2
+                row.words = "item $id is of another type"
+            } else {
+                let .Some(updated) = fp_apply_proto(old ?? "", sent) else {
+                    row.code = 7
+                    row.words = "failed to apply FootprintInstance update to $id"
+                    rows.push(move row)
+                    continue
+                }
+                let _ = batch.insert(id.clone())
+                let e = edit(d, id.clone(), .Some(updated.clone()))
+                if held(d, c.actor, id, false) {
+                    row.code = 100
+                    late.push(move e)
+                } else { edits.push(move e) }
+                if fp_to_proto(updated, d.id) is .Some(pb) { row.body = pb.into_vec() }
+            }
+            rows.push(move row)
+            continue
+        }
         if kind == 0 {
             row.code = 2
             row.words = "Could not decode a valid type from $url"
