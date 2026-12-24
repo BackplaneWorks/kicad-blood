@@ -49,6 +49,8 @@ pub(crate) mod dimensions;
 pub(crate) mod pictures;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "sheet_figures.rs"]
+mod sheet_figures;
 #[path = "convert.rs"]
 mod convert;
 #[path = "mend.rs"]

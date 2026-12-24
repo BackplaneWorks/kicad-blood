@@ -1,6 +1,6 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
-use crate::editors::tools::{GraphicKind, Keepout, Mode, Plate, Tools, Way};
+use crate::editors::tools::{GraphicKind, Keepout, Mode, NOTES, Plate, Tools, Way};
 use crate::engine::{LayerInfo, dimensions::Kind, length};
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, icon, icon_button, tooltip};
@@ -54,11 +54,12 @@ pub enum Opt {
 }
 use Opt::*;
 
-const SHAPES: [(GraphicKind, Icon, &str); 5] = [
+const SHAPES: [(GraphicKind, Icon, &str); 6] = [
     (GraphicKind::Line, Icon::Line, "Line: click each corner, Esc to stop"),
     (GraphicKind::Rect, Icon::Rectangle, "Rectangle: two corners"),
     (GraphicKind::Circle, Icon::Circle, "Circle: centre, then radius"),
     (GraphicKind::Arc, Icon::Arc, "Arc: centre, start, end. / takes the other way round"),
+    (GraphicKind::Curve, Icon::Bezier, "Curve: start, its handle, end, its handle, and on from there. Esc to stop"),
     (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
 ];
 
@@ -151,6 +152,9 @@ impl Opt {
     }
     /// What it is set to, as the person would type it.
     pub fn value(&self, tools: &mut Tools, mils: bool) -> String {
+        if *self == Width && tools.layer == NOTES && tools.graphic_width == 0. {
+            return "default".into();
+        }
         if let Some(mm) = self.size(tools) {
             return shown(*mm, mils);
         }
@@ -182,8 +186,10 @@ impl Opt {
             return Ok(());
         }
         if self.size(tools).is_some() {
-            let mm = length(value)?;
-            if mm < 0. || mm == 0. && !matches!(self, Clearance | Target) {
+            // A line on a sheet can be as wide as the project says.
+            let own = *self == Width && tools.layer == NOTES;
+            let mm = if own && matches!(value, "" | "default") { 0. } else { length(value)? };
+            if mm < 0. || mm == 0. && !own && !matches!(self, Clearance | Target) {
                 return Err(format!("{} must be more than zero", self.label()));
             }
             let (size, drill) = (tools.rules.via_size, tools.rules.via_drill);

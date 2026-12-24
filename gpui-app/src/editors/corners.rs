@@ -16,6 +16,8 @@ pub enum Figure {
     /// Start, a point on the way, end.
     Arc(XY, XY, XY),
     Curve([XY; 4]),
+    /// Lines one after another that do not close.
+    Path(Vec<XY>),
     /// Closed outlines: the first is the shape or the zone, the others its holes.
     Poly(Vec<Vec<XY>>),
     Dimension(Box<Dimension>),
@@ -89,16 +91,20 @@ fn round(points: &[XY]) -> impl Iterator<Item = (XY, XY)> + '_ {
 /// The side after corner `i`, slid so that it passes through `to`.
 fn slide(points: &[XY], i: usize, to: XY) -> (XY, XY) {
     let n = points.len();
-    let (before, a, b, after) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n], points[(i + 2) % n]);
+    slid(Some(points[(i + n - 1) % n]), points[i], points[(i + 1) % n], Some(points[(i + 2) % n]), to)
+}
+/// The side from `a` to `b` with what is before and after it, if anything is.
+fn slid(before: Option<XY>, a: XY, b: XY, after: Option<XY>, to: XY) -> (XY, XY) {
     let d = sub(b, a);
     let len = d[0].hypot(d[1]).max(1e-12);
     let normal = [-d[1] / len, d[0] / len];
     let by = dot(sub(to, a), normal);
     // Along its neighbour, or straight across when that runs nearly the same way as the side.
-    let end = |corner: XY, neighbour: XY| {
+    let end = |corner: XY, neighbour: Option<XY>| {
+        let straight = [corner[0] + normal[0] * by, corner[1] + normal[1] * by];
+        let Some(neighbour) = neighbour else { return exact(straight) };
         let way = sub(corner, neighbour);
         let rise = dot(way, normal);
-        let straight = [corner[0] + normal[0] * by, corner[1] + normal[1] * by];
         if rise.abs() < 0.1 * way[0].hypot(way[1]) {
             return exact(straight);
         }
@@ -122,6 +128,11 @@ impl Figure {
             Self::Curve(v) => point(v),
             Self::Dimension(d) => point(&d.grips()),
             Self::Rect(a, b) => ring(0, &square(*a, *b)),
+            Self::Path(v) => {
+                let mut all = ring(0, v);
+                all.pop();
+                all
+            }
             Self::Poly(all) => all.iter().enumerate().flat_map(|(c, v)| ring(c, v)).collect(),
         }
     }
@@ -170,6 +181,11 @@ impl Figure {
                 let v = square(v[0], v[2]);
                 (*a, *b) = (v[0], v[2]);
             }
+            (Self::Path(v), Grip::Corner(_, i)) => v[i] = to,
+            (Self::Path(v), Grip::Side(_, i)) => {
+                let before = i.checked_sub(1).map(|i| v[i]);
+                (v[i], v[i + 1]) = slid(before, v[i], v[i + 1], v.get(i + 2).copied(), to);
+            }
             (Self::Poly(all), Grip::Corner(c, i)) => all[c][i] = to,
             (Self::Poly(all), Grip::Side(c, i)) => {
                 let v = &mut all[c];
@@ -191,6 +207,13 @@ impl Figure {
                 new[c].insert(i + 1, cut(a, b, at));
                 Some((Self::Poly(new), None))
             }
+            Self::Path(v) => {
+                let off = |s: &[XY]| dist(nearest(s[0], s[1], at), at);
+                let (i, s) = v.windows(2).enumerate().min_by(|x, y| off(x.1).total_cmp(&off(y.1)))?;
+                let mut new = v.clone();
+                new.insert(i + 1, cut(s[0], s[1], at));
+                Some((Self::Path(new), None))
+            }
             Self::Line(a, b) => {
                 let p = cut(*a, *b, at);
                 Some((Self::Line(*a, p), Some(Self::Line(p, *b))))
@@ -207,6 +230,11 @@ impl Figure {
         }
     }
     pub fn without(&self, grip: Grip) -> Option<Left> {
+        if let (Self::Path(v), Grip::Corner(_, i)) = (self, grip) {
+            let mut v = v.clone();
+            v.remove(i);
+            return Some(Left::Figure(if let [a, b] = v[..] { Self::Line(a, b) } else { Self::Path(v) }));
+        }
         let (Self::Poly(all), Grip::Corner(c, i)) = (self, grip) else { return None };
         let mut new = all.clone();
         if new.get(c)?.len() > 3 {
@@ -246,6 +274,7 @@ impl Figure {
             Self::Rect(a, b) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
             Self::Arc(a, m, b) => circle(*a, *m, *b).is_none(),
             Self::Curve(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
+            Self::Path(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
             Self::Poly(all) => all.iter().any(|v| v.len() < 3 || round(v).map(|(a, b)| cross(a, b)).sum::<f64>().abs() < LEAST * LEAST),
         }
     }
@@ -271,6 +300,7 @@ impl Figure {
                 out.extend([vec![*a, *b], vec![*c, *d]]);
                 out
             }
+            Self::Path(v) => vec![v.clone()],
             Self::Poly(all) => all.iter().map(|v| closed(v)).collect(),
         }
     }
@@ -371,6 +401,15 @@ mod tests {
         assert_eq!(a, Figure::Arc([1., 0.], exact([s, s]), [0., 1.]));
         assert_eq!(b, Some(Figure::Arc([0., 1.], exact([-s, s]), [-1., 0.])));
         assert!(Figure::Rect([0., 0.], [1., 1.]).with_corner([0., 0.]).is_none());
+    }
+    #[test]
+    fn open_lines_stay_open() {
+        let path = Figure::Path(vec![[0., 0.], [4., 0.], [4., 4.]]);
+        assert_eq!(path.grips().len(), 5, "no side from the last to the first");
+        assert_eq!(path.moved(Grip::Side(0, 0), [1., 1.]), Figure::Path(vec![[0., 1.], [4., 1.], [4., 4.]]));
+        assert_eq!(path.moved(Grip::Side(0, 1), [6., 1.]), Figure::Path(vec![[0., 0.], [6., 0.], [6., 4.]]));
+        assert_eq!(path.with_corner([2., 0.1]).unwrap().0, Figure::Path(vec![[0., 0.], [2., 0.], [4., 0.], [4., 4.]]));
+        assert_eq!(path.without(Grip::Corner(0, 1)), Some(Left::Figure(Figure::Line([0., 0.], [4., 4.]))));
     }
     #[test]
     fn outlines_that_cross_are_told() {

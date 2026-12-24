@@ -9,6 +9,9 @@ use crate::editors::tune::{TuneSpec, Tuned};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// What stands for a layer when something is drawn on a sheet.
+pub const NOTES: &str = "Notes";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LabelKind {
@@ -52,6 +55,8 @@ pub enum Graphic {
     Circle(XY, f64),
     /// Start, a point on the way, end.
     Arc(XY, XY, XY),
+    /// Start, its handle, the handle of the end, end.
+    Curve([XY; 4]),
     Poly(Vec<XY>),
 }
 
@@ -429,6 +434,7 @@ pub enum GraphicKind {
     Rect,
     Circle,
     Arc,
+    Curve,
     Poly,
 }
 
@@ -878,11 +884,14 @@ impl Tools {
     /// New lines and texts get the sizes that the board has for their layer, until the person
     /// chooses others.
     pub fn follow_layer(&mut self) {
+        // Lines on a sheet have no width of their own until they are given one.
+        let kept = (self.layer == NOTES).then_some(self.graphic_width);
         let now = self.dimensions.sizes(&self.layer);
         if self.sized != Some(now) {
             self.sized = Some(now);
             (self.graphic_width, self.text_height) = (now[0], now[1]);
         }
+        self.graphic_width = kept.unwrap_or(self.graphic_width);
     }
     /// How thick text is drawn: as the board says, and in proportion at another height.
     fn pen(&self) -> f64 {
@@ -1495,6 +1504,21 @@ impl Tools {
                 self.phase = Phase::Idle;
                 vec![self.plate(what, text, [from, at])]
             }
+            Mode::Graphic(GraphicKind::Curve) => {
+                let mut points = if let Phase::Path { points } = &self.phase { points.clone() } else { vec![] };
+                match points[..] {
+                    [start, _] if same(start, at) => return vec![],
+                    [start, first, end] => {
+                        // The next one goes on from here, bent the way this one ends.
+                        self.phase = Phase::Path { points: vec![end, at] };
+                        let shape = Graphic::Curve([start, first, across(end, at), end]);
+                        return vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }];
+                    }
+                    _ => points.push(at),
+                }
+                self.phase = Phase::Path { points };
+                vec![]
+            }
             Mode::Graphic(kind) => {
                 let Phase::Path { points } = &self.phase else {
                     self.phase = Phase::Path { points: vec![at] };
@@ -1945,6 +1969,19 @@ impl Tools {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
                         vec![item(color(&self.layer), shape)]
                     }
+                    Mode::Graphic(GraphicKind::Curve) => {
+                        let (to, shade) = (self.cursor, color(&self.layer));
+                        let (curve, handle) = match path[..] {
+                            [start, first] => ([start, first, to, to], [start, first]),
+                            [start, first, end] => ([start, first, across(end, to), end], [across(end, to), to]),
+                            _ => return run(&[path[0], to], hair, HINT),
+                        };
+                        // The handles are shown apart.
+                        let lines = Figure::Curve(curve).lines();
+                        let mut out = run(&lines[0], self.graphic_width.max(hair), shade);
+                        out.extend(run(&handle, hair, HINT));
+                        out
+                    }
                     Mode::Graphic(GraphicKind::Arc) => {
                         let bent = path.get(1).and_then(|&s| arc_through(path[0], s, self.cursor, self.straight_first));
                         let radius = run(&[path[0], *path.get(1).unwrap_or(&self.cursor)], hair, HINT);
@@ -1989,6 +2026,10 @@ impl Tools {
     }
 }
 
+/// As far on the other side of `middle`.
+fn across(middle: XY, p: XY) -> XY {
+    [0, 1].map(|i| ((2. * middle[i] - p[i]) * 1e6).round() / 1e6)
+}
 /// Its text while it changes.
 fn said(d: &Dimension) -> Option<Shape> {
     let w = &d.words;
@@ -2062,6 +2103,22 @@ mod tests {
         assert_eq!(t.ids(), [2]);
         click(&mut t, [50., 50.], 1, NONE);
         assert!(t.selection.is_empty());
+    }
+
+    #[test]
+    fn curves_go_on_from_one_another() {
+        let mut t = Tools { mode: Mode::Graphic(GraphicKind::Curve), graphic_width: 0.1, ..Tools::default() };
+        let put = |edits: Vec<Edit>| match edits.into_iter().next() {
+            Some(Edit::Graphic { shape: Graphic::Curve(v), .. }) => Some(v),
+            _ => None,
+        };
+        for at in [[0., 0.], [1., 2.], [5., 0.]] {
+            assert!(click(&mut t, at, 1, NONE).is_empty());
+        }
+        assert_eq!(put(click(&mut t, [6., -2.], 1, NONE)), Some([[0., 0.], [1., 2.], [4., 2.], [5., 0.]]));
+        // Its end and the handle there begin the next.
+        assert!(click(&mut t, [9., 0.], 1, NONE).is_empty());
+        assert_eq!(put(click(&mut t, [9., 0.], 1, NONE)), Some([[5., 0.], [6., -2.], [9., 0.], [9., 0.]]));
     }
 
     #[test]

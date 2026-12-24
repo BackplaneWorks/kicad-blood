@@ -56,6 +56,7 @@ fn a_sheet_with_everything_drawn() {
         Graphic::Rect([120., 70.], [150., 80.]),
         Graphic::Circle([135., 95.], 6.),
         Graphic::Arc([120., 110.], [135., 104.], [150., 110.]),
+        Graphic::Curve([[120., 140.], [130., 130.], [140., 150.], [150., 140.]]),
         Graphic::Poly(vec![[120., 120.], [150., 120.], [135., 130.]]),
     ].into_iter().enumerate() {
         assert_eq!(doc.apply(&Edit::Graphic { layer: String::new(), width: 0., shape: g }).unwrap().len(), 1, "{i}");

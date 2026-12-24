@@ -311,6 +311,10 @@ impl Sheet {
             view.adopt(picture);
         }
         let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
+            sheet.tools.layer = super::tools::NOTES.into();
+            sheet.tools.graphic_width = 0.;
+        }
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
         sheet
@@ -1676,7 +1680,7 @@ impl KicadBloodPane {
         // The board may have more or fewer of them now.
         if mode == self.ui.toolbar.mode && !self.ui.layers.layers.iter().map(|l| &l.name).eq(sheet.layers.iter().map(|l| &l.name)) {
             self.ui.layers.layers = sheet.layer_entries();
-            if !sheet.layers.iter().any(|l| l.name == sheet.tools.layer) {
+            if mode == EditorMode::Pcb && !sheet.layers.iter().any(|l| l.name == sheet.tools.layer) {
                 sheet.tools.layer = "F.Cu".into();
             }
             self.ui.layers.active_layer = sheet.tools.layer.clone();

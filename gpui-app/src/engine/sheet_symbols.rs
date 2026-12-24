@@ -78,7 +78,7 @@ fn line_up(sheet: &mut Sexpr, labels: &[(String, String)], size: f64, ratios: &a
 }
 
 /// A shape as a sheet has it. One line is a polyline there.
-fn shape(g: &Graphic) -> R<Sexpr> {
+fn shape(g: &Graphic, width: f64) -> R<Sexpr> {
     let at = |key: &str, p: XY| list(key, p.map(num));
     let (key, mut v) = match g {
         Graphic::Line(a, b) => ("polyline", vec![list("pts", [at("xy", *a), at("xy", *b)])]),
@@ -89,15 +89,16 @@ fn shape(g: &Graphic) -> R<Sexpr> {
         }
         Graphic::Rect(a, b) => ("rectangle", vec![at("start", *a), at("end", *b)]),
         Graphic::Circle(c, r) => ("circle", vec![at("center", *c), list("radius", [num(*r)])]),
+        Graphic::Curve(v) => ("bezier", vec![list("pts", v.map(|p| at("xy", p)))]),
         Graphic::Arc(a, m, b) => ("arc", vec![at("start", *a), at("mid", *m), at("end", *b)]),
     };
-    let tail = [list("stroke", [list("width", [num(0.)]), list("type", [atom("default")])]), list("fill", [list("type", [atom("none")])]), fresh()];
+    let tail = [list("stroke", [list("width", [num(width)]), list("type", [atom("default")])]), list("fill", [list("type", [atom("none")])]), fresh()];
     v.extend(if matches!(g, Graphic::Line(..)) { vec![tail[0].clone(), tail[2].clone()] } else { tail.to_vec() });
     Ok(list(key, v))
 }
 
 impl Doc {
-    fn sheet_tree(&mut self) -> R<Sexpr> {
+    pub(super) fn sheet_tree(&mut self) -> R<Sexpr> {
         sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())
     }
     /// A box for another sheet, with the lowest page numbers that are not among `pages`.
@@ -176,8 +177,11 @@ impl Doc {
         line_up(&mut n, labels, self.letter(), &self.ratios())?;
         Ok(Batch { put: vec![n], join: true, ..Batch::default() })
     }
-    pub(super) fn sheet_shape(&self, g: &Graphic) -> R<Batch> {
-        Ok(Batch { put: vec![shape(g)?], ..Batch::default() })
+    pub(super) fn sheet_shape(&self, g: &Graphic, width: f64) -> R<Batch> {
+        if !width.is_finite() || width < 0. {
+            return Err("Invalid line width".into());
+        }
+        Ok(Batch { put: vec![shape(g, width)?], ..Batch::default() })
     }
     /// A flag that puts the net it stands on into a class.
     pub(super) fn class_flag(&self, at: XY, class: &str) -> Sexpr {

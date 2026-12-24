@@ -137,7 +137,7 @@ impl Doc {
     /// The points of an item that has some to take hold of.
     pub(super) fn figure(&self, id: u64) -> R<Option<Drawn>> {
         if self.kind != KB_DOC_BOARD {
-            return Ok(None);
+            return self.sheet_figure(id);
         }
         let n = self.expression(self.get(id)?)?;
         let width = n.get("stroke").and_then(|s| s.get("width")).and_then(|w| w.num(0)).unwrap_or(0.);

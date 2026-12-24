@@ -227,6 +227,7 @@ fn every_board_edit_on_a_real_board_undoes_to_the_byte() {
         Graphic::Rect([0., 0.], [1., 1.]),
         Graphic::Circle([0., 0.], 1.),
         Graphic::Arc([1., 0.], [0., 1.], [-1., 0.]),
+        Graphic::Curve([[0., 0.], [1., 1.], [2., -1.], [3., 0.]]),
         Graphic::Poly(vec![[0., 0.], [1., 0.], [1., 1.]]),
     ] {
         edits.push(Edit::Graphic { layer: "F.SilkS".into(), width: 0.1, shape });
