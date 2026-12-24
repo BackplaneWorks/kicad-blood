@@ -326,16 +326,16 @@ Single sequential runs of `PROBE BOARD 5` at `1a8ebb6`, in milliseconds. Prepara
 | Quad Power Profiler | 40k | 4 | 17.30 | 28.61 | 140.75 |
 | FM1 main | 7.9k | 4 | 2.71 | 5.33 | 6.97 |
 
-At `261dd5b`, all 4,426 sampled moves on 370 boards matched full Blood checks after merging retained findings. Seven more boards had no eligible sample. The release probe requested 16 moves per readable QA board and 80 per project board on four CPUs. The timings below cover only the partial check after preparation. They exclude the merge, serialization and I/O. Strict comparisons against KiCad also matched on 374 readable QA boards and three projects, subject to KiCad report caps. The edited states were compared to full Blood runs.
+At `d6892de`, all 8,342 sampled moves matched fresh full Blood checks after merging retained findings. The release probe ran on four CPUs and requested 32 moves per readable QA board and 80 per project. This mode allows contact changes. It translates items by 150 µm in X and alternating +100/−250 µm in Y. The partial check timings exclude preparation, merging, serialization and I/O.
 
 | Board | Moves | Worst partial (ms) |
 | --- | ---: | ---: |
-| VCU118 | 15 | 9.77 |
-| Quad Power Profiler | 56 | 7.80 |
-| usb test board | 58 | 3.26 |
-| MVAVE FM1 | 63 | 7.26 |
+| VCU118 | 30 | 10.759 |
+| Quad Power Profiler | 56 | 3.326 |
+| usb test board | 58 | 1.410 |
+| MVAVE FM1 | 63 | 3.805 |
 
-The 10 ms target remains open. The same QPP sample peaked at 15.33 ms before rebase. Three QA boards exceeded 10 ms after merge (`issue21482` 86.16 ms, `issue22475` 37.46 ms and `stickhub-extra-via` 26.51 ms).
+Four other boards exceeded 10 ms in that run. They were `issue14559` (18.49 ms), `ultrasound` (14.17 ms), `fw16_MCIO8i` (13.33 ms) and `issue21482` (12.24 ms). After changing airwire column width and run indexing, the same 30 VCU118 moves at `dbf4343` peaked at 8.830 ms. The last VCU118 move took 348.60 ms to prepare and 780.82 ms for the full reference check.
 
 Supply previous net names and fresh contacts. Unknown previous nets force a check of every open net. For a single translation, provide the previous bounds in `Change.area` and set `translation_only`. Diagonal tracks restrict contact searches to the old and new strips. A standalone board edge still requires global containment, outline and creepage checks. Mixed edge edits fall back to full DRC.
 
@@ -356,16 +356,18 @@ At `90226ab`, `PROBE BOARD N route-verify` replays each accepted track, arc or v
 
 These short samples exclude the merge and reference check. They miss some costly via edits. For example, at `4dfeb55` a longer FCC run of `PROBE BOARD 512 route-refit` peaked at 7.114 ms with one rejection. Only its final report was compared with a full check.
 
-For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. At `f5f687d`, the release build of `PROBE BOARD 512 route-profile` translated the first 512 accepted routes by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh Blood check. The probe times the update and partial check together. It excludes initial preparation, merging prior findings, serialization, rejected attempts and a separate serial replay of the checks.
+For direct edits to a prepared board, `translate_route` and `translate_route_parallel` accept tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path.
+
+At `dbf4343`, the release build of `PROBE BOARD 512 route-profile` ran on CPUs 4–7. It used `translate_route_parallel` on successive routes in board order, moving each by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh full Blood check. The timings combine the retained update and partial check. They exclude initial preparation, merging prior findings, serialization, rejected attempts and the serial replay used to time individual jobs. P95 is the 487th sorted time out of 512.
 
 | Board | Accepted | Rejected | Median (ms) | P95 (ms) | Worst (ms) | ≥10 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| VCU118 | 512 | 3 | 1.000 | 2.300 | 9.662 | 0 |
-| QPP | 512 | 3 | 0.221 | 0.914 | 2.575 | 0 |
-| FM1 | 512 | 3 | 0.235 | 0.902 | 3.472 | 0 |
-| FCC | 512 | 1 | 2.248 | 6.948 | 22.770 | 9 |
+| VCU118 | 512 | 3 | 0.782 | 1.412 | 3.368 | 0 |
+| QPP | 512 | 3 | 0.106 | 0.722 | 1.260 | 0 |
+| FM1 | 512 | 3 | 0.129 | 3.728 | 6.182 | 0 |
+| FCC | 512 | 1 | 1.839 | 5.233 | 6.171 | 0 |
 
-All nine FCC outliers spent over 10 ms updating the prepared state. Eight were vias and one was a track. A via extending past the same-net pour can invalidate width checks on several layers. The engine now recognizes paired reverse segments that bridge holes within a pour, so those internal cuts alone do not force a rebuild. Three subsequent FCC runs of `PROBE BOARD 512 route-refit` without the serial replay peaked at 9.312, 9.476 and 9.776 ms. All three final reports matched. A separate release run at `d5bad8c` moved 40 VCU118 items by 150 µm in X and alternating +100/−250 µm in Y, allowing contacts to change. All 40 merged reports matched fresh full DRC. The partial checks alone took 242.98 ms in total and peaked at 21.22 ms. That timing excludes rebuilding the prepared board, merging and serialization. Consistent sub-10 ms updates under load and end-to-end edit latency remain open.
+All 2,048 accepted updates finished below 10 ms in this run. The probe skipped ten rejected translations without timing the fallback. At `f5f687d`, nine FCC updates exceeded 10 ms, peaking at 22.77 ms. A via extending past a same-net pour can invalidate width checks on multiple layers. Consistent sub-10 ms updates under load and end-to-end edit latency remain open.
 
 `PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, seven state hits and six report hits. Single-run timings below used an empty subscriber revision map and an unchanged dirty area from (0, 0) to (1, 1) mm. Snapshot calls skip comparing board text.
 
