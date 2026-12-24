@@ -69,6 +69,9 @@ pub struct Group {
     /// RRGGBB
     pub color: Option<u32>,
     pub nets: Vec<String>,
+    /// What the bus may differ and how long it may get, in mm. 0 for no limit.
+    pub max_skew: f64,
+    pub max_length: f64,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Corridor {
@@ -193,7 +196,8 @@ impl Plan {
                 let id = need(g, "id")?;
                 let name = g["name"].as_str().unwrap_or(&id).to_owned();
                 let nets = names(g, "nets")?;
-                Ok(Group { id, name, color: color(g), nets })
+                let limit = |key: &str| g[key].as_f64().unwrap_or(0.);
+                Ok(Group { id, name, color: color(g), nets, max_skew: limit("max_skew"), max_length: limit("max_length") })
             })?,
             corridors: list(&raw, "corridors", |c| {
                 Ok(Corridor {
@@ -278,6 +282,26 @@ impl Plan {
         let closed = self.planes.iter().any(|p| p.id == id);
         let last = (closed && c.len() > 2).then(|| (c.len(), distance(at, c[c.len() - 1], c[0])));
         c.windows(2).enumerate().map(|(i, s)| (i + 1, distance(at, s[0], s[1]))).chain(last).min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+    /// How long the shortest and the longest net of each group is likely to get: along its corridor,
+    /// and straight to the nearest pad at both ends.
+    pub fn lengths(&self, pads: &HashMap<(String, String), Vec<XY>>) -> HashMap<String, (f64, f64)> {
+        let far = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let mut out = HashMap::new();
+        for c in self.corridors.iter().filter(|c| c.path.len() > 1) {
+            let Some(group) = self.group(&c.group) else { continue };
+            let along: f64 = c.path.windows(2).map(|s| far(s[0], s[1])).sum();
+            let nearest = |parts: &[String], net: &String, end: XY| {
+                let all = parts.iter().filter_map(|p| pads.get(&(p.clone(), net.clone()))).flatten();
+                all.map(|p| far(*p, end)).min_by(f64::total_cmp).unwrap_or(0.)
+            };
+            for net in &group.nets {
+                let long = along + nearest(&c.from, net, c.path[0]) + nearest(&c.to, net, c.path[c.path.len() - 1]);
+                let (low, high) = out.entry(group.id.clone()).or_insert((long, long));
+                (*low, *high) = (low.min(long), high.max(long));
+            }
+        }
+        out
     }
     /// All parts that corridors go from or to.
     pub fn parts(&self) -> BTreeSet<String> {
@@ -688,6 +712,8 @@ pub struct Board {
 pub struct View {
     pub plan: Plan,
     pub board: std::sync::Arc<Board>,
+    /// The likely length of each group's shortest and longest net.
+    pub lengths: HashMap<String, (f64, f64)>,
     pub problems: Vec<Problem>,
     /// The layer whose items are shown.
     pub layer: String,
@@ -813,6 +839,16 @@ pub(crate) mod tests {
             assert!(file.refresh() && file.error.is_some() && file.decide(&approve).is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn a_bus_is_as_long_as_its_corridor_and_the_way_to_the_pads() {
+        let plan = Plan::parse(SAMPLE).unwrap();
+        let pad = |part: &str, net: &str, at: &[XY]| ((part.to_string(), net.to_string()), at.to_vec());
+        // From U2 at [0, 0] to U7 at [10, 10], 20 mm along the corridor.
+        let pads = HashMap::from([pad("U2", "/DQ0", &[[-9., 0.], [-1., 0.]]), pad("U7", "/DQ0", &[[10., 13.]]), pad("U7", "/DQ1", &[[10., 10.5]]), pad("U9", "/DQ1", &[[0., 0.]])]);
+        assert_eq!(plan.lengths(&pads), HashMap::from([("g-1".into(), (20.5, 24.))]));
+        assert_eq!((plan.groups[0].max_skew, plan.groups[0].max_length), (0.5, 0.));
     }
 
     #[test]

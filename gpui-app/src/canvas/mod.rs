@@ -1,6 +1,7 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
 mod paint;
+pub(crate) mod worksheet;
 mod presence;
 pub(crate) mod plan;
 mod review;
@@ -156,6 +157,9 @@ fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
+    worksheet: Arc<[Item]>,
+    page_source: Option<Arc<worksheet::PageSource>>,
+    paper: Option<Rect>,
     items: Arc<[Item]>,
     // Stable across edits of one document. Never reuse a previous document's mesh.
     document: Arc<()>,
@@ -221,6 +225,9 @@ impl Scene {
     /// camera-independent state. Do not pass a router's speculative world.
     /// Matching full slices guards against stale or incomplete dirty bounds.
     pub fn refresh_from(&mut self, next: Scene) {
+        self.worksheet = next.worksheet.clone();
+        self.page_source = next.page_source.clone();
+        self.paper = next.paper;
         self.classes = next.classes.clone();
         self.nets = next.nets.clone();
         if self.items == next.items {
@@ -342,6 +349,9 @@ impl Scene {
             self.revisions = revisions.into();
             let bounds = boxes.iter().copied().reduce(union);
             self.refresh_from(Scene {
+                worksheet: self.worksheet.clone(),
+                page_source: self.page_source.clone(),
+                paper: self.paper,
                 items: items.into(),
                 boxes: boxes.into(),
                 bounds,
@@ -360,7 +370,10 @@ impl Scene {
         &self.items
     }
     pub fn bounds(&self) -> Rect {
-        self.bounds.unwrap_or([-50., -50., 50., 50.])
+        match (self.bounds, self.paper) {
+            (Some(content), Some(page)) => union(content, page),
+            (content, page) => content.or(page).unwrap_or([-50., -50., 50., 50.]),
+        }
     }
     /// Around all that stands out: of a part that is only its lit pads.
     pub fn lit_bounds(&self) -> Option<Rect> {
