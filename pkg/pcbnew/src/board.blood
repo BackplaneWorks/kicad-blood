@@ -297,7 +297,7 @@ pub fn copper_mask(count: u64) -> u64 {
 
 // ---- reading ----
 
-struct Doc { src: str, n: Vec<kicad_sexpr.Node> }
+struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str> }
 
 priv fn head(d: Doc, i: u64) -> view str {
     let k = if d.n[i].list && i + 1 < d.n[i].after { i + 1 } else { i }
@@ -462,6 +462,14 @@ priv fn net_of(mut b: Board, d: Doc, i: u64) -> u64 {
     if k == NONE { return 0 }
     // Old files write (net 3 "GND"), new ones (net "GND").
     let second = arg(d, k, 1)
+    let first = arg(d, k, 0)
+    if first == NONE { return 0 }
+    // Old track, via and zone references are bare codes. A quoted
+    // numeric name is a real net even when it looks like an index.
+    if second == NONE && !raw(d, first).starts_with("\"") {
+        if raw(d, first) == "0" { return 0 }
+        if d.codes.get_view(raw(d, first)) is .Some(n) { return net_id(mut b, n.to_owned()) }
+    }
     let name = if second != NONE { text_at(d, second) } else { word(d, k, 0) }
     net_id(mut b, name)
 }
@@ -874,6 +882,17 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64) -> (Shape, pcbn
         return (Shape { form: .Line }, a, e, pcbnew.geom.mid(a, e))
     }
     if h.ends_with("_arc") {
+        let angle = kid_arg(d, i, "angle")
+        if angle != NONE && kid(d, i, "mid") == NONE {
+            // Legacy (start) is the centre and (end) is the first point.
+            let deg = num_at(d, angle)
+            let mid = pcbnew.geom.rotate_about(e, a, -deg * 0.5)
+            let tip = pcbnew.geom.rotate_about(e, a, -deg)
+            let start = if deg < 0.0 { tip } else { e }
+            let end = if deg < 0.0 { e } else { tip }
+            let _ = b.geo.arc(start, mid, end, r)
+            return (Shape { form: .Arc }, start, end, mid)
+        }
         let m = place(f, point(d, kid(d, i, "mid")))
         let _ = b.geo.arc(a, m, e, r)
         return (Shape { form: .Arc }, a, e, m)
@@ -1199,7 +1218,13 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
                 b.fps[me].fields.insert(move name, move value)
             } else if h == "fp_text" {
                 let value = word(d, j, 1)
-                read_text(mut b, d, j, fr, .Text, value, "")
+                let role = word(d, j, 0)
+                if role == "reference" || role == "value" {
+                    let name = if role == "reference" { "Reference" } else { "Value" }
+                    if role == "reference" { b.fps[me].reference = value.clone() } else { b.fps[me].value = value.clone() }
+                    b.fps[me].fields.insert(name.clone(), value.clone())
+                    read_text(mut b, d, j, fr, .Field, value, name)
+                } else { read_text(mut b, d, j, fr, .Text, value, "") }
             } else if h == "fp_text_box" {
                 read_text(mut b, d, j, fr, .TextBox, word(d, j, 0), "")
             } else if h == "zone" {
@@ -1230,7 +1255,7 @@ pub fn parse(src: str) -> Board fails { Bad } {
         if prefix.is_empty() || prefix[0].after != prefix.len() { fail Bad { why: "syntax error at byte $at" } }
         prefix
     } }
-    let d = Doc { src: src.clone(), n: move nodes }
+    let d = Doc { src: src.clone(), n: move nodes, codes: Map.new() }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
@@ -1275,6 +1300,15 @@ pub fn parse(src: str) -> Board fails { Bad } {
         }
         b.mask_bridges_in_fp = string(d, su, "allow_soldermask_bridges_in_footprints") == "yes"
     }
+    // Declarations may appear after their first use. Keep code lookup
+    // private to parsing so the public net map contains names only.
+    let entry: u64 = 2
+    while entry < d.n[0].after {
+        if d.n[entry].list && head(d, entry) == "net" && arg(d, entry, 1) != NONE {
+            d.codes.insert(word(d, entry, 0), word(d, entry, 1))
+        }
+        entry = d.n[entry].after
+    }
     let world = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0, fp: NONE }
     let j: u64 = 2
     while j < d.n[0].after {
@@ -1286,7 +1320,7 @@ pub fn parse(src: str) -> Board fails { Bad } {
                 read_track(mut b, d, j, true)
             } else if h == "via" {
                 read_via(mut b, d, j)
-            } else if h == "footprint" {
+            } else if h == "footprint" || h == "module" {
                 read_footprint(mut b, d, j)
             } else if h == "zone" {
                 read_zone(mut b, d, j, world)
@@ -1545,7 +1579,10 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     if ds.get_view("rule_severities") is .Some(s) {
         if s is .Object { keys, values } {
             for i in 0..keys.len() {
-                b.setup.severities.insert(keys[i].clone(), values[i].as_str() ?? "error")
+                // The old text_thickness rule became line_width in KiCad 10.
+                if keys[i] == "text_thickness" && s.get_view("line_width").is_none() {
+                    b.setup.severities.insert("line_width", values[i].as_str() ?? "error")
+                } else { b.setup.severities.insert(keys[i].clone(), values[i].as_str() ?? "error") }
             }
         }
     }
