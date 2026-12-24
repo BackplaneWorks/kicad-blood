@@ -1,0 +1,156 @@
+namespace pcbnew.plan
+
+priv fn sample_plan() -> PlanDoc {
+    let g = PlanGroup {
+        id: "g-1",
+        name: "SPI",
+        nets: ["SPI_CLK", "SPI_MOSI", "SPI_MISO", "SPI_CS", "SPI_IRQ"],
+        max_skew: 1.0,
+        max_length: 40.0
+    }
+    let c = PlanCorridor {
+        id: "c-1",
+        group: "g-1",
+        layer: "F.Cu",
+        order: 1,
+        path: [Pt { x: 0.0, y: 0.0 }, Pt { x: 20.0, y: 0.0 }],
+        width: 2.0,
+        author: "agent:plan"
+    }
+    let pl = PlanPlane {
+        id: "p-1",
+        net: "GND",
+        layer: "In1.Cu",
+        outline: [[Pt { x: 0.0, y: 0.0 }, Pt { x: 30.0, y: 0.0 }, Pt { x: 30.0, y: 20.0 }, Pt { x: 0.0, y: 20.0 }]],
+        author: "agent:plan"
+    }
+    PlanDoc {
+        layers: [PlanLayer { layer: "F.Cu", role: "signal" }, PlanLayer { layer: "In1.Cu", role: "power" }],
+        groups: [move g],
+        corridors: [move c],
+        planes: [move pl]
+    }
+}
+
+test "propose_plan respects locked and person-edited items" {
+    let base = sample_plan()
+    base.corridors[0].locked = true
+    let prop = sample_plan()
+    prop.corridors[0].width = 5.0
+    prop.corridors.push(PlanCorridor { id: "c-2", group: "g-1", layer: "B.Cu", width: 1.5, status: "approved" })
+    let res = propose_plan(base, prop, false, "agent:floorplanner")
+    assert(res.refused.len() == 1 && res.refused[0] == "c-1")
+    assert(res.plan.corridors.len() == 2)
+    // Agent cannot self-approve a proposed corridor
+    assert(res.plan.corridors[1].status == "proposed")
+}
+
+test "update_plan enforces base revision person-edit wins and status guards" {
+    let p0 = sample_plan()
+    // Initial proposal -> revision 1
+    let r0 = propose_plan(PlanDoc {}, p0, false, "agent:plan")
+    assert(r0.revision == 1)
+    // Person edits c-1 -> bumps revision to 2
+    let r1 = update_plan(r0.plan, 0, [UpdateOp { op: "set", id: "c-1", width: 3.0 }], "person")
+    assert(r1.applied.len() == 1)
+    assert(r1.revision == 2)
+    assert(r1.plan.corridors[0].edited)
+    // Stale agent edit with base=1 must be refused
+    let r2 = update_plan(r1.plan, 1, [UpdateOp { op: "set", id: "c-1", width: 1.0 }], "agent:plan")
+    assert(r2.refused.len() == 1 && r2.refused[0] == "c-1")
+    // Fresh agent cannot set status to approved
+    let r3 = update_plan(r1.plan, r1.revision, [UpdateOp { op: "status", id: "c-1", status: "approved" }], "agent:plan")
+    assert(r3.refused.len() == 1 && r3.refused[0] == "c-1")
+}
+
+test "approve_plan route_plan_step stop and plane promotion" {
+    let p0 = sample_plan()
+    // Agent cannot approve
+    let bad = approve_plan(p0, "F.Cu", [], true, "agent:plan")
+    assert(!bad.error.is_empty())
+    // Person approves F.Cu and In1.Cu
+    let a1 = approve_plan(p0, "F.Cu", [], true, "person")
+    let a2 = approve_plan(a1.plan, "In1.Cu", [], true, "person")
+    assert(a2.plan.corridors[0].status == "approved")
+    assert(a2.plan.planes[0].status == "approved")
+    // Step 1 routes 4 of 5 nets
+    let s1 = route_plan_step(a2.plan, [], 4, "agent:router")
+    assert(!s1.done && !s1.stopped)
+    assert(s1.corridor == "c-1" && s1.routed == 4 && s1.total == 5)
+    assert(s1.created.len() == 4)
+    // Step 2 finishes the 5th net -> c-1 becomes routed
+    let s2 = route_plan_step(s1.plan, [], 4, "agent:router")
+    assert(!s2.done && s2.routed == 5 && s2.plan.corridors[0].status == "routed")
+    // Step 3 promotes approved plane p-1 -> done=true
+    let s3 = route_plan_step(s2.plan, [], 4, "agent:router")
+    assert(s3.done && !s3.stopped)
+    assert(s3.created.len() == 1 && s3.plan.planes[0].status == "routed")
+    // Stop routing reverts an active routing corridor
+    let stopped = stop_plan_routing(s1.plan, "person")
+    assert(stopped.corridors[0].status == "proposed")
+}
+
+test "compute_derived audit detects crossings split crossings congestion and missing nets" {
+    let p = sample_plan()
+    p.corridors[0].width = 0.5 // < 5 * 0.25 = 1.25 mm -> congestion
+    p.corridors.push(PlanCorridor {
+        id: "c-2",
+        group: "g-1",
+        layer: "F.Cu",
+        path: [Pt { x: 10.0, y: -5.0 }, Pt { x: 10.0, y: 5.0 }],
+        width: 2.0
+    })
+    p.splits.push(PlanSplit { id: "s-1", layer: "In1.Cu", path: [Pt { x: 5.0, y: -5.0 }, Pt { x: 5.0, y: 5.0 }] })
+    let d = compute_derived(p, ["SPI_CLK", "SPI_MOSI", "SPI_MISO", "SPI_CS"], ["F.Cu", "In1.Cu"])
+    let has_cross = false
+    let has_split = false
+    let has_cong = false
+    let has_miss = false
+    for iss in d.issues {
+        if iss.kind == "crossing" { has_cross = true }
+        if iss.kind == "split_crossing" { has_split = true }
+        if iss.kind == "congestion" { has_cong = true }
+        if iss.kind == "missing_net" { has_miss = true }
+    }
+    assert(has_cross && has_split && has_cong && has_miss)
+}
+
+test "verify_plan verifies passing groups and rejects skew or drc violations" {
+    let p = sample_plan()
+    let good: Vec<NetMetric> = [
+        NetMetric { net: "SPI_CLK", length_mm: 20.0 },
+        NetMetric { net: "SPI_MOSI", length_mm: 20.5 },
+        NetMetric { net: "SPI_MISO", length_mm: 20.2 },
+        NetMetric { net: "SPI_CS", length_mm: 20.8 },
+        NetMetric { net: "SPI_IRQ", length_mm: 20.4 }
+    ]
+    let v1 = verify_plan(p, good, "agent:verify")
+    assert(v1.verified.len() == 1 && v1.verified[0] == "g-1")
+    assert(v1.plan.groups[0].status == "verified")
+    // Skew > 1.0 mm fails verification
+    let bad: Vec<NetMetric> = [
+        NetMetric { net: "SPI_CLK", length_mm: 20.0 },
+        NetMetric { net: "SPI_MOSI", length_mm: 25.0 }
+    ]
+    let v2 = verify_plan(p, bad, "agent:verify")
+    assert(v2.verified.is_empty())
+    assert(!v2.reports[0].ok)
+}
+
+test "select_plan_items and json dispatch cover all 8 ops" {
+    let p = sample_plan()
+    let sel = select_plan_items(p, ["c-1", "missing-9"])
+    assert(sel.error.is_empty() && sel.in_plan_view)
+    assert(sel.selected.len() == 1 && sel.missing.len() == 1)
+    assert(sel.active_layer == "F.Cu")
+    let pj = std.json.encode(p)
+    assert(dispatch("plan.get_derived", "{\"plan\":${pj}}")?.is_some())
+    assert(dispatch("plan.propose", "{\"current\":${pj},\"proposal\":${pj}}")?.is_some())
+    assert(dispatch("plan.update", "{\"current\":${pj},\"ops\":[]}")?.is_some())
+    assert(dispatch("plan.approve", "{\"current\":${pj},\"layer\":\"F.Cu\",\"approve\":true,\"client\":\"person\"}")?.is_some())
+    assert(dispatch("plan.route_step", "{\"current\":${pj}}")?.is_some())
+    assert(dispatch("plan.stop", "{\"current\":${pj}}")?.is_some())
+    assert(dispatch("plan.verify", "{\"current\":${pj}}")?.is_some())
+    assert(dispatch("plan.select", "{\"plan\":${pj},\"ids\":[\"c-1\"]}")?.is_some())
+    assert(dispatch("plan.unknown", "{}")?.is_none())
+}
