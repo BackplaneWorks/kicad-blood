@@ -7,7 +7,51 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-pub fn library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env } {
+/// The folders KiCad's own files may be in when they are packaged with the program at `exe`.
+fn folders_beside(exe: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !exe.contains("/") { return out }
+    let dir = kicad_cli.paths.parent(exe)
+    for sub in ["", "/..", "/../Resources"] { out.push("$dir$sub/share/kicad") }
+    out.push("$dir/../SharedSupport")
+    out
+}
+
+/// The library folders for a command line: those the environment names, else those packaged with this program,
+/// else the system's.
+pub fn packaged_home() -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .None && std.sys.Env.var("KICAD_RUNTIME") is .None {
+        for folder in folders_beside(kicad_cli.paths.portable(std.sys.Process.self_path() ?? "")) {
+            for kind in ["footprints", "symbols", "template", "3dmodels"] {
+                if std.sys.Fs.exists("$folder/$kind") ?? false { return home_with(folder) }
+            }
+        }
+    }
+    library_home()
+}
+
+/// The library folders the environment names, else the system's. A person without library tables gets those
+/// of KiCad's template folder, to which KiCad points the tables it writes when it first starts.
+pub fn library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } { home_with("") }
+
+/// The global table `name` of `home`: the person's own, or KiCad's where there is none.
+pub fn global_table(home: eeschema.erc.LibraryHome, name: str) -> str needs { std.sys.Fs } {
+    let own = "${home.config}/$name"
+    if std.sys.Fs.exists(own) ?? false { own } else { "${home.stock}/template/$name" }
+}
+
+/// Why no library can be found, or "" when there are some.
+fn lacks_libraries(home: eeschema.erc.LibraryHome) -> str needs { std.sys.Fs } {
+    for name in ["sym-lib-table", "fp-lib-table"] { if std.sys.Fs.exists(global_table(home, name)) ?? false { return "" } }
+    "no KiCad libraries: there is no library table in ${home.config} or ${home.stock}/template. KICAD_STOCK_DATA_HOME names KiCad's share folder"
+}
+
+priv fn has_table(dir: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists("$dir/sym-lib-table") ?? false) || (std.sys.Fs.exists("$dir/fp-lib-table") ?? false)
+}
+
+// `packaged` stands in for the system's folder where the environment names none.
+priv fn home_with(packaged: str) -> eeschema.erc.LibraryHome needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
     let root = if std.os.windows() { std.sys.Env.var("APPDATA") ?? "$home/AppData/Roaming" }
         else if std.os.macos() { "$home/Library/Preferences" }
@@ -17,9 +61,11 @@ pub fn library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env } {
         let programs = std.sys.Env.var("ProgramFiles") ?? "C:/Program Files"
         "$programs/KiCad/10.99"
     } else if std.os.macos() { "/Applications/KiCad/KiCad.app/Contents" } else { "/usr" })
-    let data = if std.os.macos() { "$runtime/SharedSupport" } else { "$runtime/share/kicad" }
+    let data = if !packaged.is_empty() { packaged.clone() } else if std.os.macos() { "$runtime/SharedSupport" } else { "$runtime/share/kicad" }
     let stock = kicad_cli.paths.portable(std.sys.Env.var("KICAD_STOCK_DATA_HOME") ?? data)
-    let h = eeschema.erc.LibraryHome.new("$config/10.99", stock)
+    let tables = "$config/10.99"
+    if !has_table(tables) && has_table("$stock/template") { tables = "$stock/template" }
+    let h = eeschema.erc.LibraryHome.new(tables, stock)
     for key in ["KICAD10_SYMBOL_DIR","KICAD10_FOOTPRINT_DIR","KICAD10_TEMPLATE_DIR"] {
         if std.sys.Env.var(key) is .Some(v) { h.vars.insert(key.clone(), kicad_cli.paths.portable(v)) }
     }
@@ -27,8 +73,10 @@ pub fn library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env } {
 }
 
 priv fn check(path: str, name: str, defines: [(str,str)]) -> eeschema.erc.ErcRun
-    needs { std.sys.Fs, std.sys.Env } fails { eeschema.erc.BadSheet } {
-    let home = library_home()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { eeschema.erc.BadSheet } {
+    let home = packaged_home()
+    let lack = lacks_libraries(home)
+    if !lack.is_empty() { std.sys.Stdio.eprintln("warning: $lack") }
     if defines.is_empty() { return eeschema.erc.run_erc(path, Map.new(), .Some(move home))? }
     let project = if path.ends_with(".kicad_sch") { "${path[0..path.len()-10]}.kicad_pro" } else { "$path.kicad_pro" }
     let file = (try std.sys.Fs.read_text(project)).ok()
@@ -90,7 +138,7 @@ priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let path = ""
     let dest = ""
     let fmt = "report"
@@ -180,4 +228,26 @@ test "ERC report units apply to positions only" {
     assert format_report(raw, "Errors", "in") == "header\nReport includes: Errors\n    @(1.200 in, 1.550 in): Symbol 1 mm, test\n"
     assert units(-25400000, "in") == -1000000
     assert units(25400000, "mils") == 1000000000
+}
+
+test "the library folders packaged with a program are beside it or one folder up" {
+    let all = folders_beside("/opt/app/bin/blood-kicad-cli")
+    assert all[0] == "/opt/app/bin/share/kicad" && all[1] == "/opt/app/bin/../share/kicad"
+    assert folders_beside("blood-kicad-cli").is_empty()
+}
+
+test "a person without library tables gets KiCad's" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/usr/share/kicad/template")?
+        std.sys.write_text("/usr/share/kicad/template/sym-lib-table", "(sym_lib_table)")?
+        std.sys.write_text("/usr/share/kicad/template/fp-lib-table", "(fp_lib_table)")?
+        assert library_home().config == "/usr/share/kicad/template"
+        std.sys.Fs.make_dir_all("./.config/kicad/10.99")?
+        std.sys.write_text("./.config/kicad/10.99/sym-lib-table", "(sym_lib_table)")?
+        let home = library_home()
+        assert home.config == "./.config/kicad/10.99"
+        assert global_table(home, "sym-lib-table") == "./.config/kicad/10.99/sym-lib-table"
+        assert global_table(home, "fp-lib-table") == "/usr/share/kicad/template/fp-lib-table"
+        assert lacks_libraries(home).is_empty()
+    }
 }
