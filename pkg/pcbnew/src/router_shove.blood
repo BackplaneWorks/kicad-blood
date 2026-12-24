@@ -19,7 +19,8 @@ priv fn describe_shove(r: Request) -> Option<BoardShove> {
 
 priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool {
     let it = b.items[i]
-    let movable = it.net > 0 && !it.locked && !it.uuid.is_empty() && it.mask_margin.is_none() && it.net.to_i64() != r.path[0].trace.net
+    let movable = it.net > 0 && !it.locked && !it.uuid.is_empty() && it.mask_margin.is_none()
+    for leg in r.path { if leg.trace.net == it.net.to_i64() { movable = false; break } }
     for g in b.groups { if g.members.contains(it.uuid) { movable = false } }
     let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,
         width:it.width,clearance:gap,movable }
@@ -35,7 +36,7 @@ priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut
     let it = b.items[i]
     let via = it.kind == .Via
     let trunk = r.world[r.world.len()-1]
-    for j in kicad_geom.query(idx.tree,rect_of(it.bb,1)) {
+    for j in live_entries(idx,rect_of(it.bb,1)) {
         let e = idx.entries[j]
         if e.item == i || e.kind != .Clearance || e.net != it.net.to_i64() || (e.layers & it.layers) == 0 { continue }
         let other = b.items[e.item]
@@ -73,22 +74,81 @@ priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut
     true
 }
 
+// A lane is continuous on its own. Its net always comes from the board.
+priv fn append_lane(mut r: Request,b: pcbnew.board.Board,name: str,path: [Segment],drill: i64) -> bool {
+    let .Some(net) = b.net_ids.lookup(name) else { return false }
+    if net == 0 || (!r.path.is_empty() && net.to_i64() == r.path[0].trace.net) { return false }
+    let copper = b.enabled & pcbnew.board.ALL_CU
+    for i in 0..path.len() {
+        let s = path[i]
+        if s.a == s.b && (drill <= 0 || drill >= s.trace.width || s.trace.layers != copper) { return false }
+        if i > 0 && (path[i-1].b != s.a || (path[i-1].trace.layers & s.trace.layers) == 0) { return false }
+        if s.trace.layers & copper != s.trace.layers { return false }
+        if s.a != s.b && s.trace.layers & (s.trace.layers-1) != 0 { return false }
+        s.trace.net = net.to_i64()
+        r.path.push(s)
+    }
+    true
+}
+
+// Check both orientations of asymmetric rules. Scratch items and their
+// drilled geometry are removed even when a rule rejects the pair.
+priv fn lanes_clear(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segment,gap: i64) -> bool {
+    if a.trace.layers & z.trace.layers == 0 { return true }
+    let floor = std.num.max(gap,std.num.max(a.trace.clearance,z.trace.clearance))
+    if idx.compiled.is_empty() {
+        let probe = a
+        probe.trace.clearance = std.num.max(floor,idx.limits.copper)
+        return !collision(probe,z)
+    }
+    let at = b.geo.pts.len()
+    let first = b.geo.prims.len()
+    let slot = b.items.len()
+    let vias = b.vias.len()
+    for leg in [a,z] {
+        let id = b.geo.seg(pcbnew.geom.pt(leg.a.x,leg.a.y),pcbnew.geom.pt(leg.b.x,leg.b.y),(leg.trace.width+1)/2)
+        push_candidate(mut b,leg,id,idx.drill)
+    }
+    let clear = true
+    for k in 0..2 {
+        let i = slot+k
+        let j = slot+1-k
+        let target = b.items[j]
+        let e = Obstacle { item:j,prim:target.shapes[0].span.first,layers:target.layers,
+            net:target.net.to_i64(),gap:0,tracks:true,vias:true }
+        let src = b.geo.prims[b.items[i].shapes[0].span.first]
+        for hole in [false,true] {
+            if hole {
+                if target.hr == 0 { continue }
+                e.kind = .HoleClearance
+                e.prim = target.hole.first
+            }
+            let required = candidate_gap(b,idx.compiled[0],i,e,if hole { 0 } else { floor })
+            let hit = pcbnew.geom.prim_gap(b.geo,src,b.geo.prims[e.prim],required)
+            if hit.d <= 0.0 || hit.d < required.to_f64() { clear = false }
+        }
+    }
+    while b.items.len() > slot { let _ = try b.items.pop() }
+    while b.vias.len() > vias { let _ = try b.vias.pop() }
+    while b.geo.prims.len() > first { let _ = try b.geo.prims.pop() }
+    while b.geo.pts.len() > at { let _ = try b.geo.pts.pop() }
+    clear
+}
+
 // Grow the local obstacle set from actual collisions. Each iteration
 // checks the entire proposal against board geometry, including new bends
 // outside the original pointer sweep. Stop if a hit cannot be resolved.
 priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> Option<Request> {
-    let .Some(net) = b.net_ids.lookup(q.net) else { return .None }
-    if net == 0 { return .None }
-    let r = Request { op:"shove",path:q.path.clone(),world:[],margin:q.margin,budget:q.budget,
+    let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,
                       ids:q.ids.clone(),drill:q.drill }
-    let copper = b.enabled & pcbnew.board.ALL_CU
-    for i in 0..r.path.len() {
-        let s = r.path[i]
-        if s.a == s.b && (q.drill <= 0 || q.drill >= s.trace.width || s.trace.layers != copper) { return .None }
-        if i > 0 && (r.path[i-1].b != s.a || (r.path[i-1].trace.layers & s.trace.layers) == 0) { return .None }
-        if s.trace.layers & b.enabled & pcbnew.board.ALL_CU != s.trace.layers { return .None }
-        if s.a != s.b && s.trace.layers & (s.trace.layers-1) != 0 { return .None }
-        r.path[i].trace.net = net.to_i64()
+    if !append_lane(mut r,b,q.net,q.path,q.drill) { return .None }
+    if !q.mate_path.is_empty() {
+        if !append_lane(mut r,b,q.mate_net,q.mate_path,q.drill) { return .None }
+        for i in 0..q.path.len() {
+            for j in q.path.len()..r.path.len() {
+                if !lanes_clear(mut b,idx,r.path[i],r.path[j],q.mate_gap) { return .None }
+            }
+        }
     }
     for area in q.keepouts {
         let .Some(proxy) = fence(Guard { actor_id:"",area }) else { return .None }

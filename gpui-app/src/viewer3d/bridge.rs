@@ -99,6 +99,52 @@ fn configure_exporter(cmd: &mut Command, cli: &Path) {
         .arg(cli);
 }
 
+fn bundled_python(renderer: &Path) -> PathBuf {
+    renderer
+        .with_file_name("sexcrandr-venv")
+        .join(if cfg!(windows) {
+            "Scripts/python.exe"
+        } else {
+            "bin/python"
+        })
+}
+
+fn prepare_command(renderer: &Path, override_path: Option<PathBuf>) -> Command {
+    if let Some(path) = override_path {
+        return Command::new(path);
+    }
+    let python = bundled_python(renderer);
+    if python.is_file() {
+        return Command::new(python);
+    }
+    let mut probe = Command::new("uv");
+    no_console(&mut probe);
+    if probe
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let mut uv = Command::new("uv");
+        uv.args([
+            "run",
+            "--no-project",
+            "--with",
+            "numpy",
+            "--with",
+            "pillow",
+            "--with",
+            "pymupdf",
+            "python",
+        ]);
+        return uv;
+    }
+    Command::new(if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    })
+}
+
 // CREATE_NO_WINDOW suppresses the spawned process's console, not its SDL window.
 fn no_console(_cmd: &mut Command) {
     #[cfg(windows)]
@@ -257,35 +303,10 @@ impl Scene {
         let info = if let Some(entry) = hit {
             entry.info.clone()
         } else {
-            let bundled = Path::new(&bin)
-                .with_file_name("sexcrandr-venv")
-                .join(if cfg!(windows) {
-                    "Scripts/python.exe"
-                } else {
-                    "bin/python"
-                });
-            let python = env::var_os("BACKPLANE_SEXCRANDR_PYTHON")
-                .map(PathBuf::from)
-                .or_else(|| bundled.is_file().then_some(bundled));
-            let mut cmd = if let Some(python) = python {
-                Command::new(python)
-            } else if Command::new("uv").arg("--version").output().is_ok() {
-                let mut uv = Command::new("uv");
-                uv.args([
-                    "run",
-                    "--no-project",
-                    "--with",
-                    "numpy",
-                    "--with",
-                    "pillow",
-                    "--with",
-                    "pymupdf",
-                    "python",
-                ]);
-                uv
-            } else {
-                Command::new("python3")
-            };
+            let mut cmd = prepare_command(
+                Path::new(&bin),
+                env::var_os("BACKPLANE_SEXCRANDR_PYTHON").map(PathBuf::from),
+            );
             no_console(&mut cmd);
             cmd.current_dir(dir.path())
                 .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -580,6 +601,21 @@ pub fn capture_3d_png(
 mod tests {
     use super::*;
     #[test]
+    fn packaged_interpreter_precedes_path_and_respects_override() {
+        let root = tempfile::tempdir().unwrap();
+        let renderer = root.path().join("Studio Tools/backplane-sexcrandr");
+        let bundled = bundled_python(&renderer);
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::write(&bundled, []).unwrap();
+        assert_eq!(prepare_command(&renderer, None).get_program(), bundled);
+        let custom = root.path().join("custom python");
+        assert_eq!(
+            prepare_command(&renderer, Some(custom.clone())).get_program(),
+            custom
+        );
+    }
+
+    #[test]
     fn blood_exporter_overrides_helper_discovery_without_classic_bridge() {
         let path = Path::new("tools with spaces/blood-kicad-cli");
         let mut cmd = Command::new("python");
@@ -717,19 +753,6 @@ mod tests {
 fn native_png_capture() {
     let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
     let board = Board3dSummary::from_kicad_pcb(&path).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let out = env::var_os("KB_TEST_PNG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.path().join("studio.png"));
-    let request = RenderRequest {
-        width: 960,
-        height: 640,
-        camera: Default::default(),
-        studio: StudioBackdrop::Dark,
-        mode: RenderMode::SexcrandrRealtime,
-        samples: 4,
-        scene_json: None,
-    };
     let bridge = SexcrandrBridge::discover();
     let first = Scene::prepare(&board, bridge.clone()).unwrap();
     let start = Instant::now();
@@ -743,7 +766,72 @@ fn native_png_capture() {
             .iter()
             .any(|s| s.source == path && s.valid())
     );
-    let report = capture_3d_png(&board, &SexcrandrBridge::discover(), &request, &out).unwrap();
+    check_capture(&board, None);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires KICAD_BLOOD_CLI, SexyRendr, GPU and a populated KB_TEST_BOARD"]
+fn blood_only_scene_capture() {
+    let cli = PathBuf::from(env::var_os("KICAD_BLOOD_CLI").unwrap());
+    assert!(cli.is_absolute() && cli.is_file());
+    let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
+    let mut board = Board3dSummary::from_kicad_pcb(&path).unwrap();
+    // Exercise the unsaved snapshot path, keeping KIPRJMOD but bypassing both
+    // the shared disk cache and the in-process saved-board cache.
+    let source = path.with_file_name("studio-cold-snapshot.kicad_pcb");
+    assert!(!source.exists());
+    board.source_path = Some(source);
+    let scene = Scene::prepare(&board, SexcrandrBridge::discover()).unwrap();
+    let root = scene.manifest.parent().unwrap();
+    assert!(root.starts_with(scene.dir.path().canonicalize().unwrap()));
+    let data: Value = serde_json::from_slice(&fs::read(&scene.manifest).unwrap()).unwrap();
+    assert!(
+        data["components"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    for key in [
+        "board_glb",
+        "components_glb",
+        "solder_glb",
+        "top_basecolor",
+        "top_surface",
+        "top_normal",
+        "top_layers",
+        "bot_basecolor",
+        "bot_surface",
+        "bot_normal",
+        "bot_layers",
+    ] {
+        let file = root
+            .join(data["assets"][key].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(
+            file.starts_with(root) && file.metadata().unwrap().len() > 0,
+            "{key}"
+        );
+    }
+    check_capture(&board, Some(scene.manifest.clone()));
+}
+
+#[cfg(test)]
+fn check_capture(board: &Board3dSummary, scene_json: Option<PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = env::var_os("KB_TEST_PNG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.path().join("studio.png"));
+    let request = RenderRequest {
+        width: 960,
+        height: 640,
+        camera: Default::default(),
+        studio: StudioBackdrop::Dark,
+        mode: RenderMode::SexcrandrRealtime,
+        samples: 4,
+        scene_json,
+    };
+    let report = capture_3d_png(board, &SexcrandrBridge::discover(), &request, &out).unwrap();
     assert_eq!((report.width, report.height), (960, 640));
     let img = image::open(out).unwrap().to_rgb8();
     assert!(img.pixels().any(|p| p[0].abs_diff(p[2]) > 30));

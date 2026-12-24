@@ -1057,10 +1057,43 @@ fn job_color(color: str) -> str {
     color.clone()
 }
 
-fn stack_materials(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel) {
+fn default_material(layer: str, kind: str, thickness: i64, material: str) -> kicad_cli.model.StackMaterial {
+    kicad_cli.model.StackMaterial { layer: layer.clone(), kind: kind.clone(), thickness, material: material.clone(), color: "", epsilon: "", loss: "" }
+}
+
+// BOARD_STACKUP::BuildDefaultStackupList divides the remaining thickness
+// equally across the dielectric gaps after copper and enabled masks.
+fn default_stack(board: kicad_cli.model.BoardModel) -> Vec<kicad_cli.model.StackMaterial> {
+    let layers: Set<str> = Set.new()
+    for l in board.layers { layers.insert(l.name.replace(".Silkscreen", ".SilkS")) }
+    let stack: Vec<kicad_cli.model.StackMaterial> = []
+    let remaining = board.thickness_nm - 35000 * board.copper_layers
+    if layers.contains("F.SilkS") { stack.push(default_material("F.SilkS", "Top Silk Screen", 0, "")) }
+    if layers.contains("F.Paste") { stack.push(default_material("F.Paste", "Top Solder Paste", 0, "")) }
+    if layers.contains("F.Mask") {
+        stack.push(default_material("F.Mask", "Top Solder Mask", 10000, ""))
+        remaining -= 10000
+    }
+    if layers.contains("B.Mask") { remaining -= 10000 }
+    let i: i64 = 0
+    while i < board.copper_layers {
+        if i > 0 {
+            stack.push(default_material("dielectric $i", "", remaining / (board.copper_layers - 1), "FR4"))
+        }
+        let layer = if i == 0 { "F.Cu" } else if i+1 == board.copper_layers { "B.Cu" } else { "In${i}.Cu" }
+        stack.push(default_material(layer, "", 35000, ""))
+        i += 1
+    }
+    if layers.contains("B.Mask") { stack.push(default_material("B.Mask", "Bottom Solder Mask", 10000, "")) }
+    if layers.contains("B.Paste") { stack.push(default_material("B.Paste", "Bottom Solder Paste", 0, "")) }
+    if layers.contains("B.SilkS") { stack.push(default_material("B.SilkS", "Bottom Silk Screen", 0, "")) }
+    stack
+}
+
+fn stack_materials(mut out: std.bytes.Bytes, stack: [kicad_cli.model.StackMaterial], impedance: bool) {
     out.push_str("  \"MaterialStackup\": [")
-    for i in 0..board.stack.len() {
-        let row = board.stack[i]
+    for i in 0..stack.len() {
+        let row = stack[i]
         let kind = if row.layer.ends_with(".Cu") { "Copper" }
             else if row.layer.ends_with(".Mask") { "SolderMask" }
             else if row.layer.ends_with(".Paste") { "SolderPaste" }
@@ -1068,9 +1101,9 @@ fn stack_materials(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel) 
         let name = if kind == "Copper" { row.layer.clone() } else { row.kind.clone() }
         if i > 0 { out.push_str(",") }
         out.push_str("\n    {\"Type\":\"$kind\"")
-        if kind == "Dielectric" && i > 0 && i + 1 < board.stack.len() {
-            let a = board.stack[i-1].layer
-            let b = board.stack[i+1].layer
+        if kind == "Dielectric" && i > 0 && i + 1 < stack.len() {
+            let a = stack[i-1].layer
+            let b = stack[i+1].layer
             name = "$a/$b"
             let label = row.layer.replace("dielectric ", "dielectric layer ")
             let notes = "Type: $label (from $a to $b)"
@@ -1091,11 +1124,11 @@ fn stack_materials(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel) 
         if !row.material.is_empty() && row.material != "Not specified" {
             out.push_str(",\"Material\":")
             out.push_str(std.json.encode(row.material))
-            if board.impedance && kicad_cli.model.mm_to_nm(row.epsilon) > 1000000 {
+            if impedance && kicad_cli.model.mm_to_nm(row.epsilon) > 1000000 {
                 out.push_str(",\"DielectricConstant\":")
                 out.push_str(std.json.encode(row.epsilon))
             }
-            if board.impedance && kicad_cli.model.mm_to_nm(row.loss) > 0 {
+            if impedance && kicad_cli.model.mm_to_nm(row.loss) > 0 {
                 out.push_str(",\"LossTangent\":")
                 out.push_str(std.json.encode(row.loss))
             }
@@ -1201,9 +1234,9 @@ pub fn job_with_project(board: kicad_cli.model.BoardModel, layers: [str], protel
     out.push_str("    \"LayerNumber\": ")
     out.push_i64(board.copper_layers)
     out.push_str(",\n")
-    if !board.finish.is_empty() {
+    if board.stack.is_empty() || !board.finish.is_empty() {
         out.push_str("    \"Finish\": ")
-        out.push_str(std.json.encode(board.finish))
+        out.push_str(std.json.encode(if board.finish.is_empty() { "None" } else { board.finish.clone() }))
         out.push_str(",\n")
     }
     if board.impedance { out.push_str("    \"ImpedanceControlled\": true,\n") }
@@ -1211,7 +1244,12 @@ pub fn job_with_project(board: kicad_cli.model.BoardModel, layers: [str], protel
     out.push_str("    \"BoardThickness\": ${th}\n")
     out.push_str("  },\n")
     job_rules(mut out, board, project)
-    stack_materials(mut out, board)
+    if board.stack.is_empty() {
+        let stack = default_stack(board)
+        stack_materials(mut out, stack.view_of(), false)
+    } else {
+        stack_materials(mut out, board.stack.view_of(), board.impedance)
+    }
     out.push_str("  \"FilesAttributes\": [\n")
     let i: u64 = 0
     while i < layers.len() {

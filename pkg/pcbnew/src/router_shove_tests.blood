@@ -91,3 +91,70 @@ test "reversed shove respects two unordered junctions and ignores unrelated laye
     assert change.added[last].a == top.a && change.added[last].b == trunk.b
     assert highlight(change.added,[head]).is_empty()
 }
+
+priv fn twin_fixture() -> str {
+    crossing_fixture().replace("(layers",r#"(segment (start 1 6) (end 3 6) (width 0.25)
+        (layer "F.Cu") (net "C") (uuid "30000000-0000-4000-8000-000000000000"))
+        (layers"#)
+}
+
+test "pair shove moves one crossing around both lanes in one undoable operation" {
+    let source = twin_fixture()
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.mate_net = "C"
+    q.mate_path = [Segment { a:pt(3000000,6000000),b:pt(7000000,6000000),trace:q.path[0].trace }]
+    q.mate_gap = 750000
+    let response = snapshot_preview(mut snap,false,std.json.encode(q))? ?? ""
+    let plan = std.json.decode<BoardShove>(response)?
+    assert plan.path.len() == 2 && plan.replaced.len() == 1
+    assert plan.path[0].trace.net != plan.path[1].trace.net
+    assert !plan.displaced.is_empty() && highlight(plan.path,plan.displaced).is_empty()
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-00000000000$i") }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(d) = plan_board_shove(mut snap,"pair",0,std.json.encode(q),reg) else { assert false
+        return }
+    let doc = kicad_doc.open(source)?
+    assert commit_route(mut doc.doc,[],d,1) == "OK"
+    let after = kicad_doc.render(doc)?
+    assert after.contains("(net \"C\")") && !after.contains(plan.replaced[0])
+    assert kicad_doc.undo(mut doc.doc,"pair")
+    assert kicad_doc.render(doc)? == source
+    q.mate_gap += 1
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.mate_gap = 0
+    q.mate_net = "A"
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.mate_net = "unknown"
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+}
+
+test "pair shove checks interlane rules and restores both scratch items on rejection" {
+    let snap = snapshot(pcbnew.board.parse(twin_fixture())?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.mate_net = "C"
+    q.mate_path = [Segment { a:pt(3000000,6000000),b:pt(7000000,6000000),trace:q.path[0].trace }]
+    q.rules = r#"(version 1) (rule "lane spacing" (condition "A.NetName == 'C' && B.NetName == 'A'") (constraint clearance (min 0.8mm)))"#
+    for _ in 0..2 {
+        assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+        assert snap.configured[0].board.items.len() == snap.board.items.len()
+        assert snap.configured[0].board.geo.pts.len() == snap.board.geo.pts.len()
+    }
+    q.rules = q.rules.replace("0.8mm","0.7mm")
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+}
+
+test "a locked obstacle on only the mate rejects the entire shove" {
+    let b = pcbnew.board.parse(twin_fixture().replace("(start 5 2)", "(locked yes) (start 5 5.6)"))?
+    let snap = snapshot(move b)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+    q.mate_net = "C"
+    q.mate_path = [Segment { a:pt(3000000,6000000),b:pt(7000000,6000000),trace:q.path[0].trace }]
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    assert plan_board_shove(mut snap,"agent",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+    q.mate_path[0].b = pt(4000000,6000000)
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+    q.mate_path.push(Segment { a:pt(4100000,6000000),b:pt(4200000,6000000),trace:q.path[0].trace })
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+}

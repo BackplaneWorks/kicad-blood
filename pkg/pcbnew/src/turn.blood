@@ -1,0 +1,535 @@
+namespace pcbnew.turn
+
+// Turns, moves, flips and places board items as they stand in the file. Points turn like KiCad's
+// RotatePoint: about the origin, then moved. Coordinates are nanometres, angles degrees.
+
+/// Turn by `deg` about the origin, then move by `by`.
+@derive(Copy)
+pub struct Motion { pub deg: f64, pub by: pcbnew.geom.P }
+
+pub fn spot(m: Motion, p: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.add(pcbnew.geom.rotate(p, m.deg), m.by) }
+
+/// An angle from 0 up to 360.
+pub fn wrap(deg: f64) -> f64 {
+    let a = deg
+    while a < 0.0 { a += 360.0 }
+    while a >= 360.0 { a -= 360.0 }
+    a
+}
+
+/// An angle above -180 up to 180, as footprints keep theirs.
+pub fn half(deg: f64) -> f64 {
+    let a = deg
+    while a <= -180.0 { a += 360.0 }
+    while a > 180.0 { a -= 360.0 }
+    a
+}
+
+pub fn angle_text(deg: f64) -> str { kicad_sexpr.unfixed(pcbnew.geom.round(deg * 1000000.0), 6) }
+pub fn mm(v: i64) -> str { kicad_sexpr.unfixed(v, 6) }
+
+pub fn number(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+
+pub fn list(name: str, move rest: Vec<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name)]
+    for x in rest { out.push(x.clone()) }
+    .List(move out)
+}
+
+/// `name` at a point, with whatever else follows the two coordinates.
+priv fn located(t: kicad_sexpr.Tree, p: pcbnew.geom.P) -> kicad_sexpr.Tree {
+    let items = t.items()
+    items[1] = kicad_sexpr.atom(mm(p.x))
+    items[2] = kicad_sexpr.atom(mm(p.y))
+    .List(move items)
+}
+
+pub fn at_of(t: kicad_sexpr.Tree) -> pcbnew.geom.P { pcbnew.geom.pt(pcbnew.board.nm(t.arg(0)), pcbnew.board.nm(t.arg(1))) }
+
+/// The point in child `name`, or the origin.
+pub fn point_of(t: kicad_sexpr.Tree, name: str) -> pcbnew.geom.P {
+    match t.find(name) { .Some(x) => at_of(x), .None => pcbnew.geom.pt(0, 0) }
+}
+
+/// `(at x y angle)`
+pub fn at(p: pcbnew.geom.P, deg: f64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("at", [mm(p.x), mm(p.y), angle_text(deg)]) }
+
+/// A copy with child `value` in place of the first of that name, or added after the last list.
+pub fn set(t: kicad_sexpr.Tree, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let name = value.head()
+    if t.find(name) is .Some(_) { return t.with(name, move value) }
+    let items = t.items()
+    items.push(move value)
+    .List(move items)
+}
+
+priv fn is_point(t: kicad_sexpr.Tree) -> bool {
+    let h = t.head()
+    if h != "xy" && h != "start" && h != "end" && h != "mid" && h != "center" { return false }
+    let items = t.items()
+    items.len() >= 3 && items[1] is .Atom(_) && items[2] is .Atom(_)
+}
+
+/// Every plain point below `t`, turned and moved.
+pub fn all(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    if is_point(t) { return located(t, spot(m, at_of(t))) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(all(x, m)) }
+    .List(move out)
+}
+
+priv fn text(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    let out = all(t, m)
+    let a = t.find("at") ?? kicad_sexpr.atoms("at", ["0", "0"])
+    out.with("at", at(spot(m, at_of(a)), wrap(number(a.arg(2)) + m.deg)))
+}
+
+/// A text box or table cell keeps its box upright; its centre moves and its text turns.
+priv fn text_box(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    if t.find("start") is .None { return all(t, m) }
+    let a = point_of(t, "start")
+    let b = point_of(t, "end")
+    let x = (a.x + b.x).to_f64() * 0.5
+    let y = (a.y + b.y).to_f64() * 0.5
+    let r = turned_f(x, y, m.deg)
+    let d = pcbnew.geom.pt(pcbnew.geom.round(r.0 - x) + m.by.x, pcbnew.geom.round(r.1 - y) + m.by.y)
+    let out = t.with("start", kicad_sexpr.atoms("start", [mm(a.x + d.x), mm(a.y + d.y)]))
+    out = out.with("end", kicad_sexpr.atoms("end", [mm(b.x + d.x), mm(b.y + d.y)]))
+    set(out.without(["render_cache"]), kicad_sexpr.atoms("angle", [angle_text(wrap(number(t.value("angle", 0)) + m.deg))]))
+}
+
+priv fn turned_f(x: f64, y: f64, deg: f64) -> (f64, f64) {
+    let a = wrap(deg)
+    if a == 0.0 { return (x, y) }
+    if a == 90.0 { return (y, -x) }
+    if a == 180.0 { return (-x, -y) }
+    if a == 270.0 { return (-y, x) }
+    let t = a * 3.14159265358979323846 / 180.0
+    (y * t.sin() + x * t.cos(), y * t.cos() - x * t.sin())
+}
+
+priv fn args(t: Option<kicad_sexpr.Tree>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let .Some(x) = t else { return out }
+    let items = x.items()
+    for i in 1..items.len() { out.push(pcbnew.board.nm(items[i].raw())) }
+    out
+}
+
+/// The grid is laid out again around the first cell, so rounding does not pull cells apart.
+priv fn table(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    let .Some(holder) = t.find("cells") else { return t.clone() }
+    let cells: Vec<kicad_sexpr.Tree> = []
+    for c in holder.items() { if c is .List(_) { cells.push(text_box(c, m)) } }
+    let widths = args(t.find("column_widths"))
+    let heights = args(t.find("row_heights"))
+    if cells.is_empty() || widths.is_empty() || heights.is_empty() { return t.clone() }
+    let deg = number(cells[0].value("angle", 0))
+    let a = point_of(cells[0], "start")
+    let b = point_of(cells[0], "end")
+    let c0 = pcbnew.geom.mid(a, b)
+    let first = span_size(cells[0], widths, heights, 0, 0)
+    let origin = pcbnew.geom.pt(c0.x - first.0 / 2, c0.y - first.1 / 2)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("cells")]
+    let y = origin.y
+    for row in 0..heights.len() {
+        let x = origin.x
+        for col in 0..widths.len() {
+            let k = row * widths.len() + col
+            if k < cells.len() {
+                let size = span_size(cells[k], widths, heights, col, row)
+                // Turned about the first centre, box upright.
+                let cx = x.to_f64() + size.0.to_f64() * 0.5
+                let cy = y.to_f64() + size.1.to_f64() * 0.5
+                let r = turned_f(cx - c0.x.to_f64(), cy - c0.y.to_f64(), deg)
+                let dx = pcbnew.geom.round(r.0 + c0.x.to_f64() - cx)
+                let dy = pcbnew.geom.round(r.1 + c0.y.to_f64() - cy)
+                let q = cells[k].with("start", kicad_sexpr.atoms("start", [mm(x + dx), mm(y + dy)]))
+                out.push(q.with("end", kicad_sexpr.atoms("end", [mm(x + dx + size.0), mm(y + dy + size.1)])))
+            }
+            x += widths[col]
+        }
+        y += heights[row]
+    }
+    t.with("cells", .List(move out))
+}
+
+priv fn span_size(cell: kicad_sexpr.Tree, widths: [i64], heights: [i64], col: u64, row: u64) -> (i64, i64) {
+    let cols = std.num.max(std.num.parse_u64(cell.value("span", 0)) ?? 1, 1)
+    let rows = std.num.max(std.num.parse_u64(cell.value("span", 1)) ?? 1, 1)
+    let w: i64 = 0
+    let h: i64 = 0
+    for i in col..std.num.min(col + cols, widths.len()) { w += widths[i] }
+    for i in row..std.num.min(row + rows, heights.len()) { h += heights[i] }
+    (w, h)
+}
+
+priv fn corner(m: Motion, x: i64, y: i64, name: str) -> kicad_sexpr.Tree {
+    let s = spot(m, pcbnew.geom.pt(x, y))
+    kicad_sexpr.atoms(name, [mm(s.x), mm(s.y)])
+}
+
+/// A rectangle that is no longer upright becomes a polygon.
+priv fn rectangle(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    let a = wrap(m.deg)
+    if a == 0.0 || a == 90.0 || a == 180.0 || a == 270.0 { return all(t, m) }
+    let p = point_of(t, "start")
+    let q = point_of(t, "end")
+    let x0 = std.num.min(p.x, q.x)
+    let y0 = std.num.min(p.y, q.y)
+    let x1 = std.num.max(p.x, q.x)
+    let y1 = std.num.max(p.y, q.y)
+    let r = pcbnew.board.nm(t.value("radius", 0))
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    if r <= 0 {
+        for c in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] { pts.push(corner(m, c.0, c.1, "xy")) }
+    } else {
+        let k = pcbnew.geom.round(r.to_f64() * (1.0 - 0.70710678118654752))
+        for e in [
+            ((x1 - r, y0), (x1 - k, y0 + k), (x1, y0 + r)), ((x1, y1 - r), (x1 - k, y1 - k), (x1 - r, y1))
+            ((x0 + r, y1), (x0 + k, y1 - k), (x0, y1 - r)), ((x0, y0 + r), (x0 + k, y0 + k), (x0 + r, y0))
+        ] { pts.push(list("arc", [corner(m, e.0.0, e.0.1, "start"), corner(m, e.1.0, e.1.1, "mid"), corner(m, e.2.0, e.2.1, "end")])) }
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(t.head().replace("_rect", "_poly")), .List(move pts)]
+    for x in t.without(["start", "end", "radius"]).items() { if x is .List(_) { out.push(x.clone()) } }
+    .List(move out)
+}
+
+priv fn dimension(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    let turn = m
+    let out = t.clone()
+    if t.value("type", 0) == "orthogonal" {
+        // Drawn along an axis, so the nearest quarter turn decides which.
+        let a = half(m.deg)
+        turn.deg = a
+        let flat = t.value("orientation", 0) == "0"
+        let height = pcbnew.board.nm(t.value("height", 0))
+        if a > 45.0 && a <= 135.0 {
+            if !flat { height = -height }
+            flat = !flat
+        } else if a < -45.0 && a >= -135.0 {
+            if flat { height = -height }
+            flat = !flat
+        } else if a > 135.0 || a < -135.0 { height = -height }
+        out = set(out, kicad_sexpr.atoms("orientation", [if flat { "0" } else { "1" }]))
+        out = set(out, kicad_sexpr.atoms("height", [mm(height)]))
+    }
+    if t.find("pts") is .Some(p) { out = out.with("pts", all(p, turn)) }
+    if t.find("gr_text") is .Some(x) {
+        let q = text(x, turn).without(["render_cache"])
+        if t.find("style") is .Some(s) {
+            if s.value("keep_text_aligned", 0) == "yes" {
+                // Text that would read upside down turns over.
+                let a = wrap(number(q.value("at", 2)))
+                if a > 90.0 && a <= 270.0 { q = q.with("at", at(point_of(q, "at"), wrap(a - 180.0))) }
+            }
+        }
+        out = out.with("gr_text", move q)
+    }
+    out
+}
+
+/// A copy of a board item turned and moved.
+pub fn turned(t: kicad_sexpr.Tree, m: Motion) -> kicad_sexpr.Tree {
+    let h = t.head()
+    if h == "gr_text" || h == "barcode" { return text(t, m) }
+    if h == "gr_text_box" { return text_box(t, m) }
+    if h == "table" { return table(t, m) }
+    if h == "dimension" { return dimension(t, m) }
+    if h == "gr_rect" { return rectangle(t, m) }
+    if h == "via" || h == "target" || h == "image" || h == "point" {
+        let .Some(a) = t.find("at") else { return t.clone() }
+        return t.with("at", located(a, spot(m, at_of(a))))
+    }
+    if h == "gr_ellipse" || h == "gr_ellipse_arc" {
+        return all(t, m).with("rotation_angle", kicad_sexpr.atoms("rotation_angle", [angle_text(number(t.value("rotation_angle", 0)) - m.deg)]))
+    }
+    all(t, m)
+}
+
+// ---- the other side ----
+
+/// The layer a flip moves `name` to. Inner layers swap by depth.
+pub fn other_side(name: str, copper: u64) -> str {
+    if name.starts_with("F.") { return "B.${name[2..name.len()]}" }
+    if name.starts_with("B.") { return "F.${name[2..name.len()]}" }
+    if name.starts_with("In") && name.ends_with(".Cu") && copper >= 4 {
+        let n = std.num.parse_u64(name[2..name.len() - 3]) ?? 0
+        if n > 0 && n + 1 < copper { return "In${copper - 1 - n}.Cu" }
+    }
+    name.clone()
+}
+
+priv fn swap_layers(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let items = t.items()
+    for i in 0..items.len() {
+        out.push(if i > 0 && items[i] is .Atom(_) && items[i].raw().starts_with("\"") { kicad_sexpr.quoted(other_side(items[i].text(), copper)) } else { items[i].clone() })
+    }
+    .List(move out)
+}
+
+/// Layer lists below `t`, those of pad stacks and drills too.
+priv fn flip_layers(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let h = t.head()
+    if h == "layers" || h == "filled_areas" { return swap_layers(t, copper) }
+    if h == "layer" {
+        let own = swap_layers(t, copper)
+        let out: Vec<kicad_sexpr.Tree> = []
+        for x in own.items() { out.push(flip_layers(x, copper)) }
+        return .List(move out)
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(flip_layers(x, copper)) }
+    .List(move out)
+}
+
+priv fn mirrored(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let h = t.head()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(mirrored(x)) }
+    let made = if is_point(t) { located(t, pcbnew.geom.pt(at_of(t).x, -at_of(t).y)) } else { kicad_sexpr.Tree.List(move out) }
+    // An arc keeps its direction, so its ends change places.
+    if h.ends_with("_arc") || h == "arc" {
+        if made.find("mid") is .Some(_) {
+            let s = point_of(made, "start")
+            let e = point_of(made, "end")
+            made = made.with("start", kicad_sexpr.atoms("start", [mm(e.x), mm(e.y)])).with("end", kicad_sexpr.atoms("end", [mm(s.x), mm(s.y)]))
+        }
+    }
+    if h.ends_with("_ellipse") || h.ends_with("_ellipse_arc") {
+        made = made.with("rotation_angle", kicad_sexpr.atoms("rotation_angle", [angle_text(-number(t.value("rotation_angle", 0)))]))
+        if h.ends_with("_arc") {
+            made = made.with("start_angle", kicad_sexpr.atoms("start_angle", [angle_text(-number(t.value("end_angle", 0)))]))
+            made = made.with("end_angle", kicad_sexpr.atoms("end_angle", [angle_text(-number(t.value("start_angle", 0)))]))
+        }
+    }
+    made
+}
+
+/// How a footprint's text stands: angle in the footprint's frame, and its alignment.
+priv struct Stance { deg: f64, h: i64, v: i64, mirror: bool, upright: bool }
+
+priv fn stance(t: kicad_sexpr.Tree, turn: f64) -> Stance {
+    let s = Stance { deg: number(t.value("at", 2)) - turn, h: 0, v: 0, mirror: false, upright: t.value("unlocked", 0) != "yes" }
+    let .Some(e) = t.find("effects") else { return s }
+    let .Some(j) = e.find("justify") else { return s }
+    for x in j.items() {
+        let w = x.raw()
+        if w == "left" { s.h = -1 }
+        if w == "right" { s.h = 1 }
+        if w == "top" { s.v = -1 }
+        if w == "bottom" { s.v = 1 }
+        if w == "mirror" { s.mirror = true }
+    }
+    s
+}
+
+priv fn upright(mut s: Stance, turn: f64) {
+    let a = wrap(s.deg + turn)
+    if !s.upright || a < 180.0 { return }
+    s.h = -s.h
+    s.v = -s.v
+    s.deg = wrap(a + 180.0) - turn
+}
+
+priv fn stand(t: kicad_sexpr.Tree, s: Stance, turn: f64) -> kicad_sexpr.Tree {
+    let words: Vec<str> = []
+    if s.h < 0 { words.push("left") }
+    if s.h > 0 { words.push("right") }
+    if s.v < 0 { words.push("top") }
+    if s.v > 0 { words.push("bottom") }
+    if s.mirror { words.push("mirror") }
+    let out = t.with("at", at(point_of(t, "at"), wrap(s.deg + turn))).without(["render_cache"])
+    let .Some(e) = t.find("effects") else { return out }
+    let fx = e.without(["justify"])
+    if !words.is_empty() { fx = set(fx, kicad_sexpr.atoms("justify", words)) }
+    out.with("effects", move fx)
+}
+
+// ---- footprints ----
+
+priv struct Pose { at: pcbnew.geom.P, deg: f64, scaled: bool }
+
+priv fn pose(fp: kicad_sexpr.Tree) -> Pose {
+    if fp.find("transform") is .Some(t) { return Pose { at: point_of(t, "translate"), deg: number(t.value("rotate", 0)), scaled: true } }
+    Pose { at: point_of(fp, "at"), deg: number(fp.value("at", 2)), scaled: false }
+}
+
+priv fn is_text(t: kicad_sexpr.Tree) -> bool {
+    let h = t.head()
+    h == "fp_text" || (h == "property" && t.find("at") is .Some(_))
+}
+
+/// Text `to` standing and drawn like `from`, turned with the footprint. Its words and identity stay.
+priv fn like_text(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, deg: f64) -> kicad_sexpr.Tree {
+    let keep = ["at", "layer", "hide", "unlocked", "effects", "render_cache"]
+    let out = to.without(keep)
+    let a = from.find("at") ?? at(pcbnew.geom.pt(0, 0), 0.0)
+    out = set(out, at(at_of(a), wrap(number(a.arg(2)) + deg)))
+    for name in ["unlocked", "layer", "hide", "effects"] { if from.find(name) is .Some(x) { out = set(out, move x) } }
+    out
+}
+
+/// Pad `to` with the shape, layers and settings of `from`. Number, net, place and identity stay.
+priv fn like_pad(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, deg: f64) -> kicad_sexpr.Tree {
+    let own = ["net", "pinfunction", "pintype", "die_length", "die_delay", "uuid", "tstamp", "locked", "zone_layer_connections", "sim_electrical_type"]
+    let out: Vec<kicad_sexpr.Tree> = []
+    let drop: Vec<str> = ["at"]
+    for x in own { drop.push(x.clone()) }
+    for x in from.without(drop).items() { out.push(x.clone()) }
+    out[1] = if from.arg(1) == "np_thru_hole" { kicad_sexpr.quoted("") } else { to.items()[1].clone() }
+    out.push(at(point_of(to, "at"), wrap(number(from.value("at", 2)) + deg)))
+    for name in own { if to.find(name) is .Some(x) { out.push(move x) } }
+    .List(move out)
+}
+
+priv fn flip_shape(x: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let q = x.clone()
+    for name in ["rect_delta", "offset"] { if q.find(name) is .Some(d) { q = q.with(name, located(d, pcbnew.geom.pt(at_of(d).x, -at_of(d).y))) } }
+    if q.find("drill") is .Some(d) { if d.find("offset") is .Some(o) { q = q.with("drill", d.with("offset", located(o, pcbnew.geom.pt(at_of(o).x, -at_of(o).y)))) } }
+    if q.find("chamfer") is .Some(c) {
+        let words: Vec<str> = []
+        for w in c.items() { if w.raw() != "chamfer" { words.push(if w.raw().starts_with("top") { w.raw().replace("top", "bottom") } else { w.raw().replace("bottom", "top") }) } }
+        q = q.with("chamfer", kicad_sexpr.atoms("chamfer", words))
+    }
+    q
+}
+
+priv fn flip_pad(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
+    let out = mirrored(flip_layers(t, copper))
+    let a = t.find("at") ?? at(pcbnew.geom.pt(0, 0), 0.0)
+    out = out.with("at", at(pcbnew.geom.pt(at_of(a).x, -at_of(a).y), number(a.arg(2))))
+    out = flip_shape(out)
+    if out.find("padstack") is .Some(s) {
+        let layers: Vec<kicad_sexpr.Tree> = []
+        for x in s.items() { layers.push(if x.head() == "layer" { flip_shape(x) } else { x.clone() }) }
+        out = out.with("padstack", .List(move layers))
+    }
+    out
+}
+
+/// Footprint `to` placed the way `from` is, both turned and moved by `m`: same side, angle, texts,
+/// pad settings and 3D models. `copper` is the number of copper layers.
+pub fn placed(from: kicad_sexpr.Tree, to: kicad_sexpr.Tree, m: Motion, copper: u64) -> kicad_sexpr.Tree {
+    let src = pose(from)
+    let old = pose(to)
+    let side = from.find("layer") ?? kicad_sexpr.strings("layer", ["F.Cu"])
+    let over = side.arg(0) != to.value("layer", 0)
+    let deg = half(src.deg + m.deg)
+    let spot_ = spot(m, src.at)
+    let texts: Vec<kicad_sexpr.Tree> = []
+    let pads: Vec<kicad_sexpr.Tree> = []
+    for x in from.items() {
+        if is_text(x) { texts.push(x.clone()) }
+        if x.head() == "pad" { pads.push(x.clone()) }
+    }
+    let items = to.items()
+    // Which text or pad of `from` each child takes after.
+    let match_: Vec<Option<u64>> = []
+    for _ in items { match_.push(.None) }
+    for k in 0..texts.len() {
+        let t = texts[k]
+        let best: Option<u64> = .None
+        for i in 0..items.len() {
+            if !is_text(items[i]) || items[i].head() != t.head() || match_[i] is .Some(_) { continue }
+            if t.head() == "property" {
+                if items[i].arg(0) != t.arg(0) { continue }
+                best = .Some(i)
+                break
+            }
+            if items[i].arg(1) != t.arg(1) { continue }
+            best = .Some(i)
+            if items[i].value("layer", 0) == t.value("layer", 0) { break }
+        }
+        if best is .Some(i) { match_[i] = .Some(k) }
+    }
+    for k in 0..pads.len() {
+        for i in 0..items.len() {
+            if items[i].head() == "pad" && match_[i] is .None && items[i].arg(0) == pads[k].arg(0) {
+                match_[i] = .Some(k)
+                break
+            }
+        }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        let h = x.head()
+        if x is .Atom(_) || h == "" {
+            out.push(move x)
+        } else if h == "transform" {
+            let s = x.with("translate", kicad_sexpr.atoms("translate", [mm(spot_.x), mm(spot_.y)]))
+            out.push(s.with("rotate", kicad_sexpr.atoms("rotate", [angle_text(deg)])))
+        } else if h == "at" {
+            out.push(at(spot_, deg))
+        } else if h == "layer" {
+            out.push(side.clone())
+        } else if h == "model" {
+            if x.value("type", 0) == "extruded" { out.push(move x) }
+        } else if is_text(x) {
+            if match_[i] is .Some(k) {
+                out.push(like_text(texts[k], x, m.deg))
+                continue
+            }
+            let s = stance(x, old.deg)
+            if over {
+                s.deg = 180.0 - s.deg
+                s.mirror = !s.mirror
+                x = flip_layers(x, copper)
+                let a = point_of(x, "at")
+                x = x.with("at", at(pcbnew.geom.pt(a.x, -a.y), 0.0))
+                upright(mut s, half(-old.deg) + 180.0)
+            }
+            if m.deg != 0.0 { upright(mut s, deg) }
+            out.push(stand(x, s, deg))
+        } else if h == "pad" {
+            if over { x = flip_pad(x, copper) }
+            if match_[i] is .Some(k) { x = like_pad(pads[k], x, m.deg) } else {
+                let own = number(x.value("at", 2)) - old.deg
+                x = x.with("at", at(point_of(x, "at"), wrap(deg + (if over { -own } else { own }))))
+            }
+            out.push(move x)
+        } else if h == "zone" {
+            if over { x = flip_layers(mirrored(x), copper) }
+            if !old.scaled {
+                // Older files keep a footprint's zones in board coordinates.
+                let zero = pcbnew.geom.pt(0, 0)
+                let back = all(all(items[i], Motion { deg: 0.0, by: pcbnew.geom.sub(zero, old.at) }), Motion { deg: -old.deg, by: zero })
+                if over { back = flip_layers(mirrored(back), copper) }
+                x = all(back, Motion { deg: deg, by: spot_ })
+            }
+            out.push(move x)
+        } else if h.starts_with("fp_") || h == "dimension" || h == "table" || h == "barcode" || h == "image" || h == "point" {
+            if over { x = flip_drawing(x, copper) }
+            out.push(move x)
+        } else { out.push(move x) }
+    }
+    for x in from.items() { if x.head() == "model" && x.value("type", 0) != "extruded" { out.push(x.clone()) } }
+    .List(move out)
+}
+
+priv fn flip_drawing(t: kicad_sexpr.Tree, copper: u64) -> kicad_sexpr.Tree {
+    let out = mirrored(t)
+    if t.head() != "point" { out = flip_layers(out, copper) }
+    if t.find("at") is .Some(a) { out = out.with("at", located(a, pcbnew.geom.pt(at_of(a).x, -at_of(a).y))) }
+    if t.head() == "fp_text_box" {
+        out = set(out, kicad_sexpr.atoms("angle", [angle_text(wrap(180.0 - number(t.value("angle", 0))))]))
+        if out.find("effects") is .Some(e) {
+            let words: Vec<str> = []
+            let was = false
+            if e.find("justify") is .Some(j) { for w in j.items() {
+                if w.raw() == "mirror" { was = true } else if w.raw() != "justify" { words.push(w.raw()) }
+            } }
+            if !was { words.push("mirror") }
+            let fx = e.without(["justify"])
+            if !words.is_empty() { fx = set(fx, kicad_sexpr.atoms("justify", words)) }
+            out = out.with("effects", move fx)
+        }
+    }
+    if t.head() == "dimension" { if t.find("height") is .Some(h) { out = out.with("height", kicad_sexpr.atoms("height", [mm(-pcbnew.board.nm(h.arg(0)))])) } }
+    out
+}

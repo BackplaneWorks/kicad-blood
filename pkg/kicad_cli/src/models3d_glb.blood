@@ -1,0 +1,520 @@
+/// Native glTF 2.0 GLB component + board assembly exporter (`pcb export glb`)
+/// backed by Wing 1's `pcbnew.models3d` (`resolve_board_3d` & `compute_model_matrix`),
+/// pure-Blood VRML 2.0 (`.wrl`) mesh parser, optional `backplane-step2glb` STEP meshing,
+/// and footprint-sized proxy fallback — zero regular KiCad dependency.
+namespace kicad_cli.models3d_glb
+
+pub struct GlbPrim {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub indices: Vec<u32>
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub metallic: f32
+    pub roughness: f32
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn json_esc(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 2)
+    o.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' { o.push_byte('\\') }
+        if c >= 32 { o.push_byte(c) }
+    }
+    o.push_byte('"')
+    o.to_str() ?? "\"\""
+}
+
+priv fn is_ws_or_sep(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ','
+}
+
+/// Parse floating-point numbers from a bracketed `[ ... ]` block starting at `start`.
+priv fn parse_f32_list(text: str, start: u64, end: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i = start
+    while i < end {
+        while i < end && is_ws_or_sep(text.byte(i)) { i += 1 }
+        if i >= end { break }
+        if text.byte(i) == '#' {
+            while i < end && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let s = i
+        while i < end && !is_ws_or_sep(text.byte(i)) && text.byte(i) != ']' { i += 1 }
+        if i > s {
+            let v = std.num.parse_f64(text[s..i]) ?? 0.0
+            out.push(v.to_f32())
+        }
+    }
+    out
+}
+
+/// Parse signed integer indices from a bracketed `[ ... ]` block starting at `start`.
+priv fn parse_i32_list(text: str, start: u64, end: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let i = start
+    while i < end {
+        while i < end && is_ws_or_sep(text.byte(i)) { i += 1 }
+        if i >= end { break }
+        if text.byte(i) == '#' {
+            while i < end && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let s = i
+        while i < end && !is_ws_or_sep(text.byte(i)) && text.byte(i) != ']' { i += 1 }
+        if i > s {
+            let v = std.num.parse_i64(text[s..i]) ?? -1
+            out.push(v.to_i32())
+        }
+    }
+    out
+}
+
+priv fn find_substr_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() || needle.is_empty() || from + needle.len() > text.len() { return .None }
+    let sub = text[from..text.len()]
+    let idx = sub.find(needle) catch { _ => return .None }
+    .Some(from + idx)
+}
+
+priv fn find_bracket_block(text: str, from: u64) -> Option<(u64, u64)> {
+    let lb = find_substr_from(text, "[", from)?
+    let rb = find_substr_from(text, "]", lb + 1)?
+    .Some((lb + 1, rb))
+}
+
+/// Parse VRML 2.0 ASCII `.wrl` `Shape` / `IndexedFaceSet` meshes into glTF Y-up metres primitives.
+/// KiCad VRML models use 0.1 inch = 2.54 mm per unit (Z-up).
+pub fn parse_wrl_prims(text: str) -> Vec<GlbPrim> {
+    let prims: Vec<GlbPrim> = []
+    let pos: u64 = 0
+    let scale_m: f32 = 0.00254 // 2.54 mm -> metres
+    while pos < text.len() {
+        let .Some(sh_idx) = find_substr_from(text, "Shape", pos) else { break }
+        let next_sh = find_substr_from(text, "Shape", sh_idx + 5) ?? text.len()
+        pos = next_sh
+
+        // Extract diffuseColor and transparency inside this Shape block
+        let r: f32 = 0.35
+        let g: f32 = 0.35
+        let b: f32 = 0.38
+        let a: f32 = 1.0
+        if find_substr_from(text, "diffuseColor", sh_idx) is .Some(dc) && dc < next_sh {
+            let nl = find_substr_from(text, "\n", dc) ?? next_sh
+            let vals = parse_f32_list(text, dc + 12, if nl < next_sh { nl } else { next_sh })
+            if vals.len() >= 3 { r = vals[0]; g = vals[1]; b = vals[2] }
+        }
+        if find_substr_from(text, "transparency", sh_idx) is .Some(tr) && tr < next_sh {
+            let nl = find_substr_from(text, "\n", tr) ?? next_sh
+            let vals = parse_f32_list(text, tr + 12, if nl < next_sh { nl } else { next_sh })
+            if vals.len() >= 1 { a = 1.0 - vals[0] }
+        }
+
+        // Extract point [...] and coordIndex [...]
+        let .Some(pt_kw) = find_substr_from(text, "point", sh_idx) else { continue }
+        if pt_kw >= next_sh { continue }
+        let .Some((ps, pe)) = find_bracket_block(text, pt_kw + 5) else { continue }
+        if pe > next_sh { continue }
+        let .Some(ci_kw) = find_substr_from(text, "coordIndex", pe) else { continue }
+        if ci_kw >= next_sh { continue }
+        let .Some((cs, ce)) = find_bracket_block(text, ci_kw + 10) else { continue }
+        if ce > next_sh { continue }
+
+        let pts = parse_f32_list(text, ps, pe)
+        let idxs = parse_i32_list(text, cs, ce)
+        let vcount = pts.len() / 3
+        if vcount < 3 || idxs.len() < 3 { continue }
+
+        // Build non-indexed flat-shaded triangles in glTF Y-up metres: (x, z, -y) * 0.00254
+        let out_pos: Vec<f32> = []
+        let out_nrm: Vec<f32> = []
+        let out_idx: Vec<u32> = []
+        let face: Vec<u64> = []
+        for raw_i in idxs {
+            if raw_i < 0 {
+                if face.len() >= 3 {
+                    let i0 = face[0]
+                    for k in 1..(face.len() - 1) {
+                        let i1 = face[k]
+                        let i2 = face[k + 1]
+                        if i0 >= vcount || i1 >= vcount || i2 >= vcount { continue }
+                        let ax = pts[i0 * 3] * scale_m
+                        let ay = pts[i0 * 3 + 2] * scale_m
+                        let az = -pts[i0 * 3 + 1] * scale_m
+                        let bx = pts[i1 * 3] * scale_m
+                        let by = pts[i1 * 3 + 2] * scale_m
+                        let bz = -pts[i1 * 3 + 1] * scale_m
+                        let cx = pts[i2 * 3] * scale_m
+                        let cy = pts[i2 * 3 + 2] * scale_m
+                        let cz = -pts[i2 * 3 + 1] * scale_m
+                        let ux = bx - ax; let uy = by - ay; let uz = bz - az
+                        let vx = cx - ax; let vy = cy - ay; let vz = cz - az
+                        let nx = uy * vz - uz * vy
+                        let ny = uz * vx - ux * vz
+                        let nz = ux * vy - uy * vx
+                        let l = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                        if l > 0.0 { nx = nx / l; ny = ny / l; nz = nz / l } else { nx = 0.0; ny = 1.0; nz = 0.0 }
+                        let base = (out_pos.len() / 3).to_u32()
+                        out_pos.push(ax); out_pos.push(ay); out_pos.push(az)
+                        out_pos.push(bx); out_pos.push(by); out_pos.push(bz)
+                        out_pos.push(cx); out_pos.push(cy); out_pos.push(cz)
+                        for _ in 0..3 { out_nrm.push(nx); out_nrm.push(ny); out_nrm.push(nz) }
+                        out_idx.push(base); out_idx.push(base + 1); out_idx.push(base + 2)
+                    }
+                }
+                face.clear()
+            } else {
+                face.push(raw_i.to_u64())
+            }
+        }
+        if !out_idx.is_empty() {
+            prims.push(GlbPrim {
+                positions: move out_pos,
+                normals: move out_nrm,
+                indices: move out_idx,
+                r, g, b, a,
+                metallic: 0.15,
+                roughness: 0.55,
+            })
+        }
+    }
+    prims
+}
+
+/// Synthesize a clean 3D box proxy (in glTF Y-up metres, sitting on Y=0..h) when a STEP/WRL
+/// model file cannot be tessellated natively.
+pub fn make_proxy_box_prim(w_mm: f64, d_mm: f64, h_mm: f64, ref_des: str) -> GlbPrim {
+    let hw = (w_mm * 0.0005).to_f32()
+    let hd = (d_mm * 0.0005).to_f32()
+    let hh = (h_mm * 0.001).to_f32()
+    let pos: Vec<f32> = []
+    let nrm: Vec<f32> = []
+    let idx: Vec<u32> = []
+
+    // 6 faces (each 2 triangles, CCW outward in Y-up)
+    let faces: [((f32,f32,f32), (f32,f32,f32), (f32,f32,f32), (f32,f32,f32), (f32,f32,f32)); 6] = [
+        ((-hw, hh, -hd), (-hw, hh,  hd), ( hw, hh,  hd), ( hw, hh, -hd), ( 0.0,  1.0,  0.0)), // +Y top
+        ((-hw, 0.0, hd), (-hw, 0.0,-hd), ( hw, 0.0,-hd), ( hw, 0.0, hd), ( 0.0, -1.0,  0.0)), // -Y bot
+        ((-hw, 0.0, hd), ( hw, 0.0, hd), ( hw, hh,  hd), (-hw, hh,  hd), ( 0.0,  0.0,  1.0)), // +Z
+        (( hw, 0.0,-hd), (-hw, 0.0,-hd), (-hw, hh, -hd), ( hw, hh, -hd), ( 0.0,  0.0, -1.0)), // -Z
+        (( hw, 0.0, hd), ( hw, 0.0,-hd), ( hw, hh, -hd), ( hw, hh,  hd), ( 1.0,  0.0,  0.0)), // +X
+        ((-hw, 0.0,-hd), (-hw, 0.0, hd), (-hw, hh,  hd), (-hw, hh, -hd), (-1.0,  0.0,  0.0)), // -X
+    ]
+    for f in faces {
+        let base = (pos.len() / 3).to_u32()
+        for v in [f.0, f.1, f.2, f.3] {
+            pos.push(v.0); pos.push(v.1); pos.push(v.2)
+            nrm.push(f.4.0); nrm.push(f.4.1); nrm.push(f.4.2)
+        }
+        idx.push(base); idx.push(base + 1); idx.push(base + 2)
+        idx.push(base); idx.push(base + 2); idx.push(base + 3)
+    }
+
+    let (r, g, b, met, rgh) = if ref_des.starts_with("C") {
+        (0.58f32, 0.44f32, 0.28f32, 0.1f32, 0.45f32)
+    } else if ref_des.starts_with("R") {
+        (0.14f32, 0.14f32, 0.16f32, 0.1f32, 0.55f32)
+    } else if ref_des.starts_with("J") || ref_des.starts_with("P") {
+        (0.72f32, 0.72f32, 0.74f32, 0.75f32, 0.30f32)
+    } else if ref_des.starts_with("L") || ref_des.starts_with("FB") {
+        (0.24f32, 0.24f32, 0.26f32, 0.2f32, 0.50f32)
+    } else {
+        (0.12f32, 0.12f32, 0.13f32, 0.05f32, 0.50f32)
+    }
+    GlbPrim { positions: move pos, normals: move nrm, indices: move idx, r, g, b, a: 1.0, metallic: met, roughness: rgh }
+}
+
+/// Convert a KiCad 4x4 row-major Z-up mm placement matrix to a glTF 2.0 4x4 column-major Y-up metres matrix.
+pub fn kicad_mm_to_gltf_col_major(m: [f64]) -> Vec<f64> {
+    if m.len() < 16 {
+        return [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0]
+    }
+    // Row-major glTF matrix G = S * M * S^-1:
+    // Row 0: [  m0,   m2,  -m1,  m3*0.001 ]
+    // Row 1: [  m8,  m10,  -m9, m11*0.001 ]
+    // Row 2: [ -m4,  -m6,   m5, -m7*0.001 ]
+    // Row 3: [   0,    0,    0,         1 ]
+    let g00 =  m[0];  let g01 =  m[2];  let g02 = -m[1];  let g03 =  m[3] * 0.001
+    let g10 =  m[8];  let g11 = m[10];  let g12 = -m[9];  let g13 = m[11] * 0.001
+    let g20 = -m[4];  let g21 = -m[6];  let g22 =  m[5];  let g23 = -m[7] * 0.001
+    // Column-major order for glTF node.matrix
+    [
+        g00, g10, g20, 0.0,
+        g01, g11, g21, 0.0,
+        g02, g12, g22, 0.0,
+        g03, g13, g23, 1.0,
+    ]
+}
+
+priv fn try_sibling_wrl(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.ends_with(".wrl") || path.ends_with(".WRL") {
+        if (try std.sys.Fs.stat(path)).ok().is_some() { return .Some(path.clone()) }
+        return .None
+    }
+    let dot = path.rfind(".") ?? path.len()
+    if dot < path.len() {
+        let cand = "${path[0..dot]}.wrl"
+        if (try std.sys.Fs.stat(cand)).ok().is_some() { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn default_env() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    for k in [
+        "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR",
+        "KICAD_3DMODEL_DIR", "HOME", "USERPROFILE",
+    ] {
+        if std.sys.Env.var(k) is .Some(v) { m.insert(k.clone(), move v) }
+    }
+    if !m.contains("KICAD10_3DMODEL_DIR") {
+        let candidates: Vec<str> = []
+        if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .Some(d) { candidates.push("$d/3dmodels") }
+        if std.sys.Env.var("KICAD_RUNTIME") is .Some(d) { candidates.push("$d/share/kicad/3dmodels") }
+        candidates.push("/usr/share/kicad/3dmodels")
+        candidates.push("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels")
+        for c in candidates {
+            if (try std.sys.Fs.stat(c)).ok().is_some() {
+                m.insert("KICAD10_3DMODEL_DIR", c.clone())
+                break
+            }
+        }
+    }
+    m
+}
+
+/// Compute KiCad's exact component seating Z levels (in mm) per `step_pcb_model.cpp:4869-4884`:
+///   top    = substrate_mm + F.Cu_thickness_mm + 0.05 (BOARD_OFFSET)
+///   bottom = -(B.Cu_thickness_mm + 0.05)
+priv fn stackup_seating_z_mm(pcb_text: str, fallback_mm: f64) -> (f64, f64) {
+    let bm = kicad_cli.model.parse_board(pcb_text, "board.kicad_pcb")
+    let sub_mm = if bm.substrate_nm >= 10_000 {
+        bm.substrate_nm.to_f64() / 1_000_000.0
+    } else if bm.thickness_nm > 0 {
+        bm.thickness_nm.to_f64() / 1_000_000.0
+    } else {
+        fallback_mm
+    }
+    let f_cu_mm: f64 = 0.0
+    let b_cu_mm: f64 = 0.0
+    for st in bm.stack {
+        if st.layer == "F.Cu" && st.thickness > 0 { f_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
+        else if st.layer == "B.Cu" && st.thickness > 0 { b_cu_mm = st.thickness.to_f64() / 1_000_000.0 }
+    }
+    (sub_mm + f_cu_mm + 0.05, -(b_cu_mm + 0.05))
+}
+
+priv fn estimate_fp_size_mm(fpid: str) -> (f64, f64, f64) {
+    if fpid.contains("0201") { return (0.6, 0.3, 0.25) }
+    if fpid.contains("0402") { return (1.0, 0.5, 0.35) }
+    if fpid.contains("0603") { return (1.6, 0.8, 0.45) }
+    if fpid.contains("0805") { return (2.0, 1.25, 0.6) }
+    if fpid.contains("1206") { return (3.2, 1.6, 0.8) }
+    if fpid.contains("1812") { return (4.5, 3.2, 1.5) }
+    if fpid.contains("SOT-23") { return (2.9, 1.6, 1.1) }
+    if fpid.contains("QFN") || fpid.contains("SON") { return (4.0, 4.0, 0.9) }
+    if fpid.contains("SOIC") || fpid.contains("SSOP") { return (6.0, 4.5, 1.6) }
+    if fpid.contains("USB") || fpid.contains("TYPE-C") { return (9.0, 7.5, 3.2) }
+    (2.4, 1.6, 1.0)
+}
+
+/// Pack a list of meshes (`Vec<Vec<GlbPrim>>`) and named scene nodes into a valid glTF 2.0 GLB binary.
+pub fn pack_glb(meshes: [Vec<GlbPrim>], nodes: [(str, u64, Vec<f64>)]) -> std.bytes.Bytes {
+    let bin = std.bytes.Bytes.with_capacity(65536)
+    let bv_json = std.bytes.Bytes.new()
+    let acc_json = std.bytes.Bytes.new()
+    let mat_json = std.bytes.Bytes.new()
+    let mesh_json = std.bytes.Bytes.new()
+    let bv_idx: u64 = 0
+    let acc_idx: u64 = 0
+    let mat_idx: u64 = 0
+
+    for mi in 0..meshes.len() {
+        if mi > 0 { mesh_json.push_byte(',') }
+        mesh_json.push_str("{\"primitives\":[")
+        let mprims = meshes[mi]
+        for pi in 0..mprims.len() {
+            let pr = mprims[pi]
+            let vcount = pr.positions.len() / 3
+            let icount = pr.indices.len()
+            if vcount == 0 || icount == 0 { continue }
+
+            // Compute POSITION min/max
+            let minx = pr.positions[0]; let miny = pr.positions[1]; let minz = pr.positions[2]
+            let maxx = minx; let maxy = miny; let maxz = minz
+            for k in 0..vcount {
+                let x = pr.positions[k * 3]; let y = pr.positions[k * 3 + 1]; let z = pr.positions[k * 3 + 2]
+                if x < minx { minx = x }; if x > maxx { maxx = x }
+                if y < miny { miny = y }; if y > maxy { maxy = y }
+                if z < minz { minz = z }; if z > maxz { maxz = z }
+            }
+
+            // 1. POSITION bufferView + accessor
+            while bin.len() % 4 != 0 { bin.push_byte(0) }
+            let pos_off = bin.len()
+            for v in pr.positions { push_f32_le(mut bin, v) }
+            let pos_len = bin.len() - pos_off
+            if bv_idx > 0 { bv_json.push_byte(',') }
+            bv_json.push_str("{\"buffer\":0,\"byteOffset\":$pos_off,\"byteLength\":$pos_len,\"target\":34962}")
+            let pos_bv = bv_idx; bv_idx += 1
+
+            if acc_idx > 0 { acc_json.push_byte(',') }
+            acc_json.push_str("{\"bufferView\":$pos_bv,\"componentType\":5126,\"count\":$vcount,\"type\":\"VEC3\",\"min\":[${minx.to_f64()},${miny.to_f64()},${minz.to_f64()}],\"max\":[${maxx.to_f64()},${maxy.to_f64()},${maxz.to_f64()}]}")
+            let pos_acc = acc_idx; acc_idx += 1
+
+            // 2. NORMAL bufferView + accessor
+            let nrm_off = bin.len()
+            for v in pr.normals { push_f32_le(mut bin, v) }
+            let nrm_len = bin.len() - nrm_off
+            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":$nrm_off,\"byteLength\":$nrm_len,\"target\":34962}")
+            let nrm_bv = bv_idx; bv_idx += 1
+            acc_json.push_str(",{\"bufferView\":$nrm_bv,\"componentType\":5126,\"count\":$vcount,\"type\":\"VEC3\"}")
+            let nrm_acc = acc_idx; acc_idx += 1
+
+            // 3. INDICES bufferView + accessor (UNSIGNED_INT = 5125)
+            let idx_off = bin.len()
+            for ix in pr.indices { bin.push_u32_le(ix) }
+            let idx_len = bin.len() - idx_off
+            bv_json.push_str(",{\"buffer\":0,\"byteOffset\":$idx_off,\"byteLength\":$idx_len,\"target\":34963}")
+            let idx_bv = bv_idx; bv_idx += 1
+            acc_json.push_str(",{\"bufferView\":$idx_bv,\"componentType\":5125,\"count\":$icount,\"type\":\"SCALAR\"}")
+            let idx_acc = acc_idx; acc_idx += 1
+
+            // 4. Material
+            if mat_idx > 0 { mat_json.push_byte(',') }
+            mat_json.push_str("{\"name\":\"mat_$mat_idx\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[${pr.r.to_f64()},${pr.g.to_f64()},${pr.b.to_f64()},${pr.a.to_f64()}],\"metallicFactor\":${pr.metallic.to_f64()},\"roughnessFactor\":${pr.roughness.to_f64()}}}")
+            let my_mat = mat_idx; mat_idx += 1
+
+            if pi > 0 { mesh_json.push_byte(',') }
+            mesh_json.push_str("{\"attributes\":{\"POSITION\":$pos_acc,\"NORMAL\":$nrm_acc},\"indices\":$idx_acc,\"material\":$my_mat}")
+        }
+        mesh_json.push_str("]}")
+    }
+    while bin.len() % 4 != 0 { bin.push_byte(0) }
+
+    // Nodes: node 0 is scene root, nodes 1..N are placements
+    let node_json = std.bytes.Bytes.new()
+    node_json.push_str("{\"children\":[")
+    for ni in 0..nodes.len() {
+        if ni > 0 { node_json.push_byte(',') }
+        node_json.push_str("${ni + 1}")
+    }
+    node_json.push_str("]}")
+    for ni in 0..nodes.len() {
+        let nd = nodes[ni]
+        node_json.push_str(",{\"name\":${json_esc(nd.0)},\"mesh\":${nd.1},\"matrix\":[")
+        for k in 0..16 {
+            if k > 0 { node_json.push_byte(',') }
+            node_json.push_str("${nd.2[k]}")
+        }
+        node_json.push_str("]}")
+    }
+
+    let j = std.bytes.Bytes.with_capacity(4096)
+    j.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blood-kicad-cli\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[")
+    j.push_bytes(node_json.view_of())
+    j.push_str("],\"meshes\":[")
+    j.push_bytes(mesh_json.view_of())
+    j.push_str("],\"materials\":[")
+    j.push_bytes(mat_json.view_of())
+    j.push_str("],\"accessors\":[")
+    j.push_bytes(acc_json.view_of())
+    j.push_str("],\"bufferViews\":[")
+    j.push_bytes(bv_json.view_of())
+    j.push_str("],\"buffers\":[{\"byteLength\":${bin.len()}}]}")
+    while j.len() % 4 != 0 { j.push_byte(32) } // space pad JSON chunk
+
+    let total_len = 12 + 8 + j.len() + 8 + bin.len()
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(total_len.to_u32())
+    out.push_u32_le(j.len().to_u32())
+    out.push_u32_le(0x4E4F534A) // "JSON"
+    out.push_bytes(j.view_of())
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004E4942) // "BIN\0"
+    out.push_bytes(bin.view_of())
+    out
+}
+
+/// Export native component assembly GLB (`--no-board-body` or full board+components) using
+/// W1's `pcbnew.models3d.resolve_board_3d`, native VRML `.wrl` parsing, and proxy fallback.
+pub fn export_components_glb(
+    pcb_text: str,
+    board_dir: str,
+    aux_x_nm: i64,
+    aux_y_nm: i64,
+    no_dnp: bool,
+    subst_models: bool,
+    drill_origin: bool,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } {
+    let ox_mm = if drill_origin { aux_x_nm.to_f64() / 1_000_000.0 } else { 0.0 }
+    let oy_mm = if drill_origin { aux_y_nm.to_f64() / 1_000_000.0 } else { 0.0 }
+    let req = pcbnew.models3d.Resolve3DRequest {
+        pcb: pcb_text.clone(),
+        board_dir: board_dir.clone(),
+        env: default_env(),
+        include_dnp: !no_dnp,
+        include_hidden: false,
+        substitute_step: subst_models,
+        origin_x_mm: ox_mm,
+        origin_y_mm: oy_mm,
+    }
+    let asm = pcbnew.models3d.resolve_board_3d(req)
+    let (top_z_mm, bot_z_mm) = stackup_seating_z_mm(pcb_text, asm.board_thickness_mm)
+    let top_dz_m = (top_z_mm - asm.top_z_mm) * 0.001
+    let bot_dz_m = (bot_z_mm - asm.bottom_z_mm) * 0.001
+
+    let meshes: Vec<Vec<GlbPrim>> = []
+    let nodes: Vec<(str, u64, Vec<f64>)> = []
+    let mesh_cache: Map<str, u64> = Map.new()
+
+    for p in asm.placements {
+        // Match KiCad: skip models whose external/embedded file does not exist on disk
+        if !p.file_exists { continue }
+        let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
+        let mesh_id: u64 = 0
+        if mesh_cache.lookup(cache_key) is .Some(existing) {
+            mesh_id = existing
+        } else {
+            let prims: Vec<GlbPrim> = []
+            if !p.resolved_path.is_empty() {
+                if try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
+                    if (try std.sys.Fs.read_text(wrl_path)).ok() is .Some(wrl_text) {
+                        prims = parse_wrl_prims(wrl_text)
+                    }
+                }
+            }
+            if prims.is_empty() {
+                let (w, d, h) = estimate_fp_size_mm(p.fpid)
+                prims.push(make_proxy_box_prim(w, d, h, p.reference))
+            }
+            mesh_id = meshes.len()
+            meshes.push(move prims)
+            mesh_cache.insert(cache_key, mesh_id)
+        }
+        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        if p.side == "top" {
+            gmat[13] = gmat[13] + top_dz_m
+        } else {
+            gmat[13] = gmat[13] + bot_dz_m
+        }
+        let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
+        nodes.push((name, mesh_id, move gmat))
+    }
+
+    // Ensure at least one degenerate/empty mesh if board has 0 components so GLB is always valid
+    if meshes.is_empty() {
+        meshes.push([make_proxy_box_prim(0.01, 0.01, 0.01, "EMPTY")])
+    }
+    pack_glb(meshes.view_of(), nodes.view_of())
+}

@@ -82,7 +82,17 @@ priv fn simulation_doc(name: str) -> u64 {
     }
 }
 
-priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+/// EmbedBoard3DModels waits for an engine that writes KiCad's compressed file
+/// data: KiCad drops what it writes now. UpdateFootprintsFromLibrary waits for
+/// a check against KiCad. "pcb-sync-3d" is advertised once all four are here.
+priv fn sync_ready(name: str) -> bool {
+    match cut_dots(name) {
+        "VerifyBoard3DModels" | "SetFootprint3DModels" => true,
+        _ => false,
+    }
+}
+
+priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
     for row in BOARD_OPS_COMMANDS {
         if row.0 != c.kind { continue }
         let doc = if c.kind.ends_with("PlaceFootprintFromLibrary") { part(part(body,1),1) } else { part(body,1) }
@@ -90,6 +100,14 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         let .Some(index) = find_doc(s, DOC_PCB, text(doc,4)) else { return unhandled(c.kind) }
         if dispatch_board_ops(mut s.docs[index], c, body) is .Some(reply) { return reply }
         return unhandled(c.kind)
+    }
+    for row in PCB_SYNC_COMMANDS {
+        if row.0 != c.kind { continue }
+        if !sync_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
+        let doc = part(body, 1)
+        if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        return dispatch_pcb_sync(mut s.docs[index], c, body) ?? unhandled(c.kind)
     }
     for row in OPENEMS_SIM_COMMANDS {
         if row.0 != c.kind { continue }
@@ -311,6 +329,7 @@ priv fn served(s: Server) -> Vec<(str, str)> {
     if pcb {
         for row in BOARD_OPS_COMMANDS { out.push((row.0.clone(), row.1.clone())) }
         for row in REPLICATE_LIB_RPCS { out.push((row.0.clone(), row.1.clone())) }
+        for row in PCB_SYNC_COMMANDS { if sync_ready(row.0) { out.push((row.0.clone(), row.1.clone())) } }
     }
     for row in OPENEMS_SIM_COMMANDS {
         let required = simulation_doc(row.0)
@@ -365,8 +384,8 @@ priv fn specifier(d: Open, slash: u64) -> std.bytes.Bytes {
 
 priv fn open_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let kind = uint(body, 1)
-    let path = text(body, 2)
-    if !path.starts_with("/") { return refuse(BAD, "path must be absolute: $path") }
+    let path = file_path(text(body, 2))
+    if !is_abs_path(path) { return refuse(BAD, "path must be absolute: $path") }
     let o = std.bytes.Bytes.new()
     if kind == DOC_PROJECT {
         let there = std.sys.Fs.exists(path) ?? false
@@ -412,8 +431,8 @@ priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs } {
 }
 
 priv fn save_copy(d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
-    let path = text(body, 2)
-    if !path.starts_with("/") { return refuse(BAD, "path must be absolute: $path") }
+    let path = file_path(text(body, 2))
+    if !is_abs_path(path) { return refuse(BAD, "path must be absolute: $path") }
     if uint(part(body, 3), 1) == 0 && (std.sys.Fs.exists(path) ?? true) {
         return refuse(BAD, "save path '$path' exists and cannot be overwritten")
     }

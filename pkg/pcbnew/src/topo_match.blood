@@ -1,0 +1,460 @@
+namespace pcbnew.topo_match
+
+// Pairs the footprints of two channels by their connections, the way KiCad's multichannel tool
+// does: same library part, same pads, same wiring inside the channel. When there is no pairing,
+// the reasons say what differs.
+
+const ITER_LIMIT: u64 = 10000
+const NAMED: u64 = 12
+const NONE: u64 = 18446744073709551615
+
+@derive(Copy)
+pub struct Edge { pub a: u64, pub b: u64 }
+
+pub struct Pin { pub number: str, pub net: u64 }
+
+pub struct Part {
+    pub id: u64
+    pub reference: str
+    pub value: str
+    pub lib_id: str
+    /// Symbol instance path, sheets first.
+    pub path: Vec<str>
+    pub pins: Vec<Pin>
+}
+
+pub struct Reason { pub reference: str = "", pub candidate: str = "", pub why: str = "" }
+
+pub struct Outcome { pub ok: bool, pub pairs: Vec<Edge>, pub reasons: Vec<Reason> }
+
+/// A part with its pins sorted and, for each pin, the pins it reaches inside the channel.
+priv struct Node { part: Part, prefix: str, wires: Vec<Vec<Edge>> }
+
+priv struct Graph { nodes: Vec<Node>, outside: Set<u64> }
+
+/// One level of the search. `locked` pairs a target (`a`) with its reference (`b`).
+priv struct Stage { node: u64, current: i64, matches: Vec<u64>, locked: Vec<Edge> }
+
+/// The part of a reference before its number: "R" for R12, "U1_R" for U1_R7.
+pub fn prefix(reference: str) -> str {
+    let n = reference.len()
+    while n > 0 {
+        let c = reference.byte(n - 1)
+        if c != '?' && (c < '0' || c > '9') { break }
+        n -= 1
+    }
+    reference[0..n].clone()
+}
+
+priv fn letters(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true }
+    }
+    false
+}
+
+/// Prefixes that differ only by a channel number, like TRIM_1. and TRIM_2.
+priv fn akin(a: str, b: str) -> bool {
+    if a == b { return true }
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n > 0 && !letters(a[n..a.len()].clone()) && !letters(b[n..b.len()].clone())
+}
+
+/// REF** and the like, which stand for any reference.
+priv fn unnumbered(p: str) -> bool { p.ends_with("*") || p.ends_with("?") }
+
+priv fn same_prefix(a: Node, b: Node) -> bool { unnumbered(a.prefix) || unnumbered(b.prefix) || akin(a.prefix, b.prefix) }
+
+priv fn same_kind(a: Node, b: Node) -> bool { same_prefix(a, b) && a.part.lib_id == b.part.lib_id }
+
+/// How many elements two symbol paths share at their end. The symbol comes last, its sheets
+/// before it, so copies of a sheet share the longest tail.
+pub fn shared_tail(a: [str], b: [str]) -> u64 {
+    let nil = "00000000-0000-0000-0000-000000000000"
+    if a.is_empty() || b.is_empty() || a[a.len() - 1] == nil || b[b.len() - 1] == nil { return 0 }
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[a.len() - 1 - n] == b[b.len() - 1 - n] { n += 1 }
+    n
+}
+
+priv fn pads_per_net(parts: [Part]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for p in parts { for q in p.pins { if q.net > 0 { out.insert(q.net, (out.lookup(q.net) ?? 0) + 1) } } }
+    out
+}
+
+priv fn graph(parts: Vec<Part>, others: Vec<Part>, rails: Set<u64>) -> Graph {
+    let outside: Set<u64> = Set.new()
+    let mine = pads_per_net(parts)
+    let theirs = pads_per_net(others)
+    for p in parts { for q in p.pins {
+        if q.net > 0 && (rails.contains(q.net) || ((mine.lookup(q.net) ?? 0) >= 2 && (theirs.lookup(q.net) ?? 0) >= 2)) {
+            let _ = outside.insert(q.net)
+        }
+    } }
+    // A rail counts on the other side too, where this channel has no pad on it.
+    for p in others { for q in p.pins { if rails.contains(q.net) { let _ = outside.insert(q.net) } } }
+    let nodes: Vec<Node> = []
+    for p in parts {
+        let q = p.clone()
+        q.pins.sort_by { a, b => a.number.cmp(b.number) }
+        let wires: Vec<Vec<Edge>> = []
+        for _ in q.pins { wires.push([]) }
+        nodes.push(Node { prefix: prefix(q.reference), wires: move wires, part: move q })
+    }
+    nodes.sort_by { a, b => b.part.pins.len().cmp(a.part.pins.len()).then(a.part.reference.cmp(b.part.reference)) }
+    let nets: Map<u64, Vec<Edge>> = Map.new()
+    for i in 0..nodes.len() { for k in 0..nodes[i].part.pins.len() {
+        let net = nodes[i].part.pins[k].net
+        if net == 0 || outside.contains(net) { continue }
+        let on = nets.lookup(net) ?? []
+        on.push(Edge { a: i, b: k })
+        nets.insert(net, move on)
+    } }
+    for i in 0..nodes.len() { for k in 0..nodes[i].part.pins.len() {
+        let net = nodes[i].part.pins[k].net
+        if net == 0 || outside.contains(net) { continue }
+        for e in nets.lookup(net) ?? [] { if e.a != i || e.b != k { nodes[i].wires[k].push(e) } }
+    } }
+    Graph { nodes: move nodes, outside: move outside }
+}
+
+/// Why `a` cannot stand for `b`, or none when it can.
+priv fn unlike(ga: Graph, i: u64, gb: Graph, j: u64) -> Option<Reason> {
+    let a = ga.nodes[i]
+    let b = gb.nodes[j]
+    let r = a.part.reference
+    let c = b.part.reference
+    if a.part.pins.len() != b.part.pins.len() {
+        return .Some(Reason { reference: r.clone(), candidate: c.clone(), why: "Component $r has ${a.part.pins.len()} pads but candidate $c has ${b.part.pins.len()}." })
+    }
+    if !same_kind(a, b) {
+        let why = if !same_prefix(a, b) {
+            "Reference prefix mismatch: $r uses prefix '${a.prefix}' but candidate $c uses '${b.prefix}'."
+        } else {
+            "Library link mismatch: $r expects '${named(a.part.lib_id)}' but candidate $c is '${named(b.part.lib_id)}'."
+        }
+        return .Some(Reason { reference: r.clone(), candidate: c.clone(), why: move why })
+    }
+    for k in 0..a.part.pins.len() {
+        let x = a.part.pins[k].number
+        let y = b.part.pins[k].number
+        if a.wires[k].len() != b.wires[k].len() {
+            return .Some(Reason { reference: r.clone(), candidate: c.clone()
+                why: "Pad $x of $r connects to ${a.wires[k].len()} pads, but candidate pad $y of $c connects to ${b.wires[k].len()}." })
+        }
+        for e in a.wires[k] {
+            let met = false
+            for f in b.wires[k] {
+                if ga.nodes[e.a].part.pins[e.b].number == gb.nodes[f.a].part.pins[f.b].number && same_kind(gb.nodes[f.a], ga.nodes[e.a]) {
+                    met = true
+                    break
+                }
+            }
+            if !met {
+                return .Some(Reason { reference: r.clone(), candidate: c.clone()
+                    why: "Pad $x of $r cannot match candidate pad $y of $c due to differing connectivity." })
+            }
+        }
+    }
+    .None
+}
+
+priv fn named(lib_id: str) -> str { if lib_id.is_empty() { "(no library ID)" } else { lib_id.clone() } }
+
+/// Candidates for node `i` that agree with the nets already paired, best first.
+priv fn fitting(ga: Graph, i: u64, gb: Graph, structural: Vec<u64>, basic: Reason, locked: Vec<Edge>, nets: Map<u64, u64>, names: [str], mut reasons: Vec<Reason>) -> Vec<u64> {
+    let a = ga.nodes[i]
+    let r = a.part.reference
+    let fits: Vec<(u64, f64)> = []
+    for j in structural {
+        let used = false
+        for e in locked { if e.a == j { used = true } }
+        if used { continue }
+        let b = gb.nodes[j]
+        let c = b.part.reference
+        let extra: Map<u64, u64> = Map.new()
+        let why = ""
+        let alike: u64 = 0
+        for k in 0..a.part.pins.len() {
+            let x = a.part.pins[k].net
+            let y = b.part.pins[k].net
+            if x == y { alike += 1 }
+            if gb.outside.contains(x) || gb.outside.contains(y) { continue }
+            if nets.lookup(x) is .Some(want) {
+                if want != y {
+                    why = "Pad ${a.part.pins[k].number} of $r is on net ${net_name(names, x)} but its match in candidate $c is on net ${net_name(names, y)}."
+                    break
+                }
+            } else if extra.lookup(x) is .Some(want) {
+                if want != y {
+                    why = "Pad ${a.part.pins[k].number} of $r has inconsistent net mapping in candidate $c."
+                    break
+                }
+            } else { extra.insert(x, y) }
+        }
+        if why.is_empty() { fits.push((j, alike.to_f64() / a.part.pins.len().to_f64())) }
+        else { reasons.push(Reason { reference: r.clone(), candidate: c.clone(), why: move why }) }
+    }
+    fits.sort_by { p, q =>
+        let first = if p.1 > q.1 { Ordering.Less } else if p.1 < q.1 { Ordering.Greater } else { Ordering.Equal }
+        first.then(gb.nodes[p.0].part.reference.cmp(gb.nodes[q.0].part.reference))
+    }
+    if fits.is_empty() && reasons.is_empty() {
+        reasons.push(if !basic.why.is_empty() { basic.clone() } else { Reason { reference: r.clone(), why: "No compatible component found in the target area." } })
+    }
+    fits.map { p => p.0 }
+}
+
+priv fn net_name(names: [str], net: u64) -> str {
+    if net < names.len() && !names[net].is_empty() { names[net].clone() } else { "net $net" }
+}
+
+priv fn paired_nets(ga: Graph, gb: Graph, locked: Vec<Edge>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for e in locked { for k in 0..ga.nodes[e.b].part.pins.len() { out.insert(ga.nodes[e.b].part.pins[k].net, gb.nodes[e.a].part.pins[k].net) } }
+    out
+}
+
+/// Interchangeable parts: prefer the one from the same symbol, then the only one of the same value.
+priv fn settle(ga: Graph, i: u64, gb: Graph, mut matches: Vec<u64>) {
+    let a = ga.nodes[i].part
+    let best: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    for k in 0..matches.len() {
+        let n = shared_tail(a.path, gb.nodes[matches[k]].part.path)
+        if n > best {
+            best = n
+            count = 1
+            at = k
+        } else if n == best && n > 0 { count += 1 }
+    }
+    if count != 1 {
+        count = 0
+        if !a.value.is_empty() {
+            for k in 0..matches.len() {
+                if gb.nodes[matches[k]].part.value == a.value {
+                    if count == 0 { at = k }
+                    count += 1
+                }
+            }
+        }
+    }
+    if count != 1 { return }
+    let v = matches[at]
+    while at > 0 {
+        matches[at] = matches[at - 1]
+        at -= 1
+    }
+    matches[0] = v
+}
+
+priv struct Stock { counts: Map<str, u64>, parts: Map<str, Vec<str>>, of: Map<str, str>, repeated: Set<str> }
+
+priv fn stock(g: Graph) -> Stock {
+    let s = Stock { counts: Map.new(), parts: Map.new(), of: Map.new(), repeated: Set.new() }
+    for n in g.nodes {
+        let lib = named(n.part.lib_id)
+        s.counts.insert(lib.clone(), (s.counts.lookup(lib) ?? 0) + 1)
+        let users = s.parts.lookup(lib) ?? []
+        users.push(n.part.reference.clone())
+        s.parts.insert(lib.clone(), move users)
+        if s.of.lookup(n.part.reference) is .Some(_) { let _ = s.repeated.insert(n.part.reference.clone()) } else { s.of.insert(n.part.reference.clone(), move lib) }
+    }
+    s
+}
+
+priv fn keys(m: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.keys() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+priv fn users(s: Stock, lib: str) -> Vec<str> {
+    let out = s.parts.lookup(lib) ?? []
+    out.sort()
+    out
+}
+
+priv fn listed(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Compares which library parts each side uses. Says what differs, the changed part first.
+priv fn same_stock(ga: Graph, gb: Graph, mut reasons: Vec<Reason>) -> bool {
+    let r = stock(ga)
+    let t = stock(gb)
+    let mine = keys(r.counts)
+    let theirs = keys(t.counts)
+    let equal = mine.len() == theirs.len()
+    for k in mine { if (r.counts.lookup(k) ?? 0) != (t.counts.lookup(k) ?? 0) { equal = false } }
+    if equal { return true }
+    let refs: Vec<str> = []
+    for k in r.of.keys() { refs.push(k.clone()) }
+    refs.sort()
+    for name in refs {
+        let .Some(other) = t.of.lookup(name) else { continue }
+        let own = r.of.lookup(name) ?? ""
+        if other == own || r.repeated.contains(name) || t.repeated.contains(name) { continue }
+        reasons.push(Reason { reference: name.clone(), candidate: name.clone()
+            why: "$name uses footprint '$own' in the reference area but '$other' in the target area." })
+    }
+    let only_r: Vec<str> = []
+    let only_t: Vec<str> = []
+    for k in mine { if t.counts.lookup(k) is .None { only_r.push(k.clone()) } }
+    for k in theirs { if r.counts.lookup(k) is .None { only_t.push(k.clone()) } }
+    let swap = only_r.len() == 1 && only_t.len() == 1 && users(r, only_r[0]).len() <= NAMED && users(t, only_t[0]).len() <= NAMED
+    let bare: Vec<Reason> = []
+    if swap {
+        reasons.push(Reason { why: "Footprint '${only_r[0]}' in the reference area (${listed(users(r, only_r[0]))}) appears as '${only_t[0]}' in the target area (${listed(users(t, only_t[0]))})." })
+    }
+    let all = mine.clone()
+    for k in only_t { all.push(k.clone()) }
+    for lib in all {
+        let x = r.counts.lookup(lib) ?? 0
+        let y = t.counts.lookup(lib) ?? 0
+        if x == y || (swap && (lib == only_r[0] || lib == only_t[0])) { continue }
+        let who = if x == 0 { users(t, lib) } else { users(r, lib) }
+        if (x == 0 || y == 0) && who.len() <= NAMED {
+            let list = listed(who)
+            reasons.push(Reason { why: if x == 0 { "Footprint '$lib' is used by $list in the target area but by nothing in the reference area." }
+                                       else { "Footprint '$lib' is used by $list in the reference area but by nothing in the target area." } })
+        } else { bare.push(Reason { why: "Footprint '$lib': $x in the reference area, $y in the target area." }) }
+    }
+    for b in bare { reasons.push(b.clone()) }
+    false
+}
+
+priv fn refused(why: str) -> Outcome { Outcome { ok: false, pairs: [], reasons: [Reason { why: why.clone() }] } }
+
+/// `rails` are nets known to run through several channels. `names` gives net names by number.
+pub fn pair(refs: Vec<Part>, targets: Vec<Part>, rails: Set<u64>, names: [str]) -> Outcome {
+    if refs.is_empty() && targets.is_empty() { return refused("Neither area has any footprints to match.") }
+    if refs.is_empty() { return refused("The reference area has no footprints to match.") }
+    if targets.is_empty() { return refused("The target area has no footprints to match.") }
+    if refs.len() != targets.len() { return refused("The reference area has ${refs.len()} components and the target area has ${targets.len()}.") }
+    let ga = graph(refs, targets, rails)
+    let gb = graph(targets, refs, rails)
+    let reasons: Vec<Reason> = []
+    if !same_stock(ga, gb, mut reasons) { return Outcome { ok: false, pairs: [], reasons: move reasons } }
+    let n = ga.nodes.len()
+    let structural: Vec<Vec<u64>> = []
+    let basic: Vec<Reason> = []
+    for i in 0..n {
+        let hits: Vec<u64> = []
+        let closest = Reason {}
+        let rank: i64 = -1
+        for j in 0..n {
+            let .Some(why) = unlike(ga, i, gb, j) else {
+                hits.push(j)
+                continue
+            }
+            // Report against the counterpart a person would expect.
+            let a = ga.nodes[i]
+            let b = gb.nodes[j]
+            let k: i64 = if a.part.reference == b.part.reference { 3 } else if same_kind(a, b) { 2 } else if akin(a.prefix, b.prefix) { 1 } else { 0 }
+            if k >= rank {
+                rank = k
+                closest = move why
+            }
+        }
+        basic.push(if hits.is_empty() { move closest } else { Reason {} })
+        structural.push(move hits)
+    }
+    let stack: Vec<Stage> = [Stage { node: 0, current: -1, matches: [], locked: [] }]
+    let loops: u64 = 0
+    while !stack.is_empty() {
+        loops += 1
+        let top = stack.len() - 1
+        let me = stack[top].node
+        let kept: Vec<Edge> = []
+        for e in stack[top].locked { if e.b != me { kept.push(e) } }
+        stack[top].locked = move kept
+        if loops >= ITER_LIMIT {
+            let all: Vec<Reason> = [Reason { why: "Gave up after $ITER_LIMIT attempts to pair up the two areas. Either their connections differ, or too many components are interchangeable to tell apart." }]
+            for r in reasons { all.push(r.clone()) }
+            return Outcome { ok: false, pairs: [], reasons: move all }
+        }
+        if stack[top].current < 0 {
+            let local: Vec<Reason> = []
+            let nets = paired_nets(ga, gb, stack[top].locked)
+            let found = fitting(ga, me, gb, structural[me], basic[me], stack[top].locked, nets, names, mut local)
+            if found.is_empty() && reasons.is_empty() { reasons = move local }
+            stack[top].matches = move found
+            stack[top].current = 0
+        }
+        if stack[top].current == 0 && stack[top].matches.len() > 1 { settle(ga, me, gb, mut stack[top].matches) }
+        if stack[top].current.to_u64() >= stack[top].matches.len() {
+            stack.truncate(top)
+            continue
+        }
+        let chosen = stack[top].matches[stack[top].current.to_u64()]
+        stack[top].current += 1
+        stack[top].locked.push(Edge { a: chosen, b: me })
+        if stack[top].locked.len() == n {
+            let pairs: Vec<Edge> = []
+            for e in stack[top].locked { pairs.push(Edge { a: ga.nodes[e.b].part.id, b: gb.nodes[e.a].part.id }) }
+            return Outcome { ok: true, pairs: move pairs, reasons: [] }
+        }
+        // Go on with the part that has the fewest candidates left.
+        let done: Set<u64> = Set.new()
+        for e in stack[top].locked { let _ = done.insert(e.b) }
+        let nets = paired_nets(ga, gb, stack[top].locked)
+        let next = NONE
+        let stuck = NONE
+        let best: Vec<u64> = []
+        for i in 0..n {
+            if done.contains(i) { continue }
+            let local: Vec<Reason> = []
+            let found = fitting(ga, i, gb, structural[i], basic[i], stack[top].locked, nets, names, mut local)
+            if found.is_empty() {
+                stuck = i
+                if reasons.is_empty() { reasons = move local }
+            } else if next == NONE || found.len() < best.len() {
+                next = i
+                best = move found
+                if best.len() == 1 { break }
+            }
+        }
+        let locked = stack[top].locked.clone()
+        stack.push(if next != NONE { Stage { node: next, current: 0, matches: move best, locked: move locked } }
+                   else { Stage { node: stuck, current: -1, matches: [], locked: move locked } })
+    }
+    Outcome { ok: false, pairs: [], reasons: move reasons }
+}
+
+/// Pairs by symbol instance alone, for channels whose wiring was changed on the board.
+/// Every part must have exactly one best counterpart of the same footprint.
+pub fn by_symbol(refs: Vec<Part>, targets: Vec<Part>) -> Option<Vec<Edge>> {
+    if refs.is_empty() || refs.len() != targets.len() { return .None }
+    let out: Vec<Edge> = []
+    let used: Set<u64> = Set.new()
+    for r in refs {
+        let best: u64 = 0
+        let at: u64 = 0
+        let tied = false
+        for k in 0..targets.len() {
+            let n = shared_tail(r.path, targets[k].path)
+            if n > best {
+                best = n
+                at = k
+                tied = false
+            } else if n == best && n > 0 { tied = true }
+        }
+        if best == 0 || tied { return .None }
+        let t = targets[at]
+        if r.lib_id != t.lib_id || r.pins.len() != t.pins.len() || used.contains(at) { return .None }
+        let _ = used.insert(at)
+        out.push(Edge { a: r.id, b: t.id })
+    }
+    .Some(out)
+}

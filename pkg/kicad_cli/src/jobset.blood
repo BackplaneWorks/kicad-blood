@@ -1,12 +1,14 @@
 /// Native `.kicad_jobset` JSON parser & runner (`blood-kicad-cli jobset run`).
 /// Translates supported KiCad 10 jobset entries into native `blood-kicad-cli` invocations,
 /// strictly failing on unknown job types or missing input files, and returning `BRIDGE` (254)
-/// for KiCad-only job types (e.g. archive outputs, raytraced render, full-component 3D).
+/// for KiCad-only job types (e.g. non-ZIP archives, raytraced render, full-component 3D).
 namespace kicad_cli.jobset
 
 pub const BRIDGE: u8 = 254
 
 pub struct PlannedJob {
+    pub archive: str = ""
+    pub group: u64 = 0
     pub id: str
     pub kind: str
     pub out_dir: str
@@ -264,9 +266,19 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
         if !output_filter.is_empty() && desc != output_filter && oid != output_filter { continue }
         matched_output = true
         let otype = j_str(out_obj, "type")
-        if otype != "folder" && !otype.is_empty() { return .NeedBridge }
+        if otype != "folder" && otype != "archive" && !otype.is_empty() { return .NeedBridge }
         let rel_out = if out_obj.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
-        let out_dir = if rel_out.is_empty() { proj_dir.clone() } else { join_path(proj_dir, rel_out) }
+        let path = rel_out.replace(r#"${PROJECTNAME}"#, proj_stem)
+        let dest = if path.is_empty() { proj_dir.clone() } else { join_path(proj_dir, path) }
+        let archive = otype == "archive"
+        if archive {
+            if path.is_empty() { return .Error { msg: "archive destination requires an output path" } }
+            if out_obj.get_view("settings") is .Some(settings) {
+                let format = j_str(settings, "format")
+                if !format.is_empty() && format != "zip" { return .NeedBridge }
+            }
+        }
+        let out_dir = if archive { "" } else { dest.clone() }
 
         let only_ids: Set<str> = Set.new()
         if out_obj.get_view("only") is .Some(ov) && ov.is_array() {
@@ -289,7 +301,16 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
             }
             if rc == BRIDGE { return .NeedBridge }
             if rc != 0 { return .Error { msg: err } }
-            planned.push(PlannedJob { id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
+            if archive {
+                for i in 1..argv.len() {
+                    if argv[i-1] != "-o" { continue }
+                    let file = norm_slashes(argv[i])
+                    if file.starts_with("/") || file.contains(":") || file.split("/").contains("..") {
+                        return .Error { msg: "archive member must stay inside destination: $file" }
+                    }
+                }
+            }
+            planned.push(PlannedJob { group: oi, archive: if archive { dest.clone() } else { "" }, id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
         }
     }
     if !output_filter.is_empty() && !matched_output {
@@ -332,6 +353,7 @@ pub fn run_with_exec(args: [str], exec: fn([str]) -> u8) -> u8 needs { std.sys.F
             1
         }
         .Ready { jobs } => {
+            for j in jobs { if !j.archive.is_empty() { return BRIDGE } }
             let overall: u8 = 0
             for job in jobs {
                 std.sys.Fs.make_dir_all(job.out_dir) catch { _ => () }
