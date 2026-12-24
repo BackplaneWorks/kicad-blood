@@ -381,7 +381,7 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, copper: &[String], buri
         put(n, &VIA, "remove_unused_layers", less.then(|| yes("remove_unused_layers", true)).flatten());
         put(n, &VIA, "keep_end_layers", less.then(|| yes("keep_end_layers", to == 1)).flatten());
         put(n, &VIA, "start_end_only", (to == 3).then(|| yes("start_end_only", true)).flatten());
-        put(n, &VIA, "zone_layer_connections", less.then_some(forced));
+        put(n, &VIA, "zone_layer_connections", (to > 0).then_some(forced));
     } else if key == STACK {
         let to = pick(&MODES)?;
         if to != mode(n) {

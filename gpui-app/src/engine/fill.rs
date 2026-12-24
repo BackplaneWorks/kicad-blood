@@ -318,7 +318,7 @@ fn put_rings(n: &mut Sexpr, rings: &HashMap<(u64, u64), Vec<String>>) {
         return;
     }
     let Some(layers) = identity(n).and_then(|i| rings.get(&uuid_words(&i.arg(0))?)) else { return };
-    if n.get(KEY).is_some() || n.flag("remove_unused_layers") {
+    if n.get(KEY).is_some() || n.flag("remove_unused_layers") || n.flag("start_end_only") {
         let order: &[&str] = if n.key() == "pad" { &pads::ORDER } else { &padstack::VIA };
         pads::put(n, order, KEY, Some(list(KEY, layers.iter().map(|l| quote(l)))));
     }

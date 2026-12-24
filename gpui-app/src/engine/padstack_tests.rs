@@ -41,7 +41,7 @@ fn what_a_via_gets_is_written_where_kicad_writes_it() {
     assert_eq!(after(PLAIN, &[(TYPE, "blind"), (FROM[1], "In1.Cu")]).unwrap(), PLAIN.replace("(via (", "(via blind (").replace("B.Cu", "In1.Cu"));
     assert_eq!(after(PLAIN, &[(TYPE, "micro"), (FROM[0], "In2.Cu"), (TYPE, "through")]).unwrap(), PLAIN);
     assert_eq!(after(PLAIN, &[(COPPER, KEPT[1])]).unwrap(), at("(remove_unused_layers yes) (keep_end_layers yes) (zone_layer_connections)"));
-    assert_eq!(after(PLAIN, &[(COPPER, KEPT[2]), (COPPER, KEPT[3])]).unwrap(), at("(start_end_only yes)"));
+    assert_eq!(after(PLAIN, &[(COPPER, KEPT[2]), (COPPER, KEPT[3])]).unwrap(), at("(start_end_only yes) (zone_layer_connections)"));
     assert_eq!(after(PLAIN, &[(COPPER, KEPT[2]), (COPPER, KEPT[0])]).unwrap(), PLAIN);
     let covers = after(PLAIN, &[("Filled", "yes"), ("Back plugged", "no"), ("Front tented", "yes"), ("Capped", "no")]).unwrap();
     assert_eq!(covers, at("(tenting (front yes) (back none)) (capping no) (plugging (front none) (back no)) (filling yes)"));
@@ -147,5 +147,29 @@ fn vias_of_boards() {
         refused.sort();
         refused.dedup();
         eprintln!("{}: {done} changed, refused {refused:?}", path.file_name().unwrap().to_string_lossy());
+    }
+}
+
+/// `KICAD_TEST_BOARDS`: every footprint with pads and every via turned over about x = 100, into
+/// `KICAD_TEST_OUT`, to compare what `KiCad` plots of both. Turned over again it is the same board.
+#[test]
+#[ignore = "the Blood engine, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
+fn flipped_boards() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let mut doc = Document::open(&path).unwrap();
+        let mut ids: Vec<u64> = doc.drop_sites().unwrap().into_iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let flip = |ids: &[u64]| Edit::Flip { ids: ids.to_vec(), center: [100., 100.], mirror: crate::editors::tools::Mirror::Horizontal };
+        let before = doc.text().unwrap();
+        ids.retain(|id| doc.apply(&flip(&[*id])).is_ok());
+        let turned = doc.text().unwrap();
+        fs::write(out.join(path.file_name().unwrap()), &turned).unwrap();
+        for _ in &ids {
+            doc.undo().unwrap();
+        }
+        assert!(doc.text().unwrap() == before, "{}: undoing does not bring the file back", path.display());
+        eprintln!("{}: {} turned over", path.file_name().unwrap().to_string_lossy(), ids.len());
     }
 }
