@@ -334,10 +334,54 @@ impl Held {
             })
         })
     }
+    /// How far each of several tracks goes straight on from where its slopes begin, before it turns.
+    /// Turning side by side they would come closer: the one behind turns later than the one ahead.
+    fn waits(&self, to: XY) -> Vec<[f64; 2]> {
+        let mut out = vec![[0.; 2]; self.runs.len()];
+        let Grip::Many(at) = &self.grip else { return out };
+        let ends = |k: usize| [0, 1].map(|e| self.runs[k].points[at[k] + e]);
+        let [a, b] = ends(0);
+        let long = away(a, b).max(1e-9);
+        let way = [(b[0] - a[0]) / long, (b[1] - a[1]) / long];
+        let side = ((to[1] - a[1]) * way[0] - (to[0] - a[0]) * way[1]).signum();
+        // How far ahead a point is, the way they are dragged.
+        let ahead = |p: XY| side * ((p[1] - a[1]) * way[0] - (p[0] - a[0]) * way[1]);
+        let along = |p: XY| (p[0] - a[0]) * way[0] + (p[1] - a[1]) * way[1];
+        let mut order: Vec<usize> = (0..out.len()).collect();
+        order.sort_by(|&i, &j| ahead(ends(j)[0]).total_cmp(&ahead(ends(i)[0])));
+        for end in [0, 1] {
+            // Those before: where their slope begins, ahead and along, and their number.
+            let mut done: Vec<(f64, f64, usize)> = vec![];
+            for &k in &order {
+                let (run, [p, q]) = (&self.runs[k], ends(k));
+                let e = if along(q) > along(p) { end } else { 1 - end };
+                let Some(own) = drag_shapes::slope_from(&run.points, at[k], e).filter(|o| ahead(*o) < ahead(self.target(k, to))) else { continue };
+                let (far, from) = (ahead(own), if end == 0 { along(own) } else { -along(own) });
+                let turn = done.iter().filter(|d| self.runs[d.2].layer == run.layer).fold(from, |turn, &(f, t, j)| {
+                    let gap = [run, &self.runs[j]].iter().filter_map(|r| self.gaps.get(&r.net)).copied().fold(0., f64::max);
+                    // As far apart as they are now, unless that is more than they need.
+                    let need = (ahead(ends(j)[0]) - ahead(p)).min(((self.runs[j].width + run.width) / 2. + gap).max(3. * run.width));
+                    turn.max(t + 2f64.sqrt() * need - (f - far))
+                });
+                if turn - from > 5e-6 {
+                    out[k][e] = turn - from + 1e-6;
+                }
+                done.push((far, turn, k));
+            }
+        }
+        out
+    }
     /// The runs with the cursor at `to`.
     fn laid(&self, to: XY) -> Vec<Vec<XY>> {
+        let lines = self.laid_later(to, &vec![[0.; 2]; self.runs.len()]);
+        if !matches!(self.grip, Grip::Many(_)) || self.apart(&lines) {
+            return lines;
+        }
+        self.laid_later(to, &self.waits(to))
+    }
+    fn laid_later(&self, to: XY, waits: &[[f64; 2]]) -> Vec<Vec<XY>> {
         let lay = |(k, r): (usize, &Run)| match &self.grip {
-            Grip::Many(at) => drag_shapes::segment(&r.points, at[k], self.target(k, to), 0.),
+            Grip::Many(at) => drag_shapes::segment_later(&r.points, at[k], self.target(k, to), 0., waits[k]),
             Grip::Free(i) => drag_shapes::free(&r.points, *i, to),
             Grip::Arc { bend, .. } => bend.line(bend.through(to)),
             Grip::Segment(i) => drag_shapes::segment(&r.points, *i, to, r.width / 2.),

@@ -61,6 +61,34 @@ fn several_tracks_keep_their_distance() {
 }
 
 #[test]
+fn a_pair_turns_one_after_the_other() {
+    // Side by side both slopes would come too near; the second runs the other way, and starts beside it.
+    for (flip, up) in [(false, 1.), (false, -1.), (true, 1.), (true, -1.)] {
+        let mut b = [[0., 0.4], [10., 0.4]];
+        if flip { b.reverse() }
+        let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &b, &[2])];
+        let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
+        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false };
+        let lines = held.laid([5., 2. * up]);
+        assert!(held.apart(&lines) && lines.iter().map(Vec::len).max() == Some(6), "{lines:?}");
+        // The one ahead turns at once.
+        assert_eq!(lines[if up > 0. { 1 } else { 0 }].len(), 4, "{lines:?}");
+    }
+    // At a chip each half first comes in by a short slope; those lean away from each other.
+    let runs = vec![
+        lane("A", &[[-0.05, 9.], [-0.05, 8.05], [0., 8.], [0., 0.], [6., -6.]], &[1]),
+        lane("B", &[[0.45, 9.], [0.45, 8.05], [0.4, 8.], [0.4, 0.1657], [6.4, -5.8343]], &[2]),
+    ];
+    let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false };
+    for x in [-0.6, -0.3, 0.3, 0.6] {
+        let lines = held.laid([x, 4.]);
+        assert!(held.apart(&lines), "{x} {lines:?}");
+        assert!(lines[0].windows(2).any(|w| w[0][0] == x && w[1][0] == x), "{x} {lines:?}");
+    }
+}
+
+#[test]
 fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     // A quarter circle that comes from the left and ends upwards.
     let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -141,7 +169,7 @@ fn drags_on_a_real_board() {
     let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
-    for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.contains(&t.1))) {
+    for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.split(',').any(|o| t.1.starts_with(o)))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
         // One that an earlier drag wrote anew.
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
