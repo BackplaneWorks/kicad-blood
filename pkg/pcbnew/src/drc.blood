@@ -42,6 +42,7 @@ pub struct State {
     fills: Vec<Slot>
     /// Layers on which a pad or via has its copper.
     pub flash: Vec<u64>
+    pour_limits: Vec<pcbnew.outline.Area>
     pub outline: pcbnew.outline.Area
     /// Board edge pieces: item and shape without line width.
     edges: Vec<Slot>
@@ -147,9 +148,31 @@ priv fn geometry_state(mut b: pcbnew.board.Board, project: str, dru: str) -> Sta
     let rules = pcbnew.rules.prepare(mut b, project, dru)
     let nothing: Vec<pcbnew.boxes.Entry> = []
     let s = State {
-        rules: move rules, copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
+        rules: move rules, pour_limits: [], copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
         all: pcbnew.boxes.pack([]), whole: pcbnew.boxes.pack([]), drills: pcbnew.boxes.pack([]), yards: pcbnew.boxes.pack([])
         teeth: [], micro: [], paired: [], rooted: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
+    }
+    // Deflate copper keepouts before testing filled polygons. Narrow
+    // reversals can fold a simple vertex inset across the original
+    // boundary, so normalize and clip the returning edges as well.
+    for k in s.rules.keepouts {
+        let z = b.items[k].sub
+        if !b.zones[z].no_pour { continue }
+        while s.pour_limits.len() <= z { s.pour_limits.push(pcbnew.outline.none()) }
+        let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+        for ring in b.zones[z].outline {
+            let path: Vec<pcbnew.polygon.Point> = []
+            for p in ring { path.push(pcbnew.polygon.point(p.x, p.y)) }
+            if (pcbnew.outline.area2(ring) < 0.0) == paths.is_empty() { path.reverse() }
+            paths.push(move path)
+        }
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for path in pcbnew.polygon.offset_with(paths, -EPS, 8, .Miter, false) {
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in path { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            rings.push(move ring)
+        }
+        s.pour_limits[z] = pcbnew.outline.store(mut b.geo, rings, 0)
     }
     edge_shapes(mut s, mut b)
     let trees: Vec<Vec<pcbnew.boxes.Entry>> = []
@@ -1563,7 +1586,15 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
             if z.no_footprints { bars |= pcbnew.rules.NO_FOOTPRINT }
             if held || bars & flag == 0 || pcbnew.rules.covers(r, b, i) & zi.layers == 0 { continue }
             let c = pcbnew.rules.Case { kind: .Disallow, a: i, b: NONE, layer: 64 }
-            if pcbnew.rules.in_area(r, b, i, k, c, true) { held = true }
+            if flag == pcbnew.rules.NO_ZONE && z.no_pour {
+                if !b.zones[it.sub].filled { continue }
+                for sh in it.shapes {
+                    if sh.mask & zi.layers != 0 && pcbnew.outline.gap(b.geo, s.pour_limits[zi.sub], sh.span, 0).d == 0.0 {
+                        held = true
+                        break
+                    }
+                }
+            } else if pcbnew.rules.in_area(r, b, i, k, c, true) { held = true }
         }
         let f = pcbnew.rules.Found {}
         if custom { f = pcbnew.rules.find(r, b, .Disallow, i, NONE, 64) }
