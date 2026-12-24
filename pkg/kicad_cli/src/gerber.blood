@@ -463,16 +463,20 @@ fn custom_outline(p: kicad_cli.model.Pad) -> str {
 }
 
 pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
-    plot(board, layer, opts, "", "", true, [])
+    export_with_overlays(board, layer, opts, [])
+}
+
+pub fn export_with_overlays(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, common: [str]) -> str {
+    plot(board, layer, opts, "", "", true, [], common)
 }
 
 pub fn component_plot(board: kicad_cli.model.BoardModel, function: str, placements: str, edges: bool, included: [bool]) -> str {
     let opts = default_options()
     opts.drill_origin = board.plot_aux_origin
-    plot(board, "Edge.Cuts", opts, function, placements, edges, included)
+    plot(board, "Edge.Cuts", opts, function, placements, edges, included, [])
 }
 
-fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, placements: str, draw_layer: bool, included: [bool]) -> str {
+fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, placements: str, draw_layer: bool, included: [bool], common: [str]) -> str {
     let tab = new_aperture_table()
     let body = std.bytes.Bytes.with_capacity(65536)
     if !placements.is_empty() {
@@ -487,6 +491,10 @@ fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, func
         body.push_str(placements)
     }
     if draw_layer { draw(mut tab, mut body, board, layer, opts, included) }
+    // One aperture table and one file function for the entire plot.
+    for overlay in common {
+        if overlay != layer { draw(mut tab, mut body, board, overlay, opts, []) }
+    }
     finish(tab, body, board, layer, opts, function)
 }
 
@@ -531,7 +539,7 @@ fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.mode
             } else if layer == "B.Mask" {
                 if last != board.copper_layers || via.tent_back { continue }
             } else if ordinal < first || ordinal > last { continue }
-            let code = intern_aperture(mut tab, "C", via.size_nm, 0, "ViaPad")
+            let code = intern_aperture(mut tab, "C", via.size_nm, 0, if ordinal != 0 { "ViaPad" } else { "NonConductor" })
             emit_dcode(mut body, mut active_d, code)
             let tag = opts.x2 && opts.netlist && ordinal != 0
             if tag { net_attr(mut body, via.net) }
@@ -994,7 +1002,7 @@ fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.Boar
     let a: u64 = 0
     while a < tab.defs.len() {
         let d = tab.defs[a]
-        if opts.x2 && (is_copper_layer(layer) || layer == "Edge.Cuts") {
+        if opts.x2 && d.aper_func != "NonConductor" {
             out.push_str("%TA.AperFunction,${d.aper_func}*%\n")
         }
         out.push_str("%ADD")
@@ -1015,7 +1023,7 @@ fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.Boar
             }
         }
         out.push_str("*%\n")
-        if opts.x2 && (is_copper_layer(layer) || layer == "Edge.Cuts") {
+        if opts.x2 && d.aper_func != "NonConductor" {
             out.push_str("%TD*%\n")
         }
         a = a + 1
@@ -1288,16 +1296,38 @@ fn selected(mask: str, id: u64) -> bool {
     ((digit >> (id % 4)) & 1) != 0
 }
 
+pub fn supports_overlay(name: str) -> bool {
+    match name {
+        "F.Mask" | "B.Mask" | "F.SilkS" | "B.SilkS" | "F.Paste" | "B.Paste" | "Edge.Cuts" => true,
+        _ => false,
+    }
+}
+
 /// --board-plot-params replaces the CLI selection. All enabled copper layers
 /// are included regardless of their saved bits. Never silently omit overlays.
-pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions, Vec<str>)> {
+pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions, Vec<str>, Vec<str>)> {
     let tree = kicad_sexpr.parse(src) catch { _ => return .None }
     let .Some(setup) = kicad_sexpr.child(src, tree, 0, "setup") else { return .None }
     let .Some(p) = kicad_sexpr.child(src, tree, setup, "pcbplotparams") else { return .None }
     let mask = kicad_cli.model.child_arg(src,tree,p,"layerselection",0).lower().replace("_","")
     if !mask.starts_with("0x") || mask.len() != 34 { return .None }
-    let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).replace("_","")
-    if !common.is_empty() && common != "0x00000000000000000000000000000000" { return .None }
+    // A board can request a different plotter even for files with .gbr names.
+    let format = kicad_cli.model.child_arg(src,tree,p,"outputformat",0)
+    if !format.is_empty() && format != "1" { return .None }
+    let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).lower().replace("_","")
+    let overlays: Vec<str> = []
+    if !common.is_empty() {
+        if !common.starts_with("0x") || common.len() != 34 { return .None }
+        let bits = common[2..common.len()]
+        let count: u64 = 0
+        for id in 0..128 { if selected(bits,id) { count += 1 } }
+        // KiCad plots technical layers bottom first, then the profile.
+        let order: [(u64, str); 7] = [(3,"B.Mask"),(15,"B.Paste"),(7,"B.SilkS"),(1,"F.Mask"),(13,"F.Paste"),(5,"F.SilkS"),(25,"Edge.Cuts")]
+        for pair in order {
+            if selected(bits,pair.0) { overlays.push(pair.1.clone()) }
+        }
+        if overlays.len() != count { return .None }
+    }
     for key in ["disableapertmacros", "subtractmaskfromsilk", "plotframeref", "mirror", "psnegative"] {
         if kicad_cli.model.child_arg(src,tree,p,key,0) == "yes" { return .None }
     }
@@ -1306,10 +1336,7 @@ pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Gerber
         if layer.name.ends_with(".Cu") { layers.push(layer.name.clone()); continue }
         if layer.id < 0 || layer.id >= 128 { return .None }
         if !selected(mask[2..mask.len()], layer.id.to_u64()) { continue }
-        match layer.name {
-            "F.Mask" | "B.Mask" | "F.SilkS" | "B.SilkS" | "F.Paste" | "B.Paste" | "Edge.Cuts" => {},
-            _ => return .None,
-        }
+        if !supports_overlay(layer.name) { return .None }
         layers.push(layer.name.clone())
     }
     if layers.is_empty() { return .None }
@@ -1320,7 +1347,7 @@ pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Gerber
         drill_origin: kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0) == "yes",
         precision: if kicad_cli.model.child_arg(src,tree,p,"gerberprecision",0) == "5" { 5 } else { 6 },
     }
-    .Some((opts, move layers))
+    .Some((opts, move layers, move overlays))
 }
 
 test "plot mask bit order" {
@@ -1333,10 +1360,12 @@ test "saved Gerber selection includes enabled copper even with no copper mask bi
     let src = r#"(kicad_pcb (version 20260901)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user))
         (setup (pcbplotparams (layerselection 0x00000000_00000000_00000000_00000008)
+               (plot_on_all_layers_selection 0x00000000_00000000_00000000_02002020)
                (useauxorigin yes) (gerberprecision 5) (usegerberextensions yes)
                (usegerberadvancedattributes no))))"#
     let board = kicad_cli.model.parse_board(src, "demo")
     let .Some(saved) = board_plot(src,board) else { assert false; return }
+    assert saved.2.len() == 3 && saved.2[0] == "F.Paste" && saved.2[1] == "F.SilkS" && saved.2[2] == "Edge.Cuts"
     assert saved.0.drill_origin && saved.0.protel_ext && saved.0.precision == 5 && !saved.0.netlist
     assert saved.1.len() == 3 && saved.1.contains("F.Cu") && saved.1.contains("B.Cu") && saved.1.contains("B.Mask")
     assert board_plot(src.replace("useauxorigin", "subtractmaskfromsilk"),board) is .None
