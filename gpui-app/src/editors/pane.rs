@@ -593,6 +593,7 @@ enum Ask {
     PlanNets { layer: String, path: Vec<XY> },
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
+    PlanSplit { id: String },
 }
 struct Prompt {
     ask: Ask,
@@ -2025,6 +2026,7 @@ impl KicadBloodPane {
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
+            Ask::PlanSplit { id } => self.plan_nets(id),
             _ => vec![],
         };
         self.prompt = Some(Prompt { ask, value: value.into(), choices, typed: false, at: None });
@@ -2096,7 +2098,7 @@ impl KicadBloodPane {
                 let result = self.find(typed, value, cx);
                 return self.say(result);
             }
-            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } => return self.plan_answer(ask, value),
+            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2687,7 +2689,7 @@ impl KicadBloodPane {
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
             UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) | UiAction::DrawPlan { .. } | UiAction::AddPlanNote
-            | UiAction::StepPlan { .. } => self.plan_action(action, cx),
+            | UiAction::SplitPlanGroup | UiAction::StepPlan { .. } => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -3642,6 +3644,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
+                Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
             // A window of the list that keeps the chosen one in it.

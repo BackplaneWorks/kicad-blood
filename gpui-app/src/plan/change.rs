@@ -26,6 +26,8 @@ pub enum Change {
     ToLayer { ids: BTreeSet<String>, layer: String },
     /// The groups of these corridors become one.
     Merge(BTreeSet<String>),
+    /// These nets of a corridor's group go beside it, as a group of their own.
+    Split { id: String, nets: Vec<String> },
     Note { at: XY, layer: String, text: String, target: String },
     Delete(BTreeSet<String>),
     /// `pitch` is the room one of its nets needs.
@@ -103,7 +105,7 @@ impl Change {
             Self::Move { ids, .. } | Self::Widen { ids, .. } | Self::ToLayer { ids, .. } | Self::Delete(ids) => ids.iter().map(String::as_str).collect(),
             Self::Bend { id, .. } | Self::AddCorner { id, .. } | Self::DropCorner { id, .. } => vec![id],
             Self::Note { .. } | Self::Plane { .. } | Self::Corridor { nets: For::Nets(..), .. } => vec![],
-            Self::Order { .. } | Self::Merge(_) | Self::Corridor { .. } => return None,
+            Self::Order { .. } | Self::Merge(_) | Self::Split { .. } | Self::Corridor { .. } => return None,
         })
     }
     /// Its name in the plan's history, and the items it touched.
@@ -242,6 +244,47 @@ impl Change {
                 }
                 constrain(raw, "group", into, &format!("the person merged groups into {into}: route them as one bus"));
                 ("merge", all(ids))
+            }
+            Self::Split { id, nets } => {
+                let c = plan.corridors.iter().find(|c| c.id == *id).ok_or_else(|| gone(id))?;
+                let group = plan.group(&c.group).ok_or("This corridor has no group to split")?;
+                let moving = group.nets.iter().filter(|n| nets.contains(n)).count();
+                let all_nets = group.nets.len();
+                if moving == 0 || moving == all_nets {
+                    return Err("Some nets have to go and some have to stay".into());
+                }
+                let new = free(raw, "g");
+                let groups = array(raw, "groups");
+                let old = groups.iter_mut().find(|g| g["id"] == c.group.as_str()).ok_or_else(|| gone(&c.group))?;
+                let mut split = old.clone();
+                split["id"] = json!(new);
+                split["name"] = json!(format!("{} (split)", group.name));
+                split["color"] = json!("");
+                array(&mut split, "nets").retain(|n| nets.iter().any(|m| *n == m.as_str()));
+                array(old, "nets").retain(|n| !nets.iter().any(|m| *n == m.as_str()));
+                // A pair stays with its nets. One that is torn apart is none any more.
+                let both = |pair: &Value, going: bool| pair.as_array().is_some_and(|p| p.iter().all(|n| nets.iter().any(|m| *n == m.as_str()) == going));
+                array(&mut split, "diff_pairs").retain(|p| both(p, true));
+                array(old, "diff_pairs").retain(|p| both(p, false));
+                groups.push(split);
+                let width = whole((c.width * moving as f64 / all_nets as f64).max(0.4));
+                let left = whole((c.width - width).max(0.4));
+                let made = free(raw, "c");
+                let order = plan.corridors.len() + 1;
+                let old = find(raw, id).ok_or_else(|| gone(id))?;
+                let mut copy = old.clone();
+                (old["width"], old["edited"]) = (json!(left), json!(true));
+                for (key, v) in [
+                    ("id", json!(made)), ("group", json!(new)), ("order", json!(order)), ("width", json!(width)),
+                    ("edited", json!(true)), ("author", json!("person")),
+                ] {
+                    copy[key] = v;
+                }
+                // Beside the other one, so that both can be seen.
+                shift(copy.get_mut("path"), [0., left * 0.5 + width * 0.5 + 0.5]);
+                array(raw, "corridors").push(copy);
+                constrain(raw, "group", &new, &format!("the person split {moving} nets out of {} into {new}", c.group));
+                ("split", vec![id.clone()])
             }
             Self::Note { at, layer, text, target } => {
                 let id = free(raw, "n");
@@ -398,6 +441,19 @@ mod tests {
         assert_eq!((p.corridors.len(), p.planes.len()), (2, 0));
         let p = after(Change::Plane { layer: "F.Cu".into(), outline: vec![[0., 0.], [1., 0.], [1., 1.]], net: "GND".into() });
         assert_eq!((p.planes[1].id.as_str(), p.planes[1].priority, p.layers[0].power), ("p-2", 3, true));
+    }
+
+    #[test]
+    fn a_group_is_split_with_its_pairs() {
+        let source = SAMPLE.replace(r#""nets": ["/DQ0", "/DQ1"], "diff_pairs": [["/P", "/N"]]"#, r#""nets": ["/DQ0", "/P", "/DQ1", "/N"], "diff_pairs": [["/P", "/N"], ["/DQ0", "/P"]]"#);
+        let plan = Plan::parse(&source).unwrap();
+        let split = |nets: &[&str]| plan.decide(&Decision::Shape(Change::Split { id: "c-1".into(), nets: nets.iter().map(|n| n.to_string()).collect() }));
+        let p = split(&["/P", "/N", "/ELSEWHERE"]).unwrap();
+        assert_eq!((&p.groups[0].nets[..], &p.groups[1].nets[..]), (&["/DQ0".to_string(), "/DQ1".into()][..], &["/P".to_string(), "/N".into()][..]));
+        assert_eq!((p.raw["groups"][0]["diff_pairs"].to_string(), p.raw["groups"][1]["diff_pairs"].to_string()), ("[]".into(), r#"[["/P","/N"]]"#.into()));
+        let (a, b) = (&p.corridors[0], &p.corridors[2]);
+        assert_eq!((a.width, b.width, b.order, b.group.as_str(), b.path[0]), (1.2, 1.2, 3, "g-2", [0., 1.7]));
+        assert!(split(&["/ELSEWHERE"]).is_err() && split(&["/P", "/N", "/DQ0", "/DQ1"]).is_err());
     }
 
     #[test]

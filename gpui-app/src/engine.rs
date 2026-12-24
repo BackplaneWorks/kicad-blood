@@ -223,6 +223,7 @@ use crate::{
     editors::tools::{Edit, Lead, Start, Way},
     editors::tune::{TuneSpec, Tuned},
 };
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 pub use blood::preview;
@@ -430,6 +431,7 @@ trait Session {
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
     fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String>;
+    fn pads_of(&mut self, parts: &BTreeSet<String>) -> Result<HashMap<(String, String), Vec<XY>>, String>;
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -753,6 +755,11 @@ impl Document {
     pub fn nets(&mut self) -> Result<Vec<(String, usize)>, String> {
         let _turn = agents::person();
         self.engine.nets()
+    }
+    /// Where the pads of these parts are, by the part's reference and the pad's net.
+    pub fn pads_of(&mut self, parts: &BTreeSet<String>) -> Result<HashMap<(String, String), Vec<XY>>, String> {
+        let _turn = agents::person();
+        self.engine.pads_of(parts)
     }
     pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
         let _turn = agents::person();

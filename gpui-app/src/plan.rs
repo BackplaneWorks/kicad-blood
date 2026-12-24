@@ -80,6 +80,9 @@ pub struct Corridor {
     pub width: f64,
     pub vias: Vec<XY>,
     pub escapes: Vec<XY>,
+    /// The parts at its beginning and at its end.
+    pub from: Vec<String>,
+    pub to: Vec<String>,
     pub status: Status,
     pub locked: bool,
     pub edited: bool,
@@ -164,6 +167,10 @@ fn list<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T, String>) -> 
     }
 }
 
+fn names(v: &Value, key: &str) -> Result<Vec<String>, String> {
+    list(v, key, |n| n.as_str().map(str::to_owned).ok_or_else(|| format!("{n} in {key} is not a name")))
+}
+
 impl Plan {
     pub fn parse(source: &str) -> Result<Self, String> {
         let raw: Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
@@ -185,7 +192,7 @@ impl Plan {
             groups: list(&raw, "groups", |g| {
                 let id = need(g, "id")?;
                 let name = g["name"].as_str().unwrap_or(&id).to_owned();
-                let nets = list(g, "nets", |n| n.as_str().map(str::to_owned).ok_or_else(|| format!("{n} is not a net")))?;
+                let nets = names(g, "nets")?;
                 Ok(Group { id, name, color: color(g), nets })
             })?,
             corridors: list(&raw, "corridors", |c| {
@@ -198,6 +205,8 @@ impl Plan {
                     width: c["width"].as_f64().unwrap_or(1.),
                     vias: points(&c["vias"])?,
                     escapes: list(c, "escapes", |e| point(&e["at"]))?,
+                    from: names(c, "from")?,
+                    to: names(c, "to")?,
                     status: Status::of(c)?,
                     locked: flag(c, "locked"),
                     edited: flag(c, "edited"),
@@ -269,6 +278,10 @@ impl Plan {
         let closed = self.planes.iter().any(|p| p.id == id);
         let last = (closed && c.len() > 2).then(|| (c.len(), distance(at, c[c.len() - 1], c[0])));
         c.windows(2).enumerate().map(|(i, s)| (i + 1, distance(at, s[0], s[1]))).chain(last).min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+    /// All parts that corridors go from or to.
+    pub fn parts(&self) -> BTreeSet<String> {
+        self.corridors.iter().flat_map(|c| c.from.iter().chain(&c.to)).cloned().collect()
     }
     /// RRGGBB, always the same one for a group or net without its own.
     pub fn corridor_color(&self, c: &Corridor) -> u32 {
@@ -660,10 +673,21 @@ pub struct Draft {
     /// Its corners, the last one under the mouse.
     pub path: Vec<XY>,
 }
+/// What of the board the plan is shown with.
+#[derive(Clone, Debug, Default)]
+pub struct Board {
+    pub outline: Vec<crate::canvas::Shape>,
+    pub bounds: Option<Rect>,
+    /// The copper layers, from the front.
+    pub stack: Vec<String>,
+    /// The pads of the parts in the plan, by reference and net.
+    pub pads: HashMap<(String, String), Vec<XY>>,
+}
 /// A plan as it is on the canvas.
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub plan: Plan,
+    pub board: std::sync::Arc<Board>,
     pub problems: Vec<Problem>,
     /// The layer whose items are shown.
     pub layer: String,

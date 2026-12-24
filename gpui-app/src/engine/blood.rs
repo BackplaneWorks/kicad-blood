@@ -4,7 +4,7 @@ use super::*;
 use crate::canvas::{Item, Shape, text_width};
 use kicad_blood_sys::*;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CStr,
     sync::OnceLock,
 };
@@ -1160,6 +1160,9 @@ impl Session for Doc {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+    fn pads_of(&mut self, parts: &BTreeSet<String>) -> R<HashMap<(String, String), Vec<XY>>> {
+        Doc::pads_of(self, parts)
     }
     fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
         if self.kind == KB_DOC_SCHEMATIC {
