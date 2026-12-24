@@ -53,7 +53,10 @@ priv fn substantial(pts: [pcbnew.geom.P], prev: [u64], next: [u64], i: u64, j: u
         let x = false
         let y = false
         let k = if forward { next[i] } else { prev[i] }
+        let remaining = pts.len()
         while pts[k] != pts[i] && pts[k] != pts[j] && !(x && y) {
+            if remaining == 0 { return false }
+            remaining -= 1
             if (pts[k].x - pts[i].x).abs() > limit { x = true }
             if (pts[k].y - pts[i].y).abs() > limit { y = true }
             k = if forward { next[k] } else { prev[k] }
@@ -112,8 +115,9 @@ priv fn necks(limit: i64, pts: [pcbnew.geom.P], prev: [u64], next: [u64]) -> Vec
         heads[slot] = i
         used.push(false)
     }
-    for i in 0..n {
-        if used[i] || inward(pts[prev[prev[i]]], pts[prev[i]], pts[i], pts[next[i]]) { continue }
+    for i in 1..n {
+        let prior = i - 1
+        if used[i] || inward(pts[prev[prior]], pts[prior], pts[next[prior]], pts[(i+1)%n]) { continue }
         let best = limit.to_f64()
         let match_at = NONE
         let x0 = (pts[i].x - limit) / cell
@@ -126,7 +130,7 @@ priv fn necks(limit: i64, pts: [pcbnew.geom.P], prev: [u64], next: [u64]) -> Vec
                 while cursor != n {
                     let j = cursor
                     cursor = links[j]
-                    if i == j || next[i] == j || next[j] == i { continue }
+                    if i == j || i+1 == j || j+1 == i { continue }
                     // Exact distance rejects hash collisions. Match the
                     // ascending item order of boxes.query on ties.
                     let dist = pcbnew.geom.norm(pts[i], pts[j])
@@ -141,8 +145,8 @@ priv fn necks(limit: i64, pts: [pcbnew.geom.P], prev: [u64], next: [u64]) -> Vec
         if match_at == NONE || used[match_at] { continue }
         for k in [i, match_at] {
             used[k] = true
-            used[next[k]] = true
-            used[prev[k]] = true
+            used[(k+1)%n] = true
+            used[(k+n-1)%n] = true
         }
         hits.push((rounded_midpoint(pts[i], pts[match_at]), pcbnew.geom.round(best)))
     }
@@ -164,21 +168,32 @@ priv fn width_limits(s: State, b: pcbnew.board.Board) -> Vec<i64> {
     widths
 }
 
-// Use polygon.contains' nonzero winding convention directly on one
-// contour. A plane can have thousands of holes sharing the same owner.
-priv fn width_contains(ring: [pcbnew.polygon.Point], p: pcbnew.polygon.Point) -> bool {
-    if ring.len() < 3 { return false }
-    let winding: i64 = 0
-    let a = ring[ring.len() - 1]
-    for b in ring {
-        let above = a.y > p.y
-        if above != (b.y > p.y) {
-            let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-            if (cross > 0) != above { winding += if above { -1 } else { 1 } }
-        }
-        a = b
+// Follow the boundary past both copies of each horizontal bridge when
+// testing local angles and substantial protrusions. Search and suppression
+// still use the indices of the fractured chain, like KiCad's POLYGON_TEST.
+priv fn width_links(pts: [pcbnew.geom.P]) -> (Vec<u64>, Vec<u64>) {
+    let n = pts.len()
+    let prev: Vec<u64> = Vec.with_capacity(n)
+    let next: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        prev.push((i+n-1)%n)
+        next.push((i+1)%n)
     }
-    winding != 0
+    let bridges: Map<(i64,i64,i64),u64> = Map.new()
+    for a in 0..n {
+        let b = (a+1)%n
+        if pts[a].y != pts[b].y { continue }
+        let reverse = (pts[b].x, pts[a].x, pts[a].y)
+        if bridges.lookup(reverse) is .Some(c) {
+            let d = (c+1)%n
+            next[c] = (b+1)%n
+            next[a] = (d+1)%n
+            prev[d] = (a+n-1)%n
+            prev[b] = (c+n-1)%n
+            let _ = bridges.remove(reverse)
+        } else { bridges.insert((pts[a].x,pts[b].x,pts[a].y),a) }
+    }
+    (move prev, move next)
 }
 
 // Geometry belongs to one net and layer. The owners and effective rule
@@ -223,47 +238,21 @@ priv fn width_candidates(b: pcbnew.board.Board, flash: [u64], widths: [i64], lay
         if (b.items[i].kind is .Via | .Pad) && !pcbnew.board.has(flash[i], layer) { continue }
         width_paths(mut paths, b, i, layer)
     }
-    // A hole bridge can end on a straight edge. Keep that endpoint as a neck candidate.
-    let merged = pcbnew.polygon.boolean(paths, [], .Union, true)
-    // Keep vertices on the same island searchable together but
-    // follow each outline separately, without synthetic cut edges.
-    let areas: Vec<i64> = []
-    let boxes: Vec<pcbnew.geom.Box2> = []
-    let children: Vec<Vec<u64>> = []
-    for k in 0..merged.len() {
-        areas.push(pcbnew.polygon.area2([merged[k].clone()]))
-        let box = pcbnew.geom.box_empty()
-        for v in merged[k] { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(v.x, v.y), 0) }
-        boxes.push(box)
-        children.push([k])
+    // KiCad walks the fractured outline in order. Bridge endpoints occur
+    // twice, with distinct neighbours for the search and its suppression.
+    let rings: Vec<Vec<kicad_geom.clip.P>> = []
+    for path in paths {
+        let ring: Vec<kicad_geom.clip.P> = Vec.with_capacity(path.len())
+        for v in path { ring.push(kicad_geom.clip.P { x: v.x, y: v.y }) }
+        rings.push(move ring)
     }
-    for k in 0..merged.len() {
-        if areas[k] >= 0 { continue }
-        let owner = NONE
-        let pt = merged[k][0]
-        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), pcbnew.geom.pt(pt.x, pt.y), 0)
-        for j in 0..merged.len() {
-            if areas[j] <= -areas[k] || (owner != NONE && areas[j] >= areas[owner]) { continue }
-            if !pcbnew.geom.box_hits(boxes[j], box) { continue }
-            if width_contains(merged[j], pt) { owner = j }
-        }
-        if owner != NONE { children[owner].push(k) }
-    }
-    for k in 0..merged.len() {
-        if areas[k] <= 0 { continue }
-        let pts: Vec<pcbnew.geom.P> = []
-        let prev: Vec<u64> = []
-        let next: Vec<u64> = []
-        for j in children[k] {
-            let base = pts.len()
-            let n = merged[j].len()
-            for t in 0..n {
-                let p = merged[j][t]
-                pts.push(pcbnew.geom.pt(p.x, p.y))
-                prev.push(base + (t + n - 1) % n)
-                next.push(base + (t + 1) % n)
-            }
-        }
+    let merged = kicad_geom.clip.PolySet.of_rings(rings, .Union, []).opened()
+    for poly in merged.polys {
+        if poly.is_empty() { continue }
+        let pts: Vec<pcbnew.geom.P> = Vec.with_capacity(poly[0].len())
+        for v in poly[0] { pts.push(pcbnew.geom.pt(v.x, v.y)) }
+        if pts.len() > 1 && pts[0] == pts[pts.len()-1] { pts.truncate(pts.len()-1) }
+        let (prev, next) = width_links(pts)
         for w in widths {
             for hit in necks(w - epsilon, pts, prev, next) {
                 hits.push(WidthCandidate { at: hit.0, actual: hit.1, limit: w })
