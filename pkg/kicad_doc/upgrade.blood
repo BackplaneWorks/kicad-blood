@@ -1,0 +1,138 @@
+namespace kicad_doc
+
+// Pure-Blood native KiCad S-expression format upgrade & normalization:
+// upgrades KiCad 5/6/7/8/9 `.kicad_pcb` and `.kicad_sch` files to KiCad 10
+// (`20261031` / `20261130`), normalizing `(tstamp ...)` -> `(uuid "...")`,
+// 8-hex legacy timestamps -> canonical 36-char KIID UUIDs, and `(module ...)` -> `(footprint ...)`.
+
+pub const PCB_V10_VERSION: str = "20261031"
+pub const SCH_V10_VERSION: str = "20261130"
+
+@derive(std.Json)
+pub struct UpgradeResult {
+    pub text: str
+    pub from_version: str = ""
+    pub to_version: str = ""
+    pub changed: bool = false
+    pub rewritten_ids: u64 = 0
+    pub rewritten_modules: u64 = 0
+    pub error: str = ""
+}
+
+priv fn unquote_atom(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        raw[1..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn upgrade_sexpr(text: str, expected_root: str, target_version: str, rename_module: bool) -> UpgradeResult {
+    let nodes = kicad_sexpr.parse(text) catch {
+        kicad_sexpr.Bad { at } => return UpgradeResult { text: text.clone(), error: "parse error at byte ${at}" }
+    }
+    if nodes.len() < 2 {
+        return UpgradeResult { text: text.clone(), error: "empty S-expression" }
+    }
+    let root = text[nodes[1].start..nodes[1].end]
+    if root != expected_root {
+        return UpgradeResult { text: text.clone(), error: "expected (${expected_root} ...), got (${root} ...)" }
+    }
+    let from_ver = ""
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(vi) {
+        if vi + 2 < nodes[vi].after {
+            from_ver = unquote_atom(text[nodes[vi + 2].start..nodes[vi + 2].end].clone())
+        }
+    }
+    // Collect non-overlapping byte-range edits in document order.
+    let repl_start: Vec<u64> = []
+    let repl_end: Vec<u64> = []
+    let repl_text: Vec<str> = []
+    let rewritten_ids: u64 = 0
+    let rewritten_modules: u64 = 0
+
+    let i: u64 = 0
+    while i < nodes.len() {
+        let n = nodes[i]
+        if n.list && i + 1 < n.after {
+            let head = nodes[i + 1]
+            let tag = text[head.start..head.end]
+            if tag == "version" && i + 2 < n.after && i < 6 {
+                let vn = nodes[i + 2]
+                if text[vn.start..vn.end] != target_version {
+                    repl_start.push(vn.start)
+                    repl_end.push(vn.end)
+                    repl_text.push(target_version.clone())
+                }
+            } else if tag == "tstamp" && i + 3 == n.after {
+                let an = nodes[i + 2]
+                let norm = normalize_id_atom(text[an.start..an.end].clone())
+                repl_start.push(n.start)
+                repl_end.push(n.end)
+                repl_text.push("(uuid \"${norm}\")")
+                rewritten_ids += 1
+                i = n.after
+                continue
+            } else if rename_module && tag == "module" {
+                repl_start.push(head.start)
+                repl_end.push(head.end)
+                repl_text.push("footprint")
+                rewritten_modules += 1
+            }
+        }
+        i += 1
+    }
+    if repl_start.is_empty() {
+        return UpgradeResult {
+            text: text.clone(),
+            from_version: from_ver.clone(),
+            to_version: target_version.clone(),
+            changed: false
+        }
+    }
+    let out = ""
+    let cursor: u64 = 0
+    for k in 0..repl_start.len() {
+        let s = repl_start[k]
+        let e = repl_end[k]
+        if s < cursor { continue }
+        out.push(text[cursor..s])
+        out.push(repl_text[k])
+        cursor = e
+    }
+    out.push(text[cursor..text.len()])
+    UpgradeResult {
+        text: move out,
+        from_version: move from_ver,
+        to_version: target_version.clone(),
+        changed: true,
+        rewritten_ids,
+        rewritten_modules
+    }
+}
+
+pub fn upgrade_pcb(text: str) -> UpgradeResult {
+    upgrade_sexpr(text, "kicad_pcb", PCB_V10_VERSION, true)
+}
+
+pub fn upgrade_sch(text: str) -> UpgradeResult {
+    upgrade_sexpr(text, "kicad_sch", SCH_V10_VERSION, false)
+}
+
+@derive(std.Json)
+priv struct UpgradeReq {
+    text: str
+}
+
+/// JSON dispatch entrypoint for Wing 2 (`blood-kicad-cli pcb/sch upgrade`).
+pub fn upgrade_dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "doc.upgrade_pcb" {
+        let req = std.json.decode<UpgradeReq>(input)?
+        return .Some(std.json.encode(upgrade_pcb(req.text)))
+    }
+    if op == "doc.upgrade_sch" {
+        let req = std.json.decode<UpgradeReq>(input)?
+        return .Some(std.json.encode(upgrade_sch(req.text)))
+    }
+    .None
+}
