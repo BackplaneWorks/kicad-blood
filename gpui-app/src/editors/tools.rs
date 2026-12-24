@@ -1,7 +1,7 @@
 //! Interactive tools as a state machine. Pointer and key input goes in, `Edit`s for the engine
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
-use super::corners::{Figure, Grip, Left};
+use super::corners::{Figure, Grip, Left, Oval};
 use crate::engine::{Drawn, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
@@ -57,6 +57,7 @@ pub enum Graphic {
     Arc(XY, XY, XY),
     /// Start, its handle, the handle of the end, end.
     Curve([XY; 4]),
+    Ellipse(Oval),
     Poly(Vec<XY>),
 }
 
@@ -435,6 +436,8 @@ pub enum GraphicKind {
     Circle,
     Arc,
     Curve,
+    Ellipse,
+    EllipseArc,
     Poly,
 }
 
@@ -1013,7 +1016,7 @@ impl Tools {
         self.selection = ids.iter().copied().collect();
         self.phase = Phase::Part { ids, wires, at, slice };
     }
-    fn holding(&self) -> bool {
+    pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
     }
     /// The selection, or what is under the cursor.
@@ -1509,6 +1512,20 @@ impl Tools {
                 self.phase = Phase::Idle;
                 vec![self.plate(what, text, [from, at])]
             }
+            Mode::Graphic(GraphicKind::EllipseArc) => {
+                let mut points = if let Phase::Path { points } = &self.phase { points.clone() } else { vec![] };
+                if let [a, b, start] = points[..] {
+                    self.phase = Phase::Idle;
+                    let shape = Graphic::Ellipse(part(Oval::between(a, b), start, at));
+                    return vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }];
+                }
+                if points.len() == 1 && (0..2).any(|i| (points[0][i] - at[i]).abs() < 1e-6) {
+                    return vec![];
+                }
+                points.push(at);
+                self.phase = Phase::Path { points };
+                vec![]
+            }
             Mode::Graphic(GraphicKind::Curve) => {
                 let mut points = if let Phase::Path { points } = &self.phase { points.clone() } else { vec![] };
                 match points[..] {
@@ -1530,10 +1547,11 @@ impl Tools {
                     return vec![];
                 };
                 let from = points[0];
-                if same(from, at) {
+                if same(from, at) || kind == GraphicKind::Ellipse && (0..2).any(|i| (from[i] - at[i]).abs() < 1e-6) {
                     return vec![];
                 }
                 let shape = match kind {
+                    GraphicKind::Ellipse => Graphic::Ellipse(Oval::between(from, at)),
                     GraphicKind::Line => Graphic::Line(from, at),
                     GraphicKind::Rect => Graphic::Rect(from, at),
                     _ => Graphic::Circle(from, dist(from, at)),
@@ -1982,6 +2000,24 @@ impl Tools {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
                         vec![item(color(&self.layer), shape)]
                     }
+                    Mode::Graphic(GraphicKind::Ellipse | GraphicKind::EllipseArc) => {
+                        let (to, shade, pen) = (self.cursor, color(&self.layer), self.graphic_width.max(hair));
+                        let oval = Oval::between(path[0], *path.get(1).unwrap_or(&to));
+                        match path[..] {
+                            [_] => run(&oval.line(), pen, shade),
+                            [_, _] => {
+                                let mut out = run(&oval.line(), hair, HINT);
+                                out.extend(run(&[oval.center, oval.at(oval.angle_to(to, 0.))], hair, HINT));
+                                out
+                            }
+                            _ => {
+                                let shown = part(oval, path[2], to);
+                                let mut out = run(&shown.line(), pen, shade);
+                                out.extend(shown.ends().iter().flatten().flat_map(|e| run(&[oval.center, *e], hair, HINT)));
+                                out
+                            }
+                        }
+                    }
                     Mode::Graphic(GraphicKind::Curve) => {
                         let (to, shade) = (self.cursor, color(&self.layer));
                         let (curve, handle) = match path[..] {
@@ -2039,6 +2075,12 @@ impl Tools {
     }
 }
 
+/// The part of an ellipse from towards `start` on to towards `end`.
+fn part(oval: Oval, start: XY, end: XY) -> Oval {
+    let from = oval.angle_to(start, 0.);
+    let to = oval.angle_to(end, from + 180.);
+    Oval { part: Some([from, if to <= from { to + 360. } else { to }]), ..oval }
+}
 /// As far on the other side of `middle`.
 fn across(middle: XY, p: XY) -> XY {
     [0, 1].map(|i| ((2. * middle[i] - p[i]) * 1e6).round() / 1e6)
@@ -2116,6 +2158,23 @@ mod tests {
         assert_eq!(t.ids(), [2]);
         click(&mut t, [50., 50.], 1, NONE);
         assert!(t.selection.is_empty());
+    }
+
+    #[test]
+    fn ellipses_fill_a_box_and_arcs_take_two_more_clicks() {
+        let mut t = Tools { mode: Mode::Graphic(GraphicKind::Ellipse), ..Tools::default() };
+        let put = |edits: Vec<Edit>| match edits.into_iter().next() {
+            Some(Edit::Graphic { shape: Graphic::Ellipse(o), .. }) => Some(o),
+            _ => None,
+        };
+        let whole = Oval { center: [5., 2.], long: 5., short: 2., turn: 0., part: None };
+        assert!(click(&mut t, [0., 0.], 1, NONE).is_empty() && click(&mut t, [10., 0.], 1, NONE).is_empty());
+        assert_eq!(put(click(&mut t, [10., 4.], 1, NONE)), Some(whole));
+        t.set_mode(Mode::Graphic(GraphicKind::EllipseArc));
+        for at in [[0., 0.], [10., 4.], [5., 9.]] {
+            assert!(click(&mut t, at, 1, NONE).is_empty());
+        }
+        assert_eq!(put(click(&mut t, [20., 2.], 1, NONE)), Some(Oval { part: Some([90., 360.]), ..whole }));
     }
 
     #[test]

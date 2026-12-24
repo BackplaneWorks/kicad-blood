@@ -227,6 +227,8 @@ fn every_board_edit_on_a_real_board_undoes_to_the_byte() {
         Graphic::Rect([0., 0.], [1., 1.]),
         Graphic::Circle([0., 0.], 1.),
         Graphic::Arc([1., 0.], [0., 1.], [-1., 0.]),
+        Graphic::Ellipse(crate::editors::corners::Oval { center: [5., 5.], long: 3., short: 1., turn: 30., part: None }),
+        Graphic::Ellipse(crate::editors::corners::Oval { center: [5., 5.], long: 3., short: 1., turn: 0., part: Some([10., 200.]) }),
         Graphic::Curve([[0., 0.], [1., 1.], [2., -1.], [3., 0.]]),
         Graphic::Poly(vec![[0., 0.], [1., 0.], [1., 1.]]),
     ] {

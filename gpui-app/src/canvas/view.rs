@@ -179,7 +179,11 @@ impl Viewport {
         q
     }
     pub fn snap(&self, p: XY) -> XY {
-        let g = self.grid_mm;
+        self.snap_to(p, 1.)
+    }
+    /// On this part of the grid: 0.5 also takes the points halfway.
+    pub fn snap_to(&self, p: XY, part: f64) -> XY {
+        let g = self.grid_mm * part;
         if g.is_finite() && g > 0. {
             std::array::from_fn(|i| ((p[i] - self.grid_at[i]) / g).round() * g + self.grid_at[i])
         } else {

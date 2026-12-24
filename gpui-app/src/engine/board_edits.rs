@@ -400,6 +400,10 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             // FOOTPRINT::Flip mirrors drawings top-to-bottom and then turns the
             // footprint 180 degrees. move_to already reflected the board centre.
             "image" => pictures::flip_in_footprint(c)?,
+            "fp_ellipse" | "fp_ellipse_arc" => {
+                map_points(c, &up);
+                ellipses::mirror(c, Mirror::Vertical);
+            }
             "table" => {
                 map_points(c, &up);
                 plates::flip_footprint_table(c);
@@ -452,6 +456,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
         "drill_chart" | "stackup_table" => return Err("Drill charts and stackup tables cannot be flipped yet".into()),
         "image" => pictures::mirror(n, Mirror::Horizontal)?,
+        "gr_ellipse" | "gr_ellipse_arc" => ellipses::mirror(n, Mirror::Horizontal),
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
         "dimension" => {
@@ -496,7 +501,7 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
                 }
             }
         }
-        "wire" | "bus" | "bus_entry" | "junction" | "no_connect" | "polyline" | "rule_area" | "circle" | "rectangle" => {
+        "wire" | "bus" | "bus_entry" | "junction" | "no_connect" | "polyline" | "rule_area" | "circle" | "rectangle" | "bezier" => {
             map_points(n, &flip(at));
             if n.key() == "bus_entry" {
                 let size = n.xy("size").ok_or("Missing bus entry size")?;
@@ -508,6 +513,31 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
             map_points(n, &flip(at));
             swap_ends(n);
         }
+        "ellipse" | "ellipse_arc" => {
+            map_points(n, &flip(at));
+            ellipses::mirror(n, how);
+        }
+        // The box goes over; its text stays readable and keeps to the other side.
+        "text_box" => {
+            let (a, z) = (n.xy("at").ok_or("Missing position")?, n.xy("size").ok_or("Missing size")?);
+            let p = flip(at)(a);
+            let corner = if how == Mirror::Horizontal { [p[0] - z[0], p[1]] } else { [p[0], p[1] - z[1]] };
+            let turn = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+            n.set(list("at", [num(corner[0]), num(corner[1]), num(turn)]));
+            if (turn.rem_euclid(180.) == 0.) == (how == Mirror::Horizontal)
+                && let Some(j) = n.get_mut("effects").and_then(|e| e.get_mut("justify"))
+            {
+                for c in j.items_mut().iter_mut().skip(1) {
+                    match c.text().as_str() {
+                        "left" => *c = atom("right"),
+                        "right" => *c = atom("left"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // KiCad leaves tables as they are.
+        "table" => {}
         "label" | "global_label" | "hierarchical_label" | "text" | "netclass_flag" | "directive_label" | "sheet" => {
             if !autoplace::labels::mirror(n, at, how) {
                 return Err("Missing position".into());
@@ -543,6 +573,10 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
         Graphic::Rect(a, b) => ("gr_rect", vec![point("start", *a)?, point("end", *b)?]),
         Graphic::Circle(c, r) => ("gr_circle", vec![point("center", *c)?, point("end", [c[0] + r, c[1]])?]),
         Graphic::Arc(a, m, b) => ("gr_arc", vec![point("start", *a)?, point("mid", *m)?, point("end", *b)?]),
+        Graphic::Ellipse(o) => {
+            point("center", o.center)?;
+            (if o.part.is_some() { "gr_ellipse_arc" } else { "gr_ellipse" }, ellipses::nodes(o))
+        }
         Graphic::Curve(v) => ("gr_curve", vec![points(v)?]),
         Graphic::Poly(v) => ("gr_poly", vec![points(v)?]),
     };
@@ -550,7 +584,7 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
         return Err("Invalid line width".into());
     }
     body.push(stroke(width));
-    if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..) | Graphic::Curve(..)) {
+    if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..) | Graphic::Curve(..)) && !matches!(shape, Graphic::Ellipse(o) if o.part.is_some()) {
         body.push(list("fill", [atom("no")]));
     }
     body.extend([list("layer", [quote(layer)]), fresh()]);
@@ -1047,7 +1081,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || drills::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1209,7 +1243,7 @@ impl Doc {
                 add(key, value);
             }
         }
-        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(drills::properties(n)) {
+        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(ellipses::properties(n)).chain(drills::properties(n)) {
             add(&key, value);
         }
         match kind {

@@ -16,11 +16,76 @@ pub enum Figure {
     /// Start, a point on the way, end.
     Arc(XY, XY, XY),
     Curve([XY; 4]),
+    Oval(Oval),
     /// Lines one after another that do not close.
     Path(Vec<XY>),
     /// Closed outlines: the first is the shape or the zone, the others its holes.
     Poly(Vec<Vec<XY>>),
     Dimension(Box<Dimension>),
+}
+
+/// An ellipse, or the part of one between two angles. All angles are in degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Oval {
+    pub center: XY,
+    pub long: f64,
+    pub short: f64,
+    /// Where the long radius points: 0 right, 90 down.
+    pub turn: f64,
+    #[serde(default)]
+    pub part: Option<[f64; 2]>,
+}
+impl Oval {
+    /// The upright one that fills a box.
+    pub fn between(a: XY, b: XY) -> Self {
+        let half = [0, 1].map(|i| ((a[i] - b[i]).abs() * 5e5).round() / 1e6);
+        let center = exact([(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]);
+        let (long, short, turn) = if half[0] >= half[1] { (half[0], half[1], 0.) } else { (half[1], half[0], 90.) };
+        Self { center, long, short, turn, part: None }
+    }
+    pub fn at(&self, angle: f64) -> XY {
+        let ((s, c), (y, x)) = (self.turn.to_radians().sin_cos(), angle.to_radians().sin_cos());
+        let (x, y) = (self.long * x, self.short * y);
+        [self.center[0] + x * c - y * s, self.center[1] + x * s + y * c]
+    }
+    pub fn ends(&self) -> Option<[XY; 2]> {
+        self.part.map(|p| p.map(|a| self.at(a)))
+    }
+    /// The angle towards `p`, the one within half a turn of `near`.
+    pub fn angle_to(&self, p: XY, near: f64) -> f64 {
+        let (s, c) = self.turn.to_radians().sin_cos();
+        let d = sub(p, self.center);
+        let least = |v: f64| v.max(1e-6);
+        let a = ((-d[0] * s + d[1] * c) / least(self.short)).atan2((d[0] * c + d[1] * s) / least(self.long)).to_degrees();
+        let a = a + ((near - a) / 360.).round() * 360.;
+        (a * 1e6).round() / 1e6
+    }
+    fn moved(&mut self, i: usize, to: XY) {
+        let v = sub(to, self.center);
+        match (i, self.part) {
+            (0, _) => self.center = to,
+            (1, _) => {
+                self.long = (v[0].hypot(v[1]) * 1e6).round() / 1e6;
+                self.turn = (v[1].atan2(v[0]).to_degrees() * 1e6).round() / 1e6;
+            }
+            (2, _) => {
+                let (s, c) = self.turn.to_radians().sin_cos();
+                self.short = ((v[1] * c - v[0] * s).abs() * 1e6).round() / 1e6;
+            }
+            // Its beginning takes the end along.
+            (3, Some([from, to_angle])) => {
+                let a = self.angle_to(to, from);
+                self.part = Some([a, a + to_angle - from]);
+            }
+            (_, Some([from, end])) => self.part = Some([from, self.angle_to(to, end)]),
+            _ => {}
+        }
+    }
+    pub fn line(&self) -> Vec<XY> {
+        let [from, to] = self.part.unwrap_or([0., 360.]);
+        let sweep = if (to - from).abs() >= 360. { 360. } else { (to - from).rem_euclid(360.) };
+        (0..=72).map(|k| self.at(from + sweep * k as f64 / 72.)).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +193,7 @@ impl Figure {
             Self::Curve(v) => point(v),
             Self::Dimension(d) => point(&d.grips()),
             Self::Rect(a, b) => ring(0, &square(*a, *b)),
+            Self::Oval(o) => point(&[o.center, o.at(0.), o.at(90.)].into_iter().chain(o.ends().into_iter().flatten()).collect::<Vec<_>>()),
             Self::Path(v) => {
                 let mut all = ring(0, v);
                 all.pop();
@@ -181,6 +247,7 @@ impl Figure {
                 let v = square(v[0], v[2]);
                 (*a, *b) = (v[0], v[2]);
             }
+            (Self::Oval(o), Grip::Point(i)) => o.moved(i, to),
             (Self::Path(v), Grip::Corner(_, i)) => v[i] = to,
             (Self::Path(v), Grip::Side(_, i)) => {
                 let before = i.checked_sub(1).map(|i| v[i]);
@@ -274,6 +341,7 @@ impl Figure {
             Self::Rect(a, b) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
             Self::Arc(a, m, b) => circle(*a, *m, *b).is_none(),
             Self::Curve(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
+            Self::Oval(o) => o.long < LEAST || o.short < LEAST,
             Self::Path(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
             Self::Poly(all) => all.iter().any(|v| v.len() < 3 || round(v).map(|(a, b)| cross(a, b)).sum::<f64>().abs() < LEAST * LEAST),
         }
@@ -300,6 +368,7 @@ impl Figure {
                 out.extend([vec![*a, *b], vec![*c, *d]]);
                 out
             }
+            Self::Oval(o) => vec![o.line()],
             Self::Path(v) => vec![v.clone()],
             Self::Poly(all) => all.iter().map(|v| closed(v)).collect(),
         }
@@ -401,6 +470,23 @@ mod tests {
         assert_eq!(a, Figure::Arc([1., 0.], exact([s, s]), [0., 1.]));
         assert_eq!(b, Some(Figure::Arc([0., 1.], exact([-s, s]), [-1., 0.])));
         assert!(Figure::Rect([0., 0.], [1., 1.]).with_corner([0., 0.]).is_none());
+    }
+    #[test]
+    fn ellipses_change_by_their_points() {
+        let o = Oval::between([10., 0.], [0., 30.]);
+        assert_eq!(o, Oval { center: [5., 15.], long: 15., short: 5., turn: 90., part: None });
+        let near = |a: XY, b: XY| dist(a, b) < 1e-6;
+        assert!(near(o.at(0.), [5., 30.]) && near(o.at(90.), [0., 15.]));
+        let f = Figure::Oval(Oval { center: [0., 0.], long: 10., short: 4., turn: 0., part: Some([0., 90.]) });
+        assert_eq!(f.grips().len(), 5);
+        let of = |f: Figure| if let Figure::Oval(o) = f { o } else { panic!() };
+        let o = of(f.moved(Grip::Point(1), [0., 12.]));
+        assert_eq!((o.long, o.turn, o.short), (12., 90., 4.));
+        assert_eq!(of(f.moved(Grip::Point(2), [3., -6.])).short, 6.);
+        assert_eq!(of(f.moved(Grip::Point(3), [0., 9.])).part, Some([90., 180.]));
+        assert_eq!(of(f.moved(Grip::Point(4), [-7., 0.])).part, Some([0., 180.]));
+        let line = &f.lines()[0];
+        assert!(near(line[0], [10., 0.]) && near(line[72], [0., 4.]));
     }
     #[test]
     fn open_lines_stay_open() {

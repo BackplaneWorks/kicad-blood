@@ -43,6 +43,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
         "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
         "gr_curve" => Figure::Curve(corners(n)?.try_into().ok()?),
+        "gr_ellipse" | "gr_ellipse_arc" => Figure::Oval(ellipses::read(n)?),
         "gr_poly" => Figure::Poly(vec![corners(n)?]),
         // KiCad draws teardrops itself.
         "zone" if n.get("attr").is_none_or(|a| a.get("teardrop").is_none()) => {
@@ -77,6 +78,7 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             set("end", b);
         }
         ("gr_curve", Figure::Curve(v)) => n.set(pts(v)),
+        ("gr_ellipse" | "gr_ellipse_arc", Figure::Oval(o)) => ellipses::write(n, o),
         ("gr_poly", Figure::Poly(all)) if all.len() == 1 => n.set(pts(&all[0])),
         ("zone", Figure::Poly(all)) => {
             let items = n.items_mut();

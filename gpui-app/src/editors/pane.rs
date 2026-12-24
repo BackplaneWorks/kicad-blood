@@ -16,7 +16,7 @@ use super::tools::{Becomes, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, 
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, dimensions, Report, Unrouted, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -520,6 +520,16 @@ impl Sheet {
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
         (&mut self.tools, Pick { doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+    }
+    /// What these turn about, or mirror at.
+    fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
+        Ok(match self.doc.pivot(ids, turn)? {
+            Pivot::At(p) => Some(p),
+            Pivot::Near(p) => Some(self.view.snap_to(p, 0.5)),
+            Pivot::Middle(ids, part) => {
+                self.scene.bounds_of(&ids).map(|[x, y, r, b]| self.view.snap_to([(x + r) / 2., (y + b) / 2.], part))
+            }
+        })
     }
     /// Highlight a net; its name again, or `None`, clears it.
     fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
@@ -2862,21 +2872,13 @@ impl KicadBloodPane {
         use Command::*;
         let schematic = self.mode() == EditorMode::Schematic;
         let (sheet, filter) = self.picked()?;
-        // On a board one part turns about its own origin, as in KiCad.
-        let turns = matches!(command, Rotate | RotateBack | Flip) && matches!(sheet.doc.path().extension(), Some(e) if e == "kicad_pcb");
-        let only = match sheet.tools.selection.iter().copied().collect::<Vec<_>>()[..] {
-            [id] if turns => {
-                let fields = sheet.doc.properties(id)?;
-                let at = |key: &str| fields.iter().find(|p| p.0 == key).and_then(|p| p.1.parse::<f64>().ok());
-                at("X").zip(at("Y"))
-            }
-            _ => None,
-        };
-        let center = match sheet.scene.selection_bounds() {
-            _ if only.is_some() => only.map(|(x, y)| [x, y]),
-            // One item turns about its middle on the grid, so its pins stay on the grid.
-            Some([x, y, r, b]) => Some(sheet.view.snap([(x + r) / 2., (y + b) / 2.])),
-            None => None,
+        let turn = matches!(command, Rotate | RotateBack);
+        let center = if (turn || matches!(command, Flip | FlipVertical)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() {
+            let (tools, mut pick) = sheet.picking(filter);
+            let ids = tools.chosen(&mut pick);
+            if ids.is_empty() { None } else { sheet.pivot(&ids, turn)? }
+        } else {
+            None
         };
         if command == Command::Cancel {
             sheet.children.clear();

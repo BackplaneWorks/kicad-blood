@@ -54,12 +54,14 @@ pub enum Opt {
 }
 use Opt::*;
 
-const SHAPES: [(GraphicKind, Icon, &str); 6] = [
+const SHAPES: [(GraphicKind, Icon, &str); 8] = [
     (GraphicKind::Line, Icon::Line, "Line: click each corner, Esc to stop"),
     (GraphicKind::Rect, Icon::Rectangle, "Rectangle: two corners"),
     (GraphicKind::Circle, Icon::Circle, "Circle: centre, then radius"),
     (GraphicKind::Arc, Icon::Arc, "Arc: centre, start, end. / takes the other way round"),
     (GraphicKind::Curve, Icon::Bezier, "Curve: start, its handle, end, its handle, and on from there. Esc to stop"),
+    (GraphicKind::Ellipse, Icon::Ellipse, "Ellipse: two corners of the box around it"),
+    (GraphicKind::EllipseArc, Icon::EllipseArc, "Elliptical arc: two corners of the box, then start and end"),
     (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
 ];
 
