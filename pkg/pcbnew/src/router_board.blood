@@ -415,6 +415,8 @@ pub struct Snapshot {
     priv local_index: Vec<BoardIndex> = [],
     priv local_rules: str = "",
     priv local_project: str = "",
+    priv appended: u64 = 0,
+    priv deleted: Vec<Vec<(u64,pcbnew.board.Item)>> = [],
     priv local_setup: Vec<pcbnew.board.Setup> = [],
 }
 
@@ -654,6 +656,15 @@ pub struct TrackEdit {
     pub width: i64,
 }
 
+priv fn valid_track_bounds(a: pcbnew.geom.P,z: pcbnew.geom.P,width: i64) -> bool {
+    if width <= 0 || width > 1000000000 || a == z { return false }
+    let r = width/2
+    for p in [a,z] {
+        if p.x < -2147483648+r || p.x > 2147483647-r || p.y < -2147483648+r || p.y > 2147483647-r { return false }
+    }
+    true
+}
+
 /// Validate the entire batch before moving any points. A false result
 /// leaves the snapshot on its previous revision. Reopen from the document
 /// if the edit needs new item slots or a different primitive layout.
@@ -661,15 +672,11 @@ pub fn reshape_tracks(mut snap: Snapshot, changes: [TrackEdit]) -> bool {
     let seen: Set<u64> = Set.new()
     let slots: Vec<u64> = []
     for c in changes {
-        if !seen.insert(c.item) || c.uuid.is_empty() || c.width <= 0 || c.width > 1000000000 || c.start == c.end { return false }
+        if !seen.insert(c.item) || c.uuid.is_empty() || !valid_track_bounds(c.start,c.end,c.width) { return false }
         let .Some(it) = snap.board.items.get_view(c.item) else { return false }
         if it.kind != .Track || it.uuid != c.uuid || it.shapes.len() != 1 { return false }
         let span = it.shapes[0].span
         if span.len != 1 || snap.board.geo.prims[span.first].len != 2 { return false }
-        let r = c.width/2
-        for p in [c.start,c.end] {
-            if p.x < -2147483648+r || p.x > 2147483647-r || p.y < -2147483648+r || p.y > 2147483647-r { return false }
-        }
         slots.push(c.item)
     }
     if slots.is_empty() { return true }
@@ -695,4 +702,192 @@ pub fn reshape_tracks(mut snap: Snapshot, changes: [TrackEdit]) -> bool {
     // Spatial predicates and fromTo paths can depend on the previous shape.
     snap.configured.clear()
     true
+}
+
+/// An ordinary unlocked segment on one copper layer with no mask,
+/// group or custom fields. Use the committed document's append order.
+pub struct NewTrack {
+    pub uuid: str,
+    pub net: str,
+    pub layers: u64,
+    pub start: pcbnew.geom.P,
+    pub end: pcbnew.geom.P,
+    pub width: i64,
+}
+
+/// Replace a suffix of tracks added through this API. Pass no removals
+/// to append, or no additions to undo an append. The caller must reload
+/// if any existing document item outside that suffix changed.
+pub fn splice_tracks(mut snap: Snapshot, remove: [str], add: [NewTrack]) -> bool {
+    if remove.len() > snap.appended { return false }
+    if remove.len() == 0 && add.len() == 0 { return true }
+    // The parser emits table cells after all top-level items. A track
+    // inserted before that suffix would change their slot numbers.
+    if !snap.board.items.is_empty() && pcbnew.board.is_cell(snap.board,snap.board.items.len()-1) { return false }
+    let first = snap.board.items.len()-remove.len()
+    for j in 0..remove.len() {
+        if snap.board.items[first+j].uuid != remove[j] { return false }
+    }
+    let ids: Set<str> = Set.new()
+    let nets: Vec<u64> = []
+    for c in add {
+        if !kicad_doc.valid_uuid(c.uuid) || !ids.insert(c.uuid.clone()) || snap.board.group_of.contains(c.uuid) { return false }
+        if c.layers == 0 || c.layers & (c.layers-1) != 0 || c.layers & snap.board.enabled & pcbnew.board.ALL_CU != c.layers { return false }
+        let .Some(net) = snap.board.net_ids.lookup(c.net) else { return false }
+        if net == 0 || !valid_track_bounds(c.start,c.end,c.width) { return false }
+        nets.push(net)
+    }
+    if add.len() > 0 {
+        for i in 0..first { if ids.contains(snap.board.items[i].uuid) { return false } }
+    }
+    let drops: Vec<u64> = []
+    for j in add.len()..std.num.max(add.len(),remove.len()) { drops.push(first+j) }
+    for _ in 0..remove.len() {
+        let _ = try snap.board.items.pop()
+        let _ = try snap.board.geo.prims.pop()
+        let _ = try snap.board.geo.pts.pop()
+        let _ = try snap.board.geo.pts.pop()
+    }
+    let slots: Vec<u64> = []
+    let zero = pcbnew.geom.pt(0,0)
+    for j in 0..add.len() {
+        let c = add[j]
+        let k = snap.board.geo.seg(c.start,c.end,c.width/2)
+        let span = pcbnew.geom.Span { first:k,len:1 }
+        snap.board.items.push(pcbnew.board.Item {
+            kind:.Track,uuid:c.uuid.clone(),net:nets[j],layers:c.layers,at:c.start,end:c.end,
+            mid:pcbnew.geom.mid(c.start,c.end),width:c.width,bb:snap.board.geo.prims[k].bb,
+            shapes:[pcbnew.board.LayerShape { mask:c.layers,span,size:c.width }],
+            ha:zero,hb:zero,hole:pcbnew.geom.Span {}
+        })
+        slots.push(first+j)
+    }
+    snap.appended = snap.appended-remove.len()+add.len()
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,slots,drops) }
+    if !snap.local_index.is_empty() {
+        if pcbnew.rules.resize_route_tail(mut snap.local_index[0].compiled[0],snap.board.items.len()) {
+            let _ = update_slots(mut snap.local_index[0],snap.board,slots,drops)
+        } else { snap.local_index.clear() }
+    }
+    snap.configured.clear()
+    true
+}
+
+/// Delete original standalone tracks by UUID after a committed edit.
+/// Existing primitives remain allocated until the snapshot closes. A
+/// track added by splice_tracks must instead be removed through that API.
+pub fn delete_tracks(mut snap: Snapshot, ids: [str]) -> bool {
+    if ids.len() == 0 { return true }
+    let remove: Set<str> = Set.new()
+    for id in ids {
+        if id.is_empty() || !remove.insert(id.clone()) || snap.board.group_of.contains(id) { return false }
+    }
+    let n = snap.board.items.len()
+    let seen: Set<u64> = Set.new()
+    let found: Set<str> = Set.new()
+    let removed: Vec<(u64,pcbnew.board.Item)> = []
+    let slots: Vec<u64> = []
+    let keep = 0u64
+    for i in 0..n {
+        let it = snap.board.items[i]
+        if remove.contains(it.uuid) {
+            // The first occurrence may define the net's numeric ID. Also
+            // avoid relying on a later appended segment to keep a net alive.
+            if it.kind != .Track || it.fp != pcbnew.board.NONE || it.locked || i >= n-snap.appended ||
+               !found.insert(it.uuid.clone()) || (it.net != 0 && !seen.contains(it.net)) { return false }
+            removed.push((i,it.clone()))
+            slots.push(pcbnew.board.NONE)
+        } else {
+            let _ = seen.insert(it.net)
+            slots.push(keep)
+            keep += 1
+        }
+    }
+    if found.len() != ids.len() { return false }
+    for i in 0..n {
+        if slots[i] != pcbnew.board.NONE && slots[i] != i { snap.board.items.swap(i,slots[i]) }
+    }
+    while snap.board.items.len() > keep { let _ = try snap.board.items.pop() }
+    snap.deleted.push(move removed)
+    remap_items(mut snap,slots)
+    true
+}
+
+/// Mirror a committed undo of the most recent original-track deletion.
+/// The set of UUIDs must match exactly. Surviving items may have moved
+/// since the deletion, so only the missing item records are restored.
+pub fn restore_tracks(mut snap: Snapshot, ids: [str]) -> bool {
+    if ids.len() == 0 || snap.deleted.is_empty() { return false }
+    let last = snap.deleted.len()-1
+    if snap.deleted[last].len() != ids.len() { return false }
+    let wanted: Set<str> = Set.new()
+    for id in ids { if !wanted.insert(id.clone()) { return false } }
+    let n = snap.board.items.len()
+    // An appended item could have reused a deleted UUID.
+    for i in n-snap.appended..n {
+        if wanted.contains(snap.board.items[i].uuid) { return false }
+    }
+    let restored: Vec<u64> = []
+    for entry in snap.deleted[last] {
+        if !wanted.contains(entry.1.uuid) { return false }
+        restored.push(entry.0)
+    }
+    let removed = snap.deleted.pop() ?? return false
+    let slots: Vec<u64> = []
+    let gap = 0u64
+    for i in 0..n {
+        while gap < restored.len() && restored[gap] == i+gap { gap += 1 }
+        slots.push(i+gap)
+    }
+    // Make room from the end so a shifted survivor never overwrites
+    // another survivor. Original primitives have kept their indices.
+    for entry in removed { snap.board.items.push(entry.1.clone()) }
+    for j in 0..n {
+        let i = n-j-1
+        if slots[i] != i { snap.board.items.swap(i,slots[i]) }
+    }
+    for entry in removed { snap.board.items[entry.0] = entry.1.clone() }
+    remap_items(mut snap,slots)
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,restored,[]) }
+    true
+}
+
+priv fn remap_items(mut snap: Snapshot, slots: Vec<u64>) {
+    for fp in mut snap.board.fps {
+        fp.item = slots[fp.item]
+        fp.first = fp.item+1
+    }
+    for g in mut snap.board.groups {
+        if g.stack_item != pcbnew.board.NONE { g.stack_item = slots[g.stack_item] }
+        if g.stitch_item != pcbnew.board.NONE { g.stitch_item = slots[g.stitch_item] }
+    }
+    for t in mut snap.board.texts {
+        if t.table != pcbnew.board.NONE { t.table = slots[t.table] }
+    }
+    for t in mut snap.board.targets { t.item = slots[t.item] }
+    if snap.limits.copper >= 0 { remap_obstacles(mut snap.index,snap.board,slots) }
+    // Property columns, ties and path memberships use the old item IDs.
+    snap.local_index.clear()
+    snap.configured.clear()
+}
+
+// Preserve tree entry numbers. Retired entries and previously shadowed
+// base obstacles use a sentinel that cannot alias a subsequent append.
+priv fn remap_obstacles(mut idx: BoardIndex,b: pcbnew.board.Board,slots: Vec<u64>) {
+    for i in 0..idx.base {
+        let old = idx.entries[i].item
+        idx.entries[i].item = if old >= slots.len() || idx.shadowed.contains(old) { pcbnew.board.NONE } else { slots[old] }
+    }
+    idx.shadowed.clear()
+    let _ = idx.shadowed.insert(pcbnew.board.NONE)
+    let tail = idx.base
+    for j in idx.base..idx.entries.len() {
+        let owner = slots[idx.entries[j].item]
+        if owner == pcbnew.board.NONE { continue }
+        idx.entries[tail] = idx.entries[j]
+        idx.entries[tail].item = owner
+        tail += 1
+    }
+    while idx.entries.len() > tail { let _ = try idx.entries.pop() }
+    idx.delta = pack_range(b,idx.entries,idx.base)
 }

@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 mod notices;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
+#[path = "pane/back_annotate.rs"]
+mod back_annotate;
 #[path = "pane/change_symbol.rs"]
 mod change_symbol;
 #[path = "pane/clipboard.rs"]
@@ -51,6 +53,8 @@ mod text_variables;
 mod sheet_pages;
 #[path = "pane/history.rs"]
 mod history;
+#[path = "pane/reshape.rs"]
+mod reshape;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -331,7 +335,7 @@ impl Sheet {
             self.refresh()?;
         }
         for c in news.into_iter().filter(|c| !c.actor.is_empty()) {
-            let op = if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
+            let op = if c.redo { "redo" } else if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
             self.shared.record(&c.actor, op, c.ids);
             self.shared.mark(&c.actor, c.area);
         }
@@ -641,6 +645,10 @@ enum Ask {
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
     PlanSplit { id: String },
+    /// How large the corners become.
+    Corner(super::tools::Corner),
+    /// How near counts, or how far around.
+    Mend(super::tools::Mend),
 }
 struct Prompt {
     ask: Ask,
@@ -739,6 +747,7 @@ pub struct KicadBloodPane {
     plan_hand: Option<plan::Hand>,
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
+    corners: reshape::Last,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -784,6 +793,7 @@ pub struct KicadBloodPane {
     seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
+    back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
     page_settings: Option<page_settings::Page>,
@@ -880,6 +890,11 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::BreakTrack { .. } => "break_track",
+        Edit::CutCorners { .. } => "cut_corners",
+        Edit::PutTogether { .. } => "put_together",
+        Edit::Convert { .. } => "convert",
+        Edit::Mend { .. } => "mend",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -966,6 +981,7 @@ impl KicadBloodPane {
             watching_plan: false,
             plan_hand: None,
             plan_at: [0.; 2],
+            corners: reshape::Last::default(),
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -996,6 +1012,7 @@ impl KicadBloodPane {
             variables: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            back_annotation: None,
             page_settings: None,
             placing: None,
             bulk: None,
@@ -1520,8 +1537,12 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
+                    }
+                    if matches!(edit, Edit::CutCorners { .. }) {
+                        // What could not be cut stays selected too.
+                        sheet.tools.selection.extend(made.iter().copied());
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
@@ -1703,6 +1724,9 @@ impl KicadBloodPane {
         let mode = self.mode();
         if mode == EditorMode::Pcb {
             self.show_plan();
+        }
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            self.ui.status_bar.show_grid_of(mode == EditorMode::Schematic);
         }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
@@ -2232,6 +2256,14 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::Mend(how) => {
+                let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
+            Ask::Corner(corner) => {
+                let result = self.corner_answer(corner, &value);
+                return self.say(result);
+            }
             Ask::SheetPage { instance, .. } => {
                 let result = self.set_page(&instance, &value);
                 return self.say(result);
@@ -2331,6 +2363,9 @@ impl KicadBloodPane {
         }
         if self.fields.is_some() {
             return self.fields_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
+        if self.back_annotation.is_some() {
+            return self.back_annotation_key(&k.key, cx);
         }
         if self.update_pcb_dialog.is_open {
             if k.key == "escape" {
@@ -2528,12 +2563,7 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::ToggleUnits);
             }
             GridNext => self.ui.status_bar.cycle_grid(),
-            GridPrevious => {
-                // The steps wrap, so one back is all but one forward.
-                for _ in 1..ui::status_bar::GRID_STEPS_MM.len() {
-                    self.ui.status_bar.cycle_grid();
-                }
-            }
+            GridPrevious => self.ui.status_bar.step_grid(false),
             Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
@@ -2585,6 +2615,7 @@ impl KicadBloodPane {
                 }
             }
             UpdatePcb => self.open_update_pcb_dialog(),
+            UpdateSchematic => self.open_back_annotation(),
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
@@ -2809,6 +2840,13 @@ impl KicadBloodPane {
                     }
                     Some(Entry::Origin(origin, back)) => {
                         let done = if back { self.put_origin(origin, [0.; 2]) } else { self.take_origin(origin) };
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Reshape(act)) => {
+                        let done = self.reshape(act);
                         self.say(done);
                         self.sync();
                         cx.notify();
@@ -3640,6 +3678,7 @@ enum Entry {
     Variables,
     SheetPage,
     Zone(zones::Order),
+    Reshape(reshape::Act),
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
     Unfill,
@@ -3682,6 +3721,26 @@ fn palette(id: &str) -> Option<Entry> {
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
+        "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "shape.to_polygon" => return Some(Reshape(reshape::Act::Convert(reshape::To::Polygon))),
+        "shape.to_outline" => return Some(Reshape(reshape::Act::Convert(reshape::To::Outline))),
+        "shape.to_zone" => return Some(Reshape(reshape::Act::Convert(reshape::To::Zone))),
+        "shape.to_rule_area" => return Some(Reshape(reshape::Act::Convert(reshape::To::RuleArea))),
+        "shape.to_lines" => return Some(Reshape(reshape::Act::Convert(reshape::To::Lines))),
+        "shape.to_tracks" => return Some(Reshape(reshape::Act::Convert(reshape::To::Tracks))),
+        "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
+        "shape.simplify" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Simplify { tolerance: 0.1 }))),
+        "shape.heal" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Heal { tolerance: 0.5 }))),
+        "shape.outset" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: true }))),
+        "shape.outset_square" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: false }))),
+        "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
+        "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
+        "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
+        "shape.dogbone" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Dogbone { radius: 1. }))),
+        "shape.extend" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Extend))),
+        "shape.merge" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Merge))),
+        "shape.subtract" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Subtract))),
+        "shape.intersect" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Intersect))),
         "zone.raise" => return Some(Entry::Zone(zones::Order::Raise)),
         "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
         "zone.top" => return Some(Entry::Zone(zones::Order::Top)),
@@ -3766,6 +3825,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
         "tools.update_pcb" => Command::UpdatePcb,
+        "tools.update_schematic" => Command::UpdateSchematic,
         "inspect.erc" => return Some(Act(UiAction::RunErc)),
         "inspect.drc" => return Some(Act(UiAction::RunDrc)),
         "review.clear_focus" => return Some(Act(UiAction::ClearReviewFocus)),
@@ -3828,6 +3888,7 @@ impl Render for KicadBloodPane {
             || self.annotate_dialog.is_open
             || self.fields.is_some()
             || self.update_pcb_dialog.is_open
+            || self.back_annotation.is_some()
             || self.spice_sim.is_open
             || self.page_settings.is_some()
             || self.bulk.is_some()
@@ -3957,6 +4018,8 @@ impl Render for KicadBloodPane {
                 Ask::Option(option) => option.label().to_string(),
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
+                Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
@@ -4132,6 +4195,7 @@ impl Render for KicadBloodPane {
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
+            .when_some(self.back_annotation.as_ref(), |d, b| d.child(back_annotate::render(b, theme, cx)))
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
             .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))

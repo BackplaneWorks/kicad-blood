@@ -1,0 +1,399 @@
+/// The rules a Linux system picks fonts by: fontconfig's files, and what they do to a request.
+namespace kicad_plot
+
+/// A value in a request or of a font: a word, or a number or a range of numbers.
+struct FontValue { word: str, low: f64, high: f64, is_word: bool, strong: bool }
+
+// One step of a rule: a test, or an edit.
+struct RuleStep {
+    asks: bool
+    name: str
+    /// Of a test: whether any, all, the first or a later value must fit, and how they are compared.
+    qual: str
+    how: str
+    blanks: bool
+    /// Of an edit: how strong its values are.
+    bind: str
+    values: Vec<FontValue>
+    /// The values are more than plain ones.
+    hard: bool
+}
+
+struct FontRule { steps: Vec<RuleStep> }
+
+struct FontRules {
+    dirs: Vec<str>
+    /// For requests, and for fonts as they are found.
+    asks: Vec<FontRule>
+    scans: Vec<FontRule>
+    refused_files: Vec<str>
+    kept_files: Vec<str>
+    refused: Vec<Map<str, Vec<FontValue>>>
+    kept: Vec<Map<str, Vec<FontValue>>>
+    seen: Set<str>
+    home: str
+    data: str
+    config: str
+    data_dirs: str
+}
+
+fn a_word(s: str, strong: bool) -> FontValue { FontValue { word: s.clone(), low: 0.0, high: 0.0, is_word: true, strong } }
+
+fn a_number(v: f64, strong: bool) -> FontValue { FontValue { word: "", low: v, high: v, is_word: false, strong } }
+
+// An element of a rule file.
+struct RuleNode { tag: str, attrs: Map<str, str>, text: str, kids: Vec<u64> }
+
+fn plain_text(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// Reads a tag's insides: its name and its attributes.
+fn read_tag(s: str) -> (str, Map<str, str>) {
+    let i: u64 = 0
+    while i < s.len() && !is_blank(s.byte(i)) && s.byte(i) != '/' { i += 1 }
+    let tag = s[0..i].clone()
+    let attrs: Map<str, str> = Map.new()
+    while i < s.len() {
+        while i < s.len() && (is_blank(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        let from = i
+        while i < s.len() && s.byte(i) != '=' && !is_blank(s.byte(i)) { i += 1 }
+        let name = s[from..i].clone()
+        while i < s.len() && s.byte(i) != '"' && s.byte(i) != '\'' { i += 1 }
+        if i >= s.len() { break }
+        let mark = s.byte(i)
+        i += 1
+        let at = i
+        while i < s.len() && s.byte(i) != mark { i += 1 }
+        attrs.insert(name, plain_text(s[at..i].clone()))
+        i += 1
+    }
+    (tag, attrs)
+}
+
+fn read_rules(s: str) -> Vec<RuleNode> {
+    let all: Vec<RuleNode> = [RuleNode { tag: "", attrs: Map.new(), text: "", kids: [] }]
+    let open: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && s.byte(i) != '<' { i += 1 }
+        let top = open[open.len() - 1]
+        if i > from {
+            let t = plain_text(s[from..i].clone())
+            all[top].text = "${all[top].text}$t"
+        }
+        if i >= s.len() { break }
+        if s[i..s.len()].starts_with("<!--") {
+            i += 4
+            while i < s.len() && !(s.byte(i) == '-' && i + 2 < s.len() && s.byte(i + 1) == '-' && s.byte(i + 2) == '>') { i += 1 }
+            i += 3
+            continue
+        }
+        let start = i + 1
+        while i < s.len() && s.byte(i) != '>' { i += 1 }
+        let inner = s[start..i].clone()
+        i += 1
+        if inner.is_empty() || inner.starts_with("?") || inner.starts_with("!") { continue }
+        if inner.starts_with("/") {
+            if open.len() > 1 { open.truncate(open.len() - 1) }
+            continue
+        }
+        let (tag, attrs) = read_tag(inner)
+        let n = all.len()
+        all.push(RuleNode { tag, attrs, text: "", kids: [] })
+        all[top].kids.push(n)
+        if !inner.ends_with("/") { open.push(n) }
+    }
+    all
+}
+
+fn RuleNode.attr(n: RuleNode, name: str) -> str { n.attrs.lookup(name) ?? "" }
+
+fn named_number(s: str) -> Option<f64> {
+    for (n, v) in [("thin", 0.0f64), ("extralight", 40.0), ("ultralight", 40.0), ("demilight", 55.0), ("semilight", 55.0), ("light", 50.0), ("book", 75.0), ("regular", 80.0),
+        ("medium", 100.0), ("demibold", 180.0), ("semibold", 180.0), ("bold", 200.0), ("extrabold", 205.0), ("ultrabold", 205.0), ("black", 210.0), ("heavy", 210.0),
+        ("extrablack", 215.0), ("ultrablack", 215.0), ("roman", 0.0), ("italic", 100.0), ("oblique", 110.0), ("ultracondensed", 50.0), ("extracondensed", 63.0),
+        ("condensed", 75.0), ("semicondensed", 87.0), ("semiexpanded", 113.0), ("expanded", 125.0), ("extraexpanded", 150.0), ("ultraexpanded", 200.0),
+        ("proportional", 0.0), ("dual", 90.0), ("mono", 100.0), ("charcell", 110.0), ("unknown", 0.0), ("rgb", 1.0), ("bgr", 2.0), ("vrgb", 3.0), ("vbgr", 4.0), ("none", 5.0),
+        ("hintnone", 0.0), ("hintslight", 1.0), ("hintmedium", 2.0), ("hintfull", 3.0), ("lcdnone", 0.0), ("lcddefault", 1.0), ("lcdlight", 2.0), ("lcdlegacy", 3.0)] {
+        if s == n { return .Some(v) }
+    }
+    .None
+}
+
+fn truth_of(s: str) -> f64 {
+    let c = if s.is_empty() { '0' } else { s.lower().byte(0) }
+    if c == 't' || c == 'y' || c == '1' || s.lower() == "on" { 1.0 } else if c == 'd' || c == 'x' || c == '2' { 2.0 } else { 0.0 }
+}
+
+// The plain values among an element's children, and whether there are others.
+fn values_in(all: [RuleNode], n: u64, name: str, strong: bool) -> (Vec<FontValue>, bool) {
+    let out: Vec<FontValue> = []
+    let hard = false
+    for k in all[n].kids {
+        let t = all[k].text.trim().clone()
+        let tag = all[k].tag.clone()
+        if tag == "string" || tag == "family" { out.push(a_word(all[k].text, strong)) } else if tag == "int" || tag == "double" { out.push(a_number(number(t), strong)) }
+        else if tag == "bool" { out.push(a_number(truth_of(t), strong)) }
+        else if tag == "const" {
+            // `normal` is a weight and a width.
+            if t == "normal" { out.push(a_number(if name == "width" { 100.0 } else { 80.0 }, strong)) } else if named_number(t) is .Some(v) { out.push(a_number(v, strong)) } else { hard = true }
+        } else { hard = true }
+    }
+    (out, hard)
+}
+
+fn step_of(all: [RuleNode], n: u64) -> RuleStep {
+    let asks = all[n].tag == "test"
+    let name = all[n].attr("name")
+    let bind = all[n].attr("binding")
+    let (values, hard) = values_in(all, n, name, bind == "strong")
+    let how = all[n].attr(if asks { "compare" } else { "mode" })
+    RuleStep {
+        asks, name, qual: all[n].attr("qual"), how: if how.is_empty() { if asks { "eq" } else { "assign" } } else { how }
+        blanks: truth_of(all[n].attr("ignore-blanks")) == 1.0, bind, values, hard
+    }
+}
+
+fn alias_of(all: [RuleNode], n: u64) -> Option<FontRule> {
+    let bind = all[n].attr("binding")
+    let strong = bind == "strong"
+    let steps: Vec<RuleStep> = []
+    let edits: Vec<RuleStep> = []
+    let family: Vec<FontValue> = []
+    for k in all[n].kids {
+        if all[k].tag == "family" { family = [a_word(all[k].text, true)] }
+        if all[k].tag == "test" { steps.push(step_of(all, k)) }
+    }
+    for (tag, how) in [("prefer", "prepend"), ("accept", "append"), ("default", "append_last")] {
+        for k in all[n].kids {
+            if all[k].tag == tag {
+                let (values, hard) = values_in(all, k, "family", strong)
+                edits.push(RuleStep { asks: false, name: "family", qual: "", how: how.clone(), blanks: false, bind: bind.clone(), values, hard })
+            }
+        }
+    }
+    if family.is_empty() || edits.is_empty() { return .None }
+    steps.push(RuleStep { asks: true, name: "family", qual: "any", how: "eq", blanks: true, bind: "", values: family, hard: false })
+    for e in edits { steps.push(e.clone()) }
+    .Some(FontRule { steps })
+}
+
+fn FontRules.add_dir(mut r: FontRules, path: str) {
+    for d in r.dirs { if d == path { return } }
+    r.dirs.push(path.clone())
+}
+
+// Which fonts are left out, or kept against that.
+fn FontRules.choose(mut r: FontRules, all: [RuleNode], n: u64) {
+    for k in all[n].kids {
+        let keep = all[k].tag == "acceptfont"
+        for m in all[k].kids {
+            if all[m].tag == "glob" {
+                let g = all[m].text.trim().clone()
+                if g.starts_with("~") { g = "${r.home}${g[1..g.len()]}" }
+                if keep { r.kept_files.push(g) } else { r.refused_files.push(g) }
+            }
+            if all[m].tag == "pattern" {
+                let want: Map<str, Vec<FontValue>> = Map.new()
+                for e in all[m].kids {
+                    let (values, _) = values_in(all, e, all[e].attr("name"), true)
+                    want.insert(all[e].attr("name"), values)
+                }
+                if keep { r.kept.push(want) } else { r.refused.push(want) }
+            }
+        }
+    }
+}
+
+/// Reads a rule file or a folder of them, in fontconfig's order. False when it is not there.
+fn FontRules.read(mut r: FontRules, path: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 16 || !r.seen.insert(path.clone()) { return true }
+    if (try std.sys.Fs.list(path)).ok() is .Some(files) {
+        let names: Vec<str> = []
+        for f in files { if f.name.ends_with(".conf") && f.name.byte(0) >= '0' && f.name.byte(0) <= '9' { names.push(f.name.clone()) } }
+        names.sort()
+        for n in names { let _ = r.read("$path/$n", depth + 1) }
+        return true
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    let all = read_rules(text)
+    let root: Vec<u64> = []
+    // Some files leave the outer element out.
+    for k in all[0].kids { if all[k].tag == "fontconfig" { for m in all[k].kids { root.push(m) } } else { root.push(k) } }
+    for k in root {
+        let tag = all[k].tag.clone()
+        let t = all[k].text.trim().clone()
+        let prefix = all[k].attr("prefix")
+        if tag == "dir" {
+            if prefix == "xdg" {
+                r.add_dir("${r.data}/$t")
+                for d in r.data_dirs.clone().split(":") { if !d.is_empty() { r.add_dir("$d/$t") } }
+            } else { r.add_dir(if t.starts_with("~") { "${r.home}${t[1..t.len()]}" } else { t }) }
+        }
+        if tag == "reset-dirs" { r.dirs = [] }
+        if tag == "include" {
+            let at = if prefix == "xdg" { "${r.config}/$t" } else if t.starts_with("~") { "${r.home}${t[1..t.len()]}" } else if t.starts_with("/") { t } else { "/etc/fonts/$t" }
+            let _ = r.read(at, depth + 1)
+        }
+        if tag == "selectfont" { r.choose(all, k) }
+        if tag == "alias" { if alias_of(all, k) is .Some(a) { r.asks.push(a) } }
+        if tag == "match" {
+            let steps: Vec<RuleStep> = []
+            for m in all[k].kids { if all[m].tag == "test" || all[m].tag == "edit" { steps.push(step_of(all, m)) } }
+            let target = all[k].attr("target")
+            if target == "scan" { r.scans.push(FontRule { steps }) } else if target != "font" { r.asks.push(FontRule { steps }) }
+        }
+    }
+    true
+}
+
+fn without_blanks(s: str) -> str { s.lower().replace(" ", "") }
+
+fn holds_value(have: FontValue, how: str, want: FontValue, blanks: bool) -> bool {
+    if have.is_word != want.is_word { return how == "not_eq" || how == "not_contains" }
+    if have.is_word {
+        let same = if blanks { without_blanks(have.word) == without_blanks(want.word) } else { have.word.lower() == want.word.lower() }
+        if how == "eq" { return same }
+        if how == "not_eq" { return !same }
+        let within = have.word.lower().contains(want.word.lower())
+        return if how == "contains" { within } else if how == "not_contains" { !within } else { false }
+    }
+    if how == "less" { return have.high < want.low }
+    if how == "less_eq" { return have.high <= want.low }
+    if how == "more" { return have.low > want.high }
+    if how == "more_eq" { return have.low >= want.high }
+    let same = if how == "contains" || how == "not_contains" { want.low >= have.low && want.high <= have.high } else { have.low == want.low && have.high == want.high }
+    if how == "eq" || how == "contains" { same } else { !same }
+}
+
+// The first value a test fits, or nothing.
+fn RuleStep.place_in(s: RuleStep, have: [FontValue]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for w in s.values {
+        for i in 0..have.len() {
+            if holds_value(have[i], s.how, w, s.blanks) {
+                if found is .None { found = .Some(i) }
+                if s.qual != "all" { break }
+            } else if s.qual == "all" {
+                found = .None
+                break
+            }
+        }
+    }
+    found
+}
+
+/// Does what a rule says to `have` when its tests fit. False for a rule that is not understood.
+fn FontRule.apply(r: FontRule, mut have: Map<str, Vec<FontValue>>) -> bool {
+    let marks: Map<str, Option<u64>> = Map.new()
+    for s in r.steps {
+        if s.hard { return false }
+        let list: Vec<FontValue> = have.lookup(s.name) ?? []
+        if s.asks {
+            if list.is_empty() {
+                if s.qual == "all" { continue }
+                return true
+            }
+            let at = s.place_in(list)
+            if (marks.lookup(s.name) ?? .None) is .None { marks.insert(s.name.clone(), at) }
+            let .Some(i) = at else { return true }
+            if s.qual == "first" && i != 0 || s.qual == "not_first" && i == 0 { return true }
+            continue
+        }
+        let mark: Option<u64> = marks.lookup(s.name) ?? .None
+        let new: Vec<FontValue> = []
+        for v in s.values {
+            let strong = v.strong
+            if s.bind == "same" { strong = if mark is .Some(i) { list[i].strong } else { false } }
+            new.push(FontValue { strong, ..v.clone() })
+        }
+        let out: Vec<FontValue> = []
+        let step = if mark is .None {
+            if s.how == "assign" { "assign_replace" } else if s.how == "prepend" { "prepend_first" } else if s.how == "append" { "append_last" } else if s.how == "delete" { "delete_all" } else { s.how }
+        } else { s.how }
+        let i = mark ?? 0
+        if step == "assign_replace" {
+            out = new.clone()
+            marks.insert(s.name.clone(), .None)
+        } else if step == "prepend_first" || step == "append_last" {
+            for v in if step == "append_last" { list } else { new } { out.push(v.clone()) }
+            for v in if step == "append_last" { new } else { list } { out.push(v.clone()) }
+            if step == "prepend_first" && mark is .Some(_) { marks.insert(s.name.clone(), .Some(i + new.len())) }
+        } else if step == "assign" || step == "prepend" || step == "append" {
+            for v in list[0..i] { out.push(v.clone()) }
+            if step == "append" { out.push(list[i].clone()) }
+            for v in new { out.push(v.clone()) }
+            if step == "prepend" { out.push(list[i].clone()) }
+            for v in list[i + 1..list.len()] { out.push(v.clone()) }
+            if step == "assign" && new.is_empty() { marks.insert(s.name.clone(), .None) }
+            if step == "prepend" { marks.insert(s.name.clone(), .Some(i + new.len())) }
+        } else if step == "delete" {
+            for v in list[0..i] { out.push(v.clone()) }
+            for v in list[i + 1..list.len()] { out.push(v.clone()) }
+            marks.insert(s.name.clone(), .None)
+        }
+        if out.is_empty() { let _ = have.remove(s.name) } else { have.insert(s.name.clone(), out) }
+    }
+    true
+}
+
+/// Whether a file name fits a pattern with `*` and `?`.
+fn fits_glob(glob: str, s: str) -> bool {
+    let (g, i): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    while i < s.len() {
+        if g < glob.len() && glob.byte(g) == '*' {
+            star = .Some((g + 1, i))
+            g += 1
+        } else if g < glob.len() && (glob.byte(g) == '?' || glob.byte(g) == s.byte(i)) {
+            g += 1
+            i += 1
+        } else if star is .Some(at) {
+            star = .Some((at.0, at.1 + 1))
+            g = at.0
+            i = at.1 + 1
+        } else { return false }
+    }
+    while g < glob.len() && glob.byte(g) == '*' { g += 1 }
+    g == glob.len()
+}
+
+fn any_glob(globs: [str], s: str) -> bool {
+    for g in globs { if fits_glob(g, s) { return true } }
+    false
+}
+
+fn any_traits(list: [Map<str, Vec<FontValue>>], font: Map<str, Vec<FontValue>>) -> bool {
+    for want in list {
+        let all = true
+        for (name, values) in want.entries() {
+            let one = false
+            for h in font.lookup(name) ?? [] { for w in values { if holds_value(h, "eq", w, name == "family") { one = true } } }
+            if !one { all = false }
+        }
+        if all { return true }
+    }
+    false
+}
+
+test "a rule file adds families where it says" {
+    let all = read_rules("<?xml version=\"1.0\"?><!DOCTYPE fontconfig><fontconfig><!-- <alias/> --><alias binding=\"same\"><family>Arial</family><accept><family>Liberation Sans</family></accept></alias><match><test name=\"family\"><string>mono</string></test><edit name=\"family\" mode=\"assign\"><string>monospace</string></edit></match></fontconfig>")
+    let r = alias_of(all, all[all[0].kids[0]].kids[0]) ?? FontRule { steps: [] }
+    let ask: Map<str, Vec<FontValue>> = Map.new()
+    ask.insert("family", [a_word("Mine", true), a_word("arial", true), a_word("last", false)])
+    assert r.apply(mut ask)
+    let f = ask.lookup("family") ?? []
+    assert f.len() == 4 && f[2].word == "Liberation Sans" && f[2].strong && f[3].word == "last"
+    let m = all[all[0].kids[0]].kids[1]
+    let steps: Vec<RuleStep> = [step_of(all, all[m].kids[0]), step_of(all, all[m].kids[1])]
+    ask.insert("family", [a_word("mono", true), a_word("x", true)])
+    assert FontRule { steps }.apply(mut ask)
+    let g = ask.lookup("family") ?? []
+    assert g.len() == 2 && g[0].word == "monospace" && !g[0].strong
+    assert fits_glob("*.dpkg-*", "/a/b.dpkg-tmp") && !fits_glob("/a/?.ttf", "/a/bc.ttf")
+}

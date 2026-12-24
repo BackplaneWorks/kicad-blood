@@ -47,7 +47,7 @@ pub struct BoardUpdate {
 pub(super) const MATCHES: &str = "The board already matches the schematic";
 
 /// A symbol as the netlist gives it.
-struct Part {
+pub(super) struct Part {
     reference: String,
     value: String,
     footprint: String,
@@ -61,8 +61,8 @@ struct Part {
     fields: Vec<(String, String)>,
 }
 
-struct Node {
-    net: String,
+pub(super) struct Node {
+    pub(super) net: String,
     function: String,
     kind: String,
 }
@@ -122,7 +122,7 @@ fn read_sheets(root: &Path) -> R<Sheets> {
     Ok(out)
 }
 
-fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, String), Node>)> {
+pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, String), Node>)> {
     let folder = folder.to_string_lossy();
     let mut parts = vec![];
     for c in n.get("components").ok_or("The netlist lists no parts")?.all("comp") {
@@ -236,7 +236,7 @@ fn say(fp: &mut Sexpr, name: &str, value: &str) -> bool {
 }
 
 /// Set a one-word child such as `(path "…")`. False when it said so already.
-fn name(fp: &mut Sexpr, key: &str, value: &str) -> bool {
+pub(super) fn name(fp: &mut Sexpr, key: &str, value: &str) -> bool {
     if word(fp, key) == value {
         return false;
     }
@@ -641,7 +641,7 @@ impl Document {
 impl BoardUpdate {
     fn again(&self) -> Self {
         Self {
-            batch: Batch { put: self.batch.put.clone(), gone: self.batch.gone.clone(), made: self.batch.made.clone() },
+            batch: Batch { put: self.batch.put.clone(), gone: self.batch.gone.clone(), made: self.batch.made.clone(), ..Batch::default() },
             revision: self.revision,
             ..Default::default()
         }

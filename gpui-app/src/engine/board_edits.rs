@@ -15,6 +15,8 @@ pub(super) struct Batch {
     pub gone: Vec<Raw>,
     /// Which of `put` the person should end up holding; all of them when empty.
     pub made: Vec<usize>,
+    /// Sheets only: what is written may need junctions, or leave some without a purpose.
+    pub join: bool,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -538,7 +540,7 @@ fn text(layer: &str, at: XY, text: &str, height: f64) -> R<Sexpr> {
         [quote(text), list("at", [num(x), num(y), num(0.)]), list("layer", [quote(layer)]), fresh(), effects],
     ))
 }
-fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
+pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
     if outline.len() < 3 {
         return Err("A zone needs three corners".into());
     }
@@ -697,6 +699,11 @@ impl Doc {
                 batch.put.push(shape.node(layer, fresh()));
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
+            Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
+            Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
+            Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
+            Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
+            Edit::Mend { ids, how } if board => batch = self.mend(ids, *how)?.0,
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
@@ -777,11 +784,17 @@ impl Doc {
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        let (dots, spare) = if batch.join {
+            self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect()))?
+        } else {
+            Default::default()
+        };
         let mut tx = 0;
         status("begin", unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
         })?;
         let staged = (|| {
+            self.stage_joints(tx, &dots, &spare)?;
             for t in &batch.gone {
                 status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
             }

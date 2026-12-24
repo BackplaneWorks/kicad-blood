@@ -135,7 +135,7 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
 }
 
 /// Transform a symbol-local Y-up pin position into sheet Y-down coordinates.
-fn transform_pin(sym_at: XY, angle_deg: f64, mirror_x: bool, mirror_y: bool, pin_xy: XY) -> XY {
+pub(crate) fn transform_pin(sym_at: XY, angle_deg: f64, mirror_x: bool, mirror_y: bool, pin_xy: XY) -> XY {
     // KiCad mirrors about the sheet axes, after rotating the library
     // pin. Reversing this order swaps opposite pins on 90° jumpers.
     let [px, py] = pin_xy;
@@ -329,7 +329,8 @@ impl SheetConnectivity {
                 .get("unit")
                 .and_then(|u| u.arg(0).parse::<u32>().ok())
                 .unwrap_or(1);
-            let lib_id = sym.get("lib_id").map(|l| l.arg(0)).unwrap_or_default();
+            // A symbol changed on its sheet has its own copy in the sheet's library, under `lib_name`.
+            let lib_id = sym.get("lib_name").or_else(|| sym.get("lib_id")).map(|l| l.arg(0)).unwrap_or_default();
             let reference = sym_prop(sym, "Reference");
             let value = sym_prop(sym, "Value");
             let lib_info = lib_pins.get(&lib_id);

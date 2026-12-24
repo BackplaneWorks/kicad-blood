@@ -21,6 +21,7 @@ pub struct BoardOptions {
     pub config: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
+    pub places: FontPlaces = FontPlaces {}
     /// On the fabrication layers: pads of that side as outlines, with their numbers.
     pub sketch_pads: bool = false
     pub pad_numbers: bool = false
@@ -450,15 +451,29 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
     let type_faces: Map<str, TextFont> = Map.new()
     let wanted: Set<str> = Set.new()
     let have: Option<Vec<FontFace>> = .None
+    let book: Option<FontBook> = .None
+    let stand_ins: Vec<str> = []
     for i in 0..d.n.len() {
         if !d.n[i].list || d.name(i) != "font" || d.kid(i, "face") == NOWHERE { continue }
         let (family, bold, italic) = (d.string(i, "face"), d.flag(i, "bold"), d.flag(i, "italic"))
         let key = face_key(family, bold, italic)
         if !wanted.insert(key.clone()) { continue }
+        if wanted.len() == 1 { book = open_font_book(options.places) }
+        let picked: Option<FontPick> = .None
+        if book is .Some(b) { picked = b.pick(family, bold, italic) }
+        if picked is .Some(p) {
+            if p.same { faces.insert(key.clone()) }
+            if p.index != 0 { continue }
+            if open_font(p.path, p.slanted, p.thick) is .Some(t) {
+                let _ = type_faces.insert(key.clone(), move t)
+                if !p.same { stand_ins.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+            }
+            continue
+        }
         if have is .None { have = .Some(installed_faces(options.fonts)) }
         for f in have ?? [] {
             if !f.fits(family.lower(), bold, italic) || !faces.insert(key.clone()) { continue }
-            if open_font(f.path) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
+            if open_font(f.path, false, false) is .Some(t) { let _ = type_faces.insert(key.clone(), move t) }
         }
     }
     let b = BoardPlot {
@@ -467,7 +482,7 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces, type_faces: move type_faces
-        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: []
+        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: stand_ins.clone()
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
         nets: Map.new(), wires: Map.new(), posts: Map.new()
     }
@@ -657,6 +672,45 @@ fn BoardPlot.font_box(b: BoardPlot, i: u64, shown: str, at: P) -> Option<Box> {
     .None
 }
 
+// Whether the letters stored for a text can still be its own: a text that was turned, moved or
+// resized since has others. Capitals are 0.8 to 1.4 of the height in every common font, so a
+// change of size by less than that cannot be told from another font.
+fn BoardPlot.letters_fit(b: BoardPlot, i: u64, f: u64, saved: u64, shown: str, at: P, angle: f64) -> bool {
+    let off = turn(b.d.real(saved, 1) - angle)
+    if off > 0.01 && off < 359.99 { return false }
+    if is_text_box(b.d.name(i)) { return true }
+    let l = b.font_label(i, f, at, angle)
+    let seen = blank().box
+    let k = saved + 2
+    while k < b.d.n[saved].after {
+        if b.d.n[k].list && b.d.name(k) == "polygon" {
+            for p in b.d.outline(k) {
+                let q = spin(PF { x: (p.x - at.x).to_f64(), y: (p.y - at.y).to_f64() }, -angle)
+                let r = P { x: near(if l.mirror { -q.x } else { q.x }), y: near(q.y) }
+                seen.merge(r.x, r.y, r.x, r.y)
+            }
+        }
+        k = b.d.n[k].after
+    }
+    if !seen.set { return true }
+    let h = size_of(l.h).to_f64()
+    let lines = shown.split("\n")
+    if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines = lines.slice(0, lines.len() - 1) }
+    let more = (lines.len() - 1).to_f64() * 1.68 * l.spacing * h
+    let base = h - (if l.vjust == MID { (1.17 * h + more) / 2.0 } else if l.vjust == HIGH { 1.17 * h + more } else { 0.0 })
+    let (top, end) = (base - seen.y0.to_f64(), seen.y1.to_f64() - base - more)
+    // Letters this wide are signs of a font of its own, of any size.
+    if seen.x1.to_f64() - seen.x0.to_f64() > 3.0 * h * chars_of(shown).len().to_f64() { return true }
+    if top > 1.8 * h || end > 0.8 * h { return false }
+    let large = false
+    for c in chars_of(lines[0]) { if c >= 65 && c <= 90 || c >= 48 && c <= 57 { large = true } }
+    if large && (top < 0.7 * h || top > 1.5 * h) { return false }
+    // The ends of a text with blanks around it are not where its letters are.
+    for s in lines { if s.trim() != s { return true } }
+    let (left, right) = (seen.x0.to_f64(), seen.x1.to_f64())
+    if l.hjust == LOW { std.f64.abs(left) < 0.6 * h } else if l.hjust == HIGH { std.f64.abs(right) < 0.6 * h } else { std.f64.abs(left + right) < 1.2 * h }
+}
+
 // The shapes of a text in an outline font, as the file keeps them, or nothing when the stroke
 // font has to do.
 fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str, at: P, angle: f64) -> Option<Vec<Vec<P>>> fails { Unsupported } {
@@ -670,8 +724,12 @@ fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str, at: P, an
     }
     if b.embedded || !b.faces.contains(key) {
         let face = b.d.string(f, "face")
-        if saved == NOWHERE || b.d.word(saved, 0) != shown {
-            b.note(if b.embedded { "text in a font of the board's own is drawn in KiCad's stroke font" } else { "font '$face' is not installed and the board does not hold its letters: drawn in KiCad's stroke font" })
+        if saved == NOWHERE || b.d.word(saved, 0) != shown || !b.letters_fit(i, f, saved, shown, at, angle) {
+            // A picture may show other letters with a warning. What a board is made from may not.
+            if b.o.gerber {
+                fail Unsupported { what: if b.embedded { "text in a font of the board's own whose letters are not stored as the text is now" } else { "font '$face', which is not installed, and the board does not hold the letters of its text as it is now" } }
+            }
+            b.note(if b.embedded { "text in a font of the board's own is drawn in KiCad's stroke font" } else { "font '$face' is not installed and the board does not hold the letters of its text as it is now: drawn in KiCad's stroke font" })
             return .None
         }
         b.note(if b.embedded { "text in a font of the board's own is drawn with its stored letters" } else {

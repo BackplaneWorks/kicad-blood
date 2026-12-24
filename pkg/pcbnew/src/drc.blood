@@ -43,6 +43,7 @@ pub struct State {
     fills: Vec<Slot>
     fill_index: Map<u64, u64>
     width_index: Vec<WidthLayer> = []
+    surface_rows: Vec<Vec<Violation>> = []
     fill_tips: Vec<Vec<pcbnew.geom.P>>
     /// Layers on which a pad or via has its copper.
     pub flash: Vec<u64>
@@ -180,6 +181,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs
     }
     s.fill_tips = index_tips(s, b, [], [], b)
     s.width_index = index_widths(s, b)
+    refresh_surface(mut s,b,pcbnew.board.ALL_CU)
     s
 }
 
@@ -203,6 +205,7 @@ pub fn prepare_reusing(mut b: pcbnew.board.Board, project: str, dru: str, prior:
     }
     s.fill_tips = index_tips(s, b, prior.fills, prior.fill_tips, before)
     s.width_index = reuse_widths(s, b, prior, before)
+    refresh_surface(mut s,b,pcbnew.board.ALL_CU)
     s
 }
 
@@ -840,7 +843,8 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
 priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, mut around: Vec<u64>) -> Run {
     let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
     let c = change ?? return run
-    if s.remote { return run }
+    if s.remote && !(c.translation_only && c.contacts_unchanged && !c.removed_area &&
+        c.items.len() == 1 && b.items[c.items[0]].kind == .Track) { return run }
     // A board outline can change containment anywhere, but translating
     // a standalone edge does not change the copper or its connectivity.
     for i in c.items {
@@ -1222,7 +1226,8 @@ pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<V
 priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job, split: bool) -> Vec<Violation> {
     let rows: Vec<Violation> = []
     if j.part == CREEPAGE_JOB && split {
-        creepage_layers(mut rows, s, b, j.from, j.end)
+        if !s.surface_rows.is_empty() { rows = s.surface_rows[j.from].clone() }
+        else { creepage_layers(mut rows, s, b, j.from, j.end, j.slice_id, j.slices) }
     } else { rows = execute(plan, s, b, j) }
     // Clusters emits all isolated fills and only affected air nets.
     // Both are already scoped exactly as stale() requires.
@@ -1249,8 +1254,13 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
     if start > 0 && plan.jobs[start-1].part == CREEPAGE_JOB && b.copper > 1 &&
        pcbnew.rules.worst(s.rules,b,.Creepage) > 0 && severity(b,"creepage") != "ignore" {
         start -= 1
-        for l in 1..b.copper {
-            plan.jobs.push(Job { part: CREEPAGE_JOB, from: l, end: l+1 })
+        let slices: u64 = if s.surface_rows.is_empty() { surface_slices(b) } else { 1 }
+        plan.jobs[start].slices = slices
+        for l in 0..b.copper {
+            for k in 0..slices {
+                if l == 0 && k == 0 { continue }
+                plan.jobs.push(Job { part: CREEPAGE_JOB, from: l, end: l+1, slice_id: k, slices })
+            }
         }
     }
     // Overlap the largest airwire tree with independent checks.
@@ -1303,14 +1313,14 @@ priv fn excluded(b: pcbnew.board.Board, v: Violation) -> bool {
 }
 
 /// What a clean report does not vouch for.
-const NOT_CHECKED: [str; 8] = [
-    "slivers at merged or rounded copper boundaries", "differential arc gap measurements", "return-path tessellation at curved boundaries", "merged trace clipping and delay rounding at pads and vias"
+const NOT_CHECKED: [str; 7] = [
+    "slivers at merged or rounded copper boundaries", "differential arc gap measurements", "return-path tessellation at curved boundaries"
     "creepage at curved or overlapping cutouts and occluded copper", "library and schematic parity", "uncached and multi-contour TrueType glyphs", "custom drawing sheets"
 ]
 
 /// One kind of check over a stretch of its item list.
 @derive(Copy)
-pub struct Job { pub part: u64, from: u64, end: u64 }
+pub struct Job { pub part: u64, from: u64, end: u64, slice_id: u64 = 0, slices: u64 = 1 }
 
 const PARTS: u64 = 21
 const HOLES: u64 = 2
@@ -3002,8 +3012,8 @@ priv fn slide_route(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
     b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb, d)
 }
 
-/// Move a track, arc or via in a prepared DRC model. A single track
-/// contact may split or merge small components. None leaves the model
+/// Move a track, arc or via in a prepared DRC model. Contact changes
+/// may split or merge small components. None leaves the model
 /// unchanged and tells the caller to prepare the edited board in full.
 pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) -> Option<Change> {
     let change = refit_route(mut s, mut b, i, d) ?? return .None
@@ -3011,6 +3021,8 @@ pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbne
         let widths = width_limits(s, b)
         refresh_widths(mut s.width_index, b, s.flash, widths, i, d)
     }
+    // The serial caller has no task pool for refreshing layer searches.
+    s.surface_rows.clear()
     .Some(move change)
 }
 
@@ -3030,6 +3042,11 @@ pub fn translate_route_parallel(mut s: State, mut b: pcbnew.board.Board, i: u64,
             let updates = layer_updates(s, b, widths, layers, net)
             for k in 0..layers.len() { s.width_index[layers[k]].nets[net].hits = updates[k].clone() }
         }
+    }
+    if !s.surface_rows.is_empty() {
+        // Moving a via can also change a neighbour's conditional rings.
+        let layers = if b.items[i].kind == .Via { pcbnew.board.ALL_CU } else { b.items[i].layers }
+        refresh_surface(mut s,b,layers)
     }
     .Some(move change)
 }
@@ -3062,23 +3079,43 @@ priv fn bypass_contact(s: State, n: u64, i: u64, j: u64) -> bool {
     false
 }
 
-// Collect one side of a contact without crossing it. Leave components
-// touching a pour to full preparation: a split can strand its islands.
-priv fn route_side(s: State, n: u64, start: u64, other: u64) -> Option<Vec<u64>> {
-    let side: Vec<u64> = [start]
-    let at: u64 = 0
-    while at < side.len() {
-        for k in s.links.near[side[at]] {
-            if at == 0 && k == other { continue }
-            if k >= n || k == other { return .None }
-            if !side.contains(k) {
-                if side.len() >= 64 { return .None }
-                side.push(k)
-            }
-        }
-        at += 1
+// Traverse the proposed graph before publishing any edge. Start with
+// the moved item and its new neighbours, then visit each detached branch.
+// A branch may still connect through another one of the original contacts.
+// Refuse pours (a detached island may lose its pad) and large components.
+priv fn route_components(mut s: State, b: pcbnew.board.Board, i: u64, now: [u64], lost: [u64]) -> bool {
+    if s.rooted.len() != s.links.root.len() || now.len() >= 128 { return false }
+    let order: Vec<u64> = [i]
+    let ends: Vec<u64> = []
+    for k in now {
+        if k >= b.items.len() { return false }
+        order.push(k)
     }
-    .Some(move side)
+    let at: u64 = 1
+    let next: u64 = 0
+    while true {
+        while at < order.len() {
+            for k in s.links.near[order[at]] {
+                if k >= b.items.len() { return false }
+                if order.contains(k) { continue }
+                if order.len() >= 128 { return false }
+                order.push(k)
+            }
+            at += 1
+        }
+        ends.push(at)
+        while next < lost.len() && order.contains(lost[next]) { next += 1 }
+        if next == lost.len() { break }
+        if order.len() >= 128 { return false }
+        order.push(lost[next])
+        next += 1
+    }
+    let start: u64 = 0
+    for end in ends {
+        route_root(mut s,b,order[start..end])
+        start = end
+    }
+    true
 }
 
 // The full union pass chooses the smallest item ID and flattens the tree.
@@ -3094,52 +3131,63 @@ priv fn route_root(mut s: State, b: pcbnew.board.Board, side: [u64]) {
     s.rooted[root] = pad
 }
 
-// Update a single track contact. Mixed copper can propagate net
-// assignments independently of pour contacts, so it requires a rebuild.
+// A conditional annulus must not change while a width index still
+// references it. Two vias may meet on their outer rings while the
+// unflashed inner layers only expose two separated drill bores.
+priv fn fixed_contact(s: State, b: pcbnew.board.Board, i: u64, j: u64, lost: bool) -> bool {
+    let it = b.items[i]
+    if it.kind is .Track | .Arc { return true }
+    let keep: u64 = 0
+    if it.kind == .Via {
+        let via = b.vias[it.sub]
+        if !via.remove_unused { return true }
+        keep = via.forced
+        if via.keep_ends { keep |= 5 }
+    } else if it.kind == .Pad {
+        let pad = b.pads[it.sub]
+        if !pad.remove_unused { return true }
+        keep = pad.forced
+        if pad.keep_ends { keep |= 5 }
+    } else { return false }
+    let conditional = it.layers & b.items[j].layers & pcbnew.board.ALL_CU & ~keep
+    if conditional == 0 { return true }
+    if it.kind != .Via || b.items[j].kind != .Via { return false }
+    if lost { return conditional & s.flash[i] == 0 }
+    for l in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b,l)
+        if !pcbnew.board.has(conditional,layer) { continue }
+        if hits(pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,j,layer),0),0) { return false }
+    }
+    true
+}
+
+// Mixed copper can propagate net assignments independently of pour
+// contacts, so it requires a rebuild. Check every changed edge first.
 priv fn refit_contact(mut s: State, b: pcbnew.board.Board, i: u64, now: Vec<u64>) -> bool {
-    if s.mixed_copper || !s.turned.is_empty() || b.items[i].kind != .Track || b.items[i].net == 0 { return false }
-    let j = NONE
-    let lost = now.len() < s.links.near[i].len()
-    for k in s.links.near[i] {
-        if !now.contains(k) {
-            if j != NONE || !lost { return false }
-            j = k
-        }
+    if s.mixed_copper || !s.turned.is_empty() || b.items[i].net == 0 || i >= s.links.root.len() { return false }
+    let changed: Vec<u64> = []
+    for k in s.links.near[i] { if !now.contains(k) { changed.push(k) } }
+    let lost = changed.len()
+    for k in now { if !s.links.near[i].contains(k) { changed.push(k) } }
+    if changed.is_empty() { return false }
+    for pos in 0..changed.len() {
+        let j = changed[pos]
+        if j >= b.items.len() || j >= s.links.root.len() || b.items[j].net != b.items[i].net { return false }
+        if !fixed_contact(s,b,i,j,pos < lost) || !fixed_contact(s,b,j,i,pos < lost) { return false }
     }
-    for k in now {
-        if !s.links.near[i].contains(k) {
-            if j != NONE || lost { return false }
-            j = k
-        }
+    // A single redundant edge can be proven safe even in a large plane.
+    let j = changed[0]
+    let redundant = changed.len() == 1 && s.links.root[i] == s.links.root[j] &&
+        (lost == 0 || bypass_contact(s,b.items.len(),i,j))
+    if !redundant && !route_components(mut s,b,i,now,changed[0..lost]) { return false }
+    for pos in 0..lost {
+        let k = changed[pos]
+        let peers = s.links.near[k].clone()
+        peers.retain(|id| id != i)
+        s.links.near[k] = move peers
     }
-    if j >= b.items.len() || b.items[j].net != b.items[i].net ||
-        j >= s.links.root.len() || i >= s.links.root.len() { return false }
-    let pad = b.items[j].kind == .Pad
-    if pad {
-        if b.pads[b.items[j].sub].remove_unused { return false }
-    } else if b.items[j].kind != .Track { return false }
-    let same = s.links.root[i] == s.links.root[j]
-    if !same || (lost && !bypass_contact(s,b.items.len(),i,j)) {
-        if s.rooted.len() != s.links.root.len() { return false }
-        let left = route_side(s,b.items.len(),i,j) ?? return false
-        let right = route_side(s,b.items.len(),j,i) ?? return false
-        if lost {
-            route_root(mut s,b,left)
-            route_root(mut s,b,right)
-        } else {
-            for k in right { left.push(k) }
-            route_root(mut s,b,left)
-        }
-    }
-    if lost {
-        let peers = s.links.near[j].clone()
-        peers.retain(|k| k != i)
-        s.links.near[j] = move peers
-        s.links.near[i] = now.clone()
-    } else {
-        s.links.near[i].push(j)
-        s.links.near[j].push(i)
-    }
+    for pos in lost..changed.len() { s.links.near[changed[pos]].push(i) }
+    s.links.near[i] = now.clone()
     true
 }
 
@@ -3147,7 +3195,10 @@ priv fn refit_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.g
     // Routes cannot move an area or courtyard. Those predicates query
     // current copper against fixed outlines, and affected_items keeps the
     // broad spatial scope. Paths and stack membership are precomputed.
-    if i >= b.items.len() || i >= s.links.near.len() || s.remote { return .None }
+    if i >= b.items.len() || i >= s.links.near.len() { return .None }
+    // A straight track translation preserves path lengths and stack
+    // geometry. The adjacency check below must also succeed unchanged.
+    if s.remote && b.items[i].kind != .Track { return .None }
     let it = b.items[i]
     if !(it.kind is .Track | .Arc | .Via) || it.fp != NONE { return .None }
     let old = it.bb
@@ -3174,7 +3225,7 @@ priv fn refit_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.g
         if !s.links.near[i].contains(j) { same = false
             break }
     }
-    if !same && !refit_contact(mut s,b,i,now) {
+    if !same && (s.remote || !refit_contact(mut s,b,i,now)) {
         slide_route(mut b, i, pcbnew.geom.pt(-d.x, -d.y))
         return .None
     }

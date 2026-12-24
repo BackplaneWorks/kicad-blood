@@ -234,6 +234,14 @@ priv fn push_orient(mut out: std.bytes.Bytes, angle_mdeg: i64) {
     kicad_cli.model.push_nm_mm(mut out, m * 1000, 3)
 }
 
+// Unplated mounting holes can have a copper land larger than the drill.
+// Keep the copper feature and the net's FID indices in lockstep.
+priv fn bare_npth(pad: kicad_cli.model.Pad) -> bool {
+    if pad.kind != "np_thru_hole" || pad.offset_x != 0 || pad.offset_y != 0 { return false }
+    let dy = if pad.drill_y_nm > 0 { pad.drill_y_nm } else { pad.drill_nm }
+    (pad.shape == "circle" || pad.shape == "oval") && pad.sx <= pad.drill_nm && pad.sy <= dy
+}
+
 priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
     for l in pad.layers {
         let cl = canon_layer(l)
@@ -381,10 +389,6 @@ priv fn push_surface_attrs(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt],
     body.push_str("OE\nSE\n")
 }
 
-priv fn push_surface(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool) {
-    push_surface_attrs(mut body, pts, flip_y, ";;")
-}
-
 priv fn push_line_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, sym: u64, attrs: str) {
     body.push_str("L "); push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1)
     body.push_str(" "); push_mm(mut body, x2); body.push_str(" "); push_mm(mut body, -y2)
@@ -516,11 +520,22 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
 
 // Fracture in board coordinates before flipping Y for ODB. The contour
 // seam matters because ODB records it twice, in both OB and the first OS.
-priv fn graphic_shape(p: kicad_cli.model.GrPoly) -> kicad_plot.PolySet {
+priv fn graphic_shape(p: kicad_cli.model.GrPoly, error: i64) -> kicad_plot.PolySet {
     let shape = kicad_plot.PolySet.new()
     let pts: Vec<kicad_plot.P> = []
     for pt in kicad_cli.ipc2581.expand_poly_pts(p) { pts.push(kicad_plot.P { x: pt.x, y: pt.y }) }
     shape.add(pts)
+    if p.fill && (p.layer == "F.Mask" || p.layer == "B.Mask") && p.width_nm > 0 {
+        // KiCad uses the stroke itself as the minimum mask web here.
+        // Include the outside chord error when inflating either outline.
+        let radius = p.width_nm / 2
+        let more = radius - 1
+        let exact = shape.grown(radius + error, .Round, error)
+        if more <= 0 { return (move exact).fractured() }
+        let wide = shape.grown(radius + error + more, .Round, error)
+        let closed = (move wide).simplified().grown(-more, .Square, error)
+        return closed.with(.Union, exact).fractured()
+    }
     (move shape).fractured()
 }
 
@@ -572,9 +587,9 @@ priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64,
     }
 }
 
-priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly) {
+priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly, error: i64) {
     if p.pts.len() < 3 { return }
-    let shape = graphic_shape(p)
+    let shape = graphic_shape(p, error)
     for poly in shape.polys {
         let pts: Vec<kicad_cli.model.Pt> = []
         // KiCad rotates a chain beginning inside an arc back to its start.
@@ -680,7 +695,7 @@ priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) ->
 }
 
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
-                            board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64) {
+                            board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
@@ -703,7 +718,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     }
     for p in board.gr_polys {
         if canon_layer(p.layer) != lay { continue }
-        emit_poly_graphic(mut body, mut syms, mut feat_count, p)
+        emit_poly_graphic(mut body, mut syms, mut feat_count, p, error)
     }
     for t in board.gr_texts {
         if canon_layer(t.layer) != lay { continue }
@@ -767,7 +782,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
                 let nets = tie_nets(fp,p)
                 if nets.len() > 1 { ties.push(Tie { layer: lay.clone(), index: feat_count, nets: move nets }) }
             }
-            emit_poly_graphic(mut body, mut syms, mut feat_count, p)
+            emit_poly_graphic(mut body, mut syms, mut feat_count, p, error)
         }
         for t in fp.texts {
             if canon_layer(t.layer) != lay { continue }
@@ -847,7 +862,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     }
     for fp in board.footprints {
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" || !pad_on_layer(pad, lay_name) { continue }
+            if bare_npth(pad) || !pad_on_layer(pad, lay_name) { continue }
             if pad.shape == "custom" || pad.shape == "trapezoid" {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
@@ -866,17 +881,17 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
         if zf.layer != lay_name { continue }
         for poly in zf.polys {
             if poly.len() < 3 { continue }
-            push_surface(mut body, poly, true)
+            push_surface_attrs(mut body, poly, true, if zf.teardrop { ";4" } else { ";;" })
             feat_count += 1
         }
     }
     // Copper graphics follow the net-bearing features. Their indices are
     // recorded after the last zone in the shortf writer below.
     emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3)
-    finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n", strings, body)
+    finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n@4 .tear_drop\n", strings, body)
 }
 
-priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str) -> str {
+priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(8192)
@@ -900,7 +915,7 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
         }
     }
     let ties: Vec<Tie> = []
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2, error)
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .string\n", strings, body)
 }
 
@@ -1135,34 +1150,80 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
     (finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body), open_chain)
 }
 
-priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill_r: i64) -> bool {
+// Compute custom copper once per drill span. A custom pad's anchor alone
+// misses vias that land on a protruding polygon.
+priv struct ViaLand {
+    center: kicad_cli.model.Pt
+    angle_mdeg: i64
+    sx: i64
+    sy: i64
+    shape: str
+    rratio_ppb: i64
+    paths: Vec<Vec<pcbnew.polygon.Point>>
+}
+
+priv fn via_lands(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> Vec<ViaLand> {
+    let out: Vec<ViaLand> = []
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" { continue }
-            if !pad_on_layer(pad, "F.Cu") && !pad_on_layer(pad, "B.Cu") { continue }
-            let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.x, vy - pad.y)
-            let hw = pad.sx / 2
-            let hh = pad.sy / 2
-            let dx = abs_i64(lp.x).to_f64()
-            let dy = abs_i64(lp.y).to_f64()
-            let r = drill_r.to_f64()
-            if pad.shape == "circle" {
-                let lim = hw.to_f64() + r
-                if dx * dx + dy * dy <= lim * lim { return true }
-            } else if pad.shape == "roundrect" || pad.shape == "oval" {
-                // An oval is a capsule with semicircular ends. A hole can
-                // intersect its bounding box while missing both end caps.
-                let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
-                    else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
-                let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
-                let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
-                let lim = cr + r
-                if ix * ix + iy * iy <= lim * lim { return true }
-            } else {
-                let ix = std.f64.max(dx - hw.to_f64(), 0.0)
-                let iy = std.f64.max(dy - hh.to_f64(), 0.0)
-                if ix * ix + iy * iy <= r * r { return true }
-            }
+            if !(layer.first == 1 && pad_on_layer(pad, "F.Cu")) &&
+               !(layer.last == board.copper_layers && pad_on_layer(pad, "B.Cu")) { continue }
+            let paths = if pad.shape == "custom" { kicad_cli.ipc2581.custom_pad_paths(pad, 0) } else { [] }
+            out.push(ViaLand { center:kicad_cli.model.land_center(pad), angle_mdeg:pad.angle_mdeg,
+                sx:pad.sx, sy:pad.sy, shape:pad.shape.clone(), rratio_ppb:pad.rratio_ppb, paths:move paths })
+        }
+    }
+    move out
+}
+
+priv fn touches_land(paths: Vec<Vec<pcbnew.polygon.Point>>, x: i64, y: i64, r: f64) -> bool {
+    if pcbnew.polygon.contains(paths, pcbnew.polygon.point(x,y)) { return true }
+    for ring in paths {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i+1)%ring.len()]
+            let dx = (b.x-a.x).to_f64()
+            let dy = (b.y-a.y).to_f64()
+            let px = (x-a.x).to_f64()
+            let py = (y-a.y).to_f64()
+            let t = std.f64.min(1.0, std.f64.max(0.0, (px*dx+py*dy)/std.f64.max(1.0,dx*dx+dy*dy)))
+            let ex = px-t*dx
+            let ey = py-t*dy
+            if ex*ex+ey*ey <= r*r { return true }
+        }
+    }
+    false
+}
+
+priv fn is_via_in_pad(lands: [ViaLand], vx: i64, vy: i64, drill_r: i64) -> bool {
+    for pad in lands {
+        let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.center.x, vy - pad.center.y)
+        if pad.shape == "custom" {
+            if touches_land(pad.paths, lp.x, lp.y, drill_r.to_f64()) { return true }
+            continue
+        }
+        let hw = pad.sx / 2
+        let hh = pad.sy / 2
+        let dx = abs_i64(lp.x).to_f64()
+        let dy = abs_i64(lp.y).to_f64()
+        let r = drill_r.to_f64()
+        if pad.shape == "circle" {
+            let lim = hw.to_f64() + r
+            if dx * dx + dy * dy <= lim * lim { return true }
+        } else if pad.shape == "roundrect" || pad.shape == "oval" {
+            // An oval is a capsule with semicircular ends. A hole can
+            // intersect its bounding box while missing both end caps.
+            let cr = if pad.shape == "oval" { std.num.min(hw, hh).to_f64() }
+                else { (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0 }
+            let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
+            let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
+            let lim = cr + r
+            if ix * ix + iy * iy <= lim * lim { return true }
+        } else {
+            let ix = std.f64.max(dx - hw.to_f64(), 0.0)
+            let iy = std.f64.max(dy - hh.to_f64(), 0.0)
+            if ix * ix + iy * iy <= r * r { return true }
         }
     }
     false
@@ -1232,6 +1293,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
             }
         }
     }
+    let lands = via_lands(board, layer)
     for via in board.vias {
         let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
         if lo != layer.first || hi != layer.last { continue }
@@ -1241,7 +1303,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser)) }
         let top_type = via_protection(via, lo == 1 && via.tent_front)
         let bottom_type = via_protection(via, hi == board.copper_layers && via.tent_back)
-        let vip = is_via_in_pad(board, via.x, via.y, via.drill_nm / 2)
+        let vip = is_via_in_pad(lands, via.x, via.y, via.drill_nm / 2)
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
         if !top_type.is_empty() { body.push_str(",1="); body.push_u64(sym_intern(mut via_geoms, top_type)) }
@@ -1766,8 +1828,9 @@ priv fn fp_lib_item_name(lib_id: str) -> str {
 }
 
 priv fn fp_local_pt(fp: kicad_cli.model.Footprint, wx: i64, wy: i64) -> kicad_cli.model.Pt {
-    let p = xform_rot(0, 0, -fp.angle_mdeg, wx - fp.x, wy - fp.y)
-    if fp.layer == "B.Cu" { kicad_cli.model.Pt { x: -p.x, y: -p.y } } else { p }
+    // Both flips applied to a back-side package cancel in its local frame
+    // when the parent orientation is reset to zero.
+    xform_rot(0, 0, -fp.angle_mdeg, wx - fp.x, wy - fp.y)
 }
 
 priv fn push_ct_rect(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64) {
@@ -1787,6 +1850,12 @@ priv fn pin_label(pad: kicad_cli.model.Pad, index: u64) -> str {
     if name.is_empty() { "PAD$index" } else { name }
 }
 
+// Artwork still contributes a package and layer features, but has no
+// placement or component index in the per-side subnet references.
+priv fn included_component(fp: kicad_cli.model.Footprint) -> bool {
+    !fp.pads.is_empty() || fp.has_courtyard || fp.has_shown_model
+}
+
 // Both sides share the same package dictionary in steps/pcb/eda/data.
 priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
     let pname = fp_lib_item_name(fp.lib_id)
@@ -1798,26 +1867,34 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
         kbuf.push_i64(lp.x); kbuf.push_str(","); kbuf.push_i64(lp.y)
         kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
     }
-    // Package hashes include the local drawing coordinates, including
-    // nanometre differences introduced by placement and inverse rotation.
+    // Graphic order in the source is independent of package identity.
+    let art: Vec<str> = []
     for l in fp.lines {
-        for pt in [fp_local_pt(fp,l.x1,l.y1), fp_local_pt(fp,l.x2,l.y2)] {
-            kbuf.push_str("|"); kbuf.push_i64(pt.x); kbuf.push_str(","); kbuf.push_i64(pt.y)
-        }
+        let a = fp_local_pt(fp,l.x1,l.y1)
+        let z = fp_local_pt(fp,l.x2,l.y2)
+        art.push("L ${l.width_nm} ${a.x} ${a.y} ${z.x} ${z.y}")
     }
     for r in fp.rects {
         let a = fp_local_pt(fp, r.x1, r.y1)
         let z = fp_local_pt(fp, r.x2, r.y2)
-        kbuf.push_str("|R"); kbuf.push_i64(std.num.min(a.x,z.x)); kbuf.push_str(","); kbuf.push_i64(std.num.min(a.y,z.y))
-        kbuf.push_str(","); kbuf.push_i64(std.num.max(a.x,z.x)); kbuf.push_str(","); kbuf.push_i64(std.num.max(a.y,z.y))
+        art.push("R ${r.width_nm} ${std.num.min(a.x,z.x)} ${std.num.min(a.y,z.y)} ${std.num.max(a.x,z.x)} ${std.num.max(a.y,z.y)}")
     }
     for poly in fp.polys {
-        kbuf.push_str("|P")
+        let row = std.bytes.Bytes.new()
+        row.push_str("P ${poly.width_nm}")
         for v in poly.pts {
             let pt = fp_local_pt(fp, v.x, v.y)
-            kbuf.push_str(","); kbuf.push_i64(pt.x); kbuf.push_str(","); kbuf.push_i64(pt.y)
+            row.push_str(","); row.push_i64(pt.x); row.push_str(","); row.push_i64(pt.y)
         }
+        art.push(row.to_str() ?? "")
     }
+    for t in fp.texts {
+        if t.is_field { continue }
+        let at = fp_local_pt(fp, t.x, t.y)
+        art.push("T ${t.text.len()} ${t.text} ${at.x} ${at.y} ${t.size_x_nm} ${t.size_y_nm} ${t.flags}")
+    }
+    art.sort()
+    for item in art { kbuf.push_str("|"); kbuf.push_str(item) }
     kbuf.to_str() ?? pname.clone()
 }
 
@@ -1845,22 +1922,22 @@ priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P]) {
     b.push_str("OE\nCE\n")
 }
 
-priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64) -> Vec<kicad_plot.P> {
+priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64, error: i64) -> Vec<kicad_plot.P> {
     let poly = kicad_plot.PolySet.new()
     let at = kicad_plot.P { x: lp.x, y: lp.y }
     let size = kicad_plot.P { x: pad.sx, y: pad.sy }
     let deg = angle.to_f64()/1000.0
     let small = std.num.min(pad.sx, pad.sy)
-    if pad.shape == "circle" {
-        poly.circle(at, pad.sx/2, 5000, 8)
+    if pad.shape == "circle" || (pad.shape == "oval" && pad.sx == pad.sy) {
+        poly.circle(at, pad.sx/2, error, 8)
     } else if pad.shape == "oval" {
         let delta = xform_rot(0, 0, angle, (pad.sx-small)/2, (pad.sy-small)/2)
-        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, 5000, 8)
+        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, error, 8)
     } else if pad.shape == "roundrect" {
         let r = (small*pad.rratio_ppb+500000000)/1000000000
-        poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, 5000)
+        poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, error)
     } else if pad.shape == "trapezoid" {
-        poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, 5000)
+        poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, error)
     } else if pad.shape == "custom" {
         let paths = kicad_cli.ipc2581.custom_pad_paths(pad, 0)
         if !paths.is_empty() {
@@ -1878,13 +1955,22 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
             return move out
         }
     } else {
-        poly.slab(at, size, deg, 0, 0, 0, 5000)
+        poly.slab(at, size, deg, 0, 0, 0, error)
     }
     if poly.polys.is_empty() { return [] }
     let path = poly.polys[0][0]
     let out: Vec<kicad_plot.P> = []
     for i in 0..path.len() { out.push(path[path.len()-1-i]) }
     move out
+}
+
+pub fn mask_error(input: str) -> i64 needs { std.sys.Fs } {
+    let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }
+    if !input.ends_with(".kicad_pcb") { return setup.max_error }
+    let text = std.sys.Fs.read_text("${input[0..input.len()-10]}.kicad_pro") catch { _ => return setup.max_error }
+    let project = std.json.Value.parse(text) catch { _ => return setup.max_error }
+    pcbnew.board.apply_project_setup(mut setup, project)
+    std.num.max(1, setup.max_error)
 }
 
 // The component envelope respects the project's visible field layers.
@@ -1907,7 +1993,7 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
     move hidden
 }
 
-priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>) {
+priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
     for fp in board.footprints {
         let pname = fp_lib_item_name(fp.lib_id)
@@ -2029,7 +2115,10 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             b.push_str(" "); b.push_str(fmt_mm_odb(-lp.y))
             b.push_str(" 0 "); b.push_str(etype)
             b.push_str(" "); b.push_str(mtype); b.push_str("\n")
-            let path = pin_outline(pad, lp, pad.angle_mdeg-fp.angle_mdeg)
+            // PIN names the drill datum. Its outline follows the offset land.
+            let angle = pad.angle_mdeg-fp.angle_mdeg
+            let center = xform_rot(lp.x, lp.y, angle, pad.offset_x, pad.offset_y)
+            let path = pin_outline(pad, center, angle, error)
             contour(mut b, path)
         }
     }
@@ -2045,7 +2134,7 @@ priv fn eda_layer(mut ids: Map<str, u64>, mut names: Vec<str>, board: kicad_cli.
     i
 }
 
-priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer]) -> (str,str) {
+priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer], error: i64) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
     let lyr_names: Vec<str> = []
@@ -2109,21 +2198,18 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     let top_cmp: u64 = 0
     let bot_cmp: u64 = 0
     for fp in board.footprints {
+        if !included_component(fp) { continue }
         let is_bot = fp.layer == "B.Cu"
         let cmp_i = if is_bot { bot_cmp } else { top_cmp }
         if is_bot { bot_cmp += 1 } else { top_cmp += 1 }
         let side_ch = if is_bot { "B" } else { "T" }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" {
-                net_lines[0].push("SNT TOP $side_ch $cmp_i $pin_i\n")
-                pin_i += 1
-                continue
-            }
-            let nid = net_id.lookup(pad.net) ?? 0
+            let npth = pad.kind == "np_thru_hole"
+            let nid = if npth { 0 } else { net_id.lookup(pad.net) ?? 0 }
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
-                if pad_on_layer(pad, c) {
+                if !bare_npth(pad) && pad_on_layer(pad, c) {
                     let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
                     let n_feats: u64 = if pad.shape == "custom" {
                         let cnt: u64 = 0
@@ -2138,7 +2224,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
                     }
                 }
             }
-            if pad.drill_nm > 0 {
+            if !npth && pad.drill_nm > 0 {
                 let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[0].name)
                 net_lines[nid].push("FID H $li $hole\n")
                 hole += 1
@@ -2173,7 +2259,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }
     }
-    emit_eda_packages(mut b, board, hidden)
+    emit_eda_packages(mut b, board, hidden, error)
     let shorts = std.bytes.Bytes.new()
     let uid = n_nets
     if !ties.is_empty() {
@@ -2246,6 +2332,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     let mir = if is_bot { "M" } else { "N" }
     for fp in board.footprints {
         let pidx = sym_intern(mut pkg_tbl, package_key(fp))
+        if !included_component(fp) { continue }
         if fp.layer != want_layer {
             for pad in fp.pads {
                 let nid = if pad.kind == "np_thru_hole" { 0 } else { net_id.lookup(pad.net) ?? 0 }
@@ -2306,7 +2393,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     (count, cbuf.to_str() ?? "")
 }
 
-pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new()) -> bool needs { std.sys.Fs } {
+pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
     let span = drill_span(board)
@@ -2477,7 +2564,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0) }
+        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2521,15 +2608,10 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0) }
+        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
-    }
-    if has_bot_parts {
-        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_bot", "")
-        row += 1
-        if !write_empty_layer(layers_dir, "comp_+_bot", "UNITS=MM\n") { return false }
     }
     // 5. Drills + rout
     let (np_count, np_feats, np_tools) = build_drill_nonplated(board)
@@ -2619,6 +2701,11 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
     }
 
+    if has_bot_parts {
+        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_bot", "")
+        row += 1
+        if !write_empty_layer(layers_dir, "comp_+_bot", "UNITS=MM\n") { return false }
+    }
     // Top & Bottom components
     for side in [("comp_+_top", "F.Cu", false), ("comp_+_bot", "B.Cu", true)] {
         let (cnt, content) = build_components_file(board, side.1, side.2, heights)
@@ -2635,7 +2722,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     // steps/pcb/eda/data & steps/pcb/eda/shortf
     let eda_dir = std.path.join(step_dir, "eda")
     mkdir_p(eda_dir)
-    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, drills)
+    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, drills, error)
     if !write_file(std.path.join(eda_dir, "data"), eda) { return false }
     if !shorts.is_empty() && !write_file(std.path.join(eda_dir, "shortf"), shorts) { return false }
 
@@ -3329,11 +3416,11 @@ priv fn product_name(stem: str) -> str {
     if name.is_empty() { "odb" } else { name }
 }
 
-pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new()) -> bool needs { std.sys.Fs } {
+pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
     let stage = kicad_cli.job_archive.stage(dest)
     if stage.is_empty() { return false }
     let root = kicad_cli.paths.join(stage, product_name(stem))
-    let success = export_odb_dir(board, root, heights, hidden)
+    let success = export_odb_dir(board, root, heights, hidden, error)
     kicad_cli.job_archive.finish(stage, dest, success, true)
 }
 

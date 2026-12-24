@@ -17,6 +17,19 @@ def check(cli, board, legacy=False):
         if legacy:
             print(board.stem, feature_ids(tree), "resolved feature references")
             keys = ["eda layers"]
+        elif board.stem == "jetson-agx-thor-baseboard":
+            # Oversized NPTH lands appear on all ten layers. Vias through
+            # protruding custom copper need the drill's via-in-pad flag.
+            keys = sorted(k for k in want.keys() | got.keys()
+                          if ".cu: " in k or k.startswith("drill_"))
+            keys.append("eda nets")
+            assert len([k for k in keys if k.endswith(".cu: pad") and not k.startswith("drill_")]) == 10
+            assert want["drill_plated_f.cu-b.cu: pad"]
+        elif board.stem == "complex_hierarchy":
+            keys = ["bottom_copper: surface", "top_copper: surface"]
+            assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
+            keys.append("eda packages")
+            assert want["eda packages"]
         elif board.stem.startswith("issue24875"):
             # The trapezoid is on the back of a front-side footprint. Compare
             # board-space copper and expanded mask plus package-local geometry.
@@ -27,6 +40,11 @@ def check(cli, board, legacy=False):
         else:
             keys = sorted(k for k in want.keys() | got.keys() if k.startswith("f.fab: "))
             assert want["f.fab: line"]
+            if board.stem == "StickHub":
+                keys.extend(sorted(k for k in want.keys() | got.keys() if k.startswith(("f.mask: ", "b.mask: "))))
+                keys.extend(["matrix", "eda packages"])
+                assert want["eda packages"]
+                assert want["f.mask: surface"] and want["f.mask: line"]
             if board.stem == "constraints":
                 keys.append("misc/metadata.xml")
         for key in keys:
@@ -38,7 +56,11 @@ def check(cli, board, legacy=False):
 if __name__ == "__main__":
     demos = Path(os.getenv("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
     check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
+    check(sys.argv[1], demos / "complex_hierarchy/complex_hierarchy.kicad_pcb")
     check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb"))
+    jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
+    if jetson.is_file():
+        check(sys.argv[1], jetson)

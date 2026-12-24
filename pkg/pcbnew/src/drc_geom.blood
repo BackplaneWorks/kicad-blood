@@ -300,8 +300,12 @@ pub fn arc_center(a: P, m: P, b: P) -> Option<(P, f64)> {
     let v = bx * bx + by * by
     let cx = cross(u, v, ay, by) / d
     let cy = cross(v, u, bx, ax) / d
-    let x = a.x.to_f64() + cx
-    let y = a.y.to_f64() + cy
+    // The start goes into the numerator, so that a centre halfway between two places rounds as KiCad's does.
+    let b2 = product(ax, ax).plus(product(ay, ay))
+    let c2 = product(bx, bx).plus(product(by, by))
+    let det = product(ax, by).plus(product(-ay, bx)).by(2.0)
+    let x = det.by(a.x.to_f64()).plus(b2.by(by)).plus(c2.by(-ay)).hi / det.hi
+    let y = det.by(a.y.to_f64()).plus(c2.by(ax)).plus(b2.by(-bx)).hi / det.hi
     // KiCad prefers a centre on a round place when it lies on the circle to within a nanometre.
     for grid in [100.0f64, 10.0] {
         let sx = std.f64.floor(x / grid + 0.5) * grid
@@ -314,6 +318,33 @@ pub fn arc_center(a: P, m: P, b: P) -> Option<(P, f64)> {
         }
     }
     .Some((P { x: round(x), y: round(y) }, (cx * cx + cy * cy).sqrt()))
+}
+
+/// The sum of two numbers, for about 32 digits.
+@derive(Copy)
+priv struct Double { hi: f64, lo: f64 }
+
+priv fn doubled(a: f64, b: f64) -> Double {
+    let s = a + b
+    let t = s - a
+    Double { hi: s, lo: (a - (s - t)) + (b - t) }
+}
+
+priv fn product(a: f64, b: f64) -> Double {
+    let p = a * b
+    Double { hi: p, lo: std.f64.fma(a, b, -p) }
+}
+
+priv fn Double.plus(a: Double, b: Double) -> Double {
+    let s = doubled(a.hi, b.hi)
+    let t = doubled(a.lo, b.lo)
+    let u = doubled(s.hi, s.lo + t.hi)
+    doubled(u.hi, u.lo + t.lo)
+}
+
+priv fn Double.by(a: Double, k: f64) -> Double {
+    let p = product(a.hi, k)
+    doubled(p.hi, p.lo + a.lo * k)
 }
 
 /// a * d - b * c without losing digits where the two nearly cancel.
@@ -455,29 +486,68 @@ pub fn point_seg(p: P, a: P, b: P) -> Hit {
     Hit { d: ex * ex + ey * ey, at: P { x: a.x + round(t * dx), y: a.y + round(t * dy) } }
 }
 
-priv fn side(a: P, b: P, c: P) -> i64 {
-    let v = (b.x - a.x).to_f64() * (c.y - a.y).to_f64() - (b.y - a.y).to_f64() * (c.x - a.x).to_f64()
-    if v > 0.5 { 1 } else if v < -0.5 { -1 } else { 0 }
+// Signed twice-area. Three KiCad points span at most a 32-bit square,
+// so the magnitude fits in u64 even across the signed coordinate origin.
+priv fn side(a: P, b: P, c: P) -> (i64,u64) {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let u = c.x - a.x
+    let v = c.y - a.y
+    if (x.abs() | y.abs() | u.abs() | v.abs()) <= 2147483647 {
+        let t = x*v - y*u
+        return (if t < 0 { -1 } else if t > 0 { 1 } else { 0 }, t.abs().to_u64())
+    }
+    let pos: i64 = if (x < 0) == (v < 0) { 1 } else { -1 }
+    let neg: i64 = if (y < 0) == (u < 0) { 1 } else { -1 }
+    let p = x.abs().to_u64() * v.abs().to_u64()
+    let q = y.abs().to_u64() * u.abs().to_u64()
+    if p == 0 && q == 0 { return (0,0) }
+    if pos != neg { return (pos,p+q) }
+    if p > q { (pos,p-q) } else if q > p { (-pos,q-p) } else { (0,0) }
+}
+
+// Round |delta| * n / (n + m) to nearest, with ties away from
+// the second segment's start. For a wide product compare directly
+// against the half-integer thresholds without forming the sum.
+priv fn cross_offset(delta: i64, n: u64, m: u64) -> i64 {
+    if delta == 0 { return 0 }
+    let x = delta.abs().to_u64()
+    let lo: u64 = 0
+    if n <= NONE / (x + 1) && m <= NONE - n * (x + 1) {
+        lo = (x*n + (n+m)/2) / (n+m)
+    } else {
+        let hi = x
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let left = std.u64.mul_wide(n,2*(x-mid)-1)
+            let right = std.u64.mul_wide(m,2*mid+1)
+            if left.hi > right.hi || (left.hi == right.hi && left.lo >= right.lo) {
+                lo = mid + 1
+            } else { hi = mid }
+        }
+    }
+    if delta < 0 { -lo.to_i64() } else { lo.to_i64() }
+}
+
+priv fn within_segment(a: P, b: P, p: P) -> bool {
+    p.x >= std.num.min(a.x,b.x) && p.x <= std.num.max(a.x,b.x) &&
+        p.y >= std.num.min(a.y,b.y) && p.y <= std.num.max(a.y,b.y)
 }
 
 /// Where two segments meet, or none. Collinear overlaps report a shared end.
 pub fn seg_cross(a: P, b: P, c: P, d: P) -> Option<P> {
-    let s1 = side(a, b, c)
-    let s2 = side(a, b, d)
-    let s3 = side(c, d, a)
-    let s4 = side(c, d, b)
-    if s1 * s2 < 0 && s3 * s4 < 0 {
-        let rx = (b.x - a.x).to_f64()
-        let ry = (b.y - a.y).to_f64()
-        let sx = (d.x - c.x).to_f64()
-        let sy = (d.y - c.y).to_f64()
-        let t = ((c.x - a.x).to_f64() * sy - (c.y - a.y).to_f64() * sx) / (rx * sy - ry * sx)
-        return .Some(P { x: a.x + round(t * rx), y: a.y + round(t * ry) })
+    let s1 = side(a,b,c)
+    let s2 = side(a,b,d)
+    if s1.0 * s2.0 > 0 { return .None }
+    let s3 = side(c,d,a).0
+    let s4 = side(c,d,b).0
+    if s1.0 * s2.0 < 0 && s3 * s4 < 0 {
+        return .Some(pt(c.x + cross_offset(d.x-c.x,s1.1,s2.1), c.y + cross_offset(d.y-c.y,s1.1,s2.1)))
     }
-    if s1 == 0 && point_seg(c, a, b).d == 0.0 { return .Some(c) }
-    if s2 == 0 && point_seg(d, a, b).d == 0.0 { return .Some(d) }
-    if s3 == 0 && point_seg(a, c, d).d == 0.0 { return .Some(a) }
-    if s4 == 0 && point_seg(b, c, d).d == 0.0 { return .Some(b) }
+    if s1.0 == 0 && within_segment(a,b,c) { return .Some(c) }
+    if s2.0 == 0 && within_segment(a,b,d) { return .Some(d) }
+    if s3 == 0 && within_segment(c,d,a) { return .Some(a) }
+    if s4 == 0 && within_segment(c,d,b) { return .Some(b) }
     .None
 }
 
@@ -806,4 +876,28 @@ pub fn span_box(g: Geo, s: Span) -> Box2 {
     let b = box_empty()
     for i in 0..s.len { b = box_union(b, g.prims[s.first + i].bb) }
     b
+}
+
+test "crossing rounds half units along the directed second segment" {
+    let a = pt(0,0)
+    let b = pt(3,3)
+    let c = pt(3,0)
+    let d = pt(0,3)
+    assert seg_cross(a,b,c,d) == .Some(pt(1,2))
+    assert seg_cross(a,b,d,c) == .Some(pt(2,1))
+    assert seg_cross(c,d,a,b) == .Some(pt(2,2))
+    assert seg_cross(pt(0,0),pt(1000000001,1000000001),pt(1000000001,0),pt(0,1000000001)) == .Some(pt(500000000,500000001))
+}
+
+test "wide segment crossings retain low bits and endpoint alignment" {
+    let low = -2147483648i64
+    let high = 2147483647i64
+    assert seg_cross(pt(low,low),pt(high,high),pt(high,low),pt(low,high)) == .Some(pt(-1,0))
+    // These cross products differ by one, below double precision at this scale.
+    let a = pt(0,0)
+    let b = pt(1000000000,999999999)
+    let c = pt(999999999,999999998)
+    assert seg_cross(a,b,c,pt(999999999,999999997)).is_none()
+    assert seg_cross(a,b,b,b) == .Some(b)
+    assert seg_cross(a,b,c,c).is_none()
 }

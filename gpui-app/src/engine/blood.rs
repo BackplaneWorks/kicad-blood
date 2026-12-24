@@ -41,6 +41,12 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "convert.rs"]
+mod convert;
+#[path = "mend.rs"]
+mod mend;
+#[path = "corner_cuts.rs"]
+pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
 pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
@@ -63,6 +69,9 @@ pub use ratsnest::{Loose, Unrouted};
 mod board_text;
 #[path = "look.rs"]
 pub(crate) mod look;
+#[path = "joints.rs"]
+mod joints;
+use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]
@@ -74,6 +83,11 @@ mod change_footprint;
 pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
 #[path = "update_pcb.rs"]
 mod update_pcb;
+#[path = "back_annotate.rs"]
+mod back_annotate;
+#[path = "back_nets.rs"]
+mod back_nets;
+pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub use board_edits::length;
 pub use routing::Sizes;
@@ -925,6 +939,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
+    use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -934,6 +949,31 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::BreakTrack { .. } => "Break track",
+        Edit::CutCorners { how, .. } => match how {
+            Corner::Fillet { .. } => "Fillet",
+            Corner::Chamfer { .. } => "Chamfer",
+            Corner::Dogbone { .. } => "Dogbone corners",
+            Corner::Extend => "Extend lines to meet",
+        },
+        Edit::PutTogether { how, .. } => match how {
+            Together::Merge => "Merge outlines",
+            Together::Subtract => "Subtract outlines",
+            Together::Intersect => "Intersect outlines",
+        },
+        Edit::Convert { to, .. } => match to {
+            Form::Polygon { .. } => "Convert to polygon",
+            Form::Zone { spec } if spec.keepout.is_some() => "Convert to rule area",
+            Form::Zone { .. } => "Convert to zone",
+            Form::Lines => "Convert to lines",
+            Form::Tracks => "Convert to tracks",
+            Form::Arc => "Create arc",
+        },
+        Edit::Mend { how, .. } => match how {
+            Mend::Simplify { .. } => "Simplify outlines",
+            Mend::Heal { .. } => "Heal shapes",
+            Mend::Outset { .. } => "Outset",
+        },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
@@ -1224,7 +1264,7 @@ impl Session for Doc {
         Ok(info.dirty != 0)
     }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
-        let log = self.changes(revision, 0)?;
+        let log = self.changes(revision, 4096)?;
         let mut changes = Vec::new();
         for c in log["changes"].as_array().into_iter().flatten() {
             let ids = ["created", "modified", "deleted"]
@@ -1238,6 +1278,9 @@ impl Session for Doc {
                 actor: c["actor"].as_str().unwrap_or_default().into(),
                 label: c["label"].as_str().unwrap_or_default().into(),
                 undo: c["undo"] == true,
+                replay_of: c["replay_of"].as_u64().unwrap_or(0),
+                redo: c["redo"] == true,
+                redo_cleared: c["redo_cleared"] == true,
                 ids,
                 area: (|| Some([side("x0")?, side("y0")?, side("x1")?, side("y1")?]))(),
             });
@@ -1402,6 +1445,12 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
+        Ok(self.mend(ids, how)?.1)
+    }
+    fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
+        Ok(self.cut_corners(ids, how)?.1)
     }
     fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
         Doc::merging(self, ids)
@@ -1614,7 +1663,8 @@ impl Session for Doc {
             }
             return self.commit_update(actor, update);
         }
-        if let Some(batch) = self.rewrite(edit)? {
+        if let Some(mut batch) = self.rewrite(edit)? {
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -1640,6 +1690,13 @@ impl Session for Doc {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
+        let doing = match edit {
+            Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
+            Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
+            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?)),
+            _ => None,
+        };
+        let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1652,6 +1709,10 @@ impl Session for Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;

@@ -188,7 +188,21 @@ def page_sections(path):
         assert lib.kb_redo(doc, *s("agent:b")) == OK and text(doc) == latest
         assert lib.kb_set_coedit_undo(doc, 0) == OK
         assert lib.kb_undo(doc, *s("page")) == DEPENDENCY
-        print(f"{path.name}: {len(sections)} page sections and overlapping co-edit round-tripped")
+        # A failed undo produced no event. Branch after undoing revision 8.
+        assert lib.kb_undo(doc, *s("agent:b")) == OK
+        assert tx(doc, "agent:b", (key, '(paper "A2")')) == OK
+        args = (doc, U(0), 0)
+        assert lib.kb_changes(*args, None, Z(0), c.byref(n)) == SMALL
+        buf = c.create_string_buffer(n.value)
+        assert lib.kb_changes(*args, buf, Z(n.value), c.byref(n)) == OK
+        page = json.loads(buf.raw)
+        assert page["revision"] == 10 and not page["lost"]
+        rows = page["changes"]
+        assert [e["replay_of"] for e in rows] == [0, 1, 2, 0, 4, 3, 6, 5, 8, 0]
+        assert [e["revision"] for e in rows if e["redo"]] == [3, 7, 8]
+        assert [e["revision"] for e in rows if e["redo_cleared"]] == [10]
+        assert all(e["undo"] == bool(e["replay_of"]) for e in rows)
+        print(f"{path.name}: {len(sections)} page sections, overlapping co-edit and replay metadata passed")
     finally:
         assert lib.kb_doc_close(doc) == OK
 
