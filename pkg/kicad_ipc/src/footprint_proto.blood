@@ -495,9 +495,9 @@ pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
 }
 
 priv fn norm180(deg: f64) -> f64 {
-    let d = deg
-    while d > 180.0 { d -= 360.0 }
-    while d <= -180.0 { d += 360.0 }
+    let d = deg - 360.0 * std.f64.floor(deg / 360.0)
+    if d > 180.0 { d -= 360.0 }
+    if d <= -180.0 { d += 360.0 }
     if d == -0.0 { 0.0 } else { d }
 }
 
@@ -507,9 +507,26 @@ priv fn negate_num_str(s: str) -> str {
     if t.starts_with("-") { t[1..t.len()].clone() } else { "-$t" }
 }
 
+priv fn fp_reflected_justify(src: str, nodes: [kicad_sexpr.Node], j: u64, mirror: bool, reverse: bool) -> str {
+    let args = ""
+    let add = mirror
+    for i in j+2..nodes[j].after {
+        let token = atom(src, nodes, i)
+        if token == "mirror" && mirror { add = false; continue }
+        if reverse {
+            token = match token {
+                "left" => "right", "right" => "left", "top" => "bottom", "bottom" => "top", _ => token.clone(),
+            }
+        }
+        args.push(" $token")
+    }
+    if add { args.push(" mirror") }
+    if args.is_empty() { "" } else { "(justify$args)" }
+}
+
 /// Mirror local Y coordinates and local angles on all footprint children (pads, properties,
 /// graphics, zones) per KiCad's `FOOTPRINT::Flip` (always TOP_BOTTOM in local lib frame).
-priv fn mirror_fp_children_y(sexpr: str) -> str {
+priv fn mirror_fp_children_y(sexpr: str, direction: u64) -> str {
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
     if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
     // Collect (start, end, replacement) edits in source order (non-overlapping atom spans)
@@ -520,28 +537,69 @@ priv fn mirror_fp_children_y(sexpr: str) -> str {
             let h = head(sexpr, nodes, j)
             // Skip top-level footprint pose/metadata; only mirror inside children
             if h == "pad" || h == "property" || h == "fp_line" || h == "fp_arc" ||
-               h == "fp_circle" || h == "fp_rect" || h == "fp_poly" || h == "fp_text" || h == "zone" {
+               h == "fp_circle" || h == "fp_rect" || h == "fp_poly" || h == "fp_curve" || h == "fp_text" || h == "zone" {
+                let is_text = h == "property" || h == "fp_text"
+                let side = false
+                let upright = true
+                if is_text {
+                    if kicad_sexpr.child(sexpr,nodes,j,"layer") is .Some(l) && l+2 < nodes[l].after {
+                        let layer = atom(sexpr,nodes,l+2)
+                        side = layer.starts_with("F.") || layer.starts_with("B.")
+                    }
+                    if kicad_sexpr.child(sexpr,nodes,j,"unlocked") is .Some(u) {
+                        upright = u+2 < nodes[u].after && atom(sexpr,nodes,u+2) == "no"
+                    }
+                }
+                let reverse = false
                 let k = j + 2
                 while k < nodes[j].after {
                     if nodes[k].list {
                         let ch = head(sexpr, nodes, k)
-                        if ch == "at" || ch == "start" || ch == "end" || ch == "mid" || ch == "center" || ch == "xy" {
+                        if is_text && ch == "effects" {
+                            if kicad_sexpr.child(sexpr,nodes,k,"justify") is .Some(t) {
+                                let replacement = fp_reflected_justify(sexpr,nodes,t,side,reverse)
+                                spans.push((nodes[t].start,nodes[t].end,replacement))
+                            } else if side {
+                                let end = nodes[k].end - 1
+                                spans.push((end,end," (justify mirror)"))
+                            }
+                        }
+                        if h == "pad" && ch == "chamfer" {
+                            for t in k+2..nodes[k].after {
+                                let corner = match atom(sexpr,nodes,t) {
+                                    "top_left" => "bottom_left", "top_right" => "bottom_right",
+                                    "bottom_left" => "top_left", "bottom_right" => "top_right", _ => continue,
+                                }
+                                spans.push((nodes[t].start,nodes[t].end,corner))
+                            }
+                        }
+                        if (h == "pad" && (ch == "offset" || ch == "rect_delta")) || ch == "at" || ch == "start" || ch == "end" || ch == "mid" || ch == "center" || ch == "xy" {
                             // Arg 0 = X (k+2), Arg 1 = Y (k+3), optional Arg 2 = angle (k+4)
                             if k + 3 < nodes[k].after && !nodes[k + 3].list {
                                 let yn = nodes[k + 3]
                                 let yraw = sexpr[yn.start..yn.end].clone()
                                 spans.push((yn.start, yn.end, negate_num_str(yraw)))
                             }
-                            if ch == "at" && k + 4 < nodes[k].after && !nodes[k + 4].list {
-                                let an = nodes[k + 4]
-                                let araw = sexpr[an.start..an.end].clone()
-                                let aval = std.num.parse_f64(araw) catch { _ => 0.0 }
-                                if aval != 0.0 {
-                                    let na = norm180(-aval)
-                                    let abuf = std.bytes.Bytes.new()
-                                    let scaled = if na >= 0.0 { (na * 1000000.0 + 0.5).to_i64() } else { (na * 1000000.0 - 0.5).to_i64() }
-                                    kicad_cli.model.push_nm_mm(mut abuf, scaled, 6)
-                                    spans.push((an.start, an.end, abuf.to_str() ?? "0"))
+                            // Pad and text angles in the file are board-relative.
+                            // Left/right adds a parent half-turn after the local Y mirror.
+                            if ch == "at" && (is_text || h == "pad") && k+3 < nodes[k].after {
+                                let explicit = k+4 < nodes[k].after && !nodes[k+4].list
+                                let angle = if explicit { fp_f64(sexpr,nodes,k,2) } else { 0.0 }
+                                let reflected = norm180((if direction == 1 { 180.0 } else { 0.0 }) - angle)
+                                if is_text { reflected = norm180(reflected + 180.0) }
+                                if reflected < 0.0 { reflected += 360.0 }
+                                if is_text && upright && direction == 1 && reflected >= 180.0 {
+                                    reflected -= 180.0
+                                    reverse = true
+                                }
+                                if reflected != angle {
+                                    let at = nodes[k+3].end
+                                    let buf = std.bytes.Bytes.new()
+                                    if !explicit { buf.push_byte(' ') }
+                                    kicad_cli.model.push_nm_mm(mut buf, (reflected*1000000.0+0.5).to_i64(), 6)
+                                    let token = buf.to_str() ?? "0"
+                                    if explicit { spans.push((nodes[k+4].start,nodes[k+4].end,token)) }
+                                    else { spans.push((at,at,token)) }
                                 }
                             }
                         }
@@ -604,7 +662,7 @@ pub fn fp_flip_sexpr(old_sexpr: str, direction: u64) -> Option<str> {
     }
 
     let out = flip_fp_layers(old_sexpr)
-    out = mirror_fp_children_y(out)
+    out = mirror_fp_children_y(out, direction)
     let new_deg = if direction == 1 { norm180(180.0 - cur_deg) } else { norm180(-cur_deg) }
     if set_fp_pose_sexpr(out, cur_x, cur_y, new_deg) is .Some(updated) {
         out = move updated
