@@ -138,10 +138,14 @@ priv fn clean_f64(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
+/// KiCad `STEP_PCB_MODEL` board offset above outer copper (`step_pcb_model.cpp:190`).
+pub const BOARD_OFFSET_MM: f64 = 0.05
+
 /// Compute KiCad's exact 4x4 row-major world placement matrix (mm) for a 3D model on a footprint.
 /// Mirrors `STEP_PCB_MODEL::getModelLocation`:
+///   offset.z += BOARD_OFFSET_MM (0.05 mm)
 ///   Translate(x, -y, 0) * RotZ(fp_rot) * [RotX(PI) if bottom]
-///   * Translate(off_x, off_y, off_z + top_z [or -bottom_z])
+///   * Translate(off_x, off_y, (off_z + BOARD_OFFSET_MM) + top_z [or -bottom_z])
 ///   * RotZ(-rz) * RotY(-ry) * RotX(-rx) * Scale(sx, sy, sz)
 pub fn compute_model_matrix(bottom: bool, x_mm: f64, y_mm: f64, fp_rot_deg: f64,
                             top_z_mm: f64, bottom_z_mm: f64,
@@ -151,11 +155,12 @@ pub fn compute_model_matrix(bottom: bool, x_mm: f64, y_mm: f64, fp_rot_deg: f64,
     let deg2rad = std.f64.PI / 180.0
     let m = mat_translate(x_mm, -y_mm, 0.0)
     m = mat_mul(m, mat_rot_z(fp_rot_deg * deg2rad))
+    let z_off = off_z + BOARD_OFFSET_MM
     let adj_z = if bottom {
         m = mat_mul(m, mat_rot_x(std.f64.PI))
-        off_z - bottom_z_mm
+        z_off - bottom_z_mm
     } else {
-        off_z + top_z_mm
+        z_off + top_z_mm
     }
     m = mat_mul(m, mat_translate(off_x, off_y, adj_z))
     m = mat_mul(m, mat_rot_z(-rot_z_deg * deg2rad))
@@ -239,9 +244,17 @@ priv fn find_step_companion(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// Compute `(body_thickness_mm, top_outer_cu_z_mm, bottom_outer_cu_z_mm)` matching KiCad
+/// `STEP_PCB_MODEL::getCopperLayerZPlacement` + `getBoardBodyZPlacement`:
+/// - `B.Cu` inner surface is Z = 0; `B.Cu` extends downward to `bottom = -t(B.Cu)`.
+/// - Dielectrics (`core`/`prepreg`) and inner copper (`In*.Cu`) accumulate upward to `body_top`.
+/// - `F.Cu` extends upward from `body_top` to `top = body_top + t(F.Cu)`.
+/// - Solder masks are excluded from the copper datum (matching `step_pcb_model.cpp:1684-1755`).
 priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64, f64) {
     let general_thick = 1.6
-    let stack_thick = 0.0
+    let body_thick = 0.0
+    let f_cu_thick = 0.0
+    let b_cu_thick = 0.0
     let has_stack = false
     if nodes.is_empty() || !nodes[0].list { return (1.6, 1.6, 0.0) }
     let j: u64 = 2
@@ -263,6 +276,9 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
                         let m = k + 2
                         while m < nodes[k].after {
                             if nodes[m].list && node_head(src, nodes, m) == "layer" {
+                                let lname = if m + 2 < nodes[m].after && !nodes[m + 2].list {
+                                    node_atom(src, nodes, m + 2)
+                                } else { "" }
                                 let kind = ""
                                 let layer_t = 0.0
                                 let c = m + 3
@@ -276,9 +292,14 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
                                     }
                                     c = nodes[c].after
                                 }
-                                if kind == "copper" || kind == "core" || kind == "prepreg" || kind.contains("Solder Mask") {
-                                    stack_thick += layer_t
+                                if kind == "copper" {
                                     has_stack = true
+                                    if lname == "F.Cu" { f_cu_thick = layer_t }
+                                    else if lname == "B.Cu" { b_cu_thick = layer_t }
+                                    else { body_thick += layer_t }
+                                } else if kind == "core" || kind == "prepreg" {
+                                    has_stack = true
+                                    body_thick += layer_t
                                 }
                             }
                             m = nodes[m].after
@@ -290,7 +311,10 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
         }
         j = nodes[j].after
     }
-    let thick = clean_f64(if has_stack && stack_thick > 0.0 { stack_thick } else { general_thick })
+    if has_stack && body_thick > 0.0 {
+        return (clean_f64(body_thick), clean_f64(body_thick + f_cu_thick), clean_f64(-b_cu_thick))
+    }
+    let thick = clean_f64(general_thick)
     (thick, thick, 0.0)
 }
 
