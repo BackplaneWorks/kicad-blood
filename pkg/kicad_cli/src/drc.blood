@@ -35,7 +35,7 @@ priv fn sexpr_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
     src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
 }
 
-priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs } {
+priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let b = pcbnew.board.parse(raw) catch { _ => return raw.clone() }
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
@@ -48,78 +48,41 @@ priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs } {
     let nodes = kicad_sexpr.parse(raw) catch { _ => return raw.clone() }
     if nodes.is_empty() { return raw.clone() }
 
-    // Collect board copper layer names
-    let board_cu: Vec<str> = []
-    let j: u64 = 2
-    while j < nodes[0].after {
-        if sexpr_head(raw, nodes, j) == "layers" {
-            let k = j + 2
-            while k < nodes[j].after {
-                if nodes[k].list && k + 2 < nodes[k].after && !nodes[k + 2].list {
-                    let ln = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                    if ln.ends_with(".Cu") { board_cu.push(ln) }
-                }
-                k = nodes[k].after
-            }
-            break
-        }
-        j = nodes[j].after
-    }
-    if board_cu.is_empty() { board_cu.push("F.Cu"); board_cu.push("B.Cu") }
-
-    // Cache zone_board.index per copper layer ID
-    let idx_cache: Map<u64, pcbnew.zone_board.Index> = Map.new()
     let out = ""
     let cursor: u64 = 0
-    j = 2
+    let j: u64 = 2
+    let empty_filter: Set<str> = Set.new()
+    let filled = pcbnew.zone_board.refill_board_parallel(b, rules, empty_filter)
+    let by_zone: Map<str, Vec<u64>> = Map.new()
+    for fi in 0..filled.len() {
+        let uid = filled[fi].uuid.lower()
+        if by_zone.lookup(uid) is .Some(list) {
+            list.push(fi)
+            by_zone.insert(uid, move list)
+        } else {
+            by_zone.insert(uid, [fi])
+        }
+    }
+
     while j < nodes[0].after {
         if sexpr_head(raw, nodes, j) == "zone" {
             let zstart = nodes[j].start
             let zend = nodes[j].end
             let ztext = raw[zstart..zend].clone()
             let zid = ""
-            let is_keepout = false
-            let zlayers: Vec<str> = []
             let k = j + 2
             while k < nodes[j].after {
                 let h = sexpr_head(raw, nodes, k)
                 if h == "uuid" && k + 2 < nodes[k].after {
-                    zid = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                } else if h == "keepout" {
-                    is_keepout = true
-                } else if h == "layer" && k + 2 < nodes[k].after {
-                    let ln = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                    if ln.ends_with(".Cu") { zlayers.push(ln) }
-                } else if h == "layers" {
-                    let m = k + 2
-                    while m < nodes[k].after {
-                        let ln = kicad_scene.unquote(raw[nodes[m].start..nodes[m].end].clone())
-                        if ln == "*.Cu" {
-                            for cl in board_cu { zlayers.push(cl.clone()) }
-                        } else if ln.ends_with(".Cu") {
-                            zlayers.push(ln)
-                        }
-                        m = nodes[m].after
-                    }
+                    zid = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone()).lower()
+                    break
                 }
                 k = nodes[k].after
             }
-            if !is_keepout && !zid.is_empty() && !zlayers.is_empty() {
+            if by_zone.lookup(zid) is .Some(indices) {
                 let updated = ztext.clone()
-                for lname in zlayers {
-                    let lid = pcbnew.board.layer_id(lname)
-                    if lid >= 64 || lid % 2 != 0 { continue }
-                    let lkey = lid
-                    if !idx_cache.contains(lkey) {
-                        idx_cache.insert(lkey, pcbnew.zone_board.index(b, lid))
-                    }
-                    if idx_cache.get_view(lkey) is .Some(lidx) {
-                        if pcbnew.zone_board.prepare_with_rules(b, rules, lidx, zid) is .Some(job) {
-                            let rings = pcbnew.polygon.fill(job)
-                            let pours = pcbnew.zone_io.fracture(rings)
-                            updated = pcbnew.zone_io.patch(updated, zid, lname, pours) catch { _ => updated.clone() }
-                        }
-                    }
+                for fi in indices {
+                    updated = pcbnew.zone_io.patch(updated, zid, filled[fi].layer_name, filled[fi].pours) catch { _ => updated.clone() }
                 }
                 out.push(raw[cursor..zstart])
                 out.push(updated)
@@ -135,7 +98,7 @@ priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs } {
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
 /// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`).
 /// Returns 254 when a bridge-only flag (`--variant`) is requested.
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let path = ""
     let dest = ""
     let fmt = "report"
