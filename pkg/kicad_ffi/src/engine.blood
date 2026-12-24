@@ -364,7 +364,16 @@ priv struct RefillBoardRequest {
 }
 
 @derive(std.Json)
+priv struct RefillRing {
+    uuid: str
+    layers: Vec<str>
+}
+
+@derive(std.Json)
 priv struct RefillBoardResult {
+    /// Replace zone_layer_connections on these pads and vias in the same
+    /// edit as the pours. Empty layers clears a list. Omitted items stay put.
+    rings: Vec<RefillRing>
     rules: bool
     base_seq: u64
     replacements: Vec<pcbnew.zone_delta.Replacement>
@@ -422,17 +431,29 @@ priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rul
     // Without rules yet the teardrops are asked for: these come before the pours, which give way to them.
     let filled: Vec<pcbnew.zone_board.ZoneFillResult> = []
     let drops: Option<Vec<str>> = .None
+    let kept: Vec<pcbnew.zone_board.KeptRings> = []
     if rules.is_empty() {
         let .Some(all) = pcbnew.zone_board.refill_rebuilt(board, req.project, req.dru) else { return E_INVALID }
         let .Ok(texts) = try pcbnew.zone_io.drop_texts(board, all.drops) else { return E_PARSE }
         drops = .Some(move texts)
         filled = move all.fills
-    } else { filled = pcbnew.zone_board.refill_board_parallel(board, rules[0], filter) }
+        kept = move all.rings
+    } else if filter.is_empty() {
+        let all = pcbnew.zone_board.refill_board_rings(board, rules[0], filter)
+        filled = move all.fills
+        kept = move all.rings
+    } else {
+        // A pour outside the filter can still require a ring.
+        filled = pcbnew.zone_board.refill_board_parallel(board, rules[0], filter)
+    }
+    let rings: Vec<RefillRing> = []
+    for item in kept { rings.push(RefillRing { uuid: item.uuid.clone(), layers: item.layers.clone() }) }
     let reps: Vec<pcbnew.zone_delta.Replacement> = []
     for item in filled {
         reps.push(pcbnew.zone_delta.Replacement { uuid: item.uuid.clone(), layer: item.layer_name.clone(), pours: item.pours.clone() })
     }
     let payload = std.json.encode(RefillBoardResult {
+        rings: move rings,
         rules: !req.project.is_empty() || !req.dru.is_empty(),
         base_seq: req.base_seq,
         replacements: move reps,
@@ -530,4 +551,39 @@ test "EvaluateText shares plot math, caller time and literal fallback" {
         let bad: [u8] = "{}"
         assert engine_bytes(op,bad,mut buf,mut needed) == E_PARSE
     }
+}
+
+test "RefillBoard includes kept and cleared via rings only for a whole board" {
+    let board = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+            (keep_end_layers yes) (free yes) (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (via (at 25 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+            (keep_end_layers yes) (free yes) (zone_layer_connections "In2.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (zone (net "A") (layer "In1.Cu") (uuid "10000000-0000-4000-8000-000000000003")
+            (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1))
+            (polygon (pts (xy 1 1) (xy 10 1) (xy 10 9) (xy 1 9)))))"#
+    let doc: u64 = 0
+    assert c_open_bytes(board, mut doc) == OK
+    let op: [u8] = "RefillBoard"
+    let buf = [0u8; 16384]
+    let size: u64 = 0
+    for mode in 0..3 {
+        let req = RefillBoardRequest { base_seq: 0, teardrops: mode == 1 }
+        if mode == 1 {
+            req.project = r#"{"board":{"design_settings":{"teardrop_parameters":[{"td_target_name":"td_track_end","td_enabled":true}]}}}"#
+        }
+        if mode == 2 { req.uuids.push("10000000-0000-4000-8000-000000000003") }
+        let input = std.json.encode(req)
+        assert c_doc_engine_dispatch(doc,op,input,mut buf,mut size) == OK
+        let result = std.json.decode<RefillBoardResult>(utf8(buf[0..size]) ?? "")?
+        if mode == 2 { assert result.rings.is_empty(); continue }
+        assert result.drops.is_some() == (mode == 1)
+        assert result.rings.len() == 2
+        for r in result.rings {
+            if r.uuid.ends_with("1") { assert r.layers.len() == 1 && r.layers[0] == "In1.Cu" }
+            else { assert r.uuid.ends_with("2") && r.layers.is_empty() }
+        }
+    }
+    assert c_close(doc) == OK
 }
