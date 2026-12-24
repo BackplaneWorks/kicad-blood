@@ -1651,6 +1651,7 @@ impl KicadBloodPane {
                     Ok(false) => {}
                     Err(e) => caught = Err(e),
                 }
+                sheet.scene.set_page_instance(&self.hierarchy);
             }
             match sheet.doc.behind() {
                 Ok(behind) => self.behind = behind,
