@@ -141,7 +141,7 @@ impl Form {
         self.fields.push(Field::new(name, Value::Text(TextBox::line(value.into()))));
     }
     /// The field just added shows only while this list is at that place.
-    fn when(&mut self, name: &'static str, at: usize) {
+    pub(super) fn when(&mut self, name: &'static str, at: usize) {
         if let Some(f) = self.fields.last_mut() {
             f.when = Some((name, at));
         }

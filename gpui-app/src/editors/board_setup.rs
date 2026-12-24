@@ -1040,7 +1040,7 @@ fn plain(v: f64) -> String {
 }
 
 /// A project as KiCad writes it: keys in order, two spaces.
-fn project_text(project: &Value) -> Result<String, String> {
+pub(super) fn project_text(project: &Value) -> Result<String, String> {
     fn sorted(v: &Value) -> Value {
         match v {
             Value::Object(m) => {

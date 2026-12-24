@@ -433,13 +433,16 @@ impl Form {
     pub(super) fn outcome(&self) -> Result<String, String> {
         match &self.ink.outcome {
             Some(o) => o.clone(),
+            None if self.kind == Kind::Import => self.import_said().unwrap_or_else(|| Err(String::new())),
             None => self.edit().map(|e| e.1),
         }
     }
     /// Works out anew what would change.
     pub(super) fn settle(&mut self) {
-        if matches!(self.kind, Kind::Ink) {
-            self.ink.outcome = Some(self.ink_outcome());
+        match self.kind {
+            Kind::Ink => self.ink.outcome = Some(self.ink_outcome()),
+            Kind::Import => self.settle_import(),
+            _ => {}
         }
     }
     fn is_board(&self) -> bool {

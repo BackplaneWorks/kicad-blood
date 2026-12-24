@@ -105,6 +105,8 @@ pub struct Pad {
     pub hull_in_zone: bool = false
     /// Thermal spokes drawn by hand in a custom pad.
     pub spokes: u64 = 0
+    /// Those spokes on the board, before they are cut to length.
+    pub vectors: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
 }
 
 pub struct Via {
@@ -158,6 +160,13 @@ pub struct Zone {
     pub hatch_smoothing_value: f64 = 0.0
     pub hatch_border_min: bool = false
     pub hatch_min_hole_area: f64 = 0.3
+    /// Copper thieving: 1 dots, 2 squares, 3 hatch.
+    pub thieving_pattern: i64 = 1
+    pub thieving_size: i64 = 500000
+    pub thieving_gap: i64 = 1000000
+    pub thieving_width: i64 = 300000
+    pub thieving_stagger: bool = false
+    pub thieving_orientation: f64 = 0.0
 }
 
 pub struct Text {
@@ -180,6 +189,8 @@ pub struct Text {
     pub anchor: Option<pcbnew.geom.P> = .None
     /// Room for a line in a text box.
     pub column: Option<i64> = .None
+    /// The letters of a knockout text, which its shape shows only as the box around them.
+    pub ink: pcbnew.geom.Span = pcbnew.geom.Span {}
     /// The frame of a text box.
     pub frame: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub cell: bool = false
@@ -200,9 +211,15 @@ pub struct Text {
 pub struct Shape {
     pub form: Form
     pub filled: bool = false
+    /// Filled with lines. A zone keeps out of all of it.
+    pub hatched: bool = false
     pub radius: i64 = 0
     /// Index into `Board.ovals` for ellipses and parts of them, or `NONE`. Their middle is in `mid`.
     pub oval: u64 = NONE
+    /// Index into `Board.beziers`, or `NONE`.
+    pub bezier: u64 = NONE
+    /// The middle of an arc as the file has it. KiCad outlines the arc through it, whichever way it sweeps.
+    pub stored_mid: Option<pcbnew.geom.P> = .None
 }
 
 pub struct Footprint {
@@ -237,6 +254,10 @@ pub struct Group {
     pub tuning: bool = false
     pub members: Vec<str>
     pub stack_item: u64 = NONE
+    pub stack_origin_only: bool = false
+    pub staggered: bool = false
+    pub stack_pitch: i64 = 0
+    pub stack_hops: Vec<pcbnew.geom.P> = []
     pub start_layer: u64 = NO_LAYER
     pub end_layer: u64 = NO_LAYER
     /// The item of a via stitching area, with its net and outline.
@@ -294,6 +315,9 @@ pub fn barcode_hulls(b: Board, i: u64) -> pcbnew.geom.Span {
     else { pcbnew.geom.Span {} }
 }
 
+/// An alignment target: a circle and a cross, upright or (`x`) at 45 degrees.
+pub struct Target { pub item: u64, pub x: bool = false, pub size: i64, pub width: i64 }
+
 priv struct BarcodeSymbol {
     hulls: pcbnew.geom.Span = pcbnew.geom.Span {}
     ecc: u64
@@ -311,6 +335,7 @@ pub struct Board {
     /// from `build_parsed`, whose caller keeps the text.
     pub source: str = ""
     symbols: Vec<BarcodeSymbol> = []
+    pub targets: Vec<Target> = []
     pub hatch_defaults: Vec<(u64, pcbnew.geom.P)> = []
     /// Copper keeps the nets it was given, also where it touches another net.
     pub own_nets: bool = false
@@ -322,6 +347,7 @@ pub struct Board {
     pub texts: Vec<Text>
     pub shapes: Vec<Shape>
     pub ovals: Vec<pcbnew.ellipse.Ellipse> = []
+    pub beziers: Vec<[pcbnew.geom.P; 4]> = []
     pub fps: Vec<Footprint>
     pub chain_ends: Map<str, Vec<str>> = Map.new()
     pub nets: Vec<Net>
@@ -518,6 +544,38 @@ pub fn nm(t: str) -> i64 {
 
 priv fn len_at(d: Doc, i: u64) -> i64 { if i == NONE { 0 } else { nm(raw(d, i)) } }
 priv fn num_at(d: Doc, i: u64) -> f64 { if i == NONE { 0.0 } else { std.num.parse_f64(raw(d, i)) ?? 0.0 } }
+
+// Keep only explicit hop coordinates. Generated points are inferred from
+// pitch by the router and must not be written back to the source.
+priv fn stack_xy(d: Doc,k: u64) -> bool {
+    if k == NONE || !d.n[k].list || head(d,k) != "xy" || d.n[k].after != k+4 { return false }
+    for i in k+2..k+4 {
+        let .Ok(value) = try std.num.parse_f64(raw(d,i)) else { return false }
+        if !(value >= -2147.483647 && value <= 2147.483647) { return false }
+    }
+    true
+}
+
+priv fn stack_path(mut g: Group,d: Doc,j: u64,origin: u64) {
+    if origin == NONE || !stack_xy(d,kid(d,origin,"xy")) { return }
+    let hops = kid(d,j,"hops")
+    if string(d,j,"style") != "staggered" {
+        g.stack_origin_only = hops == NONE
+        return
+    }
+    g.stack_pitch = length(d,j,"pitch")
+    if hops != NONE {
+        let pts = kid(d,hops,"pts")
+        if pts == NONE { return }
+        let k = pts+2
+        while k < d.n[pts].after {
+            if !stack_xy(d,k) { return }
+            g.stack_hops.push(point(d,k))
+            k = d.n[k].after
+        }
+    }
+    g.staggered = true
+}
 
 priv fn point(d: Doc, i: u64) -> pcbnew.geom.P {
     if i == NONE { return pcbnew.geom.pt(0, 0) }
@@ -1133,7 +1191,11 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     if prims != NONE {
         let j = prims + 2
         while j < d.n[prims].after {
-            if d.n[j].list && head(d, j) == "gr_vector" { p.spokes += 1 }
+            if d.n[j].list && head(d, j) == "gr_vector" {
+                p.spokes += 1
+                let g = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
+                p.vectors.push((pcbnew.geom.add(g, pcbnew.geom.rotate(point(d, kid(d, j, "start")), it.deg)), pcbnew.geom.add(g, pcbnew.geom.rotate(point(d, kid(d, j, "end")), it.deg))))
+            }
             j = d.n[j].after
         }
     }
@@ -1386,11 +1448,12 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             let _ = b.geo.arc(q[0], q[1], q[2], r)
             return (Shape { form: .Arc }, a, e, q[1])
         }
-        let m = drawn_mid(a, place(f, point(d, kid(d, i, "mid"))), e)
+        let stored = place(f, point(d, kid(d, i, "mid")))
+        let m = drawn_mid(a, stored, e)
         // KiCad turns its ends round when it sweeps the other way, and measures from the ends in that order.
         let back = if pcbnew.geom.arc_center(a, m, e) is .Some(c) { pcbnew.geom.arc_sweep(a, m, e, c.0) < 0.0 } else { false }
         let _ = if back { b.geo.drawn_arc(e, m, a, r) } else { b.geo.drawn_arc(a, m, e, r) }
-        return (Shape { form: .Arc }, a, e, m)
+        return (Shape { form: .Arc, stored_mid: .Some(stored) }, a, e, m)
     }
     if h.ends_with("_circle") {
         let c = place(f, point(d, kid(d, i, "center")))
@@ -1464,15 +1527,19 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
     }
     let pts = poly_points(d, i)
     let first = b.geo.pts.len()
+    let id = NONE
     if pts.len() == 4 {
-        for p in pcbnew.bezier.points(place(f, pts[0]), place(f, pts[1]), place(f, pts[2]), place(f, pts[3])) { b.geo.pts.push(p) }
+        let q = [place(f, pts[0]), place(f, pts[1]), place(f, pts[2]), place(f, pts[3])]
+        for p in pcbnew.bezier.points(q[0], q[1], q[2], q[3]) { b.geo.pts.push(p) }
+        id = b.beziers.len()
+        b.beziers.push(q)
     } else {
         b.geo.pts.push(f.at)
     }
     let s = b.geo.pts[first]
     let z = b.geo.pts[b.geo.pts.len() - 1]
     let _ = b.geo.seal(first, r, false, false)
-    (Shape { form: .Curve }, s, z, s)
+    (Shape { form: .Curve, bezier: id }, s, z, s)
 }
 
 priv fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
@@ -1617,7 +1684,9 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     }
     it.shapes.push(LayerShape { mask: it.layers, span: pcbnew.geom.Span { first, len: b.geo.prims.len() - first }, size: it.width })
     it.sub = b.shapes.len()
-    b.shapes.push(got.0)
+    let shape = got.0
+    shape.hatched = hatched
+    b.shapes.push(shape)
     let _ = put(mut b, move it)
 }
 
@@ -1639,7 +1708,8 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     let lk = kid(d, i, "layer")
     if lk != NONE { t.knockout = arg(d, lk, 1) != NONE }
     let fx = kid(d, i, "effects")
-    t.visible = !flag(d, i, "hide") && (fx == NONE || !flag(d, fx, "hide"))
+    // KiCad shows every text of the board itself, whatever the file says.
+    t.visible = (f.fp == NONE && (kind is .Text | .Dimension)) || (!flag(d, i, "hide") && (fx == NONE || !flag(d, fx, "hide")))
     let ft = if fx == NONE { NONE } else { kid(d, fx, "font") }
     // Without effects KiCad takes 50 mil, with effects but no size 60 mil. (size height width)
     let usual = if fx == NONE { 1270000i64 } else { 1524000i64 }
@@ -1943,6 +2013,13 @@ priv fn hatch_offsets(d: Doc, i: u64) -> Vec<(u64, pcbnew.geom.P)> {
     offsets
 }
 
+/// The one layer that a copper thieving zone keeps: the first from the top.
+priv fn topmost(mask: u64) -> u64 {
+    if has(mask, F_CU) { return bit(F_CU) }
+    for i in B_CU + 1..64 { if has(mask & ALL_CU, i) { return bit(i) } }
+    if has(mask, B_CU) { bit(B_CU) } else { mask }
+}
+
 priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = listed(.Zone, d, i)
     it.fp = f.fp
@@ -1999,6 +2076,27 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         if iam != NONE {
             let mm2 = std.num.parse_f64(raw(d, iam)) ?? 0.0
             if mm2 > 0.0 { z.island_area_min = pcbnew.geom.round(mm2 * 1.0e12) }
+        }
+        if z.thieving {
+            // Dummy copper: no net, and one layer only.
+            it.net = 0
+            it.layers = topmost(it.layers)
+            z.hatch_offsets = hatch_offsets(d, i)
+            z.thieving_width = std.num.max(z.thieving_width, z.min_thickness)
+            let th = kid(d, fl, "thieving")
+            if th != NONE {
+                let kind = string(d, th, "type")
+                z.thieving_pattern = if kind == "squares" { 2 } else if kind == "hatch" { 3 } else { 1 }
+                let size = length(d, th, "size")
+                let gap = length(d, th, "gap")
+                let width = length(d, th, "width")
+                if size > 0 { z.thieving_size = size }
+                if gap > 0 { z.thieving_gap = gap }
+                if width > 0 { z.thieving_width = width }
+                z.thieving_stagger = string(d, th, "stagger") == "yes"
+                let turn = kid_arg(d, th, "orientation")
+                if turn != NONE { z.thieving_orientation = std.num.parse_f64(raw(d, turn)) ?? 0.0 }
+            }
         }
         if z.hatch_mode {
             z.hatch_offsets = hatch_offsets(d, i)
@@ -2375,7 +2473,10 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                 it.at = point(d,kid(d,j,"at"))
                 it.end = it.at
                 it.layers = mask_of(d,j,copper_mask(b.copper))
-                let _ = put(mut b,move it)
+                let size = length(d, j, "size")
+                let k = put(mut b,move it)
+                b.targets.push(Target { item: k, x: flag(d, j, "x"), size, width: length(d, j, "width") })
+                b.items[k].bb = pcbnew.geom.box_grow(b.items[k].bb, size)
             } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack" || string(d, j, "type") == "via_stitch")) {
                 let generated = h == "generated"
                 let tuning = generated && string(d, j, "type") == "tuning_pattern"
@@ -2391,7 +2492,11 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                         g.net = string(d, j, "net_name")
                         let ring = kid(d, j, "outline")
                         if ring != NONE { g.outline = poly_points(d, ring) }
-                    } else { g.stack_item = put(mut b, move it) }
+                    } else {
+                        it.locked = flag(d,j,"locked")
+                        stack_path(mut g,d,j,origin)
+                        g.stack_item = put(mut b, move it)
+                    }
                     g.start_layer = layer_id(string(d, j, "start_layer"))
                     g.end_layer = layer_id(string(d, j, "end_layer"))
                 }
@@ -2833,7 +2938,10 @@ pub fn letter(mut b: Board, again: bool) {
             }
             for k in 0..b.texts[sub].frame.len { b.geo.prims.push(b.geo.prims[b.texts[sub].frame.first + k]) }
             span = pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
-        } else if span.len > 0 && b.texts[sub].knockout { span = slab(mut b, span, at, st, r * 2) }
+        } else if span.len > 0 && b.texts[sub].knockout {
+            b.texts[sub].ink = span
+            span = slab(mut b, span, at, st, r * 2)
+        }
         b.items[i].shapes = []
         if span.len == 0 { continue }
         let mask = b.items[i].layers

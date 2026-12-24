@@ -12,6 +12,8 @@ use ui::{Icon, icon};
 mod arrange;
 #[path = "text_graphics.rs"]
 mod text_graphics;
+#[path = "import_drawing.rs"]
+mod import_drawing;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -25,6 +27,8 @@ pub(super) enum Kind {
     Ring,
     /// Texts and drawings.
     Ink,
+    /// A drawing from a file.
+    Import,
 }
 impl Kind {
     fn title(self) -> (&'static str, Icon, &'static str) {
@@ -36,6 +40,7 @@ impl Kind {
             Self::Relative => ("Position Relative To", Icon::Move, "Move"),
             Self::Array | Self::Ring => ("Create Array", Icon::Array, "Create"),
             Self::Ink => ("Edit Text & Graphics", Icon::Text, "Apply"),
+            Self::Import => ("Import Graphics", Icon::Import, "Import"),
         }
     }
     /// It works on what is selected.
@@ -98,6 +103,7 @@ pub(super) struct Form {
     scroll: ScrollHandle,
     ground: arrange::Ground,
     ink: text_graphics::Ink,
+    brought: import_drawing::Brought,
 }
 
 const KEEP: &str = "leave as it is";
@@ -136,6 +142,7 @@ impl Form {
             scroll: ScrollHandle::new(),
             ground: Default::default(),
             ink: Default::default(),
+            brought: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -447,8 +454,10 @@ const ONE: [&str; SORTS.len()] = ["zone", "teardrop", "drawing", "outline drawin
 
 impl KicadBloodPane {
     pub(super) fn open_bulk(&mut self, kind: Kind) -> Result<(), String> {
-        if kind == Kind::Ink {
-            return self.open_ink();
+        match kind {
+            Kind::Ink => return self.open_ink(),
+            Kind::Import => return self.open_import(),
+            _ => {}
         }
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
@@ -566,6 +575,9 @@ impl KicadBloodPane {
             self.message = Some(what.replace("will change", "changed"));
             return Ok(());
         }
+        if form.kind == Kind::Import {
+            return self.apply_import();
+        }
         let (kind, revision, path) = (form.kind, form.revision, form.path.clone());
         let zones = form.kind == Kind::Layers && form.lines.iter().any(|l| l.class == Class::Zone);
         let (edit, what) = form.edit()?;
@@ -584,7 +596,7 @@ impl KicadBloodPane {
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),
             Kind::Relative => what.replacen("goes", "went", 1),
-            Kind::Ink => what,
+            Kind::Ink | Kind::Import => what,
             Kind::Array | Kind::Ring => what.replacen("Adds", "Added", 1).replacen("Puts", "Put", 1),
         });
         Ok(())

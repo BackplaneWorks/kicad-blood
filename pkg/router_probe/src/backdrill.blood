@@ -1,0 +1,49 @@
+namespace router_probe.backdrill;
+
+// Run against qa/data/pcbnew/issue25021. Each drag starts at the same
+// revision. Only the in-memory document is changed.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 { return 1 }
+        let src = std.sys.Fs.read_text("${args[0]}/backdrill.kicad_pcb") ?? ""
+        let project = std.sys.Fs.read_text("${args[0]}/backdrill.kicad_pro") ?? ""
+        if project.is_empty() { return 2 }
+        let .Ok(b) = try pcbnew.board.parse(src) else { return 3 }
+        let snap = pcbnew.router.snapshot(b.clone())
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let count: u64 = 0
+        let machined: u64 = 0
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind != .Via { continue }
+            let p = pcbnew.router.Point { x:it.at.x+100000,y:it.at.y }
+            let .Some(delta) = pcbnew.router.drag_lone_via(mut snap,i,p,project,"","probe",0,reg) else { return 4 }
+            let .Ok(doc) = try kicad_doc.open(src) else { return 5 }
+            if pcbnew.router.commit_route(mut doc.doc,[],delta,0) != "OK" { return 6 }
+            let .Ok(text) = try kicad_doc.render(doc) else { return 7 }
+            let .Ok(after) = try pcbnew.board.parse(text) else { return 8 }
+            let via = after.items[i]
+            let removed = b.vias[it.sub].machined
+            if via.uuid != it.uuid || via.at.x != p.x || via.at.y != p.y ||
+                after.vias[via.sub].machined != removed { return 9 }
+            if removed != 0 {
+                if via.machined_hole == pcbnew.board.NONE || it.machined_hole == pcbnew.board.NONE ||
+                    after.geo.prims[via.machined_hole].r != b.geo.prims[it.machined_hole].r { return 10 }
+                machined += 1
+            }
+            let .Ok(_) = try pcbnew.board.read_project(mut after,project) else { return 11 }
+            let state = pcbnew.drc.prepare(mut after,project,"")
+            let report = pcbnew.drc.check(state,after,.None)
+            for finding in report.found {
+                if !finding.excluded { std.sys.Stdio.eprintln(finding.kind); return 12 }
+            }
+            if !kicad_doc.undo(mut doc.doc,"probe") { return 13 }
+            let .Ok(undo) = try kicad_doc.render(doc) else { return 14 }
+            if undo != src { return 15 }
+            count += 1
+        }
+        std.sys.Stdio.eprintln("moved $count machined $machined")
+        if count == 4 && machined == 3 { 0 } else { 16 }
+    }
+}

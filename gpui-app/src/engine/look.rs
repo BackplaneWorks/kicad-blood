@@ -51,6 +51,10 @@ pub(super) struct Looks {
     entries: HashSet<u64>,
     /// The parts that are not to be fitted, which are drawn in grey.
     unfitted: HashSet<(u64, u64)>,
+    /// Changes when a sheet symbol or a page does.
+    pub(super) sheets: u64,
+    /// The function chosen for a pin that has several, by the pin.
+    alternates: HashMap<(u64, u64), String>,
     /// The words of sheet pins, and of labels on a bus, that have a colour of their own.
     words: HashMap<(u64, u64), Option<u32>>,
     /// The revision and the copy of the sheet that `nets` was read for.
@@ -116,6 +120,10 @@ fn css(text: &str) -> Option<u32> {
 }
 
 impl Looks {
+    /// The name a pin goes by instead of its own.
+    pub(super) fn alternate(&self, pin: Raw) -> Option<&str> {
+        self.alternates.get(&(pin.uuid_hi, pin.uuid_lo)).map(String::as_str)
+    }
     fn read_project(&mut self, root: &Value) {
         let line = |key: &str, usual| root["schematic"]["drawing"][key].as_f64().unwrap_or(usual);
         self.dash = line("dashed_lines_dash_length_ratio", 12.);
@@ -254,6 +262,13 @@ impl Doc {
             (look != Look::default()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, look))
         }).collect();
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
+        let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
+        self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
+        let mut mark = std::hash::DefaultHasher::new();
+        for n in tree.items().iter().filter(|n| matches!(n.key(), "sheet" | "sheet_instances")) {
+            std::hash::Hash::hash(&n.compact(), &mut mark);
+        }
+        self.looks.sheets = std::hash::Hasher::finish(&mark);
         self.looks.unfitted = unfitted.filter_map(|n| uuid_words(&n.get("uuid")?.arg(0))).collect();
         Ok(())
     }

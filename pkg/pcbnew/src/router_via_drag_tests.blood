@@ -338,3 +338,242 @@ test "via and replacement traces retain original fromTo pad-path membership" {
     assert preview_via_drag(mut snap,0,p,"",rule.replace("through_via","track"),true).is_none()
     assert snap.configured[0].index.drag_track == pcbnew.board.NONE
 }
+
+priv fn backdrilled_fixture(extra: str) -> str {
+    via_fixture("OTHER").replace("(2 \"B.Cu\" signal)",r#"(4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)"#)
+        .replace("(free yes)",r#"(backdrill (size 1) (layers "F.Cu" "In1.Cu"))"#).replace("OTHER",extra)
+}
+
+test "backdrilling blocks same-net contact only on the removed layers" {
+    let b = pcbnew.board.parse(backdrilled_fixture(""))?
+    let idx = board_index(b,clearance())
+    for mask in [1u64,16u64,64u64,4u64] {
+        let t = Trace { net:b.items[0].net.to_i64(),width:200000,layers:mask }
+        let line = Segment { a:pt(1000000,1000000),b:pt(3000000,1000000),trace:t }
+        assert board_hits(mut b,idx,[line]).is_empty() == (mask == 64 || mask == 4)
+    }
+    let trace = Trace { net:2,width:200000,layers:1 }
+    let line = Segment { a:pt(1749999,0),b:pt(1749999,3000000),trace }
+    assert board_hits(mut b,idx,[line]).len() == 1
+    line.a.x += 1
+    line.b.x += 1
+    assert board_hits(mut b,idx,[line]).is_empty()
+}
+
+test "via drag checks the enlarged drill only on machined layers and retains its definition" {
+    let cursor = pt(3000000,1000000)
+    let line = r#"(segment (start 3.849999 0) (end 3.849999 2) (width 0.2) (layer "F.Cu") (net "B") (uuid "line"))"#
+    let src = backdrilled_fixture(line)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_via_drag(mut snap,0,cursor,"","",false).is_none()
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(delta) = drag_lone_via(mut snap,0,pt(2999999,1000000),"","","bot",0,reg) else { assert false; return }
+    assert delta.dirty_bbox.min_x == 500000 && delta.dirty_bbox.max_x == 3499999
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    assert kicad_doc.render(doc)? == src.replace("(at 1 1)","(at 2.999999 1.000000)")
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+    let intact = pcbnew.board.parse(backdrilled_fixture(line.replace("F.Cu","In2.Cu")))?
+    let clean = snapshot(move intact)
+    assert preview_via_drag(mut clean,0,cursor,"","",false).is_some()
+}
+
+test "only a surviving annulus can drag an attached track" {
+    let line = r#"(segment (start 1 1) (end 6 1) (width 0.2) (layer "In1.Cu") (net "A") (uuid "line"))"#
+    for layer in ["In1.Cu","In2.Cu"] {
+        let b = pcbnew.board.parse(backdrilled_fixture(line.replace("In1.Cu",layer)))?
+        let snap = snapshot(move b)
+        assert preview_via_drag(mut snap,0,pt(2000000,2000000),"","",true).is_some() == (layer == "In2.Cu")
+    }
+}
+
+test "hole spacing uses both maximum bores even when only intact layers overlap" {
+    let src = backdrilled_fixture(r#"(via blind (at 4 1) (size 0.6) (drill 0.3)
+        (layers "In2.Cu" "B.Cu") (net "A") (uuid "other"))"#)
+    let project = r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    // 0.5 mm backdrill radius + 0.15 mm primary radius + 0.25 mm gap.
+    for seed in [0u64,1u64] {
+        let x = if seed == 0 { 3100000 } else { 1900000 }
+        let step = if seed == 0 { 1 } else { -1 }
+        assert preview_via_drag(mut snap,seed,pt(x,1000000),project,"",false).is_some()
+        assert preview_via_drag(mut snap,seed,pt(x+step,1000000),project,"",false).is_none()
+    }
+}
+
+priv fn generated_column() -> str {
+    stack_pair(r#"(generated (uuid "10000000-0000-4000-8000-000000000003")
+        (type via_stack) (layer "F.Cu") (start_layer "F.Cu") (end_layer "In2.Cu")
+        (origin (xy 0 0)) (style "stacked")
+        (members "10000000-0000-4000-8000-000000000002" "10000000-0000-4000-8000-000000000001"))"#)
+}
+
+test "generated stack preserves the offset origin and requires the owner lease" {
+    let src = generated_column()
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let cursor = pt(2500000,500000)
+    assert preview_via_drag(mut snap,1,cursor,"","",true).is_none()
+    let .Some(plan) = preview_stack_drag(mut snap,1,cursor,"","") else { assert false; return }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let owner = "10000000-0000-4000-8000-000000000003"
+    let hold = pcbnew.coedit.RegionLease { lease_id:"owner",actor_id:"",
+        bbox:pcbnew.coedit.BBoxNm.from_rect(20,20,30,30),held_uuids:[owner.clone()] }
+    assert reg.acquire(hold)
+    assert via_drag_delta(snap,plan,"bot",0,[],reg).is_none()
+    assert reg.release("owner")
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],reg) else { assert false; return }
+    assert delta.touched_uuids.len() == 3 && delta.touched_uuids.contains(owner)
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let after = src.replace("(at 1 1)","(at 2.500000 0.500000)").replace("(xy 0 0)","(xy 1.500000 -0.500000)")
+    assert kicad_doc.render(doc)? == after
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+    assert kicad_doc.redo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == after
+}
+
+test "generated columns reject locked owners, unbridged paths and incomplete ownership" {
+    let src = generated_column()
+    for raw in [src.replace("(origin","(locked yes) (origin"),src.replace("(origin","(hops (pts (xy 0 0))) (origin"),
+                src.replace("(members","(members \"extra\""),src.replace("(type via_stack)","(type via_stitch)"),
+                src.replace("(origin (xy 0 0))","")] {
+        let b = pcbnew.board.parse(raw)?
+        let snap = snapshot(move b)
+        assert preview_stack_drag(mut snap,0,pt(2000000,2000000),"","").is_none()
+    }
+}
+
+priv fn staggered_column(extra: str) -> str {
+    let bridge = r#"(segment (start 1 1) (end 2 1) (width 0.2) (layer "In1.Cu")
+        (net "A") (uuid "10000000-0000-4000-8000-000000000004"))"#
+    generated_column().replace("(via micro (at 1 1) (size 0.6) (drill 0.3) (layers \"In1.Cu\"", "(via micro (at 2 1) (size 0.6) (drill 0.3) (layers \"In1.Cu\"")
+        .replace("(generated","$bridge $extra (generated")
+        .replace("(members","(members \"10000000-0000-4000-8000-000000000004\"")
+        .replace("(style \"stacked\")","(style \"staggered\") (hops (pts (xy 1 1) (xy 2 1)))")
+}
+
+test "staggered column translates its bridge and hop points with byte-exact undo" {
+    let src = staggered_column("")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(plan) = preview_stack_drag(mut snap,0,pt(1000000,3000000),"","") else { assert false; return }
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],reg) else { assert false; return }
+    assert delta.touched_uuids.len() == 4
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let text = kicad_doc.render(doc)?
+    assert text.contains("(xy 1.000000 3.000000) (xy 2.000000 3.000000)")
+    assert text.contains("(start 1.000000 3.000000) (end 2.000000 3.000000)")
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "staggered stack refuses a tapped bridge" {
+    let src = staggered_column(r#"(segment (start 1.5 1) (end 1.5 0) (width 0.1) (layer "In1.Cu") (net "A") (uuid "tap"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_stack_drag(mut snap,0,pt(1000000,3000000),"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
+}
+
+priv fn staggered_fanout() -> str {
+    staggered_column(r#"(segment (start -2 1) (end 1 1) (width 0.2) (layer "In1.Cu") (net "A")
+        (uuid "10000000-0000-4000-8000-000000000005"))
+        (segment (start 2 1) (end 6 1) (width 0.2) (layer "In2.Cu") (net "A")
+        (uuid "10000000-0000-4000-8000-000000000006"))"#)
+}
+
+test "staggered stack drags both external leads from either via and keeps the bridge" {
+    let src = staggered_fanout()
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    for i in 0..2u64 {
+        let target = pt(snap.board.items[i].at.x+1000000,1000000)
+        let .Some(plan) = preview_stack_drag(mut snap,i,target,"","") else { assert false; return }
+        assert plan.tracks.removed.len() == 2 && plan.tracks.changed.len() == 2
+        for leg in plan.tracks.changed {
+            if leg.trace.layers == 16 {
+                assert leg.a == pt(-2000000,1000000) && leg.b == pt(2000000,1000000)
+            } else {
+                assert leg.trace.layers == 64
+                assert leg.a == pt(6000000,1000000) && leg.b == pt(3000000,1000000)
+            }
+        }
+        let ids: Vec<str> = ["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002"]
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+        assert delta.touched_uuids.len() == 8
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let text = kicad_doc.render(doc)?
+        assert text.contains("(start 2.000000 1.000000) (end 3.000000 1.000000)")
+        let after = pcbnew.board.parse(text)?
+        assert after.groups[0].members.len() == 3
+        assert after.groups[0].members.contains("10000000-0000-4000-8000-000000000004")
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+}
+
+test "staggered drag refuses a locked external lead from the opposite via" {
+    let src = staggered_fanout().replace("(start -2 1)","(locked yes) (start -2 1)")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_stack_drag(mut snap,1,pt(3000000,1000000),"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
+}
+
+test "staggered preview rejects inconsistent generator geometry before fix" {
+    let src = staggered_column("")
+    for bad in [src.replace("(origin (xy 0 0))",""),src.replace("(xy 2 1)","(xy 2.1 1)"),
+                src.replace("(xy 2 1)","(xy 2 1) (xy 3 1)"),src.replace("(xy 1 1)","(arc (start 1 1))"),
+                src.replace("(end_layer \"In2.Cu\")","(end_layer \"B.Cu\")"),
+                src.replace("(xy 2 1)","(xy 2)")] {
+        let b = pcbnew.board.parse(bad)?
+        let snap = snapshot(move b)
+        assert preview_stack_drag(mut snap,0,pt(1000000,2000000),"","").is_none()
+    }
+}
+
+test "pitch-only and single explicit hop translate without materializing inferred points" {
+    let src = staggered_column("").replace("(origin (xy 0 0))","(origin (xy 1 1)) (pitch 1)")
+    for path in ["","(hops (pts (xy 1 1)))"] {
+        let raw = src.replace("(hops (pts (xy 1 1) (xy 2 1)))",path)
+        let b = pcbnew.board.parse(raw)?
+        let snap = snapshot(move b)
+        let .Some(plan) = preview_stack_drag(mut snap,1,pt(2000000,2000000),"","") else { assert false; return }
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],reg) else { assert false; return }
+        let doc = kicad_doc.open(raw)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let text = kicad_doc.render(doc)?
+        assert text.contains("(origin (xy 1.000000 2.000000)) (pitch 1)")
+        assert text.contains("(hops") == !path.is_empty()
+        assert !text.contains("(xy 2.000000 2.000000)")
+        let b2 = pcbnew.board.parse(text)?
+        let snap2 = snapshot(move b2)
+        assert preview_stack_drag(mut snap2,0,pt(1000000,1000000),"","").is_some()
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == raw
+    }
+}
+
+test "a partial staggered path extends the last direction at the saved pitch" {
+    let extra = r#"(via micro (at 2.5 3) (size 0.6) (drill 0.3) (layers "In2.Cu" "B.Cu") (net "A") (uuid "hop3"))
+        (segment (start 2.5 3) (end 1.6 1.8) (width 0.2) (layer "In2.Cu") (net "A") (uuid "join3"))"#
+    let src = staggered_column(extra).replace("(end_layer \"In2.Cu\")","(end_layer \"B.Cu\") (pitch 1.5)")
+        .replace("(members","(members \"join3\" \"hop3\"")
+        .replace("(at 2 1)","(at 1.6 1.8)").replace("(xy 2 1)","(xy 1.6 1.8)")
+        .replace("(end 2 1)","(end 1.6 1.8)")
+    for pitch in ["1.5","1.4"] {
+        let b = pcbnew.board.parse(src.replace("(pitch 1.5)","(pitch $pitch)"))?
+        let snap = snapshot(move b)
+        assert preview_stack_drag(mut snap,0,pt(1000000,4000000),"","").is_some() == (pitch == "1.5")
+    }
+}

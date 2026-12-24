@@ -16,7 +16,7 @@ use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mo
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, Report, Unrouted, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -45,6 +45,10 @@ mod routing;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/text_variables.rs"]
+mod text_variables;
+#[path = "pane/sheet_pages.rs"]
+mod sheet_pages;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -620,6 +624,8 @@ enum Ask {
     /// Another footprint for these parts, which go by `names`.
     Footprint { ids: Vec<u64>, names: String },
     SaveAs,
+    /// The page of this copy of a sheet.
+    SheetPage { instance: String, name: String },
     Find,
     /// All the text there is to replace in.
     Replace(Vec<replace::Line>),
@@ -771,6 +777,9 @@ pub struct KicadBloodPane {
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
     fields: Option<symbol_fields::Table>,
+    variables: Option<text_variables::Variables>,
+    /// The open schematic file and its sheets when the tree was last compared with them.
+    seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
@@ -869,6 +878,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -977,6 +987,8 @@ impl KicadBloodPane {
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
+            variables: None,
+            seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
             placing: None,
@@ -1502,7 +1514,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
@@ -1699,6 +1711,10 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.show_plan();
         }
+        if mode == EditorMode::Schematic {
+            self.follow_sheets();
+        }
+        let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
@@ -1721,6 +1737,11 @@ impl KicadBloodPane {
                     Ok(true) => caught = caught.and(sheet.refresh()),
                     Ok(false) => {}
                     Err(e) => caught = Err(e),
+                }
+                match place.map(|p| sheet.doc.show_place(p)) {
+                    Some(Ok(true)) => caught = caught.and(sheet.refresh()),
+                    Some(Err(e)) => caught = Err(e),
+                    _ => {}
                 }
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
@@ -1785,6 +1806,7 @@ impl KicadBloodPane {
             Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
+            Mode::Dimension(_) => ToolKind::Dimension,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -1831,7 +1853,7 @@ impl KicadBloodPane {
                     self.ui.properties.set_selection(
                         ui::SelectedItemSummary {
                             id,
-                            kind: "Item".into(),
+                            kind: heading(&fields),
                             title,
                             selection_count: sheet.tools.selection.len(),
                         },
@@ -2160,7 +2182,7 @@ impl KicadBloodPane {
             "Pad connection" => {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
             }
-            _ => vec![],
+            _ => crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect(),
         }
     }
     /// A click on a setting of the tool in hand.
@@ -2212,6 +2234,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::SheetPage { instance, .. } => {
+                let result = self.set_page(&instance, &value);
+                return self.say(result);
+            }
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2273,6 +2299,9 @@ impl KicadBloodPane {
         cx.notify();
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
+        if self.variables.is_some() {
+            return self.variables_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if self.bulk.is_some() {
             return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
@@ -2418,7 +2447,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2525,6 +2554,10 @@ impl KicadBloodPane {
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
             PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
             CreateArray => self.open_bulk(bulk::Kind::Array)?,
+            ImportGraphics => {
+                self.open_bulk(bulk::Kind::Import)?;
+                self.ask_drawing(cx);
+            }
             SelectNet | DeselectNet => self.select_net(command == SelectNet)?,
             Unroute => self.unroute()?,
             DeleteFull => self.delete_full()?,
@@ -2634,6 +2667,7 @@ impl KicadBloodPane {
             None => None,
         };
         let cursor = sheet.view.cursor.unwrap_or_default();
+        let style = (command == Dimension).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -2679,6 +2713,10 @@ impl KicadBloodPane {
             }
             Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
             Measure => tools.set_mode(Mode::Measure),
+            Dimension => {
+                tools.dimensions = style.unwrap_or_default();
+                tools.set_mode(Mode::Dimension(dimensions::Kind::Aligned));
+            }
             FrontLayer | BackLayer => {
                 let next = if command == FrontLayer { FRONT } else { BACK };
                 if tools.routing() {
@@ -2741,6 +2779,18 @@ impl KicadBloodPane {
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SheetPage) => {
+                        let asked = self.ask_page(None);
+                        self.say(asked);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Variables) => {
+                        let opened = self.open_variables();
                         self.say(opened);
                         cx.notify();
                         return;
@@ -2969,7 +3019,7 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
         if self.aim_origin(raw, mods, true) {
@@ -2999,7 +3049,7 @@ impl KicadBloodPane {
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
         }
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let threshold = 4. / sheet.view.px_per_mm();
         if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false) {
             self.sync();
@@ -3031,7 +3081,7 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.up(at, &mut pick);
         if pick.error.is_some() {
@@ -3573,6 +3623,7 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Duplicate => Command::Duplicate,
         ToolKind::Properties => Command::Properties,
         ToolKind::Measure => Command::Measure,
+        ToolKind::Dimension => Command::Dimension,
     }
 }
 
@@ -3580,6 +3631,8 @@ enum Entry {
     PageSettings,
     Fields,
     Bulk(bulk::Kind),
+    Variables,
+    SheetPage,
     Zone(zones::Order),
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
@@ -3600,6 +3653,8 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
+        "tools.text_variables" => return Some(Variables),
+        "edit.sheet_page" => return Some(SheetPage),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -3632,6 +3687,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.move_exactly" => Command::MoveExactly,
         "edit.position_relative" => Command::PositionRelative,
         "edit.array" => Command::CreateArray,
+        "file.import_graphics" => Command::ImportGraphics,
         "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
@@ -3694,6 +3750,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.layer_next" => Command::LayerNext,
         "view.layer_previous" => Command::LayerPrevious,
         "tool.measure" => Command::Measure,
+        "tool.dimension" => Command::Dimension,
         "tool.mirror_vertical" => Command::FlipVertical,
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
@@ -3763,6 +3820,7 @@ impl Render for KicadBloodPane {
             || self.spice_sim.is_open
             || self.page_settings.is_some()
             || self.bulk.is_some()
+            || self.variables.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -3879,6 +3937,7 @@ impl Render for KicadBloodPane {
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
                 Ask::Footprint { names, .. } => format!("Another footprint for {names}"),
+                Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),
                 Ask::Replace(_) => "Replace (capitals count)".to_string(),
@@ -4063,6 +4122,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
+            .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
             .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
@@ -4165,6 +4225,10 @@ impl KicadBloodPane {
                 } else {
                     self.message = Some(format!("Sheet file not found: {}", file.display()));
                 }
+            }
+            HierarchyAction::EditPage { instance_path } => {
+                let asked = self.ask_page(Some(instance_path));
+                self.say(asked);
             }
             HierarchyAction::LeaveSheet => {
                 if let Some(file) = self.hierarchy.leave_sheet() {
@@ -4589,4 +4653,10 @@ mod tests {
         let label = json!({ "op": "label", "at": [0.0, 0.0], "text": "VCC", "kind": "global" });
         assert!(matches!(serde_json::from_value(label).unwrap(), Edit::Label { kind: LabelKind::Global, .. }));
     }
+}
+
+/// The kind of an item as a heading: "no_connect" is "No connect".
+fn heading(fields: &[(String, String, bool)]) -> String {
+    let kind = fields.iter().find(|f| f.0 == "Kind").map_or("item".into(), |f| f.1.replace('_', " "));
+    kind[..1].to_uppercase() + &kind[1..]
 }

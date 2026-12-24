@@ -408,6 +408,9 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn show_place(&mut self, place: Place) -> Result<bool, String>;
+    fn sheets_mark(&self) -> u64;
+    fn reread_project(&mut self) -> Result<(), String>;
     fn show_classes(&mut self) -> Result<bool, String> {
         Ok(false)
     }
@@ -725,9 +728,23 @@ impl Document {
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other
     /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
+    /// Draws again with what the project file says now.
+    pub fn reread_project(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        self.engine.reread_project()
+    }
     pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
+    }
+    /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
+    pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_place(place)
+    }
+    /// A number that changes when a sheet symbol of a schematic does.
+    pub fn sheets_mark(&self) -> u64 {
+        self.engine.sheets_mark()
     }
     /// Gives the wires of a schematic the colours of their net classes as they are now. True when
     /// the scene has to be read again.
@@ -959,14 +976,17 @@ mod annotate;
 mod blood;
 pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
+pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
+pub use blood::dimensions::Dimension;
+pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
-pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

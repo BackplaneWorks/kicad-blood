@@ -924,7 +924,8 @@ priv struct RoutElem {
     y2: i64
 }
 
-priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
+priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> (str, bool) {
+    let open_chain = false
     let syms = sym_new()
     let body = std.bytes.Bytes.with_capacity(4096)
     let feat_count: u64 = 0
@@ -1008,7 +1009,7 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
                     tx = e.x1; ty = e.y1; found = true; break
                 }
             }
-            if !found { break }
+            if !found { open_chain = true; break }
         }
         // Signed area in ODB++ Y-up (using element endpoints)
         let area = 0.0
@@ -1034,7 +1035,9 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
     }
 
     let chain_id: u64 = 1
+    // Invalid outlines have no contour chains, but slots are still routed.
     for ci in 0..chains.len() {
+        if open_chain || merged { break }
         let want_cw = ci == 0
         let is_cw = chain_areas[ci] < 0.0
         let need_rev = want_cw != is_cw
@@ -1070,7 +1073,7 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
             let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
             let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
             let half = (d_l - d_w) / 2
-            let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
+            let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 180000 }
             let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
             let p1 = xform_rot(pad.x, pad.y, rot, half, 0)
             let p2 = xform_rot(pad.x, pad.y, rot, -half, 0)
@@ -1080,7 +1083,8 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
             chain_id += 1
         }
     }
-    finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body)
+    if feat_count == 0 { return ("UNITS=MM\nF 0\n", open_chain) }
+    (finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body), open_chain)
 }
 
 priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill_r: i64) -> bool {
@@ -1981,22 +1985,23 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
     }
 }
 
+// The EDA layer table indexes referenced features only. Unused copper
+// and empty through-drill placeholders still belong in the matrix.
+priv fn eda_layer(mut ids: Map<str, u64>, mut names: Vec<str>, board: kicad_cli.model.BoardModel, key: str) -> u64 {
+    if ids.lookup(key) is .Some(i) { return i }
+    let i = names.len()
+    ids.insert(key.clone(), i)
+    names.push(if key.ends_with(".Cu") { copper_name(board, key) } else { key.clone() })
+    i
+}
+
 priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer]) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
     let lyr_names: Vec<str> = []
     let lyr_idx: Map<str, u64> = Map.new()
-    for c in cu_layers {
-        let oname = copper_name(board, c)
-        let id = lyr_names.len()
-        lyr_idx.insert(c.clone(), id)
-        lyr_names.push(oname)
-    }
-    let drill_idx = lyr_names.len()
     let holes: Vec<u64> = []
-    for layer in drills { lyr_names.push(layer.name.clone()); holes.push(0) }
-    for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
-    b.push_str("\n")
+    for _ in drills { holes.push(0) }
 
     let (net_names, net_id) = collect_all_nets(board)
     let n_nets = net_names.len()
@@ -2008,6 +2013,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // Plated drill files instead enumerate pads before vias.
     let next: Vec<u64> = []
     for _ in cu_layers { next.push(0) }
+    // Drill IDs can precede copper IDs in the shared EDA layer table.
+    for _ in drills { next.push(0) }
     let hole: u64 = 0
     for fp in board.footprints {
         for pad in fp.pads {
@@ -2017,13 +2024,13 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // Segments & arcs
     for seg in board.segments {
         let nid = net_id.lookup(seg.net) ?? 0
-        let li = lyr_idx.lookup(seg.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, seg.layer)
         net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
         next[li] += 1
     }
     for arc in board.arcs {
         let nid = net_id.lookup(arc.net) ?? 0
-        let li = lyr_idx.lookup(arc.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, arc.layer)
         net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
         next[li] += 1
     }
@@ -2033,7 +2040,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         net_lines[nid].push("SNT VIA\n")
         for c in cu_layers {
             if !via_ring(board, v, c) { continue }
-            let li = lyr_idx.lookup(c) ?? 0
+            let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
             net_lines[nid].push("FID C $li ${next[li]}\n")
             next[li] += 1
         }
@@ -2042,7 +2049,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             if drills[i].first == lo && drills[i].last == hi {
                 if drills[i].treatment == "filling" && !v.filling { continue }
                 if drills[i].treatment == "capping" && !v.capping { continue }
-                net_lines[nid].push("FID H ${drill_idx + i} ${holes[i]}\n")
+                let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[i].name)
+                net_lines[nid].push("FID H $li ${holes[i]}\n")
                 holes[i] += 1
             }
         }
@@ -2066,7 +2074,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
                 if pad_on_layer(pad, c) {
-                    let li = lyr_idx.lookup(c) ?? 0
+                    let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
                     let n_feats: u64 = if pad.shape == "custom" {
                         let cnt: u64 = 0
                         for ring in kicad_cli.ipc2581.custom_pad_paths(pad, 0) {
@@ -2081,7 +2089,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
                 }
             }
             if pad.drill_nm > 0 {
-                net_lines[nid].push("FID H $drill_idx $hole\n")
+                let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[0].name)
+                net_lines[nid].push("FID H $li $hole\n")
                 hole += 1
             }
             pin_i += 1
@@ -2091,7 +2100,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // First compute each ZoneFill polygon's feature index in order of board.zones (matching build_copper_features).
     let zf_fids: Vec<(u64, str, u64, u64)> = []
     for z in board.zones {
-        let li = lyr_idx.lookup(z.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, z.layer)
         for poly in z.polys {
             if poly.len() < 3 { continue }
             zf_fids.push((z.zone_idx, z.layer.clone(), li, next[li]))
@@ -2107,6 +2116,9 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             }
         }
     }
+    for tie in ties { let _ = eda_layer(mut lyr_idx, mut lyr_names, board, tie.layer) }
+    for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
+    b.push_str("\n")
     for i in 0..n_nets {
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }
@@ -2318,7 +2330,55 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     let shape = kicad_plot.PolySet.new()
     if !contours.is_empty() { shape.polys.push(move contours) }
     let profile = (move shape).simplified()
-    for poly in profile.polys {
+    // The profile is the largest resulting island. Intersecting cutouts
+    // can create extra islands during clipping and invalidate routing.
+    let largest: u64 = 0
+    let best = 0.0
+    for i in 0..profile.polys.len() {
+        let ring = profile.polys[i][0]
+        let area = 0.0
+        for j in 0..ring.len() {
+            let a = ring[j]
+            let b = ring[(j+1) % ring.len()]
+            area += a.x.to_f64()*b.y.to_f64() - a.y.to_f64()*b.x.to_f64()
+        }
+        if std.f64.abs(area) > best { best = std.f64.abs(area); largest = i }
+    }
+    // Distinguish intersecting holes from separate board islands. A
+    // crossing has positive area both inside and outside the other loop.
+    let merged = false
+    if profile.polys.len() > 1 && loops.len() > 2 {
+        let cutouts: Vec<kicad_plot.PolySet> = []
+        for i in 1..loops.len() {
+            let path: Vec<kicad_plot.P> = []
+            for pt in loops[i] { path.push(kicad_plot.P { x: pt.x, y: -pt.y }) }
+            let hole = kicad_plot.PolySet.new()
+            hole.add(path)
+            for other in cutouts {
+                if !hole.with(.Intersect, other).polys.is_empty() &&
+                   !hole.with(.Subtract, other).polys.is_empty() &&
+                   !other.with(.Subtract, hole).polys.is_empty() {
+                    merged = true
+                    break
+                }
+            }
+            if merged { break }
+            cutouts.push(move hole)
+        }
+    }
+    let (routing, open_chain) = build_rout_features(board, merged)
+    if open_chain {
+        // KiCad uses the stroked Edge.Cuts extent for a broken outline.
+        let bb = kicad_cli.model.edge_bbox(board, true)
+        if bb.valid {
+            let a = fmt_mm_odb(bb.max_x)
+            let b = fmt_mm_odb(-bb.min_y)
+            let c = fmt_mm_odb(bb.min_x)
+            let d = fmt_mm_odb(-bb.max_y)
+            prof.push_str("OB $a $b I\nOS $a $b\nOS $a $d\nOS $c $d\nOS $c $b\nOS $a $b\nOE\n")
+        }
+    } else if !profile.polys.is_empty() {
+      let poly = profile.polys[largest]
       for li in 0..poly.len() {
         let pts = poly[li]
         if pts.len() < 3 { continue }
@@ -2443,7 +2503,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
 
     let rout_dir = std.path.join(layers_dir, "rout")
     mkdir_p(rout_dir)
-    if !write_file(std.path.join(rout_dir, "features"), build_rout_features(board)) { return false }
+    if !write_file(std.path.join(rout_dir, "features"), routing) { return false }
     if !write_file(std.path.join(rout_dir, "attrlist"), "UNITS=MM\n") { return false }
     push_matrix_layer(mut matrix, row, "BOARD", "ROUT", "rout", "    START_NAME=$front\n    END_NAME=$back\n")
     row += 1

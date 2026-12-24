@@ -72,6 +72,7 @@ def inspect(folder):
             assert 0 <= index < counts[name] and (name, index) not in refs
             refs.add((name, index))
     records = {k: Counter(v) for k, v in data.items() if k != "matrix"}
+    records["EDA layers"] = Counter(names)
     records["via spans"] = Counter(tuple(sorted(via)) for via in vias)
     points = (step / "netlists/cadnet/netlist").read_text().splitlines()
     records["via access"] = Counter(tuple(map(float, p[1:4])) + (p[4], p[6])

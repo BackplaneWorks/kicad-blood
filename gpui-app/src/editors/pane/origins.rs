@@ -57,6 +57,19 @@ impl Sheet {
     }
 }
 
+impl Sheet {
+    /// The point that a click or the pointer means to the tool in hand.
+    pub(super) fn meant(&mut self, raw: XY, mods: Mods) -> XY {
+        if self.tools.takes_points() {
+            let at = self.aimed(raw, mods);
+            self.view.magnet = Some(at);
+            return at;
+        }
+        self.view.magnet = None;
+        self.view.snap(raw)
+    }
+}
+
 impl KicadBloodPane {
     /// The next click says where the origin goes.
     pub(super) fn take_origin(&mut self, origin: Origin) -> Result<(), String> {
