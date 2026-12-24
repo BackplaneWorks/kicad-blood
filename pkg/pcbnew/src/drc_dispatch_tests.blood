@@ -89,3 +89,54 @@ test "snapshot dispatch retains whole and latest dirty reports and rejects stale
         assert cache.entries[0].reports.len() == 1
     }
 }
+
+test "external sheet edits invalidate live DRC and snapshot tokens" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let options = std.json.Value.parse(r#"{"path":"/proj/board.kicad_pcb","rules":""}"#)?
+        let op = "StreamIncrementalDrc"
+        let text = "(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal)))"
+        let cache = DrcCache.new()
+        std.sys.Fs.write("/proj/board.kicad_pro", std.bytes.of_str(r#"{"pcbnew":{"page_layout_descr_file":"${KIPRJMOD}/title.kicad_wks"}}"#))?
+        let path = "/proj/title.kicad_wks"
+        let absent = dispatch_live(mut cache, op, options, text)
+        let token = cache.preparations
+        assert dispatch_snapshot(mut cache, token, op, options) == absent
+        std.sys.Fs.write(path, std.bytes.of_str(r#"(kicad_wks (version 20220228) (tbtext "${BAD}" (pos 10 10 ltcorner)))"#))?
+        assert dispatch_snapshot(mut cache, token, op, options).is_none()
+        let bad = dispatch_live(mut cache, op, options, text)
+        assert (bad ?? "").contains("unresolved_variable")
+        assert cache.preparations == token + 1
+        assert dispatch_snapshot(mut cache, token + 1, op, options) == bad
+        std.sys.Fs.write(path, std.bytes.of_str(r#"(kicad_wks (version 20220228) (tbtext "plain!" (pos 10 10 ltcorner)))"#))?
+        assert dispatch_snapshot(mut cache, token + 1, op, options).is_none()
+        assert dispatch_live(mut cache, op, options, text) == absent
+        assert cache.preparations == token + 2
+        std.sys.Fs.remove(path)?
+        assert dispatch_snapshot(mut cache, token + 2, op, options).is_none()
+        assert dispatch_live(mut cache, op, options, text) == absent
+        assert cache.preparations == token + 3
+    }
+}
+
+test "sheet source distinguishes missing and empty files and resolves relative names" {
+    provide { std.sys.MemFs } {
+        let b = pcbnew.board.parse("(kicad_pcb (version 20250926))")?
+        let path = "/proj/board.kicad_pcb"
+        b.sheet_file = "title.kicad_wks"
+        assert drawing_sheet_source(b, path).is_none()
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write("/proj/title.kicad_wks", std.bytes.of_str(""))?
+        assert drawing_sheet_source(b, path) == .Some("")
+        b.sheet_file = "/proj/title.kicad_wks"
+        std.sys.Fs.write("/proj/title.kicad_wks", std.bytes.of_str("(kicad_wks)"))?
+        assert drawing_sheet_source(b, path) == .Some("(kicad_wks)")
+    }
+}
+
+test "sheet path accepts project variables and absolute paths on both platforms" {
+    assert sheet_path("a.kicad_wks", "/project/b.kicad_pcb") == "/project/a.kicad_wks"
+    assert sheet_path(r"${KIPRJMOD}/a.kicad_wks", "/project/b.kicad_pcb") == "/project/a.kicad_wks"
+    assert sheet_path("/assets/a.kicad_wks", "/project/b.kicad_pcb") == "/assets/a.kicad_wks"
+    assert sheet_path(r"C:\assets\a.kicad_wks", r"D:\board\b.kicad_pcb") == r"C:\assets\a.kicad_wks"
+}
