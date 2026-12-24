@@ -632,7 +632,8 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
     }
     for k in 0..span.len {
         let q = b.geo.prims[span.first + k]
-        if q.len == 0 { continue }
+        // The same outline once more, for distances to strokes.
+        if q.len == 0 || (k > 0 && b.geo.prims[span.first + k - 1].smooth == span.first + k) { continue }
         let a = b.geo.pts[q.first]
         let w = 2 * q.r
         if (it.kind is .Shape | .Arc) && it.width / 2 == q.r { w = it.width }
@@ -695,7 +696,8 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
             out.push(box_body(bb, b.shapes[it.sub].radius, b.setup.max_error))
             continue
         }
-        let boxed = it.kind == .Pad && k == 0 && q.fill && q.len == 4
+        // A mask opening is an outline of its own, even with four corners.
+        let boxed = it.kind == .Pad && k == 0 && q.fill && q.len == 4 && (hole || it.shapes.any { x => x.span.first == span.first })
         // KiCad lists the corners of a pad from the bottom left, the other way round.
         if boxed && b.pads[it.sub].shape != .Trapezoid { pts.reverse() }
         if it.kind == .Shape && b.shapes[it.sub].form == .Rect && b.shapes[it.sub].radius > 0 && q.len >= 8 && q.len % 4 == 0
@@ -710,7 +712,15 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
                 let u = pcbnew.geom.pt(std.num.min(pts[0].x, pts[2].x), std.num.min(pts[0].y, pts[2].y))
                 let v = pcbnew.geom.pt(std.num.max(pts[0].x, pts[2].x), std.num.max(pts[0].y, pts[2].y))
                 out.push(Body { make: .Box, a: u, z: v, q: no_curve(u, v) })
-            } else { out.push(ring_body(pts.clone())) }
+            } else {
+                let one = ring_body(pts.clone())
+                if b.geo.trims.contains(span.first + k) {
+                    let trim = b.geo.trims.get(span.first + k) ?? pcbnew.geom.Trim {}
+                    for e in trim.sides { one.sides.push((pts[e], pts[(e + 1) % pts.len()])) }
+                    for h in trim.bends { one.bends.push(curve_of(pcbnew.geom.add(h.0, pts[0]), pcbnew.geom.add(h.1, pts[0]), pcbnew.geom.add(h.2, pts[0]), 0)) }
+                }
+                out.push(move one)
+            }
         }
         if q.r > 0 || !q.fill {
             let n = if q.closed { pts.len() } else { pts.len() - 1 }
@@ -828,6 +838,16 @@ pub struct Fill {
     points: Vec<pcbnew.geom.P>
     boxes: Vec<pcbnew.geom.Box2>
     blocks: Vec<pcbnew.geom.Box2> = []
+    /// The whole of it where KiCad failed to cut it up and searches it in one piece.
+    lump: Vec<Body> = []
+}
+
+/// The joined mask openings of a side.
+pub fn mask_fill(polys: Vec<Vec<Vec<pcbnew.geom.P>>>) -> Fill {
+    let cut = pcbnew.triangles.cut_set(polys.clone())
+    let out = fill(cut.meshes)
+    if !cut.whole && !polys.is_empty() { out.lump.push(area_body(polys.clone())) }
+    move out
 }
 
 const BLOCK: u64 = 32
@@ -883,6 +903,13 @@ pub fn footprint_marker(b: pcbnew.board.Board, parts: [(u64, pcbnew.geom.Span)],
 
 /// The same with the distance.
 pub fn fill_hit(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, f: Fill, reach: i64) -> Option<pcbnew.geom.Hit> {
+    if !f.lump.is_empty() {
+        let bb = pcbnew.geom.box_grow(sought(b, i), reach)
+        let all = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), f.lump[0].a, 0), f.lump[0].z, 0)
+        if !pcbnew.geom.box_hits(bb, all) { return .None }
+        let .Some(h) = first_touch(bodies(b, i, x, false), f.lump, reach) else { return .None }
+        return .Some(pcbnew.geom.Hit { d: h.d.to_f64(), at: h.at })
+    }
     fill_nearest(bodies(b, i, x, false), sought(b, i), f, reach)
 }
 
