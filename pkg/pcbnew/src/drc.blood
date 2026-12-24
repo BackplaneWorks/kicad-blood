@@ -11,6 +11,7 @@ pub struct Violation {
     /// KiCad's key, such as `clearance`.
     pub kind: str
     pub severity: str
+    pub excluded: bool = false
     /// Item numbers in the board.
     pub items: Vec<u64>
     pub at: pcbnew.geom.P
@@ -678,15 +679,29 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
         work(run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
     })
     let found: Vec<Violation> = []
-    for p in parts { for v in p { if stale(run, s, b, v) { found.push(v.clone()) } } }
+    for p in parts { for v in p { if stale(run, s, b, v) {
+        let row = v.clone()
+        row.excluded = excluded(b, v)
+        found.push(move row)
+    } } }
     let skipped: Vec<str> = NOT_CHECKED.to_vec()
     Report { found: move found, skipped: move skipped }
 }
 
+priv fn excluded(b: pcbnew.board.Board, v: Violation) -> bool {
+    if v.severity == "exclusion" { return true }
+    if b.setup.exclusions.is_empty() { return false }
+    let ids: Vec<str> = []
+    for i in v.items { ids.push(b.items[i].uuid.clone()) }
+    let key = pcbnew.board.exclusion_key(v.kind, v.at.x, v.at.y, ids, pcbnew.board.layer_name(v.layer))
+    for e in b.setup.exclusions { if e == key { return true } }
+    false
+}
+
 /// What a clean report does not vouch for.
-const NOT_CHECKED: [str; 10] = [
+const NOT_CHECKED: [str; 9] = [
     "connection width", "copper slivers", "differential pair arcs", "tuning profiles", "length and skew"
-    "creepage", "library and schematic parity", "TrueType text strokes", "drawing sheet text", "exclusions"
+    "creepage", "library and schematic parity", "uncached and multi-contour TrueType glyphs", "drawing sheet text"
 ]
 
 /// One kind of check over a stretch of its item list.
@@ -924,6 +939,33 @@ priv fn rim(b: pcbnew.board.Board, q: pcbnew.geom.Prim) -> Vec<pcbnew.geom.P> {
     out
 }
 
+/// KiCad's outline font check measures loss of contours or more than 10%
+/// area after opening each cached character by half the minimum line width.
+/// Cached outlines may contain holes joined to the exterior by a doubled edge.
+priv fn collapsed(geo: pcbnew.geom.Geo, cache: pcbnew.geom.Span, width: i64) -> bool {
+    let radius = width / 2
+    if radius <= 0 { return false }
+    for j in cache.first..cache.first + cache.len {
+        let prim = geo.prims[j]
+        let points: Vec<pcbnew.polygon.Point> = []
+        for k in prim.first..prim.first + prim.len {
+            let p = geo.pts[k]
+            points.push(pcbnew.polygon.point(p.x, p.y))
+        }
+        let glyph = pcbnew.polygon.boolean([move points], [], .Union)
+        let inner = pcbnew.polygon.offset(glyph, -radius, 2)
+        // The file stores one outline per primitive. Simplification can
+        // split a doubled bridge into an explicit hole during deflation.
+        if inner.len() != 1 { return true }
+        let area = pcbnew.polygon.area2(glyph)
+        if area == 0 { continue }
+        let opened = pcbnew.polygon.offset(inner, radius, 2)
+        let diff = pcbnew.polygon.area2(opened) - area
+        if diff > area / 10 || diff < -(area / 10) { return true }
+    }
+    false
+}
+
 priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     for i in on {
@@ -939,8 +981,16 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         let t = b.texts[it.sub]
         if !t.visible { continue }
         let l = low(it.layers)
-        if !t.outline_font {
-            let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
+        let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
+        if t.outline_font {
+            let minimum = f.min ?? 0
+            if f.severity != .Ignore && collapsed(b.geo, t.cache, minimum) {
+                let v = single("line_width", i, it.at, l)
+                v.limit = minimum
+                v.rule = f.rule
+                add(mut log, b, s, move v)
+            }
+        } else {
             range(mut log, run, s, b, "line_width", i, f, t.thick, t.thick, it.at, l)
         }
         let g = pcbnew.rules.find(r, b, .TextHeight, i, NONE, l)
@@ -1785,6 +1835,12 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     let extra = if is_mask { extra_of(s, b, j) } else { 0 }
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
                     if hits(h, c) {
+                        // For capsule pairs the silk marker lies on the silk
+                        // centreline, not the centreline of the mask aperture.
+                        if is_mask && it.kind == .Shape && b.shapes[it.sub].form == .Line && o.kind == .Pad && b.pads[o.sub].shape == .Oval {
+                            let silk = b.geo.prims[face(s, b, i, first).first]
+                            h.at = pcbnew.geom.point_seg(h.at, b.geo.pts[silk.first], b.geo.pts[silk.first + 1]).at
+                        }
                         let v = both(if is_mask { "silk_over_copper" } else { "silk_overlap" }, i, j, h.at, l)
                         v.actual = h.d.to_i64()
                         v.limit = c

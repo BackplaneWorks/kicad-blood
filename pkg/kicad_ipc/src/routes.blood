@@ -1,0 +1,819 @@
+/// Native v1 Backplane routing commands:
+///   - `kiapi.backplane.SketchRoute` (`sketch-route`, `sketch-route-width`, `sketch-route-2`)
+///   - `kiapi.backplane.OptimizeTracks` (`optimize-tracks`)
+/// Both operate directly on the open `Open` board document using `pcbnew.board`,
+/// `pcbnew.ratsnest`, `pcbnew.stackup`, and `pcbnew.router`, and commit atomically
+/// through `apply_edits` (joining the caller's open `BeginCommit` if present).
+namespace kicad_ipc
+
+priv fn route_millis() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn pt_dist_nm(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let dx = (bx - ax).to_f64()
+    let dy = (by - ay).to_f64()
+    (std.f64.sqrt(dx * dx + dy * dy) + 0.5).to_i64()
+}
+
+priv fn board_layer_to_api(bl: u64) -> u64 {
+    layer_number(pcbnew.board.layer_name(bl))
+}
+
+priv fn api_layer_to_board(api_layer: u64) -> u64 {
+    let name = layer_text(api_layer)
+    if name.is_empty() || !name.ends_with(".Cu") { return pcbnew.board.NO_LAYER }
+    pcbnew.board.layer_id(name)
+}
+
+/// Foreign claims and human holds as router keepout capsules.
+priv fn route_keepouts(d: Open, actor: str, now: u64) -> Vec<pcbnew.router.Segment> {
+    let out: Vec<pcbnew.router.Segment> = []
+    for l in kicad_doc.claims(d.src.doc.leases, now) {
+        if l.actor == actor { continue }
+        for r in l.regions {
+            let cx = (r.x1 + r.x2) / 2
+            let cy = (r.y1 + r.y2) / 2
+            let w = std.num.max(r.x2 - r.x1, 1)
+            let h = std.num.max(r.y2 - r.y1, 1)
+            let layers = if r.layers == 0 { pcbnew.board.ALL_CU } else { r.layers }
+            let tr = pcbnew.router.Trace { net: 0, width: std.num.min(w, h), layers, clearance: 0 }
+            if w >= h {
+                let half = (w - h) / 2
+                out.push(pcbnew.router.Segment {
+                    a: pcbnew.router.Point { x: cx - half, y: cy },
+                    b: pcbnew.router.Point { x: cx + half, y: cy },
+                    trace: tr,
+                })
+            } else {
+                let half = (h - w) / 2
+                out.push(pcbnew.router.Segment {
+                    a: pcbnew.router.Point { x: cx, y: cy - half },
+                    b: pcbnew.router.Point { x: cx, y: cy + half },
+                    trace: tr,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_net_settings(d: Open) -> pcbnew.stackup.NetSettings needs { std.sys.Fs } {
+    if d.dir.is_empty() || d.project.is_empty() { return pcbnew.stackup.NetSettings.new() }
+    let pro_path = "${d.dir}${d.project}.kicad_pro"
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return pcbnew.stackup.NetSettings.new() }
+    pcbnew.stackup.parse_kicad_pro_net_settings(raw) catch { _ => pcbnew.stackup.NetSettings.new() }
+}
+
+priv fn has_net(d: Open, b: pcbnew.board.Board, name: str) -> bool {
+    b.net_ids.contains(name) || d.net_seen.contains(name)
+}
+
+priv fn is_diff_pair_net(d: Open, b: pcbnew.board.Board, name: str) -> bool {
+    if name.len() < 2 { return false }
+    let n = name.len()
+    let last = name.byte(n - 1)
+    let prefix = name[0..n - 1]
+    if last == '+' { return has_net(d, b, "$prefix-") }
+    if last == '-' { return has_net(d, b, "$prefix+") }
+    if n >= 3 && name.byte(n - 2) == '_' {
+        let p2 = name[0..n - 2]
+        if last == 'P' { return has_net(d, b, "${p2}_N") }
+        if last == 'N' { return has_net(d, b, "${p2}_P") }
+        if last == 'p' { return has_net(d, b, "${p2}_n") }
+        if last == 'n' { return has_net(d, b, "${p2}_p") }
+    }
+    false
+}
+
+priv fn put_vec2(mut o: std.bytes.Bytes, num: u64, x: i64, y: i64) {
+    let m = std.bytes.Bytes.new()
+    put_int(mut m, 1, x)
+    put_int(mut m, 2, y)
+    put_message(mut o, num, m)
+}
+
+priv fn put_failure(mut o: std.bytes.Bytes, net: str, start_id: str, end_id: str,
+                    sx: i64, sy: i64, ex: i64, ey: i64, reason: str) {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, net)
+    if !start_id.is_empty() { put_id(mut m, 2, start_id) }
+    if !end_id.is_empty() { put_id(mut m, 3, end_id) }
+    put_vec2(mut m, 4, sx, sy)
+    put_vec2(mut m, 5, ex, ey)
+    put_text(mut m, 6, reason)
+    put_message(mut o, 9, m)
+}
+
+priv fn decode_guide(body: [u8]) -> Vec<pcbnew.router.Point> {
+    let pts: Vec<pcbnew.router.Point> = []
+    let poly = part(body, 3)
+    if poly.len() == 0 { return move pts }
+    for f in every(poly, 1) {
+        let node = poly[f.from..f.to]
+        let p = part(node, 1)
+        if p.len() > 0 {
+            pts.push(pcbnew.router.Point { x: int(p, 1), y: int(p, 2) })
+        }
+    }
+    move pts
+}
+
+priv fn walk_with_guide(mut b: pcbnew.board.Board, idx: pcbnew.router.BoardIndex,
+                        start: pcbnew.router.Point, finish: pcbnew.router.Point,
+                        tr: pcbnew.router.Trace, guide: Vec<pcbnew.router.Point>,
+                        leases: Vec<pcbnew.router.Segment>, margin: i64, budget: u64) -> Option<Vec<pcbnew.router.Segment>> {
+    if guide.is_empty() {
+        let c = pcbnew.router.Connection { start, finish, trace: tr, offset: pcbnew.router.Point { x: 0, y: 0 } }
+        return pcbnew.router.board_walk(mut b, idx, c, leases, margin, budget)
+    }
+    let out: Vec<pcbnew.router.Segment> = []
+    let cur = start
+    let local_leases = leases.clone()
+    for i in 0..guide.len() + 1 {
+        let next = if i < guide.len() { guide[i] } else { finish }
+        if next == cur { continue }
+        let c = pcbnew.router.Connection { start: cur, finish: next, trace: tr, offset: pcbnew.router.Point { x: 0, y: 0 } }
+        let .Some(leg) = pcbnew.router.board_walk(mut b, idx, c, local_leases.clone(), margin, budget) else {
+            // Fall back to direct walk without intermediate guide points
+            let direct = pcbnew.router.Connection { start, finish, trace: tr, offset: pcbnew.router.Point { x: 0, y: 0 } }
+            return pcbnew.router.board_walk(mut b, idx, direct, leases, margin, budget)
+        }
+        for s in leg {
+            out.push(s)
+            local_leases.push(s)
+        }
+        cur = next
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn pick_copper_layer(mask: u64, enabled: u64, preferred: u64) -> u64 {
+    if preferred != pcbnew.board.NO_LAYER {
+        let pb = pcbnew.board.bit(preferred)
+        if (enabled & pb) != 0 { return preferred }
+    }
+    let both = mask & enabled & pcbnew.board.ALL_CU
+    if (both & pcbnew.board.bit(pcbnew.board.F_CU)) != 0 { return pcbnew.board.F_CU }
+    if (both & pcbnew.board.bit(pcbnew.board.B_CU)) != 0 { return pcbnew.board.B_CU }
+    for l in 0u64..64 {
+        if pcbnew.board.is_copper(l) && (both & pcbnew.board.bit(l)) != 0 { return l }
+    }
+    if (enabled & pcbnew.board.bit(pcbnew.board.F_CU)) != 0 { return pcbnew.board.F_CU }
+    if (enabled & pcbnew.board.bit(pcbnew.board.B_CU)) != 0 { return pcbnew.board.B_CU }
+    pcbnew.board.F_CU
+}
+
+priv fn alternate_copper_layer(primary: u64, enabled: u64) -> Option<u64> {
+    if primary != pcbnew.board.B_CU && (enabled & pcbnew.board.bit(pcbnew.board.B_CU)) != 0 {
+        return .Some(pcbnew.board.B_CU)
+    }
+    if primary != pcbnew.board.F_CU && (enabled & pcbnew.board.bit(pcbnew.board.F_CU)) != 0 {
+        return .Some(pcbnew.board.F_CU)
+    }
+    for l in 0u64..64 {
+        if l != primary && pcbnew.board.is_copper(l) && (enabled & pcbnew.board.bit(l)) != 0 {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+/// Handle `kiapi.backplane.SketchRoute`.
+pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if d.kind != DOC_PCB { return refuse(BAD, "SketchRoute requires a PCB document") }
+    if !d.numbered.is_empty() {
+        return refuse(BAD, "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here")
+    }
+    let t0 = route_millis()
+
+    let req_ids: Vec<str> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1).lower()
+        if !id.is_empty() { req_ids.push(move id) }
+    }
+    let guide = decode_guide(body)
+    let pref_api = uint(body, 4)
+    let pref_bl = if pref_api == 0 { pcbnew.board.NO_LAYER } else { api_layer_to_board(pref_api) }
+    if pref_api != 0 && (pref_bl == pcbnew.board.NO_LAYER || !d.layers.contains(pref_api)) {
+        return refuse(BAD, "preferred_layer $pref_api is not an enabled copper layer on this board")
+    }
+    let _corner_mode = uint(body, 5)
+    let disallow_vias = uint(body, 6) != 0
+    let time_limit_ms = uint(body, 7)
+    let req_width = int(part(body, 8), 1)
+    let min_width = int(part(body, 9), 1)
+    if req_width < 0 || min_width < 0 {
+        return refuse(BAD, "track_width and min_track_width must be non-negative")
+    }
+
+    // Empty item list: headless server has no GUI selection, so 0 connections.
+    if req_ids.is_empty() {
+        let o = std.bytes.Bytes.new()
+        put_double(mut o, 7, (route_millis() - t0).to_f64())
+        return good("kiapi.backplane.SketchRouteResponse", move o)
+    }
+
+    let now_text = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be rendered") }
+    let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
+
+    // Index every board item by lowercase UUID and verify all requested IDs exist.
+    let by_uuid: Map<str, u64> = Map.new()
+    for i in 0..b.items.len() {
+        if !b.items[i].uuid.is_empty() {
+            by_uuid.insert(b.items[i].uuid.lower(), i)
+        }
+    }
+
+    let selected_pads: Set<u64> = Set.new()
+    let selected_nets: Set<u64> = Set.new()
+    for id in req_ids {
+        let .Some(idx) = by_uuid.lookup(id) else {
+            return refuse(BAD, "item not found on board: $id")
+        }
+        let it = b.items[idx]
+        if it.kind == .Footprint {
+            for j in 0..b.items.len() {
+                if b.items[j].kind == .Pad && b.items[j].fp == it.fp {
+                    let _ = selected_pads.insert(j)
+                    if b.items[j].net > 0 { let _ = selected_nets.insert(b.items[j].net) }
+                }
+            }
+        } else if it.kind == .Pad {
+            let _ = selected_pads.insert(idx)
+            if it.net > 0 { let _ = selected_nets.insert(it.net) }
+        } else if it.kind == .Track || it.kind == .Arc || it.kind == .Via {
+            if it.net > 0 { let _ = selected_nets.insert(it.net) }
+        }
+    }
+
+    // Map 1-based PadNode.id -> board.items index (exact match to ratsnest.extract_from_board).
+    let pad_id_to_item: Map<u64, u64> = Map.new()
+    let next_pad_id: u64 = 1
+    for i in 0..b.items.len() {
+        if b.items[i].kind == .Pad && b.items[i].net != 0 {
+            pad_id_to_item.insert(next_pad_id, i)
+            next_pad_id += 1
+        }
+    }
+
+    let rn = pcbnew.ratsnest.solve_from_board(b)
+    let net_settings = read_net_settings(d)
+    let limits = pcbnew.router.BoardLimits {
+        copper: std.num.max(b.setup.clearance, 150000),
+        edge: b.setup.edge,
+        hole: b.setup.hole_clearance,
+        cached_pours: true,
+    }
+    let idx = pcbnew.router.board_index(b, limits)
+    let leases = route_keepouts(d, c.actor, c.now)
+
+    let connections: i64 = 0
+    let routed: i64 = 0
+    let failed: i64 = 0
+    let vias: i64 = 0
+    let length_nm: i64 = 0
+    let narrowed: i64 = 0
+    let timed_out = false
+    let created_ids: Vec<str> = []
+    let edits: Vec<kicad_doc.Edit> = []
+    let resp = std.bytes.Bytes.new()
+    let fail_buf = std.bytes.Bytes.new()
+
+    for net_rn in rn.nets {
+        let net_u64 = net_rn.net_id.to_u64()
+        if !selected_nets.contains(net_u64) { continue }
+        let net_name = if net_u64 < b.nets.len() { b.nets[net_u64].name.clone() } else { "" }
+        let nc = net_settings.resolve(net_name)
+        let base_w = if req_width > 0 { req_width }
+            else if nc.track_width_nm > 0 { nc.track_width_nm }
+            else if b.setup.track > 0 { b.setup.track }
+            else { 200000 }
+        let base_clr = std.num.max(if nc.clearance_nm > 0 { nc.clearance_nm } else { b.setup.clearance }, 150000)
+
+        for line in net_rn.lines {
+            let from_bi = pad_id_to_item.lookup(line.from_pad) ?? pcbnew.board.NONE
+            let to_bi = pad_id_to_item.lookup(line.to_pad) ?? pcbnew.board.NONE
+            if !selected_pads.is_empty() && !selected_pads.contains(from_bi) && !selected_pads.contains(to_bi) {
+                continue
+            }
+
+            connections += 1
+            let start_id = if from_bi < b.items.len() { b.items[from_bi].uuid.clone() } else { "" }
+            let end_id = if to_bi < b.items.len() { b.items[to_bi].uuid.clone() } else { "" }
+
+            if time_limit_ms > 0 && route_millis() - t0 >= time_limit_ms {
+                timed_out = true
+                failed += 1
+                put_failure(mut fail_buf, net_name, start_id, end_id, line.ax, line.ay, line.bx, line.by, "time limit exceeded")
+                continue
+            }
+
+            let from_mask = if from_bi < b.items.len() { b.items[from_bi].layers } else { pcbnew.board.ALL_CU }
+            let to_mask = if to_bi < b.items.len() { b.items[to_bi].layers } else { pcbnew.board.ALL_CU }
+            let primary = pick_copper_layer(from_mask & to_mask, b.copper, pref_bl)
+            let p_start = pcbnew.router.Point { x: line.ax, y: line.ay }
+            let p_end = pcbnew.router.Point { x: line.bx, y: line.by }
+
+            let chosen_layer = primary
+            let used_narrow = false
+            let used_via = false
+
+            let tr = pcbnew.router.Trace {
+                net: line.net_id,
+                width: base_w,
+                layers: pcbnew.board.bit(primary),
+                clearance: base_clr,
+            }
+            let path = walk_with_guide(mut b, idx, p_start, p_end, tr, guide.clone(), leases.clone(), 2000000, 64)
+
+            // Retry with min_track_width if requested and primary width failed.
+            if path.is_none() && min_width > 0 && min_width < base_w {
+                let tr_narrow = pcbnew.router.Trace {
+                    net: line.net_id,
+                    width: min_width,
+                    layers: pcbnew.board.bit(primary),
+                    clearance: base_clr,
+                }
+                path = walk_with_guide(mut b, idx, p_start, p_end, tr_narrow, guide.clone(), leases.clone(), 2000000, 64)
+                if path.is_some() { used_narrow = true }
+            }
+
+            // Retry on alternate copper layer with vias if allowed.
+            if path.is_none() && !disallow_vias {
+                if alternate_copper_layer(primary, b.copper) is .Some(alt) {
+                    let tr_alt = pcbnew.router.Trace {
+                        net: line.net_id,
+                        width: base_w,
+                        layers: pcbnew.board.bit(alt),
+                        clearance: base_clr,
+                    }
+                    path = walk_with_guide(mut b, idx, p_start, p_end, tr_alt, guide.clone(), leases.clone(), 2000000, 64)
+                    if path.is_some() {
+                        chosen_layer = alt
+                        used_via = true
+                    } else if min_width > 0 && min_width < base_w {
+                        let tr_alt_n = pcbnew.router.Trace {
+                            net: line.net_id,
+                            width: min_width,
+                            layers: pcbnew.board.bit(alt),
+                            clearance: base_clr,
+                        }
+                        path = walk_with_guide(mut b, idx, p_start, p_end, tr_alt_n, guide.clone(), leases.clone(), 2000000, 64)
+                        if path.is_some() {
+                            chosen_layer = alt
+                            used_via = true
+                            used_narrow = true
+                        }
+                    }
+                }
+            }
+
+            let .Some(segs) = path else {
+                failed += 1
+                put_failure(mut fail_buf, net_name, start_id, end_id, line.ax, line.ay, line.bx, line.by, "no collision-free path found")
+                continue
+            }
+
+            let api_lay = board_layer_to_api(chosen_layer)
+            if api_lay == 0 {
+                failed += 1
+                put_failure(mut fail_buf, net_name, start_id, end_id, line.ax, line.ay, line.bx, line.by, "unmapped copper layer")
+                continue
+            }
+
+            for s in segs {
+                if s.a == s.b { continue }
+                let id = fresh_id()
+                let m = Copper {
+                    kind: TRACE,
+                    id: id.clone(),
+                    start: Pos { x: s.a.x, y: s.a.y },
+                    end: Pos { x: s.b.x, y: s.b.y },
+                    width: s.trace.width,
+                    layer: api_lay,
+                    net: net_name.clone(),
+                }
+                edits.push(edit(d, id.clone(), .Some(to_text(m))))
+                created_ids.push(move id)
+                length_nm += pt_dist_nm(s.a.x, s.a.y, s.b.x, s.b.y)
+                leases.push(s)
+            }
+
+            // Place transition vias if the chosen layer is not present on start/end pads.
+            if used_via {
+                let via_size = if nc.via_diameter_nm > 0 { nc.via_diameter_nm }
+                    else if b.setup.via > 0 { b.setup.via } else { 600000 }
+                let via_drill = if nc.via_drill_nm > 0 { nc.via_drill_nm }
+                    else if b.setup.hole > 0 { b.setup.hole } else { 300000 }
+                let cb = pcbnew.board.bit(chosen_layer)
+                if (from_mask & cb) == 0 {
+                    let vid = fresh_id()
+                    let vm = Copper {
+                        kind: VIA, id: vid.clone(), start: Pos { x: line.ax, y: line.ay },
+                        width: via_size, drill: via_drill, layer: F_CU, bottom: B_CU, net: net_name.clone(),
+                    }
+                    edits.push(edit(d, vid.clone(), .Some(to_text(vm))))
+                    created_ids.push(move vid)
+                    vias += 1
+                }
+                if (to_mask & cb) == 0 {
+                    let vid = fresh_id()
+                    let vm = Copper {
+                        kind: VIA, id: vid.clone(), start: Pos { x: line.bx, y: line.by },
+                        width: via_size, drill: via_drill, layer: F_CU, bottom: B_CU, net: net_name.clone(),
+                    }
+                    edits.push(edit(d, vid.clone(), .Some(to_text(vm))))
+                    created_ids.push(move vid)
+                    vias += 1
+                }
+            }
+
+            routed += 1
+            if used_narrow { narrowed += 1 }
+        }
+    }
+
+    if apply_edits(mut d, c, "Sketch route", move edits) is .Some(err) {
+        return move err
+    }
+
+    put_int(mut resp, 1, connections)
+    put_int(mut resp, 2, routed)
+    put_int(mut resp, 3, failed)
+    put_int(mut resp, 4, vias)
+    put_int(mut resp, 5, length_nm)
+    put_bool(mut resp, 6, timed_out)
+    put_double(mut resp, 7, (route_millis() - t0).to_f64())
+    for id in created_ids { put_id(mut resp, 8, id) }
+    resp.push_bytes(fail_buf.view_of())
+    put_int(mut resp, 10, narrowed)
+    good("kiapi.backplane.SketchRouteResponse", move resp)
+}
+
+// ---- OptimizeTracks ----
+
+priv struct TrackRec {
+    item_idx: u64
+    uuid: str
+    is_arc: bool
+    locked: bool
+    net_id: u64
+    net_name: str
+    bl: u64
+    api_layer: u64
+    width: i64
+    ax: i64
+    ay: i64
+    bx: i64
+    by: i64
+}
+
+priv fn pt_key(x: i64, y: i64, bl: u64, net: u64) -> str {
+    "$x,$y,$bl,$net"
+}
+
+priv fn is_collinear_forward(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> bool {
+    let dx1 = (bx - ax).to_f64()
+    let dy1 = (by - ay).to_f64()
+    let dx2 = (cx - bx).to_f64()
+    let dy2 = (cy - by).to_f64()
+    let cross = dx1 * dy2 - dy1 * dx2
+    let dot = dx1 * dx2 + dy1 * dy2
+    cross == 0.0 && dot >= 0.0
+}
+
+priv fn is_obtuse_or_collinear(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> bool {
+    let dx1 = (bx - ax).to_f64()
+    let dy1 = (by - ay).to_f64()
+    let dx2 = (cx - bx).to_f64()
+    let dy2 = (cy - by).to_f64()
+    // Dot product >= 0 means the turning angle is <= 90 deg (interior angle >= 90 deg, i.e. obtuse/right/collinear).
+    dx1 * dx2 + dy1 * dy2 >= 0.0
+}
+
+priv fn is_45_aligned(ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    let dx = if bx >= ax { bx - ax } else { ax - bx }
+    let dy = if by >= ay { by - ay } else { ay - by }
+    dx == 0 || dy == 0 || dx == dy
+}
+
+priv fn segment_free_of_others(mut b: pcbnew.board.Board, idx: pcbnew.router.BoardIndex,
+                               ax: i64, ay: i64, bx: i64, by: i64,
+                               net_id: i64, width: i64, bl: u64, clr: i64,
+                               line_items: Set<u64>) -> bool {
+    let s = pcbnew.router.Segment {
+        a: pcbnew.router.Point { x: ax, y: ay },
+        b: pcbnew.router.Point { x: bx, y: by },
+        trace: pcbnew.router.Trace {
+            net: net_id,
+            width,
+            layers: pcbnew.board.bit(bl),
+            clearance: clr,
+        },
+    }
+    let hits = pcbnew.router.board_hits(mut b, idx, [s])
+    for h in hits {
+        if !line_items.contains(h) { return false }
+    }
+    true
+}
+
+/// Handle `kiapi.backplane.OptimizeTracks`.
+pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Random } {
+    if d.kind != DOC_PCB { return refuse(BAD, "OptimizeTracks requires a PCB document") }
+    if !d.numbered.is_empty() {
+        return refuse(BAD, "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here")
+    }
+
+    let req_ids: Vec<str> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1).lower()
+        if !id.is_empty() { req_ids.push(move id) }
+    }
+    let require_obtuse = uint(body, 3) != 0
+
+    if req_ids.is_empty() {
+        return good("kiapi.backplane.OptimizeTracksResponse", std.bytes.Bytes.new())
+    }
+
+    let now_text = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be rendered") }
+    let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
+
+    // Verify all requested UUIDs exist on the board.
+    let by_uuid: Map<str, u64> = Map.new()
+    for i in 0..b.items.len() {
+        if !b.items[i].uuid.is_empty() {
+            by_uuid.insert(b.items[i].uuid.lower(), i)
+        }
+    }
+    for id in req_ids {
+        if !by_uuid.contains(id) && kicad_doc.item(d.src.doc, id).is_none() {
+            return refuse(BAD, "item not found on board: $id")
+        }
+    }
+
+    // Collect all tracks and arcs, plus pad/via terminal coordinates.
+    let tracks: Vec<TrackRec> = []
+    let item_to_track: Map<u64, u64> = Map.new()
+    let endpoints: Map<str, Vec<u64>> = Map.new()
+    let terminals: Set<str> = Set.new()
+
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Pad || it.kind == .Via {
+            for l in 0u64..64 {
+                if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 {
+                    let _ = terminals.insert(pt_key(it.at.x, it.at.y, l, it.net))
+                }
+            }
+            continue
+        }
+        if it.kind != .Track && it.kind != .Arc { continue }
+        let bl = pcbnew.board.NO_LAYER
+        for l in 0u64..64 {
+            if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 { bl = l; break }
+        }
+        if bl == pcbnew.board.NO_LAYER { continue }
+        let net_name = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+        let ti = tracks.len()
+        let rec = TrackRec {
+            item_idx: i,
+            uuid: it.uuid.lower(),
+            is_arc: it.kind == .Arc,
+            locked: it.locked,
+            net_id: it.net,
+            net_name: move net_name,
+            bl,
+            api_layer: board_layer_to_api(bl),
+            width: it.width,
+            ax: it.at.x,
+            ay: it.at.y,
+            bx: it.end.x,
+            by: it.end.y,
+        }
+        let ka = pt_key(rec.ax, rec.ay, bl, rec.net_id)
+        let kb = pt_key(rec.bx, rec.by, bl, rec.net_id)
+        if endpoints.remove(ka) is .Some(v) { v.push(ti); endpoints.insert(move ka, move v) } else { endpoints.insert(move ka, [ti]) }
+        if endpoints.remove(kb) is .Some(v) { v.push(ti); endpoints.insert(move kb, move v) } else { endpoints.insert(move kb, [ti]) }
+        item_to_track.insert(i, ti)
+        tracks.push(move rec)
+    }
+
+    let limits = pcbnew.router.BoardLimits {
+        copper: std.num.max(b.setup.clearance, 150000),
+        edge: b.setup.edge,
+        hole: b.setup.hole_clearance,
+        cached_pours: true,
+    }
+    let idx = pcbnew.router.board_index(b, limits)
+    let clr = std.num.max(b.setup.clearance, 150000)
+
+    let visited_tracks: Set<u64> = Set.new()
+    let considered: i64 = 0
+    let optimized: i64 = 0
+    let skipped: i64 = 0
+    let skipped_diff_pair: i64 = 0
+    let skipped_arcs: i64 = 0
+    let skipped_locked: i64 = 0
+    let changed_ids: Vec<str> = []
+    let removed_ids: Vec<str> = []
+    let edits: Vec<kicad_doc.Edit> = []
+
+    for id in req_ids {
+        let .Some(bi) = by_uuid.lookup(id) else { continue }
+        let .Some(seed_ti) = item_to_track.lookup(bi) else { continue }
+        if visited_tracks.contains(seed_ti) { continue }
+
+        // Trace maximal unbranched line containing seed_ti (same net, layer, width).
+        let seed = tracks[seed_ti]
+        let chain_rev: Vec<(u64, bool)> = [] // (track_idx, reversed)
+
+        // Walk backward from seed.a
+        let cur_ti = seed_ti
+        let cur_x = seed.ax
+        let cur_y = seed.ay
+        let seen_local: Set<u64> = Set.new()
+        let _ = seen_local.insert(seed_ti)
+        loop {
+            let k = pt_key(cur_x, cur_y, seed.bl, seed.net_id)
+            if terminals.contains(k) { break }
+            let .Some(adj) = endpoints.get_view(k) else { break }
+            if adj.len() != 2 { break }
+            let nxt = if adj[0] == cur_ti { adj[1] } else { adj[0] }
+            if seen_local.contains(nxt) { break }
+            let nt = tracks[nxt]
+            if nt.width != seed.width { break }
+            let _ = seen_local.insert(nxt)
+            if nt.bx == cur_x && nt.by == cur_y {
+                chain_rev.push((nxt, false))
+                cur_x = nt.ax; cur_y = nt.ay
+            } else {
+                chain_rev.push((nxt, true))
+                cur_x = nt.bx; cur_y = nt.by
+            }
+            cur_ti = nxt
+        }
+
+        // Build ordered chain: reversed(chain_rev) + seed + forward walk from seed.b
+        let chain: Vec<(u64, bool)> = []
+        let k = chain_rev.len()
+        while k > 0 {
+            k -= 1
+            chain.push(chain_rev[k])
+        }
+        chain.push((seed_ti, false))
+
+        cur_ti = seed_ti
+        cur_x = seed.bx
+        cur_y = seed.by
+        loop {
+            let key = pt_key(cur_x, cur_y, seed.bl, seed.net_id)
+            if terminals.contains(key) { break }
+            let .Some(adj) = endpoints.get_view(key) else { break }
+            if adj.len() != 2 { break }
+            let nxt = if adj[0] == cur_ti { adj[1] } else { adj[0] }
+            if seen_local.contains(nxt) { break }
+            let nt = tracks[nxt]
+            if nt.width != seed.width { break }
+            let _ = seen_local.insert(nxt)
+            if nt.ax == cur_x && nt.ay == cur_y {
+                chain.push((nxt, false))
+                cur_x = nt.bx; cur_y = nt.by
+            } else {
+                chain.push((nxt, true))
+                cur_x = nt.ax; cur_y = nt.ay
+            }
+            cur_ti = nxt
+        }
+
+        for pair in chain { let _ = visited_tracks.insert(pair.0) }
+        considered += 1
+
+        // Check skip conditions
+        let has_arc = false
+        let has_locked = false
+        let line_items: Set<u64> = Set.new()
+        for pair in chain {
+            let tr = tracks[pair.0]
+            if tr.is_arc { has_arc = true }
+            if tr.locked { has_locked = true }
+            let _ = line_items.insert(tr.item_idx)
+        }
+        if is_diff_pair_net(d, b, seed.net_name) {
+            skipped += 1
+            skipped_diff_pair += 1
+            continue
+        }
+        if has_arc {
+            skipped += 1
+            skipped_arcs += 1
+            continue
+        }
+        if has_locked {
+            skipped += 1
+            skipped_locked += 1
+            continue
+        }
+        if chain.len() <= 1 { continue }
+
+        // Extract ordered vertices P[0..=chain.len()]
+        let pts: Vec<Pos> = []
+        for idx_c in 0..chain.len() {
+            let pair = chain[idx_c]
+            let tr = tracks[pair.0]
+            let sx = if pair.1 { tr.bx } else { tr.ax }
+            let sy = if pair.1 { tr.by } else { tr.ay }
+            let ex = if pair.1 { tr.ax } else { tr.bx }
+            let ey = if pair.1 { tr.ay } else { tr.by }
+            if idx_c == 0 { pts.push(Pos { x: sx, y: sy }) }
+            pts.push(Pos { x: ex, y: ey })
+        }
+
+        // Pass 1: merge consecutive collinear points
+        let simp: Vec<Pos> = [pts[0]]
+        for i in 1..pts.len() - 1 {
+            let prev = simp[simp.len() - 1]
+            let cur = pts[i]
+            let nxt = pts[i + 1]
+            if is_collinear_forward(prev.x, prev.y, cur.x, cur.y, nxt.x, nxt.y) { continue }
+            simp.push(cur)
+        }
+        simp.push(pts[pts.len() - 1])
+
+        // Pass 2: greedy 45/90-aligned collision-free shortcutting
+        let out_pts: Vec<Pos> = [simp[0]]
+        let at: u64 = 0
+        while at + 1 < simp.len() {
+            let best = at + 1
+            let j = simp.len() - 1
+            while j > at + 1 {
+                let pa = simp[at]
+                let pb = simp[j]
+                if is_45_aligned(pa.x, pa.y, pb.x, pb.y) {
+                    let angle_ok = true
+                    if require_obtuse {
+                        if out_pts.len() >= 2 {
+                            let p0 = out_pts[out_pts.len() - 2]
+                            if !is_obtuse_or_collinear(p0.x, p0.y, pa.x, pa.y, pb.x, pb.y) { angle_ok = false }
+                        }
+                        if angle_ok && j + 1 < simp.len() {
+                            let p2 = simp[j + 1]
+                            if !is_obtuse_or_collinear(pa.x, pa.y, pb.x, pb.y, p2.x, p2.y) { angle_ok = false }
+                        }
+                    }
+                    if angle_ok && segment_free_of_others(mut b, idx, pa.x, pa.y, pb.x, pb.y, seed.net_id.to_i64(), seed.width, seed.bl, clr, line_items) {
+                        best = j
+                        break
+                    }
+                }
+                j -= 1
+            }
+            out_pts.push(simp[best])
+            at = best
+        }
+
+        let new_seg_count = out_pts.len() - 1
+        if new_seg_count >= chain.len() { continue }
+
+        // Delete old tracks and create optimized replacements.
+        for pair in chain {
+            let tr = tracks[pair.0]
+            edits.push(edit(d, tr.uuid.clone(), .None))
+            removed_ids.push(tr.uuid.clone())
+        }
+        for i in 0..new_seg_count {
+            let pa = out_pts[i]
+            let pb = out_pts[i + 1]
+            if pa.x == pb.x && pa.y == pb.y { continue }
+            let nid = fresh_id()
+            let m = Copper {
+                kind: TRACE,
+                id: nid.clone(),
+                start: pa,
+                end: pb,
+                width: seed.width,
+                layer: seed.api_layer,
+                net: seed.net_name.clone(),
+            }
+            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
+            changed_ids.push(move nid)
+        }
+        optimized += 1
+    }
+
+    if apply_edits(mut d, c, "Optimize tracks", move edits) is .Some(err) {
+        return move err
+    }
+
+    let o = std.bytes.Bytes.new()
+    put_int(mut o, 1, considered)
+    put_int(mut o, 2, optimized)
+    put_int(mut o, 3, skipped)
+    for id in changed_ids { put_id(mut o, 4, id) }
+    for id in removed_ids { put_id(mut o, 5, id) }
+    put_int(mut o, 6, skipped_diff_pair)
+    put_int(mut o, 7, skipped_arcs)
+    put_int(mut o, 8, skipped_locked)
+    good("kiapi.backplane.OptimizeTracksResponse", move o)
+}

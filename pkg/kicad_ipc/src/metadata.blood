@@ -1,0 +1,116 @@
+/// Non-item settings are immutable between opens or reverts. Decode them
+/// during the existing parse so queries don't rescan the whole board.
+namespace kicad_ipc
+
+priv struct Metadata {
+    aliases: Vec<(u64, str)>
+    grid: Pos = Pos { x: 0, y: 0 }
+    drill: Pos = Pos { x: 0, y: 0 }
+    title: Vec<str>
+    paper: u64 = 2
+    size: Pos = Pos { x: 0, y: 0 }
+    portrait: bool = false
+}
+
+// KiCad accepts display names and file names even on boards with custom labels.
+priv const DISPLAY: [str; 16] = [
+    "B.Adhesive", "F.Adhesive", "B.Paste", "F.Paste", "B.Silkscreen", "F.Silkscreen", "B.Mask", "F.Mask",
+    "User.Drawings", "User.Comments", "User.Eco1", "User.Eco2", "Edge.Cuts", "Margin", "B.Courtyard", "F.Courtyard",
+]
+
+priv fn metadata() -> Metadata {
+    let m = Metadata { aliases: [], title: [] }
+    for i in 0..13 { m.title.push("") }
+    m
+}
+
+priv fn read_settings(mut m: Metadata, key: str, text: str, nodes: [kicad_sexpr.Node], i: u64) {
+    let n = nodes[i]
+    let r = Reader { text: text[n.start..n.end].clone(), nodes: [] }
+    r.nodes = kicad_sexpr.parse(r.text) catch { _ => return }
+    if key == "setup" {
+        if kicad_sexpr.child(r.text, r.nodes, 0, "grid_origin") is .Some(t) { m.grid = point(r, t) }
+        if kicad_sexpr.child(r.text, r.nodes, 0, "aux_axis_origin") is .Some(t) { m.drill = point(r, t) }
+    } else if key == "paper" {
+        let names = ["", "A5", "A4", "A3", "A2", "A1", "A0", "A", "B", "C", "D", "E", "GERBER", "USLetter", "USLegal", "USLedger", "User"]
+        let paper = word(r, 0, 0)
+        for j in 1..names.len() { if names[j] == paper { m.paper = j } }
+        if m.paper == 16 {
+            m.size = Pos { x: mm(r, 0, 1), y: mm(r, 0, 2) }
+            m.portrait = m.size.x < m.size.y
+        } else { m.portrait = word(r, 0, 1) == "portrait" }
+    } else {
+        let j: u64 = 2
+        while j < r.nodes.len() {
+            match head(r.text, r.nodes, j) {
+                "title" => { m.title[0] = word(r, j, 0) }
+                "date" => { m.title[1] = word(r, j, 0) }
+                "rev" => { m.title[2] = word(r, j, 0) }
+                "company" => { m.title[3] = word(r, j, 0) }
+                "comment" => {
+                    let k = std.num.parse_u64(word(r, j, 0)) ?? 0
+                    if k >= 1 && k <= 9 { m.title[k + 3] = word(r, j, 1) }
+                }
+                _ => {}
+            }
+            j = r.nodes[j].after
+        }
+    }
+}
+
+priv fn drawing_sheet(d: Open) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") catch { _ => return "" }
+    let project = std.json.Value.parse(data) catch { _ => return "" }
+    let section = if d.kind == DOC_PCB { "pcbnew" } else { "schematic" }
+    if project.get_view(section) is .Some(x) { return js(x, "page_layout_descr_file") }
+    ""
+}
+
+priv fn layer_label(m: Metadata, n: u64) -> str {
+    for pair in m.aliases { if pair.0 == n { return pair.1.clone() } }
+    if n >= 35 && n <= 50 { return DISPLAY[n - 35].clone() }
+    if n == 62 { return "Rescue" }
+    let name = layer_text(n)
+    if name.is_empty() { "undefined" } else { name }
+}
+
+priv fn settings_reply(d: Open, kind: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let o = std.bytes.Bytes.new()
+    if kind == "kiapi.common.commands.GetTitleBlockInfo" {
+        for j in 0..d.meta.title.len() { put_text(mut o, j + 1, d.meta.title[j]) }
+        return good("kiapi.common.types.TitleBlockInfo", move o)
+    }
+    if kind == "kiapi.common.commands.GetPageSettings" {
+        put_uint(mut o, 1, d.meta.paper)
+        if d.meta.paper == 16 { put_pos(mut o, 2, d.meta.size) }
+        put_uint(mut o, 4, if d.meta.portrait { 2 } else { 1 })
+        put_text(mut o, 5, drawing_sheet(d))
+        return good("kiapi.common.types.PageSettings", move o)
+    }
+    if d.kind != DOC_PCB { return unhandled(kind) }
+    match kind {
+        "kiapi.board.commands.GetBoardLayerName" => {
+            put_text(mut o, 1, layer_label(d.meta, uint(body, 2)))
+            good("kiapi.board.commands.BoardLayerNameResponse", move o)
+        }
+        "kiapi.board.commands.GetBoardLayerByName" => {
+            let name = text(body, 2)
+            let id = layer_number(name)
+            for j in 0..DISPLAY.len() { if DISPLAY[j] == name { id = j + 35 } }
+            for pair in d.meta.aliases { if pair.1 == name { id = pair.0 } }
+            put_uint(mut o, 1, if id == 0 { 1 } else { id })
+            good("kiapi.board.commands.BoardLayerResponse", move o)
+        }
+        "kiapi.board.commands.GetBoardOrigin" => {
+            let p = match uint(body, 2) {
+                1 => d.meta.grid,
+                2 => d.meta.drill,
+                _ => return refuse(BAD, "Unexpected origin type"),
+            }
+            put_int(mut o, 1, p.x)
+            put_int(mut o, 2, p.y)
+            good("kiapi.common.types.Vector2", move o)
+        }
+        _ => unhandled(kind),
+    }
+}

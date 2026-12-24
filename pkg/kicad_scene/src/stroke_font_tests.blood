@@ -1,0 +1,106 @@
+namespace kicad_scene
+
+priv fn default_style() -> TextStyle {
+    TextStyle { width: 1_270_000, height: 1_270_000, thick: 150_000, angle: 0, spacing: 1_000_000, flags: LEFT | TOP }
+}
+
+test "newstroke covers non-ASCII symbols, Greek, arrows, punctuation, and CJK with zero question-mark fallbacks" {
+    let q = newstroke_glyph(63) // '?'
+    let samples = "—–·•±Ωµ°→←↑↓αβγΔπ∑≤≥≠×÷贴片电阻低压差线性稳压中文字体：，（）。、【】１Ａ"
+    for cp in samples.chars() {
+        assert has_newstroke_glyph(cp)
+        let g = newstroke_glyph(cp)
+        assert g.len() >= 4
+        assert g != q
+        assert g != NEWSTROKE_BOX
+    }
+    // Truly unmapped codepoints fall back to the box glyph, never '?'
+    for cp in [0x3400u32, 0x0E01u32, 0x1F600u32] {
+        assert !has_newstroke_glyph(cp)
+        assert newstroke_glyph(cp) == NEWSTROKE_BOX
+        assert newstroke_glyph(cp) != q
+    }
+    // Distinct CJK ideographs produce distinct glyphs
+    assert newstroke_glyph(0x7535) != newstroke_glyph(0x963B)
+}
+
+test "markup handles overbars, subscripts, superscripts, and named character escapes" {
+    let st = default_style()
+    let plain = stroke_text("EN", Pt { x: 0, y: 0 }, st)
+    let barred = stroke_text("~{EN}", Pt { x: 0, y: 0 }, st)
+    assert barred.runs.len() == plain.runs.len() + 1
+    assert text_line_width("~{EN}", st.width) == text_line_width("EN", st.width)
+
+    let normal_w = text_line_width("ISO", st.width)
+    let sub_w = text_line_width("_{ISO}", st.width)
+    let sup_w = text_line_width("^{ISO}", st.width)
+    assert sub_w < normal_w && sub_w > normal_w * 7 / 10
+    assert sup_w == sub_w
+
+    // Subscript sits lower (larger Y in y-down coords) than superscript
+    let sub_b = text_bounds("_{2}", Pt { x: 0, y: 0 }, st)
+    let sup_b = text_bounds("^{2}", Pt { x: 0, y: 0 }, st)
+    assert sub_b is .Some(_) && sup_b is .Some(_)
+    if sub_b is .Some(sb) {
+        if sup_b is .Some(pb) {
+            assert sb.hi.y > pb.hi.y && sb.lo.y > pb.lo.y
+        }
+    }
+
+    // Named escapes match literal characters
+    assert text_line_width("a{slash}b", st.width) == text_line_width("a/b", st.width)
+    assert text_line_width("{lt}x{gt}", st.width) == text_line_width("<x>", st.width)
+    assert text_line_width("{brl}k{brr}", st.width) == text_line_width("{k}", st.width)
+    // Unknown or unclosed braces stay literal
+    assert text_line_width("{other}", st.width) > text_line_width("other", st.width)
+    assert text_line_width("{open", st.width) > text_line_width("open", st.width)
+    // {return} breaks lines just like \n
+    let ret_b = text_bounds("A{return}B", Pt { x: 0, y: 0 }, st)
+    let nl_b = text_bounds("A\nB", Pt { x: 0, y: 0 }, st)
+    assert ret_b == nl_b
+}
+
+test "multiline, justification, mirror, italic, and quarter-turn rotation" {
+    let st = default_style()
+    let one = stroke_text("A", Pt { x: 0, y: 0 }, st)
+    let two = stroke_text("A\nB", Pt { x: 0, y: 0 }, st)
+    assert two.runs.len() > one.runs.len()
+    let b1 = text_bounds("A", Pt { x: 0, y: 0 }, st)
+    let b2 = text_bounds("A\nB", Pt { x: 0, y: 0 }, st)
+    if b1 is .Some(r1) {
+        if b2 is .Some(r2) {
+            assert r2.hi.y > r1.hi.y + st.height
+        }
+    }
+
+    // Mirror flips X around anchor
+    let m_st = TextStyle { width: st.width, height: st.height, thick: st.thick, angle: 0, spacing: 1_000_000, flags: LEFT | TOP | MIRROR }
+    let mb = text_bounds("ABC", Pt { x: 0, y: 0 }, m_st)
+    if mb is .Some(r) { assert r.lo.x < 0 && r.hi.x <= st.thick }
+
+    // 90-degree CCW rotation in y-down sends +X to -Y
+    let r90 = TextStyle { width: st.width, height: st.height, thick: st.thick, angle: 90_000_000, spacing: 1_000_000, flags: LEFT | TOP }
+    let rb = text_bounds("ABCD", Pt { x: 0, y: 0 }, r90)
+    if rb is .Some(r) { assert r.lo.y < -st.height * 2 }
+
+    // Italic shifts top-right further right than upright
+    let it = TextStyle { width: st.width, height: st.height, thick: st.thick, angle: 0, spacing: 1_000_000, flags: LEFT | TOP | ITALIC }
+    let ib = text_bounds("I", Pt { x: 0, y: 0 }, it)
+    let ub = text_bounds("I", Pt { x: 0, y: 0 }, st)
+    if ib is .Some(ir) {
+        if ub is .Some(ur) {
+            assert ir.hi.x > ur.hi.x
+        }
+    }
+}
+
+test "stroke_prim and scene picking work on Unicode silkscreen text" {
+    let pcb = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (37 "F.SilkS" user)) (gr_text "47kΩ ±1% — 电阻 ~{EN}_{ISO}" (at 10 20) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000099") (effects (font (size 1.5 1.5) (thickness 0.15)) (justify left top))))"#
+    let s = build(pcb)?
+    assert s.prims.len() == 1 && s.prims[0].kind == TEXT
+    let stroked = stroke_prim(s, s.prims[0])
+    assert stroked.runs.len() > 25 && stroked.points.len() > 80
+    // Pick hits the Unicode text item at its anchor region
+    let hits = pick(s, 12_000_000, 20_800_000, 0, [])
+    assert !hits.is_empty() && hits[0] == 0
+}
