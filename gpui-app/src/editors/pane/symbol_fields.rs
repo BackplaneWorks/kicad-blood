@@ -61,6 +61,7 @@ struct Symbol {
 /// One part with a reference of its own. Its units are symbols that share all their fields.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
+    inherited: variants::Inherited,
     reference: String,
     unit_refs: Vec<String>,
     symbols: Vec<usize>,
@@ -238,7 +239,8 @@ fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
 }
 
 fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value, variant: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>)>>::new());
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>, variants::Inherited)>>::new());
+    let paths = variants::sheet_flags(sheets, &copies, project, variant);
     for (file, sheet) in sheets {
         let copies = copies(file);
         let library = presets::UnitNames::from_sheet(sheet);
@@ -260,14 +262,17 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
                 let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i, full));
+                parts.entry(key).or_default().push((unit, i, full, paths.get(here).copied().unwrap_or_default()));
             }
         }
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
         units.sort_by_key(|u| u.0);
         let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
-        Part { unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        // A package can have units on different sheets. Only a mark
+        // inherited by every placed unit is forced for the whole package.
+        let inherited = units.iter().map(|u| u.3).reduce(variants::Inherited::common).unwrap_or_default();
+        Part { inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -341,6 +346,7 @@ impl Table {
     }
     fn of_part(&self, p: usize, c: usize) -> &str {
         let part = &self.parts[p];
+        if let Some(mark) = part.inherited.value(&self.columns[c].name) { return mark; }
         if self.columns[c].name == REFERENCE { &part.reference } else { part.symbols.first().map_or("", |&s| self.of_symbol(s, c)) }
     }
     /// The different texts that the parts of a row have in a column, by the alphabet as in KiCad.
@@ -432,7 +438,9 @@ impl Table {
             Some(m) => if text.trim().is_empty() { "" } else { m.says },
             None => text,
         };
-        let symbols: Vec<usize> = r.parts.iter().flat_map(|&p| self.parts[p].symbols.iter().copied()).collect();
+        let symbols: Vec<usize> = r.parts.iter()
+            .filter(|&&p| self.parts[p].inherited.value(&self.columns[c].name).is_none())
+            .flat_map(|&p| self.parts[p].symbols.iter().copied()).collect();
         for s in symbols {
             let filed = self.symbols[s].values.get(self.columns[c].filed()).map_or("", String::as_str);
             if filed == text {
