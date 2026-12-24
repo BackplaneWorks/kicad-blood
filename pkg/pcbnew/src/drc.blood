@@ -1586,6 +1586,11 @@ priv fn hit(h: pcbnew.geom.Hit, clearance: i64) -> bool {
     h.d == 0.0 || h.d < least.to_f64()
 }
 
+/// The point KiCad marks where `i` and `j` come closer than `clearance`, given their copper or holes.
+priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit) -> pcbnew.geom.P {
+    pcbnew.parts.marker(b, i, x, j, y, std.num.max(0i64, clearance - EPS)) ?? h.at
+}
+
 /// Net tie pads let their own net run up to the pad.
 priv fn tied(b: pcbnew.board.Board, net: u64, layer: u64, at: pcbnew.geom.P, other: u64) -> bool {
     let f = b.items[other].fp
@@ -1732,6 +1737,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
             }
             let h = wire_gap(b, i, j, sx, sy, c)
             if h.d < pcbnew.geom.FAR && hit(h, c) {
+                h.at = marked(b, i, sx, j, sy, c, h)
                 if (nx != NONE && nx != 0 && tied(b, nx, layer, h.at, j)) || (ny != NONE && ny != 0 && tied(b, ny, layer, h.at, i)) {
                     // Allowed by the net tie.
                 } else {
@@ -1757,9 +1763,10 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         let f = pcbnew.rules.find(r, b, .HoleClearance, q, p, layer)
         if f.severity == .Ignore { continue }
         let c = f.min ?? 0
-        let h = pcbnew.geom.gap(b.geo, if turn == 0 { sx } else { sy }, physical_bore(b,q,layer), c)
+        let own = if turn == 0 { sx } else { sy }
+        let h = pcbnew.geom.gap(b.geo, own, physical_bore(b,q,layer), c)
         if h.d < pcbnew.geom.FAR && hit(h, c) {
-            let v = both("hole_clearance", p, q, h.at, layer)
+            let v = both("hole_clearance", p, q, marked(b, p, own, q, physical_bore(b,q,layer), c, h), layer)
             v.actual = h.d.to_i64()
             v.limit = c
             v.rule = f.rule
@@ -1824,7 +1831,9 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         let c = f.min ?? 0
         if f.severity != .Ignore && c > 0 {
             let h = pcbnew.geom.gap(b.geo, sx, sy, c)
-            if h.d < pcbnew.geom.FAR && hit(h, c) && !tied(b, x.net, layer, h.at, j) {
+            let close = h.d < pcbnew.geom.FAR && hit(h, c)
+            if close { h.at = marked(b, i, sx, j, sy, c, h) }
+            if close && !tied(b, x.net, layer, h.at, j) {
                 let short = h.d < 1.0 && x.net != 0 && ny != 0
                 let v = both(if short { "shorting_items" } else { "clearance" }, i, j, h.at, layer)
                 v.actual = h.d.to_i64()
@@ -1840,11 +1849,16 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let c = f.min ?? 0
     if f.severity == .Ignore || c <= 0 { return }
     let a = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: x.at }
+    let first = true
     if pads && y.hr > 0 && lit_x { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
-    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y { a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c) }
+    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y {
+        a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c)
+        first = false
+    }
     if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
-        let v = both("hole_clearance", i, j, a.at, layer)
+        let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a) }
+        let v = both("hole_clearance", i, j, at, layer)
         v.actual = a.d.to_i64()
         v.limit = c
         v.rule = f.rule
@@ -1888,7 +1902,8 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                 let h = pcbnew.geom.gap(b.geo, shape(s, b, i, layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
                     let short = cut_out && h.d == 0.0 && net != NONE
-                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, h.at, layer)
+                    let at = marked(b, i, shape(s, b, i, layer), z, fill, c, h)
+                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, at, layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -1902,7 +1917,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             if f.severity != .Ignore && c > 0 {
                 let h = pcbnew.geom.gap(b.geo, physical_bore(b,i,layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
-                    let v = both("hole_clearance", i, z, h.at, layer)
+                    let v = both("hole_clearance", i, z, marked(b, i, physical_bore(b,i,layer), z, fill, c, h), layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
