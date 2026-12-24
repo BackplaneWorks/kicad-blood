@@ -283,6 +283,9 @@ pub enum Edit {
         /// Where it points: 0 right, 90 up.
         #[serde(default)]
         turn: f64,
+        /// The direction of a hierarchical one, `input` when it is empty.
+        #[serde(default)]
+        shape: String,
     },
     /// The short slanted line that joins a wire to a bus.
     BusEntry { at: XY, size: XY },
@@ -496,6 +499,8 @@ pub enum Mode {
     Sheet { name: String, file: String },
     /// The pins still to be placed on a sheet, with their shapes.
     SheetPin { left: Vec<(String, String)> },
+    /// The hierarchical labels still to be placed in a sheet, for pins that it has.
+    Inside { left: Vec<(String, String)> },
     Junction,
     NoConnect,
     PlaceSymbol(String),
@@ -792,7 +797,7 @@ pub fn repeated(edit: &Edit) -> Option<Edit> {
         Edit::Wire { points, bus } => Edit::Wire { points: points.iter().map(down).collect(), bus: *bus },
         Edit::Junction { at } => Edit::Junction { at: down(at) },
         Edit::NoConnect { at } => Edit::NoConnect { at: down(at) },
-        Edit::Label { at, text, kind, turn } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind, turn: *turn },
+        Edit::Label { at, text, kind, turn, shape } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind, turn: *turn, shape: shape.clone() },
         Edit::BusEntry { at, size } => Edit::BusEntry { at: down(at), size: *size },
         Edit::Unfold { at, size, net, label, turn, .. } => {
             // The wire follows by itself; the entry and its label are what one repeats.
@@ -896,7 +901,7 @@ impl Tools {
         self.part = Part::default();
         // A label does not start out turned as the last part was.
         let sort = |m: &Mode| match m {
-            Mode::Label { .. } | Mode::Unfold { .. } => 1,
+            Mode::Label { .. } | Mode::Inside { .. } | Mode::Unfold { .. } => 1,
             Mode::BusEntry => 2,
             _ => 0,
         };
@@ -1005,7 +1010,7 @@ impl Tools {
     }
     /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
     pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
-        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_) | Mode::Label { .. } | Mode::BusEntry | Mode::Unfold { .. }) {
+        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_) | Mode::Label { .. } | Mode::Inside { .. } | Mode::BusEntry | Mode::Unfold { .. }) {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
         }
@@ -1548,6 +1553,7 @@ impl Tools {
             | Mode::BusEntry
             | Mode::Text(_)
             | Mode::Label { .. }
+            | Mode::Inside { .. }
             | Mode::PlaceSymbol(_)
             | Mode::PlaceUnit { .. }
             | Mode::PlaceFootprint(_) => self.placing(at).into_iter().collect(),
@@ -1560,8 +1566,12 @@ impl Tools {
             Mode::NoConnect => Edit::NoConnect { at },
             Mode::Text(text) => Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height, pen: Some(self.pen()) },
             Mode::BusEntry => Edit::BusEntry { at, size: bus_entry(self.angle) },
-            Mode::Label { text, kind } => Edit::Label { at, text, kind, turn: self.angle },
-            Mode::Unfold { net, .. } => Edit::Label { at, text: net, kind: LabelKind::Local, turn: self.angle },
+            Mode::Label { text, kind } => Edit::Label { at, text, kind, turn: self.angle, shape: String::new() },
+            Mode::Inside { left } => {
+                let (text, shape) = left.into_iter().next()?;
+                Edit::Label { at, text, kind: LabelKind::Hier, turn: self.angle, shape }
+            }
+            Mode::Unfold { net, .. } => Edit::Label { at, text: net, kind: LabelKind::Local, turn: self.angle, shape: String::new() },
             Mode::PlaceSymbol(lib_id) => Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None, part: self.part.clone() },
             Mode::PlaceUnit { like, unit, .. } => Edit::PlaceUnit { like, unit, at, angle: self.angle },
             Mode::PlaceFootprint(lib_id) => Edit::PlaceFootprint { lib_id, at, angle: self.angle },

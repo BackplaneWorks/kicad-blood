@@ -283,7 +283,7 @@ fn swap(a: &mut Sexpr, b: &mut Sexpr) -> R<()> {
 
 impl Doc {
     /// A new label with the project's letters, or a class flag.
-    pub(in crate::engine::blood) fn new_label(&self, kind: LabelKind, text: &str, at: XY, turn: f64) -> Sexpr {
+    pub(in crate::engine::blood) fn new_label(&self, kind: LabelKind, text: &str, at: XY, turn: f64, shape: &str) -> Sexpr {
         let ratios = self.ratios();
         if kind == LabelKind::Flag {
             let mut n = self.class_flag(at, text);
@@ -291,7 +291,7 @@ impl Doc {
             return n;
         }
         let effects = list("effects", [plain_font(self.letter())]);
-        label(key(Becomes::Label(kind)), &filed_name(text), "input", at.map(iu), turn.round() as i64, effects, &ratios)
+        label(key(Becomes::Label(kind)), &filed_name(text), if shape.is_empty() { "input" } else { shape }, at.map(iu), turn.round() as i64, effects, &ratios)
     }
     pub(in crate::engine::blood) fn change_texts(&self, ids: &[u64], to: Becomes, grid: f64) -> R<Batch> {
         let (ratios, letter, mut batch) = (self.ratios(), self.letter(), Batch::default());

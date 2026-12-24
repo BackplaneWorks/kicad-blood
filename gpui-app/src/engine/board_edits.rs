@@ -764,7 +764,7 @@ impl Doc {
             Edit::ChangeText { ids, to, grid } if !board => batch = self.change_texts(ids, *to, *grid)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
-                batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn)];
+                batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn, "")];
                 batch.put.extend(super::placement::wire(points, false)?);
             }
             Edit::Autoplace { ids } if !board => batch = self.autoplace(ids)?,

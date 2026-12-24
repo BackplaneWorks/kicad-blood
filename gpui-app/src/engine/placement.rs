@@ -235,9 +235,9 @@ impl Doc {
             Edit::NoConnect { at } if self.kind == KB_DOC_SCHEMATIC => {
                 vec![list("no_connect", [point("at", *at)?, fresh()])]
             }
-            Edit::Label { at, text, kind, turn } if self.kind == KB_DOC_SCHEMATIC => {
+            Edit::Label { at, text, kind, turn, shape } if self.kind == KB_DOC_SCHEMATIC => {
                 position(*at, *turn)?;
-                vec![self.new_label(*kind, text, *at, *turn)]
+                vec![self.new_label(*kind, text, *at, *turn, shape)]
             }
             Edit::BusEntry { at, size } if self.kind == KB_DOC_SCHEMATIC => {
                 point("at", *at)?;
@@ -801,7 +801,7 @@ fn insert_and_reopen() {
         Edit::Label {
             at: [10., 10.],
             kind: crate::editors::tools::LabelKind::Local,
-            text: "TEST".into(), turn: 0.,
+            text: "TEST".into(), turn: 0., shape: String::new(),
         },
         Edit::Wire {
             points: vec![[35., 20.], [40., 20.]],

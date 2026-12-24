@@ -166,6 +166,12 @@ impl KicadBloodPane {
                     sheet.tools.set_mode(if left.is_empty() { Mode::Select } else { Mode::SheetPin { left } });
                 }
             }
+            Edit::Label { text, .. } => {
+                if let Mode::Inside { left } = sheet.tools.mode() {
+                    let left: Vec<_> = left.iter().filter(|l| l.0 != *text).cloned().collect();
+                    sheet.tools.set_mode(if left.is_empty() { Mode::Select } else { Mode::Inside { left } });
+                }
+            }
             _ => {}
         }
     }

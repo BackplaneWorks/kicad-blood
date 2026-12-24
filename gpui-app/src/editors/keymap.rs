@@ -38,6 +38,8 @@ pub enum Command {
     AllSheetPins,
     /// Pins of a sheet with no label inside go away.
     CleanSheetPins,
+    /// Pins of all sheets beside the labels inside.
+    SyncSheetPins,
     NetClass,
     NextUnit,
     /// The slanted end of a wire on a bus.
