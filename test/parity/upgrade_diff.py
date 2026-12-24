@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pcb/sch upgrade against kicad-cli: same exit status, output and file, and
 no change at all when KiCad's writer is needed but not available."""
-import collections, concurrent.futures, os, re, shutil, subprocess, sys, tempfile
+import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
@@ -41,19 +41,6 @@ def cases():
     return out + [f for f in sheets[::4] if f not in out]
 
 
-def close(a, b):
-    """Same lines, but for text positions a nanometre or two apart: KiCad
-    moves the texts of turned footprints that much each time it loads them."""
-    a, b = sorted((collections.Counter(a) - collections.Counter(b)).elements()), sorted((collections.Counter(b) - collections.Counter(a)).elements())
-    if len(a) != len(b) or not all(l.strip().startswith(b"(at ") for l in a + b): return False
-    at = [[tuple(float(n) for n in l.strip()[4:-1].split()) for l in side] for side in (a, b)]
-    for p in at[0]:
-        near = next((q for q in at[1] if len(p) == len(q) and max(map(lambda x, y: abs(x - y), p, q)) < 4e-6), None)
-        if near is None: return False
-        at[1].remove(near)
-    return True
-
-
 def run(cli, src, folder, env):
     folder.mkdir()
     f = folder / src.name
@@ -75,11 +62,11 @@ def check(args):
     want = run(ORACLE, src, tmp / f"{i}o", base)
     linked = run(BIN, src, tmp / f"{i}b", base | {"BLOOD_KICAD_BRIDGE": ORACLE})
     alone = run(BIN, src, tmp / f"{i}n", base)
-    bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b and not (n == "file" and close(a, b))]
+    bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
     native = alone[0] == 0
-    if native and want[:3] != alone[:3] or native and want[3] != alone[3] and not close(want[3], alone[3]): bad.append("native result differs")
+    if native and want[:3] != alone[:3] or native and want[3] != alone[3]: bad.append("native result differs")
     if not native and alone[0] != 2: bad.append(f"status {alone[0]} without KiCad")
     return src, native, bad, native and not untouched
 
@@ -114,8 +101,7 @@ def main():
         work = [(i, f, Path(t)) for i, f in enumerate(cases())]
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check, work))
-            # Teardrops of these come in an order of KiCad's own.
-            again = [w for w in work if w[1].stem not in KNOWN | {"issue24175", "issue25580", "teardrop_spike", "reverse_via"}][::4]
+            again = [w for w in work if w[1].stem not in KNOWN][::4]
             forced = list(pool.map(check_force, again))
     for src, _, why, _ in forced:
         if why: print(f"FAIL {src}: {', '.join(why)}")
