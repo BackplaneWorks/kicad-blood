@@ -1,0 +1,538 @@
+namespace pcbnew.footprint_library;
+
+// A footprint taken off a board and turned into a library entry, as KiCad's
+// SaveFootprintToLibrary does: no nets, no placement, on the front, unrotated.
+
+pub enum Refused { NotAFootprint, Name { name: str }, Syntax { at: u64 }, Unsupported { what: str } }
+
+// Placement of the footprint on its board, nm and microdegrees.
+priv struct Frame { x: i64, y: i64, angle: i64, back: bool, absolute: bool }
+
+priv const TURN: i64 = 360000000
+priv const HALF: i64 = 180000000
+
+priv fn turn(a: i64) -> i64 {
+    let r = a % TURN
+    if r < 0 { r + TURN } else { r }
+}
+
+priv fn num(t: kicad_sexpr.Tree, i: u64) -> i64 { kicad_sexpr.fixed(t.arg(i), 6) ?? 0 }
+priv fn dec(v: i64) -> kicad_sexpr.Tree { .Atom(kicad_sexpr.unfixed(v, 6)) }
+
+// Board to footprint coordinates, the inverse of KiCad's RotatePoint and move.
+priv fn local(f: Frame, x: i64, y: i64) -> (i64, i64) {
+    let dx = x - f.x
+    let dy = y - f.y
+    let a = turn(-f.angle)
+    if a == 0 { return (dx, dy) }
+    if a == 90000000 { return (dy, -dx) }
+    if a == HALF { return (-dx, -dy) }
+    if a == 270000000 { return (-dy, dx) }
+    let r = a.to_f64() * std.f64.PI / 180000000.0
+    let s = std.f64.sin(r)
+    let c = std.f64.cos(r)
+    (nearest(dy.to_f64() * s + dx.to_f64() * c), nearest(dy.to_f64() * c - dx.to_f64() * s))
+}
+
+priv fn nearest(v: f64) -> i64 { if v < 0.0 { (v - 0.5).to_i64() } else { (v + 0.5).to_i64() } }
+
+priv fn flip_name(s: str) -> str {
+    if s.len() < 3 || s.byte(1) != '.' { return s.clone() }
+    let tail: view str = s[1..s.len()]
+    if !(tail == ".Cu" || tail == ".SilkS" || tail == ".Adhes" || tail == ".Mask" || tail == ".Paste" ||
+        tail == ".CrtYd" || tail == ".Fab") { return s.clone() }
+    if s.byte(0) == 'F' { return "B$tail" }
+    if s.byte(0) == 'B' { return "F$tail" }
+    s.clone()
+}
+
+// Where KiCad puts a layer in a list: wildcards first, then by layer number.
+priv fn layer_rank(s: str) -> u64 {
+    if s.starts_with("*.") || s.starts_with("F&B") { return 0 }
+    let names = ["F.Cu", "F.Mask", "B.Cu", "B.Mask", "F.SilkS", "B.SilkS", "F.Adhes", "B.Adhes", "F.Paste",
+        "B.Paste", "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User", "Edge.Cuts", "Margin", "B.CrtYd",
+        "F.CrtYd", "B.Fab", "F.Fab"]
+    for i in 0..names.len() { if names[i] == s { return i + 1 } }
+    100
+}
+
+priv fn flip_layers(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let names: Vec<str> = []
+    let rest: Vec<kicad_sexpr.Tree> = []
+    for i in 1..items.len() {
+        let raw = items[i].raw()
+        if raw == "knockout" { rest.push(items[i].clone()) } else { names.push(flip_name(items[i].text())) }
+    }
+    if items[0].raw() != "layer" {
+        // Stable, so inner and user layers keep the order they came in.
+        for i in 1..names.len() {
+            let j = i
+            while j > 0 && layer_rank(names[j]) < layer_rank(names[j - 1]) {
+                let t = names[j].clone()
+                names[j] = names[j - 1].clone()
+                names[j - 1] = move t
+                j -= 1
+            }
+        }
+    }
+    let out: Vec<kicad_sexpr.Tree> = [items[0].clone()]
+    for n in names { out.push(kicad_sexpr.quoted(n)) }
+    for r in move rest { out.push(move r) }
+    out
+}
+
+priv fn is_front_or_back(layer: str) -> bool { layer != flip_name(layer) || layer.ends_with(".Cu") }
+
+// Mirrors one shape's coordinates and layers. Values are relative already.
+priv fn mirror(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    match t {
+        .Atom(_) => t.clone(),
+        .List(items) => {
+            let name = t.head()
+            if name == "layer" || name == "layers" || name == "private_layers" { return .List(flip_layers(items)) }
+            if name == "xy" || name == "start" || name == "end" || name == "mid" || name == "center" ||
+                name == "offset" || name == "rect_delta" {
+                if items.len() < 3 { return t.clone() }
+                return .List([items[0].clone(), items[1].clone(), dec(-num(t, 1))])
+            }
+            if name == "model" || name == "property" && items.len() == 2 { return t.clone() }
+            if name == "chamfer" {
+                let out: Vec<kicad_sexpr.Tree> = [items[0].clone()]
+                for c in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+                    let from = if c.starts_with("top") { c.replace("top", "bottom") } else { c.replace("bottom", "top") }
+                    for i in 1..items.len() { if items[i].raw() == from { out.push(kicad_sexpr.atom(c)) } }
+                }
+                return .List(move out)
+            }
+            let out: Vec<kicad_sexpr.Tree> = []
+            for x in items { out.push(mirror(x)) }
+            if name == "fp_arc" || name == "gr_arc" { swap_ends(mut out) }
+            .List(move out)
+        }
+    }
+}
+
+// A mirrored arc turns the other way, so it starts where it ended.
+priv fn swap_ends(mut items: Vec<kicad_sexpr.Tree>) {
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    for i in 0..items.len() {
+        if items[i].head() == "start" { a = .Some(i) }
+        if items[i].head() == "end" { b = .Some(i) }
+    }
+    let .Some(i) = a else { return }
+    let .Some(j) = b else { return }
+    let start: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("start")]
+    let end: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("end")]
+    let later = items[j].items()
+    let first = items[i].items()
+    for k in 1..later.len() { start.push(later[k].clone()) }
+    for k in 1..first.len() { end.push(first[k].clone()) }
+    items[i] = .List(move start)
+    items[j] = .List(move end)
+}
+
+// Changes the justification: `mirror` toggles mirroring, `half` turns the text
+// round its own anchor.
+priv fn justify(t: kicad_sexpr.Tree, mirrored: bool, half: bool) -> kicad_sexpr.Tree {
+    let .Some(effects) = t.find("effects") else { return t.clone() }
+    let old = match effects.find("justify") { .Some(j) => j, .None => kicad_sexpr.atoms("justify", []) }
+    let h = ""
+    let v = ""
+    let m = false
+    for x in old.items() {
+        let s = x.raw()
+        if s == "left" || s == "right" { h = move s }
+        else if s == "top" || s == "bottom" { v = move s }
+        else if s == "mirror" { m = true }
+    }
+    if mirrored { m = !m }
+    if half {
+        h = if h == "left" { "right" } else if h == "right" { "left" } else { "" }
+        v = if v == "top" { "bottom" } else if v == "bottom" { "top" } else { "" }
+    }
+    let words: Vec<str> = []
+    if !h.is_empty() { words.push(move h) }
+    if !v.is_empty() { words.push(move v) }
+    if m { words.push("mirror") }
+    let e = effects.without(["justify"])
+    if !words.is_empty() {
+        let out: Vec<kicad_sexpr.Tree> = []
+        for x in e.items() {
+            let font = x.head() == "font"
+            out.push(x.clone())
+            if font { out.push(kicad_sexpr.atoms("justify", words)) }
+        }
+        e = .List(move out)
+    }
+    t.with("effects", move e)
+}
+
+// Text and fields: relative angle, mirrored to the front, kept upright.
+priv fn text(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    // KiCad draws the glyphs of outline fonts again from the text.
+    let out = t.without(["render_cache"])
+    let .Some(at) = out.find("at") else { return out }
+    let y = num(at, 1)
+    let angle = turn(num(at, 2) - f.angle)
+    let layer = out.value("layer", 0)
+    let toggled = false
+    if f.back {
+        y = -y
+        angle = turn(HALF - angle)
+        toggled = is_front_or_back(layer)
+        if out.find("layer") is .Some(l) { out = out.with("layer", mirror(l)) }
+    }
+    let half = angle >= HALF && out.value("unlocked", 0) != "yes"
+    if half { angle = turn(angle + HALF) }
+    out = out.with("at", .List([kicad_sexpr.atom("at"), dec(num(at, 0)), dec(y), dec(angle)]))
+    if toggled || half { justify(out, toggled, half) } else { out }
+}
+
+priv fn pad(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    let out = t.without(["net", "pinfunction", "pintype", "zone_layer_connections", "tstamp"])
+    if f.back { out = mirror(out) }
+    let .Some(at) = t.find("at") else { return out }
+    let y = num(at, 1)
+    // A pad without an angle stands square on the board, whatever the footprint does.
+    let angle = turn(num(at, 2) - f.angle)
+    if f.back {
+        y = -y
+        angle = turn(-angle)
+    }
+    let values: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("at"), dec(num(at, 0)), dec(y)]
+    if angle != 0 { values.push(dec(angle)) }
+    out = out.with("at", .List(move values))
+    out
+}
+
+// Zones and points were stored in board coordinates before board format 20260616.
+priv fn unplace(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    match t {
+        .Atom(_) => t.clone(),
+        .List(items) => {
+            let name = t.head()
+            if name == "xy" || name == "at" || name == "start" || name == "mid" || name == "end" {
+                let p = local(f, num(t, 0), num(t, 1))
+                return .List([items[0].clone(), dec(p.0), dec(p.1)])
+            }
+            let out: Vec<kicad_sexpr.Tree> = []
+            for x in items { out.push(unplace(x, f)) }
+            .List(move out)
+        }
+    }
+}
+
+priv fn textbox(t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    let out = t.without(["render_cache"])
+    if !f.back { return out }
+    let layer = out.value("layer", 0)
+    out = mirror(out)
+    let angle = turn(HALF - (kicad_sexpr.fixed(out.value("angle", 0), 6) ?? 0))
+    if out.find("angle").is_some() {
+        if angle == 0 { out = out.without(["angle"]) }
+        else { out = out.with("angle", .List([kicad_sexpr.atom("angle"), dec(angle)])) }
+    } else {
+        let more: Vec<kicad_sexpr.Tree> = []
+        for x in out.items() {
+            if x.head() == "layer" { more.push(.List([kicad_sexpr.atom("angle"), dec(angle)])) }
+            more.push(x.clone())
+        }
+        out = .List(move more)
+    }
+    if is_front_or_back(layer) { justify(out, true, false) } else { out }
+}
+
+pub fn valid_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains(":") &&
+        name != "." && !name.contains("..")
+}
+
+// The entry's name in its library when the caller gives none.
+pub fn default_name(t: kicad_sexpr.Tree) -> str {
+    let id = t.arg(0)
+    let at = id.find(":") catch { NotFound { .. } => { return id } }
+    let item = id[at + 1..id.len()].clone()
+    if !item.is_empty() { return item }
+    field(t, "Value")
+}
+
+pub fn field(t: kicad_sexpr.Tree, name: str) -> str {
+    for x in t.items() { if x.head() == "property" && x.arg(0) == name { return x.arg(1) } }
+    ""
+}
+
+// First version that keeps footprint children in the footprint's own frame, and
+// the first whose library files wrap the footprint in a header of their own.
+priv const OWN_FRAME: i64 = 20260616
+priv const WRAPPED: i64 = 20261031
+
+// Turns the `(footprint ...)` of a board of format `version` into the text of a
+// `.kicad_mod` file of the same format. `files` is the board's own
+// `(embedded_files ...)`: a footprint on a board only names the files it uses.
+pub fn entry(source: str, version: i64, generator_version: str, name: str, files: Option<kicad_sexpr.Tree>) -> str fails { Refused } {
+    let t = kicad_sexpr.tree(source) catch { kicad_sexpr.Bad { at } => { fail Refused.Syntax { at } } }
+    if t.head() != "footprint" && t.head() != "module" { fail Refused.NotAFootprint }
+    if !valid_name(name) { fail Refused.Name { name: name.clone() } }
+    let absolute = version < OWN_FRAME
+    let f = Frame { x: 0, y: 0, angle: 0, back: t.value("layer", 0) == "B.Cu", absolute }
+    if t.find("transform") is .Some(m) {
+        if m.find("translate") is .Some(p) {
+            f.x = num(p, 0)
+            f.y = num(p, 1)
+        }
+        f.angle = kicad_sexpr.fixed(m.value("rotate", 0), 6) ?? 0
+    } else if t.find("at") is .Some(p) {
+        f.x = num(p, 0)
+        f.y = num(p, 1)
+        f.angle = num(p, 2)
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name)]
+    if version < WRAPPED {
+        out.push(kicad_sexpr.atoms("version", ["$version"]))
+        out.push(kicad_sexpr.strings("generator", ["pcbnew"]))
+        out.push(kicad_sexpr.strings("generator_version", [generator_version.clone()]))
+    }
+    if t is .List(items) {
+        for i in 2..items.len() {
+            let x = items[i]
+            let kind = x.head()
+            if x is .Atom(_) || kind == "locked" || kind == "placed" || kind == "uuid" || kind == "tstamp" ||
+                kind == "tedit" || kind == "at" || kind == "transform" || kind == "path" || kind == "sheetname" ||
+                kind == "sheetfile" || kind == "units" || kind == "variant" || kind == "version" ||
+                kind == "generator" || kind == "generator_version" { continue }
+            if kind == "layer" {
+                out.push(kicad_sexpr.strings("layer", ["F.Cu"]))
+            } else if kind == "property" && x.find("at").is_some() {
+                let which = x.arg(0)
+                let p = text(x, f)
+                if which == "Reference" || which == "Value" {
+                    if p.find("at") is .Some(at) {
+                        p = p.with("at", .List([kicad_sexpr.atom("at"), dec(num(at, 0)), dec(num(at, 1)), dec(0)]))
+                    }
+                    let v = p.items()
+                    v[2] = kicad_sexpr.quoted(if which == "Value" { name.clone() } else { "REF**" })
+                    p = .List(move v)
+                }
+                out.push(move p)
+            } else if kind == "fp_text" {
+                out.push(text(x, f))
+            } else if kind == "pad" {
+                out.push(pad(x, f))
+            } else if kind == "zone" || kind == "point" {
+                let z = x.without(["net", "net_name"])
+                if absolute { z = unplace(z, f) }
+                if f.back { z = mirror_point(z) }
+                out.push(move z)
+            } else if kind == "embedded_files" {
+                out.push(filled(x, files))
+            } else if kind == "fp_text_box" {
+                out.push(textbox(x, f))
+            } else if f.back && (kind == "dimension" || kind == "barcode" || kind == "table" || kind == "image") {
+                fail Refused.Unsupported { what: move kind }
+            } else if f.back {
+                out.push(mirror(x.without(["net"])))
+            } else {
+                out.push(x.without(["net"]))
+            }
+        }
+    }
+    let body: kicad_sexpr.Tree = .List(move out)
+    if version < WRAPPED { return body.pretty() }
+    let file: kicad_sexpr.Tree = .List([kicad_sexpr.atom("kicad_footprint_lib"),
+        kicad_sexpr.atoms("version", ["$version"]), kicad_sexpr.strings("generator", ["pcbnew"]),
+        kicad_sexpr.strings("generator_version", [generator_version.clone()]), move body])
+    file.pretty()
+}
+
+// Gives each embedded file its data, matched by name and checksum.
+priv fn filled(t: kicad_sexpr.Tree, files: Option<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let .Some(store) = files else { return t.clone() }
+    let stored = store.items()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        let full = x.clone()
+        if x.head() == "file" && x.find("data").is_none() {
+            for y in stored {
+                if y.head() == "file" && y.value("name", 0) == x.value("name", 0) &&
+                    y.value("checksum", 0) == x.value("checksum", 0) { full = y.clone() }
+            }
+        }
+        out.push(move full)
+    }
+    .List(move out)
+}
+
+// A point carries `at`, a zone only outlines.
+priv fn mirror_point(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let at = t.find("at")
+    let out = if t.head() == "point" { t.clone() } else { mirror(t) }
+    if at is .Some(p) { out = out.with("at", .List([kicad_sexpr.atom("at"), dec(num(p, 0)), dec(-num(p, 1))])) }
+    out
+}
+
+@derive(std.Json)
+pub struct SaveRequest {
+    pub board: str, pub text: str = "", pub footprint_id: str, pub library: str, pub name: str = "",
+    pub overwrite: bool = false, pub create_library_if_missing: bool = false, pub relink_board_footprint: bool = false,
+    pub global_table: str = "", pub env: Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct SaveReply {
+    pub saved: bool = false, pub already_exists: bool = false, pub library_nickname: str = "", pub entry_name: str = "",
+    pub file_path: str = "", pub error: str = "",
+    // With relink_board_footprint: the footprint as it should be on the board.
+    pub relinked: str = "",
+}
+
+priv fn failed(why: str) -> SaveReply { SaveReply { error: why.clone() } }
+
+priv fn folder_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+priv struct Library { row: kicad_sexpr.LibraryRow, path: str }
+
+// Rows of a table and of the tables it includes, project first.
+priv fn rows_at(path: str, vars: Map<str, str>, depth: u64, mut out: Vec<Library>) needs { std.sys.Fs } {
+    if depth > 8 || path.is_empty() { return }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => { return } }
+    let rows = kicad_sexpr.read_table(text) catch { kicad_sexpr.Bad { .. } => { return } }
+    for r in rows {
+        let full = kicad_sexpr.expand(r.uri, vars)
+        if r.kind == "Table" {
+            if !r.disabled { rows_at(full, vars, depth + 1, mut out) }
+            continue
+        }
+        while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+        out.push(Library { row: r.clone(), path: move full })
+    }
+}
+
+// KiCad's own file name rule: characters a file system refuses become `_`.
+priv fn file_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let bad = c < 32 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == 92 || c == '|' ||
+            c == '?' || c == '*'
+        out.push_byte(if bad { '_' } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Saves one footprint of a board into a `.pretty` library. The library is a
+/// nickname of the project or global table, or a path.
+pub fn save(r: SaveRequest) -> SaveReply needs { std.sys.Fs } {
+    let text = r.text.clone()
+    if text.is_empty() {
+        text = std.sys.Fs.read_text(r.board) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { return failed("cannot read the board '${r.board}'") }
+        }
+    }
+    if r.footprint_id.is_empty() { return failed("footprint_id is required") }
+    let nodes = kicad_sexpr.parse(text) catch {
+        kicad_sexpr.Bad { at } => { return failed("the board has a syntax error at byte $at") }
+    }
+    let version: i64 = 0
+    let writer = ""
+    let files: Option<kicad_sexpr.Tree> = .None
+    let found: Option<u64> = .None
+    let j: u64 = 1
+    while j < nodes[0].after {
+        let n = nodes[j]
+        if n.list && j + 1 < n.after {
+            let kind: view str = text[nodes[j + 1].start..nodes[j + 1].end]
+            if kind == "version" { version = std.num.parse_i64(kicad_sexpr.build(text, nodes, j).arg(0)) ?? 0 }
+            else if kind == "generator_version" { writer = kicad_sexpr.build(text, nodes, j).arg(0) }
+            else if kind == "embedded_files" { files = .Some(kicad_sexpr.build(text, nodes, j)) }
+            else if kind == "footprint" && found.is_none() {
+                if kicad_sexpr.child(text, nodes, j, "uuid") is .Some(u) {
+                    if kicad_sexpr.build(text, nodes, u).arg(0) == r.footprint_id { found = .Some(j) }
+                }
+            }
+        }
+        j = n.after
+    }
+    let .Some(at) = found else { return failed("footprint '${r.footprint_id}' not found on board") }
+    let spec = r.library.trim()
+    if spec.is_empty() { return failed("library nickname or path is required") }
+    let item = kicad_sexpr.build(text, nodes, at)
+    let name = r.name.trim()
+    if name.is_empty() { name = default_name(item) }
+    if name.is_empty() { return failed("footprint name is required") }
+    if !valid_name(name) { return failed("invalid footprint name '$name'") }
+
+    let project = folder_of(r.board)
+    let vars = r.env.clone()
+    vars.insert("KIPRJMOD", project.clone())
+    let libraries: Vec<Library> = []
+    rows_at("$project/fp-lib-table", vars, 0, mut libraries)
+    rows_at(r.global_table, vars, 0, mut libraries)
+    let nickname = ""
+    let folder = ""
+    let slash = spec.contains("/") || spec.contains("\\") || spec.contains("$${") || spec.ends_with(".pretty")
+    if slash {
+        folder = kicad_sexpr.expand(spec, vars)
+        if !folder.starts_with("/") { folder = "$project/$folder" }
+        folder = std.path.normalize(folder)
+        for l in libraries {
+            if l.path == folder && !l.row.disabled {
+                nickname = l.row.name.clone()
+                break
+            }
+        }
+    } else {
+        for l in libraries {
+            if l.row.name != spec { continue }
+            if l.row.disabled { return failed("footprint library '$spec' is disabled") }
+            if l.row.kind != "KiCad" { return failed("footprint library '$spec' is read-only") }
+            nickname = spec.clone()
+            folder = l.path.clone()
+            break
+        }
+        if folder.is_empty() {
+            return failed("footprint library '$spec' not found in library tables (add it with AddLibraryTableEntry or pass a .pretty path)")
+        }
+    }
+    if !(std.sys.Fs.exists(folder) ?? false) {
+        if !r.create_library_if_missing { return failed("footprint library directory '$folder' does not exist") }
+        std.sys.Fs.make_dir_all(folder) catch {
+            std.sys.IoError { .. } => { return failed("failed to create footprint library directory '$folder'") }
+        }
+    }
+    let path = "$folder/${file_name(name)}.kicad_mod"
+    let reply = SaveReply { library_nickname: nickname.clone(), entry_name: name.clone(), file_path: path.clone() }
+    if !r.overwrite && (std.sys.Fs.exists(path) ?? true) {
+        reply.already_exists = true
+        return reply
+    }
+    let n = nodes[at]
+    let body = entry(text[n.start..n.end], version, writer, name, files) catch {
+        Refused.Unsupported { what } => { return failed("a $what on the back cannot be saved yet") }
+        Refused.Name { .. } | Refused.NotAFootprint | Refused.Syntax { .. } => { return failed("failed to save footprint '$name'") }
+    }
+    // Beside the target, then renamed over it: a reader never sees half a file.
+    let part = "$path.part"
+    let written = try {
+        std.sys.write_text(part, body)?
+        std.sys.Fs.rename(part, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written {
+        std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => {} }
+        return failed("failed to save footprint '$name' in '$folder'")
+    }
+    reply.saved = true
+    if r.relink_board_footprint && !nickname.is_empty() {
+        let id = nodes[at + 2]
+        let span: view str = text[n.start..n.end]
+        let q = kicad_sexpr.quote("$nickname:$name")
+        reply.relinked = "${span[0..id.start - n.start]}$q${span[id.end - n.start..span.len()]}"
+    }
+    reply
+}
+
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if op != "SaveFootprintToLibrary" { return .None }
+    .Some(std.json.encode(save(std.json.decode<SaveRequest>(input)?)))
+}
