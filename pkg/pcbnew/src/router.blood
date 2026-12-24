@@ -596,7 +596,7 @@ pub struct Bundle {
 // anchors. Via spans include intermediate layers supplied by the caller.
 priv fn lane(c: Connection, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
     let points: Vec<Point> = [c.start]
-    for p in guide { points.push(shift(p, c.offset.x, c.offset.y)) }
+    for p in guide { points.push(p) }
     points.push(c.finish)
     if sketch_route(points, c.trace, world, margin, budget) is .Some(path) { return .Some(move path) }
     let mask = c.trace.layers | c.alternate
@@ -618,7 +618,7 @@ priv fn lane(c: Connection, guide: Vec<Point>, world: Vec<Segment>, margin: i64,
 
 // A common guide with no caller offsets is the bundle centreline.
 // Preserve request order for progress, failed indices and UUID assignment.
-pub fn assign_lanes(connections: Vec<Connection>, guide: Vec<Point>) -> Vec<Connection> {
+priv fn point_lanes(connections: Vec<Connection>, guide: Vec<Point>) -> Vec<Connection> {
     let lanes = connections.clone()
     if guide.is_empty() || lanes.len() < 2 { return move lanes }
     let first = lanes[0]
@@ -649,13 +649,105 @@ pub fn assign_lanes(connections: Vec<Connection>, guide: Vec<Point>) -> Vec<Conn
     move lanes
 }
 
+priv fn sketch_distance(a: Point,b: Point) -> f64 {
+    pcbnew.geom.norm(plane(a),plane(b))
+}
+
+priv fn reverse_guide(c: Connection,g: Vec<Point>) -> bool {
+    let end = g[g.len()-1]
+    sketch_distance(g[0],c.start)+sketch_distance(end,c.finish) >
+        sketch_distance(g[0],c.finish)+sketch_distance(end,c.start)
+}
+
+priv fn angular_order(a: f64,b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+// Measure fanout angles in guide order, even when a connection was
+// selected backwards. Clamp the depth for pads inside the guide span.
+priv fn fan(p: Point,o: Point,d: Direction,sign: f64,pitch: f64) -> (f64,f64) {
+    let x = (p.x-o.x).to_f64()
+    let y = (p.y-o.y).to_f64()
+    let lateral = d.x*y-d.y*x
+    let depth = sign*(d.x*x+d.y*y)
+    (std.f64.atan2(lateral,if depth > pitch { depth } else { pitch }),lateral)
+}
+
+priv fn sketch_offsets(cs: Vec<Connection>,g: Vec<Point>) -> Vec<f64> {
+    let pitch: i64 = 0
+    if g.len() < 2 || cs.len() < 2 { return [] }
+    for c in cs {
+        if c.offset.x != 0 || c.offset.y != 0 { return [] }
+        pitch = std.num.max(pitch,c.trace.width+c.trace.clearance)
+    }
+    if pitch <= 0 || pitch > 5000000000 / cs.len().to_i64() { return [] }
+    let n = g.len()-1
+    let .Some(d0) = tangent(Segment { a:g[0],b:g[1],trace:cs[0].trace }) else { return [] }
+    let .Some(dn) = tangent(Segment { a:g[n-1],b:g[n],trace:cs[0].trace }) else { return [] }
+    let rank: Vec<(f64,f64,f64,u64)> = []
+    let offsets: Vec<f64> = []
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let rev = reverse_guide(c,g)
+        let a = fan(if rev { c.finish } else { c.start },g[0],d0,-1.0,pitch.to_f64())
+        let b = fan(if rev { c.start } else { c.finish },g[n],dn,1.0,pitch.to_f64())
+        rank.push((a.0+b.0,a.1+b.1,a.0,i))
+        offsets.push(0.0)
+    }
+    rank.sort_by { a,b =>
+        angular_order(a.0,b.0).then(angular_order(a.1,b.1)).then(angular_order(a.2,b.2)).then(a.3.cmp(b.3))
+    }
+    for i in 0..rank.len() {
+        offsets[rank[i].3] = (i.to_f64()-(rank.len()-1).to_f64()/2.0)*pitch.to_f64()
+    }
+    move offsets
+}
+
+// Offset each vertex along the adjoining normals. KiCad limits the
+// miter at sharp turns to avoid projecting the lane far past the bend.
+priv fn lane_guide(c: Connection,g: Vec<Point>,distance: f64) -> Vec<Point> {
+    let path: Vec<Point> = []
+    let prev = Direction { x:0.0,y:0.0 }
+    for i in 0..g.len() {
+        let next = prev
+        if i+1 < g.len() {
+            next = tangent(Segment { a:g[i],b:g[i+1],trace:c.trace }) ?? prev
+        }
+        if i == 0 { prev = next }
+        let den = 1.0+prev.x*next.x+prev.y*next.y
+        let k = distance/(if den < 0.25 { 0.25 } else { den })
+        let p = shift(g[i],c.offset.x,c.offset.y)
+        path.push(Point { x:pcbnew.geom.round(p.x.to_f64()-(prev.y+next.y)*k),
+                          y:pcbnew.geom.round(p.y.to_f64()+(prev.x+next.x)*k) })
+        prev = next
+    }
+    if g.len() >= 2 && reverse_guide(c,g) { path.reverse() }
+    move path
+}
+
+// The public translation describes the first guide station. Routing
+// uses the entire offset polyline so a bend retains lane separation.
+pub fn assign_lanes(cs: Vec<Connection>,guide: Vec<Point>) -> Vec<Connection> {
+    if guide.len() < 2 { return point_lanes(cs,guide) }
+    let lanes = cs.clone()
+    let offsets = sketch_offsets(cs,guide)
+    for i in 0..offsets.len() {
+        let path = lane_guide(cs[i],guide,offsets[i])
+        let p = if reverse_guide(cs[i],guide) { path[path.len()-1] } else { path[0] }
+        lanes[i].offset = Point { x:p.x-guide[0].x,y:p.y-guide[0].y }
+    }
+    move lanes
+}
+
 pub fn bundle(connections: Vec<Connection>, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Bundle {
-    let lanes = assign_lanes(connections,guide)
+    let lanes = if guide.len() < 2 { point_lanes(connections,guide) } else { connections.clone() }
+    let offsets = sketch_offsets(connections,guide)
     let occupied = world.clone()
     let placed: Vec<Segment> = []
     let failed: Vec<u64> = []
     for i in 0..connections.len() {
-        if lane(lanes[i], guide, occupied, margin, budget) is .Some(path) {
+        let line = lane_guide(lanes[i],guide,if offsets.is_empty() { 0.0 } else { offsets[i] })
+        if lane(lanes[i], line, occupied, margin, budget) is .Some(path) {
             for s in path {
                 occupied.push(s)
                 placed.push(s)
