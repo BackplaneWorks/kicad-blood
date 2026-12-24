@@ -3,6 +3,17 @@
 /// Shutdown command, when its parent goes, or after idling.
 namespace kicad_ipc_server.main
 
+extern service WinPipe {
+    fn listen(name: [u8]) -> i64 = "kb_winpipe_listen"
+    fn accept(listener: i64) -> i64 = "kb_winpipe_accept"
+    fn recv(client: i64, mut buf: [u8]) -> i64 = "kb_winpipe_recv"
+    fn send(client: i64, buf: [u8]) -> i64 = "kb_winpipe_send"
+    fn close_client(client: i64) = "kb_winpipe_close_client"
+    fn close_listener(listener: i64) = "kb_winpipe_close_listener"
+    fn sleep_ms(ms: u32) = "kb_winpipe_sleep_ms"
+    fn pid_alive(pid: u64) -> i32 = "kb_winpipe_pid_alive"
+}
+
 priv const LISTENER: u64 = 9223372036854775808
 priv const CHUNK: u64 = 262144
 
@@ -86,9 +97,9 @@ priv fn options(args: [str]) -> Options fails { Usage } {
 
 priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 
-priv fn alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process, WinPipe } {
     if std.os.target() is .Linux { return std.sys.Fs.exists("/proc/$pid") ?? true }
-    if std.os.target() is .Windows { return true }
+    if std.os.target() is .Windows { return WinPipe.pid_alive(pid) != 0 }
     // Signal 0 is only the question whether the process exists.
     try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
 }
@@ -240,11 +251,105 @@ priv fn descriptor() -> str needs { std.sys.Host } {
     if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) { path } else { "" }
 }
 
-priv fn run(o: Options) needs { std.sys.Host } fails { std.sys.IoError, Usage } {
+priv fn push_winpipe(h: i64, mut out: std.bytes.Bytes) -> bool needs { WinPipe } {
+    while out.len() > 0 {
+        let n = WinPipe.send(h, out.view_of())
+        if n <= 0 { return false }
+        out.consume(n.to_u64())
+    }
+    true
+}
+
+priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, WinPipe } fails { Usage } {
+    let name_bytes = std.bytes.of_str(o.socket)
+    let listener = WinPipe.listen(name_bytes.view_of())
+    if listener == 0 { fail Usage { why: "cannot create Windows named pipe for ${o.socket}" } }
+    say("KiCad API server listening at ipc://${o.socket}")
+    let conns: Map<i64, Conn> = Map.new()
+    let buf: Vec<u8> = []
+    for _ in 0u64..65536 { buf.push(0u8) }
+    let last = millis()
+    let checked = last
+    while !s.stop {
+        let busy = false
+        loop {
+            let cli = WinPipe.accept(listener)
+            if cli <= 0 { break }
+            let c = Conn { inbox: std.bytes.Bytes.new(), outbox: kicad_ipc.hello(), greeted: false, head: [], parked: [], arrived: 0, again: 0 }
+            if push_winpipe(cli, mut c.outbox) {
+                conns.insert(cli, move c)
+                busy = true
+            } else {
+                WinPipe.close_client(cli)
+            }
+        }
+        let ids: Vec<i64> = []
+        for k in conns.keys_view() { ids.push(k) }
+        for h in ids {
+            let held = conns.remove(h)
+            let .Some(c) = held else { continue }
+            let alive_cli = true
+            loop {
+                let got = WinPipe.recv(h, mut buf)
+                if got < 0 { alive_cli = false; break }
+                if got == 0 { break }
+                c.inbox.push_bytes(buf[0..got.to_u64()])
+                busy = true
+            }
+            if !alive_cli {
+                WinPipe.close_client(h)
+                continue
+            }
+            if c.inbox.len() > 0 {
+                let ok1 = serve(mut s, mut c)
+                if !ok1 || !push_winpipe(h, mut c.outbox) {
+                    WinPipe.close_client(h)
+                    continue
+                }
+            }
+            conns.insert(h, move c)
+        }
+        let after = millis()
+        if busy { last = after }
+        let waiting: Vec<i64> = []
+        for k in conns.keys_view() {
+            if conns.get_view(k) is .Some(c) {
+                if !c.parked.is_empty() && (busy || c.again <= after) { waiting.push(k) }
+            }
+        }
+        for k in waiting {
+            let held = conns.remove(k)
+            let .Some(c) = held else { continue }
+            let ok2 = retry(mut s, mut c)
+            if ok2 && push_winpipe(k, mut c.outbox) {
+                conns.insert(k, move c)
+            } else {
+                WinPipe.close_client(k)
+            }
+        }
+        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle { break }
+        if o.parent > 0 && after >= checked + 1000 {
+            checked = after
+            if !alive(o.parent) { break }
+        }
+        if !busy { WinPipe.sleep_ms(1) }
+    }
+    let left: Vec<i64> = []
+    for k in conns.keys_view() { left.push(k) }
+    for k in left { WinPipe.close_client(k) }
+    WinPipe.close_listener(listener)
+    say("Shutting down")
+}
+
+priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError, Usage } {
     let s = kicad_ipc.server(o.human)
     s.descriptor = descriptor()
     if !o.file.is_empty() {
         if kicad_ipc.preload(mut s, o.file) is .Some(problem) { fail Usage { why: problem.clone() } }
+    }
+    if std.os.target() is .Windows && o.tcp_port.is_none() {
+        run_winpipe(mut s, o)?
+        return
     }
     let is_tcp = o.tcp_port.is_some()
     let listen_label = "ipc://${o.socket}"
@@ -329,7 +434,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
 }
 
-priv fn start(args: [str]) -> u8 needs { std.sys.Host } {
+priv fn start(args: [str]) -> u8 needs { std.sys.Host, WinPipe } {
     for a in args {
         if a == "--describe" { say(kicad_ipc.manifest(descriptor())); return 0 }
         if a == "--version" { say(kicad_ipc.VERSION); return 0 }
@@ -342,5 +447,5 @@ priv fn start(args: [str]) -> u8 needs { std.sys.Host } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { start(std.os.args()) }
+    provide { std.sys.Host, WinPipe } { start(std.os.args()) }
 }

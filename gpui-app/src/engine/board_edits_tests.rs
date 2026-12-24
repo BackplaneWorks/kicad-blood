@@ -64,6 +64,114 @@ fn a_hole_is_joined_into_one_contour_of_the_same_area() {
     assert_eq!(twice / 2, 10_000 - 400 - 200);
 }
 
+/// The same joining without any index, looking at every edge for every hole.
+fn plain_fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
+    let area = |r: &[[i64; 2]]| -> i128 {
+        (0..r.len())
+            .map(|i| {
+                let (a, b) = (r[i], r[(i + 1) % r.len()]);
+                a[0] as i128 * b[1] as i128 - b[0] as i128 * a[1] as i128
+            })
+            .sum()
+    };
+    let rings: Vec<_> = rings.into_iter().filter(|r| r.len() > 2).map(|r| (area(&r), r)).collect();
+    // The biggest ring of all cannot be a hole.
+    let Some(sign) = rings.iter().max_by_key(|r| r.0.abs()).map(|r| r.0.signum()) else { return vec![] };
+    let (mut outer, holes): (Vec<_>, Vec<_>) = rings.into_iter().partition(|r| r.0.signum() == sign);
+    // Smallest first, so that a hole goes to the innermost outline around it.
+    outer.sort_by_key(|r| r.0.abs());
+    let mut out: Vec<Vec<[i64; 2]>> = outer.into_iter().map(|r| r.1).collect();
+    let shells = out.clone();
+    let mut grouped: BTreeMap<usize, Vec<Vec<[i64; 2]>>> = BTreeMap::new();
+    for (_, hole) in holes {
+        if let Some(i) = shells.iter().position(|s| holds(s, &hole)) {
+            grouped.entry(i).or_default().push(hole);
+        }
+    }
+    for (i, mut holes) in grouped {
+        for h in &mut holes {
+            let left = (0..h.len()).min_by_key(|&k| (h[k][0], h[k][1])).unwrap_or(0);
+            h.rotate_left(left);
+        }
+        // Left to right: whatever lies left of a hole is then already part of the contour.
+        holes.sort_by_key(|h| h[0]);
+        let ring = &mut out[i];
+        for h in holes {
+            let [x, y] = h[0];
+            let mut best: Option<(f64, usize)> = None;
+            for k in 0..ring.len() {
+                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+                if (a[1] > y) == (b[1] > y) && a[1] != y {
+                    continue;
+                }
+                let at = if a[1] == b[1] {
+                    a[0].max(b[0]) as f64
+                } else if (a[1] - y).signum() * (b[1] - y).signum() > 0 {
+                    continue;
+                } else {
+                    a[0] as f64 + (y - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64
+                };
+                if at <= x as f64 && best.is_none_or(|b| at > b.0) {
+                    best = Some((at, k));
+                }
+            }
+            let Some((at, k)) = best else { continue };
+            let join = [at.round() as i64, y];
+            let mut path = vec![join];
+            path.extend(&h);
+            path.extend([h[0], join]);
+            ring.splice(k + 1..k + 1, path);
+        }
+        ring.dedup();
+    }
+    out
+}
+fn holds(shell: &[[i64; 2]], hole: &[[i64; 2]]) -> bool {
+    // A hole may touch its outline, so let most of its corners decide.
+    let inside = |p: [i64; 2]| {
+        let mut odd = false;
+        for i in 0..shell.len() {
+            let (a, b) = (shell[i], shell[(i + 1) % shell.len()]);
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x = a[0] as f64 + (p[1] - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64;
+                odd ^= (p[0] as f64) < x;
+            }
+        }
+        odd
+    };
+    hole.iter().filter(|p| inside(**p)).count() * 2 > hole.len()
+}
+
+#[test]
+fn an_indexed_contour_joins_holes_like_a_plain_one() {
+    let mut seed = 7u64;
+    let mut roll = |n: i64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as i64) % n
+    };
+    for round in 0..60 {
+        // Outlines beside and within each other, with holes on a coarse grid, so that many line up.
+        let mut rings = vec![];
+        for shell in 0..3 {
+            let (x, size) = (shell * 5000, 4000);
+            rings.push(vec![[x, 0], [x + size, 0], [x + size + 300, size / 2], [x + size, size], [x, size]]);
+            for i in 0..12 {
+                for j in 0..12 {
+                    if roll(3) > 0 {
+                        let (x, y) = (x + 100 + i * 320 + roll(4) * 10, 100 + j * 320 + roll(4) * 10);
+                        let (w, h) = (40 + roll(8) * 20, 40 + roll(8) * 20);
+                        rings.push(vec![[x, y], [x, y + h], [x + w / 2, y + h + 20], [x + w, y + h], [x + w, y]]);
+                    }
+                }
+            }
+            if round % 2 == 0 {
+                rings.push(vec![[x + 105, 102], [x + 125, 102], [x + 125, 122], [x + 105, 122]]);
+            }
+        }
+        assert_eq!(fracture(rings.clone()), plain_fracture(rings));
+    }
+}
+
 #[test]
 fn a_bend_keeps_the_way_the_track_left() {
     // A horizontal track whose right end moved down and right stays horizontal at its left end.

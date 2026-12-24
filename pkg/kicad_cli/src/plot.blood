@@ -156,12 +156,14 @@ struct BoardRequest {
     fit: bool = false
     many: bool = false
     single: bool = false
+    pages: bool = false
     board: kicad_plot.BoardOptions = kicad_plot.BoardOptions {}
 }
 
 priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
     let r = BoardRequest {}
     r.frame = !pdf
+    r.board.popups = pdf
     let i: u64 = 3
     while i < args.len() {
         let a = args[i]
@@ -181,13 +183,18 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
             i += 1
             continue
         }
-        if a == "--black-and-white" { r.board.mono = true } else if !pdf && a == "--exclude-drawing-sheet" { r.frame = false } else if !pdf && a == "--fit-page-to-board" {
+        if pdf && a == "--mode-separate" { r.many = true } else if pdf && a == "--mode-multipage" { r.pages = true } else if pdf && (a == "--ibt" || a == "--include-border-title") {
+            r.frame = true
+        } else if pdf && (a == "--erd" || a == "--exclude-refdes") { r.board.refs = false } else if pdf && (a == "--ev" || a == "--exclude-value") {
+            r.board.values = false
+        } else if pdf && a == "--no-property-popups" { r.board.popups = false } else if a == "--black-and-white" { r.board.mono = true } else if !pdf && a == "--exclude-drawing-sheet" { r.frame = false } else if !pdf && a == "--fit-page-to-board" {
             r.fit = true
         } else if !pdf && a == "--mode-multi" { r.many = true } else if a == "--mode-single" { r.single = true } else if !a.starts_with("-") && r.input.is_empty() {
             r.input = a.clone()
         } else { return .None }
     }
     if r.input.is_empty() || r.layers.is_empty() || r.board.drill > 2 || r.fit { return .None }
+    if pdf && r.many && r.pages { return .None }
     r.board.frame = r.frame
     r.board.pdf = pdf
     r.board.version = BUILD
@@ -217,14 +224,23 @@ priv fn file_part(s: str) -> str {
     out.into_str_lossy()
 }
 
-pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
-    if !r.many && r.out.ends_with("/") { return BRIDGE }
+priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
     r.board.config = settings_folder()
     let home = std.sys.Env.var("HOME") ?? ""
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
     r.board.fonts = ["/usr/share/fonts", "/usr/local/share/fonts", "$data/fonts", "$home/.fonts"]
-    let b = kicad_plot.open_board(r.input, r.board) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    kicad_plot.open_board(r.input, r.board)?
+}
+
+priv fn board_stem(path: str) -> str {
+    let stem = kicad_plot.base_name(path)
+    if stem.ends_with(".kicad_pcb") { stem[0..(stem.len() - 10)].clone() } else { stem }
+}
+
+pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
+    if !r.many && r.out.ends_with("/") { return BRIDGE }
+    let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let .Some(all) = b.pick(r.layers) else { return BRIDGE }
     let .Some(common) = b.pick(r.common) else { return BRIDGE }
     let runs: Vec<Vec<u64>> = []
@@ -235,8 +251,7 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         runs.push(run)
     }
     if runs.is_empty() { return BRIDGE }
-    let stem = kicad_plot.base_name(r.input)
-    if stem.ends_with(".kicad_pcb") { stem = stem[0..(stem.len() - 10)].clone() }
+    let stem = board_stem(r.input)
     // Everything is drawn before anything is written, as the bridge may have to do it all.
     let pages: Vec<(str, kicad_plot.Canvas)> = []
     if r.many {
@@ -259,6 +274,54 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             view: kicad_plot.Box { x: 0, y: 0, w: kicad_plot.near(std.f64.floor(b.w) * 25400.0), h: kicad_plot.near(std.f64.floor(b.h) * 25400.0) }
         }
         if !save(p.0, kicad_plot.write_svg(p.1, page, mut font)) { return 1 }
+    }
+    let _ = try std.sys.Stdio.write_out("Done.\n")
+    0
+}
+
+pub fn board_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let .Some(r) = read_board_request(args, true) else { return give_up("this option") }
+    if r.board.popups { return give_up("property popups") }
+    if !r.many && r.out.ends_with("/") { return BRIDGE }
+    let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    let .Some(all) = b.pick(r.layers) else { return BRIDGE }
+    let .Some(common) = b.pick(r.common) else { return BRIDGE }
+    let runs: Vec<Vec<u64>> = []
+    if r.many || r.pages {
+        for layer in all {
+            if !b.keeps(layer) { continue }
+            let run: Vec<u64> = [layer]
+            for k in common { if k != layer { run.push(k) } }
+            runs.push(run)
+        }
+    } else if !all.is_empty() && b.keeps(all[0]) { runs.push(all.clone()) }
+    if runs.is_empty() { return BRIDGE }
+    let stem = board_stem(r.input)
+    let head = b.heading() catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    let now = timestamp()
+    let font = kicad_plot.Font.new()
+    let pages: Vec<kicad_plot.PdfPage> = []
+    let files: Vec<(str, std.bytes.Bytes)> = []
+    for i in 0..runs.len() {
+        let name = b.title_of(runs[i][0])
+        let c = b.page([runs[i].clone()], name, i + 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        pages.push(kicad_plot.PdfPage { canvas: c, w: b.w, h: b.h, number: "${i + 1}", name: name.clone(), line: 0 })
+        if !r.many && i + 1 < runs.len() { continue }
+        let path = if r.many { std.path.join(if r.out.is_empty() { "." } else { r.out.clone() }, "$stem-${file_part(name)}.pdf") } else if r.out.is_empty() {
+            "$stem.pdf"
+        } else { r.out.clone() }
+        let info = kicad_plot.PdfInfo {
+            creator: "PCBNEW", title: if head.title.is_empty() { kicad_plot.base_name(path) } else { head.title.clone() }, author: head.author.clone()
+            subject: head.subject.clone(), folder: project_folder(r.input), date: "${now[0..4]}:${now[5..7]}:${now[8..10]}:${now[11..19]}"
+        }
+        let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        files.push((path, data))
+        pages = []
+    }
+    for f in files {
+        let dir = std.path.parent(f.0) catch { _ => "" }
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+        if !save(f.0, f.1.clone()) { return 1 }
     }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0

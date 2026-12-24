@@ -705,14 +705,42 @@ fn is_file(path: str) -> bool needs { std.sys.Fs } {
     st.kind != std.sys.FileKind.Dir
 }
 
+/// Whether a path stands on its own: from the root, a network share (`\\server\...`) or a drive (`C:\`, `C:/`).
+/// `C:part.lib` is relative to the drive's folder, so it doesn't count.
+pub fn is_abs(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    if p.len() < 3 || p.byte(1) != ':' || !(p.byte(2) == '/' || p.byte(2) == '\\') { return false }
+    let d = p.byte(0)
+    (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+}
+
+/// `std.path.normalize` for `/` paths of any host: a network share keeps its two slashes.
+pub fn tidy(p: str) -> str {
+    let n = std.path.normalize(p)
+    if p.starts_with("//") && !p.starts_with("///") && std.path.host_flavor() is .Windows { return "/$n" }
+    n
+}
+
+/// A path of the host with `/` between its parts. Elsewhere than on Windows, `\` may be in a name.
+pub fn slashed(p: str) -> str { if std.path.host_flavor() is .Windows { p.replace("\\", "/") } else { p.clone() } }
+
+/// A path's folder and its file name.
+pub fn split_path(p: str) -> (str, str) {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < p.len() { if p.byte(i) == '/' { at = .Some(i) }; i += 1 }
+    let .Some(cut) = at else { return (".", p.clone()) }
+    (if cut == 0 { "/" } else { p[0..cut].clone() }, p[cut + 1..p.len()].clone())
+}
+
 /// The file a library path means, or the path itself with an error.
 fn Shelf.resolve(mut s: Shelf, path: str) -> str needs { std.sys.Fs } {
     let p = s.expand(path).replace("\\", "/")
-    if p.starts_with("/") && is_file(p) { return std.path.normalize(p) }
-    let here = if p.starts_with("/") { std.path.normalize(p) } else { std.path.normalize("${s.folder}/$p") }
+    if is_abs(p) && is_file(p) { return tidy(p) }
+    let here = if is_abs(p) { tidy(p) } else { tidy("${s.folder}/$p") }
     if is_file(here) { return here }
-    if !s.spice_dir.is_empty() && !p.starts_with("/") {
-        let there = std.path.normalize("${s.spice_dir}/$p")
+    if !s.spice_dir.is_empty() && !is_abs(p) {
+        let there = tidy("${s.spice_dir}/$p")
         if is_file(there) { return there }
         s.error("Simulation model library not found at '$here' or '$there'")
     } else {
@@ -756,8 +784,8 @@ fn Shelf.read_units(mut s: Shelf, path: str, depth: u64, mut out: Vec<Unit>) nee
             .Model { unit } => { out.push(unit.clone()) }
             .Include { path: inner } => {
                 let file = inner.clone()
-                if !file.starts_with("/") {
-                    let near = std.path.normalize("${std.path.parent(path) ?? "."}/$file")
+                if !is_abs(file) {
+                    let near = tidy("${split_path(path).0}/$file")
                     if is_file(near) { file = near }
                 }
                 file = s.resolve(file)
@@ -1171,6 +1199,14 @@ fn Shelf.current_names(s: Shelf, it: Item) -> Vec<str> {
     if d.ends_with("JFET") || d.ends_with("MES") || d.ends_with("MOS") { return ["I($name:d)", "I($name:g)", "I($name:s)"] }
     if d == "D" { return ["I($name)"] }
     []
+}
+
+test "paths that stand on their own" {
+    for p in ["/usr/x.lib", "C:\\models\\x.lib", "d:/models/x.lib", "\\\\server\\share\\x.lib", "//server/share/x.lib"] { assert is_abs(p) }
+    for p in ["", "x.lib", "models/x.lib", "C:x.lib", "C:", "1:/x.lib", "../x.lib"] { assert !is_abs(p) }
+    assert split_path("C:/a/b.lib") == ("C:/a", "b.lib")
+    assert split_path("b.lib") == (".", "b.lib")
+    assert split_path("/b.lib") == ("/", "b.lib")
 }
 
 test "values without fields" {
