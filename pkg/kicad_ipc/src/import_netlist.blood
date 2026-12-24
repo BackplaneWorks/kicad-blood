@@ -1,0 +1,171 @@
+namespace kicad_ipc
+
+priv fn net_field(fp: kicad_sexpr.Tree, key: str) -> str {
+    for child in fp.items() {
+        if child.head() == "property" && child.arg(0) == key { return child.arg(1) }
+    }
+    ""
+}
+
+priv fn net_set(fp: kicad_sexpr.Tree, key: str, move field: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if fp.find(key).is_some() { return fp.with(key, move field) }
+    let items = fp.items()
+    items.push(move field)
+    .List(move items)
+}
+
+priv fn imported_part(d: Open, lib: str, id: str, old: str, offset: i64) -> Option<str> needs { std.sys.Fs } {
+    let parts = lib.split(":")
+    if parts.len() != 2 || lib.contains("/") || lib.contains("\\") || lib.contains("\"") { return .None }
+    let .Some(dir) = resolve_pretty_dir(d, parts[0]) else { return .None }
+    let raw = std.sys.Fs.read_text("$dir/${parts[1]}.kicad_mod") catch { _ => return .None }
+    let x = offset
+    let y: i64 = 0
+    let angle: f64 = 0.0
+    let back = false
+    if !old.is_empty() {
+        let .Some(p) = fp_to_proto(old, d.id) else { return .None }
+        x = int(part(p.view_of(), 2), 1)
+        y = int(part(p.view_of(), 2), 2)
+        angle = double(part(p.view_of(), 3), 1)
+        back = uint(p.view_of(), 4) == B_CU
+        if back { angle = 180.0 - angle }
+    }
+    let .Some(pair) = prepare_placed_footprint(raw, lib, id, x, y, angle) else { return .None }
+    if back { return fp_flip_sexpr(pair.0, 1) }
+    .Some(pair.0.clone())
+}
+
+priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    if d.kind != DOC_PCB { return unhandled(c.kind) }
+    let file = text(body, 2)
+    let path = std.path.normalize(if file.starts_with("/") { file.clone() } else { std.path.join(d.dir, file) })
+    let raw = std.sys.Fs.read_text(path) catch { _ => return refuse(BAD, "netlist file '$path' could not be opened") }
+    let bad = "unable to handle netlist file '$path'"
+    if raw.trim().is_empty() { return refuse(BAD, bad) }
+    let source = kicad_sexpr.tree(raw) catch { _ => return refuse(BAD, bad) }
+    if source.head() != "export" { return refuse(BAD, bad) }
+    let .Some(comps) = source.find("components") else { return refuse(BAD, bad) }
+    let .Some(nets) = source.find("nets") else { return refuse(BAD, bad) }
+    if uint(body, 7) != 0 && source.find("groups").is_some() { return refuse(UNIMPLEMENTED, "netlist group transfer unavailable") }
+    let dry = uint(body, 3) != 0
+    let relink = uint(body, 4) == 2
+    let override = uint(body, 8) != 0
+    let pins: Map<str,str> = Map.new()
+    for net in nets.items() {
+        if net.head() != "net" { continue }
+        let name = net.value("name", 0)
+        for node in net.items() {
+            if node.head() != "node" { continue }
+            let reference = node.value("ref", 0)
+            let pin = node.value("pin", 0)
+            let key = "$reference\n$pin"
+            if pins.lookup(key) is .Some(prev) && prev != name { return refuse(BAD, "multiple nets for $reference pad $pin") }
+            pins.insert(key, name.clone())
+        }
+    }
+    let ids: Map<str,str> = Map.new()
+    let existing: Vec<str> = []
+    for id in visible(d, c.actor) {
+        let .Some(src) = seen_by(d, c.actor, id) else { continue }
+        if opening(src) != "(footprint" { continue }
+        let fp = kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid footprint") }
+        let key = if relink { net_field(fp, "Reference") } else { fp.value("path", 0) }
+        if !key.is_empty() {
+            if ids.contains(key) { return refuse(BAD, "ambiguous footprint $key") }
+            ids.insert(key, id.clone())
+        }
+        existing.push(id.clone())
+    }
+    let edits: Vec<kicad_doc.Edit> = []
+    let used: Set<str> = Set.new()
+    let refs: Set<str> = Set.new()
+    let report = ""
+    let warnings: u64 = 0
+    let errors: u64 = 0
+    let added: u64 = 0
+    for comp in comps.items() {
+        if comp.head() != "comp" { continue }
+        let reference = comp.value("ref", 0)
+        if reference.is_empty() || !refs.insert(reference.clone()) { return refuse(BAD, "missing or duplicate reference $reference") }
+        let value = comp.value("value", 0)
+        let lib = comp.value("footprint", 0)
+        let sheet = if comp.find("sheetpath") is .Some(sh) { sh.value("tstamps", 0) } else { "/" }
+        let symbol = comp.value("tstamps", 0)
+        let link = if symbol.is_empty() { "" } else { "$sheet$symbol" }
+        let key = if relink { reference.clone() } else { link.clone() }
+        if key.is_empty() { return refuse(BAD, "no symbol UUID for $reference") }
+        let id = ids.lookup(key) ?? fresh_id()
+        if !used.insert(id.clone()) { return refuse(BAD, "duplicate symbol $key") }
+        let old = seen_by(d, c.actor, id) ?? ""
+        report.push("Processing symbol '$reference:$lib'.\n")
+        let src = old.clone()
+        if src.is_empty() || (uint(body, 6) != 0 && !lib.is_empty() && !src.starts_with("(footprint \"$lib\"")) {
+            if !override && src.contains("(locked yes)") { warnings += 1; report.push("Locked $reference.\n"); continue }
+            let .Some(new) = imported_part(d, lib, id, old, added.to_i64() * 10000000) else {
+                errors += 1; report.push("Cannot load footprint '$lib' for $reference.\n"); continue
+            }
+            src = new.clone()
+            if old.is_empty() { added += 1 }
+        }
+        let fp = kicad_sexpr.tree(src) catch { _ => return refuse(BAD, "invalid footprint $reference") }
+        let changed = old != src
+        let items = fp.items()
+        for j in 1..items.len() {
+            if items[j].head() == "property" {
+                let prop = items[j].arg(0)
+                if prop != "Value" && prop != "Reference" { continue }
+                let desired = if prop == "Value" { value.clone() } else { reference.clone() }
+                let prior = items[j].arg(1)
+                if prior == desired { continue }
+                let fields = items[j].items()
+                if fields.len() < 3 { return refuse(BAD, "invalid property") }
+                fields[2] = kicad_sexpr.quoted(desired)
+                items[j] = .List(move fields)
+                changed = true
+                let verb = if dry { "Change" } else { "Changed" }
+                report.push("$verb $reference ${prop.lower()} from $prior to $desired.\n")
+            } else if items[j].head() == "pad" {
+                let num = items[j].arg(0)
+                if num.is_empty() { continue }
+                let .Some(name) = pins.lookup("$reference\n$num") else {
+                    warnings += 1
+                    report.push("No net found for component $reference pad $num (no pin $num in symbol).\n")
+                    continue
+                }
+                let prev = items[j].value("net", 0)
+                if prev == name || d.numbered.lookup(prev) == .Some(name.clone()) { continue }
+                if !d.numbered.is_empty() { return refuse(UNIMPLEMENTED, "net changes require a named-net board") }
+                items[j] = net_set(items[j], "net", kicad_sexpr.strings("net", [name.clone()]))
+                report.push("Connect $reference pad $num to $name.\n")
+                changed = true
+            }
+        }
+        let updated = kicad_sexpr.Tree.List(move items)
+        if !link.is_empty() && updated.value("path", 0) != link {
+            updated = net_set(updated, "path", kicad_sexpr.strings("path", [link]))
+            changed = true
+        }
+        if changed { edits.push(edit(d, id, .Some(updated.pretty().trim().clone()))) }
+    }
+    if refs.is_empty() { return refuse(BAD, "no components in netlist") }
+    if uint(body, 5) != 0 {
+        for id in existing {
+            if used.contains(id) { continue }
+            let .Some(old) = seen_by(d, c.actor, id) else { continue }
+            if old.contains("board_only") || (!override && old.contains("(locked yes)")) { continue }
+            edits.push(edit(d, id, .None))
+            report.push("Remove footprint $id.\n")
+        }
+    }
+    if !dry && errors == 0 {
+        if apply_edits(mut d, c, "ImportNetlist", move edits) is .Some(err) { return err }
+    }
+    report.push("\n\nTotal warnings: $warnings, errors: $errors.\n")
+    let reply = std.bytes.Bytes.new()
+    put_uint(mut reply, 1, errors)
+    put_uint(mut reply, 2, warnings)
+    put_uint(mut reply, 3, added)
+    put_text(mut reply, 4, report)
+    good("kiapi.board.commands.ImportNetlistResponse", move reply)
+}
