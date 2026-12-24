@@ -297,6 +297,46 @@ priv fn same(mut out: std.bytes.Bytes, b: pcbnew.board.Board, s: pcbnew.drc.Stat
     true
 }
 
+// Only the top-level route spans survive parsing. The complete syntax
+// tree can be larger than the source by the time both DRC states exist.
+priv fn route_spans(text: str, mut routes: Vec<kicad_sexpr.Node>) -> u8 {
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
+        kicad_sexpr.parse(text[0..at]) catch { kicad_sexpr.Bad { .. } => { return 4 } }
+    } }
+    if nodes.is_empty() { return 4 }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if nodes[i].list && i + 1 < nodes[i].after {
+            let token = nodes[i + 1]
+            let head: view str = text[token.start..token.end]
+            if head == "segment" || head == "via" || head == "arc" { routes.push(nodes[i]) }
+        }
+        i = nodes[i].after
+    }
+    0
+}
+
+test "splice keeps only top-level route spans in source order" {
+    let text = "(kicad_pcb (segment (width 1)) (footprint (arc)) (via) (arc (mid 2 3)))"
+    let routes: Vec<kicad_sexpr.Node> = []
+    assert route_spans(text, mut routes) == 0
+    assert routes.len() == 3
+    assert text[routes[0].start..routes[0].end] == "(segment (width 1))"
+    assert text[routes[1].start..routes[1].end] == "(via)"
+    assert kicad_sexpr.replace(text,routes[2],"") == "(kicad_pcb (segment (width 1)) (footprint (arc)) (via) )"
+}
+
+// Keep the independent full check out of the lifetime of the two
+// incremental boards. Only its findings survive the return.
+priv fn splice_reference(text: str, project: str, base: str, dru: str, expected: u64, mut rows: Vec<pcbnew.drc.Violation>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+    if !drc_probe.check.settings(mut b, project, base, text) { return 5 }
+    if b.items.len() != expected { return 6 }
+    let s = pcbnew.drc.prepare(mut b, project, dru)
+    rows = pcbnew.drc.check(s, b, .None).found
+    0
+}
+
 /// PROBE BOARD COUNT splice: remove evenly sampled routed objects from the
 /// source one at a time and add them back in their original position.
 pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
@@ -308,47 +348,41 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
     if !drc_probe.check.settings(mut a, project, base, text) { return 5 }
     let sa = pcbnew.drc.prepare(mut a, project, dru)
     let original = pcbnew.drc.check(sa, a, .None).found
-    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
-        kicad_sexpr.parse(text[0..at]) catch { kicad_sexpr.Bad { .. } => { return 4 } }
-    } }
     // Routing objects are loaded in source order. Older boards have no UUIDs.
     let loaded: Vec<u64> = []
     for k in 0..a.items.len() {
         if a.items[k].kind is .Track | .Via | .Arc { loaded.push(k) }
     }
-    let routes: Vec<u64> = []
-    let i: u64 = 2
-    while i < nodes[0].after {
-        if nodes[i].list && i + 1 < nodes[i].after {
-            let token = nodes[i + 1]
-            let head: view str = text[token.start..token.end]
-            if head == "segment" || head == "via" || head == "arc" { routes.push(i) }
-        }
-        i = nodes[i].after
-    }
+    let routes: Vec<kicad_sexpr.Node> = []
+    let parsed = route_spans(text, mut routes)
+    if parsed != 0 { return parsed }
     if routes.len() != loaded.len() { return 6 }
     let n = std.num.min(routes.len(), std.num.parse_u64(count) ?? 10)
     let errors: u64 = 0
     let out = std.bytes.Bytes.new()
     for j in 0..n {
         let slot = (2 * j + 1) * routes.len() / (2 * n)
-        let idx = routes[slot]
-        let edited = kicad_sexpr.replace(text, nodes[idx], "")
-        let b = pcbnew.board.parse(edited) catch { pcbnew.board.Bad { .. } => { return 4 } }
-        if !drc_probe.check.settings(mut b, project, base, edited) { return 5 }
-        if b.items.len() + 1 != a.items.len() { return 6 }
+        let edited = kicad_sexpr.replace(text, routes[slot], "")
+        let reduced: Vec<pcbnew.drc.Violation> = []
+        let status = splice_reference(edited, project, base, dru, a.items.len()-1, mut reduced)
+        if status != 0 { return status }
         let k = loaded[slot]
         let area = a.items[k].bb
-        let sb = pcbnew.drc.prepare(mut b, project, dru)
-        let reduced = pcbnew.drc.check(sb, b, .None).found
         let cut = pcbnew.board.parse(edited) catch { pcbnew.board.Bad { .. } => { return 4 } }
-        let restored = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
-        if !drc_probe.check.settings(mut cut, project, base, edited) || !drc_probe.check.settings(mut restored, project, base, text) { return 5 }
+        if !drc_probe.check.settings(mut cut, project, base, edited) { return 5 }
         let deleted = pcbnew.drc.prepare_reusing(mut cut, project, dru, sa, a)
-        let added = pcbnew.drc.prepare_reusing(mut restored, project, dru, deleted, cut)
         if !same(mut out, cut, deleted, reduced, original, k, area, false, a.nets[a.items[k].net].name) { errors += 1
             out.push_str("delete ${a.items[k].uuid}\n") }
-        if !same(mut out, restored, added, original, reduced, k, area, true, "") { errors += 1
+        // Rotate the retained pair just as an editor does. Each restored
+        // board seeds the next deletion, still checked against the original.
+        sa = move deleted
+        a = move cut
+        let restored = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+        if !drc_probe.check.settings(mut restored, project, base, text) { return 5 }
+        let added = pcbnew.drc.prepare_reusing(mut restored, project, dru, sa, a)
+        sa = move added
+        a = move restored
+        if !same(mut out, a, sa, original, reduced, k, area, true, "") { errors += 1
             out.push_str("add ${a.items[k].uuid}\n") }
     }
     out.push_str("#delete $n add $n differences $errors\n")
