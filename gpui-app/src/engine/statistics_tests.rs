@@ -71,6 +71,8 @@ fn an_old_part_without_a_kind_is_through_hole() {
 #[test]
 fn numbers_read_as_in_kicad() {
     assert_eq!(Unit::Mm.area(0.), "0.00 mm²");
+    assert_eq!(Unit::Inch.length(1.6), "0.0630 in");
+    assert_eq!(Unit::Inch.area(645.16), "1.000 in²");
     assert_eq!(Unit::Inch.area(0.), "0.000 in²");
     assert_eq!(Unit::Mm.area(7855.4), "7855.40 mm²");
     assert_eq!(Unit::Mm.area(4979.258), "4979.258 mm²");
@@ -117,6 +119,7 @@ fn reports_of_boards() {
             for (u, unit) in [("mm", Unit::Mm), ("in", Unit::Inch)] {
                 std::fs::write(out.join(format!("{i}{k}-{u}.json")), found.json_report(unit, &name, &name)).unwrap();
             }
+            std::fs::write(out.join(format!("{i}{k}-in.txt")), found.report(Unit::Inch, &name, &name)).unwrap();
             std::fs::write(out.join(format!("{i}{k}.txt")), found.report(Unit::Mm, &name, &name)).unwrap();
         }
     }
