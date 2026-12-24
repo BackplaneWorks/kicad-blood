@@ -56,7 +56,7 @@ pub(crate) mod pictures;
 #[path = "figures.rs"]
 pub(crate) mod figures;
 #[path = "ellipses.rs"]
-mod ellipses;
+pub(crate) mod ellipses;
 #[path = "pivots.rs"]
 pub mod pivots;
 #[path = "sheet_figures.rs"]

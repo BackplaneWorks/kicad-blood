@@ -63,7 +63,7 @@ pub(super) fn turned(p: XY, about: XY, by: f64) -> XY {
     let ([x, y], (s, c)) = (sub(p, about), by.sin_cos());
     [(about[0] + x * c - y * s).round(), (about[1] + x * s + y * c).round()]
 }
-pub(super) fn center([a, m, b]: [XY; 3]) -> Option<XY> {
+pub(crate) fn center([a, m, b]: [XY; 3]) -> Option<XY> {
     let (p, q) = (sub(m, a), sub(b, a));
     let d = 2. * cross(p, q);
     if d == 0. {

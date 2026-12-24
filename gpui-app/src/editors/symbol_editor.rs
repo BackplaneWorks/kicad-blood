@@ -1,6 +1,6 @@
 //! Symbol library format (`.kicad_sym`): drawing, tools and fields for `library::LibraryEditor`.
 use super::{
-    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, number, stroke_width},
+    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, number, shape_nodes, stroke_width},
     sexpr::{Sexpr, atom, list, num, quote},
 };
 use crate::canvas::{Item, Shape, XY};
@@ -301,6 +301,9 @@ impl Kind for SymbolKind {
             (Tool::Rect, "Rectangle", "B"),
             (Tool::Circle, "Circle", "C"),
             (Tool::Arc, "Arc", "A"),
+            (Tool::Curve, "Curve", "J"),
+            (Tool::Ellipse, "Ellipse", "E"),
+            (Tool::EllipseArc, "Elliptical arc", "I"),
             (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
             (Tool::Number, "Number pins in order", "U"),
@@ -379,6 +382,14 @@ impl Kind for SymbolKind {
             Tool::Arc if p.len() == 3 => {
                 let points = [xy("start", a), xy("mid", p[2]), xy("end", p[1])];
                 list("arc", points.into_iter().chain(style(0.254, "none")))
+            }
+            Tool::Curve | Tool::Ellipse | Tool::EllipseArc => {
+                let key = match tool {
+                    Tool::Curve => "bezier",
+                    Tool::Ellipse => "ellipse",
+                    _ => "ellipse_arc",
+                };
+                list(key, shape_nodes(tool, p, self.y())?.into_iter().chain(style(0.254, "none")))
             }
             Tool::Polygon if p.len() > 2 => {
                 let pts = list("pts", p.iter().chain([&a]).map(|p| xy("xy", *p)));
@@ -533,6 +544,9 @@ impl Kind for SymbolKind {
                     out.push(f(&format!("{l} Y"), &[k], 1, Number));
                 }
                 out.push(f("Radius", &["radius"], 0, Number));
+                for (l, k) in [("Major radius", "major_radius"), ("Minor radius", "minor_radius"), ("Rotation", "rotation_angle"), ("Start angle", "start_angle"), ("End angle", "end_angle")] {
+                    out.push(f(l, &[k], 0, Number));
+                }
                 out.push(f("Line width", &["stroke", "width"], 0, Number));
                 let fills: &'static [&str] = match n.key() {
                     "rectangle" | "circle" | "polyline" => &[

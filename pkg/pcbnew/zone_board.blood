@@ -1749,7 +1749,7 @@ pub fn refill_board_parallel(
     filter: Set<str>
 ) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
     let all = pour_all(b, r, filter)
-    joined(finished(all.done, all.gone), flat_fills(b, filter, build_board_clip(b)))
+    joined(joined(finished(all.done, all.gone), old_drops(b, r, filter)), flat_fills(b, filter, build_board_clip(b)))
 }
 
 /// What a refill changes: the pours, and which rings of pads and vias stay for them.
@@ -1763,7 +1763,7 @@ pub fn refill_board_rings(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: 
     let all = pour_all(b, r, filter)
     let fills = finished(all.done, all.gone)
     let rings = if all.decided is .Some(decided) { kept_rings(decided, fills, .None) } else { [] }
-    Refilled { fills: joined(fills, flat_fills(b, filter, build_board_clip(b))), rings: move rings }
+    Refilled { fills: joined(joined(fills, old_drops(b, r, filter)), flat_fills(b, filter, build_board_clip(b))), rings: move rings }
 }
 
 /// All pours of a board with the islands that go from each.
@@ -1840,6 +1840,38 @@ priv fn pour_all(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>)
         for i in 0..redo.len() { done[redo[i]] = fresh[i].clone() }
     }
     Poured { done: move done, gone: move gone, decided: .Some(move decided), alone: move alone }
+}
+
+/// Teardrops that an old version made keep their outlines, but KiCad pours them again like zones.
+priv fn old_drops(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
+    if !b.legacy_drops { return [] }
+    let work: Vec<(u64, u64)> = []
+    let layers: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Zone || !b.zones[it.sub].teardrop || b.zones[it.sub].area.len == 0 { continue }
+        if !filter.is_empty() && !filter.contains(it.uuid) && !filter.contains(it.uuid.lower()) { continue }
+        let lid: u64 = 0
+        while lid < 64 {
+            if (it.layers & pcbnew.board.ALL_CU & pcbnew.board.bit(lid)) != 0 {
+                let slot = layers.find_index({ x => x == lid }) ?? layers.len()
+                if slot == layers.len() { layers.push(lid) }
+                work.push((i, slot))
+            }
+            lid += 2
+        }
+    }
+    if work.is_empty() { return [] }
+    let clip = build_board_clip(b)
+    let indices = std.tasks.par_map_dynamic(layers, 1, |lid: u64| -> Index { index_with_clip(b, lid, clip) })
+    std.tasks.par_map_dynamic(work, 16, |w: (u64, u64)| -> ZoneFillResult {
+        let lid = layers[w.1]
+        let winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+        for _ in b.zones { winners.push(.None) }
+        let pours: Vec<pcbnew.zone_io.Pour> = []
+        if prepare_item(b, .Some(r.clone()), indices[w.1], w.0, mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(in_regions(b, lid, pcbnew.polygon.fill(job))) }
+        ZoneFillResult { uuid: b.items[w.0].uuid.clone(), layer_name: pcbnew.board.layer_name(lid), layer_id: lid, pours: move pours }
+    })
 }
 
 /// A teardrop of a refilled board with its own copper.

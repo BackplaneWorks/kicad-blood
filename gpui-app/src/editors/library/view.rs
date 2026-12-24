@@ -255,6 +255,35 @@ impl LibraryEditor {
                 }
                 (Tool::Arc, [start, end]) => out.push(line(arc_through(*start, c, *end, hair))),
                 (Tool::Arc, _) => out.push(line(Shape::Line(a, c, hair))),
+                (Tool::Curve | Tool::Ellipse | Tool::EllipseArc, placed) => {
+                    let mut run = |v: &[XY]| out.extend(v.windows(2).map(|s| line(Shape::Line(s[0], s[1], hair))));
+                    let mut p = placed.to_vec();
+                    p.push(c);
+                    match (self.tool, &p[..]) {
+                        (Tool::Curve, [a, b]) => run(&[*a, *b]),
+                        // Until its end is clicked it runs straight into the cursor.
+                        (Tool::Curve, [a, b, d]) => {
+                            run(&Figure::Curve([*a, *b, *d, *d]).lines()[0]);
+                            run(&[*a, *b]);
+                        }
+                        (Tool::EllipseArc, [a, b] | [a, b, _]) => {
+                            let whole = Oval::between(*a, *b);
+                            run(&whole.line());
+                            if let [_, _, to] = p[..] {
+                                run(&[whole.center, to]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    match super::drawn(self.tool, &p) {
+                        Some(f @ Figure::Curve(_)) => {
+                            run(&f.lines()[0]);
+                            run(&p[2..]);
+                        }
+                        Some(Figure::Oval(o)) => run(&o.line()),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -301,7 +330,8 @@ impl LibraryEditor {
             return anchor(node(cell, *id)?);
         }
         let [x, y, r, b] = self.scene.selection_bounds()?;
-        let [cx, cy] = self.view.snap([(x + r) / 2., (y + b) / 2.]);
+        let part = if self.doc.symbols { 0.5 } else { 1. };
+        let [cx, cy] = self.view.snap_to([(x + r) / 2., (y + b) / 2.], part);
         Some([cx, cy * self.kind.y()])
     }
 
@@ -761,11 +791,13 @@ impl LibraryEditor {
                     self.set_tool(Tool::Select, cx);
                 }
             }
-            Tool::Rect | Tool::Circle | Tool::Arc => {
-                if self.points.last() != Some(&at) {
+            Tool::Rect | Tool::Circle | Tool::Arc | Tool::Curve | Tool::Ellipse | Tool::EllipseArc => {
+                let flat = matches!(self.tool, Tool::Ellipse | Tool::EllipseArc)
+                    && matches!(self.points[..], [a] if (0..2).any(|i| (a[i] - at[i]).abs() < 1e-6));
+                if self.points.last() != Some(&at) && !flat {
                     self.points.push(at);
                 }
-                if self.points.len() == if self.tool == Tool::Arc { 3 } else { 2 } {
+                if Some(self.points.len()) == self.tool.points() {
                     self.finish(cx);
                 }
             }
@@ -1076,7 +1108,7 @@ impl LibraryEditor {
             (false, "escape") => self.set_tool(Tool::Select, cx),
             (false, "enter" | "end") if self.array.is_some() => self.make_array(cx),
             (false, "enter") if self.import.is_some() => self.make_import(cx),
-            (false, "enter" | "end") if self.points.len() >= if self.tool == Tool::Polygon { 3 } else { 2 } => self.finish(cx),
+            (false, "enter" | "end") if self.tool.points().is_none() && self.points.len() >= if self.tool == Tool::Polygon { 3 } else { 2 } => self.finish(cx),
             (false, "backspace") if !self.points.is_empty() => {
                 self.points.pop();
                 self.sync(cx);

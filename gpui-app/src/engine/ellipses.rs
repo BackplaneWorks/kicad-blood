@@ -8,7 +8,7 @@ use crate::editors::{
     tools::Mirror,
 };
 
-pub(super) fn is(n: &Sexpr) -> bool {
+pub(crate) fn is(n: &Sexpr) -> bool {
     matches!(n.key(), "ellipse" | "ellipse_arc" | "gr_ellipse" | "gr_ellipse_arc" | "fp_ellipse" | "fp_ellipse_arc")
 }
 fn value(n: &Sexpr, key: &str) -> f64 {
@@ -18,13 +18,13 @@ fn value(n: &Sexpr, key: &str) -> f64 {
 fn rounded(v: f64) -> Sexpr {
     num((v * 1e6).round() / 1e6)
 }
-pub(super) fn read(n: &Sexpr) -> Option<Oval> {
+pub(crate) fn read(n: &Sexpr) -> Option<Oval> {
     let part = n.key().ends_with("_arc").then(|| [value(n, "start_angle"), value(n, "end_angle")]);
     is(n).then_some(())?;
     Some(Oval { center: n.xy("center")?, long: value(n, "major_radius"), short: value(n, "minor_radius"), turn: value(n, "rotation_angle"), part })
 }
 /// Its own nodes, in KiCad's order.
-pub(super) fn nodes(o: &Oval) -> Vec<Sexpr> {
+pub(crate) fn nodes(o: &Oval) -> Vec<Sexpr> {
     let one = |key: &str, v: f64| list(key, [rounded(v)]);
     let mut out = vec![list("center", o.center.map(rounded)), one("major_radius", o.long), one("minor_radius", o.short), one("rotation_angle", o.turn)];
     if let Some([from, to]) = o.part {
@@ -38,12 +38,20 @@ pub(super) fn write(n: &mut Sexpr, o: &Oval) {
     }
 }
 /// The shape mirrored where it is; its centre has been moved already.
-pub(super) fn mirror(n: &mut Sexpr, how: Mirror) {
+pub(crate) fn mirror(n: &mut Sexpr, how: Mirror) {
     let Some(mut o) = read(n) else { return };
     o.turn = -o.turn;
     let half = if how == Mirror::Horizontal { 180. } else { 0. };
     o.part = o.part.map(|[from, to]| [half - to, half - from]);
     write(n, &o);
+}
+
+/// Turned where it is, counter-clockwise on the screen.
+pub(crate) fn turn(n: &mut Sexpr, degrees: f64) {
+    if let Some(mut o) = read(n) {
+        o.turn = (o.turn - degrees).rem_euclid(360.);
+        write(n, &o);
+    }
 }
 
 const SIZES: [&str; 5] = ["Major radius", "Minor radius", "Rotation", "Start angle", "End angle"];

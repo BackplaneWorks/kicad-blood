@@ -1,6 +1,6 @@
 //! Footprint format (`.kicad_mod`): drawing, tools and fields for `library::LibraryEditor`.
 use super::{
-    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, spin, stroke_width, uuid},
+    library::{Field, FieldKind, Kind, LibDoc, Pen, Problem, Tool, Unit, effects, field, font, id, shape_nodes, spin, stroke_width, uuid},
     sexpr::{Sexpr, atom, list, num, quote},
     symbol_editor::{OWN_FIELDS, next_number},
 };
@@ -122,6 +122,9 @@ impl Kind for FootprintKind {
             (Tool::Rect, "Rectangle", "B"),
             (Tool::Circle, "Circle", "C"),
             (Tool::Arc, "Arc", "A"),
+            (Tool::Curve, "Curve", "J"),
+            (Tool::Ellipse, "Ellipse", "E"),
+            (Tool::EllipseArc, "Elliptical arc", "I"),
             (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
             (Tool::Number, "Number pads in order", "U"),
@@ -225,6 +228,14 @@ impl Kind for FootprintKind {
             Tool::Circle if p.len() == 2 => made.push(finish("fp_circle", vec![at("center", a), at("end", p[1])], true)),
             Tool::Arc if p.len() == 3 => {
                 made.push(finish("fp_arc", vec![at("start", a), at("mid", p[2]), at("end", p[1])], false))
+            }
+            Tool::Curve | Tool::Ellipse | Tool::EllipseArc => {
+                let key = match tool {
+                    Tool::Curve => "fp_curve",
+                    Tool::Ellipse => "fp_ellipse",
+                    _ => "fp_ellipse_arc",
+                };
+                made.push(finish(key, shape_nodes(tool, p, 1.)?, tool == Tool::Ellipse));
             }
             Tool::Polygon if p.len() > 2 => {
                 made.push(finish("fp_poly", vec![list("pts", p.iter().map(|p| at("xy", *p)))], true))
@@ -407,9 +418,12 @@ impl Kind for FootprintKind {
                     out.push(f(&format!("{l} X"), &[k], 0, Number));
                     out.push(f(&format!("{l} Y"), &[k], 1, Number));
                 }
+                for (l, k) in [("Major radius", "major_radius"), ("Minor radius", "minor_radius"), ("Rotation", "rotation_angle"), ("Start angle", "start_angle"), ("End angle", "end_angle")] {
+                    out.push(f(l, &[k], 0, Number));
+                }
                 out.push(f("Line width", &["stroke", "width"], 0, Number).or_else(|| f("Line width", &["width"], 0, Number)));
                 out.push(f("Layer", &["layer"], 0, Choice(LAYERS)));
-                if matches!(n.key(), "fp_rect" | "fp_circle" | "fp_poly") {
+                if matches!(n.key(), "fp_rect" | "fp_circle" | "fp_poly" | "fp_ellipse") {
                     out.push(f("Filled", &["fill"], 0, Flag));
                 }
             }
