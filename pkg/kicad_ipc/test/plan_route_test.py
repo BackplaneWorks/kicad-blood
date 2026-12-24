@@ -16,7 +16,7 @@ from zone_test import ORACLE, session
 PLAN = "kiapi.backplane.plan."
 # The fill engine leaves some islands of this pour larger than KiCad does, by
 # RefillZones too; KiCad's own refill of the saved board gives the smaller area.
-KNOWN = {"private_flex": 0.011}
+KNOWN = {}
 
 
 def nets_of(text):
