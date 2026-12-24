@@ -12,6 +12,8 @@ use std::{
 #[path = "children.rs"]
 mod children;
 pub use children::Child;
+#[path = "review.rs"]
+mod review;
 #[path = "placement.rs"]
 mod placement;
 #[path = "board_edits.rs"]

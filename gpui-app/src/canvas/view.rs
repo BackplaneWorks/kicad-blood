@@ -10,6 +10,8 @@ pub type Rect = [f64; 4];
 #[derive(Clone, Debug)]
 pub struct Viewport {
     pub(super) cache: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
+    /// The shapes of a review, apart, so that asking for one does not redraw the document.
+    pub(super) review: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
     pub(super) stats: Rc<Cell<FrameStats>>,
     frame: Rc<Cell<Rect>>,
     center: XY,
@@ -26,6 +28,7 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             cache: Default::default(),
+            review: Default::default(),
             stats: Default::default(),
             frame: Rc::new(Cell::new([0., 0., 1., 1.])),
             center: [0.; 2],

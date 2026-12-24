@@ -2,9 +2,12 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
+mod review;
 mod text;
 pub use paint::{Prepared, capture_png, prepare};
 pub use presence::Presence;
+pub(crate) use review::REVIEW_LAYER;
+pub use review::{Review, ReviewCallout, ReviewNet};
 /// Newstroke advance in multiples of the requested text height.
 pub use text::text_width;
 mod view;
@@ -138,6 +141,8 @@ pub struct Scene {
     pub markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
+    /// What someone is asked to look at. Everything else is dimmed.
+    pub review: Option<Arc<Review>>,
     pub colors: HashMap<i32, u32>,
 }
 impl Scene {

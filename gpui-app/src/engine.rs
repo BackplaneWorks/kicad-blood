@@ -62,6 +62,8 @@ use std::{
     path::Path,
 };
 
+use crate::{canvas::Review, review_focus::ReviewFocus};
+
 /// Told when an agent holds what the person is changing; the person then takes it over.
 const CLAIMED: &str = "item or region claimed by another actor";
 
@@ -400,12 +402,12 @@ impl Document {
         }
         found
     }
-    /// A pad or pin, by UUID or as `U3.5`.
     /// What the canvas draws for a review. Ask again after an edit.
     pub fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String> {
         let _turn = agents::person();
         self.engine.review(focus)
     }
+    /// A pad or pin, by UUID or as `U3.5`.
     pub fn child(&mut self, address: &str) -> Result<Child, String> {
         let _turn = self.turn()?;
         self.engine.child(address)
