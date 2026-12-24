@@ -477,20 +477,44 @@ priv fn format_filled_polys(layer: str, rings: [Vec<pcbnew.polygon.Point>]) -> s
     out
 }
 
-priv fn strip_filled_polygons(zone_text: str) -> str {
-    let nodes = kicad_sexpr.parse(zone_text) catch { _ => return zone_text.clone() }
-    if nodes.is_empty() { return zone_text.clone() }
+// Refill selects whole zones by UUID. Replace all stroked pours, including
+// legacy polygons without a layer, before declaring the new fill unstroked.
+// Keep the fill settings and change only their enabled flag.
+priv fn prepare_refill(zone_text: str, legacy: bool) -> str fails { kicad_sexpr.Bad } {
+    let nodes = kicad_sexpr.parse(zone_text)?
     let out = ""
     let cursor: u64 = 0
     let j: u64 = 2
+    let fill_seen = false
+    let thickness_seen = false
+    let stroked = legacy
+    if kicad_sexpr.child(zone_text, nodes, 0, "filled_areas_thickness") is .Some(k) {
+        stroked = legacy && (k+2 >= nodes[k].after || atom(zone_text, nodes, k+2) != "no")
+    }
     while j < nodes[0].after {
-        if head(zone_text, nodes, j) == "filled_polygon" {
-            out.push(zone_text[cursor..nodes[j].start])
+        let tag = head(zone_text, nodes, j)
+        if stroked && (tag == "filled_polygon" || tag == "fill_segments") {
+            out.push(zone_text[cursor..nodes[j].start].trim_end())
             cursor = nodes[j].end
+        } else if tag == "filled_areas_thickness" && legacy {
+            out.push(zone_text[cursor..nodes[j].start])
+            out.push("(filled_areas_thickness no)")
+            thickness_seen = true
+            cursor = nodes[j].end
+        } else if tag == "fill" {
+            out.push(zone_text[cursor..nodes[j+1].end])
+            out.push(" yes")
+            cursor = nodes[j+1].end
+            if j+2 < nodes[j].after && !nodes[j+2].list { cursor = nodes[j+2].end }
+            fill_seen = true
         }
         j = nodes[j].after
     }
-    out.push(zone_text[cursor..zone_text.len()])
+    let end = nodes[0].end-1
+    out.push(zone_text[cursor..end])
+    if legacy && !thickness_seen { out.push(" (filled_areas_thickness no)") }
+    if !fill_seen { out.push(" (fill yes)") }
+    out.push(zone_text[end..zone_text.len()])
     out
 }
 
@@ -530,9 +554,9 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
         let .Some(indices) = by_zone.lookup(id) else { continue }
         let .Some(ztext) = seen_by(d, c.actor, id) else { continue }
         if opening(ztext) != "(zone" { continue }
-        let updated = ztext.clone()
+        let updated = prepare_refill(ztext, b.version < 20250210) catch { _ => return refuse(INTERNAL, "invalid zone $id") }
         for fi in indices {
-            updated = pcbnew.zone_io.patch(updated, id, filled[fi].layer_name, filled[fi].pours) catch { _ => updated.clone() }
+            updated = pcbnew.zone_io.patch(updated, id, filled[fi].layer_name, filled[fi].pours) catch { _ => return refuse(INTERNAL, "cannot write zone $id on ${filled[fi].layer_name}") }
         }
         edits.push(edit(d, id.clone(), .Some(updated)))
     }
@@ -541,7 +565,8 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     if filter.is_empty() {
         for z in pcbnew.via_drops.missing(b, raw) {
             let id = fresh_id()
-            let zone = "(zone (uuid \"$id\")${z[5..z.len()]}"
+            let marker = if b.version < 20250210 { " (filled_areas_thickness no)" } else { "" }
+            let zone = "(zone (uuid \"$id\")$marker${z[5..z.len()]}"
             edits.push(edit(d, id.clone(), .Some(zone)))
             added_ids.push(move id)
         }

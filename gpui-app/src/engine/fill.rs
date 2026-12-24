@@ -210,7 +210,72 @@ impl Fill {
     }
 }
 
+// KiCad changed the meaning of polygon edges before it stopped numbering nets.
+pub(super) const UNSTROKED_SINCE: i64 = 20250210;
+const NAMED_NETS_SINCE: i64 = 20251028;
+
+fn before_outline(n: &mut Sexpr, child: Sexpr) {
+    let at = n.items().iter().position(|c| matches!(c.key(), "fill" | "polygon" | "filled_polygon"))
+        .unwrap_or(n.items().len());
+    n.items_mut().insert(at, child);
+}
+
+pub(super) fn unstroked(n: &mut Sexpr) {
+    let marker = list("filled_areas_thickness", [atom("no")]);
+    if n.get("filled_areas_thickness").is_some() {
+        n.set(marker);
+    } else {
+        before_outline(n, marker);
+    }
+}
+
+fn mark_filled(n: &mut Sexpr) {
+    if let Some(fill) = n.get_mut("fill") {
+        let fields = fill.items_mut();
+        fields.retain(|c| !matches!(c.text().as_str(), "yes" | "no"));
+        fields.insert(1, atom("yes"));
+    } else {
+        before_outline(n, list("fill", [atom("yes")]));
+    }
+}
+
+fn zone_flags(n: &mut Sexpr, version: i64) {
+    let poured = n.get("filled_polygon").is_some() || n.get("fill_segments").is_some();
+    if poured {
+        mark_filled(n);
+    } else if version < UNSTROKED_SINCE {
+        // Only empty outlines can change convention without recomputing the copper.
+        unstroked(n);
+    }
+}
+
 impl Doc {
+    pub(super) fn prepare_zones(&mut self, items: &mut [Sexpr]) -> R<()> {
+        let version = self.file_version()?;
+        let mut codes = None;
+        for n in items.iter_mut().filter(|n| n.key() == "zone") {
+            zone_flags(n, version);
+            if version >= NAMED_NETS_SINCE || n.get("net").is_some_and(|net| net.num(0).is_some()) {
+                continue;
+            }
+            let name = n.get("net").map(|net| net.arg(0)).unwrap_or_default();
+            let code = if name.is_empty() {
+                0
+            } else {
+                if codes.is_none() {
+                    let board = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                    codes = Some(board.all("net").filter_map(|net| Some((net.arg(1), net.arg(0).parse::<u32>().ok()?)))
+                        .collect::<BTreeMap<_, _>>());
+                }
+                *codes.as_ref().unwrap().get(&name).ok_or_else(|| format!("No net {name} on this board"))?
+            };
+            n.items_mut().retain(|c| !matches!(c.key(), "net" | "net_name"));
+            n.items_mut().insert(1, list("net", [atom(&code.to_string())]));
+            n.items_mut().insert(2, list("net_name", [quote(&name)]));
+        }
+        Ok(())
+    }
+
     pub(super) fn start_fill(&mut self) -> R<Fill> {
         if self.kind != KB_DOC_BOARD {
             return Err("Only a board has zones".into());
@@ -222,6 +287,7 @@ impl Doc {
         if filled.revision != self.rev {
             return Err(STALE.into());
         }
+        let legacy = self.file_version()? < UNSTROKED_SINCE;
         let mut batch = Batch::default();
         for (uuid, layers) in &filled.zones {
             // A footprint's own zone is stored with the footprint.
@@ -233,12 +299,11 @@ impl Doc {
                 continue;
             }
             let mut n = old.clone();
-            n.items_mut().retain(|c| c.key() != "filled_polygon");
-            if let Some(fill) = n.get_mut("fill") {
-                if fill.arg(0) != "yes" {
-                    fill.items_mut().insert(1, atom("yes"));
-                }
+            n.items_mut().retain(|c| !matches!(c.key(), "filled_polygon" | "fill_segments"));
+            if legacy {
+                unstroked(&mut n);
             }
+            mark_filled(&mut n);
             // The outline comes first, then the copper, then any custom properties.
             let at = n.items().iter().rposition(|c| c.key() == "polygon").map_or(n.items().len(), |i| i + 1);
             let copper = layers.iter().flat_map(|(l, pour)| pour.iter().map(move |ring| (l, ring))).map(|(l, ring)| {
@@ -319,4 +384,25 @@ fn refill_board_undo() {
     eprintln!("including install {:?}", start.elapsed());
     doc.undo().unwrap();
     assert!(before == doc.text().unwrap());
+}
+
+#[test]
+fn zone_edge_convention_survives_edits_until_refill() {
+    for flag in ["", "(fill no (thermal_gap 0.3))", "(fill (thermal_gap 0.3))", "(fill yes)"] {
+        let mut zone = sexpr::parse(&format!("(zone {flag} (polygon) (filled_polygon))")).unwrap();
+        zone_flags(&mut zone, 20241229);
+        assert!(zone.get("filled_areas_thickness").is_none());
+        assert_eq!(zone.get("fill").unwrap().arg(0), "yes");
+        assert_eq!(zone.get("fill").unwrap().arg(1), "");
+        assert_eq!(zone.get("fill").unwrap().get("thermal_gap").is_some(), flag.contains("thermal_gap"));
+        let once = zone.clone();
+        zone_flags(&mut zone, 20241229);
+        assert_eq!(zone, once);
+    }
+    let mut zone = sexpr::parse("(zone (fill (thermal_gap 0.3)) (polygon))").unwrap();
+    zone_flags(&mut zone, 20250210);
+    assert!(zone.get("filled_areas_thickness").is_none());
+    zone_flags(&mut zone, 20250209);
+    assert_eq!(zone.get("filled_areas_thickness").unwrap().arg(0), "no");
+    assert_eq!(zone.get("fill").unwrap().arg(0), "");
 }

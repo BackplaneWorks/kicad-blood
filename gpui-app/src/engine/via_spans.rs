@@ -8,7 +8,7 @@ use crate::editors::tools::Span;
 use serde_json::json;
 
 /// KiCad tells buried from blind in files since this version.
-const BURIED_SINCE: f64 = 20250926.;
+const BURIED_SINCE: i64 = 20250926;
 
 impl Doc {
     /// All copper from the front to the back.
@@ -76,11 +76,10 @@ impl Doc {
         ]);
         Ok(sexpr::list("via", n))
     }
-    fn file_version(&mut self) -> R<f64> {
-        let text = decode_snapshot(self.render()?)?;
-        let from = text.find("(version").ok_or("The board has no version")? + 8;
-        let version: String = text[from..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-        version.parse().map_err(|_| "The board has no version".to_string())
+    pub(super) fn file_version(&self) -> R<i64> {
+        let mut info = kicad_ffi_Info::default();
+        status("board version", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        Ok(info.file_version)
     }
 }
 
