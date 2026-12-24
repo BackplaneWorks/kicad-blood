@@ -1,14 +1,24 @@
 namespace pcbnew.router;
 
-// Intersect the translated axis with the fixed flank. Do not let a bend
-// pass its terminal, even when the pointer jumps past it in a single event.
-priv fn drag_bend(p: Point,fixed: Point,horizontal: bool,d: i64) -> Option<Point> {
-    let normal = if horizontal { p.y-fixed.y } else { p.x-fixed.x }
-    let tangent = if horizontal { p.x-fixed.x } else { p.y-fixed.y }
-    if normal == 0 || normal+d == 0 || (normal < 0) != (normal+d < 0) { return .None }
-    if tangent != 0 && abs_nm(tangent) != abs_nm(normal) { return .None }
-    let t = if tangent == 0 { 0 } else if tangent == normal { d } else { -d }
-    .Some(if horizontal { shift(p,t,d) } else { shift(p,d,t) })
+// Express each flank in primitive lattice steps. A step along a diagonal
+// perpendicular to a diagonal seed changes the line intercept by two nm.
+priv fn drag_step(p: Point,fixed: Point) -> Option<Point> {
+    let x = p.x-fixed.x
+    let y = p.y-fixed.y
+    let n = std.num.max(abs_nm(x),abs_nm(y))
+    if n == 0 || (x != 0 && y != 0 && abs_nm(x) != abs_nm(y)) { return .None }
+    .Some(Point { x:x/n,y:y/n })
+}
+
+priv fn drag_dot(v: Point,n: Point) -> i64 { v.x*n.x+v.y*n.y }
+
+// Intersect the translated line with the flank. Preserve the side of
+// the fixed terminal even when a pointer event jumps past it.
+priv fn drag_bend(p: Point,fixed: Point,step: Point,n: Point,d: i64) -> Option<Point> {
+    let count = d/drag_dot(step,n)
+    let q = shift(p,count*step.x,count*step.y)
+    if drag_dot(q,step) <= drag_dot(fixed,step) { return .None }
+    .Some(q)
 }
 
 // The middle segment sweeps a convex trapezoid. Its two sides
@@ -67,10 +77,12 @@ priv fn drag_clear(mut b: pcbnew.board.Board,idx: BoardIndex,chain: Vec<u64>,s: 
 pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point) -> Option<LineChanges> {
     if seed >= b.items.len() { return .None }
     let it = b.items[seed]
-    let horizontal = it.at.y == it.end.y
-    if it.kind != .Track || it.net == 0 || it.width <= 0 || horizontal == (it.at.x == it.end.x) { return .None }
+    if it.kind != .Track || it.net == 0 || it.width <= 0 { return .None }
     if cursor.x < -2147483648 || cursor.x > 2147483647 || cursor.y < -2147483648 || cursor.y > 2147483647 { return .None }
-    let offset = if horizontal { cursor.y-it.at.y } else { cursor.x-it.at.x }
+    let origin = Point { x:it.at.x,y:it.at.y }
+    let .Some(dir) = drag_step(Point { x:it.end.x,y:it.end.y },origin) else { return .None }
+    let normal = Point { x:-dir.y,y:dir.x }
+    let offset = drag_dot(cursor,normal)-drag_dot(origin,normal)
     if offset == 0 { return .None }
     let seen: Set<u64> = Set.new()
     let _ = seen.insert(seed)
@@ -93,15 +105,23 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
     let end = result.original[2].b
     let mid = result.original[1]
     if start == end { return .None }
+    let .Some(incoming) = drag_step(mid.a,start) else { return .None }
+    let .Some(outgoing) = drag_step(mid.b,end) else { return .None }
+    let u = abs_nm(drag_dot(incoming,normal))
+    let v = abs_nm(drag_dot(outgoing,normal))
+    if u == 0 || v == 0 { return .None }
+    // Intercepts reachable from both flanks are multiples of 1 or 2.
+    // Round toward the original line to avoid overshooting the cursor.
+    let unit = std.num.max(u,v)
     let lo: i64 = 0
-    let hi = abs_nm(offset)
+    let hi = abs_nm(offset)/unit
     let step = hi
     while lo < hi {
-        let d = if offset < 0 { -step } else { step }
+        let d = if offset < 0 { -step*unit } else { step*unit }
         let candidate: Vec<Segment> = []
-        if drag_bend(mid.a,start,horizontal,d) is .Some(a) {
-            if drag_bend(mid.b,end,horizontal,d) is .Some(z) {
-                if a != z && (a.x < z.x) == (mid.a.x < mid.b.x) && (a.y < z.y) == (mid.a.y < mid.b.y) {
+        if drag_bend(mid.a,start,incoming,normal,d) is .Some(a) {
+            if drag_bend(mid.b,end,outgoing,normal,d) is .Some(z) {
+                if drag_dot(z,dir) > drag_dot(a,dir) {
                     candidate = [Segment { a:start,b:a,trace },Segment { a,b:z,trace },Segment { a:z,b:end,trace }]
                 }
             }
