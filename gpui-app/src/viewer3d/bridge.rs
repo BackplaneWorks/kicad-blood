@@ -883,6 +883,28 @@ mod tests {
 
 #[cfg(test)]
 #[test]
+#[ignore = "Requires the SexyRendr bundle, Blood CLI and KB_TEST_BOARD"]
+fn studio_reopen_timing() {
+    let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
+    let board = Board3dSummary::from_kicad_pcb(&path).unwrap();
+    let bridge = SexcrandrBridge::discover();
+    let start = Instant::now();
+    let first = Scene::prepare(&board, bridge.clone()).unwrap();
+    eprintln!("Initial preparation: {:?}", start.elapsed());
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let start = Instant::now();
+        let next = Scene::prepare(&board, bridge.clone()).unwrap();
+        times.push(start.elapsed());
+        assert_eq!(first.manifest, next.manifest);
+    }
+    times.sort();
+    eprintln!("Reopen median: {:?}", times[3]);
+    assert!(SCENES.lock().unwrap().iter().any(|s| s.source == path && s.valid()));
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "Requires the SexyRendr bundle, a GPU and KB_TEST_BOARD"]
 fn native_png_capture() {
     let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
