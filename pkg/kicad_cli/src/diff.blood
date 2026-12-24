@@ -378,7 +378,102 @@ pub fn format_text(changes: [ItemChange], path_a: str, path_b: str) -> str {
     o.into_str_lossy()
 }
 
-pub fn run(is_sch: bool, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn parse_sym_lib(src: str) -> (Vec<str>, Map<str, (str, Map<str, str>)>) {
+    let ord: Vec<str> = []
+    let mp: Map<str, (str, Map<str, str>)> = Map.new()
+    let nodes = try { kicad_sexpr.parse(src)? } catch { _ => return (ord, mp) }
+    if nodes.len() < 2 || !nodes[0].list { return (ord, mp) }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let now = j
+        j = nodes[j].after
+        if !nodes[now].list || now + 2 >= nodes[now].after { continue }
+        let head = src[nodes[now + 1].start..nodes[now + 1].end].clone()
+        if head != "symbol" { continue }
+        let name = unquote(src[nodes[now + 2].start..nodes[now + 2].end].clone())
+        let (_, _, props) = extract_props(src, nodes, now)
+        let raw = norm_ws(src[nodes[now].start..nodes[now].end].clone())
+        if mp.lookup(name) is .None { ord.push(name.clone()) }
+        mp.insert(name, (raw, props))
+    }
+    (ord, mp)
+}
+
+pub fn diff_sym(src_a: str, src_b: str) -> Vec<ItemChange> {
+    let (ord_a, map_a) = parse_sym_lib(src_a)
+    let (ord_b, map_b) = parse_sym_lib(src_b)
+    let changes: Vec<ItemChange> = []
+    let seen: Set<str> = Set.new()
+    for name in ord_a {
+        seen.insert(name.clone())
+        let .Some((ra, pa)) = map_a.lookup(name) else { continue }
+        if map_b.lookup(name) is .Some((rb, pb)) {
+            if ra != rb {
+                changes.push(ItemChange {
+                    kind: "modified", type_name: "LIB_SYMBOL", id: name.clone(), refdes: name.clone(),
+                    properties: diff_props(pa, pb)
+                })
+            }
+        } else {
+            changes.push(ItemChange { kind: "removed", type_name: "LIB_SYMBOL", id: name.clone(), refdes: name.clone() })
+        }
+    }
+    for name in ord_b {
+        if seen.contains(name) { continue }
+        changes.push(ItemChange { kind: "added", type_name: "LIB_SYMBOL", id: name.clone(), refdes: name.clone() })
+    }
+    changes
+}
+
+priv fn list_kicad_mods(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for e in entries {
+        if e.name.ends_with(".kicad_mod") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn fp_props(src: str) -> Map<str, str> {
+    let nodes = try { kicad_sexpr.parse(src)? } catch { _ => return Map.new() }
+    if nodes.len() < 2 || !nodes[0].list { return Map.new() }
+    let (_, _, props) = extract_props(src, nodes, 0)
+    props
+}
+
+pub fn diff_fp_dirs(dir_a: str, dir_b: str) -> Vec<ItemChange> needs { std.sys.Fs } {
+    let fa = list_kicad_mods(dir_a)
+    let fb = list_kicad_mods(dir_b)
+    let set_a: Set<str> = Set.new()
+    let set_b: Set<str> = Set.new()
+    for f in fa { set_a.insert(f.clone()) }
+    for f in fb { set_b.insert(f.clone()) }
+    let changes: Vec<ItemChange> = []
+    for f in fa {
+        let stem = f[0..f.len() - 10].clone()
+        if set_b.contains(f) {
+            let ra = std.sys.Fs.read_text(kicad_cli.paths.join(dir_a, f)) catch { _ => "" }
+            let rb = std.sys.Fs.read_text(kicad_cli.paths.join(dir_b, f)) catch { _ => "" }
+            if norm_ws(ra) != norm_ws(rb) {
+                changes.push(ItemChange {
+                    kind: "modified", type_name: "FOOTPRINT", id: stem.clone(), refdes: stem.clone(),
+                    properties: diff_props(fp_props(ra), fp_props(rb))
+                })
+            }
+        } else {
+            changes.push(ItemChange { kind: "removed", type_name: "FOOTPRINT", id: stem.clone(), refdes: stem.clone() })
+        }
+    }
+    for f in fb {
+        if set_a.contains(f) { continue }
+        let stem = f[0..f.len() - 10].clone()
+        changes.push(ItemChange { kind: "added", type_name: "FOOTPRINT", id: stem.clone(), refdes: stem.clone() })
+    }
+    changes
+}
+
+pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fmt = "json"
     let out_path = ""
     let exit_only = false
@@ -413,12 +508,18 @@ pub fn run(is_sch: bool, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         std.sys.Stdio.eprintln("Expected two input files")
         return 1
     }
-    let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
-    let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
-    let changes = diff_docs(raw_a, raw_b, is_sch)
+    let changes: Vec<ItemChange> = if domain == "fp" {
+        if (try std.sys.Fs.stat(files[0])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 }
+        if (try std.sys.Fs.stat(files[1])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 }
+        diff_fp_dirs(files[0], files[1])
+    } else {
+        let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
+        let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+        if domain == "sym" { diff_sym(raw_a, raw_b) } else { diff_docs(raw_a, raw_b, domain == "sch") }
+    }
     let rc: u8 = if changes.is_empty() { 0 } else { 5 }
     if exit_only { return rc }
-    let doc_type = if is_sch { "kicad_sch" } else { "kicad_pcb" }
+    let doc_type = if domain == "sch" { "kicad_sch" } else if domain == "sym" { "kicad_sym" } else if domain == "fp" { "kicad_mod" } else { "kicad_pcb" }
     let text = if fmt == "text" { format_text(changes, files[0], files[1]) } else { format_json(changes, doc_type, files[1]) }
     if !out_path.is_empty() {
         if !kicad_cli.paths.write_export(out_path, text) { return 1 }
@@ -445,4 +546,16 @@ test "pcb diff and sch diff detect modified, added, and removed items with exit 
     assert j.contains("\"docType\": \"kicad_pcb\"") && j.contains("\"22k\"")
     let t = format_text(ch, "a.kicad_pcb", "b.kicad_pcb")
     assert t.contains("3 change(s)") && t.contains("Value: 10k -> 22k")
+    let sa = r#"(kicad_symbol_lib (version 20241209)
+      (symbol "R" (property "Reference" "R") (property "Value" "R"))
+      (symbol "C" (property "Reference" "C") (property "Value" "C")))"#
+    let sb = r#"(kicad_symbol_lib (version 20241209)
+      (symbol "R" (property "Reference" "R") (property "Value" "RES"))
+      (symbol "L" (property "Reference" "L") (property "Value" "L")))"#
+    assert diff_sym(sa, sa).is_empty()
+    let sch = diff_sym(sa, sb)
+    assert sch.len() == 3
+    assert sch[0].kind == "modified" && sch[0].id == "R"
+    assert sch[1].kind == "removed" && sch[1].id == "C"
+    assert sch[2].kind == "added" && sch[2].id == "L"
 }

@@ -61,6 +61,7 @@ priv fn write_prim_shape(
     pr: GlbPrim,
     mat: [f64],
     unit_scale: f64,
+    z_shift_mm: f64,
     shape_id: u64
 ) {
     if pr.lines || pr.indices.len() < 3 || pr.positions.len() < 9 { return }
@@ -87,7 +88,7 @@ priv fn write_prim_shape(
         let p = placed(pr.positions.view_of(), vi.to_u32(), mat)
         let sx = fmt_vrml_f(p.x * unit_scale)
         let sy = fmt_vrml_f(p.y * unit_scale)
-        let sz = fmt_vrml_f(p.z * unit_scale)
+        let sz = fmt_vrml_f((p.z + z_shift_mm) * unit_scale)
         out.push_str("          ${sx} ${sy} ${sz}")
         if vi + 1 < nverts { out.push_str(",\n") } else { out.push_str("\n") }
     }
@@ -111,7 +112,8 @@ priv fn write_prim_shape(
 priv fn pack_vrml(
     meshes: [Vec<GlbPrim>],
     nodes: [(str, u64, Vec<f64>)],
-    unit_scale: f64
+    unit_scale: f64,
+    z_shift_mm: f64 = 0.0
 ) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(65536)
     out.push_str("#VRML V2.0 utf8\n")
@@ -121,7 +123,7 @@ priv fn pack_vrml(
     for node in nodes {
         for pr in meshes[node.1] {
             if pr.lines || pr.indices.len() < 3 { continue }
-            write_prim_shape(mut out, pr, node.2.view_of(), unit_scale, shape_id)
+            write_prim_shape(mut out, pr, node.2.view_of(), unit_scale, z_shift_mm, shape_id)
             shape_id += 1
         }
     }
@@ -138,7 +140,8 @@ pub fn export_vrml_assembly(
     oy_nm: i64,
     no_dnp: bool,
     selection: Selection,
-    unit_scale: f64
+    unit_scale: f64,
+    z_shift_mm: f64 = 0.0
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = ox_nm.to_f64() / 1_000_000.0
     let oy_mm = oy_nm.to_f64() / 1_000_000.0
@@ -148,7 +151,7 @@ pub fn export_vrml_assembly(
         env: default_env(),
         include_dnp: !no_dnp,
         include_hidden: false,
-        substitute_step: false,
+        substitute_step: true,
         origin_x_mm: ox_mm,
         origin_y_mm: oy_mm,
     }
@@ -166,8 +169,8 @@ pub fn export_vrml_assembly(
     for i in 0..asm.placements.len() {
         let p = asm.placements[i]
         if !selected(selection, p) { continue }
-        if !p.file_exists { continue }
-        let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
+        if !p.file_exists && p.step_path.is_empty() { continue }
+        let cache_key = if !p.step_path.is_empty() { p.step_path.clone() } else if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
         if mesh_cache.lookup(cache_key) is .Some(existing) {
             mesh_id = existing
@@ -240,7 +243,7 @@ pub fn export_vrml_assembly(
         base += paths.len()
     }
     if ready { std.sys.Fs.remove_tree(dir) ?? () }
-    pack_vrml(meshes.view_of(), nodes.view_of(), unit_scale)
+    pack_vrml(meshes.view_of(), nodes.view_of(), unit_scale, z_shift_mm)
 }
 
 pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -342,10 +345,39 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
             }
         }
     }
+    let (ox_nm, oy_nm) = if user_origin.trim().is_empty() {
+        // KiCad's default VRML origin is the center of the board outline bounding box.
+        let probe = kicad_cli.mesh3d.board_body_prim_opts(board, 0, 0, false)
+        if probe is .Some(bp) && bp.positions.len() >= 3 {
+            let min_x = bp.positions[0].to_f64()
+            let max_x = min_x
+            let min_z = bp.positions[2].to_f64()
+            let max_z = min_z
+            let k: u64 = 3
+            while k + 2 < bp.positions.len() {
+                let px = bp.positions[k].to_f64()
+                let pz = bp.positions[k + 2].to_f64()
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if pz < min_z { min_z = pz }
+                if pz > max_z { max_z = pz }
+                k += 3
+            }
+            // glTF X = +kicad_x (m), glTF Z = +kicad_y (m)
+            let cx = ((min_x + max_x) * 0.5 * 1_000_000_000.0)
+            let cy = ((min_z + max_z) * 0.5 * 1_000_000_000.0)
+            let ix = if cx >= 0.0 { (cx + 0.5).floor().to_i64() } else { -((-cx + 0.5).floor().to_i64()) }
+            let iy = if cy >= 0.0 { (cy + 0.5).floor().to_i64() } else { -((-cy + 0.5).floor().to_i64()) }
+            (ix, iy)
+        } else { (0i64, 0i64) }
+    } else {
+        (ox_nm, oy_nm)
+    }
     let board_prim = kicad_cli.mesh3d.board_body_prim_opts(board, ox_nm, oy_nm, false)
+    let z_shift_mm = -(board.thickness_nm.to_f64() / 2_000_000.0)
     let board_dir = kicad_cli.paths.parent(board_path)
     if board_dir.is_empty() { board_dir = "." }
-    let wrl = export_vrml_assembly(board_prim, src, board_dir, ox_nm, oy_nm, no_dnp, selection, unit_scale)
+    let wrl = export_vrml_assembly(board_prim, src, board_dir, ox_nm, oy_nm, no_dnp, selection, unit_scale, z_shift_mm)
     let wrl_str = std.bytes.to_str(wrl.view_of()) ?? ""
     if !kicad_cli.paths.write_export(out_path, wrl_str) {
         std.sys.Stdio.eprintln("Failed to write VRML file '${out_path}'")
