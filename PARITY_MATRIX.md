@@ -318,16 +318,16 @@ For an unchanged document, save `cache.preparations` after a successful live req
 
 At `a3d0dd1`, `PROBE BOARD 3 splice` exercised retained preparation on both deletion and restoration, comparing each merged partial result with a full check from an independent parse. All 659 deletions and 659 restorations matched on 244 routed boards. Another 133 boards had no routes to sample and `fakeboard` failed to parse.
 
-For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. `PROBE BOARD 128 route-refit` at `a3d0dd1` translated the first 128 accepted routes by 10 µm in X and alternating ±5 µm in Y. All four final reports matched fresh Blood checks. Maxima below include only successful updates. The combined time includes the update and partial check and excludes merging prior findings, serialization and initial preparation.
+For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. At `f5f687d`, the release build of `PROBE BOARD 512 route-profile` translated the first 512 accepted routes by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh Blood check. The probe times the update and partial check together. It excludes initial preparation, merging prior findings, serialization, rejected attempts and a separate serial replay of the checks.
 
-| Board | Accepted | Rejected | Worst update (ms) | Worst combined (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| VCU118 | 128 | 0 | 0.164 | 7.867 |
-| QPP | 128 | 2 | 0.027 | 3.754 |
-| FM1 | 128 | 1 | 0.027 | 0.932 |
-| FCC | 128 | 0 | 56.701 | 57.200 |
+| Board | Accepted | Rejected | Median (ms) | P95 (ms) | Worst (ms) | ≥10 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VCU118 | 512 | 3 | 1.000 | 2.300 | 9.662 | 0 |
+| QPP | 512 | 3 | 0.221 | 0.914 | 2.575 | 0 |
+| FM1 | 512 | 3 | 0.235 | 0.902 | 3.472 | 0 |
+| FCC | 512 | 1 | 2.248 | 6.948 | 22.770 | 9 |
 
-FCC vias that extend past same-net pours can invalidate width checks on several layers. The 10 ms target remains open for those moves and for general end-to-end edits. `PROBE BOARD 128 route-profile` adds per-item timing and a separate serial replay of check jobs.
+All nine FCC outliers spent over 10 ms updating the prepared state. Eight were vias and one was a track. A via extending past the same-net pour can invalidate width checks on several layers. The engine now recognizes paired reverse segments that bridge holes within a pour, so those internal cuts alone do not force a rebuild. Three subsequent FCC runs of `PROBE BOARD 512 route-refit` without the serial replay peaked at 9.312, 9.476 and 9.776 ms. All three final reports matched. Consistent sub-10 ms updates under load and end-to-end edit latency remain open.
 
 `PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, seven state hits and six report hits. Single-run timings below used an empty subscriber revision map and an unchanged dirty area from (0, 0) to (1, 1) mm. Snapshot calls skip comparing board text.
 
