@@ -1,0 +1,165 @@
+namespace pcbnew.parts
+
+// SHAPE::NearestPoints. Unlike a collision it has no reach: it takes whole outlines, and nothing lies inside.
+
+/// The points of the two shapes that lie nearest to each other, in KiCad's order of trying.
+@derive(Copy)
+struct Near { x: pcbnew.geom.P, y: pcbnew.geom.P, sq: i64 = NEVER }
+
+fn Near.offer(mut s: Near, x: pcbnew.geom.P, y: pcbnew.geom.P) {
+    let sq = square(pcbnew.geom.sub(y, x))
+    if sq < s.sq { s = Near { x, y, sq } }
+}
+fn Near.turned(s: Near) -> Near { Near { x: s.y, y: s.x, sq: s.sq } }
+
+/// Move `p` towards `q` by `len`.
+priv fn towards(p: pcbnew.geom.P, q: pcbnew.geom.P, len: i64) -> pcbnew.geom.P { pcbnew.geom.add(p, resized(pcbnew.geom.sub(q, p), len)) }
+
+/// A circle and a bare segment.
+priv fn disc_side(c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Near {
+    let y = foot(a, b, c, false)
+    let v = pcbnew.geom.sub(b, a)
+    let x = if y == c { pcbnew.geom.add(c, resized(pcbnew.geom.pt(-v.y, v.x), r)) } else { towards(c, y, r) }
+    Near { x, y, sq: square(pcbnew.geom.sub(y, x)) }
+}
+
+/// Two bare segments.
+priv fn side_side(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> Near {
+    let x = nearest(a, b, c, d).1
+    let y = foot(c, d, x, false)
+    Near { x, y, sq: square(pcbnew.geom.sub(y, x)) }
+}
+
+/// A shape without its width and one side of an outline.
+priv fn body_side(p: Body, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Near {
+    match p.make {
+        .Disc => disc_side(p.a, p.w, a, b)
+        .Bend => {
+            let s = bend_near_line(p.q, a, b)
+            Near { x: s.x, y: s.y, sq: s.sq }
+        }
+        _ => side_side(p.a, p.z, a, b)
+    }
+}
+
+/// The outline of a box or a ring, as KiCad runs along it.
+priv fn outline_of(p: Body) -> Vec<pcbnew.geom.P> {
+    if p.make == .Box { p.corners() } else { p.pts.clone() }
+}
+
+priv fn disc_box(p: Body, o: Body) -> Near {
+    let c = p.a
+    let y = pcbnew.geom.pt(std.num.max(o.a.x, std.num.min(c.x, o.z.x)), std.num.max(o.a.y, std.num.min(c.y, o.z.y)))
+    if y != c {
+        let x = towards(c, y, p.w)
+        return Near { x, y, sq: square(pcbnew.geom.sub(y, x)) }
+    }
+    let left = c.x - o.a.x
+    let right = o.z.x - c.x
+    let top = c.y - o.a.y
+    let low = o.z.y - c.y
+    let least = std.num.min(std.num.min(left, right), std.num.min(top, low))
+    let x = c
+    if least == left {
+        y = pcbnew.geom.pt(o.a.x, c.y)
+        x = pcbnew.geom.pt(c.x - p.w, c.y)
+    } else if least == right {
+        y = pcbnew.geom.pt(o.z.x, c.y)
+        x = pcbnew.geom.pt(c.x + p.w, c.y)
+    } else if least == top {
+        y = pcbnew.geom.pt(c.x, o.a.y)
+        x = pcbnew.geom.pt(c.x, c.y - p.w)
+    } else {
+        y = pcbnew.geom.pt(c.x, o.z.y)
+        x = pcbnew.geom.pt(c.x, c.y + p.w)
+    }
+    Near { x, y, sq: square(pcbnew.geom.sub(y, x)) }
+}
+
+/// nearestPointsSingleShapes, less the polygon sets.
+priv fn near_single(p: Body, o: Body) -> Near {
+    match (p.make, o.make) {
+        (.Disc, .Disc) => {
+            let v = pcbnew.geom.sub(o.a, p.a)
+            let x = pcbnew.geom.pt(p.a.x + p.w, p.a.y)
+            let y = pcbnew.geom.pt(o.a.x + o.w, o.a.y)
+            if square(v) > 0 {
+                x = pcbnew.geom.add(p.a, resized(v, p.w))
+                y = pcbnew.geom.sub(o.a, resized(v, o.w))
+            }
+            Near { x, y, sq: square(pcbnew.geom.sub(y, x)) }
+        }
+        (.Disc, .Box) => disc_box(p, o)
+        (.Box, .Disc) => disc_box(o, p).turned()
+        (.Bend, .Bend) => {
+            let s = bend_near_bend(p.q, o.q)
+            Near { x: s.x, y: s.y, sq: s.sq }
+        }
+        (.Bend, .Disc) => {
+            let s = bend_near_disc(p.q, o.a, o.w)
+            Near { x: s.x, y: s.y, sq: s.sq }
+        }
+        (.Disc, .Bend) => near_single(o, p).turned()
+        (.Stroke, .Bend) => near_single(o, p).turned()
+        (.Bend, .Stroke) => {
+            let s = body_side(p, o.a, o.z)
+            Near { x: s.x, y: towards(s.y, s.x, o.w / 2), sq: s.sq }
+        }
+        (.Disc, .Stroke) => near_single(o, p).turned()
+        (.Stroke, .Disc) => {
+            let s = disc_side(o.a, o.w, p.a, p.z).turned()
+            Near { x: towards(s.x, s.y, p.w / 2), y: s.y, sq: s.sq }
+        }
+        (.Stroke, .Stroke) => {
+            let s = side_side(p.a, p.z, o.a, o.z)
+            let x = towards(s.x, s.y, p.w / 2)
+            Near { x, y: towards(s.y, x, o.w / 2), sq: s.sq }
+        }
+        (.Box | .Ring, .Box | .Ring) => {
+            let u = outline_of(p)
+            let v = outline_of(o)
+            let best = Near { x: u[0], y: v[0] }
+            for i in 0..u.len() { for j in 0..v.len() {
+                let s = side_side(u[i], u[(i + 1) % u.len()], v[j], v[(j + 1) % v.len()])
+                if s.sq < best.sq { best = s }
+            } }
+            best
+        }
+        (.Box | .Ring, _) => near_single(o, p).turned()
+        (_, _) => {
+            // A disc, a stroke or an arc along an outline.
+            let v = outline_of(o)
+            let best = Near { x: p.a, y: v[0] }
+            for j in 0..v.len() {
+                let s = body_side(p, v[j], v[(j + 1) % v.len()])
+                if s.sq < best.sq { best = s }
+            }
+            if p.make == .Stroke { best.x = towards(best.x, best.y, p.w / 2) }
+            best
+        }
+    }
+}
+
+/// Halfway between items `i` and `j` where they are nearest, given their shapes. A zone counts by its sides.
+pub fn between(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span) -> Option<pcbnew.geom.P> {
+    let best = Near { x: b.items[i].at, y: b.items[j].at }
+    let left = near_bodies(b, i, x)
+    let right = near_bodies(b, j, y)
+    for p in left { for q in right {
+        let s = near_single(p, q)
+        best.offer(s.x, s.y)
+    } }
+    if best.sq == NEVER { return .None }
+    // SEG::Center halves the way there, not the sum.
+    .Some(pcbnew.geom.add(best.x, halfway(pcbnew.geom.pt(0, 0), pcbnew.geom.sub(best.y, best.x))))
+}
+
+priv fn near_bodies(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span) -> Vec<Body> {
+    if b.items[i].kind != .Zone { return bodies(b, i, x, false) }
+    let out: Vec<Body> = []
+    for k in 0..x.len {
+        let q = b.geo.prims[x.first + k]
+        for e in 0..q.len { out.push(stroke_body(b.geo.pts[q.first + e], b.geo.pts[q.first + (e + 1) % q.len], 0)) }
+    }
+    move out
+}
