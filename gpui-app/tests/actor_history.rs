@@ -78,3 +78,50 @@ fn actor_history_on_one_sheet() {
     assert!(doc.redo().is_err());
     assert_eq!(doc.text().unwrap(), theirs);
 }
+
+#[test]
+#[ignore = "requires KICAD_BLOOD_LIB, KB_TEST_SHEET and KB_TEST_REFS"]
+fn agent_replay_skips_a_newer_person_step() {
+    let path = PathBuf::from(std::env::var_os("KB_TEST_SHEET").unwrap());
+    let refs = std::env::var("KB_TEST_REFS").unwrap();
+    let (a, b) = refs.split_once(',').unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let first = doc.find(a).unwrap();
+    let other = doc.find(b).unwrap();
+    let movement = |id| Edit::Move {
+        ids: vec![id],
+        delta: [0., 1.27],
+    };
+    let before = doc.text().unwrap();
+    let agent = "agent-layout";
+    doc.apply_actor(agent, &movement(first)).unwrap();
+    doc.apply(&movement(first)).unwrap();
+    let dependent = doc.history().last();
+    doc.apply(&movement(other)).unwrap();
+    let independent = doc.history().last();
+    let all = doc.text().unwrap();
+    assert_ne!(dependent, independent);
+
+    doc.undo_actor(agent).unwrap();
+    assert_eq!(doc.history().last(), independent);
+    assert_eq!(doc.history().at(true), dependent);
+    assert!(doc.dirty());
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+    assert!(!doc.dirty());
+    assert_eq!(doc.history().at(true), independent);
+
+    // Redo the older group and its dependency before the newer personal edit.
+    doc.redo_actor(agent).unwrap();
+    doc.redo().unwrap();
+    assert_eq!(doc.history().last(), independent);
+    assert_eq!(doc.history().at(true), dependent);
+    doc.redo().unwrap();
+    assert_eq!(doc.text().unwrap(), all);
+    assert_eq!(doc.history().last(), dependent);
+    doc.undo_actor(agent).unwrap();
+    assert_eq!(doc.history().last(), independent);
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+    assert!(!doc.dirty());
+}

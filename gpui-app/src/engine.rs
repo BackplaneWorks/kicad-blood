@@ -103,7 +103,11 @@ pub struct Change {
     pub revision: u64,
     pub actor: String,
     pub label: String,
+    /// True for either direction of replay, matching kb_changes.
     pub undo: bool,
+    pub replay_of: u64,
+    pub redo: bool,
+    pub redo_cleared: bool,
     pub ids: Vec<u64>,
     pub area: Option<[f64; 4]>,
 }
@@ -255,11 +259,12 @@ pub struct Document {
     steps: steps::Steps,
 }
 
-// Blood revisions increase even on undo. A clean document requires every
-// actor to be back at the same point on the same branch as the last save.
+// A group's revision changes every time it crosses stacks. Toggling its
+// identity tracks differences from disk even when a dependent edit is
+// taken back out of order and a newer edit by the same actor survives.
 struct SavePoint {
     observed: u64,
-    offsets: std::collections::HashMap<String, i64>,
+    changed: std::collections::HashSet<u64>,
     unreachable: bool,
 }
 
@@ -272,71 +277,44 @@ enum Step {
 
 impl SavePoint {
     fn at(observed: u64) -> Self {
-        Self {
-            observed,
-            offsets: Default::default(),
-            unreachable: false,
-        }
+        Self { observed, changed: Default::default(), unreachable: false }
     }
 
-    fn record(&mut self, actor: &str, step: Step, revision: u64) {
-        if revision == self.observed || self.unreachable {
-            return;
-        }
-        let offset = self.offsets.get(actor).copied().unwrap_or(0);
-        // A new edit before the saved position drops the redo branch.
-        // A gap means the local history cannot prove the document clean.
-        if self.observed.checked_add(1) != Some(revision)
-            || (matches!(step, Step::Edit) && offset < 0)
-        {
+    fn record(&mut self, revision: u64, replay_of: u64) {
+        if self.observed.checked_add(1) != Some(revision) {
             self.unreachable = true;
-            return;
         }
         self.observed = revision;
-        let next = offset + if matches!(step, Step::Undo) { -1 } else { 1 };
-        if next == 0 {
-            self.offsets.remove(actor);
-        } else {
-            self.offsets.insert(actor.to_owned(), next);
+        if replay_of == 0 || !self.changed.remove(&replay_of) {
+            self.changed.insert(revision);
         }
-    }
-
-    /// Edits that were not made through this document.
-    fn elsewhere(&mut self, changes: &[Change], revision: u64) {
-        for c in changes {
-            if c.undo {
-                // An undo and a redo look alike, so what is on disk can no longer be told.
-                self.unreachable = true;
-            }
-            self.record(&c.actor, Step::Edit, c.revision);
-        }
-        self.unreachable |= self.observed != revision;
     }
 
     fn dirty(&self, revision: u64) -> bool {
-        self.unreachable || self.observed != revision || !self.offsets.is_empty()
+        self.unreachable || self.observed != revision || !self.changed.is_empty()
     }
 }
 
 #[test]
 fn save_point_tracks_independent_branches() {
     let mut saved = SavePoint::at(8);
-    saved.record("", Step::Undo, 9);
-    saved.record("rf", Step::Edit, 10);
+    saved.record(9, 7); // Undo an edit already on disk.
+    saved.record(10, 0);
     assert!(saved.dirty(10));
-    saved.record("", Step::Redo, 11);
+    saved.record(11, 9);
     assert!(saved.dirty(11));
-    saved.record("rf", Step::Undo, 12);
+    saved.record(12, 10);
     assert!(!saved.dirty(12));
-    saved.record("", Step::Undo, 13);
-    saved.record("", Step::Edit, 14);
+    saved.record(13, 0);
+    saved.record(14, 8); // A saved group, not the new edit.
     assert!(saved.dirty(14));
-    saved.record("", Step::Undo, 15);
-    saved.record("", Step::Redo, 16);
-    assert!(saved.dirty(16));
+    saved.record(15, 13);
+    assert!(saved.dirty(15));
+    saved.record(16, 14);
+    assert!(!saved.dirty(16));
     let mut missed = SavePoint::at(0);
-    missed.record("", Step::Edit, 2);
-    missed.record("", Step::Undo, 3);
+    missed.record(2, 0);
+    missed.record(3, 2);
     assert!(missed.dirty(3));
 }
 
@@ -578,11 +556,39 @@ impl Document {
             self.took(changes, unsaved);
         }
     }
+    fn track_log(&mut self, changes: &[Change], revision: u64) {
+        if changes.last().map(|c| c.revision) != Some(revision) {
+            // Blood reports an empty log for a gap beyond its 4096-event
+            // window. Old step IDs can no longer be matched to this stack.
+            if self.saved.observed != revision {
+                self.steps = steps::Steps::default();
+                self.saved.unreachable = true;
+            }
+            return;
+        }
+        for c in changes {
+            self.track_change(c);
+        }
+    }
+
+    fn track_change(&mut self, c: &Change) {
+        self.saved.record(c.revision, c.replay_of);
+        if c.redo_cleared {
+            self.steps.clear_redo();
+        }
+        if c.actor.is_empty() {
+            if c.undo {
+                self.steps.replay(c.redo, c.replay_of, c.revision);
+            } else {
+                self.steps.edit(c.revision);
+            }
+        }
+    }
+
     fn took(&mut self, changes: Vec<Change>, unsaved: bool) {
         let revision = self.engine.revision();
-        if unsaved {
-            self.saved.elsewhere(&changes, revision);
-        } else {
+        self.track_log(&changes, revision);
+        if !unsaved {
             self.saved = SavePoint::at(revision);
         }
         if !self.engine.has_redo() {
@@ -865,10 +871,6 @@ impl Document {
     ) -> Result<T, String> {
         let _turn = agents::person();
         let before = self.engine.revision();
-        // A replay can generate several change records under the same turn.
-        // Separate these from outstanding changes made via the shared IPC handle.
-        let replay = !matches!(step, Step::Edit);
-        let start = if replay && self.served() { self.engine.current()? } else { before };
         let id = actor.blood_id();
         let mut result = f(self.engine.as_mut(), id);
         if actor == Actor::Person {
@@ -883,31 +885,24 @@ impl Document {
         }
         let result = result?;
         let revision = self.engine.revision();
-        if self.served() || (replay && revision > start.saturating_add(1)) {
-            let mut changes = self.engine.since(before)?;
-            changes.retain(|c| c.revision < revision);
-            let prior = if replay { changes.partition_point(|c| c.revision <= start) } else { changes.len() };
-            if let Some(last) = changes[..prior].last() {
-                self.saved.elsewhere(&changes[..prior], last.revision);
-            }
-            for dependent in &changes[prior..] {
-                self.saved.record(&dependent.actor, step, dependent.revision);
-                if dependent.actor.is_empty() {
-                    match step {
-                        Step::Undo => self.steps.undo(),
-                        Step::Redo => self.steps.redo(),
-                        Step::Edit => unreachable!(),
+        if revision != before {
+            if self.served() || revision != before + 1 || !matches!(step, Step::Edit) {
+                let mut changes = self.engine.since(before)?;
+                if let Some(c) = changes.last_mut() {
+                    // Older libraries lack direction but the requested final
+                    // operation is known even there.
+                    if c.revision == revision && c.undo && c.replay_of == 0 {
+                        c.redo = matches!(step, Step::Redo);
                     }
                 }
-            }
-            self.news.extend(changes);
-        }
-        self.saved.record(id, step, revision);
-        if actor == Actor::Person && revision != before {
-            match step {
-                Step::Edit => self.steps.edit(),
-                Step::Undo => self.steps.undo(),
-                Step::Redo => self.steps.redo(),
+                self.track_log(&changes, revision);
+                changes.retain(|c| c.revision < revision);
+                self.news.extend(changes);
+            } else {
+                self.saved.record(revision, 0);
+                if actor == Actor::Person {
+                    self.steps.edit(revision);
+                }
             }
         }
         if !self.engine.has_redo() {
