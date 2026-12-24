@@ -49,7 +49,7 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, exact integer Y-sweep + X-bucketed polygon booleans & `ERROR_OUTSIDE` offsetting | Verified (`53d44a0`/`add6419`, 39/39 native + 39/39 VM) |
 | Copper Zone Filler & Teardrops | `pkg/pcbnew` | Board perimeter clipping, `.kicad_dru` custom rules, clipped connecting-spoke thermals + opposing spoke bridging, area-based island pruning, teardrops, footprint-local zones, horizontal-ray `fracture()` | Verified (`add6419`: 0 zone errors, 0 unconnected & 0 triangulation warnings on QPP/FM1/FCC full multi-layer refills; 0.045%/0.073%/0.1005% oracle parity) |
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest, OpenEMS merged `copper-json` (`5bad090`) | Verified (`ratsnest_test.blood`, `openems_tests.blood`: 35/35 slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets) |
-| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`a944169`, worst sampled partial checks of 2.11 ms on VCU118 and 2.46 ms on QPP), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports with strict edge and endpoint checks at `474167e`, subject to KiCad report caps) |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`a944169`, worst sampled partial checks of 2.11 ms on VCU118 and 2.46 ms on QPP), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports in each of two caches with strict edge and endpoint checks at `de9056f`, subject to KiCad report caps) |
 | Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard, `157d69c` multi-unit `tstamps`), geographic back-annotation | Verified (`update_from_sch.blood`, W3 `593180e`) |
 | PCB Routers & Fork Engines | `pkg/pcbnew` | Interactive PNS (shove/walk-around/diff-pair/trombone/OptimizeTracks), `rules_merge`, `structure`, `rigid_flex`, `assembly`+`multiboard` (`4c037ba`), `routing-plan` (`9f8205a`) | Verified (48/48 VM + 21/21 native router; `assembly`/`multiboard` 10/10; `plan` 6/6; `replicate-layout` in progress) |
 
@@ -226,14 +226,23 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 ### DRC against `kicad-cli pcb drc`
 
-At `474167e`, the strict comparison matched 374/374 QA reports and 3/3 project reports. All 28,266 QA findings matched by type, item IDs, severity and exclusion. The comparator applied its cap to 61 board and rule combinations, so additional findings in those combinations remain unverified. On usb-test-board the oracle needs access to installed fonts. With an isolated home, retaining the installed XDG data directory restored the three outline-font findings.
+At `de9056f`, one probe matched 3/3 project reports and both KiCad 17.4 QA caches with strict edge and endpoint checks. The two sets started with identical SHA-256 hashes for all 375 board files. The invalid `fakeboard` text fixture has no report in either cache. Each cache covers the same 374 usable boards.
 
-For the `474167e` run, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
+| QA input | Reports matched | Reported findings matched | Capped board and rule combinations |
+| --- | ---: | ---: | ---: |
+| Original files, including legacy project inputs and board structure sidecars where present | 374/374 | 28,197/28,197 | 61 |
+| Boards upgraded with `kicad-cli pcb upgrade --force`, retaining only matching `.kicad_pro` and `.kicad_dru` companions | 374/374 | 28,266/28,266 | 61 |
+
+The per-rule table below uses the upgraded cache. The original cache includes six rigid-flex findings absent from the upgraded set. On `stacked_pad_clearance/bb-ch340t`, three fresh 17.4 runs on the original board returned 39 clearances and 3 shorts twice, then 38 clearances and 4 shorts once. Blood matched the cached 38 and 4. All three upgraded runs returned 75 clearances and 1 short. The comparator normalizes generated item IDs absent from the source file and retains repeated findings. These results establish agreement with the cached reports. Additional findings on capped rules remain unverified.
+
+On usb-test-board the oracle needs access to installed fonts. With an isolated home, retaining the installed XDG data directory restored the three outline-font findings.
+
+For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
 
 | Set | Result |
 | --- | --- |
 | FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched with both strict flags, including library checks and the three previously missing text strokes |
-| KiCad QA and plugin boards | 374/374 matched with both strict flags. The separate `plugins__fakeboard` fixture had no reference report and is excluded. |
+| KiCad QA and plugin boards | 374/374 matched with both strict flags. The original and upgraded caches each use the same board set. |
 
 On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 additional findings unverified.
 
