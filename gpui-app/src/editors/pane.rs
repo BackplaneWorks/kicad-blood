@@ -782,6 +782,11 @@ fn editor_for(path: &Path) -> Result<EditorMode, String> {
     }
 }
 
+/// Whether both paths lead to the same file.
+fn is_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 impl KicadBloodPane {
     pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let early = options.path.clone().map(|p| Preload::start(p, None));
@@ -976,7 +981,7 @@ impl KicadBloodPane {
             return false;
         };
         // Its file was written by someone else, and nothing here is lost by reading it again.
-        if self.parked_schematics.get_mut(&key).is_some_and(|s| s.doc.changed_on_disk() && !s.doc.dirty()) {
+        if self.parked_schematics.get_mut(&key).is_some_and(|s| s.doc.written_elsewhere() && !s.doc.dirty()) {
             if let Some(mut old) = self.parked_schematics.remove(&key) {
                 old.doc.withdraw();
             }
@@ -1485,6 +1490,7 @@ impl KicadBloodPane {
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let mode = self.mode();
+        let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
             return;
@@ -1499,6 +1505,14 @@ impl KicadBloodPane {
             match sheet.catch_up() {
                 Ok(changed) => self.stale_3d |= changed && mode == EditorMode::Pcb,
                 Err(e) => caught = Err(e),
+            }
+            // While another file is still being opened, this one keeps the copy it shows.
+            if let Some((_, (project, path))) = copy.filter(|(file, _)| mode == EditorMode::Schematic && is_file(file, sheet.doc.path())) {
+                match sheet.doc.show_copy(&project, &path) {
+                    Ok(true) => caught = caught.and(sheet.refresh()),
+                    Ok(false) => {}
+                    Err(e) => caught = Err(e),
+                }
             }
             match sheet.doc.behind() {
                 Ok(behind) => self.behind = behind,
@@ -2711,7 +2725,7 @@ impl KicadBloodPane {
         for sheet in self.sheets.values_mut() {
             if sheet.doc.changed_on_disk() && !std::mem::replace(&mut sheet.warned, true) {
                 let name = sheet.doc.path().display();
-                self.message = Some(format!("{name} changed on disk. KiCad API agents cannot use it until it is saved here or opened again"));
+                self.message = Some(format!("{name} changed on disk. Use Save As to keep your edits, or reopen the file to load the changes."));
             }
             sheet.look = true;
         }
@@ -3666,7 +3680,7 @@ impl KicadBloodPane {
             return Ok((own.clone(), vec![own], self.annotate_dialog.numbering(None)));
         };
         let names = tree.nodes.iter().map(|n| n.file.clone()).filter(|f| {
-            *f == own || matches!((f.canonicalize(), own.canonicalize()), (Ok(a), Ok(b)) if a == b)
+            is_file(f, &own)
         });
         let root = tree.nodes.first().ok_or("The schematic has no root sheet")?;
         let here = match self.hierarchy.active_path.as_str() {

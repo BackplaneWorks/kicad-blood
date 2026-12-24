@@ -474,6 +474,13 @@ impl HierarchyNavState {
         self.tree.as_ref()?.find_by_path(&self.active_path)
     }
 
+    /// The project of the sheet copy on screen, and KiCad's full path of it.
+    pub fn active_instance(&self) -> Option<(String, String)> {
+        let tree = self.tree.as_ref()?;
+        let project = tree.root_file.file_stem()?.to_string_lossy().into_owned();
+        Some((project, tree.kicad_instance_path(tree.find_by_path(&self.active_path)?)))
+    }
+
     pub fn can_leave(&self) -> bool {
         self.active_path != "/"
     }

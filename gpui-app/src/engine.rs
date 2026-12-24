@@ -73,10 +73,24 @@ fn mm(n: i64) -> f64 {
 
 /// A file's size and time, by which a change made elsewhere is noticed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp(u64, std::time::SystemTime);
+pub(crate) struct Stamp(
+    u64,
+    std::time::SystemTime,
+    #[cfg(unix)] u64,
+    #[cfg(unix)] u64,
+);
 impl Stamp {
     fn from(meta: &fs::Metadata) -> Option<Self> {
-        Some(Self(meta.len(), meta.modified().ok()?))
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self(
+            meta.len(),
+            meta.modified().ok()?,
+            #[cfg(unix)]
+            meta.dev(),
+            #[cfg(unix)]
+            meta.ino(),
+        ))
     }
     fn of(path: &Path) -> Option<Self> {
         Self::from(&fs::metadata(path).ok()?)
@@ -102,6 +116,10 @@ pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// truncate a live design on failed writes, or replace a user's symlink.
 /// Gives the written file's stamp, taken before anyone else could see the file.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
+    write_checked(path, bytes, None)
+}
+
+fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Result<Option<Stamp>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if bytes.is_empty() {
@@ -150,8 +168,15 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
             file.set_permissions(mode)?;
         }
         file.sync_all()?;
-        let stamp = Stamp::from(&file.metadata()?);
         drop(file);
+        // Windows finalizes the modification time at close. Check the destination
+        // after staging the bytes so a rewrite during serialization is caught too.
+        let stamp = Stamp::from(&fs::metadata(&tmp)?);
+        if expected.is_some() && (Stamp::of(path) != expected || Stamp::of(&target) != expected) {
+            return Err(io::Error::other(
+                "File changed on disk. Use Save As to keep your edits, or reopen the file.",
+            ));
+        }
         fs::rename(&tmp, &target)?;
         Ok(stamp)
     })();
@@ -159,6 +184,23 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+#[test]
+fn guarded_save_preserves_external_replacements_and_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.data");
+    persist(&path, b"initial").unwrap();
+    let stamp = Stamp::of(&path).unwrap();
+    let saved = write_checked(&path, b"updated", Some(stamp)).unwrap().unwrap();
+    assert_eq!(Stamp::of(&path), Some(saved));
+    persist(&path, b"external").unwrap();
+    let error = write_checked(&path, b"pending", Some(saved)).unwrap_err();
+    assert!(error.to_string().contains("Save As"));
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    fs::remove_file(&path).unwrap();
+    assert!(write_checked(&path, b"pending", Some(saved)).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -194,6 +236,8 @@ pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
+    /// The file as it was before it was read, or as it was written here.
+    stamp: Option<Stamp>,
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
@@ -353,6 +397,7 @@ trait Session {
     fn unsaved(&self) -> Result<bool, String>;
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
+    fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
@@ -394,8 +439,10 @@ trait Session {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let stamp = Stamp::of(path);
         let engine = open_session(path)?;
         Ok(Self {
+            stamp,
             path: path.to_owned(),
             saved: SavePoint::at(engine.revision()),
             engine,
@@ -489,6 +536,13 @@ impl Document {
     /// Whether agents can be editing this document through the KiCad API.
     pub fn served(&self) -> bool {
         agents::attached(self.engine.handle())
+    }
+    /// Whether the file is no longer the one read or written here.
+    pub fn written_elsewhere(&self) -> bool {
+        Stamp::of(&self.path) != self.saved_stamp()
+    }
+    fn saved_stamp(&self) -> Option<Stamp> {
+        agents::saved_stamp(self.engine.handle()).or(self.stamp)
     }
     /// Whether agents are kept out because the file changed on disk.
     pub fn changed_on_disk(&self) -> bool {
@@ -620,13 +674,28 @@ impl Document {
         if self.path.extension() != path.extension() {
             return Err("Save As requires the original KiCad file type".into());
         }
+        let same_file = path == self.path || fs::canonicalize(path).is_ok_and(|p| {
+            fs::canonicalize(&self.path).is_ok_and(|original| p == original)
+        });
+        let expected = if same_file {
+            Some(self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?)
+        } else {
+            None
+        };
         let text = self.text()?;
-        let stamp = write(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
+        let stamp = write_checked(path, text.as_bytes(), expected).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
         agents::saved(self.engine.handle(), path, stamp);
+        self.stamp = stamp;
         self.path = path.to_owned();
         self.saved = SavePoint::at(self.engine.revision());
         Ok(())
+    }
+    /// Show a sheet as it is in this project and place: a sheet used more than once has other
+    /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
+    pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_copy(project, path)
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
         self.engine.scene()

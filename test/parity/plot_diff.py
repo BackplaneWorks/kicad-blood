@@ -46,6 +46,10 @@ CASES = {
     "pcb-pdf-pages": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--no-property-popups", "--ibt", "-l", MORE,
                                      "--cl", "Edge.Cuts", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-svg-fit": lambda b, out: ["pcb", "export", "svg", "--mode-single", "--page-size-mode", "2", "--exclude-drawing-sheet", "-l", "F.Cu,B.Cu,F.Mask,F.SilkS,Edge.Cuts", "-o", f"{out}/{b.name if hasattr(b, 'name') else 'fit'}.svg", f"{b}.kicad_pcb"],
+    "pcb-svg-clear": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "--subtract-soldermask", "--exclude-drawing-sheet", "-l", "F.SilkS,B.SilkS",
+                                     "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-pdf-clear": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--layers", "F.Cu,F.Mask,F.SilkS,B.Cu,B.Mask,B.SilkS", "--black-and-white",
+                                     "--subtract-soldermask", "--drill-shape-opt", "2", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
