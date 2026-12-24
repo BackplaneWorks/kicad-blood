@@ -37,7 +37,7 @@ def cases():
     for first, last in ((20210722, 20211014), (20211015, 20221018), (20221019, 20240108), (20240109, 20241228), (20241229, 20241229), (20241230, 20260205), (20260206, 20260206), (20260207, 99999999)):
         boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and first <= version(f) <= last and f.stem not in KNOWN)
         out += [f for f in boards[::4] if f not in out]
-    sheets = sorted(f for f in QA.rglob("*.kicad_sch") if f.stat().st_size < 1_000_000 and version(f) >= 20230121 and f.stem not in KNOWN)
+    sheets = sorted(f for f in QA.rglob("*.kicad_sch") if f.stat().st_size < 1_000_000 and version(f) >= 20200512 and f.stem not in KNOWN)
     return out + [f for f in sheets[::4] if f not in out]
 
 
