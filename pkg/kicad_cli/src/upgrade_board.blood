@@ -463,6 +463,8 @@ priv fn place_of(t: kicad_sexpr.Tree) -> str {
         if t.find("polygon") is .Some(p) { if p.find("pts") is .Some(c) { for x in c.items() { if is_list(x, "xy") { out.push("${place(x.arg(0))}${place(x.arg(1))}") } } } }
         return out
     }
+    if head == "image" { return "0~" }
+    if head == "table" || head == "barcode" || head == "target" { return "3" }
     if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}" }
     drawing_place(t, head.starts_with("fp_"))
 }
@@ -474,10 +476,12 @@ priv fn by_kind(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
     out
 }
 
+priv fn is_drawing(head: str) -> bool { head.starts_with("gr_") || head == "image" || head == "table" || head == "barcode" || head == "target" }
+
 priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
     if t is .Atom(_) { return 0 }
     let head = t.head()
-    if head.starts_with("gr_") { return 2 }
+    if is_drawing(head) { return 2 }
     match head { "footprint" => 1, "dimension" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "embedded_fonts" | "embedded_files" => 8, _ => 0 }
 }
 
@@ -501,7 +505,7 @@ priv fn run_kind(t: kicad_sexpr.Tree) -> i64 {
     let head = t.head()
     if head == "footprint" { return 1 }
     if head == "zone" { return 2 }
-    if head.starts_with("gr_") { return 3 }
+    if is_drawing(head) { return 3 }
     if head.starts_with("fp_") || head == "pad" { return 4 }
     0
 }
@@ -612,4 +616,81 @@ pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
     let known: Map<str, str> = Map.new()
     checksums(done, mut known)
     rechecked(done, known).pretty()
+}
+
+priv fn upgraded(items: str) -> kicad_sexpr.Tree {
+    let board = "(kicad_pcb (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (general (thickness 1.6) (legacy_teardrops no)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0)) (net 0 \"\") (net 1 \"GND\") $items)"
+    let text = upgrade_board(board) catch { _ => "" }
+    kicad_sexpr.tree(text) catch { _ => .List([]) }
+}
+
+priv fn all(t: kicad_sexpr.Tree, name: str) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { if is_list(x, name) { out.push(x.clone()) } }
+    out
+}
+
+test "tracks name their net, also when they have none" {
+    let t = upgraded("(segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"00000000-0000-0000-0000-000000000002\")) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 0) (uuid \"00000000-0000-0000-0000-000000000001\"))")
+    let s = all(t, "segment")
+    assert s.len() == 2
+    assert s[0].value("net", 0) == "GND"
+    assert s[1].find("net") is .Some(_) && s[1].value("net", 0) == ""
+    assert t.value("version", 0) == BOARD_FORMAT
+    assert all(t, "net").is_empty()
+}
+
+test "a net the board does not list is refused" {
+    let refused = false
+    let _ = upgrade_board("(kicad_pcb (version 20241229) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 7)))") catch { _ => { refused = true; "" } }
+    assert refused
+    refused = false
+    let _ = upgrade_board("(kicad_pcb (version 20211014))") catch { _ => { refused = true; "" } }
+    assert refused
+}
+
+test "footprint zones move to the footprint's coordinates" {
+    let t = upgraded("(footprint \"a\" (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-000000000001\") (at 65 45 90) (zone (net 0) (net_name \"\") (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-000000000002\") (hatch edge 0.5) (polygon (pts (xy 63 42) (xy 67 42) (xy 67 49)))))")
+    let f = t.find("footprint") ?? .List([])
+    let z = f.find("zone") ?? .List([])
+    let p = z.find("polygon") ?? .List([])
+    let c = p.find("pts") ?? .List([])
+    assert c.items()[1].arg(0) == "3" && c.items()[1].arg(1) == "-2"
+    assert c.items()[2].arg(0) == "3" && c.items()[2].arg(1) == "2"
+    assert z.find("net") is .None
+}
+
+test "missing footprint fields and ids are filled in, the same each time" {
+    let f = "(footprint \"a\" (layer \"F.Cu\") (at 1 1) (property \"Reference\" \"R1\" (at 0 0) (layer \"F.SilkS\")))"
+    let one = upgraded(f)
+    let two = upgraded(f)
+    assert one.pretty() == two.pretty()
+    let part = one.find("footprint") ?? .List([])
+    let fields = all(part, "property")
+    assert fields.len() == 4
+    assert fields[0].arg(1) == "R1" && fields[3].arg(0) == "Description"
+    assert fields[0].value("uuid", 0).len() == 36 && fields[0].value("uuid", 0) != fields[1].value("uuid", 0)
+}
+
+test "texts sort by layer and stroke before position, shapes by position" {
+    let t = upgraded("(gr_text \"b\" (at 1 1) (layer \"F.Cu\") (uuid \"b\") (effects (font (size 1 1) (thickness 0.3)))) (gr_text \"a\" (at 9 9) (layer \"F.Cu\") (uuid \"a\") (effects (font (size 1 1) (thickness 0.1)))) (gr_line (start -2 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"l\")) (gr_line (start -10 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"k\"))")
+    let g = all(t, "gr_text")
+    assert g[0].arg(0) == "a" && g[1].arg(0) == "b"
+    let l = all(t, "gr_line")
+    assert l[0].value("uuid", 0) == "k"
+}
+
+test "pads count, they do not spell" {
+    assert natural("2") < natural("10")
+    assert natural("A2") < natural("A10")
+    assert natural("9") < natural("A1")
+    assert place("-3") < place("-2.5") && place("-2.5") < place("0") && place("0") < place("12")
+}
+
+test "numbers keep six decimals and lose what says nothing" {
+    assert tidy("100.500000") == "100.5"
+    assert tidy("-1e-06") == "-0.000001"
+    assert tidy("0x00fc") == "0x00fc" && tidy("smd") == "smd" && tidy("6.0.1") == "6.0.1"
+    assert four_groups("0x00010fc_ffffffff") == "0x00000000_00000000_000010fc_ffffffff"
+    assert without_rescue("0x00000000_00000000_00000020_00000001") == "0x00000000_00000000_00000000_00000001"
 }
