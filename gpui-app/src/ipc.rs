@@ -318,13 +318,21 @@ impl IpcCommand {
                     .to_string();
                 Ok(Self::TxBegin { label })
             }
-            "tx.commit" | "EndCommit" => {
-                let tx_id = params.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(Self::TxCommit { tx_id })
-            }
-            "tx.rollback" => {
-                let tx_id = params.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(Self::TxRollback { tx_id })
+            "tx.commit" | "tx.rollback" | "EndCommit" => {
+                let tx_id = params.get("tx_id").or_else(|| params.get("id"))
+                    .map(|v| v.as_u64().ok_or("Expected a numeric transaction ID"))
+                    .transpose()?.unwrap_or(0);
+                let rollback = match (cmd, params.get("action")) {
+                    ("EndCommit", Some(action)) => match action {
+                        Value::String(s) if s == "CMA_DROP" || s == "drop" => true,
+                        Value::String(s) if s == "CMA_COMMIT" || s == "commit" => false,
+                        v if v.as_u64() == Some(2) => true,
+                        v if v.as_u64() == Some(1) => false,
+                        _ => return Err("Expected CMA_DROP or CMA_COMMIT".into()),
+                    },
+                    _ => cmd == "tx.rollback",
+                };
+                Ok(if rollback { Self::TxRollback { tx_id } } else { Self::TxCommit { tx_id } })
             }
             "undo" => Ok(Self::Undo),
             "redo" => Ok(Self::Redo),
@@ -1051,6 +1059,18 @@ fn handle_stream<R: std::io::Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_commit_respects_action() {
+        let end = |action: Value| IpcCommand::from_wire("EndCommit", json!({"id": 7, "action": action}));
+        for action in [json!("CMA_DROP"), json!("drop"), json!(2)] {
+            assert!(matches!(end(action), Ok(IpcCommand::TxRollback { tx_id: 7 })));
+        }
+        for action in [json!("CMA_COMMIT"), json!("commit"), json!(1)] {
+            assert!(matches!(end(action), Ok(IpcCommand::TxCommit { tx_id: 7 })));
+        }
+        assert!(end(json!("CMA_DR0P")).is_err());
+    }
 
     #[cfg(unix)]
     #[test]
