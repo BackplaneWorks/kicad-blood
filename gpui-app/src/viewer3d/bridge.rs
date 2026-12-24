@@ -301,6 +301,24 @@ impl CachedScene {
     }
 }
 
+// Compare the editor snapshot without allocating another full PCB. Most unsaved
+// edits change the length, so they need only the metadata check.
+fn matches_source(path: &Path, text: &str) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() != text.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = vec![0; 128 * 1024];
+    for chunk in text.as_bytes().chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if &buf[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf[..1])? == 0)
+}
+
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
         Self::prepare_with_progress(board, bridge, |_| {})
@@ -332,7 +350,7 @@ impl Scene {
         let source = project_source(std::path::absolute(source)?);
         // Saved boards can reuse the companion's model-aware, content-addressed cache.
         let saved = board.source_path.is_some()
-            && fs::read(&source).is_ok_and(|b| b == board.text.as_bytes());
+            && matches_source(&source, &board.text).unwrap_or(false);
         let pcb = if saved {
             source.clone()
         } else {
@@ -344,7 +362,11 @@ impl Scene {
                 source.parent().context("Missing project directory")?,
                 cfg!(windows),
             )?;
-            fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
+            if board.text.contains("${KIPRJMOD}") {
+                fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
+            } else {
+                fs::write(&pcb, board.text.as_bytes())?;
+            }
         }
         let exporter = blood_exporter(Path::new(&bin))?;
         let cached = SCENES
@@ -359,6 +381,7 @@ impl Scene {
                 && entry.text == board.text
                 && entry.valid()
         });
+        let reused = hit.is_some();
         let info = if let Some(entry) = hit {
             entry.info.clone()
         } else {
@@ -416,7 +439,9 @@ impl Scene {
         .canonicalize()?;
         if saved {
             ensure!(
-                fs::read(&source)? == board.text.as_bytes(),
+                // A cache hit already checked both the bytes and the input stamps.
+                // Recheck after the external helper, which may take many seconds.
+                reused || matches_source(&source, &board.text)?,
                 "Board changed during scene preparation"
             );
             ensure!(
@@ -783,6 +808,22 @@ mod tests {
         assert!(!out.exists());
     }
     #[test]
+    fn source_match_checks_length_and_late_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot");
+        let mut text = "A".repeat(256 * 1024);
+        fs::write(&path, &text).unwrap();
+        assert!(matches_source(&path, &text).unwrap());
+        text.push('B');
+        assert!(!matches_source(&path, &text).unwrap());
+        fs::write(&path, &text).unwrap();
+        assert!(matches_source(&path, &text).unwrap());
+        text.pop();
+        text.push('C');
+        assert!(!matches_source(&path, &text).unwrap());
+    }
+
+    #[test]
     fn scene_cache_invalidates_when_model_appears_or_asset_disappears() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scene.json");
@@ -838,6 +879,28 @@ mod tests {
         assert_eq!(img.get_pixel(16, 30).0, [255, 170, 0, 255]);
         assert_eq!(img.get_pixel(30, 35).0, [0; 4]);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires the SexyRendr bundle, Blood CLI and KB_TEST_BOARD"]
+fn studio_reopen_timing() {
+    let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
+    let board = Board3dSummary::from_kicad_pcb(&path).unwrap();
+    let bridge = SexcrandrBridge::discover();
+    let start = Instant::now();
+    let first = Scene::prepare(&board, bridge.clone()).unwrap();
+    eprintln!("Initial preparation: {:?}", start.elapsed());
+    let mut times = Vec::new();
+    for _ in 0..7 {
+        let start = Instant::now();
+        let next = Scene::prepare(&board, bridge.clone()).unwrap();
+        times.push(start.elapsed());
+        assert_eq!(first.manifest, next.manifest);
+    }
+    times.sort();
+    eprintln!("Reopen median: {:?}", times[3]);
+    assert!(SCENES.lock().unwrap().iter().any(|s| s.source == path && s.valid()));
 }
 
 #[cfg(test)]

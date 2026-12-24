@@ -3,6 +3,8 @@ of every zone on every layer after both refill the same board.
 
 Fails on a lost or new pour, a total-area error above 0.5%, or any single
 connected missing or extra piece above 0.01 mm² in a zone on one layer.
+KiCad 17.4's tiled filler sometimes pours into another net's teardrop
+clearance. Only missing copper inside that clearance may be ignored.
 Requires Shapely to compare geometry, including holes.
 
   refill_test.py SERVER BOARD.kicad_pcb ...   boards are copied, never written"""
@@ -48,9 +50,44 @@ def largest(shape):
     return max((largest(part) for part in getattr(shape, "geoms", ())), default=0.0)
 
 
-def pieces(mine, ref):
+def piece_details(mine, ref, forbidden=None):
     # Do not let a gain offset a loss or join them through a shared edge.
-    return largest(ref.difference(mine)), largest(mine.difference(ref))
+    missing = ref.difference(mine)
+    original = missing.area
+    if forbidden is not None and not mine.is_empty:
+        missing = missing.difference(forbidden)
+    return largest(missing), largest(mine.difference(ref)), original - missing.area
+
+
+def pieces(mine, ref):
+    return piece_details(mine, ref)[:2]
+
+
+def clearances(zones, fills):
+    """Per reference zone and layer, using its own clearance in nm."""
+    drops = {}
+    for zone in zones.values():
+        if one(zone, 2) != 4:
+            continue
+        net = one(one(one(zone, 6), 8), 2)
+        if not net:
+            continue
+        for n, _, f in fields(zone):
+            if n == 10:
+                polys = [p for k, _, p in fields(one(f, 2)) if k == 1]
+                drops.setdefault(one(f, 1, 0), []).append((net, copper(polys)))
+    masks = {}
+    for uid, layer in fills:
+        if uid not in zones or layer not in drops:
+            continue
+        settings = one(zones[uid], 6)
+        net = one(one(settings, 8), 2)
+        gap = signed(one(one(settings, 2), 1, 0))
+        if net and gap > 0:
+            other = [shape for name, shape in drops[layer] if name != net]
+            if other:
+                masks[uid, layer] = unary_union(other).buffer(gap / 1e6 + 0.001)
+    return masks
 
 
 def middle(line):
@@ -89,8 +126,9 @@ def run(argv, board):
         # KiCad answers before it has finished; its next answer waits.
         while c.send("kiapi.common.commands.GetVersion")[0] != "AS_OK" and time.monotonic() < end:
             time.sleep(0.05)
-        z = filled(zones(c, doc))
-        return z, time.monotonic() - t
+        raw = zones(c, doc)
+        z = filled(raw)
+        return z, time.monotonic() - t, clearances(raw, z) if argv == ORACLE else {}
 
 
 def main(server, boards):
@@ -100,30 +138,34 @@ def main(server, boards):
     for b, x, y in jobs:
         name = b.split("/")[-1]
         try:
-            (mine, t1), (ref, t2) = x.result(), y.result()
+            (mine, t1, _), (ref, t2, masks) = x.result(), y.result()
         except AssertionError as e:
             print(name, "FAILED", e); bad += 1; continue
         off, gone = [], []
+        excused = 0.0
         worst = (0.0, None, 0.0, 0.0)
         empty = (0, Polygon())
         for k in sorted(mine.keys() | ref.keys()):
             i, actual = mine.get(k, empty)
             j, expected = ref.get(k, empty)
             a, c = actual.area, expected.area
-            missing, extra = pieces(actual, expected)
+            missing, extra, allowed = piece_details(actual, expected, masks.get(k))
+            excused += allowed
             if min(a, c) < 0.01 < max(a, c) and max(a, c) > 0.1:
                 gone.append(k)
             peak = max(missing, extra)
             if peak > worst[0]:
                 worst = (peak, k, missing, extra)
-            if peak > MAX_PIECE_MM2 or i != j or abs(a - c) > max(0.02, 0.002 * c):
+            if peak > MAX_PIECE_MM2 or i != j or abs(a + allowed - c) > max(0.02, 0.002 * c):
                 off.append((peak, k, missing, extra, i, a, j, c))
         total = [sum(v[1].area for v in fills.values()) for fills in (mine, ref)]
         over = sum(row[0] > MAX_PIECE_MM2 for row in off)
-        wrong = bool(gone or over or abs(total[0] - total[1]) > 0.005 * total[1])
+        wrong = bool(gone or over or abs(total[0] + excused - total[1]) > 0.005 * total[1])
         bad += wrong
         print(f"{name}: {len(ref)} fills, {len(off)} outside tolerance, "
               f"total {total[0]:.2f} / KiCad {total[1]:.2f} mm2, {t1:.2f} s / {t2:.2f} s")
+        if excused > 0.001:
+            print(f"   KiCad-only copper within foreign teardrop clearances: {excused:.6f} mm2")
         if worst[1] is not None and not off:
             print(f"   worst {worst[1][0]} layer {worst[1][1]}: missing {worst[2]:.8f}, extra {worst[3]:.8f} mm2")
         if wrong:

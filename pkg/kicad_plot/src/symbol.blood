@@ -25,6 +25,8 @@ struct Figure {
     fill_color: Option<Color> = .None
     unit: u64 = 0
     style: u64 = 0
+    /// The centre of an arc where the file or its reader sets one.
+    center: Option<P> = .None
 }
 
 struct BodyText {
@@ -132,6 +134,7 @@ fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fa
         if up && t.find("mid").is_none() {
             if t.find("radius") is .Some(k) {
                 f.pts = old_arc(ends.0, ends.1, flip(point(k, "at")))
+                f.center = .Some(flip(point(k, "at")))
                 return .Some(f)
             }
         }
@@ -203,6 +206,7 @@ fn small_arc(mut f: Figure, ends: (P, P)) {
     let way = spin(PF { x: (b.x - a.x) / chord * d, y: (b.y - a.y) / chord * d }, -90.0)
     let o = P { x: ((a.x + b.x) / 2.0 + way.x).to_i64(), y: ((a.y + b.y) / 2.0 + way.y).to_i64() }
     f.pts[1] = spin_about(f.pts[0], o, -arc_span(f.pts[0], o, f.pts[2]) / 2.0)
+    f.center = .Some(o)
 }
 
 // `Name_1_2` is unit 1, body style 2.
@@ -258,8 +262,62 @@ fn read_body(t: kicad_sexpr.Tree, version: u64, font: Font) -> Body fails { Unsu
             for x in kids { read_body_item(mut b, x, unit, style, version, font)? }
         }
     }
+    b.settle()
     b
 }
+
+// LIB_SYMBOL's parser sorts what it has read by unit, body style, and place or pin number.
+fn Body.settle(mut b: Body) {
+    b.figures.sort_by { p, q =>
+        let (o, u) = (figure_spot(p), figure_spot(q))
+        o.x.cmp(u.x).then(o.y.cmp(u.y)).then(figure_order(p, q))
+    }
+    b.texts.sort_by { p, q => p.at.x.cmp(q.at.x).then(p.at.y.cmp(q.at.y)) }
+    b.pins.sort_by { p, q =>
+        p.unit.cmp(q.unit).then(p.style.cmp(q.style)).then(eeschema.erc.natural_cmp(p.number, q.number)).then(p.at.x.cmp(q.at.x)).then(p.at.y.cmp(q.at.y))
+    }
+}
+
+// EDA_SHAPE::getPosition: the centre of an arc, and the first point of anything else.
+fn figure_spot(f: Figure) -> P {
+    if f.pts.is_empty() { return P { x: 0, y: 0 } }
+    if f.kind != 'a' { return f.pts[0] }
+    if f.center is .Some(c) { return c }
+    let c = arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))
+    P { x: near(c.x), y: near(c.y) }
+}
+
+// EDA_SHAPE::Compare of two shapes at one place. Points closer than two units count as one.
+fn figure_order(p: Figure, q: Figure) -> Ordering {
+    let kinds: [u8; 5] = ['r', 'a', 'c', 'l', 'z']
+    let ends: Vec<(i64, i64)> = []
+    if p.kind != 'l' && q.kind != 'l' {
+        let (a, b) = (p.pts[0], q.pts[0])
+        ends.push((a.x, b.x))
+        ends.push((a.y, b.y))
+        let (c, d) = (figure_far(p), figure_far(q))
+        ends.push((c.x, d.x))
+        ends.push((c.y, d.y))
+    } else if p.kind != q.kind {
+        // An outline of points has neither start nor end.
+        let one = if p.kind == 'l' { [0i64, 0, 0, 0] } else { [p.pts[0].x, p.pts[0].y, figure_far(p).x, figure_far(p).y] }
+        let two = if q.kind == 'l' { [0i64, 0, 0, 0] } else { [q.pts[0].x, q.pts[0].y, figure_far(q).x, figure_far(q).y] }
+        for i in 0..4 { ends.push((one[i], two[i])) }
+    }
+    for e in ends { if size_of(e.0 - e.1) > 2 { return e.0.cmp(e.1) } }
+    if p.kind != q.kind {
+        for k in kinds { if p.kind == k { return .Less } else if q.kind == k { return .Greater } }
+    }
+    if p.pts.len() != q.pts.len() { return p.pts.len().cmp(q.pts.len()) }
+    for i in 0..p.pts.len() {
+        if size_of(p.pts[i].x - q.pts[i].x) > 2 { return p.pts[i].x.cmp(q.pts[i].x) }
+        if size_of(p.pts[i].y - q.pts[i].y) > 2 { return p.pts[i].y.cmp(q.pts[i].y) }
+    }
+    if size_of(p.stroke.width - q.stroke.width) > 2 { return p.stroke.width.cmp(q.stroke.width) }
+    .Equal
+}
+
+fn figure_far(f: Figure) -> P { if f.kind == 'c' { P { x: f.pts[0].x + f.radius, y: f.pts[0].y } } else { f.pts[f.pts.len() - 1] } }
 
 fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) fails { Unsupported } {
     if x is .Atom(_) { return }
@@ -272,6 +330,7 @@ fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, versi
     } else if kind == "text" {
         let fx = effects_of(x, version, font)?
         let angle = number(x.value("at", 2))
+        // SCH_IO_KICAD_SEXPR_PARSER makes a field of a hidden one, which neither shows nor counts towards the size.
         if fx.hide { return }
         if x.find("effects") is .Some(e) { if e.find("href").is_some() { fail Unsupported { what: "link in a symbol body" } } }
         b.texts.push(BodyText {
@@ -326,7 +385,7 @@ fn draw_figure(mut c: Canvas, f: Figure, back: bool, t: Turn, at: P, layer: Colo
         let (o, r, from, sweep) = arc_through(real(a), real(m), real(b))
         c.arc(o, r, from, sweep, fill, width)
     }
-    c.pen.dash = SOLID
+    c.solid()
 }
 
 /// SCH_TEXT::Plot for a text of a symbol body.
@@ -519,31 +578,37 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
     }
 }
 
+/// EDA_SHAPE::getBoundingBox.
+fn figure_box(f: Figure) -> Option<Box> {
+    if f.pts.is_empty() { return .None }
+    let pts: Vec<P> = []
+    for p in f.pts { pts.push(p) }
+    if f.kind == 'z' {
+        pts = []
+        for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { pts.push(P { x: near(q.x), y: near(q.y) }) }
+    }
+    if f.kind == 'a' {
+        let (o, r, from, sweep) = arc_through(real(pts[0]), real(pts[1]), real(pts[2]))
+        let lo = if sweep < 0.0 { from + sweep } else { from }
+        let hi = if sweep < 0.0 { from } else { from + sweep }
+        for q in 0..9 {
+            let a = q.to_f64() * 90.0 - 360.0
+            if a < lo || a > hi { continue }
+            let (s, k) = sin_cos_deg(a)
+            pts.push(P { x: near(o.x + r * k), y: near(o.y + r * s) })
+        }
+    }
+    let box = box_of(pts[0], pts[0])
+    for p in pts { box = box.join(box_of(p, p)) }
+    .Some(box.grown(high(f.stroke.width, 0) / 2 + f.radius))
+}
+
 /// The box of a body in library coordinates. With `pins`, pins count whole; else only their roots.
 fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Look) -> Option<Box> {
     let all: Vec<Box> = []
     for f in b.figures {
-        if !applies(f.unit, f.style, unit, style) || f.pts.is_empty() { continue }
-        let pts: Vec<P> = []
-        for p in f.pts { pts.push(p) }
-        if f.kind == 'z' {
-            pts = []
-            for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { pts.push(P { x: near(q.x), y: near(q.y) }) }
-        }
-        if f.kind == 'a' {
-            let (o, r, from, sweep) = arc_through(real(pts[0]), real(pts[1]), real(pts[2]))
-            let lo = if sweep < 0.0 { from + sweep } else { from }
-            let hi = if sweep < 0.0 { from } else { from + sweep }
-            for q in 0..9 {
-                let a = q.to_f64() * 90.0 - 360.0
-                if a < lo || a > hi { continue }
-                let (s, k) = sin_cos_deg(a)
-                pts.push(P { x: near(o.x + r * k), y: near(o.y + r * s) })
-            }
-        }
-        let box = box_of(pts[0], pts[0])
-        for p in pts { box = box.join(box_of(p, p)) }
-        all.push(box.grown(high(f.stroke.width, 0) / 2 + f.radius))
+        if !applies(f.unit, f.style, unit, style) { continue }
+        if figure_box(f) is .Some(box) { all.push(box) }
     }
     for t in b.texts {
         if !applies(t.unit, t.style, unit, style) { continue }

@@ -15,6 +15,24 @@ struct BoardDxf {
     space: u64
     layer: str = ""
     view: kicad_plot.View
+    // What a line has between its number and its first end.
+    line_mid: str = ""
+    // Where the last line drawn ends, and that end as it is written.
+    end: Option<kicad_plot.P> = .None
+    end_x: std.bytes.Bytes = std.bytes.Bytes.new()
+    end_y: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Everything after this is on `layer`, seen through `view`.
+priv fn BoardDxf.enter(mut d: BoardDxf, layer: str, view: kicad_plot.View) {
+    d.layer = layer.clone()
+    d.view = view
+    d.end = .None
+    let b = std.bytes.Bytes.new()
+    b.push_str("\n330\n")
+    b.push_hex(d.space, 1, .Upper)
+    b.push_str("\n100\nAcDbEntity\n  8\n$layer\n  6\nCONTINUOUS\n100\nAcDbLine\n 10\n")
+    d.line_mid = b.into_str_lossy()
 }
 
 // `text` with its numbers filled in.
@@ -40,31 +58,54 @@ priv fn BoardDxf.fixed(mut d: BoardDxf, text: str, more: u64) {
     }
 }
 
+// The 100 pairs of decimal digits.
+priv const PAIRS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+priv fn push_pair(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(PAIRS.byte(v * 2))
+    out.push_byte(PAIRS.byte(v * 2 + 1))
+}
+
+// Eight digits, less the zeros at the end when nothing follows them.
+priv fn push_eight(mut out: std.bytes.Bytes, v: u64, last: bool) {
+    let (high, low) = (v / 10000, v % 10000)
+    push_pair(mut out, high / 100)
+    push_pair(mut out, high % 100)
+    push_pair(mut out, low / 100)
+    push_pair(mut out, low % 100)
+    if last {
+        let n = out.len()
+        while n > 0 && out.byte(n - 1) == '0' { n -= 1 }
+        out.truncate(n)
+    }
+}
+
 /// `v` with 16 decimals, rounded from its exact value, less the zeros at the end.
 priv fn push_sixteen(mut out: std.bytes.Bytes, v: f64) {
     let a = std.f64.abs(v)
     let whole = std.f64.floor(a)
-    // The bits after the point, as so many halves: `part` over 2 to the `shift`.
-    let part = a - whole
-    let shift: u64 = 0
-    while part != std.f64.floor(part) && shift < 120 {
-        part *= 2.0
-        shift += 1
-    }
-    let w = std.u64.mul_wide(part.to_u64(), 10000000000000000)
-    let digits = w.lo
-    if shift >= 64 {
-        let s = shift - 64
-        digits = if s == 0 { w.hi } else { w.hi >> s }
-        let rest = if s == 0 { 0 } else { w.hi - (digits << s) }
-        let half: u64 = if s == 0 { 0 } else { 1 << (s - 1) }
-        let up = if s == 0 { w.lo > 9223372036854775808 || w.lo == 9223372036854775808 && digits % 2 == 1 } else { rest > half || rest == half && (w.lo > 0 || digits % 2 == 1) }
-        if up { digits += 1 }
-    } else if shift > 0 {
-        let rest = w.lo & ((1 << shift) - 1)
-        digits = (w.lo >> shift) | (w.hi << (64 - shift))
-        let half: u64 = 1 << (shift - 1)
-        if rest > half || rest == half && digits % 2 == 1 { digits += 1 }
+    // What is after the point is `part` over 2 to the `shift`.
+    let bits = (a - whole).to_bits()
+    let power = bits >> 52
+    let part = if power == 0 { 0 } else { (bits & 4503599627370495) | 4503599627370496 }
+    let shift = 1075 - power
+    // Less than any 16 decimals show.
+    if shift > 120 { part = 0 }
+    let digits: u64 = 0
+    if part != 0 {
+        let w = std.u64.mul_wide(part, 10000000000000000)
+        let (rest, half) = (w.lo, 9223372036854775808u64)
+        let more = false
+        if shift > 64 {
+            let s = shift - 64
+            digits = w.hi >> s
+            rest = w.hi << (64 - s)
+            more = w.lo != 0
+        } else if shift == 64 { digits = w.hi } else {
+            digits = (w.lo >> shift) | (w.hi << (64 - shift))
+            rest = w.lo << (64 - shift)
+        }
+        if rest > half || rest == half && (more || digits % 2 == 1) { digits += 1 }
     }
     let n = whole.to_u64()
     if digits >= 10000000000000000 {
@@ -74,12 +115,10 @@ priv fn push_sixteen(mut out: std.bytes.Bytes, v: f64) {
     if v < 0.0 { out.push_byte('-') }
     out.push_u64(n)
     out.push_byte('.')
-    let place: u64 = 1000000000000000
-    while digits > 0 {
-        out.push_byte('0' + (digits / place).to_u8())
-        digits %= place
-        place /= 10
-    }
+    if digits == 0 { return }
+    let low = digits % 100000000
+    push_eight(mut out, digits / 100000000, low == 0)
+    if low != 0 { push_eight(mut out, low, true) }
 }
 
 priv fn BoardDxf.num(mut d: BoardDxf, code: str, v: f64) {
@@ -107,9 +146,30 @@ priv fn BoardDxf.thing(mut d: BoardDxf, kind: str, owner: u64, sub: str) {
 
 priv fn BoardDxf.line(mut d: BoardDxf, a: kicad_plot.P, b: kicad_plot.P) {
     if a.x == b.x && a.y == b.y { return }
-    d.thing("LINE", d.space, "AcDbLine")
-    d.spot(a.x.to_f64(), a.y.to_f64(), " 10", " 20", " 30")
-    d.spot(b.x.to_f64(), b.y.to_f64(), " 11", " 21", " 31")
+    d.out.push_str("  0\nLINE\n  5\n")
+    d.out.push_hex(d.id, 1, .Upper)
+    d.id += 1
+    d.out.push_str(d.line_mid)
+    // Most lines start where the one before them ended.
+    let known = if d.end is .Some(p) { p.x == a.x && p.y == a.y } else { false }
+    if !known { d.set_end(a) }
+    d.out.push_bytes(d.end_x.view_of())
+    d.out.push_str("\n 20\n")
+    d.out.push_bytes(d.end_y.view_of())
+    d.set_end(b)
+    d.out.push_str("\n 30\n0\n 11\n")
+    d.out.push_bytes(d.end_x.view_of())
+    d.out.push_str("\n 21\n")
+    d.out.push_bytes(d.end_y.view_of())
+    d.out.push_str("\n 31\n0\n")
+}
+
+priv fn BoardDxf.set_end(mut d: BoardDxf, p: kicad_plot.P) {
+    d.end = .Some(p)
+    d.end_x.clear()
+    d.end_y.clear()
+    push_sixteen(mut d.end_x, (p.x.to_f64() - d.view.off.x.to_f64()) * d.view.scale * d.scale)
+    push_sixteen(mut d.end_y, -((p.y.to_f64() - d.view.off.y.to_f64()) * d.view.scale * d.scale))
 }
 
 priv fn BoardDxf.circle(mut d: BoardDxf, at: kicad_plot.P, diameter: i64, fill: bool) {
@@ -173,12 +233,14 @@ priv fn write_board_dxf(layers: [kicad_plot.DxfLayer], table: [kicad_plot.DxfLay
     d.fixed(MID, more)
     for l in layers {
         // The drawing sheet is on a layer of its own that no table names.
-        d.layer = if l.name.is_empty() { "BLACK" } else { l.name.clone() }
-        d.view = l.canvas.view
+        d.enter(if l.name.is_empty() { "BLACK" } else { l.name }, l.canvas.view)
         for op in l.canvas.ops {
             match op.shape {
                 .Path(pts) => for k in 1..pts.len() { d.line(pts[k - 1], pts[k]) },
-                .Chain(pts) => for k in 0..pts.len() { d.line(pts[k], pts[(k + 1) % pts.len()]) },
+                .Chain(pts) => if !pts.is_empty() {
+                    for k in 1..pts.len() { d.line(pts[k - 1], pts[k]) }
+                    d.line(pts[pts.len() - 1], pts[0])
+                },
                 .Circle(at, diameter) => d.circle(at, diameter, op.fill),
                 .Arc(at, r, start, sweep) => d.arc(at, r, start, sweep),
                 _ => {}
@@ -215,7 +277,7 @@ priv fn read_dxf_wish(args: [str]) -> Option<BoardDxfWish> {
     .Some(w)
 }
 
-pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(w) = read_dxf_wish(args) else { return give_up("this option") }
     let .Some(r) = read_board_request(w.rest, true) else { return give_up("this option") }
     r.board.pdf = false
@@ -245,22 +307,26 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     let inks = palette()
     // Each file names all layers asked for, also those the others have.
     let table = b.dxf_table(all)
-    let files: Vec<(str, std.bytes.Bytes)> = []
+    let ready = b.dxf_outlines(runs, w.contours) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    let pages: Vec<(str, Vec<kicad_plot.DxfLayer>)> = []
+    let paths: Set<str> = Set.new()
     for i in 0..runs.len() {
-        let drawn = b.dxf(runs[i], w.contours, w.drill_origin, r.many, i + 1, count) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let drawn = b.dxf(runs[i], w.contours, w.drill_origin, r.many, i + 1, count, ready) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         let path = if r.many { std.path.join(if r.out.is_empty() { "." } else { r.out.clone() }, "$stem-${file_part(b.title_of(runs[i][0]))}.dxf") } else if r.out.is_empty() {
             "$stem.dxf"
         } else { r.out.clone() }
-        files.push((path, write_board_dxf(drawn, table, w.inches, inks)))
+        let _ = paths.insert(path.clone())
+        pages.push((path, drawn))
     }
     if w.untold {
         let _ = try std.sys.Stdio.write_out("\u{1b}[33;1mThis command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.\u{1b}[0m\n\u{1b}[33;1mThe new behavior will match --mode-multi\u{1b}[0m\n")
     }
-    for f in files {
-        let dir = std.path.parent(f.0) catch { _ => "" }
-        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(f.0, f.1.clone()) { return 1 }
-    }
+    // Two layers whose names give one file are written in turn: the last one stays.
+    let at_once: u64 = if paths.len() == pages.len() { 1 } else { pages.len() }
+    let written = std.tasks.par_map_dynamic(pages, at_once, |page: (str, Vec<kicad_plot.DxfLayer>)| -> bool {
+        kicad_cli.paths.publish_bytes(page.0, write_board_dxf(page.1, table, w.inches, inks).view_of())
+    })
+    for i in 0..pages.len() { if !tell_saved(pages[i].0, written[i]) { return 1 } }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -273,7 +339,7 @@ pub fn live_board_dxf(move src: str, path: str, layers: Vec<str>, inches: bool, 
     let b = kicad_plot.board_from(move src, path, options) catch { kicad_plot.Unsupported { what } => return ("", what) }
     let .Some(ids) = b.pick(std.text.join(layers, ",")) else { return ("", "unknown layer") }
     if ids.is_empty() { return ("", "no layers") }
-    let drawn = b.dxf(ids, false, false, false, 1, 1) catch { kicad_plot.Unsupported { what } => return ("", what) }
+    let drawn = b.dxf(ids, false, false, false, 1, 1, Map.new()) catch { kicad_plot.Unsupported { what } => return ("", what) }
     let data = write_board_dxf(drawn, b.dxf_table(ids), inches, palette())
     warnings = move b.notes
     let contents = data.to_str() catch { _ => return ("", "a layer's name is not UTF-8") }
@@ -287,4 +353,56 @@ test "sixteen decimals are those of the exact value" {
         b.push_byte(' ')
     }
     assert(b.into_str_lossy() == "98.8839750000000066 0.5 100. -3.4153543307086611 6.8353649999999995 0.0000000000000001 0.0984251968503937 ")
+}
+
+// The routine `push_sixteen` replaced, slower and plainer.
+priv fn sixteen_by_halves(v: f64) -> str {
+    let a = std.f64.abs(v)
+    let whole = std.f64.floor(a)
+    let part = a - whole
+    let shift: u64 = 0
+    while part != std.f64.floor(part) && shift < 120 {
+        part *= 2.0
+        shift += 1
+    }
+    let w = std.u64.mul_wide(part.to_u64(), 10000000000000000)
+    let digits = w.lo
+    // Half a unit is added one bit at a time, from the last to be dropped.
+    let (hi, lo, sticky, half) = (w.hi, w.lo, false, false)
+    for _ in 0..shift {
+        sticky = sticky || half
+        half = lo & 1 == 1
+        lo = (lo >> 1) | ((hi & 1) << 63)
+        hi = hi >> 1
+    }
+    digits = lo
+    if half && (sticky || digits % 2 == 1) { digits += 1 }
+    let n = whole.to_u64()
+    if digits >= 10000000000000000 {
+        n += 1
+        digits -= 10000000000000000
+    }
+    let tail = "$digits"
+    while tail.len() < 16 { tail = "0$tail" }
+    let end = tail.len()
+    while end > 0 && tail.byte(end - 1) == '0' { end -= 1 }
+    "${if v < 0.0 { "-" } else { "" }}$n.${tail[0..end]}"
+}
+
+test "sixteen decimals agree with the plain way over many sizes" {
+    let seed: u64 = 88172645463325252
+    for k in 0..20000 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        let size = (seed >> 58).to_f64()
+        let v = (seed % 900000000).to_f64() / 1000000.0
+        if k % 4 == 1 { v = v / 25.4 }
+        if k % 4 == 2 { v = v * std.f64.pow(0.5, size) }
+        if k % 4 == 3 { v = -(seed % 1048576).to_f64() * std.f64.pow(0.5, size) }
+        let b = std.bytes.Bytes.new()
+        push_sixteen(mut b, v)
+        let now = b.into_str_lossy()
+        assert now == sixteen_by_halves(v)
+    }
 }

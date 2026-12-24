@@ -299,25 +299,38 @@ fn PolySet.pinch(s: PolySet, which: u64) -> Option<(u64, u64)> {
     let area = bounds_of(ring)
     let strips = high(1, std.f64.sqrt(n.to_f64()).to_i64())
     let pitch = (area.bottom - area.top) / strips + 1
-    let held: Vec<Vec<u64>> = []
-    for _ in 0..strips { held.push([]) }
+    // Those of strip `k` are in `held` from `first[k]` up to `first[k + 1]`.
+    let first: Vec<u64> = []
+    for _ in 0..(strips + 2) { first.push(0) }
     for i in 0..n {
-        let a = ring[i]
-        let b = ring[(i + 1) % n]
-        for k in ((low(a.y, b.y) - area.top) / pitch)..=((high(a.y, b.y) - area.top) / pitch) { held[k.to_u64()].push(i) }
+        let (p, q) = (ring[i].y, ring[if i + 1 == n { 0 } else { i + 1 }].y)
+        for k in ((low(p, q) - area.top) / pitch)..=((high(p, q) - area.top) / pitch) { first[k.to_u64() + 2] += 1 }
     }
+    for k in 2..first.len() { first[k] += first[k - 1] }
+    let held: Vec<u64> = Vec.filled(first[first.len() - 1], 0)
+    for i in 0..n {
+        let (p, q) = (ring[i].y, ring[if i + 1 == n { 0 } else { i + 1 }].y)
+        for k in ((low(p, q) - area.top) / pitch)..=((high(p, q) - area.top) / pitch) {
+            held[first[k.to_u64() + 1]] = i
+            first[k.to_u64() + 1] += 1
+        }
+    }
+    let found: Vec<u64> = []
     let order: Vec<u64> = []
     for i in 0..n {
         let a = ring[i]
-        let b = ring[(i + 1) % n]
+        let after = if i + 1 == n { 0 } else { i + 1 }
+        let before = if i == 0 { n - 1 } else { i - 1 }
+        let b = ring[after]
         let (l, r, t, u) = (low(a.x, b.x), high(a.x, b.x), low(a.y, b.y), high(a.y, b.y))
-        let found: Vec<u64> = []
+        found.clear()
         let from = (t - area.top) / pitch
         for k in from..=((u - area.top) / pitch) {
-            for j in held[k.to_u64()] {
-                if j == i || j == (i + 1) % n || j == (i + n - 1) % n { continue }
+            for at in first[k.to_u64()]..first[k.to_u64() + 1] {
+                let j = held[at]
+                if j == i || j == after || j == before { continue }
                 let c = ring[j]
-                let d = ring[(j + 1) % n]
+                let d = ring[if j + 1 == n { 0 } else { j + 1 }]
                 if high(c.x, d.x) < l || low(c.x, d.x) > r || high(c.y, d.y) < t || low(c.y, d.y) > u { continue }
                 // A side in several strips counts in the first one shared.
                 if k > from && (low(c.y, d.y) - area.top) / pitch < k { continue }
@@ -347,10 +360,14 @@ fn from_to(ring: [P], a: u64, b: u64) -> Vec<P> {
     out
 }
 
-/// Joins the polygons where they overlap, after parting outlines at waists of no width.
-pub fn PolySet.simplified(move s: PolySet) -> PolySet {
+// Parts outlines at waists of no width. Those `whole` says have none are passed by.
+fn PolySet.part(mut s: PolySet, whole: [bool]) {
     let i: u64 = 0
     while i < s.polys.len() {
+        if i < whole.len() && whole[i] {
+            i += 1
+            continue
+        }
         while s.pinch(i) is .Some(at) {
             let n = s.polys[i][0].len()
             let one = from_to(s.polys[i][0], (at.0 + 1) % n, at.1)
@@ -360,7 +377,26 @@ pub fn PolySet.simplified(move s: PolySet) -> PolySet {
         }
         i += 1
     }
+}
+
+/// Joins the polygons where they overlap, after parting outlines at waists of no width.
+pub fn PolySet.simplified(move s: PolySet) -> PolySet {
+    s.part([])
     s.with(.Union, PolySet.new())
+}
+
+/// Each of the sets as `simplified` leaves it, worked out side by side.
+pub fn all_simplified(move sets: Vec<PolySet>) -> Vec<PolySet> needs { std.tasks.Tasks } {
+    let jobs: Vec<(u64, u64)> = []
+    for k in 0..sets.len() { for i in 0..sets[k].polys.len() { jobs.push((k, i)) } }
+    let whole = std.tasks.par_map_dynamic(jobs, 64, |job: (u64, u64)| -> bool { sets[job.0].pinch(job.1) is .None })
+    let first: u64 = 0
+    for k in 0..sets.len() {
+        let n = sets[k].polys.len()
+        sets[k].part(whole[first..(first + n)])
+        first += n
+    }
+    std.tasks.par_map_dynamic(sets, 1, |s: PolySet| -> PolySet { s.with(.Union, PolySet.new()) })
 }
 
 @derive(Copy)
@@ -445,4 +481,25 @@ test "a hole is joined to its outline" {
     assert cut.polys.len() == 1 && cut.polys[0].len() == 2
     let one = cut.fractured()
     assert one.polys[0].len() == 1 && twice_area(one.polys[0][0]) == 2 * (10000 - 400)
+}
+
+test "sets joined side by side are as they are one by one" {
+    let sets: Vec<PolySet> = []
+    for k in 0..3 {
+        let s = PolySet.new()
+        let w = 100000 * (k + 1).to_i64()
+        // A strip with a waist, an outline across it and one apart.
+        s.add([P { x: 0, y: 0 }, P { x: w, y: 0 }, P { x: w, y: 50000 }, P { x: 2 * w, y: 50000 }, P { x: 2 * w, y: 0 }, P { x: 3 * w, y: 0 }, P { x: 3 * w, y: 90000 }, P { x: 2 * w, y: 90000 }, P { x: 2 * w, y: 50000 }, P { x: w, y: 50000 }, P { x: w, y: 90000 }, P { x: 0, y: 90000 }])
+        s.add([P { x: w / 2, y: 20000 }, P { x: w + 10, y: 20000 }, P { x: w + 10, y: 30000 }, P { x: w / 2, y: 30000 }])
+        s.add([P { x: 9 * w, y: 0 }, P { x: 10 * w, y: 0 }, P { x: 10 * w, y: 5 }])
+        sets.push(s)
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        let all = all_simplified(sets.clone())
+        for k in 0..3 {
+            let one = sets[k].clone().simplified()
+            assert one.polys.len() == 3 && all[k].polys.len() == one.polys.len()
+            for i in 0..one.polys.len() { for r in 0..one.polys[i].len() { for j in 0..one.polys[i][r].len() { assert same(one.polys[i][r][j], all[k].polys[i][r][j]) } } }
+        }
+    }
 }

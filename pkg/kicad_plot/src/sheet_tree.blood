@@ -1,0 +1,365 @@
+/// How the items of a sheet come to lie in the tree KiCad keeps them in while it opens a file: read in the order of
+/// the file, then taken out and put back whenever their boxes may have changed.
+namespace kicad_plot
+
+/// The number of a dot among KiCad's kinds.
+const DOT: i64 = 7
+
+struct SheetTree {
+    shelf: Shelf
+    /// Every item there ever was; those in the tree are on the shelf.
+    items: Vec<kicad_sexpr.Tree>
+    rooms: Vec<Room>
+    /// The rooms of symbols on each sheet.
+    known: Map<str, Room>
+}
+
+fn SheetTree.new() -> SheetTree { SheetTree { shelf: Shelf.new(), items: [], rooms: [], known: Map.new() } }
+
+fn SheetTree.put(mut t: SheetTree, x: kicad_sexpr.Tree, r: Room) -> u64 {
+    let id = t.items.len()
+    t.items.push(x.clone())
+    t.rooms.push(r)
+    t.shelf.add(r, id)
+    id
+}
+
+/// The ids of the symbols, as they come.
+fn SheetTree.symbols(t: SheetTree) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in t.shelf.items() { if t.items[i].head() == "symbol" { out.push(eeschema.erc.lower(t.items[i].value("uuid", 0))) } }
+    out
+}
+
+/// Takes an item out, looking for it first where it is now.
+fn SheetTree.drop(mut t: SheetTree, id: u64, now: Room) { let _ = t.shelf.remove(now, id) }
+
+fn SheetTree.take_out(mut t: SheetTree, id: u64) { let _ = t.shelf.remove(t.rooms[id], id) }
+
+fn SheetTree.renew(mut t: SheetTree, id: u64, r: Room) {
+    t.drop(id, r)
+    t.rooms[id] = r
+    t.shelf.add(r, id)
+}
+
+/// Where a kind stands among KiCad's.
+fn number_of(kind: str) -> Option<i64> {
+    match kind {
+        "shape" => .Some(1), "text" => .Some(3), "text_box" => .Some(4), "junction" => .Some(DOT), "no_connect" => .Some(8), "bus_entry" => .Some(9)
+        "polyline" | "wire" | "bus" => .Some(11), "image" => .Some(12), "table" => .Some(13), "label" => .Some(15), "global_label" => .Some(16)
+        "hierarchical_label" => .Some(17), "rule_area" => .Some(18), "netclass_flag" | "directive_label" => .Some(19), "symbol" => .Some(20)
+        "group" => .Some(21), "sheet" => .Some(23), _ => .None,
+    }
+}
+
+/// The width of a wire or bus before KiCad knows its net.
+fn line_pen(x: kicad_sexpr.Tree) -> i64 {
+    let own = stroke_of(x).width
+    if own > 0 { own } else if x.head() == "bus" { 3048 } else { 1524 }
+}
+
+fn line_room(a: P, b: P, pen: i64) -> Room {
+    let r = box_of(a, b)
+    let half = pen / 2
+    room_of(11, Box { x: r.x - half, y: r.y - half, w: r.w + 2 * half + 1, h: r.h + 2 * half + 1 }.grown(pen))
+}
+
+fn turned_box(b: Box, about: P, angle: f64) -> Box {
+    box_of(spin_about(P { x: b.x, y: b.y }, about, angle), spin_about(P { x: b.right(), y: b.bottom() }, about, angle))
+}
+
+fn without_faces(x: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let .List(items) = x else { return x.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for k in items { if k is .List(_) && k.head() == "face" { continue } else { out.push(without_faces(k)) } }
+    .List(out)
+}
+
+// An item as KiCad knows it so far.
+fn Plotter.seen(p: Plotter, x: kicad_sexpr.Tree) -> kicad_sexpr.Tree { if p.bare && names_font(x) { without_faces(x) } else { x.clone() } }
+
+// Whether any text of an item names a font.
+fn names_font(x: kicad_sexpr.Tree) -> bool {
+    let .List(items) = x else { return false }
+    if x.head() == "face" { return true }
+    items.any({ k => names_font(k) })
+}
+
+// SCH_FIELD::GetBoundingBox for a field of a sheet or label.
+fn Plotter.loose_box(mut p: Plotter, d: DrawnField, by: P) -> Box {
+    let at = plus(d.at, by)
+    turned_box(p.font.text_box(d.fx.label(d.text.clone(), at, 0.0), d.fx.pen(0), false), at, d.angle)
+}
+
+// What a text says while a file is read, or what it says later where that is not known.
+fn Plotter.first_words(p: Plotter, x: kicad_sexpr.Tree) -> str fails { Unsupported } {
+    let raw = x.arg(0)
+    let shown = eeschema.erc.unescape(raw)
+    if raw.contains("$${") {
+        let id = eeschema.erc.lower(x.value("uuid", 0))
+        if p.texts.lookup("${p.sheet}|$id") is .Some(s) { return p.world.work(std.text.replace(p.root_named(raw, s), "$${}", ""))? }
+        return shown
+    }
+    p.world.work(shown)?
+}
+
+// The box of a label, sheet pin or net class flag with its fields, and its pen.
+fn Plotter.label_room(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: eeschema.erc.Model, refs: bool) -> (Box, i64) fails { Unsupported } {
+    let fx = effects_of(x, p.version, p.font)?
+    let at = point(x, "at")
+    let way = way_of(x.value("at", 2))
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    if kind == "netclass_flag" || kind == "directive_label" {
+        let area = box_around(flag_outline(x).0).grown(fx.pen(0) / 2)
+        return (p.with_fields(x, area, zero_point(), model)?, fx.pen(p.d.line))
+    }
+    if kind == "pin" { way = if way == 0 { 2 } else if way == 2 { 0 } else if way == 1 { 3 } else { 1 } }
+    let told = x.find("effects").is_some()
+    if told { way = told_way(way, fx) }
+    let shown = eeschema.erc.unescape(x.arg(0))
+    if shown.contains("$${") || shown.contains("@{") { if p.facts.lookup("${p.sheet}|$id") is .Some(i) { shown = p.world.work(model.facts[i].shown)? } }
+    let shape = if kind == "pin" { x.arg(1) } else { x.value("shape", 0) }
+    let l = fx.label(shown, at, if way == 0 || way == 2 { 0.0 } else { 90.0 })
+    l.hjust = if told { fx.hjust } else if way == 1 || way == 2 { LOW } else { HIGH }
+    l.vjust = if told { fx.vjust } else if kind == "label" { HIGH } else { MID }
+    let area = p.label_box(fx, l, kind, shape, at, way)
+    let by = zero_point()
+    if kind == "label" {
+        let far = near(p.d.text_offset * fx.h.to_f64()) + fx.pen(0)
+        by = if way == 0 || way == 2 { P { x: 0, y: -far } } else { P { x: -far, y: 0 } }
+    }
+    if kind == "global_label" {
+        let far = near(p.d.label_ratio * fx.h.to_f64())
+        if shape == "input" || shape == "bidirectional" || shape == "tri_state" { far += fx.h * 3 / 4 }
+        let down = (fx.h.to_f64() * 0.0715).to_i64()
+        by = if way == 0 { P { x: -far, y: down } } else if way == 1 { P { x: down, y: -far } } else if way == 2 { P { x: far, y: down } } else { P { x: down, y: far } }
+    }
+    if refs {
+        // The pages it is on, as they are drawn later.
+        let kept = std.mem.replace(mut p.c, Canvas.new(10000.0))
+        let (look, _) = p.net(id, model)?
+        p.shown_refs(x, look, by, model)?
+        let drawn = std.mem.replace(mut p.c, kept)
+        for op in drawn.ops { if op.shape is .Text(t) {
+            let flat = t.clone()
+            flat.angle = 0.0
+            area = area.join(turned_box(p.font.text_box(flat, 0, false), t.at, t.angle))
+        } }
+    }
+    (p.with_fields(x, area, by, model)?, fx.pen(0))
+}
+
+fn Plotter.with_fields(mut p: Plotter, x: kicad_sexpr.Tree, first: Box, by: P, model: eeschema.erc.Model) -> Box fails { Unsupported } {
+    let area = first
+    for f in x.items() {
+        if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() || is_refs(f) { continue }
+        let e = effects_of(f, p.version, p.font)?
+        if e.hide || has_word(f, "hide") { continue }
+        let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
+        if p.read_field(f, says, p.t.field)? is .Some(d) { area = area.join(p.loose_box(d, by)) }
+    }
+    area
+}
+
+fn Plotter.sheet_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) -> Box fails { Unsupported } {
+    let at = point(x, "at")
+    let own = stroke_of(x).width
+    let pen = if own > 0 { own } else { p.d.line }
+    let area = box_of(at, plus(at, point(x, "size"))).grown(pen / 2)
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    let n: u64 = 0
+    for f in x.items() {
+        if f is .Atom(_) { continue }
+        if f.head() == "pin" { area = area.join(p.label_room(f, "pin", model, false)?.0) }
+        if f.head() != "property" { continue }
+        let shown = f.arg(1)
+        for i in model.sheet_symbols { if i.sheet == p.sheet && i.id == id && n < i.fields.len() { shown = i.fields[n].shown.clone() } }
+        n += 1
+        if p.read_field(f, shown, p.t.field)? is .Some(d) { area = area.join(p.loose_box(d, zero_point())) }
+    }
+    area.grown(pen)
+}
+
+// The box of a symbol, or of one whose drawing KiCad has not found yet.
+fn Plotter.symbol_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model, bare: bool) -> Box fails { Unsupported } {
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    for k in 0..model.symbols.len() {
+        if model.symbols[k].sheet != p.sheet || model.symbols[k].id != id { continue }
+        let s = p.place(x, model.symbols[k])?
+        if !bare { return s.box ?? box_of(s.at, s.at) }
+        let out = s.turn.box(Box { x: -50800, y: -50800, w: 101600, h: 101600 }, s.at)
+        for f in s.fields {
+            let one = f.clone()
+            out = out.join(p.field_box(one, s))
+        }
+        return out
+    }
+    fail Unsupported { what: "symbol id" }
+}
+
+/// The room an item takes in the tree. `early` is while the file is read.
+fn Plotter.item_room(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model, early: bool, refs: bool) -> Option<Room> fails { Unsupported } {
+    let kind = sort_of(x)?
+    let .Some(n) = number_of(kind) else { return .None }
+    let at = point(x, "at")
+    let spot = Box { x: at.x, y: at.y, w: 0, h: 0 }
+    if kind == "wire" || kind == "bus" || kind == "polyline" {
+        let pts = read_points(x, false)?
+        if pts.len() < 2 { return .None }
+        let own = stroke_of(x).width
+        return .Some(line_room(pts[0], pts[1], if kind != "polyline" { line_pen(x) } else if own > 0 { own } else { p.d.line }))
+    }
+    .Some(room_of(n, match kind {
+        "symbol" => p.symbol_room(x, model, early)?
+        "sheet" => p.sheet_room(x, model)?
+        "label" | "global_label" | "hierarchical_label" | "netclass_flag" | "directive_label" => {
+            let (b, pen) = p.label_room(x, kind, model, refs)?
+            b.grown(pen)
+        }
+        "junction" => spot.grown(p.dot_reach(x))
+        "no_connect" => {
+            let pen = high(p.d.line, 1)
+            spot.grown((pen + 12192) / 2 + pen)
+        }
+        "bus_entry" => {
+            let own = stroke_of(x).width
+            let pen = if own > 0 { own } else { 1524 }
+            box_of(at, plus(at, point(x, "size"))).grown(pen / 2 + 1 + pen)
+        }
+        "text" => {
+            let fx = effects_of(x, p.version, p.font)?
+            let words = p.first_words(x)?
+            turned_box(p.font.text_box(fx.label(words, at, 0.0), fx.pen(0), true), at, number(x.value("at", 2))).grown(fx.pen(0))
+        }
+        "text_box" => {
+            let pen = if x.find("stroke").is_some() { stroke_of(x).width } else { 1524 }
+            box_frame(x).grown(high(pen, 0) / 2 + pen)
+        }
+        "table" => {
+            let all: Vec<Box> = []
+            if x.find("cells") is .Some(list) { for c in list.items() { if c is .List(_) && c.head() == "table_cell" { all.push(box_frame(c)) } } }
+            if all.is_empty() { return .None }
+            let b = all[0].join(all[all.len() - 1])
+            let border = x.find("border") ?? kicad_sexpr.Tree.List([])
+            if border.value("external", 0) == "no" { b } else { b.grown(stroke_of(border).width / 2) }
+        }
+        "image" => {
+            let (_, size) = p.picture(x)?
+            let (w, h) = (near(size.x), near(size.y))
+            Box { x: at.x - w / 2, y: at.y - h / 2, w, h }
+        }
+        "shape" | "rule_area" => {
+            let own = if kind == "shape" { x.clone() } else { x.find("polyline") ?? x.clone() }
+            let .Some(f) = read_figure(own, false, p.version)? else { return .None }
+            let .Some(b) = figure_box(f) else { return .None }
+            b.grown(f.stroke.width)
+        }
+        // A group has no members yet when it comes in, and stays where it was.
+        _ => Box { x: 0, y: 0, w: 0, h: 0 }.grown(2540),
+    }))
+}
+
+fn box_frame(x: kicad_sexpr.Tree) -> Box {
+    let a = if x.find("start").is_some() { point(x, "start") } else { point(x, "at") }
+    box_of(a, if x.find("end").is_some() { point(x, "end") } else { plus(a, point(x, "size")) })
+}
+
+// SCH_JUNCTION's circle before KiCad knows the net.
+fn Plotter.dot_reach(p: Plotter, x: kicad_sexpr.Tree) -> i64 {
+    let d = iu(x.value("diameter", 0))
+    if d == 0 { d = p.dot_size() }
+    high(d / 2, 1)
+}
+
+/// The items of a sheet as they come from the tree when KiCad draws it.
+fn Plotter.settled(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Model) -> Vec<kicad_sexpr.Tree> fails { Unsupported } {
+    if p.held.lookup(p.file).is_none() {
+        let fresh = p.loaded(root, model)?
+        p.held.insert(p.file.clone(), p.sheets.len())
+        p.sheets.push(fresh)
+    }
+    let k = p.held.lookup(p.file) ?? 0
+    let t = std.mem.replace(mut p.sheets[k], SheetTree.new())
+    // Every page that shows the file renews its symbols before it is drawn.
+    p.symbols_again(mut t, model)?
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in t.shelf.items() { out.push(t.items[i].clone()) }
+    p.sheets[k] = t
+    out
+}
+
+// The tree of a file once the whole schematic is open.
+fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Model) -> SheetTree fails { Unsupported } {
+    let items = root.items()
+    p.early = true
+    p.bare = true
+    let t = SheetTree.new()
+    let groups: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if x is .Atom(_) { continue }
+        let kind = sort_of(x)?
+        if number_of(kind).is_none() {
+            if !UNDRAWN.any({ k => k == kind }) { fail Unsupported { what: kind } }
+            continue
+        }
+        if kind == "group" { groups.push(x.clone()) } else if p.item_room(p.seen(x), model, true, false)? is .Some(r) { let _ = t.put(x, r) }
+    }
+    p.symbols_again(mut t, model)?
+    p.bare = false
+    for i in t.shelf.items() {
+        if !names_font(t.items[i]) { continue }
+        if p.item_room(t.items[i].clone(), model, false, false)? is .Some(r) { t.renew(i, r) }
+    }
+    for x in groups { if p.item_room(x, model, true, false)? is .Some(r) { let _ = t.put(x, r) } }
+    p.symbols_again(mut t, model)?
+    p.early = false
+    let ends = p.pin_ends(items, model)?
+    let joined = opened(mut t, ends, p.old, high(p.dot_size() / 2, 1))?
+    p.labels_again(mut t, model)?
+    for i in joined { t.renew(i, t.rooms[i].clone()) }
+    p.labels_again(mut t, model)?
+    // Then once for every sheet that shows the file, with the references it has there.
+    let own = p.sheet
+    for i in sheet_order(model) {
+        if model.sheets[i].screen != model.sheets[own].screen { continue }
+        p.sheet = i
+        p.no_letter = i != 0
+        p.symbols_again(mut t, model)?
+    }
+    p.no_letter = false
+    p.sheet = own
+    t
+}
+
+// The pages a global label is on are found for the first sheet before any is drawn.
+fn Plotter.labels_again(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.Model) fails { Unsupported } {
+    let first = if p.about is .Some(f) { f.first } else { false }
+    if !p.d.intersheet || !first { return }
+    for i in t.shelf.items() {
+        if t.items[i].head() != "global_label" { continue }
+        if p.item_room(t.items[i].clone(), model, false, true)? is .Some(r) { t.renew(i, r) }
+    }
+}
+
+/// Takes every symbol out and puts it back, as KiCad does each time their boxes may have changed.
+fn Plotter.symbols_again(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.Model) fails { Unsupported } {
+    for i in t.shelf.items() {
+        if t.items[i].head() != "symbol" { continue }
+        let key = if p.bare { "bare$i" } else if p.early { "$i" } else if p.no_letter { "plain${p.sheet}|$i" } else { "${p.sheet}|$i" }
+        if t.known.lookup(key) is .Some(r) {
+            let same = r.clone()
+            t.renew(i, same)
+            continue
+        }
+        if p.item_room(p.seen(t.items[i]), model, false, false)? is .Some(r) {
+            t.known.insert(key, r.clone())
+            t.renew(i, r)
+        }
+    }
+}
+
+/// What a file holds besides the items of its sheet.
+priv const UNDRAWN: [str; 15] = [
+    "version", "generator", "generator_version", "uuid", "paper", "title_block", "lib_symbols", "sheet_instances", "symbol_instances"
+    "host", "page", "embedded_fonts", "embedded_files", "bus_alias", "net_chain"
+]

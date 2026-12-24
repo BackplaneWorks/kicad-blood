@@ -65,6 +65,10 @@ if [ -d "$ref" ]; then
     done
     sch+=("$ref/demos/simulation/sallen_key/sallen_key" "$ref/demos/simulation/power_supplies/buck_conv/buck_conv")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
+    # The same, and three large designs, in the order KiCad draws them: symbols of several units, sheets used
+    # sixteen times, hidden texts in symbols, dashed lines and large pictures.
+    python3 "$ROOT/test/parity/sch_pages.py" "$bin" "${sch[@]}" "$ref/demos/vme-wren/vme-wren" \
+        "$ref/demos/jetson-agx-thor-baseboard/jetson-agx-thor-baseboard" "$ref/demos/openair-max/One-Air-Max"
 fi
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.

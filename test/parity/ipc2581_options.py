@@ -19,8 +19,6 @@ def archive(cli, folder, board, precision, units, names="include", refs="include
             "--units", units, "--precision", str(precision), "--bom-rev", "A&B",
             "-o", dest, board]
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
-    if cli != ORACLE:
-        env["BLOOD_KICAD_UNVERIFIED"] = "1"
     subprocess.run(args, check=True, env=env)
     with zipfile.ZipFile(dest) as z:
         assert z.namelist() == ["package.rev.B.xml"], z.namelist()

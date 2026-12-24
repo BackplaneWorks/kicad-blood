@@ -50,7 +50,15 @@ def check(server, board):
         assert saved and Path(path).read_bytes() == saved, "save diverged from the live board"
         actual = drc(path)
     print(Path(board).stem, "KiCad / IPC then KiCad DRC", sum(expected.values()), sum(actual.values()))
-    for label, delta in (("added", actual - expected), ("removed", expected - actual)):
+    # KiCad 17.4 reports its own tiled pours inside foreign teardrop
+    # clearances. Allow these findings to disappear, never to be added.
+    removed = expected - actual
+    for key in list(removed):
+        _, category, kind, _, items = key
+        if category == "violations" and kind == "clearance" and sorted(
+                desc.partition(" ")[0] for desc, _, _ in items) == ["Teardrop", "Zone"]:
+            del removed[key]
+    for label, delta in (("added", actual - expected), ("removed", removed)):
         if delta:
             counts = Counter()
             for (severity, _, kind, _, _), count in delta.items():
@@ -58,7 +66,7 @@ def check(server, board):
             print(" ", label, dict(counts))
             for key, count in delta.most_common(3):
                 print(" ", count, key)
-    return actual == expected
+    return not (actual - expected or removed)
 
 
 if __name__ == "__main__":

@@ -8,9 +8,11 @@ pub struct Area {
     pub edges: pcbnew.geom.Span
     pub fills: pcbnew.geom.Span
     pub bb: pcbnew.geom.Box2
+    /// Where each polygon starts among `fills`, for polygons that may lie over each other: inside one is inside.
+    pub parts: Vec<u64> = []
 }
 
-pub struct Rings { pub owners: Vec<u64>, pub rings: Vec<Vec<pcbnew.geom.P>>, pub open: Vec<pcbnew.geom.P>, pub gap_shapes: Vec<(u64,u64)> = [] }
+pub struct Rings { pub owners: Vec<u64>, pub rings: Vec<Vec<pcbnew.geom.P>>, pub open: Vec<pcbnew.geom.P> }
 
 pub fn none() -> Area {
     Area { edges: pcbnew.geom.Span {}, fills: pcbnew.geom.Span {}, bb: pcbnew.geom.box_empty() }
@@ -21,7 +23,7 @@ pub fn is_empty(a: Area) -> bool { a.edges.len == 0 }
 /// Joins the graphics in `ids` end to end. Ends within `eps` count as touching.
 /// `open` lists where a chain stops short; the region is malformed when it is not empty.
 pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
-    join_shapes(b, ids, eps, false, 0)
+    join_shapes(b, ids, eps)
 }
 
 /// The board's outline drawn with KiCad's chords, or nothing where KiCad finds it open or crossing itself.
@@ -222,12 +224,7 @@ pub fn nearest(rings: [Vec<pcbnew.geom.P>], p: pcbnew.geom.P) -> Option<pcbnew.g
     best
 }
 
-/// Courtyard markers count unique pairs of graphics bordering open gaps.
-pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
-    join_shapes(b, ids, 20000, true, 5000)
-}
-
-fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: i64) -> Rings {
+fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
     let out = Rings { owners: [], rings: [], open: [] }
     let runs: Vec<Vec<pcbnew.geom.P>> = []
     let owners: Vec<u64> = []
@@ -236,21 +233,6 @@ fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: 
         let sh = b.shapes[it.sub]
         if it.shapes.is_empty() { continue }
         let span = it.shapes[0].span
-        if err > 0 && sh.form == .Circle {
-            let start = pcbnew.geom.pt(it.at.x + sh.radius, it.at.y)
-            let run: Vec<pcbnew.geom.P> = [start]
-            pcbnew.board.polygon_arc(mut run, start, pcbnew.geom.pt(it.at.x - sh.radius, it.at.y), start, err)
-            out.owners.push(id)
-            out.rings.push(move run)
-            continue
-        }
-        if err > 0 && sh.form == .Arc && it.at != it.end {
-            let run: Vec<pcbnew.geom.P> = [it.at]
-            pcbnew.board.polygon_arc(mut run, it.at, it.mid, it.end, err)
-            owners.push(id)
-            runs.push(move run)
-            continue
-        }
         if sh.form == .Circle {
             out.owners.push(id)
             out.rings.push(circle(it.at, sh.radius))
@@ -269,38 +251,29 @@ fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: 
             }
         }
     }
-    chain(mut out, runs, owners, eps, markers)
+    chain(mut out, runs, owners, eps)
     out
 }
 
-priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps: i64, markers: bool) {
-    let gaps: Set<u64> = Set.new()
+priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps: i64) {
     let used: Vec<bool> = []
     for _ in 0..runs.len() { used.push(false) }
-    let limit = eps.to_f64()
     for s in 0..runs.len() {
         if used[s] { continue }
         used[s] = true
         let ring = runs[s].clone()
         let closed = false
-        let backward = false
-        let current = s
         loop {
             let tail = ring[ring.len() - 1]
             // The nearest free end wins, as in KiCad.
             let best = pcbnew.geom.NONE
             let flip = false
-            let d = limit
-            let consumed = false
+            let d = eps.to_f64()
             for i in 0..runs.len() {
-                if i == current || (used[i] && !markers) { continue }
+                if used[i] { continue }
                 let n = runs[i].len()
                 let da = pcbnew.geom.norm(tail, runs[i][0])
                 let db = pcbnew.geom.norm(tail, runs[i][n - 1])
-                if used[i] {
-                    if da < limit || db < limit { consumed = true }
-                    continue
-                }
                 if da <= d && (best == pcbnew.geom.NONE || da < d) {
                     best = i
                     flip = false
@@ -312,47 +285,18 @@ priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps:
                     d = db
                 }
             }
-            if (best == pcbnew.geom.NONE || !markers) && ring.len() > 2 && pcbnew.geom.norm(tail, ring[0]) <= d {
+            if ring.len() > 2 && pcbnew.geom.norm(tail, ring[0]) <= d {
                 closed = true
                 break
             }
-            if best == pcbnew.geom.NONE {
-                if markers && consumed {
-                    out.open.push(tail)
-                    out.gap_shapes.push((pcbnew.geom.NONE,pcbnew.geom.NONE))
-                }
-                if !markers || backward { break }
-                // The seed may sit in the middle of an open chain.
-                ring.reverse()
-                current = s
-                backward = true
-                continue
-            }
-            current = best
+            if best == pcbnew.geom.NONE { break }
             used[best] = true
             let n = runs[best].len()
             for i in 1..n { ring.push(runs[best][if flip { n - 1 - i } else { i }]) }
         }
         if closed {
-            // KiCad snaps the last segment to the first courtyard point.
-            // Keeping the tiny closing edge changes the inset and its triangles.
-            if markers && ring.len() > 2 { ring[ring.len()-1] = ring[0] }
             out.owners.push(if owners.is_empty() { s } else { owners[s] })
             out.rings.push(move ring)
-        } else if markers {
-            for p in [ring[0], ring[ring.len()-1]] {
-                let ends: Vec<End> = []
-                for i in 0..runs.len() {
-                    ends.push(End { p:runs[i][0],owner:i })
-                    ends.push(End { p:runs[i][runs[i].len()-1],owner:i })
-                }
-                let (first, second) = partners(move ends, p)
-                let key = std.num.min(first,second)*runs.len()+std.num.max(first,second)
-                if gaps.insert(key) {
-                    out.open.push(p)
-                    if !owners.is_empty() { out.gap_shapes.push((owners[first],owners[second])) }
-                }
-            }
         } else {
             out.open.push(ring[ring.len() - 1])
         }
@@ -578,16 +522,20 @@ pub fn store_yard(mut g: pcbnew.geom.Geo, rings: [Vec<pcbnew.geom.P>], inset: i6
     let a = none()
     a.edges.first = g.prims.len()
     if whole.polys.is_empty() { return a }
-    let made = whole.grown(-inset, .Miter, inset)
+    // An outline that crosses itself is kept as drawn: KiCad does not shrink it, and both of its lobes count.
+    let made = if inset == 0 { move whole } else { whole.grown(-inset, .Miter, inset) }
     for pass in 0..2 {
         if pass == 1 { a.fills.first = g.prims.len() }
-        for poly in made.polys { for ring in poly {
-            if ring.len() < 3 { continue }
-            let first = g.pts.len()
-            for p in ring { g.pts.push(pcbnew.geom.pt(p.x, p.y)) }
-            let id = g.seal(first, 0, true, pass == 1)
-            a.bb = pcbnew.geom.box_union(a.bb, g.prims[id].bb)
-        } }
+        for poly in made.polys {
+            if pass == 1 && inset == 0 { a.parts.push(g.prims.len() - a.fills.first) }
+            for ring in poly {
+                if ring.len() < 3 { continue }
+                let first = g.pts.len()
+                for p in ring { g.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+                let id = g.seal(first, 0, true, pass == 1)
+                a.bb = pcbnew.geom.box_union(a.bb, g.prims[id].bb)
+            }
+        }
         let end = g.prims.len()
         if pass == 0 { a.edges.len = end - a.edges.first } else { a.fills.len = end - a.fills.first }
     }
@@ -611,7 +559,12 @@ fn contains(outer: [pcbnew.geom.P], inner: [pcbnew.geom.P]) -> bool {
 
 pub fn holds(g: pcbnew.geom.Geo, a: Area, p: pcbnew.geom.P) -> bool {
     let odd = false
+    let next: u64 = 0
     for i in 0..a.fills.len {
+        if next < a.parts.len() && a.parts[next] == i {
+            if odd { return true }
+            next += 1
+        }
         if pcbnew.geom.inside(g, g.prims[a.fills.first + i], p) { odd = !odd }
     }
     odd
