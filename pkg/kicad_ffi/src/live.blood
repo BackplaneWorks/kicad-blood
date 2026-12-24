@@ -26,6 +26,7 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     let v = std.json.Value.parse(input) catch { _ => return .Some(E_PARSE) }
     if !(v is .Object { .. }) { return .Some(E_PARSE) }
     let key = "$name\n$input"
+    if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { return .Some(check(doc, name, key, v, mut out, mut needed)) }
     let snap = match snapshot(doc, key) {
         .Ok(t) => move t,
         .Err(code) => return .Some(code),
@@ -40,7 +41,6 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     let reply = try {
         if name == "QueryRatsnest" { ratsnest(snap.text, v)? }
         else if name == "QueryTraceLengthSkew" { lengths(snap.text, v)? }
-        else if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { drc(name, snap.text, input, v)? }
         else if name == "plan.get_derived" { plan_derived(snap.text, v)? }
         else if name == "plan.verify" { plan_verify(snap.text, v)? }
         else if name == "SchExportNetlist" { netlist(v, path, texts)? }
@@ -79,6 +79,64 @@ priv fn snapshot(doc: u64, key: str) -> Result<Snap, i32> {
         .Some(t) => .Ok(Snap { text: move t, kind, revision, ready: move ready }),
         .None => .Err(E_PARSE),
     }
+}
+
+/// A prepared check of one revision, so the next one starts from it.
+priv struct Checked { revision: u64, token: u64, cache: pcbnew.drc.DrcCache }
+
+/// Runs on what the last check left, with the document free meanwhile. A
+/// second check at the same time finds nothing kept and prepares its own.
+priv fn check(doc: u64, name: str, key: str, v: std.json.Value, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks } {
+    if v.get_view("text").is_some() {
+        return deliver(doc, key, 0, "{\"ok\":false,\"error\":\"text is taken from the open document\"}", mut out, mut needed)
+    }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let revision = kicad_doc.sequence(s.source.doc)
+    let kind = s.scene.kind
+    let ready: Option<str> = .None
+    for a in s.answers { if a.revision == revision && a.key == key { ready = .Some(a.text.clone()) } }
+    let kept: Vec<Checked> = []
+    if kind == kicad_scene.BOARD && ready.is_none() { while (try s.checked.pop()).ok() is .Some(c) { kept.push(move c) } }
+    let same = !kept.is_empty() && kept[0].revision == revision
+    let text = if same || ready.is_some() || kind != kicad_scene.BOARD { Option.Some("") } else { text_of(s) }
+    std.hot.box_restore(move lease, move s)
+    if kind != kicad_scene.BOARD { return E_FORMAT }
+    if ready is .Some(r) { return deliver(doc, key, revision, r, mut out, mut needed) }
+    let .Some(body) = move text else { return E_PARSE }
+    if kept.is_empty() { kept.push(Checked { revision, token: 0, cache: pcbnew.drc.DrcCache.new() }) }
+    let token = kept[0].token
+    let reply: Option<str> = .None
+    if same { reply = pcbnew.drc.dispatch_snapshot(mut kept[0].cache, token, name, v) }
+    if reply.is_none() {
+        // Another project, other rules, or an edit since the last check.
+        if same {
+            match snapshot(doc, "") {
+                .Ok(t) => { body = t.text.clone(); revision = t.revision },
+                .Err(code) => return code,
+            }
+        }
+        reply = pcbnew.drc.dispatch_live(mut kept[0].cache, name, v, body)
+    }
+    let text = reply ?? "{\"ok\":false}"
+    if text.starts_with("{\"ok\":true") {
+        kept[0].revision = revision
+        kept[0].token = kept[0].cache.preparations
+        if std.hot.try_box_lease<Session>(doc, KEY) is .Claimed(p) {
+            let (again, open) = move p
+            if open.checked.is_empty() || open.checked[0].revision <= revision {
+                open.checked.clear()
+                if (try kept.pop()).ok() is .Some(c) { open.checked.push(move c) }
+            }
+            std.hot.box_restore(move again, move open)
+        }
+    }
+    let inner: view str = text[1..text.len()]
+    deliver(doc, key, revision, "{\"revision\":$revision,$inner", mut out, mut needed)
 }
 
 /// Hands the reply over. One that did not fit is kept for the next call, so

@@ -33,6 +33,7 @@ A refused request answers `{"ok": false, "error"}`.
 | `plan.verify` | board | `current`, `client?` | `plan`, `verified`, `reports`; DRC errors, missing connections and lengths are measured on the board |
 | `QueryTraceLengthSkew` | board | `nets`, `board_thickness_nm?`, `prop_delay_ps_per_mm?` | per net lengths, `skew_nm` |
 | `route.board_hits`, `route.board_walk` | board | see `router_board.blood` | preview against the board's copper |
+| `route.board_hits` with `shove: true` | board | `net`, `path`, `mate_net?`, `mate_path?`, `mate_gap?` | `path`, `replaced`, `displaced`, `ids_required`: what must move for one or two lanes; KB_E_INVALID when there is no way. Format in `pkg/pcbnew/ROUTER.md` |
 | `route.stage` | board | `tx`, `net`, `legs`, `remove?`, `copper?`, `edge?`, `hole?`, `force?` | `ok`, `uuids`, `hits`; staged in `tx`, `kb_tx_commit` makes it one undo step |
 | `RefillZones`, `zone.patch`, `zone.commit` | board | see `engine.blood` | |
 | `PcbUpdateFromSchematic` | board | `schematic`, `tables?`, `vars?`, `relink_by_ref?`, `replace_footprints?`, `delete_extra_footprints?`, `override_locks?` | `changes`, `problems`, `edits` |
@@ -47,11 +48,17 @@ A refused request answers `{"ok": false, "error"}`.
 Without a document, through `kb_engine_dispatch`: `LibTable`, `LibSymbols`, `LibFootprints` (`library.blood`).
 To edit a library file, open it with `kb_doc_open`.
 
+In the `route.board_*` operations `path` is the lane, not the file.
+
+A document keeps its last design rule check and its routing board (their memory goes with the document). Asking again
+at the same revision, for another area too, starts from the kept check; after an edit the check runs on the new text.
+A commit that only moves one straight track or via carries the routing board along, so the next preview costs
+microseconds; any other change, undo included, reads the board again.
+
 ## Known limits
 
 - `PcbUpdateFromSchematic` puts new footprints in a block right of the board, does not replace footprints on the
   back, and refuses boards that number their nets (KiCad 9 and older) until KiCad has saved them once.
-- Two tracks whose round ends touch in exactly one point count as connected; KiCad says they are not.
 - `route.stage` checks the clearances given and the items' own, not the project's custom rules. Run `PcbRunDrc` for those.
 
 `plan.propose`, `plan.update`, `plan.approve`, `plan.stop` and `plan.select` go to
