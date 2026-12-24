@@ -1,0 +1,490 @@
+namespace pcbnew.models3d
+
+// Pure-Blood 3D component assembly & placement transform engine matching KiCad's
+// `STEP_PCB_MODEL::getModelLocation` (`pcbnew/exporters/step/step_pcb_model.cpp`).
+// Produces exact 4x4 row-major world matrices (mm, right-handed Z-up, Y-inverted from KiCad 2D)
+// plus resolved external/embedded model paths and `.wrl` -> `.step` companions with zero C++ KiCad.
+
+@derive(std.Json)
+pub struct Resolve3DRequest {
+    pub pcb: str
+    pub board_dir: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub include_dnp: bool = false
+    pub include_hidden: bool = false
+    pub substitute_step: bool = true
+    pub origin_x_mm: f64 = 0.0
+    pub origin_y_mm: f64 = 0.0
+}
+
+@derive(std.Json, Eq)
+pub struct Model3DPlacement {
+    pub footprint_uuid: str
+    pub reference: str
+    pub value: str
+    pub fpid: str
+    /// "top" ("F.Cu") or "bottom" ("B.Cu")
+    pub side: str
+    pub dnp: bool = false
+    pub visible: bool = true
+    pub opacity: f64 = 1.0
+    pub model_index: u64 = 0
+    pub raw_path: str
+    pub resolved_path: str = ""
+    pub step_path: str = ""
+    pub embedded: bool = false
+    pub file_exists: bool = false
+    /// Exact 4x4 row-major transform matrix in mm (matching KiCad STEP/GLB placement)
+    pub matrix: Vec<f64> = []
+    pub board_x_mm: f64 = 0.0
+    pub board_y_mm: f64 = 0.0
+    pub board_rot_deg: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Board3DAssembly {
+    pub ok: bool = true
+    pub error: str = ""
+    pub board_thickness_mm: f64 = 1.6
+    pub top_z_mm: f64 = 1.6
+    pub bottom_z_mm: f64 = 0.0
+    pub footprint_count: u64 = 0
+    pub model_count: u64 = 0
+    pub resolved_count: u64 = 0
+    pub missing_count: u64 = 0
+    pub placements: Vec<Model3DPlacement> = []
+}
+
+priv struct Mat4 {
+    m: [f64; 16]
+}
+
+priv fn mat_ident() -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn mat_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let r: [f64; 16] = [0.0; 16]
+    for row in 0..4 {
+        for col in 0..4 {
+            let s = 0.0
+            for k in 0..4 {
+                s += a.m[row * 4 + k] * b.m[k * 4 + col]
+            }
+            r[row * 4 + col] = s
+        }
+    }
+    Mat4 { m: r }
+}
+
+priv fn mat_translate(tx: f64, ty: f64, tz: f64) -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, tx,
+        0.0, 1.0, 0.0, ty,
+        0.0, 0.0, 1.0, tz,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn mat_scale(sx: f64, sy: f64, sz: f64) -> Mat4 {
+    Mat4 { m: [
+        sx, 0.0, 0.0, 0.0,
+        0.0, sy, 0.0, 0.0,
+        0.0, 0.0, sz, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn mat_rot_x(rad: f64) -> Mat4 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, c, -s, 0.0,
+        0.0, s, c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn mat_rot_y(rad: f64) -> Mat4 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat4 { m: [
+        c, 0.0, s, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        -s, 0.0, c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn mat_rot_z(rad: f64) -> Mat4 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat4 { m: [
+        c, -s, 0.0, 0.0,
+        s, c, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+priv fn clean_f64(v: f64) -> f64 {
+    let r = std.f64.round(v * 1000000.0) / 1000000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// Compute KiCad's exact 4x4 row-major world placement matrix (mm) for a 3D model on a footprint.
+/// Mirrors `STEP_PCB_MODEL::getModelLocation`:
+///   Translate(x, -y, 0) * RotZ(fp_rot) * [RotX(PI) if bottom]
+///   * Translate(off_x, off_y, off_z + top_z [or -bottom_z])
+///   * RotZ(-rz) * RotY(-ry) * RotX(-rx) * Scale(sx, sy, sz)
+pub fn compute_model_matrix(bottom: bool, x_mm: f64, y_mm: f64, fp_rot_deg: f64,
+                            top_z_mm: f64, bottom_z_mm: f64,
+                            off_x: f64, off_y: f64, off_z: f64,
+                            rot_x_deg: f64, rot_y_deg: f64, rot_z_deg: f64,
+                            scale_x: f64, scale_y: f64, scale_z: f64) -> Vec<f64> {
+    let deg2rad = std.f64.PI / 180.0
+    let m = mat_translate(x_mm, -y_mm, 0.0)
+    m = mat_mul(m, mat_rot_z(fp_rot_deg * deg2rad))
+    let adj_z = if bottom {
+        m = mat_mul(m, mat_rot_x(std.f64.PI))
+        off_z - bottom_z_mm
+    } else {
+        off_z + top_z_mm
+    }
+    m = mat_mul(m, mat_translate(off_x, off_y, adj_z))
+    m = mat_mul(m, mat_rot_z(-rot_z_deg * deg2rad))
+    m = mat_mul(m, mat_rot_y(-rot_y_deg * deg2rad))
+    m = mat_mul(m, mat_rot_x(-rot_x_deg * deg2rad))
+    m = mat_mul(m, mat_scale(scale_x, scale_y, scale_z))
+    let out: Vec<f64> = []
+    for i in 0..16 { out.push(clean_f64(m.m[i])) }
+    out
+}
+
+/// Transform a 3D point `(px, py, pz)` by a 4x4 row-major matrix.
+pub fn apply_matrix(m: [f64], px: f64, py: f64, pz: f64) -> (f64, f64, f64) {
+    if m.len() != 16 { return (px, py, pz) }
+    (
+        clean_f64(m[0] * px + m[1] * py + m[2] * pz + m[3]),
+        clean_f64(m[4] * px + m[5] * py + m[6] * pz + m[7]),
+        clean_f64(m[8] * px + m[9] * py + m[10] * pz + m[11]),
+    )
+}
+
+/// Normalize Windows/POSIX path separators to forward slashes while preserving drive letters (`C:/...`).
+pub fn normalize_path(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("kicad-embed://") { return true }
+    if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') { return true }
+    false
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        raw[1..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn node_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if !nodes[idx].list || idx + 1 >= nodes[idx].after { return "" }
+    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
+}
+
+priv fn node_atom(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    unquote(src[nodes[idx].start..nodes[idx].end].clone())
+}
+
+priv fn parse_xyz(src: str, nodes: [kicad_sexpr.Node], idx: u64, def: f64) -> (f64, f64, f64) {
+    let k = idx + 2
+    while k < nodes[idx].after {
+        if nodes[k].list && node_head(src, nodes, k) == "xyz" && k + 4 < nodes[k].after {
+            let x = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? def
+            let y = std.num.parse_f64(node_atom(src, nodes, k + 3)) ?? def
+            let z = std.num.parse_f64(node_atom(src, nodes, k + 4)) ?? def
+            return (x, y, z)
+        }
+        k = nodes[k].after
+    }
+    (def, def, def)
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    (try std.sys.Fs.read(path)).is_ok()
+}
+
+priv fn find_step_companion(path: str) -> str needs { std.sys.Fs } {
+    let lower = path.lower()
+    if lower.ends_with(".step") || lower.ends_with(".stp") || lower.ends_with(".stpz") {
+        return if file_exists(path) { path.clone() } else { "" }
+    }
+    if lower.ends_with(".wrl") || lower.ends_with(".wrz") {
+        let stem = path[0..path.len() - 4]
+        for ext in [".step", ".stp", ".STEP", ".STP", ".stpz", ".STPZ"] {
+            let cand = "${stem}${ext}"
+            if file_exists(cand) { return cand }
+        }
+    }
+    ""
+}
+
+priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64, f64) {
+    let general_thick = 1.6
+    let stack_thick = 0.0
+    let has_stack = false
+    if nodes.is_empty() || !nodes[0].list { return (1.6, 1.6, 0.0) }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = node_head(src, nodes, j)
+            if h == "general" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && node_head(src, nodes, k) == "thickness" && k + 2 < nodes[k].after {
+                        general_thick = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 1.6
+                    }
+                    k = nodes[k].after
+                }
+            } else if h == "setup" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && node_head(src, nodes, k) == "stackup" {
+                        let m = k + 2
+                        while m < nodes[k].after {
+                            if nodes[m].list && node_head(src, nodes, m) == "layer" {
+                                let kind = ""
+                                let layer_t = 0.0
+                                let c = m + 3
+                                while c < nodes[m].after {
+                                    if nodes[c].list {
+                                        let ch = node_head(src, nodes, c)
+                                        if ch == "type" && c + 2 < nodes[c].after { kind = node_atom(src, nodes, c + 2) }
+                                        else if ch == "thickness" && c + 2 < nodes[c].after {
+                                            layer_t += std.num.parse_f64(node_atom(src, nodes, c + 2)) ?? 0.0
+                                        }
+                                    }
+                                    c = nodes[c].after
+                                }
+                                if kind == "copper" || kind == "core" || kind == "prepreg" || kind.contains("Solder Mask") {
+                                    stack_thick += layer_t
+                                    has_stack = true
+                                }
+                            }
+                            m = nodes[m].after
+                        }
+                    }
+                    k = nodes[k].after
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    let thick = clean_f64(if has_stack && stack_thick > 0.0 { stack_thick } else { general_thick })
+    (thick, thick, 0.0)
+}
+
+/// Resolve all 3D component models and their exact 4x4 world placement matrices on a `.kicad_pcb`.
+pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sys.Fs } {
+    let nodes = kicad_sexpr.parse(req.pcb) catch {
+        _ => return Board3DAssembly { ok: false, error: "failed to parse board" }
+    }
+    let (thick, top_z, bot_z) = parse_board_z_extents(req.pcb, nodes)
+    let embedded: Set<str> = Set.new()
+    if !nodes.is_empty() && nodes[0].list {
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if nodes[j].list && node_head(req.pcb, nodes, j) == "embedded_files" {
+                let f = j + 2
+                while f < nodes[j].after {
+                    if nodes[f].list && node_head(req.pcb, nodes, f) == "file" {
+                        let k = f + 2
+                        while k < nodes[f].after {
+                            if nodes[k].list && node_head(req.pcb, nodes, k) == "name" && k + 2 < nodes[k].after {
+                                let _ = embedded.insert(node_atom(req.pcb, nodes, k + 2))
+                            }
+                            k = nodes[k].after
+                        }
+                    }
+                    f = nodes[f].after
+                }
+            }
+            j = nodes[j].after
+        }
+    }
+
+    let asm = Board3DAssembly {
+        ok: true,
+        board_thickness_mm: thick,
+        top_z_mm: top_z,
+        bottom_z_mm: bot_z,
+    }
+    let norm_dir = normalize_path(req.board_dir)
+    if nodes.is_empty() || !nodes[0].list { return asm }
+
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && node_head(req.pcb, nodes, j) == "footprint" {
+            asm.footprint_count += 1
+            let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
+                node_atom(req.pcb, nodes, j + 2)
+            } else { "" }
+            let fp_uuid = ""
+            let fp_ref = ""
+            let fp_val = ""
+            let fp_layer = "F.Cu"
+            let fp_x = 0.0
+            let fp_y = 0.0
+            let fp_rot = 0.0
+            let fp_dnp = false
+            let model_nodes: Vec<u64> = []
+
+            let k = j + 3
+            while k < nodes[j].after {
+                if nodes[k].list {
+                    let kh = node_head(req.pcb, nodes, k)
+                    if kh == "uuid" && k + 2 < nodes[k].after {
+                        fp_uuid = node_atom(req.pcb, nodes, k + 2)
+                    } else if kh == "layer" && k + 2 < nodes[k].after {
+                        fp_layer = node_atom(req.pcb, nodes, k + 2)
+                    } else if kh == "at" && k + 3 < nodes[k].after {
+                        fp_x = std.num.parse_f64(node_atom(req.pcb, nodes, k + 2)) ?? 0.0
+                        fp_y = std.num.parse_f64(node_atom(req.pcb, nodes, k + 3)) ?? 0.0
+                        if k + 4 < nodes[k].after && !nodes[k + 4].list {
+                            fp_rot = std.num.parse_f64(node_atom(req.pcb, nodes, k + 4)) ?? 0.0
+                        }
+                    } else if kh == "transform" {
+                        let t = k + 2
+                        while t < nodes[k].after {
+                            if nodes[t].list {
+                                let th = node_head(req.pcb, nodes, t)
+                                if th == "translate" && t + 3 < nodes[t].after {
+                                    fp_x = std.num.parse_f64(node_atom(req.pcb, nodes, t + 2)) ?? 0.0
+                                    fp_y = std.num.parse_f64(node_atom(req.pcb, nodes, t + 3)) ?? 0.0
+                                } else if th == "rotate" && t + 2 < nodes[t].after {
+                                    fp_rot = std.num.parse_f64(node_atom(req.pcb, nodes, t + 2)) ?? 0.0
+                                }
+                            }
+                            t = nodes[t].after
+                        }
+                    } else if kh == "attr" {
+                        let a = k + 2
+                        while a < nodes[k].after {
+                            if !nodes[a].list && node_atom(req.pcb, nodes, a) == "dnp" { fp_dnp = true }
+                            a = nodes[a].after
+                        }
+                    } else if kh == "property" && k + 3 < nodes[k].after {
+                        let pn = node_atom(req.pcb, nodes, k + 2)
+                        let pv = node_atom(req.pcb, nodes, k + 3)
+                        if pn == "Reference" { fp_ref = move pv }
+                        else if pn == "Value" { fp_val = move pv }
+                    } else if kh == "model" {
+                        model_nodes.push(k)
+                    }
+                }
+                k = nodes[k].after
+            }
+
+            if fp_dnp && !req.include_dnp {
+                j = nodes[j].after
+                continue
+            }
+            let bottom = fp_layer == "B.Cu"
+            let side = if bottom { "bottom" } else { "top" }
+
+            for mi in 0..model_nodes.len() {
+                let mn = model_nodes[mi]
+                let raw_path = if mn + 2 < nodes[mn].after && !nodes[mn + 2].list {
+                    node_atom(req.pcb, nodes, mn + 2)
+                } else { "" }
+                let ox = 0.0; let oy = 0.0; let oz = 0.0
+                let sx = 1.0; let sy = 1.0; let sz = 1.0
+                let rx = 0.0; let ry = 0.0; let rz = 0.0
+                let visible = true
+                let opacity = 1.0
+                let c = mn + 3
+                while c < nodes[mn].after {
+                    if nodes[c].list {
+                        let ch = node_head(req.pcb, nodes, c)
+                        if ch == "offset" { let t = parse_xyz(req.pcb, nodes, c, 0.0); ox = t.0; oy = t.1; oz = t.2 }
+                        else if ch == "scale" { let t = parse_xyz(req.pcb, nodes, c, 1.0); sx = t.0; sy = t.1; sz = t.2 }
+                        else if ch == "rotate" { let t = parse_xyz(req.pcb, nodes, c, 0.0); rx = t.0; ry = t.1; rz = t.2 }
+                        else if ch == "hide" && c + 2 < nodes[c].after && node_atom(req.pcb, nodes, c + 2) == "yes" { visible = false }
+                        else if ch == "opacity" && c + 2 < nodes[c].after { opacity = std.num.parse_f64(node_atom(req.pcb, nodes, c + 2)) ?? 1.0 }
+                    } else if node_atom(req.pcb, nodes, c) == "hide" {
+                        visible = false
+                    }
+                    c = nodes[c].after
+                }
+                if !visible && !req.include_hidden { continue }
+
+                asm.model_count += 1
+                let is_emb = raw_path.starts_with("kicad-embed://")
+                let resolved = ""
+                let step_path = ""
+                let exists = false
+                if is_emb {
+                    let ename = raw_path[14..raw_path.len()].clone()
+                    resolved = raw_path.clone()
+                    exists = embedded.contains(ename)
+                } else {
+                    let (exp, unresolved) = pcbnew.pcb_sync.expand_path(normalize_path(raw_path), norm_dir, req.env)
+                    resolved = normalize_path(exp)
+                    if !unresolved && is_abs_path(resolved) {
+                        exists = file_exists(resolved)
+                        if req.substitute_step {
+                            step_path = find_step_companion(resolved)
+                        }
+                    }
+                }
+                if exists || !step_path.is_empty() { asm.resolved_count += 1 } else { asm.missing_count += 1 }
+
+                let mat = compute_model_matrix(
+                    bottom, fp_x - req.origin_x_mm, fp_y - req.origin_y_mm, fp_rot,
+                    top_z, bot_z, ox, oy, oz, rx, ry, rz, sx, sy, sz
+                )
+                asm.placements.push(Model3DPlacement {
+                    footprint_uuid: fp_uuid.clone(),
+                    reference: fp_ref.clone(),
+                    value: fp_val.clone(),
+                    fpid: fpid.clone(),
+                    side: side.clone(),
+                    dnp: fp_dnp,
+                    visible,
+                    opacity,
+                    model_index: mi,
+                    raw_path: move raw_path,
+                    resolved_path: move resolved,
+                    step_path: move step_path,
+                    embedded: is_emb,
+                    file_exists: exists,
+                    matrix: move mat,
+                    board_x_mm: fp_x,
+                    board_y_mm: fp_y,
+                    board_rot_deg: fp_rot,
+                })
+            }
+        }
+        j = nodes[j].after
+    }
+    asm
+}
+
+/// Typed JSON dispatch entrypoint for Wing 2/3/4 zero-KiCad 3D/STEP/GLB assembly.
+pub fn dispatch(op: str, payload: str) -> Option<str> needs { std.sys.Fs } {
+    if op == "pcb.resolve_3d_assembly" {
+        let req = std.json.decode<Resolve3DRequest>(payload) catch { _ => return .Some("{\"ok\":false,\"error\":\"invalid request\"}") }
+        return .Some(std.json.encode(resolve_board_3d(req)))
+    }
+    .None
+}

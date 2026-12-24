@@ -1,0 +1,53 @@
+namespace pcbnew.models3d
+
+test "compute_model_matrix matches KiCad STEP top/bottom placement, Y-inversion, flip and Euler order" {
+    // Top-side footprint at (10, 20) rotated 90 deg, board top Z = 1.6, model offset (1, 0, 0.5)
+    let m_top = compute_model_matrix(false, 10.0, 20.0, 90.0, 1.6, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    // Origin of model: board (10, -20, 0) + RotZ(90) * (1, 0, 2.1) = (10, -19, 2.1)
+    let p_top = apply_matrix(m_top, 0.0, 0.0, 0.0)
+    assert p_top.0 == 10.0 && p_top.1 == -19.0 && p_top.2 == 2.1
+
+    // Bottom-side footprint at (10, 20) rotated 0 deg, board bottom Z = 0.0, model offset (0, 0, 0.5)
+    // RotX(PI) maps local +Z (0, 0, 1) to world -Z (0, 0, -1), offset.z = 0.5 -> world z = -0.5
+    let m_bot = compute_model_matrix(true, 10.0, 20.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    let p_bot = apply_matrix(m_bot, 0.0, 0.0, 1.0)
+    assert p_bot.0 == 10.0 && p_bot.1 == -20.0 && p_bot.2 == -1.5
+
+    // Cross-platform path normalization
+    assert normalize_path(r#"C:\Users\dev\models\R_0402.step"#) == "C:/Users/dev/models/R_0402.step"
+}
+
+test "resolve_board_3d resolves stackup Z, step companions, embedded models and dispatch" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/R_0402.wrl", std.bytes.of_str("#VRML"))?
+        std.sys.Fs.write("/R_0402.step", std.bytes.of_str("ISO-10303-21;"))?
+        let pcb = r#"(kicad_pcb (version 20261031)
+          (general (thickness 1.6))
+          (footprint "R:R_0402" (layer "F.Cu") (uuid "u1")
+            (transform (translate 10 20) (rotate 0) (scale 1 1))
+            (property "Reference" "R1" (at 0 0 0))
+            (property "Value" "10k" (at 0 0 0))
+            (model "${KICAD10_3DMODEL_DIR}/R_0402.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (footprint "C:C_0402" (layer "B.Cu") (uuid "u2")
+            (at 30 40 180)
+            (property "Reference" "C1" (at 0 0 0))
+            (property "Value" "100n" (at 0 0 0))
+            (model "kicad-embed://c1.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (embedded_files (file (name "c1.step") (type model) (data "STEP"))))"#
+        let env: Map<str, str> = Map.new()
+        env.insert("KICAD10_3DMODEL_DIR", "")
+        let asm = resolve_board_3d(Resolve3DRequest { pcb: pcb.clone(), env: env.clone() })
+        assert asm.ok
+        assert asm.board_thickness_mm == 1.6
+        assert asm.footprint_count == 2
+        assert asm.model_count == 2
+        assert asm.resolved_count == 2 && asm.missing_count == 0
+        assert asm.placements[0].side == "top" && asm.placements[0].step_path == "/R_0402.step"
+        assert asm.placements[1].side == "bottom" && asm.placements[1].embedded
+
+        let req = std.json.encode(Resolve3DRequest { pcb: pcb.clone(), env })
+        let .Some(resp) = dispatch("pcb.resolve_3d_assembly", req) else { assert false; return }
+        assert resp.contains("\"step_path\":\"/R_0402.step\"")
+        assert dispatch("pcb.unknown", "{}").is_none()
+    }
+}
