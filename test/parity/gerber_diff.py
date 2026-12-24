@@ -2,11 +2,13 @@
 """Gerbers of the Blood CLI against kicad-cli's: which files are written without
 -l, and what copper, mask, paste and ink is in them.
 
-  gerber_diff.py CLI [BOARD.kicad_pcb | FOLDER ...] [--jobs N] [--json OUT] [--written]
+  gerber_diff.py CLI [BOARD.kicad_pcb | FOLDER ...] [--jobs N] [--json OUT] [--written] [--plot-params]
 
 Without a board, the demos of the KiCad sources. Boards are copied, never written.
 KiCad's own `gerber diff` judges each layer in place, so area that is missing and
 area that is too much are told apart: two faults of one size do not cancel out.
+
+--plot-params asks both for the board's own plot settings (--board-plot-params).
 
 A layer our CLI leaves out is asked for by name and compared too; not with
 --written, which is several times faster and enough for copper, mask and paste. A refusal
@@ -21,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
 # Rounded corners are cut into chords on both sides: this much is no difference, in mm2 and as a part.
 LEAST, PART = 0.002, 0.0001
+EXTRA = []
 ENV = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
 
 
@@ -88,12 +91,12 @@ def check(cli, board, written):
         copy = tmp / board.name
         for d in ("k", "o", "l"):
             (tmp / d).mkdir()
-        code, said = run(ORACLE, "pcb", "export", "gerbers", "-o", tmp / "k", copy)
+        code, said = run(ORACLE, "pcb", "export", "gerbers", *EXTRA, "-o", tmp / "k", copy)
         ref = plots(tmp / "k")
         if code or not ref:
             row["skipped"] = (said or ["no files"])[-1][:150]
             return row
-        code, said = run(cli, "pcb", "export", "gerbers", "-o", tmp / "o", copy)
+        code, said = run(cli, "pcb", "export", "gerbers", *EXTRA, "-o", tmp / "o", copy)
         if code:
             row["refused"] = (said or ["no reason given"])[-1][:200]
             row["mute"] = not said
@@ -104,7 +107,7 @@ def check(cli, board, written):
         row["left_out"] = sorted(ref.keys() - mine.keys() - pairs.keys())
         for name in [] if written else row["left_out"]:
             # One at a time: a layer that is refused must not hide the next.
-            code, said = run(cli, "pcb", "export", "gerbers", "-l", layer_of(name, board.stem), "-o", tmp / "l", copy)
+            code, said = run(cli, "pcb", "export", "gerbers", *EXTRA, "-l", layer_of(name, board.stem), "-o", tmp / "l", copy)
         mine = {**plots(tmp / "l"), **mine, **pairs}
         for name, path in ref.items():
             if name not in mine:
@@ -132,7 +135,9 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--written", action="store_true")
+    ap.add_argument("--plot-params", action="store_true")
     a = ap.parse_args()
+    if a.plot_params: EXTRA.append("--board-plot-params")
     sys.stdout.reconfigure(line_buffering=True)
     demos = [p / ".ref/Backplane_KiCad/demos" for p in (ROOT, *ROOT.parents)]
     given = a.boards or [next(p for p in demos if p.exists())]
