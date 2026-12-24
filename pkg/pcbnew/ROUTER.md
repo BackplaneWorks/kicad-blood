@@ -639,9 +639,10 @@ for each preview in a drag. Discard a refused preview.
   the stack by any member via.
 - **Shove during a stack drag.** Use
   `preview_stack_shove(mut snap, seed, cursor, project, rules)` to try
-  the ordinary stack drag first. If blocked, the translated vias and
-  staggered bridges can push movable straight tracks and through vias
-  on other nets. Each landing uses its own layer span, via type and drill.
+  the ordinary stack drag first. When walking fails or a direct path
+  saves lead segments, the translated vias, staggered bridges and
+  attached leads can push movable straight tracks and through vias
+  on other nets. Shared landings and bridge taps move each lead once. Each landing uses its own layer span, via type and drill.
   Displaced vias retain their straight leads and stay outside the generator.
   Each moving via must have a uniform diameter across its layers and
   no post-machining.
@@ -668,7 +669,7 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Stack drags cannot displace other stacks or shove from external leads alone.
+Stack drags cannot displace other stacks.
 
 ## Replaying router fixtures
 
