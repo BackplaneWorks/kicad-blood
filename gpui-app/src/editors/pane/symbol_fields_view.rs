@@ -272,6 +272,11 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                             Action::View(View::Delete), false, table.views.named()))
                         .child(button("view-scope", Icon::Filter, table.views.scope.label(), Action::View(View::Scope), false, true)
                             .tooltip(tooltip("Change which fields the filter searches", None, t)))
+                        .when(!table.variants.is_empty(), |d| d.child(
+                            button("fields-variant", Icon::Layers, if table.variant.is_empty() { "Base design" } else { &table.variant },
+                                Action::NextVariant, false, true)
+                                .w(px(154.)).overflow_hidden()
+                                .tooltip(tooltip("Next assembly variant. Edits affect only the displayed variant.", None, t))))
                         .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
                 .when(table.formats.open, |d| {

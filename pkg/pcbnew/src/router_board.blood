@@ -17,6 +17,10 @@ pub struct BoardIndex {
     priv compiled: Vec<pcbnew.rules.Rules> = [],
     priv reach: i64 = 0,
     priv drill: i64 = 0,
+    // Only populated during a rigid stack preview. Filter both trees so
+    // a previously translated member does not collide with its old drill.
+    priv moving: Vec<u64> = [],
+    priv drag_track: u64 = pcbnew.board.NONE,
     priv shadowed: Set<u64> = Set.new(),
     priv delta: kicad_geom.RTree = kicad_geom.pack([]),
     priv limits: BoardLimits = BoardLimits { copper:-1,edge:-1,hole:-1 },
@@ -164,11 +168,12 @@ priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Opti
 }
 
 priv fn query_blockers(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool) -> Option<Vec<(u64,i64)>> {
-    query_blockers_for(mut b,idx,s,walking,pcbnew.board.NONE)
+    query_blockers_for(mut b,idx,s,walking,if s.a == s.b { pcbnew.board.NONE } else { idx.drag_track })
 }
 
-// When previewing an existing via, retain its type and process attributes.
-// The temporary candidate replaces the source at its proposed position.
+// Keep the original slot for rule predicates indexed by board item
+// (stack membership and pad paths), but evaluate the proposed geometry.
+// The displaced record stays in the temporary slot until cleanup.
 priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool,
                            source: u64) -> Option<Vec<(u64,i64)>> {
     let via = s.a == s.b
@@ -181,10 +186,14 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
     if !idx.compiled.is_empty() {
         push_candidate(mut b,s,id,idx.drill)
         if source != pcbnew.board.NONE {
-            let original = b.items[source]
-            let attrs = b.vias[original.sub].clone()
-            let sub = b.items[slot].sub
-            b.vias[sub] = move attrs
+            let uuid = b.items[source].uuid.clone()
+            let node = b.items[source].node
+            let sub = b.items[source].sub
+            b.items[slot].uuid = move uuid
+            b.items[slot].node = node
+            b.items[slot].sub = sub
+            b.items.swap(source,slot)
+            slot = source
         }
         valid = candidate_allowed(b,idx.compiled[0],slot)
     }
@@ -219,6 +228,7 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
         if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push((i,gap)) }
     }
     if !idx.compiled.is_empty() {
+        if source != pcbnew.board.NONE { b.items.swap(source,b.items.len()-1) }
         let _ = try b.items.pop()
         if via {
             let _ = try b.vias.pop()
@@ -467,12 +477,14 @@ pub fn board_view(snap: Snapshot) -> view pcbnew.board.Board from snap { snap.bo
 
 priv fn live_entries(idx: BoardIndex,target: kicad_geom.Box) -> Vec<u64> {
     let ids = kicad_geom.query(idx.tree,target)
-    if idx.shadowed.is_empty() { return move ids }
+    if idx.shadowed.is_empty() && idx.moving.is_empty() { return move ids }
     let live: Vec<u64> = []
     for i in ids {
-        if !idx.shadowed.contains(idx.entries[i].item) { live.push(i) }
+        if !idx.shadowed.contains(idx.entries[i].item) && !idx.moving.contains(idx.entries[i].item) { live.push(i) }
     }
-    for i in kicad_geom.query(idx.delta,target) { live.push(i) }
+    for i in kicad_geom.query(idx.delta,target) {
+        if !idx.moving.contains(idx.entries[i].item) { live.push(i) }
+    }
     move live
 }
 
@@ -486,7 +498,12 @@ pub fn translate_snapshot(mut snap: Snapshot,i: u64,uuid: str,d: pcbnew.geom.P) 
     if bb.x0 < -2147483648 || bb.y0 < -2147483648 || bb.x1 > 2147483647 || bb.y1 > 2147483647 { return false }
     slide_conductor(mut snap.board,i,d)
     if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,[i],[]) }
-    if !snap.configured.is_empty() { slide_configured(mut snap.configured[0],i,d) }
+    if !snap.configured.is_empty() {
+        if pcbnew.rules.remote(snap.configured[0].index.compiled[0]) {
+            // A changed connection can alter path membership far from it.
+            snap.configured.clear()
+        } else { slide_configured(mut snap.configured[0],i,d) }
+    }
     true
 }
 
