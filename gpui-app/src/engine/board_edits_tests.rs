@@ -230,7 +230,7 @@ fn every_board_edit_on_a_real_board_undoes_to_the_byte() {
     ] {
         edits.push(Edit::Graphic { layer: "F.SilkS".into(), width: 0.1, shape });
     }
-    edits.push(Edit::Text { layer: "B.SilkS".into(), at: [1., 1.], text: "±5 Ω".into(), height: 1. });
+    edits.push(Edit::Text { layer: "B.SilkS".into(), at: [1., 1.], text: "±5 Ω".into(), height: 1., pen: None });
     let mut done = 0;
     for edit in &edits {
         match doc.apply(edit) {

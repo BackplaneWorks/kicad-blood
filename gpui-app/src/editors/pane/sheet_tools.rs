@@ -132,6 +132,11 @@ impl KicadBloodPane {
                 sheet.tools.set_mode(Mode::Select);
                 sheet.tools.selection = made.iter().copied().collect();
             }
+            Edit::Plate { .. } => {
+                // Its cells and the rest are filled in under Properties.
+                sheet.tools.set_mode(Mode::Select);
+                sheet.tools.selection = made.iter().copied().collect();
+            }
             Edit::SheetPin { name, .. } => {
                 if let Mode::SheetPin { left } = sheet.tools.mode() {
                     let left: Vec<_> = left.iter().filter(|l| l.0 != *name).cloned().collect();

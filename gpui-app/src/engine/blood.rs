@@ -995,6 +995,11 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Text { .. } => "Add text",
+        Edit::Plate { what, .. } => match what {
+            crate::editors::tools::Plate::TextBox => "Draw text box",
+            crate::editors::tools::Plate::Table => "Draw table",
+            crate::editors::tools::Plate::Barcode => "Add barcode",
+        },
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
             Some(("Locked", _)) => "Unlock",

@@ -519,16 +519,20 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
     body.extend([list("layer", [quote(layer)]), fresh()]);
     Ok(list(key, body))
 }
-fn text(layer: &str, at: XY, text: &str, height: f64) -> R<Sexpr> {
-    if height.is_nan() || height <= 0. {
+fn text(layer: &str, at: XY, text: &str, height: f64, pen: Option<f64>) -> R<Sexpr> {
+    if !(height > 0. && height.is_finite()) {
         return Err("Invalid text height".into());
+    }
+    let pen = pen.unwrap_or(height * 0.15);
+    if !(pen > 0. && pen.is_finite()) {
+        return Err("Invalid text thickness".into());
     }
     let [x, y] = at;
     units(x)?;
     units(y)?;
     let mut effects = list(
         "effects",
-        [list("font", [list("size", [num(height), num(height)]), list("thickness", [num(height * 0.15)])])],
+        [list("font", [list("size", [num(height), num(height)]), list("thickness", [num(pen)])])],
     );
     if layer.starts_with("B.") {
         effects.items_mut().push(list("justify", [atom("mirror")]));
@@ -722,9 +726,13 @@ impl Doc {
             Edit::TidyDrawings { how, .. } if board => batch = self.tidy_drawings(*how)?,
             Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
-            Edit::Text { layer, at, text: words, height } if board => {
+            Edit::Text { layer, at, text: words, height, pen } if board => {
                 self.known_layer(layer)?;
-                batch.put.push(text(layer, *at, words, *height)?);
+                batch.put.push(text(layer, *at, words, *height, *pen)?);
+            }
+            Edit::Plate { layer, what, ends, text, height, pen, width, cells } if board => {
+                self.known_layer(layer)?;
+                batch.put.push(plates::make(layer, *what, *ends, text, *height, *pen, *width, *cells)?);
             }
             Edit::Text { at, text: words, .. } => batch.put.push(list(
                 "text",

@@ -59,6 +59,7 @@ icons! {
     Annotate = "annotate",
     Arc = "arc",
     Array = "array",
+    Barcode = "barcode",
     Bezier = "bezier",
     BoardOutline = "board-outline",
     Bom = "bom",

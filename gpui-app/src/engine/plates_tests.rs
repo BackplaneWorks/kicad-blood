@@ -45,3 +45,29 @@ fn the_cells_of_a_table_go_by_column_and_row() {
     assert_eq!(n.get("column_widths").unwrap().num(0), Some(12.));
     assert!(cells(&n)[0].compact().contains("(justify mirror)"));
 }
+
+/// What KiCad 10.99 wrote for the same clicks, without the ids.
+#[test]
+fn new_ones_are_as_kicad_makes_them() {
+    let made = |what, ends, text: &str, cells| {
+        let n = make("F.Cu", what, ends, text, 1.5, 0.3, 0.2, cells).unwrap().compact();
+        let mut parts = n.split("(uuid \"");
+        let first = parts.next().unwrap().to_owned();
+        parts.fold(first, |all, p| all + p.split_once(") ").map_or(p.trim_start_matches(|c| c != ')').trim_start_matches(')'), |p| p.1))
+    };
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat(&made(Plate::TextBox, [[118.52, 71.78], [49.52, 37.28]], "words", [1, 1])),
+        r#"(gr_text_box "words" (start 49.52 37.28) (end 118.52 71.78) (margins 1.0025 1.0025 1.0025 1.0025) (layer "F.Cu") (effects (font (size 1.5 1.5) (thickness 0.3)) (justify left top)) (border yes) (stroke (width 0.2) (type solid)) (knockout no))"#
+    );
+    assert_eq!(
+        flat(&made(Plate::Barcode, [[98.52, 138.28], [138.52, 178.28]], "hello", [1, 1])).trim_end_matches([' ', ')']),
+        r#"(barcode (at 118.52 158.28 0) (layer "F.Cu") (size 40 40) (text "hello") (text_height 1.5) (type qr) (ecc_level L) (hide no) (knockout no"#
+    );
+    let table = make("B.Cu", Plate::Table, [[49.52, 37.28], [157.52, 100.28]], "", 1.5, 0.3, 0.2, [4, 14]).unwrap();
+    assert_eq!((cells(&table).len(), of(&table, "Header line").as_str()), (56, "yes"));
+    let second = cells(&table)[1];
+    assert_eq!((second.xy("start"), second.xy("end")), (Some([76.52, 37.28]), Some([103.52, 41.78])));
+    assert!(second.compact().contains("(justify left mirror)"));
+    assert!(make("F.Cu", Plate::Barcode, [[0., 0.], [40., 40.]], "", 1., 0.1, 0.1, [1, 1]).is_err());
+}

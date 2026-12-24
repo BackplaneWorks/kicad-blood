@@ -1,6 +1,6 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
-use crate::editors::tools::{GraphicKind, Keepout, Mode, Tools, Way};
+use crate::editors::tools::{GraphicKind, Keepout, Mode, Plate, Tools, Way};
 use crate::engine::{LayerInfo, dimensions::Kind, length};
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, icon, icon_button, tooltip};
@@ -31,6 +31,8 @@ pub enum Opt {
     Spoke,
 
     Shape(GraphicKind),
+    /// A text by itself, or what else holds one.
+    Written(Option<Plate>),
     Measures(Kind),
     Around(Way),
     /// A zone covers this layer too.
@@ -59,6 +61,23 @@ const SHAPES: [(GraphicKind, Icon, &str); 5] = [
     (GraphicKind::Arc, Icon::Arc, "Arc: centre, start, end. / takes the other way round"),
     (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
 ];
+
+const WRITTEN: [(Option<Plate>, Icon, &str); 4] = [
+    (None, Icon::Text, "Text: click where it goes"),
+    (Some(Plate::TextBox), Icon::TextBox, "Text box: two corners"),
+    (Some(Plate::Table), Icon::Table, "Table: two corners, the further apart the more cells"),
+    (Some(Plate::Barcode), Icon::Barcode, "Barcode: click its middle. Its type and size are in Properties"),
+];
+/// The text of the tool in hand.
+fn words(tools: &Tools) -> String {
+    match tools.mode() {
+        Mode::Text(t) | Mode::Plate(_, t) => t.clone(),
+        _ => String::new(),
+    }
+}
+fn writing(what: Option<Plate>, text: String) -> Mode {
+    what.map_or(Mode::Text(text.clone()), |p| Mode::Plate(p, text))
+}
 
 const KINDS: [(Kind, Icon, &str); 5] = [
     (Kind::Aligned, Icon::Dimension, "Between two points: click both, then where its line goes"),
@@ -93,6 +112,8 @@ impl Opt {
             ThermalGap => "Thermal gap",
             Spoke => "Spoke width",
             Shape(_) => "Shape",
+            Written(Some(Plate::Barcode)) => "Text of the barcode",
+            Written(_) => "Text",
             Measures(_) => "Kind",
             Around(_) => "Obstacles",
             Also(_) => "Layers",
@@ -135,7 +156,7 @@ impl Opt {
         }
         match self {
             Layer => tools.layer.clone(),
-            Text => if let Mode::Text(t) = tools.mode() { t.clone() } else { String::new() },
+            Text | Written(_) => words(tools),
             Net => tools.zone.net.clone(),
             Name => tools.zone.name.clone(),
             Priority => tools.zone.priority.to_string(),
@@ -177,8 +198,12 @@ impl Opt {
         }
         match self {
             Layer => tools.layer = value.into(),
-            Text if value.is_empty() => return Err("The text is empty".into()),
-            Text => tools.set_mode(Mode::Text(value.into())),
+            Text | Written(_) if value.is_empty() => return Err("The text is empty".into()),
+            Text => {
+                let what = if let Mode::Plate(p, _) = tools.mode() { Some(*p) } else { None };
+                tools.set_mode(writing(what, value.into()));
+            }
+            Written(what) => tools.set_mode(writing(*what, value.into())),
             Net => tools.zone.net = value.into(),
             Name => tools.zone.name = value.into(),
             Priority => {
@@ -195,6 +220,14 @@ impl Opt {
         }
         match self {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
+            Written(what) => {
+                let text = words(tools);
+                // All but a table have to be given a text first.
+                if text.is_empty() && *what != Some(Plate::Table) {
+                    return false;
+                }
+                tools.set_mode(writing(*what, text));
+            }
             Measures(kind) => tools.set_mode(Mode::Dimension(*kind)),
             Around(way) => tools.way = *way,
             ClassSizes => tools.own_sizes = !tools.own_sizes,
@@ -267,7 +300,9 @@ pub(super) fn shown(mm: f64, mils: bool) -> String {
 pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
     let mut out = match tools.mode() {
         Mode::Graphic(_) => vec![Layer, Width],
-        Mode::Text(_) => vec![Text, Layer, Height],
+        Mode::Text(_) | Mode::Plate(Plate::Barcode, _) => vec![Text, Layer, Height],
+        Mode::Plate(Plate::TextBox, _) => vec![Text, Layer, Height, Width],
+        Mode::Plate(Plate::Table, _) => vec![Layer, Height, Width],
         Mode::Dimension(_) => vec![Layer],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
         Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
@@ -357,6 +392,19 @@ pub fn render(
                 .on_mouse_down(MouseButton::Left, press(Shape(k)))
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
+    }
+    let written = match tools.mode() {
+        Mode::Text(_) => Some(None),
+        Mode::Plate(p, _) => Some(Some(*p)),
+        _ => None,
+    };
+    if let Some(now) = written.filter(|_| board) {
+        let kinds = WRITTEN.iter().map(|&(k, image, tip)| {
+            icon_button(id(&Written(k)), image, tip, "", k == now, theme)
+                .size(px(24.))
+                .on_mouse_down(MouseButton::Left, press(Written(k)))
+        });
+        bar = bar.child(group().gap(px(2.)).children(kinds)).child(rule());
     }
     if let Mode::Dimension(kind) = *tools.mode() {
         let kinds = KINDS.iter().map(|&(k, image, tip)| {
