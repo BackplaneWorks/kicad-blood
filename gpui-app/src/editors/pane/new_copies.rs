@@ -6,6 +6,16 @@ use std::collections::BTreeMap;
 /// The sheets of the project by KiCad's paths, with their files.
 type Copies = HashMap<String, PathBuf>;
 
+fn may_add_copies(edit: &Edit) -> bool {
+    let sheet_file = |key: &str| matches!(key, "Sheetfile" | "Sheet file");
+    match edit {
+        Edit::Sheet { .. } | Edit::Paste { .. } | Edit::Duplicate { .. } => true,
+        Edit::SetProperty { key, .. } => sheet_file(key),
+        Edit::SetProperties { changes } => changes.iter().any(|(_, key, _)| sheet_file(key)),
+        _ => false,
+    }
+}
+
 impl KicadBloodPane {
     fn copies_now(&mut self) -> Option<Copies> {
         self.follow_sheets();
@@ -14,12 +24,7 @@ impl KicadBloodPane {
     }
     /// The person's edits. The parts inside sheets that are new with them are numbered too.
     pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
-        let sheets = |e: &Edit| match e {
-            Edit::Sheet { .. } | Edit::Paste { .. } | Edit::Duplicate { .. } => true,
-            Edit::SetProperty { key, .. } => key == "Sheetfile",
-            _ => false,
-        };
-        let before = if self.mode() == EditorMode::Schematic && edits.iter().any(sheets) { self.copies_now() } else { None };
+        let before = if self.mode() == EditorMode::Schematic && edits.iter().any(may_add_copies) { self.copies_now() } else { None };
         let Some(before) = before else { return self.apply_edits(edits) };
         let (made, numbered) = crate::engine::steps::together(|| {
             let made = self.apply_edits(edits)?;
@@ -74,5 +79,23 @@ impl KicadBloodPane {
             doc.rewrite("Number parts", &items)
         })?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Edit, may_add_copies};
+
+    #[test]
+    fn sheet_file_edits_trigger_numbering_in_both_inspectors() {
+        let value = "channel.kicad_sch".to_string();
+        let other = (1, "Sheetname".to_string(), "Channel".to_string());
+        for key in ["Sheetfile", "Sheet file"] {
+            assert!(may_add_copies(&Edit::SetProperty { id: 2, key: key.into(), value: value.clone() }));
+            assert!(may_add_copies(&Edit::SetProperties {
+                changes: vec![other.clone(), (2, key.into(), value.clone())],
+            }));
+        }
+        assert!(!may_add_copies(&Edit::SetProperties { changes: vec![other] }));
     }
 }
