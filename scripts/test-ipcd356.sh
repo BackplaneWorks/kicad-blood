@@ -19,6 +19,9 @@ if (($# == 0)); then
     demos=${KICAD_DEMOS:-.ref/Backplane_KiCad/demos}
     vcu="$demos/../qa/data/pcbnew/plugins/allegro/boards/VCU118_REV2-0/8851_HW-U1-VCU118_REV2-0_071417.kicad_pcb"
     if [[ -f "$vcu" ]]; then set -- "$@" "$vcu"; fi
+    # The 2016 file stores /Power/~INT on VRM901-A47 without braces.
+    legacy="$demos/../qa/data/pcbnew/c4_motherboard.kicad_pcb"
+    if [[ -f "$legacy" ]]; then set -- "$@" "$legacy"; fi
 fi
 for board in "$@"; do
     rm -f "$work/oracle.d356" "$work/native.d356"
