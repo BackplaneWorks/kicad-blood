@@ -620,6 +620,11 @@ fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64)
         if key.starts_with("FOOTPRINT_") || key.ends_with(")") || key == "DNP" || key.starts_with("EXCLUDE_") { fail Unsupported { what: "variable $key" } }
         for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
     }
+    if key == "CURRENT_DATE" && b.o.world.now != 0 {
+        let ahead: i64 = 0
+        for z in b.o.world.zone { if b.o.world.now >= z.0 { ahead = z.1 } }
+        return .Some(show_date((b.o.world.now + ahead) / 86400, "ISO"))
+    }
     if key.contains(":") || key.starts_with("CURRENT_") || key.starts_with("DRC_") || key.starts_with("ERC_") || key.starts_with("VARIANT") {
         fail Unsupported { what: "variable $key" }
     }
@@ -801,7 +806,19 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         if b.glyph_rings(i, f, shown, at, angle)? is .Some(rings) {
             if b.embedded { c.pick(b.pen_of(i)) }
             c.pen.color = color
+            // KiCad writes the words down too when the board has fonts of its own.
+            let line = if shown.ends_with("\n") { shown[0..shown.len() - 1].clone() } else { shown.clone() }
+            let told = b.embedded && !c.gerber && !b.o.pdf && !line.contains("\n")
+            if told {
+                let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
+                let (l, pen) = b.label(i, line, at, angle)?
+                let wide: i64 = 0
+                if b.type_faces.lookup(key) is .Some(t) { if (try t.limits(line, if l.mirror { -l.w } else { l.w }, l.h)).ok() is .Some(p) { wide = size_of(p.x) } }
+                c.pen.width = pen
+                c.push(false, .Said(l, wide))
+            }
             for r in rings { if r.bar { c.segment(r.pts[0], r.pts[1], b.pen_of(i)) } else { c.chain(r.pts.clone(), true, 0) } }
+            if told { c.push(false, .Hush) }
             return
         }
     }
@@ -1079,14 +1096,62 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
             let whole = PolySet.new()
             whole.add(pts)
             whole = (move whole).fractured()
-            // One polygon with all its corners keeps its arcs.
-            if (b.o.pdf || c.gerber) && form == "poly" && b.d.curved(i) && whole.polys.len() == 1 {
+            let curved = (b.o.pdf || c.gerber) && form == "poly" && b.d.curved(i)
+            let new_ones: u64 = 0
+            if curved {
                 let known: Set<(i64, i64)> = Set.new()
                 for p in pts { let _ = known.insert((p.x, p.y)) }
-                for p in whole.polys[0][0] { if !known.contains((p.x, p.y)) { fail Unsupported { what: "polygon that crosses itself" } } }
-                let edges = without_spikes(b.edges(i, part, twice_area(pts) < 0), whole.polys[0][0])
-                if c.gerber { c.curved(led_by(edges, whole.polys[0][0][0]), true, 0) } else { c.trace(b.stepped(i, part, twice_area(pts) < 0), true, 0) }
-            } else { for one in whole.polys { c.chain(one[0].clone(), true, 0) } }
+                for one in whole.polys {
+                    for p in one[0] {
+                        if known.contains((p.x, p.y)) { continue }
+                        new_ones += 1
+                        // Ends that miss each other by some nanometres cross there, which changes no arc.
+                        if !pts.any({ q => distance(p, q) < 20.0 }) { fail Unsupported { what: "polygon that crosses itself" } }
+                    }
+                }
+            }
+            if new_ones > 0 {
+                let edges = b.edges(i, part, twice_area(pts) < 0)
+                for one in whole.polys {
+                    let own = arcs_of(one[0], edges, if part == NOWHERE { 0 } else { 2 })
+                    if c.gerber { c.curved(move own, true, 0) } else { c.trace(in_steps(own), true, 0) }
+                }
+            // One polygon with all its corners keeps its arcs.
+            } else if curved && whole.polys.len() == 1 {
+                let ring = whole.polys[0][0].clone()
+                let edges = without_spikes(b.edges(i, part, twice_area(pts) < 0), ring)
+                if c.gerber { c.curved(led_by(edges, ring[0]), true, 0) } else { c.trace(b.stepped(i, part, twice_area(pts) < 0), true, 0) }
+            } else {
+                for one in whole.polys {
+                    // A ring that begins on an arc begins at the arc's start.
+                    let first: u64 = 0
+                    if b.d.curved(i) && whole.polys.len() == 1 {
+                        let edges = b.edges(i, part, twice_area(pts) < 0)
+                        let known: Set<(i64, i64)> = Set.new()
+                        for p in pts { let _ = known.insert((p.x, p.y)) }
+                        // Ends that cross by some nanometres: the first arc begins at its first corner left.
+                        let crossed = one[0].any({ p => !known.contains((p.x, p.y)) })
+                        let led = if crossed { arcs_of(one[0], edges, if part == NOWHERE { 0 } else { 2 }) } else { led_by(without_spikes(edges, one[0]), one[0][0]) }
+                        if !led.is_empty() {
+                            let way: Vec<P> = [led[0].a]
+                            if crossed && led[0].curve { flat_arc(mut way, led[0].a, led[0].mid, led[0].b) }
+                            let found = false
+                            for q in way {
+                                if found { break }
+                                for k in 0..one[0].len() {
+                                    if is_at(one[0][k], q) {
+                                        first = k
+                                        found = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ring: Vec<P> = []
+                    for k in 0..one[0].len() { ring.push(one[0][(first + k) % one[0].len()]) }
+                    c.chain(move ring, true, 0)
+                }
+            }
         }
     }
 }
@@ -1096,8 +1161,12 @@ fn BoardPlot.placed(b: BoardPlot, part: u64, p: P) -> P { if part == NOWHERE { p
 // The edges of a polygon with arcs as a PDF has them: an arc every five degrees, always from its
 // upper angle down, and both ends of every straight side.
 fn BoardPlot.stepped(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<P> {
+    in_steps(b.edges(i, part, backwards))
+}
+
+fn in_steps(edges: [Edge]) -> Vec<P> {
     let out: Vec<P> = []
-    for e in b.edges(i, part, backwards) {
+    for e in edges {
         if e.curve {
             let (o, r, start, sweep) = shape_arc(e.a, e.mid, e.b)
             let steps = arc_steps(real(o), r, start, sweep)
@@ -1140,6 +1209,65 @@ fn BoardPlot.edges(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<Edge
     edges
 }
 
+// A ring that came out of an outline with arcs, with every arc it has a corner of as a whole.
+// The corners of a turned part can be `slack` off.
+fn arcs_of(ring: [P], edges: [Edge], slack: i64) -> Vec<Edge> {
+    // The arcs, as the corners they were cut into.
+    let arcs: Vec<(u64, Vec<P>)> = []
+    for k in 0..edges.len() {
+        if !edges[k].curve { continue }
+        let way: Vec<P> = [edges[k].a]
+        flat_arc(mut way, edges[k].a, edges[k].mid, edges[k].b)
+        arcs.push((k, move way))
+    }
+    let ends: Set<(i64, i64)> = Set.new()
+    for e in edges {
+        let _ = ends.insert((e.a.x, e.a.y))
+        let _ = ends.insert((e.b.x, e.b.y))
+    }
+    // The arc of every corner, or none for a corner of its own.
+    let parts: Vec<(P, u64)> = []
+    let none: u64 = edges.len()
+    let shared = false
+    for p in ring {
+        let mine: Vec<u64> = []
+        for a in arcs { if a.1.any({ q => size_of(q.x - p.x) <= slack && size_of(q.y - p.y) <= slack }) && !(ends.contains((p.x, p.y)) && !is_at(a.1[0], p) && !is_at(a.1[a.1.len() - 1], p)) { mine.push(a.0) } }
+        if mine.is_empty() && !ends.contains((p.x, p.y)) {
+            // Where two sides cross. On one arc it is lost, on two it stays.
+            let on: u64 = 0
+            for a in arcs {
+                for k in 1..a.1.len() { if distance(a.1[k - 1], p) + distance(p, a.1[k]) - distance(a.1[k - 1], a.1[k]) < 1.0 { on += 1; break } }
+            }
+            if on == 1 { continue }
+            shared = on > 1
+        } else { shared = false }
+        let own = if mine.is_empty() { none } else { mine[0] }
+        if mine.len() > 1 && parts.len() > 0 && mine.contains(parts[parts.len() - 1].1) { own = parts[parts.len() - 1].1 }
+        if own != none && parts.len() > 0 && parts[parts.len() - 1].1 == own { continue }
+        parts.push((p, own))
+    }
+    if parts.len() > 1 && parts[0].1 != none && parts[parts.len() - 1].1 == parts[0].1 { parts = parts.slice(0, parts.len() - 1) }
+    // A ring that begins on an arc begins where two of them cross.
+    if shared && parts[0].1 != none {
+        let turned: Vec<(P, u64)> = [parts[parts.len() - 1]]
+        for k in 0..parts.len() - 1 { turned.push(parts[k]) }
+        parts = move turned
+    }
+    let out: Vec<Edge> = []
+    for k in 0..parts.len() {
+        let (p, own) = parts[k]
+        let (q, other) = parts[(k + 1) % parts.len()]
+        let from = p
+        if own != none {
+            out.push(edges[own])
+            from = edges[own].b
+        }
+        let to = if other != none { edges[other].a } else { q }
+        if !is_at(from, to) { out.push(Edge { a: from, mid: to, b: to, curve: false }) }
+    }
+    out
+}
+
 // The sides of an outline without the corners that are not on `ring`, where it only went out and back.
 fn without_spikes(edges: [Edge], ring: [P]) -> Vec<Edge> {
     let known: Set<(i64, i64)> = Set.new()
@@ -1156,6 +1284,13 @@ fn without_spikes(edges: [Edge], ring: [P]) -> Vec<Edge> {
             out[n - 1].b = e.b
             out[n - 1].mid = e.b
         } else { out.push(e) }
+    }
+    // The same where the outline closes.
+    let n = out.len()
+    if n > 2 && !out[0].curve && !out[n - 1].curve && !known.contains((out[0].a.x, out[0].a.y)) {
+        out[n - 1].b = out[0].b
+        out[n - 1].mid = out[0].b
+        out = out.slice(1, n)
     }
     out
 }
@@ -1851,6 +1986,8 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
                 let here = b.face(t.node, layer).size
                 if here.x > hole.x || here.y > hole.y { c.pen.color = white }
             }
+            // Black is picked for every one, then white.
+            if c.pen.color.r == 1.0 { c.turns.push(c.ops.len()) }
             let at = b.parts[k].world(b.d.spot(t.node, "at"))
             if slot {
                 let wide = P { x: within(hole.x, size.x - 1), y: within(hole.y, size.y - 1) }
@@ -1897,10 +2034,12 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
         b.drew = []
         for _ in 0..b.parts.len() { b.drew.push(false) }
         let on = no_layers()
+        c.turns.push(c.ops.len())
         for layer in run {
             b.layer(mut c, layer)?
             on = on.with(only(layer))
         }
+        if b.o.drill != 0 { c.turns.push(c.ops.len()) }
         b.drill_marks(mut c, on)
         if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
     }
