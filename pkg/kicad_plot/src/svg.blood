@@ -36,6 +36,9 @@ struct Svg {
     out: std.bytes.Bytes
     unit: f64
     style: Option<(Pen, bool)>
+    /// Something else was picked since the group began, for a polygon with its own style on it or for nothing.
+    /// So it is before the first group, too.
+    left: bool = true
     dash_ratio: f64
     gap_ratio: f64
 }
@@ -106,8 +109,9 @@ fn Svg.body(mut s: Svg, pen: Pen, fill: bool, extra: str) {
 fn Svg.set(mut s: Svg, pen: Pen, fill: bool) {
     if s.style is .Some(now) {
         let (p, f) = now
-        if f == fill && same_pen(p, pen) { return }
+        if !s.left && f == fill && same_pen(p, pen) { return }
     }
+    s.left = false
     s.out.push_str("</g>\n<g ")
     s.body(pen, fill, "")
     s.out.push_str(">\n")
@@ -127,6 +131,8 @@ fn Svg.path(mut s: Svg, pts: [P]) {
 
 // `closed` adds the way back to the first point.
 fn Svg.poly(mut s: Svg, pts: [P], pen: Pen, fill: bool, closed: bool) {
+    if s.style is .Some(now) { if now.1 != fill || !same_pen(now.0, pen) { s.left = true } }
+    s.style = .Some((pen, fill))
     s.out.push_str("<path ")
     s.body(pen, fill, if fill { "fill-rule:evenodd;" } else { "fill:none" })
     s.out.push_str("\nd=\"M ")
@@ -183,7 +189,11 @@ fn Svg.rect(mut s: Svg, a: P, b: P, pen: Pen, fill: bool) {
 fn Svg.circle(mut s: Svg, at: P, d: i64, pen: Pen, fill: bool) {
     let r = d.to_f64() / 2.0
     s.set(pen, fill)
-    if !fill && d < pen.width { r += pen.width.to_f64() / 2.0 }
+    // One smaller than its pen is drawn larger, and another pen is picked for it.
+    if !fill && d < pen.width {
+        r += pen.width.to_f64() / 2.0
+        s.left = true
+    }
     s.out.push_str("<circle cx=\"")
     s.num(at.x.to_f64() * s.unit)
     s.out.push_str("\" cy=\"")
@@ -246,11 +256,9 @@ fn Svg.arc(mut s: Svg, at: PF, radius: f64, start: f64, sweep: f64, pen: Pen, fi
     }
 }
 
-fn Svg.text(mut s: Svg, t: Label, pen: Pen, mut font: Font) {
-    s.set(pen, false)
+// Opens the group of a text with its words, which are there to be found and are not seen.
+fn Svg.words(mut s: Svg, t: Label, width: i64) {
     let y = t.at.y + (if t.vjust == MID { t.h / 2 } else if t.vjust == LOW { t.h } else { 0 })
-    let wide = if t.mirror { -t.w } else { t.w }
-    let width = size_of(if t.face != 0 { font.face_limits(t.face, t.text, wide, t.h).x } else { font.limits(t.text, wide, t.h, pen.width, t.italic).x })
     if t.angle != 0.0 {
         s.out.push_str("<g transform=\"rotate(")
         push_fixed(mut s.out, -turn(t.angle), 6)
@@ -281,6 +289,13 @@ fn Svg.text(mut s: Svg, t: Label, pen: Pen, mut font: Font) {
     s.out.push_str("<g class=\"stroked-text\"><desc>")
     push_xml(mut s.out, t.text)
     s.out.push_str("</desc>\n")
+}
+
+fn Svg.text(mut s: Svg, t: Label, pen: Pen, mut font: Font) {
+    s.set(pen, false)
+    let wide = if t.mirror { -t.w } else { t.w }
+    let width = size_of(if t.face != 0 { font.face_limits(t.face, t.text, wide, t.h).x } else { font.limits(t.text, wide, t.h, pen.width, t.italic).x })
+    s.words(t, width)
     if t.face != 0 {
         for q in font.face_pieces(t) {
             if q.bar {
@@ -339,7 +354,13 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
     // Letters of an outline font leave no pen, and the lines of a table after them are drawn with that.
     let letters = false
     let bare = false
-    for op in c.ops {
+    let turn: u64 = 0
+    for i in 0..c.ops.len() {
+        let op = c.ops[i]
+        while turn < c.turns.len() && c.turns[turn] <= i {
+            s.left = true
+            turn += 1
+        }
         if op.shape is .Pick { bare = letters } else if op.shape is .Path(_) {} else { bare = false }
         letters = false
         if op.shape is .Text(t) { letters = t.face != 0 && !t.text.trim().is_empty() }
@@ -351,6 +372,11 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
             .Poly(pts) => s.poly(pts, op.pen, op.fill, false),
             .Chain(pts) => s.poly(pts, op.pen, op.fill, true),
             .Flash(_, _) | .Curved(_) | .Pick | .Rest | .Polarity(_) => {},
+            .Said(t, width) => {
+                s.set(op.pen, false)
+                s.words(t, width)
+            }
+            .Hush => s.out.push_str("</g>"),
             .Trace(pts) => s.poly(pts, op.pen, op.fill, true),
             .Rect(a, b) => s.rect(a, b, op.pen, op.fill),
             .Circle(at, d) => s.circle(at, d, op.pen, op.fill),
