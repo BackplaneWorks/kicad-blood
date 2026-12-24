@@ -57,6 +57,18 @@ priv fn canon_layer(name: str) -> str {
     name.clone()
 }
 
+// Old or minimal layer tables can omit all technical layers. With an
+// explicit mask/silk/paste selection, honor the enabled sides only.
+priv fn enabled_layer(board: kicad_cli.model.BoardModel, name: str) -> bool {
+    let explicit = false
+    for l in board.layers {
+        let n = canon_layer(l.name)
+        if n == name { return true }
+        if n.ends_with(".Mask") || n.ends_with(".Paste") || n.ends_with(".Silkscreen") { explicit = true }
+    }
+    !explicit
+}
+
 priv fn odb_layer_name(kicad_name: str) -> str {
     let cn = canon_layer(kicad_name)
     let o = std.bytes.Bytes.with_capacity(cn.len())
@@ -130,6 +142,14 @@ priv fn plated_layers(board: kicad_cli.model.BoardModel) -> Vec<DrillLayer> {
             if layer.first == lo && layer.last == hi { found = true; break }
         }
         if !found { out.push(drill_layer(board, lo, hi)) }
+    }
+    // Through holes precede the blind and buried spans, which are
+    // ordered by their physical start and end layers, not by via order.
+    let bottom = board.copper_layers
+    out.sort_by { a, b =>
+        let ai = if a.first == 1 && a.last == bottom { 0 } else { a.first }
+        let bi = if b.first == 1 && b.last == bottom { 0 } else { b.first }
+        if ai == bi { a.last.cmp(b.last) } else { ai.cmp(bi) }
     }
     let spans = out.len()
     for kind in ["filling", "capping"] {
@@ -1152,7 +1172,7 @@ priv fn protection_features(board: kicad_cli.model.BoardModel, kind: str, front:
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
     for via in board.vias {
-        if !protected_side(via, kind, front) || !touches(via, board.copper_layers, outer) { continue }
+        if !protected_side(via, kind, front) || !via_ring(board, via, outer) { continue }
         let land = kicad_cli.model.via_size_on(via, outer)
         let width = if hole { via.drill_nm } else { land }
         let sym = sym_intern(mut syms, "r${fmt_um(width)}")
@@ -1571,40 +1591,66 @@ priv fn build_treatment(board: kicad_cli.model.BoardModel, layer: DrillLayer) ->
     finalize_with_strings(syms, count, "@0 .drill\n@1 .geometry\n", geoms, body)
 }
 
+// Attribute indices 0..5 are reserved for the drill type and via fields.
+// Both drill tables use the same indices for post-machining on each side.
+priv fn cut_header(enabled: bool) -> str {
+    if !enabled { return "" }
+    "@6 post_machining_top\n@7 post_machining_top_diameter\n@8 post_machining_top_depth\n@9 post_machining_top_angle\n@10 post_machining_bottom\n@11 post_machining_bottom_diameter\n@12 post_machining_bottom_depth\n@13 post_machining_bottom_angle\n"
+}
+
+priv fn cuts(mut enabled: bool, top: kicad_cli.model.Machining, bottom: kicad_cli.model.Machining) -> str {
+    if top.mode == 0 && bottom.mode == 0 { return "" }
+    enabled = true
+    let text = std.bytes.Bytes.new()
+    let index:i64 = 6
+    for cut in [top, bottom] {
+        if cut.mode != 0 {
+            text.push_str(",$index=${cut.mode - 1},${index + 1}=${fmt_um(cut.diameter)}")
+            if cut.depth > 0 { text.push_str(",${index + 2}=${fmt_um(cut.depth)}") }
+            if cut.mode == 1 && cut.angle > 0 { text.push_str(",${index + 3}=${cut.angle / 10}.${cut.angle % 10}") }
+        }
+        index += 4
+    }
+    text.to_str() ?? ""
+}
+
 priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> (str, str) {
     let syms = sym_new()
     let via_geoms = sym_new()
-    let tool_sizes: Vec<(i64, bool, bool)> = [] // diameter, via, laser
+    let tool_sizes: Vec<(i64, bool, bool, bool)> = [] // diameter, via, laser, press fit
     let tool_seen: Map<str, bool> = Map.new()
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
+    let machined = false
 
     // KiCad numbers plated slots first, then vias, then round plated pads.
-    let round_tools: Vec<i64> = []
+    let round_tools: Vec<(i64, bool)> = []
     for fp in board.footprints {
         if layer.first != 1 || layer.last != board.copper_layers { break }
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.kind == "np_thru_hole" { continue }
+            let press = pad.fabrication == "pad_prop_pressfit"
+            let post = cuts(mut machined, pad.front_cut, pad.back_cut)
+            if press { post = "$post,14=1" }
             if pad.drill_oval && pad.drill_y_nm > 0 && pad.drill_y_nm != pad.drill_nm {
                 let d_w = std.num.min(pad.drill_nm, pad.drill_y_nm)
                 let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
                 let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
-                let tk = "P:$d_w"
-                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false, false)) }
+                let tk = "P:$press:$d_w"
+                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false, false, press)) }
                 let half = (d_l - d_w) / 2
                 let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 180000 }
                 let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
                 let p1 = xform_rot(pad.x, pad.y, rot, half, 0)
                 let p2 = xform_rot(pad.x, pad.y, rot, -half, 0)
-                push_line_rec(mut body, p1.x, p1.y, p2.x, p2.y, sym, ";0=0")
+                push_line_rec(mut body, p1.x, p1.y, p2.x, p2.y, sym, ";0=0$post")
                 feat_count += 1
             } else {
                 let d = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
                 let sym = sym_intern(mut syms, "r${fmt_um(d)}")
-                let tk = "P:$d"
-                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); round_tools.push(d) }
+                round_tools.push((d, press))
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
-                body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=0\n")
+                body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=0$post\n")
                 feat_count += 1
             }
         }
@@ -1616,7 +1662,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         let laser = via.kind == "micro"
         let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
         let tk = if laser { "L:${via.drill_nm}" } else { "V:${via.drill_nm}" }
-        if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser)) }
+        if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true, laser, false)) }
         let top_type = via_protection(via, true, lo == 1)
         let bottom_type = via_protection(via, false, hi == board.copper_layers)
         let vip = is_via_in_pad(lands, via.x, via.y, via.drill_nm / 2)
@@ -1628,11 +1674,18 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         if laser { body.push_str(",5=1") }
         body.push_str(",3="); body.push_u64(gidx)
         if vip { body.push_str(",4") }
+        body.push_str(cuts(mut machined, via.front_cut, via.back_cut))
         body.push_str("\n")
         feat_count += 1
     }
-    for d in round_tools { tool_sizes.push((d,false,false)) }
-    let attrs = "@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n@4 .via_in_pad\n@5 .via_type\n"
+    for d in round_tools {
+        let tk = "P:${d.1}:${d.0}"
+        if tool_seen.lookup(tk) is .None {
+            tool_seen.insert(tk, true)
+            tool_sizes.push((d.0, false, false, d.1))
+        }
+    }
+    let attrs = "@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n@4 .via_in_pad\n@5 .via_type\n${cut_header(machined)}@14 .plated_type\n"
     let feats = finalize_with_strings(syms, feat_count, attrs, via_geoms, body)
 
     let tools = std.bytes.Bytes.new()
@@ -1642,11 +1695,96 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         let typ = if tool_sizes[i].1 { "VIA" } else { "PLATED" }
         tools.push_str("TOOLS {\n    NUM="); tools.push_u64(i + 1)
         tools.push_str("\n    TYPE="); tools.push_str(typ)
-        tools.push_str(if tool_sizes[i].2 { "\n    TYPE2=LASER" } else { "\n    TYPE2=STANDARD" })
+        tools.push_str(if tool_sizes[i].3 { "\n    TYPE2=PRESS_FIT" } else if tool_sizes[i].2 { "\n    TYPE2=LASER" } else { "\n    TYPE2=STANDARD" })
         tools.push_str("\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=")
         tools.push_str(um); tools.push_str("\n    DRILL_SIZE="); tools.push_str(um); tools.push_str("\n}\n")
     }
     (feats, tools.to_str() ?? "")
+}
+
+// Backdrills are separate non-plated operations. Keep the entry end:
+// opposite passes can share a physical span without sharing a tool layer.
+priv struct Redrill {
+    entry: i64
+    stop: i64
+    x: i64
+    y: i64
+    diameter: i64
+    via: i64
+}
+
+priv fn add_passes(mut passes: Vec<Redrill>, count: i64, spec: [(i64, str, str)], x: i64, y: i64, via: i64) {
+    for d in spec {
+        if d.0 <= 0 { continue }
+        passes.push(Redrill { entry: kicad_cli.model.physical_layer(d.1, count),
+            stop: kicad_cli.model.physical_layer(d.2, count), x, y, diameter: d.0, via })
+    }
+}
+
+priv fn write_passes(board: kicad_cli.model.BoardModel, dir: str, mut matrix: std.bytes.Bytes,
+                     mut row: u64, mut stack: Vec<DrillLayer>) -> bool needs { std.sys.Fs } {
+    let passes: Vec<Redrill> = []
+    let count = board.copper_layers
+    for via in board.vias { add_passes(mut passes, count, via.redrills, via.x, via.y, via.size_nm) }
+    for fp in board.footprints {
+        for pad in fp.pads { add_passes(mut passes, count, pad.redrills, pad.x, pad.y, 0) }
+    }
+    passes.sort_by { a, b =>
+        let lo = std.num.min(a.entry, a.stop)
+        let other = std.num.min(b.entry, b.stop)
+        if lo != other { lo.cmp(other) }
+        else if a.entry != b.entry { b.entry.cmp(a.entry) }
+        else { a.stop.cmp(b.stop) }
+    }
+    let i: u64 = 0
+    let number: u64 = 0
+    while i < passes.len() {
+        let entry = passes[i].entry
+        let stop = passes[i].stop
+        if entry == 0 || stop == 0 || entry == stop { return false }
+        number += 1
+        let layer = drill_layer(board, std.num.min(entry, stop), std.num.max(entry, stop))
+        layer.name = "drill$number"
+        let attrs = "UNITS=MM\n"
+        if entry == count { attrs = "${attrs}.drill_layer_direction=bottom2top\n" }
+        let next = if entry == count { stop - 1 } else { stop + 1 }
+        if (entry == 1 || entry == count) && next >= 1 && next <= count {
+            let target = drill_layer(board, next, next).top
+            attrs = "${attrs}.backdrill_penetrate_stop_layer=$target\n"
+        }
+        let syms = sym_new()
+        let names = sym_new()
+        let tools = std.bytes.Bytes.new()
+        tools.push_str("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n")
+        let body = std.bytes.Bytes.new()
+        let begin = i
+        while i < passes.len() && passes[i].entry == entry && passes[i].stop == stop {
+            let d = passes[i]
+            let size = fmt_um(d.diameter)
+            let before = syms.list.len()
+            let sym = sym_intern(mut syms, "r$size")
+            if sym == before {
+                tools.push_str("TOOLS {\n    NUM=${sym + 1}\n    TYPE=NON_PLATED\n    TYPE2=BLIND\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=$size\n    DRILL_SIZE=$size\n}\n")
+            }
+            body.push_str("P ${fmt_mm_odb(d.x)} ${fmt_mm_odb(-d.y)} $sym P 0 8 0.0 ;0=1")
+            if d.via > 0 {
+                let idx = sym_intern(mut names, "VIA_ROUNDD${d.via}")
+                body.push_str(",1=$idx")
+            }
+            body.push_str("\n")
+            i += 1
+        }
+        let data = finalize_with_strings(syms, i - begin, "@0 .drill\n@1 .geometry\n", names, body)
+        let path = std.path.join(dir, layer.name)
+        mkdir_p(path)
+        if !write_file(std.path.join(path,"features"), data) ||
+           !write_file(std.path.join(path,"tools"), tools.to_str() ?? "") ||
+           !write_file(std.path.join(path,"attrlist"), attrs) { return false }
+        push_matrix_layer(mut matrix, row, "BOARD", "DRILL", layer.name, "    START_NAME=${layer.top}\n    END_NAME=${layer.bottom}\n")
+        row += 1
+        stack.push(move layer)
+    }
+    true
 }
 
 priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (u64, str, str) {
@@ -1655,6 +1793,7 @@ priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (u64, str, s
     let tool_seen: Map<i64, bool> = Map.new()
     let body = std.bytes.Bytes.with_capacity(2048)
     let feat_count: u64 = 0
+    let machined = false
 
     for fp in board.footprints {
         for pad in fp.pads {
@@ -1662,20 +1801,22 @@ priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (u64, str, s
             let d = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
             let sym = sym_intern(mut syms, "r${fmt_um(d)}")
             if tool_seen.lookup(d) is .None { tool_seen.insert(d, true); tool_sizes.push(d) }
+            let usage = if pad.fabrication == "pad_prop_pressfit" { "" } else { ",1=4" }
+            let post = cuts(mut machined, pad.front_cut, pad.back_cut)
             if pad.drill_oval && pad.drill_y_nm > 0 && pad.drill_y_nm != pad.drill_nm {
                 let half = (std.num.max(pad.drill_nm, pad.drill_y_nm) - d) / 2
                 let rot = pad.angle_mdeg + (if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 })
                 let start = xform_rot(pad.x, pad.y, rot, -half, 0)
                 let end = xform_rot(pad.x, pad.y, rot, half, 0)
-                push_line_rec(mut body, start.x, start.y, end.x, end.y, sym, ";0=1,1=4")
+                push_line_rec(mut body, start.x, start.y, end.x, end.y, sym, ";0=1$usage$post")
             } else {
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
-                body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=1,1=4\n")
+                body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=1$usage$post\n")
             }
             feat_count += 1
         }
     }
-    let feats = finalize_features(syms, feat_count, "@0 .drill\n@1 .pad_usage\n", body)
+    let feats = finalize_features(syms, feat_count, "@0 .drill\n@1 .pad_usage\n${cut_header(machined)}", body)
     let tools = std.bytes.Bytes.new()
     tools.push_str("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n")
     for i in 0..tool_sizes.len() {
@@ -1801,11 +1942,26 @@ priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: 
         else if board.finish == "Not specified" || board.finish == "User defined" { "" }
         else { board.finish.clone() }
     let plated_edge = if board.edge_plating { "yes" } else { "no" }
+    let sink = "no"
+    let bore = "no"
+    let pressfit = "no"
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm <= 0 { continue }
+            if pad.kind != "np_thru_hole" && pad.fabrication == "pad_prop_pressfit" { pressfit = "yes" }
+            if pad.front_cut.mode == 1 || pad.back_cut.mode == 1 { sink = "yes" }
+            if pad.front_cut.mode == 2 || pad.back_cut.mode == 2 { bore = "yes" }
+        }
+    }
+    for via in board.vias {
+        if via.front_cut.mode == 1 || via.back_cut.mode == 1 { sink = "yes" }
+        if via.front_cut.mode == 2 || via.back_cut.mode == 2 { bore = "yes" }
+    }
     let plated_slots = if has_plated_slots { "yes" } else { "no" }
     let b = std.bytes.Bytes.new()
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <Header description=\"General Information\">\n")
-    b.push_str("    <node name=\"counter_bore\" display=\"Counter Bore\" value=\"no\"/>\n")
-    b.push_str("    <node name=\"countersink\" display=\"Counter Sink\" value=\"no\"/>\n")
+    b.push_str("    <node name=\"counter_bore\" display=\"Counter Bore\" value=\"$bore\"/>\n")
+    b.push_str("    <node name=\"countersink\" display=\"Counter Sink\" value=\"$sink\"/>\n")
     b.push_str("    <node name=\"edge_connectors\" display=\"Edge Connectors\" value=\"no\"/>\n")
     b.push_str("    <node name=\"layer_count\" display=\"Layer Count\" value=\""); b.push_u64(cu_count); b.push_str("\"/>\n  </Header>\n")
     b.push_str("  <Requirements description=\"Board Requirements\">\n")
@@ -1824,7 +1980,7 @@ priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: 
         b.push_str("        <node name=\"surface_finish_pads\" display=\"Surface Finish Pads\" value=\""); b.push_str(finish); b.push_str("\"/>\n")
     }
     b.push_str("      </Manufacturing>\n      <Assembly description=\"Assembly\">\n")
-    b.push_str("        <node name=\"pressfit_technology\" display=\"Pressfit Technology\" value=\"no\"/>\n")
+    b.push_str("        <node name=\"pressfit_technology\" display=\"Pressfit Technology\" value=\"$pressfit\"/>\n")
     b.push_str("      </Assembly>\n    </Step>\n  </Steps>\n</metadata>\n")
     b.to_str() ?? ""
 }
@@ -1966,6 +2122,7 @@ priv fn push_matrix_layer(mut matrix: std.bytes.Bytes, row: u64, ctx: str, typ: 
     matrix.push_str("\n    ID="); matrix.push_u64(row + 1)
     matrix.push_str("\n    CONTEXT="); matrix.push_str(ctx)
     matrix.push_str("\n    TYPE="); matrix.push_str(typ)
+    if typ == "DRILL" && name.starts_with("drill") && !name.starts_with("drill_") { matrix.push_str("\n    ADD_TYPE=BACKDRILL") }
     matrix.push_str("\n    NAME="); matrix.push_str(name)
     matrix.push_str("\n    OLD_NAME=\n    POLARITY=POSITIVE\n")
     if !extra.is_empty() { matrix.push_str(extra) }
@@ -2077,8 +2234,8 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     b.push_str("      </Spec>\n    </Specs>\n    <Stackup StackupName=\"pcb\" StackupThickness=\"")
     b.push_str(th_mm); b.push_str("\" Units=\"MM\" WhereMeasured=\"MASK\">\n      <Group GroupName=\"pcb\">\n")
     if has_top_parts { b.push_str("        <Layer LayerName=\"comp_+_top\" LayerType=\"COMPONENT\"/>\n") }
-    b.push_str("        <Layer LayerName=\"f.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"TOP\"/>\n")
-    b.push_str("        <Layer LayerName=\"f.paste\" LayerType=\"SOLDER_PASTE\" Side=\"TOP\"/>\n")
+    if enabled_layer(board, "F.Silkscreen") { b.push_str("        <Layer LayerName=\"f.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"TOP\"/>\n") }
+    if enabled_layer(board, "F.Paste") { b.push_str("        <Layer LayerName=\"f.paste\" LayerType=\"SOLDER_PASTE\" Side=\"TOP\"/>\n") }
     b.push_str("        <Layer LayerName=\"f.mask\" LayerType=\"SOLDER_MASK\" Side=\"TOP\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"f.mask\"/>\n          </SpecRef>\n        </Layer>\n")
     for ci in 0..cu_layers.len() {
         let lname = copper_name(board, cu_layers[ci])
@@ -2094,8 +2251,8 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         }
     }
     b.push_str("        <Layer LayerName=\"b.mask\" LayerType=\"SOLDER_MASK\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"b.mask\"/>\n          </SpecRef>\n        </Layer>\n")
-    b.push_str("        <Layer LayerName=\"b.paste\" LayerType=\"SOLDER_PASTE\" Side=\"BOTTOM\"/>\n")
-    b.push_str("        <Layer LayerName=\"b.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"BOTTOM\"/>\n")
+    if enabled_layer(board, "B.Paste") { b.push_str("        <Layer LayerName=\"b.paste\" LayerType=\"SOLDER_PASTE\" Side=\"BOTTOM\"/>\n") }
+    if enabled_layer(board, "B.Silkscreen") { b.push_str("        <Layer LayerName=\"b.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"BOTTOM\"/>\n") }
     if has_bot_parts { b.push_str("        <Layer LayerName=\"comp_+_bot\" LayerType=\"COMPONENT\"/>\n") }
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
@@ -3065,6 +3222,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     }
     // 2. Front silk, paste, mask
     for spec in [("F.Silkscreen", "SILK_SCREEN"), ("F.Paste", "SOLDER_PASTE"), ("F.Mask", "SOLDER_MASK")] {
+        if spec.1 != "SOLDER_MASK" && !enabled_layer(board, spec.0) { continue }
         let lname = odb_layer_name(spec.0)
         push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
         row += 1
@@ -3112,6 +3270,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     }
     // 4. Back mask, paste, silk
     for spec in [("B.Mask", "SOLDER_MASK"), ("B.Paste", "SOLDER_PASTE"), ("B.Silkscreen", "SILK_SCREEN")] {
+        if spec.1 != "SOLDER_MASK" && !enabled_layer(board, spec.0) { continue }
         let lname = odb_layer_name(spec.0)
         push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
         row += 1
@@ -3143,11 +3302,17 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         mkdir_p(p_dir)
         if !write_file(std.path.join(p_dir, "features"), p_feats) { return false }
         if !write_file(std.path.join(p_dir, "tools"), p_tools) { return false }
-        if !write_file(std.path.join(p_dir, "attrlist"), "UNITS=MM\n") { return false }
+        let drill_attrs = if layer.first > 1 && layer.last == board.copper_layers {
+            "UNITS=MM\n.drill_layer_direction=bottom2top\n"
+        } else { "UNITS=MM\n" }
+        if !write_file(std.path.join(p_dir, "attrlist"), drill_attrs) { return false }
         push_matrix_layer(mut matrix, row, "BOARD", "DRILL", layer.name, "    START_NAME=${layer.top}\n    END_NAME=${layer.bottom}\n")
         row += 1
     }
 
+    // Non-plated operations have no EDA feature IDs.
+    let stack_drills = drills.clone()
+    if !write_passes(board, layers_dir, mut matrix, mut row, mut stack_drills) { return false }
     let rout_dir = std.path.join(layers_dir, "rout")
     mkdir_p(rout_dir)
     if !write_file(std.path.join(rout_dir, "features"), routing) { return false }
@@ -3167,6 +3332,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         }
     }
     for lay in docs {
+        if !enabled_layer(board, lay) { continue }
         let lname = layer_export_name(board, lay)
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
@@ -3235,7 +3401,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
 
     // matrix/stackup.xml & matrix/matrix
     if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "stackup.xml"),
-        build_stackup_xml(board, cu_layers, has_top_parts, has_bot_parts, protection, has_np_drills, drills)) { return false }
+        build_stackup_xml(board, cu_layers, has_top_parts, has_bot_parts, protection, has_np_drills, stack_drills)) { return false }
     if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "matrix"), matrix.to_str() ?? "") { return false }
     true
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::Class;
 
 fn node(text: &str) -> Sexpr {
     sexpr::parse(text).unwrap()
@@ -21,6 +22,13 @@ fn settings_are_written_as_kicad_does() {
     assert_eq!(read, Style { on: true, length: 0.4, longest: 0.7, ..Style::default() });
     Style::default().write(&mut via);
     assert!(via.get("teardrops").is_none());
+}
+
+#[test]
+fn a_file_is_read_list_by_list() {
+    let text = br#"(kicad_pcb (version 1) (zone (net "a)\"(") (x)) word (zone))"#;
+    let all: Vec<_> = children(text).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    assert_eq!(all, ["(version 1)", r#"(zone (net "a)\"(") (x))"#, "(zone)"]);
 }
 
 #[test]
@@ -90,6 +98,26 @@ fn teardrops_of_boards() {
         let other: Vec<_> = bare.iter().zip(&new).filter(|(a, b)| a != b && a.0 != "zone").collect();
         assert!(other.is_empty(), "{}: teardrops change what a click takes: {other:?}", path.display());
         fs::write(out.join(path.file_name().unwrap()), &after).unwrap();
+        // Some of them go with other items, and all by themselves, each in one step.
+        let of = |doc: &mut Document, c: Class| doc.lines().unwrap().into_iter().filter(|l| l.class == c).map(|l| l.id).collect::<Vec<_>>();
+        let (drops, tracks) = (of(&mut doc, Class::Teardrop), of(&mut doc, Class::Track));
+        if !drops.is_empty() {
+            let half: Vec<u64> = drops.iter().step_by(2).chain(tracks.first()).copied().collect();
+            doc.apply(&Edit::Delete { ids: half.clone() }).unwrap();
+            assert_eq!(of(&mut doc, Class::Teardrop).len(), drops.len() / 2);
+            assert_eq!(of(&mut doc, Class::Track).len(), tracks.len().saturating_sub(1));
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == after);
+            doc.apply(&Edit::Delete { ids: drops.clone() }).unwrap();
+            assert!(of(&mut doc, Class::Teardrop).is_empty());
+            doc.undo().unwrap();
+            let on = |doc: &mut Document, l: &str| doc.lines().unwrap().iter().filter(|d| d.class == Class::Teardrop && d.layers == [l]).count();
+            let was = (on(&mut doc, "F.Cu"), on(&mut doc, "B.Cu"));
+            doc.apply(&Edit::SwapLayers { to: [("F.Cu", "B.Cu"), ("B.Cu", "F.Cu")].map(|(a, b)| (a.into(), b.into())).into() }).unwrap();
+            assert_eq!((on(&mut doc, "B.Cu"), on(&mut doc, "F.Cu")), was);
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == after);
+        }
         // The same again changes nothing, and undoing brings the file back.
         let again = doc.start_fill().unwrap().run().unwrap();
         assert!(doc.finish_fill(None, again).unwrap().is_empty(), "{}: another fill changed it", path.display());
