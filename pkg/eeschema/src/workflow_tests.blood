@@ -100,3 +100,148 @@ test "text variables come from the symbol, the sheet and the project" {
         assert b.text_on(s, 0, r"${value} ${REFERENCE} ${V} ${TITLE} ${SIM.TYPE}. ${NOPE} ${open") == r"R R1 5V T . ${NOPE} ${open"
     }
 }
+
+fn library() -> str {
+    let r = "(symbol \"R\" (in_bom no) (property \"Reference\" \"R\" (at 2.54 0 90)) (property \"Value\" \"R\" (at 0 1.27 0)) (property \"MPN\" \"X1\" (at 0 0 0) (effects (font (size 1 1)) (hide yes))) (property \"ki_keywords\" \"res\" (at 0 0 0)) (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"A\") (number \"1\")) (pin passive line (at 0 0 0) (length 2.54) (name \"B\") (number \"10\")) (pin passive line (at 0 0 0) (length 2.54) (name \"B\") (number \"2\"))))"
+    let g = "(symbol \"GND\" (power) (property \"Reference\" \"#PWR\" (at 0 0 0)) (property \"Value\" \"GND\" (at 0 0 0)) (symbol \"GND_1_1\" (pin power_in line (at 0 0 0) (length 0) (name \"\") (number \"1\"))))"
+    "(kicad_symbol_lib (version 20251024) (generator \"x\") $r $g)"
+}
+
+/// `two_level` with a library `L` whose R has moved on.
+fn write_library() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/L.kicad_sym", library())?
+    std.sys.write_text("/p/sym-lib-table", "(sym_lib_table (version 7) (lib (name \"L\") (type \"KiCad\") (uri \"/p/L.kicad_sym\") (options \"\") (descr \"\")))")?
+}
+
+fn spot(lib_id: str) -> PlaceRequest {
+    PlaceRequest { path: "/p/p.kicad_sch", texts: two_level().texts, env: Map.new(), lib_id: lib_id.clone(), x: 100000049, y: 50000000, id: "new" }
+}
+
+test "a symbol is placed with its library copy, fields and pins" {
+    provide { std.sys.MemFs } {
+        write_library()?
+        let r = spot("L:R")
+        r.angle = 90
+        let a = place(r)
+        assert a.error == "" && a.reference == "R?" && a.files.len() == 1
+        let f = read_file("/p/p.kicad_sch", a.files[0].text.clone())?
+        // The sheet's other R keep their old library symbol, so this one gets a copy.
+        assert f.parts.contains("R_1") && f.parts.contains("L:R")
+        let at: u64 = 0
+        for k in f.kids(0) { if f.head(k) == "symbol" && f.value(k, "uuid") == "new" { at = k } }
+        let t = f.tree(at)
+        assert t.value("lib_name", 0) == "R_1" && t.value("lib_id", 0) == "L:R" && t.value("in_bom", 0) == "no"
+        assert t.value("at", 0) == "100" && t.value("at", 2) == "90"
+        let pins = ""
+        let fields = ""
+        for x in t.items() {
+            if x.head() == "pin" { pins.push("${x.arg(0)} ") }
+            if x.head() == "property" { fields.push("${x.arg(0)}=${x.arg(1)}@${x.value("at", 0)},${x.value("at", 1)}${if hidden(x) { "-" } else { "" }} ") }
+        }
+        assert pins == "1 2 10 "
+        assert fields == "Reference=R?@100,47.46 Value=R@98.73,50 Footprint=@100,50- Datasheet=@100,50- Description=@100,50- MPN=X1@100,50- "
+        assert t.pretty().contains("(path \"/root\"")
+    }
+}
+
+test "placing numbers power symbols and refuses what it cannot place" {
+    provide { std.sys.MemFs } {
+        write_library()?
+        assert place(spot("L:GND")).reference == "#PWR01"
+        let r = spot("L:R")
+        r.annotate = true
+        assert place(r).reference == "R2"
+        r.sheet = "/root/s1"
+        r.reference = "R77"
+        let kid = place(r)
+        // The sheet is used twice; both uses get the symbol.
+        assert kid.files[0].path == "/p/kid.kicad_sch" && kid.files[0].text.split("\"R77\"").len() == 4
+        assert place(spot("L:Nope")).error == "symbol 'L:Nope' not found"
+        assert place(spot("R")).error == "lib_id must specify both a library nickname and an entry name"
+        r = spot("L:R")
+        r.unit = 2
+        assert place(r).error == "unit 2 is out of range for symbol 'L:R' (1 units)"
+        r = spot("L:R")
+        r.id = "a"
+        assert place(r).error == "there already is a symbol a"
+    }
+}
+
+test "symbols are updated from their library" {
+    provide { std.sys.MemFs } {
+        write_library()?
+        let r = UpdateRequest { path: "/p/p.kicad_sch", texts: two_level().texts, env: Map.new(), symbol_ids: ["a"], update_fields: true, reset_attributes: true }
+        let a = update(r)
+        assert a.error == "" && a.updated.len() == 1 && a.updated[0].reference == "R?" && a.skipped.is_empty()
+        let f = read_file("/p/p.kicad_sch", a.files[0].text.clone())?
+        // `b` keeps the old one.
+        assert f.parts.contains("R_1") && f.parts.contains("L:R")
+        r.symbol_ids = []
+        let all = update(r)
+        // The OP has no library symbol.
+        assert all.updated.len() == 4 && all.skipped.len() == 2 && all.skipped[0].reason == "symbol not found in active libraries"
+        let g = read_file("/p/p.kicad_sch", all.files[0].text.clone())?
+        assert !g.parts.contains("R_1") && g.tree((g.parts.lookup("L:R") ?? Part { names: Map.new(), node: 0 }).node).pretty().contains("MPN")
+        for x in all.files { r.texts.insert(x.path.clone(), x.text.clone()) }
+        assert update(r).files.is_empty()
+    }
+}
+
+test "pins keep their uuids and alternates by number" {
+    let part = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\" (pin input line (number \"1\") (alternate \"NEW\" output line)) (pin input line (number \"3\")) (pin input line (number \"4\"))))")?
+    let old = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\" (pin input line (number \"1\") (alternate \"OLD\" output line)) (pin input line (number \"2\"))))")?
+    let have: Vec<kicad_sexpr.Tree> = [kicad_sexpr.tree("(pin \"1\" (uuid \"u1\") (alternate \"OLD\"))")?, kicad_sexpr.tree("(pin \"2\" (uuid \"u2\"))")?]
+    let out = ""
+    for p in pins_after(have, .Some(old), part, 1, "s") { out.push("${p.arg(0)}:${if p.value("uuid", 0).len() > 3 { "fresh" } else { p.value("uuid", 0) }}:${p.value("alternate", 0)} ") }
+    assert out == "1:u1:NEW 3:u2: 4:fresh: "
+}
+
+test "ERC rules are read and written in the project file" {
+    provide { std.sys.MemFs } {
+        let r = RulesRequest { path: "/p/p.kicad_sch", texts: two_level().texts }
+        r.texts.insert("/p/p.kicad_pro", "{\"erc\": {\"erc_exclusions\": [[\"pin_not_connected|10|0|a|${NIL}\", \"why\"]], \"meta\": {\"version\": 0}}, \"x\": 1.50}")
+        let was = get_rules(r)
+        assert was.error == "" && was.severities.len() == 58 && was.pin_map.len() == 78 && was.exclusions.len() == 1
+        assert was.exclusions[0].contains("ERCET_PIN_NOT_CONNECTED") && was.exclusions[0].contains("\"x_nm\": \"1000\"")
+        r.severities = [RuleSeverity { rule_type: 3, severity: 4 }]
+        r.pin_map = [PinPair { first: 2, second: 1, severity: 3 }]
+        r.add_exclusions = [was.exclusions[0].clone(), "{\"marker\": {\"error_type\": \"ERCET_MISSING_UNIT\", \"description\": \"d\"}}"]
+        let now = set_rules(r)
+        assert now.error == "" && now.exclusions.len() == 2 && now.severities[2].severity == 4 && now.pin_map[1].severity == 3
+        let text = now.files[0].text.clone()
+        assert text.contains("\"x\": 1.50") && text.contains("\"pin_not_connected\": \"ignore\"") && !text.contains("description")
+        r.texts.insert("/p/p.kicad_pro", text)
+        assert set_rules(r).files.is_empty()
+        r.severities = [RuleSeverity { rule_type: 54, severity: 1 }]
+        assert set_rules(r).error == "unsupported or unknown ErcErrorType 54"
+        r.severities = []
+        r.pin_map = [PinPair { first: 0, second: 1, severity: 3 }]
+        assert set_rules(r).error == "pin_map entries require valid ElectricalPinType values"
+    }
+}
+
+test "sheet pins follow the labels inside" {
+    provide { std.sys.MemFs } {
+        let texts = two_level().texts
+        let kid = texts.lookup("/p/kid.kicad_sch") ?? ""
+        texts.insert("/p/kid.kicad_sch", sheet_text("kid", "(hierarchical_label \"OUT\" (shape output) (at 1 1 0)) (hierarchical_label \"IN\" (shape input) (at 1 2 0)) (hierarchical_label \"A\" (shape passive) (at 1 3 0))"))
+        let root = texts.lookup("/p/p.kicad_sch") ?? ""
+        texts.insert("/p/p.kicad_sch", root.replace("(uuid \"s1\")", "(uuid \"s1\") (pin \"IN\" output (at 10 12.54 180) (uuid \"k\")) (pin \"OLD\" input (at 15 12 0) (uuid \"o\"))"))
+        let r = SheetPinsRequest { path: "/p/p.kicad_sch", texts, sheet_id: "s1", remove_orphan_pins: true, dry_run: true }
+        let a = sync_sheet_pins(r)
+        assert a.error == "" && a.files.is_empty() && a.total_added == 2 && a.total_removed == 1 && a.total_updated == 1
+        r.dry_run = false
+        let b = sync_sheet_pins(r)
+        let f = read_file("/p/p.kicad_sch", b.files[0].text.clone())?
+        let out = ""
+        for k in f.kids(0) {
+            if f.value(k, "uuid") != "s1" { continue }
+            for p in f.kids(k) { if f.head(p) == "pin" { let t = f.tree(p); out.push("${t.arg(0)}:${t.arg(1)}@${t.value("at", 0)},${t.value("at", 1)} ") } }
+        }
+        // A goes below IN, and stops at the sheet's edge.
+        assert out == "IN:input@10,12.54 A:passive@10,15 OUT:output@15,12.54 "
+        r.sheet_id = "zz"
+        assert sync_sheet_pins(r).error == "sheet 'zz' not found in schematic"
+    }
+}

@@ -1,0 +1,148 @@
+namespace eeschema.workflow
+
+// SyncSheetPins: the pins of sheet symbols follow the hierarchical labels inside.
+
+@derive(std.Json)
+pub struct SheetPinsRequest {
+    pub path: str, pub texts: Map<str, str>,
+    /// Uuid of the one sheet to sync; all when empty.
+    pub sheet_id: str = "",
+    pub remove_orphan_pins: bool = false, pub preserve_existing_shapes: bool = false, pub dry_run: bool = false,
+}
+
+@derive(std.Json)
+pub struct SheetReport {
+    pub sheet_id: str, pub sheet_name: str, pub sheet_file: str,
+    pub added_pins: Vec<str> = [], pub removed_pins: Vec<str> = [], pub updated_pins: Vec<str> = [], pub existing_pins: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SheetPinsReply {
+    pub sheets: Vec<SheetReport> = [], pub total_added: u64 = 0, pub total_removed: u64 = 0, pub total_updated: u64 = 0,
+    pub files: Vec<FileText> = [], pub error: str = "",
+}
+
+const PIN_STEP: i64 = 2540000
+
+pub fn sync_sheet_pins(r: SheetPinsRequest) -> SheetPinsReply needs { std.sys.Fs } {
+    try { synced(r)? } catch { Refused.Because { why } => SheetPinsReply { error: why } }
+}
+
+fn synced(r: SheetPinsRequest) -> SheetPinsReply needs { std.sys.Fs } fails { Refused } {
+    let out = SheetPinsReply {}
+    let book = open(r.path, r.texts)?
+    let seen: Set<u64> = Set.new()
+    let found = r.sheet_id.is_empty()
+    for p in book.places {
+        if !seen.insert(p.file) { continue }
+        for k in book.files[p.file].kids(0) {
+            if book.files[p.file].head(k) != "sheet" { continue }
+            if !r.sheet_id.is_empty() && book.files[p.file].value(k, "uuid") != r.sheet_id { continue }
+            found = true
+            let file = eeschema.erc.child_file(book.files[p.file].path, sheet_file(book.files[p.file], k))
+            let labels: Map<str, str> = Map.new()
+            for f in book.files { if f.path == file { labels = labels_in(f) } }
+            book.sync(p.file, k, labels, r, mut out)
+        }
+    }
+    if !found { fail no("sheet '${r.sheet_id}' not found in schematic") }
+    if !r.dry_run { out.files = book.changed() }
+    out
+}
+
+/// Shapes of a sheet's hierarchical labels by name, the first of each name.
+fn labels_in(f: File) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in f.kids(0) {
+        if f.head(k) != "hierarchical_label" { continue }
+        let name = f.arg(k, 0)
+        let shape = f.value(k, "shape")
+        if !name.is_empty() && !out.contains(name) { out.insert(name, if shape.is_empty() { "input" } else { shape }) }
+    }
+    out
+}
+
+fn Book.sync(mut b: Book, file: u64, at: u64, labels: Map<str, str>, r: SheetPinsRequest, mut out: SheetPinsReply) {
+    let f = b.files[file]
+    let report = SheetReport { sheet_id: f.value(at, "uuid"), sheet_name: sheet_name(f, at), sheet_file: sheet_file(f, at) }
+    let sheet = f.tree(at)
+    let x = nm(sheet.value("at", 0))
+    let y = nm(sheet.value("at", 1))
+    let width = nm(sheet.value("size", 0))
+    let height = nm(sheet.value("size", 1))
+
+    // Of pins with one name only the last is kept in step.
+    let last: Map<str, u64> = Map.new()
+    let items = sheet.items()
+    for i in 0..items.len() {
+        if items[i].head() != "pin" { continue }
+        let name = items[i].arg(0)
+        if labels.contains(name) {
+            last.insert(name.clone(), i)
+            report.existing_pins.push(name)
+        }
+    }
+    let left: Set<i64> = Set.new()
+    let right: Set<i64> = Set.new()
+    let now: Vec<kicad_sexpr.Tree> = []
+    let end: u64 = 0
+    for i in 0..items.len() {
+        if items[i].head() != "pin" {
+            now.push(items[i].clone())
+            if items[i].head() != "instances" { end = now.len() }
+            continue
+        }
+        let name = items[i].arg(0)
+        let pin = items[i].clone()
+        if labels.lookup(name) is .Some(shape) {
+            if !r.preserve_existing_shapes && last.lookup(name) == .Some(i) && pin.arg(1) != shape {
+                report.updated_pins.push(name)
+                let words = pin.items()
+                words[2] = kicad_sexpr.atom(shape)
+                pin = .List(move words)
+            }
+        } else if r.remove_orphan_pins {
+            report.removed_pins.push(name)
+            continue
+        }
+        // Which edge a pin is on is its angle.
+        let turn = nm(pin.value("at", 2)) / 1000000
+        if turn == 180 { left.insert(nm(pin.value("at", 1))) }
+        if turn == 0 { right.insert(nm(pin.value("at", 1))) }
+        now.push(pin)
+        end = now.len()
+    }
+    report.updated_pins.sort_by { p, q => p.cmp(q) }
+
+    let names: Vec<str> = []
+    for k in labels.keys() { if !last.contains(k) { names.push(k.clone()) } }
+    names.sort_by { p, q => p.cmp(q) }
+    let added: Vec<kicad_sexpr.Tree> = []
+    for name in names {
+        let shape = labels.lookup(name) ?? "input"
+        let on_right = shape == "output" || shape == "bidirectional" || shape == "tri_state"
+        let to = y + PIN_STEP
+        while if on_right { right.contains(to) } else { left.contains(to) } { to += PIN_STEP }
+        if on_right { right.insert(to) } else { left.insert(to) }
+        if to > y + height { to = y + height }
+        added.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(name), kicad_sexpr.atom(shape),
+            kicad_sexpr.atoms("at", [mm(if on_right { x + width } else { x }), mm(to), if on_right { "0" } else { "180" }]),
+            kicad_sexpr.strings("uuid", [eeschema.erc.id_from_name("${report.sheet_id}/pin/$name")]),
+            .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])]),
+                kicad_sexpr.atoms("justify", [if on_right { "right" } else { "left" }])])]))
+        report.added_pins.push(name.clone())
+    }
+    out.total_added += report.added_pins.len()
+    out.total_removed += report.removed_pins.len()
+    out.total_updated += report.updated_pins.len()
+    if !report.added_pins.is_empty() || !report.removed_pins.is_empty() || !report.updated_pins.is_empty() {
+        let all: Vec<kicad_sexpr.Tree> = []
+        for i in 0..now.len() {
+            if i == end { for p in added { all.push(p.clone()) } }
+            all.push(now[i].clone())
+        }
+        if end == now.len() { for p in added { all.push(p.clone()) } }
+        b.files[file].put(at, .List(move all))
+    }
+    out.sheets.push(report)
+}
