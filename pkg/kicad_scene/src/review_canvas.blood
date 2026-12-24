@@ -218,6 +218,102 @@ priv fn chunk(mut out: std.bytes.Bytes, name: str, data: [u8], table: [u32]) {
     out.push_u32_be(crc ^ 0xffffffff)
 }
 
+// Fixed Huffman DEFLATE with a three-byte window. Repeated RGB pixels
+// cost one length/distance pair per 86 pixels, with no dictionary allocation.
+priv struct Bits {
+    buf: std.bytes.Bytes
+    pending: u32 = 0
+    count: u32 = 0
+}
+
+priv fn put(mut stream: Bits, value: u32, size: u32) {
+    stream.pending |= value << stream.count
+    stream.count += size
+    while stream.count >= 8 {
+        stream.buf.push_byte((stream.pending & 255).to_u8())
+        stream.pending = stream.pending >> 8
+        stream.count -= 8
+    }
+}
+
+priv fn reverse_bits(value: u32, size: u32) -> u32 {
+    let result: u32 = 0
+    for i in 0..size.to_u64() { result = (result << 1) | ((value >> i.to_u32()) & 1) }
+    result
+}
+
+priv fn repeat_pixels(mut stream: Bits, pixels: u64) {
+    let remaining = pixels
+    while remaining >= 86 {
+        put(mut stream,163,8) // 285: length 258
+        put(mut stream,8,5)   // distance code 2: three bytes
+        remaining -= 86
+    }
+    if remaining == 0 { return }
+    let n = (remaining*3).to_u32()
+    let code = 254+n
+    let extra: u32 = 0
+    let base: u32 = 3
+    if n >= 11 {
+        extra = 1
+        base = 11
+        while n >= base+(4u32 << extra) {
+            base += 4u32 << extra
+            extra += 1
+        }
+        let slot = (n-base) >> extra
+        code = 261+4*extra+slot
+        base += slot << extra
+    }
+    if code < 280 { put(mut stream,reverse_bits(code-256,7),7) }
+    else { put(mut stream,reverse_bits(code-88,8),8) }
+    if extra > 0 { put(mut stream,n-base,extra) }
+    put(mut stream,8,5)
+}
+
+priv fn compress(c: Canvas) -> std.bytes.Bytes {
+    let literals: Vec<u32> = []
+    for i in 0..256 {
+        let v = i.to_u32()
+        literals.push(if v < 144 { reverse_bits(48+v,8) } else { reverse_bits(256+v,9) })
+    }
+    let s = Bits { buf:std.bytes.Bytes.with_capacity(4096) }
+    s.buf.push_bytes([120,1])
+    put(mut s,3,3) // final block, fixed codes
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    for y in 0..c.height {
+        put(mut s,literals[0],8) // unfiltered scanline
+        b += a
+        let end = (y+1)*c.width
+        while i < end {
+            let p = c.pixels[i]
+            let start = i
+            i += 1
+            while i < end && c.pixels[i] == p { i += 1 }
+            let n = i-start
+            let red = (p >> 24).to_u64()
+            let green = ((p >> 16)&255).to_u64()
+            let blue = ((p >> 8)&255).to_u64()
+            for channel in [red,green,blue] {
+                put(mut s,literals[channel],if channel < 144 { 8 } else { 9 })
+            }
+            if n > 1 { repeat_pixels(mut s,n-1) }
+            // Adler-32 of a constant RGB run, reduced at row boundaries.
+            let total = red+green+blue
+            b += n*(3*a+3*red+2*green+blue)+3*total*n*(n-1)/2
+            a += n*total
+        }
+        a = a%65521
+        b = b%65521
+    }
+    put(mut s,0,7) // end of block
+    if s.count != 0 { s.buf.push_byte(s.pending.to_u8()) }
+    s.buf.push_u32_be(((b << 16) | a).to_u32())
+    move s.buf
+}
+
 priv fn png(c: Canvas) -> std.bytes.Bytes {
     let table: Vec<u32> = []
     for i in 0..256 {
@@ -232,34 +328,7 @@ priv fn png(c: Canvas) -> std.bytes.Bytes {
     header.push_u32_be(c.height.to_u32())
     header.push_bytes([8,2,0,0,0])
     chunk(mut out,"IHDR",header.view_of(),table)
-    let raw = std.bytes.Bytes.with_capacity(c.height*(1+3*c.width))
-    for y in 0..c.height {
-        raw.push_byte(0)
-        for x in 0..c.width {
-            let p = c.pixels[y*c.width+x]
-            raw.push_byte((p >> 24).to_u8())
-            raw.push_byte(((p >> 16)&255).to_u8())
-            raw.push_byte(((p >> 8)&255).to_u8())
-        }
-    }
-    let data = std.bytes.Bytes.with_capacity(raw.len()+64)
-    data.push_bytes([120,1])
-    let pos: u64 = 0
-    let a: u64 = 1
-    let b: u64 = 0
-    while pos < raw.len() {
-        let n = std.num.min(65535,raw.len()-pos)
-        data.push_byte(if pos+n == raw.len() { 1 } else { 0 })
-        data.push_u16_le(n.to_u16())
-        data.push_u16_le((65535-n).to_u16())
-        let block = raw.view_of()[pos..pos+n]
-        data.push_bytes(block)
-        for byte in block { a += byte.to_u64(); b += a }
-        a = a%65521
-        b = b%65521
-        pos += n
-    }
-    data.push_u32_be(((b << 16) | a).to_u32())
+    let data = compress(c)
     chunk(mut out,"IDAT",data.view_of(),table)
     chunk(mut out,"IEND",[],table)
     move out

@@ -6,6 +6,7 @@ pub mod pane;
 pub mod project;
 pub mod schematic_dialogs;
 pub mod schematic_hierarchy;
+pub mod schematic_review;
 pub mod sexpr;
 pub mod shared;
 pub mod symbol_browser;
