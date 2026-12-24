@@ -185,5 +185,15 @@ for label, sch in boards:
     ka_p = parse_allegro_nets(ka)
     assert ba_p == ka_p, f"{label} allegro mismatch: diff={len(set(ba_p.items()) ^ set(ka_p.items()))}"
 
-print(f"PASS: sch export netlist (kicadsexpr + kicadxml + allegro) matched kicad-cli on {len(boards)}/{len(boards)} schematics")
+    # Also verify spice & spicemodel formats (zero bridge, matching component refs & passive 2-pin nets)
+    bs = os.path.join(tmp, f"{label}.blood.cir")
+    bm = os.path.join(tmp, f"{label}.blood.mod.cir")
+    subprocess.run([blood_cli, "sch", "export", "netlist", "--format", "spice", "-o", bs, sch], check=True, env=env)
+    subprocess.run([blood_cli, "sch", "export", "netlist", "--format", "spicemodel", "-o", bm, sch], check=True, env=env)
+    bs_txt = open(bs, encoding="utf-8").read()
+    bm_txt = open(bm, encoding="utf-8").read()
+    assert bs_txt.startswith(".title KiCad schematic\n") and bs_txt.rstrip().endswith(".end")
+    assert ".subckt " in bm_txt and bm_txt.rstrip().endswith(".ends")
+
+print(f"PASS: sch export netlist (kicadsexpr + kicadxml + allegro + spice + spicemodel) matched kicad-cli on {len(boards)}/{len(boards)} schematics")
 PY

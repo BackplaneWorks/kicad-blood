@@ -39,6 +39,8 @@ pub enum Opt {
     ClassSizes,
     /// As long as the other half of the pair.
     Partner,
+    /// Both halves of the pair at once.
+    Both,
     /// Copper zone or rule area.
     RuleArea(bool),
     NoTracks,
@@ -69,6 +71,7 @@ impl Opt {
             BumpSpacing => "Spacing",
             BumpHeight => "Height",
             Partner => "Match the other half",
+            Both => "Both halves together",
             PairWidth => "Pair width",
             PairGap => "Pair gap",
             ViaSize => "Via size",
@@ -166,7 +169,14 @@ impl Opt {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
             Around(way) => tools.way = *way,
             ClassSizes => tools.own_sizes = !tools.own_sizes,
-            Partner => flip(&mut tools.tune.partner),
+            Partner => {
+                flip(&mut tools.tune.partner);
+                tools.tune.pair = false;
+            }
+            Both => {
+                flip(&mut tools.tune.pair);
+                tools.tune.partner = false;
+            }
             Also(layer) if *layer == tools.layer => {
                 // The zone moves to another of its layers. It always has one.
                 if !tools.zone.layers.is_empty() {
@@ -202,6 +212,7 @@ impl Opt {
             Around(way) => tools.way == *way,
             ClassSizes => !tools.own_sizes,
             Partner => tools.tune.partner,
+            Both => tools.tune.pair,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             RuleArea(on) => no.is_some() == *on,
@@ -334,7 +345,9 @@ pub fn render(
     }
     if *tools.mode() == Mode::Tune {
         let tip = "Make the shorter half of a differential pair as long as the other";
-        bar = bar.child(check(Partner, Partner.label().into(), tip.into(), None)).child(rule());
+        bar = bar.child(check(Partner, Partner.label().into(), tip.into(), None));
+        let tip = "Make both halves of a differential pair longer, side by side";
+        bar = bar.child(check(Both, Both.label().into(), tip.into(), None)).child(rule());
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [

@@ -687,6 +687,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Route { .. } => "route",
         Edit::RoutePair { .. } => "route_pair",
         Edit::Reshape { .. } => "tune_length",
+        Edit::ReshapePair { .. } => "tune_pair",
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
@@ -1455,10 +1456,11 @@ impl KicadBloodPane {
                 None if sheet.tools.tuned().is_some() => {
                     let t = sheet.tools.tuned().expect("just looked");
                     let mm = |v| ui::format_coord(v, status.use_mils);
+                    let net = t.mate.as_ref().map_or(t.net.clone(), |m| format!("{} {}", t.net, m.net));
                     match &t.why {
-                        Some(why) => format!("{}  {}  {why}", t.net, mm(t.now)),
-                        None if t.reached() => format!("{}  {} becomes {}  click to add bumps", t.net, mm(t.now), mm(t.then)),
-                        None => format!("{}  {} becomes {}, {} short  click to add these, then go on elsewhere", t.net, mm(t.now), mm(t.then), mm(t.target - t.then)),
+                        Some(why) => format!("{net}  {}  {why}", mm(t.now)),
+                        None if t.reached() => format!("{net}  {} becomes {}  click to add bumps", mm(t.now), mm(t.then)),
+                        None => format!("{net}  {} becomes {}, {} short  click to add these, then go on elsewhere", mm(t.now), mm(t.then), mm(t.target - t.then)),
                     }
                 }
                 None => match sheet.tools.paired() {
@@ -2215,8 +2217,9 @@ impl KicadBloodPane {
             NoConnect => tools.set_mode(Mode::NoConnect),
             Route => tools.set_mode(Mode::Route),
             RoutePair => tools.set_mode(Mode::Pair),
-            TuneLength | TuneSkew => {
+            TuneLength | TunePair | TuneSkew => {
                 tools.tune.partner = command == TuneSkew;
+                tools.tune.pair = command == TunePair;
                 tools.set_mode(Mode::Tune);
                 tools.guide(cursor, &mut pick);
             }
@@ -3001,6 +3004,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,
         "tool.tune_length" => Command::TuneLength,
+        "tool.tune_pair" => Command::TunePair,
         "tool.tune_skew" => Command::TuneSkew,
         "tool.via" => Command::Via,
         "tool.zone" => Command::Zone,

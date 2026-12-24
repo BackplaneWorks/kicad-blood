@@ -235,7 +235,7 @@ impl ToolKind {
             Self::Label => "Net Label (L) · Click wire or pin",
             Self::RouteTrack => "Route Track (X) · Click pad, V for via, Esc to cancel",
             Self::RoutePair => "Route Differential Pair (6) · Click a pad of either half, V for vias, Esc to cancel",
-            Self::TuneLength => "Tune Track Length (7, or 9 to match a pair) · Point at a straight track, click to add bumps",
+            Self::TuneLength => "Tune Track Length (7, 8 for a pair, 9 to match its halves) · Point at a straight track, click to add bumps",
             Self::PlaceVia => "Place Via (V) · Click to drop through-via",
             Self::DrawZone => "Copper Zone (Shift+Z) · Click outline vertices",
             Self::RuleArea => "Rule Area (Ctrl+Shift+K) · Click outline vertices",

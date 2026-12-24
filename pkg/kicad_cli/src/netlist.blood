@@ -123,6 +123,7 @@ priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sy
     if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
     if format == "kicadxml" { return kicadxml_text(model, path, proj_name, timestamp()) }
     if format == "allegro" { return allegro_text(model, excluded, path, timestamp()) }
+    if format == "spice" || format == "spicemodel" { return spice_text(model, proj_name, format == "spicemodel") }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("(export\n\t(version \"E\")\n\t(design\n")
     o.push_str("\t\t(source ${esc(path)})\n")
@@ -516,6 +517,76 @@ priv fn allegro_text(model: eeschema.erc.Model, excluded: Set<str>, path: str, n
     o.to_str() ?? ""
 }
 
+priv fn spice_net_name(raw: str) -> str {
+    let s = raw.replace("{slash}", "/")
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' || c == ')' || c == ' ' || c == '\t' { o.push_byte('_') }
+        else { o.push_byte(c) }
+    }
+    o.to_str() ?? s
+}
+
+priv fn spice_value(ref_des: str, raw_val: str) -> str {
+    let v = raw_val.trim()
+    if ref_des.starts_with("R") && v.len() >= 2 && (v.ends_with("R") || v.ends_with("Ω")) {
+        let prev = v.byte(v.len() - 2)
+        if prev == 'k' || prev == 'K' || prev == 'M' || prev == 'm' || (prev >= '0' && prev <= '9') {
+            return v[0..v.len() - 1].clone()
+        }
+    }
+    if ref_des.starts_with("C") && v.len() >= 2 && (v.ends_with("F") || v.ends_with("f")) {
+        return v[0..v.len() - 1].clone()
+    }
+    if ref_des.starts_with("L") && v.len() >= 2 && (v.ends_with("H") || v.ends_with("h")) {
+        return v[0..v.len() - 1].clone()
+    }
+    v.clone()
+}
+
+priv fn spice_text(model: eeschema.erc.Model, proj_name: str, is_model: bool) -> str {
+    let nets = net_rows(model)
+    let pin_net: Map<str, str> = Map.new()
+    for nr in nets {
+        let sn = spice_net_name(nr.name)
+        for nd in nr.nodes {
+            pin_net.insert("${nd.ref_des}\u{0}${nd.pin}", sn.clone())
+        }
+    }
+
+    let o = std.bytes.Bytes.with_capacity(16384)
+    if is_model {
+        o.push_str("*\n\n.subckt $proj_name\n\n")
+    } else {
+        o.push_str(".title KiCad schematic\n")
+    }
+
+    let seen_refs: Set<str> = Set.new()
+    for sym in model.symbols {
+        if sym.power || sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
+        if !seen_refs.insert(sym.reference.clone()) { continue }
+        let r = sym.reference
+        let is_passive2 = (r.starts_with("R") || r.starts_with("C") || r.starts_with("L") || r.starts_with("D")) &&
+                          pin_net.contains("$r\u{0}1") && pin_net.contains("$r\u{0}2")
+        if is_passive2 {
+            let n1 = pin_net.lookup("$r\u{0}1") ?? "NC1"
+            let n2 = pin_net.lookup("$r\u{0}2") ?? "NC2"
+            let val = spice_value(r, sym.value)
+            o.push_str("$r $n1 $n2 $val\n")
+        } else {
+            o.push_str("$r __$r\n")
+        }
+    }
+
+    if is_model {
+        o.push_str("\n.ends\n")
+    } else {
+        o.push_str(".end\n")
+    }
+    o.to_str() ?? ""
+}
+
 /// CLI entrypoint for `blood-kicad-cli sch export netlist`.
 /// Returns 0 on success, 1 on error, 254 to delegate unsupported formats/variants to bridge.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
@@ -542,9 +613,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
             i += 1
         }
     }
-    if format != "kicadsexpr" && format != "kicadxml" && format != "allegro" && format != "orcadpcb2" && format != "pads" && format != "cadstar" { return 254 }
+    if format != "kicadsexpr" && format != "kicadxml" && format != "allegro" && format != "orcadpcb2" && format != "pads" && format != "cadstar" && format != "spice" && format != "spicemodel" { return 254 }
     if input.is_empty() { return 1 }
-    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "tel" } else { "net" }
+    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "tel" } else if format == "spice" || format == "spicemodel" { "cir" } else { "net" }
     let name = "${file_stem(input)}.$ext"
     if output.is_empty() { output = name }
     else if output.ends_with("/") { output = std.path.join(output,name) }

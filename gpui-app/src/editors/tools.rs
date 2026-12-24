@@ -137,6 +137,8 @@ pub enum Edit {
     },
     /// Another course for one straight track, from its start to its end.
     Reshape { id: u64, points: Vec<XY> },
+    /// The same for the two halves of a pair, which stay side by side.
+    ReshapePair { ids: Two<u64>, points: Two<Vec<XY>> },
     /// Both traces of a differential pair, the positive one first.
     RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64 },
     Zone {
@@ -821,6 +823,9 @@ impl Tools {
                 match self.tuned.take() {
                     None => doc.refuse("Click a track"),
                     Some(Tuned { why: Some(why), .. }) => doc.refuse(&why),
+                    Some(Tuned { mate: Some(m), track, points, .. }) => {
+                        return vec![Edit::ReshapePair { ids: [track, m.track], points: [points, m.points] }];
+                    }
                     Some(t) => return vec![Edit::Reshape { id: t.track, points: t.points }],
                 }
                 vec![]
@@ -1062,7 +1067,10 @@ impl Tools {
         match &self.phase {
             Phase::Idle if self.mode == Mode::Tune => self.tuned.iter().flat_map(|t| {
                 // Yellow while something is still missing.
-                run(&t.points, t.width, if t.reached() { (color(&t.layer) & !0xff) | 0xd0 } else { 0xffe14dff })
+                let color = if t.reached() { (color(&t.layer) & !0xff) | 0xd0 } else { 0xffe14dff };
+                let mut out = run(&t.points, t.width, color);
+                out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
+                out
             }).collect(),
             Phase::Idle | Phase::Pressed { .. } => vec![],
             Phase::Marquee { from, to, .. } => {

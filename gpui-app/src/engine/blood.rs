@@ -1079,6 +1079,10 @@ impl Session for Doc {
             let batch = self.reshape(*id, points)?;
             return self.commit_batch(actor, "Tune length", batch);
         }
+        if let (Edit::ReshapePair { ids, points }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.reshape_pair(*ids, points)?;
+            return self.commit_batch(actor, "Tune pair", batch);
+        }
         if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;
             return self.commit_batch(actor, "Route pair", batch);
