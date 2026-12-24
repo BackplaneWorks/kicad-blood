@@ -572,7 +572,7 @@ impl Doc {
                 if text.contains('{') {
                     text = text_vars::plain(&text);
                 }
-                if text.contains("${") {
+                if text.contains("${") || text.contains("@{") {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
@@ -647,7 +647,7 @@ impl Doc {
                 }
                 KB_PRIM_TEXT => {
                     let mut text = self.text_at(p.first, p.count)?.to_owned();
-                    if text.contains("${") {
+                    if text.contains("${") || text.contains("@{") {
                         text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                     }
                     let angle = mm(p.x2);

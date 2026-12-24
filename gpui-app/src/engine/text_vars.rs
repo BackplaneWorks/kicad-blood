@@ -71,7 +71,7 @@ pub(super) fn plain(text: &str) -> String {
         };
         let token = &rest[i + 1..end];
         let known = match token {
-            _ if rest[..i].ends_with(['$', '~', '^', '_']) => None,
+            _ if rest[..i].ends_with(['$', '@', '~', '^', '_']) => None,
             "dblquote" => Some("\""),
             "quote" => Some("'"),
             "lt" => Some("<"),
@@ -133,17 +133,51 @@ pub(super) struct Vars {
     parts: HashMap<String, u32>,
 }
 
-/// The seconds since 1970 where the computer is.
-fn local_time() -> i64 {
+/// Unix seconds and seconds east of UTC at the same instant.
+fn clock() -> (i64, i64) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     #[cfg(unix)]
-    let now = {
+    let offset = {
         let mut local = unsafe { std::mem::zeroed::<libc::tm>() };
         let seconds = now as libc::time_t;
         let known = unsafe { !libc::localtime_r(&seconds, &mut local).is_null() };
-        now + if known { local.tm_gmtoff as i64 } else { 0 }
+        if known { local.tm_gmtoff as i64 } else { 0 }
     };
-    now
+    #[cfg(windows)]
+    let offset = {
+        use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
+        // FILETIME counts 100 ns intervals since 1601-01-01.
+        let ticks = (now + 11_644_473_600) * 10_000_000;
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut local = utc;
+        if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 {
+            let here = (i64::from(local.dwHighDateTime) << 32) | i64::from(local.dwLowDateTime);
+            (here - ticks) / 10_000_000
+        } else { 0 }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let offset = 0;
+    (now, offset)
+}
+
+fn local_time() -> i64 {
+    let (now, offset) = clock();
+    now + offset
+}
+
+/// Evaluate only the displayed string, after resolving sheet and part variables.
+/// Older libraries and unsupported expressions leave the source readable.
+pub(crate) fn evaluate(text: String, path: &Path) -> String {
+    if !text.contains("@{") {
+        return text;
+    }
+    let (now, offset) = clock();
+    let path = crate::engine::agents::strip_verbatim_prefix(path.to_owned());
+    let request = serde_json::json!({"text": text, "path": path.to_string_lossy(), "now": now, "offset": offset});
+    match dispatch("EvaluateText", &request) {
+        Ok(reply) => reply["text"].as_str().map(str::to_owned).unwrap_or(text),
+        Err(_) => text,
+    }
 }
 /// Now, as in `Thu Dec 24 08:17:46 2026`.
 pub(super) fn now() -> String {
@@ -272,7 +306,7 @@ impl Doc {
     }
     /// A text as it is shown. `layer` is the board's layer it is on, `sheet` the sheet symbol.
     pub(super) fn spelled(&self, text: &str, layer: &str, sheet: Option<&str>, vars: &std::cell::OnceCell<Vars>) -> String {
-        expand(text, &|name| {
+        let expanded = expand(text, &|name| {
             if name == "LAYER" && self.kind == KB_DOC_BOARD {
                 return Some(layer.to_owned());
             }
@@ -298,7 +332,12 @@ impl Doc {
                 // The part may be on another sheet.
                 None => None,
             }
-        })
+        });
+        if !expanded.contains("@{") {
+            return expanded;
+        }
+        let ext = if self.kind == KB_DOC_BOARD { "kicad_pcb" } else { "kicad_sch" };
+        evaluate(expanded, &self.folder.join(format!("{}.{ext}", self.project)))
     }
 }
 
@@ -306,6 +345,23 @@ impl Doc {
 mod tests {
     use super::{date, expand, of_part, of_project};
     use crate::editors::sexpr::parse;
+
+    #[test]
+    #[ignore = "Blood EvaluateText dispatch"]
+    fn expressions_use_the_visible_sheet_number() {
+        let mut doc = super::Doc::default();
+        doc.borrowed = true; // No live document handle in this test.
+        doc.kind = super::KB_DOC_SCHEMATIC;
+        doc.place.page = "3".into();
+        let vars = std::cell::OnceCell::new();
+        let label = "Out@{(${#}-2)*8+1}";
+        assert_eq!(doc.spelled(label, "", None, &vars), "Out9");
+        doc.place.page = "4".into();
+        assert_eq!(doc.spelled(label, "", None, &vars), "Out17");
+        assert_eq!(doc.spelled(r"\@{1+2}", "", None, &vars), "@{1+2}");
+        doc.kind = super::KB_DOC_BOARD;
+        assert_eq!(doc.spelled("${LAYER} @{2+3}", "F.Cu", None, &vars), "F.Cu 5");
+    }
 
     #[test]
     fn names_are_written_out() {
