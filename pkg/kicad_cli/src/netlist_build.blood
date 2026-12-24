@@ -1,0 +1,597 @@
+/// Builds the document of KiCad's own netlists from a schematic's model.
+namespace kicad_cli.netlist
+
+/// What the document needs besides the model.
+priv struct Extras {
+    /// By sheet file.
+    facts: Map<str, FileFacts>
+    /// Library name to the location its table gives.
+    libraries: Map<str, str>
+    /// (name, value), by name.
+    text_vars: Vec<(str, str)>
+    /// (name, description)
+    variants: Vec<(str, str)>
+    classes: kicad_plot.Drawing
+    /// Net to the class its chain gives it.
+    chained: Map<str, str>
+}
+
+/// The flags of a sheet symbol and of those above it, for the sheet they show.
+priv struct Above { flags: [bool; 5] = [false; 5], changes: Vec<Change> = [], classes: Vec<str> = [], file: str = "" }
+
+priv fn above(model: eeschema.erc.Model, more: Extras, sheet: u64) -> Above {
+    let out = Above {}
+    let k = sheet
+    while model.sheets[k].parent != eeschema.erc.NONE {
+        let up = model.sheets[k].parent
+        if more.facts.lookup(model.sheets[up].file) is .Some(facts) {
+            if facts.sheets.lookup(model.sheets[k].id) is .Some(s) {
+                if k == sheet { out.file = s.file.clone() }
+                let on = flags_of(s.flags)
+                for i in 0..5 { if on[i] { out.flags[i] = true } }
+                for c in s.flags.changes { if c.sheet_path == model.sheets[up].uuid_path { out.changes.push(c.clone()) } }
+                for n in area_classes(facts, s.flags.x, s.flags.y) { out.classes.push(n.clone()) }
+            }
+        }
+        k = up
+    }
+    out
+}
+
+priv fn flags_of(p: Placed) -> [bool; 5] { [!p.in_bom, !p.on_board, !p.in_pos, p.no_sim, p.dnp] }
+
+priv const FLAGS: [str; 5] = ["exclude_from_bom", "exclude_from_board", "exclude_from_pos_files", "exclude_from_sim", "dnp"]
+
+/// The symbols that make up one part, first unit first; `symbols[0]` speaks for it.
+priv struct Part { reference: str, sheet: u64, symbols: Vec<u64> }
+
+/// Sheet by sheet, by reference within each. A part with several units belongs to
+/// the first sheet that shows one; one without stands on every sheet that has it.
+priv fn parts_of(model: eeschema.erc.Model) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let here: Map<str, u64> = Map.new()
+    let whole: Map<str, u64> = Map.new()
+    for i in 0..model.symbols.len() {
+        let sym = model.symbols[i]
+        if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.power { continue }
+        let several = sym.units.len() > 1
+        let key = "${sym.sheet} ${sym.reference}"
+        let at = if several && whole.contains(sym.reference) { whole.lookup(sym.reference) } else { here.lookup(key) }
+        if at is .Some(k) {
+            // Units on other sheets are not listed.
+            if out[k].sheet == sym.sheet { out[k].symbols.push(i) }
+            continue
+        }
+        if several { whole.insert(sym.reference.clone(), out.len()) }
+        here.insert(key, out.len())
+        out.push(Part { reference: sym.reference.clone(), sheet: sym.sheet, symbols: [i] })
+    }
+    for k in 0..out.len() {
+        let list = out[k].symbols.clone()
+        list.sort_by { a, b =>
+            let x = model.symbols[a].unit
+            let y = model.symbols[b].unit
+            if x != y { x.cmp(y) } else { a.cmp(b) }
+        }
+        out[k].symbols = move list
+    }
+    out.sort_by { a, b => if a.sheet != b.sheet { a.sheet.cmp(b.sheet) } else { str_num_cmp(a.reference, b.reference) } }
+    out
+}
+
+priv fn shown_field(sym: eeschema.erc.SymbolInfo, name: str) -> str {
+    for f in sym.fields { if f.name == name { return f.shown.clone() } }
+    ""
+}
+
+/// The part's units, the one that speaks for it first.
+priv fn by_voice(model: eeschema.erc.Model, part: Part) -> Vec<u64> {
+    let first = speaker(model, part)
+    let out: Vec<u64> = [first]
+    for i in part.symbols { if i != first { out.push(i) } }
+    out
+}
+
+/// Its text for a field, or that of the next unit that has one.
+priv fn part_field(model: eeschema.erc.Model, part: Part, name: str) -> str {
+    field_of(model, by_voice(model, part), name)
+}
+
+priv fn field_of(model: eeschema.erc.Model, units: [u64], name: str) -> str {
+    for i in units {
+        let t = shown_field(model.symbols[i], name)
+        if name == "Description" { t = t.trim() }
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn standard(name: str) -> bool {
+    name == "Reference" || name == "Value" || name == "Footprint" || name == "Datasheet" || name == "Description"
+}
+
+priv fn unit_name(copy: LibCopy, unit: u64) -> str {
+    copy.unit_names.lookup(unit) ?? eeschema.erc.letter_unit(unit, 65)
+}
+
+/// The pins of a unit in the order KiCad draws them: left to right, then top to bottom.
+priv fn unit_pins(copy: LibCopy, unit: u64) -> Vec<str> {
+    let at: Vec<u64> = []
+    for i in 0..copy.pins.len() {
+        let p = copy.pins[i]
+        if (p.unit == 0 || p.unit == unit) && p.style <= 1 { at.push(i) }
+    }
+    at.sort_by { a, b =>
+        let p = copy.pins[a]
+        let q = copy.pins[b]
+        if p.x != q.x { p.x.cmp(q.x) } else if p.y != q.y { q.y.cmp(p.y) } else { a.cmp(b) }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in at {
+        for n in eeschema.connectivity.expand_stacked_pin_numbers(copy.pins[i].number) {
+            if seen.insert(n.clone()) { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn property_doc(name: str, value: str) -> Doc { doc("property", [("name", name.clone()), ("value", value.clone())]) }
+
+priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str) -> Doc {
+    let d = doc("design", [])
+    d.kids.push(text_doc("source", [], path))
+    d.kids.push(text_doc("date", [], now))
+    d.kids.push(text_doc("tool", [], "Eeschema 10.99.0-bp.17.4"))
+    for v in more.text_vars { d.kids.push(text_doc("textvar", [("name", v.0.clone())], v.1)) }
+    let vars: Map<str, str> = Map.new()
+    for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
+    for i in 0..model.sheets.len() {
+        let sh = model.sheets[i]
+        let s = doc("sheet", [("number", "${i + 1}"), ("name", sh.human_path.clone()), ("tstamps", sheet_tstamps(sh.uuid_path))])
+        let t = doc("title_block", [])
+        t.kids.push(text_doc("title", [], kicad_sexpr.expand(sh.title_block.title, vars)))
+        t.kids.push(text_doc("company", [], kicad_sexpr.expand(sh.title_block.company, vars)))
+        t.kids.push(text_doc("rev", [], kicad_sexpr.expand(sh.title_block.rev, vars)))
+        t.kids.push(text_doc("date", [], kicad_sexpr.expand(sh.title_block.date, vars)))
+        t.kids.push(text_doc("source", [], base_name(sh.file)))
+        for n in 1..10 {
+            let said = ""
+            for c in sh.title_block.comments { if c.0 == n { said = kicad_sexpr.expand(c.1, vars) } }
+            t.kids.push(doc("comment", [("number", "$n"), ("value", said)]))
+        }
+        s.kids.push(t)
+        d.kids.push(s)
+    }
+    d
+}
+
+/// Every field but the standard ones, each with the text of the first unit that has one.
+priv fn own_fields(model: eeschema.erc.Model, units: [u64]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for i in units {
+        for f in model.symbols[i].fields {
+            if standard(f.name) || !seen.insert(f.name.clone()) { continue }
+            out.push((f.name.clone(), field_of(model, units, f.name)))
+        }
+    }
+    out
+}
+
+priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, project: str, sexpr: bool) -> Doc {
+    let sym = model.symbols[part.symbols[0]]
+    let sh = model.sheets[sym.sheet]
+    let none = FileFacts {}
+    let facts = more.facts.lookup(sh.file) ?? none
+    let placed = facts.placed.lookup(sym.id) ?? Placed { copy: sym.lib_id.clone() }
+    let shape = facts.placed.lookup(model.symbols[speaker(model, part)].id) ?? placed.clone()
+    let copy = facts.copies.lookup(shape.copy) ?? LibCopy {}
+
+    let c = doc("comp", [("ref", part.reference.clone())])
+    let value = part_field(model, part, "Value")
+    if value == r"${SIM.PARAMS}" { value = part_field(model, part, "Sim.Params") }
+    if value == r"${SIM.NAME}" { value = part_field(model, part, "Sim.Name") }
+    c.kids.push(text_doc("value", [], if value.is_empty() { "~" } else { value }))
+    for name in ["Footprint", "Datasheet", "Description"] {
+        let t = part_field(model, part, name)
+        if !t.is_empty() { c.kids.push(text_doc(eeschema.erc.lower(name), [], t)) }
+    }
+
+    // The list of fields follows the first unit, the properties the one that speaks.
+    let own = own_fields(model, part.symbols)
+    let fields = doc("fields", [])
+    for f in own { fields.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
+    for name in ["Footprint", "Datasheet", "Description"] {
+        fields.kids.push(text_doc("field", [("name", name.clone())], part_field(model, part, name)))
+    }
+    c.kids.push(fields)
+
+    let (lib, name) = lib_part(shape)
+    c.kids.push(doc("libsource", [("lib", lib), ("part", name), ("description", copy_field(copy, "Description").trim())]))
+    for f in own_fields(model, by_voice(model, part)) { c.kids.push(property_doc(f.0, f.1)) }
+
+    let sheet_name = project.clone()
+    let sheet_fields: Vec<(str, str)> = []
+    if sh.parent != eeschema.erc.NONE {
+        for s in model.sheet_symbols {
+            if s.sheet != sh.parent || s.id != sh.id { continue }
+            sheet_name = s.name.clone()
+            for f in s.fields {
+                if f.name != "Sheetname" && f.name != "Sheetfile" && f.name != "Sheet name" && f.name != "Sheet file" { sheet_fields.push((f.name.clone(), f.shown.clone())) }
+            }
+        }
+    }
+    c.kids.push(property_doc("Sheetname", sheet_name))
+    let up = above(model, more, part.sheet)
+    c.kids.push(property_doc("Sheetfile", if up.file.is_empty() { base_name(sh.file) } else { up.file.clone() }))
+    for f in sheet_fields { c.kids.push(property_doc(f.0, f.1)) }
+    let on = flags_of(placed)
+    for i in 0..FLAGS.len() { if on[i] || up.flags[i] { c.kids.push(doc("property", [("name", FLAGS[i].clone())])) } }
+
+    if sexpr {
+        let all = doc("variants", [])
+        for ch in placed.changes {
+            if ch.sheet_path != sh.uuid_path || (ch.flags.is_empty() && ch.fields.is_empty()) { continue }
+            let v = doc("variant", [("name", ch.variant.clone())])
+            for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
+            if !ch.fields.is_empty() {
+                let list = doc("fields", [])
+                for f in ch.fields { list.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
+                v.kids.push(list)
+            }
+            all.kids.push(v)
+        }
+        for ch in up.changes {
+            if ch.flags.is_empty() { continue }
+            let v = doc("variant", [("name", ch.variant.clone())])
+            for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
+            all.kids.push(v)
+        }
+        if !all.kids.is_empty() { c.kids.push(all) }
+    }
+    if !copy.keywords.is_empty() { c.kids.push(property_doc("ki_keywords", copy.keywords)) }
+    if !copy.filters.is_empty() { c.kids.push(property_doc("ki_fp_filters", copy.filters.replace("\n", " "))) }
+    if copy.jumpers { c.kids.push(text_doc("duplicate_pin_numbers_are_jumpers", [], "1")) }
+    if !copy.jumper_groups.is_empty() {
+        let all = doc("jumper_pin_groups", [])
+        for g in copy.jumper_groups {
+            let one = doc("group", [])
+            for n in g { one.kids.push(text_doc("pin", [], n)) }
+            all.kids.push(one)
+        }
+        c.kids.push(all)
+    }
+
+    // The part's place is that of its first unit; its ids are those of all its units.
+    c.kids.push(doc("sheetpath", [("names", sh.human_path.clone()), ("tstamps", sheet_tstamps(sh.uuid_path))]))
+    let classes: Vec<str> = []
+    let class_field = part_field(model, part, "Component Class")
+    if !class_field.is_empty() { classes.push(class_field) }
+    for i in part.symbols {
+        let .Some(p) = facts.placed.lookup(model.symbols[i].id) else { continue }
+        for n in area_classes(facts, p.x, p.y) { classes.push(n.clone()) }
+    }
+    for n in up.classes { classes.push(n.clone()) }
+    classes.sort_by { a, b => a.cmp(b) }
+    if !classes.is_empty() {
+        let list = doc("component_classes", [])
+        for i in 0..classes.len() { if i > 0 && classes[i] == classes[i - 1] { continue }; let n = classes[i].clone(); list.kids.push(text_doc("class", [], n)) }
+        c.kids.push(list)
+    }
+    let ids = doc("tstamps", [])
+    for i in part.symbols { ids.texts.push(model.symbols[i].id.clone()) }
+    c.kids.push(ids)
+
+    let units = doc("units", [])
+    for u in 1..copy.units + 1 {
+        let one = doc("unit", [("name", unit_name(copy, u))])
+        let pins = doc("pins", [])
+        for n in unit_pins(copy, u) { pins.kids.push(doc("pin", [("num", n.clone())])) }
+        one.kids.push(pins)
+        units.kids.push(one)
+    }
+    c.kids.push(units)
+    c
+}
+
+/// The unit whose library copy stands for the part: the one with the smallest id.
+priv fn speaker(model: eeschema.erc.Model, part: Part) -> u64 {
+    let best = part.symbols[0]
+    for i in part.symbols { if model.symbols[i].id.cmp(model.symbols[best].id) is .Less { best = i } }
+    best
+}
+
+/// Library and part. A name of the file's own has no library, also with a colon in it.
+priv fn lib_part(p: Placed) -> (str, str) { if p.named { ("", p.copy.clone()) } else { split_lib_id(p.copy) } }
+
+priv fn libpart_doc(lib: str, name: str, copy: LibCopy) -> Doc {
+    let d = doc("libpart", [("lib", lib.clone()), ("part", name.clone())])
+    let said = copy_field(copy, "Description")
+    let sheet = copy_field(copy, "Datasheet")
+    if !said.is_empty() { d.kids.push(text_doc("description", [], said)) }
+    if !sheet.is_empty() { d.kids.push(text_doc("docs", [], sheet)) }
+    let filters = doc("footprints", [])
+    for f in copy.filters.replace("\n", " ").split(" ") { if !f.is_empty() { filters.kids.push(text_doc("fp", [], f)) } }
+    if !filters.kids.is_empty() { d.kids.push(filters) }
+    let fields = doc("fields", [])
+    for n in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+        fields.kids.push(text_doc("field", [("name", n.clone())], copy_field(copy, n)))
+    }
+    for f in copy.fields { if !standard(f.0) { fields.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) } }
+    d.kids.push(fields)
+
+    let at: Vec<u64> = []
+    for i in 0..copy.pins.len() { if copy.pins[i].style <= 1 { at.push(i) } }
+    at.sort_by { a, b =>
+        let c = str_num_cmp(copy.pins[a].number, copy.pins[b].number)
+        if c is .Equal { a.cmp(b) } else { c }
+    }
+    let pins = doc("pins", [])
+    let last: Option<u64> = .None
+    for i in at {
+        let p = copy.pins[i]
+        // A number is listed once.
+        if last is .Some(k) && copy.pins[k].number == p.number { continue }
+        last = .Some(i)
+        for n in eeschema.connectivity.expand_stacked_pin_numbers(p.number) {
+            pins.kids.push(doc("pin", [("num", n.clone()), ("name", p.name.clone()), ("type", p.etype.clone())]))
+        }
+    }
+    if !pins.kids.is_empty() { d.kids.push(pins) }
+    d
+}
+
+/// The net classes that directive labels give, by place in `Model.components`.
+priv fn directive_classes(model: eeschema.erc.Model, more: Extras) -> Map<u64, Vec<str>> {
+    let named: Map<str, Vec<str>> = Map.new()
+    for r in model.netclass_refs {
+        let key = "${r.sheet} ${r.item}"
+        let list = named.lookup(key) ?? []
+        list.push(r.name.clone())
+        named.insert(key, list)
+    }
+    let out: Map<u64, Vec<str>> = Map.new()
+    if named.is_empty() { return out }
+    for f in model.facts {
+        if f.component == eeschema.erc.NONE { continue }
+        let names: Vec<str> = named.lookup("${f.sheet} ${f.id}") ?? []
+        let areas: [ClassArea] = match more.facts.get_view(model.sheets[f.sheet].file) { .Some(k) => k.areas, .None => [] }
+        for a in areas {
+            let spots: Vec<(i64, i64)> = []
+            for p in f.ports { spots.push((p.at.x, p.at.y)) }
+            if !touches(a.corners, spots) { continue }
+            for id in a.directives { for n in named.lookup("${f.sheet} $id") ?? [] { names.push(n.clone()) } }
+        }
+        if names.is_empty() { continue }
+        // One on a bus speaks for the nets in it.
+        let nets = model.components[f.component].members.clone()
+        nets.push(f.component)
+        for net in nets {
+            let all = out.lookup(net) ?? []
+            for n in names { if !all.contains(n) { all.push(n.clone()) } }
+            out.insert(net, all)
+        }
+    }
+    out
+}
+
+/// References of parts that are not on the board. A netlist for the board leaves them out.
+priv fn off_board(model: eeschema.erc.Model, more: Extras) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for p in parts_of(model) { if left_off(model, more, p) { let _ = out.insert(p.reference.clone()) } }
+    out
+}
+
+priv fn left_off(model: eeschema.erc.Model, more: Extras, part: Part) -> bool {
+    let sym = model.symbols[part.symbols[0]]
+    if above(model, more, part.sheet).flags[1] { return true }
+    let .Some(facts) = more.facts.lookup(model.sheets[sym.sheet].file) else { return false }
+    match facts.placed.lookup(sym.id) { .Some(p) => !p.on_board, .None => false }
+}
+
+priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
+    let d = doc("nets", [])
+    let given = directive_classes(model, more)
+    let rows = collect_rows(model, true, true)
+    // Each format sorts by the name it writes.
+    if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
+    else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
+    let absent = if sexpr { off_board(model, more) } else { Set.new() }
+    let code: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let extra = given.lookup(r.component) ?? []
+        if more.chained.lookup(r.name) is .Some(c) { extra.push(c) }
+        let left: u64 = 0
+        for p in r.nodes { if !absent.contains(p.ref_des) { left += 1 } }
+        // A net without pins is not listed, yet has its number.
+        code += 1
+        if left == 0 { continue }
+        let shown = r.name.replace("{slash}", "/")
+        let name = if sexpr { r.name.clone() } else { shown.clone() }
+        let n = doc("net", [("code", "$code"), ("name", name), ("class", more.classes.class_names(shown, extra))])
+        for p in r.nodes {
+            if absent.contains(p.ref_des) { continue }
+            let node = doc("node", [("ref", p.ref_des.clone()), ("pin", p.pin.clone())])
+            if p.pin_fn.is_empty() && p.stacked { node.attrs.push(("pinfunction", p.pin.clone())) }
+            if !p.pin_fn.is_empty() { node.attrs.push(("pinfunction", "${p.pin_fn}_${p.pin}")) }
+            node.attrs.push(("pintype", p.pin_type.clone()))
+            n.kids.push(node)
+        }
+        d.kids.push(n)
+    }
+    d
+}
+
+priv fn chains_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
+    let d = doc("net_chains", [])
+    let seen: Set<str> = Set.new()
+    for sh in model.sheets {
+        if !seen.insert(sh.file.clone()) { continue }
+        let .Some(facts) = more.facts.lookup(sh.file) else { continue }
+        for c in facts.chains {
+            let one = doc("net_chain", [("name", c.name.clone())])
+            if !c.class.is_empty() { one.attrs.push(("net_class", c.class.clone())) }
+            let members = doc("members", [])
+            for n in c.nets { members.kids.push(doc("member", [("net", n.clone())])) }
+            one.kids.push(members)
+            let pins = doc("terminal_pins", [])
+            for e in c.ends { pins.kids.push(doc("terminal_pin", [("ref", e.0.clone()), ("pin", e.1.clone())])) }
+            one.kids.push(pins)
+            d.kids.push(one)
+        }
+    }
+    d
+}
+
+priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
+    let d = doc("groups", [])
+    for sh in model.sheets {
+        let .Some(facts) = more.facts.lookup(sh.file) else { continue }
+        let at = sheet_tstamps(sh.uuid_path)
+        for g in facts.groups {
+            let one = doc("group", [("name", g.name.clone()), ("uuid", "$at${g.id}"), ("lib_id", g.lib_id.clone())])
+            let list = doc("members", [])
+            for m in g.members {
+                let shown = facts.placed.contains(m)
+                for other in facts.groups { if other.id == m { shown = true } }
+                if shown { list.kids.push(doc("member", [("uuid", "$at$m")])) }
+            }
+            one.kids.push(list)
+            d.kids.push(one)
+        }
+    }
+    d
+}
+
+priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool) -> Doc {
+    let top = doc("export", [("version", "E")])
+    top.kids.push(design_doc(model, more, path, now))
+    let parts = parts_of(model)
+    let comps = doc("components", [])
+    let copies: Map<str, LibCopy> = Map.new()
+    // library, part, name of the copy
+    let ids: Vec<(str, str, str)> = []
+    for p in parts {
+        if sexpr && left_off(model, more, p) { continue }
+        comps.kids.push(component_doc(model, more, p, project, sexpr))
+        let sym = model.symbols[speaker(model, p)]
+        let .Some(facts) = more.facts.lookup(model.sheets[sym.sheet].file) else { continue }
+        let .Some(placed) = facts.placed.lookup(sym.id) else { continue }
+        if copies.contains(placed.copy) { continue }
+        let .Some(copy) = facts.copies.lookup(placed.copy) else { continue }
+        copies.insert(placed.copy.clone(), copy)
+        let (lib, name) = lib_part(placed)
+        ids.push((lib, name, placed.copy.clone()))
+    }
+    top.kids.push(comps)
+    if sexpr {
+        top.kids.push(groups_doc(model, more))
+        let all = doc("variants", [])
+        for v in more.variants {
+            let one = doc("variant", [("name", v.0.clone())])
+            if !v.1.is_empty() { one.attrs.push(("description", v.1.clone())) }
+            all.kids.push(one)
+        }
+        top.kids.push(all)
+    }
+    ids.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let list = doc("libparts", [])
+    let libs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if copies.lookup(id.2) is .Some(copy) { list.kids.push(libpart_doc(id.0, id.1, copy)) }
+        let lib = id.0.clone()
+        if seen.insert(lib.clone()) { libs.push(lib) }
+    }
+    top.kids.push(list)
+    libs.sort_by { a, b => a.cmp(b) }
+    let known = doc("libraries", [])
+    for lib in libs {
+        let .Some(uri) = more.libraries.lookup(lib) else { continue }
+        let one = doc("library", [("logical", lib.clone())])
+        if sexpr { one.attrs.push(("uri", uri)) } else { one.kids.push(text_doc("uri", [], uri)) }
+        known.kids.push(one)
+    }
+    top.kids.push(known)
+    top.kids.push(nets_doc(model, more, sexpr))
+    if sexpr {
+        let all = chains_doc(model, more)
+        if !all.kids.is_empty() { top.kids.push(all) }
+    }
+    top
+}
+
+/// Library names and locations as the tables write them. The first table wins.
+priv fn read_locations(path: str, home: eeschema.erc.LibraryHome, folder: str, depth: u64, mut out: Map<str, str>) needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
+    let rows = kicad_sexpr.read_table(text) ?? []
+    for r in rows {
+        if r.kind == "Table" {
+            let vars = home.vars.clone()
+            vars.insert("KIPRJMOD", folder.clone())
+            if depth < 4 { read_locations(kicad_sexpr.expand(r.uri, vars), home, folder, depth + 1, mut out) }
+        } else if !out.contains(r.name) { out.insert(r.name.clone(), r.uri.clone()) }
+    }
+}
+
+priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, home: Option<eeschema.erc.LibraryHome>, path: str, pro: str, texts: Map<str, str>) -> Extras
+    needs { std.sys.Fs } fails { kicad_plot.Unsupported }
+{
+    let more = Extras {
+        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chained: Map.new(),
+        classes: kicad_plot.read_drawing(pro) catch { _ => fail kicad_plot.Unsupported { what: "project file" } },
+    }
+    for sh in model.sheets {
+        if more.facts.contains(sh.file) { continue }
+        let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
+        more.facts.insert(sh.file.clone(), read_facts(src))
+    }
+    for k in settings.text_vars.keys() { more.text_vars.push((k.clone(), settings.text_vars.lookup(k) ?? "")) }
+    more.text_vars.sort_by { a, b => a.0.cmp(b.0) }
+    let chain_classes: Map<str, str> = Map.new()
+    let _ = try {
+        let root = std.json.Cursor.new(pro)
+        if root.opt_field("net_settings")? is .Some(net) {
+            if net.opt_field("net_chain_netclasses")? is .Some(all) {
+                while all.next_field()? is .Some(f) { chain_classes.insert(f.key_str()?, f.value.as_str()?) }
+            }
+        }
+        if root.opt_field("schematic")? is .Some(sch) {
+            if sch.opt_field("variants")? is .Some(all) {
+                while all.next_elem()? is .Some(v) { more.variants.push((v.str_or("name", "")?, v.str_or("description", "")?)) }
+            }
+        }
+    } catch { _ => {} }
+    for file in more.facts.keys() {
+        let .Some(facts) = more.facts.lookup(file) else { continue }
+        for c in facts.chains {
+            let class = chain_classes.lookup(c.name) ?? c.class.clone()
+            if class.is_empty() { continue }
+            for n in c.nets { more.chained.insert(n.clone(), class.clone()) }
+        }
+    }
+    let h = home ?? eeschema.erc.LibraryHome.new("", "")
+    let folder = kicad_cli.paths.parent(path)
+    if folder.is_empty() { folder = "." }
+    read_locations("$folder/sym-lib-table", h, folder, 0, mut more.libraries)
+    if !h.config.is_empty() { read_locations("${h.config}/sym-lib-table", h, folder, 0, mut more.libraries) }
+    more
+}
+
+/// Turns the simulation fields of older files into today's.
+priv fn migrate_symbols(mut model: eeschema.erc.Model, home: Option<eeschema.erc.LibraryHome>, path: str) needs { std.sys.Fs } {
+    let folder = kicad_cli.paths.parent(path)
+    if folder.is_empty() { folder = "." }
+    let vars: Map<str, str> = match home { .Some(h) => h.vars.clone(), .None => Map.new() }
+    for i in 0..model.symbols.len() {
+        let old = false
+        for f in model.symbols[i].fields { if f.name.starts_with("Spice_") || f.name.starts_with("Sim") { old = true } }
+        if !old { continue }
+        let sym = model.symbols[i].clone()
+        model.symbols[i].fields = eeschema.sim.migrated_fields(folder, vars, sym.fields, sym.reference, sym.all_pins)
+    }
+}

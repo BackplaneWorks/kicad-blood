@@ -1,0 +1,324 @@
+/// What KiCad's own netlists say about a sheet file beyond its connections:
+/// the library copies of its symbols, their flags, its variants and groups.
+namespace kicad_cli.netlist
+
+priv struct Sheetfile { src: str, nodes: Vec<kicad_sexpr.Node>, version: u64 = 0 }
+
+fn Sheetfile.args(f: Sheetfile, list: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = list + 2
+    while i < f.nodes[list].after {
+        out.push(i)
+        i = f.nodes[i].after
+    }
+    out
+}
+
+fn Sheetfile.is(f: Sheetfile, i: u64, name: str) -> bool {
+    let n = f.nodes[i]
+    n.list && i + 1 < n.after && f.src[f.nodes[i + 1].start..f.nodes[i + 1].end] == name
+}
+
+fn Sheetfile.word(f: Sheetfile, i: u64) -> str {
+    if f.nodes[i].list { "" } else { kicad_sexpr.unquote(f.src[f.nodes[i].start..f.nodes[i].end].clone()) }
+}
+
+fn Sheetfile.arg(f: Sheetfile, list: u64, k: u64) -> str {
+    let all = f.args(list)
+    if k < all.len() { f.word(all[k]) } else { "" }
+}
+
+fn Sheetfile.value(f: Sheetfile, list: u64, name: str) -> str {
+    match kicad_sexpr.child(f.src, f.nodes, list, name) { .Some(i) => f.arg(i, 0), .None => "" }
+}
+
+fn Sheetfile.point(f: Sheetfile, i: u64) -> (i64, i64) {
+    (eeschema.schematic.parse_mm_to_nm(f.arg(i, 0)), eeschema.schematic.parse_mm_to_nm(f.arg(i, 1)))
+}
+
+fn Sheetfile.place(f: Sheetfile, list: u64) -> (i64, i64) {
+    match kicad_sexpr.child(f.src, f.nodes, list, "at") { .Some(i) => f.point(i), .None => (0, 0) }
+}
+
+/// `(name)` and `(name yes)` are on.
+fn Sheetfile.flag(f: Sheetfile, list: u64, name: str, missing: bool) -> bool {
+    let .Some(i) = kicad_sexpr.child(f.src, f.nodes, list, name) else { return missing }
+    let v = f.arg(i, 0)
+    v.is_empty() || v == "yes" || v == "true"
+}
+
+/// Files before 2025-03-18 write `~` for an empty text.
+fn Sheetfile.plain(f: Sheetfile, t: str) -> str { if t == "~" && f.version < 20250318 { "" } else { t.clone() } }
+
+priv struct CopyPin { number: str, name: str, etype: str, unit: u64, style: u64, x: i64, y: i64 }
+
+/// The library copy of a symbol.
+priv struct LibCopy {
+    fields: Vec<(str, str)> = []
+    keywords: str = ""
+    filters: str = ""
+    pins: Vec<CopyPin> = []
+    units: u64 = 1
+    unit_names: Map<u64, str> = Map.new()
+    jumpers: bool = false
+    jumper_groups: Vec<Vec<str>> = []
+}
+
+priv fn copy_field(c: LibCopy, name: str) -> str {
+    for f in c.fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// What a variant changes about one placed symbol.
+priv struct Change { sheet_path: str, variant: str, flags: Vec<(str, bool)>, fields: Vec<(str, str)> }
+
+priv struct Placed {
+    copy: str
+    /// `copy` is the file's own name for it, not a library's.
+    named: bool = false
+    x: i64 = 0
+    y: i64 = 0
+    in_bom: bool = true
+    on_board: bool = true
+    in_pos: bool = true
+    no_sim: bool = false
+    dnp: bool = false
+    changes: Vec<Change> = []
+}
+
+priv struct Group { name: str, id: str, lib_id: str, members: Vec<str> }
+
+/// A sheet symbol's flags. They hold for everything on the sheets below it.
+priv struct SheetFlags { file: str, flags: Placed }
+
+/// Nets that a chain joins and the class it gives them.
+priv struct Chain { name: str, class: str, nets: Vec<str>, ends: Vec<(str, str)> }
+
+/// A rule area with the directives on its border. Their component classes are for the
+/// parts inside, their net classes for the nets.
+priv struct ClassArea { corners: Vec<(i64, i64)>, classes: Vec<str>, directives: Vec<str> }
+
+priv struct FileFacts {
+    sheets: Map<str, SheetFlags> = Map.new()
+    chains: Vec<Chain> = []
+    areas: Vec<ClassArea> = []
+    copies: Map<str, LibCopy> = Map.new()
+    placed: Map<str, Placed> = Map.new()
+    groups: Vec<Group> = []
+}
+
+priv fn read_property(f: Sheetfile, i: u64) -> (str, str) {
+    let shift: u64 = if f.arg(i, 0) == "private" { 1 } else { 0 }
+    (f.arg(i, shift), f.plain(f.arg(i, shift + 1)))
+}
+
+/// Files before KiCad 6 say `unconnected`.
+priv fn pin_word(t: str) -> str { if t == "unconnected" { "no_connect" } else { t.clone() } }
+
+priv fn read_copy(f: Sheetfile, list: u64) -> LibCopy {
+    let c = LibCopy { jumpers: f.flag(list, "duplicate_pin_numbers_are_jumpers", false) }
+    let old = ""
+    for i in f.args(list) {
+        if f.is(i, "property") {
+            let (name, text) = read_property(f, i)
+            if name == "ki_keywords" { c.keywords = text }
+            else if name == "ki_fp_filters" { c.filters = text }
+            else if name == "ki_description" { old = text }
+            else if !name.starts_with("ki_") { let t = if name == "Description" { text.trim() } else { text }; c.fields.push((name, t)) }
+        } else if f.is(i, "jumper_pin_groups") {
+            for g in f.args(i) {
+                let names: Vec<str> = []
+                let k = g + 1
+                while k < f.nodes[g].after {
+                    if !f.nodes[k].list { names.push(f.word(k)) }
+                    k += 1
+                }
+                c.jumper_groups.push(names)
+            }
+        } else if f.is(i, "symbol") {
+            let words = f.arg(i, 0).split("_")
+            if words.len() < 2 { continue }
+            let unit = std.text.parse_u64(words[words.len() - 2]) ?? 0
+            let style = std.text.parse_u64(words[words.len() - 1]) ?? 0
+            if unit > c.units { c.units = unit }
+            let shown = f.value(i, "unit_name")
+            if !shown.is_empty() { c.unit_names.insert(unit, shown) }
+            for k in f.args(i) {
+                if !f.is(k, "pin") { continue }
+                let x: i64 = 0
+                let y: i64 = 0
+                if kicad_sexpr.child(f.src, f.nodes, k, "at") is .Some(at) {
+                    x = eeschema.schematic.parse_mm_to_nm(f.arg(at, 0))
+                    y = eeschema.schematic.parse_mm_to_nm(f.arg(at, 1))
+                }
+                c.pins.push(CopyPin {
+                    number: f.value(k, "number"), name: f.plain(f.value(k, "name")), etype: pin_word(f.arg(k, 0)), unit, style, x, y,
+                })
+            }
+        }
+    }
+    if !old.is_empty() && copy_field(c, "Description").is_empty() { c.fields.push(("Description", old)) }
+    c
+}
+
+priv fn read_change(f: Sheetfile, list: u64, path: str) -> Change {
+    let c = Change { sheet_path: path.clone(), variant: f.value(list, "name"), flags: [], fields: [] }
+    // The netlist lists them in this order. It says what is left out where the file
+    // says what is in, but files before 2026-03 wrote `in_bom` for what is left out.
+    // A variant that takes a part off the board isn't listed.
+    for pair in [("dnp", "dnp"), ("exclude_from_bom", "in_bom"), ("exclude_from_sim", "exclude_from_sim"), ("exclude_from_pos_files", "in_pos_files")] {
+        if kicad_sexpr.child(f.src, f.nodes, list, pair.1).is_none() { continue }
+        let on = f.flag(list, pair.1, true)
+        let as_is = pair.0 == pair.1 || (pair.1 == "in_bom" && f.version < 20260306)
+        c.flags.push((pair.0.clone(), if as_is { on } else { !on }))
+    }
+    for i in f.args(list) {
+        if f.is(i, "field") { c.fields.push((f.value(i, "name"), f.value(i, "value"))) }
+    }
+    c
+}
+
+priv fn read_placed(f: Sheetfile, list: u64) -> Placed {
+    let name = f.value(list, "lib_name")
+    let p = Placed {
+        named: !name.is_empty(), copy: if name.is_empty() { f.value(list, "lib_id") } else { name.clone() },
+        in_bom: f.flag(list, "in_bom", true), on_board: f.flag(list, "on_board", true),
+        in_pos: f.flag(list, "in_pos_files", true), no_sim: f.flag(list, "exclude_from_sim", false),
+        dnp: f.flag(list, "dnp", false),
+    }
+    // Older files leave a part out of simulation by a field.
+    for i in f.args(list) {
+        if !f.is(i, "property") { continue }
+        let (name, text) = read_property(f, i)
+        if (name == "Spice_Netlist_Enabled" && (text == "N" || text == "n" || text == "0")) || (name == "Sim.Enable" && text == "0") { p.no_sim = true }
+    }
+    let at = f.place(list)
+    p.x = at.0
+    p.y = at.1
+    if kicad_sexpr.child(f.src, f.nodes, list, "instances") is .Some(all) {
+        for project in f.args(all) {
+            for path in f.args(project) {
+                if !f.is(path, "path") { continue }
+                for v in f.args(path) {
+                    if f.is(v, "variant") { p.changes.push(read_change(f, v, f.arg(path, 0))) }
+                }
+            }
+        }
+    }
+    p
+}
+
+priv fn read_facts(src: str) -> FileFacts {
+    let out = FileFacts {}
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return out } }
+    let f = Sheetfile { src: src.clone(), nodes }
+    f.version = std.text.parse_u64(f.value(0, "version")) ?? 0
+    let count: u64 = 0
+    let corners: Vec<Vec<(i64, i64)>> = []
+    // place, id, component class
+    let marks: Vec<((i64, i64), str, str)> = []
+    for i in f.args(0) {
+        if f.is(i, "lib_symbols") {
+            for k in f.args(i) { if f.is(k, "symbol") { out.copies.insert(f.arg(k, 0), read_copy(f, k)) } }
+        } else if f.is(i, "symbol") {
+            // The model's name for a symbol without an id.
+            let id = f.value(i, "uuid")
+            if id.is_empty() { id = "~s$count" }
+            count += 1
+            out.placed.insert(id, read_placed(f, i))
+        } else if f.is(i, "sheet") {
+            let file = ""
+            for k in f.args(i) {
+                if !f.is(k, "property") { continue }
+                let (name, text) = read_property(f, k)
+                if name == "Sheetfile" || name == "Sheet file" { file = text }
+            }
+            out.sheets.insert(f.value(i, "uuid"), SheetFlags { file, flags: read_placed(f, i) })
+        } else if f.is(i, "net_chain") {
+            let c = Chain { name: f.arg(i, 0), class: f.value(i, "net_class"), nets: [], ends: [] }
+            for end in ["from", "to"] {
+                if kicad_sexpr.child(f.src, f.nodes, i, end) is .Some(e) { c.ends.push((f.arg(e, 0), f.arg(e, 1))) }
+            }
+            if kicad_sexpr.child(f.src, f.nodes, i, "nets") is .Some(n) { for k in f.args(n) { c.nets.push(f.word(k)) } }
+            out.chains.push(c)
+        } else if f.is(i, "rule_area") {
+            for k in f.args(i) {
+                if !f.is(k, "polyline") { continue }
+                let one: Vec<(i64, i64)> = []
+                if kicad_sexpr.child(f.src, f.nodes, k, "pts") is .Some(p) { for q in f.args(p) { one.push(f.point(q)) } }
+                corners.push(one)
+            }
+        } else if f.is(i, "netclass_flag") || f.is(i, "directive_label") {
+            let class = ""
+            for k in f.args(i) {
+                if !f.is(k, "property") { continue }
+                let (name, text) = read_property(f, k)
+                if name == "Component Class" { class = text }
+            }
+            marks.push((f.place(i), f.value(i, "uuid"), class))
+        } else if f.is(i, "group") {
+            let g = Group { name: f.arg(i, 0), id: f.value(i, "uuid"), lib_id: f.value(i, "lib_id"), members: [] }
+            if kicad_sexpr.child(f.src, f.nodes, i, "members") is .Some(m) {
+                for k in f.args(m) { g.members.push(f.word(k)) }
+            }
+            out.groups.push(g)
+        }
+    }
+    for c in corners {
+        let area = ClassArea { corners: c.clone(), classes: [], directives: [] }
+        for m in marks {
+            if !on_border(c, m.0) { continue }
+            area.directives.push(m.1.clone())
+            if !m.2.is_empty() { area.classes.push(m.2.clone()) }
+        }
+        if !area.directives.is_empty() { out.areas.push(area) }
+    }
+    out
+}
+
+priv fn on_border(c: [(i64, i64)], p: (i64, i64)) -> bool {
+    for i in 0..c.len() {
+        let a = c[i]
+        let b = c[(i + 1) % c.len()]
+        let cross = (b.0 - a.0).to_f64() * (p.1 - a.1).to_f64() - (b.1 - a.1).to_f64() * (p.0 - a.0).to_f64()
+        let in_x = (p.0 >= a.0 && p.0 <= b.0) || (p.0 >= b.0 && p.0 <= a.0)
+        let in_y = (p.1 >= a.1 && p.1 <= b.1) || (p.1 >= b.1 && p.1 <= a.1)
+        if cross == 0.0 && in_x && in_y { return true }
+    }
+    false
+}
+
+/// A wire touches an area it crosses, also with both ends outside.
+priv fn touches(c: [(i64, i64)], ends: [(i64, i64)]) -> bool {
+    for p in ends { if inside(c, p) { return true } }
+    if ends.len() != 2 { return false }
+    for i in 0..c.len() { if crosses(ends[0], ends[1], c[i], c[(i + 1) % c.len()]) { return true } }
+    false
+}
+
+priv fn side(a: (i64, i64), b: (i64, i64), p: (i64, i64)) -> f64 {
+    (b.0 - a.0).to_f64() * (p.1 - a.1).to_f64() - (b.1 - a.1).to_f64() * (p.0 - a.0).to_f64()
+}
+
+priv fn crosses(a: (i64, i64), b: (i64, i64), c: (i64, i64), d: (i64, i64)) -> bool {
+    side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+}
+
+priv fn inside(c: [(i64, i64)], p: (i64, i64)) -> bool {
+    let odd = false
+    for i in 0..c.len() {
+        let a = c[i]
+        let b = c[(i + 1) % c.len()]
+        if (a.1 > p.1) == (b.1 > p.1) { continue }
+        let x = a.0.to_f64() + (p.1 - a.1).to_f64() * (b.0 - a.0).to_f64() / (b.1 - a.1).to_f64()
+        if p.0.to_f64() < x { odd = !odd }
+    }
+    odd
+}
+
+/// The classes that the rule areas around a place give.
+priv fn area_classes(facts: FileFacts, x: i64, y: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in facts.areas { if inside(a.corners, (x, y)) { for n in a.classes { out.push(n.clone()) } } }
+    out
+}

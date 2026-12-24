@@ -64,10 +64,14 @@ priv struct NetNode {
     pin: str
     pin_fn: str
     pin_type: str
+    /// One of the pads of a pin that stands for several.
+    stacked: bool = false
 }
 
 priv struct NetRow {
     name: str
+    /// Its place in `Model.components`.
+    component: u64
     nodes: Vec<NetNode>
 }
 
@@ -89,12 +93,9 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-/// Build KiCad S-expression `.net` (version "E") text from a root `.kicad_sch` file.
-pub fn export_kicadsexpr(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    export_netlist(path,"kicadsexpr")?
-}
-
-priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+/// A schematic's netlist in one of the formats of `sch export netlist`.
+/// `texts` holds sheet files that are not on disk as given, by path.
+pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let proj_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
@@ -102,42 +103,38 @@ priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sy
     }
     let proj_name = file_stem(path)
     let settings = eeschema.erc.Settings.new()
+    let pro = ""
     if (try std.sys.Fs.read_text(proj_path)).ok() is .Some(src) {
+        pro = src.clone()
         settings = eeschema.erc.Settings.parse(src) catch { _ => eeschema.erc.Settings.new() }
     }
-    let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings)?
+    let screens = eeschema.erc.load_screens_with_settings(path, texts, settings)?
     if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" {
         settings.top_level_sheets[0].uuid = ""
     }
     let excluded: Set<str> = Set.new()
-    let xml_parts: Map<str, XmlLibPart> = Map.new()
-    if format != "kicadsexpr" {
-        for screen in screens {
-            for sym in screen.symbols {
-                if !sym.on_board { let _ = excluded.insert(sym.id.clone()) }
-                if format == "kicadxml" && !sym.lib_id.is_empty() && !xml_parts.contains(sym.lib_id) {
-                    if screen.parts.lookup(sym.lib_id) is .Some(lp) {
-                        let pins: Vec<(str, str, str)> = []
-                        for p in lp.pins {
-                            if p.style > 1 { continue }
-                            let pname = if p.name == "~" { "" } else { p.name.clone() }
-                            pins.push((p.number.clone(), pname, pin_type_net_str(p.etype)))
-                        }
-                        pins.sort_by { a, b => str_num_cmp(a.0, b.0) }
-                        xml_parts.insert(sym.lib_id.clone(), XmlLibPart {
-                            filters: lp.filters.clone(),
-                            pins: move pins,
-                        })
-                    }
-                }
-            }
-        }
-    }
+    for screen in screens { for sym in screen.symbols { if !sym.on_board { let _ = excluded.insert(sym.id.clone()) } } }
     let model = eeschema.erc.Model.build(move screens, settings, proj_name)
 
+    if format == "kicadsexpr" || format == "kicadxml" {
+        let sexpr = format == "kicadsexpr"
+        migrate_symbols(mut model, home, path)
+        let more = read_extras(model, settings, home, path, pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: proj_path, at: 0 } }
+        // The root sheet goes by its name in the project file.
+        let root = proj_name.clone()
+        if settings.top_level_sheets.len() == 1 && (settings.top_level_sheets[0].filename.is_empty() || settings.top_level_sheets[0].filename == base_name(path)) {
+            root = if settings.top_level_sheets[0].name.is_empty() { "Root" } else { settings.top_level_sheets[0].name.clone() }
+        }
+        if bare_project(pro) { root = "Root" }
+        let d = export_doc(model, more, path, root, timestamp(), sexpr)
+        if sexpr { return doc_tree(d).pretty() }
+        let o = std.bytes.Bytes.with_capacity(65536)
+        o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        doc_xml(d, 0, mut o)
+        return o.to_str() ?? ""
+    }
     if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
     if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
-    if format == "kicadxml" { return kicadxml_text(model, xml_parts, path, proj_name, timestamp()) }
     if format == "allegro" { return allegro_text(model, excluded, path, timestamp()) }
     if format == "spice" {
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
@@ -147,147 +144,22 @@ priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sy
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
         return spicemodel_text(model, proj_name, deck)
     }
-    let o = std.bytes.Bytes.with_capacity(65536)
-    o.push_str("(export\n\t(version \"E\")\n\t(design\n")
-    o.push_str("\t\t(source ${esc(path)})\n")
-    o.push_str("\t\t(date ${esc(timestamp())})\n")
-    o.push_str("\t\t(tool \"Eeschema 10.99.0-bp.17.4\")\n")
-
-    for sh in model.sheets {
-        let num = if sh.page.is_empty() { "1" } else { sh.page.clone() }
-        let ts = sheet_tstamps(sh.uuid_path)
-        let src_base = base_name(sh.file)
-        o.push_str("\t\t(sheet\n")
-        o.push_str("\t\t\t(number ${esc(num)})\n")
-        o.push_str("\t\t\t(name ${esc(sh.human_path)})\n")
-        o.push_str("\t\t\t(tstamps ${esc(ts)})\n")
-        o.push_str("\t\t\t(title_block\n")
-        o.push_str("\t\t\t\t(title ${esc(sh.title_block.title)})\n")
-        o.push_str("\t\t\t\t(company ${esc(sh.title_block.company)})\n")
-        o.push_str("\t\t\t\t(rev ${esc(sh.title_block.rev)})\n")
-        if sh.title_block.date.is_empty() { o.push_str("\t\t\t\t(date)\n") }
-        else { o.push_str("\t\t\t\t(date ${esc(sh.title_block.date)})\n") }
-        o.push_str("\t\t\t\t(source ${esc(src_base)})\n")
-        o.push_str("\t\t\t)\n\t\t)\n")
-    }
-    o.push_str("\t)\n")
-
-    // Components: deduplicate multi-unit symbols by reference, skip #-prefixed power/flag refs
-    let comp_indices: Vec<(str, u64)> = []
-    let seen_refs: Set<str> = Set.new()
-    for i in 0..model.symbols.len() {
-        let sym = model.symbols[i]
-        if sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
-        if !seen_refs.insert(sym.reference.clone()) { continue }
-        comp_indices.push((sym.reference.clone(), i))
-    }
-    comp_indices.sort_by { a, b => a.0.cmp(b.0) }
-
-    let libparts_seen: Set<str> = Set.new()
-    let libparts_list: Vec<(str, str)> = []
-    let libs_seen: Set<str> = Set.new()
-    let libs_list: Vec<str> = []
-
-    o.push_str("\t(components\n")
-    for pair in comp_indices {
-        let sym = model.symbols[pair.1]
-        let (lib_name, part_name) = split_lib_id(sym.lib_id)
-        if !lib_name.is_empty() && libs_seen.insert(lib_name.clone()) { libs_list.push(lib_name.clone()) }
-        if !sym.lib_id.is_empty() && libparts_seen.insert(sym.lib_id.clone()) {
-            libparts_list.push((lib_name.clone(), part_name.clone()))
-        }
-        let sh = model.sheets[sym.sheet]
-        let ts = sheet_tstamps(sh.uuid_path)
-        let datasheet = ""
-        let description = ""
-        for f in sym.fields {
-            if f.name == "Datasheet" { datasheet = f.shown.clone() }
-            else if f.name == "Description" { description = f.shown.clone() }
-        }
-        o.push_str("\t\t(comp\n")
-        o.push_str("\t\t\t(ref ${esc(sym.reference)})\n")
-        o.push_str("\t\t\t(value ${esc(sym.value)})\n")
-        if !sym.footprint.is_empty() { o.push_str("\t\t\t(footprint ${esc(sym.footprint)})\n") }
-        if !datasheet.is_empty() { o.push_str("\t\t\t(datasheet ${esc(datasheet)})\n") }
-        if !description.is_empty() { o.push_str("\t\t\t(description ${esc(description)})\n") }
-        o.push_str("\t\t\t(fields\n")
-        for f in sym.fields {
-            if f.name == "Reference" || f.name == "Value" { continue }
-            if f.shown.is_empty() {
-                o.push_str("\t\t\t\t(field\n\t\t\t\t\t(name ${esc(f.name)})\n\t\t\t\t)\n")
-            } else {
-                o.push_str("\t\t\t\t(field\n\t\t\t\t\t(name ${esc(f.name)}) ${esc(f.shown)})\n")
-            }
-        }
-        o.push_str("\t\t\t)\n")
-        o.push_str("\t\t\t(libsource\n\t\t\t\t(lib ${esc(lib_name)})\n\t\t\t\t(part ${esc(part_name)})\n")
-        if !description.is_empty() { o.push_str("\t\t\t\t(description ${esc(description)})\n") }
-        o.push_str("\t\t\t)\n")
-        for f in sym.fields {
-            if f.name == "Reference" || f.name == "Value" || f.name == "Footprint" || f.name == "Datasheet" || f.name == "Description" { continue }
-            if !f.shown.is_empty() {
-                o.push_str("\t\t\t(property\n\t\t\t\t(name ${esc(f.name)})\n\t\t\t\t(value ${esc(f.shown)})\n\t\t\t)\n")
-            }
-        }
-        let sh_file = base_name(sh.file)
-        let sh_name = if sh.human_path == "/" { proj_name.clone() } else {
-            let trimmed = if sh.human_path.ends_with("/") { sh.human_path[0..sh.human_path.len() - 1].clone() } else { sh.human_path.clone() }
-            let slash = trimmed.rfind("/") ?? 0
-            if slash + 1 < trimmed.len() { trimmed[slash + 1..trimmed.len()].clone() } else { trimmed }
-        }
-        o.push_str("\t\t\t(property\n\t\t\t\t(name \"Sheetname\")\n\t\t\t\t(value ${esc(sh_name)})\n\t\t\t)\n")
-        o.push_str("\t\t\t(property\n\t\t\t\t(name \"Sheetfile\")\n\t\t\t\t(value ${esc(sh_file)})\n\t\t\t)\n")
-        o.push_str("\t\t\t(sheetpath\n\t\t\t\t(names ${esc(sh.human_path)})\n\t\t\t\t(tstamps ${esc(ts)})\n\t\t\t)\n")
-        o.push_str("\t\t\t(tstamps ${esc(sym.id)})\n")
-        o.push_str("\t\t)\n")
-    }
-    o.push_str("\t)\n\t(groups)\n\t(variants)\n")
-
-    // Libparts & Libraries
-    libparts_list.sort_by { a, b =>
-        let c = a.0.cmp(b.0)
-        if c is .Equal { a.1.cmp(b.1) } else { c }
-    }
-    o.push_str("\t(libparts\n")
-    for lp in libparts_list {
-        o.push_str("\t\t(libpart\n\t\t\t(lib ${esc(lp.0)})\n\t\t\t(part ${esc(lp.1)})\n\t\t)\n")
-    }
-    o.push_str("\t)\n")
-
-    libs_list.sort_by { a, b => a.cmp(b) }
-    o.push_str("\t(libraries\n")
-    for ln in libs_list {
-        o.push_str("\t\t(library\n\t\t\t(logical ${esc(ln)})\n\t\t)\n")
-    }
-    o.push_str("\t)\n")
-
-    let nets = net_rows(model)
-    o.push_str("\t(nets\n")
-    for idx in 0..nets.len() {
-        let nr = nets[idx]
-        o.push_str("\t\t(net\n")
-        o.push_str("\t\t\t(code \"${idx + 1}\")\n")
-        o.push_str("\t\t\t(name ${esc(nr.name)})\n")
-        o.push_str("\t\t\t(class \"Default\")\n")
-        for nd in nr.nodes {
-            o.push_str("\t\t\t(node\n")
-            o.push_str("\t\t\t\t(ref ${esc(nd.ref_des)})\n")
-            o.push_str("\t\t\t\t(pin ${esc(nd.pin)})\n")
-            if !nd.pin_fn.is_empty() {
-                o.push_str("\t\t\t\t(pinfunction ${esc(nd.pin_fn)})\n")
-            }
-            o.push_str("\t\t\t\t(pintype ${esc(nd.pin_type)})\n")
-            o.push_str("\t\t\t)\n")
-        }
-        o.push_str("\t\t)\n")
-    }
-    o.push_str("\t)\n)\n")
-    o.to_str() ?? ""
+    ""
 }
 
-priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model,true) }
+/// A project file that says neither what it is nor which sheets it has. KiCad then
+/// makes up a root sheet with this name.
+priv fn bare_project(pro: str) -> bool {
+    try {
+        let root = std.json.Cursor.new(pro)
+        root.opt_field("meta")?.is_none() && root.opt_field("sheets")?.is_none()
+    } catch { _ => false }
+}
 
-priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
+priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model, true, false) }
+
+/// `bare` keeps the nets without a node, which KiCad's own netlist counts but leaves out.
+priv fn collect_rows(model: eeschema.erc.Model, expand: bool, bare: bool) -> Vec<NetRow> {
     // Escape slashes inside sheet titles without altering path separators
     let prefixes: Map<str, str> = Map.new()
     for sheet in model.sheets {
@@ -303,7 +175,13 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
 
     // Nets from eeschema.erc.Model connectivity
     let nets: Vec<NetRow> = []
-    for comp in model.components {
+    for place in 0..model.components.len() {
+        let comp = model.components[place]
+        // A bus takes a number too, as do its nets that no sheet shows.
+        if bare && (comp.bundle || comp.islands.is_empty()) {
+            if !comp.name.is_empty() { nets.push(NetRow { name: comp.name.clone(), component: place, nodes: [] }) }
+            continue
+        }
         if comp.bundle || comp.islands.is_empty() { continue }
         let published = comp.name.clone()
         if prefixes.lookup(comp.path) is .Some(encoded) && published.starts_with(comp.path) {
@@ -312,9 +190,23 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
         let nodes: Vec<NetNode> = []
         let node_seen: Set<str> = Set.new()
         let fallback_nc = ""
+        // A no-connect flag anywhere on the net counts while it has one pin.
+        let has_nc = false
+        let pins: u64 = 0
+        let spots: Set<str> = Set.new()
+        for k in comp.islands {
+            for i in model.islands[k].items {
+                let f = model.facts[i]
+                if f.kind != .Pin { continue }
+                // Pins of one symbol at one spot are one. A power symbol has one too.
+                let spot = if f.ports.is_empty() { f.id.clone() } else { "${f.sheet} ${f.owner} ${f.ports[0].at.x} ${f.ports[0].at.y}" }
+                if spots.insert(spot) { pins += 1 }
+            }
+            if model.islands[k].no_connect != eeschema.erc.NONE { has_nc = true }
+        }
+        if pins > 1 { has_nc = false }
         for isl_idx in comp.islands {
             let isl = model.islands[isl_idx]
-            let has_nc = isl.no_connect != eeschema.erc.NONE
             for fi in isl.items {
                 let fact = model.facts[fi]
                 if fact.kind != .Pin { continue }
@@ -334,11 +226,15 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
                         pin: pnum.clone(),
                         pin_fn: pin.name.clone(),
                         pin_type: pt.clone(),
+                        stacked: pnum != pin.number,
                     })
                 }
             }
         }
-        if nodes.is_empty() { continue }
+        if nodes.is_empty() {
+            if bare && comp.priority != 0 { nets.push(NetRow { name: move published, component: place, nodes: move nodes }) }
+            continue
+        }
         nodes.sort_by { a, b =>
             let c = a.ref_des.cmp(b.ref_des)
             if c is .Equal { a.pin.cmp(b.pin) } else { c }
@@ -350,248 +246,11 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
                 published = "Net-(${nodes[0].ref_des}-Pad${nodes[0].pin})"
             }
         }
-        nets.push(NetRow { name: move published, nodes: move nodes })
+        nets.push(NetRow { name: move published, component: place, nodes: move nodes })
     }
     nets.sort_by { a, b => a.name.cmp(b.name) }
 
     nets
-}
-
-priv fn xml_esc(s: str) -> str {
-    let o = std.bytes.Bytes.with_capacity(s.len() + 8)
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == '&' { o.push_str("&amp;") }
-        else if c == '<' { o.push_str("&lt;") }
-        else if c == '>' { o.push_str("&gt;") }
-        else if c == '"' { o.push_str("&quot;") }
-        else { o.push_byte(c) }
-    }
-    o.to_str() ?? s.clone()
-}
-
-priv struct XmlLibPart {
-    filters: Vec<str> = []
-    pins: Vec<(str, str, str)> = []
-}
-
-priv fn symbol_lib_names(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
-    let seen_files: Set<str> = Set.new()
-    for sh in model.sheets {
-        if sh.file.is_empty() || !seen_files.insert(sh.file.clone()) { continue }
-        let src = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
-        if src.is_empty() { continue }
-        let nodes = kicad_sexpr.parse(src) ?? []
-        if nodes.is_empty() { continue }
-        let cur: u64 = 2
-        while cur < nodes[0].after {
-            if nodes[cur].list && cur + 1 < nodes[cur].after {
-                let h = src[nodes[cur + 1].start..nodes[cur + 1].end]
-                if h == "symbol" {
-                    let lname = ""
-                    let uid = ""
-                    let c = cur + 2
-                    while c < nodes[cur].after {
-                        if nodes[c].list && c + 1 < nodes[c].after {
-                            let ch = src[nodes[c + 1].start..nodes[c + 1].end]
-                            if ch == "lib_name" && c + 2 < nodes[c].after {
-                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
-                                lname = kicad_sexpr.unquote(raw)
-                            } else if ch == "uuid" && c + 2 < nodes[c].after {
-                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
-                                uid = kicad_sexpr.unquote(raw)
-                            }
-                        }
-                        c = nodes[c].after
-                    }
-                    if !uid.is_empty() && !lname.is_empty() {
-                        out.insert(uid, lname)
-                    }
-                }
-            }
-            cur = nodes[cur].after
-        }
-    }
-    move out
-}
-
-priv fn kicadxml_text(model: eeschema.erc.Model, xml_parts: Map<str, XmlLibPart>, path: str, proj_name: str, now_ts: str) -> str needs { std.sys.Fs } {
-    let o = std.bytes.Bytes.with_capacity(65536)
-    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<export version=\"E\">\n  <design>\n")
-    o.push_str("    <source>${xml_esc(path)}</source>\n")
-    o.push_str("    <date>${xml_esc(now_ts)}</date>\n")
-    o.push_str("    <tool>Eeschema 10.99.0-bp.17.4</tool>\n")
-    for sh in model.sheets {
-        let num = if sh.page.is_empty() { "1" } else { sh.page.clone() }
-        let ts = sheet_tstamps(sh.uuid_path)
-        let src_base = base_name(sh.file)
-        o.push_str("    <sheet number=\"${xml_esc(num)}\" name=\"${xml_esc(sh.human_path)}\" tstamps=\"${xml_esc(ts)}\">\n")
-        o.push_str("      <title_block>\n")
-        o.push_str("        <title>${xml_esc(sh.title_block.title)}</title>\n")
-        o.push_str("        <company>${xml_esc(sh.title_block.company)}</company>\n")
-        o.push_str("        <rev>${xml_esc(sh.title_block.rev)}</rev>\n")
-        if sh.title_block.date.is_empty() { o.push_str("        <date/>\n") }
-        else { o.push_str("        <date>${xml_esc(sh.title_block.date)}</date>\n") }
-        o.push_str("        <source>${xml_esc(src_base)}</source>\n")
-        for cn in 1..10 {
-            let cv = ""
-            for pair in sh.title_block.comments {
-                if pair.0 == cn { cv = pair.1.clone(); break }
-            }
-            o.push_str("        <comment number=\"$cn\" value=\"${xml_esc(cv)}\"/>\n")
-        }
-        o.push_str("      </title_block>\n    </sheet>\n")
-    }
-    o.push_str("  </design>\n")
-
-    let comp_indices: Vec<(str, u64)> = []
-    let seen_refs: Set<str> = Set.new()
-    for i in 0..model.symbols.len() {
-        let sym = model.symbols[i]
-        if sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
-        if !seen_refs.insert(sym.reference.clone()) { continue }
-        comp_indices.push((sym.reference.clone(), i))
-    }
-    comp_indices.sort_by { a, b => str_num_cmp(a.0, b.0) }
-
-    let lib_names = symbol_lib_names(model)
-    let libparts_seen: Set<str> = Set.new()
-    let libparts_list: Vec<(str, str, str, str, str, str)> = []
-    let libs_seen: Set<str> = Set.new()
-    let libs_list: Vec<str> = []
-
-    o.push_str("  <components>\n")
-    for pair in comp_indices {
-        let sym = model.symbols[pair.1]
-        let eff_id = lib_names.lookup(sym.id) ?? sym.lib_id.clone()
-        let (lib_name, part_name) = split_lib_id(eff_id)
-        let datasheet = ""
-        let description = ""
-        for f in sym.fields {
-            if f.name == "Datasheet" { datasheet = f.shown.clone() }
-            else if f.name == "Description" { description = f.shown.clone() }
-        }
-        if !lib_name.is_empty() && libs_seen.insert(lib_name.clone()) { libs_list.push(lib_name.clone()) }
-        if !eff_id.is_empty() && libparts_seen.insert(eff_id.clone()) {
-            libparts_list.push((lib_name.clone(), part_name.clone(), eff_id, description.clone(), datasheet.clone(), sym.lib_id.clone()))
-        }
-        let sh = model.sheets[sym.sheet]
-        let ts = sheet_tstamps(sh.uuid_path)
-        o.push_str("    <comp ref=\"${xml_esc(sym.reference)}\">\n")
-        o.push_str("      <value>${xml_esc(sym.value)}</value>\n")
-        if !sym.footprint.is_empty() { o.push_str("      <footprint>${xml_esc(sym.footprint)}</footprint>\n") }
-        if !datasheet.is_empty() && datasheet != "~" { o.push_str("      <datasheet>${xml_esc(datasheet)}</datasheet>\n") }
-        if !description.is_empty() { o.push_str("      <description>${xml_esc(description)}</description>\n") }
-        o.push_str("      <fields>\n")
-        for f in sym.fields {
-            if f.name == "Reference" || f.name == "Value" || f.name == "Footprint" || f.name == "Datasheet" || f.name == "Description" { continue }
-            if f.shown.is_empty() {
-                o.push_str("        <field name=\"${xml_esc(f.name)}\"/>\n")
-            } else {
-                o.push_str("        <field name=\"${xml_esc(f.name)}\">${xml_esc(f.shown)}</field>\n")
-            }
-        }
-        for std_name in ["Footprint", "Datasheet", "Description"] {
-            for f in sym.fields {
-                if f.name != std_name { continue }
-                if f.shown.is_empty() {
-                    o.push_str("        <field name=\"${xml_esc(f.name)}\"/>\n")
-                } else {
-                    o.push_str("        <field name=\"${xml_esc(f.name)}\">${xml_esc(f.shown)}</field>\n")
-                }
-            }
-        }
-        o.push_str("      </fields>\n")
-        if description.is_empty() {
-            o.push_str("      <libsource lib=\"${xml_esc(lib_name)}\" part=\"${xml_esc(part_name)}\"/>\n")
-        } else {
-            o.push_str("      <libsource lib=\"${xml_esc(lib_name)}\" part=\"${xml_esc(part_name)}\" description=\"${xml_esc(description)}\"/>\n")
-        }
-        for f in sym.fields {
-            if f.name == "Reference" || f.name == "Value" || f.name == "Footprint" || f.name == "Datasheet" || f.name == "Description" { continue }
-            if !f.shown.is_empty() {
-                o.push_str("      <property name=\"${xml_esc(f.name)}\" value=\"${xml_esc(f.shown)}\"/>\n")
-            }
-        }
-        let sh_file = base_name(sh.file)
-        let sh_name = if sh.human_path == "/" { proj_name.clone() } else {
-            let trimmed = if sh.human_path.ends_with("/") { sh.human_path[0..sh.human_path.len() - 1].clone() } else { sh.human_path.clone() }
-            let slash = trimmed.rfind("/") ?? 0
-            if slash + 1 < trimmed.len() { trimmed[slash + 1..trimmed.len()].clone() } else { trimmed }
-        }
-        o.push_str("      <property name=\"Sheetname\" value=\"${xml_esc(sh_name)}\"/>\n")
-        o.push_str("      <property name=\"Sheetfile\" value=\"${xml_esc(sh_file)}\"/>\n")
-        o.push_str("      <sheetpath names=\"${xml_esc(sh.human_path)}\" tstamps=\"${xml_esc(ts)}\"/>\n")
-        o.push_str("      <tstamps>${xml_esc(sym.id)}</tstamps>\n")
-        o.push_str("    </comp>\n")
-    }
-    o.push_str("  </components>\n")
-
-    libparts_list.sort_by { a, b =>
-        let c = a.0.cmp(b.0)
-        if c is .Equal { a.1.cmp(b.1) } else { c }
-    }
-    o.push_str("  <libparts>\n")
-    for lp in libparts_list {
-        let meta = xml_parts.lookup(lp.2)
-        if meta is .None { meta = xml_parts.lookup(lp.5) }
-        let has_desc = !lp.3.is_empty()
-        let has_docs = !lp.4.is_empty() && lp.4 != "~"
-        let has_fps = match meta { .Some(m) => !m.filters.is_empty(), .None => false }
-        let has_pins = match meta { .Some(m) => !m.pins.is_empty(), .None => false }
-        if !has_desc && !has_docs && !has_fps && !has_pins {
-            o.push_str("    <libpart lib=\"${xml_esc(lp.0)}\" part=\"${xml_esc(lp.1)}\"/>\n")
-        } else {
-            o.push_str("    <libpart lib=\"${xml_esc(lp.0)}\" part=\"${xml_esc(lp.1)}\">\n")
-            if has_desc { o.push_str("      <description>${xml_esc(lp.3)}</description>\n") }
-            if has_docs { o.push_str("      <docs>${xml_esc(lp.4)}</docs>\n") }
-            if meta is .Some(m) {
-                if !m.filters.is_empty() {
-                    o.push_str("      <footprints>\n")
-                    for fp in m.filters {
-                        o.push_str("        <fp>${xml_esc(fp)}</fp>\n")
-                    }
-                    o.push_str("      </footprints>\n")
-                }
-                if !m.pins.is_empty() {
-                    o.push_str("      <pins>\n")
-                    for p in m.pins {
-                        o.push_str("        <pin num=\"${xml_esc(p.0)}\" name=\"${xml_esc(p.1)}\" type=\"${xml_esc(p.2)}\"/>\n")
-                    }
-                    o.push_str("      </pins>\n")
-                }
-            }
-            o.push_str("    </libpart>\n")
-        }
-    }
-    o.push_str("  </libparts>\n")
-
-    libs_list.sort_by { a, b => a.cmp(b) }
-    o.push_str("  <libraries>\n")
-    for ln in libs_list {
-        o.push_str("    <library logical=\"${xml_esc(ln)}\"/>\n")
-    }
-    o.push_str("  </libraries>\n")
-
-    let nets = net_rows(model)
-    o.push_str("  <nets>\n")
-    for idx in 0..nets.len() {
-        let nr = nets[idx]
-        let xname = nr.name.replace("{slash}", "/")
-        o.push_str("    <net code=\"${idx + 1}\" name=\"${xml_esc(xname)}\" class=\"Default\">\n")
-        for nd in nr.nodes {
-            if nd.pin_fn.is_empty() {
-                o.push_str("      <node ref=\"${xml_esc(nd.ref_des)}\" pin=\"${xml_esc(nd.pin)}\" pintype=\"${xml_esc(nd.pin_type)}\"/>\n")
-            } else {
-                o.push_str("      <node ref=\"${xml_esc(nd.ref_des)}\" pin=\"${xml_esc(nd.pin)}\" pinfunction=\"${xml_esc(nd.pin_fn)}\" pintype=\"${xml_esc(nd.pin_type)}\"/>\n")
-            }
-        }
-        o.push_str("    </net>\n")
-    }
-    let _p = proj_name
-    o.push_str("  </nets>\n</export>\n")
-    o.to_str() ?? ""
 }
 
 priv fn str_num_cmp(a: str, b: str) -> std.Ordering {
@@ -994,7 +653,7 @@ priv fn spice_text(model: eeschema.erc.Model, proj_name: str, is_model: bool) ->
 
 /// CLI entrypoint for `blood-kicad-cli sch export netlist`.
 /// Returns 0 on success, 1 on error, 254 to delegate unsupported formats/variants to bridge.
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let input = ""
     let output = ""
     let format = "kicadsexpr"
@@ -1027,7 +686,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
     else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
         output = std.path.join(output,name)
     }
-    let text = export_netlist(input,format) catch { _ => return 1 }
+    let text = export_netlist(input, format, Map.new(), .Some(kicad_cli.erc.library_home())) catch { _ => return 1 }
     if text.is_empty() { return 254 }
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }

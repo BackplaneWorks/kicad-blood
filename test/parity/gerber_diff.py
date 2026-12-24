@@ -30,7 +30,7 @@ def run(*argv):
 
 
 def plots(folder):
-    return {p.name: p for p in sorted(folder.iterdir()) if p.suffix != ".gbrjob"}
+    return {p.name: p for p in sorted(folder.iterdir()) if p.suffix not in (".gbrjob", ".json")}
 
 
 def marks(path):
