@@ -159,7 +159,42 @@ priv fn field_of(fp: pcbnew.board.Footprint, name: str) -> str {
     fp.fields.lookup(name) ?? fp.value.clone()
 }
 
-pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> IdfOutput {
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' { s[1..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn explicit_heights(raw: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let nodes = try { kicad_sexpr.parse(raw)? } catch { _ => return out }
+    if nodes.len() < 2 || !nodes[0].list { return out }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let now = j
+        j = nodes[j].after
+        if !nodes[now].list || now + 1 >= nodes.len() { continue }
+        let head = raw[nodes[now + 1].start..nodes[now + 1].end]
+        if head != "footprint" && head != "module" { continue }
+        let uuid = ""
+        let h_nm: i64 = 0
+        let k = now + 2
+        while k < nodes[now].after {
+            let ck = k
+            k = nodes[k].after
+            if !nodes[ck].list || ck + 2 >= nodes[ck].after { continue }
+            let ch = raw[nodes[ck + 1].start..nodes[ck + 1].end]
+            if ch == "uuid" || ch == "tstamp" {
+                uuid = unquote(raw[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+            } else if ch == "height" {
+                let v = unquote(raw[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+                h_nm = ((std.num.parse_f64(v) ?? 0.0) * 1_000_000.0 + 0.5).to_i64()
+            }
+        }
+        if !uuid.is_empty() && h_nm > 0 { out.insert(uuid, h_nm) }
+    }
+    out
+}
+
+pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>, opts: IdfOptions) -> IdfOutput {
     let unit_str = if opts.thou { "THOU" } else { "MM" }
     // Collect Edge.Cuts bounding box for center origin + exact outline polygons.
     let min_x: i64 = 9_223_372_036_854_775_807
@@ -285,10 +320,12 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> I
         let is_tht = fp.attr.contains("through_hole")
         let is_smd = fp.attr.contains("smd")
         if opts.no_unspecified && !is_tht && !is_smd { continue }
+        let f_it = b.items[fp.item]
+        let h_nm = heights.lookup(f_it.uuid) ?? 0
+        if h_nm <= 0 { continue }
         let refdes = if fp.reference.is_empty() || fp.reference == "~" { "NOREF_$fi" } else { maybe_quote_ref(fp.reference) }
         let pkg = if fp.lib_id.is_empty() { "FOOTPRINT_$fi" } else { fp.lib_id.clone() }
         let pnum = field_of(fp, opts.part_number_field)
-        let f_it = b.items[fp.item]
         let x = f_it.at.x - off_x
         let y = -(f_it.at.y - off_y)
         let side = if fp.back { "BOTTOM" } else { "TOP" }
@@ -298,7 +335,6 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> I
         let key = "$pkg\u{0000}$pnum"
         if seen_pkg.insert(key) {
             let section = if is_tht || is_smd { "ELECTRICAL" } else { "MECHANICAL" }
-            let h_nm = default_height_nm(pkg)
             emp.push_str(".$section\n")
             emp.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $unit_str ${fmt_val(h_nm, opts.thou)}\n")
             let wrote_crtyd = false
@@ -360,7 +396,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, opts: IdfOptions) -> I
     IdfOutput { emn: emn.into_str_lossy(), emp: emp.into_str_lossy() }
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let out_path = ""
     let input_path = ""
     let opts = IdfOptions {}
@@ -413,7 +449,17 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let emp_path = if emn_path.ends_with(".emn") { "${emn_path[0..emn_path.len() - 4]}.emp" } else { "$emn_path.emp" }
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
-    let res = export_idf(b, leaf, opts)
+    let heights = explicit_heights(raw)
+    if !opts.explicit_height {
+        let dir = kicad_cli.paths.parent(input_path)
+        let mh = kicad_cli.models3d_glb.odb_heights(raw, dir)
+        for k in mh.keys() {
+            if heights.lookup(k) is .None {
+                if mh.lookup(k) is .Some(v) && v > 0 { heights.insert(k.clone(), v) }
+            }
+        }
+    }
+    let res = export_idf(b, leaf, heights, opts)
     if !kicad_cli.paths.write_export(emn_path, res.emn) { return 1 }
     if !kicad_cli.paths.write_export(emp_path, res.emp) { return 1 }
     0
@@ -424,13 +470,13 @@ test "pcb export idf writes valid IDFv3 emn and emp sections with center origin"
       (general (thickness 1.6))
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
       (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
-      (footprint "Capacitor_SMD:C_0402_1005Metric" (layer "F.Cu") (at 10 5 90) (attr smd)
+      (footprint "Capacitor_SMD:C_0402_1005Metric" (layer "F.Cu") (uuid "fp-1") (at 10 5 90) (attr smd) (height 0.5)
         (property "Reference" "C1") (property "Value" "100nF")
         (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu"))
         (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu"))
         (pad "3" thru_hole circle (at 5 0) (size 1.0 1.0) (drill 0.3) (layers "*.Cu"))))"#
     let b = pcbnew.board.parse(src)?
-    let out = export_idf(b, "demo.kicad_pcb", IdfOptions {})
+    let out = export_idf(b, "demo.kicad_pcb", explicit_heights(src), IdfOptions {})
     assert out.emn.contains("BOARD_FILE 3.0") && out.emn.contains(".BOARD_OUTLINE UNOWNED\n1.60000")
     assert out.emn.contains(".DRILLED_HOLES\n0.30000") && out.emn.contains("PTH C1 PIN ECAD")
     assert out.emn.contains("\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" C1\n0.00000 0.00000 0.000 90.000 TOP ECAD")

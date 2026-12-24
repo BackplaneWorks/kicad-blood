@@ -207,57 +207,22 @@ priv fn seg_seg_dist(ax0: i64, ay0: i64, ax1: i64, ay1: i64, bx0: i64, by0: i64,
     if m1 < m2 { m1 } else { m2 }
 }
 
-priv fn item_gap(b: pcbnew.board.Board, i: u64, j: u64) -> i64 {
+priv fn item_gap(b: pcbnew.board.Board, i: u64, j: u64, common: u64, limit: i64) -> i64 {
     let a = b.items[i]
     let c = b.items[j]
-    let ra = a.width.to_f64() * 0.5
-    let rc = c.width.to_f64() * 0.5
-    let d: f64 = if a.kind == .Track && c.kind == .Track {
-        seg_seg_dist(a.at.x, a.at.y, a.end.x, a.end.y, c.at.x, c.at.y, c.end.x, c.end.y)
-    } else if a.kind == .Via && c.kind == .Via {
-        let dx = (a.at.x - c.at.x).to_f64()
-        let dy = (a.at.y - c.at.y).to_f64()
-        std.f64.sqrt(dx * dx + dy * dy)
-    } else if a.kind == .Via && c.kind == .Track {
-        pt_seg_dist(a.at.x, a.at.y, c.at.x, c.at.y, c.end.x, c.end.y)
-    } else if a.kind == .Track && c.kind == .Via {
-        pt_seg_dist(c.at.x, c.at.y, a.at.x, a.at.y, a.end.x, a.end.y)
-    } else {
-        // Arc fallback: approximate via polyline primitives in b.geo if present.
-        let best = 1e18
-        if a.kind == .Via {
-            for s in c.shapes {
-                for k in s.span.first..s.span.first + s.span.len {
-                    let q = b.geo.prims[k]
-                    for m in 0..q.len {
-                        let p0 = b.geo.pts[q.first + m]
-                        let p1 = b.geo.pts[q.first + ((m + 1) % q.len)]
-                        let dd = pt_seg_dist(a.at.x, a.at.y, p0.x, p0.y, p1.x, p1.y)
-                        if dd < best { best = dd }
-                    }
-                }
-            }
-            best + rc
-        } else if c.kind == .Via {
-            for s in a.shapes {
-                for k in s.span.first..s.span.first + s.span.len {
-                    let q = b.geo.prims[k]
-                    for m in 0..q.len {
-                        let p0 = b.geo.pts[q.first + m]
-                        let p1 = b.geo.pts[q.first + ((m + 1) % q.len)]
-                        let dd = pt_seg_dist(c.at.x, c.at.y, p0.x, p0.y, p1.x, p1.y)
-                        if dd < best { best = dd }
-                    }
-                }
-            }
-            best + ra
-        } else {
-            // Two arcs or track+arc: bbox edge distance lower bound
-            std.f64.sqrt(bbox_sq_dist(a.bb, c.bb).to_f64()) + ra + rc
+    let best: i64 = INF
+    let lim = if limit < INF { limit } else { 1_000_000_000 }
+    for sa in a.shapes {
+        if (sa.mask & common) == 0 { continue }
+        for sc in c.shapes {
+            if (sa.mask & sc.mask & common) == 0 { continue }
+            let h = pcbnew.geom.gap(b.geo, sa.span, sc.span, lim)
+            let g = if h.d <= 0.0 { 0 } else if h.d >= 9.0e18 { INF } else { h.d.to_i64() }
+            if g < best { best = g }
+            if best == 0 { return 0 }
         }
     }
-    let gap = (d - ra - rc).to_i64()
-    if gap < 0 { 0 } else { gap }
+    best
 }
 
 pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: StatsOptions) -> StatsData needs { std.tasks.Tasks } {
@@ -334,12 +299,13 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
             let c = b.items[j]
             if data.min_clearance < INF && c.bb.x0 - a.bb.x1 >= data.min_clearance { break }
             b_idx += 1
-            if a.net == c.net || (al & c.layers) == 0 { continue }
+            let common = al & c.layers
+            if a.net == c.net || common == 0 { continue }
             if data.min_clearance < INF {
                 let lim = if data.min_clearance > 3_000_000_000 { INF } else { data.min_clearance * data.min_clearance }
                 if bbox_sq_dist(a.bb, c.bb) >= lim { continue }
             }
-            let g = item_gap(b, i, j)
+            let g = item_gap(b, i, j, common, data.min_clearance)
             if g < data.min_clearance { data.min_clearance = g }
         }
     }
@@ -419,11 +385,15 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
     // Copper areas via BoardPlot when available, simplified alongside courtyards in parallel.
     let f_cu = kicad_plot.PolySet.new()
     let b_cu = kicad_plot.PolySet.new()
+    let stack_thick: i64 = 0
     if plot is .Some(p) {
-        let f_nets = try { p.net_copper(0, [], true, 50_000)? } catch { _ => [] }
-        let b_nets = try { p.net_copper(2, [], true, 50_000)? } catch { _ => [] }
+        let f_nets = try { p.net_copper(0, [], false, 50_000)? } catch { _ => [] }
+        let b_nets = try { p.net_copper(2, [], false, 50_000)? } catch { _ => [] }
         for nc in f_nets { f_cu.append(nc.area.clone()) }
         for nc in b_nets { b_cu.append(nc.area.clone()) }
+        for sh in p.sheets() {
+            if sh.kind == "copper" || sh.kind == "dielectric" { stack_thick += sh.thickness }
+        }
     }
     let simplified = kicad_plot.all_simplified([move f_cu, move b_cu, move f_crtyd, move b_crtyd])
     let f_s = simplified[0].clone()
@@ -474,7 +444,7 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
         data.front_density = data.front_fp_area * 100.0 / data.board_area
         data.back_density = data.back_fp_area * 100.0 / data.board_area
     }
-    data.board_thickness = if b.thickness > 0 { b.thickness } else { 1_600_000 }
+    data.board_thickness = if stack_thick > 0 { stack_thick } else if b.thickness > 0 { b.thickness } else { 1_600_000 }
     data
 }
 
