@@ -28,19 +28,60 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
 /// The nets in a bus: `D[0..3]`, `{SCL SDA}`, `USB{DP DM}` (its nets are `USB.DP` and `USB.DM`) or
 /// a group with an alias in it. Any other name has none.
 pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<String> {
-    let open = bus.char_indices().find(|&(i, c)| c == '{' && !bus[..i].ends_with(['~', '^', '_'])).map(|(i, _)| i);
-    if let Some((prefix, inside)) = open.and_then(|i| Some((&bus[..i], bus[i + 1..].strip_suffix('}')?))) {
-        let each = inside.split_whitespace().flat_map(|name| match aliases.get(name) {
-            Some(names) => names.iter().flat_map(|n| one_or_more(n)).collect(),
-            None => one_or_more(name),
-        });
-        return each.map(|n| if prefix.is_empty() { n } else { format!("{prefix}.{n}") }).collect();
+    fn group(bus: &str) -> Option<(&str, &str)> {
+        let (prefix, inside) = bus.trim().split_once('{')?;
+        if prefix.ends_with(['~', '^', '_']) {
+            return None;
+        }
+        Some((prefix.trim().trim_end_matches([':', '.']), inside.strip_suffix('}')?))
     }
-    vector(bus).unwrap_or_default()
+
+    // A member of a bus alias can itself be a vector or another group.
+    // Bound both nesting and total work, including empty or cyclic groups.
+    fn expand(bus: &str, aliases: &HashMap<String, Vec<String>>, depth: usize, budget: &mut usize) -> Option<Vec<String>> {
+        if depth > 32 {
+            return None;
+        }
+        *budget = budget.checked_sub(1)?;
+        let Some((prefix, inside)) = group(bus) else {
+            let names = vector(bus).unwrap_or_else(|| vec![bus.to_owned()]);
+            *budget = budget.checked_sub(names.len())?;
+            return Some(names);
+        };
+        let mut out = Vec::new();
+        for name in inside.split_whitespace() {
+            if let Some(names) = aliases.get(name) {
+                for member in names {
+                    out.extend(expand(member, aliases, depth + 1, budget)?);
+                }
+            } else {
+                out.extend(expand(name, aliases, depth + 1, budget)?);
+            }
+        }
+        if !prefix.is_empty() {
+            for net in &mut out {
+                *net = format!("{prefix}.{net}");
+            }
+        }
+        Some(out)
+    }
+    if group(bus).is_none() {
+        return vector(bus).unwrap_or_default();
+    }
+    expand(bus, aliases, 0, &mut 65536).unwrap_or_default()
 }
-fn one_or_more(name: &str) -> Vec<String> {
-    vector(name).unwrap_or_else(|| vec![name.to_owned()])
+
+#[test]
+fn nested_bus_aliases_and_cycles() {
+    let aliases = HashMap::from([
+        ("DATA".into(), vec!["D[0..1]".into(), "CK".into()]),
+        ("LINK".into(), vec!["{DATA}".into(), "EN".into()]),
+        ("LOOP".into(), vec!["{LOOP}".into()]),
+    ]);
+    assert_eq!(members("PORT:{LINK}", &aliases), ["PORT.D0", "PORT.D1", "PORT.CK", "PORT.EN"]);
+    assert!(members("{LOOP}", &aliases).is_empty());
 }
+
 fn vector(name: &str) -> Option<Vec<String>> {
     let (prefix, range) = name.split_once('[')?;
     let (range, suffix) = range.split_once(']')?;
