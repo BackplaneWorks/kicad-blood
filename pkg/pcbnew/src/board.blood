@@ -219,6 +219,10 @@ pub struct Board {
     pub net_ids: Map<str, u64>
     pub groups: Vec<Group>
     /// Text variables: title block, board properties and project.
+    pub paper_width: i64 = 297002200
+    pub paper_height: i64 = 210007200
+    pub custom_sheet: bool = false
+    sheet_vars: Map<str, str>
     pub vars: Map<str, str>
     pub copper: u64 = 0
     pub enabled: u64 = 0
@@ -1305,7 +1309,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
-        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: [], stack: [], copper_z: []
+        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], sheet_vars: Map.new(), vars: Map.new(), names: [], stack: [], copper_z: []
         setup: Setup { severities: Map.new(), exclusions: [] }
     }
     // A plain (xy x y) tuple occupies four nodes. Reserve for large
@@ -1419,6 +1423,13 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         }
         j = d.n[j].after
     }
+    let paper = kid(d, 0, "paper")
+    if paper != NONE {
+        let size = page_size(d, paper)
+        let portrait = flag(d, paper, "portrait")
+        b.paper_width = if portrait { size.1 } else { size.0 }
+        b.paper_height = if portrait { size.0 } else { size.1 }
+    }
     let tb = kid(d, 0, "title_block")
     if tb != NONE {
         b.vars.insert("TITLE", string(d, tb, "title"))
@@ -1431,6 +1442,9 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
             c = d.n[c].after
         }
     }
+    // The drawing sheet sees the title block and project variables,
+    // but not board properties used by PCB text.
+    b.sheet_vars = b.vars.clone()
     let pj: u64 = 2
     while pj < d.n[0].after {
         // The project's own variables are read later and win over these.
@@ -1464,6 +1478,31 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     Built { board:move b,src:move d.src,nodes:move d.n }
 }
 
+// Drawing sheet coordinates use page dimensions rounded to whole mils.
+priv fn page_size(d: Doc, p: u64) -> (i64, i64) {
+    let size: (i64, i64) = match word(d, p, 0) {
+        "A5" => (210000000, 148000000)
+        "A3" => (420000000, 297000000)
+        "A2" => (594000000, 420000000)
+        "A1" => (841000000, 594000000)
+        "A0" => (1189000000, 841000000)
+        "A" | "USLetter" => (279400000, 215900000)
+        "B" | "USLedger" => (431800000, 279400000)
+        "C" => (558800000, 431800000)
+        "D" => (863600000, 558800000)
+        "E" => (1117600000, 863600000)
+        "USLegal" => (355600000, 215900000)
+        "User" => (len_at(d, arg(d, p, 1)), len_at(d, arg(d, p, 2)))
+        _ => (297000000, 210000000)
+    }
+    ((size.0 + 12700) / 25400 * 25400, (size.1 + 12700) / 25400 * 25400)
+}
+
+pub fn sheet_field(b: Board, key: str) -> str {
+    let .Some(v) = b.sheet_vars.get_view(key) else { return "" }
+    expand_text(b, NONE, 0, v.to_owned(), 0, true)
+}
+
 // ---- text ----
 
 /// Escapes KiCad stores in names, such as `{slash}`.
@@ -1479,6 +1518,10 @@ pub fn shown(b: Board, i: u64) -> str {
 }
 
 priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
+    expand_text(b, fp, layers, text, depth, false)
+}
+
+priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet: bool) -> str {
     if !text.contains("{") || depth > 8 { return text.clone() }
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -1501,7 +1544,13 @@ priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
         let key: view str = text[open..e]
         let got: Option<str> = .None
         if open == i + 2 {
-            got = variable(b, fp, layers, key.to_owned(), depth)
+            if sheet {
+                if b.sheet_vars.get_view(key) is .Some(v) {
+                    got = .Some(expand_text(b, NONE, 0, v.to_owned(), depth + 1, true))
+                }
+            } else {
+                got = variable(b, fp, layers, key.to_owned(), depth)
+            }
         } else {
             for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } }
             if key == "return" { got = .Some("\n") }
@@ -1639,9 +1688,18 @@ priv fn mm_field(v: view std.json.Value, key: str, old: i64) -> i64 {
 /// Reads the design rules and severities out of a `.kicad_pro`.
 pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let root = std.json.Value.parse(json)?
+    if root.get_view("pcbnew") is .Some(pcb) {
+        if pcb.get_view("page_layout_descr_file") is .Some(file) {
+            b.custom_sheet = !(file.as_str() ?? "").is_empty()
+        }
+    }
     if root.get_view("text_variables") is .Some(v) {
         if v is .Object { keys, values } {
-            for i in 0..keys.len() { b.vars.insert(keys[i].clone(), values[i].as_str() ?? "") }
+            for i in 0..keys.len() {
+                let value = values[i].as_str() ?? ""
+                b.sheet_vars.insert(keys[i].clone(), value.clone())
+                b.vars.insert(keys[i].clone(), move value)
+            }
             letter(mut b, true)
         }
     }
@@ -1771,4 +1829,35 @@ priv fn marker_key(marker: view std.json.Value) -> Option<str> {
     }
     let layer = if marker.get_view("layer") is .Some(l) { (l.as_str() ?? "").replace("BL_", "").replace("_", ".") } else { "" }
     .Some(exclusion_key(exclusion_rule(code.as_str() ?? ""), x, y, ids, layer))
+}
+
+/// Import legacy .pro text variables when there is no modern project.
+/// KiCad reads consecutive numeric keys starting at 1, stopping at a gap.
+pub fn read_legacy_variables(mut b: Board, ini: str) {
+    let rows: Map<u64, str> = Map.new()
+    let active = false
+    for raw_line in ini.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("[") {
+            active = line == "[text_variables]"
+            continue
+        }
+        if !active { continue }
+        let eq: u64 = 0
+        while eq < line.len() && line.byte(eq) != '=' { eq += 1 }
+        if eq == line.len() { continue }
+        let n = std.num.parse_u64(line[0..eq].trim()) ?? 0
+        if n > 0 { rows.insert(n, "${line[eq + 1..line.len()]}") }
+    }
+    let i: u64 = 1
+    while rows.contains(i) {
+        let row = rows.get(i) ?? ""
+        let pair = row.split(":")
+        if pair.len() == 2 {
+            b.sheet_vars.insert(pair[0].clone(), pair[1].clone())
+            b.vars.insert(pair[0].clone(), pair[1].clone())
+        }
+        i += 1
+    }
+    if i > 1 { letter(mut b, true) }
 }

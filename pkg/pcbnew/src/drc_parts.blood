@@ -14,6 +14,7 @@ pub fn items(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
 
 /// Checks that need all footprints or microvias together.
 pub fn whole(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    drawing_sheet(mut log, s, b)
     matched(mut log, s, b)
     footprint_types(mut log, r, s, b)
     microvias(mut log, r, s, b, on)
@@ -313,6 +314,30 @@ priv fn off_centre(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcb
 
 // ---- text ----
 
+// KiCad default worksheet text anchors, measured from the lower right
+// including the 10 mm margins. Only four of nine comments are printed.
+const SHEET_FIELDS: [(str, i64, i64); 8] = [
+    ("ISSUE_DATE", 97000000, 16900000), ("REVISION", 34000000, 16900000)
+    ("TITLE", 119000000, 20700000), ("COMPANY", 119000000, 30000000)
+    ("COMMENT1", 119000000, 33000000), ("COMMENT2", 119000000, 36000000)
+    ("COMMENT3", 119000000, 39000000), ("COMMENT4", 119000000, 42000000)
+]
+
+pub fn drawing_sheet(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    if b.custom_sheet { return }
+    for field in SHEET_FIELDS {
+        let text = pcbnew.board.sheet_field(b, field.0)
+        if !open_ref(text) { continue }
+        let at = pcbnew.geom.pt(b.paper_width - field.1, b.paper_height - field.2)
+        let warned = notes(mut log, at, s, b, NONE, text, r"${DRC_WARNING", "generic_warning", 0)
+        let failed = notes(mut log, at, s, b, NONE, text, r"${DRC_ERROR", "generic_error", 0)
+        if warned || failed { continue }
+        pcbnew.drc.add(mut log, b, s, pcbnew.drc.Violation {
+            kind: "unresolved_variable", severity: "", items: [], at, layer: 0
+        })
+    }
+}
+
 priv fn variables(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
     for i in on {
         let it = b.items[i]
@@ -320,8 +345,8 @@ priv fn variables(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbn
         let raw: view str = b.texts[it.sub].text
         if !raw.contains(r"${") { continue }
         let l = pcbnew.drc.low(it.layers)
-        let warned = notes(mut log, r, s, b, i, raw, r"${DRC_WARNING", "generic_warning", l)
-        let failed = notes(mut log, r, s, b, i, raw, r"${DRC_ERROR", "generic_error", l)
+        let warned = notes(mut log, it.at, s, b, i, raw, r"${DRC_WARNING", "generic_warning", l)
+        let failed = notes(mut log, it.at, s, b, i, raw, r"${DRC_ERROR", "generic_error", l)
         if warned || failed { continue }
         if open_ref(pcbnew.board.shown(b, i)) { pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("unresolved_variable", i, it.at, l)) }
     }
@@ -349,7 +374,7 @@ priv fn path_name(n: str) -> bool {
         || n.ends_with("_TEMPLATE_DIR") || n.ends_with("_3RD_PARTY") || n.ends_with("_DESIGN_BLOCK_DIR")
 }
 
-priv fn notes(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, t: str, tag: str, kind: str, l: u64) -> bool {
+priv fn notes(mut log: Vec<pcbnew.drc.Violation>, at: pcbnew.geom.P, s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, t: str, tag: str, kind: str, l: u64) -> bool {
     let any = false
     let k: u64 = 0
     while k + tag.len() <= t.len() {
@@ -358,7 +383,16 @@ priv fn notes(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.d
             while e < t.len() && t.byte(e) != '}' { e += 1 }
             if e == t.len() { break }
             any = true
-            pcbnew.drc.add(mut log, b, s, pcbnew.drc.single(kind, i, b.items[i].at, l))
+            let start = k + tag.len()
+            while start < e && (t.byte(start) is 9 | 10 | 13 | 32) { start += 1 }
+            let v = pcbnew.drc.Violation { kind: kind.clone(), severity: "", items: [], at, layer: l }
+            if i == NONE {
+                v.description = "${t[start..e]} (in drawing sheet)"
+            } else {
+                v.description = "${t[start..e]}"
+                v.items.push(i)
+            }
+            pcbnew.drc.add(mut log, b, s, move v)
             k = e
         }
         k += 1
