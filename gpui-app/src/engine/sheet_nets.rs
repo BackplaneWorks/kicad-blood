@@ -198,6 +198,10 @@ impl Doc {
     pub(super) fn sheet_net(&mut self, id: u64) -> R<Option<String>> {
         Ok(self.sheet_nets()?.of.get(&id).cloned())
     }
+    /// Every item that is on a net, with the net's name.
+    pub(super) fn sheet_items(&mut self) -> R<Vec<(u64, String)>> {
+        Ok(self.sheet_nets()?.of.iter().map(|(&id, net)| (id, net.clone())).collect())
+    }
     pub(super) fn sheet_net_items(&mut self, net: &str) -> R<Vec<u64>> {
         Ok(self.sheet_nets()?.items.get(net).cloned().unwrap_or_default())
     }

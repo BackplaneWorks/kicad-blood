@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// The texts known to be in KiCad's own font, so that reading them again is not needed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Fonts {
     plain: std::cell::RefCell<HashSet<u64>>,
     /// The file just opened has no text in another font.
