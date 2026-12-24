@@ -657,6 +657,10 @@ impl PlanFile {
     pub fn blank(&self) -> Plan {
         Plan::empty(&self.path.with_extension("kicad_pcb").file_name().unwrap_or_default().to_string_lossy())
     }
+    /// Whether a change can be taken back, and one made again.
+    pub fn steps(&self) -> (bool, bool) {
+        (!self.undo.is_empty(), !self.redo.is_empty())
+    }
     /// Takes back the person's last change of the plan, or makes it again.
     pub fn step(&mut self, again: bool) -> Result<(), String> {
         let shown = self.plan.clone().ok_or("This board has no routing plan")?;
@@ -724,6 +728,8 @@ pub struct View {
     /// The board steps back behind the plan, into this colour (RRGGBB).
     pub alone: bool,
     pub backdrop: u32,
+    /// Whether a change can be taken back, and one made again.
+    pub steps: (bool, bool),
 }
 impl View {
     /// Groups done and all of them, on each layer.
@@ -891,7 +897,7 @@ pub(crate) mod tests {
         assert!(file.step(false).is_err() && file.decide(&drag(1.)).is_ok());
         write(&file, "\"+3V3\"", "\"GND\"");
         assert!(file.decide(&drag(1.)).unwrap_err().contains("just changed"));
-        assert!(x(&file) == Some(3.) && file.undo.is_empty());
+        assert!(x(&file) == Some(3.) && file.steps() == (false, false));
     }
 
     #[test]
