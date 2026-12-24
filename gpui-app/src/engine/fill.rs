@@ -27,6 +27,15 @@ struct BoardFill {
     /// The text of all the teardrops the board is to have. None when it has none to do with them.
     #[serde(default)]
     drops: Option<Vec<String>>,
+    /// Older engines say nothing of these.
+    #[serde(default)]
+    rings: Vec<Ring>,
+}
+/// The layers on which a pad or via without its unused ones keeps a ring, as a pour joins it there.
+#[derive(serde::Deserialize)]
+struct Ring {
+    uuid: String,
+    layers: Vec<String>,
 }
 #[derive(serde::Deserialize)]
 struct Replacement {
@@ -52,6 +61,8 @@ pub struct Filled {
     zones: BTreeMap<String, BTreeMap<usize, Pour>>,
     layers: Vec<String>,
     pub(super) drops: Option<Vec<String>>,
+    /// By the pad's or via's UUID. One that is not here keeps what it has.
+    rings: HashMap<(u64, u64), Vec<String>>,
     /// The project's rules were applied to every zone.
     pub ruled: bool,
 }
@@ -175,7 +186,15 @@ impl Fill {
         if zones.is_empty() && reply.drops.is_none() {
             return Err("The board has no copper zones".into());
         }
-        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), drops: reply.drops, ruled: reply.rules })
+        let mut rings = HashMap::new();
+        for Ring { uuid, layers } in reply.rings {
+            let id = uuid_words(&uuid).ok_or_else(|| format!("Invalid UUID {uuid} for the rings of a pad or via"))?;
+            if let Some(odd) = layers.iter().find(|l| !self.layers.contains(l)) {
+                return Err(format!("Unknown layer {odd} for the rings of {uuid}"));
+            }
+            rings.insert(id, layers);
+        }
+        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), drops: reply.drops, rings, ruled: reply.rules })
     }
 
     /// Older libraries only expose per-zone rings.
@@ -247,7 +266,7 @@ impl Fill {
                 .collect();
             all.into_iter().try_for_each(|t| t.join().map_err(|_| "Filling failed unexpectedly".to_string())?)
         })?;
-        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, drops: None, ruled: ruled.into_inner() })
+        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, drops: None, rings: HashMap::new(), ruled: ruled.into_inner() })
     }
 }
 
@@ -287,6 +306,21 @@ fn zone_flags(n: &mut Sexpr, version: i64) {
     } else if version < UNSTROKED_SINCE {
         // Only empty outlines can change convention without recomputing the copper.
         unstroked(n);
+    }
+}
+
+/// Gives the pads or the via in `n` their layers. As the engine writes them into a file, those
+/// that keep all their copper get no list.
+fn put_rings(n: &mut Sexpr, rings: &HashMap<(u64, u64), Vec<String>>) {
+    const KEY: &str = "zone_layer_connections";
+    if n.key() == "footprint" || n.key() == "module" {
+        n.items_mut().iter_mut().filter(|c| c.key() == "pad").for_each(|p| put_rings(p, rings));
+        return;
+    }
+    let Some(layers) = identity(n).and_then(|i| rings.get(&uuid_words(&i.arg(0))?)) else { return };
+    if n.get(KEY).is_some() || n.flag("remove_unused_layers") {
+        let order: &[&str] = if n.key() == "pad" { &pads::ORDER } else { &padstack::VIA };
+        pads::put(n, order, KEY, Some(list(KEY, layers.iter().map(|l| quote(l)))));
     }
 }
 
@@ -361,7 +395,26 @@ impl Doc {
                 batch.put.push(n);
             }
         }
-        let mut keys = batch.put.iter().map(|n| identity(n).and_then(|i| uuid_words(&i.arg(0))).ok_or("The zone has no UUID")).collect::<Result<Vec<_>, _>>()?;
+        if !filled.rings.is_empty() {
+            // A pad is written with its footprint, and that once.
+            let mut owners = std::collections::BTreeSet::new();
+            for (i, t) in self.items.iter().enumerate().filter(|(_, t)| filled.rings.contains_key(&(t.uuid_hi, t.uuid_lo))) {
+                match t.kind {
+                    KB_ITEM_VIA => owners.insert(i),
+                    KB_ITEM_PAD if t.parent != KB_NONE => owners.insert(t.parent as usize),
+                    _ => false,
+                };
+            }
+            for i in owners {
+                let old = self.expression(self.items[i])?;
+                let mut n = old.clone();
+                put_rings(&mut n, &filled.rings);
+                if n != old {
+                    batch.put.push(n);
+                }
+            }
+        }
+        let mut keys = batch.put.iter().map(|n| identity(n).and_then(|i| uuid_words(&i.arg(0))).ok_or("The item has no UUID")).collect::<Result<Vec<_>, _>>()?;
         if let Some(drops) = &filled.drops {
             self.put_drops(drops, &mut batch, &mut keys)?;
         }
@@ -411,6 +464,65 @@ fn board_fill_groups_layers_but_rejects_duplicate_layer() {
     assert!(layers[&1][0].island);
     assert!(fill.collect_board(reply("B.Cu")).is_err());
     assert!(fill.collect_board(reply("In1.Cu")).is_err());
+}
+
+#[test]
+fn rings_go_to_the_pads_and_vias_they_are_for() {
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let fill = Fill { text: vec![], layers: ["F.Cu", "In1.Cu", "B.Cu"].map(String::from).to_vec(), revision: 1, project: None, dru: None };
+    let reply = |rings: Value| serde_json::from_value::<BoardFill>(json!({"base_seq":0, "rules":true, "replacements":[], "drops":[], "rings":rings})).unwrap();
+    let rows = json!([{"uuid":id(1), "layers":["In1.Cu"]}, {"uuid":id(2), "layers":[]}, {"uuid":id(4), "layers":["In1.Cu"]}]);
+    let rings = fill.collect_board(reply(rows)).unwrap().rings;
+    assert!(fill.collect_board(reply(json!([{"uuid":id(1), "layers":["In7.Cu"]}]))).is_err());
+    assert!(fill.collect_board(reply(json!([{"uuid":"x", "layers":[]}]))).is_err());
+    let after = |text: String| {
+        let mut n = sexpr::parse(&text).unwrap();
+        put_rings(&mut n, &rings);
+        n.compact()
+    };
+    let via = |n: u32, own: &str| format!("(via (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\"){own} (net \"A\") (uuid \"{}\"))", id(n));
+    let less = " (remove_unused_layers yes) (keep_end_layers yes) (free yes)";
+    assert_eq!(after(via(1, less)), via(1, &format!("{less} (zone_layer_connections \"In1.Cu\")")));
+    // An empty list clears it, and what is not named stays.
+    let kept = format!("{less} (zone_layer_connections \"In1.Cu\")");
+    assert_eq!(after(via(2, &kept)), via(2, &format!("{less} (zone_layer_connections)")));
+    assert_eq!(after(via(3, &kept)), via(3, &kept));
+    assert_eq!(after(via(4, "")), via(4, ""));
+    let pads = |a: &str, b: &str| {
+        let pad = |n: u32, own: &str| format!("(pad \"{n}\" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers \"*.Cu\") (remove_unused_layers yes) (keep_end_layers no){own} (net \"A\") (uuid \"{}\"))", id(n));
+        format!("(footprint \"F\" (uuid \"{}\") {} {})", id(9), pad(1, a), pad(3, b))
+    };
+    assert_eq!(after(pads(" (zone_layer_connections)", " (zone_layer_connections \"B.Cu\")")), pads(" (zone_layer_connections \"In1.Cu\")", " (zone_layer_connections \"B.Cu\")"));
+}
+
+/// A refill gives the lists that the engine works out, along with the copper, and in one step.
+#[test]
+#[ignore = "KB_TEST_BOARD with zones and with vias or pads without their unused layers"]
+fn rings_and_pours_share_one_undo_step() {
+    let mut doc = Document::open(&std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let fill = doc.start_fill().unwrap().run().unwrap();
+    let rings = fill.rings.clone();
+    assert!(!rings.is_empty(), "the engine says nothing of rings");
+    doc.finish_fill(None, fill).unwrap();
+    let text = doc.text().unwrap();
+    let board = sexpr::parse(&text).unwrap();
+    let all: Vec<_> = board.all("via").chain(board.all("footprint").flat_map(|f| f.all("pad"))).collect();
+    let mut seen = 0;
+    for n in &all {
+        if let Some(layers) = identity(n).and_then(|i| rings.get(&uuid_words(&i.arg(0))?)) {
+            let own: Vec<String> = n.get("zone_layer_connections").expect("a list").items()[1..].iter().map(Sexpr::text).collect();
+            assert_eq!(&own, layers);
+            seen += 1;
+        }
+    }
+    eprintln!("{seen} pads and vias, {} with rings", rings.values().filter(|l| !l.is_empty()).count());
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        std::fs::write(out, &text).unwrap();
+    }
+    assert!(seen >= rings.len());
+    doc.undo().unwrap();
+    assert!(before == doc.text().unwrap());
 }
 
 #[test]
