@@ -138,7 +138,7 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
         let code = stage_refill_board(mut s, in_s, mut board_opt, mut rules_opt, mut out, mut needed)
         std.hot.box_restore(move lease, move s)
         if code != OK || board_opt.is_empty() { return code }
-        return provide { std.tasks.PoolTasks } { finish_refill_board(doc, in_s, board_opt[0], rules_opt[0], mut out, mut needed) }
+        return provide { std.tasks.PoolTasks } { finish_refill_board(doc, in_s, board_opt[0], rules_opt, mut out, mut needed) }
     }
     // Board previews read the same document revision as the transaction handlers.
     let code = provide { std.sys.Clock.Live } { if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
@@ -337,6 +337,8 @@ priv struct RefillBoardRequest {
     dru: str = ""
     base_seq: u64
     uuids: Vec<str> = []
+    /// Make the teardrops anew as well. For the whole board only.
+    teardrops: bool = false
 }
 
 @derive(std.Json)
@@ -344,6 +346,9 @@ priv struct RefillBoardResult {
     rules: bool
     base_seq: u64
     replacements: Vec<pcbnew.zone_delta.Replacement>
+    /// With `teardrops`, the text of every teardrop the board is to have in place of all it has. None
+    /// when it neither has nor wants any, or has those of an old version, which stay as they are.
+    drops: Option<Vec<str>> = .None
 }
 
 priv fn stage_refill_board(mut s: Session, input: str,
@@ -352,11 +357,22 @@ priv fn stage_refill_board(mut s: Session, input: str,
                            mut out: [u8], mut needed: u64) -> i32 {
     let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
+    if req.teardrops && !req.uuids.is_empty() { return E_INVALID }
     let code = ensure_board(mut s)
     if code != OK { return code }
     let cache_key = "board:${input}"
     if s.routing[0].refill_key == cache_key {
         return copy_bytes(s.routing[0].refill_payload, mut out, mut needed)
+    }
+    if req.teardrops {
+        let bare = pcbnew.router.board_view(s.routing[0].snapshot).to_owned()
+        if !req.project.is_empty() {
+            let .Ok(_) = try pcbnew.board.read_project(mut bare, req.project) else { return E_PARSE }
+        }
+        if pcbnew.teardrops.in_use(bare) {
+            board_out.push(move bare)
+            return OK
+        }
     }
     let rreq = RefillRequest { project: req.project.clone(), dru: req.dru.clone(), base_seq: req.base_seq, layer: "F.Cu", uuids: [] }
     let status = configure_refill(mut s.routing[0], rreq)
@@ -373,7 +389,7 @@ priv fn stage_refill_board(mut s: Session, input: str,
     OK
 }
 
-priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rules: pcbnew.rules.Rules,
+priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rules: Vec<pcbnew.rules.Rules>,
                             mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
     let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     let filter: Set<str> = Set.new()
@@ -381,7 +397,15 @@ priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rul
         if !kicad_doc.valid_uuid(u) { return E_INVALID }
         let _ = filter.insert(u.clone())
     }
-    let filled = pcbnew.zone_board.refill_board_parallel(board, rules, filter)
+    // Without rules yet the teardrops are asked for: these come before the pours, which give way to them.
+    let filled: Vec<pcbnew.zone_board.ZoneFillResult> = []
+    let drops: Option<Vec<str>> = .None
+    if rules.is_empty() {
+        let .Some(all) = pcbnew.zone_board.refill_rebuilt(board, req.project, req.dru) else { return E_INVALID }
+        let .Ok(texts) = try pcbnew.zone_io.drop_texts(board, all.drops) else { return E_PARSE }
+        drops = .Some(move texts)
+        filled = move all.fills
+    } else { filled = pcbnew.zone_board.refill_board_parallel(board, rules[0], filter) }
     let reps: Vec<pcbnew.zone_delta.Replacement> = []
     for item in filled {
         reps.push(pcbnew.zone_delta.Replacement { uuid: item.uuid.clone(), layer: item.layer_name.clone(), pours: item.pours.clone() })
@@ -390,6 +414,7 @@ priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rul
         rules: !req.project.is_empty() || !req.dru.is_empty(),
         base_seq: req.base_seq,
         replacements: move reps,
+        drops: move drops,
     })
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
         .Claimed(p) => move p,

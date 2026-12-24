@@ -241,7 +241,17 @@ impl Form {
                 }
                 self.head("Only those");
                 self.one("On layer", "any", layers.iter().map(|l| l.0.clone()));
-                self.one("Locked items", "leave them", ["delete them too".into(), "delete only them".into()]);
+                self.head("Lock filters");
+                for label in LOCK_FILTERS {
+                    if label == DEFAULT_LOCK || self.lines.iter().any(|l| lock_filter(l.class) == label) {
+                        let choices = ["unlocked only", "locked only", "both"];
+                        if label == DEFAULT_LOCK {
+                            self.one(label, choices[0], choices[1..].iter().copied().map(String::from));
+                        } else {
+                            self.one(label, "use default", choices.map(String::from));
+                        }
+                    }
+                }
             }
             Kind::CleanUp => self.lay_out_cleanup(copper()),
             Kind::Drops => self.lay_out_drops(copper()),
@@ -329,7 +339,8 @@ impl Form {
             Kind::Delete => {
                 let all = self.is(ALL);
                 let layer = self.chosen("On layer").filter(|_| !all);
-                let locked = self.chosen("Locked items");
+                let default = self.chosen(DEFAULT_LOCK);
+                let mut filtered = false;
                 let (mut ids, mut left) = (vec![], 0);
                 let mut parts: BTreeMap<usize, usize> = BTreeMap::new();
                 for l in &self.lines {
@@ -338,12 +349,13 @@ impl Form {
                     if !all && (!ticked || layer.is_some_and(|y| !l.on(y))) {
                         continue;
                     }
-                    let meant = match locked {
-                        Some("delete only them") => l.locked,
-                        Some(_) => true,
-                        None => !l.locked,
+                    let meant = match self.chosen(lock_filter(l.class)).or(default) {
+                        Some("locked only") => l.locked,
+                        Some("both") => true,
+                        _ => !l.locked,
                     };
                     if !meant {
+                        filtered = true;
                         left += usize::from(l.locked);
                         continue;
                     }
@@ -351,7 +363,7 @@ impl Form {
                     *parts.entry(sort.unwrap_or(SORTS.len())).or_default() += 1;
                 }
                 if ids.is_empty() {
-                    return Err(if left > 0 { format!("Only {}", counted(left, "locked item")) } else { "Tick what to delete".into() });
+                    return Err(if filtered { "No items match the lock filters" } else { "Tick what to delete" }.into());
                 }
                 let names = parts.into_iter().map(|(s, n)| counted(n, ONE.get(s).unwrap_or(&"other item")));
                 let left = if left > 0 { format!(". {} {}", counted(left, "locked item"), if left == 1 { "stays" } else { "stay" }) } else { String::new() };
@@ -463,6 +475,19 @@ const VIAS: [(Class, &str); 4] =
     [(Class::Through, "Through vias"), (Class::Micro, "Microvias"), (Class::Blind, "Blind vias"), (Class::Buried, "Buried vias")];
 
 const ALL: &str = "Everything on the board";
+const DEFAULT_LOCK: &str = "Default";
+const LOCK_FILTERS: [&str; 5] = [DEFAULT_LOCK, "Drawing locks", "Track locks", "Via locks", "Footprint locks"];
+
+fn lock_filter(class: Class) -> &'static str {
+    match class {
+        Class::Shape => "Drawing locks",
+        Class::Track => "Track locks",
+        Class::Footprint => "Footprint locks",
+        via if via.via() => "Via locks",
+        _ => DEFAULT_LOCK,
+    }
+}
+
 type Sort = (&'static str, fn(&Line) -> bool);
 /// What can be deleted, in KiCad's sorts. Drawings on copper are only in "everything".
 const SORTS: [Sort; 8] = [
@@ -897,16 +922,39 @@ mod tests {
         set(&mut f, "Tracks", "yes");
         assert_eq!(ids(&f), [1, 3]);
         assert_eq!(f.edit().unwrap().1, "Deletes 2 tracks. 1 locked item stays");
-        set(&mut f, "Locked items", "delete them too");
+        set(&mut f, "Default", "both");
         set(&mut f, "On layer", "B.Cu");
         set(&mut f, "Vias", "yes");
         assert_eq!(ids(&f), [2, 4]);
-        set(&mut f, "Locked items", "delete only them");
+        set(&mut f, "Default", "locked only");
         assert_eq!(ids(&f), [2]);
-        set(&mut f, "Locked items", "delete them too");
+        set(&mut f, "Default", "both");
         set(&mut f, "Everything on the board", "yes");
         assert_eq!(ids(&f).len(), 8);
         assert_eq!(f.edit().unwrap().1, "Deletes 1 zone, 1 drawing, 1 outline drawing, 1 footprint, 3 tracks, 1 via");
+    }
+    #[test]
+    fn global_deletion_filters_each_lock_category_independently() {
+        let mut f = form(Kind::Delete);
+        f.lines.push(line(9, Class::Micro, "", &["F.Cu", "In1.Cu"], 0.2, true));
+        f.lines.push(line(10, Class::Footprint, "", &["F.Cu"], 0., true));
+        let ids = |f: &Form| match f.edit().unwrap().0 { Edit::Delete { ids } => ids, _ => panic!() };
+        for category in ["Tracks", "Vias", "Footprints", "Drawings", "Board outline"] {
+            set(&mut f, category, "yes");
+        }
+        set(&mut f, "Track locks", "locked only");
+        set(&mut f, "Via locks", "unlocked only");
+        set(&mut f, "Drawing locks", "both");
+        set(&mut f, "Footprint locks", "locked only");
+        assert_eq!(ids(&f), [2, 4, 6, 7, 10]);
+        set(&mut f, "On layer", "F.Cu");
+        assert_eq!(ids(&f), [4, 10]);
+        set(&mut f, "Default", "locked only");
+        assert_eq!(ids(&f), [4, 10]);
+        set(&mut f, "Via locks", "use default");
+        assert_eq!(ids(&f), [9, 10]);
+        set(&mut f, "Everything on the board", "yes");
+        assert_eq!(ids(&f), [2, 6, 7, 9, 10]);
     }
     #[test]
     fn a_list_is_searched_by_typing() {
