@@ -29,6 +29,8 @@ A refused request answers `{"ok": false, "error"}`.
 | --- | --- | --- | --- |
 | `PcbRunDrc`, `StreamIncrementalDrc` | board | `dirty_bbox_nm?`, `known?`, `project?`, `rules?` | as `docs/IPC_10X.md` |
 | `QueryRatsnest` | board | `nets?` | `airwires`, `unrouted_count`; zone fills count as connections |
+| `plan.get_derived` | board | `plan` | plan audit against the board's nets and copper layers |
+| `plan.verify` | board | `current`, `client?` | `plan`, `verified`, `reports`; DRC errors, missing connections and lengths are measured on the board |
 | `QueryTraceLengthSkew` | board | `nets`, `board_thickness_nm?`, `prop_delay_ps_per_mm?` | per net lengths, `skew_nm` |
 | `route.board_hits`, `route.board_walk` | board | see `router_board.blood` | preview against the board's copper |
 | `route.stage` | board | `tx`, `net`, `legs`, `remove?`, `copper?`, `edge?`, `hole?`, `force?` | `ok`, `uuids`, `hits`; staged in `tx`, `kb_tx_commit` makes it one undo step |
@@ -51,3 +53,7 @@ To edit a library file, open it with `kb_doc_open`.
   back, and refuses boards that number their nets (KiCad 9 and older) until KiCad has saved them once.
 - Two tracks whose round ends touch in exactly one point count as connected; KiCad says they are not.
 - `route.stage` checks the clearances given and the items' own, not the project's custom rules. Run `PcbRunDrc` for those.
+
+`plan.propose`, `plan.update`, `plan.approve`, `plan.stop` and `plan.select` go to
+`kb_engine_dispatch`. `plan.route_step` is refused: the engine's version draws no
+copper. Route with `route.stage`, commit, then report the counts with `plan.update`.

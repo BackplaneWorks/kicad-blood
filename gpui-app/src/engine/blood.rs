@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "pair.rs"]
+mod pair;
 #[path = "update_pcb.rs"]
 mod update_pcb;
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
@@ -139,6 +141,7 @@ struct Doc {
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
     rules: routing::Rules,
+    fans: pair::Fans,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -640,6 +643,14 @@ impl Session for Doc {
     ) -> R<Lead> {
         self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
     }
+    fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
+        self.pair_start(path, at, layer, reach)
+    }
+    fn pair_lead(
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+    ) -> R<PairLead> {
+        self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
+    }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
     }
@@ -1037,6 +1048,10 @@ impl Session for Doc {
             };
             self.split_at_joints(&net, legs, vias, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
+        }
+        if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;
+            return self.commit_batch(actor, "Route pair", batch);
         }
         if matches!(
             edit,

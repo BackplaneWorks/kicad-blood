@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares pcbnew.drc with `kicad-cli pcb drc` over a folder of boards.
 
-usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME] [--strict-ratsnest]
+usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME] [--strict-ratsnest] [--strict-edges]
 Set KICAD_SHARE to the oracle's share/kicad directory. KICAD_FP_TABLE
 optionally points to a global fp-lib-table instead of the template table.
 CORPUS/<name>/ holds x.kicad_pcb (or any one board), its project and rules, and
@@ -14,10 +14,13 @@ items that this engine misses and is listed as `capped`.
 import argparse, collections, re, concurrent.futures as cf, glob, json, os, subprocess, time
 
 CAP = 199
+EDGE_TYPES = ("copper_edge_clearance", "silk_edge_clearance")
 ap = argparse.ArgumentParser()
 ap.add_argument("probe"); ap.add_argument("corpus")
 ap.add_argument("-t"); ap.add_argument("-v", action="store_true"); ap.add_argument("-n")
 ap.add_argument("-j", type=int, default=8)
+ap.add_argument("--strict-edges", action="store_true",
+                help="require the specific edge UUID as well as the affected item UUID")
 ap.add_argument("--strict-ratsnest", action="store_true",
                 help="compare open-connection endpoint UUIDs and severity instead of just counts")
 A = ap.parse_args()
@@ -46,14 +49,16 @@ def one(d):
             continue
         if line.startswith("#"): continue
         f = line.split(" ")
-        k = tuple(sorted(identity(x) for x in f[7:9]))   # KiCad's JSON lists two items at most
+        k = tuple(identity(x) for x in f[7:9])
+        if f[0] not in EDGE_TYPES: k = tuple(sorted(k))   # KiCad's JSON lists two items at most
         ours[f[0]][k] += 1; sev[f[0], k][f[1], excluded] += 1
         excluded = False
         info[f[0], k] = line
     ref = collections.defaultdict(collections.Counter); rsev = collections.defaultdict(collections.Counter)
     j = json.load(open(d + "/drc.json"))
     for v in j["violations"] + j["unconnected_items"]:
-        k = tuple(sorted(identity(i["uuid"]) for i in v["items"][:2]))
+        k = tuple(identity(i["uuid"]) for i in v["items"][:2])
+        if v["type"] not in EDGE_TYPES: k = tuple(sorted(k))
         # The board itself has no stable item ID. Keep both graphic IDs
         # for malformed contours, including a lone arc paired with itself.
         if v["type"] == "invalid_outline" and len(v["items"]) == 1 and v["items"][0]["description"] == "PCB":
@@ -76,12 +81,24 @@ with cf.ThreadPoolExecutor(A.j) as pool:
             if t == "unconnected_items" and not A.strict_ratsnest:   # pairs depend on the ratsnest's choice: compare counts
                 o, r = collections.Counter({(): sum(o.values())}), collections.Counter({(): sum(r.values())})
             both, miss, extra = o & r, r - o, o - r
-            if t in ("copper_edge_clearance", "silk_edge_clearance") and miss and extra:
-                # KiCad reports whichever edge its search meets first; accept another edge of the same item.
-                for k in list(miss):
-                    for x in list(extra):
-                        if miss[k] and extra[x] and set(k) & set(x):
-                            n = min(miss[k], extra[x]); miss[k] -= n; extra[x] -= n; both[k] += n; T[t]["other_edge"] += n
+            if t in EDGE_TYPES and not A.strict_edges and miss and extra:
+                # Both reports list the edge first. A shared edge never
+                # substitutes for a different affected pad, track or text.
+                remaining = {x: sev[t, x] - rsev[t, x] for x in extra}
+                for k in miss:
+                    if len(k) != 2 or not k[1]: continue
+                    need = rsev[t, k] - sev[t, k]
+                    for x in extra:
+                        if len(x) != 2 or x[1] != k[1]: continue
+                        matched = need & remaining[x]
+                        n = min(miss[k], extra[x], sum(matched.values()))
+                        if not n: continue
+                        miss[k] -= n
+                        extra[x] -= n
+                        both[k] += n
+                        T[t]["other_edge"] += n
+                        need -= matched
+                        remaining[x] -= matched
                 miss, extra = +miss, +extra
             capped = sum(ref.get(t, collections.Counter()).values()) >= CAP
             c = T[t]; c["kicad"] += sum(r.values()); c["same"] += sum(both.values()); c["miss"] += sum(miss.values())

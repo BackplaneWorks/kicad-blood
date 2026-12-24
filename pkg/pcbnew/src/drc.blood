@@ -325,6 +325,23 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
             if form.form == .Circle && p.len == 1 {
                 let id = b.geo.circle(b.geo.pts[p.first], form.radius, r, true)
                 add_edge(mut s, mut es, b, i, id)
+            } else if p.closed && !p.fill && form.form == .Rect && form.radius > 0 && p.len >= 8 && p.len%4 == 0 {
+                // chamfered() stores four equal runs of corner points.
+                // Each arc is one edge, irrespective of the chord count.
+                let count = p.len/4
+                for corner in 0..4 {
+                    let from = p.first+corner*count
+                    let start = b.geo.pts.len()
+                    for j in from..from+count { b.geo.pts.push(b.geo.pts[j]) }
+                    let arc = b.geo.seal(start,r,false,false)
+                    add_edge(mut s,mut es,b,i,arc)
+                    let a = b.geo.pts[from+count-1]
+                    let z = b.geo.pts[p.first+((corner+1)%4)*count]
+                    if a != z {
+                        let line = b.geo.seg(a,z,r)
+                        add_edge(mut s,mut es,b,i,line)
+                    }
+                }
             } else if p.closed && !p.fill && (form.form is .Rect | .Poly) {
                 // KiCad tests each side of an unfilled rectangle or polygon on its own.
                 for q in 0..p.len {
@@ -427,7 +444,7 @@ priv fn contacts(s: State, b: pcbnew.board.Board, i: u64) -> Vec<u64> {
             if b.items[j].net != net && !(loose(b, i) || loose(b, j)) { continue }
             let c = contact_span(b, j, layer)
             if c.len == 0 { c = b.items[j].hole }
-            if pcbnew.geom.gap(b.geo, contact, c, 0).d == 0.0 { out.push(j) }
+            if hits(pcbnew.geom.gap(b.geo, contact, c, 0), 0) { out.push(j) }
         }
         if !takes_zone(b, i, l, layer) { continue }
         for f in pcbnew.boxes.query(s.pours[l], it.bb) {
@@ -556,7 +573,7 @@ priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
                 let layer = pcbnew.board.stack_layer(b,l)
                 let mask = pcbnew.board.bit(layer)
                 if it.layers & o.layers & ~keep & mask == 0 { continue }
-                if pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,k,layer),0).d == 0.0 {
+                if hits(pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,k,layer),0),0) {
                     keep |= mask
                 }
             }
@@ -777,6 +794,7 @@ pub fn both(kind: str, i: u64, j: u64, at: pcbnew.geom.P, layer: u64) -> Violati
 pub struct Schedule {
     pub run: Run
     pub jobs: Vec<Job>
+    widths: Vec<i64>
     on: Vec<u64>
     around: Vec<u64>
     pads: Vec<u64>
@@ -801,7 +819,14 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
         pads.sort()
     }
     let jobs: Vec<Job> = []
+    let widths = width_limits(s, b)
     for p in 0..PARTS {
+        if p == WIDTHS {
+            if !widths.is_empty() {
+                for l in 0..b.copper { jobs.push(Job { part: p, from: l, end: l + 1 }) }
+            }
+            continue
+        }
         if p == PAIRS {
             for k in 0..s.pair_sets.len() {
                 for i in s.pair_sets[k] {
@@ -824,10 +849,15 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
             from = end
         }
     }
-    Schedule { run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
+    Schedule { widths: move widths, run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
 }
 
 pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
+    if j.part == WIDTHS {
+        let log: Vec<Violation> = []
+        connection_width(mut log, plan.run, s, b, plan.widths, j.from)
+        return log
+    }
     let list: [u64] = if j.part == PAIRS { s.pair_sets[j.from] } else if j.part == POURS || j.part == HOLES { plan.on } else if j.part == THERMALS { plan.pads } else { plan.around }
     work(plan.run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
 }
@@ -881,9 +911,10 @@ const PARTS: u64 = 22
 const HOLES: u64 = 2
 const POURS: u64 = 4
 const THERMALS: u64 = 12
-/// From here on a check is a single job.
+/// From here on jobs consume complete lists, including per-pair and per-layer jobs.
 const ONCE: u64 = 14
 const PAIRS: u64 = 16
+const WIDTHS: u64 = 19
 
 priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) -> Vec<Violation> {
     let log: Vec<Violation> = []
@@ -909,7 +940,6 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
         18 => slivers(mut log, s, b, on)
-        19 => connection_width(mut log, run, s, b)
         20 => creepage(mut log, s, b)
         21 => { if b.has_barcodes { barcode_clearance(mut log, run, s, b) } }
         _ => outline_ok(mut log, run, s, b)
@@ -1659,6 +1689,51 @@ priv fn edge_candidate(b: pcbnew.board.Board, i: u64) -> bool {
     !it.shapes.is_empty() || it.visual.len > 0
 }
 
+// A gap between glyphs can straddle the board edge even when none of
+// the individual strokes collide. KiCad compares their centres.
+priv fn straddles(b: pcbnew.board.Board, outline: pcbnew.outline.Area, span: pcbnew.geom.Span) -> bool {
+    if span.len < 2 || pcbnew.outline.is_empty(outline) { return false }
+    let inside = false
+    for k in span.first..span.first+span.len {
+        let bb = b.geo.prims[k].bb
+        let mid = pcbnew.geom.pt((bb.x0+bb.x1)/2,(bb.y0+bb.y1)/2)
+        let on = pcbnew.outline.holds(b.geo,outline,mid)
+        if k != span.first && on != inside { return true }
+        inside = on
+    }
+    false
+}
+
+priv fn split_silk(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, near: [u64]) {
+    let it = b.items[i]
+    if near.is_empty() || it.shapes.is_empty() || !straddles(b,s.outline,it.shapes[0].span) { return }
+    let best = pcbnew.geom.FAR
+    let owner = NONE
+    let pos = it.at
+    for e in near {
+        let g = s.edges[e]
+        if !pcbnew.board.has(b.items[g.item].layers,pcbnew.board.EDGE) { continue }
+        let p = b.geo.prims[g.span.first]
+        let n = if p.closed || p.len == 1 { p.len } else { p.len-1 }
+        for k in 0..n {
+            let h = pcbnew.geom.point_seg(it.at,b.geo.pts[p.first+k],b.geo.pts[p.first+(k+1)%p.len])
+            if h.d < best || (h.d == best && owner != NONE && b.items[g.item].uuid < b.items[owner].uuid) {
+                best = h.d
+                owner = g.item
+                pos = h.at
+            }
+        }
+    }
+    if owner == NONE { return }
+    let f = pcbnew.rules.find(s.rules,b,.Silk,owner,i,64)
+    if f.severity == .Ignore || (f.min ?? 0) < 0 { return }
+    let v = both("silk_edge_clearance",owner,i,pos,low(it.layers))
+    v.limit = f.min ?? 0
+    v.actual = 0
+    v.rule = f.rule
+    add(mut log,b,s,move v)
+}
+
 priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     if s.edges.is_empty() { return }
     let far = std.num.max(s.far.edge, s.far.silk)
@@ -1676,9 +1751,10 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             let v = b.geo.prims[s.edges[y].span.first].bb
             u.x0.cmp(v.x0).then(u.y0.cmp(v.y0))
         }
+        // Copper and silk checks share KiCad's (item, edge, position) key.
+        let seen: Vec<(u64, pcbnew.geom.P)> = []
         for pass in 0..2 {
             if (pass == 0 && !cu) || (pass == 1 && !silk) { continue }
-            let seen: Vec<(u64, pcbnew.geom.P)> = []
             let done = false
             for part in it.shapes {
                 if done { break }
@@ -1711,6 +1787,9 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     }
                 }
             }
+        }
+        if silk && seen.is_empty() && (it.kind is .Field | .Text | .TextBox | .Shape) {
+            split_silk(mut log,s,b,i,near)
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
             let inside = it.visual.len > 0 && pcbnew.outline.gap(b.geo,s.outline,it.visual,0).d == 0.0

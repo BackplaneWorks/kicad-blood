@@ -87,7 +87,7 @@ fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:
     c.poly(move pts,false,s.width_nm)
 }
 
-fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64,pdf:bool) {
+fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64,pdf:bool,gerber:bool,actual:bool) {
     for l in b.gr_lines {
         if l.layer != "Edge.Cuts" { continue }
         c.pen.width = l.width_nm
@@ -97,10 +97,38 @@ fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64,pdf:
         if a.layer != "Edge.Cuts" { continue }
         let (at,r,start,sweep) = kicad_plot.arc_through(kicad_plot.real(mp(a.x1,a.y1)),
             kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
-        c.arc(kicad_plot.PF { x:at.x-x.to_f64(),y:at.y-y.to_f64() },r,start,sweep,false,a.width_nm)
+        if actual {
+            let center = kicad_plot.arc_center(kicad_plot.real(mp(a.x1,a.y1)),
+                kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
+            let cx = kicad_plot.near(center.x)
+            let cy = kicad_plot.near(center.y)
+            let from = kicad_plot.bearing((a.x1-cx).to_f64(),(a.y1-cy).to_f64())
+            let to = kicad_plot.bearing((a.x2-cx).to_f64(),(a.y2-cy).to_f64())
+            let delta = kicad_plot.turn(to-from)
+            if sweep < 0.0 { delta -= 360.0 }
+            c.arc(kicad_plot.real(mp(cx-x,cy-y)),kicad_plot.near(r).to_f64(),from,delta,false,a.width_nm)
+        } else {
+            c.arc(kicad_plot.PF { x:at.x-x.to_f64(),y:at.y-y.to_f64() },r,start,sweep,false,a.width_nm)
+        }
     }
     for s in b.gr_rects {
-        if s.layer == "Edge.Cuts" { rounded_box(mut c,s,x,y,pdf) }
+        if s.layer != "Edge.Cuts" { continue }
+        if gerber && s.radius_nm > 0 {
+            let l = kicad_plot.low(s.x1,s.x2)-x
+            let t = kicad_plot.low(s.y1,s.y2)-y
+            let r = kicad_plot.high(s.x1,s.x2)-x
+            let btm = kicad_plot.high(s.y1,s.y2)-y
+            let d = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,btm-t)/2)
+            let centers = [mp(l+d,t+d),mp(r-d,t+d),mp(r-d,btm-d),mp(l+d,btm-d)]
+            let vertices = [mp(l+d,t),mp(r-d,t),mp(r,t+d),mp(r,btm-d),
+                            mp(r-d,btm),mp(l+d,btm),mp(l,btm-d),mp(l,t+d)]
+            c.pen.width = s.width_nm
+            c.line(vertices[7],vertices[7])
+            for i in 0..4 {
+                c.arc(kicad_plot.real(centers[i]),d.to_f64(),180.0+90.0*i.to_f64(),90.0,false,s.width_nm)
+                c.line(vertices[i*2],vertices[i*2+1])
+            }
+        } else { rounded_box(mut c,s,x,y,pdf) }
     }
     for p in b.gr_polys {
         if p.layer != "Edge.Cuts" || p.pts.is_empty() { continue }
@@ -128,7 +156,9 @@ fn caption(t:DrillTool,n:u64,slots:u64) -> str {
     "${mm}mm / $inch\" ($counts)$plating"
 }
 
-fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,pdf:bool,date:str) -> std.bytes.Bytes {
+fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes {
+    let pdf = ext == "pdf"
+    let actual = ext == "dxf" || ext == "gbr"
     let bb = kicad_cli.model.edge_bbox(b,true)
     let w = (bb.max_x-bb.min_x).to_f64()
     let h = (bb.max_y-bb.min_y).to_f64()
@@ -136,8 +166,14 @@ fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,pdf:bool,date:
     let scale = std.f64.min(3.0,std.f64.min(277002200.0/w,116004320.0/h))
     let x = kicad_plot.near((bb.min_x+bb.max_x).to_f64()*0.5-148501100.0/scale)
     let y = kicad_plot.near((bb.min_y+bb.max_y).to_f64()*0.5-63002160.0/scale)
+    if actual {
+        scale = 1.0
+        // Round Newstroke vertices in board space before moving the origin.
+        x = 0
+        y = 0
+    }
     let c = kicad_plot.Canvas.new(1000000.0/scale)
-    outline(mut c,b,x,y,pdf)
+    outline(mut c,b,x,y,pdf,ext=="gbr",actual)
     let tools = tool_list(hits)
     let factor = std.f64.min(1.0,1.0/scale)
     let size = kicad_plot.near(2000000.0*factor)
@@ -164,6 +200,7 @@ fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,pdf:bool,date:
         step = kicad_plot.high(kicad_plot.near((2000000.0*factor+thick.to_f64())*1.2),
             d+thick+(1000000.0/scale).to_i64())
     }
+    if actual || ext == "ps" { return map_formats(c,b,ext,options.inches && !options.gerber,actual && options.plot_origin,date) }
     let font = kicad_plot.Font.new()
     if pdf {
         let info = kicad_plot.PdfInfo { creator:"PCBNEW",title:name.clone(),
@@ -176,7 +213,8 @@ fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,pdf:bool,date:
     kicad_plot.write_svg(c,page,mut font)
 }
 
-pub fn maps(b:kicad_cli.model.BoardModel,split:bool,ext:str) -> Vec<(str,std.bytes.Bytes)> needs { std.sys.Clock } {
+pub fn maps(b:kicad_cli.model.BoardModel,split:bool,format:str,options:DrillOptions) -> Vec<(str,std.bytes.Bytes)> needs { std.sys.Clock } {
+    let ext = if format == "gerberx2" { "gbr" } else { format.clone() }
     let now = std.sys.Clock.wall()
     let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
     let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns+offset*1000000000 })[0..19].clone()
@@ -188,14 +226,14 @@ pub fn maps(b:kicad_cli.model.BoardModel,split:bool,ext:str) -> Vec<(str,std.byt
         for h in hits { if !split || (h.kind == 2) == npth { subset.push(h) } }
         let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
         let name = "${b.name}$suffix-drl_map.$ext"
-        let data = map_page(b,subset,name,ext=="pdf",date)
+        let data = map_page(b,subset,name,ext,date,options)
         if data.is_empty() { return [] }
         files.push((name,data))
     }
     for pair in drill_spans(b) {
         let opts = DrillOptions { first:pair.0,last:pair.1 }
         let name = "${b.name}-${layer_name(pair.0,b.copper_layers)}-${layer_name(pair.1,b.copper_layers)}-drl_map.$ext"
-        let data = map_page(b,ordered_hits(b,opts),name,ext=="pdf",date)
+        let data = map_page(b,ordered_hits(b,opts),name,ext,date,options)
         if data.is_empty() { return [] }
         files.push((name,data))
     }

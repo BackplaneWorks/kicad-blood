@@ -12,6 +12,7 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
+use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
 use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
@@ -131,6 +132,25 @@ impl Picker for Pick<'_> {
             Err(e) => {
                 self.error = Some(e);
                 Lead { points: elbow45(from, to, straight_first), ..Lead::default() }
+            }
+        }
+    }
+    fn pair_start(&mut self, raw: XY, layer: &str) -> Option<PairStart> {
+        match self.doc.pair_start(raw, layer, self.tolerance) {
+            Ok(start) => Some(start),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+        let reach = self.tolerance.min(0.25);
+        match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
+            Ok(lead) => lead,
+            Err(e) => {
+                self.error = Some(e);
+                PairLead::default()
             }
         }
     }
@@ -600,6 +620,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::NoConnect { .. } => "no_connect",
         Edit::Label { .. } => "label",
         Edit::Route { .. } => "route",
+        Edit::RoutePair { .. } => "route_pair",
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
@@ -1127,7 +1148,16 @@ impl KicadBloodPane {
     /// The person's own undo and redo. Agents' work stays.
     fn history(&mut self, redo: bool) -> Result<(), String> {
         let sheet = self.sheet()?;
-        if redo { sheet.doc.redo()? } else { sheet.doc.undo()? }
+        // While a track is drawn, undo takes back its last corner.
+        if !redo && sheet.tools.routing() {
+            sheet.tools.step_back();
+            return Ok(());
+        }
+        let done = if redo { sheet.doc.redo() } else { sheet.doc.undo() };
+        done.map_err(|e| match e.ends_with("history entry not found") {
+            true => format!("Nothing to {}", if redo { "redo" } else { "undo" }),
+            false => e,
+        })?;
         sheet.shared.record(HUMAN_ACTOR_ID, if redo { "redo" } else { "undo" }, vec![]);
         let mode = self.mode();
         self.refresh(mode)
@@ -1235,6 +1265,7 @@ impl KicadBloodPane {
             Mode::Wire { bus: false } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
             Mode::Wire { bus: true } => ToolKind::Bus,
             Mode::Route => ToolKind::RouteTrack,
+            Mode::Pair => ToolKind::RoutePair,
             Mode::Via => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone => ToolKind::DrawZone,
@@ -1250,7 +1281,14 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
-                None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                None => match sheet.tools.paired() {
+                    Some((nets, [p, n])) => format!(
+                        "{} {}  {} {}  skew {}  V vias, / bend, Enter stop, Esc cancel",
+                        nets[0], ui::format_coord(p, status.use_mils), nets[1], ui::format_coord(n, status.use_mils),
+                        ui::format_coord(p - n, status.use_mils)
+                    ),
+                    None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                },
             },
         };
         if mode == EditorMode::Pcb {
@@ -1990,6 +2028,7 @@ impl KicadBloodPane {
             Junction => tools.set_mode(Mode::Junction),
             NoConnect => tools.set_mode(Mode::NoConnect),
             Route => tools.set_mode(Mode::Route),
+            RoutePair => tools.set_mode(Mode::Pair),
             Via => tools.via(cursor, &mut pick),
             Posture => {
                 tools.swap_posture();
@@ -2011,7 +2050,7 @@ impl KicadBloodPane {
             Measure => tools.set_mode(Mode::Measure),
             FrontLayer | BackLayer => {
                 let next = if command == FrontLayer { FRONT } else { BACK };
-                if tools.busy() && *tools.mode() == Mode::Route {
+                if tools.routing() {
                     tools.go_to(next.into(), cursor, &mut pick);
                 } else {
                     tools.layer = next.into();
@@ -2258,7 +2297,7 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
         sheet.tools.moved(at, threshold);
-        if sheet.tools.busy() && *sheet.tools.mode() == Mode::Route {
+        if sheet.tools.routing() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);
                 tools.guide(raw, &mut pick);
@@ -2662,6 +2701,7 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Bus => Command::Bus,
         ToolKind::Label => Command::Label,
         ToolKind::RouteTrack => Command::Route,
+        ToolKind::RoutePair => Command::RoutePair,
         ToolKind::PlaceVia => Command::Via,
         ToolKind::DrawZone => Command::Zone,
         ToolKind::RuleArea => Command::RuleArea,
@@ -2713,6 +2753,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.wire" => Command::Wire,
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
+        "tool.route_pair" => Command::RoutePair,
         "tool.via" => Command::Via,
         "tool.zone" => Command::Zone,
         "tool.rule_area" => Command::RuleArea,

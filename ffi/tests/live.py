@@ -172,6 +172,48 @@ def ratsnest(doc, tmp):
     print(f'  ratsnest: {len(theirs)} airwires after cutting 40 tracks, as KiCad')
 
 
+def plan(doc):
+    """A plan is verified against the board as it is now, never on its word."""
+    text = doc.text()
+    cuts = re.findall(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(net "([^"]+)"\)\n\t\t\(uuid "([^"]+)"\)', text)
+    assert cuts
+    open_nets, tries = set(), rnd.sample(cuts, min(12, len(cuts)))
+    for net, uid in tries:
+        doc.apply([dict(uuid=uid, sexpr=None)])
+        if any(a['net'] == net for a in doc.op('QueryRatsnest', nets=[net])['airwires']): open_nets.add((net, uid))
+        doc.undo()
+        if open_nets: break
+    (net, uid), = open_nets
+    now = dict(groups=[dict(id='g-1', name='one', nets=[net]), dict(id='g-2', name='two', nets=['no such net'])])
+    def group(**limits):
+        p = json.loads(json.dumps(now)); p['groups'][0].update(limits)
+        r = doc.op('plan.verify', current=p)
+        assert 'reports' in r, r
+        return r, {g['group_id']: g for g in r['reports']}
+    r, g = group()
+    drc = [v for v in doc.op('PcbRunDrc')['violations'] if v['severity'] == 'error' and not v.get('excluded')]
+    assert g['g-1']['unrouted'] == 0 and g['g-1']['drc'] <= len(drc) and g['g-1']['ok'] == (g['g-1']['drc'] == 0)
+    assert g['g-1']['max_length_mm'] > 0 and not g['g-2']['ok'], g
+    owner = {t['uuid']: t['net'] for t in unpack(doc.scene(1))['items'] if t['net']}
+    hurt = sorted({owner[u] for v in drc if v['code'] != 'unconnected_items' for u in v['uuids'] if u in owner})
+    if hurt:
+        g2 = doc.op('plan.verify', current=dict(groups=[dict(id='g', nets=hurt[:1])]))
+        assert g2['reports'][0]['drc'] > 0 and not g2['verified'], (hurt, g2['reports'])
+    assert not group(max_length=g['g-1']['max_length_mm'] / 2)[1]['g-1']['ok'], 'too long, yet verified'
+    doc.apply([dict(uuid=uid, sexpr=None)])
+    r, g = group()
+    assert g['g-1']['unrouted'] >= 1 and not g['g-1']['ok'] and not r['verified'], 'cut net verified'
+    doc.undo()
+    assert doc.text() == text
+    d = doc.op('plan.get_derived', plan=now)
+    layers = re.findall(r'^\t\t\(\d+ "([^"]+\.Cu)"', text, re.M)
+    assert sorted(d['stackup_layers']) == sorted(layers) and d['stackup_layers'][0] == 'F.Cu' and d['stackup_layers'][-1] == 'B.Cu', (d['stackup_layers'], layers)
+    assert [i['item_a'] for i in d['issues'] if i['kind'] == 'missing_net'] == ['g-2'], d['issues']
+    assert not lib.engine('plan.route_step', dict(current=now))['ok'] and not lib.engine('plan.verify', dict(current=now))['ok']
+    assert 'plan' in lib.engine('plan.propose', dict(current={}, proposal=now))
+    print('  plan: verified on real copper, a cut net and an unknown net are not' + (f'; nor {hurt[0]}, which breaks a rule' if hurt else ''))
+
+
 def route(doc):
     text = doc.text()
     for m in re.finditer(r'\n\t\(segment\n\t\t\(start (\S+) (\S+)\)\n\t\t\(end (\S+) (\S+)\)\n\t\t\(width (\S+)\)\n\t\t\(layer "([^"]+)"\)\n\t\t\(net "([^"]+)"\)\n\t\t\(uuid "([^"]+)"\)', text):
@@ -337,7 +379,7 @@ def main():
         tmp = Path(t)
         copy_project(tmp)
         doc = Doc(lib, tmp / f'{name}.kicad_pcb')
-        todo = [lambda: scenes(doc), lambda: strokes(doc), lambda: ratsnest(doc, tmp), lambda: route(doc), libraries]
+        todo = [lambda: scenes(doc), lambda: strokes(doc), lambda: ratsnest(doc, tmp), lambda: route(doc), lambda: plan(doc), libraries]
         failed = []
         def run(what, f):
             try: return f()
