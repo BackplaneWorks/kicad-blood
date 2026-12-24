@@ -216,8 +216,11 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.common.commands.BeginCommit" => begin(mut s.docs[i], c),
         "kiapi.common.commands.EndCommit" => end(mut s.docs[i], c, body),
         "kiapi.common.commands.GetItems" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
-            get_items(s.docs[i], c, uints(body, 2), sp)
+            let kinds = uints(body, 2)
+            if s.docs[i].kind == DOC_SCH {
+                return schematic_items(mut s, root, i, spec, c, kinds)
+            }
+            get_items(s.docs[i], c, kinds)
         }
         "kiapi.common.commands.GetItemsById" => {
             let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
@@ -540,25 +543,45 @@ priv fn opening(item: str) -> str {
     item.clone()
 }
 
-priv fn get_items(d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) -> Reply {
+priv fn schematic_items(mut s: Server, root: u64, target: u64, spec: [u8], c: Call, kinds: Vec<u64>) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    put_uint(mut o, 2, 1)
+    if has(spec, 3) {
+        let sp = resolved_sheet_path(s.docs[root], spec)
+        append_sheet_items(mut o, s.docs[target], c, kinds, sp)
+    } else {
+        // KiCad treats an absent filter differently from an explicit
+        // root path. Preserve repeated IDs on separately annotated uses.
+        let sheets = hierarchy_entries(s.docs[root], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
+        for sheet in sheets {
+            let idx = sheet_document(mut s, root, sheet.file_path) catch { Failed { why } => return refuse(BAD, why) }
+            append_sheet_items(mut o, s.docs[idx], c, kinds, "${sheet.uuid_path}|${sheet.human_path}")
+        }
+    }
+    good("kiapi.common.commands.GetItemsResponse", move o)
+}
+
+priv fn append_sheet_items(mut o: std.bytes.Bytes, d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) {
+    let ids = visible(d, c.actor)
+    let all = kinds.is_empty()
+    for id in ids {
+        let .Some(item) = seen_by(d, c.actor, id) else { continue }
+        let sk = sch_kind_of(item)
+        // lib_symbols definitions share the symbol tag but are not
+        // placed instances and must not appear as extra components.
+        if sk == 0 || (sk == KOT_SCH_SYMBOL && kicad_doc.definition_name(item).is_some()) { continue }
+        if !all && !kinds.contains(sk) { continue }
+        if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
+            put_any(mut o, 3, tname, pb.view_of())
+        }
+    }
+}
+
+priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
     let ids = visible(d, c.actor)
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
     let all = kinds.is_empty()
-    if d.kind == DOC_SCH {
-        for id in ids {
-            let .Some(item) = seen_by(d, c.actor, id) else { continue }
-            let sk = sch_kind_of(item)
-            // lib_symbols definitions share the symbol tag but are not
-            // placed instances and must not appear as extra components.
-            if sk == 0 || (sk == KOT_SCH_SYMBOL && kicad_doc.definition_name(item).is_some()) { continue }
-            if !all && !kinds.contains(sk) { continue }
-            if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
-                put_any(mut o, 3, tname, pb.view_of())
-            }
-        }
-        return good("kiapi.common.commands.GetItemsResponse", move o)
-    }
     for k in kinds {
         if k == 0 || k > 17 { return refuse(BAD, "none of the requested types are valid for a Board object") }
     }
