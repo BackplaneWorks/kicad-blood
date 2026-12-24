@@ -1,65 +1,67 @@
 namespace pcbnew.parts
 
-// Nodes are shared by position and copper layer, including across nets.
-priv struct ChainNode {
-    at: pcbnew.geom.P
+/// CHAIN_TOPOLOGY: the copper of a net chain as a graph from one terminal pad to the other. Places are shared by position
+/// and copper layer, also between nets. Ported step for step, for a second way round makes KiCad add up the whole chain
+/// instead, and its own splits and ties can be that second way.
+priv struct ChainEdge {
+    a: u64
+    b: u64
+    long: f64
+    late: f64
+    // The track, arc or via, or NONE for a tie or a bridge through a part.
+    item: u64
     layer: u64
-    // Destination, distance or delay, and source board item.
-    edges: Vec<(u64, f64, u64)> = []
-    parent: u64 = NONE
-    distance: f64 = 0.0
 }
 
 priv struct ChainGraph {
-    ids: Map<str, u64> = Map.new()
-    nodes: Vec<ChainNode> = []
-    start: u64 = NONE
-    end: u64 = NONE
+    ids: Map<(i64, i64, u64), u64> = Map.new()
+    at: Vec<pcbnew.geom.P> = []
+    layer: Vec<u64> = []
+    edges: Vec<ChainEdge> = []
+    near: Vec<Vec<u64>> = []
 }
 
-priv fn anchor(mut g: ChainGraph, p: pcbnew.geom.P, layer: u64) -> u64 {
-    let key = "${p.x}:${p.y}:$layer"
-    if g.ids.get_view(key) is .Some(n) { return n.to_owned() }
-    let n = g.nodes.len()
-    g.ids.insert(move key, n)
-    g.nodes.push(ChainNode { at: p, layer })
+priv struct ChainStub {
+    at: pcbnew.geom.P
+    layer: u64
+    long: f64 = 0.0
+    late: f64 = 0.0
+    items: Vec<u64> = []
+}
+
+/// The way between the terminal pads and what branches off it.
+priv struct ChainWay {
+    long: f64 = 0.0
+    late: f64 = 0.0
+    stubs: Vec<ChainStub> = []
+    places: Vec<u64> = []
+}
+
+priv fn ChainGraph.node(mut g: ChainGraph, p: pcbnew.geom.P, layer: u64) -> u64 {
+    if g.ids.get_view((p.x, p.y, layer)) is .Some(n) { return n.to_owned() }
+    let n = g.at.len()
+    g.ids.insert((p.x, p.y, layer), n)
+    g.at.push(p)
+    g.layer.push(layer)
+    g.near.push([])
     n
 }
 
-priv fn connect(mut g: ChainGraph, a: u64, b: u64, cost: f64) {
-    route_edge(mut g, a, b, cost, NONE)
-}
-
-priv fn route_edge(mut g: ChainGraph, a: u64, b: u64, cost: f64, source: u64) {
+priv fn ChainGraph.join(mut g: ChainGraph, a: u64, b: u64, long: f64, late: f64, item: u64, layer: u64) {
     if a == b { return }
-    g.nodes[a].edges.push((b, cost, source))
-    g.nodes[b].edges.push((a, cost, source))
+    let n = g.edges.len()
+    g.edges.push(ChainEdge { a, b, long, late, item, layer })
+    g.near[a].push(n)
+    g.near[b].push(n)
 }
 
-// Explore the entire connected component. A cycle anywhere in it makes
-// the trunk ambiguous, even when we reached the second terminal first.
-priv fn trunk(mut g: ChainGraph) -> Option<f64> {
-    if g.start == NONE || g.end == NONE { return .None }
-    let queue = [g.start].to_vec()
-    g.nodes[g.start].parent = g.start
-    let head: u64 = 0
-    while head < queue.len() {
-        let i = queue[head]
-        head += 1
-        for k in 0..g.nodes[i].edges.len() {
-            let e = g.nodes[i].edges[k]
-            if e.0 == g.nodes[i].parent { continue }
-            if g.nodes[e.0].parent != NONE { return .None }
-            let d = g.nodes[i].distance + e.1
-            g.nodes[e.0].parent = i
-            g.nodes[e.0].distance = d
-            queue.push(e.0)
-        }
-    }
-    if g.nodes[g.end].parent == NONE { return .None }
-    .Some(g.nodes[g.end].distance)
+priv fn ChainGraph.leave(mut g: ChainGraph, node: u64, edge: u64) {
+    let rest: Vec<u64> = []
+    for e in g.near[node] { if e != edge { rest.push(e) } }
+    g.near[node] = move rest
 }
 
+/// ChainBridgingDelayPerMm: the first routed item whose class has a tuning profile decides.
 priv fn bridge_rate(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str) -> f64 {
     for it in b.items {
         if !(it.kind is .Track | .Arc | .Via) || b.nets[it.net].chain != chain { continue }
@@ -69,40 +71,128 @@ priv fn bridge_rate(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str) -> f
     0.0
 }
 
-priv fn chain_measure(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, timed: bool, aggregate: f64) -> f64 {
-    let graph = ChainGraph {}
-    let fallback = build_chain(mut graph, s, b, chain, timed)
-    trunk(mut graph) ?? (aggregate + fallback)
-}
-
-// Return the legacy bridge contribution separately. Stubs use per-net
-// totals when there is no unique trunk and never include that allowance.
-priv fn build_chain(mut graph: ChainGraph, s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, timed: bool) -> f64 {
-    let factor = if timed { bridge_rate(s, b, chain) / 1000000.0 } else { 1.0 }
-    let complete = b.chain_ends.contains(chain)
-    let fallback = 0.0
+/// BoardChainBridging: the widest span between the chain's nets in every part, for chains without a way.
+priv fn bridging(b: pcbnew.board.Board, chain: str) -> f64 {
+    let total = 0.0
     for fp in b.fps {
         let longest = 0.0
         for i in fp.first..fp.first + fp.count {
             let a = b.items[i]
             if a.kind != .Pad || b.nets[a.net].chain != chain { continue }
-            if b.chain_ends.get_view(chain) is .Some(ends) {
-                let first = NONE
-                for k in 0..b.copper {
-                    let layer = pcbnew.board.stack_layer(b, k)
-                    if !pcbnew.board.has(a.layers, layer) { continue }
-                    let n = anchor(mut graph, a.at, layer)
-                    if first == NONE { first = n } else { connect(mut graph, first, n, 0.0) }
-                }
-                if a.uuid == ends[0] { graph.start = first }
-                if a.uuid == ends[1] { graph.end = first }
-            }
             for j in i + 1..fp.first + fp.count {
                 let z = b.items[j]
                 if z.kind != .Pad || z.net == a.net || b.nets[z.net].chain != chain { continue }
-                let span = pcbnew.geom.norm(a.at, z.at)
-                longest = std.f64.max(longest, span)
-                if !complete { continue }
+                longest = std.f64.max(longest, pcbnew.geom.norm(a.at, z.at))
+            }
+        }
+        total += longest
+    }
+    total
+}
+
+priv fn chain_measure(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str, timed: bool, aggregate: f64) -> f64 {
+    if chain_way(s, b, chain) is .Some(way) { return if timed { way.late } else { way.long } }
+    let gap = bridging(b, chain)
+    aggregate + (if timed { bridge_rate(s, b, chain) * gap / 1000000.0 } else { gap })
+}
+
+/// The electrical span of a via as LENGTH_DELAY_CALCULATION_ITEM::CalculateViaLayers has it: the layers its tracks are on.
+priv fn track_span(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> (u64, u64) {
+    let used: u64 = 0
+    for j in s.links.near[i] {
+        if j < b.items.len() && b.items[j].kind is .Track | .Arc && b.items[j].net == b.items[i].net { used |= b.items[j].layers }
+    }
+    let first = NONE
+    let last = NONE
+    let top = NONE
+    let bottom: u64 = 0
+    for k in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b, k)
+        if pcbnew.board.has(b.items[i].layers, layer) {
+            if top == NONE { top = k }
+            bottom = k
+        }
+        if pcbnew.board.has(used, layer) { if first == NONE { first = k } else { last = k } }
+    }
+    (if first == NONE { top } else { first }, if last == NONE { bottom } else { last })
+}
+
+/// The way from the first terminal pad to the second, or nothing where the chain has no such pads, is broken or loops.
+priv fn chain_way(s: pcbnew.drc.State, b: pcbnew.board.Board, chain: str) -> Option<ChainWay> {
+    let .Some(ends) = b.chain_ends.get_view(chain) else { return .None }
+    if ends.len() < 2 { return .None }
+    let g = ChainGraph {}
+    let (one, two) = (NONE, NONE)
+    let pads: Vec<u64> = []
+    let runs: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Pad {
+            if it.uuid == ends[0] { one = i }
+            if it.uuid == ends[1] { two = i }
+        }
+        if !(it.kind is .Pad | .Track | .Arc | .Via) || b.nets[it.net].chain != chain { continue }
+        if it.kind == .Pad { pads.push(i) } else { runs.push(i) }
+    }
+    if one == NONE || two == NONE { return .None }
+    let order = [one, two].to_vec()
+    for i in pads { if i != one && i != two { order.push(i) } }
+    let first = NONE
+    let last = NONE
+    let anchors: Vec<Vec<u64>> = []
+    for i in order {
+        let row: Vec<u64> = []
+        for k in 0..b.copper {
+            let layer = pcbnew.board.stack_layer(b, k)
+            if pcbnew.board.has(b.items[i].layers, layer) { row.push(g.node(b.items[i].at, layer)) }
+        }
+        if !row.is_empty() {
+            if i == one { first = row[0] }
+            if i == two { last = row[0] }
+        }
+        anchors.push(move row)
+    }
+    if first == NONE || last == NONE { return .None }
+    for i in runs {
+        let it = b.items[i]
+        let id = s.rules.nets[it.net].timing
+        if it.kind != .Via {
+            let layer = pcbnew.drc.low(it.layers)
+            let x = g.node(it.at, layer)
+            let y = g.node(it.end, layer)
+            g.join(x, y, length(b, i), if id == NONE { 0.0 } else { measure(s, b, [i], id).delay.to_f64() }, i, layer)
+            continue
+        }
+        let stack: Vec<u64> = []
+        for k in 0..b.copper { if pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, k)) { stack.push(k) } }
+        if stack.len() < 2 { continue }
+        let total = 0.0
+        let late = 0.0
+        let sum = 0.0
+        if b.use_height {
+            let (top, bottom) = track_span(s, b, i)
+            let tall = if top == bottom { 0 } else { barrel_height(b, top, bottom) }
+            total = tall.to_f64()
+            if id != NONE { late = barrel_delay(b, i, top, bottom, tall, s.rules.timings[id]).to_f64() }
+            for k in 1..stack.len() { sum += barrel_height(b, stack[k - 1], stack[k]).to_f64() }
+            if total <= 0.0 { total = sum }
+        }
+        for k in 1..stack.len() {
+            let layer = pcbnew.board.stack_layer(b, stack[k - 1])
+            let x = g.node(it.at, layer)
+            let y = g.node(it.at, pcbnew.board.stack_layer(b, stack[k]))
+            let tall = if b.use_height { barrel_height(b, stack[k - 1], stack[k]).to_f64() } else { 0.0 }
+            g.join(x, y, tall, if total > 0.0 { late * (tall / total) } else { late / (stack.len() - 1).to_f64() }, i, layer)
+        }
+    }
+    let rate = bridge_rate(s, b, chain)
+    for fp in b.fps {
+        for i in fp.first..fp.first + fp.count {
+            let a = b.items[i]
+            if a.kind != .Pad || b.nets[a.net].chain != chain { continue }
+            for j in i + 1..fp.first + fp.count {
+                let z = b.items[j]
+                if z.kind != .Pad || z.net == a.net || b.nets[z.net].chain != chain { continue }
                 let common = a.layers & z.layers & pcbnew.board.ALL_CU
                 if common == 0 { continue }
                 let layer: u64 = if fp.back { 2 } else { 0 }
@@ -112,121 +202,148 @@ priv fn build_chain(mut graph: ChainGraph, s: pcbnew.drc.State, b: pcbnew.board.
                         if pcbnew.board.has(common, layer) { break }
                     }
                 }
-                let x = anchor(mut graph, a.at, layer)
-                let y = anchor(mut graph, z.at, layer)
-                connect(mut graph, x, y, span * factor)
+                let span = pcbnew.geom.norm(a.at, z.at)
+                let x = g.node(a.at, layer)
+                let y = g.node(z.at, layer)
+                g.join(x, y, span, rate * span / 1000000.0, NONE, layer)
             }
         }
-        fallback += longest * factor
     }
-    if graph.start == NONE || graph.end == NONE { return fallback }
-    let runs: Vec<u64> = []
-    for i in 0..b.items.len() {
-        let it = b.items[i]
-        if (it.kind is .Track | .Arc | .Via) && b.nets[it.net].chain == chain { runs.push(i) }
+    split_contacts(mut g, b)
+    for row in anchors { for k in 1..row.len() { g.join(row[0], row[k], 0.0, 0.0, NONE, g.layer[row[k]]) } }
+    let .Some(way) = trunk(g, first, last) else { return .None }
+    // A pad on all copper has it on 32 layers for KiCad, and each that the board lacks hangs on the way as an empty stub.
+    for k in 0..order.len() {
+        if anchors[k].len() < b.copper || !(b.pads[b.items[order[k]].sub].kind is .Plated | .Unplated) || !way.places.contains(anchors[k][0]) { continue }
+        for _ in b.copper..32 { way.stubs.push(ChainStub { at: b.items[order[k]].at, layer: 0 }) }
     }
-    for i in runs {
-        let it = b.items[i]
-        let id = s.rules.nets[it.net].timing
-        if it.kind == .Via {
-            let first = NONE
-            let last = NONE
-            for k in 0..b.copper {
-                if pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, k)) {
-                    if first == NONE { first = k }
-                    last = k
+    .Some(way)
+}
+
+/// splitTrackTJunctions: a track is cut where another's end lies on its copper, and an end off the middle is tied to the cut.
+priv fn split_contacts(mut g: ChainGraph, b: pcbnew.board.Board) {
+    let tracks: Vec<u64> = []
+    for e in 0..g.edges.len() { if g.edges[e].item != NONE && b.items[g.edges[e].item].kind == .Track { tracks.push(e) } }
+    for e in tracks {
+        for side in 0..2 {
+            let tip = if side == 0 { g.edges[e].a } else { g.edges[e].b }
+            let p = g.at[tip]
+            let layer = g.layer[tip]
+            let k: u64 = 0
+            // A cut adds edges, which count as well.
+            while k < g.edges.len() {
+                let i = k
+                k += 1
+                let o = g.edges[i].clone()
+                if i == e || o.item == NONE || o.layer != layer { continue }
+                let it = b.items[o.item]
+                if it.kind != .Track { continue }
+                let x = g.at[o.a]
+                let z = g.at[o.b]
+                let ux = (z.x - x.x).to_f64()
+                let uy = (z.y - x.y).to_f64()
+                let whole = ux * ux + uy * uy
+                if whole <= 0.0 { continue }
+                let t = ((p.x - x.x).to_f64() * ux + (p.y - x.y).to_f64() * uy) / whole
+                if !(t > 0.0001 && t < 0.9999) { continue }
+                let hit = pcbnew.geom.pt(pcbnew.geom.round(x.x.to_f64() + ux * t), pcbnew.geom.round(x.y.to_f64() + uy * t))
+                let reach = (it.width + 1) / 2
+                let far = away(it.at, it.end, p)
+                if far != 0 && far >= reach * reach && pcbnew.geom.norm(hit, p) > 1.0 { continue }
+                let cut = g.node(hit, layer)
+                if cut == o.a || cut == o.b { continue }
+                g.leave(o.a, i)
+                g.leave(o.b, i)
+                g.edges[i] = ChainEdge { a: o.a, b: cut, long: o.long * t, late: o.late * t, item: o.item, layer: o.layer }
+                g.near[o.a].push(i)
+                g.near[cut].push(i)
+                g.join(cut, o.b, o.long * (1.0 - t), o.late * (1.0 - t), o.item, o.layer)
+                g.join(tip, cut, 0.0, 0.0, NONE, layer)
+            }
+        }
+    }
+}
+
+priv fn trunk(g: ChainGraph, first: u64, last: u64) -> Option<ChainWay> {
+    let n = g.at.len()
+    let seen: Vec<bool> = []
+    let from: Vec<u64> = []
+    for _ in 0..n {
+        seen.push(false)
+        from.push(NONE)
+    }
+    let stack: Vec<(u64, u64)> = [(first, NONE)].to_vec()
+    while !stack.is_empty() {
+        let (node, edge) = stack.pop() ?? (first, NONE)
+        if seen[node] { continue }
+        seen[node] = true
+        from[node] = edge
+        for e in g.near[node] {
+            if e == edge { continue }
+            let next = if g.edges[e].a == node { g.edges[e].b } else { g.edges[e].a }
+            if seen[next] { return .None }
+            stack.push((next, e))
+        }
+    }
+    if !seen[last] { return .None }
+    let out = ChainWay {}
+    // The way's places are 1, those of a stub gone through already 2.
+    let state: Vec<u8> = []
+    for _ in 0..n { state.push(0) }
+    let used: Vec<bool> = []
+    for _ in g.edges { used.push(false) }
+    let at = last
+    while at != first {
+        state[at] = 1
+        out.places.push(at)
+        let e = from[at]
+        used[e] = true
+        out.long += g.edges[e].long
+        out.late += g.edges[e].late
+        at = if g.edges[e].a == at { g.edges[e].b } else { g.edges[e].a }
+    }
+    state[first] = 1
+    out.places.push(first)
+    for start in 0..n {
+        if !seen[start] || state[start] != 0 { continue }
+        let stub = ChainStub { at: g.at[start], layer: NONE }
+        let branch = NONE
+        let queue = [start].to_vec()
+        state[start] = 2
+        let head: u64 = 0
+        while head < queue.len() {
+            let node = queue[head]
+            head += 1
+            for e in g.near[node] {
+                let q = g.edges[e]
+                let other = if q.a == node { q.b } else { q.a }
+                if !used[e] {
+                    used[e] = true
+                    stub.long += q.long
+                    stub.late += q.late
+                    if q.item != NONE { stub.items.push(q.item) }
+                    if stub.layer == NONE { stub.layer = q.layer }
+                }
+                if state[other] == 1 {
+                    if branch != NONE && branch != other { return .None }
+                    branch = other
+                } else if state[other] == 0 {
+                    state[other] = 2
+                    queue.push(other)
                 }
             }
-            if first == last { continue }
-            let total = barrel_height(b, first, last)
-            let cost = if !timed { total.to_f64() } else if id == NONE { 0.0 } else {
-                barrel_delay(b, i, first, last, total, s.rules.timings[id]).to_f64()
-            }
-            for k in first..last {
-                let x = anchor(mut graph, it.at, pcbnew.board.stack_layer(b, k))
-                let y = anchor(mut graph, it.at, pcbnew.board.stack_layer(b, k + 1))
-                let ratio = if total > 0 { barrel_height(b, k, k + 1).to_f64() / total.to_f64() } else { 1.0 / (last - first).to_f64() }
-                route_edge(mut graph, x, y, cost * ratio, i)
-            }
-        } else {
-            let layer = pcbnew.drc.low(it.layers)
-            let x = anchor(mut graph, it.at, layer)
-            let y = anchor(mut graph, it.end, layer)
-            let cost = length(b, i)
-            if timed {
-                cost = 0.0
-                if id != NONE { cost = line_delay(s.rules.timings[id], layer, length(b, i)).to_f64() }
-            }
-            if it.kind == .Arc { route_edge(mut graph, x, y, cost, i) }
-            else { split_line(mut graph, b, runs, i, x, y, cost) }
         }
+        if branch == NONE { continue }
+        stub.at = g.at[branch]
+        out.stubs.push(move stub)
     }
-    fallback
+    .Some(out)
 }
 
-// Split straight tracks at interior T contacts. An endpoint touching the
-// copper off the centreline joins its projection through a zero-cost edge.
-priv fn split_line(mut g: ChainGraph, b: pcbnew.board.Board, runs: [u64], i: u64, x: u64, y: u64, cost: f64) {
-    let it = b.items[i]
-    let dx = (it.end.x - it.at.x).to_f64()
-    let dy = (it.end.y - it.at.y).to_f64()
-    let den = dx * dx + dy * dy
-    if den == 0.0 { return }
-    let layer = pcbnew.drc.low(it.layers)
-    let radius = std.f64.max(1.0, it.width.to_f64() * 0.5)
-    let cuts: Vec<(f64, u64)> = []
-    for j in runs {
-        let other = b.items[j]
-        if j == i || other.kind != .Track || other.layers != it.layers { continue }
-        for p in [other.at, other.end] {
-            let t = ((p.x - it.at.x).to_f64() * dx + (p.y - it.at.y).to_f64() * dy) / den
-            if t <= 0.0001 || t >= 0.9999 { continue }
-            let hit = pcbnew.geom.point_seg(p, it.at, it.end)
-            if hit.d > radius * radius { continue }
-            let n = anchor(mut g, hit.at, layer)
-            if n == x || n == y { continue }
-            let endpoint = anchor(mut g, p, layer)
-            if n != endpoint {
-                let tied = false
-                for e in g.nodes[n].edges { if e.0 == endpoint && e.1 == 0.0 { tied = true } }
-                if !tied { connect(mut g, n, endpoint, 0.0) }
-            }
-            cuts.push((t, n))
-        }
-    }
-    cuts.sort_by { a, z => a.0.cmp(z.0) }
-    let prev = x
-    let from = 0.0
-    for c in cuts {
-        if prev == c.1 { continue }
-        route_edge(mut g, prev, c.1, (c.0 - from) * cost, i)
-        prev = c.1
-        from = c.0
-    }
-    route_edge(mut g, prev, y, (1.0 - from) * cost, i)
-}
-
-test "chain trunk splits copper contacts and rejects reachable cycles" {
-    let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20260531)
-        (layers (0 F.Cu signal) (2 B.Cu signal))
-        (segment (start 0 0) (end 4 0) (width 0.2) (layer F.Cu) (net "A") (uuid "a"))
-        (segment (start 1 0.05) (end 1 3) (width 0.2) (layer F.Cu) (net "A") (uuid "b")))"#) else {
-        assert false
-        return
-    }
-    let g = ChainGraph {}
-    let a = anchor(mut g, b.items[0].at, 0)
-    let z = anchor(mut g, b.items[0].end, 0)
-    let t = anchor(mut g, b.items[1].at, 0)
-    let end = anchor(mut g, b.items[1].end, 0)
-    g.start = a
-    g.end = end
-    split_line(mut g, b, [0, 1], 0, a, z, 400.0)
-    connect(mut g, t, end, 295.0)
-    let cyclic = g.clone()
-    connect(mut cyclic, t, z, 1.0)
-    assert trunk(mut cyclic).is_none()
-    assert (trunk(mut g) ?? 0.0) == 395.0
+/// BOARD_ITEM::GetPosition, which is the centre of an arc.
+priv fn marker_place(it: pcbnew.board.Item) -> pcbnew.geom.P {
+    if it.kind == .Arc { if pcbnew.geom.arc_center(it.at, it.mid, it.end) is .Some(c) { return c.0 } }
+    it.at
 }
 
 priv fn stub_marker(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
@@ -241,63 +358,24 @@ priv fn stub_marker(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: 
     })
 }
 
-// Each subtree attached to the trunk is a separate stub. Count every
-// edge once even when its source track was split at several T contacts.
-priv fn graph_stubs(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
-                    rule: u64, l: pcbnew.rules.Limit, g: ChainGraph) {
-    let branch = g.end
-    let next = NONE
-    loop {
-        for root in g.nodes[branch].edges {
-            if root.0 == next || root.0 == g.nodes[branch].parent { continue }
-            let items: Vec<u64> = []
-            if root.2 != NONE { items.push(root.2) }
-            let total = root.1
-            let queue = [root.0].to_vec()
-            let head: u64 = 0
-            while head < queue.len() {
-                let n = queue[head]
-                head += 1
-                for e in g.nodes[n].edges {
-                    if e.0 == g.nodes[n].parent { continue }
-                    total += e.1
-                    if e.2 != NONE { items.push(e.2) }
-                    queue.push(e.0)
-                }
-            }
-            stub_marker(mut log, s, b, rule, l, total, g.nodes[branch].at, g.nodes[branch].layer, items)
-        }
-        if branch == g.start { break }
-        next = branch
-        branch = g.nodes[branch].parent
-    }
-}
-
 priv fn check_stubs(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board,
                     groups: Vec<Connection>, rule: u64, l: pcbnew.rules.Limit) {
     let valid: Map<str, bool> = Map.new()
     for group in groups {
         let chain = b.nets[group.net].chain
-        if valid.get_view(chain) is .Some(ok) {
-            if ok.to_owned() { continue }
-        } else {
-            let g = ChainGraph {}
-            if b.chain_ends.contains(chain) {
-                let _ = build_chain(mut g, s, b, chain, l.flags & 2 != 0)
+        if !valid.contains(chain) {
+            let way = chain_way(s, b, chain)
+            valid.insert(chain.clone(), way.is_some())
+            if way is .Some(w) {
+                for q in w.stubs { stub_marker(mut log, s, b, rule, l, if l.flags & 2 != 0 { q.late } else { q.long }, q.at, q.layer, q.items) }
             }
-            if trunk(mut g) is .Some(_) {
-                graph_stubs(mut log, s, b, rule, l, g)
-                valid.insert(chain.clone(), true)
-                continue
-            }
-            valid.insert(chain.clone(), false)
         }
-        // Legacy fallback excludes terminal nets even if the specific pad
-        // was outside this rule's item filter.
+        if valid.get_view(chain) is .Some(ok) { if ok.to_owned() { continue } }
+        // Without a way every net that holds no terminal pad counts as a stub, whatever the rule's items are.
         let terminal = false
         if b.chain_ends.get_view(chain) is .Some(ends) {
             for it in b.items {
-                if it.kind == .Pad && it.net == group.net && (it.uuid == ends[0] || it.uuid == ends[1]) {
+                if it.kind == .Pad && it.net == group.net && ends.contains(it.uuid) {
                     terminal = true
                     break
                 }
@@ -305,6 +383,64 @@ priv fn check_stubs(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: 
         }
         if terminal { continue }
         let first = b.items[group.members[0]]
-        stub_marker(mut log, s, b, rule, l, group.route, first.at, pcbnew.drc.low(first.layers), group.members)
+        stub_marker(mut log, s, b, rule, l, group.route, marker_place(first), pcbnew.drc.low(first.layers), group.members)
+    }
+}
+
+test "a chain's way is split at contacts, and a second way round leaves none" {
+    let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20260531)
+        (layers (0 F.Cu signal) (2 B.Cu signal))
+        (segment (start 0 0) (end 4 0) (width 0.2) (layer F.Cu) (net "A") (uuid "a"))
+        (segment (start 1 0.05) (end 1 3) (width 0.2) (layer F.Cu) (net "A") (uuid "b")))"#) else {
+        assert false
+        return
+    }
+    let g = ChainGraph {}
+    let a = g.node(b.items[0].at, 0)
+    let z = g.node(b.items[0].end, 0)
+    let t = g.node(b.items[1].at, 0)
+    let end = g.node(b.items[1].end, 0)
+    g.join(a, z, 400.0, 40.0, 0, 0)
+    g.join(t, end, 295.0, 29.5, 1, 0)
+    split_contacts(mut g, b)
+    let .Some(way) = trunk(g, a, end) else {
+        assert false
+        return
+    }
+    assert way.long == 395.0 && way.late == 39.5
+    assert way.stubs.len() == 1 && way.stubs[0].long == 300.0 && way.stubs[0].at == pcbnew.geom.pt(1000000, 0)
+    // Two edges between the same two places are a loop too.
+    g.join(t, end, 1.0, 1.0, NONE, 0)
+    assert trunk(g, a, end).is_none()
+}
+
+// What KiCad 10.99.0-bp.17.4 finds on the same copper, with its terminal pads looked up again after loading.
+priv fn chain_findings(copper: str, ends: str) -> Vec<(str, i64)> needs { std.tasks.Tasks } {
+    let src = r#"(kicad_pcb (version 20260531) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)) (setup)
+        (footprint "x" (layer "F.Cu") (uuid "f1") (at 20 0) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A") (uuid "p1")))
+        (footprint "x" (layer "F.Cu") (uuid "f2") (at 30 0) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A") (uuid "p2")))
+        (segment (start 20 0) (end 30 0) (width 0.2) (layer "F.Cu") (net "A") (uuid "s1")) COPPER
+        (net_chains (net_chain (name "c") (members (net "A")) ENDS)))"#.replace("COPPER", copper).replace("ENDS", ends)
+    let out: Vec<(str, i64)> = []
+    let .Ok(b) = try pcbnew.board.parse(src) else { return out }
+    let project = r#"{"board":{"design_settings":{"rules":{"use_height_for_length_calcs":true}}}}"#
+    let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return out }
+    let s = pcbnew.drc.prepare(mut b, project, "(version 1) (rule a (constraint net_chain_length (min 900mm)) (constraint stub_length (min 900mm)))")
+    for v in pcbnew.drc.check(s, b, .None).found {
+        if v.kind is "length_out_of_range" | "net_chain_stub_length" { out.push((v.kind.clone(), v.actual)) }
+    }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    out
+}
+
+test "a chain is as long as its way, and a stub counts its via" {
+    provide { std.tasks.PoolTasks } {
+        let ends = r#"(terminal_pad "p1") (terminal_pad "p2")"#
+        let stub = r#"(segment (start 24 0) (end 24 3) (width 0.2) (layer "F.Cu") (net "A") (uuid "s2"))"#
+        let via = r#"(via (at 24 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "v"))"#
+        assert chain_findings("$stub $via", ends) == [("length_out_of_range", 10000000), ("net_chain_stub_length", 4599998)]
+        // Without terminal pads the chain is the sum of its nets, and so is the one stub.
+        assert chain_findings(stub, "") == [("length_out_of_range", 13000000), ("net_chain_stub_length", 13000000)]
     }
 }
