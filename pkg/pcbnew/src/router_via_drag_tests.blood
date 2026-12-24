@@ -1047,9 +1047,7 @@ test "chain shove refuses a ninth blocker without truncating the row" {
 }
 
 test "split shove separates two stacks at one landing and commits both or neither" {
-    let left = r#"(via micro (at 4.4 5) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000001"))
-        (via micro (at 4.4 5) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000002"))"#
-    let right = left.replace("(at 4.4 5)","(at 5.6 5)").replace("20000000-","30000000-").replace("(net \"B\")","(net \"C\")")
+    let (left,right) = split_pair()
     let src = generated_column().replace("(generated","$left $right (generated")
     let rule = r#"(version 1) (rule "horizontal"
         (condition "A.Position_Y != 5mm")
@@ -1073,4 +1071,65 @@ test "split shove separates two stacks at one landing and commits both or neithe
     let locked = snapshot(move fixed)
     assert preview_stack_shove(mut locked,0,p,"",rule).is_none()
     assert locked.configured[0].index.moving.is_empty()
+}
+
+priv fn split_pair() -> (str,str) {
+    let left = r#"(via micro (at 4.4 5) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000001"))
+        (via micro (at 4.4 5) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000002"))"#
+    let right = left.replace("(at 4.4 5)","(at 5.6 5)").replace("20000000-","30000000-").replace("(net \"B\")","(net \"C\")")
+    (move left,move right)
+}
+
+test "split shove propagates both branches and rolls back a blocked chain" {
+    let (left,right) = split_pair()
+    let outer_l = left.replace("(at 4.4 5)","(at 3.2 5)").replace("20000000-","40000000-").replace("(net \"B\")","(net \"D\")")
+    let outer_r = right.replace("(at 5.6 5)","(at 6.8 5)").replace("30000000-","50000000-").replace("(net \"C\")","(net \"E\")")
+    let src = generated_column().replace("(generated","$left $right $outer_l $outer_r (generated")
+    let rule = r#"(version 1) (rule "branches"
+        (condition "A.Position_Y != 5mm || (A.NetName == 'B' && A.Position_X != 3.7mm) || (A.NetName == 'C' && A.Position_X != 6.3mm)")
+        (constraint disallow micro_via))"#
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(5000000,5000000)
+    let .Some(plan) = preview_stack_shove(mut snap,0,p,"",rule) else { assert false; return }
+    assert plan.companions.len() == 9 && snap.configured[0].index.moving.is_empty()
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,[],reg) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    let xs = [5000000i64,3700000,6300000,2500000,7500000]
+    for i in 0..xs.len() {
+        assert after.items[2*i].at == plane(pt(xs[i],5000000))
+        assert after.items[2*i+1].at == after.items[2*i].at
+    }
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+    let fixed = pcbnew.board.parse(src.replace("(at 6.8 5)","(locked yes) (at 6.8 5)"))?
+    let locked = snapshot(move fixed)
+    assert preview_stack_shove(mut locked,0,p,"",rule).is_none()
+    assert locked.configured[0].index.moving.is_empty()
+}
+
+test "split shove shares the eight blocker limit across branches" {
+    let (left,right) = split_pair()
+    let outer_l = left.replace("(at 4.4 5)","(at 3.2 5)").replace("20000000-","40000000-").replace("(net \"B\")","(net \"D\")")
+    let outer_r = right.replace("(at 5.6 5)","(at 6.8 5)").replace("30000000-","50000000-").replace("(net \"C\")","(net \"E\")")
+    let src = generated_column().replace("(generated","$left $right $outer_l $outer_r (generated")
+    let rule = r#"(version 1) (rule "branches"
+        (condition "A.Position_Y != 5mm || (A.NetName == 'B' && A.Position_X != 3.7mm) || (A.NetName == 'C' && A.Position_X != 6.3mm)")
+        (constraint disallow micro_via))"#
+    let tail = ""
+    for i in 0..5i64 {
+        let center = coord(pt(8000000+i*1200000,5000000))
+        tail.push(outer_r.replace("(at 6.8 5)","(at $center)").replace("50000000-","6000000$i-").replace("(net \"E\")","(net \"E$i\")"))
+        if i < 3 { continue }
+        let b = pcbnew.board.parse(src.replace("(generated","$tail (generated"))?
+        let snap = snapshot(move b)
+        let plan = preview_stack_shove(mut snap,0,pt(5000000,5000000),"",rule)
+        assert snap.configured[0].index.moving.is_empty()
+        if i == 4 { assert plan.is_none(); continue }
+        let .Some(row) = plan else { assert false; return }
+        assert row.companions.len() == 17
+    }
 }

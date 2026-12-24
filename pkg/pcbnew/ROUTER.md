@@ -672,14 +672,14 @@ locked members can prevent a move. Attached traces walk around obstacles.
 When a landing hits another net's microvia column, the router can move
 a blocking stack with its own generator and attached leads. It samples
 eight directions in 0.1 mm coordinate steps within 2 mm. It tries up to
-32 candidate positions per blocker. Up to eight stacks directly blocking
-the landing can move in different directions. Each avoids the others'
-old sites and previously accepted destinations. The router does not
-backtrack or reroute a lead shared by two blockers. For a single direct
-blocker it can also move up to eight stacks in a chain by the same
-offset. Each stack retains its own generator. The search can miss
-valid positions between samples. With custom rules the pair check uses the full
-search radius as a clearance floor.
+32 candidate positions per direct blocker. Stacks blocking the landing
+can move in different directions. Each can push a chain of stacks by
+its own offset. The limit is eight blocking stacks across all chains.
+Each chain avoids the others' old sites and previously accepted
+destinations. Each stack retains its own generator. The router does
+not backtrack or reroute a lead shared by two blockers. The search can
+miss valid positions between samples. With custom rules the pair check
+uses the full search radius as a clearance floor.
 
 ## Replaying router fixtures
 
