@@ -2,11 +2,15 @@
 """Compares pcbnew.drc with `kicad-cli pcb drc` over a folder of boards.
 
 usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME] [--strict-ratsnest] [--strict-edges]
+                     [--positions TYPE] [--fail-on-diff]
 Set KICAD_SHARE to the oracle's share/kicad directory. KICAD_FP_TABLE
 optionally points to a global fp-lib-table instead of the template table.
 CORPUS/<name>/ holds x.kicad_pcb (or any one board), its project and rules, and
 drc.json from: kicad-cli pcb drc --format json --severity-all --all-track-errors.
 Violations match on type and the set of item uuids, counted with repeats.
+Anonymous missing-edge markers also match on position. --positions TYPE adds exact
+nanometre coordinates to the key for that type (repeatable, or use "all").
+Position matching requires exact item IDs even for edges and airwires.
 The sev column counts severity or exclusion differences on matched items.
 KiCad stops at 199 errors of a type; such a type is only checked for reported
 items that this engine misses and is listed as `capped`.
@@ -23,7 +27,21 @@ ap.add_argument("--strict-edges", action="store_true",
                 help="require the specific edge UUID as well as the affected item UUID")
 ap.add_argument("--strict-ratsnest", action="store_true",
                 help="compare open-connection endpoint UUIDs and severity instead of just counts")
+ap.add_argument("--positions", action="append", default=[], metavar="TYPE",
+                help="match marker coordinates and exact item IDs for TYPE or all (repeatable)")
+ap.add_argument("--fail-on-diff", action="store_true",
+                help="exit nonzero on any differing or unreadable board, regardless of -t")
 A = ap.parse_args()
+
+def positional(kind):
+    return "all" in A.positions or kind in A.positions
+
+def check_position(kind, ids):
+    return positional(kind) or (kind == "invalid_outline" and not ids)
+
+def marker_key(ids, x, y):
+    return (*ids, f"@{x},{y}nm")
+
 
 def one(d):
     pcb = [p for p in glob.glob(d + "/*.kicad_pcb") if not p.endswith("-bak")]
@@ -51,6 +69,8 @@ def one(d):
         f = line.split(" ")
         k = tuple(identity(x) for x in f[7:9])
         if f[0] not in EDGE_TYPES: k = tuple(sorted(k))   # KiCad's JSON lists two items at most
+        if check_position(f[0], k):
+            k = marker_key(k, int(f[2]), int(f[3]))
         ours[f[0]][k] += 1; sev[f[0], k][f[1], excluded] += 1
         excluded = False
         info[f[0], k] = line
@@ -63,6 +83,11 @@ def one(d):
         # for malformed contours, including a lone arc paired with itself.
         if v["type"] == "invalid_outline" and len(v["items"]) == 1 and v["items"][0]["description"] == "PCB":
             k = ()
+        if check_position(v["type"], k):
+            scale = {"mm": 1000000, "in": 25400000, "mils": 25400, "mil": 25400}[j["coordinate_units"]]
+            # KiCad omits the position for layerless diagnostics at the origin.
+            pos = v.get("pos", {"x": 0, "y": 0})
+            k = marker_key(k, round(pos["x"] * scale), round(pos["y"] * scale))
         ref[v["type"]][k] += 1; rsev[v["type"], k][v["severity"], v.get("excluded", False)] += 1
         info.setdefault((v["type"], k), v["description"] + " " + str([i.get("pos") for i in v["items"]]))
 
@@ -78,10 +103,10 @@ with cf.ThreadPoolExecutor(A.j) as pool:
         ours, ref, sev, rsev, info = res; good = True
         for t in set(ours) | set(ref):
             o, r = ours.get(t, collections.Counter()), ref.get(t, collections.Counter())
-            if t == "unconnected_items" and not A.strict_ratsnest:   # pairs depend on the ratsnest's choice: compare counts
+            if t == "unconnected_items" and not A.strict_ratsnest and not positional(t):   # pairs depend on the ratsnest's choice: compare counts
                 o, r = collections.Counter({(): sum(o.values())}), collections.Counter({(): sum(r.values())})
             both, miss, extra = o & r, r - o, o - r
-            if t in EDGE_TYPES and not A.strict_edges and miss and extra:
+            if t in EDGE_TYPES and not A.strict_edges and not positional(t) and miss and extra:
                 # Both reports list the edge first. A shared edge never
                 # substitutes for a different affected pad, track or text.
                 remaining = {x: sev[t, x] - rsev[t, x] for x in extra}
@@ -105,7 +130,7 @@ with cf.ThreadPoolExecutor(A.j) as pool:
             if capped: c["capped"] += 1; c["beyond"] += sum(extra.values())
             else: c["extra"] += sum(extra.values())
             severity_diff = sum(min(o[k], r[k]) - sum((sev[t, k] & rsev[t, k]).values())
-                                for k in both if (t != "unconnected_items" or A.strict_ratsnest) and o[k])
+                                for k in both if (t != "unconnected_items" or A.strict_ratsnest or positional(t)) and o[k])
             c["sev"] += severity_diff
             if severity_diff or miss or (extra and not capped): c["boards"] += 1; good = False
             if A.t in (None, t):
@@ -119,3 +144,5 @@ print("boards", len(dirs) - failures, "failed", failures, "identical", clean, "s
 if A.v:
     for t in ex:
         for e in ex[t][:40]: print(t, *e)
+if A.fail_on_diff and (not dirs or clean != len(dirs)):
+    raise SystemExit(1)
