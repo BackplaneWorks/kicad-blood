@@ -7,6 +7,15 @@ pub struct SvgPage {
     pub date: str
     /// View box in internal units.
     pub view: Box
+    /// The view box is a part of the drawing, which goes with it where the canvas is viewed from, and not the page.
+    pub boxed: bool = false
+    /// Decimals of most numbers.
+    pub digits: u64 = 4
+    /// The width and height of the page. A mirrored drawing is mirrored in the one, and KiCad counts up from the other.
+    pub across: i64 = 0
+    pub down: i64 = 0
+    /// How the file begins, up to the end of what lies fixed on the page.
+    pub head: Option<View> = .None
 }
 
 fn hex2(mut out: std.bytes.Bytes, v: f64) {
@@ -41,29 +50,55 @@ struct Svg {
     left: bool = true
     dash_ratio: f64
     gap_ratio: f64
+    digits: u64
+    across: f64
+    down: f64
+    view: View
+    /// Nothing is moved, scaled or mirrored.
+    plain: bool
 }
+
+fn is_plain(v: View) -> bool { v.off.x == 0 && v.off.y == 0 && v.scale == 1.0 && !v.mirror }
+
+fn Svg.look(mut s: Svg, v: View) {
+    s.view = v
+    s.plain = is_plain(v)
+}
+
+// Where on the page something is, and how long, in millimetres.
+fn Svg.x(s: Svg, x: i64) -> f64 {
+    if s.plain { return x.to_f64() * s.unit }
+    let v = (x - s.view.off.x).to_f64() * s.view.scale
+    if s.view.mirror { (s.across - v) * s.unit - s.across * s.unit } else { v * s.unit }
+}
+
+fn Svg.y(s: Svg, y: i64) -> f64 {
+    if s.plain { return y.to_f64() * s.unit }
+    // There and back, for the same last digit as KiCad.
+    (s.down - (s.down - (y - s.view.off.y).to_f64() * s.view.scale)) * s.unit
+}
+
+fn Svg.long(s: Svg, v: f64) -> f64 { if s.plain { v * s.unit } else { v * s.view.scale * s.unit } }
 
 fn same_pen(a: Pen, b: Pen) -> bool {
     a.width == b.width && a.dash == b.dash && a.color.r == b.color.r && a.color.g == b.color.g &&
         a.color.b == b.color.b && a.color.a == b.color.a
 }
 
-fn Svg.num(mut s: Svg, v: f64) { push_fixed(mut s.out, v, 4) }
+fn Svg.num(mut s: Svg, v: f64) { push_fixed(mut s.out, v, s.digits) }
 
-fn Svg.xy(mut s: Svg, x: f64, y: f64, sep: str) {
-    s.num(x * s.unit)
+fn Svg.pt(mut s: Svg, p: P, sep: str) {
+    s.num(s.x(p.x))
     s.out.push_str(sep)
-    s.num(y * s.unit)
+    s.num(s.y(p.y))
 }
-
-fn Svg.pt(mut s: Svg, p: P, sep: str) { s.xy(p.x.to_f64(), p.y.to_f64(), sep) }
 
 fn Svg.dashes(mut s: Svg, pen: Pen) {
     if pen.dash == SOLID || pen.dash > DASHDOTDOT {
         s.out.push_str("stroke-dasharray:none;")
         return
     }
-    let w = pen.width.to_f64() * s.unit
+    let w = s.long(pen.width.to_f64())
     let dash = std.f64.max(s.dash_ratio - 1.0, 1.0) * w
     let dot = 0.2 * w
     let gap = std.f64.max(s.gap_ratio + 1.0, 1.0) * w
@@ -73,7 +108,7 @@ fn Svg.dashes(mut s: Svg, pen: Pen) {
     s.out.push_str("stroke-dasharray:")
     for i in 0..marks.len() {
         if i > 0 { s.out.push_byte(',') }
-        push_fixed(mut s.out, marks[i], if pen.dash == DASHED { 4 } else { 6 })
+        push_fixed(mut s.out, marks[i], if pen.dash == DASHED { s.digits } else { 6 })
     }
     s.out.push_byte(';')
 }
@@ -95,7 +130,7 @@ fn Svg.body(mut s: Svg, pen: Pen, fill: bool, extra: str) {
         s.out.push_str("\nstroke:")
         push_color(mut s.out, pen.color)
         s.out.push_str("; stroke-width:")
-        s.num(pen.width.to_f64() * s.unit)
+        s.num(s.long(pen.width.to_f64()))
         s.out.push_str("; stroke-opacity:")
         s.num(pen.color.a)
         s.out.push_str("; \nstroke-linecap:round; stroke-linejoin:round;")
@@ -158,10 +193,14 @@ fn Svg.poly(mut s: Svg, pts: [P], pen: Pen, fill: bool, closed: bool) {
 fn Svg.rect(mut s: Svg, a: P, b: P, pen: Pen, fill: bool) {
     s.set(pen, fill)
     let r = box_of(a, b)
-    let x0 = r.x.to_f64() * s.unit
-    let y0 = r.y.to_f64() * s.unit
-    let w = r.right().to_f64() * s.unit - x0
-    let h = r.bottom().to_f64() * s.unit - y0
+    let x0 = s.x(r.x)
+    let y0 = s.y(r.y)
+    let w = s.x(r.right()) - x0
+    let h = s.y(r.bottom()) - y0
+    if w < 0.0 {
+        w = -w
+        x0 -= w
+    }
     if w == 0.0 || h == 0.0 {
         let names = [" y1=\"", " x2=\"", " y2=\""]
         let v = [y0, x0 + w, y0 + h]
@@ -195,11 +234,11 @@ fn Svg.circle(mut s: Svg, at: P, d: i64, pen: Pen, fill: bool) {
         s.left = true
     }
     s.out.push_str("<circle cx=\"")
-    s.num(at.x.to_f64() * s.unit)
+    s.num(s.x(at.x))
     s.out.push_str("\" cy=\"")
-    s.num(at.y.to_f64() * s.unit)
+    s.num(s.y(at.y))
     s.out.push_str("\" r=\"")
-    s.num(r * s.unit)
+    s.num(s.long(r))
     s.out.push_str("\" /> \n")
 }
 
@@ -218,10 +257,15 @@ fn Svg.arc(mut s: Svg, at: PF, radius: f64, start: f64, sweep: f64, pen: Pen, fi
         a = b
         b = t
     }
-    let r = radius * s.unit
+    if s.view.mirror {
+        let t = a
+        a = 180.0 - b
+        b = 180.0 - t
+    }
+    let r = s.long(radius)
     // The centre is cut to whole units, the angles and radius are not.
-    let cx = at.x.to_i64().to_f64() * s.unit
-    let cy = at.y.to_i64().to_f64() * s.unit
+    let cx = s.x(at.x.to_i64())
+    let cy = s.y(at.y.to_i64())
     let p = spin(PF { x: r, y: 0.0 }, a)
     let q = spin(PF { x: r, y: 0.0 }, b)
     let t1 = a * RADIANS
@@ -261,25 +305,25 @@ fn Svg.words(mut s: Svg, t: Label, width: i64) {
     let y = t.at.y + (if t.vjust == MID { t.h / 2 } else if t.vjust == LOW { t.h } else { 0 })
     if t.angle != 0.0 {
         s.out.push_str("<g transform=\"rotate(")
-        push_fixed(mut s.out, -turn(t.angle), 6)
+        push_fixed(mut s.out, if s.view.mirror { turn(t.angle) } else { -turn(t.angle) }, 6)
         s.out.push_byte(' ')
         s.pt(t.at, " ")
         s.out.push_str(")\">\n")
     }
     s.out.push_str("<text x=\"")
-    s.num(t.at.x.to_f64() * s.unit)
+    s.num(s.x(t.at.x))
     s.out.push_str("\" y=\"")
-    s.num(y.to_f64() * s.unit)
+    s.num(s.y(y))
     s.out.push_str("\"\n")
-    if t.mirror {
+    if t.mirror != s.view.mirror {
         s.out.push_str("transform=\"scale(-1 1) translate(")
-        push_fixed(mut s.out, -2.0 * (t.at.x.to_f64() * s.unit), 6)
+        push_fixed(mut s.out, -2.0 * s.x(t.at.x), 6)
         s.out.push_str(" 0)\"\n")
     }
     s.out.push_str("textLength=\"")
-    s.num(width.to_f64() * s.unit)
+    s.num(s.long(width.to_f64()))
     s.out.push_str("\" font-size=\"")
-    s.num((t.w * 4 / 3).to_f64() * s.unit)
+    s.num(s.long((t.w * 4 / 3).to_f64()))
     s.out.push_str("\" lengthAdjust=\"spacingAndGlyphs\"\ntext-anchor=\"")
     s.out.push_str(if t.hjust == LOW { "start" } else if t.hjust == MID { "middle" } else { "end" })
     s.out.push_str("\" opacity=\"0\" stroke-opacity=\"0\">")
@@ -330,18 +374,32 @@ fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
 
 /// The whole SVG file for one page.
 pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
+    let head = page.head ?? c.view
     let s = Svg {
+        digits: page.digits, across: page.across.to_f64(), down: page.down.to_f64(), view: head, plain: is_plain(head)
         out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / c.per_mm, style: .None
         dash_ratio: c.dash_ratio, gap_ratio: c.gap_ratio
     }
     s.out.push_str("<?xml version=\"1.0\" standalone=\"no\"?>\n <!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \n \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"> \n<svg\n  xmlns:svg=\"http://www.w3.org/2000/svg\"\n  xmlns=\"http://www.w3.org/2000/svg\"\n  xmlns:xlink=\"http://www.w3.org/1999/xlink\"\n  xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\"\n  version=\"1.1\"\n  width=\"")
+    let left = 0.0
+    let top = 0.0
     let w = page.view.w.to_f64() * s.unit
     let h = page.view.h.to_f64() * s.unit
+    if page.boxed {
+        let k = head.scale * s.unit
+        left = (page.view.x - head.off.x).to_f64() * k
+        top = (page.view.y - head.off.y).to_f64() * k
+        w = page.view.w.to_f64() * k
+        h = page.view.h.to_f64() * k
+    }
+    if head.mirror { left = -left - w }
     s.num(w)
     s.out.push_str("mm\" height=\"")
     s.num(h)
     s.out.push_str("mm\" viewBox=\"")
-    s.xy(page.view.x.to_f64(), page.view.y.to_f64(), " ")
+    s.num(left)
+    s.out.push_byte(' ')
+    s.num(top)
     s.out.push_byte(' ')
     s.num(w)
     s.out.push_byte(' ')
@@ -352,7 +410,11 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
     s.out.push_str(page.date)
     s.out.push_str(" </title>\n  <desc>Image generated by ")
     push_xml(mut s.out, page.creator)
-    s.out.push_str(" </desc>\n<g style=\"fill:#000000; fill-opacity:1.0000;stroke:#000000; stroke-opacity:1.0000;\nstroke-linecap:round; stroke-linejoin:round;\"\n transform=\"translate(0 0) scale(1 1)\">\n")
+    s.out.push_str(" </desc>\n<g style=\"fill:#000000; fill-opacity:")
+    s.num(1.0)
+    s.out.push_str(";stroke:#000000; stroke-opacity:")
+    s.num(1.0)
+    s.out.push_str(";\nstroke-linecap:round; stroke-linejoin:round;\"\n transform=\"translate(0 0) scale(1 1)\">\n")
     // Letters of an outline font leave no pen, and the lines of a table after them are drawn with that.
     let letters = false
     let bare = false
@@ -361,6 +423,7 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
     let wide: i64 = -1
     for i in 0..c.ops.len() {
         let op = c.ops[i]
+        if i == c.fixed && i > 0 { s.look(c.view) }
         while turn < c.turns.len() && c.turns[turn] <= i {
             s.left = true
             turn += 1
@@ -406,19 +469,34 @@ pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
             .Text(t) => s.text(t, op.pen, mut font),
             .Image(at, size, png) => {
                 s.out.push_str("<image x=\"")
-                push_fixed(mut s.out, (at.x.to_f64() - size.x / 2.0).to_i64().to_f64() * s.unit, 6)
+                push_fixed(mut s.out, s.x((at.x.to_f64() - size.x / 2.0).to_i64()), 6)
                 s.out.push_str("\" y=\"")
-                push_fixed(mut s.out, (at.y.to_f64() - size.y / 2.0).to_i64().to_f64() * s.unit, 6)
+                push_fixed(mut s.out, s.y((at.y.to_f64() - size.y / 2.0).to_i64()), 6)
                 s.out.push_str("\" xlink:href=\"data:image/png;base64,")
                 push_base64(mut s.out, png)
                 s.out.push_str("\"\npreserveAspectRatio=\"none\" width=\"")
-                s.num(size.x * s.unit)
+                s.num(s.long(size.x))
                 s.out.push_str("\" height=\"")
-                s.num(size.y * s.unit)
+                s.num(s.long(size.y))
                 s.out.push_str("\" />")
             }
         }
     }
     s.out.push_str("</g> \n</svg>\n")
     s.out
+}
+
+test "a view moves, scales and mirrors what comes after the frame" {
+    let c = Canvas.new(1000000.0)
+    c.rect(P { x: 0, y: 0 }, P { x: 1000000, y: 2000000 }, true, 0)
+    c.fixed = 1
+    c.circle(P { x: 3000000, y: 4000000 }, 2000000, true, 0)
+    c.view = View { off: P { x: 1000000, y: 1000000 }, scale: 2.0, mirror: true }
+    let page = SvgPage { name: "x", creator: "y", date: "z", view: Box { x: 0, y: 0, w: 10000000, h: 8000000 }, digits: 3, across: 10000000, down: 8000000, head: .Some(as_drawn()) }
+    let font = Font.new()
+    let text = write_svg(c, page, mut font).into_str_lossy()
+    assert text.contains("viewBox=\"0.000 0.000 10.000 8.000\"") && text.contains("fill-opacity:1.000;stroke")
+    assert text.contains("<rect x=\"0.000000\" y=\"0.000000\" width=\"1.000000\" height=\"2.000000\"")
+    // Mirrored about the left edge of the page, as KiCad does it.
+    assert text.contains("<circle cx=\"-4.000\" cy=\"6.000\" r=\"2.000\"")
 }

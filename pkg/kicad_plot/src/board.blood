@@ -36,6 +36,10 @@ pub struct BoardOptions {
     /// 0 fits the board to the page.
     pub scale: f64 = 1.0
     pub mirror: bool = false
+    /// Everything counts from the drill origin; a board that is centred does not.
+    pub from_drill_origin: bool = false
+    /// Light on dark, as for etching.
+    pub negative: bool = false
     /// Drawn for a Gerber file, with its pads as flashes.
     pub gerber: bool = false
 }
@@ -627,6 +631,34 @@ pub fn BoardPlot.layer_of(b: BoardPlot, name: str) -> Option<u64> {
 }
 
 pub fn BoardPlot.title_of(b: BoardPlot, layer: u64) -> str { b.titles[layer].clone() }
+
+/// The layers of `picked` with every copper layer of the board, from the bottom up as KiCad puts them then.
+pub fn BoardPlot.with_copper(b: BoardPlot, picked: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = [2, 3, 15, 7, 11, 29, 33]
+    for i in 0..30 { order.push(62 - 2 * i) }
+    for i in [0u64, 1, 13, 5, 9, 31, 35, 17, 19, 21, 23] { order.push(i) }
+    for i in 0..45 { order.push(127 - 2 * i) }
+    order.push(27)
+    order.push(25)
+    let out: Vec<u64> = []
+    for i in order { if picked.contains(i) || is_copper(i) && b.enabled.has(i) { out.push(i) } }
+    out
+}
+
+/// Makes the page as large as a board of `w` by `h`; everything counts from the board's own origin then.
+pub fn BoardPlot.fit_page(mut b: BoardPlot, w: i64, h: i64) {
+    b.w = std.f64.max(w.to_f64() / 25400.0, 10.0)
+    b.h = std.f64.max(h.to_f64() / 25400.0, 10.0)
+    b.paper = "User"
+    b.o.from_drill_origin = false
+}
+
+/// How the frame lies on the page, which is neither scaled nor mirrored.
+pub fn BoardPlot.frame_view(b: BoardPlot) -> View {
+    let v = as_drawn()
+    if b.o.from_drill_origin { v.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
+    v
+}
 
 /// Whether a layer is one the board has; copper layers it lacks are not plotted.
 pub fn BoardPlot.keeps(b: BoardPlot, layer: u64) -> bool { !is_copper(layer) || b.enabled.has(layer) }
@@ -2072,7 +2104,10 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
 // How the drawing lies on the page: as it is, or centred when it has another size.
 fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
     let v = View { off: P { x: 0, y: 0 }, scale: b.o.scale, mirror: b.o.mirror }
-    if b.o.scale == 1.0 { return v }
+    if b.o.scale == 1.0 {
+        if b.o.from_drill_origin { v.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
+        return v
+    }
     let area = b.area()?
     let w = near(b.w * 25400.0).to_f64()
     let h = near(b.h * 25400.0).to_f64()
@@ -2102,12 +2137,21 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
         c.fixed = c.ops.len()
     }
     c.view = b.view()?
+    if b.o.negative {
+        let ground = b.area()?.grown(5000000)
+        c.pen.color = rgb(255, 255, 255)
+        c.rect(P { x: ground.x, y: ground.y }, P { x: ground.right(), y: ground.bottom() }, true, 0)
+    }
+    let white = false
     for run in runs {
         b.drew = []
         for _ in 0..b.parts.len() { b.drew.push(false) }
         let on = no_layers()
-        c.turns.push(c.ops.len())
+        // Black is picked for every layer, then its own colour. Without colours that is a new pen after white alone.
+        if b.o.mono && white { c.turns.push(c.ops.len()) }
+        white = false
         for layer in run {
+            if !b.o.mono { c.turns.push(c.ops.len()) }
             b.layer(mut c, layer)?
             on = on.with(only(layer))
         }
@@ -2121,6 +2165,7 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
         if !mapped {
             if b.o.drill != 0 { c.turns.push(c.ops.len()) }
             b.drill_marks(mut c, on)
+            white = b.o.drill != 0 && c.pen.color.r == 1.0
         }
         if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
     }
@@ -2129,6 +2174,12 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
             let k = c.ops[i].pen.color
             let v = if k.r == 1.0 && k.g == 1.0 && k.b == 1.0 && k.a == 1.0 { 255 } else { 0 }
             c.ops[i].pen.color = rgb(v, v, v)
+        }
+    }
+    if b.o.negative {
+        for i in c.fixed..c.ops.len() {
+            let k = c.ops[i].pen.color
+            c.ops[i].pen.color = Color { r: 1.0 - k.r, g: 1.0 - k.g, b: 1.0 - k.b, a: k.a }
         }
     }
     move c

@@ -206,6 +206,10 @@ struct BoardRequest {
     many: bool = false
     single: bool = false
     pages: bool = false
+    /// Every copper layer of the board, whatever layers are named.
+    all_copper: bool = false
+    /// Decimals in an SVG file.
+    digits: u64 = 4
     board: kicad_plot.BoardOptions = kicad_plot.BoardOptions {}
 }
 
@@ -225,8 +229,10 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
             r.board.theme = args[i].clone()
         } else if a == "--drill-shape-opt" && has {
             r.board.drill = std.num.parse_u64(args[i]) catch { _ => return .None }
-        } else if pdf && a == "--scale" && has {
+        } else if a == "--scale" && has {
             r.board.scale = std.num.parse_f64(args[i]) catch { _ => return .None }
+        } else if !pdf && a == "--precision" && has {
+            r.digits = std.num.parse_u64(args[i]) catch { _ => return .None }
         } else if !pdf && a == "--page-size-mode" && has {
             if args[i] == "2" { r.fit = true }
         } else { taken = false }
@@ -236,9 +242,11 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
         }
         if pdf && a == "--mode-separate" { r.many = true } else if pdf && a == "--mode-multipage" { r.pages = true } else if pdf && (a == "--ibt" || a == "--include-border-title") {
             r.frame = true
-        } else if pdf && (a == "--erd" || a == "--exclude-refdes") { r.board.refs = false } else if pdf && (a == "--ev" || a == "--exclude-value") {
+        } else if (a == "--erd" || a == "--exclude-refdes") { r.board.refs = false } else if (a == "--ev" || a == "--exclude-value") {
             r.board.values = false
-        } else if pdf && a == "--no-property-popups" { r.board.popups = false } else if a == "--black-and-white" { r.board.mono = true } else if pdf && (a == "-m" || a == "--mirror") {
+        } else if pdf && a == "--no-property-popups" { r.board.popups = false } else if a == "--black-and-white" { r.board.mono = true } else if !pdf && (a == "-n" || a == "--negative") { r.board.negative = true } else if !pdf && a == "--use-drill-origin" {
+            r.board.from_drill_origin = true
+        } else if !pdf && a == "--all-copper-layers" { r.all_copper = true } else if (a == "-m" || a == "--mirror") {
             r.board.mirror = true
         } else if a == "--sp" || a == "--sketch-pads-on-fab-layers" { r.board.sketch_pads = true } else if a == "--spn" || a == "--sketch-pad-numbers" {
             r.board.pad_numbers = true
@@ -250,7 +258,7 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
             r.input = a.clone()
         } else { return .None }
     }
-    if r.input.is_empty() || r.layers.is_empty() || r.board.drill > 2 || r.board.scale < 0.0 || r.fit && r.frame { return .None }
+    if r.input.is_empty() || r.layers.is_empty() || r.board.drill > 2 || r.board.scale < 0.0 || r.digits > 9 { return .None }
     if pdf && r.many && r.pages { return .None }
     r.board.frame = r.frame
     r.board.pdf = pdf
@@ -432,11 +440,29 @@ priv fn board_stem(path: str) -> str {
     if stem.ends_with(".kicad_pcb") { stem[0..(stem.len() - 10)].clone() } else { stem }
 }
 
+// The box around the outline of the board, when it is closed.
+fn outline_box(path: str) -> Option<kicad_plot.Box> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let b = pcbnew.board.parse(text) catch { _ => return .None }
+    let ids: Vec<u64> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) { ids.push(i) } }
+    let .Some(rings) = pcbnew.outline.sound(b, ids) else { return .None }
+    let box: Option<kicad_plot.Box> = .None
+    for ring in rings {
+        for q in ring {
+            let at = kicad_plot.Box { x: q.x, y: q.y, w: 0, h: 0 }
+            box = .Some(if box is .Some(o) { o.join(at) } else { at })
+        }
+    }
+    box
+}
+
 pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
     if !r.many && r.out.ends_with("/") { return BRIDGE }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let .Some(all) = b.pick(r.layers) else { return BRIDGE }
+    if r.all_copper { all = b.with_copper(all) }
     let .Some(common) = b.pick(r.common) else { return BRIDGE }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -447,6 +473,14 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     }
     if runs.is_empty() { return BRIDGE }
     let stem = board_stem(r.input)
+    let view = kicad_plot.Box { x: 0, y: 0, w: b.w.to_i64() * 25400, h: b.h.to_i64() * 25400 }
+    if r.fit {
+        view = b.area() catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        // The page is the outline without its lines, where there is one.
+        let page = view
+        if r.frame || r.board.scale != 1.0 { if outline_box(r.input) is .Some(o) { page = o } }
+        b.fit_page(page.w, page.h)
+    }
     // Everything is drawn before anything is written, as the bridge may have to do it all.
     let pages: Vec<(str, kicad_plot.Canvas)> = []
     if r.many {
@@ -461,13 +495,12 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     }
     let font = kicad_plot.Font.new()
     let date = timestamp()
-    let view = kicad_plot.Box { x: 0, y: 0, w: b.w.to_i64() * 25400, h: b.h.to_i64() * 25400 }
-    if r.fit { view = b.area() catch { kicad_plot.Unsupported { what } => return give_up(what) } }
     for p in pages {
         let dir = std.path.parent(p.0) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
         let page = kicad_plot.SvgPage {
-            name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view
+            name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view, boxed: r.fit, digits: r.digits
+            across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
         if !save(p.0, kicad_plot.write_svg(p.1, page, mut font)) { return 1 }
     }
