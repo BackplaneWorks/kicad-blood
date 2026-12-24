@@ -540,6 +540,18 @@ fn top_bar(
                         true,
                     ))
                 })
+                .when(state.mode == EditorMode::Pcb, |el| {
+                    el.child(action_btn(
+                        "tb-board-setup",
+                        Icon::Settings,
+                        None,
+                        "Board Setup",
+                        None,
+                        UiAction::OpenBoardSetup,
+                        false,
+                        true,
+                    ))
+                })
                 .child(action_btn(
                     "tb-update-pcb",
                     Icon::UpdatePcb,

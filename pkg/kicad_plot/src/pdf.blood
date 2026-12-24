@@ -21,6 +21,8 @@ pub struct PdfInfo {
     pub subject: str = ""
     /// The folder `$${KIPRJMOD}` stands for in a link.
     pub folder: str = ""
+    /// What the other variables of a link stand for: the project's, then the environment's.
+    pub vars: Map<str, str> = Map.new()
     /// `2026:12:23:10:00:00`
     pub date: str
 }
@@ -660,11 +662,30 @@ fn js_text(s: str) -> str {
     out.into_str_lossy()
 }
 
-// A link with its variables filled in.
-fn target_of(raw: str, folder: str) -> str fails { Unsupported } {
-    let s = std.text.replace(raw, "$${KIPRJMOD}", folder)
-    if s.contains("$${") || s.contains("$$(") || s.contains("@{") { fail Unsupported { what: "variable in a link" } }
-    s
+// A link with its variables filled in. Unknown ones stay as they are.
+fn target_of(raw: str, info: PdfInfo) -> str fails { Unsupported } {
+    if raw.contains("$$(") || raw.contains("@{") { fail Unsupported { what: "variable in a link" } }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let from = i + 2
+        let e = from
+        if raw.byte(i) == '$' && from < raw.len() && raw.byte(i + 1) == '{' { while e < raw.len() && raw.byte(e) != '}' { e += 1 } } else { e = raw.len() }
+        if e >= raw.len() {
+            out.push_byte(raw.byte(i))
+            i += 1
+            continue
+        }
+        let key = raw[from..e].clone()
+        if key == "KIPRJMOD" { out.push_str(info.folder) } else if info.vars.lookup(key.clone()) is .Some(v) {
+            if v.contains("$$") { fail Unsupported { what: "variable in a link" } }
+            out.push_str(v)
+        } else if key.contains(":") || key.starts_with("KI") || key.contains("_DIR") || key.starts_with("CURRENT_") || key.starts_with("PROJECT") || key.starts_with("VCS") {
+            fail Unsupported { what: "variable in a link" }
+        } else { out.push_str(raw[i..e + 1]) }
+        i = e + 1
+    }
+    out.into_str_lossy()
 }
 
 /// NormalizeFileUri.
@@ -684,19 +705,19 @@ fn file_uri(s: str) -> str {
 fn menu_row(shown: str, target: str) -> str { "[\"${js_text(shown)}\", \"${js_text(target)}\"],\n" }
 
 // One `!Name = value` line of a property menu.
-fn property_item(s: str, folder: str) -> str fails { Unsupported } {
+fn property_item(s: str, info: PdfInfo) -> str fails { Unsupported } {
     for scheme in ["http:", "https:", "file:"] {
         let at = s.find(scheme) catch { _ => continue }
-        let href = target_of(s[at..s.len()].clone(), folder)?
+        let href = target_of(s[at..s.len()].clone(), info)?
         if scheme != "file:" { return menu_row(s, href) }
         href = file_uri(href)
         return menu_row("${s[0..at]}$href", href)
     }
     let at = s.find(" = ") catch { _ => return "[\"${js_text(s)}\"],\n" }
-    let href = target_of(s[(at + 3)..s.len()].clone(), folder)?
+    let href = target_of(s[(at + 3)..s.len()].clone(), info)?
     let drive = href.len() >= 2 && href.byte(1) == ':' && is_word(href.byte(0)) && href.byte(0) != '_' && (href.byte(0) < '0' || href.byte(0) > '9')
     if href.starts_with("/") { return menu_row(s, file_uri("file://$href")) }
-    if drive { return menu_row(s, file_uri("file:///$href")) }
+    if drive || href.starts_with("$${") { return menu_row(s, file_uri("file:///${std.text.replace(href, "\\", "/")}")) }
     if href.starts_with("\\\\") { return menu_row(s, file_uri("file:${std.text.replace(href, "\\", "/")}")) }
     "[\"${js_text(s)}\"],\n"
 }
@@ -901,7 +922,7 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
             if p.number_of(l.url) is .Some(k) { p.out.push_str("/Dest [${p.pages[k]} 0 R /FitB]\n>>\n") } else if l.url.starts_with("#") {
                 p.out.push_str("/A << /Type /Action /S /NOP >>\n>>\n")
             } else {
-                let url = target_of(l.url, info.folder)?
+                let url = target_of(l.url, info)?
                 p.out.push_str("/A << /Type /Action /S /URI /URI ")
                 push_pdf_text(mut p.out, url)
                 p.out.push_str(" >>\n>>\n")
@@ -911,7 +932,7 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
         for m in page.canvas.notes.menus {
             let js = "ShM([\n"
             for s in m.items {
-                if s.starts_with("!") { js = "$js${property_item(s[1..s.len()].clone(), info.folder)?}" } else if p.number_of(s) is .Some(k) {
+                if s.starts_with("!") { js = "$js${property_item(s[1..s.len()].clone(), info)?}" } else if p.number_of(s) is .Some(k) {
                     js = "$js${menu_row("Show Page ${s[1..s.len()]}", "#$k")}"
                 }
             }
@@ -972,6 +993,7 @@ test "numbers have six digits and no exponent" {
 }
 
 test "a property that is a path or an address opens it" {
-    assert (property_item("Net = /A", "") catch { _ => "" }) == "[\"Net = /A\", \"file:///A\"],\n"
-    assert (property_item("Value = 1(k)", "") catch { _ => "" }) == "[\"Value = 1\\u0028k\\u0029\"],\n"
+    let none = PdfInfo { creator: "", title: "", date: "" }
+    assert (property_item("Net = /A", none) catch { _ => "" }) == "[\"Net = /A\", \"file:///A\"],\n"
+    assert (property_item("Value = 1(k)", none) catch { _ => "" }) == "[\"Value = 1\\u0028k\\u0029\"],\n"
 }

@@ -53,21 +53,27 @@ fn runs(board: &Sexpr, net: &str) -> Vec<(String, Vec<XY>)> {
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
 fn pairs_are_drawn_again() {
-    draw("pair", 0., false);
+    draw("pair", 0., false, Way::Walk);
 }
 /// The same without the corners near the pads, so that the ways off and onto them are not given.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
 fn pairs_find_their_pads() {
-    draw("free", 4., false);
+    draw("free", 4., false, Way::Walk);
 }
 /// And from the other end.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
 fn pairs_find_their_pads_backwards() {
-    draw("back", 4., true);
+    draw("back", 4., true, Way::Walk);
 }
-fn draw(name: &str, hidden: f64, backwards: bool) {
+/// With only the ends given, pushing what is between them.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn pairs_push_aside() {
+    draw("push", 4., false, Way::Shove);
+}
+fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
     let mut doc = Document::open(&board).unwrap();
     let whole = sexpr::parse(&doc.text().unwrap()).unwrap();
@@ -86,6 +92,7 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
     doc.apply(&Edit::Delete { ids: gone }).unwrap();
     let before = doc.text().unwrap();
     let (mut tried, mut done, mut clicks, mut refused, mut slow) = (0, 0, 0, 0, vec![]);
+    let mut pushing = 0;
     for [p, n] in &pairs {
         let (theirs, others) = (runs(&whole, p), runs(&whole, n));
         for (layer, run) in &theirs {
@@ -127,7 +134,7 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
             let mut leg = PairLeg::new(layer.clone(), s.at);
             for c in corners {
                 let began = Instant::now();
-                let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, Way::Walk, 0.01, false).unwrap();
+                let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way_on, 0.01, false).unwrap();
                 slow.push(began.elapsed().as_secs_f64() * 1e3);
                 clicks += 1;
                 if let Some(at) = lead.gathered {
@@ -144,7 +151,7 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
             loop {
                 let to = if vias { middle(ends) } else { ends[0] };
                 let began = Instant::now();
-                lead = doc.pair_lead(&s.nets, &leg, z, to, to, true, Way::Walk, 0.02, vias).unwrap();
+                lead = doc.pair_lead(&s.nets, &leg, z, to, to, true, way_on, 0.02, vias).unwrap();
                 slow.push(began.elapsed().as_secs_f64() * 1e3);
                 if vias || lead.clear && lead.end.is_some() {
                     break;
@@ -153,8 +160,8 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
             }
             let good = lead.clear && lead.end.is_some();
             println!(
-                "note: {p} {layer} {:.1} mm, {} corners, {:.2?} to {:.2?}: {} skew {:.3}", span(&run), run.len() - 2, s.at, ends,
-                if !good { "stuck" } else if vias { "drawn, onto new vias" } else { "drawn, onto the pads or vias" }, span(&lead.traces[0]) - span(&lead.traces[1])
+                "note: {p} {layer} {:.1} mm, {} corners, {:.2?} to {:.2?}: {} skew {:.3}, {} pushed", span(&run), run.len() - 2, s.at, ends,
+                if !good { "stuck" } else if vias { "drawn, onto new vias" } else { "drawn, onto the pads or vias" }, span(&lead.traces[0]) - span(&lead.traces[1]), lead.pushed.len()
             );
             if !good {
                 continue;
@@ -162,13 +169,14 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
             let onto_vias = lead.end.is_some_and(|e| far(e[0], ends[0]) > 1e-3);
             let vias = [0, 1].map(|i| if onto_vias { vec![lead.end.unwrap()[i]] } else { vec![] });
             let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone() });
-            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill }).unwrap();
+            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
             done += 1;
+            pushing += usize::from(!lead.pushed.is_empty());
         }
     }
     slow.sort_by(f64::total_cmp);
     let at = |k: f64| slow.get(((slow.len() as f64 * k) as usize).min(slow.len().saturating_sub(1))).copied().unwrap_or(0.);
-    println!("fill: {name}: {done} of {tried} drawn, {refused} of {clicks} corners refused; ms {:.0} middle, {:.0} at 90%, {:.0} most", at(0.5), at(0.9), at(1.));
+    println!("fill: {name}: {done} of {tried} drawn, {pushing} pushing, {refused} of {clicks} corners refused; ms {:.0} middle, {:.0} at 90%, {:.0} most", at(0.5), at(0.9), at(1.));
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         for (name, text) in [(name, doc.text().unwrap()), ("stripped", before.clone())] {
             std::fs::write(PathBuf::from(&out).join(format!("{name}.kicad_pcb")), text).unwrap();
@@ -190,6 +198,7 @@ fn one_pair_is_drawn_through_these_places() {
         let (x, y) = p.split_once(',').unwrap();
         [x.parse().unwrap(), y.parse().unwrap()]
     }).collect();
+    let way = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
     let s = doc.pair_start(clicks[0], "F.Cu", 0.3).unwrap();
     let z = sizes(&s);
     println!("note: {s:?}");
@@ -198,7 +207,7 @@ fn one_pair_is_drawn_through_these_places() {
     while k < clicks.len() {
         let c = clicks[k];
         let began = Instant::now();
-        let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, Way::Walk, 0.1, false).unwrap();
+        let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way, 0.1, false).unwrap();
         println!(
             "fill: {c:?}: {}{}{} {:.0} ms, {:.2} and {:.2} mm", if lead.clear { "clear" } else { "BLOCKED" },
             if lead.gathered.is_some() { ", each alone so far" } else { "" }, if lead.end.is_some() { ", onto pads" } else { "" },
@@ -210,7 +219,7 @@ fn one_pair_is_drawn_through_these_places() {
         }
         if lead.end.is_some() {
             let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![] });
-            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill }).unwrap();
+            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, shove: way == Way::Shove }).unwrap();
             let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
             std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
             println!("note: {:.3?}", lead.traces);

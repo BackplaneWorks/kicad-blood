@@ -27,6 +27,8 @@ mod routing;
 mod pair;
 #[path = "nets.rs"]
 mod nets;
+#[path = "sections.rs"]
+mod sections;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
@@ -974,6 +976,12 @@ impl Session for Doc {
         }
         self.commit_batch(actor, "Update PCB from schematic", update.batch)
     }
+    fn section(&self, name: &str) -> R<crate::editors::sexpr::Sexpr> {
+        Doc::section(self, name)
+    }
+    fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> R<()> {
+        Doc::put_sections(self, actor, label, sections)
+    }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
     }
@@ -1075,7 +1083,7 @@ impl Session for Doc {
         if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
             let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
-                self.shove(&net, &path, *via_drill, nodes)?
+                self.shove(&[(&net, &path)], *via_drill, nodes)?
             } else {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
@@ -1090,8 +1098,8 @@ impl Session for Doc {
             let batch = self.reshape_pair(*ids, points)?;
             return self.commit_batch(actor, "Tune pair", batch);
         }
-        if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;
+        if let (Edit::RoutePair { halves, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove)?;
             return self.commit_batch(actor, "Route pair", batch);
         }
         if matches!(

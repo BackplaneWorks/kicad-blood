@@ -158,3 +158,58 @@ test "a locked obstacle on only the mate rejects the entire shove" {
     q.mate_path.push(Segment { a:pt(4100000,6000000),b:pt(4200000,6000000),trace:q.path[0].trace })
     assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
 }
+
+test "a shoved line gives way past its bends and names its net" {
+    // The neighbour bends right beside the new track, with both bends too close to it.
+    let src = r#"(kicad_pcb (version 20261031)
+       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+       (segment (start 1 8) (end 4 5.3) (width 0.25) (layer "F.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000000"))
+       (segment (start 4 5.3) (end 6 5.3) (width 0.25) (layer "F.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000000"))
+       (segment (start 6 5.3) (end 9 8) (width 0.25) (layer "F.Cu") (net "B") (uuid "30000000-0000-4000-8000-000000000000"))
+       (segment (start 1 5) (end 3 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "40000000-0000-4000-8000-000000000000")))"#
+    let board = pcbnew.board.parse(src)?
+    let plan = std.json.decode<BoardShove>(board_preview(mut board,false,crossing_query())? ?? "")?
+    assert plan.replaced.len() == 3
+    assert plan.names.len() == 2
+    let first = plan.displaced[0].a
+    let last = plan.displaced[plan.displaced.len()-1].b
+    assert first == pt(1000000,8000000) && last == pt(9000000,8000000)
+    for d in plan.displaced {
+        let t = plan.path[0]
+        t.trace.clearance = 200000
+        assert !collision(d,t)
+    }
+    // A pad on a bend holds it.
+    let pad = r#"(footprint "Lib:A" (layer "F.Cu") (at 4 5.3)
+        (pad "1" smd circle (at 0 0) (size 0.2 0.2) (layers "F.Cu") (net "B") (uuid "p")))"#
+    let held = pcbnew.board.parse(src.replace("(segment (start 1 8)","$pad (segment (start 1 8)"))?
+    assert board_preview(mut held,false,crossing_query())?.is_none()
+}
+
+test "a via beside a long diagonal track moves just off it" {
+    let t = copper(1)
+    t.movable = true
+    let via = Segment { a:pt(5000000,5200000),b:pt(5000000,5200000),trace:t }
+    via.trace.width = 600000
+    let head = Segment { a:pt(0,0),b:pt(10000000,10000000),trace:copper(2) }
+    head.trace.width = 250000
+    let .Some(change) = propagate([head],[via],2000000,64) else { assert false
+        return }
+    assert change.added.len() == 1 && !collision(change.added[0],head)
+    assert abs_nm(change.added[0].a.x-via.a.x)+abs_nm(change.added[0].a.y-via.a.y) < 700000
+}
+
+test "exact board shoves still respect explicit keepout rectangles" {
+    let board = pcbnew.board.parse(crossing_fixture())?
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.keepouts.push(Area { min_x:3500000,min_y:4900000,max_x:3700000,max_y:5100000 })
+    assert board_preview(mut board,false,std.json.encode(q))?.is_none()
+}
+
+test "a JSON shove cannot declare its own fixed obstacles checked" {
+    let input = r#"{"op":"shove","path":[{"a":{"x":0,"y":0},"b":{"x":200,"y":0},"trace":{"net":1,"width":10,"layers":1}}],"layers":[{"name":"F.Cu","mask":1}],"names":[{"name":"GND","net":1}],"ids":["00000000-0000-4000-8000-000000000001"],"world":[]}"#
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    assert plan_delta("agent",0,input,reg).is_some()
+    let blocked = input.replace(r#""world":[]"#,r#""checked":true,"world":[{"a":{"x":100,"y":-100},"b":{"x":100,"y":100},"trace":{"net":2,"width":20,"layers":1}}]"#)
+    assert plan_delta("agent",0,blocked,reg).is_none()
+}
