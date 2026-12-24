@@ -1,4 +1,4 @@
-/// `sch export svg`, drawn natively. Anything this doesn't draw exactly goes to
+/// `sch export svg` and `sch export pdf`, drawn natively. Anything this doesn't draw exactly goes to
 /// the companion KiCad: `BRIDGE` asks the caller for that.
 namespace kicad_cli.plot
 
@@ -19,9 +19,12 @@ struct Request {
     out: str = ""
     frame: bool = true
     background: bool = true
+    popups: bool = true
+    links: bool = true
+    about: bool = true
 }
 
-priv fn read_request(args: [str]) -> Option<Request> {
+priv fn read_request(args: [str], pdf: bool) -> Option<Request> {
     let r = Request {}
     let i: u64 = 3
     while i < args.len() {
@@ -34,6 +37,12 @@ priv fn read_request(args: [str]) -> Option<Request> {
             r.frame = false
         } else if a == "-n" || a == "--no-background-color" {
             r.background = false
+        } else if pdf && a == "--exclude-pdf-property-popups" {
+            r.popups = false
+        } else if pdf && a == "--exclude-pdf-hierarchical-links" {
+            r.links = false
+        } else if pdf && a == "--exclude-pdf-metadata" {
+            r.about = false
         } else if !a.starts_with("-") && r.input.is_empty() {
             r.input = a.clone()
         } else { return .None }
@@ -67,7 +76,7 @@ priv fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
 }
 
 pub fn schematic_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let .Some(r) = read_request(args) else { return BRIDGE }
+    let .Some(r) = read_request(args, false) else { return BRIDGE }
     let options = kicad_plot.SchematicOptions { background: r.background, frame: r.frame, version: BUILD }
     let pages = kicad_plot.plot_schematic(r.input, options) catch {
         kicad_plot.Unsupported { what } => return give_up(what)
@@ -82,10 +91,59 @@ pub fn schematic_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         let name = "$stem${sheet_tail(p.path)}.svg"
         let page = kicad_plot.SvgPage {
             name: name.clone(), creator: "Eeschema-SVG", date: date.clone()
-            view: kicad_plot.Box { x: 0, y: 0, w: p.w * 254, h: p.h * 254 }
+            view: kicad_plot.Box { x: 0, y: 0, w: p.w.to_i64() * 254, h: p.h.to_i64() * 254 }
         }
         if !save(std.path.join(dir, name), kicad_plot.write_svg(p.canvas, page, mut font)) { return 1 }
     }
+    let _ = try std.sys.Stdio.write_out("Done.\n")
+    0
+}
+
+// The folder of the file, from the root of the disk.
+priv fn project_folder(path: str) -> str needs { std.sys.Env } {
+    let dir = std.path.parent(path) catch { _ => "" }
+    if !path.starts_with("/") { dir = std.path.join(std.sys.Env.var("PWD") ?? "", dir) }
+    let s = std.path.normalize(dir)
+    if s.ends_with("/") { s[0..(s.len() - 1)].clone() } else { s }
+}
+
+pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let .Some(r) = read_request(args, true) else { return BRIDGE }
+    if r.out.ends_with("/") { return BRIDGE }
+    let options = kicad_plot.SchematicOptions {
+        background: r.background, frame: r.frame, version: BUILD, links: r.links, popups: r.popups
+    }
+    let drawn = kicad_plot.plot_schematic(r.input, options) catch {
+        kicad_plot.Unsupported { what } => return give_up(what)
+    }
+    let stem = kicad_plot.base_name(r.input)
+    if stem.ends_with(".kicad_sch") { stem = stem[0..(stem.len() - 10)].clone() }
+    let path = if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
+    let now = timestamp()
+    let info = kicad_plot.PdfInfo {
+        creator: "Eeschema-PDF", title: drawn[0].title.title.clone()
+        folder: project_folder(r.input), date: "${now[0..4]}:${now[5..7]}:${now[8..10]}:${now[11..19]}"
+    }
+    if info.title.contains("$${") { return give_up("variable in the title") }
+    if info.title.is_empty() { info.title = kicad_plot.base_name(path) }
+    if r.about {
+        info.author = drawn[0].title.author.clone()
+        info.subject = drawn[0].title.subject.clone()
+    }
+    let titles: Vec<str> = []
+    for p in drawn { titles.push(kicad_plot.page_title(p.name, p.number)) }
+    let pages: Vec<kicad_plot.PdfPage> = []
+    for p in drawn {
+        pages.push(kicad_plot.PdfPage {
+            canvas: p.canvas.clone(), w: p.w, h: p.h, number: p.number.clone(), name: p.name.clone(), parent: titles[p.parent].clone()
+            line: p.line
+        })
+    }
+    let font = kicad_plot.Font.new()
+    let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    let dir = std.path.parent(path) catch { _ => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+    if !save(path, data) { return 1 }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
 }

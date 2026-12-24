@@ -1,0 +1,944 @@
+/// Writes drawing lists as KiCad's PDF plotter does.
+namespace kicad_plot
+
+pub struct PdfPage {
+    pub canvas: Canvas
+    /// Page size in mils.
+    pub w: f64
+    pub h: f64
+    pub number: str
+    pub name: str
+    /// The title of the page this one is filed under in the outline.
+    pub parent: str = ""
+    /// The pen a page starts with.
+    pub line: i64
+}
+
+pub struct PdfInfo {
+    pub creator: str
+    pub title: str
+    pub author: str = ""
+    pub subject: str = ""
+    /// The folder `$${KIPRJMOD}` stands for in a link.
+    pub folder: str = ""
+    /// `2026:12:23:10:00:00`
+    pub date: str
+}
+
+/// `Name (Page 2)`, the title of a page in the outline.
+pub fn page_title(name: str, number: str) -> str { if name.is_empty() { "Page $number" } else { "$name (Page $number)" } }
+
+/// `v` with six significant digits and no exponent.
+fn push_general(mut out: std.bytes.Bytes, v: f64) {
+    let a = std.f64.abs(v)
+    let digits: u64 = 5
+    let top: f64 = 10.0
+    while a >= top && top < 1000000.0 {
+        top *= 10.0
+        digits -= 1
+    }
+    let low: f64 = 1.0
+    while a > 0.0 && a < low && digits < 9 {
+        low /= 10.0
+        digits += 1
+    }
+    let part = std.bytes.Bytes.new()
+    // printf would turn to an exponent here.
+    push_fixed(mut part, v, if a >= 999999.5 || a > 0.0 && a < 0.0001 { 10 } else { digits })
+    let n = part.len()
+    if digits > 0 || a >= 999999.5 {
+        while part.byte(n - 1) == '0' { n -= 1 }
+        if part.byte(n - 1) == '.' { n -= 1 }
+    }
+    if n == 2 && part.byte(0) == '-' && part.byte(1) == '0' { out.push_byte('0') } else { out.push_bytes(part.view_range(0, n)) }
+}
+
+fn push_utf16(mut out: std.bytes.Bytes, c: u32) {
+    if c < 65536 {
+        out.push_hex(c.to_u64(), 4, .Upper)
+    } else {
+        let k = c.to_u64() - 65536
+        out.push_hex(55296 + k / 1024, 4, .Upper)
+        out.push_hex(56320 + k % 1024, 4, .Upper)
+    }
+}
+
+fn push_octal(mut out: std.bytes.Bytes, c: u64) {
+    out.push_byte('\\')
+    out.push_byte('0' + (c / 64).to_u8())
+    out.push_byte('0' + (c / 8 % 8).to_u8())
+    out.push_byte('0' + (c % 8).to_u8())
+}
+
+fn push_escaped(mut out: std.bytes.Bytes, c: u64) {
+    if c == '(' || c == ')' || c == '\\' { out.push_byte('\\') }
+    if c < 32 || c > 126 { push_octal(mut out, c) } else { out.push_byte(c.to_u8()) }
+}
+
+/// A text as a PDF string: plain when it is ASCII, else UTF-16.
+fn push_pdf_text(mut out: std.bytes.Bytes, s: str) {
+    let plain = true
+    for i in 0..s.len() { if s.byte(i) >= 127 { plain = false } }
+    if plain {
+        out.push_byte('(')
+        for i in 0..s.len() { push_escaped(mut out, s.byte(i).to_u64()) }
+        out.push_byte(')')
+        return
+    }
+    out.push_str("<FEFF")
+    for c in s.chars() { push_utf16(mut out, c) }
+    out.push_byte('>')
+}
+
+struct Proc {
+    code: u32
+    stream: str
+    width: f64
+}
+
+/// One Type 3 font: up to 255 characters of one pen and size.
+struct Face {
+    bold: bool
+    italic: bool
+    pen: i64
+    w: i64
+    h: i64
+    at: Map<u32, u64>
+    procs: Vec<Proc>
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    handle: u64 = 0
+}
+
+struct Chapter {
+    title: str
+    handle: u64
+    action: u64
+    parent: u64
+    kids: Vec<u64>
+}
+
+struct Bar {
+    a: P
+    b: P
+    w: i64
+    h: i64
+}
+
+struct Picture {
+    handle: u64
+    png: Vec<u8>
+}
+
+struct Pdf {
+    pictures: Vec<Picture>
+    out: std.bytes.Bytes
+    /// Where each object starts; object 0 is the customary empty one.
+    offsets: Vec<u64>
+    page: std.bytes.Bytes
+    unit: f64
+    paper: i64
+    width: i64
+    color: Option<Color>
+    alpha: f64
+    dash: u64
+    dash_width: i64
+    alphas: Vec<(f64, u64)>
+    faces: Vec<Face>
+    entries: Vec<Chapter>
+    numbers: Vec<str>
+    pages: Vec<u64>
+}
+
+fn Pdf.alloc(mut p: Pdf) -> u64 {
+    p.offsets.push(0)
+    p.offsets.len() - 1
+}
+
+fn Pdf.open(mut p: Pdf, handle: u64) {
+    p.offsets[handle] = p.out.len()
+    p.out.push_u64(handle)
+    p.out.push_str(" 0 obj\n")
+}
+
+fn Pdf.close(mut p: Pdf) { p.out.push_str("endobj\n") }
+
+fn Pdf.object(mut p: Pdf, handle: u64, body: str) {
+    p.open(handle)
+    p.out.push_str(body)
+    p.close()
+}
+
+fn Pdf.new_object(mut p: Pdf, body: str) -> u64 {
+    let h = p.alloc()
+    p.object(h, body)
+    h
+}
+
+fn Pdf.stream(mut p: Pdf, data: [u8]) -> u64 {
+    let handle = p.alloc()
+    let length = p.alloc()
+    let packed = std.compress.deflate.deflate_zlib(data)
+    p.object(length, "${packed.len()}\n")
+    p.open(handle)
+    p.out.push_str("<< /Length $length 0 R /Filter /FlateDecode >>\nstream\n")
+    p.out.push_bytes(packed)
+    p.out.push_str("\nendstream\n")
+    p.close()
+    handle
+}
+
+fn Pdf.text_stream(mut p: Pdf, text: str) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    p.stream(b.view_of())
+}
+
+fn Pdf.num(mut p: Pdf, v: f64) { push_general(mut p.page, v) }
+
+fn Pdf.nums(mut p: Pdf, all: [f64], op: str) {
+    for v in all {
+        p.num(v)
+        p.page.push_byte(' ')
+    }
+    p.page.push_str(op)
+    p.page.push_byte('\n')
+}
+
+fn Pdf.x(p: Pdf, x: i64) -> f64 { x.to_f64() * p.unit }
+fn Pdf.y(p: Pdf, y: i64) -> f64 { (p.paper - y).to_f64() * p.unit }
+
+fn Pdf.exact(mut p: Pdf, at: P, op: str) {
+    push_fixed(mut p.page, p.x(at.x), 6)
+    p.page.push_byte(' ')
+    push_fixed(mut p.page, p.y(at.y), 6)
+    p.page.push_byte(' ')
+    p.page.push_str(op)
+}
+
+fn Pdf.pen(mut p: Pdf, pen: i64) {
+    let w = if pen == 0 { 1 } else { pen }
+    if w == p.width { return }
+    p.width = w
+    p.nums([w.to_f64() * p.unit], "w")
+}
+
+fn Pdf.style(mut p: Pdf, pen: Pen, c: Canvas) {
+    let k = pen.color
+    let same = false
+    if p.color is .Some(o) { same = o.r == k.r && o.g == k.g && o.b == k.b }
+    if !same {
+        p.nums([k.r, k.g, k.b], "rg")
+        p.nums([k.r, k.g, k.b], "RG")
+        p.color = .Some(k)
+    }
+    if k.a != p.alpha {
+        p.alpha = k.a
+        let h: u64 = 0
+        for a in p.alphas { if a.0 == k.a { h = a.1 } }
+        if h == 0 {
+            h = p.alloc()
+            p.alphas.push((k.a, h))
+        }
+        p.page.push_str("/GS$h gs\n")
+    }
+    if pen.dash == p.dash && (pen.dash == SOLID || pen.width == p.dash_width) { return }
+    p.dash = pen.dash
+    p.dash_width = pen.width
+    let w = pen.width.to_f64()
+    let mark = (std.f64.max(c.dash_ratio - 1.0, 1.0) * w * p.unit).to_i64()
+    let dot = (0.2 * w * p.unit).to_i64()
+    let gap = (std.f64.max(c.gap_ratio + 1.0, 1.0) * w * p.unit).to_i64()
+    let marks: Vec<i64> = if pen.dash == DASHED { [mark, gap] } else if pen.dash == DOTTED { [dot, gap] } else if pen.dash == DASHDOT {
+        [mark, gap, dot, gap]
+    } else if pen.dash == DASHDOTDOT { [mark, gap, dot, gap, dot, gap] } else { [] }
+    p.page.push_byte('[')
+    if marks.any({ m => m != 0 }) {
+        for i in 0..marks.len() {
+            if i > 0 { p.page.push_byte(' ') }
+            p.page.push_i64(marks[i])
+        }
+    }
+    p.page.push_str("] 0 d\n")
+}
+
+fn Pdf.path(mut p: Pdf, pts: [P]) {
+    for i in 0..pts.len() {
+        if i > 1 && is_at(pts[i], pts[i - 1]) { continue }
+        p.exact(pts[i], if i == 0 { "m\n" } else { "l\n" })
+    }
+    p.page.push_str("S\n")
+}
+
+fn Pdf.poly(mut p: Pdf, pts: [P], pen: i64, fill: bool) {
+    if pts.len() <= 1 || !fill && pen == 0 { return }
+    p.pen(pen)
+    for i in 0..pts.len() { p.exact(pts[i], if i == 0 { "m " } else { "l " }) }
+    p.page.push_str(if !fill { "S\n" } else if pen == 0 { "h f\n" } else { "b\n" })
+}
+
+fn Pdf.rect(mut p: Pdf, a: P, b: P, pen: i64, fill: bool) {
+    if !fill && pen == 0 { return }
+    p.pen(pen)
+    let w = b.x - a.x
+    let h = b.y - a.y
+    if w == 0 && h == 0 {
+        p.exact(a, "m\n")
+        p.exact(a, "l\nS\n")
+        return
+    }
+    if low(size_of(w), size_of(h)) < pen {
+        p.poly([a, P { x: b.x, y: a.y }, b, P { x: a.x, y: b.y }, a], pen, fill)
+        return
+    }
+    let x = p.x(a.x)
+    let y = p.y(a.y)
+    p.nums([x, y, p.x(b.x) - x, p.y(b.y) - y], if !fill { "re S" } else if pen > 0 { "re B" } else { "re f" })
+}
+
+fn Pdf.circle(mut p: Pdf, at: P, d: i64, pen: i64, fill: bool) {
+    if !fill && pen == 0 { return }
+    p.pen(pen)
+    let r = d.to_f64() / 2.0 * p.unit
+    let op = if !fill { "c s" } else if pen == 0 { "c f" } else { "c b" }
+    if !fill && d < p.width {
+        r = (d.to_f64() / 2.0 + p.width.to_f64() / 2.0) * p.unit
+        op = "c f"
+    }
+    let m = r * 0.551784
+    let x = p.x(at.x)
+    let y = p.y(at.y)
+    let q: Vec<f64> = [
+        x - r, y + m, x - m, y + r, x, y + r, x + m, y + r, x + r, y + m, x + r, y, x + r, y - m, x + m, y - r, x, y - r, x - m, y - r
+        x - r, y - m, x - r, y
+    ]
+    p.num(x - r)
+    p.page.push_byte(' ')
+    p.num(y)
+    p.page.push_str(" m ")
+    for i in 0..q.len() {
+        p.num(q[i])
+        p.page.push_byte(' ')
+        if i % 6 == 5 && i + 1 < q.len() { p.page.push_str("c ") }
+    }
+    p.page.push_str(op)
+    p.page.push_byte('\n')
+}
+
+fn on_arc(at: PF, r: f64, a: f64) -> P {
+    let (s, c) = sin_cos_deg(-a)
+    P { x: near(at.x + r * c), y: near(at.y + r * s) }
+}
+
+fn Pdf.arc(mut p: Pdf, at: PF, r: f64, start: f64, sweep: f64, pen: i64, fill: bool) {
+    p.pen(pen)
+    let mid = P { x: at.x.to_i64(), y: at.y.to_i64() }
+    if r <= 0.0 {
+        let w = p.width
+        p.circle(mid, w, 0, true)
+        return
+    }
+    let a = -start
+    let b = a - sweep
+    if a > b {
+        let t = a
+        a = b
+        b = t
+    }
+    let pts: Vec<P> = [on_arc(at, r, a)]
+    let k = a + 5.0
+    while k < b {
+        pts.push(on_arc(at, r, k))
+        k += 5.0
+    }
+    pts.push(on_arc(at, r, b))
+    if fill { pts.push(mid) }
+    for i in 0..pts.len() {
+        p.num(p.x(pts[i].x))
+        p.page.push_byte(' ')
+        p.num(p.y(pts[i].y))
+        p.page.push_str(if i == 0 { " m " } else { " l " })
+    }
+    p.page.push_str(if fill { "b\n" } else { "S\n" })
+}
+
+/// The font and byte for a character.
+fn Pdf.glyph(mut p: Pdf, mut font: Font, c: u32, t: Label, w: i64, h: i64, pen: i64) -> (u64, u64) {
+    let open: Option<u64> = .None
+    for i in 0..p.faces.len() {
+        if p.faces[i].bold != t.bold || p.faces[i].italic != t.italic || p.faces[i].pen != pen { continue }
+        if p.faces[i].w != w || p.faces[i].h != h { continue }
+        if p.faces[i].at.lookup(c) is .Some(k) { return (i, k) }
+        if open.is_none() && p.faces[i].procs.len() < 255 { open = .Some(i) }
+    }
+    let i = open ?? p.faces.len()
+    if i == p.faces.len() {
+        p.faces.push(Face { bold: t.bold, italic: t.italic, pen, w, h, at: Map.new(), procs: [] })
+    }
+    let g = font.index(if c < 32 { 63 } else { c })
+    let stroke = 1000.0 * (pen.to_f64() / h.to_f64())
+    let across = 1000.0 * (w.to_f64() / h.to_f64())
+    let y0 = 0.0
+    let y1 = 0.0
+    for q in font.glyphs[g].pts {
+        if q.y < y0 { y0 = q.y }
+        if q.y > y1 { y1 = q.y }
+    }
+    let width = font.glyphs[g].width * across
+    let box: Vec<f64> = [
+        0.1 * across - stroke / 2.0, 350.0 - y1 * 1000.0 - stroke / 2.0, width + 0.1 * across + stroke / 2.0
+        350.0 - y0 * 1000.0 + stroke / 2.0
+    ]
+    let s = std.bytes.Bytes.new()
+    push_fixed(mut s, width, 3)
+    s.push_str(" 0")
+    for v in box {
+        s.push_byte(' ')
+        push_fixed(mut s, v, 3)
+    }
+    s.push_str(" d1 ")
+    push_fixed(mut s, stroke, 3)
+    s.push_str(" w 1 J 1 j ")
+    let from: u64 = 0
+    for end in font.glyphs[g].ends {
+        for k in from..end {
+            let q = font.glyphs[g].pts[k]
+            push_fixed(mut s, (q.x + 0.1) * across, 3)
+            s.push_byte(' ')
+            push_fixed(mut s, -(q.y * 1000.0) + 350.0, 3)
+            s.push_str(if k == from { " m " } else { " l " })
+        }
+        if end > from { s.push_str("S ") }
+        from = end
+    }
+    s.push_byte('\n')
+    p.faces[i].x0 = std.f64.min(p.faces[i].x0, box[0])
+    p.faces[i].y0 = std.f64.min(p.faces[i].y0, box[1])
+    p.faces[i].x1 = std.f64.max(p.faces[i].x1, box[2])
+    p.faces[i].y1 = std.f64.max(p.faces[i].y1, box[3])
+    p.faces[i].procs.push(Proc { code: c, stream: s.into_str_lossy(), width })
+    let k = p.faces[i].procs.len()
+    p.faces[i].at.insert(c, k)
+    (i, k)
+}
+
+/// The step from the start of a word to its end, on the page.
+fn advance(mut font: Font, word: str, w: i64, h: i64, t: Label) -> P {
+    let skip = blank()
+    let end = font.run(word, P { x: 0, y: 0 }, plain(w, h, t.italic), false, false, mut skip)
+    spin_about(P { x: if t.mirror { -end.x } else { end.x }, y: 0 }, P { x: 0, y: 0 }, t.angle)
+}
+
+// Text without spaces or tabs.
+fn Pdf.word(mut p: Pdf, mut font: Font, word: str, at: P, w: i64, h: i64, t: Label, pen: i64, sub: bool, sup: bool) {
+    let ink = at
+    if sub || sup {
+        ink = plus(ink, spin_about(P { x: 0, y: near(h.to_f64() * (if sup { -0.35 } else { 0.15 })) }, P { x: 0, y: 0 }, t.angle))
+    }
+    let (b, a) = std.f64.sin_cos(turn(t.angle) * 3.141592653589793 / 180.0)
+    let c = -b
+    let d = a
+    if t.italic {
+        let tilt = if t.mirror { 0.125 } else { -0.125 }
+        c -= a * tilt
+        d -= b * tilt
+    }
+    let high = h.to_f64() * p.unit
+    let side = 0.1 * (w.to_f64() * p.unit) * (if t.mirror { -1.0 } else { 1.0 })
+    let e = p.x(ink.x) - 0.35 * high * c - side * a
+    let f = p.y(ink.y) - 0.35 * high * d - side * b
+    p.page.push_byte('q')
+    for v in [a, b, c, d, e, f] {
+        p.page.push_byte(' ')
+        push_fixed(mut p.page, v, 6)
+    }
+    p.page.push_str(if t.mirror { " cm BT 0 Tr -100 Tz " } else { " cm BT 0 Tr 100 Tz " })
+    let now: Option<u64> = .None
+    for ch in word.chars() {
+        let (i, code) = p.glyph(mut font, ch, t, w, h, pen)
+        if now != .Some(i) {
+            if now.is_some() { p.page.push_str(") Tj ") }
+            p.page.push_str("/KiCadStroke$i ")
+            p.num(high)
+            p.page.push_str(" Tf (")
+            now = .Some(i)
+        }
+        push_escaped(mut p.page, code)
+    }
+    p.page.push_str(") Tj ET\nQ\n")
+}
+
+fn Pdf.words(mut p: Pdf, mut font: Font, text: str, at: P, w: i64, h: i64, t: Label, pen: i64, sub: bool, sup: bool) -> P {
+    let pos = at
+    let from: u64 = 0
+    let part: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let last = c == ' ' || i + 1 == text.len()
+        if c != '\t' && !last { continue }
+        // A word keeps the space after it. Tabs count from the start of the word they are in.
+        let end = if c == '\t' { i } else { i + 1 }
+        if end > part && !(end == part + 1 && c == ' ') {
+            let lead = if part > from { advance(mut font, text[from..part], w, h, t) } else { P { x: 0, y: 0 } }
+            p.word(mut font, text[part..end], plus(pos, lead), w, h, t, pen, sub, sup)
+        }
+        part = i + 1
+        if last {
+            pos = plus(pos, advance(mut font, text[from..(i + 1)], w, h, t))
+            from = i + 1
+        }
+    }
+    pos
+}
+
+fn Pdf.nodes(mut p: Pdf, mut font: Font, all: [Node], at: P, w: i64, h: i64, t: Label, pen: i64, sub: bool, sup: bool, bar: bool, mut bars: Vec<Bar>) -> P {
+    let pos = at
+    for n in all {
+        let start = pos
+        if n.kind == 't' || n.kind == 'u' {
+            pos = p.words(mut font, n.text, pos, w, h, t, pen, sub, sup)
+        } else {
+            let small = n.kind != '~'
+            let kw = if small { near(w.to_f64() * 0.8) } else { w }
+            let kh = if small { near(h.to_f64() * 0.8) } else { h }
+            pos = p.nodes(mut font, n.kids, pos, kw, kh, t, pen, sub || n.kind == '_', sup || n.kind == '^', n.kind == '~', mut bars)
+        }
+        if bar { bars.push(Bar { a: start, b: pos, w, h }) }
+    }
+    pos
+}
+
+fn Pdf.text(mut p: Pdf, mut font: Font, t: Label, pen: i64) {
+    if t.w == 0 || t.h == 0 { return }
+    p.pen(pen)
+    let flat = t.clone()
+    flat.at = P { x: 0, y: 0 }
+    let lines = font.lines(flat, pen)
+    let first = lines[0].at
+    if t.mirror { first.x = -first.x }
+    let at = plus(t.at, spin_about(first, P { x: 0, y: 0 }, t.angle))
+    let bars: Vec<Bar> = []
+    p.nodes(mut font, markup(t.text), at, t.w, t.h, t, pen, false, false, false, mut bars)
+    for b in bars {
+        let dx = (b.b.x - b.a.x).to_f64()
+        let dy = (b.b.y - b.a.y).to_f64()
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if len <= 0.000001 {
+            let (s, c) = std.f64.sin_cos(turn(t.angle) * 3.141592653589793 / 180.0)
+            dx = c
+            dy = s
+            len = 1.0
+        }
+        dx /= len
+        dy /= len
+        let up = b.h.to_f64() * 1.23
+        let trim = b.w.to_f64() * 0.1
+        p.path([
+            P { x: near(b.a.x.to_f64() + dx * trim + up * dy), y: near(b.a.y.to_f64() + dy * trim - up * dx) }
+            P { x: near(b.b.x.to_f64() - dx * trim + up * dy), y: near(b.b.y.to_f64() - dy * trim - up * dx) }
+        ])
+    }
+}
+
+fn Pdf.picture(mut p: Pdf, at: P, size: PF, png: [u8]) {
+    let handle: u64 = 0
+    for k in p.pictures { if k.png == png { handle = k.handle } }
+    if handle == 0 {
+        handle = p.alloc()
+        let own: Vec<u8> = []
+        for b in png { own.push(b) }
+        p.pictures.push(Picture { handle, png: own })
+    }
+    p.page.push_str("q ")
+    p.num(size.x * p.unit)
+    p.page.push_str(" 0 0 ")
+    p.num(size.y * p.unit)
+    p.page.push_byte(' ')
+    p.num(p.x(at.x))
+    p.page.push_byte(' ')
+    p.num(p.y(at.y + near(size.y)))
+    p.page.push_str(" cm\n/Im$handle Do\nQ\n")
+}
+
+fn Pdf.write_pixels(mut p: Pdf, handle: u64, kind: str, w: u64, h: u64, data: [u8], more: str) {
+    let packed = std.compress.deflate.deflate_zlib(data)
+    p.open(handle)
+    p.out.push_str("<<\n/Type /XObject\n/Subtype /Image\n/BitsPerComponent 8\n/ColorSpace /$kind\n/Width $w\n/Height $h\n/Filter /FlateDecode\n/Length ${packed.len()}\n$more>>\nstream\n")
+    p.out.push_bytes(packed)
+    p.out.push_str("\nendstream\n")
+    p.close()
+}
+
+fn Pdf.draw(mut p: Pdf, c: Canvas, mut font: Font) fails { Unsupported } {
+    for op in c.ops {
+        p.style(op.pen, c)
+        let w = op.pen.width
+        match op.shape {
+            .Path(pts) => {
+                p.pen(w)
+                p.path(pts)
+            }
+            .Poly(pts) => p.poly(pts, w, op.fill),
+            .Rect(a, b) => p.rect(a, b, w, op.fill),
+            .Circle(at, d) => p.circle(at, d, w, op.fill),
+            .Arc(at, r, a, d) => p.arc(at, r, a, d, w, op.fill),
+            .Bezier(_, _, _, _) => fail Unsupported { what: "curve in a PDF" },
+            .Text(t) => p.text(mut font, t, w),
+            .Image(at, size, png) => {
+                p.pen(w)
+                p.picture(at, size, png)
+            }
+        }
+    }
+}
+
+fn Pdf.entry(mut p: Pdf, parent: u64, action: u64, title: str) -> u64 {
+    let handle = p.alloc()
+    let i = p.entries.len()
+    p.entries.push(Chapter { title: title.clone(), handle, action, parent, kids: [] })
+    p.entries[parent].kids.push(i)
+    i
+}
+
+// The outline entry titled `title`, searched the way KiCad does, or the root.
+fn Pdf.titled(p: Pdf, title: str) -> u64 {
+    let left: Vec<u64> = [0]
+    while !left.is_empty() {
+        let i = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        if i > 0 && p.entries[i].title == title { return i }
+        for k in p.entries[i].kids { left.push(k) }
+    }
+    0
+}
+
+/// KiCad's CTX_JS_STR escaping, which leaves only ASCII.
+fn js_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 127 || u == '\'' || u == '"' || u == '\\' || u == '(' || u == ')' {
+            out.push_str("\\u")
+            out.push_hex(u.to_u64(), if u > 65535 { 5 } else { 4 }, .Upper)
+        } else { out.push_byte(u.to_u8()) }
+    }
+    out.into_str_lossy()
+}
+
+// A link with its variables filled in.
+fn target_of(raw: str, folder: str) -> str fails { Unsupported } {
+    let s = std.text.replace(raw, "$${KIPRJMOD}", folder)
+    if s.contains("$${") || s.contains("$$(") || s.contains("@{") { fail Unsupported { what: "variable in a link" } }
+    s
+}
+
+/// NormalizeFileUri.
+fn file_uri(s: str) -> str {
+    if !s.starts_with("file://") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 7..s.len() {
+        let c = s.byte(i)
+        if c == ':' { continue }
+        if out.len() == 7 && c != '/' && c != '\\' { out.push_byte('/') }
+        out.push_byte(if c == '\\' { '/' } else { c })
+    }
+    out.into_str_lossy()
+}
+
+fn menu_row(shown: str, target: str) -> str { "[\"${js_text(shown)}\", \"${js_text(target)}\"],\n" }
+
+// One `!Name = value` line of a property menu.
+fn property_item(s: str, folder: str) -> str fails { Unsupported } {
+    for scheme in ["http:", "https:", "file:"] {
+        let at = s.find(scheme) catch { _ => continue }
+        let href = target_of(s[at..s.len()].clone(), folder)?
+        if scheme != "file:" { return menu_row(s, href) }
+        href = file_uri(href)
+        return menu_row("${s[0..at]}$href", href)
+    }
+    let at = s.find(" = ") catch { _ => return "[\"${js_text(s)}\"],\n" }
+    let href = target_of(s[(at + 3)..s.len()].clone(), folder)?
+    let drive = href.len() >= 2 && href.byte(1) == ':' && is_word(href.byte(0)) && href.byte(0) != '_' && (href.byte(0) < '0' || href.byte(0) > '9')
+    if href.starts_with("/") { return menu_row(s, file_uri("file://$href")) }
+    if drive { return menu_row(s, file_uri("file:///$href")) }
+    if href.starts_with("\\\\") { return menu_row(s, file_uri("file:${std.text.replace(href, "\\", "/")}")) }
+    "[\"${js_text(s)}\"],\n"
+}
+
+fn Pdf.number_of(p: Pdf, url: str) -> Option<u64> {
+    for i in 0..p.numbers.len() { if url == "#${p.numbers[i]}" { return .Some(i) } }
+    .None
+}
+
+fn Pdf.note(mut p: Pdf, handle: u64, area: [f64]) {
+    p.open(handle)
+    p.out.push_str("<<\n/Type /Annot\n/Subtype /Link\n/Rect [")
+    for i in 0..4 {
+        if i > 0 { p.out.push_byte(' ') }
+        push_general(mut p.out, area[i])
+    }
+    p.out.push_str("]\n/Border [16 16 0]\n")
+}
+
+// Left, bottom, right and top in points. KiCad keeps a corner and a size, and adds them back up.
+fn page_points(b: Box, h: f64, per_mm: f64) -> Vec<f64> {
+    let k = 0.072 / (per_mm * 0.0254)
+    let top = h * 0.072
+    let x = b.x.to_f64() * k
+    let y = top - b.y.to_f64() * k
+    let w = b.right().to_f64() * k - x
+    let d = top - b.bottom().to_f64() * k - y
+    [x, y + d, x + w, y]
+}
+
+priv const MENU_SCRIPT: str = "\nfunction ShM(aEntries) {\n    var aParams = [];\n    for (var i = 0; i < aEntries.length; ++i) {\n        aParams.push({\n            cName: aEntries[i][0],\n            cReturn: aEntries[i].length > 1 ? aEntries[i][1] : ''\n        })\n    }\n\n    var cChoice = app.popUpMenuEx.apply(app, aParams);\n    if (cChoice == null || cChoice == '') return;\n\n    if (cChoice.substring(0, 1) == '#') {\n        this.pageNum = parseInt(cChoice.slice(1));\n        return;\n    }\n\n    // Fallback: some viewers return cName instead of cReturn\n    var url = cChoice;\n    if (url.substring(0, 4) != 'http' && url.substring(0, 4) != 'file') {\n        var idx = url.indexOf('http');\n        if (idx < 0) idx = url.indexOf('file:');\n        if (idx >= 0) url = url.substring(idx);\n        else return;\n    }\n\n    if (url.substring(0, 8) == 'file:///') app.openDoc(url.substring(7));\n    else if (url.substring(0, 7) == 'file://') app.openDoc('//' + url.substring(7));\n    else app.launchURL(url);\n}\n"
+
+fn Pdf.write_face(mut p: Pdf, i: u64) {
+    let procs: Vec<u64> = [p.stream([])]
+    for k in 0..p.faces[i].procs.len() {
+        let s = p.faces[i].procs[k].stream.clone()
+        procs.push(p.text_stream(s))
+    }
+    let table = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    let widths = std.bytes.Bytes.new()
+    let map = std.bytes.Bytes.new()
+    table.push_str("<<\n    /.notdef ${procs[0]} 0 R\n")
+    for k in 1..procs.len() {
+        table.push_str("    /g")
+        table.push_hex(k, 2, .Upper)
+        table.push_str(" ${procs[k]} 0 R\n")
+        names.push_str("/g")
+        names.push_hex(k, 2, .Upper)
+        names.push_byte(' ')
+        widths.push_byte(' ')
+        push_general(mut widths, p.faces[i].procs[k - 1].width)
+        map.push_byte('<')
+        map.push_hex(k, 2, .Upper)
+        map.push_str("> <")
+        push_utf16(mut map, p.faces[i].procs[k - 1].code)
+        map.push_str(">\n")
+    }
+    table.push_str(">>\n")
+    let dict = p.new_object(table.into_str_lossy())
+    let count = procs.len() - 1
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (KiCad) /Ordering (StrokeFont) /Supplement 0 >> def\n/CMapName /KiCadStrokeCMap$i def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n$count beginbfchar\n${map.into_str_lossy()}endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    let unicode = p.text_stream(cmap)
+    let handle = p.alloc()
+    p.open(handle)
+    p.out.push_str("<<\n/Type /Font\n/Subtype /Type3\n/Name /KiCadStroke$i\n/FontBBox [ ")
+    for v in [p.faces[i].x0, p.faces[i].y0, p.faces[i].x1, p.faces[i].y1] {
+        push_general(mut p.out, v)
+        p.out.push_byte(' ')
+    }
+    p.out.push_str("]\n/FontMatrix [ 0.001 0 0 0.001 0 0 ]\n/CharProcs $dict 0 R\n/Encoding << /Type /Encoding /Differences [ 0 /.notdef ${names.into_str_lossy()}] >>\n/FirstChar 0\n/LastChar $count\n/Widths [ 0${widths.into_str_lossy()} ]\n/ToUnicode $unicode 0 R\n/Resources << /ProcSet [/PDF /Text] >>\n>>\n")
+    p.close()
+    p.faces[i].handle = handle
+}
+
+fn Pdf.write_entries(mut p: Pdf) -> u64 {
+    let root = p.alloc()
+    p.entries[0].handle = root
+    for i in 1..p.entries.len() {
+        let up = p.entries[i].parent
+        p.open(p.entries[i].handle)
+        p.out.push_str("<<\n/Title ")
+        push_pdf_text(mut p.out, p.entries[i].title)
+        p.out.push_str("\n/Parent ${p.entries[up].handle} 0 R\n")
+        for k in 0..p.entries[up].kids.len() {
+            if p.entries[up].kids[k] != i { continue }
+            if k + 1 < p.entries[up].kids.len() { p.out.push_str("/Next ${p.entries[p.entries[up].kids[k + 1]].handle} 0 R\n") }
+            if k > 0 { p.out.push_str("/Prev ${p.entries[p.entries[up].kids[k - 1]].handle} 0 R\n") }
+        }
+        let n = p.entries[i].kids.len()
+        if n > 0 {
+            p.out.push_str("/Count -$n\n/First ${p.entries[p.entries[i].kids[0]].handle} 0 R\n/Last ${p.entries[p.entries[i].kids[n - 1]].handle} 0 R\n")
+        }
+        p.out.push_str("/A ${p.entries[i].action} 0 R\n>>\n")
+        p.close()
+    }
+    let n = p.entries[0].kids.len()
+    let first = p.entries[p.entries[0].kids[0]].handle
+    let last = p.entries[p.entries[0].kids[n - 1]].handle
+    p.object(root, "<< /Type /Outlines\n   /Count ${p.entries.len() - 1}\n   /First $first 0 R\n   /Last $last 0 R\n>>\n")
+    root
+}
+
+/// The whole PDF file.
+pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.Bytes fails { Unsupported } {
+    let p = Pdf {
+        out: std.bytes.Bytes.with_capacity(1048576), offsets: [0], page: std.bytes.Bytes.with_capacity(1048576), unit: 1.0, paper: 0
+        width: 0, color: .None, alpha: 1.0, dash: SOLID, dash_width: 0, alphas: [], faces: [], entries: [], pictures: [], numbers: [], pages: []
+    }
+    p.entries.push(Chapter { title: "", handle: 0, action: 0, parent: 0, kids: [] })
+    p.out.push_str("%PDF-1.5\n%")
+    for b in 128..132 { p.out.push_byte(b.to_u8()) }
+    p.out.push_byte('\n')
+    let tree = p.alloc()
+    let fonts = p.alloc()
+    let pictures = p.alloc()
+    let states = p.alloc()
+    let scripts = p.alloc()
+    let links: Vec<u64> = []
+    for page in pages {
+        let per_mil = page.canvas.per_mm * 0.0254
+        p.unit = 10.0 / per_mil
+        p.paper = near(page.h.to_i64().to_f64() * per_mil)
+        p.width = 0
+        p.color = .Some(rgb(0, 0, 0))
+        p.alpha = 1.0
+        p.dash = SOLID
+        p.page.clear()
+        p.page.push_str("0.0072 0 0 0.0072 0 0 cm 1 J 1 j 0 0 0 rg 0 0 0 RG ")
+        p.nums([page.line.to_f64() * p.unit], "w")
+        p.draw(page.canvas, mut font)?
+        let data = std.mem.replace(mut p.page, std.bytes.Bytes.new())
+        let body = p.stream(data.view_of())
+        p.page = data
+        let notes = std.bytes.Bytes.new()
+        for _ in 0..(page.canvas.notes.links.len() + page.canvas.notes.menus.len()) {
+            let h = p.alloc()
+            if !notes.is_empty() { notes.push_byte(' ') }
+            notes.push_str("$h 0 R")
+            links.push(h)
+        }
+        let annots = ""
+        if !notes.is_empty() {
+            let h = p.new_object("[${notes.into_str_lossy()}]\n")
+            annots = "/Annots $h 0 R"
+        }
+        let size = std.bytes.Bytes.new()
+        push_general(mut size, page.w * 0.072)
+        size.push_byte(' ')
+        push_general(mut size, page.h * 0.072)
+        let sheet = p.new_object("<<\n/Type /Page\n/Parent $tree 0 R\n/Resources <<\n    /ProcSet [/PDF /Text /ImageC /ImageB]\n    /Font $fonts 0 R\n    /XObject $pictures 0 R\n    /ExtGState $states 0 R >>\n/MediaBox [0 0 ${size.into_str_lossy()}]\n/Contents $body 0 R\n$annots>>\n")
+        p.pages.push(sheet)
+        p.numbers.push(page.number.clone())
+        let action = p.new_object("<</S /GoTo /D [$sheet 0 R /Fit]\n>>\n")
+        let up = p.titled(page.parent)
+        let own = p.entry(up, action, page_title(page.name, page.number))
+        for group in ["Hierarchical Labels", "Symbols"] {
+            let top: Option<u64> = .None
+            for m in page.canvas.notes.marks {
+                if m.group != group { continue }
+                let g = top ?? p.entry(own, action, group)
+                top = .Some(g)
+                let r = page_points(m.area, page.h, page.canvas.per_mm)
+                action = p.new_object("<</S /GoTo /D [$sheet 0 R /FitR ${r[0].to_i64()} ${r[3].to_i64()} ${r[2].to_i64()} ${r[1].to_i64()}]\n>>\n")
+                let _ = p.entry(g, action, m.title)
+            }
+            let .Some(g) = top else { continue }
+            let kids = p.entries[g].kids.clone()
+            kids.sort_by() { a, b => p.entries[a].title.cmp(p.entries[b].title) }
+            p.entries[g].kids = kids
+        }
+    }
+    for i in 0..p.faces.len() { p.write_face(i) }
+    let table = "<<\n"
+    for i in 0..p.faces.len() { table = "$table    /KiCadStroke$i ${p.faces[i].handle} 0 R\n" }
+    p.object(fonts, "$table>>\n")
+    let listed = "<<\n\n"
+    for i in 0..p.pictures.len() {
+        let h = p.pictures[i].handle
+        listed = "$listed    /Im$h $h 0 R\n"
+        let k = read_png(p.pictures[i].png)?
+        let mask: u64 = if k.alpha.is_empty() { 0 } else { p.alloc() }
+        p.write_pixels(h, "DeviceRGB", k.w, k.h, k.rgb, if mask == 0 { "" } else { "/SMask $mask 0 R\n" })
+        if mask > 0 { p.write_pixels(mask, "DeviceGray", k.w, k.h, k.alpha, "") }
+    }
+    p.object(pictures, "$listed>>\n")
+    table = "<<\n"
+    for i in 0..p.alphas.len() {
+        let (a, h) = p.alphas[i]
+        let v = std.bytes.Bytes.new()
+        push_general(mut v, a)
+        let s = v.into_str_lossy()
+        p.object(h, "<< /Type /ExtGState /ca $s /CA $s >>\n")
+        table = "$table    /GS$h $h 0 R\n"
+    }
+    p.object(states, "$table>>\n")
+    let next: u64 = 0
+    for page in pages {
+        for l in page.canvas.notes.links {
+            p.note(links[next], page_points(l.area, page.h, page.canvas.per_mm))
+            next += 1
+            if p.number_of(l.url) is .Some(k) { p.out.push_str("/Dest [${p.pages[k]} 0 R /FitB]\n>>\n") } else if l.url.starts_with("#") {
+                p.out.push_str("/A << /Type /Action /S /NOP >>\n>>\n")
+            } else {
+                let url = target_of(l.url, info.folder)?
+                p.out.push_str("/A << /Type /Action /S /URI /URI ")
+                push_pdf_text(mut p.out, url)
+                p.out.push_str(" >>\n>>\n")
+            }
+            p.close()
+        }
+        for m in page.canvas.notes.menus {
+            let js = "ShM([\n"
+            for s in m.items {
+                if s.starts_with("!") { js = "$js${property_item(s[1..s.len()].clone(), info.folder)?}" } else if p.number_of(s) is .Some(k) {
+                    js = "$js${menu_row("Show Page ${s[1..s.len()]}", "#$k")}"
+                }
+            }
+            p.note(links[next], page_points(m.area, page.h, page.canvas.per_mm))
+            next += 1
+            p.out.push_str("/A << /Type /Action /S /JavaScript /JS ")
+            push_pdf_text(mut p.out, "$js]);")
+            p.out.push_str(" >>\n>>\n")
+            p.close()
+        }
+    }
+    p.open(scripts)
+    p.out.push_str("<< /JavaScript\n << /Names\n    [ (JSInit) << /Type /Action /S /JavaScript /JS ")
+    push_pdf_text(mut p.out, MENU_SCRIPT)
+    p.out.push_str(" >> ]\n >>\n>>\n")
+    p.close()
+    table = ""
+    for h in p.pages { table = "$table$h 0 R\n" }
+    p.object(tree, "<<\n/Type /Pages\n/Kids [\n$table]\n/Count ${p.pages.len()}\n>>\n")
+    let about = p.alloc()
+    p.open(about)
+    p.out.push_str("<<\n/Producer (KiCad PDF)\n/CreationDate (D:${info.date})\n/Creator ")
+    push_pdf_text(mut p.out, info.creator)
+    p.out.push_str("\n/Title ")
+    push_pdf_text(mut p.out, info.title)
+    p.out.push_str("\n/Author ")
+    push_pdf_text(mut p.out, info.author)
+    p.out.push_str("\n/Subject ")
+    push_pdf_text(mut p.out, info.subject)
+    p.out.push_str("\n>>\n")
+    p.close()
+    let outline = p.write_entries()
+    let catalog = p.new_object("<<\n/Type /Catalog\n/Pages $tree 0 R\n/Version /1.5\n/PageMode /UseOutlines\n/Outlines $outline 0 R\n/Names $scripts 0 R\n/PageLayout /SinglePage\n>>\n")
+    let start = p.out.len()
+    let count = p.offsets.len()
+    p.out.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    for i in 1..count {
+        let place: u64 = 1000000000
+        while place > 0 {
+            p.out.push_byte('0' + (p.offsets[i] / place % 10).to_u8())
+            place /= 10
+        }
+        p.out.push_str(" 00000 n \n")
+    }
+    p.out.push_str("trailer\n<< /Size $count /Root $catalog 0 R /Info $about 0 R >>\nstartxref\n$start\n%%EOF\n")
+    p.out
+}
+
+test "numbers have six digits and no exponent" {
+    let show: Vec<f64> = [0.0393700787, 511.811023, 1000000.0, -0.0, 0.0000123, 69685.905512, 123456.7, 0.85, 60.0]
+    let want = ["0.0393701", "511.811", "1000000", "0", "0.0000123", "69685.9", "123457", "0.85", "60"]
+    for i in 0..show.len() {
+        let b = std.bytes.Bytes.new()
+        push_general(mut b, show[i])
+        let got = b.into_str_lossy()
+        assert got == want[i]
+    }
+}
+
+test "a property that is a path or an address opens it" {
+    assert (property_item("Net = /A", "") catch { _ => "" }) == "[\"Net = /A\", \"file:///A\"],\n"
+    assert (property_item("Value = 1(k)", "") catch { _ => "" }) == "[\"Value = 1\\u0028k\\u0029\"],\n"
+}
