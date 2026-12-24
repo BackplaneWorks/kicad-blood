@@ -260,7 +260,7 @@ fn whole_group_cut_paste_and_undo() {
     let before = doc.text().unwrap();
     let board = sexpr::parse(&before).unwrap();
     let group = board.all("group").next().unwrap();
-    let uuid = group.get("uuid").unwrap().arg(0);
+    let uuid = identity(group).unwrap().arg(0);
     let m = group.get("members").unwrap();
     let leaves: Vec<_> = (1..m.items().len()).map(|i| doc.find(&m.arg(i-1)).unwrap()).collect();
     if leaves.len() > 1 {
@@ -298,6 +298,8 @@ fn whole_group_cut_paste_and_undo() {
     let members = pasted.get("members").unwrap();
     assert_eq!(members.items().len(), group.get("members").unwrap().items().len());
     assert!((0..members.items().len()-1).all(|i| new.contains(&members.arg(i))));
+    let named: Vec<_> = after.all("group").map(|g| identity(g).unwrap().arg(0)).collect();
+    assert_eq!(named.len(), named.iter().collect::<HashSet<_>>().len(), "every group has an identity of its own");
     doc.undo().unwrap();
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
@@ -320,6 +322,14 @@ fn nested_groups_follow_a_complete_selection_only() {
     assert_eq!(ids(&[1, 2]), "abg");
     assert_eq!(ids(&[1, 2, 3]), "abcgp");
     assert_eq!(ids(&[4, 2]), "abcgp");
+    // A tuning pattern belongs to a group, and its tracks to both.
+    let board = sexpr::parse(r#"(kicad_pcb
+        (segment (uuid "a")) (via (uuid "b"))
+        (generated (uuid "t") (type tuning_pattern) (members "a"))
+        (group "all" (uuid "g") (members "a" "b" "t")))"#).unwrap();
+    let mut items: Vec<_> = [1, 2].map(|i| board.items()[i].clone()).to_vec();
+    include_groups(&board, &mut items).unwrap();
+    assert_eq!(items.len(), 4);
 }
 
 #[test]
@@ -419,4 +429,58 @@ fn copied_parts_count_on_from_their_own_number() {
     let two = || vec![("/a/b".to_string(), 0), ("/a/c".to_string(), 0)];
     assert_eq!(run(&["R1", "R2"], Numbers { taken: taken(), copies: two(), ..Default::default() }), [["R6", "R3", "R6"], ["R7", "R5", "R7"]]);
     assert_eq!(run(&["R1", "#PWR01"], Numbers { taken: taken(), copies: two(), shared: true, ..Default::default() }), [["R3", "R3", "R3"], ["#PWR03", "#PWR02", "#PWR03"]]);
+}
+
+/// Boards of KiCad 7 and older name their items otherwise.
+#[test]
+fn items_of_older_boards_are_known_by_their_older_names() {
+    let text = r#"(kicad_pcb (version 20221018)
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (tstamp 11111111-1111-4111-8111-111111111111))
+        (group "g" (id 22222222-2222-4222-8222-222222222222) (members 11111111-1111-4111-8111-111111111111)))"#;
+    let mut items = Clip::parse(text).unwrap().items;
+    assert_eq!(items.len(), 2);
+    let old: Vec<_> = items.iter().map(|n| n.get("uuid").unwrap().arg(0)).collect();
+    assert!(old[0].starts_with("1111") && old[1].starts_with("2222"));
+    renew(&mut items);
+    let new: Vec<_> = items.iter().map(|n| n.get("uuid").unwrap().arg(0)).collect();
+    assert!(new.iter().all(|u| !old.contains(u)));
+    assert_eq!(items[1].get("members").unwrap().arg(0), new[0]);
+}
+
+/// Everything on KICAD_TEST_BOARD copied, pasted beside it, cut again and undone.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn a_whole_board_is_copied_and_cut() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let board = sexpr::parse(&before).unwrap();
+    let ids: Vec<u64> = board.items().iter().skip(1).filter(|n| !matches!(n.key(), "group" | "generated" | "constraint"))
+        .filter_map(|n| {
+            let id = doc.find(&identity(n)?.arg(0));
+            if id.is_err() { println!("note: not known to the engine: {}", n.key()); }
+            id.ok()
+        }).collect();
+    if ids.is_empty() {
+        println!("result: nothing on it");
+        return;
+    }
+    let text = doc.copy_out(&ids, [0., 0.]).unwrap();
+    let copied = Clip::parse(&text).unwrap().items.len();
+    assert!(copied >= ids.len());
+    let made = doc.apply(&Edit::Paste { text: text.clone(), from: [0., 0.], to: [500., 0.], numbers: None }).unwrap();
+    assert_eq!(made.len(), ids.len());
+    let after = doc.text().unwrap();
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        std::fs::write(out, &after).unwrap();
+    }
+    let after = sexpr::parse(&after).unwrap();
+    let names: Vec<_> = after.items().iter().skip(1).filter_map(identity).map(|u| u.arg(0)).collect();
+    assert_eq!(names.len(), names.iter().collect::<HashSet<_>>().len());
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    let cut = doc.cut_ids(&text, &ids).unwrap();
+    doc.apply(&Edit::Delete { ids: cut }).unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    println!("result: {copied} items");
 }

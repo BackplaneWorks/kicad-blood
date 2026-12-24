@@ -20,6 +20,8 @@ pub(super) struct Rules {
     refused: bool,
     /// They have been used once, so a later refusal is about the route.
     pub(super) proven: bool,
+    /// What sort of via is being asked about, when it is not one that goes through.
+    pub(super) via: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +182,9 @@ impl Doc {
         if ruled {
             input["project"] = json!(rules.project);
             input["rules"] = json!(rules.dru);
+            if let Some(sort) = rules.via {
+                input["via_kind"] = json!(sort);
+            }
             input["drill"] = json!(units(drill)?);
         } else if shove {
             input["drill"] = json!(units(drill)?);

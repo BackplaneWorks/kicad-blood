@@ -3,15 +3,6 @@ use crate::editors::tools::{Edit, Leg, Way};
 use crate::engine::Document;
 use std::path::PathBuf;
 
-#[test]
-fn micro_vias_are_held_to_their_own_sizes() {
-    let project = r#"{"board":{"design_settings":{"rules":{"min_via_diameter":0.5,"min_microvia_diameter":0.25}}}}"#;
-    let made: Value = serde_json::from_str(&for_micro(project).unwrap()).unwrap();
-    let rules = &made["board"]["design_settings"]["rules"];
-    assert_eq!((rules["min_via_diameter"].as_f64(), rules["min_through_hole_diameter"].as_f64()), (Some(0.25), Some(0.1)));
-    assert!(for_micro("").is_none());
-}
-
 /// On KICAD_TEST_BOARD, with inner layers: from vias and plated pads a short track, then each sort of
 /// via, wherever they fit. Undone, the board is what it was. KICAD_TEST_OUT gets the board.
 #[test]

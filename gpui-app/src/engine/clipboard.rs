@@ -4,6 +4,7 @@ use super::*;
 use crate::canvas::Item;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use crate::editors::tools::Numbers;
+use super::board_edits::identity;
 use std::collections::{HashMap, HashSet};
 
 /// What a clipboard holds.
@@ -44,9 +45,7 @@ impl Clip {
             }
             _ if identity(n).is_some() => {
                 let mut item = n.clone();
-                if item.key() == "group" && item.get("uuid").is_none() && let Some(id) = item.get_mut("id") {
-                    *id = list("uuid", [quote(&id.arg(0))]);
-                }
+                board_edits::by_uuid(&mut item);
                 items.push(item);
             }
             _ => {}
@@ -424,16 +423,11 @@ fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     out
 }
 
-// Older group records use (id ...) instead of (uuid ...).
-fn identity(n: &Sexpr) -> Option<&Sexpr> {
-    n.get("uuid").or_else(|| if n.key() == "group" { n.get("id") } else { None })
-}
-
 /// Include descendants of selected groups and the metadata of every completely
-/// selected group. A partial selection never pulls in an unselected sibling.
+/// selected group or tuning pattern. A partial selection never pulls in an unselected sibling.
 fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
     let uuid = |n: &Sexpr| identity(n).map(|u| u.arg(0));
-    let groups: Vec<_> = board.all("group").filter_map(|g| {
+    let groups: Vec<_> = board.all("group").chain(board.all("generated")).filter_map(|g| {
         let members = g.get("members")?;
         let names: Vec<_> = (1..members.items().len()).map(|i| members.arg(i-1)).collect();
         Some((uuid(g)?, g, names))
@@ -492,6 +486,18 @@ impl crate::engine::Document {
 }
 
 impl Doc {
+    /// The id of an owner of items that the engine does not draw, until the next refresh.
+    pub(super) fn known(&mut self, key: (u64, u64)) -> u64 {
+        let next = self.stable.len() as u64 + 1;
+        let id = *self.stable.entry(key).or_insert(next);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
+            slot.insert(self.items.len());
+            self.ids.push(id);
+            self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
+        }
+        id
+    }
+
     fn drawn_from(bytes: &[u8]) -> R<Self> {
         library()?;
         let mut doc = Doc::default();
@@ -524,18 +530,10 @@ impl Doc {
             include_groups(&whole, &mut items)?;
             // Older Blood scenes omit non-drawing group owners. Index only
             // copied groups, until the next refresh, so Cut can delete by UUID.
-            for group in items.iter_mut().filter(|n| n.key() == "group") {
-                if group.get("uuid").is_none() && let Some(id) = group.get_mut("id") {
-                    *id = list("uuid", [quote(&id.arg(0))]);
-                }
+            for group in items.iter_mut().filter(|n| matches!(n.key(), "group" | "generated")) {
+                board_edits::by_uuid(group);
                 let key = group.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("Invalid group UUID")?;
-                let next = self.stable.len() as u64 + 1;
-                let id = *self.stable.entry(key).or_insert(next);
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(id) {
-                    slot.insert(self.items.len());
-                    self.ids.push(id);
-                    self.items.push(Raw { uuid_hi: key.0, uuid_lo: key.1, parent: KB_NONE, ..Raw::default() });
-                }
+                self.known(key);
             }
             for n in &mut items {
                 board_edits::shift(n, [-from[0], -from[1]]);
@@ -588,7 +586,7 @@ impl Doc {
         for n in clip.items {
             keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
             // A non-drawing group must not be moved a second time with its members.
-            if n.key() != "group" {
+            if !matches!(n.key(), "group" | "generated") {
                 batch.made.push(batch.put.len());
             }
             batch.put.push(n);
@@ -602,7 +600,7 @@ impl Doc {
 
     fn fit_board(&mut self, items: &mut [Sexpr]) -> R<()> {
         for n in items.iter().filter(|n| n.key() != "footprint") {
-            for layer in n.all("layer").chain(n.all("layers")).flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i))) {
+            for layer in n.all("layer").map(|l| l.arg(0)).chain(n.all("layers").flat_map(|l| (0..l.items().len() - 1).map(|i| l.arg(i)))) {
                 if !layer.contains(['*', '&']) {
                     self.known_layer(&layer)?;
                 }
