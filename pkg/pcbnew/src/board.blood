@@ -81,6 +81,7 @@ pub struct Pad {
     pub forced: u64 = 0
     /// Layers where zones never connect.
     pub no_zone: u64 = 0
+    pub machined: u64 = 0
     pub zone_connect: i64 = -1
     pub thermal_gap: i64 = 0
     pub thermal_width: i64 = 0
@@ -98,6 +99,7 @@ pub struct Via {
     pub keep_ends: bool = false
     pub forced: u64 = 0
     pub no_zone: u64 = 0
+    pub machined: u64 = 0
     pub normal: bool = true
     pub free: bool = false
     pub filled: bool = false
@@ -563,6 +565,53 @@ priv fn tented(d: Doc, i: u64, open: u64) -> u64 {
     out
 }
 
+// Stack order matters for bottom-entering drills because B.Cu has ID 2.
+// A partial knockout prevents zone connectivity even if some rim remains.
+priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
+    let mask: u64 = 0
+    let j = i + 2
+    while j < d.n[i].after {
+        let child = j
+        j = d.n[j].after
+        if !d.n[child].list { continue }
+        let tag = head(d, child)
+        if tag == "backdrill" || tag == "tertiary_drill" {
+            let ends = kid(d, child, "layers")
+            if ends == NONE || length(d, child, "size") <= 0 { continue }
+            let a = layer_id(word(d, ends, 0))
+            let z = layer_id(word(d, ends, 1))
+            let copper = copper_mask(b.copper)
+            if !has(copper, a) || !has(copper, z) { continue }
+            let x = stack_order(b, a)
+            let y = stack_order(b, z)
+            for k in std.num.min(x,y)..std.num.max(x,y)+1 { mask |= bit(stack_layer(b, k)) }
+        } else if tag == "front_post_machining" || tag == "back_post_machining" {
+            let mode = word(d, child, 0)
+            let size = length(d, child, "size")
+            if size <= 0 || (mode != "countersink" && mode != "counterbore") { continue }
+            let angle = num_at(d, kid_arg(d, child, "angle"))
+            let slope = if mode == "countersink" && angle > 0.0 {
+                let half = angle * 3.141592653589793 / 360.0
+                half.sin() / half.cos()
+            } else { 0.0 }
+            let depth = length(d, child, "depth")
+            if depth <= 0 && slope > 0.0 { depth = (size.to_f64() / (2.0 * slope)).to_i64() }
+            if depth <= 0 { continue }
+            let back = tag == "back_post_machining"
+            for k in 0..b.copper {
+                let dist = if b.copper_z.len() == b.copper {
+                    (b.copper_z[k] - b.copper_z[if back { b.copper-1 } else { 0 }]).abs()
+                } else {
+                    let order = if back { b.copper-1-k } else { k }
+                    b.thickness * order.to_i64() / std.num.max(1, b.copper-1).to_i64()
+                }
+                if dist < depth && 2.0 * dist.to_f64() * slope < size.to_f64() { mask |= bit(stack_layer(b,k)) }
+            }
+        }
+    }
+    mask
+}
+
 priv fn read_via(mut b: Board, d: Doc, i: u64) {
     let it = blank(.Via, uuid(d, i))
     it.at = point(d, kid(d, i, "at"))
@@ -586,7 +635,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     for k in 0..b.copper {
         if k >= lo && k <= hi { it.layers |= bit(stack_layer(b, k)) }
     }
-    let v = Via { kind, drill, free: flag(d, i, "free"), open: b.vias_open }
+    let v = Via { kind, drill, machined: machined_layers(b, d, i), free: flag(d, i, "free"), open: b.vias_open }
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
@@ -807,6 +856,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let size = pad_size(d, i)
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill }
+    if dr != NONE { p.machined = machined_layers(b, d, i) }
     if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
     p.die_length = length(d, i, "die_length")
     p.pin_function = string(d, i, "pinfunction")

@@ -1,0 +1,212 @@
+namespace pcbnew.drc
+
+@derive(Copy)
+struct AirNode { pos: pcbnew.geom.P, item: u64, group: u64, rank: u64 = 0 }
+
+@derive(Copy)
+struct AirEdge { a: u64, z: u64, length: i64 }
+
+priv fn earlier_edge(x: AirEdge, y: AirEdge) -> bool {
+    x.length < y.length || (x.length == y.length && (x.a < y.a || (x.a == y.a && x.z < y.z)))
+}
+
+// Boruvka over the connected components of a single net. Sort anchors once
+// so equal-length edges use the same lexicographic tie break as KiCad.
+// Each sweep jumps over runs already in the same component.
+priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
+    nodes.sort_by { a, b => a.pos.x.cmp(b.pos.x).then(a.pos.y.cmp(b.pos.y)).then(a.rank.cmp(b.rank)).then(a.item.cmp(b.item)) }
+    let tree: Vec<AirEdge> = []
+    let parent: Vec<u64> = []
+    let next: Vec<u64> = []
+    let prev: Vec<u64> = []
+    for g in 0..groups { parent.push(g) }
+    for i in 0..nodes.len() {
+        next.push(i + 1)
+        prev.push(i)
+    }
+    while tree.len() + 1 < groups {
+        let best: Vec<AirEdge> = []
+        for g in 0..groups { best.push(AirEdge { a: NONE, z: NONE, length: 9223372036854775807 }) }
+        for i in 0..nodes.len() {
+            let g = seek(mut parent, nodes[i].group)
+            nodes[i].group = g
+            prev[i] = if i > 0 && nodes[i-1].group == g { prev[i-1] } else { i }
+        }
+        let k = nodes.len()
+        while k > 0 {
+            k -= 1
+            next[k] = if k+1 < nodes.len() && nodes[k+1].group == nodes[k].group { next[k+1] } else { k+1 }
+        }
+        for i in 0..nodes.len() {
+            let p = nodes[i].pos
+            let g = nodes[i].group
+            for right in [true, false] {
+                let cursor = if right { next[i] } else { prev[i] }
+                while (right && cursor < nodes.len()) || (!right && cursor > 0) {
+                    let j = if right { cursor } else { cursor-1 }
+                    let q = nodes[j].pos
+                    if (p.x - q.x).abs() > best[g].length { break }
+                    if nodes[j].group == g {
+                        cursor = if right { next[j] } else { prev[j] }
+                        continue
+                    }
+                    if (p.y - q.y).abs() <= best[g].length {
+                        let edge = AirEdge { a: std.num.min(i, j), z: std.num.max(i, j), length: pcbnew.geom.norm(p, q).to_i64() }
+                        if earlier_edge(edge, best[g]) { best[g] = edge }
+                    }
+                    if right { cursor += 1 } else { cursor -= 1 }
+                }
+            }
+        }
+        let before = tree.len()
+        for e in best {
+            if e.a == NONE { continue }
+            let a = seek(mut parent, nodes[e.a].group)
+            let z = seek(mut parent, nodes[e.z].group)
+            if a == z { continue }
+            parent[std.num.max(a, z)] = std.num.min(a, z)
+            tree.push(e)
+        }
+        if tree.len() == before { break }
+    }
+    tree
+}
+
+priv fn ratsnest(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
+    // Most nets are complete. Allocate anchors only for those with gaps.
+    let first: Vec<u64> = []
+    let open: Vec<bool> = []
+    for _ in b.nets {
+        first.push(NONE)
+        open.push(false)
+    }
+    let count: u64 = 0
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.net == 0 || it.layers & pcbnew.board.ALL_CU == 0 || !conductive(b, i) { continue }
+        if first[it.net] == NONE { first[it.net] = s.links.root[i] }
+        else if first[it.net] != s.links.root[i] && !open[it.net] {
+            open[it.net] = true
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    let nets: Vec<Vec<AirNode>> = []
+    let sizes: Vec<u64> = []
+    for _ in b.nets {
+        nets.push([])
+        sizes.push(0)
+    }
+    let ids: Map<u64, u64> = Map.new()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        let net = it.net
+        if !open[net] || it.layers & pcbnew.board.ALL_CU == 0 || !conductive(b, i) { continue }
+        let root = s.links.root[i]
+        let group = ids.get(root) ?? sizes[net]
+        if group == sizes[net] {
+            ids.insert(root, group)
+            sizes[net] += 1
+        }
+        let pos = it.at
+        if it.kind == .Pad { pos = pcbnew.geom.add(pos, pcbnew.geom.rotate(b.pads[it.sub].offset, it.deg)) }
+        // Connectivity list order breaks ties between colocated anchors.
+        let rank: u64 = if it.kind == .Pad { 2 } else if it.kind == .Shape { 3 } else { 1 }
+        nets[net].push(AirNode { pos, item: i, group, rank })
+        if it.kind is .Track | .Arc { nets[net].push(AirNode { pos: it.end, item: i, group, rank }) }
+    }
+    for net in 0..nets.len() {
+        if !open[net] { continue }
+        let edges = air_tree(mut nets[net], sizes[net])
+        for e in edges {
+            let a = nets[net][e.a]
+            let z = nets[net][e.z]
+            if !air_contact(s, b, a) { z = zone_target(s, b, a, z) }
+            else if !air_contact(s, b, z) { a = zone_target(s, b, z, a) }
+            else { zone_pair(s, b, mut a, mut z) }
+            add(mut log, b, s, both("unconnected_items", a.item, z.item, a.pos, 64))
+        }
+    }
+}
+
+// KiCad optimizes a selected edge against the fills touching its
+// endpoints. A distant contact on the same track does not count here.
+priv fn air_contact(s: State, b: pcbnew.board.Board, a: AirNode) -> bool {
+    for i in s.links.near[a.item] {
+        if i >= b.items.len() {
+            if near_point(b, s.fills[i-b.items.len()].span, a.pos, 0) { return true }
+        } else {
+            for shape in b.items[i].shapes {
+                if near_point(b, shape.span, a.pos, 0) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn zone_target(s: State, b: pcbnew.board.Board, from: AirNode, to: AirNode) -> AirNode {
+    let best = to
+    let dist = pcbnew.geom.norm(from.pos, to.pos)
+    for j in s.links.near[to.item] {
+        if j < b.items.len() { continue }
+        let slot = s.fills[j-b.items.len()]
+        if b.items[slot.item].net != b.items[to.item].net || !pcbnew.board.has(b.items[from.item].layers, fill_layer(b, slot)) { continue }
+        let poly = b.geo.prims[slot.span.first]
+        for k in poly.first..poly.first + poly.len {
+            let p = b.geo.pts[k]
+            let d = pcbnew.geom.norm(p, from.pos)
+            if d < dist || (d == dist && best.item != to.item && (p.x < best.pos.x || (p.x == best.pos.x && p.y < best.pos.y))) {
+                best.item = slot.item
+                best.pos = p
+                dist = d
+            }
+        }
+    }
+    best
+}
+
+
+@derive(Copy)
+struct IslandPair { x: u64, y: u64, distance: f64 }
+
+priv fn island_center(b: pcbnew.board.Board, slot: Slot) -> pcbnew.geom.P {
+    let box = b.geo.prims[slot.span.first].bb
+    pcbnew.geom.pt((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+}
+
+// Match RN_NET::OptimizeRNEdges: rank pairs by island centers, then
+// measure the actual boundary gap for the three closest pairs.
+priv fn zone_pair(s: State, b: pcbnew.board.Board, mut a: AirNode, mut z: AirNode) {
+    let n = b.items.len()
+    let pairs: Vec<IslandPair> = []
+    for x in s.links.near[a.item] {
+        if x < n { continue }
+        for y in s.links.near[z.item] {
+            if y < n || x == y { continue }
+            let u = island_center(b, s.fills[x-n])
+            let v = island_center(b, s.fills[y-n])
+            pairs.push(IslandPair { x: x-n, y: y-n, distance: pcbnew.geom.norm(u, v) })
+        }
+    }
+    if pairs.is_empty() { return }
+    pairs.sort_by { x, y => x.distance.cmp(y.distance)
+        .then(b.items[s.fills[x.x].item].uuid.cmp(b.items[s.fills[y.x].item].uuid))
+        .then(x.x.cmp(y.x))
+        .then(b.items[s.fills[x.y].item].uuid.cmp(b.items[s.fills[y.y].item].uuid))
+        .then(x.y.cmp(y.y)) }
+    let best = pcbnew.geom.FAR
+    for i in 0..std.num.min(3u64, pairs.len()) {
+        let f = s.fills[pairs[i].x]
+        let g = s.fills[pairs[i].y]
+        let start = b.geo.pts[b.geo.prims[f.span.first].first]
+        let end = b.geo.pts[b.geo.prims[g.span.first].first]
+        let bound = std.f64.min(best, pcbnew.geom.norm(start, end)).to_i64() + 1
+        let h = pcbnew.geom.gap(b.geo, f.span, g.span, bound)
+        if h.d < best {
+            best = h.d
+            a.item = f.item
+            z.item = g.item
+            a.pos = h.at
+        }
+    }
+}
