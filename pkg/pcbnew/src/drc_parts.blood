@@ -14,6 +14,7 @@ pub fn items(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
 
 /// Checks that need all footprints or microvias together.
 pub fn whole(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    matched(mut log, s, b)
     footprint_types(mut log, r, s, b)
     microvias(mut log, r, s, b, on)
 }
@@ -640,4 +641,184 @@ test "coupling clips a reverse arc across the angular origin" {
     assert (b.1 - b.0 - 0.216814692820414).abs() < 0.000001
     let c = overlap(0.0, 1.0, 1.0, 0.5)
     assert c.0 == c.1
+}
+
+/// A rule's connection can include pads as well as routed items. KiCad
+/// orders members by UUID for reproducible marker positions and identities.
+priv struct Connection {
+    net: u64
+    members: Vec<u64>
+    route: f64 = 0.0
+    vias: i64 = 0
+}
+
+priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    for kind in [pcbnew.rules.Ct.Length, pcbnew.rules.Ct.Skew, pcbnew.rules.Ct.ViaCount] {
+        if !pcbnew.rules.has_rules(s.rules, kind) { continue }
+        let by_rule: Vec<Vec<Connection>> = []
+        let index: Vec<Map<u64, u64>> = []
+        for _ in s.rules.rules { by_rule.push([])
+            index.push(Map.new()) }
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if !(it.kind is .Track | .Arc | .Via | .Pad) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
+            let f = pcbnew.rules.find(s.rules, b, kind, i, NONE, pcbnew.drc.low(it.layers))
+            let rule = f.rule
+            if rule == NONE || f.severity == .Ignore || f.flags & 2 != 0 { continue }
+            let k = by_rule[rule].len()
+            if index[rule].get_view(it.net) is .Some(id) {
+                k = id.to_owned()
+            } else {
+                by_rule[rule].push(Connection { net: it.net, members: [] })
+                index[rule].insert(it.net, k)
+            }
+            by_rule[rule][k].members.push(i)
+            if it.kind == .Via {
+                by_rule[rule][k].vias += 1
+                by_rule[rule][k].route += via_height(s, b, i).to_f64()
+            }
+            if it.kind == .Pad { by_rule[rule][k].route += b.pads[it.sub].die_length.to_f64() }
+            if it.kind is .Track | .Arc { by_rule[rule][k].route += clipped_length(s, b, i) }
+        }
+        for rule in 0..by_rule.len() {
+            if by_rule[rule].is_empty() { continue }
+            let longest: u64 = 0
+            for j in 0..by_rule[rule].len() {
+                if by_rule[rule][j].route > by_rule[rule][longest].route { longest = j }
+                by_rule[rule][j].members.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) }
+            }
+            for l in s.rules.rules[rule].limits {
+                if l.kind != kind { continue }
+                for k in 0..by_rule[rule].len() {
+                    let group = by_rule[rule][k]
+                    let ref_id = longest
+                    if kind == .Skew && l.flags & 1 != 0 {
+                        let mate = s.rules.nets[group.net].mate
+                        let .Some(other) = index[rule].get_view(mate) else { continue }
+                        ref_id = if group.route >= by_rule[rule][other.to_owned()].route { k } else { other.to_owned() }
+                    }
+                    let value = if kind == .ViaCount { group.vias } else if kind == .Skew {
+                        pcbnew.geom.round(by_rule[rule][ref_id].route - group.route)
+                    } else { pcbnew.geom.round(group.route) }
+                    let limit: i64 = -1
+                    if l.max is .Some(m) { if value > m { limit = m } }
+                    if l.min is .Some(m) { if value < m && (kind != .Skew || k != ref_id) { limit = m } }
+                    if limit < 0 { continue }
+                    let first = group.members[0]
+                    let last = group.members[group.members.len() - 1]
+                    let tag = if kind == .Skew { "skew_out_of_range" } else if kind == .Length { "length_out_of_range" } else { "too_many_vias" }
+                    let v = pcbnew.drc.single(tag, last, b.items[first].at, pcbnew.drc.low(b.items[first].layers))
+                    if kind == .Length { v.items = group.members.clone() }
+                    v.actual = value
+                    v.limit = limit
+                    v.rule = rule
+                    pcbnew.drc.add(mut log, b, s, move v)
+                }
+            }
+        }
+    }
+}
+
+/// Count only the traversed barrel. A same-side stub has no vertical run.
+priv fn via_height(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> i64 {
+    if !b.use_height || b.copper < 2 { return 0 }
+    let layers: u64 = 0
+    let pad = NONE
+    for j in s.links.near[i] {
+        if j >= b.items.len() { continue }
+        let it = b.items[j]
+        if it.kind == .Pad && (pad == NONE || it.uuid < b.items[pad].uuid) { pad = j }
+        if !(it.kind is .Track | .Arc) { continue }
+        let span = pcbnew.drc.on_layer(b, i, pcbnew.drc.low(it.layers))
+        if pcbnew.drc.near_point(b, span, it.at, 0) || pcbnew.drc.near_point(b, span, it.end, 0) { layers |= it.layers }
+    }
+    if pad != NONE {
+        let item = b.items[pad]
+        if b.pads[item.sub].kind is .Plated | .Unplated {
+            layers |= b.items[b.fps[item.fp].item].layers
+        } else { layers |= item.layers }
+    }
+    let first = NONE
+    let last: u64 = 0
+    for k in 0..b.copper {
+        if pcbnew.board.has(layers, pcbnew.board.stack_layer(b, k)) {
+            if first == NONE { first = k }
+            last = k
+        }
+    }
+    if first == NONE || first == last { return 0 }
+    if b.copper_z.len() == b.copper { return b.copper_z[last] - b.copper_z[first] }
+    pcbnew.geom.round(b.thickness.to_f64() * (last - first).to_f64() / (b.copper - 1).to_f64())
+}
+
+/// Replace a straight run inside terminal copper with the direct path
+/// from the pad or via centre to the point where the trace exits.
+priv fn clipped_length(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> f64 {
+    let it = b.items[i]
+    let total = length(b, i)
+    let layer = pcbnew.drc.low(it.layers)
+    for j in s.links.near[i] {
+        if j >= b.items.len() { continue }
+        let other = b.items[j]
+        if !(other.kind is .Pad | .Via) { continue }
+        let span = pcbnew.drc.on_layer(b, j, layer)
+        let start = pcbnew.drc.near_point(b, span, it.at, 0)
+        let end = pcbnew.drc.near_point(b, span, it.end, 0)
+        if !start && !end { continue }
+        if start && end { return 0.0 }
+        let inside = if start { it.at } else { it.end }
+        if inside == other.at { continue }
+        let outside = if start { it.end } else { it.at }
+        let origin = inside
+        if it.kind == .Arc {
+            let .Some(circle) = pcbnew.geom.arc_center(inside, it.mid, outside) else { continue }
+            let angle = pcbnew.geom.angle_of(circle.0, inside)
+            let sweep = pcbnew.geom.arc_sweep(inside, it.mid, outside, circle.0)
+            let lo = 0.0
+            let hi = 1.0
+            for _ in 0..34 {
+                let f = (lo + hi) * 0.5
+                let q = radial(circle.0, circle.1, angle + sweep * f)
+                if terminal_contains(b, j, span, q) { lo = f } else { hi = f }
+            }
+            let hit = radial(circle.0, circle.1, angle + sweep * lo)
+            total += pcbnew.geom.norm(other.at, hit) - circle.1 * sweep.abs() * lo
+            continue
+        }
+        for _ in 0..34 {
+            let m = pcbnew.geom.mid(inside, outside)
+            if m == inside || m == outside { break }
+            if terminal_contains(b, j, span, m) { inside = m } else { outside = m }
+        }
+        total += pcbnew.geom.norm(other.at, inside) - pcbnew.geom.norm(origin, inside)
+    }
+    std.f64.max(0.0, total)
+}
+
+/// The length calculator clips against an inscribed polygon. In a
+/// roundrect corner, compare against the chord bracketing the test ray.
+priv fn terminal_contains(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, point: pcbnew.geom.P) -> bool {
+    let it = b.items[i]
+    if it.kind != .Pad || b.pads[it.sub].shape != .RoundRect || span.len != 1 {
+        return pcbnew.drc.near_point(b, span, point, 0)
+    }
+    let pad = b.pads[it.sub]
+    let p = pcbnew.geom.sub(pcbnew.geom.rotate(pcbnew.geom.sub(point, it.at), -it.deg), pad.offset)
+    let radius = b.geo.prims[span.first].r
+    let x = p.x.abs() - pad.size.x / 2 + radius
+    let y = p.y.abs() - pad.size.y / 2 + radius
+    if x <= 0 || y <= 0 { return x <= radius && y <= radius }
+    if radius <= 0 || x > radius || y > radius { return false }
+    let pi = 3.141592653589793
+    let r = radius.to_f64()
+    let tolerance = std.num.clamp(b.max_error, 1, radius).to_f64()
+    let steps = std.f64.max(16.0, std.f64.ceil(pi / std.f64.acos(1.0 - tolerance / r)))
+    let delta = 2.0 * pi / steps
+    let segments = std.f64.ceil(steps / 4.0)
+    let first = (pi * 0.5 - (segments - 2.0) * delta) * 0.5
+    let a = std.f64.atan2(y.to_f64(), x.to_f64())
+    let left = if a < first { 0.0 } else { first + ((a - first) / delta).floor() * delta }
+    let right = if a < first { first } else { std.f64.min(pi * 0.5, left + delta) }
+    let normal = (left + right) * 0.5
+    x.to_f64() * normal.cos() + y.to_f64() * normal.sin() <= r * ((right - left) * 0.5).cos()
 }
