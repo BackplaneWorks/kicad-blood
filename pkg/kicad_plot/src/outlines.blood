@@ -1,0 +1,337 @@
+/// Drawn shapes as polygons that hold them, point for point as KiCad makes them for its solder
+/// mask: a circle's corners lie on the circle itself.
+namespace kicad_plot
+
+/// How many sides an arc of so many degrees gets.
+fn arc_sides(radius: i64, error: i64, degrees: f64) -> i64 {
+    let r = std.f64.max(1.0, radius.to_f64())
+    let e = std.f64.max(1.0, error.to_f64())
+    let step = if e >= 2.0 * r { 45.0 } else { std.f64.min(45.0, 180.0 / PI * std.f64.acos(1.0 - e / r) * 2.0) }
+    high(2, near(std.f64.abs(degrees) / step))
+}
+
+pub fn PolySet.circle(mut s: PolySet, at: P, radius: i64, error: i64, least: i64) { s.add(circle_polygon(at, radius, error, least)) }
+
+/// A segment with round ends.
+pub fn PolySet.oval(mut s: PolySet, a: P, b: P, width: i64, error: i64, least: i64) {
+    let r = width / 2
+    let n = (high(least, circle_steps(r, error)) + 7) / 8 * 8
+    let step = 360.0 / n.to_f64()
+    let from = a
+    let end = minus(b, a)
+    if end.x < 0 {
+        end = minus(a, b)
+        from = b
+    }
+    let zero = P { x: 0, y: 0 }
+    let len = near(std.f64.hypot(end.x.to_f64(), end.y.to_f64()))
+    let ring: Vec<P> = [P { x: len, y: r }]
+    let k = step / 2.0
+    while k < 180.0 {
+        let p = spin_about(P { x: 0, y: r }, zero, k)
+        ring.push(P { x: p.x + len, y: p.y })
+        k += step
+    }
+    ring.push(P { x: len, y: -r })
+    ring.push(P { x: 0, y: -r })
+    k = step / 2.0
+    while k < 180.0 {
+        ring.push(spin_about(P { x: 0, y: -r }, zero, k))
+        k += step
+    }
+    ring.push(P { x: 0, y: r })
+    let whole = PolySet.new()
+    whole.add(ring)
+    let hold = PolySet.new()
+    hold.add([P { x: -r - 2, y: r }, P { x: -r - 2, y: -r }, P { x: r + len + 2, y: -r }, P { x: r + len + 2, y: r }])
+    let out = whole.with(.Intersect, hold)
+    out.place(-bearing(end.x.to_f64(), end.y.to_f64()), from)
+    s.append(out)
+}
+
+/// A drawn circle with a hole in it.
+pub fn PolySet.hoop(mut s: PolySet, at: P, radius: i64, width: i64, error: i64) {
+    let inner = radius - width / 2
+    if inner <= 0 {
+        s.circle(at, radius + width / 2, error, 0)
+        return
+    }
+    let hole = circle_polygon(at, inner, error, 0)
+    hole.truncate(hole.len() - 1)
+    let one = PolySet.new()
+    one.circle(at, inner + width, error, 0)
+    one.polys[0].push(hole)
+    s.append(one.fractured())
+}
+
+struct Chord {
+    radius: f64
+    offset: f64
+    half: f64
+    long: f64
+    u: PF
+    n: PF
+    mid: PF
+    high: bool
+}
+
+fn chord(a: P, m: P, b: P) -> Option<Chord> {
+    let d = PF { x: b.x.to_f64() - a.x.to_f64(), y: b.y.to_f64() - a.y.to_f64() }
+    let long = std.f64.sqrt(d.x * d.x + d.y * d.y)
+    if long <= 0.0 { return .None }
+    let q = PF { x: m.x.to_f64() - a.x.to_f64(), y: m.y.to_f64() - a.y.to_f64() }
+    let cross = q.x * d.y - q.y * d.x
+    if cross == 0.0 { return .None }
+    let rise = std.f64.abs(cross) / long
+    if rise <= 0.0 { return .None }
+    let half = long / 2.0
+    let radius = (half * half + rise * rise) / (2.0 * rise)
+    if radius <= 0.0 { return .None }
+    let u = PF { x: d.x / long, y: d.y / long }
+    let n = if cross < 0.0 { PF { x: u.y, y: -u.x } } else { PF { x: -u.y, y: u.x } }
+    .Some(Chord {
+        radius, offset: radius - rise, half, long, u, n
+        mid: PF { x: (a.x.to_f64() + b.x.to_f64()) * 0.5, y: (a.y.to_f64() + b.y.to_f64()) * 0.5 }, high: rise > radius
+    })
+}
+
+fn Chord.edge(c: Chord, end: bool) -> f64 {
+    let s = c.half / c.radius
+    let k = c.offset / c.radius
+    if end { bearing(s * c.u.x - k * c.n.x, s * c.u.y - k * c.n.y) } else { bearing(-s * c.u.x - k * c.n.x, -s * c.u.y - k * c.n.y) }
+}
+
+fn push_new(mut out: Vec<P>, p: P) { if out.is_empty() || !same(out[out.len() - 1], p) { out.push(p) } }
+
+// How much further out the corners of a circle of so many sides lie when its sides touch it.
+fn corner_gain(radius: i64, sides: i64) -> i64 {
+    near(std.f64.abs(radius.to_f64() * (1.0 - 1.0 / std.f64.cos(PI / high(3, sides).to_f64()))))
+}
+
+// The arc through three points, moved out by `by`; its sides touch it when `outside`.
+fn bow(mut out: Vec<P>, a: P, m: P, b: P, error: i64, outside: bool, by: f64) {
+    let .Some(c) = chord(a, m, b) else {
+        push_new(mut out, a)
+        push_new(mut out, b)
+        return
+    }
+    let sweep = 2.0 * std.f64.asin(std.f64.min(1.0, c.half / c.radius))
+    if c.high { sweep = 2.0 * PI - sweep }
+    let radius = c.radius + by
+    let whole = near(std.f64.min(std.f64.abs(radius), 2147483647.0))
+    let n: i64 = 2
+    let degrees = sweep * 180.0 / PI
+    if whole >= error { n = arc_sides(whole, error, degrees) + 1 }
+    let start = -(sweep / 2.0)
+    let step = sweep / n.to_f64()
+    let spots: Vec<(f64, f64)> = []
+    if outside {
+        let round = size_of(near(n.to_f64() * 360.0 / degrees))
+        let far = radius + corner_gain(whole, round).to_f64()
+        spots.push((start, radius))
+        for i in 0..n { spots.push((start + step * (i.to_f64() + 0.5), far)) }
+        spots.push((sweep / 2.0, radius))
+    } else { for i in 0..=n { spots.push((start + step * i.to_f64(), radius)) } }
+    for s in spots {
+        let (sin, cos) = std.f64.sin_cos(s.0)
+        let x = s.1 * sin
+        let y = c.offset - s.1 * cos
+        push_new(mut out, P { x: near(c.mid.x + c.u.x * x + c.n.x * y), y: near(c.mid.y + c.u.y * x + c.n.y * y) })
+    }
+}
+
+// Half a turn about `at`, its sides touching it.
+fn cap(mut out: Vec<P>, at: P, radius: i64, start: f64, error: i64) {
+    let n: i64 = if radius >= error { arc_sides(radius, error, 180.0) + 1 } else { 2 }
+    let step = 180.0 / n.to_f64()
+    let r = radius.to_f64()
+    let far = (radius + corner_gain(radius, near(n.to_f64() * 360.0 / 180.0))).to_f64()
+    push_new(mut out, around(at, r, start))
+    let a = start + step / 2.0
+    for _ in 0..n {
+        push_new(mut out, around(at, far, a))
+        a += step
+    }
+    push_new(mut out, around(at, r, start + 180.0))
+}
+
+/// The whole distance of a point from a segment, cut down.
+fn whole_gap(a: P, b: P, p: P) -> i64 {
+    let d = minus(b, a)
+    let q = minus(p, a)
+    let e = q.x * d.x + q.y * d.y
+    let long = d.x * d.x + d.y * d.y
+    let sq = if e <= 0 { q.x * q.x + q.y * q.y } else if e >= long {
+        let z = minus(p, b)
+        z.x * z.x + z.y * z.y
+    } else {
+        let cross = d.x.to_f64() * q.y.to_f64() - d.y.to_f64() * q.x.to_f64()
+        near(cross * cross / long.to_f64())
+    }
+    std.f64.sqrt(sq.to_f64()).to_i64()
+}
+
+/// An arc with round ends.
+pub fn PolySet.arc(mut s: PolySet, a: P, m: P, b: P, width: i64, error: i64) {
+    let gap = whole_gap(a, b, m)
+    if gap <= 1 {
+        s.oval(a, b, width + gap, error, 0)
+        return
+    }
+    let cross = (m.x - a.x) * (b.y - a.y) - (m.y - a.y) * (b.x - a.x)
+    let (p, q) = if cross < 0 { (b, a) } else { (a, b) }
+    let .Some(c) = chord(p, m, q) else {
+        s.oval(a, b, width, error, 0)
+        return
+    }
+    let half = width / 2
+    let out: Vec<P> = []
+    cap(mut out, p, half, c.edge(false) - 180.0, error)
+    bow(mut out, p, m, q, error, true, half.to_f64())
+    cap(mut out, q, half, c.edge(true), error)
+    if c.radius - half.to_f64() > 0.0 { bow(mut out, q, m, p, error, false, -half.to_f64()) }
+    s.polys.push([out])
+}
+
+struct Knee { at: P, radius: i64 }
+
+fn length_of(v: P) -> i64 { near(std.f64.hypot(v.x.to_f64(), v.y.to_f64())) }
+
+fn mirrored(a: P, b: P, p: P) -> P {
+    let d = minus(b, a)
+    let long = d.x * d.x + d.y * d.y
+    if long == 0 { return p }
+    let q = minus(p, a)
+    let t = d.x * q.x + d.y * q.y
+    P { x: 2 * (a.x + rescale(t, d.x, long)) - p.x, y: 2 * (a.y + rescale(t, d.y, long)) - p.y }
+}
+
+// A shape given by its corners, clockwise, each rounded, grown by `more`.
+fn round_corners(all: [Knee], more: i64, error: i64) -> Vec<P> {
+    let out: Vec<P> = []
+    let n = all.len()
+    let into = minus(all[0].at, all[n - 1].at)
+    for i in 0..n {
+        let away = minus(all[(i + 1) % n].at, all[i].at)
+        if more == 0 && all[i].radius == 0 {
+            push_new(mut out, all[i].at)
+            into = away
+            continue
+        }
+        let corner = all[i].at
+        let radius = all[i].radius
+        let turned = 90.0
+        let tan = 1.0
+        if !(into.x == 0 && away.y == 0 || into.y == 0 && away.x == 0) {
+            let num = into.x.to_f64() * away.x.to_f64() + into.y.to_f64() * away.y.to_f64()
+            let angle = std.f64.acos(num / (length_of(into).to_f64() * length_of(away).to_f64()))
+            tan = std.f64.tan((PI - angle) / 2.0)
+            turned = angle * 180.0 / PI
+        }
+        let side = P { x: -into.y, y: into.x }
+        if more != 0 && tan != 0.0 {
+            radius += more
+            corner = plus(corner, plus(stretched(into, (more.to_f64() / tan).to_i64()), stretched(side, -more)))
+        }
+        let step = 360.0 / high(16, circle_steps(radius, error)).to_f64()
+        let last = turned
+        while last > step { last -= step }
+        let pos = if last == 0.0 { step } else { (step + last) / 2.0 }
+        let start = minus(corner, stretched(into, (if tan > 0.0 { radius.to_f64() / tan } else { 0.0 }).to_i64()))
+        let middle = plus(start, stretched(side, radius))
+        let arm = minus(start, middle)
+        let end = corner
+        let before = start
+        let zero = P { x: 0, y: 0 }
+        while pos < turned {
+            let p = plus(middle, spin_about(arm, zero, -pos))
+            pos += step
+            if into.x * (p.y - corner.y + into.y) - into.y * (p.x - corner.x + into.x) > 0 {
+                let base = minus(corner, into)
+                let d = minus(p, before)
+                let off = minus(before, base)
+                let det = d.x * into.y - d.y * into.x
+                let t = into.x * off.y - into.y * off.x
+                let hit = if det == 0 { P { x: half_of(base.x + before.x), y: half_of(base.y + before.y) } } else {
+                    P { x: before.x + rescale(t, d.x, det), y: before.y + rescale(t, d.y, det) }
+                }
+                push_new(mut out, hit)
+                push_new(mut out, p)
+                end = mirrored(corner, middle, hit)
+                break
+            }
+            turned -= step
+            before = p
+        }
+        while pos < turned {
+            push_new(mut out, plus(middle, spin_about(arm, zero, -pos)))
+            pos += step
+        }
+        push_new(mut out, end)
+        into = away
+    }
+    out
+}
+
+fn without_twins(mut all: Vec<Knee>) {
+    let prev = all[0].at
+    let k = all.len()
+    while k > 0 {
+        k -= 1
+        if same(all[k].at, prev) { let _ = (try all.remove(k)).ok() } else { prev = all[k].at }
+    }
+}
+
+/// A box, or a trapezoid when `dx` or `dy` is given, grown by `more`, which is not negative.
+pub fn PolySet.slab(mut s: PolySet, at: P, size: P, angle: f64, dx: i64, dy: i64, more: i64, error: i64) {
+    let hx = half_of(size.x)
+    let hy = half_of(size.y)
+    let all: Vec<Knee> = [
+        Knee { at: P { x: -hx + dy, y: -hy - dx }, radius: 0 }, Knee { at: P { x: hx - dy, y: -hy + dx }, radius: 0 }
+        Knee { at: P { x: hx + dy, y: hy - dx }, radius: 0 }, Knee { at: P { x: -hx - dy, y: hy + dx }, radius: 0 }
+    ]
+    if size_of(dy) == size_of(hx) || size_of(dx) == size_of(hy) { without_twins(mut all) }
+    let one = PolySet.new()
+    one.polys.push([round_corners(all, more, error)])
+    one.place(angle, at)
+    s.append(one)
+}
+
+/// A box with round corners, those in `cut` cut off instead, clockwise from the top left. `ratio`
+/// is how much of the shorter side is cut. `more` may be negative.
+pub fn PolySet.soft(mut s: PolySet, at: P, size: P, angle: f64, round: i64, ratio: f64, cut: [bool; 4], by: i64, error: i64) {
+    let radius = round
+    let more = by
+    let hx = half_of(size.x)
+    let hy = half_of(size.y)
+    let less = 0.0
+    if more < 0 {
+        hx = high(1, hx + more)
+        hy = high(1, hy + more)
+        less = more.to_f64() * (2.0 - 1.41421356237309504880)
+        radius = high(0, radius + more)
+        more = 0
+    }
+    let spots: [P; 4] = [P { x: -hx, y: -hy }, P { x: hx, y: -hy }, P { x: hx, y: hy }, P { x: -hx, y: hy }]
+    let ways: [P; 5] = [P { x: 0, y: -1 }, P { x: 1, y: 0 }, P { x: 0, y: 1 }, P { x: -1, y: 0 }, P { x: 0, y: -1 }]
+    let least = low(size.x, size.y)
+    let off = high(0, near(ratio * least.to_f64() + less))
+    let all: Vec<Knee> = []
+    let count: u64 = 0
+    for i in 0..4 {
+        if !cut[i] {
+            all.push(Knee { at: spots[i], radius })
+            continue
+        }
+        count += 1
+        if off == 0 { all.push(Knee { at: spots[i], radius: 0 }) } else {
+            all.push(Knee { at: P { x: spots[i].x - ways[i].x * off, y: spots[i].y - ways[i].y * off }, radius: 0 })
+            all.push(Knee { at: P { x: spots[i].x + ways[i + 1].x * off, y: spots[i].y + ways[i + 1].y * off }, radius: 0 })
+        }
+    }
+    if count > 1 && 2 * off >= least { without_twins(mut all) }
+    let one = PolySet.new()
+    one.polys.push([round_corners(all, more, error)])
+    one.place(angle, at)
+    s.append(one)
+}

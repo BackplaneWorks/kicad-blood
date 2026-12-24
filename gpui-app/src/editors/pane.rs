@@ -2725,7 +2725,7 @@ impl KicadBloodPane {
         for sheet in self.sheets.values_mut() {
             if sheet.doc.changed_on_disk() && !std::mem::replace(&mut sheet.warned, true) {
                 let name = sheet.doc.path().display();
-                self.message = Some(format!("{name} changed on disk. KiCad API agents cannot use it until it is saved here or opened again"));
+                self.message = Some(format!("{name} changed on disk. Use Save As to keep your edits, or reopen the file to load the changes."));
             }
             sheet.look = true;
         }

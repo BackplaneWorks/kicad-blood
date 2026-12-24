@@ -1,0 +1,54 @@
+namespace kicad_ipc
+
+priv const KEPT: str = r##"{"format":1,"revision":17,"board":"keep.kicad_pcb","layers":[{"layer":"In4.Cu","role":"power","status":"approved","note":""}],"groups":[{"id":"g-1","name":"DDR","color":"#e8a33d","nets":["/DQ0"],"diff_pairs":[["/D+","/D-"]],"netclass":"","max_skew":0,"max_length":0,"status":"approved","locked":true}],"corridors":[{"id":"c-1","group":"g-1","layer":"F.Cu","order":1,"path":[[1,2],[3.1000001,4]],"width":2.4,"from":["U2"],"to":["U7"],"vias":[],"escapes":[{"at":[5,6],"ref":"U2"}],"status":"approved","locked":true,"author":"person","notes":[],"progress":{"routed":1,"total":3,"failed":0}}],"planes":[],"splits":[],"notes":[{"id":"n-1","at":[1,1],"text":"keep clear"}],"constraints":[{"id":"k-1","ref":"U2"}],"history":[{"revision":17,"actor":"person","op":"approve","items":["c-1"],"at":"2026-12-01T10:00:00Z"}]}"##
+
+test "a plan KiCad wrote survives a proposal" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let s = meta_test_server("/keep.kicad_pcb")
+        std.sys.Fs.write("/keep.kicad_plan", std.bytes.of_str(KEPT)) ?? ()
+        let b = std.bytes.Bytes.new()
+        put_text(mut b, 2, r#"{"corridors":[{"id":"c-1","layer":"B.Cu","path":[[0,0],[9,9]]},{"id":"c-2","layer":"F.Cu","path":[[0,0],[9,9]],"status":"approved"}]}"#)
+        let rep = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.ProposePlan", "agent:planner"), b.view_of())
+        assert rep is .Some(_)
+        if rep is .Some(r) {
+            assert r.code == OK && text(r.body.view_of(), 2) == "c-2" && text(r.body.view_of(), 3) == "c-1"
+            assert text(r.body.view_of(), 4) == r#"{"c-1":"locked by the person"}"#
+        }
+        let was = parse_plan(KEPT) ?? empty_plan()
+        let now = load_plan("/keep.kicad_pcb") ?? empty_plan()
+        assert now.revision == 18
+        for name in PLAN_ARRAYS {
+            let (a, z) = (plan_rows(was, name), plan_rows(now, name))
+            for i in 0..a.len() { assert a[i].encode() == z[i].encode() }
+        }
+        assert js(plan_rows(now, "corridors")[1], "status") == "proposed"
+        assert js(plan_rows(now, "corridors")[1], "author") == "agent:planner"
+        assert js(plan_rows(now, "history")[1], "op") == "propose"
+        assert !(std.sys.Fs.exists("/keep.kicad_plan.tmp") ?? true)
+    }
+}
+
+test "a plan has KiCad's text" {
+    let p = parse_plan(KEPT) ?? empty_plan()
+    let t = plan_text(p, "keep.kicad_pcb", 0)
+    assert t.starts_with("{\n  \"board\": \"keep.kicad_pcb\",\n  \"constraints\": [\n    {\n      \"author\": \"\",\n")
+    assert t.contains("\"path\": [\n        [\n          1.0,\n          2.0\n        ],\n        [\n          3.1,\n")
+    assert t.contains("\"max_skew\": 0.0") && t.contains("\"order\": 1,") && t.contains("\"splits\": []\n}")
+    assert !t.contains("\"edited\"")
+    assert plan_text(parse_plan(t) ?? empty_plan(), "keep.kicad_pcb", 0) == t
+}
+
+test "what is no plan is refused" {
+    for bad in ["", "{", "[]", r#"{"format":2}"#, r#"{"corridors":[{"id":"c","layer":"F.Cu","path":[[0,0]]}]}"#,
+                r#"{"corridors":[{"layer":"F.Cu","path":[[0,0],[1,1]]}]}"#, r#"{"groups":[{"id":"g","status":"odd"}]}"#, r#"{"groups":{}}"#] {
+        assert (try parse_plan(bad)).is_err()
+    }
+}
+
+test "a plan in this server's old format is read" {
+    let p = parse_plan(r#"{"version":1,"revision":4,"stopped":false,"items":[{"id":"g-1","kind":"group","data_json":"{\"nets\":[\"A\"]}"},{"id":"c-1","kind":"corridor","layer":"F.Cu","status":"approved","locked":true,"human_edited":true,"routed":1,"total":2,"data_json":"{\"path\":[[0,0],[1,1]]}"}]}"#) ?? empty_plan()
+    assert p.revision == 4 && jl(plan_rows(p, "groups")[0], "nets") == ["A"]
+    let c = plan_rows(p, "corridors")[0]
+    assert js(c, "status") == "approved" && jb(c, "locked") && jb(c, "edited") && js(c, "author") == "person"
+    assert plan_text(p, "", -1).contains(r#""progress":{"failed":0,"routed":1,"total":2}"#)
+}

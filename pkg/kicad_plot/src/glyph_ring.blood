@@ -1,0 +1,339 @@
+/// Letters of an outline font as KiCad's triangulator leaves them: it drops corners that barely
+/// matter, and the triangles together make the shape that is left.
+namespace kicad_plot
+
+/// Corners closer than this, or off a side by less, go.
+priv const SLACK: f64 = 50.0
+
+@derive(Copy)
+priv struct Joint { at: P, prev: u64, next: u64 }
+
+priv struct Loops { c: Vec<Joint> }
+
+fn Loops.insert(mut l: Loops, at: P, last: Option<u64>) -> u64 {
+    let n = l.c.len()
+    if last is .Some(k) {
+        let after = l.c[k].next
+        l.c.push(Joint { at, prev: k, next: after })
+        l.c[after].prev = n
+        l.c[k].next = n
+    } else { l.c.push(Joint { at, prev: n, next: n }) }
+    n
+}
+
+fn Loops.cut(mut l: Loops, i: u64) {
+    let k = l.c[i]
+    l.c[k.prev].next = k.next
+    l.c[k.next].prev = k.prev
+}
+
+fn Loops.twins(l: Loops, a: u64, b: u64) -> bool { same(l.c[a].at, l.c[b].at) }
+
+// Twice the area of a triangle, signed.
+fn Loops.turn_of(l: Loops, p: u64, q: u64, r: u64) -> f64 { fold_of(l.c[p].at, l.c[q].at, l.c[r].at) }
+
+fn fold_of(p: P, q: P, r: P) -> f64 { ((q.y - p.y) * (r.x - q.x) - (q.x - p.x) * (r.y - q.y)).to_f64() }
+
+// Lays a ring down, its corners in KiCad's direction, and gives its last corner.
+fn Loops.lay(mut l: Loops, ring: [P], outer: bool) -> Option<u64> {
+    let sum = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        sum += (b.x - a.x).to_f64() * (b.y + a.y).to_f64()
+    }
+    let back = outer == (sum > 0.0)
+    let tail: Option<u64> = .None
+    let last = P { x: 0, y: 0 }
+    for i in 0..ring.len() {
+        let p = ring[if back { ring.len() - 1 - i } else { i }]
+        if tail is .None || gap2(p, last) > SLACK * SLACK {
+            tail = .Some(l.insert(p, tail))
+            last = p
+        }
+    }
+    if tail is .Some(t) { if l.c[t].next != t && l.twins(t, l.c[t].next) { l.cut(l.c[t].next) } }
+    tail
+}
+
+fn Loops.looks_in(l: Loops, a: u64, b: u64) -> bool {
+    let n = l.c[a].next
+    let p = l.c[a].prev
+    if l.turn_of(p, a, n) < 0.0 { l.turn_of(a, b, n) >= 0.0 && l.turn_of(a, p, b) >= 0.0 } else { l.turn_of(a, b, p) < 0.0 || l.turn_of(a, n, b) < 0.0 }
+}
+
+fn side_of(ax: f64, ay: f64, bx: f64, by: f64, c: PF) -> f64 { (bx - ax) * (c.y - ay) - (by - ay) * (c.x - ax) }
+
+// The corner of the outline a hole is joined to.
+fn Loops.landing(l: Loops, hole: u64, start: u64) -> Option<u64> {
+    let h = real(l.c[hole].at)
+    let far = -1.0e300
+    let best: Option<u64> = .None
+    let p = start
+    while true {
+        let a = real(l.c[p].at)
+        let next = l.c[p].next
+        let b = real(l.c[next].at)
+        if h.y <= a.y && h.y >= b.y && a.y != b.y {
+            let x = a.x + (h.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if x <= h.x && x > far {
+                far = x
+                if x == h.x {
+                    if h.y == a.y { return .Some(p) }
+                    if h.y == b.y { return .Some(next) }
+                }
+                best = .Some(if a.x < b.x { p } else { next })
+            }
+        }
+        p = next
+        if p == start { break }
+    }
+    let .Some(m) = best else { return .None }
+    if h.x == far { return best }
+    let stop = m
+    let at = real(l.c[m].at)
+    let least = 1.0e300
+    p = m
+    while true {
+        let q = real(l.c[p].at)
+        if h.x >= q.x && q.x >= at.x && h.x != q.x {
+            let within = if h.y < at.y {
+                side_of(h.x, h.y, at.x, at.y, q) >= 0.0 && side_of(at.x, at.y, far, h.y, q) >= 0.0 && side_of(far, h.y, h.x, h.y, q) >= 0.0
+            } else { side_of(far, h.y, at.x, at.y, q) >= 0.0 && side_of(at.x, at.y, h.x, h.y, q) >= 0.0 && side_of(h.x, h.y, far, h.y, q) >= 0.0 }
+            if within {
+                let t = std.f64.abs(h.y - q.y) / (h.x - q.x)
+                let now = real(l.c[m].at)
+                let tie = t == least && (q.x > now.x || q.x == now.x && l.turn_of(l.c[m].prev, m, l.c[p].prev) < 0.0 && l.turn_of(l.c[p].next, m, l.c[m].next) < 0.0)
+                if l.looks_in(p, hole) && (t < least || tie) {
+                    m = p
+                    least = t
+                }
+            }
+        }
+        p = l.c[p].next
+        if p == stop { break }
+    }
+    .Some(m)
+}
+
+fn Loops.join(mut l: Loops, a: u64, b: u64) -> u64 {
+    let after = l.c[a].next
+    let before = l.c[b].prev
+    let a2 = l.c.len()
+    let b2 = a2 + 1
+    l.c.push(Joint { at: l.c[a].at, prev: b2, next: after })
+    l.c.push(Joint { at: l.c[b].at, prev: before, next: a2 })
+    l.c[a].next = b
+    l.c[b].prev = a
+    l.c[after].prev = a2
+    l.c[before].next = b2
+    b2
+}
+
+// Drops corners that repeat the one before, from `start` as far as `stop`.
+fn Loops.tidy(mut l: Loops, start: u64, stop: u64) -> u64 {
+    let p = start
+    let end = stop
+    while true {
+        let next = l.c[p].next
+        let again = l.twins(p, next)
+        if again {
+            if next == end { end = p }
+            l.cut(next)
+            if l.c[p].next == p { return p }
+            p = l.c[p].prev
+        } else { p = next }
+        if !again && p == end { break }
+    }
+    end
+}
+
+fn Loops.drop_close(mut l: Loops, start: u64) -> u64 {
+    if l.c[start].next == l.c[start].prev { return start }
+    let p = start
+    let next = l.c[p].next
+    let out = start
+    while true {
+        if gap2(l.c[p].at, l.c[next].at) < SLACK * SLACK {
+            if next == start {
+                l.cut(start)
+                return p
+            }
+            let gone = next
+            next = l.c[next].next
+            l.cut(gone)
+            out = p
+        } else {
+            p = next
+            next = l.c[next].next
+        }
+        if p == start { break }
+    }
+    out
+}
+
+fn Loops.drop_twins(mut l: Loops, start: u64) {
+    let p = l.c[start].next
+    while p != start {
+        if l.twins(p, l.c[p].next) {
+            p = l.c[p].prev
+            l.cut(l.c[p].next)
+            if p == l.c[p].next { break }
+        }
+        p = l.c[p].next
+    }
+}
+
+fn Loops.is_clear(l: Loops, a: u64, b: u64, c: u64) -> bool {
+    let (u, v, w) = (l.c[a].at, l.c[b].at, l.c[c].at)
+    if l.turn_of(a, b, c) > 0.0 {
+        let t = u
+        u = w
+        w = t
+    }
+    let p = l.c[b].next
+    while p != b {
+        let q = l.c[p].at
+        if p != a && p != c && (w.x - q.x) * (u.y - q.y) >= (u.x - q.x) * (w.y - q.y) && (u.x - q.x) * (v.y - q.y) >= (v.x - q.x) * (u.y - q.y)
+            && (v.x - q.x) * (w.y - q.y) >= (w.x - q.x) * (v.y - q.y) { return false }
+        p = l.c[p].next
+    }
+    true
+}
+
+fn in_band(p: P, a: P, b: P) -> bool {
+    let d = real(minus(b, a))
+    let v = real(minus(p, a))
+    let long = d.x * d.x + d.y * d.y
+    let dot = d.x * v.x + d.y * v.y
+    if long <= 0.0 { return v.x * v.x + v.y * v.y <= SLACK * SLACK }
+    if dot < 0.0 || dot > long { return false }
+    let cross = d.x * v.y - d.y * v.x
+    cross * cross <= SLACK * SLACK * long
+}
+
+// Puts one side in place of a run of nearly straight ones.
+fn Loops.straighten(mut l: Loops, head: u64) -> u64 {
+    if l.c[head].next == l.c[head].prev { return head }
+    let start = head
+    let size: u64 = 1
+    let twice = 0.0
+    let v = l.c[head].next
+    while v != head {
+        size += 1
+        if l.c[v].at.x > l.c[start].at.x || l.c[v].at.x == l.c[start].at.x && l.c[v].at.y > l.c[start].at.y { start = v }
+        v = l.c[v].next
+    }
+    if size < 8 { return head }
+    for _ in 0..size {
+        let a = real(l.c[v].at)
+        v = l.c[v].next
+        let b = real(l.c[v].at)
+        twice += (a.x + b.x) * (b.y - a.y)
+    }
+    let most = std.f64.min(std.f64.abs(twice / 2.0) * 2e-4, 2.5e8)
+    let used = 0.0
+    let anchor = start
+    while true {
+        let end = l.c[anchor].next
+        let gone: Vec<P> = []
+        while end != start && gone.len() < 256 && size >= 4 {
+            let on = l.c[end].next
+            if l.twins(anchor, on) || !l.is_clear(anchor, end, on) { break }
+            let change = 0.5 * l.turn_of(anchor, end, on)
+            if std.f64.abs(used + change) > most { break }
+            let ok = in_band(l.c[end].at, l.c[anchor].at, l.c[on].at)
+            for p in gone { ok = ok && in_band(p, l.c[anchor].at, l.c[on].at) }
+            if !ok { break }
+            used += change
+            gone.push(l.c[end].at)
+            l.cut(end)
+            size -= 1
+            end = on
+        }
+        anchor = end
+        if anchor == start { break }
+    }
+    start
+}
+
+// A ring without the points that joining the letter's holes put on its sides: the left ends of
+// the level lines there and back.
+fn without_feet(ring: [P], letter: [P]) -> Vec<P> {
+    let ways: Set<(i64, i64, i64)> = Set.new()
+    let n = letter.len()
+    for i in 0..n { if letter[i].y == letter[(i + 1) % n].y { let _ = ways.insert((letter[i].x, letter[(i + 1) % n].x, letter[i].y)) } }
+    let feet: Set<(i64, i64)> = Set.new()
+    for i in 0..n {
+        let a = letter[i]
+        let b = letter[(i + 1) % n]
+        if a.y == b.y && a.x < b.x && ways.contains((b.x, a.x, a.y)) { let _ = feet.insert((a.x, a.y)) }
+    }
+    let out: Vec<P> = []
+    for p in ring { out.push(p) }
+    let i: u64 = 0
+    while i < out.len() && out.len() > 3 {
+        let a = out[(i + out.len() - 1) % out.len()]
+        let b = out[(i + 1) % out.len()]
+        let p = out[i]
+        let level = a.y == b.y && p.y == a.y && (a.x < p.x) == (p.x < b.x)
+        let on = level || a.y != b.y && (a.y < p.y) == (p.y < b.y) && size_of(a.x + rescale(b.x - a.x, p.y - a.y, b.y - a.y) - p.x) <= 1
+        if on && feet.contains((p.x, p.y)) { let _ = (try out.remove(i)).ok() } else { i += 1 }
+    }
+    out
+}
+
+/// The shape KiCad's triangles make of one letter, given with its holes joined to its outline.
+fn thinned(letter: [P]) -> Vec<P> {
+    let rings: Vec<Vec<P>> = without_bridges(letter) ?? []
+    if rings.is_empty() { rings.push(wound(letter, true)) }
+    for i in 0..rings.len() { rings[i] = without_feet(rings[i], letter) }
+    let most: u64 = 0
+    for i in 0..rings.len() { if magnitude(twice_area(rings[i])) > magnitude(twice_area(rings[most])) { most = i } }
+    let l = Loops { c: [] }
+    let .Some(first) = l.lay(rings[most], true) else { return [] }
+    if l.c[first].next == l.c[first].prev { return [] }
+    let holes: Vec<(i64, u64, u64)> = []
+    for i in 0..rings.len() {
+        if i == most { continue }
+        if l.lay(rings[i], false) is .Some(h) {
+            if l.c[h].next == l.c[h].prev { continue }
+            let left = h
+            let p = l.c[h].next
+            while p != h {
+                if l.c[p].at.x < l.c[left].at.x || l.c[p].at.x == l.c[left].at.x && l.c[p].at.y < l.c[left].at.y { left = p }
+                p = l.c[p].next
+            }
+            holes.push((l.c[left].at.x, i, left))
+        }
+    }
+    holes.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
+    let ring = first
+    for h in holes {
+        if l.landing(h.2, ring) is .Some(at) {
+            let back = l.join(at, h.2)
+            let _ = l.tidy(back, l.c[back].next)
+            ring = l.tidy(at, l.c[at].next)
+        }
+    }
+    ring = l.drop_close(ring)
+    l.drop_twins(ring)
+    ring = l.straighten(ring)
+    let out: Vec<P> = []
+    let p = ring
+    while true {
+        out.push(l.c[p].at)
+        p = l.c[p].next
+        if p == ring { break }
+    }
+    out
+}
+
+test "a corner hardly off its side goes" {
+    let ring: Vec<P> = [
+        P { x: 0, y: 0 }, P { x: 50000, y: 10 }, P { x: 100000, y: 0 }, P { x: 100000, y: 50000 }, P { x: 100000, y: 100000 }, P { x: 50000, y: 100000 }
+        P { x: 0, y: 100000 }, P { x: 0, y: 50000 }
+    ]
+    let out = thinned(ring)
+    assert out.len() < 8 && magnitude(twice_area(out)) > 19000000000
+}
