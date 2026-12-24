@@ -1,5 +1,16 @@
 namespace pcbnew.ratsnest_test
 
+priv fn board_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BOARD_ROOT") is .Some(v) { if !v.is_empty() { return v } }
+    if std.sys.Env.var("HOME") is .Some(h) { if !h.is_empty() { return "$h/Documents/i2cjak" } }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) { if !h.is_empty() { return "$h/Documents/i2cjak" } }
+    ""
+}
+
+priv fn has_file(p: str) -> bool needs { std.sys.Fs } {
+    !p.is_empty() && (std.sys.Fs.exists(p) catch { _ => false })
+}
+
 test "glob_match covers KiCad netclass wildcard patterns" {
     assert pcbnew.stackup.glob_match("*/USB_DP", "/MCU/USB_DP")
     assert pcbnew.stackup.glob_match("*/D?_?", "/CH1/D0_P")
@@ -12,7 +23,9 @@ test "glob_match covers KiCad netclass wildcard patterns" {
 
 test "parse_stackup_sexpr and impedance on real 6-layer Quad_Power_Profiler PCB" {
     provide { std.sys.Host } {
-        let pcb_path = "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+        let root = board_root()
+        let pcb_path = "$root/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+        if !has_file(pcb_path) { return }
         let text = std.sys.Fs.read_text(pcb_path)?
         let st = pcbnew.stackup.parse_stackup_sexpr(text)
         assert st.copper_layer_count() == 6
@@ -32,11 +45,11 @@ test "parse_stackup_sexpr and impedance on real 6-layer Quad_Power_Profiler PCB"
         assert z0 > 40.0 && z0 < 65.0
 
         // Also verify usb-test-board (6-layer) and MVAVE_FM1 (4-layer) stackups
-        let fcc_text = std.sys.Fs.read_text("/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_pcb")?
+        let fcc_text = std.sys.Fs.read_text("$root/usb-test-board/usb-test-board.kicad_pcb")?
         let fcc_st = pcbnew.stackup.parse_stackup_sexpr(fcc_text)
         assert fcc_st.copper_layer_count() == 6
 
-        let fm1_text = std.sys.Fs.read_text("/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb")?
+        let fm1_text = std.sys.Fs.read_text("$root/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb")?
         let fm1_st = pcbnew.stackup.parse_stackup_sexpr(fm1_text)
         assert fm1_st.copper_layer_count() == 4
     }
@@ -44,7 +57,8 @@ test "parse_stackup_sexpr and impedance on real 6-layer Quad_Power_Profiler PCB"
 
 test "parse_kicad_pro_net_settings on real Quad_Power_Profiler .kicad_pro" {
     provide { std.sys.Host } {
-        let pro_path = "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pro"
+        let pro_path = "${board_root()}/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pro"
+        if !has_file(pro_path) { return }
         let text = std.sys.Fs.read_text(pro_path)?
         let ns = pcbnew.stackup.parse_kicad_pro_net_settings(text)?
         assert ns.classes.len() >= 10
@@ -202,28 +216,30 @@ test "update_from_sch forward annotation and geographic back annotation" {
 
 test "pcbnew.stackup.dispatch serves stackup, impedance, and netclass IPC queries" {
     provide { std.sys.Host } {
-        let qpp_pcb = "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
-        let qpp_pro = "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pro"
+        let root = board_root()
+        let qpp_pcb = "$root/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+        let qpp_pro = "$root/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pro"
+        if has_file(qpp_pcb) && has_file(qpp_pro) {
+            let .Some(st_json) = pcbnew.stackup.dispatch("pcb.query_stackup", "{\"pcb\":\"$qpp_pcb\"}")? else {
+                assert false
+                return
+            }
+            assert st_json.contains("\"copper_layers\":6")
 
-        let .Some(st_json) = pcbnew.stackup.dispatch("pcb.query_stackup", "{\"pcb\":\"$qpp_pcb\"}")? else {
-            assert false
-            return
-        }
-        assert st_json.contains("\"copper_layers\":6")
+            let .Some(z0_json) = pcbnew.stackup.dispatch("QueryStackupImpedance", "{\"pcb\":\"$qpp_pcb\",\"layer\":\"F.Cu\",\"ref_layer\":\"In1.Cu\",\"width_nm\":250000,\"gap_nm\":150000}")? else {
+                assert false
+                return
+            }
+            assert z0_json.contains("\"dielectric_nm\":210400")
+            assert z0_json.contains("\"zdiff_ohm\":")
+            assert z0_json.contains("\"prop_delay_ps_per_mm\":")
 
-        let .Some(z0_json) = pcbnew.stackup.dispatch("QueryStackupImpedance", "{\"pcb\":\"$qpp_pcb\",\"layer\":\"F.Cu\",\"ref_layer\":\"In1.Cu\",\"width_nm\":250000,\"gap_nm\":150000}")? else {
-            assert false
-            return
+            let .Some(nc_json) = pcbnew.stackup.dispatch("pcb.query_netclass", "{\"project\":\"$qpp_pro\",\"net\":\"/MCU/USB_DP\"}")? else {
+                assert false
+                return
+            }
+            assert nc_json.contains("\"diff_pair_width_nm\":250000")
         }
-        assert z0_json.contains("\"dielectric_nm\":210400")
-        assert z0_json.contains("\"zdiff_ohm\":")
-        assert z0_json.contains("\"prop_delay_ps_per_mm\":")
-
-        let .Some(nc_json) = pcbnew.stackup.dispatch("pcb.query_netclass", "{\"project\":\"$qpp_pro\",\"net\":\"/MCU/USB_DP\"}")? else {
-            assert false
-            return
-        }
-        assert nc_json.contains("\"diff_pair_width_nm\":250000")
 
         // QueryRatsnest & QueryTraceLengthSkew via pcbnew.ratsnest.dispatch
         let rn_req = "{\"pads\":[{\"id\":1,\"net_id\":1,\"x_nm\":0,\"y_nm\":0,\"layer_mask\":1},{\"id\":2,\"net_id\":1,\"x_nm\":10000000,\"y_nm\":0,\"layer_mask\":1}],\"tracks\":[],\"vias\":[]}"
@@ -246,7 +262,11 @@ test "pcbnew.stackup.dispatch serves stackup, impedance, and netclass IPC querie
 
 test "solve_from_board and compute_board_length_skew run on real FCC and FM1 boards" {
     provide { std.sys.Host } {
-        let fcc_src = std.sys.Fs.read_text("/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_pcb")?
+        let root = board_root()
+        let fcc_path = "$root/usb-test-board/usb-test-board.kicad_pcb"
+        let fm1_path = "$root/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
+        if !has_file(fcc_path) || !has_file(fm1_path) { return }
+        let fcc_src = std.sys.Fs.read_text(fcc_path)?
         let fcc_b = pcbnew.board.parse(fcc_src)?
         let fcc_rn = pcbnew.ratsnest.solve_from_board(fcc_b)
         // Real FCC board has >100 signal/power nets with pads
@@ -259,7 +279,7 @@ test "solve_from_board and compute_board_length_skew run on real FCC and FM1 boa
         let sum_len = fcc_skew[0].total_length_nm + fcc_skew[1].total_length_nm + fcc_skew[2].total_length_nm
         assert sum_len > 0
 
-        let fm1_src = std.sys.Fs.read_text("/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb")?
+        let fm1_src = std.sys.Fs.read_text(fm1_path)?
         let fm1_b = pcbnew.board.parse(fm1_src)?
         let fm1_rn = pcbnew.ratsnest.solve_from_board(fm1_b)
         assert fm1_rn.nets.len() > 100

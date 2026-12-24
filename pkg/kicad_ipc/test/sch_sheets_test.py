@@ -5,13 +5,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from kipc import Client, fields, ld, varint
+from kipc import Client, fields, ld
 
-QPP_DIR = Path.home() / "Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler"
-
-
-def ufield(key, value):
-    return varint(key << 3) + varint(value)
+from sch_hierarchy_test import QPP_DIR, run_hierarchy, ufield
 
 
 def nng_call(client, kind, body):
@@ -162,6 +158,7 @@ def main():
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+    run_hierarchy(ipc_bin)
     return 0
 
 

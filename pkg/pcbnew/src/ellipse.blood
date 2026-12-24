@@ -1,0 +1,99 @@
+namespace pcbnew.ellipse
+
+// Ellipses and elliptical arcs as KiCad's SHAPE_ELLIPSE draws and measures them.
+
+pub struct Ellipse {
+    pub at: pcbnew.geom.P
+    /// Long and short radius, before the turn.
+    pub a: f64
+    pub b: f64
+    /// Degrees.
+    pub turn: f64
+    pub arc: bool = false
+    pub from: f64 = 0.0
+    pub to: f64 = 360.0
+}
+
+const RAD: f64 = 0.017453292519943295
+const TWO_PI: f64 = 6.283185307179586
+
+/// From a `(gr_ellipse ..)` or `(gr_ellipse_arc ..)` list.
+pub fn read(t: kicad_sexpr.Tree) -> Ellipse {
+    Ellipse {
+        at: pcbnew.turn.point_of(t, "center"), a: pcbnew.board.nm(t.value("major_radius", 0)).to_f64(), b: pcbnew.board.nm(t.value("minor_radius", 0)).to_f64()
+        turn: pcbnew.turn.number(t.value("rotation_angle", 0)), arc: t.head().ends_with("_arc")
+        from: pcbnew.turn.number(t.value("start_angle", 0)), to: pcbnew.turn.number(t.value("end_angle", 0))
+    }
+}
+
+/// Offset from the centre at angle `t`.
+priv fn Ellipse.off(e: Ellipse, t: f64) -> (f64, f64) {
+    let c = (e.turn * RAD).cos()
+    let s = (e.turn * RAD).sin()
+    let x = e.a * t.cos()
+    let y = e.b * t.sin()
+    (x * c - y * s, x * s + y * c)
+}
+
+priv fn Ellipse.spot(e: Ellipse, t: f64) -> pcbnew.geom.P {
+    let (x, y) = e.off(t)
+    pcbnew.geom.pt(pcbnew.geom.round(e.at.x.to_f64() + x), pcbnew.geom.round(e.at.y.to_f64() + y))
+}
+
+priv fn Ellipse.sweep(e: Ellipse) -> (f64, f64) {
+    if !e.arc { return (0.0, TWO_PI) }
+    let a = e.from * RAD
+    let b = e.to * RAD
+    if b - a >= TWO_PI || b - a <= -TWO_PI { b = a + TWO_PI } else if b < a { b += TWO_PI }
+    (a, b)
+}
+
+pub fn Ellipse.box_of(e: Ellipse) -> pcbnew.geom.Box2 {
+    let c = (e.turn * RAD).cos()
+    let s = (e.turn * RAD).sin()
+    if !e.arc {
+        let w = std.f64.ceil((e.a * e.a * (c * c) + e.b * e.b * (s * s)).sqrt()).to_i64()
+        let h = std.f64.ceil((e.a * e.a * (s * s) + e.b * e.b * (c * c)).sqrt()).to_i64()
+        return pcbnew.geom.Box2 { x0: e.at.x - w, y0: e.at.y - h, x1: e.at.x + w, y1: e.at.y + h }
+    }
+    let (from, to) = e.sweep()
+    let tx = std.f64.atan2(-e.b * s, e.a * c)
+    let ty = std.f64.atan2(e.b * c, e.a * s)
+    let at: Vec<f64> = [from, to]
+    for x in [tx, tx + TWO_PI / 2.0, ty, ty + TWO_PI / 2.0] {
+        let k = x
+        while k < from { k += TWO_PI }
+        while k >= from + TWO_PI { k -= TWO_PI }
+        if k <= to { at.push(k) }
+    }
+    let (x0, y0) = e.off(from)
+    let x1 = x0
+    let y1 = y0
+    for k in at {
+        let (x, y) = e.off(k)
+        x0 = std.f64.min(x0, x)
+        x1 = std.f64.max(x1, x)
+        y0 = std.f64.min(y0, y)
+        y1 = std.f64.max(y1, y)
+    }
+    pcbnew.geom.Box2 { x0: e.at.x + std.f64.floor(x0).to_i64(), y0: e.at.y + std.f64.floor(y0).to_i64(), x1: e.at.x + std.f64.ceil(x1).to_i64(), y1: e.at.y + std.f64.ceil(y1).to_i64() }
+}
+
+priv fn Ellipse.halve(e: Ellipse, mut out: Vec<pcbnew.geom.P>, t0: f64, p0: pcbnew.geom.P, t1: f64, p1: pcbnew.geom.P, depth: u64) {
+    let tm = (t0 + t1) / 2.0
+    let m = e.spot(tm)
+    let x = m.x.to_f64() - (p0.x + p1.x).to_f64() / 2.0
+    let y = m.y.to_f64() - (p0.y + p1.y).to_f64() / 2.0
+    if depth == 0 || x * x + y * y <= 25000000.0 { out.push(p1) } else {
+        e.halve(mut out, t0, p0, tm, m, depth - 1)
+        e.halve(mut out, tm, m, t1, p1, depth - 1)
+    }
+}
+
+/// The curve no further than 5 um off; a whole ellipse ends where it began.
+pub fn Ellipse.points(e: Ellipse) -> Vec<pcbnew.geom.P> {
+    let (from, to) = e.sweep()
+    let out: Vec<pcbnew.geom.P> = [e.spot(from)]
+    e.halve(mut out, from, e.spot(from), to, e.spot(to), 20)
+    out
+}

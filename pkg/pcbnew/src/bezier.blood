@@ -1,0 +1,150 @@
+namespace pcbnew.bezier
+
+// Cubic Bezier curves as line segments, after KiCad's `kimath/src/bezier_curves.cpp`: parabolic
+// approximation between inflection points, halving where that fails.
+
+@derive(Copy, Eq)
+pub struct V { pub x: f64, pub y: f64 }
+
+@derive(Copy)
+priv struct Cubic { a: V, b: V, c: V, d: V }
+
+priv fn less(p: V, q: V) -> V { V { x: p.x - q.x, y: p.y - q.y } }
+priv fn cross(p: V, q: V) -> f64 { p.x * q.y - p.y * q.x }
+priv fn dot(p: V, q: V) -> f64 { p.x * q.x + p.y * q.y }
+priv fn along(p: V, q: V, t: f64) -> V { V { x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y) } }
+
+priv fn Cubic.flat(k: Cubic, err: f64) -> bool {
+    let delta = less(k.d, k.a)
+    let c1 = cross(delta, less(k.b, k.a))
+    let c2 = cross(delta, less(k.c, k.a))
+    let inv = 1.0 / dot(delta, delta)
+    let f = if c1 * c2 > 0.0 { 3.0 / 4.0 } else { 4.0 / 9.0 }
+    let tol = err * err
+    c1 * c1 * inv * (f * f) <= tol && c2 * c2 * inv * (f * f) <= tol
+}
+
+priv fn Cubic.split(k: Cubic, t: f64) -> (Cubic, Cubic) {
+    let l1 = along(k.a, k.b, t)
+    let mid = along(k.b, k.c, t)
+    let l2 = along(l1, mid, t)
+    let r2 = along(k.c, k.d, t)
+    let r1 = along(mid, r2, t)
+    let at = along(l2, r1, t)
+    (Cubic { a: k.a, b: l1, c: l2, d: at }, Cubic { a: at, b: r1, c: r2, d: k.d })
+}
+
+/// Distance of the third control point from the line through the first two.
+priv fn Cubic.lift(k: Cubic) -> f64 {
+    let v = less(k.b, k.a)
+    let sq = dot(v, v)
+    if sq < 0.000001 { return 0.0 }
+    let len = sq.sqrt()
+    let r = v.y / len
+    let s = -v.x / len
+    let u = (k.b.x * k.a.y - k.a.x * k.b.y) / len
+    (r * k.c.x + s * k.c.y + u).abs()
+}
+
+priv fn halve(mut out: Vec<V>, k: Cubic, err: f64) {
+    let stack: Vec<Cubic> = [k]
+    while !stack.is_empty() {
+        let top = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if top.a == top.d { continue }
+        if top.flat(err) {
+            out.push(top.d)
+        } else {
+            let (l, r) = top.split(0.5)
+            stack.push(r)
+            stack.push(l)
+        }
+    }
+}
+
+priv fn parabolic(mut out: Vec<V>, k: Cubic, err: f64) {
+    let c = k
+    loop {
+        if c.a.x.is_nan() || c.a.y.is_nan() || c.b.x.is_nan() || c.b.y.is_nan() || c.c.x.is_nan() || c.c.y.is_nan() || c.d.x.is_nan() || c.d.y.is_nan() { return }
+        if c.flat(err) {
+            out.push(c.d)
+            return
+        }
+        let d = c.lift()
+        let t = if d == 0.0 { 2.0 } else { 2.0 * (err / (3.0 * d)).sqrt() }
+        if t > 1.0 {
+            halve(mut out, c, err)
+            return
+        }
+        let (l, r) = c.split(t)
+        if l.flat(err) { out.push(l.d) } else { halve(mut out, l, err) }
+        c = r
+    }
+}
+
+/// How many inflection points the curve has inside, and where.
+priv fn Cubic.bends(k: Cubic) -> (u64, f64) {
+    let p = V { x: -k.a.x + 3.0 * k.b.x - 3.0 * k.c.x + k.d.x, y: -k.a.y + 3.0 * k.b.y - 3.0 * k.c.y + k.d.y }
+    let q = V { x: 3.0 * k.a.x - 6.0 * k.b.x + 3.0 * k.c.x, y: 3.0 * k.a.y - 6.0 * k.b.y + 3.0 * k.c.y }
+    let r = V { x: -3.0 * k.a.x + 3.0 * k.b.x, y: -3.0 * k.a.y + 3.0 * k.b.y }
+    let a = 3.0 * cross(p, q)
+    let b = 3.0 * cross(p, r)
+    let c = cross(q, r)
+    let sq = b * b - 4.0 * a * c
+    if sq < 0.0 || a == 0.0 { return (0, 0.0) }
+    let t1 = (-b + sq.sqrt()) / (2.0 * a)
+    let t2 = (-b - sq.sqrt()) / (2.0 * a)
+    let in1 = t1 > 0.0 && t1 < 1.0
+    let in2 = t2 > 0.0 && t2 < 1.0
+    if in1 && in2 { return (if (t2 - t1).abs() > 0.00001 { 2 } else { 1 }, std.f64.min(t1, t2)) }
+    if in1 { (1, t1) } else if in2 { (1, t2) } else { (0, 0.0) }
+}
+
+/// Whether a look at the control polygon rules inflection points out.
+priv fn Cubic.plain(k: Cubic) -> bool {
+    let p = less(k.b, k.a)
+    let q = less(k.c, k.b)
+    let r = less(k.d, k.c)
+    if cross(p, q) * cross(q, r) < 0.0 { return false }
+    if cross(p, q) * cross(p, r) > 0.0 { return true }
+    (dot(p, q) > 0.0) != (dot(q, r) > 0.0)
+}
+
+/// The curve from `a` to `d` with control points `b` and `c`, no further than `err` off, ends included.
+pub fn flatten(a: V, b: V, c: V, d: V, err: f64) -> Vec<V> {
+    let k = Cubic { a, b, c, d }
+    let out: Vec<V> = [a]
+    if k.plain() {
+        parabolic(mut out, k, err)
+        return out
+    }
+    let (n, t) = k.bends()
+    if n == 0 {
+        parabolic(mut out, k, err)
+        return out
+    }
+    let (l, r) = k.split(t)
+    parabolic(mut out, l, err)
+    if n == 1 {
+        parabolic(mut out, r, err)
+        return out
+    }
+    let (m, u) = r.bends()
+    if m == 0 {
+        out.push(r.d)
+        return out
+    }
+    let (x, y) = r.split(u)
+    halve(mut out, x, err)
+    parabolic(mut out, y, err)
+    out
+}
+
+priv fn real(p: pcbnew.geom.P) -> V { V { x: p.x.to_f64(), y: p.y.to_f64() } }
+
+/// The same in whole nanometres, with KiCad's 5 um allowance.
+pub fn points(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    for p in flatten(real(a), real(b), real(c), real(d), 5000.0) { out.push(pcbnew.geom.pt(pcbnew.geom.round(p.x), pcbnew.geom.round(p.y))) }
+    out
+}

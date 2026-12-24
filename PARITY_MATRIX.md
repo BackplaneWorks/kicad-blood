@@ -51,7 +51,7 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest, OpenEMS merged `copper-json` (`5bad090`) | Verified (`ratsnest_test.blood`, `openems_tests.blood`: 35/35 slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets) |
 | Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`a944169`, worst sampled partial checks of 2.11 ms on VCU118 and 2.46 ms on QPP), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports in each of two caches with strict edge and endpoint checks at `de9056f`, subject to KiCad report caps) |
 | Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard, `157d69c` multi-unit `tstamps`), geographic back-annotation | Verified (`update_from_sch.blood`, W3 `593180e`) |
-| PCB Routers & Fork Engines | `pkg/pcbnew` | Interactive PNS (shove/walk-around/diff-pair/trombone/OptimizeTracks), `rules_merge`, `structure`, `rigid_flex`, `assembly`+`multiboard` (`4c037ba`), `routing-plan` (`9f8205a`) | Verified (48/48 VM + 21/21 native router; `assembly`/`multiboard` 10/10; `plan` 6/6; `replicate-layout` in progress) |
+| PCB Routers & Fork Engines | `pkg/pcbnew` | Interactive PNS (shove/walk-around/diff-pair/trombone/OptimizeTracks), `rules_merge`, `structure`, `rigid_flex`, `assembly`+`multiboard` (`4c037ba`), `routing-plan` (`9f8205a`) | Verified (48/48 VM + 21/21 native router; `assembly`/`multiboard` 10/10; `plan` 6/6; `replicate-layout` 1,500 distinct generated boards against live 17.4) |
 
 ---
 
@@ -298,9 +298,20 @@ At `a944169`, 1,536 moves and 659 delete/restore pairs across 377 boards matched
 | VCU118 | 5 | 2.11 | 307.96 | 401.83 |
 | Quad Power Profiler | 4 | 2.46 | 30.36 | 67.73 |
 
-At `7530fcc`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispatch_cached(mut cache, op, input)` for JSON or `dispatch_live(mut cache, op, options, text)` for a borrowed document. Unchanged board text, project, rules and path reuse prepared state. An unchanged check scope also reuses formatted findings. Each call evaluates companion data, library inputs and subscriber revisions separately. Changed boards reuse unchanged fill tips but still rebuild spatial indexes. End-to-end edits remain above the 10 ms target. IPC and FFI callers must retain the cache to benefit.
+At `89aafd0`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispatch_cached(mut cache, op, input)` for JSON or `dispatch_live(mut cache, op, options, text)` for a borrowed document. Both compare exact board text, path, project and rules. The cache retains the full report and the latest dirty-area report. Each scope can retain up to 8 MiB of additional serialized output for requests without known revisions. Larger replies still include every finding.
 
-`PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, five state hits and four report hits. Repeated live whole-board requests took 0.23 ms on FCC, 0.43 ms on FM1, 3.23 ms on QPP and 324 ms on VCU118 with the entire uncapped result returned. A repeated dirty request on VCU118 took 12.6 ms. These single runs used an empty subscriber revision map.
+For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. Changed boards reuse fill tips but still rebuild spatial indexes, leaving end-to-end edits above the 10 ms target.
+
+`PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, seven state hits and six report hits. Single-run timings below used an empty subscriber revision map and an unchanged dirty area from (0, 0) to (1, 1) mm. Snapshot calls skip comparing board text.
+
+| Board | Repeated live dirty (ms) | Repeated snapshot dirty (ms) | Dirty reply bytes | Snapshot full (ms) |
+|---|---:|---:|---:|---:|
+| FCC | 0.165 | 0.011 | 415 | 0.014 |
+| FM1 | 0.297 | 0.011 | 415 | 0.022 |
+| QPP | 2.175 | 0.022 | 415 | 0.016 |
+| VCU118 | 21.472 | 1.210 | 5,436,451 | 192.526 |
+
+VCU118's uncapped full response contained 205,849,624 bytes.
 
 The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper, uncached or multi-contour TrueType glyphs and custom drawing sheets. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
 
@@ -333,4 +344,5 @@ Implemented features (`blood check` OK; 18/18 `erc_tests.blood` native tests pas
 | OpenEMS Merged `copper-json` | `pkg/pcbnew/openems.blood` | `5bad090` | Live `kicad-cli pcb export copper-json` across FCC/FM1/QPP: 35/35 stackup slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets, 0.000%–0.033% merged area diff |
 | `sch.export_netlist` Parity | `pkg/eeschema/netlist.blood`, `src/schematic.blood` | `157d69c` | Multi-unit `tstamps`, `"${name}_${num}"` `pinfunction` (2,529/2,529 pins on QPP/FM1/FCC), `(fields ...)` & valueless flags; 19/19 native |
 | `contacts()` Strict Overlap (`!rim`) | `pkg/pcbnew/src/drc.blood` | `a26d720` | Confirmed by W2 `opus-2`: QPP single-segment repro + all 8 random cuts + seed 7 (`34 = 34`) match `kicad-cli` identically |
-| `sim-run` (ngspice) & `replicate-layout` | `pkg/eeschema/src/sim_*.blood`, `pkg/pcbnew/src/{replicate,topo_match,turn}.blood` | In Progress | Actively owned by `opus-1` (ngspice) and `opus-2` (`replicate-layout`) |
+| `sim-run` (ngspice) | `pkg/eeschema/src/sim_*.blood` | In Progress | Actively owned by `opus-1` |
+| `replicate-layout` | `pkg/pcbnew/src/{replicate,topo_match,turn}.blood`, op `board.replicate_layout` | Engine verified, IPC wiring open | `pkg/board_probe/oracle/replicate_oracle.py` compares replies and saved boards with live 17.4 on generated boards: 1,500 of 1,500 agree (seeds 21 28 31-33 41-43 61-67, 100 each). Accepted differences: 4 nm rounding, KiCad answers that change with memory order, copied drawings KiCad reuses ids for and leaves out of its counts. Component classes are read only as written in the board file; boxes of images and tuning patterns are approximate. `pkg/kicad_ipc/src/replicate_lib.blood` still uses its own simplified version |
