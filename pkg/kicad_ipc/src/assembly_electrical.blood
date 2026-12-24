@@ -31,14 +31,26 @@ priv fn pin_field(r: Reader, i: u64, key: str) -> str {
     ""
 }
 
-priv fn read_pins(s: Server, file: str) -> PinIndex needs { std.sys.Fs } fails { Failed } {
+priv fn assembly_board(s: Server, file: str) -> Reader needs { std.sys.Fs } fails { Failed } {
     let raw = ""
     for d in s.docs {
         if d.path == file { raw = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render board" } } }
     }
     if raw.is_empty() { raw = std.sys.Fs.read_text(file) catch { _ => fail Failed { why: "could not read board $file" } } }
     let nodes = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "malformed board $file" } }
-    let r = Reader { text: move raw, nodes: move nodes }
+    Reader { text: move raw, nodes: move nodes }
+}
+
+priv fn assembly_pad_net(r: Reader, pad: u64, numbers: Map<str, str>) -> str {
+    let .Some(n) = kicad_sexpr.child(r.text, r.nodes, pad, "net") else { return "" }
+    if n + 3 < r.nodes[n].after { return word(r, n, 1) }
+    let name = word(r, n, 0)
+    if n + 2 < r.nodes[n].after && r.text.byte(r.nodes[n+2].start) != '"' { return numbers.lookup(name) ?? "" }
+    name
+}
+
+priv fn read_pins(s: Server, file: str) -> PinIndex needs { std.sys.Fs } fails { Failed } {
+    let r = assembly_board(s, file)?
     let idx = PinIndex { pins: Map.new(), ambiguous: Set.new(), refs: Set.new() }
     let numbers: Map<str, str> = Map.new()
     let i: u64 = 2
@@ -61,12 +73,7 @@ priv fn read_pins(s: Server, file: str) -> PinIndex needs { std.sys.Fs } fails {
             for k in pads {
                 let key = "${std.json.encode(name)}${word(r, k, 0)}"
                 if idx.pins.contains(key) { let _ = idx.ambiguous.insert(key.clone()) }
-                let net = ""
-                if kicad_sexpr.child(r.text, r.nodes, k, "net") is .Some(n) {
-                    net = word(r, n, 0)
-                    if n + 3 < r.nodes[n].after { net = word(r, n, 1) }
-                    else if n + 2 < r.nodes[n].after && r.text.byte(r.nodes[n + 2].start) != '"' { net = numbers.lookup(net) ?? "" }
-                }
+                let net = assembly_pad_net(r, k, numbers)
                 idx.pins.insert(key, PinInfo { fp: fp.clone(), pad: pin_field(r, k, "uuid"), net })
             }
         }
@@ -105,17 +112,8 @@ priv fn component(parent: [u64], index: u64) -> u64 {
     i
 }
 
-priv fn electrical_snapshot(s: Server, manifest: std.json.Value, path: str, electrical: std.json.Value, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
-    let sources: Map<str, str> = Map.new()
+priv fn electrical_snapshot(s: Server, sources: Map<str, str>, electrical: std.json.Value, mut errors: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
     let cache: Map<str, PinIndex> = Map.new()
-    if manifest.get_view("instances") is .Some(rows) {
-        for i in 0..rows.len() {
-            let .Some(row) = rows.at_view(i) else { continue }
-            let src = js(row, "source")
-            if !src.starts_with("/") { src = std.path.normalize(std.path.join(cut(path).0, src)) }
-            sources.insert(js(row, "id"), src)
-        }
-    }
     let out: Vec<std.json.Value> = []
     let parent: Vec<u64> = []
     let nodes: Map<str, u64> = Map.new()

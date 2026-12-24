@@ -1,6 +1,8 @@
 """Exercise the native assembly commands over NNG, using KiCad for mate transforms."""
 import json
 import math
+import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -86,6 +88,58 @@ def run(server, board):
             step = out.read_text().splitlines()
             assert step.count("ISO-10303-21;") == step.count("END-ISO-10303-21;") == 1
             assert sum("=MANIFOLD_SOLID_BREP(" in line for line in step) == 3
+            folder = Path(root) / "sub"
+            folder.mkdir()
+            child = folder / "child.json"
+            relative = os.path.relpath(native.path, folder)
+            child.write_text(json.dumps({
+                "schema": 1,
+                "instances": [{"id": "a", "source": relative,
+                               "transform": {"translation": [1, 2, 3], "rotation": [90, 0, 0]}},
+                              {"id": "b", "source": relative}],
+                "mates": [{"id": "m", "first_instance": "a", "second_instance": "b",
+                           "first": [0, 5, 0], "second": [0, 0, 0]}],
+            }))
+            nested = {"schema": 1, "instances": [
+                {"id": k, "kind": "assembly", "source": str(child),
+                 "transform": {"translation": [x, 20, 0], "rotation": [0, 0, 90]}}
+                for k, x in [("left", 10), ("right", 100)]],
+                "electrical": {"links": [{"endpoints": [dict(pins[0], instance="left/a"),
+                                                        dict(pins[1], instance="right/b")]}]}}
+            results = [call(side, sync, nested) for side in (oracle, native)]
+            assert all(one(r, 1) == 1 for r in results), results
+            assert json.loads(one(results[0], 6)) == json.loads(one(results[1], 6))
+            lists = []
+            for side in (oracle, native):
+                response = call(side, "ListAssemblyComponents", nested, ld(3, "right/b"))
+                assert one(response, 1) == 1, response
+                lists.append(json.loads(one(response, 6)))
+                bad = call(side, "ListAssemblyComponents", nested, ld(3, "unknown"))
+                assert one(bad, 1) == 2 and one(bad, 5) == b"assembly instance not found: unknown"
+            for a, b in zip(lists[0]["components"], lists[1]["components"], strict=True):
+                assert a == b, (a, b)
+            assert lists[0] == lists[1]
+            flat = {"schema": 1, "instances": [
+                {"id": f"i{x}_{z}", "source": native.path,
+                 "transform": {"translation": [x, 21, z], "rotation": [roll, 0, 90]}}
+                for x in (8, 98) for z, roll in [(3, 90), (8, 0)]]}
+
+            def points(model):
+                result = call(native, "ExportAssemblyStep", model, ld(3, str(out)))
+                assert one(result, 1) == 1, result
+                data = out.read_text()
+                assert data.count("=MANIFOLD_SOLID_BREP(") == 4
+                xyz = re.findall(r"CARTESIAN_POINT\([^,]*,\s*\(([^)]+)\)", data)
+                assert xyz
+                return [tuple(round(float(v), 6) for v in pt.split(",")) for pt in xyz]
+
+            assert points(nested) == points(flat)
+            child.write_text(json.dumps({"schema": 1, "instances": [
+                {"id": "loop", "kind": "assembly", "source": "child.json"}]}))
+            for side in (oracle, native):
+                failure = call(side, sync, nested)
+                assert one(failure, 1) == 2 and one(failure, 5) == b"nested assembly cycle at: child.json", failure
+
             doc = ld(1, b"\x08\x03" + ld(4, native.file))
             reply = native.ask(BP + "plan.VerifyPlan", doc)
             assert reply[0] == "AS_OK" and reply[2] == BP + "plan.VerifyPlanResponse", reply[:3]

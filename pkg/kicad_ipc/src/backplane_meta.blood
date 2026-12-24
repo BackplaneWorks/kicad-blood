@@ -1102,25 +1102,6 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
     (ref_des, x, y, a)
 }
 
-priv fn extract_board_components_json(btext: str) -> str {
-    let nodes = kicad_sexpr.parse(btext) catch { _ => return "[]" }
-    let out = "["
-    let first = true
-    for i in 0..nodes.len() {
-        if head(btext, nodes, i) != "footprint" { continue }
-        let (name, at_x, at_y, ang) = parse_fp_pose(btext, nodes, i)
-        if name.is_empty() { continue }
-        let x = at_x.to_f64() / 1_000_000.0
-        let y = at_y.to_f64() / 1_000_000.0
-        let rot = ang.to_f64() / 1_000_000.0
-        if !first { out.push(",") }
-        first = false
-        out.push("{\"reference\":${std.json.encode(name)},\"x_mm\":$x,\"y_mm\":$y,\"rotation_deg\":$rot}")
-    }
-    out.push("]")
-    out
-}
-
 priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, has_y: bool, ny: f64, has_rot: bool, nrot: f64) -> Option<str> {
     let nodes = kicad_sexpr.parse(btext) catch { _ => return .None }
     for i in 0..nodes.len() {
@@ -1185,14 +1166,24 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let p = text(body, 1)
             let m = load_assembly_manifest(p, text(body, 2))
             let inst = text(body, 3)
-            let bpath = find_instance_board_path(m, inst)
-            if bpath.is_empty() {
-                if resolve_board_path(s, body, 4) is .Some(op) { bpath = op }
+            if p.is_empty() && text(body, 2).is_empty() { return assembly_failure("assembly path or manifest_json is required") }
+            let input = std.json.Value.parse(m) catch { _ => return assembly_failure("invalid manifest JSON") }
+            // Old manifests may include bbox-only placeholders alongside boards.
+            let file = ""
+            if ju(input, "version") == 1 && input.get_view("schema").is_none() {
+                file = find_instance_board_path(m, inst)
+            } else {
+                let leaves = flatten_assembly(input, p) catch { Failed { why } => return assembly_failure(why) }
+                for leaf in leaves {
+                    if leaf.id != inst { continue }
+                    if !file.is_empty() { return assembly_failure("ambiguous assembly instance: $inst") }
+                    if leaf.part { return assembly_failure("assembly instance is not a board: $inst") }
+                    file = leaf.file.clone()
+                }
             }
-            if bpath.is_empty() { return encode_assembly_reply(1, p, m, "", "{\"components\":[]}") }
-            let btext = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bpath", "") }
-            let comps = extract_board_components_json(btext)
-            encode_assembly_reply(1, p, m, "", "{\"board_path\":${std.json.encode(bpath)},\"components\":$comps}")
+            if file.is_empty() { return assembly_failure("assembly instance not found: $inst") }
+            let board = assembly_board(s, file) catch { Failed { why } => return assembly_failure(why) }
+            encode_assembly_reply(1, "", "", "", component_list(board, inst))
         }
         "kiapi.backplane.MoveAssemblyComponent" => {
             let p = text(body, 1)
@@ -1221,7 +1212,14 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             if jf(parsed, "version", 0.0) != 1.0 || parsed.get_view("electrical").is_some() {
                 let electrical = parsed.get("electrical") ?? (std.json.Value.parse("{}") ?? std.json.Value.Null)
                 let errors: Vec<str> = []
-                let snap = electrical_snapshot(s, parsed, p, electrical, mut errors)
+                let sources: Map<str, str> = Map.new()
+                if electrical.get_view("links") is .Some(links) {
+                    if links.is_array() {
+                        let leaves = flatten_assembly(parsed, p) catch { Failed { why } => return assembly_failure(why) }
+                        for leaf in leaves { sources.insert(leaf.id.clone(), leaf.file.clone()) }
+                    }
+                }
+                let snap = electrical_snapshot(s, sources, electrical, mut errors)
                 let result = std.json.encode(snap)
                 if !errors.is_empty() { return encode_assembly_reply(2, "", "", errors[0], result) }
                 if uint(body, 3) == 0 { return encode_assembly_reply(1, "", "", "", result) }
@@ -1345,30 +1343,20 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let input = std.json.Value.parse(m) catch {
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
-            let parsed = apply_mates(input) catch { Failed { why } => return assembly_failure(why) }
+            let leaves = flatten_assembly(input, p) catch { Failed { why } => return assembly_failure(why) }
             let inst_steps: Vec<(str, f64, f64, f64)> = []
-            if parsed.get_view("instances") is .Some(arr) {
-                if arr.is_array() {
-                    for i in 0..arr.len() {
-                        let .Some(el) = arr.at_view(i) else { continue }
-                        let bp = js(el, "source")
-                        if bp.is_empty() { bp = js(el, "board_path") }
-                        if bp.is_empty() { bp = js(el, "board") }
-                        if bp.is_empty() { bp = js(el, "path") }
-                        if !bp.starts_with("/") && !p.is_empty() { bp = std.path.normalize(std.path.join(cut(p).0, bp)) }
-                        if !bp.ends_with(".kicad_pcb") || jb(el, "folded") { return assembly_failure("only flat board sources supported") }
-                        let pose = asm_pose(el) catch { Failed { why } => return assembly_failure(why) }
-                        let id = js(el, "id")
-                        if id.is_empty() { id = "inst-$i" }
-                        let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
-                        let model = kicad_cli.model.checked_board(btext, id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
-                        let step_text = kicad_cli.step.export_step_default(model)
-                        if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
-                        let rotated_text = rotate_step(step_text, pose.rot)
-                        let y = if js(el, "source").is_empty() { pose.pos.y } else { -pose.pos.y }
-                        inst_steps.push((rotated_text, pose.pos.x, y, pose.pos.z))
-                    }
-                }
+            for leaf in leaves {
+                let bp = leaf.file
+                let id = leaf.id
+                let pose = leaf.pose
+                if !bp.ends_with(".kicad_pcb") || leaf.folded { return assembly_failure("only flat board sources supported") }
+                let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
+                let model = kicad_cli.model.checked_board(btext, id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
+                let step_text = kicad_cli.step.export_step_default(model)
+                if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
+                let rotated_text = rotate_step(step_text, pose.rot)
+                let y = if leaf.legacy { pose.pos.y } else { -pose.pos.y }
+                inst_steps.push((rotated_text, pose.pos.x, y, pose.pos.z))
             }
             if inst_steps.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
             let combined = merge_assembly_steps(inst_steps)
@@ -1606,6 +1594,10 @@ priv fn asm_align(source: XYZ, target: XYZ, angles: XYZ) -> XYZ fails { Failed }
         let t = (1.0 - c) * asm_dot(u, v)
         cols.push(XYZ { x: c*v.x + s*w.x + t*u.x, y: c*v.y + s*w.y + t*u.y, z: c*v.z + s*w.z + t*u.z })
     }
+    asm_angles(cols)
+}
+
+priv fn asm_angles(cols: [XYZ]) -> XYZ {
     let x = cols[0]
     let y = cols[1]
     let z = cols[2]
