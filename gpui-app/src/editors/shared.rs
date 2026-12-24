@@ -80,7 +80,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
                 Graphic::Poly(points) => points.clone(),
             },
         ),
-        Edit::Annotate | Edit::FillZones | Edit::UpdateSymbols { .. } | Edit::UpdateFromSchematic { .. } => (vec![], vec![]),
+        Edit::Annotate | Edit::FillZones | Edit::SwapLayers { .. } | Edit::UpdateSymbols { .. } | Edit::UpdateFromSchematic { .. } => (vec![], vec![]),
     }
 }
 

@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "bulk.rs"]
+pub(crate) mod bulk;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "clipboard.rs"]
@@ -49,6 +51,8 @@ pub use ratsnest::{Loose, Unrouted};
 mod board_text;
 #[path = "look.rs"]
 mod look;
+#[path = "junctions.rs"]
+mod junctions;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -153,6 +157,7 @@ struct Doc {
     h: u64,
     fonts: board_text::Fonts,
     looks: look::Looks,
+    legacy_dots: Option<bool>,
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
@@ -381,6 +386,15 @@ impl Doc {
         let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
         let front = layer_id("F.Cu");
         let back = layer_id("B.Cu");
+        let infer = info.kind == KB_DOC_SCHEMATIC && match self.legacy_dots {
+            Some(legacy) => legacy,
+            None => {
+                let legacy = junctions::legacy(&self.render()?);
+                self.legacy_dots = Some(legacy);
+                legacy
+            }
+        };
+        let mut joints = junctions::Contacts::default();
         for p in prims {
             let id = *self
                 .ids
@@ -429,6 +443,11 @@ impl Doc {
                 color
             };
             let out = &mut passes[pass];
+            if infer && kind == KB_ITEM_WIRE && p.kind == KB_PRIM_POLYLINE {
+                for pair in slice(&pts, p.first, p.count)?.windows(2) {
+                    joints.wire((pair[0].x, pair[0].y), (pair[1].x, pair[1].y), p.item);
+                }
+            }
             if p.kind == KB_PRIM_TEXT && kind != KB_ITEM_PAD {
                 let mut text = self.text_at(p.first, p.count)?.to_owned();
                 if let Some((old, new)) = named.get(&id)
@@ -526,6 +545,10 @@ impl Doc {
             for pass in &mut passes[..3] {
                 pass.sort_by_key(|(i, _)| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
             }
+        }
+        if infer {
+            let dots = joints.dots(&self.items, &passes[1]);
+            passes[5].extend(dots);
         }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
         self.owners.clear();
@@ -1197,6 +1220,12 @@ impl Session for Doc {
     fn revision(&self) -> u64 {
         self.rev
     }
+    fn lines(&mut self) -> R<Vec<bulk::Line>> {
+        Doc::lines(self)
+    }
+    fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, bulk::NetSizes>> {
+        Doc::net_sizes(self, path, nets)
+    }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
     }
@@ -1337,6 +1366,9 @@ impl Session for Doc {
                 | Edit::Label { .. }
         ) {
             return self.insert(actor, edit);
+        }
+        if let Edit::SwapLayers { to } = edit {
+            return self.swap_layers(actor, to);
         }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);

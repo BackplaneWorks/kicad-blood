@@ -244,11 +244,11 @@ impl KicadBloodPane {
             let (mut changes, mut last) = (vec![], None);
             for id in ids.into_iter().zip(&kinds).filter(|i| i.1 == kind).map(|i| i.0) {
                 let fields = sheet.doc.properties(id)?;
-                let now = fields.iter().find(|p| p.0 == key).and_then(|p| crate::engine::length(&p.1).ok());
-                let Some(next) = now.and_then(|now| step(&all, now, up)) else { continue };
-                changes.push((id, key.to_owned(), format!("{} mm", next[0])));
-                if let Some(drill) = next.get(1) {
-                    changes.push((id, "Drill".into(), format!("{drill} mm")));
+                let is = |key: &str| fields.iter().find(|p| p.0 == key).and_then(|p| crate::engine::length(&p.1).ok());
+                let Some(next) = is(key).and_then(|now| step(&all, now, up)) else { continue };
+                match next.get(1) {
+                    Some(drill) => changes.extend(super::bulk::via_sizes(id, is("Drill").unwrap_or(0.), next[0], *drill)),
+                    None => changes.push((id, key.to_owned(), format!("{} mm", next[0]))),
                 }
                 last = Some(tool_options::shown(next[0], mils));
             }

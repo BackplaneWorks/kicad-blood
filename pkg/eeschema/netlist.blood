@@ -417,6 +417,170 @@ priv fn pin_type_to_str(pt: eeschema.schematic.PinType) -> str {
     }
 }
 
+priv const NC_NEEDED: [str; 10] = [
+    "clearance", "track_width", "via_diameter", "via_drill",
+    "microvia_diameter", "microvia_drill", "diff_pair_width", "diff_pair_gap",
+    "wire_width", "bus_width"
+]
+priv const NC_TUNING: u64 = 1024
+
+priv struct NetclassDef {
+    name: str
+    priority: i64
+    gives: u64
+}
+
+priv struct NetclassPattern {
+    netclass: str
+    pattern: str
+}
+
+pub struct NetclassTable {
+    priv classes: Vec<NetclassDef>
+    priv patterns: Vec<NetclassPattern>
+    priv assigned: Map<str, Vec<str>>
+}
+
+priv fn json_is_null(c: std.json.Cursor) -> bool { (try c.as_null()).is_ok() }
+
+/// Parse `.kicad_pro` `net_settings` (`classes`, `netclass_patterns`, `netclass_assignments`)
+/// for KiCad-compatible effective netclass resolution.
+pub fn parse_netclasses(pro_json: str) -> NetclassTable {
+    let classes: Vec<NetclassDef> = []
+    let patterns: Vec<NetclassPattern> = []
+    let assigned: Map<str, Vec<str>> = Map.new()
+    if pro_json.is_empty() {
+        return NetclassTable { classes: move classes, patterns: move patterns, assigned: move assigned }
+    }
+    let _ = try {
+        let root = std.json.Cursor.new(pro_json)
+        if root.opt_field("net_settings")? is .Some(net) {
+            if net.opt_field("classes")? is .Some(all) {
+                if !json_is_null(all) {
+                    while all.next_elem()? is .Some(c) {
+                        let gives: u64 = 0
+                        let bit: u64 = 1
+                        for k in NC_NEEDED {
+                            if c.opt_f64(k)?.is_some() { gives += bit }
+                            bit *= 2
+                        }
+                        if !c.str_or("tuning_profile", "")?.is_empty() { gives += NC_TUNING }
+                        classes.push(NetclassDef {
+                            name: c.str_or("name", "")?,
+                            priority: c.i64_or("priority", 2147483647)?,
+                            gives
+                        })
+                    }
+                }
+            }
+            if net.opt_field("netclass_patterns")? is .Some(all) {
+                if !json_is_null(all) {
+                    while all.next_elem()? is .Some(p) {
+                        patterns.push(NetclassPattern {
+                            netclass: p.str_or("netclass", "")?,
+                            pattern: p.str_or("pattern", "")?
+                        })
+                    }
+                }
+            }
+            if net.opt_field("netclass_assignments")? is .Some(all) {
+                if !json_is_null(all) {
+                    while all.next_field()? is .Some(f) {
+                        let names: Vec<str> = []
+                        let one = f.value.as_str() catch { _ => "" }
+                        if !one.is_empty() {
+                            names.push(one)
+                        } else if !json_is_null(f.value) {
+                            while f.value.next_elem()? is .Some(n) { names.push(n.as_str()?) }
+                        }
+                        assigned.insert(f.key_str()?, move names)
+                    }
+                }
+            }
+        }
+    } catch { _ => {} }
+    let known: Set<str> = Set.new()
+    for c in classes { let _ = known.insert(c.name.clone()) }
+    let extra: Vec<str> = []
+    for p in patterns { extra.push(p.netclass.clone()) }
+    for k in assigned.keys() {
+        if assigned.lookup(k) is .Some(all) {
+            for n in all { extra.push(n.clone()) }
+        }
+    }
+    for n in extra {
+        if n.is_empty() || n == "Default" || known.contains(n) { continue }
+        let _ = known.insert(n.clone())
+        classes.push(NetclassDef { name: n.clone(), priority: 2147483646, gives: 0 })
+    }
+    NetclassTable { classes: move classes, patterns: move patterns, assigned: move assigned }
+}
+
+/// Resolve KiCad's comma-separated effective netclass name for `net_name`
+/// (e.g. `"Regulated output path,Default"` or `"Default"`).
+pub fn effective_netclass(tbl: NetclassTable, net_name: str) -> str {
+    if tbl.classes.is_empty() && tbl.patterns.is_empty() && tbl.assigned.is_empty() {
+        return "Default"
+    }
+    let matched: Set<str> = Set.new()
+    if tbl.assigned.lookup(net_name) is .Some(all) {
+        for n in all { let _ = matched.insert(n.clone()) }
+    }
+    for p in tbl.patterns {
+        if !p.pattern.is_empty() && eeschema.erc.wildcard(p.pattern, net_name) {
+            let _ = matched.insert(p.netclass.clone())
+        }
+    }
+    let idxs: Vec<u64> = []
+    for i in 0..tbl.classes.len() {
+        if tbl.classes[i].name != "Default" && matched.contains(tbl.classes[i].name) {
+            idxs.push(i)
+        }
+    }
+    idxs.sort_by { a, b =>
+        let pa = tbl.classes[a].priority
+        let pb = tbl.classes[b].priority
+        if pa != pb { pa.cmp(pb) } else { tbl.classes[a].name.cmp(tbl.classes[b].name) }
+    }
+    let names: Vec<str> = []
+    let given: u64 = 0
+    let wanted: u64 = 1023
+    for i in idxs {
+        names.push(tbl.classes[i].name.clone())
+        given |= tbl.classes[i].gives
+    }
+    for c in tbl.classes {
+        if c.name == "Default" { wanted |= c.gives & NC_TUNING }
+    }
+    if names.is_empty() || (given & wanted) != wanted {
+        names.push("Default")
+    }
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Derive the sibling `.kicad_pro` path for a `.kicad_sch` path.
+pub fn sibling_pro_path(sch_path: str) -> str {
+    if sch_path.ends_with(".kicad_sch") {
+        "${sch_path[0..sch_path.len() - 10]}.kicad_pro"
+    } else {
+        ""
+    }
+}
+
+/// Apply `.kicad_pro` `net_settings` effective netclasses to every net in `nl`.
+pub fn apply_project_netclasses(mut nl: Netlist, pro_json: str) {
+    if pro_json.is_empty() { return }
+    let tbl = parse_netclasses(pro_json)
+    for i in 0..nl.nets.len() {
+        nl.nets[i].netclass = effective_netclass(tbl, nl.nets[i].name)
+    }
+}
+
 // Build a full connected `Netlist` (sheets, deduplicated components, and solved nets)
 // from a `SchematicProject` using `eeschema.connectivity.solve`.
 pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Netlist {
@@ -447,7 +611,12 @@ pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Net
     nl
 }
 
-// Extract unique components & sheets directly from a loaded `SchematicProject`
+/// Build a full connected `Netlist` and apply `.kicad_pro` netclass assignments/patterns.
+pub fn extract_project_netlist_with_pro(proj: eeschema.schematic.SchematicProject, pro_json: str) -> Netlist {
+    let nl = extract_project_netlist(proj)
+    apply_project_netclasses(mut nl, pro_json)
+    nl
+}
 // (deduplicating multi-unit symbols by reference designator, matching KiCad BOM semantics).
 pub fn extract_project_components(proj: eeschema.schematic.SchematicProject) -> Netlist {
     let sheets: Vec<NetlistSheet> = []
@@ -611,6 +780,14 @@ pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fa
         }
         if is_netlist {
             let nl = extract_project_netlist(proj)
+            let pro_json = match v.get_view("project") {
+                .Some(pv) => pv.as_str() ?? ""
+                .None => {
+                    let pp = sibling_pro_path(sch_path)
+                    if pp.is_empty() { "" } else { std.sys.Fs.read_text(pp) ?? "" }
+                }
+            }
+            apply_project_netclasses(mut nl, pro_json)
             let knet = export_kicad_netlist(nl)
             let w = std.json.Writer.new()
             w.begin_object()
