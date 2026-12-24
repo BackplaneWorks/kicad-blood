@@ -5,6 +5,9 @@ namespace kicad_plot
 /// The height KiCad reads letters at, in 64ths of a point, and what makes them as tall as its own.
 priv const FACE_SIZE: i64 = 1433
 priv const TALLER: f64 = 1.4
+/// The same for raised and lowered letters, and their part of the height.
+priv const SMALL_SIZE: i64 = 917
+const SMALL_PART: f64 = 0.64
 
 /// A ring of a letter in points, and whether it is an opening.
 priv struct Contour { pts: Vec<PF>, hole: bool }
@@ -13,10 +16,18 @@ priv struct Contour { pts: Vec<PF>, hole: bool }
 struct FontLabel { at: P, angle: f64, w: i64, h: i64, hjust: i64, vjust: i64, mirror: bool, spacing: f64 }
 
 /// A font file ready for KiCad's text.
-struct TextFont { face: SizedFont, slanted: bool, thick: bool, cut: Map<u64, Vec<Contour>> }
+struct TextFont {
+    face: SizedFont
+    slanted: bool
+    thick: bool
+    cut: Map<u64, Vec<Contour>>
+    /// The same at the size of raised and lowered letters, once there are any.
+    small: Vec<SizedFont>
+    small_cut: Map<u64, Vec<Contour>>
+}
 
 fn text_font(move d: Vec<u8>, slanted: bool, thick: bool) -> TextFont fails { Unsupported } {
-    TextFont { face: size_font(move d, FACE_SIZE)?, slanted, thick, cut: Map.new() }
+    TextFont { face: size_font(move d, FACE_SIZE)?, slanted, thick, cut: Map.new(), small: [], small_cut: Map.new() }
 }
 
 /// The font of a file ready to draw with, or nothing when it is of a kind that is not read.
@@ -213,45 +224,146 @@ fn Outline.contours(o: Outline) -> Vec<Contour> {
     out
 }
 
-fn TextFont.letter(mut t: TextFont, g: u64) -> Vec<Contour> fails { Unsupported } {
-    if (try t.cut.get(g)).ok() is .Some(c) { return c.clone() }
-    let o = t.face.outline(g)?
+fn TextFont.letter(mut t: TextFont, g: u64, small: bool) -> Vec<Contour> fails { Unsupported } {
+    if small { if (try t.small_cut.get(g)).ok() is .Some(c) { return c.clone() } } else if (try t.cut.get(g)).ok() is .Some(c) { return c.clone() }
+    let o = if small { t.small[0].outline(g)? } else { t.face.outline(g)? }
     if t.slanted {
         // A slope of 12 degrees.
         for i in 0..o.x.len() { o.x[i] = mul_fix(o.x[i], 64103) + mul_fix(o.y[i], 13625) }
     }
     if t.thick { o.embolden() }
     let c = o.contours()
-    let _ = t.cut.insert(g, c.clone())
+    let _ = if small { t.small_cut.insert(g, c.clone()) } else { t.cut.insert(g, c.clone()) }
     c
 }
 
 fn whole(x: f64) -> i64 { std.f64.trunc(x).to_i64() }
 
-/// How far a line reaches from `at`, whole units.
-fn TextFont.reach(t: TextFont, line: str, at: P, w: i64, h: i64) -> P fails { Unsupported } {
-    let run: i64 = 0
-    for c in t.face.shape(line)? { run = whole(run.to_f64() + c.wide.to_f64() * 0.0625) }
-    P { x: whole(at.x.to_f64() + run.to_f64() * (w.to_f64() / FACE_SIZE.to_f64() * TALLER)), y: at.y }
+/// A piece of drawn text: a filled ring, or a bar drawn with the pen of the text.
+struct GlyphPart { pts: Vec<P>, bar: bool }
+
+/// What a text is drawn into. Without `draw` only its size counts.
+struct FontRun { draw: bool, box: Limits, pieces: Vec<GlyphPart> }
+
+fn FontRun.new(draw: bool) -> FontRun { FontRun { draw, box: blank().box, pieces: [] } }
+
+// The rings of a letter as filled: its openings joined to the outline they lie in.
+fn filled(outer: Vec<Vec<P>>, holes: Vec<Vec<P>>) -> Vec<Vec<P>> {
+    let one: Vec<Vec<Vec<P>>> = []
+    for r in outer { one.push([r.clone()]) }
+    let joined = false
+    for h in holes {
+        if h.is_empty() { continue }
+        let home: Option<u64> = .None
+        for i in 0..one.len() {
+            let round = PolySet { polys: [[one[i][0].clone()]] }
+            if home is .None && round.inside(h[0]) { home = .Some(i) }
+        }
+        if home is .Some(i) {
+            one[i].push(h.clone())
+            joined = true
+        } else { one.push([h.clone()]) }
+    }
+    let set = PolySet { polys: move one }
+    if joined { set = set.fractured() }
+    let out: Vec<Vec<P>> = []
+    for p in set.polys { out.push(p[0].clone()) }
+    out
 }
 
-// Whether a text has marks this reader does not lay out.
-fn has_marks(text: str) -> bool {
-    text.contains("~{") || text.contains("^{") || text.contains("_{") || text.contains("http://") || text.contains("https://") || text.contains("\t")
+// Letters without tabs from `at` on; `lift` is 1 for raised ones, -1 for lowered ones.
+fn TextFont.letters(mut t: TextFont, text: str, at: P, l: FontLabel, lift: i64, mut out: FontRun) -> P fails { Unsupported } {
+    let small = lift != 0
+    if small && t.small.is_empty() { t.small.push(size_font(t.face.f.d.clone(), SMALL_SIZE)?) }
+    let sx = l.w.to_f64() / FACE_SIZE.to_f64() * TALLER
+    let sy = -l.h.to_f64() / FACE_SIZE.to_f64() * TALLER
+    let o = real(l.at)
+    let base = real(at)
+    if small { base.y += l.h.to_f64() * SMALL_PART * drop_of(lift) }
+    let run: i64 = 0
+    let cells = if small { t.small[0].shape(text)? } else { t.face.shape(text)? }
+    for c in cells {
+        if out.draw {
+            let outer: Vec<Vec<P>> = []
+            let holes: Vec<Vec<P>> = []
+            for ring in t.letter(c.g, small)? {
+                let pts: Vec<P> = []
+                for v in ring.pts {
+                    let p = PF { x: (v.x + run.to_f64()) * sx + base.x, y: (v.y + 0.0) * sy + base.y }
+                    if l.mirror { p.x = o.x - (p.x - o.x) }
+                    let r = spin(PF { x: p.x - o.x, y: p.y - o.y }, l.angle)
+                    let q = if turn(l.angle) == 0.0 { p } else { PF { x: r.x + o.x, y: r.y + o.y } }
+                    push_new(mut pts, P { x: whole(q.x), y: whole(q.y) })
+                }
+                while pts.len() > 1 && same(pts[0], pts[pts.len() - 1]) { pts = pts.slice(0, pts.len() - 1) }
+                if ring.hole { holes.push(pts) } else { outer.push(pts) }
+            }
+            for r in filled(outer, holes) { out.pieces.push(GlyphPart { pts: r.clone(), bar: false }) }
+        }
+        run = whole(run.to_f64() + c.wide.to_f64() * 0.0625)
+    }
+    let (up, down) = if small { t.small[0].reach_up_down() } else { t.face.reach_up_down() }
+    let tall = std.f64.abs(sy)
+    let above = whole(whole(size_of(up).to_f64() * 0.0625).to_f64() * tall)
+    let below = whole(whole(size_of(down).to_f64() * 0.0625).to_f64() * tall)
+    out.box.merge(at.x, at.y - above, at.x + whole(run.to_f64() * sx), at.y + below)
+    P { x: whole(at.x.to_f64() + run.to_f64() * sx), y: at.y }
+}
+
+/// How far raised and lowered letters are moved, of their height.
+fn drop_of(lift: i64) -> f64 { if lift < 0 { 0.25 * TALLER } else { -0.45 * TALLER } }
+
+/// OUTLINE_FONT::GetTextAsGlyphs: tabs go to every fourth column counted from the origin.
+fn TextFont.run(mut t: TextFont, text: str, at: P, l: FontLabel, lift: i64, mut out: FontRun) -> P fails { Unsupported } {
+    let pos = at
+    let parts = text.split("\t")
+    for i in 0..parts.len() {
+        if i > 0 {
+            let column = near(l.w.to_f64() * (4.0 * 0.6))
+            if column != 0 { pos.x += column - (pos.x - l.at.x) % column }
+        }
+        if !parts[i].is_empty() { pos = t.letters(parts[i], pos, l, lift, mut out)? }
+    }
+    pos
+}
+
+fn TextFont.nodes(mut t: TextFont, all: [Node], at: P, l: FontLabel, lift: i64, mut out: FontRun) -> P fails { Unsupported } {
+    let pos = at
+    for n in all {
+        if n.kind == 't' || n.kind == 'u' {
+            pos = t.run(n.text, pos, l, lift, mut out)?
+            continue
+        }
+        let start = pos
+        // A lowered letter stays lowered, whatever it is in.
+        pos = t.nodes(n.kids, pos, l, if n.kind == '_' || lift < 0 { -1 } else if n.kind == '^' { 1 } else { lift }, mut out)?
+        if n.kind == '~' && out.draw {
+            let trim = l.w.to_f64() * 0.1
+            let y = start.y.to_f64() - l.h.to_f64() * 1.23
+            let s = Setting { w: l.w, h: l.h, italic: false, angle: turn(l.angle), mirror: l.mirror, origin: l.at, draw: true }
+            out.pieces.push(GlyphPart { pts: [place(s, start.x.to_f64() + trim, y), place(s, pos.x.to_f64() - trim, y)], bar: true })
+        }
+    }
+    pos
+}
+
+fn sized_label(w: i64, h: i64) -> FontLabel { FontLabel { at: P { x: 0, y: 0 }, angle: 0.0, w, h, hjust: LOW, vjust: HIGH, mirror: false, spacing: 1.0 } }
+
+/// How far a line reaches from `at`, whole units.
+fn TextFont.reach(mut t: TextFont, line: str, at: P, w: i64, h: i64) -> P fails { Unsupported } {
+    let skip = FontRun.new(false)
+    t.nodes(markup(line), at, sized_label(w, h), 0, mut skip)?
 }
 
 // How much room a line takes.
-fn TextFont.limits(t: TextFont, line: str, w: i64, h: i64) -> P fails { Unsupported } {
-    if line.is_empty() { return P { x: 0, y: 0 } }
-    let (up, down) = t.face.reach_up_down()
-    let tall = h.to_f64() / FACE_SIZE.to_f64() * TALLER
-    let above = whole(whole(size_of(up).to_f64() * 0.0625).to_f64() * tall)
-    P { x: t.reach(line, P { x: 0, y: 0 }, w, h)?.x, y: above + whole(whole(size_of(down).to_f64() * 0.0625).to_f64() * tall) }
+fn TextFont.limits(mut t: TextFont, line: str, w: i64, h: i64) -> P fails { Unsupported } {
+    let skip = FontRun.new(false)
+    let _ = t.nodes(markup(line), P { x: 0, y: 0 }, sized_label(w, h), 0, mut skip)?
+    P { x: skip.box.x1 - skip.box.x0, y: skip.box.y1 - skip.box.y0 }
 }
 
 /// EDA_TEXT::GetTextBox for this font, before the text is turned.
-fn TextFont.text_box(t: TextFont, text: str, l: FontLabel, italic: bool) -> Box fails { Unsupported } {
-    if has_marks(text) { fail Unsupported { what: NO_FONT } }
+fn TextFont.text_box(mut t: TextFont, text: str, l: FontLabel, italic: bool) -> Box fails { Unsupported } {
     let lines = text.split("\n")
     if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines = lines.slice(0, lines.len() - 1) }
     let first = t.limits(lines[0], l.w, l.h)?
@@ -259,6 +371,7 @@ fn TextFont.text_box(t: TextFont, text: str, l: FontLabel, italic: bool) -> Box 
     let w = first.x
     for i in 1..lines.len() { w = high(w, t.limits(lines[i], l.w, l.h)?.x) }
     let h = first.y + (lines.len().to_i64() - 1) * near(l.h.to_f64() * 1.68 * l.spacing)
+    if lines[0].contains("~{") { h += first.y / 6 }
     let lean = if italic { near(l.h.to_f64() * 0.125) } else { 0 }
     let (x, y) = (l.at.x, l.at.y)
     if l.hjust == MID { x -= (w - lean) / 2 }
@@ -269,9 +382,8 @@ fn TextFont.text_box(t: TextFont, text: str, l: FontLabel, italic: bool) -> Box 
     Box { x, y, w, h }
 }
 
-/// The letters of a text, each as KiCad fills it.
-fn TextFont.rings(mut t: TextFont, text: str, l: FontLabel) -> Vec<Vec<P>> fails { Unsupported } {
-    if has_marks(text) { fail Unsupported { what: NO_FONT } }
+/// A text as KiCad draws it: each letter filled, and bars.
+fn TextFont.pieces(mut t: TextFont, text: str, l: FontLabel) -> Vec<GlyphPart> fails { Unsupported } {
     let lines = text.split("\n")
     // A last newline starts no line.
     if lines[lines.len() - 1].is_empty() { lines = lines.slice(0, lines.len() - 1) }
@@ -279,10 +391,7 @@ fn TextFont.rings(mut t: TextFont, text: str, l: FontLabel) -> Vec<Vec<P>> fails
     let height = whole(l.h.to_f64() * 1.17) + pitch * (lines.len().to_i64() - 1)
     let down = l.h
     if l.vjust == MID { down -= height / 2 } else if l.vjust == HIGH { down -= height }
-    let sx = l.w.to_f64() / FACE_SIZE.to_f64() * TALLER
-    let sy = -l.h.to_f64() / FACE_SIZE.to_f64() * TALLER
-    let o = real(l.at)
-    let out: Vec<Vec<P>> = []
+    let out = FontRun.new(true)
     for n in 0..lines.len() {
         let line: str = lines[n].clone()
         if line.is_empty() { continue }
@@ -290,41 +399,17 @@ fn TextFont.rings(mut t: TextFont, text: str, l: FontLabel) -> Vec<Vec<P>> fails
         let from = P { x: l.at.x, y: l.at.y + far }
         let long = t.reach(line, from, l.w, l.h)?.x - from.x
         let shift = if l.hjust == MID { -long / 2 } else if l.hjust == HIGH { -long } else { 0 }
-        let base = real(P { x: l.at.x + shift, y: l.at.y + down + far })
-        let run: i64 = 0
-        for c in t.face.shape(line)? {
-            let one: Vec<Vec<Vec<P>>> = []
-            let holes: Vec<Vec<P>> = []
-            for ring in t.letter(c.g)? {
-                let pts: Vec<P> = []
-                for v in ring.pts {
-                    let p = PF { x: (v.x + run.to_f64()) * sx + base.x, y: (v.y + 0.0) * sy + base.y }
-                    if l.mirror { p.x = o.x - (p.x - o.x) }
-                    let r = spin(PF { x: p.x - o.x, y: p.y - o.y }, l.angle)
-                    let q = if turn(l.angle) == 0.0 { p } else { PF { x: r.x + o.x, y: r.y + o.y } }
-                    push_new(mut pts, P { x: whole(q.x), y: whole(q.y) })
-                }
-                while pts.len() > 1 && same(pts[0], pts[pts.len() - 1]) { pts = pts.slice(0, pts.len() - 1) }
-                if ring.hole { holes.push(pts) } else { one.push([pts]) }
-            }
-            let joined = false
-            for h in holes {
-                if h.is_empty() { continue }
-                let home: Option<u64> = .None
-                for i in 0..one.len() {
-                    let round = PolySet { polys: [[one[i][0].clone()]] }
-                    if home is .None && round.inside(h[0]) { home = .Some(i) }
-                }
-                if home is .Some(i) {
-                    one[i].push(h.clone())
-                    joined = true
-                } else { one.push([h.clone()]) }
-            }
-            let set = PolySet { polys: move one }
-            if joined { set = set.fractured() }
-            for p in set.polys { out.push(p[0].clone()) }
-            run = whole(run.to_f64() + c.wide.to_f64() * 0.0625)
-        }
+        let _ = t.nodes(markup(line), P { x: l.at.x + shift, y: l.at.y + down + far }, l, 0, mut out)?
+    }
+    move out.pieces
+}
+
+/// The letters of a text without bars, each as KiCad fills it.
+fn TextFont.rings(mut t: TextFont, text: str, l: FontLabel) -> Vec<Vec<P>> fails { Unsupported } {
+    let out: Vec<Vec<P>> = []
+    for p in t.pieces(text, l)? {
+        if p.bar { fail Unsupported { what: "bar over an outline font" } }
+        out.push(p.pts.clone())
     }
     out
 }
