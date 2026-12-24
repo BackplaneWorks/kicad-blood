@@ -1887,7 +1887,7 @@ fn real_sheets() {
 impl Document {
     /// Render a transient sheet without registering a second live editor or
     /// changing the selection, revision or history of the editable document.
-    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str) -> R<Scene> {
+    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str, place: text_vars::Place) -> R<Scene> {
         let a = library()?;
         let mut h = 0;
         status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
@@ -1895,6 +1895,7 @@ impl Document {
         doc.h = h;
         doc.folder = sheet.parent().unwrap_or(root).into();
         doc.project = sheet.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        doc.place = place;
         doc.assembly = Some((variant.into(), root.join(format!("{project}.kicad_pro"))));
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;
