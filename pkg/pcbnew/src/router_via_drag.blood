@@ -481,7 +481,7 @@ pub fn preview_stack_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: s
 priv struct StackMembers {
     moving: Vec<u64>,
     bridges: Vec<u64>,
-    owner: u64,
+    owners: Vec<u64>,
 }
 
 priv fn stack_members(snap: Snapshot,seed: u64) -> Option<StackMembers> {
@@ -517,17 +517,17 @@ priv fn stack_members(snap: Snapshot,seed: u64) -> Option<StackMembers> {
     if moving.len() < 2 { return .None }
     // A generated column is movable only as a complete, independently
     // owned unit. Reject extra members, nested groups and shared vias.
-    let owner = pcbnew.board.NONE
+    let owners: Vec<u64> = []
     for g in snap.board.groups {
         let count: u64 = 0
         for i in moving { if g.members.contains(snap.board.items[i].uuid) { count += 1 } }
         if count == 0 { continue }
-        if owner != pcbnew.board.NONE || g.stack_item == pcbnew.board.NONE ||
+        if !owners.is_empty() || g.stack_item == pcbnew.board.NONE ||
             count != moving.len() || count != g.members.len() || g.uuid.is_empty() ||
             snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
-        owner = g.stack_item
+        owners.push(g.stack_item)
     }
-    .Some(StackMembers { moving:move moving,bridges:move bridges,owner })
+    .Some(StackMembers { moving:move moving,bridges:move bridges,owners:move owners })
 }
 
 priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,shove: bool) -> Option<ViaDrag> {
@@ -536,15 +536,15 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
     if snap.board.items[seed].kind != .Via || start == plane(cursor) { return .None }
     let net = snap.board.items[seed].net
     let .Some(members) = stack_members(snap,seed) else { return .None }
-    let plain = stack_plan(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,members.moving)
+    let plain = stack_plan(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owners,members.moving)
     if !shove || net == 0 { return move plain }
     let limit = if plain is .Some(plan) { plan.tracks.changed.len() } else { std.u64.MAX }
     if limit > 1 {
-        let direct = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,limit)
+        let direct = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owners,limit)
         if direct.is_some() { return move direct }
     }
     if plain.is_some() { return move plain }
-    let pushed = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,0)
+    let pushed = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owners,0)
     if pushed.is_some() || snap.configured.is_empty() { return move pushed }
     push_column(mut snap,seed,cursor,project,rules,members)
 }
@@ -642,6 +642,54 @@ priv fn columns_clear(mut state: RuleBoard,left: Vec<(Segment,i64)>,right: Vec<(
     true
 }
 
+// A track reported as a spoke by both columns has no fixed end.
+// Translate it once as a bridge, preserving its UUID and any taps.
+// Keep the generators separate even though they travel together.
+priv fn join_blockers(b: pcbnew.board.Board,mut blockers: Vec<(u64,StackMembers,Vec<u64>)>) -> bool {
+    let i: u64 = 0
+    while i < blockers.len() {
+        let j = i+1
+        while j < blockers.len() {
+            let (id,a,leads) = blockers[i]
+            let (_,z,other) = blockers[j]
+            let shared: Vec<u64> = []
+            for k in leads { if other.contains(k) { shared.push(k) } }
+            if shared.is_empty() { j += 1; continue }
+            let joined = a.clone()
+            for owner in z.owners { joined.owners.push(owner) }
+            let rest: Vec<u64> = []
+            for k in leads { if !shared.contains(k) { rest.push(k) } }
+            for k in other { if !shared.contains(k) { rest.push(k) } }
+            for k in z.moving { if !z.bridges.contains(k) { joined.moving.push(k) } }
+            for k in z.bridges { joined.bridges.push(k) }
+            for k in shared {
+                let leg = b.items[k]
+                if leg.at == leg.end { return false }
+                let start = false
+                let end = false
+                for m in joined.moving {
+                    let via = b.items[m]
+                    if via.kind != .Via || (via.layers & leg.layers) == 0 { continue }
+                    if via.at == leg.at { start = true }
+                    if via.at == leg.end { end = true }
+                }
+                if !start || !end { return false }
+                joined.bridges.push(k)
+            }
+            let members: Vec<u64> = []
+            for k in joined.moving { if !joined.bridges.contains(k) { members.push(k) } }
+            for k in joined.bridges { members.push(k) }
+            joined.moving = move members
+            blockers[i] = (id,move joined,move rest)
+            for k in j+1..blockers.len() { blockers[k-1] = blockers[k].clone() }
+            let _ = try blockers.pop()
+            j = i+1
+        }
+        i += 1
+    }
+    true
+}
+
 priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
                     first: StackMembers) -> Option<ViaDrag> {
     let start = snap.board.items[seed].at
@@ -673,11 +721,12 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
         snap.configured[0].index.moving.clear()
         blockers.push((id,move group,move incident))
     }
-    if blockers.is_empty() { return .None }
-    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owner,hidden) else { return .None }
+    let count = blockers.len()
+    if count == 0 || !join_blockers(snap.board,mut blockers) { return .None }
+    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owners,hidden) else { return .None }
     let branches = BranchSites {
         copper:column_copper(snap.board,left,plan.tracks.changed),
-        reserved:move hidden,remaining:8-blockers.len(),
+        reserved:move hidden,remaining:8-count,
     }
     let budget = blockers.len()+8
     place_blocker(mut snap,project,rules,first,blockers,0,branches,plan,mut budget)
@@ -720,7 +769,7 @@ priv fn place_blocker(mut snap: Snapshot,project: str,rules: str,first: StackMem
             if retries >= 32 { break }
             retries += 1
             let target = shift(shift_by,origin.x,origin.y)
-            let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owner,reverse) else {
+            let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owners,reverse) else {
                 // A keepout, invalid drill or fixed track alone cannot
                 // be resolved by moving another column.
                 if branches.remaining == 0 { continue }
@@ -818,7 +867,7 @@ priv fn column_chain(mut snap: Snapshot,id: u64,delta: Point,project: str,rules:
         let m = entry.members
         let order = m.moving.clone()
         for i in hidden { if !m.moving.contains(i) { order.push(i) } }
-        let .Some(part) = stack_plan(mut snap,entry.seed,entry.target,project,rules,m.moving,m.bridges,m.owner,order) else { return .None }
+        let .Some(part) = stack_plan(mut snap,entry.seed,entry.target,project,rules,m.moving,m.bridges,m.owners,order) else { return .None }
         for uuid in part.tracks.removed {
             if removed.contains(uuid) || (!combined.is_empty() && combined[0].tracks.removed.contains(uuid)) { return .None }
         }
@@ -844,7 +893,7 @@ priv fn column_chain(mut snap: Snapshot,id: u64,delta: Point,project: str,rules:
 }
 
 priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
-                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,limit: u64) -> Option<ViaDrag> {
+                   moving: Vec<u64>,bridges: Vec<u64>,owners: Vec<u64>,limit: u64) -> Option<ViaDrag> {
     let start = snap.board.items[seed].at
     let net = snap.board.items[seed].net
     let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
@@ -867,7 +916,7 @@ priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules
     let hidden = snap.configured[0].index.moving.clone()
     snap.configured[0].index.moving.clear()
     let .Some(drills) = checked else { return .None }
-    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,hidden) else { return .None }
+    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owners,hidden) else { return .None }
     if limit > 0 && plan.tracks.changed.len() >= limit { return .None }
     if !stack_clear(mut snap.configured[0],heads,plan.tracks.changed,change.added,drills) { return .None }
     // Generator bounds and membership cover only the original stack.
@@ -903,7 +952,7 @@ priv fn stack_clear(mut state: RuleBoard,heads: Vec<(Segment,u64)>,leads: Vec<Se
 }
 
 priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
-                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,hidden: Vec<u64>) -> Option<ViaDrag> {
+                   moving: Vec<u64>,bridges: Vec<u64>,owners: Vec<u64>,hidden: Vec<u64>) -> Option<ViaDrag> {
     let start = snap.board.items[seed].at
     let net = snap.board.items[seed].net
     // The vias precede the bridges in moving. Resolve all external
@@ -935,7 +984,7 @@ priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules
         for leg in member.tracks.original { plan.tracks.original.push(leg) }
         for leg in member.tracks.changed { plan.tracks.changed.push(leg) }
     }
-    if owner != pcbnew.board.NONE {
+    for owner in owners {
         let gen = snap.board.items[owner]
         let origin = shift(cursor,gen.at.x-start.x,gen.at.y-start.y)
         if !valid_point(origin) { return .None }
@@ -947,7 +996,8 @@ priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules
             edit.bbox = edit.bbox.union(companion.bbox)
             edit.layer_mask |= companion.layer_mask
         }
-        plan.generator = .Some(move edit)
+        if plan.generator.is_none() { plan.generator = .Some(move edit) }
+        else { plan.companions.push(move edit) }
     }
     .Some(move plan)
 }
