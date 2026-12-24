@@ -1,6 +1,9 @@
 namespace pcbnew.drc
 
+const RIM_RUN: u64 = 8
+
 priv struct Surface {
+    runs: Vec<pcbnew.geom.Box2> = []
     points: Vec<pcbnew.geom.P>
     holes: Vec<u64>
 }
@@ -10,6 +13,16 @@ priv fn surface(s: State, b: pcbnew.board.Board) -> Surface {
     let edges = s.outline.edges
     for i in edges.first..edges.first + edges.len {
         let q = b.geo.prims[i]
+        // Include the next run's first vertex, wrapping the final
+        // chord to the start. Midpoint contact has a 1 nm tolerance.
+        let start: u64 = 0
+        while start < q.len {
+            let stop = std.num.min(start + RIM_RUN, q.len)
+            let bounds = pcbnew.geom.box_empty()
+            for j in start..stop { bounds = pcbnew.geom.box_add(bounds, b.geo.pts[q.first+j], 0) }
+            out.runs.push(pcbnew.geom.box_add(bounds, b.geo.pts[q.first+stop%q.len], 0))
+            start = stop
+        }
         for k in q.first..q.first + q.len {
             let p = b.geo.pts[k]
             // A cutout vertex buried in another opening is not reachable
@@ -36,32 +49,60 @@ priv fn surface(s: State, b: pcbnew.board.Board) -> Surface {
 }
 
 priv fn visible(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
+    let hint = Blocker {}
+    visible_after(s, b, face, a, z, mut hint)
+}
+
+// Neighbouring projections on a zone often lie behind the same slot.
+// A cached chord can disprove visibility but never prove it.
+priv struct Blocker { first: u64 = NONE, last: u64 = NONE }
+
+priv fn visible_after(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P, z: pcbnew.geom.P, mut hint: Blocker) -> bool {
     if a == z { return true }
+    if hint.first != NONE && pcbnew.geom.seg_cross(a, z, b.geo.pts[hint.first], b.geo.pts[hint.last]) is .Some(p) {
+        if p != a && p != z { return false }
+    }
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
+    let padded = pcbnew.geom.box_grow(box, 1)
     for id in face.holes {
         let hole = b.items[id]
+        let bore = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), hole.ha, hole.hr), hole.hb, hole.hr)
+        if !pcbnew.geom.box_hits(padded, bore) { continue }
         if pcbnew.geom.seg_seg(a, z, hole.ha, hole.hb).d < (hole.hr - 2).to_f64() * (hole.hr - 2).to_f64() { return false }
     }
     let edges = s.outline.edges
     if edges.len == 0 { return true }
     let mid = pcbnew.geom.mid(a, z)
     let on_edge = false
-    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
+    let base: u64 = 0
     for i in edges.first..edges.first + edges.len {
         let q = b.geo.prims[i]
+        let first = base
+        base += (q.len + RIM_RUN - 1) / RIM_RUN
         if !pcbnew.geom.box_hits(q.bb, box) { continue }
-        for k in 0..q.len {
+        let k: u64 = 0
+        while k < q.len {
+            if k % RIM_RUN == 0 && !pcbnew.geom.box_hits(face.runs[first + k/RIM_RUN], padded) {
+                k += RIM_RUN
+                continue
+            }
             let u = b.geo.pts[q.first + k]
-            let v = b.geo.pts[q.first + (k + 1) % q.len]
-            // The midpoint test admits a one-nanometre contact. Include
-            // that margin when rejecting individual outline chords.
-            if (u.x < box.x0 - 1 && v.x < box.x0 - 1) || (u.x > box.x1 + 1 && v.x > box.x1 + 1) ||
-               (u.y < box.y0 - 1 && v.y < box.y0 - 1) || (u.y > box.y1 + 1 && v.y > box.y1 + 1) { continue }
+            k += 1
+            let v = b.geo.pts[if k == q.len { q.first } else { q.first + k }]
+            if (u.x < padded.x0 && v.x < padded.x0) || (u.x > padded.x1 && v.x > padded.x1) ||
+               (u.y < padded.y0 && v.y < padded.y0) || (u.y > padded.y1 && v.y > padded.y1) { continue }
             if (a == u && z == v) || (a == v && z == u) { on_edge = true
                 continue }
             if pcbnew.geom.seg_cross(a, z, u, v) is .Some(p) {
-                if p != a && p != z { return false }
+                if p != a && p != z {
+                    hint.first = q.first + k - 1
+                    hint.last = if k == q.len { q.first } else { q.first + k }
+                    return false
+                }
             }
-            if pcbnew.geom.point_seg(mid, u, v).d <= 1.0 { on_edge = true }
+            if !on_edge && !((u.x < mid.x-1 && v.x < mid.x-1) || (u.x > mid.x+1 && v.x > mid.x+1) ||
+               (u.y < mid.y-1 && v.y < mid.y-1) || (u.y > mid.y+1 && v.y > mid.y+1)) &&
+               pcbnew.geom.point_seg(mid, u, v).d <= 1.0 { on_edge = true }
         }
     }
     on_edge || pcbnew.outline.holds(b.geo, s.outline, mid)
@@ -117,6 +158,7 @@ priv fn before_end(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
 
 priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, p: pcbnew.geom.P, limit: f64) -> RouteEnd {
     let best = RouteEnd { at: p, dist: limit }
+    let hint = Blocker {}
     for i in ids {
         let bb = b.items[i].bb
         let r = best.dist.to_i64() + 1
@@ -125,7 +167,7 @@ priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], 
         let h = rim_point(b, span, p)
         let tie = h.d == best.dist && best.item != NONE && before_end(b, i, best.item)
         if h.d > best.dist || (h.d == best.dist && !tie) { continue }
-        if visible(s, b, face, p, h.at) && clear_tracks(s, b, layer, p, h.at, i, NONE) {
+        if visible_after(s, b, face, p, h.at, mut hint) && clear_tracks(s, b, layer, p, h.at, i, NONE) {
             best = RouteEnd { item: i, at: h.at, dist: h.d }
             continue
         }
@@ -138,7 +180,7 @@ priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], 
             for t in 0..q.len {
                 let edge = pcbnew.geom.point_seg(p,b.geo.pts[q.first+t],b.geo.pts[q.first+(t+1)%q.len])
                 if edge.d >= best.dist * best.dist { continue }
-                if visible(s,b,face,p,edge.at) && clear_tracks(s,b,layer,p,edge.at,i,NONE) {
+                if visible_after(s,b,face,p,edge.at,mut hint) && clear_tracks(s,b,layer,p,edge.at,i,NONE) {
                     best = RouteEnd { item: i, at: edge.at, dist: edge.d.sqrt() }
                 }
             }
@@ -282,13 +324,17 @@ priv fn surface_path(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, f
 }
 
 priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
+    creepage_layers(mut log, s, b, 0, b.copper)
+}
+
+priv fn creepage_layers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, first: u64, end: u64) {
     let limit = pcbnew.rules.worst(s.rules, b, .Creepage)
     if limit <= 0 || severity(b,"creepage") == "ignore" { return }
     let net_only = pcbnew.rules.net_conditions_only(s.rules)
     let face = surface(s, b)
     let cache = SurfaceCache {}
     let seen: Map<u64, bool> = Map.new()
-    for l in 0..b.copper {
+    for l in first..end {
         let layer = pcbnew.board.stack_layer(b, l)
         cache.ends = Map.new()
         let nets: Vec<Vec<u64>> = []

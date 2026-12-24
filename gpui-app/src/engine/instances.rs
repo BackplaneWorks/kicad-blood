@@ -42,9 +42,15 @@ fn place(symbol: &Sexpr, project: &str, here: Option<&str>) -> Result<Option<[us
 
 /// The reference in this copy, or `None` when the file has none for it.
 pub(crate) fn reference(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<String> {
+    reference_unit(symbol, project, here).map(|pair| pair.0)
+}
+
+/// The unit belongs to the same instance as the reference, including on reused sheets.
+pub(crate) fn reference_unit(symbol: &Sexpr, project: &str, here: Option<&str>) -> Option<(String, Option<u32>)> {
     let at = place(symbol, project, here).ok()??;
-    let path = at[..4].iter().try_fold(symbol, |n, &i| n.items().get(i))?;
-    Some(path.arg(0))
+    let path = at[..3].iter().try_fold(symbol, |n, &i| n.items().get(i))?;
+    let unit = path.get("unit").and_then(|u| u.arg(0).parse().ok());
+    Some((path.items().get(at[3])?.arg(0), unit))
 }
 
 /// Give the symbol another reference in this copy only, and in the property that repeats it.

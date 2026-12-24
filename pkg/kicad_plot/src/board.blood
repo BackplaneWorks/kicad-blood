@@ -29,6 +29,8 @@ pub struct BoardOptions {
     /// 0 fits the board to the page.
     pub scale: f64 = 1.0
     pub mirror: bool = false
+    /// Drawn for a Gerber file, with its pads as flashes.
+    pub gerber: bool = false
 }
 
 /// The pen of sketched pads and parts.
@@ -75,6 +77,13 @@ fn Source.kid(d: Source, i: u64, name: str) -> u64 {
 fn Source.word(d: Source, i: u64, k: u64) -> str {
     let j = d.arg(i, k)
     if j == NOWHERE { "" } else { kicad_sexpr.unquote(d.raw(j).to_owned()) }
+}
+
+/// The words of a text, where old boards write `%R` and `%V`.
+fn Source.said(d: Source, i: u64, k: u64) -> str {
+    let s = d.word(i, k)
+    if !s.contains("%") || d.name(i) == "property" { return s }
+    s.replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}")
 }
 
 fn Source.string(d: Source, i: u64, name: str) -> str { d.word(d.kid(i, name), 0) }
@@ -224,6 +233,10 @@ pub struct BoardPlot {
     refs_seen: bool
     /// Whether each part drew something on the page.
     drew: Vec<bool>
+    /// The names of numbered nets, and the tracks and the vias of each net.
+    nets: Map<str, str>
+    wires: Map<str, Vec<u64>>
+    posts: Map<str, Vec<u64>>
 }
 
 // What a board file holds that is never plotted.
@@ -279,7 +292,11 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
         let kind = b.d.name(now)
         if silent_in_part(kind) { continue }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
-        if kind == "pad" { p.pads.push(item) } else if kind == "property" || kind == "fp_text" {
+        if kind == "pad" {
+            // A plated hole goes through every layer, unless the part has layers of its own.
+            if b.d.word(now, 1) == "thru_hole" && b.d.kid(i, "stackup") == NOWHERE { item.on = item.on.with(b.copper) }
+            p.pads.push(item)
+        } else if kind == "property" || kind == "fp_text" {
             let label = b.d.word(now, 0)
             let text = b.d.word(now, 1)
             if kind == "property" && b.version < 20230620 {
@@ -331,6 +348,11 @@ fn face_key(family: str, bold: bool, italic: bool) -> str { "${family.lower()}/$
 /// Reads the board at `path` and its project.
 pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "board file" } }
+    board_from(text, path, options)?
+}
+
+/// The board `text`, whose project and drawing sheet lie beside `path`.
+pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let nodes = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
     let d = Source { text: move text, n: move nodes }
     if d.name(0) != "kicad_pcb" { fail Unsupported { what: "board file" } }
@@ -430,6 +452,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces
         embedded: d.flag(0, "embedded_fonts"), yards: [], notes: []
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
+        nets: Map.new(), wires: Map.new(), posts: Map.new()
     }
     k = 2
     while k < b.d.n[0].after {
@@ -437,6 +460,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         k = b.d.n[k].after
         if !b.d.n[now].list { continue }
         let kind = b.d.name(now)
+        if kind == "net" { b.nets.insert(b.d.word(now, 0), b.d.word(now, 1)) }
         if silent(kind) { continue }
         if kind == "footprint" || kind == "module" {
             b.read_part(now)?
@@ -449,6 +473,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
         if kind == "segment" || kind == "arc" { b.tracks.push(item) } else if kind == "zone" { b.zones.push(item) } else { b.drawings.push(item) }
     }
+    if options.gerber || b.sheds() { b.sort_wires() }
     move b
 }
 
@@ -544,7 +569,8 @@ priv const ESCAPES: [(str, str); 14] = [
 ]
 
 // A text with its variables and `{slash}` escapes filled in. Unknown ones stay.
-fn BoardPlot.fill(b: BoardPlot, s: str, part: u64, layer: u64, depth: u64) -> str fails { Unsupported } {
+fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -> str fails { Unsupported } {
+    let s = if depth == 0 { b.barred(given) } else { given.clone() }
     if s.contains("@{") { fail Unsupported { what: "text expression" } }
     if !s.contains("{") || depth > 8 { return s.clone() }
     let out = std.bytes.Bytes.new()
@@ -568,6 +594,11 @@ fn BoardPlot.fill(b: BoardPlot, s: str, part: u64, layer: u64, depth: u64) -> st
         i = e + 1
     }
     out.into_str_lossy()
+}
+
+// A name or text with its bars as they are written since version 6.
+fn BoardPlot.barred(b: BoardPlot, s: str) -> str {
+    if b.version < 20210606 && s.contains("~") { eeschema.erc.new_overbars(s) } else { s.clone() }
 }
 
 // Where a text stands on the board, and its angle there.
@@ -619,19 +650,22 @@ fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str) -> Option
 
 // Draws the text of `i`, which reads `raw` and belongs to part `part`.
 fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
-    let shown = b.fill(raw, part, layer, 0)?
-    if shown.is_empty() { return }
-    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
-    if mark != NOWHERE {
+    let (shown, at, angle) = b.reading(i, raw, part, layer)?
+    let cut = b.is_cut_out(i)
+    if shown.is_empty() && !(cut && is_text_box(b.d.name(i))) { return }
+    c.unmark()
+    c.pick(b.pen_of(i))
+    if is_copper(layer) { c.mark(Tag { role: "NonConductor", plain: true }) }
+    if cut {
         c.pen.color = b.theme.of(layer)
         for one in b.knocked_out(i, raw, part, layer)?.polys { c.chain(one[0].clone(), true, 0) }
         return
     }
-    let (at, angle) = b.text_place(i, part)
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
         if b.glyph_rings(i, f, shown)? is .Some(rings) {
+            if b.embedded { c.pick(b.pen_of(i)) }
             c.pen.color = color
             for r in rings { c.chain(r.clone(), true, 0) }
             return
@@ -656,8 +690,7 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
         vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
         mirror: b.d.flag(j, "mirror")
     }
-    let pen = text_pen(b.stored_pen(f), w, h, bold, 0)
-    (t, pen)
+    (t, b.pen_of(i))
 }
 
 // The pen a text is drawn with.
@@ -666,14 +699,21 @@ fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
     let size = b.d.kid(f, "size")
     let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
     let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
-    text_pen(b.stored_pen(f), w, h, b.d.flag(f, "bold"), 0)
+    let thick = b.stored_pen(f)
+    // Only bold text in the stroke font has its pen widened.
+    text_pen(thick, w, h, b.d.flag(f, "bold") && (thick <= 1 || b.is_stroked(f)), 0)
+}
+
+fn BoardPlot.is_stroked(b: BoardPlot, font: u64) -> bool {
+    let face = b.d.string(font, "face")
+    face.is_empty() || face == "KiCad Font" || face == "Default Font"
 }
 
 // The pen a font asks for, nothing when it leaves that to the size of the text.
 fn BoardPlot.stored_pen(b: BoardPlot, font: u64) -> i64 {
     let thick = b.d.length(font, "thickness")
     // Older boards kept the pen of bold text already widened.
-    if b.d.flag(font, "bold") && thick > 1 && b.version < 20260826 { high(2, near(thick.to_f64() / 1.6)) } else { thick }
+    if b.d.flag(font, "bold") && thick > 1 && b.version < 20260826 && b.is_stroked(font) { high(2, near(thick.to_f64() / 1.6)) } else { thick }
 }
 
 fn Part.world(p: Part, q: P) -> P {
@@ -694,6 +734,9 @@ fn Part.old_text(p: Part, q: P) -> P {
     p.world(p.local(plus(p.world(p.local(turned)), p.at)))
 }
 
+// Whether a text is left out of a filled background.
+fn BoardPlot.is_cut_out(b: BoardPlot, i: u64) -> bool { if is_text_box(b.d.name(i)) { b.d.flag(i, "knockout") } else { b.d.arg(b.d.kid(i, "layer"), 1) != NOWHERE } }
+
 fn BoardPlot.is_hidden(b: BoardPlot, i: u64) -> bool { b.d.flag(i, "hide") || b.d.flag(b.d.kid(i, "effects"), "hide") }
 
 fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fails { Unsupported } {
@@ -707,7 +750,7 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         let is_ref = role == "Reference" || role == "reference"
         let is_value = role == "Value" || role == "value"
         if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
-        let raw = b.d.word(t.node, 1)
+        let raw = b.d.said(t.node, 1)
         let spare = b.parts[k].dnp && is_fab(layer)
         if spare && b.o.hide_dnp { continue }
         if !b.o.refs && (is_ref || raw == "$${REFERENCE}") || !b.o.values && (is_value || raw == "$${VALUE}") { continue }
@@ -739,9 +782,21 @@ fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
-    if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" { fail Unsupported { what: kind } }
+    if is_text_box(kind) {
+        b.boxed_text(mut c, i, part, layer)?
+        return
+    }
+    if kind == "table" {
+        b.table(mut c, i, part, layer)?
+        return
+    }
+    if kind == "target" {
+        b.target(mut c, i, layer)
+        return
+    }
+    if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" && form != "curve" { fail Unsupported { what: kind } }
     let stroke = b.d.kid(i, "stroke")
-    let width = if stroke == NOWHERE { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
+    let width = high(0, if stroke == NOWHERE { b.d.length(i, "width") } else { b.d.length(stroke, "width") })
     let style = b.d.string(stroke, "type")
     let fill = b.d.kid(i, "fill")
     let solid = false
@@ -762,11 +817,28 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         width += 2 * more
     }
     c.pen.color = b.theme.of(home)
+    if c.gerber { c.mark(b.shape_tag(i, on, part, layer)) }
     if part != NOWHERE && b.o.sketch_dnp && is_fab(layer) && b.parts[part].dnp {
         width = SKETCH
         solid = false
     }
-    if !style.is_empty() && style != "solid" && style != "default" { fail Unsupported { what: "dashed line" } }
+    if is_dashed(style) {
+        for s in b.dashes(i, form, part, style)? { c.segment(s.a, s.b, width) }
+        return
+    }
+    if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { return }
+        if c.gerber || b.o.pdf {
+            let pts = curve_points(q.0, q.1, q.2, q.3, b.error)
+            for k in 1..pts.len() {
+                c.segment(P { x: pts[k - 1].x.to_i64(), y: pts[k - 1].y.to_i64() }, P { x: pts[k].x.to_i64(), y: pts[k].y.to_i64() }, width)
+            }
+        } else {
+            c.pen.width = width
+            c.push(false, .Bezier(q.0, q.1, q.2, q.3))
+        }
+        return
+    }
     let a = b.d.spot(i, "start")
     let e = b.d.spot(i, "end")
     let level = true
@@ -784,11 +856,13 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         let r = high(1, near(distance(o, e)))
         if solid { c.circle(o, 2 * r + width, true, 0) } else { c.circle(o, 2 * r, false, width) }
     } else if form == "arc" {
-        if b.d.kid(i, "mid") == NOWHERE { fail Unsupported { what: "arc of an old board" } }
-        let m = b.d.spot(i, "mid")
-        if part != NOWHERE { m = b.parts[part].world(m) }
-        let o = arc_center(real(a), real(m), real(e))
-        let z = P { x: near(o.x), y: near(o.y) }
+        let (from_a, m, to_e, z) = b.arc_of(i, part)
+        a = from_a
+        e = to_e
+        if is_straight(a, m, e, whole_center(a, m, e)) {
+            c.segment(a, e, width)
+            return
+        }
         let from = bearing((a.x - z.x).to_f64(), (a.y - z.y).to_f64())
         let to = bearing((e.x - z.x).to_f64(), (e.y - z.y).to_f64())
         // KiCad keeps arcs clockwise on the page and turns the others around.
@@ -810,6 +884,10 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         let u = high(a.y, e.y)
         radius = low(radius, low(r - l, u - t) / 2)
         if radius <= 0 { c.chain([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }], solid, width) } else {
+            if c.gerber {
+                c.curved(box_edges(l, t, r, u, radius), solid, width)
+                return
+            }
             if 2 * radius == r - l || 2 * radius == u - t { fail Unsupported { what: "round box without sides" } }
             let pts = round_box(l, t, r, u, radius, b.o.pdf)
             if b.o.pdf { c.trace(move pts, solid, width) } else { c.chain(move pts, solid, width) }
@@ -824,6 +902,7 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         }
         if part != NOWHERE { for k in 0..pts.len() { pts[k] = b.parts[part].world(pts[k]) } }
         if pts.len() < 2 { return }
+        c.pick(width)
         // A ring of the board itself that repeats its first point has a side of no length more.
         let twice = pts.len() > 2 && is_at(pts[0], pts[pts.len() - 1])
         if width > 0 && b.o.pdf && twice && part == NOWHERE && !b.d.curved(i) {
@@ -833,17 +912,18 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
                 sides.push(pts[(k + 1) % pts.len()])
             }
             c.trace(move sides, false, width)
-        } else if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
+        } else if width > 0 && c.gerber && b.d.curved(i) { c.curved(b.edges(i, part, false), false, width) } else if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
         if solid {
             let whole = PolySet.new()
             whole.add(pts)
             whole = (move whole).fractured()
             // One polygon with all its corners keeps its arcs.
-            if b.o.pdf && form == "poly" && b.d.curved(i) && whole.polys.len() == 1 {
+            if (b.o.pdf || c.gerber) && form == "poly" && b.d.curved(i) && whole.polys.len() == 1 {
                 let known: Set<(i64, i64)> = Set.new()
                 for p in pts { let _ = known.insert((p.x, p.y)) }
                 for p in whole.polys[0][0] { if !known.contains((p.x, p.y)) { fail Unsupported { what: "polygon that crosses itself" } } }
-                c.trace(b.stepped(i, part, twice_area(pts) < 0), true, 0)
+                let edges = without_spikes(b.edges(i, part, twice_area(pts) < 0), whole.polys[0][0])
+                if c.gerber { c.curved(led_by(edges, whole.polys[0][0][0]), true, 0) } else { c.trace(b.stepped(i, part, twice_area(pts) < 0), true, 0) }
             } else { for one in whole.polys { c.chain(one[0].clone(), true, 0) } }
         }
     }
@@ -851,18 +931,24 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
 
 fn BoardPlot.placed(b: BoardPlot, part: u64, p: P) -> P { if part == NOWHERE { p } else { b.parts[part].world(p) } }
 
-/// An edge of a polygon: a straight one, or an arc through `mid`.
-@derive(Copy)
-struct Edge {
-    a: P
-    mid: P
-    b: P
-    curve: bool
-}
-
 // The edges of a polygon with arcs as a PDF has them: an arc every five degrees, always from its
 // upper angle down, and both ends of every straight side.
 fn BoardPlot.stepped(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<P> {
+    let out: Vec<P> = []
+    for e in b.edges(i, part, backwards) {
+        if e.curve {
+            let (o, r, start, sweep) = shape_arc(e.a, e.mid, e.b)
+            let steps = arc_steps(real(o), r, start, sweep)
+            for x in 0..steps.len() { out.push(steps[steps.len() - 1 - x]) }
+        } else {
+            out.push(e.a)
+            out.push(e.b)
+        }
+    }
+    out
+}
+
+fn BoardPlot.edges(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<Edge> {
     let edges: Vec<Edge> = []
     let k = b.d.kid(i, "pts")
     let first: Option<P> = .None
@@ -889,18 +975,95 @@ fn BoardPlot.stepped(b: BoardPlot, i: u64, part: u64, backwards: bool) -> Vec<P>
         edges.reverse()
         for x in 0..edges.len() { edges[x] = Edge { a: edges[x].b, b: edges[x].a, ..edges[x] } }
     }
-    let out: Vec<P> = []
+    edges
+}
+
+// The sides of an outline without the corners that are not on `ring`, where it only went out and back.
+fn without_spikes(edges: [Edge], ring: [P]) -> Vec<Edge> {
+    let known: Set<(i64, i64)> = Set.new()
+    for p in ring { let _ = known.insert((p.x, p.y)) }
+    let out: Vec<Edge> = []
     for e in edges {
-        if e.curve {
-            let (o, r, start, sweep) = shape_arc(e.a, e.mid, e.b)
-            let steps = arc_steps(real(o), r, start, sweep)
-            for x in 0..steps.len() { out.push(steps[steps.len() - 1 - x]) }
-        } else {
-            out.push(e.a)
-            out.push(e.b)
-        }
+        let n = out.len()
+        if !e.curve && n > 0 && !out[n - 1].curve && !known.contains((e.a.x, e.a.y)) {
+            out[n - 1].b = e.b
+            out[n - 1].mid = e.b
+            if is_at(out[n - 1].a, e.b) { out = out.slice(0, n - 1) }
+        } else if !e.curve && n > 0 && !out[n - 1].curve && is_at(out[n - 1].a, e.b) {
+            // Out and back between corners that are both there: the first one stays, as a side of no length.
+            out[n - 1].b = e.b
+            out[n - 1].mid = e.b
+        } else { out.push(e) }
     }
     out
+}
+
+// The sides of an outline from the one that starts at `p`, or from the arc `p` lies on.
+fn led_by(edges: [Edge], p: P) -> Vec<Edge> {
+    let none: u64 = edges.len()
+    let k = none
+    let close = none
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if k == none && is_at(e.a, p) { k = i }
+    }
+    let begun = k < none && edges[k].curve
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !e.curve || begun { continue }
+        let way: Vec<P> = []
+        flat_arc(mut way, e.a, e.mid, e.b)
+        for q in way {
+            if is_at(q, p) { k = i }
+            // The curve of a turned part can be a nanometre off.
+            if size_of(q.x - p.x) <= 2 && size_of(q.y - p.y) <= 2 { close = i }
+        }
+    }
+    let first = if k < none { k } else if close < none { close } else { 0 }
+    let out: Vec<Edge> = []
+    for i in 0..edges.len() { out.push(edges[(first + i) % edges.len()]) }
+    out
+}
+
+// Whether an arc is so flat that KiCad makes it a line.
+fn is_straight(a: P, m: P, e: P, o: PF) -> bool {
+    if is_at(a, e) { return false }
+    let far = 1073741823.0
+    (m.x - a.x) * (e.y - a.y) == (m.y - a.y) * (e.x - a.x) || std.f64.abs(o.x) > far || std.f64.abs(o.y) > far
+}
+
+/// The start, middle, end and centre of an arc. Boards before version 7 give the centre, the
+/// start and the angle.
+fn BoardPlot.arc_of(b: BoardPlot, i: u64, part: u64) -> (P, P, P, P) {
+    let s = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    if b.d.kid(i, "mid") != NOWHERE {
+        let a = b.placed(part, s)
+        let m = b.placed(part, b.d.spot(i, "mid"))
+        let z = b.placed(part, e)
+        let o = whole_center(a, m, z)
+        if is_straight(a, m, z, o) { return (a, m, z, P { x: 0, y: 0 }) }
+        return (a, m, z, P { x: near(o.x), y: near(o.y) })
+    }
+    let angle = b.d.real(b.d.kid(i, "angle"), 0)
+    let o = s
+    let a = e
+    let z = spin_about(e, s, -angle)
+    if angle < 0.0 {
+        let t = a
+        a = z
+        z = t
+    }
+    let sweep = turn(bearing((z.x - o.x).to_f64(), (z.y - o.y).to_f64()) - bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64()))
+    if sweep == 0.0 { sweep = 360.0 }
+    let m = spin_about(a, o, -sweep / 2.0)
+    if part == NOWHERE { return (a, m, z, o) }
+    // A part's arc goes by its three points once it is placed.
+    a = b.placed(part, a)
+    m = b.placed(part, m)
+    z = b.placed(part, z)
+    let c = whole_center(a, m, z)
+    (a, m, z, P { x: near(c.x), y: near(c.y) })
 }
 
 fn distance(a: P, b: P) -> f64 {
@@ -929,19 +1092,16 @@ fn BoardPlot.hole(b: BoardPlot, i: u64) -> (P, bool) {
     (P { x: v[0], y }, slot && y != v[0])
 }
 
-fn BoardPlot.pad_size(b: BoardPlot, i: u64) -> P {
-    let s = b.d.spot(i, "size")
-    if s.x <= 0 || s.y <= 0 { P { x: 1000, y: 1000 } } else { s }
-}
-
 // Whether a pad has copper on a copper layer it is on.
-fn BoardPlot.has_copper(b: BoardPlot, i: u64, layer: u64) -> bool fails { Unsupported } {
+fn BoardPlot.has_copper(b: BoardPlot, k: u64, x: u64, layer: u64) -> bool fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
     let kind = b.d.word(i, 1)
     if kind == "np_thru_hole" {
         let (hole, slot) = b.hole(i)
-        let size = b.pad_size(i)
-        let off = b.d.spot(b.d.kid(i, "drill"), "offset")
-        let form = b.d.word(i, 2)
+        let f = b.face(i, layer)
+        let size = f.size
+        let off = f.offset
+        let form = f.form.clone()
         if off.x == 0 && off.y == 0 {
             // An oval as wide as it is long is a circle.
             if (form == "circle" || form == "oval" && size.x == size.y) && !slot && hole.x >= size.x { return false }
@@ -953,7 +1113,7 @@ fn BoardPlot.has_copper(b: BoardPlot, i: u64, layer: u64) -> bool fails { Unsupp
         if b.d.kid(i, "zone_layer_connections") != NOWHERE {
             if named_kids(b.d, b.d.kid(i, "zone_layer_connections"), b.copper).has(layer) { return true }
         }
-        fail Unsupported { what: "pad without its unused layers" }
+        return b.pad_is_met(k, x, layer)?
     }
     true
 }
@@ -972,13 +1132,13 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     let pad = b.parts[k].pads[x]
     let i = pad.node
     let own = b.parts[k].node
-    if is_copper(layer) && !b.has_copper(i, layer)? { return }
-    if b.d.kid(i, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
-    let size = b.pad_size(i)
+    if is_copper(layer) && !b.has_copper(k, x, layer)? { return }
+    let f = b.face(i, layer)
+    let size = f.size
     let more = P { x: 0, y: 0 }
     let mask = layer == F_MASK || layer == B_MASK
     let paste = layer == F_PASTE || layer == B_PASTE
-    let form = b.d.word(i, 2)
+    let form = f.form.clone()
     if (mask || paste) && pad.on.copper() {
         if b.margin_rules { fail Unsupported { what: "margin rule" } }
         let name = if mask { "solder_mask_margin" } else { "solder_paste_margin" }
@@ -1005,80 +1165,92 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     let at = b.parts[k].world(b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let zero = P { x: 0, y: 0 }
-    let pos = plus(at, spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
+    let pos = plus(at, spin_about(f.offset, zero, angle))
     c.pen.color = b.theme.of(layer)
+    if c.gerber { c.mark(b.pad_tag(k, i, layer)) }
     if form == "circle" || form == "oval" {
         let (hole, _) = b.hole(i)
         if is_copper(layer) && b.o.drill == 0 && b.d.word(i, 1) == "np_thru_hole" && is_at(full, hole) { return }
         b.drew[k] = true
-        if form == "circle" { c.circle(pos, full.x, true, 0) } else { flash_oval(mut c, pos, full, angle) }
+        if c.gerber { c.stamp(pos, if form == "circle" { .Round(full.x) } else { .Oval(full, angle) }) } else if form == "circle" { c.circle(pos, full.x, true, 0) } else { flash_oval(mut c, pos, full, angle) }
         return
     }
     b.drew[k] = true
     let small = low(size.x, size.y).to_f64()
-    let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
-    let corner = b.d.kid(i, "chamfer")
+    let ratio = f.ratio
     let none: [bool; 4] = [false, false, false, false]
-    if form == "roundrect" && corner != NOWHERE {
-        let cut: [bool; 4] = [
-            b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
-        ]
+    if form == "roundrect" && f.chamfered {
+        let cut = f.cut
         let least = low(full.x, full.y).to_f64()
-        let length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        let length = high(0, near(f.chamfer * least))
         if more.x > 0 {
             // Grown as a polygon, unless the two ways differ.
             let same_way = more.x == more.y
             let s = if same_way { size } else { full }
             let short = low(s.x, s.y).to_f64()
             let one = PolySet.new()
-            one.add(soft_box(zero, s.x, s.y, 0.0, near(short * ratio), cut, high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * short)), b.error))
-            b.flash_polys(mut c, b.dummy_pad(i, one, if same_way { more.x } else { 0 }, zero), pos, angle)
+            one.add(soft_box(zero, s.x, s.y, 0.0, near(short * ratio), cut, high(0, near(f.chamfer * short)), b.error))
+            b.flash_polys(mut c, b.dummy_pad(f, one, if same_way { more.x } else { 0 }, zero), pos, angle)
             return
         }
-        flash(mut c, soft_box(pos, full.x, full.y, angle, near(least * ratio), cut, length, b.error))
-    } else if form == "roundrect" && ratio > 0.0 || form == "rect" && more.x > 0 {
+        let radius = near(least * ratio)
+        if c.gerber {
+            // Without a round corner left it is a plain polygon of up to eight corners.
+            let round = radius != 0 && !(cut[0] && cut[1] && cut[2] && cut[3])
+            if round { b.stamp_turned(mut c, soft_box(pos, full.x, full.y, angle, radius, cut, length, 5080), pos, angle) } else {
+                c.stamp(pos, .Corners(soft_box(zero, full.x, full.y, 0.0, 0, cut, length, 5080), angle))
+            }
+            return
+        }
+        flash(mut c, soft_box(pos, full.x, full.y, angle, radius, cut, length, b.error))
+    } else if form == "roundrect" && (ratio > 0.0 || c.gerber) || form == "rect" && more.x > 0 {
         let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x) } else {
             near(low(full.x, full.y).to_f64() * ratio)
         }
-        flash(mut c, soft_box(pos, full.x, full.y, angle, radius, none, 0, 5080))
+        if c.gerber { c.stamp(pos, .Soft(full, radius, angle)) } else { flash(mut c, soft_box(pos, full.x, full.y, angle, radius, none, 0, 5080)) }
     } else if form == "rect" || form == "roundrect" {
         let hx = full.x / 2
         let hy = full.y / 2
+        if c.gerber {
+            c.stamp(pos, .Box(full, angle))
+            return
+        }
         flash(mut c, turned([P { x: -hx, y: hy }, P { x: -hx, y: -hy }, P { x: hx, y: -hy }, P { x: hx, y: hy }], pos, angle))
     } else if form == "trapezoid" {
         if more.x != 0 {
-            let d = b.d.spot(i, "rect_delta")
+            let d = f.delta
             let (x, y, p, q) = (size.x / 2, size.y / 2, d.x / 2, d.y / 2)
             let one = PolySet.new()
             one.add([P { x: -x - q, y: y + p }, P { x: x + q, y: y - p }, P { x: x - q, y: -y + p }, P { x: -x + q, y: -y - p }])
-            b.flash_polys(mut c, b.dummy_pad(i, one, more.x, zero), pos, angle)
+            b.flash_polys(mut c, b.dummy_pad(f, one, more.x, zero), pos, angle)
             return
         }
         let hx = half_of(size.x)
         let hy = half_of(size.y)
-        let t = b.d.spot(i, "rect_delta")
+        let t = f.delta
         // The file has them the other way round.
         let tx = half_of(t.x)
         let ty = half_of(t.y)
-        flash(mut c, turned([
+        let corners: Vec<P> = [
             P { x: -hx - ty, y: hy + tx }, P { x: hx + ty, y: hy - tx }, P { x: hx - ty, y: -hy + tx }, P { x: -hx + ty, y: -hy - tx }
-        ], pos, angle))
+        ]
+        if c.gerber { c.stamp(pos, .Corners(corners, angle)) } else { flash(mut c, turned(corners, pos, angle)) }
     } else if form == "custom" {
-        let one = b.custom_polys(i, size, true)?
+        let one = b.custom_polys(f, size, true)?
         let anchor = if more.x < 0 { P { x: high(0, full.x), y: high(0, full.y) } } else { size }
-        b.flash_polys(mut c, b.dummy_pad(i, one, more.x, anchor), pos, angle)
+        b.flash_polys(mut c, b.dummy_pad(f, one, more.x, anchor), pos, angle)
     } else { fail Unsupported { what: "pad shape $form" } }
 }
 
 // A pad as an outline.
 fn BoardPlot.pad_sketch(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
     let i = b.parts[k].pads[x].node
-    if b.d.kid(i, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
-    let size = b.pad_size(i)
-    let form = b.d.word(i, 2)
+    let f = b.face(i, layer)
+    let size = f.size
+    let form = f.form.clone()
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let zero = P { x: 0, y: 0 }
-    let pos = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
+    let pos = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, zero, angle))
     c.pen.color = b.theme.of(layer)
     b.drew[k] = true
     if form == "circle" {
@@ -1102,40 +1274,59 @@ fn BoardPlot.pad_sketch(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: 
     }
     let one = PolySet.new()
     if form == "rect" { one.slab(pos, size, angle, 0, 0, 0, 5080) } else if form == "trapezoid" {
-        let t = b.d.spot(i, "rect_delta")
+        let t = f.delta
         one.slab(pos, size, angle, t.x / 2, t.y / 2, 0, 5080)
     } else if form == "roundrect" {
         let least = low(size.x, size.y).to_f64()
-        let radius = near(least * b.d.real(b.d.kid(i, "roundrect_rratio"), 0))
-        let corner = b.d.kid(i, "chamfer")
+        let radius = near(least * f.ratio)
         let cut: [bool; 4] = [false, false, false, false]
         let length: i64 = 0
-        if corner != NOWHERE {
-            cut = [b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")]
-            length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        if f.chamfered {
+            cut = f.cut
+            length = high(0, near(f.chamfer * least))
         }
         one.polys.push([soft_box(pos, size.x, size.y, angle, radius, cut, length, 5080)])
     } else if form == "custom" {
-        let exact = b.error
-        b.error = 5080
-        one = b.custom_polys(i, size, true)?
-        b.error = exact
+        // KiCad sketches the stand-in it also plots copper with.
+        one = b.dummy_pad(f, b.custom_polys(f, size, true)?, 0, size)
         one.place(angle, pos)
     } else { fail Unsupported { what: "pad shape $form" } }
-    if !one.polys.is_empty() { c.chain(one.polys[0][0].clone(), false, SKETCH) }
+    if one.polys.is_empty() { return }
+    let pts = one.polys[0][0].clone()
+    // Where the last corner ends on the first point, KiCad keeps the side without length between them.
+    if b.o.pdf && is_at(pts[0], pts[pts.len() - 1]) {
+        let sides: Vec<P> = []
+        for x in 0..pts.len() {
+            sides.push(pts[x])
+            sides.push(pts[(x + 1) % pts.len()])
+        }
+        c.trace(sides, false, SKETCH)
+    } else { c.chain(pts, false, SKETCH) }
 }
 
 // The number of a pad, on top of it.
 fn BoardPlot.pad_number(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
     let i = b.parts[k].pads[x].node
     let text = b.d.word(i, 0)
-    if text.is_empty() { return }
+    if text.is_empty() || b.d.word(i, 1) == "np_thru_hole" { return }
     if text.contains("{") { fail Unsupported { what: "pad number with escapes" } }
     let area = b.pad_box(i, k)?
     let at = P { x: area.x + area.w / 2, y: area.y + area.h / 2 }
     let (w, h) = (area.w, area.h)
-    if b.d.word(i, 2) == "custom" { if b.d.kid(b.d.kid(i, "primitives"), "gr_bbox") != NOWHERE { fail Unsupported { what: "pad with a place for its number" } } } else {
-        let size = b.pad_size(i)
+    let f = b.face(i, layer)
+    if f.form == "custom" {
+        let place = b.d.kid(f.drawings, "gr_bbox")
+        if place != NOWHERE {
+            let (p, q) = (b.d.spot(place, "start"), b.d.spot(place, "end"))
+            let zero = P { x: 0, y: 0 }
+            let turned_by = b.d.real(b.d.kid(i, "at"), 2)
+            let pos = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, zero, turned_by))
+            at = plus(pos, spin_about(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }, zero, turned_by))
+            w = size_of(q.x - p.x)
+            h = size_of(q.y - p.y)
+        }
+    } else {
+        let size = f.size
         let most = near(low(size.x, size.y).to_f64() * 1.1)
         if w > most && h > most {
             w = most
@@ -1244,7 +1435,26 @@ fn turned(pts: [P], at: P, angle: f64) -> Vec<P> {
     out
 }
 
-fn BoardPlot.flash_polys(b: BoardPlot, mut c: Canvas, s: PolySet, pos: P, angle: f64) { for one in s.polys { flash(mut c, turned(one[0], pos, angle)) } }
+fn BoardPlot.flash_polys(b: BoardPlot, mut c: Canvas, s: PolySet, pos: P, angle: f64) {
+    for one in s.polys {
+        let pts = turned(one[0], pos, angle)
+        if c.gerber { b.stamp_turned(mut c, pts, pos, angle) } else { flash(mut c, pts) }
+    }
+}
+
+// Flashes a turned outline as the same one before it was turned.
+fn BoardPlot.stamp_turned(b: BoardPlot, mut c: Canvas, pts: [P], pos: P, angle: f64) {
+    let out: Vec<P> = []
+    for p in pts { out.push(spin_about(minus(p, pos), P { x: 0, y: 0 }, -angle)) }
+    out.push(out[0])
+    if out.len() > 4990 {
+        let whole = pts.to_vec()
+        whole.push(pts[0])
+        c.chain(whole, true, 0)
+        return
+    }
+    c.stamp(pos, .Free(out, angle))
+}
 
 fn flash(mut c: Canvas, move pts: Vec<P>) {
     pts.push(pts[0])
@@ -1274,6 +1484,7 @@ fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
         width += 2 * high(b.d.given(i, "solder_mask_margin") ?? b.mask_margin, -(width / 2))
     }
     c.pen.color = b.theme.of(home)
+    if is_copper(layer) { c.mark(Tag { role: "Conductor", net: net_note(b.net_of(i), true) }) } else { c.unmark() }
     let a = b.d.spot(i, "start")
     let e = b.d.spot(i, "end")
     if b.d.name(i) == "segment" {
@@ -1281,7 +1492,7 @@ fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
         return
     }
     let m = b.d.spot(i, "mid")
-    let z = arc_center(real(a), real(m), real(e))
+    let z = whole_center(a, m, e)
     let o = P { x: near(z.x), y: near(z.y) }
     let from = bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
     let first = turn(from)
@@ -1302,6 +1513,13 @@ fn half_turn(a: f64) -> f64 {
 fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { Unsupported } {
     if b.d.kid(i, "keepout") != NOWHERE { return }
     c.pen.color = b.theme.of(layer)
+    let net = b.net_of(i)
+    let loose = Tag { role: "NonConductor" }
+    let bare = Tag {}
+    if !is_copper(layer) { loose = bare.clone() }
+    let own_tag = if net.is_empty() || !is_copper(layer) { loose.clone() } else { Tag { role: "Conductor", net: net_note(net, true) } }
+    c.rest()
+    c.mark(own_tag)
     let islands: Vec<u64> = []
     let j = i + 2
     while j < b.d.n[i].after {
@@ -1313,10 +1531,12 @@ fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { U
         if b.version < 20250210 && b.d.string(i, "filled_areas_thickness") != "no" { fail Unsupported { what: "zone fill of an old board" } }
         if b.d.flag(now, "island") { islands.push(now) } else { c.chain(b.d.outline(now), true, 0) }
     }
+    c.rest()
+    if islands.is_empty() { return }
+    c.mark(loose)
     for k in 0..islands.len() { c.chain(b.d.outline(islands[islands.len() - 1 - k]), true, 0) }
+    c.rest()
 }
-
-fn BoardPlot.via_width(b: BoardPlot, i: u64) -> i64 { b.d.length(i, "size") }
 
 fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
     let mask = layer == F_MASK || layer == B_MASK
@@ -1332,7 +1552,7 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         let t = b.drawings[x]
         if !t.on.has(layer) { continue }
         if b.d.name(t.node) == "gr_text" {
-            let raw = b.d.word(t.node, 0)
+            let raw = b.d.said(t.node, 0)
             b.draw_text(mut c, t.node, raw, NOWHERE, layer)?
         } else if b.d.name(t.node) == "dimension" { b.dimension(mut c, t.node, layer)? } else { b.shape(mut c, t.node, t.on, NOWHERE, layer)? }
     }
@@ -1346,7 +1566,9 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         }
     }
     for k in 0..b.parts.len() {
+        c.rest()
         for x in 0..b.parts[k].pads.len() {
+            c.unmark()
             let on = b.parts[k].pads[x].on
             let near_side = is_fab(layer) && b.o.sketch_pads && on.has(if layer == F_FAB { F_CU } else { B_CU })
             if near_side && b.o.pad_numbers { b.pad_number(mut c, k, x, layer)? }
@@ -1354,12 +1576,12 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
         }
         let side = is_fab(layer) && b.parts[k].back == (layer == B_FAB)
         if side && b.parts[k].dnp && b.o.cross_dnp && !b.o.hide_dnp { b.cross_out(mut c, k)? }
+        c.rest()
     }
     for x in 0..b.vias.len() {
         let t = b.vias[x]
         if !t.on.has(layer) { continue }
-        if b.d.kid(t.node, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
-        let width = b.via_width(t.node)
+        let width = b.via_width(t.node, layer)
         if mask {
             if b.margin_rules { fail Unsupported { what: "margin rule" } }
             width += 2 * high(b.mask_margin, -(width / 2))
@@ -1368,17 +1590,22 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
             let end = layer_number(b.d.word(ends, 0)) == layer || layer_number(b.d.word(ends, 1)) == layer
             if !end || !b.d.flag(t.node, "keep_end_layers") {
                 let forced = b.d.kid(t.node, "zone_layer_connections")
-                if forced == NOWHERE || !named_kids(b.d, forced, b.copper).has(layer) { fail Unsupported { what: "via without its unused layers" } }
+                if (forced == NOWHERE || !named_kids(b.d, forced, b.copper).has(layer)) && !b.via_is_met(t.node, layer)? { continue }
             }
         }
         if width <= 0 { continue }
         c.pen.color = b.theme.of(layer)
-        c.circle(b.d.spot(t.node, "at"), width, true, 0)
+        if c.gerber {
+            if mask { c.unmark() } else { c.mark(Tag { role: "ViaPad", net: net_note(b.net_of(t.node), true) }) }
+            c.stamp(b.d.spot(t.node, "at"), .Round(width))
+        } else { c.circle(b.d.spot(t.node, "at"), width, true, 0) }
     }
+    c.rest()
     for x in 0..b.tracks.len() {
         let t = b.tracks[x]
         if t.on.has(layer) { b.track(mut c, t, layer) }
     }
+    c.rest()
     for x in 0..b.zones.len() {
         let t = b.zones[x]
         if t.on.has(layer) { b.zone(mut c, t.node, layer)? }
@@ -1393,15 +1620,20 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
     for x in 0..b.vias.len() {
         let t = b.vias[x]
         if !t.on.meets(on) { continue }
-        c.circle(b.d.spot(t.node, "at"), within(low(small, b.d.length(t.node, "drill")), b.via_width(t.node) - 1), true, 0)
+        c.circle(b.d.spot(t.node, "at"), within(low(small, b.d.length(t.node, "drill")), b.d.length(t.node, "size") - 1), true, 0)
     }
     for k in 0..b.parts.len() {
         for x in 0..b.parts[k].pads.len() {
             let t = b.parts[k].pads[x]
             let (hole, slot) = b.hole(t.node)
             if hole.x == 0 { continue }
-            let size = b.pad_size(t.node)
-            c.pen.color = if t.on.meets(on) && (size.x > hole.x || size.y > hole.y) { white } else { rgb(0, 0, 0) }
+            let size = b.face_of(t.node, NOWHERE).size
+            c.pen.color = rgb(0, 0, 0)
+            for layer in 0..128 {
+                if !on.has(layer) || !t.on.has(layer) { continue }
+                let here = b.face(t.node, layer).size
+                if here.x > hole.x || here.y > hole.y { c.pen.color = white }
+            }
             let at = b.parts[k].world(b.d.spot(t.node, "at"))
             if slot {
                 let wide = P { x: within(hole.x, size.x - 1), y: within(hole.y, size.y - 1) }
@@ -1416,8 +1648,8 @@ fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
     let v = View { off: P { x: 0, y: 0 }, scale: b.o.scale, mirror: b.o.mirror }
     if b.o.scale == 1.0 { return v }
     let area = b.area()?
-    let w = std.f64.floor(b.w) * 25400.0
-    let h = std.f64.floor(b.h) * 25400.0
+    let w = near(b.w * 25400.0).to_f64()
+    let h = near(b.h * 25400.0).to_f64()
     if v.scale == 0.0 {
         if area.w <= 0 || area.h <= 0 { fail Unsupported { what: "fitting an empty board" } }
         v.scale = std.f64.min(w * 0.8 / area.w.to_f64(), h * 0.8 / area.h.to_f64())

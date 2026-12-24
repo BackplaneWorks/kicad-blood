@@ -8,6 +8,8 @@ use crate::editors::{
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "symbol_formats.rs"]
+mod formats;
 #[path = "symbol_presets.rs"]
 mod presets;
 #[path = "symbol_fields_view.rs"]
@@ -57,6 +59,7 @@ struct Symbol {
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
     reference: String,
+    unit_refs: Vec<String>,
     symbols: Vec<usize>,
 }
 
@@ -99,6 +102,7 @@ struct Row {
 enum Typing {
     Cell,
     Preset,
+    Format(formats::Field),
     Filter,
     NewField,
     Rename(usize),
@@ -123,6 +127,7 @@ pub(super) struct Table {
     sort: (usize, bool),
     filter: String,
     views: presets::Views,
+    formats: formats::Formats,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -141,6 +146,8 @@ pub(super) enum Action {
     Group(usize),
     Open(usize),
     View(presets::Command),
+    NextFormat,
+    Format(formats::Command),
     Grouped,
     Listed,
     Filter,
@@ -214,11 +221,17 @@ fn order(a: &str, b: &str) -> std::cmp::Ordering {
     natural(a).partial_cmp(&natural(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(b))
 }
 
-/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+#[cfg(test)]
 fn collect(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str) -> (Vec<Symbol>, Vec<Part>) {
-    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(f64, usize)>>::new());
+    collect_project(sheets, copies, project, &serde_json::Value::Null)
+}
+
+/// All parts of the project: what stands in its sheets, once for each copy of a sheet.
+fn collect_project(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, project: &str, settings: &serde_json::Value) -> (Vec<Symbol>, Vec<Part>) {
+    let (mut symbols, mut parts) = (vec![], BTreeMap::<String, Vec<(u32, usize, Option<String>)>>::new());
     for (file, sheet) in sheets {
         let copies = copies(file);
+        let library = presets::UnitNames::from_sheet(sheet);
         for node in sheet.all("symbol") {
             let own = node.all("property").find(|p| p.arg(0) == REFERENCE).map(|p| p.arg(1)).unwrap_or_default();
             if own.is_empty() || own.starts_with('#') {
@@ -226,18 +239,21 @@ fn collect(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<String>, p
             }
             let i = symbols.len();
             symbols.push(read_symbol(file, node));
+            let id = node.get("lib_name").or_else(|| node.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
             for here in &copies {
-                let reference = crate::engine::reference(node, project, Some(here)).unwrap_or_else(|| own.clone());
-                let unit = node.get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
+                let (reference, instance) = crate::engine::reference_unit(node, project, Some(here)).unwrap_or_else(|| (own.clone(), None));
+                let unit = instance.or_else(|| node.get("unit")?.arg(0).parse().ok()).unwrap_or(1);
+                let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i));
+                parts.entry(key).or_default().push((unit, i, full));
             }
         }
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
-        units.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Part { reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        units.sort_by_key(|u| u.0);
+        let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
+        Part { unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
@@ -284,6 +300,7 @@ impl Table {
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
             filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
             views: presets::Views::new(settings),
+            formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
             leaving: false,
@@ -480,6 +497,7 @@ impl Table {
                     self.step(|t| t.put(row, c, &text.text));
                 }
             }
+            Typing::Format(field) => self.formats.set(field, text.text),
             Typing::Preset => self.views.name = name,
             Typing::Filter => {}
             Typing::NewField | Typing::Rename(_) if name.is_empty() => {}
@@ -554,13 +572,10 @@ impl Table {
     }
     /// The part list as KiCad writes it, of the columns and rows on show.
     fn csv(&self) -> String {
-        let line = |cells: Vec<String>| {
-            let quoted: Vec<String> = cells.iter().map(|c| format!("\"{}\"", c.replace(['\n', '\r', '\t'], "").replace('"', "\"\""))).collect();
-            quoted.join(",") + "\n"
-        };
+        let format = self.formats.current();
         let shown: Vec<usize> = self.shown().collect();
         let bom = self.columns.iter().position(|c| c.name == BOM);
-        let mut out = line(shown.iter().map(|&c| self.columns[c].label.clone()).collect());
+        let mut out = format.header() + &format.line(shown.iter().map(|&c| self.columns[c].label.clone()));
         let mut number = 0;
         for row in self.rows.iter().filter(|r| !r.inner) {
             let parts: Vec<usize> = row.parts.iter().copied().filter(|&p| bom.is_none_or(|c| self.of_part(p, c).is_empty())).collect();
@@ -568,11 +583,12 @@ impl Table {
                 continue;
             }
             number += 1;
-            out += &line(shown.iter().map(|&c| match self.columns[c].name.as_str() {
+            out += &format.line(shown.iter().map(|&c| match self.columns[c].name.as_str() {
+                REFERENCE => format.references(&self.texts(&parts, c)),
                 QUANTITY => parts.len().to_string(),
                 NUMBER => number.to_string(),
                 _ => self.texts(&parts, c).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","),
-            }).collect());
+            }));
         }
         out
     }
@@ -664,13 +680,14 @@ impl KicadBloodPane {
         let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
         let copies = |file: &Path| tree.find_by_file(file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let (symbols, parts) = collect(&sheets, copies, &project);
+        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
+        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
+        let (symbols, parts) = collect_project(&sheets, copies, &project, &settings["schematic"]);
         if parts.is_empty() {
             return Err("There are no parts in this schematic yet".into());
         }
-        let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
-        let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
         Ok(table)
     }
@@ -701,6 +718,7 @@ impl KicadBloodPane {
             (new.sort, new.at) = ((find(old.sort.0), old.sort.1), (old.at.0, find(old.at.1)));
             (new.open, new.grouped, new.listed, new.filter, new.scroll) = (old.open, old.grouped, old.listed, old.filter, old.scroll);
             new.views.keep_selection(&old.views);
+            new.formats = old.formats;
             new.arrange();
         }
         let s = |n: usize| if n == 1 { "" } else { "s" };
@@ -743,7 +761,13 @@ impl KicadBloodPane {
         if action != Action::View(presets::Command::Delete) {
             table.views.deleting = false;
         }
+        if action != Action::Format(formats::Command::Delete) {
+            table.formats.deleting = false;
+        }
         match action {
+            Action::Format(command) => if let Err(e) = table.format_command(command) {
+                table.error = e;
+            },
             Action::View(command) => if let Err(e) = table.view_command(command) {
                 table.error = e;
             },
@@ -806,8 +830,12 @@ impl KicadBloodPane {
                 }
                 self.sync();
             }
+            Action::NextFormat => {
+                table.formats.next();
+                table.note = format!("Export to {}", table.root.with_extension(table.formats.current().extension()).display());
+            }
             Action::Export => {
-                let to = table.root.with_extension("csv");
+                let to = table.root.with_extension(table.formats.current().extension());
                 match std::fs::write(&to, table.csv()) {
                     Ok(()) => table.note = format!("Wrote {}", to.display()),
                     Err(e) => table.error = format!("{}: {e}", to.display()),

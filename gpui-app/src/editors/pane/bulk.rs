@@ -10,6 +10,8 @@ use ui::{Icon, icon};
 
 #[path = "arrange.rs"]
 mod arrange;
+#[path = "text_graphics.rs"]
+mod text_graphics;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -21,6 +23,8 @@ pub(super) enum Kind {
     Array,
     /// The same form, on the circle.
     Ring,
+    /// Texts and drawings.
+    Ink,
 }
 impl Kind {
     fn title(self) -> (&'static str, Icon, &'static str) {
@@ -31,6 +35,7 @@ impl Kind {
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
             Self::Relative => ("Position Relative To", Icon::Move, "Move"),
             Self::Array | Self::Ring => ("Create Array", Icon::Array, "Create"),
+            Self::Ink => ("Edit Text & Graphics", Icon::Text, "Apply"),
         }
     }
     /// It works on what is selected.
@@ -92,6 +97,7 @@ pub(super) struct Form {
     error: String,
     scroll: ScrollHandle,
     ground: arrange::Ground,
+    ink: text_graphics::Ink,
 }
 
 const KEEP: &str = "leave as it is";
@@ -113,6 +119,25 @@ pub(super) fn via_sizes(id: u64, old_drill: f64, size: f64, drill: f64) -> [(u64
 }
 
 impl Form {
+    fn new(kind: Kind, path: PathBuf, revision: u64) -> Self {
+        Self {
+            kind,
+            path,
+            revision,
+            lines: vec![],
+            selected: BTreeSet::new(),
+            classes: HashMap::new(),
+            widths: vec![],
+            vias: vec![],
+            fields: vec![],
+            active: 0,
+            open: None,
+            error: String::new(),
+            scroll: ScrollHandle::new(),
+            ground: Default::default(),
+            ink: Default::default(),
+        }
+    }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
         self.fields.push(Field::new(name, Value::Tick(on)));
     }
@@ -422,6 +447,9 @@ const ONE: [&str; SORTS.len()] = ["zone", "teardrop", "drawing", "outline drawin
 
 impl KicadBloodPane {
     pub(super) fn open_bulk(&mut self, kind: Kind) -> Result<(), String> {
+        if kind == Kind::Ink {
+            return self.open_ink();
+        }
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
@@ -466,21 +494,15 @@ impl KicadBloodPane {
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
         let layers: Vec<(String, bool)> = layers.into_iter().map(|l| (l.name.clone(), l.copper)).collect();
+        let revision = sheet.doc.revision();
         let mut form = Form {
-            kind,
-            revision: sheet.doc.revision(),
             lines,
             selected: sheet.tools.selection.clone(),
             classes,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
-            path,
-            fields: vec![],
-            active: 0,
-            open: None,
-            error: String::new(),
-            scroll: ScrollHandle::new(),
             ground,
+            ..Form::new(kind, path, revision)
         };
         form.lay_out(&layers);
         self.bulk = Some(form);
@@ -501,6 +523,9 @@ impl KicadBloodPane {
         } else if let Some(action) = form.key(key, shift, typed) {
             self.bulk_action(action, cx);
         }
+        if let Some(form) = self.bulk.as_mut() {
+            form.settle();
+        }
         cx.notify();
     }
     fn bulk_action(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -508,8 +533,14 @@ impl KicadBloodPane {
         let Some(form) = self.bulk.as_mut() else { return };
         form.error.clear();
         match action {
-            Action::Press(i) => form.press(i),
-            Action::Pick(to) => form.pick(to),
+            Action::Press(i) => {
+                form.press(i);
+                form.settle();
+            }
+            Action::Pick(to) => {
+                form.pick(to);
+                form.settle();
+            }
             Action::Cancel => {
                 self.bulk = None;
                 self.refocus = true;
@@ -529,6 +560,12 @@ impl KicadBloodPane {
     }
     fn bulk_apply(&mut self) -> Result<(), String> {
         let Some(form) = self.bulk.as_ref() else { return Ok(()) };
+        if form.kind == Kind::Ink {
+            let what = form.outcome()?;
+            self.apply_ink()?;
+            self.message = Some(what.replace("will change", "changed"));
+            return Ok(());
+        }
         let (kind, revision, path) = (form.kind, form.revision, form.path.clone());
         let zones = form.kind == Kind::Layers && form.lines.iter().any(|l| l.class == Class::Zone);
         let (edit, what) = form.edit()?;
@@ -547,6 +584,7 @@ impl KicadBloodPane {
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),
             Kind::Relative => what.replacen("goes", "went", 1),
+            Kind::Ink => what,
             Kind::Array | Kind::Ring => what.replacen("Adds", "Added", 1).replacen("Puts", "Put", 1),
         });
         Ok(())
@@ -666,11 +704,11 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
         };
         rows = rows.child(row);
     }
-    let edit = form.edit();
+    let edit = form.outcome();
     let ready = edit.is_ok();
     let (say, colour) = match (&edit, form.error.is_empty()) {
         (_, false) => (form.error.clone(), t.warn()),
-        (Ok((_, what)), _) => (what.clone(), t.text()),
+        (Ok(what), _) => (what.clone(), t.text()),
         (Err(e), _) => (e.clone(), t.dim()),
     };
     let button = |name: &'static str, action, primary: bool| {
@@ -731,7 +769,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, ScrollHandle, TextBox, Value, via_sizes};
+    use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, TextBox, Value, via_sizes};
 
     fn line(id: u64, class: Class, net: &str, layers: &[&str], size: f64, locked: bool) -> Line {
         Line { id, class, net: net.into(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked }
@@ -749,7 +787,7 @@ mod tests {
         ];
         let sizes = |class: &str, width| NetSizes { class: class.into(), width: Some(width), via: Some((0.8, 0.4)), micro: None };
         let mut f = Form {
-            kind, path: PathBuf::new(), revision: 0, lines, selected: [1].into(),
+            lines, selected: [1].into(),
             classes: HashMap::from([("GND".into(), sizes("Power", 0.5)), ("SIG".into(), sizes("Default", 0.2))]),
             widths: vec![0.2, 0.3], vias: vec![(0.5, 0.25)], ..blank(kind)
         };
@@ -757,10 +795,7 @@ mod tests {
         f
     }
     pub(super) fn blank(kind: Kind) -> Form {
-        Form {
-            kind, path: PathBuf::new(), revision: 0, lines: vec![], selected: Default::default(), classes: HashMap::new(), widths: vec![], vias: vec![],
-            fields: vec![], active: 0, open: None, error: String::new(), scroll: ScrollHandle::new(), ground: Default::default(),
-        }
+        Form::new(kind, PathBuf::new(), 0)
     }
     pub(super) fn set(f: &mut Form, name: &str, to: &str) {
         let field = f.fields.iter_mut().find(|x| x.name == name).unwrap();

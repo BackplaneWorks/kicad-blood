@@ -113,8 +113,11 @@ pub fn read_drawing(text: str) -> Drawing fails { std.json.Bad } {
             if !is_null(all) {
                 while all.next_field()? is .Some(f) {
                     let names: Vec<str> = []
-                    let one = f.value.as_str() catch { _ => "" }
-                    if !one.is_empty() { names.push(one) } else {
+                    let one = try f.value.as_str()
+                    if one.is_ok() {
+                        let name = one.ok() ?? ""
+                        if !name.is_empty() { names.push(name) }
+                    } else if !is_null(f.value) {
                         while f.value.next_elem()? is .Some(n) { names.push(n.as_str()?) }
                     }
                     d.assigned.insert(f.key_str()?, names)
@@ -188,6 +191,49 @@ fn Drawing.merge(d: Drawing, classes: [u64]) -> NetLook {
         if color.is_none() { color = d.classes[i].color }
     }
     NetLook { title, wire: wire ?? 1524, bus: bus ?? 3048, dash: dash ?? SOLID, color }
+}
+
+/// Whether a net class pattern takes in a net: as a wildcard, as a regular
+/// expression, or as a bus whose members it names.
+priv fn takes(pattern: str, net: str) -> bool {
+    if eeschema.erc.wildcard(pattern, net) { return true }
+    if (regex_match(pattern, net) catch { _ => .None }) == .Some(true) { return true }
+    let open = pattern.rfind("[") catch { _ => return false }
+    if !pattern.ends_with("]") || !net.starts_with(pattern[0..open]) { return false }
+    let inner = pattern[open + 1..pattern.len() - 1].clone()
+    let range = inner.split("..")
+    if range.len() != 2 { return false }
+    let a = std.text.parse_u64(range[0]) catch { _ => return false }
+    let b = std.text.parse_u64(range[1]) catch { _ => return false }
+    let n = std.text.parse_u64(net[open..net.len()]) catch { _ => return false }
+    (a <= n && n <= b) || (b <= n && n <= a)
+}
+
+/// The classes of a net as a netlist writes them, comma separated. `given` are
+/// those the schematic itself puts on the net. The assignments a project file
+/// keeps are what the schematic gave when it was last saved, so they don't count.
+pub fn Drawing.class_names(d: Drawing, net: str, given: [str]) -> str {
+    let names: Set<str> = Set.new()
+    for n in given { if !n.is_empty() && n != "Default" { names.insert(n.clone()) } }
+    for p in d.patterns { if takes(p.1, net) { names.insert(p.0.clone()) } }
+    // (priority, name); one that nobody has set up comes last but for the default.
+    let own: Vec<(i64, str)> = []
+    let have: u64 = 0
+    let wanted: u64 = 1023
+    let known: Set<str> = Set.new()
+    for c in d.classes {
+        known.insert(c.name.clone())
+        if c.name == "Default" { wanted |= c.gives & TUNING; continue }
+        if !names.contains(c.name) { continue }
+        own.push((c.priority, c.name.clone()))
+        have |= c.gives
+    }
+    for n in given { if names.contains(n) && known.insert(n.clone()) { own.push((2147483646, n.clone())) } }
+    own.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    if own.is_empty() || have & wanted != wanted { own.push((0, "Default")) }
+    let out = own[0].1.clone()
+    for i in 1..own.len() { out = "$out,${own[i].1}" }
+    out
 }
 
 /// The look of a net, or of a bus with the given member nets.

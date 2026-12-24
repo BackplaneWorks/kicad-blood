@@ -1,0 +1,569 @@
+/// Gerber files the way KiCad's plotter writes them: one aperture for each size and use, pads as
+/// flashes, and the part, pin and net of every item.
+namespace kicad_plot
+
+/// How a Gerber file marks its attributes: as X2 commands or as comments, and whether it names nets.
+@derive(Copy)
+pub struct GerberStyle {
+    pub x2: bool = true
+    pub nets: bool = true
+}
+
+/// The aperture list and the drawing of a file. Coordinates are in nanometres with Y up.
+pub struct GerberParts {
+    pub apertures: str
+    pub body: str
+}
+
+struct Aperture {
+    form: str
+    corners: Vec<P>
+    angle: f64
+    role: str
+    text: str
+}
+
+struct GerberPen {
+    o: GerberStyle
+    out: std.bytes.Bytes
+    tools: Vec<Aperture>
+    known: Map<str, u64>
+    /// The aperture in use, and the attributes in force.
+    now: u64
+    held: str
+    free: Vec<Vec<P>>
+}
+
+priv const NO_TOOL: u64 = 18446744073709551615
+
+/// A name as a Gerber file spells it.
+pub fn gerber_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for c in s.chars() {
+        let v = c.to_u64()
+        if v > 0x7F || c == '\\' || c == '%' || c == '*' || c == ',' {
+            out.push_str("\\u")
+            for k in 0..4 { out.push_byte(hex.byte((v >> (12 - 4 * k)) & 15)) }
+        } else { out.push_byte(v.to_u8()) }
+    }
+    out.into_str_lossy()
+}
+
+fn mm(v: i64) -> str {
+    let a = size_of(v)
+    let tail = "${a % 1000000}"
+    let zeros = "000000"
+    "${if v < 0 { "-" } else { "" }}${a / 1000000}.${zeros[tail.len()..6]}$tail"
+}
+
+fn degrees(a: f64) -> str { fixed_text(a, 6) }
+
+fn GerberPen.attribute(g: GerberPen, what: str) -> str { if g.o.x2 { "%$what*%\n" } else { "G04 #@! $what*\n" } }
+
+fn GerberPen.release(mut g: GerberPen) {
+    if g.held.is_empty() { return }
+    let s = g.attribute("TD")
+    g.out.push_str(s)
+    g.held = ""
+}
+
+// Writes the attributes of `t` that are not in force already.
+fn GerberPen.hold(mut g: GerberPen, t: Tag) {
+    if !g.o.nets || t.pad.is_empty() && t.net.is_empty() && t.part.is_empty() { return }
+    let whole = ""
+    let fresh = ""
+    let gone = false
+    for one in [(t.pad.clone(), "TO.P,"), (t.net.clone(), "TO.N,"), (t.part.clone(), "TO.C,")] {
+        let s = if one.0.is_empty() { "" } else { g.attribute(one.0) }
+        whole = "$whole$s"
+        if g.held.contains(one.1) {
+            if s.is_empty() { gone = true } else if !g.held.contains(s) { fresh = "$fresh$s" }
+        } else { fresh = "$fresh$s" }
+    }
+    if whole == g.held { return }
+    g.held = whole.clone()
+    if gone {
+        g.release()
+        g.out.push_str(whole)
+    } else { g.out.push_str(fresh) }
+}
+
+fn GerberPen.use_tool(mut g: GerberPen, k: u64) {
+    g.now = k
+    g.out.push_str("D${k + 10}*\n")
+}
+
+// An aperture given by its sizes: `form` tells KiCad's kinds apart, `text` is its definition.
+fn GerberPen.tool(mut g: GerberPen, form: str, size: P, radius: i64, angle: f64, role: str, text: str) {
+    let key = "$form ${size.x} ${size.y} $radius ${angle.to_bits()} $role"
+    let k: u64 = 0
+    if g.known.lookup(key) is .Some(old) { k = old } else {
+        k = g.tools.len()
+        g.known.insert(key, k)
+        g.tools.push(Aperture { form: form.clone(), corners: [], angle, role: role.clone(), text: text.clone() })
+    }
+    if k != g.now { g.use_tool(k) }
+}
+
+// Outlines count as one when no corner differs by more than two nanometres.
+fn alike(a: [P], b: [P]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if size_of(a[i].x - b[i].x) > 2 || size_of(a[i].y - b[i].y) > 2 { return false } }
+    true
+}
+
+fn GerberPen.outline_tool(mut g: GerberPen, form: str, pts: [P], angle: f64, role: str) {
+    if g.now != NO_TOOL {
+        let t = g.tools[g.now].clone()
+        let same = t.form == form && t.angle == angle && t.role == role && t.corners.len() == pts.len()
+        if same { for i in 0..pts.len() { if !is_at(t.corners[i], pts[i]) { same = false } } }
+        if same { return }
+    }
+    for k in 0..g.tools.len() {
+        let t = g.tools[k].clone()
+        if t.form == form && t.angle == angle && t.role == role && alike(t.corners, pts) {
+            g.use_tool(k)
+            return
+        }
+    }
+    let text = ""
+    if form == "FreePoly" {
+        let id = g.free.len()
+        for k in 0..g.free.len() {
+            if alike(g.free[k], pts) {
+                id = k
+                break
+            }
+        }
+        if id == g.free.len() { g.free.push(pts.to_vec()) }
+        text = "FreePoly$id,${degrees(angle)}"
+    } else {
+        text = "$form,"
+        for p in pts { text = "$text${mm(p.x)}X${mm(-p.y)}X" }
+        text = "$text${degrees(angle)}"
+    }
+    let k = g.tools.len()
+    g.tools.push(Aperture { form: form.clone(), corners: pts.to_vec(), angle, role: role.clone(), text })
+    g.use_tool(k)
+}
+
+fn GerberPen.width(mut g: GerberPen, width: i64, role: str) { g.tool("line", P { x: width, y: width }, 0, 0.0, role, "C,${mm(width)}") }
+
+fn GerberPen.point(mut g: GerberPen, p: P, code: str) {
+    g.out.push_byte('X')
+    g.out.push_i64(p.x)
+    g.out.push_byte('Y')
+    g.out.push_i64(-p.y)
+    g.out.push_str(code)
+    g.out.push_str("*\n")
+}
+
+fn GerberPen.turn_to(mut g: GerberPen, from: P, to: P, at: P, clockwise: bool) {
+    g.out.push_str(if clockwise { "G75*\nG02*\nX" } else { "G75*\nG03*\nX" })
+    g.out.push_i64(to.x)
+    g.out.push_byte('Y')
+    g.out.push_i64(-to.y)
+    g.out.push_byte('I')
+    g.out.push_i64(at.x - from.x)
+    g.out.push_byte('J')
+    g.out.push_i64(from.y - at.y)
+    g.out.push_str("D01*\nG01*\n")
+}
+
+fn GerberPen.arc(mut g: GerberPen, at: PF, radius: f64, start: f64, sweep: f64) {
+    let end = start + sweep
+    if std.f64.abs(radius * sweep * TURN / 360.0) < 100.0 || std.f64.abs(sweep) < 0.1 {
+        // Too short for an arc, which a viewer could take for a full circle.
+        let (from, to) = if sweep < 0.0 { (end, start) } else { (start, end) }
+        g.point(arc_spot(at, radius, from), "D02")
+        let a = from + 5.0
+        while a < to {
+            g.point(arc_spot(at, radius, a), "D01")
+            a += 5.0
+        }
+        g.point(arc_spot(at, radius, to), "D01")
+        return
+    }
+    let middle = P { x: at.x.to_i64(), y: at.y.to_i64() }
+    let a = arc_spot(real(middle), radius, start)
+    g.point(a, "D02")
+    g.turn_to(a, arc_spot(real(middle), radius, end), middle, start <= end)
+}
+
+fn arc_spot(at: PF, radius: f64, a: f64) -> P {
+    let (s, c) = sin_cos_deg(a)
+    P { x: near(at.x + radius * c), y: near(at.y + radius * s) }
+}
+
+fn GerberPen.ring(mut g: GerberPen, at: P, radius: i64) {
+    g.arc(real(at), radius.to_f64(), 0.0, 180.0)
+    g.arc(real(at), radius.to_f64(), 180.0, 180.0)
+}
+
+fn GerberPen.trail(mut g: GerberPen, pts: [P]) {
+    g.point(pts[0], "D02")
+    for i in 1..pts.len() { g.point(pts[i], "D01") }
+}
+
+fn GerberPen.sides(mut g: GerberPen, all: [Edge]) {
+    for i in 0..all.len() {
+        let e = all[i]
+        if !e.curve {
+            // An arc that comes next goes to its own start.
+            if i + 1 == all.len() || !all[i + 1].curve { g.point(e.b, "D01") }
+            continue
+        }
+        g.point(e.a, "D01")
+        let (o, _, _, sweep) = shape_arc(e.a, e.mid, e.b)
+        g.turn_to(e.a, e.b, o, sweep > 0.0)
+    }
+    // KiCad has the end of a last arc as the first point alone, and closes the outline once more.
+    let last = all[all.len() - 1]
+    if last.curve && is_at(last.b, all[0].a) { g.point(last.b, "D01") }
+}
+
+fn GerberPen.open_area(mut g: GerberPen, t: Tag) {
+    if !t.role.is_empty() && !t.plain {
+        let s = g.attribute("TA.AperFunction,${t.role}")
+        g.out.push_str(s)
+    }
+    g.hold(t)
+    g.out.push_str("G36*\n")
+}
+
+fn GerberPen.shut_area(mut g: GerberPen, t: Tag) {
+    g.out.push_str("G37*\n")
+    if !t.role.is_empty() && !t.plain {
+        let s = g.attribute("TD.AperFunction")
+        g.out.push_str(s)
+    }
+}
+
+fn GerberPen.outline(mut g: GerberPen, pts: [P], fill: bool, width: i64, t: Tag) {
+    let shut = is_at(pts[0], pts[pts.len() - 1])
+    if width != 0 || !fill {
+        g.hold(t)
+        if width != 0 {
+            g.width(width, t.role)
+            g.trail(pts)
+            if !shut { g.point(pts[0], "D01") }
+        }
+    }
+    if !fill || pts.len() <= 2 { return }
+    g.open_area(t)
+    g.point(pts[0], "D02")
+    g.out.push_str("G01*\n")
+    for i in 1..pts.len() { g.point(pts[i], "D01") }
+    if !shut { g.point(pts[0], "D01") }
+    g.shut_area(t)
+}
+
+fn GerberPen.curved(mut g: GerberPen, all: [Edge], fill: bool, width: i64, t: Tag) {
+    if width != 0 || !fill {
+        g.hold(t)
+        if width != 0 {
+            g.width(width, t.role)
+            g.point(all[0].a, "D02")
+            g.sides(all)
+        }
+    }
+    if !fill { return }
+    g.open_area(t)
+    g.point(all[0].a, "D02")
+    g.out.push_str("G01*\n")
+    g.sides(all)
+    g.shut_area(t)
+}
+
+fn GerberPen.stamp(mut g: GerberPen, at: P, s: Stamp, t: Tag) {
+    match s {
+        .Round(d) => g.tool("circle", P { x: d, y: d }, 0, 0.0, t.role, "C,${mm(d)}"),
+        .Oval(size, angle) => {
+            let a = turn(angle)
+            if a == 0.0 || a == 180.0 { g.tool("oval", size, 0, 0.0, t.role, "O,${mm(size.x)}X${mm(size.y)}") } else if a == 90.0 || a == 270.0 {
+                g.tool("oval", P { x: size.y, y: size.x }, 0, 0.0, t.role, "O,${mm(size.y)}X${mm(size.x)}")
+            } else {
+                let (w, h) = (high(size.x, size.y), low(size.x, size.y))
+                if size.x < size.y {
+                    a += 90.0
+                    if a > 180.0 { a -= 180.0 }
+                }
+                let zero = P { x: 0, y: 0 }
+                let p = spin_about(P { x: (w - h) / 2, y: 0 }, zero, a)
+                let q = spin_about(P { x: -((w - h) / 2), y: 0 }, zero, a)
+                g.tool("HorizOval", P { x: w, y: h }, 0, a, t.role, "HorizOval,${mm(h)}X${mm(p.x)}X${mm(-p.y)}X${mm(q.x)}X${mm(-q.y)}X0")
+            }
+        },
+        .Box(size, angle) => {
+            let a = turn(angle)
+            if a == 0.0 || a == 180.0 { g.tool("box", size, 0, 0.0, t.role, "R,${mm(size.x)}X${mm(size.y)}") } else if a == 90.0 || a == 270.0 {
+                g.tool("box", P { x: size.y, y: size.x }, 0, 0.0, t.role, "R,${mm(size.y)}X${mm(size.x)}")
+            } else { g.tool("RotRect", size, 0, a, t.role, "RotRect,${mm(size.x)}X${mm(size.y)}X${degrees(a)}") }
+        },
+        .Soft(size, radius, angle) => {
+            let a = turn(angle)
+            let x = high(10, size.x / 2 - radius)
+            let y = high(10, size.y / 2 - radius)
+            let text = "RoundRect,${mm(radius)}X"
+            for p in [P { x: -x, y: -y }, P { x, y: -y }, P { x, y }, P { x: -x, y }] {
+                let q = spin_about(p, P { x: 0, y: 0 }, -a)
+                text = "$text${mm(q.x)}X${mm(q.y)}X"
+            }
+            g.tool("RoundRect", size, radius, a, t.role, "${text}0")
+        },
+        .Corners(pts, angle) => g.outline_tool("Outline${pts.len()}P", pts, turn(angle), t.role),
+        .Free(pts, angle) => g.outline_tool("FreePoly", pts, turn(angle), t.role),
+    }
+    g.hold(t)
+    g.point(at, "D03")
+}
+
+fn GerberPen.op(mut g: GerberPen, o: Op, t: Tag, mut font: Font) fails { Unsupported } {
+    let w = o.pen.width
+    match o.shape {
+        .Path(pts) => {
+            g.hold(t)
+            g.width(w, t.role)
+            g.trail(pts)
+        },
+        .Poly(pts) | .Chain(pts) => g.outline(pts, o.fill, w, t),
+        .Curved(all) => g.curved(all, o.fill, w, t),
+        .Circle(at, d) => {
+            g.hold(t)
+            // A disc is a circle of half its size with a pen as wide as its radius.
+            g.width(if o.fill { d / 2 } else { w }, t.role)
+            g.ring(at, if o.fill { d / 2 / 2 } else { d / 2 })
+        },
+        .Arc(at, r, start, sweep) => {
+            g.hold(t)
+            g.width(w, t.role)
+            g.arc(at, r, start, sweep)
+        },
+        .Text(label) => {
+            g.hold(t)
+            g.width(w, t.role)
+            for s in font.strokes(label, w) {
+                g.point(s.a, "D02")
+                g.point(s.b, "D01")
+            }
+        },
+        .Flash(at, s) => g.stamp(at, s, t),
+        .Pick => g.width(w, t.role),
+        .Rest => g.release(),
+        .Polarity(dark) => g.out.push_str(if dark { "%LPD*%\n" } else { "%LPC*%\n" }),
+        _ => fail Unsupported { what: "this shape in a Gerber file" },
+    }
+}
+
+const ROUND_BOX: str = r#"%AMRoundRect*
+0 Rectangle with rounded corners*
+0 $1 Rounding radius*
+0 $2 $3 $4 $5 $6 $7 $8 $9 X,Y pos of 4 corners*
+0 Add a 4 corners polygon primitive as box body*
+4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*
+0 Add four circle primitives for the rounded corners*
+1,1,$1+$1,$2,$3*
+1,1,$1+$1,$4,$5*
+1,1,$1+$1,$6,$7*
+1,1,$1+$1,$8,$9*
+0 Add four rect primitives between the rounded corners*
+20,1,$1+$1,$2,$3,$4,$5,0*
+20,1,$1+$1,$4,$5,$6,$7,0*
+20,1,$1+$1,$6,$7,$8,$9,0*
+20,1,$1+$1,$8,$9,$2,$3,0*%
+"#
+const TURNED_OVAL: str = r#"%AMHorizOval*
+0 Thick line with rounded ends*
+0 $1 width*
+0 $2 $3 position (X,Y) of the first rounded end (center of the circle)*
+0 $4 $5 position (X,Y) of the second rounded end (center of the circle)*
+0 Add line between two ends*
+20,1,$1,$2,$3,$4,$5,0*
+0 Add two circle primitives to create the rounded ends*
+1,1,$1,$2,$3*
+1,1,$1,$4,$5*%
+"#
+const TURNED_BOX: str = r#"%AMRotRect*
+0 Rectangle, with rotation*
+0 The origin of the aperture is its center*
+0 $1 length*
+0 $2 width*
+0 $3 Rotation angle, in degrees counterclockwise*
+0 Add horizontal line*
+21,1,$1,$2,0,0,$3*%
+"#
+
+fn corner_macro(n: u64) -> str {
+    let s = "%AMOutline${n}P*\n0 Free polygon, $n corners , with rotation*\n0 The origin of the aperture is its center*\n0 number of corners: always $n*\n"
+    s = "${s}0 $$1 to $$${2 * n} corner X, Y*\n0 $$${2 * n + 1} Rotation angle, in degrees counterclockwise*\n0 create outline with $n corners*\n4,1,$n,"
+    for k in 1..(2 * n + 1) { s = "$s$$$k," }
+    "$s$$1,$$2,$$${2 * n + 1}*%\n"
+}
+
+fn GerberPen.list(g: GerberPen) -> str {
+    let out = std.bytes.Bytes.new()
+    let has: Set<str> = Set.new()
+    for t in g.tools { let _ = has.insert(t.form.clone()) }
+    let macros = std.bytes.Bytes.new()
+    if has.contains("RoundRect") { macros.push_str(ROUND_BOX) }
+    if has.contains("HorizOval") { macros.push_str(TURNED_OVAL) }
+    if has.contains("RotRect") { macros.push_str(TURNED_BOX) }
+    if has.contains("Outline4P") { macros.push_str(corner_macro(4)) }
+    if has.contains("Outline5P") || has.contains("Outline6P") || has.contains("Outline7P") || has.contains("Outline8P") {
+        for n in 5..9 { macros.push_str(corner_macro(n)) }
+    }
+    for id in 0..g.free.len() {
+        let pts = g.free[id].clone()
+        macros.push_str("%AMFreePoly$id*\n4,1,${pts.len()},")
+        for i in 0..=pts.len() {
+            let p = pts[i % pts.len()]
+            macros.push_str("${mm(p.x)},${mm(-p.y)},")
+            if i % 20 == 19 { macros.push_byte('\n') }
+        }
+        macros.push_str("$$1*%\n")
+    }
+    if macros.len() > 0 {
+        out.push_str("G04 Aperture macros list*\n")
+        out.push_bytes(macros.view_of())
+        out.push_str("G04 Aperture macros list end*\n")
+    }
+    for k in 0..g.tools.len() {
+        let t = g.tools[k].clone()
+        if !t.role.is_empty() { out.push_str(g.attribute("TA.AperFunction,${t.role}")) }
+        out.push_str("%ADD${k + 10}${t.text}*%\n")
+        if !t.role.is_empty() { out.push_str(g.attribute("TD")) }
+    }
+    out.into_str_lossy()
+}
+
+/// The revision of the board with its text variables filled in.
+pub fn BoardPlot.revision(b: BoardPlot) -> str fails { Unsupported } {
+    b.fill(b.d.string(b.d.kid(0, "title_block"), "rev"), NOWHERE, 0, 1)?
+}
+
+/// Plots a layer, and `common` layers over it, for a Gerber file. With `subtract` the openings of
+/// the solder mask are taken out of the silkscreen.
+pub fn BoardPlot.gerber(mut b: BoardPlot, layer: u64, common: [u64], subtract: bool, style: GerberStyle) -> GerberParts fails { Unsupported } {
+    let c = Canvas.new(1000000.0)
+    c.gerber = true
+    b.drew = []
+    for _ in 0..b.parts.len() { b.drew.push(false) }
+    let run: Vec<u64> = [layer]
+    for k in common { if k != layer { run.push(k) } }
+    for k in 0..run.len() {
+        let one = run[k]
+        if !subtract || one != F_SILK && one != B_SILK { b.layer(mut c, one)? } else if k > 0 { b.clipped_silk(mut c, one)? } else {
+            b.layer(mut c, one)?
+            c.push(false, .Polarity(false))
+            b.layer(mut c, if one == F_SILK { F_MASK } else { B_MASK })?
+            c.push(false, .Polarity(true))
+        }
+    }
+    let g = GerberPen { o: style, out: std.bytes.Bytes.with_capacity(65536), tools: [], known: Map.new(), now: NO_TOOL, held: "", free: [] }
+    for o in c.ops { g.op(o, c.tags[o.tag], mut b.font)? }
+    GerberParts { apertures: g.list(), body: g.out.into_str_lossy() }
+}
+
+fn Canvas.stamp(mut c: Canvas, at: P, move s: Stamp) { c.push(true, .Flash(at, s)) }
+
+fn Canvas.curved(mut c: Canvas, move all: Vec<Edge>, fill: bool, width: i64) {
+    c.pen.width = width
+    if !all.is_empty() { c.push(fill, .Curved(all)) }
+}
+
+// The outline of a box with round corners, from the last corner on. Two corners with no side
+// between them are one arc.
+fn box_edges(l: i64, t: i64, r: i64, b: i64, radius: i64) -> Vec<Edge> {
+    let mids: [P; 4] = [
+        P { x: l + radius, y: t + radius }, P { x: r - radius, y: t + radius }, P { x: r - radius, y: b - radius }, P { x: l + radius, y: b - radius }
+    ]
+    let arms: [P; 5] = [P { x: -radius, y: 0 }, P { x: 0, y: -radius }, P { x: radius, y: 0 }, P { x: 0, y: radius }, P { x: -radius, y: 0 }]
+    let zero = P { x: 0, y: 0 }
+    let out: Vec<Edge> = []
+    let flat = 2 * radius == r - l
+    let low_one = 2 * radius == b - t
+    let k: u64 = if low_one && !flat { 3 } else { 0 }
+    let left: u64 = 4
+    while left > 0 {
+        let a = plus(mids[k], arms[k])
+        // Upright boxes have their corners joined at the top and bottom, flat ones at the sides.
+        let both = flat && k % 2 == 0 || low_one && k % 2 == 1
+        let n: u64 = if both { 2 } else { 1 }
+        let last = (k + n - 1) % 4
+        let e = plus(mids[last], arms[last + 1])
+        let mid = if both { plus(mids[k], arms[k + 1]) } else { plus(mids[k], spin_about(arms[k], zero, -45.0)) }
+        out.push(Edge { a, mid, b: e, curve: true })
+        k = (last + 1) % 4
+        left -= n
+        let next = plus(mids[k], arms[k])
+        if !is_at(e, next) { out.push(Edge { a: e, mid: next, b: next, curve: false }) }
+    }
+    out
+}
+
+/// The net attribute; a thing that belongs to no net has an empty name, a loose pad has N/C.
+fn net_note(name: str, outside: bool) -> str { "TO.N,${if name.is_empty() && !outside { "N/C" } else { gerber_name(name) }}" }
+
+// The name of the net a thing is on.
+fn BoardPlot.net_of(b: BoardPlot, i: u64) -> str { b.barred(b.written_net(i)) }
+
+fn BoardPlot.written_net(b: BoardPlot, i: u64) -> str {
+    let named = b.d.kid(i, "net_name")
+    if named != NO_TOOL { return b.d.word(named, 0) }
+    let k = b.d.kid(i, "net")
+    let first = b.d.arg(k, 0)
+    if first == NO_TOOL { return "" }
+    if b.d.arg(k, 1) != NO_TOOL { return b.d.word(k, 1) }
+    // A bare number is the code of a net, as older boards have it.
+    let raw = b.d.raw(first).to_owned()
+    let digits = !raw.is_empty()
+    for c in raw.chars() { if c < '0' || c > '9' { digits = false } }
+    if digits { b.nets.lookup(raw) ?? "" } else { b.d.word(k, 0) }
+}
+
+fn BoardPlot.shape_tag(b: BoardPlot, i: u64, on: Mask, part: u64, layer: u64) -> Tag {
+    let t = Tag {}
+    if part != NO_TOOL { t.part = "TO.C,${gerber_name(b.parts[part].reference)}" }
+    if on.has(EDGE_CUTS) { t.role = "Profile" } else if is_copper(layer) {
+        let net = b.net_of(i)
+        if part != NO_TOOL { t.role = "EtchedComponent" } else if !net.is_empty() {
+            t.role = "Conductor"
+            t.net = net_note(net, true)
+        } else { t.role = "NonConductor" }
+    }
+    t
+}
+
+fn BoardPlot.pad_tag(b: BoardPlot, k: u64, i: u64, layer: u64) -> Tag {
+    let part = gerber_name(b.parts[k].reference)
+    if !is_copper(layer) { return Tag { part: "TO.C,$part" } }
+    let outer = layer == F_CU || layer == B_CU
+    let kind = b.d.word(i, 1)
+    let number = b.d.word(i, 0)
+    let t = Tag { role: "Conductor", net: net_note(b.net_of(i), kind == "np_thru_hole" || number.is_empty()) }
+    if outer {
+        let use_of = if number.is_empty() { "" } else { b.d.string(i, "pinfunction") }
+        t.pad = "TO.P,$part,${gerber_name(number)}${if use_of.is_empty() { "" } else { ",${gerber_name(use_of)}" }}"
+    } else { t.part = "TO.C,$part" }
+    if kind == "thru_hole" { t.role = "ComponentPad" }
+    if outer && kind == "connect" { t.role = "ConnectorPad" }
+    if outer && kind == "smd" { t.role = "SMDPad,CuDef" }
+    match b.d.string(i, "property") {
+        "pad_prop_bga" => if outer { t.role = "BGAPad,CuDef" },
+        "pad_prop_testpoint" => if outer { t.role = "TestPad" },
+        "pad_prop_fiducial_glob" => t.role = "FiducialPad,Global",
+        "pad_prop_fiducial_loc" => t.role = "FiducialPad,Local",
+        "pad_prop_heatsink" => t.role = "HeatsinkPad",
+        "pad_prop_castellated" => t.role = "CastellatedPad",
+        _ => {},
+    }
+    if kind == "np_thru_hole" { t.role = "WasherPad" }
+    t
+}
+
+test "names are escaped for a Gerber file" {
+    assert gerber_name("A,B*%\\é") == "A\\u002CB\\u002A\\u0025\\u005C\\u00E9"
+    assert mm(-1250) == "-0.001250" && mm(12000000) == "12.000000"
+    assert corner_macro(4).contains("4,1,4,$$1,$$2,$$3,$$4,$$5,$$6,$$7,$$8,$$1,$$2,$$9*%")
+}

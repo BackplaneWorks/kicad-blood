@@ -1,0 +1,86 @@
+"""Compare IPC Gerber artwork to KiCad and require atomic rejection of unsupported plots.
+
+Usage: gerber_export.py SERVER KICAD_CLI BOARD [BOARD ...] [--decline UNSUPPORTED_BOARD]
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from kipc import ld
+from review import Actor
+
+
+def artwork(data):
+    return [line for line in data.splitlines()
+            if not re.search(r'TF\.(GenerationSoftware|CreationDate)|G04 Created by', line)]
+
+
+def check(server, oracle, board, decline):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / board.name
+        for suffix in (".kicad_pcb", ".kicad_pro", ".kicad_prl", ".kicad_dru"):
+            source = board.with_suffix(suffix)
+            if source.is_file():
+                shutil.copy(source, root)
+        sock = str(root / "gerber.sock")
+        proc = subprocess.Popen([server, "--socket", sock, "--parent-pid", str(os.getpid()), str(path)])
+        client = Actor(sock, "agent:gerber")
+        try:
+            # Only request declared layers. Some fixtures omit Edge.Cuts.
+            # Include inner copper, where padstack shapes can change.
+            declared = re.findall(r'^\s*\(\d+\s+"([^"]+)"\s+', path.read_text(), re.M)
+            layers = [name for name in declared
+                      if name.endswith((".Cu", ".Mask", ".Paste")) or name in ("Edge.Cuts", "F.Fab")]
+            assert "F.Cu" in layers, board
+            if decline:
+                request = ld(1, json.dumps({"format": "gerbers", "layers": layers}))
+                status, message, _, _ = client.send("kiapi.backplane.v2.Export", request)
+                assert status == "AS_BAD_REQUEST" and message.startswith("cannot export Gerbers:"), message
+                print(board.name, "declined", message)
+                return
+            reply = client.ask("Export", format="gerbers", layers=layers)
+            files = {row["name"]: row["contents"] for row in reply["files"]}
+            job = json.loads(files.pop(path.stem + "-job.gbrjob"))
+            assert {row["Path"] for row in job["FilesAttributes"]} == set(files)
+            dest = root / "expected"
+            subprocess.run([oracle, "pcb", "export", "gerbers", "-l", ",".join(layers),
+                            "-o", str(dest) + "/", path], check=True, stdout=subprocess.DEVNULL)
+            expected = {p.name: p for p in dest.iterdir() if p.suffix != ".gbrjob"}
+            assert files.keys() == expected.keys(), (files.keys(), expected.keys())
+            for name, text in files.items():
+                assert artwork(text) == artwork(expected[name].read_text()), name
+            client.ask("Export", format="gerbers", layers=["F.Cu", "F.Cu"], want="AS_BAD_REQUEST")
+            sidecar = Path(str(path) + ".backplane.json")
+            for key in ("items", "extensions"):
+                sidecar.write_text(json.dumps({key: {"root": {"board_structure": {"regions": [{}]}}}}))
+                client.ask("Export", format="gerbers", layers=["F.Cu"], want="AS_BAD_REQUEST")
+            cleared = {"root": {"board_structure": None}}
+            stale = {"root": {"board_structure": {"regions": [{}]}}}
+            for metadata in ({"board_structure": "", "viewer_folded_view": False},
+                             {"items": cleared}, {"extensions": cleared, "items": stale}):
+                sidecar.write_text(json.dumps(metadata))
+                assert client.ask("Export", format="gerbers", layers=["F.Cu"])["files"]
+            print(board.name, len(files), "plots matched and job paths verified")
+        finally:
+            client.send("kiapi.backplane.Shutdown")
+            assert proc.wait(timeout=10) == 0
+            assert path.read_bytes() == board.read_bytes()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server")
+    parser.add_argument("oracle")
+    parser.add_argument("boards", nargs="+", type=Path)
+    parser.add_argument("--decline", action="append", type=Path, default=[])
+    args = parser.parse_args()
+    for board in args.decline:
+        check(args.server, args.oracle, board, True)
+    for board in args.boards:
+        check(args.server, args.oracle, board, False)

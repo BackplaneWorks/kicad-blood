@@ -1,0 +1,177 @@
+/// Which vias and pads keep their copper on a layer where KiCad may leave it out: those a track,
+/// another via or a pad of their net meets there.
+namespace kicad_plot
+
+priv const NOT_THERE: u64 = 18446744073709551615
+
+// Whether anything on the board drops its unused copper.
+fn BoardPlot.sheds(b: BoardPlot) -> bool {
+    for t in b.vias { if b.d.flag(t.node, "remove_unused_layers") { return true } }
+    for p in b.parts { for t in p.pads { if b.d.flag(t.node, "remove_unused_layers") { return true } } }
+    false
+}
+
+fn BoardPlot.sort_wires(mut b: BoardPlot) {
+    for x in 0..b.tracks.len() {
+        let net = b.net_of(b.tracks[x].node)
+        let list = b.wires.lookup(net) ?? []
+        list.push(x)
+        b.wires.insert(net, list)
+    }
+    for x in 0..b.vias.len() {
+        let net = b.net_of(b.vias[x].node)
+        let list = b.posts.lookup(net) ?? []
+        list.push(x)
+        b.posts.insert(net, list)
+    }
+}
+
+// How far a point is from a straight line between two others.
+fn off_line(p: P, a: P, b: P) -> f64 {
+    let (dx, dy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let (px, py) = ((p.x - a.x).to_f64(), (p.y - a.y).to_f64())
+    let long = dx * dx + dy * dy
+    let t = if long == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, (px * dx + py * dy) / long)) }
+    let (x, y) = (px - t * dx, py - t * dy)
+    std.f64.sqrt(x * x + y * y)
+}
+
+fn side(p: P, q: P, r: P) -> f64 { (q.x - p.x).to_f64() * (r.y - p.y).to_f64() - (q.y - p.y).to_f64() * (r.x - p.x).to_f64() }
+
+fn crosses(a: P, b: P, c: P, d: P) -> bool {
+    side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+}
+
+fn holds(ring: [P], p: P) -> bool {
+    let inside = false
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[j])
+        if (a.y > p.y) != (b.y > p.y) && p.x.to_f64() < (b.x - a.x).to_f64() * (p.y - a.y).to_f64() / (b.y - a.y).to_f64() + a.x.to_f64() { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+// The middle line of a track, bent ones as short straight pieces.
+fn BoardPlot.track_line(b: BoardPlot, i: u64) -> Vec<P> {
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    let out: Vec<P> = [a]
+    if b.d.name(i) == "arc" { flat_arc(mut out, a, b.d.spot(i, "mid"), e) } else { out.push(e) }
+    out
+}
+
+// Whether a via or pad has its copper on this layer only when something meets it there.
+fn BoardPlot.may_drop(b: BoardPlot, i: u64, layer: u64, ends: Mask) -> bool {
+    b.d.flag(i, "remove_unused_layers") && !(b.d.flag(i, "keep_end_layers") && ends.has(layer))
+}
+
+fn BoardPlot.via_ends(b: BoardPlot, i: u64) -> Mask { named_kids(b.d, b.d.kid(i, "layers"), b.copper) }
+
+// How far the copper of a via is sure to reach on a layer: its ring, or its hole alone.
+fn BoardPlot.via_reach(b: BoardPlot, i: u64, layer: u64) -> f64 {
+    let wide = if b.may_drop(i, layer, b.via_ends(i)) { b.d.length(i, "drill") } else { b.via_width(i, layer) }
+    wide.to_f64() / 2.0
+}
+
+// The copper a pad is sure to have on a layer, which is its hole where its ring may go.
+fn BoardPlot.pad_body(b: BoardPlot, k: u64, x: u64, layer: u64, mut out: PolySet) fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    if b.d.word(i, 1) != "thru_hole" || !b.may_drop(i, layer, only(F_CU).with(only(B_CU))) {
+        b.pad_polys(k, x, layer, 0, mut out)?
+        return
+    }
+    let at = b.parts[k].world(b.d.spot(i, "at"))
+    let (hole, _) = b.hole(i)
+    let long = P { x: high(0, hole.x - hole.y) / 2, y: high(0, hole.y - hole.x) / 2 }
+    let off = spin_about(long, P { x: 0, y: 0 }, b.d.real(b.d.kid(i, "at"), 2))
+    out.oval(minus(at, off), plus(at, off), low(hole.x, hole.y), 5000, 0)
+}
+
+fn BoardPlot.via_is_met(b: BoardPlot, i: u64, layer: u64) -> bool fails { Unsupported } {
+    let at = b.d.spot(i, "at")
+    // Where its ring may go, a via counts as its hole.
+    let half = b.d.length(i, "drill").to_f64() / 2.0
+    let net = b.net_of(i)
+    for x in b.wires.lookup(net) ?? [] {
+        let t = b.tracks[x]
+        if !t.on.has(layer) { continue }
+        let line = b.track_line(t.node)
+        let reach = half + b.d.length(t.node, "width").to_f64() / 2.0
+        for k in 1..line.len() { if off_line(at, line[k - 1], line[k]) < reach { return true } }
+    }
+    for x in b.posts.lookup(net) ?? [] {
+        let t = b.vias[x]
+        if t.node == i || !t.on.has(layer) { continue }
+        if distance(at, b.d.spot(t.node, "at")) < half + b.via_reach(t.node, layer) { return true }
+    }
+    if net.is_empty() { return false }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            let p = b.parts[k].pads[x]
+            if !p.on.has(layer) || b.net_of(p.node) != net { continue }
+            let far = b.pad_reach(p.node)
+            if distance(at, b.parts[k].world(b.d.spot(p.node, "at"))) > half + far.to_f64() { continue }
+            let area = PolySet.new()
+            b.pad_body(k, x, layer, mut area)?
+            if near_ring(area, [at, at], half) { return true }
+        }
+    }
+    false
+}
+
+// Whether a line with `half` its width on each side meets an area.
+fn near_ring(s: PolySet, line: [P], half: f64) -> bool {
+    for poly in s.polys {
+        let ring = poly[0].clone()
+        for k in 1..line.len() {
+            let (a, e) = (line[k - 1], line[k])
+            if holds(ring, a) || holds(ring, e) { return true }
+            for i in 0..ring.len() {
+                let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+                if crosses(a, e, p, q) || off_line(a, p, q) < half || off_line(e, p, q) < half || off_line(p, a, e) < half { return true }
+            }
+        }
+    }
+    false
+}
+
+fn BoardPlot.pad_is_met(b: BoardPlot, k: u64, x: u64, layer: u64) -> bool fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    let net = b.net_of(i)
+    let area = PolySet.new()
+    b.pad_body(k, x, layer, mut area)?
+    for w in b.wires.lookup(net) ?? [] {
+        let t = b.tracks[w]
+        if t.on.has(layer) && near_ring(area, b.track_line(t.node), b.d.length(t.node, "width").to_f64() / 2.0) { return true }
+    }
+    for w in b.posts.lookup(net) ?? [] {
+        let t = b.vias[w]
+        if !t.on.has(layer) { continue }
+        let at = b.d.spot(t.node, "at")
+        if near_ring(area, [at, at], b.via_reach(t.node, layer)) { return true }
+    }
+    if net.is_empty() { return false }
+    let mine = b.parts[k].world(b.d.spot(i, "at"))
+    let size = b.pad_reach(i)
+    for other in 0..b.parts.len() {
+        // Pads of one part do not hold each other, nor do two that both drop their copper.
+        if other == k { continue }
+        for y in 0..b.parts[other].pads.len() {
+            let p = b.parts[other].pads[y]
+            if !p.on.has(layer) || b.d.flag(p.node, "remove_unused_layers") || b.net_of(p.node) != net { continue }
+            let wide = b.pad_reach(p.node)
+            if distance(mine, b.parts[other].world(b.d.spot(p.node, "at"))) > (size + wide).to_f64() { continue }
+            let theirs = PolySet.new()
+            b.pad_polys(other, y, layer, 0, mut theirs)?
+            if !area.with(.Intersect, theirs).polys.is_empty() { return true }
+        }
+    }
+    false
+}
+
+test "a point is measured to the nearer end of a line" {
+    assert off_line(P { x: 5, y: 3 }, P { x: 0, y: 0 }, P { x: 10, y: 0 }) == 3.0
+    assert off_line(P { x: 13, y: 4 }, P { x: 0, y: 0 }, P { x: 10, y: 0 }) == 5.0
+}

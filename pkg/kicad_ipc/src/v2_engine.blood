@@ -104,7 +104,7 @@ priv fn with_fields(input: str, add: str) -> str {
     if inner.trim() == "}" { "{$add}" } else { "{$add,$inner" }
 }
 
-priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Reply needs { std.sys.Fs } {
+priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let out: Option<str> = .None
     let path = std.json.encode(d.path)
     if rpc == "QueryNetPoursAndIslands" {
@@ -134,10 +134,13 @@ priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Rep
         return answer(c, out ?? "null")
     }
     if modified(d) { return refuse(BUSY, "$rpc reads the saved files, and this document has unsaved changes; save it first") }
+    if rpc == "SchExportNetlist" {
+        let said = kicad_cli.netlist.netlist_reply(d.path, Map.new()) catch { eeschema.erc.BadSheet { file, .. } => return refuse(BAD, "$file cannot be read") }
+        return answer(c, "{$said}")
+    }
     let full = with_fields(input, "\"path\":$path,\"pcb\":$path,\"schematic\":$path")
     out = try {
         if rpc == "QueryStackupImpedance" { pcbnew.stackup.dispatch(rpc, full)? }
-        else if rpc == "SchExportNetlist" { eeschema.netlist.dispatch(rpc, full)? }
         else { eeschema.connectivity.dispatch(rpc, full)? }
     } catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
     answer(c, out ?? "null")
@@ -212,7 +215,7 @@ priv fn commit_route(mut d: Open, c: Call, v: std.json.Value) -> Reply {
     answer(c, "{\"status\":${std.json.encode(review.status)},\"seq\":${kicad_doc.sequence(d.src.doc)},\"dirty_bbox_nm\":${std.json.encode(BoxJson { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layer_mask: 0 })},\"touched_uuids\":${std.json.encode(touched)},\"issues\":${std.json.encode(review.issues)},\"not_checked\":${std.json.encode(review.not_checked)}}")
 }
 
-priv fn export(d: Open, c: Call, v: std.json.Value) -> Reply {
+priv fn export(d: Open, c: Call, v: std.json.Value) -> Reply needs { std.sys.Fs } {
     let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
     let format = js(v, "format")
     let inches = jb(v, "inches")
@@ -239,11 +242,9 @@ priv fn export(d: Open, c: Call, v: std.json.Value) -> Reply {
         for l in layers { if !d.layers.contains(layer_number(l)) { return refuse(BAD, "this board has no layer $l") } }
         match format {
             "gerbers" => {
-                let o = kicad_cli.gerber.default_options()
-                for l in layers {
-                    files.push(FileJson { name: kicad_cli.gerber.gerber_filename(name, l, m.copper_layers, o.protel_ext), contents: kicad_cli.gerber.export_layer_gerber(m, l, o) })
-                }
-                files.push(FileJson { name: "$name-job.gbrjob", contents: kicad_cli.gerber.export_gbrjob(m, layers, o.protel_ext) })
+                let (plots, problem) = kicad_cli.gerber.live_layers(mut m, move now, d.path, layers)
+                if plots.is_empty() { return refuse(BAD, "cannot export Gerbers: $problem") }
+                for plot in plots { files.push(FileJson { name: plot.0.clone(), contents: plot.1.clone() }) }
             }
             "drill" => {
                 let kind = js(v,"drill_format")
