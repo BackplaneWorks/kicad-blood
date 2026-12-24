@@ -5,7 +5,7 @@
 
 Every file has to be there and be the same, but for the lines that name the program and the date.
 Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
-then runs one board through the options. Of those only CM5_MINIMA_3 may be declined.
+then runs one board through the options. None may be declined.
 """
 import concurrent.futures
 import os
@@ -102,7 +102,7 @@ def main():
             # These draw in fonts that KiCad reads and we only have as stored letters.
             if state == 'FAIL' and not boards and 'tinytapeout-demo' in board and 'Silkscreen' in what:
                 state = 'KNOWN'
-            if state == 'DECLINED' and not boards and 'CM5_MINIMA_3' not in board:
+            if state == 'DECLINED' and not boards:
                 state = 'FAIL'
             count[state] = count.get(state, 0) + 1
             print(state, os.path.basename(board), *options, what)
