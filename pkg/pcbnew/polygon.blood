@@ -1357,27 +1357,152 @@ pub fn oval_within(a: Point, b: Point, radius: i64, max_error: i64, least: u64) 
     oval_ring(a, b, radius, radius, whole_circle(std.num.max(radius, 1), max_error, least))
 }
 
+/// Drawn lying level on whole nanometres, cut to its width there, and turned after that: each step rounds.
 priv fn oval_ring(a: Point, b: Point, radius: i64, far: i64, n: u64) -> Vec<Point> {
     if radius <= 0 { return [] }
-    let ends = a != b && far <= radius
-    let ring: Vec<Point> = Vec.with_capacity(if ends { n + 4 } else { n })
+    let ring: Vec<Point> = Vec.with_capacity(n + 4)
     let delta = 6.283185307179586 / n.to_f64()
     if a == b {
         for i in 0..n { ring.push(radial(a, far, (i.to_f64() + 0.5) * delta)) }
         return ring
     }
-    let u = sub(b, a)
-    let from = std.f64.atan2(u.y.to_f64(), u.x.to_f64()) - 1.5707963267948966
-    // With the error outside the first and last points of an arc lie on the sides already.
-    if ends { ring.push(radial(b, radius, from)) }
-    for i in 0..n / 2 { ring.push(radial(b, far, from + (i.to_f64() + 0.5) * delta)) }
-    if ends {
-        ring.push(radial(b, radius, from + 3.141592653589793))
-        ring.push(radial(a, radius, from + 3.141592653589793))
+    let from = a
+    let v = sub(b, a)
+    if v.x < 0 { v = sub(a, b); from = b }
+    let long = std.f64.round(std.f64.hypot(v.x.to_f64(), v.y.to_f64())).to_i64()
+    let (s, c) = turn_of(v)
+    let half: Vec<Point> = Vec.with_capacity(n / 2 + 2)
+    half.push(point(0, -far))
+    for i in 0..n / 2 {
+        let t = (i.to_f64() + 0.5) * delta
+        half.push(point(std.f64.round(far.to_f64() * std.f64.sin(t)).to_i64(), std.f64.round(-far.to_f64() * std.f64.cos(t)).to_i64()))
     }
-    for i in 0..n / 2 { ring.push(radial(a, far, from + 3.141592653589793 + (i.to_f64() + 0.5) * delta)) }
-    if ends { ring.push(radial(a, radius, from)) }
+    half.push(point(0, far))
+    for end in 0u64..2 {
+        for i in 0..half.len() {
+            let p = laid(half[i], end, long)
+            if p.y.abs() <= radius { ring.push(turned(p, s, c, from)) }
+            if i + 1 == half.len() { continue }
+            let q = laid(half[i + 1], end, long)
+            for y in [-radius, radius] {
+                if (p.y < y) == (q.y < y) || p.y == y || q.y == y { continue }
+                let (bot, top) = if p.y > q.y { (p, q) } else { (q, p) }
+                let x = bot.x + near_even((top.x - bot.x).to_f64() / (top.y - bot.y).to_f64() * (y - bot.y).to_f64())
+                ring.push(turned(point(x, y), s, c, from))
+            }
+        }
+    }
     ring
+}
+
+/// The right end as it is, the left one half a turn on.
+priv fn laid(p: Point, end: u64, long: i64) -> Point { if end == 0 { point(long + p.x, p.y) } else { point(-p.x, -p.y) } }
+
+priv fn turned(p: Point, s: f64, c: f64, by: Point) -> Point {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    point(by.x + pcbnew.geom.round(y * s + x * c), by.y + pcbnew.geom.round(y * c - x * s))
+}
+
+/// Sine and cosine of RotatePoint's angle that lays the x axis along `v`.
+priv fn turn_of(v: Point) -> (f64, f64) { pcbnew.geom.sin_cos(-degrees_of(v.x.to_f64(), v.y.to_f64())) }
+
+/// EDA_ANGLE of a vector.
+priv fn degrees_of(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return if x >= 0.0 { 0.0 } else { -180.0 } }
+    if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
+    if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y, x) / (3.141592653589793 / 180.0)
+}
+
+/// nearbyint: halves go to the even number.
+priv fn near_even(x: f64) -> i64 {
+    let r = std.f64.round(x)
+    if std.f64.abs(r - x) == 0.5 { (2.0 * std.f64.round(x / 2.0)).to_i64() } else { r.to_i64() }
+}
+
+/// TransformArcToPolygon with the error outside: from `a` past `m` to `z` with a pen `width` wide.
+pub fn arc_drawn(a: Point, m: Point, z: Point, width: i64, max_error: i64) -> Vec<Point> {
+    let off = std.f64.round(std.f64.sqrt(to_segment(m, a, z))).to_i64()
+    if off <= 1 { return oval_outline(a, z, (width + off) / 2, max_error, 8) }
+    let pen = width / 2
+    if pen <= 0 { return [] }
+    let bend = cross(sub(m, a), sub(z, a))
+    let (p, q) = if bend < 0 { (z, a) } else { (a, z) }
+    let dx = (q.x - p.x).to_f64()
+    let dy = (q.y - p.y).to_f64()
+    let chord = std.f64.sqrt(dx * dx + dy * dy)
+    let rise = std.f64.abs((m.x - p.x).to_f64() * dy - (m.y - p.y).to_f64() * dx) / chord
+    if chord <= 0.0 || rise <= 0.0 { return oval_outline(a, z, pen, max_error, 8) }
+    let half = chord / 2.0
+    let radius = (half * half + rise * rise) / (2.0 * rise)
+    let u = (dx / chord, dy / chord)
+    let w = (-u.1, u.0)
+    let off_center = radius - rise
+    let sh = half / radius
+    let ch = off_center / radius
+    let start = degrees_of(-sh * u.0 - ch * w.0, -sh * u.1 - ch * w.1)
+    let stop = degrees_of(sh * u.0 - ch * w.0, sh * u.1 - ch * w.1)
+    let sweep = 2.0 * std.f64.asin(std.f64.min(sh, 1.0))
+    if rise > radius { sweep = 6.283185307179586 - sweep }
+    let mid = ((p.x + q.x).to_f64() * 0.5, (p.y + q.y).to_f64() * 0.5)
+    let ring: Vec<Point> = []
+    end_cap(mut ring, p, pen, start - 180.0, max_error)
+    let outer = radius + pen.to_f64()
+    let n = steps_along(outer, max_error, sweep)
+    let far = outer + corner_reach(std.f64.round(outer).to_i64(), std.f64.round(n.to_f64() * 360.0 / (sweep / (3.141592653589793 / 180.0)))).to_f64()
+    let step = sweep / n.to_f64()
+    ring.push(on_bow(mid, u, w, off_center, -sweep / 2.0, outer))
+    for i in 0..n { ring.push(on_bow(mid, u, w, off_center, -sweep / 2.0 + step * (i.to_f64() + 0.5), far)) }
+    ring.push(on_bow(mid, u, w, off_center, sweep / 2.0, outer))
+    end_cap(mut ring, q, pen, stop, max_error)
+    let inner = radius - pen.to_f64()
+    if inner > 0.0 {
+        // KiCad runs this one from the other end, with its own chord.
+        let k = steps_along(inner, max_error, sweep)
+        let back = sweep / k.to_f64()
+        for i in 0..=k { ring.push(on_bow(mid, (-u.0, -u.1), w, off_center, -sweep / 2.0 + back * i.to_f64(), inner)) }
+    }
+    ring
+}
+
+priv fn steps_along(radius: f64, max_error: i64, sweep: f64) -> u64 {
+    let r = std.f64.round(radius).to_i64()
+    if r >= max_error { arc_segments(r, max_error, sweep) + 1 } else { 2 }
+}
+
+priv fn on_bow(mid: (f64, f64), u: (f64, f64), w: (f64, f64), off: f64, angle: f64, r: f64) -> Point {
+    let along = r * std.f64.sin(angle)
+    let up = off - r * std.f64.cos(angle)
+    point(pcbnew.geom.round(mid.0 + u.0 * along + w.0 * up), pcbnew.geom.round(mid.1 + u.1 * along + w.1 * up))
+}
+
+/// Half a turn about an arc's end.
+priv fn end_cap(mut out: Vec<Point>, c: Point, r: i64, from: f64, max_error: i64) {
+    let n = steps_along(r.to_f64(), max_error, 3.141592653589793)
+    let delta = 180.0 / n.to_f64()
+    let far = r + corner_reach(r, 2.0 * n.to_f64())
+    out.push(at_degrees(c, r, from))
+    let t = from + delta / 2.0
+    for _ in 0..n { out.push(at_degrees(c, far, t)); t += delta }
+    out.push(at_degrees(c, r, from + 180.0))
+}
+
+priv fn at_degrees(c: Point, r: i64, deg: f64) -> Point {
+    let (s, k) = pcbnew.geom.sin_cos(deg)
+    point(pcbnew.geom.round(c.x.to_f64() + r.to_f64() * k), pcbnew.geom.round(c.y.to_f64() + r.to_f64() * s))
+}
+
+/// Squared distance from a point to a segment.
+priv fn to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let d = sub(b, a)
+    let e = sub(p, a)
+    let l = d.x.to_f64() * d.x.to_f64() + d.y.to_f64() * d.y.to_f64()
+    let t = if l > 0.0 { std.num.clamp((e.x.to_f64() * d.x.to_f64() + e.y.to_f64() * d.y.to_f64()) / l, 0.0, 1.0) } else { 0.0 }
+    let x = e.x.to_f64() - t * d.x.to_f64()
+    let y = e.y.to_f64() - t * d.y.to_f64()
+    x * x + y * y
 }
 
 priv fn append_arc(mut out: Vec<Point>, c: Point, radius: f64, from: f64, span: f64, max_error: i64, outside: bool) {

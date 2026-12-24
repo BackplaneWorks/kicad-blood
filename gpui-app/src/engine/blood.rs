@@ -104,6 +104,8 @@ pub use nets::NetRow;
 mod tune;
 #[path = "ratsnest.rs"]
 mod ratsnest;
+#[path = "recycle.rs"]
+mod recycle;
 pub use ratsnest::{Loose, Unrouted};
 #[path = "board_text.rs"]
 mod board_text;
@@ -267,6 +269,8 @@ struct Doc {
     strings: Vec<u8>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
+    /// For the next scene to be made from this one, on a board that allows it.
+    keep: Option<recycle::Keep>,
     layout: Option<std::sync::Arc<crate::canvas::worksheet::Layout>>,
     page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
@@ -426,10 +430,10 @@ impl Doc {
         let mut info = kicad_ffi_Info::default();
         status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
         profile.mark("blood_info");
+        let before = self.set_aside(info.kind, info.revision);
         self.kind = info.kind;
         self.rev = info.revision;
         self.redo_count = info.redo_count;
-        self.scene = None;
         self.remote_keys.get_mut().clear();
         self.items = read(info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
@@ -437,11 +441,14 @@ impl Doc {
         self.strings = read(info.string_bytes, |p, n, r| unsafe {
             a.kb_scene_strings(h, p, n, r)
         })?;
-        self.ids.clear();
-        self.index.clear();
         self.refs = None;
         self.locked.clear();
-        for (i, t) in self.items.iter().enumerate() {
+        let in_place = before.as_ref().is_some_and(|b| self.in_place(b));
+        if !in_place {
+            self.ids.clear();
+            self.index.clear();
+        }
+        for (i, t) in self.items.iter().enumerate().filter(|_| !in_place) {
             let id = if t.parent != KB_NONE {
                 *self
                     .ids
@@ -483,6 +490,10 @@ impl Doc {
         self.read_looks()?;
         self.dimensions = self.read_dimensions();
         let (pictures, frames) = self.read_pictures();
+        let drills = std::mem::take(&mut self.drills);
+        let plain = frames.is_empty() && drills.is_empty();
+        self.drills = drills;
+        let carry = before.filter(|_| plain).and_then(|b| self.carry(b, &prims));
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -503,6 +514,9 @@ impl Doc {
         let vars = std::cell::OnceCell::new();
         let mut drawn = HashMap::new();
         for p in prims {
+            if carry.as_ref().is_some_and(|c| c.keeps(p.item)) {
+                continue;
+            }
             let id = *self
                 .ids
                 .get(p.item as usize)
@@ -724,19 +738,20 @@ impl Doc {
                 }
             }
         }
+        // Planes and inner tracks lie as they do in the board, seen from the front.
+        let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
+            let name = l.name.as_str();
+            let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
+            (l.id, match name {
+                "F.Cu" => 0,
+                "B.Cu" => usize::MAX,
+                _ => inner.unwrap_or(usize::MAX - 1),
+            })
+        }).collect();
+        let rank = |pass: usize, layer: i32| if pass < 3 { usize::MAX - depth.get(&layer).copied().unwrap_or(0) } else { 0 };
         if info.kind == KB_DOC_BOARD {
-            // Planes and inner tracks lie as they do in the board, seen from the front.
-            let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
-                let name = l.name.as_str();
-                let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
-                (l.id, match name {
-                    "F.Cu" => 0,
-                    "B.Cu" => usize::MAX,
-                    _ => inner.unwrap_or(usize::MAX - 1),
-                })
-            }).collect();
-            for pass in &mut passes[..3] {
-                pass.sort_by_key(|(i, _)| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
+            for (n, pass) in passes[..3].iter_mut().enumerate() {
+                pass.sort_by_key(|(i, _)| rank(n, i.layer));
             }
         }
         if infer {
@@ -747,20 +762,22 @@ impl Doc {
             let cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
             let edges: Vec<Shape> = passes.iter().flatten().filter(|(i, _)| Some(i.layer) == cuts).map(|(i, _)| i.shape.clone()).collect();
             let drills = self.read_drills(&edges)?;
+            if carry.is_some() && !self.drills.is_empty() {
+                // The first chart or map: it goes by all that is on the board.
+                return self.refresh();
+            }
             passes[7].retain(|(_, i)| !self.redrawn(*i));
             // Notes are above the holes, or a mark could not be seen in a large one.
             passes[8].extend(drills);
         }
-        let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
-        self.owners.clear();
-        self.owners.reserve(out.capacity());
-        for (item, owner) in passes.into_iter().flatten() {
-            out.push(item);
-            self.owners.push(owner);
-        }
+        let recycle::Merged { items: out, owners, boxes, ends } = match &carry {
+            Some(c) => c.merge(passes, rank),
+            None => recycle::Merged::whole(passes),
+        };
+        self.owners = owners;
         profile.mark("scene_convert");
         let classes = self.classes();
-        let mut scene = Scene::new(out);
+        let mut scene = Scene::boxed(out, boxes);
         scene.pictures = pictures.into();
         if !classes.is_empty() {
             scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
@@ -768,7 +785,11 @@ impl Doc {
         if info.kind == KB_DOC_BOARD {
             let mut known: HashMap<(u32, u32), u64> = HashMap::new();
             let mut keys = Vec::with_capacity(self.items.len());
-            for t in &self.items {
+            for (i, t) in self.items.iter().enumerate() {
+                if let Some(key) = carry.as_ref().and_then(|c| c.net(i)) {
+                    keys.push(key);
+                    continue;
+                }
                 keys.push(match known.get(&(t.net_off as u32, t.net_len as u32)) {
                     Some(&key) => key,
                     None => {
@@ -779,6 +800,7 @@ impl Doc {
                 });
             }
             scene.nets = self.owners.iter().map(|&i| keys[i as usize]).collect();
+            self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys));
         }
         profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
@@ -1487,6 +1509,7 @@ impl Session for Doc {
         self.strings = std::mem::take(&mut doc.strings);
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
+        self.keep = doc.keep.take();
         self.owners = std::mem::take(&mut doc.owners);
         self.dimensions = std::mem::take(&mut doc.dimensions);
         self.pictures = std::mem::take(&mut doc.pictures);
