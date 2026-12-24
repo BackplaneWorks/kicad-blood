@@ -341,12 +341,7 @@ priv fn sym_intern(mut st: SymTable, name: str) -> u64 {
 }
 
 priv fn write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.write_text(path, content)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    kicad_cli.paths.publish(path, content)
 }
 
 priv fn mkdir_p(path: str) needs { std.sys.Fs } {
@@ -1256,6 +1251,7 @@ priv fn push_arc_exact(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2:
 }
 
 priv struct RoutElem {
+    seq: u64 = 0
     is_arc: bool
     has_center: bool = false
     cx: i64 = 0
@@ -1279,20 +1275,23 @@ priv fn collect_rout_circles(mut out: Vec<(i64, i64, i64)>, circles: [kicad_cli.
     }
 }
 
-priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, bool) {
+priv fn rout_chains(whole: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, bool) {
+    let board = kicad_cli.ipc2581.edges_only(whole)
     let open_chain = false
     // Collect Edge.Cuts lines & arcs and chain them into closed loops
     let elems: Vec<RoutElem> = []
     for l in board.gr_lines {
         if l.layer == "Edge.Cuts" && !pts_near(l.x1, l.y1, l.x2, l.y2) {
-            elems.push(RoutElem { is_arc: false, x1: l.x1, y1: l.y1, mx: 0, my: 0, x2: l.x2, y2: l.y2 })
+            elems.push(RoutElem { seq: l.seq, is_arc: false, x1: l.x1, y1: l.y1, mx: 0, my: 0, x2: l.x2, y2: l.y2 })
         }
     }
     for a in board.gr_arcs {
         if a.layer == "Edge.Cuts" {
-            elems.push(RoutElem { is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
+            elems.push(RoutElem { seq: a.seq, is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
         }
     }
+    // Start the walk in file order, before normalizing winding for ODB.
+    elems.sort_by { a,b => a.seq.cmp(b.seq) }
     for r in board.gr_rects {
         if r.layer != "Edge.Cuts" { continue }
         let x0 = std.num.min(r.x1, r.x2)
@@ -1334,20 +1333,6 @@ priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, b
             }
         }
     }
-    // Connector cutouts may complete an otherwise open board contour.
-    // Footprint graphics in the model are already in board coordinates.
-    for fp in board.footprints {
-        for l in fp.lines {
-            if l.layer == "Edge.Cuts" && !pts_near(l.x1, l.y1, l.x2, l.y2) {
-                elems.push(RoutElem { is_arc: false, x1: l.x1, y1: l.y1, mx: 0, my: 0, x2: l.x2, y2: l.y2 })
-            }
-        }
-        for a in fp.arcs {
-            if a.layer == "Edge.Cuts" {
-                elems.push(RoutElem { is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
-            }
-        }
-    }
     let used: Vec<bool> = []
     for _ in 0..elems.len() { used.push(false) }
     let chains: Vec<Vec<RoutElem>> = []
@@ -1356,6 +1341,17 @@ priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, b
     for si in 0..elems.len() {
         if used[si] { continue }
         used[si] = true
+        let first = elems[si]
+        if first.is_arc && !first.has_center {
+            if arc_center_cw(first.x1,first.y1,first.mx,first.my,first.x2,first.y2) is .Some((_,_,false)) {
+                let x = first.x1
+                let y = first.y1
+                elems[si].x1 = first.x2
+                elems[si].y1 = first.y2
+                elems[si].x2 = x
+                elems[si].y2 = y
+            }
+        }
         let ch: Vec<RoutElem> = [elems[si].clone()]
         let sx = elems[si].x1; let sy = elems[si].y1
         let tx = elems[si].x2; let ty = elems[si].y2
@@ -1374,6 +1370,15 @@ priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, b
                 }
             }
             if !found { open_chain = true; break }
+        }
+        // Use the preceding endpoint at sub-micron joins. Doing this after
+        // reversing the contour picks the opposite end of each gap.
+        if !open_chain {
+            for i in 0..ch.len() {
+                let prev = ch[(i + ch.len() - 1) % ch.len()].clone()
+                ch[i].x1 = prev.x2
+                ch[i].y1 = prev.y2
+            }
         }
         // Signed area in ODB++ Y-up (using element endpoints)
         let area = 0.0
@@ -1412,71 +1417,6 @@ priv fn rout_chains(board: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, b
         }
     }
     (move chains, open_chain)
-}
-
-// A joined connector arc must use the same center for routing and the
-// profile. Compute the two bearings in degrees before subtracting them:
-// KiCad truncates the number of steps in a full circle, so rounding the
-// sweep even slightly can change every chord of a nominal quarter-turn.
-priv fn profile_arc(mut ring: Vec<kicad_cli.model.Pt>, e: RoutElem) {
-    let .Some((cx, cy, cw)) = arc_center_cw(e.x1, e.y1, e.mx, e.my, e.x2, e.y2) else { return }
-    let rad = 3.141592653589793 / 180.0
-    let x = (e.x1 - cx).to_f64()
-    let y = (e.y1 + cy).to_f64()
-    let radius = std.f64.hypot(x, y)
-    let start = kicad_plot.bearing(x, y)
-    let sweep = kicad_plot.bearing((e.x2 - cx).to_f64(), (e.y2 + cy).to_f64()) - start
-    if cw && sweep < 0.0 { sweep += 360.0 }
-    if !cw && sweep > 0.0 { sweep -= 360.0 }
-    let span = std.f64.abs(sweep)
-    if radius < 2500.0 || radius * (1.0 - std.f64.cos(span * rad / 2.0)) < 2500.0 { return }
-    let r = std.f64.floor(radius)
-    let step = std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - 5000.0 / r) / rad)
-    let n = std.num.max(2, round_i64(span / step))
-    let full = std.f64.floor(n.to_f64() * 360.0 / span)
-    let reach = radius + round_i64(r * (1.0 / std.f64.cos(180.0 * rad / full) - 1.0)).to_f64() / 2.0
-    for i in 0..n {
-        let a = (start + sweep * (i.to_f64() + 0.5) / n.to_f64()) * rad
-        ring.push(kicad_cli.model.Pt { x: cx + round_i64(reach * std.f64.cos(a)), y: cy - round_i64(reach * std.f64.sin(a)) })
-    }
-}
-
-// KiCad fits each arc through the next edge's start. Use the joined
-// chains when line/arc endpoints do not coincide. Other shapes have
-// their own contour builders in the common profile reader.
-priv fn routed_profile(board: kicad_cli.model.BoardModel, mut chains: Vec<Vec<RoutElem>>, open_chain: bool) -> Vec<Vec<kicad_cli.model.Pt>> {
-    let gap = false
-    for ch in chains {
-        for i in 0..ch.len() {
-            let n = ch[(i + 1) % ch.len()]
-            if ch[i].x2 != n.x1 || ch[i].y2 != n.y1 { gap = true }
-        }
-    }
-    if open_chain || !gap { return kicad_cli.ipc2581.extract_edge_loops(board) }
-    for r in board.gr_rects { if r.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-    for p in board.gr_polys { if p.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-    for c in board.gr_circles { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-    for c in board.gr_curves { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-    for fp in board.footprints {
-        for r in fp.rects { if r.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-        for p in fp.polys { if p.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-        for c in fp.circles { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-        for c in fp.curves { if c.layer == "Edge.Cuts" { return kicad_cli.ipc2581.extract_edge_loops(board) } }
-    }
-    let loops: Vec<Vec<kicad_cli.model.Pt>> = []
-    for ch in mut chains {
-        let ring: Vec<kicad_cli.model.Pt> = []
-        for i in 0..ch.len() {
-            let n = ch[(i + 1) % ch.len()].clone()
-            ch[i].x2 = n.x1
-            ch[i].y2 = n.y1
-            let e = ch[i]
-            ring.push(kicad_cli.model.Pt { x: e.x1, y: -e.y1 })
-            if e.is_arc { profile_arc(mut ring, e) }
-        }
-        loops.push(move ring)
-    }
-    move loops
 }
 
 priv fn build_rout_features(board: kicad_cli.model.BoardModel, chains: [Vec<RoutElem>], open_chain: bool, merged: bool) -> str {
@@ -2201,6 +2141,12 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StackupFile Version=\"8.1\" DefaultUnits=\"MM\">\n")
     let company = board.company.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
     b.push_str("  <EdaData CompanyName=\"$company\">\n    <Specs>\n      <Spec SpecName=\"pcb\">\n")
+    let f_mask = layer_export_name(board, "F.Mask")
+    let f_paste = layer_export_name(board, "F.Paste")
+    let f_silkscreen = layer_export_name(board, "F.Silkscreen")
+    let b_mask = layer_export_name(board, "B.Mask")
+    let b_paste = layer_export_name(board, "B.Paste")
+    let b_silkscreen = layer_export_name(board, "B.Silkscreen")
     // F.Mask material
     let fm_th: i64 = 10000
     let fm_eps = "3.3"
@@ -2210,7 +2156,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { fm_eps = sm.epsilon.clone() }
         fm_mat = sm.material.clone()
     }
-    b.push_str("        <Material MaterialName=\"f.mask\">\n")
+    b.push_str("        <Material MaterialName=\"$f_mask\">\n")
     b.push_str("          <Dielectric DielectricType=\"OTHER\" OtherSubType=\"SOLDER_MASK\"")
     if !fm_mat.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(fm_mat); b.push_str("\"") }
     b.push_str(">\n")
@@ -2272,7 +2218,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { bm_eps = sm.epsilon.clone() }
         bm_mat = sm.material.clone()
     }
-    b.push_str("        <Material MaterialName=\"b.mask\">\n")
+    b.push_str("        <Material MaterialName=\"$b_mask\">\n")
     b.push_str("          <Dielectric DielectricType=\"OTHER\" OtherSubType=\"SOLDER_MASK\"")
     if !bm_mat.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(bm_mat); b.push_str("\"") }
     b.push_str(">\n")
@@ -2293,9 +2239,9 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     b.push_str("      </Spec>\n    </Specs>\n    <Stackup StackupName=\"pcb\" StackupThickness=\"")
     b.push_str(th_mm); b.push_str("\" Units=\"MM\" WhereMeasured=\"MASK\">\n      <Group GroupName=\"pcb\">\n")
     if has_top_parts { b.push_str("        <Layer LayerName=\"comp_+_top\" LayerType=\"COMPONENT\"/>\n") }
-    if enabled_layer(board, "F.Silkscreen") { b.push_str("        <Layer LayerName=\"f.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"TOP\"/>\n") }
-    if enabled_layer(board, "F.Paste") { b.push_str("        <Layer LayerName=\"f.paste\" LayerType=\"SOLDER_PASTE\" Side=\"TOP\"/>\n") }
-    b.push_str("        <Layer LayerName=\"f.mask\" LayerType=\"SOLDER_MASK\" Side=\"TOP\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"f.mask\"/>\n          </SpecRef>\n        </Layer>\n")
+    if enabled_layer(board, "F.Silkscreen") { b.push_str("        <Layer LayerName=\"$f_silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"TOP\"/>\n") }
+    if enabled_layer(board, "F.Paste") { b.push_str("        <Layer LayerName=\"$f_paste\" LayerType=\"SOLDER_PASTE\" Side=\"TOP\"/>\n") }
+    b.push_str("        <Layer LayerName=\"$f_mask\" LayerType=\"SOLDER_MASK\" Side=\"TOP\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"$f_mask\"/>\n          </SpecRef>\n        </Layer>\n")
     for ci in 0..cu_layers.len() {
         let lname = copper_name(board, cu_layers[ci])
         let side = if ci == 0 { "TOP" } else if ci + 1 == cu_layers.len() { "BOTTOM" } else { "INNER" }
@@ -2309,9 +2255,9 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
             }
         }
     }
-    b.push_str("        <Layer LayerName=\"b.mask\" LayerType=\"SOLDER_MASK\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"b.mask\"/>\n          </SpecRef>\n        </Layer>\n")
-    if enabled_layer(board, "B.Paste") { b.push_str("        <Layer LayerName=\"b.paste\" LayerType=\"SOLDER_PASTE\" Side=\"BOTTOM\"/>\n") }
-    if enabled_layer(board, "B.Silkscreen") { b.push_str("        <Layer LayerName=\"b.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"BOTTOM\"/>\n") }
+    b.push_str("        <Layer LayerName=\"$b_mask\" LayerType=\"SOLDER_MASK\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"$b_mask\"/>\n          </SpecRef>\n        </Layer>\n")
+    if enabled_layer(board, "B.Paste") { b.push_str("        <Layer LayerName=\"$b_paste\" LayerType=\"SOLDER_PASTE\" Side=\"BOTTOM\"/>\n") }
+    if enabled_layer(board, "B.Silkscreen") { b.push_str("        <Layer LayerName=\"$b_silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"BOTTOM\"/>\n") }
     if has_bot_parts { b.push_str("        <Layer LayerName=\"comp_+_bot\" LayerType=\"COMPONENT\"/>\n") }
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
@@ -3100,10 +3046,24 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     let back = copper_name(board, "B.Cu")
     let span = drill_span(board)
     let used: Vec<str> = ["comp_+_top", "comp_+_bot", "rout", "tenting_front", "tenting_back", "plugging_front", "plugging_back", "covering_front", "covering_back",
-        "drill_plated_$span", "drill_non-plated_$span", "f.mask", "b.mask", "f.paste", "b.paste",
-        "f.silkscreen", "b.silkscreen", "f.fab", "b.fab", "f.courtyard", "b.courtyard", "margin"]
+        "drill_plated_$span", "drill_non-plated_$span"]
+    let docs: Vec<str> = [
+        "F.Adhesive", "B.Adhesive",
+        "User.Drawings", "User.Comments", "User.Eco1", "User.Eco2",
+        "Margin", "B.Courtyard", "F.Courtyard", "B.Fab", "F.Fab",
+    ]
     for layer in board.layers {
-        if !layer.name.ends_with(".Cu") { used.push(layer_export_name(board, layer.name)) }
+        if layer.name.starts_with("User.") && layer.name.len() > 5 && layer.name.byte(5) >= 48 && layer.name.byte(5) <= 57 {
+            docs.push(layer.name.clone())
+        }
+    }
+    let layers = docs.clone()
+    for name in ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen"] { layers.push(name.clone()) }
+    for name in layers {
+        if !name.ends_with(".Mask") && !enabled_layer(board, name) { continue }
+        let label = layer_export_name(board, name)
+        if label.is_empty() || used.contains(label) || label.starts_with("dielectric_") || label.starts_with("drill_") || label.starts_with("filling_") || label.starts_with("capping_") { return false }
+        used.push(label)
     }
     for layer in board.layers {
         if !layer.name.ends_with(".Cu") { continue }
@@ -3167,7 +3127,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
 
     // steps/pcb/profile
     let (chains, open_chain) = rout_chains(board)
-    let loops = routed_profile(board, mut chains, open_chain)
+    let loops = kicad_cli.ipc2581.extract_edge_loops(board)
     let prof = std.bytes.Bytes.new()
     prof.push_str("UNITS=MM\nF 1\nS P 0 ;;\n")
     // Clip the holes together with the outer outline so the path order and
@@ -3292,14 +3252,14 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     // 2. Front silk, paste, mask
     for spec in [("F.Silkscreen", "SILK_SCREEN"), ("F.Paste", "SOLDER_PASTE"), ("F.Mask", "SOLDER_MASK")] {
         if spec.1 != "SOLDER_MASK" && !enabled_layer(board, spec.0) { continue }
-        let lname = odb_layer_name(spec.0)
+        let lname = layer_export_name(board, spec.0)
         push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
         let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
-        let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
+        let al = build_layer_attrlist(board, spec.0, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
     }
     let ties: Vec<Tie> = []
@@ -3340,14 +3300,14 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     // 4. Back mask, paste, silk
     for spec in [("B.Mask", "SOLDER_MASK"), ("B.Paste", "SOLDER_PASTE"), ("B.Silkscreen", "SILK_SCREEN")] {
         if spec.1 != "SOLDER_MASK" && !enabled_layer(board, spec.0) { continue }
-        let lname = odb_layer_name(spec.0)
+        let lname = layer_export_name(board, spec.0)
         push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
         let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
-        let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
+        let al = build_layer_attrlist(board, spec.0, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
     }
     // 5. Drills + rout
@@ -3390,16 +3350,6 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     row += 1
 
     // 6. Misc document layers in KiCad's exact order
-    let docs: Vec<str> = [
-        "F.Adhesive", "B.Adhesive",
-        "User.Drawings", "User.Comments", "User.Eco1", "User.Eco2",
-        "Margin", "B.Courtyard", "F.Courtyard", "B.Fab", "F.Fab",
-    ]
-    for layer in board.layers {
-        if layer.name.starts_with("User.") && layer.name.len() > 5 && layer.name.byte(5) >= 48 && layer.name.byte(5) <= 57 {
-            docs.push(layer.name.clone())
-        }
-    }
     for lay in docs {
         if !enabled_layer(board, lay) { continue }
         let lname = layer_export_name(board, lay)
@@ -4206,6 +4156,32 @@ test "ODB uses custom non-copper layer labels, omits empty drill layers, and def
         assert fsilk.contains("material=not_specified")
         let stackup = std.sys.Fs.read_text("/out/matrix/stackup.xml")?
         assert stackup.contains("DielectricConstant_Dk=\"3.30\"") && !stackup.contains("drill_plated_") && !stackup.contains("drill_non-plated_")
+    }
+}
+
+test "ODB custom mask, paste and silk names agree in matrix, files and stackup" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal)
+            (1 "F.Mask" user "Top Solder") (13 "F.Paste" user "Top Paste")
+            (7 "B.SilkS" user "Bottom Overlay")))"#
+        let board = kicad_cli.model.parse_board(src, "Custom")
+        assert export_odb_dir(board, "/out")
+        let matrix = std.sys.Fs.read_text("/out/matrix/matrix")?
+        let xml = std.sys.Fs.read_text("/out/matrix/stackup.xml")?
+        for name in ["top_solder","top_paste","bottom_overlay"] {
+            assert matrix.contains(name) && xml.contains(name)
+            assert std.sys.Fs.read_text("/out/steps/pcb/layers/$name/features")?.contains("UNITS=MM")
+        }
+    }
+}
+
+test "ODB refuses colliding technical labels before creating output" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal)
+            (1 "F.Mask" user "Top Coat") (13 "F.Paste" user "TOP_COAT")))"#
+        let board = kicad_cli.model.parse_board(src, "Collision")
+        assert !export_odb_dir(board, "/out")
+        assert !(try std.sys.Fs.stat("/out")).is_ok()
     }
 }
 
