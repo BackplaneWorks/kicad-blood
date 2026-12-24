@@ -225,12 +225,12 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 ### DRC against `kicad-cli pcb drc`
 
-At `046855f`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For types capped at 199, only missing findings count.
+At `1a8ebb6`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. The script treats any board and type with 199 or more reference findings as capped and skips extra findings for that type. It accepts a different board-edge segment for the same object in edge-clearance checks.
 
 | Set | Result |
 | --- | --- |
 | FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched, including library checks and the three previously missing text strokes |
-| KiCad QA and plugin boards | 329/374 matched. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
+| KiCad QA and plugin boards | 337/374 matched with endpoint checks, 340/374 with the default open-connection count comparison. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
 
 On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 additional findings unverified.
 
@@ -240,8 +240,8 @@ The default drawing sheet uses title-block fields, project variables and four pr
 
 | Rule | KiCad | Matched | Missed | Extra |
 | --- | ---: | ---: | ---: | ---: |
-| `clearance` | 4754 | 4721 | 33 | 9 |
-| `unconnected_items` | 2611 | 2606 | 5 | 0 |
+| `clearance` | 4754 | 4751 | 3 | 1 |
+| `unconnected_items` | 2611 | 2567 | 44 | 1 |
 | `lib_footprint_issues` | 1699 | 1699 | 0 | 0 |
 | `silk_over_copper` | 1412 | 1396 | 16 | 3 |
 | `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 |
@@ -255,18 +255,20 @@ The default drawing sheet uses title-block fields, project variables and four pr
 | `unresolved_variable` | 9 | 9 | 0 | 0 |
 | `copper_sliver` | 7 | 6 | 1 | 4 |
 
-Earlier incremental runs compared retained findings plus a partial check with a full check after each edit. The move test recorded zero differences across 12,716 moves. `PROBE BOARD 3 splice` removes up to three sampled tracks, arcs or vias separately and restores each in place. Before library checks were added, 1,318 deletion and restoration operations across 244 routed boards produced zero differences. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
+With `--strict-ratsnest`, 2,567 of 2,611 reported open connections matched by unordered endpoint UUID pair. Four matched pairs differed in severity or exclusion. Without the flag all 2,611 matched by count under the cap rules. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
 
-| Board | Items | Partial check, worst of the moves | Rebuild of lookup tables | File to full result | `kicad-cli` |
+Incremental tests compare retained findings plus a partial check with a full check after each edit. At `1a8ebb6`, `PROBE BOARD 5` produced zero differences across 1,537 moves on 370 boards with eligible items. `PROBE BOARD 3 splice` removes up to three sampled tracks, arcs or vias separately and restores each in place. At `1a8ebb6`, 659 deletions and 659 restorations across 244 routed boards produced zero differences. The incremental probe compares engine findings before external library checks. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
+
+Single sequential runs of `PROBE BOARD 5` at `1a8ebb6`, in milliseconds. Preparation rebuilds lookup tables. The partial column reports the slowest move, while preparation and full check are for the last move. The probe skips footprints and items without geometry.
+
+| Board | Items | Moves | Worst partial check | Last preparation | Last full check |
 | --- | --- | --- | --- | --- | --- |
-| VCU118 | 254k | 8 to 18 ms | 222 ms | 846 ms | 3398 ms |
-| vme-wren | 133k | 1.5 to 2 ms | 53 ms | 223 ms | 1704 ms |
-| Quad Power Profiler | 40k | 3.9 ms | 21 ms | 279 ms | 2481 ms |
-| FM1 main | 7.9k | 1.6 ms | 5 ms | 33 ms | 489 ms |
+| VCU118 | 254k | 5 | 360.94 | 251.30 | 461.11 |
+| vme-wren | 134k | 3 | 72.83 | 71.91 | 94.22 |
+| Quad Power Profiler | 40k | 4 | 17.30 | 28.61 | 140.75 |
+| FM1 main | 7.9k | 4 | 2.71 | 5.33 | 6.97 |
 
-`kicad-cli` times include its start-up and the checks missing here. The lookup tables are rebuilt after every edit, so an edit costs the third and fourth columns together: over 100 ms on VCU118. `StreamIncrementalDrc` keeps nothing between calls and parses the board each time: median 38 ms on FM1 main and 337 ms on Quad Power Profiler with 12 edits.
-
-The timing table predates the new checks. The sub-10 ms edit target remains unverified. The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, merged or rounded sliver boundaries, creepage near overlapping conductors and curved openings, uncached or multi-contour TrueType glyphs, custom drawing sheets and schematic parity. Library checks depend on the supplied tables and library paths.
+The sub-10 ms target remains unmet on the larger boards. The partial check still computes the ratsnest across all open nets. The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, merged or rounded sliver boundaries, creepage near overlapping conductors and curved openings, uncached or multi-contour TrueType glyphs, custom drawing sheets and schematic parity. Library checks depend on the supplied tables and library paths.
 
 ### ERC against `kicad-cli sch erc` (87de17c, fab07da)
 
