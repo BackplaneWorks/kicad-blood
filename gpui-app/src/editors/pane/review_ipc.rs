@@ -155,6 +155,8 @@ impl KicadBloodPane {
             for (pill, net) in banner.nets.iter_mut().zip(&r.nets) {
                 (pill.visible, pill.unrouted) = (!net.hidden, net.unrouted);
             }
+            // What still needs routing is never among the "+12 nets".
+            banner.nets.sort_by_key(|n| n.unrouted == 0);
             if same {
                 (banner.callouts_expanded, banner.selected_callout) = old;
             }

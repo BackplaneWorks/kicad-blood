@@ -79,6 +79,8 @@ impl Dsu {
 #[derive(Debug, Clone, Default)]
 struct LibSymbolPins {
     is_power: bool,
+    /// Only a power input gives its symbol's value to the net. PWR_FLAG has an output.
+    power_in: bool,
     /// `(unit, pin_number, [x, y])` in symbol-local Y-up mm.
     pins: Vec<(u32, String, XY)>,
 }
@@ -93,6 +95,7 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
         let extends = sym.get("extends").map(|e| e.arg(0));
         let mut info = LibSymbolPins {
             is_power: sym.get("power").is_some(),
+            power_in: false,
             pins: Vec::new(),
         };
         for sub in sym.all("symbol") {
@@ -106,6 +109,7 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
             for pin in sub.all("pin") {
                 if let Some(at) = pin.xy("at") {
                     let num = pin.get("number").map(|n| n.arg(0)).unwrap_or_default();
+                    info.power_in |= pin.arg(0) == "power_in";
                     info.pins.push((unit, num, at));
                 }
             }
@@ -121,6 +125,7 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
                 info.is_power |= base.is_power;
                 if info.pins.is_empty() {
                     info.pins = base.pins.clone();
+                    info.power_in = base.power_in;
                 }
             }
         }
@@ -187,6 +192,7 @@ struct SheetSymbol {
     value: String,
     at: XY,
     is_power: bool,
+    names_net: bool,
     pin_positions: Vec<(String, XY)>,
     bounds: Rect,
 }
@@ -195,7 +201,7 @@ struct SheetSymbol {
 struct SheetBlock {
     uuid: String,
     bounds: Rect,
-    /// `(pin_name, pin_uuid, at)`
+    /// `(net name, pin_uuid, at)`. A pin's name is its own sheet's: `/USB_Output/D+`.
     pins: Vec<(String, String, XY)>,
 }
 
@@ -325,6 +331,7 @@ impl SheetConnectivity {
             let is_power = reference.starts_with('#')
                 || lib_info.is_some_and(|i| i.is_power);
 
+            let names_net = lib_info.map_or(is_power, |i| i.is_power && i.power_in);
             let mut pin_positions = Vec::new();
             let mut bounds = [at[0] - 2.54, at[1] - 2.54, at[0] + 2.54, at[1] + 2.54];
             if let Some(info) = lib_info {
@@ -349,6 +356,7 @@ impl SheetConnectivity {
                 value,
                 at,
                 is_power,
+                names_net,
                 pin_positions,
                 bounds,
             });
@@ -359,9 +367,10 @@ impl SheetConnectivity {
             let size = sh.xy("size").unwrap_or([20.0, 20.0]);
             let bounds = [at[0], at[1], at[0] + size[0], at[1] + size[1]];
             let mut pins = Vec::new();
+            let own = sym_prop(sh, "Sheetname");
             for p in sh.all("pin") {
                 if let Some(pat) = p.xy("at") {
-                    pins.push((p.arg(0), node_uuid(p), pat));
+                    pins.push((format!("/{own}/{}", p.arg(0)), node_uuid(p), pat));
                 }
             }
             sheets.push(SheetBlock {
@@ -440,7 +449,7 @@ impl SheetConnectivity {
             name_roots.entry(l.text.clone()).or_default().push(r);
         }
         for s in &symbols {
-            if s.is_power && !s.value.is_empty() {
+            if s.names_net && !s.value.is_empty() {
                 for (_, p) in &s.pin_positions {
                     let r = dsu.find(pt_id[&bucket(*p)]);
                     root_nets.entry(r).or_default().insert(s.value.clone());
@@ -855,6 +864,53 @@ mod tests {
 
         // R1 ref lookup works
         assert_eq!(conn.ref_uuids.get("R1").unwrap(), &vec!["sym-r1".to_string()]);
+    }
+
+    /// Compares with KiCad's netlist: `kicad-cli sch export netlist --format kicadsexpr`.
+    #[test]
+    #[ignore = "requires KICAD_TEST_SCH and KICAD_TEST_NET"]
+    fn nets_reach_the_same_parts_as_in_kicad() {
+        let var = |v| PathBuf::from(std::env::var_os(v).unwrap());
+        let conn = SheetConnectivity::from_file(&var("KICAD_TEST_SCH")).unwrap();
+        let text = std::fs::read_to_string(var("KICAD_TEST_NET")).unwrap();
+        let list = sexpr::parse(&text).unwrap();
+        let of: HashMap<&str, &str> =
+            conn.ref_uuids.iter().flat_map(|(r, ids)| ids.iter().map(move |id| (id.as_str(), r.as_str()))).collect();
+        let mut nets: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for net in list.get("nets").unwrap().all("net") {
+            let refs = net.all("node").map(|n| n.get("ref").unwrap().arg(0)).filter(|r| conn.ref_uuids.contains_key(r));
+            nets.insert(net.get("name").unwrap().arg(0), refs.collect());
+        }
+        let (mut same, mut other, mut wrong) = (0, vec![], vec![]);
+        for (name, ids) in &conn.net_symbols {
+            let ours: BTreeSet<String> = ids.iter().map(|id| of[id.as_str()].to_owned()).collect();
+            // A label's net has the sheet's path in front.
+            let theirs: Vec<_> = nets.iter().filter(|(n, r)| (*n == name || n.ends_with(&format!("/{name}"))) && !r.is_empty()).collect();
+            if theirs.is_empty() {
+                other.push(name);
+            } else if theirs.iter().any(|(_, r)| **r == ours) {
+                same += 1;
+            } else {
+                wrong.push(format!("{name}: {ours:?} {theirs:?}"));
+            }
+        }
+        eprintln!("{same} same, {} named otherwise {other:?}", other.len());
+        assert!(wrong.is_empty() && (same > 0 || conn.net_symbols.is_empty()), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_power_flag_names_nothing_and_sheet_pins_are_their_sheets() {
+        let text = r##"(kicad_sch
+  (lib_symbols (symbol "power:PWR_FLAG" (power) (symbol "PWR_FLAG_0_0" (pin power_out line (at 0 0 90) (length 0) (name "") (number "1")))))
+  (label "A" (at 0 0 0) (uuid "a")) (label "B" (at 10 0 0) (uuid "b"))
+  (symbol (lib_id "power:PWR_FLAG") (at 0 0 0) (unit 1) (uuid "f1") (property "Reference" "#FLG1") (property "Value" "PWR_FLAG"))
+  (symbol (lib_id "power:PWR_FLAG") (at 10 0 0) (unit 1) (uuid "f2") (property "Reference" "#FLG2") (property "Value" "PWR_FLAG"))
+  (sheet (at 0 0) (size 5 5) (uuid "s1") (property "Sheetname" "One") (pin "D+" bidirectional (at 0 0 0) (uuid "p1")))
+  (sheet (at 10 0) (size 5 5) (uuid "s2") (property "Sheetname" "Two") (pin "D+" bidirectional (at 10 0 0) (uuid "p2"))))"##;
+        let conn = SheetConnectivity::from_str(PathBuf::new(), String::new(), text).unwrap();
+        assert_eq!(conn.net_uuids["A"], ["a", "f1", "p1", "s1"]);
+        assert_eq!(conn.net_uuids["/Two/D+"], ["b", "f2", "p2", "s2"]);
+        assert!(!conn.net_uuids.contains_key("PWR_FLAG"));
     }
 
     #[test]
