@@ -1,0 +1,649 @@
+/// KiCad 10 schematic items (`KOT_SCH_*`) between S-expression file text and
+/// `kiapi.schematic.types.*` protobuf messages for `GetItems`, `GetItemsById`,
+/// `CreateItems`, and `UpdateItems`.
+namespace kicad_ipc
+
+pub const KOT_SCH_JUNCTION: u64 = 19
+pub const KOT_SCH_NO_CONNECT: u64 = 20
+pub const KOT_SCH_BUS_WIRE_ENTRY: u64 = 21
+pub const KOT_SCH_BUS_BUS_ENTRY: u64 = 22
+pub const KOT_SCH_LINE: u64 = 23
+pub const KOT_SCH_TEXT: u64 = 27
+pub const KOT_SCH_LABEL: u64 = 30
+pub const KOT_SCH_GLOBAL_LABEL: u64 = 31
+pub const KOT_SCH_HIER_LABEL: u64 = 32
+pub const KOT_SCH_SYMBOL: u64 = 35
+pub const KOT_SCH_SHEET: u64 = 37
+
+pub fn sch_kind_of(item_text: str) -> u64 {
+    let h = opening(item_text)
+    match h {
+        "(junction" => KOT_SCH_JUNCTION,
+        "(no_connect" => KOT_SCH_NO_CONNECT,
+        "(bus_entry" => KOT_SCH_BUS_WIRE_ENTRY,
+        "(wire" | "(bus" | "(polyline" => KOT_SCH_LINE,
+        "(text" => KOT_SCH_TEXT,
+        "(label" => KOT_SCH_LABEL,
+        "(global_label" => KOT_SCH_GLOBAL_LABEL,
+        "(hierarchical_label" => KOT_SCH_HIER_LABEL,
+        "(symbol" => KOT_SCH_SYMBOL,
+        "(sheet" => KOT_SCH_SHEET,
+        _ => 0,
+    }
+}
+
+pub fn sch_type_name(kind: u64) -> str {
+    match kind {
+        19 => "kiapi.schematic.types.Junction",
+        20 => "kiapi.schematic.types.NoConnectMarker",
+        21 | 22 => "kiapi.schematic.types.BusEntry",
+        23 => "kiapi.schematic.types.SchematicLine",
+        27 => "kiapi.schematic.types.SchematicText",
+        30 => "kiapi.schematic.types.LocalLabel",
+        31 => "kiapi.schematic.types.GlobalLabel",
+        32 => "kiapi.schematic.types.HierarchicalLabel",
+        35 => "kiapi.schematic.types.SchematicSymbolInstance",
+        37 => "kiapi.schematic.types.SheetSymbol",
+        _ => "",
+    }
+}
+
+pub fn sch_type_kind(url: str) -> u64 {
+    if url.ends_with("kiapi.schematic.types.Junction") { return KOT_SCH_JUNCTION }
+    if url.ends_with("kiapi.schematic.types.NoConnectMarker") { return KOT_SCH_NO_CONNECT }
+    if url.ends_with("kiapi.schematic.types.BusEntry") { return KOT_SCH_BUS_WIRE_ENTRY }
+    if url.ends_with("kiapi.schematic.types.SchematicLine") { return KOT_SCH_LINE }
+    if url.ends_with("kiapi.schematic.types.SchematicText") { return KOT_SCH_TEXT }
+    if url.ends_with("kiapi.schematic.types.LocalLabel") { return KOT_SCH_LABEL }
+    if url.ends_with("kiapi.schematic.types.GlobalLabel") { return KOT_SCH_GLOBAL_LABEL }
+    if url.ends_with("kiapi.schematic.types.HierarchicalLabel") { return KOT_SCH_HIER_LABEL }
+    if url.ends_with("kiapi.schematic.types.SchematicSymbolInstance") { return KOT_SCH_SYMBOL }
+    if url.ends_with("kiapi.schematic.types.SheetSymbol") { return KOT_SCH_SHEET }
+    0
+}
+
+priv fn sch_quote(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        if b == '\n' { out.push("\\n") } else { out.push_byte(b) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn sch_mm(nm: i64) -> str { kicad_scene.millimetres(nm) }
+
+priv fn sch_deg(udeg: i64) -> str {
+    let d = udeg / 1_000_000
+    let rem = udeg % 1_000_000
+    if rem == 0 { return "$d" }
+    kicad_scene.millimetres(udeg)
+}
+
+priv fn put_sch_text(mut o: std.bytes.Bytes, num: u64, value: str, x: i64, y: i64, deg: f64) {
+    let tm = std.bytes.Bytes.new()
+    put_pos(mut tm, 2, Pos { x, y })
+    if deg != 0.0 {
+        let am = std.bytes.Bytes.new()
+        let ang = std.bytes.Bytes.new()
+        put_double(mut ang, 1, deg)
+        put_message(mut am, 4, ang)
+        put_message(mut tm, 3, am)
+    }
+    put_text(mut tm, 5, value)
+    put_message(mut o, num, tm)
+}
+
+priv fn put_sch_field(mut o: std.bytes.Bytes, num: u64, name: str, value: str, x: i64, y: i64, deg: f64, visible: bool) {
+    let fm = std.bytes.Bytes.new()
+    put_text(mut fm, 2, name)
+    put_sch_text(mut fm, 3, value, x, y, deg)
+    put_bool(mut fm, 4, visible)
+    put_message(mut o, num, fm)
+}
+
+priv fn put_sch_lib_id(mut o: std.bytes.Bytes, num: u64, lib_id: str) {
+    let m = std.bytes.Bytes.new()
+    let c = lib_id.find(":") catch { NotFound { .. } => lib_id.len() }
+    if c < lib_id.len() {
+        put_text(mut m, 1, lib_id[0..c])
+        put_text(mut m, 2, lib_id[c + 1..lib_id.len()])
+    } else {
+        put_text(mut m, 2, lib_id)
+    }
+    put_message(mut o, num, m)
+}
+
+priv fn angle_to_sso(deg: i64) -> u64 {
+    let a = deg % 360
+    if a < 0 { a += 360 }
+    if a == 90 { return 2 }
+    if a == 180 { return 3 }
+    if a == 270 { return 4 }
+    1
+}
+
+priv fn sso_to_angle(sso: u64) -> i64 {
+    match sso {
+        2 => 90,
+        3 => 180,
+        4 => 270,
+        _ => 0,
+    }
+}
+
+priv fn shape_to_enum(s: str) -> u64 {
+    match s {
+        "input" => 1,
+        "output" => 2,
+        "bidirectional" => 3,
+        "tri_state" => 4,
+        "passive" => 5,
+        _ => 0,
+    }
+}
+
+priv fn enum_to_shape(v: u64) -> str {
+    match v {
+        1 => "input",
+        2 => "output",
+        3 => "bidirectional",
+        4 => "tri_state",
+        5 => "passive",
+        _ => "passive",
+    }
+}
+
+priv fn angle_to_spin(deg: i64) -> u64 {
+    let a = deg % 360
+    if a < 0 { a += 360 }
+    if a == 90 { return 2 }
+    if a == 180 { return 3 }
+    if a == 270 { return 4 }
+    1
+}
+
+priv fn spin_to_angle(spin: u64) -> i64 {
+    match spin {
+        2 => 90,
+        3 => 180,
+        4 => 270,
+        _ => 0,
+    }
+}
+
+priv fn read_at_node(src: str, nodes: [kicad_sexpr.Node], node: u64) -> (i64, i64, i64) {
+    let x: i64 = 0
+    let y: i64 = 0
+    let a: i64 = 0
+    if node + 3 < nodes[node].after {
+        x = kicad_scene.nano(src[nodes[node + 2].start..nodes[node + 2].end].clone())
+        y = kicad_scene.nano(src[nodes[node + 3].start..nodes[node + 3].end].clone())
+    }
+    if node + 4 < nodes[node].after {
+        a = kicad_scene.nano(src[nodes[node + 4].start..nodes[node + 4].end].clone()) / 1_000_000
+    }
+    (x, y, a)
+}
+
+priv fn prop_hidden(src: str, nodes: [kicad_sexpr.Node], prop_node: u64) -> bool {
+    let j = prop_node + 2
+    while j < nodes[prop_node].after {
+        if head(src, nodes, j) == "effects" {
+            let k = j + 2
+            while k < nodes[j].after {
+                let tok = src[nodes[k].start..nodes[k].end]
+                if tok == "hide" { return true }
+                if head(src, nodes, k) == "hide" && k + 2 < nodes[k].after {
+                    if src[nodes[k + 2].start..nodes[k + 2].end] == "yes" { return true }
+                }
+                k = nodes[k].after
+            }
+        }
+        j = nodes[j].after
+    }
+    false
+}
+
+/// Encode any schematic item S-expression as `(type_name, protobuf_bytes)`.
+pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.bytes.Bytes)> {
+    let kind = sch_kind_of(item_text)
+    if kind == 0 { return .None }
+    let nodes = kicad_sexpr.parse(item_text) catch { _ => return .None }
+    if nodes.is_empty() { return .None }
+    let o = std.bytes.Bytes.with_capacity(256)
+    put_id(mut o, 1, id)
+
+    if kind == KOT_SCH_JUNCTION {
+        let x: i64 = 0
+        let y: i64 = 0
+        let diam: i64 = 0
+        let j: u64 = 2
+        while j < nodes[0].after {
+            let h = head(item_text, nodes, j)
+            if h == "at" { let p = read_at_node(item_text, nodes, j); x = p.0; y = p.1 }
+            else if h == "diameter" && j + 2 < nodes[j].after {
+                diam = kicad_scene.nano(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+            }
+            j = nodes[j].after
+        }
+        put_pos(mut o, 2, Pos { x, y })
+        if diam > 0 { put_distance(mut o, 3, diam) }
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_NO_CONNECT {
+        let x: i64 = 0
+        let y: i64 = 0
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if head(item_text, nodes, j) == "at" { let p = read_at_node(item_text, nodes, j); x = p.0; y = p.1 }
+            j = nodes[j].after
+        }
+        put_pos(mut o, 2, Pos { x, y })
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_BUS_WIRE_ENTRY {
+        let x: i64 = 0
+        let y: i64 = 0
+        let sx: i64 = 2_540_000
+        let sy: i64 = 2_540_000
+        let j: u64 = 2
+        while j < nodes[0].after {
+            let h = head(item_text, nodes, j)
+            if h == "at" { let p = read_at_node(item_text, nodes, j); x = p.0; y = p.1 }
+            else if h == "size" && j + 3 < nodes[j].after {
+                sx = kicad_scene.nano(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+                sy = kicad_scene.nano(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
+            }
+            j = nodes[j].after
+        }
+        put_pos(mut o, 2, Pos { x, y })
+        put_pos(mut o, 3, Pos { x: sx, y: sy })
+        put_uint(mut o, 6, 1) // BET_WIRE_TO_BUS
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_LINE {
+        let h0 = opening(item_text)
+        let ltype: u64 = if h0 == "(wire" { 1 } else if h0 == "(bus" { 2 } else { 3 }
+        let pts: Vec<Pos> = []
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if head(item_text, nodes, j) == "pts" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if head(item_text, nodes, k) == "xy" && k + 3 < nodes[k].after {
+                        let px = kicad_scene.nano(item_text[nodes[k + 2].start..nodes[k + 2].end].clone())
+                        let py = kicad_scene.nano(item_text[nodes[k + 3].start..nodes[k + 3].end].clone())
+                        pts.push(Pos { x: px, y: py })
+                    }
+                    k = nodes[k].after
+                }
+            }
+            j = nodes[j].after
+        }
+        if pts.len() >= 2 {
+            put_pos(mut o, 2, pts[0])
+            put_pos(mut o, 3, pts[pts.len() - 1])
+        }
+        put_uint(mut o, 4, ltype)
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_LABEL || kind == KOT_SCH_GLOBAL_LABEL || kind == KOT_SCH_HIER_LABEL || kind == KOT_SCH_TEXT {
+        let txt = if 2 < nodes[0].after { kicad_scene.unquote(item_text[nodes[2].start..nodes[2].end].clone()) } else { "" }
+        let (x, y, ang) = (0i64, 0i64, 0i64)
+        let shape: u64 = 0
+        let j: u64 = 2
+        while j < nodes[0].after {
+            let h = head(item_text, nodes, j)
+            if h == "at" { let p = read_at_node(item_text, nodes, j); x = p.0; y = p.1; ang = p.2 }
+            else if h == "shape" && j + 2 < nodes[j].after {
+                shape = shape_to_enum(item_text[nodes[j + 2].start..nodes[j + 2].end])
+            }
+            j = nodes[j].after
+        }
+        if kind == KOT_SCH_TEXT {
+            put_sch_text(mut o, 2, txt, x, y, ang.to_f64())
+        } else {
+            put_pos(mut o, 2, Pos { x, y })
+            put_sch_text(mut o, 3, txt, x, y, ang.to_f64())
+            put_uint(mut o, 4, angle_to_spin(ang))
+            if kind != KOT_SCH_LABEL && shape > 0 { put_uint(mut o, 5, shape) }
+        }
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_SHEET {
+        let x: i64 = 0
+        let y: i64 = 0
+        let sx: i64 = 0
+        let sy: i64 = 0
+        let j: u64 = 2
+        while j < nodes[0].after {
+            let h = head(item_text, nodes, j)
+            if h == "at" { let p = read_at_node(item_text, nodes, j); x = p.0; y = p.1 }
+            else if h == "size" && j + 3 < nodes[j].after {
+                sx = kicad_scene.nano(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+                sy = kicad_scene.nano(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
+            } else if h == "property" && j + 3 < nodes[j].after {
+                let k = kicad_scene.unquote(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+                let v = kicad_scene.unquote(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
+                let (px, py, pa) = (x, y, 0i64)
+                let pk = j + 4
+                while pk < nodes[j].after {
+                    if head(item_text, nodes, pk) == "at" { let p = read_at_node(item_text, nodes, pk); px = p.0; py = p.1; pa = p.2 }
+                    pk = nodes[pk].after
+                }
+                let vis = !prop_hidden(item_text, nodes, j)
+                if k == "Sheetname" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis) }
+                else if k == "Sheetfile" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis) }
+                else { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis) }
+            }
+            j = nodes[j].after
+        }
+        put_pos(mut o, 2, Pos { x, y })
+        put_pos(mut o, 3, Pos { x: sx, y: sy })
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    if kind == KOT_SCH_SYMBOL {
+        // SheetPath (field 2)
+        if !sheet_id.is_empty() {
+            let sp = std.bytes.Bytes.new()
+            put_id(mut sp, 1, sheet_id)
+            put_text(mut sp, 2, "/")
+            put_message(mut o, 2, sp)
+        }
+        let lib_id = ""
+        let (x, y, ang) = (0i64, 0i64, 0i64)
+        let mx = false
+        let my = false
+        let unit: i64 = 1
+        let dnp = false
+        let in_bom = true
+        let on_board = true
+        let ex_sim = false
+        let locked = false
+        let j: u64 = 2
+        while j < nodes[0].after {
+            let h = head(item_text, nodes, j)
+            if h == "lib_id" && j + 2 < nodes[j].after {
+                lib_id = kicad_scene.unquote(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+            } else if h == "at" {
+                let p = read_at_node(item_text, nodes, j)
+                x = p.0; y = p.1; ang = p.2
+            } else if h == "mirror" && j + 2 < nodes[j].after {
+                let mv = item_text[nodes[j + 2].start..nodes[j + 2].end]
+                if mv == "x" { mx = true } else if mv == "y" { my = true }
+            } else if h == "unit" && j + 2 < nodes[j].after {
+                unit = std.num.parse_i64(item_text[nodes[j + 2].start..nodes[j + 2].end]) ?? 1
+            } else if h == "dnp" && j + 2 < nodes[j].after {
+                dnp = item_text[nodes[j + 2].start..nodes[j + 2].end] == "yes"
+            } else if h == "in_bom" && j + 2 < nodes[j].after {
+                in_bom = item_text[nodes[j + 2].start..nodes[j + 2].end] != "no"
+            } else if h == "on_board" && j + 2 < nodes[j].after {
+                on_board = item_text[nodes[j + 2].start..nodes[j + 2].end] != "no"
+            } else if h == "exclude_from_sim" && j + 2 < nodes[j].after {
+                ex_sim = item_text[nodes[j + 2].start..nodes[j + 2].end] == "yes"
+            } else if h == "locked" {
+                locked = true
+            } else if h == "property" && j + 3 < nodes[j].after {
+                let k = kicad_scene.unquote(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+                let v = kicad_scene.unquote(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
+                let (px, py, pa) = (x, y, 0i64)
+                let pk = j + 4
+                while pk < nodes[j].after {
+                    if head(item_text, nodes, pk) == "at" { let p = read_at_node(item_text, nodes, pk); px = p.0; py = p.1; pa = p.2 }
+                    pk = nodes[pk].after
+                }
+                let vis = !prop_hidden(item_text, nodes, j)
+                if k == "Reference" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis) }
+                else if k == "Value" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis) }
+                else if k == "Footprint" { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis) }
+                else if k == "Datasheet" { put_sch_field(mut o, 10, k, v, px, py, pa.to_f64(), vis) }
+                else if k == "Description" { put_sch_field(mut o, 11, k, v, px, py, pa.to_f64(), vis) }
+                else { put_sch_field(mut o, 19, k, v, px, py, pa.to_f64(), vis) }
+            }
+            j = nodes[j].after
+        }
+        put_pos(mut o, 3, Pos { x, y })
+        let tf = std.bytes.Bytes.new()
+        put_uint(mut tf, 1, angle_to_sso(ang))
+        put_bool(mut tf, 2, mx)
+        put_bool(mut tf, 3, my)
+        put_message(mut o, 4, tf)
+        put_uint(mut o, 5, if locked { 2 } else { 1 })
+        let attr = std.bytes.Bytes.new()
+        put_bool(mut attr, 1, ex_sim)
+        put_bool(mut attr, 2, !in_bom)
+        put_bool(mut attr, 3, !on_board)
+        put_bool(mut attr, 5, dnp)
+        put_message(mut o, 12, attr)
+        let um = std.bytes.Bytes.new()
+        put_int(mut um, 1, unit)
+        put_message(mut o, 13, um)
+        if !lib_id.is_empty() { put_sch_lib_id(mut o, 22, lib_id) }
+        return .Some((sch_type_name(kind), move o))
+    }
+
+    .None
+}
+
+// ---- Lossless S-expr mutation helpers for UpdateItems
+
+priv fn replace_child_at(src: str, x: i64, y: i64, has_angle: bool, deg: i64) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(src, nodes, j) == "at" {
+            let rep = if has_angle { "(at ${sch_mm(x)} ${sch_mm(y)} $deg)" } else { "(at ${sch_mm(x)} ${sch_mm(y)})" }
+            let out = src[0..nodes[j].start].clone()
+            out.push(rep)
+            out.push(src[nodes[j].end..src.len()])
+            return out
+        }
+        j = nodes[j].after
+    }
+    src.clone()
+}
+
+priv fn replace_first_string(src: str, new_text: str) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.len() < 3 { return src.clone() }
+    let out = src[0..nodes[2].start].clone()
+    out.push(sch_quote(new_text))
+    out.push(src[nodes[2].end..src.len()])
+    out
+}
+
+priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(src, nodes, j) == "property" && j + 3 < nodes[j].after {
+            let k = kicad_scene.unquote(src[nodes[j + 2].start..nodes[j + 2].end].clone())
+            if k == name {
+                let out = src[0..nodes[j + 3].start].clone()
+                out.push(sch_quote(val))
+                out.push(src[nodes[j + 3].end..src.len()])
+                return out
+            }
+        }
+        j = nodes[j].after
+    }
+    if src.ends_with(")") {
+        return "${src[0..src.len() - 1]}\n  (property ${sch_quote(name)} ${sch_quote(val)} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))\n)"
+    }
+    src.clone()
+}
+
+priv fn upsert_yes_no(src: str, tag: str, yes: bool) -> str {
+    let want = if yes { "yes" } else { "no" }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(src, nodes, j) == tag && j + 2 < nodes[j].after {
+            let out = src[0..nodes[j + 2].start].clone()
+            out.push(want)
+            out.push(src[nodes[j + 2].end..src.len()])
+            return out
+        }
+        j = nodes[j].after
+    }
+    if src.ends_with(")") {
+        return "${src[0..src.len() - 1]} ($tag $want))"
+    }
+    src.clone()
+}
+
+priv fn field_text_value(fb: [u8]) -> str { text(part(fb, 3), 5) }
+
+/// Losslessly apply a `kiapi.schematic.types.*` protobuf message onto an existing schematic item S-expr.
+pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8]) -> Result<str, str> {
+    let kind = sch_type_kind(url)
+    if kind == 0 { return .Err("unsupported schematic item type: $url") }
+    let out = existing_text.clone()
+
+    if kind == KOT_SCH_JUNCTION || kind == KOT_SCH_NO_CONNECT || kind == KOT_SCH_BUS_WIRE_ENTRY {
+        let pb = part(proto_bytes, 2)
+        if pb.len() > 0 {
+            out = replace_child_at(out, int(pb, 1), int(pb, 2), false, 0)
+        }
+        return .Ok(out)
+    }
+
+    if kind == KOT_SCH_LINE {
+        let p0 = part(proto_bytes, 2)
+        let p1 = part(proto_bytes, 3)
+        if p0.len() > 0 && p1.len() > 0 {
+            let nodes = kicad_sexpr.parse(out) catch { _ => return .Err("malformed schematic line") }
+            if !nodes.is_empty() {
+                let j: u64 = 2
+                while j < nodes[0].after {
+                    if head(out, nodes, j) == "pts" {
+                        let rep = "(pts (xy ${sch_mm(int(p0, 1))} ${sch_mm(int(p0, 2))}) (xy ${sch_mm(int(p1, 1))} ${sch_mm(int(p1, 2))}))"
+                        let next = out[0..nodes[j].start].clone()
+                        next.push(rep)
+                        next.push(out[nodes[j].end..out.len()])
+                        out = next
+                        break
+                    }
+                    j = nodes[j].after
+                }
+            }
+        }
+        return .Ok(out)
+    }
+
+    if kind == KOT_SCH_LABEL || kind == KOT_SCH_GLOBAL_LABEL || kind == KOT_SCH_HIER_LABEL || kind == KOT_SCH_TEXT {
+        let tb = if kind == KOT_SCH_TEXT { part(proto_bytes, 2) } else { part(proto_bytes, 3) }
+        if tb.len() > 0 && has(tb, 5) {
+            out = replace_first_string(out, text(tb, 5))
+        }
+        let pb = if kind == KOT_SCH_TEXT { part(tb, 2) } else { part(proto_bytes, 2) }
+        if pb.len() > 0 {
+            let ang: i64 = if kind == KOT_SCH_TEXT { 0 } else if has(proto_bytes, 4) { spin_to_angle(uint(proto_bytes, 4)) } else { 0 }
+            out = replace_child_at(out, int(pb, 1), int(pb, 2), true, ang)
+        }
+        return .Ok(out)
+    }
+
+    if kind == KOT_SCH_SHEET {
+        let pb = part(proto_bytes, 2)
+        if pb.len() > 0 { out = replace_child_at(out, int(pb, 1), int(pb, 2), false, 0) }
+        if has(proto_bytes, 7) { out = upsert_sch_property(out, "Sheetname", field_text_value(part(proto_bytes, 7))) }
+        if has(proto_bytes, 8) { out = upsert_sch_property(out, "Sheetfile", field_text_value(part(proto_bytes, 8))) }
+        return .Ok(out)
+    }
+
+    if kind == KOT_SCH_SYMBOL {
+        let pb = part(proto_bytes, 3)
+        let tf = part(proto_bytes, 4)
+        let ang: i64 = if tf.len() > 0 && has(tf, 1) { sso_to_angle(uint(tf, 1)) } else { 0 }
+        if pb.len() > 0 {
+            out = replace_child_at(out, int(pb, 1), int(pb, 2), true, ang)
+        }
+        if has(proto_bytes, 7) { out = upsert_sch_property(out, "Reference", field_text_value(part(proto_bytes, 7))) }
+        if has(proto_bytes, 8) { out = upsert_sch_property(out, "Value", field_text_value(part(proto_bytes, 8))) }
+        if has(proto_bytes, 9) { out = upsert_sch_property(out, "Footprint", field_text_value(part(proto_bytes, 9))) }
+        if has(proto_bytes, 10) { out = upsert_sch_property(out, "Datasheet", field_text_value(part(proto_bytes, 10))) }
+        if has(proto_bytes, 11) { out = upsert_sch_property(out, "Description", field_text_value(part(proto_bytes, 11))) }
+        for f in every(proto_bytes, 19) {
+            let fb = proto_bytes[f.from..f.to]
+            let fn_name = text(fb, 2)
+            if !fn_name.is_empty() { out = upsert_sch_property(out, fn_name, field_text_value(fb)) }
+        }
+        let ab = part(proto_bytes, 12)
+        if ab.len() > 0 {
+            if has(ab, 1) { out = upsert_yes_no(out, "exclude_from_sim", uint(ab, 1) != 0) }
+            if has(ab, 2) { out = upsert_yes_no(out, "in_bom", uint(ab, 2) == 0) }
+            if has(ab, 3) { out = upsert_yes_no(out, "on_board", uint(ab, 3) == 0) }
+            if has(ab, 5) { out = upsert_yes_no(out, "dnp", uint(ab, 5) != 0) }
+        }
+        return .Ok(out)
+    }
+
+    .Err("unsupported schematic item type: $url")
+}
+
+/// Create a new schematic item S-expression from a `kiapi.schematic.types.*` protobuf message.
+pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str) -> Result<str, str> {
+    let kind = sch_type_kind(url)
+    if kind == 0 { return .Err("unsupported schematic item type: $url") }
+    if kind == KOT_SCH_JUNCTION {
+        let pb = part(proto_bytes, 2)
+        let d = if has(proto_bytes, 3) { int(part(proto_bytes, 3), 1) } else { 0 }
+        return .Ok("(junction (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))}) (diameter ${sch_mm(d)}) (color 0 0 0 0) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_NO_CONNECT {
+        let pb = part(proto_bytes, 2)
+        return .Ok("(no_connect (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))}) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_BUS_WIRE_ENTRY {
+        let pb = part(proto_bytes, 2)
+        let sb = part(proto_bytes, 3)
+        let sx = if sb.len() > 0 { int(sb, 1) } else { 2_540_000 }
+        let sy = if sb.len() > 0 { int(sb, 2) } else { 2_540_000 }
+        return .Ok("(bus_entry (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))}) (size ${sch_mm(sx)} ${sch_mm(sy)}) (stroke (width 0) (type default)) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_LINE {
+        let p0 = part(proto_bytes, 2)
+        let p1 = part(proto_bytes, 3)
+        let tag = match uint(proto_bytes, 4) { 2 => "bus", 3 => "polyline", _ => "wire" }
+        return .Ok("($tag (pts (xy ${sch_mm(int(p0, 1))} ${sch_mm(int(p0, 2))}) (xy ${sch_mm(int(p1, 1))} ${sch_mm(int(p1, 2))})) (stroke (width 0) (type default)) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_LABEL || kind == KOT_SCH_GLOBAL_LABEL || kind == KOT_SCH_HIER_LABEL {
+        let pb = part(proto_bytes, 2)
+        let txt = text(part(proto_bytes, 3), 5)
+        let ang = spin_to_angle(uint(proto_bytes, 4))
+        let tag = if kind == KOT_SCH_LABEL { "label" } else if kind == KOT_SCH_GLOBAL_LABEL { "global_label" } else { "hierarchical_label" }
+        let sh = if kind == KOT_SCH_LABEL { "" } else { " (shape ${enum_to_shape(uint(proto_bytes, 5))})" }
+        return .Ok("($tag ${sch_quote(txt)}$sh (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} $ang) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_TEXT {
+        let tb = part(proto_bytes, 2)
+        let pb = part(tb, 2)
+        let txt = text(tb, 5)
+        return .Ok("(text ${sch_quote(txt)} (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} 0) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))")
+    }
+    if kind == KOT_SCH_SYMBOL {
+        let pb = part(proto_bytes, 3)
+        let tf = part(proto_bytes, 4)
+        let ang = if tf.len() > 0 && has(tf, 1) { sso_to_angle(uint(tf, 1)) } else { 0 }
+        let lb = part(proto_bytes, 22)
+        let nick = text(lb, 1)
+        let entry = text(lb, 2)
+        let lib_id = if nick.is_empty() { entry } else { "$nick:$entry" }
+        let base = "(symbol (lib_id ${sch_quote(lib_id)}) (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} $ang) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"$new_id\"))"
+        return sch_apply_proto(base, url, proto_bytes)
+    }
+    .Err("unsupported schematic create type: $url")
+}
