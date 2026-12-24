@@ -54,14 +54,40 @@ fn pick<'a>(wanted: &[String], names: &[&'a str]) -> (Vec<&'a str>, Vec<String>)
     (found, missing)
 }
 
+// The top-level netlist carries the names assigned across sheet pins.
+// Use the live session for the open sheet, even if it has never been saved.
+fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnectivity> {
+    use crate::editors::sexpr::parse;
+    let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
+    let tree = parse(&text).map_err(|e| e.to_string())?;
+    let file = file.canonicalize().unwrap_or(file);
+    let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let root = super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone());
+    let input = serde_json::json!({"path":file, "root":root});
+    let netlist = doc.zone_read("SchExportNetlist", &input)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
+        .and_then(|v| parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));
+    if let Err(e) = &netlist {
+        log::warn!("Using local schematic labels for review: {e}");
+    }
+    SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref().ok())
+}
+
+#[cfg(test)]
+impl Document {
+    pub(crate) fn review_connectivity(&mut self) -> R<SheetConnectivity> {
+        schematic_connectivity(self.engine.as_mut(), self.path.clone())
+    }
+}
+
 impl Doc {
     pub(super) fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
         let board = self.kind == KB_DOC_BOARD;
         let sheet = if board {
             None
         } else {
-            let text = String::from_utf8(self.render()?).map_err(|e| e.to_string())?;
-            Some(SheetConnectivity::from_str(Default::default(), String::new(), &text)?)
+            let path = self.folder.join(format!("{}.kicad_sch", self.project));
+            Some(schematic_connectivity(self, path)?)
         };
         let mut missing;
         let names: Vec<String>;
