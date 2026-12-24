@@ -886,7 +886,7 @@ impl LibraryEditor {
                     let from = fields.iter().position(|f| f.label == label).map_or(0, |i| i + 1);
                     let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Optional);
                     let i = from + fields[from.min(fields.len())..].iter().position(|f| typed(&f))?;
-                    let target = if let Target::Array(_) = target { Target::Array(i) } else { target };
+                    let target = if let Target::Array(_) = target { Target::Array(i) } else { target.clone() };
                     Some((target, fields[i].label.clone()))
                 });
                 if k.key == "enter" && matches!(target, Target::Array(_)) {
