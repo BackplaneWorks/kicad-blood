@@ -481,11 +481,22 @@ priv fn opening(item: str) -> str {
 }
 
 priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
-    if d.kind != DOC_PCB { return refuse(UNIMPLEMENTED, "GetItems on a schematic; kiapi.backplane.v2.ListItems gives its items as file text") }
     let ids = visible(d, c.actor)
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
     let all = kinds.is_empty()
+    if d.kind == DOC_SCH {
+        for id in ids {
+            let .Some(item) = seen_by(d, c.actor, id) else { continue }
+            let sk = sch_kind_of(item)
+            if sk == 0 { continue }
+            if !all && !kinds.contains(sk) { continue }
+            if sch_to_proto(item, id, d.id) is .Some((tname, pb)) {
+                put_any(mut o, 3, tname, pb.view_of())
+            }
+        }
+        return good("kiapi.common.commands.GetItemsResponse", move o)
+    }
     for k in kinds {
         if k == 0 || k > 17 { return refuse(BAD, "none of the requested types are valid for a Board object") }
     }
@@ -536,6 +547,13 @@ priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
         let id = text(body[f.from..f.to], 1).lower()
         let .Some(item) = seen_by(d, c.actor, id) else { continue }
         n += 1
+        if d.kind == DOC_SCH {
+            if sch_to_proto(item, id, d.id) is .Some((tname, pb)) {
+                put_any(mut o, 3, tname, pb.view_of())
+                continue
+            }
+            return refuse(UNIMPLEMENTED, "schematic item $id cannot be encoded; kiapi.backplane.v2.GetItem gives any item as file text")
+        }
         let kind = kind_of(item)
         if kind == 0 {
             if opening(item) == "(footprint" {
@@ -559,12 +577,75 @@ priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
 priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply needs { std.sys.Random } {
-    if d.kind != DOC_PCB { return refuse(UNIMPLEMENTED, "items of a schematic; kiapi.backplane.v2.AtomicCommit takes them as file text") }
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
     let late: Vec<kicad_doc.Edit> = []
     let batch: Set<str> = Set.new()
+    if d.kind == DOC_SCH {
+        for f in every(body, 2) {
+            let any = body[f.from..f.to]
+            let url = text(any, 1)
+            let sent = part(any, 2)
+            let row = Row { code: 1, words: "", kind: cut_slash(url), body: sent.to_vec() }
+            if sch_type_kind(url) == 0 {
+                row.code = 2
+                row.words = "Could not decode a valid schematic type from $url"
+                rows.push(move row)
+                continue
+            }
+            let id = text(part(sent, 1), 1).lower()
+            if creating && id.is_empty() { id = fresh_id() }
+            let old = seen_by(d, c.actor, id)
+            let there = old.is_some() || batch.contains(id)
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if creating && there {
+                row.code = 3
+                row.words = "an item with UUID $id already exists"
+            } else if !creating && !there {
+                row.code = 4
+                row.words = "an item with UUID $id does not exist"
+            } else {
+                let res = if creating { sch_create_proto(url, sent, id) } else { sch_apply_proto(old ?? "", url, sent) }
+                match move res {
+                    .Ok(updated) => {
+                        let _ = batch.insert(id.clone())
+                        let e = edit(d, id.clone(), .Some(updated.clone()))
+                        if !creating && held(d, c.actor, id, false) {
+                            row.code = 100
+                            late.push(move e)
+                        } else { edits.push(move e) }
+                        if sch_to_proto(updated, id, d.id) is .Some((_, pb)) { row.body = pb.into_vec() }
+                    },
+                    .Err(why_err) => {
+                        row.code = 7
+                        row.words = move why_err
+                    },
+                }
+            }
+            rows.push(move row)
+        }
+        if claimed(d, c, late) is .Some(r) { return move r }
+        if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
+        for e in late {
+            if !defer_edit(mut d, c, label, e) { return refuse(BUSY, "${e.id} is claimed by someone else") }
+        }
+        let o = std.bytes.Bytes.new()
+        put_uint(mut o, 2, 1)
+        for r in rows {
+            let st = std.bytes.Bytes.new()
+            put_uint(mut st, 1, r.code)
+            put_text(mut st, 2, r.words)
+            let m = std.bytes.Bytes.new()
+            put_message(mut m, 1, st)
+            put_any(mut m, 2, r.kind, r.body)
+            put_message(mut o, 3, m)
+        }
+        return good(if creating { "kiapi.common.commands.CreateItemsResponse" } else { "kiapi.common.commands.UpdateItemsResponse" }, move o)
+    }
+    if d.kind != DOC_PCB { return refuse(UNIMPLEMENTED, "items of this document kind are unsupported") }
     for f in every(body, 2) {
         let any = body[f.from..f.to]
         let url = text(any, 1)

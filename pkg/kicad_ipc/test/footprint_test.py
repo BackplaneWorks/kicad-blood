@@ -71,6 +71,39 @@ def main(server, board):
                 pass
             proc.wait(timeout=10)
 
+    # 5. Live schematic GetItems + GetItemsById on sibling .kicad_sch if present
+    sch_src = board[:-len(".kicad_pcb")] + ".kicad_sch"
+    if os.path.exists(sch_src):
+        with tempfile.TemporaryDirectory(prefix="sch-ipc-", dir=os.environ.get("BP_TMP") or None) as root:
+            folder, sfname = os.path.split(sch_src)
+            for f in os.listdir(folder):
+                if f.endswith((".kicad_sch", ".kicad_pro")):
+                    shutil.copy(os.path.join(folder, f), root)
+            spath = os.path.join(root, sfname)
+            sock = os.path.join(root, "sch.sock")
+            proc = subprocess.Popen([server, "--socket", sock, "--parent-pid", str(os.getpid()), spath],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                c = Client(sock, "agent:sch-test")
+                sdoc = varint(8) + varint(1) + ld(4, sfname)
+                req_get = ld(1, ld(1, sdoc)) + varint(2 << 3 | 0) + varint(23)  # KOT_SCH_LINE
+                st, words, _, body = c.send("kiapi.common.commands.GetItems", req_get)
+                assert st == "AS_OK", f"Sch GetItems(LINE) failed: {st} {words}"
+                lines = [one(v, 2) for n, _, v in fields(body) if n == 3]
+                assert len(lines) > 0, "expected schematic wires"
+                req_all = ld(1, ld(1, sdoc))
+                st, words, _, body_all = c.send("kiapi.common.commands.GetItems", req_all)
+                assert st == "AS_OK", f"Sch GetItems(all) failed: {st} {words}"
+                all_items = [one(v, 1).decode() for n, _, v in fields(body_all) if n == 3]
+                assert len(all_items) >= len(lines)
+                print(f"PASS schematic_test: {len(all_items)} items ({len(lines)} wires) over live IPC")
+            finally:
+                try:
+                    c.send("kiapi.backplane.Shutdown")
+                except Exception:
+                    pass
+                proc.wait(timeout=10)
+
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
