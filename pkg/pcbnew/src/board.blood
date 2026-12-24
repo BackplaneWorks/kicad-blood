@@ -1070,6 +1070,112 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64) -> (Shape, pcbn
 
 priv fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
 
+// Orient an ending outwards. Arcs use the exact endpoint tangent. For a
+// Bezier, sample back along the flattened curve by the depth of the head.
+priv fn ending_angle(g: pcbnew.geom.Geo, first: u64, it: Item, form: Form, start: bool, depth: i64) -> f64 {
+    let tip = if start { it.at } else { it.end }
+    let back = if start { it.end } else { it.at }
+    if form == .Arc {
+        if pcbnew.geom.arc_center(it.at,it.mid,it.end) is .Some(c) {
+            let positive = pcbnew.geom.arc_sweep(it.at,it.mid,it.end,c.0) > 0.0
+            return -pcbnew.geom.angle_of(c.0,tip)*57.29577951308232 + (if positive == start { 90.0 } else { -90.0 })
+        }
+    }
+    if form == .Curve {
+        let path = g.prims[first]
+        let left = depth.to_f64()
+        let a = tip
+        for k in 1..path.len {
+            let idx = if start { k } else { path.len-1-k }
+            let z = g.pts[path.first+idx]
+            let dist = pcbnew.geom.norm(a,z)
+            if dist > 0.0 && left <= dist {
+                let t = left/dist
+                back = pcbnew.geom.add(a,pcbnew.geom.pt(pcbnew.geom.round((z.x-a.x).to_f64()*t),
+                                                       pcbnew.geom.round((z.y-a.y).to_f64()*t)))
+                break
+            }
+            left -= dist
+            a = z
+        }
+    }
+    -pcbnew.geom.angle_of(back,tip)*57.29577951308232
+}
+
+priv fn line_ending(mut g: pcbnew.geom.Geo, first: u64, it: Item, form: Form, d: Doc, node: u64, start: bool) -> i64 {
+    if node == NONE { return 0 }
+    let style = word(d,node,0)
+    if style != "arrow_open" && style != "arrow" && style != "square" && style != "circle" { return 0 }
+    let len = length(d,node,"length")
+    let width = length(d,node,"width")
+    if len <= 0 { len = if width > 0 { width } else { 5*it.width } }
+    if width <= 0 { width = len }
+    if len <= 0 { return 0 }
+    let stroke = kid(d,node,"stroke")
+    let pen: i64 = if stroke == NONE { 0 } else { length(d,stroke,"width") }
+    let tip = if start { it.at } else { it.end }
+    let deg = ending_angle(g,first,it,form,start,len)
+    let half = width/2
+    let r = std.num.max(0,pen/2)
+    if style == "square" {
+        let _ = g.rect(tip,len/2,half,deg,r)
+    } else if style == "circle" {
+        let from = g.pts.len()
+        for k in 0..32 {
+            let t = k.to_f64()*0.19634954084936207
+            let p = pcbnew.geom.pt(pcbnew.geom.round((len/2).to_f64()*t.cos()),pcbnew.geom.round(half.to_f64()*t.sin()))
+            g.pts.push(pcbnew.geom.add(tip,pcbnew.geom.rotate(p,deg)))
+        }
+        let _ = g.seal(from,r,true,true)
+    } else {
+        let a = pcbnew.geom.add(tip,pcbnew.geom.rotate(pcbnew.geom.pt(-len,-half),deg))
+        let z = pcbnew.geom.add(tip,pcbnew.geom.rotate(pcbnew.geom.pt(-len,half),deg))
+        if style == "arrow_open" {
+            let radius = if pen > 0 { r } else { it.width/2 }
+            let _ = g.seg(a,tip,radius)
+            let _ = g.seg(tip,z,radius)
+        } else {
+            let from = g.pts.len()
+            g.pts.push(a)
+            g.pts.push(tip)
+            g.pts.push(z)
+            let _ = g.seal(from,r,true,true)
+        }
+    }
+    if style == "arrow_open" { return 0 }
+    let depth = if style == "arrow" { len } else { len/2 }
+    std.num.max(0,depth-r)
+}
+
+// Trim along the same chord chain used for collision testing. When the
+// heads cover the whole body only their geometry remains in the span.
+priv fn trim_body(mut g: pcbnew.geom.Geo, body: u64, front: i64, rear: i64) {
+    let p = g.prims[body]
+    let total = 0.0
+    for k in 1..p.len { total += pcbnew.geom.norm(g.pts[p.first+k-1],g.pts[p.first+k]) }
+    let lo = front.to_f64()
+    let hi = total-rear.to_f64()
+    if hi <= lo { return }
+    let from = g.pts.len()
+    let along = 0.0
+    for k in 1..p.len {
+        let a = g.pts[p.first+k-1]
+        let b = g.pts[p.first+k]
+        let distance = pcbnew.geom.norm(a,b)
+        let end = along+distance
+        if distance > 0.0 && end > lo && along < hi {
+            for cut in [std.f64.max(lo,along),std.f64.min(hi,end)] {
+                let t = (cut-along)/distance
+                let q = pcbnew.geom.pt(a.x+pcbnew.geom.round((b.x-a.x).to_f64()*t),
+                                       a.y+pcbnew.geom.round((b.y-a.y).to_f64()*t))
+                if g.pts.len() == from || g.pts[g.pts.len()-1] != q { g.pts.push(q) }
+            }
+        }
+        along = end
+    }
+    if g.pts.len() > from { let _ = g.seal(from,p.r,false,false) }
+}
+
 priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = blank(.Shape, uuid(d, i))
     let s = kid(d, i, "stroke")
@@ -1084,6 +1190,14 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.at = got.1
     it.end = got.2
     it.mid = got.3
+    if got.0.form is .Line | .Arc | .Curve {
+        let front = line_ending(mut b.geo,first,it,got.0.form,d,kid(d,i,"start_shape"),true)
+        let rear = line_ending(mut b.geo,first,it,got.0.form,d,kid(d,i,"end_shape"),false)
+        if front > 0 || rear > 0 {
+            trim_body(mut b.geo,first,front,rear)
+            first += 1
+        }
+    }
     it.shapes.push(LayerShape { mask: it.layers, span: pcbnew.geom.Span { first, len: b.geo.prims.len() - first }, size: it.width })
     it.sub = b.shapes.len()
     b.shapes.push(got.0)
