@@ -577,6 +577,11 @@ priv fn drop_edits(d: Open, c: Call, raw: str, drops: [str]) -> Vec<kicad_doc.Ed
         let ns = kicad_sexpr.parse(z)?
         if teardrop_at(z, ns, 0) { out.push(edit(d, id.clone(), .None)) }
     }
+    append_drop_section(d, c, raw, drops, mut out)?
+    out
+}
+
+priv fn append_drop_section(d: Open, c: Call, raw: str, drops: [str], mut out: Vec<kicad_doc.Edit>) fails { kicad_sexpr.Bad } {
     let codes: Map<str, str> = Map.new()
     for k in d.numbered.keys_view() { if d.numbered.get_view(k) is .Some(name) { codes.insert(name.to_owned(), k.clone()) } }
     let id = kicad_doc.section_id("teardrops")
@@ -599,11 +604,10 @@ priv fn drop_edits(d: Open, c: Call, raw: str, drops: [str]) -> Vec<kicad_doc.Ed
         text.push(zone)
     }
     text.push(")")
-    if (before == 0 && drops.is_empty()) || seen_by(d, c.actor, id) == .Some(text.clone()) { return out }
+    if (before == 0 && drops.is_empty()) || seen_by(d, c.actor, id) == .Some(text.clone()) { return }
     let e = kicad_doc.raw(id, text)
     e.regions = move regions
     out.push(move e)
-    out
 }
 
 /// A generated zone for a file that has its nets by number.
@@ -612,6 +616,8 @@ priv fn with_code(zone: str, codes: Map<str, str>) -> str fails { kicad_sexpr.Ba
     let .Some(n) = kicad_sexpr.child(zone, ns, 0, "net") else {
         return "${zone[0..ns[1].end]} (net 0) (net_name \"\")${zone[ns[1].end..zone.len()]}"
     }
+    // Kept anonymous drops on a numbered board already have their net code.
+    if kicad_sexpr.child(zone, ns, 0, "net_name").is_some() { return zone.clone() }
     let name = atom(zone, ns, n + 2)
     let .Some(code) = codes.lookup(name) else { fail kicad_sexpr.Bad { at: ns[n].start } }
     "${zone[0..ns[n].start]}(net $code) (net_name ${kicad_sexpr.quote(name)})${zone[ns[n].end..zone.len()]}"
@@ -624,7 +630,15 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
         let zid = text(body[f.from..f.to], 1).lower()
         if !zid.is_empty() { filter.insert(zid) }
     }
-    let raw = board_for(d, c.actor) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    // A named pour needs the proposed copper, including regenerated drops.
+    // Preview on a copy; EndCommit will apply the final edits together.
+    let raw = ""
+    if !filter.is_empty() && tx_of(d, c.actor) is .Some(t) {
+        let pending = d.txs[t].edits.clone()
+        if redraw_commit(mut d, c, mut pending) is .Some(err) { return err }
+        let before = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+        raw = overlay_board(before, c.actor, pending) catch { _ => return refuse(INTERNAL, "failed to stage refill") }
+    } else { raw = board_for(d, c.actor) catch { _ => return refuse(INTERNAL, "failed to render board") } }
     let b = pcbnew.board.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board for zone refill") }
     let proj_path = "${d.dir}${d.project}.kicad_pro"
     let dru_path = "${d.dir}${d.project}.kicad_dru"
@@ -638,14 +652,11 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let rings: Vec<pcbnew.zone_board.KeptRings> = []
     let drops: Option<Vec<str>> = .None
     let made: Option<pcbnew.zone_board.Rebuilt> = .None
-    // A named refill inside a commit must see the changed copper too.
-    let redraw = filter.is_empty()
-    if !redraw && tx_of(d, c.actor) is .Some(t) { redraw = pending_copper(d, d.txs[t].edits) }
-    if redraw { made = pcbnew.zone_board.refill_rebuilt(b, project, dru) }
+    if filter.is_empty() { made = pcbnew.zone_board.refill_rebuilt(b, project, dru) }
     if made is .Some(all) {
         drops = .Some(pcbnew.zone_io.drop_texts(b, all.drops) catch { _ => return refuse(INTERNAL, "cannot write teardrops") })
         filled = all.fills.clone()
-        if filter.is_empty() { rings = all.rings.clone() }
+        rings = all.rings.clone()
     } else {
         // Loose tracks take the net they touch first, as in KiCad when it opens a board.
         let _ = pcbnew.drc.settle_nets(mut b, project, dru)
@@ -659,7 +670,6 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let by_zone: Map<str, Vec<u64>> = Map.new()
     for fi in 0..filled.len() {
         let uid = filled[fi].uuid.lower()
-        if !filter.is_empty() && !filter.contains(uid) { continue }
         if by_zone.lookup(uid) is .Some(list) {
             list.push(fi)
             by_zone.insert(uid, move list)
@@ -915,26 +925,30 @@ priv fn pending_copper(d: Open, edits: [kicad_doc.Edit]) -> bool {
 priv fn redraw_commit(mut d: Open, c: Call, mut edits: Vec<kicad_doc.Edit>) -> Option<Reply> needs { std.sys.Fs } {
     if d.kind != DOC_PCB { return .None }
     if !pending_copper(d, edits) { return .None }
-    let deleted: Set<str> = Set.new()
+    let touched: Vec<str> = []
     for e in edits {
-        if e.value is .Some(v) {
-            if v.fields.get_view("sexpr") is .Some(t) && t.contains("teardrop") { d.may_have_drops = true }
-        } else { let _ = deleted.insert(e.id.clone()) }
+        touched.push(e.id.clone())
+        if e.value is .Some(v) && v.fields.get_view("sexpr") is .Some(t) && t.contains("teardrop") {
+            d.may_have_drops = true
+        }
     }
     let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
     if !d.may_have_drops && !project.contains("td_enabled") { return .None }
     let before = kicad_doc.render(d.src) catch { _ => return .Some(refuse(INTERNAL, "cannot render board before commit")) }
-    let raw = overlay_board(before, c.actor, edits) catch { _ => return .Some(refuse(BAD, "cannot stage copper edits")) }
-    let b = pcbnew.board.parse(raw) catch { _ => return .Some(refuse(BAD, "cannot parse board after copper edits")) }
-    if !project.is_empty() { let _ = try pcbnew.board.read_project(mut b, project) }
-    if !pcbnew.teardrops.in_use(b) { return .None }
+    let staged = d.src.clone()
+    let base = kicad_doc.sequence(staged.doc)
+    let trial = kicad_doc.atomic_at(mut staged.doc, base, c.actor, "preview", edits, [], c.now)
+    // Let the real commit report conflicts in its own protocol, including
+    // v2 conflict IDs and regions. A rejected preview has no copper to redraw.
+    if trial.status != "OK" { return .None }
+    let after = kicad_doc.render_for_drop_update(staged, d.src) catch { _ => return .Some(refuse(INTERNAL, "cannot stage copper edits")) }
     let dru = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? ""
-    let made = provide { std.tasks.Tasks.Deterministic } { pcbnew.zone_board.refill_rebuilt(b, project, dru) }
-    let .Some(all) = made else { return .Some(refuse(INTERNAL, "cannot redraw teardrops")) }
-    let texts = pcbnew.zone_io.drop_texts(b, all.drops) catch { _ => return .Some(refuse(INTERNAL, "cannot write teardrops")) }
-    let more = drop_edits(d, c, before, texts) catch { _ => return .Some(refuse(INTERNAL, "cannot replace teardrops")) }
-    for e in more {
-        if !deleted.contains(e.id) { edits.push(e.clone()) }
+    let made = provide { std.tasks.Tasks.Deterministic } {
+        pcbnew.zone_io.drops_after_edit(before, after, project, dru, touched) catch { _ => return .Some(refuse(INTERNAL, "cannot redraw teardrops")) }
+    }
+    if made is .Some(change) {
+        for id in change.gone { edits.push(edit(d, id.lower(), .None)) }
+        append_drop_section(d, c, before, change.section, mut edits) catch { _ => return .Some(refuse(INTERNAL, "cannot replace teardrops")) }
     }
     .None
 }
