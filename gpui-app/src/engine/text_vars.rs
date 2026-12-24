@@ -165,6 +165,17 @@ fn of_part(n: &Sexpr, reference: Option<String>, name: &str) -> Option<String> {
     }
 }
 
+fn assembly_vars(names: &mut HashMap<String, String>, schematic: bool, config: &Value, variant: &str) {
+    let description = config["schematic"]["variants"].as_array().into_iter().flatten()
+        .find(|v| !variant.is_empty() && v["name"] == variant)
+        .and_then(|v| v["description"].as_str()).unwrap_or_default();
+    names.insert("VARIANT".into(), variant.into());
+    names.insert("VARIANT_DESC".into(), description.into());
+    if schematic {
+        names.insert("VARIANTNAME".into(), variant.into());
+    }
+}
+
 impl Doc {
     pub(super) fn layer_name(&self, id: i32) -> &str {
         self.layers.iter().find(|l| l.id == id).map_or("", |l| l.name.as_str())
@@ -172,9 +183,12 @@ impl Doc {
     pub(super) fn vars(&self) -> Vars {
         let mut names: HashMap<String, String> = HashMap::new();
         let project = self.copy().0.to_owned();
-        let file = self.folder.join(format!("{project}.kicad_pro"));
-        let config: Value = fs::read(&file).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        let default_file = self.folder.join(format!("{project}.kicad_pro"));
+        let (variant, file) = self.assembly.as_ref()
+            .map_or(("", &default_file), |(name, file)| (name.as_str(), file));
+        let config: Value = fs::read(file).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         names.extend(of_project(&config));
+        assembly_vars(&mut names, self.kind == KB_DOC_SCHEMATIC, &config, variant);
         names.insert("PROJECTNAME".into(), project.clone());
         names.insert("CURRENT_DATE".into(), today());
         // An empty title block says that they are empty, not that they are unknown.
@@ -280,5 +294,21 @@ mod tests {
                 println!("SHOWN {}", serde_json::to_string(t).unwrap());
             }
         }
+    }
+}
+
+#[test]
+fn assembly_tokens_have_kicad_scope_and_empty_base() {
+    let config = serde_json::json!({"schematic":{"variants":[
+        {"name":"Alt","description":"Low power"},{"name":"A","description":"Standard"}
+    ]}});
+    for (schematic, variant, expected) in [
+        (true, "Alt", "Alt/Alt/Low power"),
+        (true, "", "//"),
+        (false, "", "/${VARIANTNAME}/"),
+    ] {
+        let mut names = HashMap::new();
+        assembly_vars(&mut names, schematic, &config, variant);
+        assert_eq!(expand("${VARIANT}/${VARIANTNAME}/${VARIANT_DESC}", &|key| names.get(key).cloned()), expected);
     }
 }

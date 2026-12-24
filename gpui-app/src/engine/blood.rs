@@ -179,6 +179,8 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    // Only detached previews carry a variant and the root project file.
+    assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
     folder: PathBuf,
     items: Vec<Raw>,
@@ -1867,14 +1869,15 @@ fn real_sheets() {
 impl Document {
     /// Render a transient sheet without registering a second live editor or
     /// changing the selection, revision or history of the editable document.
-    pub(crate) fn preview_sheet(text: &str, folder: &Path, project: &str, path: &str) -> R<Scene> {
+    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str) -> R<Scene> {
         let a = library()?;
         let mut h = 0;
         status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
         let mut doc = Doc::default();
         doc.h = h;
-        doc.folder = folder.into();
-        doc.project = project.into();
+        doc.folder = sheet.parent().unwrap_or(root).into();
+        doc.project = sheet.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        doc.assembly = Some((variant.into(), root.join(format!("{project}.kicad_pro"))));
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;
         doc.scene()
