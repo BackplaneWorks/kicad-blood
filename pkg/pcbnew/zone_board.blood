@@ -132,7 +132,20 @@ priv fn stroke(mut job: pcbnew.polygon.Zone, a: pcbnew.geom.P, b: pcbnew.geom.P,
     } else {
         pcbnew.polygon.capsule(pt(a), pt(b), radius, job.half_steps)
     }
-    job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move ring] })
+    job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move ring], uncounted: if a == b { 1 } else { 0 } })
+}
+
+/// Cuts a drill. KiCad draws a pad's as a stroke, a round one too.
+priv fn drill(mut job: pcbnew.polygon.Zone, it: pcbnew.board.Item, radius: i64) {
+    stroke(mut job, it.ha, it.hb, radius, 8)
+    if it.kind == .Pad && it.ha == it.hb && radius > 0 { job.obstacles[job.obstacles.len() - 1].uncounted = 0 }
+}
+
+/// An arc drawn with a pen. KiCad has the points where two of its parts meet but once; a ring is cut open to its hole.
+priv fn push_arc(mut job: pcbnew.polygon.Zone, rings: Vec<Vec<pcbnew.polygon.Point>>) {
+    let more = if rings.len() > 1 { 3i64 } else { 0 }
+    if rings.len() == 1 { for i in 1..rings[0].len() { if (rings[0][i].x - rings[0][i - 1].x).abs() <= 1 && (rings[0][i].y - rings[0][i - 1].y).abs() <= 1 { more -= 1 } } }
+    job.obstacles.push(pcbnew.polygon.Obstacle { rings: rings.clone(), uncounted: more })
 }
 
 /// How KiCad turns an area and its clearance into a polygon: a pad gets corner
@@ -140,10 +153,11 @@ priv fn stroke(mut job: pcbnew.polygon.Zone, a: pcbnew.geom.P, b: pcbnew.geom.P,
 @derive(Copy, Eq)
 priv enum Outline { Pad, Rect, Area }
 
-/// MergePrimitivesAsPolygon: a custom pad is one area before it is grown.
-priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom.Span, gap: i64, hull: bool) {
+/// MergePrimitivesAsPolygon: a custom pad is one area before it is grown. It is put together lying level and
+/// turned after that, which tells where the points of its round parts are.
+priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, flat: pcbnew.geom.Span, at: pcbnew.geom.P, deg: f64, gap: i64, hull: bool) {
     let tmp = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
-    exclude(mut tmp, g, s, 0, 0, .Area)
+    exclude(mut tmp, g, flat, 0, 0, .Area)
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for o in tmp.obstacles {
         let drawn = if o.gap > 0 { pcbnew.polygon.inflate(o.rings, o.gap, job.max_error, .Round, false) } else { o.rings.clone() }
@@ -151,7 +165,14 @@ priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbn
         for ring in drawn { parts.push(if drawn.len() == 1 { positive(ring) } else { ring.clone() }) }
     }
     if parts.is_empty() { return }
-    let grown = pcbnew.polygon.Obstacle { rings: pcbnew.polygon.boolean(parts, [], .Union), gap: gap + job.max_error, inscribed: true }
+    let merged: Vec<Vec<pcbnew.polygon.Point>> = []
+    for ring in pcbnew.polygon.boolean(parts, [], .Union) {
+        let back: Vec<pcbnew.polygon.Point> = []
+        // Points along a side go first: turned, they would be a nanometre off it and stay.
+        for v in pcbnew.polygon.simplify_ring(ring) { back.push(pt(pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(v.x, v.y), deg)))) }
+        merged.push(move back)
+    }
+    let grown = pcbnew.polygon.Obstacle { rings: move merged, gap: gap + job.max_error, inscribed: true }
     if hull { grown = pcbnew.polygon.Obstacle { rings: [pcbnew.polygon.convex_hull(pcbnew.polygon.inflate(grown.rings, grown.gap, job.max_error, .Round, false))] } }
     job.obstacles.push(move grown)
 }
@@ -159,7 +180,33 @@ priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbn
 /// Cuts a pad, whatever its shape.
 priv fn exclude_pad(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, s: pcbnew.geom.Span, gap: i64) {
     let p = b.pads[it.sub]
-    if p.shape == .Custom && job.max_error > 0 { exclude_custom(mut job, b.geo, s, gap, p.hull_in_zone) } else { exclude(mut job, b.geo, s, gap, 0, .Pad) }
+    if (p.shape is .Rect | .RoundRect | .Chamfered) && p.normal && gap >= 0 && job.max_error > 0 && s.len == 1 {
+        // Worked out in the pad's own frame and turned after that, as TransformRoundChamferedRectToPolygon does.
+        let hx = p.size.x / 2
+        let hy = p.size.y / 2
+        let spots = [pcbnew.polygon.point(-hx, -hy), pcbnew.polygon.point(hx, -hy), pcbnew.polygon.point(hx, hy), pcbnew.polygon.point(-hx, hy)]
+        let ways = [pcbnew.polygon.point(0, -1), pcbnew.polygon.point(1, 0), pcbnew.polygon.point(0, 1), pcbnew.polygon.point(-1, 0), pcbnew.polygon.point(0, -1)]
+        let corners: Vec<(pcbnew.polygon.Point, i64)> = []
+        for i in 0..4 {
+            if p.cuts[i] && p.cut > 0 {
+                corners.push((pcbnew.polygon.point(spots[i].x - ways[i].x * p.cut, spots[i].y - ways[i].y * p.cut), 0))
+                corners.push((pcbnew.polygon.point(spots[i].x + ways[i + 1].x * p.cut, spots[i].y + ways[i + 1].y * p.cut), 0))
+            } else { corners.push((spots[i], if p.cuts[i] { 0 } else { p.corner })) }
+        }
+        let c = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for q in pcbnew.polygon.soft_outline(corners, gap, job.max_error) { ring.push(pt(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(q.x, q.y), it.deg)))) }
+        job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move ring] })
+        return
+    }
+    if job.max_error > 0 {
+        for f in p.flat {
+            if f.0 != s.first { continue }
+            exclude_custom(mut job, b.geo, f.1, pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg)), it.deg, gap, p.hull_in_zone)
+            return
+        }
+    }
+    exclude(mut job, b.geo, s, gap, 0, .Pad)
 }
 
 priv fn outline_kind(b: pcbnew.board.Board, it: pcbnew.board.Item) -> Outline {
@@ -200,7 +247,7 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
         let (from, to) = if back { (it.end, it.at) } else { (it.at, it.end) }
         if pcbnew.polygon.chord_arc(pt(from), pt(it.mid), pt(to)) is .Some(arc) {
             let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, std.num.max(it.width / 2 - bare, 0) + gap, job.max_error)
-            if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+            if !rings.is_empty() { push_arc(mut job, rings) }
             return
         }
     }
@@ -228,7 +275,7 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
         if ends[2 * i] != from { stroke(mut job, ends[2 * i], from, pen, 8) }
         if pcbnew.polygon.chord_arc(pt(from), mids[i], pt(to)) is .Some(arc) {
             let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, pen, job.max_error)
-            if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+            if !rings.is_empty() { push_arc(mut job, rings) }
         } else {
             stroke(mut job, from, to, pen, 8)
         }
@@ -259,14 +306,14 @@ priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom
             if bow.mid is .Some(m) {
                 if pcbnew.polygon.chord_arc(pt(bow.a), pt(m), pt(bow.z)) is .Some(arc) {
                     let ring = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, radius, job.max_error)
-                    if !ring.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move ring }) }
+                    if !ring.is_empty() { push_arc(mut job, ring) }
                 } else {
                     stroke(mut job, bow.a, bow.z, radius, least)
                 }
                 continue
             }
             let rings = pcbnew.polygon.arc_outline(pt(bow.c), bow.r, bow.from, bow.span, radius, job.max_error)
-            if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+            if !rings.is_empty() { push_arc(mut job, rings) }
         } else {
             if p.len == 1 || p.closed {
                 stroke(mut job, g.pts[p.first+p.len-1], g.pts[p.first], radius, least)
@@ -383,6 +430,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
     let far = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
     // Pads that got a relief, to give a pad its twin covers no spokes of its own.
     let relieved: Vec<(u64, i64)> = []
+    let drawn: Set<((i64, i64, i64, i64), (i64, i64, i64, i64))> = Set.new()
     // Pruning runs over one minimum width of the zones this one touches, and
     // spokes stick out past the edge, so what keeps clear of that strip shapes
     // our edge as well.
@@ -694,6 +742,8 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
             }
             continue
         }
+        // KiCad cuts what lies twice in one place only once (KNOCKOUT_DEDUP).
+        if (it.kind is .Track | .Via) && !drawn.insert(((it.at.x, it.at.y, it.end.x, it.end.y), (it.width, it.hr, clearance, it.net.to_i64()))) { continue }
         // A pad of our own net that stays out of the zone keeps the zone's own
         // clearance, whatever the net classes say.
         let kept_out = on_layer && same && it.kind == .Pad
@@ -726,8 +776,8 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
             }
             if bored { stroke(mut job, it.at, it.at, bore + drill_gap + extra, 8) }
             if !covered_by_copper && pcbnew.geom.gap(b.geo,z.area, it.hole, drill_gap + apron).d <= (drill_gap + apron).to_f64() {
-                stroke(mut job, it.ha, it.hb, it.hr + drill_gap + extra, 8)
-            } else if counts { stroke(mut far, it.ha, it.hb, it.hr + drill_gap + extra, 8) }
+                drill(mut job, it, it.hr + drill_gap + extra)
+            } else if counts { drill(mut far, it, it.hr + drill_gap + extra) }
         }
         if !on_layer { continue }
         let slack = if kept_out { 0 } else { extra }
@@ -742,6 +792,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                     exclude_pad(mut job, b, it, shape.span, clearance + slack)
                 } else {
                     exclude_drawn(mut job, b, it, shape.span, clearance + slack, 0)
+                    if it.kind == .Track && it.at == it.end { job.obstacles[job.obstacles.len() - 1].uncounted = 0 }
                 }
             } else if counts {
                 if it.kind == .Pad { exclude_pad(mut far, b, it, shape.span, clearance + slack) } else { exclude_drawn(mut far, b, it, shape.span, clearance + slack, 0) }
@@ -762,6 +813,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
     if job.pruned_twice {
         for o in far.obstacles {
             let drawn = if o.gap > 0 { pcbnew.polygon.inflate(o.rings, o.gap, job.max_error, .Round, false) } else { o.rings.clone() }
+            job.far_points += o.uncounted
             for ring in drawn { job.far_points += ring.len().to_i64() }
         }
     }
@@ -986,7 +1038,7 @@ priv fn exclude_graphic(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, i: 
                     stroke(mut job, pcbnew.geom.add(it.at, pcbnew.geom.pt(-far.x, -far.y)), pcbnew.geom.add(it.at, far), pen + gap, 8)
                 }
                 let rings = pcbnew.polygon.arc_outline(pt(it.at), ring.to_f64(), 0.0, 6.283185307179586, pen + gap, job.max_error)
-                if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+                if !rings.is_empty() { push_arc(mut job, rings) }
             }
             let hulls = pcbnew.board.barcode_hulls(b, i)
             if hulls.len == 1 && gap > 0 {

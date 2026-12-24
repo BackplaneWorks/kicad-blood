@@ -104,6 +104,13 @@ pub struct Pad {
     pub drill: pcbnew.geom.P
     /// The drill is written as oval, whatever its two axes measure.
     pub oblong: bool = false
+    /// A rounded pad's corner radius, and what is cut off which of a chamfered one's corners.
+    pub corner: i64 = 0
+    pub cut: i64 = 0
+    pub cuts: [bool; 4] = [false, false, false, false]
+    /// A custom pad's copper before it is turned and moved, about the middle of its shape, by the first
+    /// of the prims it is on the board. Turning those back would be a nanometre out here and there.
+    pub flat: Vec<(u64, pcbnew.geom.Span)> = []
     pub die_length: i64 = 0
     pub die_delay: i64 = 0 // attoseconds
     pub pin_function: str = ""
@@ -1078,16 +1085,23 @@ priv fn pad_size(d: Doc, node: u64) -> pcbnew.geom.P {
 }
 
 /// Builds the copper of one pad layer from `node`, which holds size, offset and the rest.
+priv fn copper_offset(d: Doc, node: u64) -> pcbnew.geom.P {
+    if kid(d, node, "offset") != NONE { return point(d, kid(d, node, "offset")) }
+    let dr = kid(d, node, "drill")
+    if dr != NONE && kid(d, dr, "offset") != NONE { return point(d, kid(d, dr, "offset")) }
+    pcbnew.geom.pt(0, 0)
+}
+
+priv fn flat_copper(mut b: Board, d: Doc, node: u64, g: Growth) -> pcbnew.geom.Span {
+    pad_copper(mut b, d, node, .Custom, pcbnew.geom.sub(pcbnew.geom.pt(0, 0), g.of(copper_offset(d, node))), 0.0, g)
+}
+
 priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.geom.P, deg: f64, g: Growth) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
     // Corners are rounded for the size in the library, whatever the footprint grows to.
     let small = pad_size(d, node)
     let size = if form == .Circle { g.even(small) } else { g.of(small) }
-    let off = pcbnew.geom.pt(0, 0)
-    let dr = kid(d, node, "drill")
-    if dr != NONE && kid(d, dr, "offset") != NONE { off = point(d, kid(d, dr, "offset")) }
-    if kid(d, node, "offset") != NONE { off = point(d, kid(d, node, "offset")) }
-    let c = pcbnew.geom.add(at, pcbnew.geom.rotate(g.of(off), deg))
+    let c = pcbnew.geom.add(at, pcbnew.geom.rotate(g.of(copper_offset(d, node)), deg))
     let hx = size.x / 2
     let hy = size.y / 2
     let kind = form
@@ -1219,7 +1233,16 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill, oblong: dr != NONE && flag(d, dr, "oval") }
     if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
-    if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
+    if form == .RoundRect {
+        let small = pad_size(d, i)
+        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * num_at(d, kid_arg(d, i, "roundrect_rratio")))
+    }
+    let cut = kid(d, i, "chamfer")
+    if cut != NONE {
+        p.shape = .Chamfered
+        p.cut = pcbnew.geom.round(std.num.min(size.x, size.y).to_f64() * num_at(d, kid_arg(d, i, "chamfer_ratio")))
+        p.cuts = [flag(d, cut, "top_left"), flag(d, cut, "top_right"), flag(d, cut, "bottom_right"), flag(d, cut, "bottom_left")]
+    }
     p.die_length = length(d, i, "die_length")
     p.die_delay = length(d, i, "die_delay")
     p.pin_function = string(d, i, "pinfunction")
@@ -1276,6 +1299,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
                 if m != 0 {
                     let lf = pad_shape(string(d, j, "shape"))
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
+                    if lf == .Custom { p.flat.push((span.first, flat_copper(mut b, d, j, g))) }
                     it.shapes.push(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g) })
                     rest &= ~m
                 }
@@ -1284,6 +1308,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
         }
     }
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
+    if form == .Custom { p.flat.push((span.first, flat_copper(mut b, d, i, g))) }
     // Technical layers of a pad follow the front copper shape.
     it.shapes.push(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g) })
     it.sub = b.pads.len()

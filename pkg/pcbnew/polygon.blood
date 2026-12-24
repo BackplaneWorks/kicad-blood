@@ -1060,7 +1060,8 @@ pub fn capsule_outside(a: Point, b: Point, radius: i64, half_steps: u64) -> Vec<
     ring
 }
 
-priv fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
+/// The ring without its doubled points and those in the middle of a straight side.
+pub fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
     let n = ring.len()
     if n < 3 { return ring.clone() }
     let out: Vec<Point> = []
@@ -1317,12 +1318,16 @@ priv fn oval_ring(a: Point, b: Point, radius: i64, far: i64, n: u64) -> Vec<Poin
     }
     let u = sub(b, a)
     let from = std.f64.atan2(u.y.to_f64(), u.x.to_f64()) - 1.5707963267948966
-    ring.push(radial(b, radius, from))
+    // With the error outside the first and last points of an arc lie on the sides already.
+    let ends = far <= radius
+    if ends { ring.push(radial(b, radius, from)) }
     for i in 0..n / 2 { ring.push(radial(b, far, from + (i.to_f64() + 0.5) * delta)) }
-    ring.push(radial(b, radius, from + 3.141592653589793))
-    ring.push(radial(a, radius, from + 3.141592653589793))
+    if ends {
+        ring.push(radial(b, radius, from + 3.141592653589793))
+        ring.push(radial(a, radius, from + 3.141592653589793))
+    }
     for i in 0..n / 2 { ring.push(radial(a, far, from + 3.141592653589793 + (i.to_f64() + 0.5) * delta)) }
-    ring.push(radial(a, radius, from))
+    if ends { ring.push(radial(a, radius, from)) }
     ring
 }
 
@@ -1532,6 +1537,97 @@ pub fn rounded_outline(corners: Vec<Point>, radius: i64, max_error: i64) -> Vec<
         out.push(beside(p, r, -along, from + turn))
     }
     out
+}
+
+/// CornerListToPolygon with corners of their own radius, each given where its sides would meet, `grow` further
+/// out. Step for step, whole numbers and all: whether a chord crosses the side can hang on a nanometre.
+pub fn soft_outline(corners: Vec<(Point, i64)>, grow: i64, max_error: i64) -> Vec<Point> {
+    let ring: Vec<(Point, i64)> = []
+    for i in 0..corners.len() { if corners[i].0 != corners[(i + corners.len() - 1) % corners.len()].0 { ring.push(corners[i]) } }
+    let turns = 0.017453292519943295
+    let out: Vec<Point> = []
+    for i in 0..ring.len() {
+        let (p, own) = ring[i]
+        let u = sub(p, ring[(i + ring.len() - 1) % ring.len()].0)
+        let v = sub(ring[(i + 1) % ring.len()].0, p)
+        let radius = own + grow
+        if radius <= 0 {
+            push_new(mut out, p)
+            continue
+        }
+        let square = (u.x == 0 && v.y == 0) || (u.y == 0 && v.x == 0)
+        let turn = if square { 1.5707963267948966 } else { std.f64.acos((u.x.to_f64() * v.x.to_f64() + u.y.to_f64() * v.y.to_f64()) / (length_of(u) * length_of(v))) }
+        let half = if square { 1.0 } else { std.f64.tan((3.141592653589793 - turn) / 2.0) }
+        let end = if square { 90.0 } else { turn / turns }
+        let side = point(-u.y, u.x)
+        let tip = p
+        if grow > 0 { tip = add(add(p, stretched(u, (grow.to_f64() / half).to_i64())), stretched(side, -grow)) }
+        let n = std.num.max(circle_segments(radius, max_error), 16)
+        let delta = 360.0 / n.to_f64()
+        let rest = end
+        while rest > delta { rest -= delta }
+        let pos = if rest == 0.0 { delta } else { (delta + rest) / 2.0 }
+        let first = sub(tip, stretched(u, (radius.to_f64() / half).to_i64()))
+        let hub = add(first, stretched(side, radius))
+        first = add(first, stretched(side, -corner_reach(radius, n.to_f64())))
+        let arm = sub(first, hub)
+        let before = first
+        let last = tip
+        while pos < end {
+            let q = add(hub, swung(arm, pos))
+            pos += delta
+            if cross(u, sub(q, sub(tip, u))) > 0 {
+                let w = sub(before, q)
+                let d = cross(u, w).to_f64()
+                // Where the chord meets the side, reckoned along the chord as SEG::Intersect does.
+                let k = cross(u, sub(tip, q)).to_f64() / d
+                let hit = point(q.x + std.f64.round(w.x.to_f64() * k).to_i64(), q.y + std.f64.round(w.y.to_f64() * k).to_i64())
+                push_new(mut out, hit)
+                push_new(mut out, q)
+                let m = sub(hub, tip)
+                let far = m.x.to_f64() * m.x.to_f64() + m.y.to_f64() * m.y.to_f64()
+                let along = (m.x.to_f64() * (hit.x - tip.x).to_f64() + m.y.to_f64() * (hit.y - tip.y).to_f64()) / far
+                let foot = point(tip.x + std.f64.round(along * m.x.to_f64()).to_i64(), tip.y + std.f64.round(along * m.y.to_f64()).to_i64())
+                last = point(2 * foot.x - hit.x, 2 * foot.y - hit.y)
+                break
+            }
+            end -= delta
+            before = q
+        }
+        while pos < end {
+            push_new(mut out, add(hub, swung(arm, pos)))
+            pos += delta
+        }
+        push_new(mut out, last)
+    }
+    out
+}
+
+priv fn push_new(mut out: Vec<Point>, p: Point) { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+
+priv fn add(a: Point, b: Point) -> Point { point(a.x + b.x, a.y + b.y) }
+
+/// RotatePoint by minus `degrees`.
+priv fn swung(p: Point, degrees: f64) -> Point {
+    if degrees == 90.0 { return point(-p.y, p.x) }
+    let s = std.f64.sin(degrees * 0.017453292519943295)
+    let c = std.f64.cos(degrees * 0.017453292519943295)
+    point(std.f64.round(p.x.to_f64() * c - p.y.to_f64() * s).to_i64(), std.f64.round(p.y.to_f64() * c + p.x.to_f64() * s).to_i64())
+}
+
+/// VECTOR2I::Resize.
+priv fn stretched(v: Point, length: i64) -> Point {
+    let x = v.x.abs().to_f64()
+    let y = v.y.abs().to_f64()
+    if x == 0.0 && y == 0.0 { return v }
+    let l = length.to_f64()
+    let sq = x * x + y * y
+    let a = if x == y { std.f64.abs(l) * 0.7071067811865476 } else { std.f64.sqrt(std.f64.round(l * l * x * x / sq)) }
+    let b = if x == y { a } else { std.f64.sqrt(std.f64.round(l * l * y * y / sq)) }
+    let back = length < 0
+    let dx = std.f64.round(a).to_i64()
+    let dy = std.f64.round(b).to_i64()
+    point(if (v.x < 0) != back { -dx } else { dx }, if (v.y < 0) != back { -dy } else { dy })
 }
 
 /// VECTOR2I::EuclideanNorm, which is a whole number.
