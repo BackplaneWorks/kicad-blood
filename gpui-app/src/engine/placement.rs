@@ -258,6 +258,16 @@ impl Doc {
             keys.push(pair);
         }
         let label = nodes[0].key();
+        let (dots, spare) = if matches!(edit, Edit::Wire { .. } | Edit::PlaceSymbol { .. }) {
+            let (mut put, mut its) = (nodes.clone(), keys.clone());
+            if let Some((def, key)) = &definition {
+                put.push(def.clone());
+                its.push(*key);
+            }
+            self.joints(Doing::Write(&put, &its, vec![]))?
+        } else {
+            Default::default()
+        };
         let mut tx = 0;
         status("begin insertion", unsafe {
             api().kb_tx_begin(
@@ -269,6 +279,10 @@ impl Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for (node, &(hi, lo)) in definition
             .iter()
             .map(|(n, k)| (n, k))

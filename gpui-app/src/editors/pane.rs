@@ -1722,6 +1722,9 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.show_plan();
         }
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            self.ui.status_bar.show_grid_of(mode == EditorMode::Schematic);
+        }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
         }
@@ -2553,12 +2556,7 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::ToggleUnits);
             }
             GridNext => self.ui.status_bar.cycle_grid(),
-            GridPrevious => {
-                // The steps wrap, so one back is all but one forward.
-                for _ in 1..ui::status_bar::GRID_STEPS_MM.len() {
-                    self.ui.status_bar.cycle_grid();
-                }
-            }
+            GridPrevious => self.ui.status_bar.step_grid(false),
             Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,

@@ -15,6 +15,8 @@ pub(super) struct Batch {
     pub gone: Vec<Raw>,
     /// Which of `put` the person should end up holding; all of them when empty.
     pub made: Vec<usize>,
+    /// Sheets only: what is written may need junctions, or leave some without a purpose.
+    pub join: bool,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -781,11 +783,17 @@ impl Doc {
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
+        let (dots, spare) = if batch.join {
+            self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect()))?
+        } else {
+            Default::default()
+        };
         let mut tx = 0;
         status("begin", unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
         })?;
         let staged = (|| {
+            self.stage_joints(tx, &dots, &spare)?;
             for t in &batch.gone {
                 status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
             }

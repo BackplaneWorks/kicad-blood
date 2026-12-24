@@ -67,6 +67,9 @@ pub use ratsnest::{Loose, Unrouted};
 mod board_text;
 #[path = "look.rs"]
 pub(crate) mod look;
+#[path = "joints.rs"]
+mod joints;
+use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]
@@ -1650,7 +1653,8 @@ impl Session for Doc {
             }
             return self.commit_update(actor, update);
         }
-        if let Some(batch) = self.rewrite(edit)? {
+        if let Some(mut batch) = self.rewrite(edit)? {
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -1676,6 +1680,13 @@ impl Session for Doc {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
+        let doing = match edit {
+            Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
+            Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
+            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?)),
+            _ => None,
+        };
+        let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1688,6 +1699,10 @@ impl Session for Doc {
                 &mut tx,
             )
         })?;
+        if let Err(e) = self.stage_joints(tx, &dots, &spare) {
+            status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+            return Err(e);
+        }
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
