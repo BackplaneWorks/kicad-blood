@@ -19,6 +19,14 @@ fn away(a: XY, b: XY) -> f64 {
 fn on_run(p: XY, run: &[XY]) -> bool {
     run.iter().any(|q| key(*q) == key(p)) || inside(p, run[0], run[1])
 }
+fn on_via(p: XY, at: XY, size: f64) -> bool {
+    away(p, at) < size / 2. - 1e-6
+}
+fn nearest(p: XY, a: XY, b: XY) -> XY {
+    let u = [b[0] - a[0], b[1] - a[1]];
+    let t = ((p[0] - a[0]) * u[0] + (p[1] - a[1]) * u[1]) / (u[0] * u[0] + u[1] * u[1]).max(1e-18);
+    [a[0] + t.clamp(0., 1.) * u[0], a[1] + t.clamp(0., 1.) * u[1]]
+}
 fn inside(p: XY, a: XY, b: XY) -> bool {
     let (u, w) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let long = u[0].hypot(u[1]);
@@ -74,6 +82,49 @@ pub struct Dragged {
     pub routed: bool,
 }
 
+/// The tracks in pieces, from one place where something is joined to the next. An end that is only
+/// somewhere on the copper of a track holds on to it too: at the nearest point of its middle line.
+fn split(tracks: Vec<Piece>, mut ends: Vec<XY>, stops: &mut HashSet<At>) -> Vec<Piece> {
+    ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut joined: HashMap<At, Vec<At>> = HashMap::new();
+    for [a, b] in tracks.iter().map(|t| t.ends.map(key)) {
+        joined.entry(a).or_default().push(b);
+        joined.entry(b).or_default().push(a);
+    }
+    let mut out = vec![];
+    for t in tracks {
+        let ([a, b], half) = (t.ends, t.width / 2.);
+        let low = ends.partition_point(|p| p[0] < a[0].min(b[0]) - half - 1e-5);
+        let mut on = vec![];
+        for &p in ends[low..].iter().take_while(|p| p[0] <= a[0].max(b[0]) + half + 1e-5) {
+            let here = key(p);
+            if here == key(a) || here == key(b) {
+                continue;
+            }
+            if inside(p, a, b) {
+                on.push(p);
+                continue;
+            }
+            // The far end of a short track that is joined to this one's end anyway.
+            let next = joined.get(&here).is_some_and(|far| far.contains(&key(a)) || far.contains(&key(b)));
+            let q = nearest(p, a, b);
+            if next || away(p, q) > half - 1e-6 {
+                continue;
+            }
+            stops.insert(here);
+            on.push(nm(q));
+        }
+        stops.extend(on.iter().map(|p| key(*p)));
+        on.retain(|p| ![key(a), key(b)].contains(&key(*p)));
+        on.sort_by(|p, q| away(*p, a).total_cmp(&away(*q, a)));
+        on.dedup_by(|p, q| key(*p) == key(*q));
+        on.insert(0, a);
+        on.push(b);
+        out.extend(on.windows(2).map(|w| Piece { ends: [w[0], w[1]], ..t }));
+    }
+    out
+}
+
 /// The run that `from` is on, and which of its segments that is.
 fn run(pieces: &[Piece], stops: &HashSet<At>, from: usize) -> (Vec<XY>, Vec<usize>, usize) {
     let mut on: HashMap<At, Vec<usize>> = HashMap::new();
@@ -118,7 +169,15 @@ impl Held {
         let lay = |r: &Run| match &self.grip {
             Grip::Segment(i) => drag_shapes::segment(&r.points, *i, to, r.width / 2.),
             Grip::Corner(i) => drag_shapes::corner(&r.points, *i, to, r.width / 2.),
-            Grip::Via { .. } => drag_shapes::corner(&r.points, r.points.len() - 1, to, 0.),
+            // A track that ends beside the middle of the via still does so after.
+            Grip::Via { at, span, .. } => {
+                let along = |p: XY| nm([to[0] + p[0] - at[0], to[1] + p[1] - at[1]]);
+                if r.points.iter().all(|p| on_via(*p, *at, span.size)) {
+                    return r.points.iter().map(|p| along(*p)).collect();
+                }
+                let last = r.points.len() - 1;
+                drag_shapes::corner(&r.points, last, along(r.points[last]), 0.)
+            }
         };
         self.runs.iter().map(lay).collect()
     }
@@ -159,19 +218,7 @@ impl Doc {
         }
         // An end anywhere on a pad or via holds on to it, not only in its middle.
         stops.extend(ends.iter().map(|p| key(*p)).filter(|&(x, y)| lands.iter().any(|l| (l[0]..=l[2]).contains(&x) && (l[1]..=l[3]).contains(&y))));
-        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        let mut out = vec![];
-        for t in tracks {
-            let [a, b] = t.ends;
-            let low = ends.partition_point(|p| p[0] < a[0].min(b[0]) - 1e-5);
-            let mut on: Vec<XY> = ends[low..].iter().take_while(|p| p[0] <= a[0].max(b[0]) + 1e-5).filter(|p| inside(**p, a, b)).copied().collect();
-            stops.extend(on.iter().map(|p| key(*p)));
-            on.sort_by(|p, q| away(*p, a).total_cmp(&away(*q, a)));
-            on.dedup_by(|p, q| key(*p) == key(*q));
-            on.insert(0, a);
-            on.push(b);
-            out.extend(on.windows(2).map(|w| Piece { ends: [w[0], w[1]], ..t }));
-        }
+        let out = split(tracks, ends, &mut stops);
         Ok((out, stops))
     }
     fn run_of(&self, pieces: &[Piece], stops: &HashSet<At>, from: usize, layer: &str) -> (Run, usize) {
@@ -192,12 +239,7 @@ impl Doc {
             (KB_ITEM_TRACK, "segment") => {
                 let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
                 let (pieces, stops) = self.pieces(&net, &layer)?;
-                let far = |p: &Piece| {
-                    let [a, b] = p.ends;
-                    let long = away(a, b);
-                    let t = (((at[0] - a[0]) * (b[0] - a[0]) + (at[1] - a[1]) * (b[1] - a[1])) / (long * long)).clamp(0., 1.);
-                    away(at, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])
-                };
+                let far = |p: &Piece| away(at, nearest(at, p.ends[0], p.ends[1]));
                 let own = pieces.iter().enumerate().filter(|(_, p)| p.id == id).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
                 let Some((from, _)) = own else { return Ok(None) };
                 let (run, i) = self.run_of(&pieces, &stops, from, &layer);
@@ -220,22 +262,25 @@ impl Doc {
                 // The router finds the tracks of a stack itself.
                 let layers: Vec<String> = self.layers.iter().filter(|l| l.copper && !stack).map(|l| l.name.clone()).collect();
                 let mut runs = vec![];
+                let lands = |p: XY| on_via(p, here, size);
                 for layer in layers {
                     let (pieces, stops) = self.pieces(&net, &layer)?;
                     if self.on_net(&net, &[KB_ITEM_TRACK])?.iter().any(|(_, t)| {
-                        self.expression(*t).is_ok_and(|n| n.key() == "arc" && n.get("layer").is_some_and(|l| l.arg(0) == layer) && ["start", "end"].iter().any(|k| n.xy(k).is_some_and(|p| key(p) == key(here))))
+                        self.expression(*t).is_ok_and(|n| n.key() == "arc" && n.get("layer").is_some_and(|l| l.arg(0) == layer) && ["start", "end"].iter().any(|k| n.xy(k).is_some_and(lands)))
                     }) {
                         return Err("A curved track is attached; move it or delete it first".into());
                     }
-                    for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| key(*e) == key(here))) {
+                    for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| lands(*e))) {
                         let (mut run, _) = self.run_of(&pieces, &stops, i, &layer);
-                        if key(run.points[0]) == key(run.points[run.points.len() - 1]) {
+                        if lands(run.points[0]) && lands(run.points[run.points.len() - 1]) && !run.points.iter().all(|p| lands(*p)) {
                             return Err("A track leaves this via and comes back to it".into());
                         }
-                        if key(run.points[0]) == key(here) {
+                        if lands(run.points[0]) {
                             run.points.reverse();
                         }
-                        runs.push(run);
+                        if !runs.contains(&run) {
+                            runs.push(run);
+                        }
                     }
                 }
                 Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![], stack }

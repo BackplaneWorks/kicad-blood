@@ -21,6 +21,24 @@ fn a_run_goes_from_joint_to_joint() {
 }
 
 #[test]
+fn ends_beside_the_middle_hold_on_too() {
+    // One ends on the copper of the other, 0.05 mm beside its middle line; one is only near.
+    let tracks = vec![piece(1, [0., 0.], [4., 0.]), piece(2, [2., 0.05], [2., 3.]), piece(3, [3., 0.2], [3., 3.])];
+    let ends = tracks.iter().flat_map(|t| t.ends).collect();
+    let mut stops = HashSet::new();
+    let out = split(tracks, ends, &mut stops);
+    let ids: Vec<(u64, [XY; 2])> = out.iter().map(|p| (p.id, p.ends)).collect();
+    assert_eq!(ids, [(1, [[0., 0.], [2., 0.]]), (1, [[2., 0.], [4., 0.]]), (2, [[2., 0.05], [2., 3.]]), (3, [[3., 0.2], [3., 3.]])]);
+    assert_eq!(stops, HashSet::from([key([2., 0.]), key([2., 0.05])]));
+    // A short track in a corner is joined at its end, and holds nothing else.
+    let tracks = vec![piece(1, [0., 0.], [4., 0.]), piece(2, [4., 0.], [4.05, 0.05]), piece(3, [4.05, 0.05], [4.05, 3.])];
+    let ends = tracks.iter().flat_map(|t| t.ends).collect();
+    let mut stops = HashSet::new();
+    assert_eq!(split(tracks, ends, &mut stops).len(), 3);
+    assert!(stops.is_empty(), "{stops:?}");
+}
+
+#[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
 fn drags_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
@@ -31,7 +49,8 @@ fn drags_on_a_real_board() {
     let pick = |kind: &str| {
         let all: Vec<_> = tree.all(kind).filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
         let step = all.len() / most + 1;
-        all.into_iter().step_by(step).filter_map(|n| {
+        let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        all.into_iter().skip(first).step_by(step).filter_map(|n| {
             let at = n.xy("at").or_else(|| n.xy("start").zip(n.xy("end")).map(|(a, b)| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))?;
             Some((kind.to_owned(), n.get("uuid")?.arg(0), at))
         }).collect::<Vec<_>>()
@@ -47,7 +66,7 @@ fn drags_on_a_real_board() {
         let held = match doc.hold_track(id, *at) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
-            Err(_) => { say("refused"); continue }
+            Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
         };
         let to = [at[0] + d[0], at[1] + d[1]];
         let lead = doc.drag_lead(&held, to, way).unwrap();
