@@ -50,6 +50,14 @@ CASES = {
                                      "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf-clear": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--layers", "F.Cu,F.Mask,F.SilkS,B.Cu,B.Mask,B.SilkS", "--black-and-white",
                                      "--subtract-soldermask", "--drill-shape-opt", "2", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-top": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Fab,F.Courtyard,Edge.Cuts", "--black-and-white",
+                                   "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--drill-shape-opt", "0", "--scale", "0", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-bottom": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "B.Fab,B.Courtyard,Edge.Cuts", "--mirror", "--black-and-white",
+                                      "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--drill-shape-opt", "0", "--scale", "0", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-numbers": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--ibt", "-l", "F.Fab,B.Fab,F.Silkscreen", "--mirror", "--sketch-DNP-footprints-on-fab-layers",
+                                       "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers", "--scale", "1.5", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-svg-fab": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,B.Fab", "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers",
+                                   "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
