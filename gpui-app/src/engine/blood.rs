@@ -27,6 +27,8 @@ mod routing;
 mod pair;
 #[path = "nets.rs"]
 mod nets;
+#[path = "sections.rs"]
+mod sections;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
@@ -973,6 +975,12 @@ impl Session for Doc {
             return Err("The board changed since this list was made. Look at the new one".into());
         }
         self.commit_batch(actor, "Update PCB from schematic", update.batch)
+    }
+    fn section(&self, name: &str) -> R<crate::editors::sexpr::Sexpr> {
+        Doc::section(self, name)
+    }
+    fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> R<()> {
+        Doc::put_sections(self, actor, label, sections)
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())

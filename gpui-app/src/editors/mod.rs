@@ -1,4 +1,5 @@
 //! Editor state: tools and keys (plain data, unit-tested) and the views that drive them.
+pub mod board_setup;
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;

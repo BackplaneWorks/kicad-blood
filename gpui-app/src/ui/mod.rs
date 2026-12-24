@@ -176,6 +176,7 @@ pub enum UiAction {
     Export(ExportFormat),
     Annotate,
     UpdatePcbFromSchematic,
+    OpenBoardSetup,
     TogglePanel(PanelId),
 
     // Intermediate Review Views (`review-view`)
