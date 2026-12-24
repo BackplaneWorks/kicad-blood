@@ -30,13 +30,8 @@ priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn sexpr_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
-    if !nodes[idx].list || idx + 1 >= nodes[idx].after || nodes[idx + 1].list { return "" }
-    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
-}
-
-priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> str needs { std.sys.Fs, std.tasks.Tasks } {
-    let b = pcbnew.board.parse_variant(raw, variant) catch { _ => return raw.clone() }
+priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let b = pcbnew.board.parse_variant(raw, variant) catch { _ => return .Err("failed to parse board") }
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
@@ -45,55 +40,10 @@ priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> str needs 
     }
     let _ = pcbnew.drc.load_drawing_sheet(mut b, raw, path)
     let rules = pcbnew.rules.prepare(mut b, project, dru)
-
-    let nodes = kicad_sexpr.parse(raw) catch { _ => return raw.clone() }
-    if nodes.is_empty() { return raw.clone() }
-
-    let out = ""
-    let cursor: u64 = 0
-    let j: u64 = 2
     let empty_filter: Set<str> = Set.new()
     let filled = pcbnew.zone_board.refill_board_parallel(b, rules, empty_filter)
-    let by_zone: Map<str, Vec<u64>> = Map.new()
-    for fi in 0..filled.len() {
-        let uid = filled[fi].uuid.lower()
-        if by_zone.lookup(uid) is .Some(list) {
-            list.push(fi)
-            by_zone.insert(uid, move list)
-        } else {
-            by_zone.insert(uid, [fi])
-        }
-    }
-
-    while j < nodes[0].after {
-        if sexpr_head(raw, nodes, j) == "zone" {
-            let zstart = nodes[j].start
-            let zend = nodes[j].end
-            let ztext = raw[zstart..zend].clone()
-            let zid = ""
-            let k = j + 2
-            while k < nodes[j].after {
-                let h = sexpr_head(raw, nodes, k)
-                if h == "uuid" && k + 2 < nodes[k].after {
-                    zid = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone()).lower()
-                    break
-                }
-                k = nodes[k].after
-            }
-            if by_zone.lookup(zid) is .Some(indices) {
-                let updated = ztext.clone()
-                for fi in indices {
-                    updated = pcbnew.zone_io.patch(updated, zid, filled[fi].layer_name, filled[fi].pours) catch { _ => updated.clone() }
-                }
-                out.push(raw[cursor..zstart])
-                out.push(updated)
-                cursor = zend
-            }
-        }
-        j = nodes[j].after
-    }
-    out.push(raw[cursor..raw.len()])
-    out
+    let out = pcbnew.zone_io.with_fills(raw, filled) catch { _ => return .Err("failed to write refilled zones") }
+    .Ok(move out)
 }
 
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
@@ -154,7 +104,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let board_text_override: Option<str> = .None
     if refill_zones {
         let raw_pcb = std.sys.Fs.read_text(path) catch { _ => return error("Failed to read $path") }
-        let filled = refill_board_zones(path, raw_pcb, variant)
+        let filled = match refill_board_zones(path, raw_pcb, variant) {
+            .Ok(s) => s
+            .Err(msg) => return error("Failed to refill zones in $path: $msg")
+        }
         if save_board {
             std.sys.write_text(path, filled) catch { _ => return error("Failed to save refilled board $path") }
         }
@@ -349,5 +302,24 @@ test "pcb drc --variant evaluates board variant rules natively" {
         let prod_j = std.sys.Fs.read_text("/prod.json")?
         assert !def_j.contains("prod_check")
         assert prod_j.contains("prod_check")
+    }
+}
+
+test "pcb drc --refill-zones refills legacy tstamp zones and errors on bad board" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let pcb = r#"(kicad_pcb (version 20221018) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (net 0 "") (net 1 "GND")
+          (via (at 15 15) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (tstamp 11111111-1111-1111-1111-111111111111))
+          (zone (net 1) (net_name "GND") (layer "B.Cu") (tstamp 22222222-2222-2222-2222-222222222222)
+            (connect_pads (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no)
+            (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
+            (polygon (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20)))))"#
+        std.sys.write_text("/legacy.kicad_pcb", pcb)?
+        assert run(["--format", "json", "--refill-zones", "--save-board", "-o", "/legacy.json", "/legacy.kicad_pcb"]) == 0
+        let saved = std.sys.Fs.read_text("/legacy.kicad_pcb")?
+        assert saved.contains("(filled_polygon (layer \"B.Cu\")")
+        std.sys.write_text("/broken.kicad_pcb", "(kicad_pcb (broken")?
+        assert run(["--format", "json", "--refill-zones", "-o", "/broken.json", "/broken.kicad_pcb"]) != 0
     }
 }
