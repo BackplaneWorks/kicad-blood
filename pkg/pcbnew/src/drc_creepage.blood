@@ -1,0 +1,264 @@
+namespace pcbnew.drc
+
+priv struct Surface {
+    points: Vec<pcbnew.geom.P>
+    holes: Vec<u64>
+}
+
+priv fn surface(s: State, b: pcbnew.board.Board) -> Surface {
+    let out = Surface { points: [], holes: [] }
+    let edges = s.outline.edges
+    for i in edges.first..edges.first + edges.len {
+        let q = b.geo.prims[i]
+        for k in q.first..q.first + q.len {
+            let p = b.geo.pts[k]
+            // A cutout vertex buried in another opening is not reachable
+            // along the board surface, even if even-odd fill admits it.
+            let inside: u64 = 0
+            for j in 0..s.outline.fills.len {
+                if edges.first + j == i { continue }
+                if pcbnew.geom.inside(b.geo, b.geo.prims[s.outline.fills.first + j], p) { inside += 1 }
+            }
+            if inside <= 1 { out.points.push(p) }
+        }
+    }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Pad || it.hr <= 0 || b.pads[it.sub].kind != .Unplated { continue }
+        out.holes.push(i)
+        let a = pcbnew.polygon.point(it.ha.x, it.ha.y)
+        let z = pcbnew.polygon.point(it.hb.x, it.hb.y)
+        for p in pcbnew.polygon.capsule(a, z, pcbnew.polygon.outer_radius(it.hr, 128), 128) {
+            out.points.push(pcbnew.geom.pt(p.x, p.y))
+        }
+    }
+    out
+}
+
+priv fn visible(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
+    if a == z { return true }
+    for id in face.holes {
+        let hole = b.items[id]
+        if pcbnew.geom.seg_seg(a, z, hole.ha, hole.hb).d < (hole.hr - 2).to_f64() * (hole.hr - 2).to_f64() { return false }
+    }
+    let edges = s.outline.edges
+    if edges.len == 0 { return true }
+    let mid = pcbnew.geom.mid(a, z)
+    let on_edge = false
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
+    for i in edges.first..edges.first + edges.len {
+        let q = b.geo.prims[i]
+        if !pcbnew.geom.box_hits(q.bb, box) { continue }
+        for k in 0..q.len {
+            let u = b.geo.pts[q.first + k]
+            let v = b.geo.pts[q.first + (k + 1) % q.len]
+            if (a == u && z == v) || (a == v && z == u) { return true }
+            if pcbnew.geom.seg_cross(a, z, u, v) is .Some(p) {
+                if p != a && p != z && p != u && p != v { return false }
+            }
+            if pcbnew.geom.point_seg(mid, u, v).d <= 1.0 { on_edge = true }
+        }
+    }
+    on_edge || pcbnew.outline.holds(b.geo, s.outline, mid)
+}
+
+priv fn clear_tracks(s: State, b: pcbnew.board.Board, layer: u64, a: pcbnew.geom.P, z: pcbnew.geom.P, first: u64, last: u64) -> bool {
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
+    for i in pcbnew.boxes.query(s.copper[pcbnew.board.stack_order(b, layer)], box) {
+        let t = b.items[i]
+        if t.kind != .Track { continue }
+        if pcbnew.geom.seg_cross(a, z, t.at, t.end).is_some() { return false }
+        if i == first || i == last { continue }
+        let r = std.num.max(0, t.width / 2 - 100).to_f64()
+        if pcbnew.geom.point_seg(a, t.at, t.end).d < r*r || pcbnew.geom.point_seg(z, t.at, t.end).d < r*r { return false }
+    }
+    true
+}
+
+priv fn rim_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P) -> pcbnew.geom.Hit {
+    let best = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: p }
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        if pcbnew.geom.inside(b.geo, q, p) { return pcbnew.geom.Hit { d: 0.0, at: p } }
+        let n = if q.closed || q.len <= 1 { q.len } else { q.len - 1 }
+        for j in 0..n {
+            let h = pcbnew.geom.point_seg(p, b.geo.pts[q.first + j], b.geo.pts[q.first + (j + 1) % q.len])
+            let d = h.d.sqrt()
+            let r = q.r.to_f64()
+            if d <= r { return pcbnew.geom.Hit { d: 0.0, at: p } }
+            if d - r >= best.d { continue }
+            let v = pcbnew.geom.sub(p, h.at)
+            best.d = d - r
+            best.at = pcbnew.geom.pt(h.at.x + pcbnew.geom.round(v.x.to_f64() * r / d), h.at.y + pcbnew.geom.round(v.y.to_f64() * r / d))
+        }
+    }
+    best
+}
+
+priv struct RouteEnd { item: u64 = NONE, at: pcbnew.geom.P, dist: f64 }
+priv struct SurfacePath { a: u64 = NONE, z: u64 = NONE, start: pcbnew.geom.P, dist: f64 }
+
+// Equal-length routes occur at shared endpoints. Order conductors by
+// centre in board coordinates to make the result independent of file order.
+priv fn before_end(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
+    let x = b.items[i]
+    let y = b.items[j]
+    let a = pcbnew.geom.mid(x.at, x.end)
+    let z = pcbnew.geom.mid(y.at, y.end)
+    if a.x != z.x { return a.x < z.x }
+    if a.y != z.y { return a.y < z.y }
+    x.uuid < y.uuid
+}
+
+priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, p: pcbnew.geom.P, limit: f64) -> RouteEnd {
+    let best = RouteEnd { at: p, dist: limit }
+    for i in ids {
+        if !pcbnew.geom.box_hits(b.items[i].bb, pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, best.dist.to_i64() + 1)) { continue }
+        let h = rim_point(b, on_layer(b, i, layer), p)
+        let tie = h.d == best.dist && best.item != NONE && before_end(b, i, best.item)
+        if (h.d < best.dist || tie) && visible(s, b, face, p, h.at) && clear_tracks(s, b, layer, p, h.at, i, NONE) { best = RouteEnd { item: i, at: h.at, dist: h.d } }
+    }
+    best
+}
+
+// Multi-source shortest path. Only expand edge vertices reachable within
+// the current best distance, stopping when no remaining route can improve it.
+priv fn detour(mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64) {
+    let nodes: Vec<RouteEnd> = []
+    let done: Vec<bool> = []
+    for p in face.points {
+        nodes.push(closest_end(s, b, face, left, layer, p, best.dist))
+        done.push(false)
+    }
+    while true {
+        let index = NONE
+        let d = best.dist
+        for k in 0..nodes.len() {
+            if !done[k] && nodes[k].dist < d { index = k
+                d = nodes[k].dist }
+        }
+        if index == NONE { break }
+        done[index] = true
+        let u = face.points[index]
+        let end = closest_end(s, b, face, right, layer, u, best.dist - d)
+        if end.item != NONE {
+            best = SurfacePath { a: nodes[index].item, z: end.item, start: nodes[index].at, dist: d + end.dist }
+        }
+        for j in 0..nodes.len() {
+            if done[j] { continue }
+            let v = face.points[j]
+            let alt = d + pcbnew.geom.norm(u, v)
+            if alt < nodes[j].dist && alt < best.dist && visible(s, b, face, u, v) {
+                nodes[j] = RouteEnd { item: nodes[index].item, at: nodes[index].at, dist: alt }
+            }
+        }
+    }
+}
+
+// A filled polygon is a set of conductive edges. If the nearest
+// projection is buried under another trace, other edges can still
+// supply a visible endpoint.
+priv fn exposed_vertices(mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, i: u64, j: u64, layer: u64, swap: bool) {
+    let a = on_layer(b, i, layer)
+    let z = on_layer(b, j, layer)
+    for k in a.first..a.first + a.len {
+        let q = b.geo.prims[k]
+        if q.r != 0 || !q.closed { continue }
+        let box = pcbnew.geom.box_grow(b.items[j].bb, best.dist.to_i64() + 1)
+        for t in q.first..q.first + q.len {
+            let p = b.geo.pts[t]
+            if p.x < box.x0 || p.x > box.x1 || p.y < box.y0 || p.y > box.y1 { continue }
+            let h = rim_point(b, z, p)
+            if h.d >= best.dist || !clear_tracks(s, b, layer, p, h.at, i, j) || !visible(s, b, face, p, h.at) { continue }
+            if swap { best = SurfacePath { a: j, z: i, dist: h.d, start: h.at } }
+            else { best = SurfacePath { a: i, z: j, dist: h.d, start: p } }
+        }
+    }
+}
+
+priv fn surface_path(s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64, limit: i64) -> SurfacePath {
+    let best = SurfacePath { start: pcbnew.geom.pt(0, 0), dist: limit.to_f64() }
+    let blocked = best.dist
+    for i in left {
+        let a = on_layer(b, i, layer)
+        let box = pcbnew.geom.box_grow(b.items[i].bb, best.dist.to_i64() + 1)
+        for j in right {
+            if !pcbnew.geom.box_hits(box, b.items[j].bb) { continue }
+            let z = on_layer(b, j, layer)
+            let h = pcbnew.geom.gap(b.geo, a, z, best.dist.to_i64() + 1)
+            if h.d > best.dist { continue }
+            if h.d == best.dist {
+                if best.a == NONE { continue }
+                if i == best.a { if !before_end(b, j, best.z) { continue } }
+                else if !before_end(b, i, best.a) { continue }
+            }
+            // gap returns a point on one of the centre lines. Project
+            // alternately to recover the endpoints on the two copper rims.
+            let u = rim_point(b, a, h.at)
+            let v = rim_point(b, z, u.at)
+            u = rim_point(b, a, v.at)
+            if !visible(s, b, face, u.at, v.at) { blocked = std.f64.min(blocked, h.d)
+                continue }
+            if !clear_tracks(s, b, layer, u.at, v.at, i, j) {
+                if b.items[i].kind is .Zone | .Pad { exposed_vertices(mut best, s, b, face, i, j, layer, false) }
+                if b.items[j].kind is .Zone | .Pad { exposed_vertices(mut best, s, b, face, j, i, layer, true) }
+                continue
+            }
+            best = SurfacePath { a: i, z: j, start: u.at, dist: h.d }
+            if best.dist == 0.0 { return best }
+        }
+    }
+    if blocked < best.dist { detour(mut best, s, b, face, left, right, layer) }
+    best
+}
+
+priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
+    let limit = pcbnew.rules.worst(s.rules, b, .Creepage)
+    if limit <= 0 || severity(b,"creepage") == "ignore" { return }
+    let net_only = pcbnew.rules.net_conditions_only(s.rules)
+    let face = surface(s, b)
+    let seen: Map<u64, bool> = Map.new()
+    for l in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b, l)
+        let nets: Vec<Vec<u64>> = []
+        let boxes: Vec<pcbnew.geom.Box2> = []
+        for _ in b.nets { nets.push([])
+            boxes.push(pcbnew.geom.box_empty()) }
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone) || !pcbnew.board.has(it.layers, layer) { continue }
+            if it.kind == .Shape && it.fp != NONE { continue }
+            if it.kind == .Pad && b.pads[it.sub].kind == .Unplated { continue }
+            if (it.kind is .Pad | .Via) && !pcbnew.board.has(s.flash[i], layer) { continue }
+            if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+            if on_layer(b, i, layer).len == 0 { continue }
+            nets[it.net].push(i)
+            boxes[it.net] = pcbnew.geom.box_union(boxes[it.net], it.bb)
+        }
+        for x in 0..nets.len() {
+            if nets[x].is_empty() { continue }
+            let box = pcbnew.geom.box_grow(boxes[x], limit)
+            for y in x + 1..nets.len() {
+                if nets[y].is_empty() || !pcbnew.geom.box_hits(box, boxes[y]) { continue }
+                let reach = limit
+                if net_only {
+                    reach = pcbnew.rules.find(s.rules, b, .Creepage, nets[x][0], nets[y][0], layer).min ?? 0
+                    if reach <= 0 { continue }
+                }
+                let path = surface_path(s, b, face, nets[x], nets[y], layer, reach)
+                if path.a == NONE { continue }
+                let key = path.a * b.items.len() + path.z
+                if seen.contains(key) { continue }
+                let rule = pcbnew.rules.find(s.rules, b, .Creepage, path.a, path.z, layer)
+                let minimum = rule.min ?? 0
+                if rule.severity == .Ignore || path.dist >= minimum.to_f64() { continue }
+                seen.insert(key, true)
+                let v = both("creepage", path.a, path.z, path.start, layer)
+                v.actual = pcbnew.geom.round(path.dist)
+                v.limit = minimum
+                v.rule = rule.rule
+                add(mut log, b, s, move v)
+            }
+        }
+    }
+}
