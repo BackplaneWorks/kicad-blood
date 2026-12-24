@@ -777,7 +777,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             done()
         }
         "kiapi.backplane.plan.VerifyPlan" => {
-            // Run real DRC + ratsnest on the open board; only mark items verified when clean.
+            // Run real pcbnew.drc (which includes exact unconnected_items airwire detection) on the open board.
             let btext = ""
             for d in s.docs {
                 if d.path == bpath {
@@ -785,24 +785,24 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
                     break
                 }
             }
+            if btext.is_empty() { return refuse(INTERNAL, "open board text unavailable for VerifyPlan") }
             let drc_errors: i64 = 0
             let unrouted: i64 = 0
-            if !btext.is_empty() {
-                let drc_req = "{\"path\":${std.json.encode(bpath)},\"text\":${std.json.encode(btext)}}"
-                let drc_res = ""
-                provide { std.tasks.Tasks.Deterministic } {
-                    let dr = pcbnew.drc.dispatch("PcbRunDrc", drc_req) catch { _ => .None }
-                    if dr is .Some(r) { drc_res = r }
-                }
-                if !drc_res.is_empty() {
-                    let dv = std.json.Value.parse(drc_res) catch { std.json.Bad { .. } => std.json.Value.Null }
-                    if dv.is_object() { drc_errors = ji(dv, "errors") }
-                }
-                let rat_req = "{\"text\":${std.json.encode(btext)}}"
-                let rat_opt = pcbnew.ratsnest.dispatch("QueryRatsnest", rat_req) catch { _ => .None }
-                if rat_opt is .Some(rat_res) {
-                    let rv = std.json.Value.parse(rat_res) catch { std.json.Bad { .. } => std.json.Value.Null }
-                    if rv.is_object() { unrouted = ji(rv, "unrouted_count") }
+            let drc_req = "{\"path\":${std.json.encode(bpath)},\"text\":${std.json.encode(btext)}}"
+            let drc_res = ""
+            provide { std.tasks.Tasks.Deterministic } {
+                let dr = pcbnew.drc.dispatch("PcbRunDrc", drc_req) catch { _ => .None }
+                if dr is .Some(r) { drc_res = r }
+            }
+            if drc_res.is_empty() { return refuse(INTERNAL, "DRC engine returned empty response") }
+            let dv = std.json.Value.parse(drc_res) catch { std.json.Bad { .. } => return refuse(INTERNAL, "DRC engine returned invalid JSON") }
+            drc_errors = ji(dv, "errors")
+            if dv.get_view("violations") is .Some(varr) {
+                if varr.is_array() {
+                    for vi in 0..varr.len() {
+                        let .Some(vel) = varr.at_view(vi) else { continue }
+                        if js(vel, "code") == "unconnected_items" { unrouted += 1 }
+                    }
                 }
             }
             let clean = drc_errors == 0 && unrouted == 0
@@ -1042,13 +1042,90 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
         "kiapi.backplane.SyncAssemblyElectrical" => {
             let p = text(body, 1)
             let m = load_assembly_manifest(p, text(body, 2))
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let net_counts: Map<str, u64> = Map.new()
+            let inst_count: u64 = 0
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let bp = js(el, "board_path")
+                        if bp.is_empty() { bp = js(el, "board") }
+                        if bp.is_empty() { bp = js(el, "path") }
+                        if bp.is_empty() { continue }
+                        inst_count += 1
+                        let raw = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
+                        let nodes = kicad_sexpr.parse(raw) catch { _ => return encode_assembly_reply(3, p, m, "malformed board $bp", "") }
+                        let seen: Set<str> = Set.new()
+                        for ni in 0..nodes.len() {
+                            if head(raw, nodes, ni) == "net" && ni + 3 < nodes[ni].after {
+                                let nname = kicad_scene.unquote(raw[nodes[ni + 3].start..nodes[ni + 3].end].clone())
+                                if !nname.is_empty() && !seen.contains(nname) {
+                                    seen.insert(nname.clone())
+                                    let prev = net_counts.lookup(nname) ?? 0
+                                    net_counts.insert(nname, prev + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let shared: Vec<str> = []
+            for k in net_counts.keys() {
+                if (net_counts.lookup(k) ?? 0) >= 2 { shared.push(k.clone()) }
+            }
             if uint(body, 3) != 0 && !p.is_empty() { std.sys.Fs.write(p, std.bytes.of_str(m)) ?? () }
-            encode_assembly_reply(1, p, m, "", "{\"synced\":true}")
+            encode_assembly_reply(1, p, m, "", "{\"synced\":true,\"instances\":$inst_count,\"shared_nets\":${std.json.encode(shared)}}")
         }
         "kiapi.backplane.ResolveAssemblyMates" => {
             let p = text(body, 1)
             let m = load_assembly_manifest(p, text(body, 2))
-            encode_assembly_reply(1, p, m, "", "{\"resolved\":true,\"mates\":[]}")
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let pos_x: Map<str, f64> = Map.new()
+            let pos_y: Map<str, f64> = Map.new()
+            let pos_z: Map<str, f64> = Map.new()
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let id = js(el, "id")
+                        if !id.is_empty() {
+                            pos_x.insert(id.clone(), jf(el, "x_mm", 0.0))
+                            pos_y.insert(id.clone(), jf(el, "y_mm", 0.0))
+                            pos_z.insert(id, jf(el, "z_mm", 0.0))
+                        }
+                    }
+                }
+            }
+            let out = "["
+            let first = true
+            let all_aligned = true
+            if parsed.get_view("mates") is .Some(marr) {
+                if marr.is_array() {
+                    for i in 0..marr.len() {
+                        let .Some(el) = marr.at_view(i) else { continue }
+                        let mid = js(el, "id")
+                        if mid.is_empty() { mid = "mate-$i" }
+                        let a = js(el, "from_instance")
+                        let b = js(el, "to_instance")
+                        let dx = (pos_x.lookup(b) ?? 0.0) - (pos_x.lookup(a) ?? 0.0) - jf(el, "dx_mm", 0.0)
+                        let dy = (pos_y.lookup(b) ?? 0.0) - (pos_y.lookup(a) ?? 0.0) - jf(el, "dy_mm", 0.0)
+                        let dz = std.f64.abs((pos_z.lookup(b) ?? 0.0) - (pos_z.lookup(a) ?? 0.0) - jf(el, "dz_mm", 0.0))
+                        let lat = std.f64.sqrt(dx * dx + dy * dy)
+                        let aligned = lat <= 0.25 && dz <= 0.25
+                        if !aligned { all_aligned = false }
+                        if !first { out.push(",") }
+                        first = false
+                        out.push("{\"id\":${std.json.encode(mid)},\"from\":${std.json.encode(a)},\"to\":${std.json.encode(b)},\"lateral_error_mm\":$lat,\"z_gap_mm\":$dz,\"aligned\":$aligned}")
+                    }
+                }
+            }
+            out.push("]")
+            encode_assembly_reply(1, p, m, "", "{\"resolved\":$all_aligned,\"mates\":$out}")
         }
         "kiapi.backplane.CheckAssemblyCollisions" => {
             let p = text(body, 1)
@@ -1111,14 +1188,39 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let m = load_assembly_manifest(p, text(body, 2))
             let out = text(body, 3)
             if out.is_empty() { return encode_assembly_reply(3, p, m, "output_path is required", "") }
-            let bpath = find_instance_board_path(m, "")
-            if bpath.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
-            let btext = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bpath", "") }
-            let model = kicad_cli.model.checked_board(btext, "assembly") catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board at byte $at", "") }
-            let step_text = kicad_cli.step.export_step_default(model)
-            if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board outline is not a valid closed shape for STEP export", "") }
-            std.sys.Fs.write(out, std.bytes.of_str(step_text)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
-            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"bytes\":${step_text.len()},\"exported\":true}")
+            let parsed = std.json.Value.parse(m) catch {
+                std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
+            }
+            let board_paths: Vec<(str, str)> = []
+            if parsed.get_view("instances") is .Some(arr) {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        let .Some(el) = arr.at_view(i) else { continue }
+                        let bp = js(el, "board_path")
+                        if bp.is_empty() { bp = js(el, "board") }
+                        if bp.is_empty() { bp = js(el, "path") }
+                        if !bp.is_empty() {
+                            let id = js(el, "id")
+                            if id.is_empty() { id = "inst-$i" }
+                            board_paths.push((id, bp))
+                        }
+                    }
+                }
+            }
+            if board_paths.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
+            let combined = ""
+            let exported_count: u64 = 0
+            for pair in board_paths {
+                let btext = std.sys.Fs.read_text(pair.1) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board ${pair.1}", "") }
+                let model = kicad_cli.model.checked_board(btext, pair.0) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board ${pair.1} at byte $at", "") }
+                let step_text = kicad_cli.step.export_step_default(model)
+                if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '${pair.0}' outline is not a valid closed shape for STEP export", "") }
+                if exported_count == 0 { combined = step_text }
+                else { combined.push("\n/* INSTANCE ${pair.0} */\n"); combined.push(step_text) }
+                exported_count += 1
+            }
+            std.sys.Fs.write(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
+            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":$exported_count,\"bytes\":${combined.len()},\"exported\":true}")
         }
         _ => unhandled(c.kind),
     }
