@@ -53,6 +53,11 @@ impl KicadBloodPane {
             }
         }
         done.dedup();
+        let page = done.iter().find_map(|&i| {
+            let doc = &files[i].doc;
+            let instance = doc.history().page_instance(step)?;
+            Some((doc.path().to_owned(), instance.to_owned()))
+        });
         let (mut names, mut elsewhere) = (vec![], false);
         for &i in &done {
             files[i].refresh()?;
@@ -68,6 +73,18 @@ impl KicadBloodPane {
             self.reread_tree()?;
             let what = if redo { "Redone" } else { "Undone" };
             self.message = Some(format!("{what} on {}", names.join(", ")));
+        }
+        if let Some((file, instance)) = page {
+            // Keep a reused sheet on the copy where Page Settings was applied.
+            // Never load a replacement document just to show a history step.
+            if self.activate_parked_schematic(&file) {
+                if self.hierarchy.tree.as_ref().and_then(|t| t.find_by_path(&instance))
+                    .is_some_and(|n| n.file == file)
+                {
+                    self.hierarchy.enter_sheet(&instance);
+                }
+                self.sync();
+            }
         }
         self.refresh(EditorMode::Schematic)
     }

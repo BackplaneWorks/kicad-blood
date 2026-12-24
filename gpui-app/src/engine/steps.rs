@@ -33,13 +33,29 @@ pub struct Steps {
     undone: Vec<(u64, u64)>,
     /// When the last new one was made.
     edited: u64,
+    // Only Page Settings restores the visible sheet on undo and redo.
+    pages: std::collections::HashMap<u64, String>,
+}
+
+impl super::Document {
+    pub(crate) fn mark_page_change(&mut self, instance: String) {
+        if let Some(step) = self.steps.last() {
+            self.steps.pages.insert(step, instance);
+        }
+    }
 }
 
 impl Steps {
+    pub(crate) fn page_instance(&self, step: u64) -> Option<&str> {
+        self.pages.get(&step).map(String::as_str)
+    }
+
     pub(super) fn edit(&mut self) {
         self.edited = SAME.get().unwrap_or_else(next);
         self.done.push(self.edited);
-        self.undone.clear();
+        for (step, _) in self.undone.drain(..) {
+            self.pages.remove(&step);
+        }
     }
     pub(super) fn undo(&mut self) {
         if let Some(step) = self.done.pop() {
@@ -53,7 +69,9 @@ impl Steps {
     }
     /// The step taken back last never was: the change it belonged to was refused.
     pub(super) fn forget(&mut self) {
-        self.undone.pop();
+        if let Some((step, _)) = self.undone.pop() {
+            self.pages.remove(&step);
+        }
     }
     /// The step to undo next.
     pub fn last(&self) -> Option<u64> {
@@ -113,4 +131,20 @@ mod tests {
         a.undo();
         assert_eq!(at(&a, &b, true), a.next(0));
     }
+}
+
+#[test]
+fn page_target_survives_redo_but_not_branching() {
+    let mut s = Steps::default();
+    s.edit();
+    let first = s.last().unwrap();
+    s.pages.insert(first, "/copy4".into());
+    s.undo();
+    assert_eq!(s.page_instance(s.at(true).unwrap()), Some("/copy4"));
+    s.redo();
+    assert_eq!(s.page_instance(s.last().unwrap()), Some("/copy4"));
+    s.undo();
+    s.edit();
+    assert_eq!(s.page_instance(first), None);
+    assert_eq!(s.page_instance(s.last().unwrap()), None);
 }

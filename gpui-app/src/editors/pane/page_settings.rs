@@ -224,7 +224,12 @@ impl KicadBloodPane {
                 Ok(changed) => {
                     self.refocus = true;
                     if changed {
+                        let instance = (self.mode() == EditorMode::Schematic)
+                            .then(|| self.hierarchy.active_path.clone());
                         if let Ok(s) = self.sheet() {
+                            if let Some(path) = instance {
+                                s.doc.mark_page_change(path);
+                            }
                             s.shared.record(HUMAN_ACTOR_ID, "page settings", vec![]);
                         }
                         let result = self.refresh(self.mode());
