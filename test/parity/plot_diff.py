@@ -110,7 +110,9 @@ def svg_shapes(text):
             hidden = ""
         elif kind == "image":
             import base64, io
-            data = re.search(r"base64,([^\"]*)", m[0])[1]
+            # KiCad leaves out the padding at the end.
+            data = re.sub(r"[\s=]", "", re.search(r"base64,([^\"]*)", m[0])[1])
+            data += "=" * (-len(data) % 4)
             pixels = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGBA")
             out[re.sub(r"base64,[^\"]*", hashlib.sha1(pixels.tobytes()).hexdigest(), m[0])] += 1
         else:
@@ -215,6 +217,8 @@ def pdf_shapes(path):
             if op in ("S", "s", "f", "f*", "B", "b", "B*", "b*", "n", "ET", "Do", "Q", "h"):
                 out[f"{n} {sorted(state.items())}\n" + "\n".join(pdf_ring(l) if op == "f" else l for l in points)] += 1
                 points = []
+            if op == "Q":
+                state.pop("cm", None)
         notes = re.search(r"/Annots (\d+)", dic)
         for k in re.findall(r"(\d+) 0 R", objects[int(notes[1])][0]) if notes else []:
             note = objects[int(k)][0]
