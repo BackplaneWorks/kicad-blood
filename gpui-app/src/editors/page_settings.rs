@@ -13,7 +13,7 @@ use crate::ui::{Icon, icon};
 
 /// Standard KiCad paper size names in UI order.
 pub const PAPER_SIZES: &[&str] = &[
-    "A4", "A3", "A2", "A1", "A0", "USLetter", "USLegal", "USLedger", "A", "B", "C", "D", "E",
+    "A5", "A4", "A3", "A2", "A1", "A0", "USLetter", "USLegal", "USLedger", "A", "B", "C", "D", "E",
     "User",
 ];
 
@@ -57,6 +57,7 @@ impl PageSettings {
             );
         }
         let (w, h) = match self.paper.as_str() {
+            "A5" => (210.0, 148.0),
             "A4" => (297.0, 210.0),
             "A3" => (420.0, 297.0),
             "A2" => (594.0, 420.0),
@@ -221,13 +222,27 @@ fn scan_top_level_children(src: &str) -> Result<(usize, Vec<ChildSpan>), String>
     Err("Unterminated root S-expression".into())
 }
 
+/// Read just these two sections, even from a multi-megabyte board.
+pub(crate) fn page_sections(
+    src: &str,
+) -> Result<(Option<sexpr::Sexpr>, Option<sexpr::Sexpr>), String> {
+    let (_, spans) = scan_top_level_children(src)?;
+    let read = |key: &str| {
+        spans
+            .iter()
+            .find(|s| s.key == key)
+            .map(|s| sexpr::parse(&src[s.start..s.end]).map_err(|e| e.to_string()))
+            .transpose()
+    };
+    Ok((read("paper")?, read("title_block")?))
+}
+
 /// Read `(paper ...)` and `(title_block ...)` from `.kicad_sch` or `.kicad_pcb` source text.
 pub fn parse_page_settings(src: &str) -> Result<PageSettings, String> {
-    let (_, spans) = scan_top_level_children(src)?;
+    let (paper, title_block) = page_sections(src)?;
     let mut out = PageSettings::default();
 
-    if let Some(sp) = spans.iter().find(|s| s.key == "paper") {
-        let node = sexpr::parse(&src[sp.start..sp.end]).map_err(|e| e.to_string())?;
+    if let Some(node) = paper {
         let name = node.arg(0);
         if !name.is_empty() {
             out.paper = name;
@@ -243,8 +258,7 @@ pub fn parse_page_settings(src: &str) -> Result<PageSettings, String> {
         out.portrait = node.flag("portrait");
     }
 
-    if let Some(sp) = spans.iter().find(|s| s.key == "title_block") {
-        let node = sexpr::parse(&src[sp.start..sp.end]).map_err(|e| e.to_string())?;
+    if let Some(node) = title_block {
         if let Some(n) = node.get("title") {
             out.title = n.arg(0);
         }
@@ -426,7 +440,9 @@ impl PageSettingsDialogState {
                         self.custom_w_text.trim().parse::<f64>(),
                         self.custom_h_text.trim().parse::<f64>(),
                     ) {
-                        (Ok(w), Ok(h)) if w.is_finite() && h.is_finite() && w >= 10.0 && h >= 10.0 => {
+                        (Ok(w), Ok(h))
+                            if w.is_finite() && h.is_finite() && w >= 10.0 && h >= 10.0 =>
+                        {
                             self.settings.custom_width_mm = w;
                             self.settings.custom_height_mm = h;
                             self.error = None;
@@ -543,7 +559,11 @@ pub fn render_page_settings_dialog(
                     .cursor_pointer()
                     .bg(theme.bg())
                     .border_1()
-                    .border_color(if focused { theme.accent() } else { theme.line() })
+                    .border_color(if focused {
+                        theme.accent()
+                    } else {
+                        theme.line()
+                    })
                     .text_size(px(11.0))
                     .text_color(if value.is_empty() && !focused {
                         theme.faint()
@@ -588,15 +608,9 @@ pub fn render_page_settings_dialog(
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(theme.dim())
-                                        .child(SharedString::from(format!(
-                                            "{:.1} × {:.1} mm",
-                                            w_mm, h_mm
-                                        ))),
-                                )
+                                .child(div().text_size(px(10.0)).text_color(theme.dim()).child(
+                                    SharedString::from(format!("{:.1} × {:.1} mm", w_mm, h_mm)),
+                                ))
                                 .when(state.settings.paper != "User", |el| {
                                     el.child(
                                         div()
