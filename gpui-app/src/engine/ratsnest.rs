@@ -176,7 +176,22 @@ impl Doc {
 
     /// Like `hit`, among what `scene` shows.
     pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
-        self.hit_matching(at, t, scene, |_| true)
+        let found = self.hit_matching(at, t, scene, |_| true)?;
+        Ok(if found.is_none() && self.kind == KB_DOC_SCHEMATIC { self.body_at(at, scene) } else { found })
+    }
+    /// The symbol whose body has `at` in its box, also where nothing is drawn: the one with the nearest middle.
+    fn body_at(&self, at: XY, scene: &Scene) -> Option<u64> {
+        let mut bodies: HashMap<u64, [f64; 4]> = HashMap::new();
+        for (i, item) in scene.items().iter().enumerate() {
+            let symbol = self.index.get(&item.id).and_then(|&k| self.items.get(k)).is_some_and(|t| t.kind == KB_ITEM_SYMBOL);
+            if symbol && scene.shows(i) {
+                let b = item.bounds();
+                bodies.entry(item.id).and_modify(|a| *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]).or_insert(b);
+            }
+        }
+        let inside = bodies.into_iter().filter(|(_, b)| at[0] >= b[0] && at[0] <= b[2] && at[1] >= b[1] && at[1] <= b[3]);
+        let off = |b: &[f64; 4]| (b[0] + b[2] - 2. * at[0]).hypot(b[1] + b[3] - 2. * at[1]);
+        inside.min_by(|a, b| off(&a.1).total_cmp(&off(&b.1)).then(a.0.cmp(&b.0))).map(|(id, _)| id)
     }
 
     pub(super) fn hit_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Option<u64>> {

@@ -206,8 +206,8 @@ impl Doc {
     pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
         let mut definition = None;
         let nodes = match edit {
-            Edit::PlaceSymbol { lib_id, at, angle } if self.kind == KB_DOC_SCHEMATIC => {
-                let (placed, import) = self.symbol(lib_id, *at, *angle)?;
+            Edit::PlaceSymbol { lib_id, at, angle, numbers } if self.kind == KB_DOC_SCHEMATIC => {
+                let (placed, import) = self.symbol(lib_id, *at, *angle, numbers.as_ref())?;
                 if let Some(def) = import {
                     let (mut hi, mut lo) = (0, 0);
                     status("symbol definition ID", unsafe {
@@ -488,7 +488,7 @@ impl Doc {
     pub(super) fn definition(&self, id: &str) -> R<Sexpr> {
         library_symbols(&self.folder, [id]).remove(id).unwrap_or_else(|| Err("Expected Library:Symbol".into()))
     }
-    fn symbol(&mut self, lib: &str, at: XY, angle: f64) -> R<(Sexpr, Option<Sexpr>)> {
+    fn symbol(&mut self, lib: &str, at: XY, angle: f64, numbers: Option<&crate::editors::tools::Numbers>) -> R<(Sexpr, Option<Sexpr>)> {
         if angle % 90. != 0. {
             return Err("Symbols rotate in 90 degree steps".into());
         }
@@ -520,7 +520,7 @@ impl Doc {
             }
         }
         let (s, c) = angle.to_radians().sin_cos();
-        for property in def.all("property") {
+        for property in def.all("property").filter(|p| !p.arg(0).starts_with("ki_")) {
             let mut p = property.clone();
             if p.arg(0) == "Reference" && p.items().len() >= 3 {
                 let text = ref_placeholder(&p.arg(1));
@@ -583,6 +583,11 @@ impl Doc {
             }
         }
         node.items_mut().push(instances);
+        if let Some(numbers) = numbers {
+            let (project, here) = self.copy();
+            clipboard::number(&mut node, project, here, def.get("power").is_some(), numbers);
+        }
+        autoplace::arrange(&mut node, def, None);
         Ok((node, import))
     }
 }
@@ -786,11 +791,13 @@ fn insert_and_reopen() {
             lib_id: "Device:C_Small".into(),
             at: [25., 25.],
             angle: 90.,
+            numbers: None,
         },
         Edit::PlaceSymbol {
             lib_id: "Device:R".into(),
             at: [35., 25.],
             angle: 0.,
+            numbers: None,
         },
         Edit::Junction { at: [15., 10.] },
         Edit::NoConnect { at: [25., 25.] },

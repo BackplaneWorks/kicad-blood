@@ -182,6 +182,38 @@ fn numbered(name: &str, used: &HashSet<String>) -> String {
     (1u64..).map(|n| format!("{prefix}{n:0wide$}")).find(|n| !used.contains(n)).expect("endless numbers")
 }
 
+/// Number a new symbol in every copy of its sheet in this project. Its field says what it is `here`.
+pub(super) fn number(symbol: &mut Sexpr, project: &str, here: Option<&str>, power: bool, numbers: &crate::editors::tools::Numbers) {
+    let Some(name) = reference_of(symbol) else { return };
+    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?');
+    // `#PWR01` is `#PWR1` too.
+    let mut used: HashSet<u64> = numbers.taken.iter().filter_map(|t| t.strip_prefix(prefix)?.parse().ok()).collect();
+    let mut shared = None;
+    let copies: Vec<(&str, String)> = numbers.copies.iter().map(|(path, after)| {
+        let n = shared.unwrap_or_else(|| (after + 1..).find(|n| !used.contains(n)).expect("endless numbers"));
+        used.insert(n);
+        if numbers.shared && !power {
+            shared = Some(n);
+        }
+        (&**path, if power { format!("{prefix}0{n}") } else { format!("{prefix}{n}") })
+    }).collect();
+    let same = |path: &str| here.is_some_and(|h| h.trim_end_matches('/') == path.trim_end_matches('/'));
+    let Some((_, now)) = copies.iter().find(|c| same(c.0)).or(copies.first()) else { return };
+    let unit = symbol.get("unit").and_then(|u| u.num(0)).unwrap_or(1.);
+    let paths = copies.iter().map(|(path, r)| list("path", [quote(path), list("reference", [quote(r)]), list("unit", [num(unit)])]));
+    let own = list("project", std::iter::once(quote(project)).chain(paths));
+    for c in symbol.items_mut() {
+        match c.key() {
+            "property" if c.arg(0) == "Reference" => c.items_mut()[2] = quote(now),
+            "instances" => {
+                c.items_mut().retain(|p| p.key() != "project");
+                c.items_mut().insert(1, own.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn reference_of(symbol: &Sexpr) -> Option<String> {
     symbol.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))
 }
