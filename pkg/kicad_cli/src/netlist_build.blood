@@ -89,21 +89,20 @@ priv fn shown_field(sym: eeschema.erc.SymbolInfo, name: str) -> str {
     ""
 }
 
-/// The part's units, the one that speaks for it first.
-priv fn by_voice(model: eeschema.erc.Model, part: Part) -> Vec<u64> {
-    let first = speaker(model, part)
-    let out: Vec<u64> = [first]
-    for i in part.symbols { if i != first { out.push(i) } }
+/// Every symbol that has the part's reference, first unit first. A part of one unit has only its own.
+priv fn family(model: eeschema.erc.Model, part: Part) -> Vec<u64> {
+    let voice = speaker(model, part)
+    if model.symbols[voice].units.len() < 2 { return [voice] }
+    let reference = part.reference.upper()
+    let out: Vec<u64> = []
+    for i in 0..model.symbols.len() { if model.symbols[i].reference.upper() == reference { out.push(i) } }
+    out.sort_by { a, b => model.symbols[a].unit.cmp(model.symbols[b].unit).then(model.symbols[a].id.cmp(model.symbols[b].id)) }
     out
 }
 
-/// Its text for a field, or that of the next unit that has one.
+/// The part's text for a field: that of the first unit that has one.
 priv fn part_field(model: eeschema.erc.Model, part: Part, name: str) -> str {
-    field_of(model, by_voice(model, part), name)
-}
-
-priv fn field_of(model: eeschema.erc.Model, units: [u64], name: str) -> str {
-    for i in units {
+    for i in family(model, part) {
         let t = shown_field(model.symbols[i], name)
         if name == "Description" { t = t.trim() }
         if !t.is_empty() { return t }
@@ -119,58 +118,45 @@ priv fn unit_name(copy: LibCopy, unit: u64) -> str {
     copy.unit_names.lookup(unit) ?? eeschema.erc.letter_unit(unit, 65)
 }
 
-priv fn left_of(p: CopyPin, q: CopyPin) -> bool { if p.x != q.x { p.x < q.x } else { p.y > q.y } }
-
-/// Pins at one spot keep no order of their own: KiCad's sort moves them while it
-/// divides lists longer than 16. This divides as it does, by the middle of the
-/// second, the middle and the last pin; a sort that keeps ties ends the work.
-priv fn part_ways(pins: [CopyPin], mut at: Vec<u64>, first: u64, end: u64) {
-    let last = end
-    while last - first > 16 {
-        let a = first + 1
-        let b = first + (last - first) / 2
-        let c = last - 1
-        let x = pins[at[a]].clone()
-        let y = pins[at[b]].clone()
-        let z = pins[at[c]].clone()
-        let mid = if left_of(x, y) { if left_of(y, z) { b } else if left_of(x, z) { c } else { a } }
-            else if left_of(x, z) { a } else if left_of(y, z) { c } else { b }
-        let kept = at[first]
-        at[first] = at[mid]
-        at[mid] = kept
-        let lo = first + 1
-        let hi = last
-        while true {
-            while left_of(pins[at[lo]], pins[at[first]]) { lo += 1 }
-            hi -= 1
-            while left_of(pins[at[first]], pins[at[hi]]) { hi -= 1 }
-            if lo >= hi { break }
-            let k = at[lo]
-            at[lo] = at[hi]
-            at[hi] = k
-            lo += 1
-        }
-        part_ways(pins, mut at, lo, last)
-        last = lo
+/// The places of a symbol's pins as KiCad keeps them: by unit, body style, number and position.
+priv fn kept_pins(copy: LibCopy) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for i in 0..copy.pins.len() { at.push(i) }
+    at.sort_by { a, b =>
+        let p = copy.pins[a]
+        let q = copy.pins[b]
+        p.unit.cmp(q.unit).then(p.style.cmp(q.style)).then(str_num_cmp(p.number, q.number)).then(p.x.cmp(q.x)).then(q.y.cmp(p.y)).then(a.cmp(b))
     }
+    at
+}
+
+/// `at` as std::sort leaves it. `ranked` has the same places sorted, `same` says which neighbours in it are equal:
+/// those keep no order of their own.
+priv fn sorted_as_kicad(at: [u64], ranked: [u64], same: [bool]) -> Vec<u64> {
+    let rank: Map<u64, u64> = Map.new()
+    let r: u64 = 0
+    for k in 0..ranked.len() {
+        if k > 0 && !same[k] { r += 1 }
+        rank.insert(ranked[k], r)
+    }
+    let keys: Vec<u64> = []
+    for i in at { keys.push(rank.lookup(i) ?? 0) }
+    let out: Vec<u64> = []
+    for k in kicad_geom.order.library(keys) { out.push(at[k]) }
+    out
 }
 
 /// The pins of a unit in the order KiCad draws them: left to right, then top to bottom.
 priv fn unit_pins(copy: LibCopy, unit: u64) -> Vec<str> {
     let at: Vec<u64> = []
-    for i in 0..copy.pins.len() {
-        let p = copy.pins[i]
-        if (p.unit == 0 || p.unit == unit) && p.style <= 1 { at.push(i) }
-    }
-    at.sort_by { a, b =>
-        let c = str_num_cmp(copy.pins[a].number, copy.pins[b].number)
-        if c is .Equal { a.cmp(b) } else { c }
-    }
-    part_ways(copy.pins, mut at, 0, at.len())
-    at.sort_by { a, b => if left_of(copy.pins[a], copy.pins[b]) { std.Ordering.Less } else if left_of(copy.pins[b], copy.pins[a]) { std.Ordering.Greater } else { std.Ordering.Equal } }
+    for i in kept_pins(copy) { if copy.pins[i].unit == 0 || copy.pins[i].unit == unit { at.push(i) } }
+    let ranked = at.clone()
+    ranked.sort_by { a, b => copy.pins[a].x.cmp(copy.pins[b].x).then(copy.pins[b].y.cmp(copy.pins[a].y)) }
+    let same: Vec<bool> = []
+    for k in 0..ranked.len() { same.push(k > 0 && copy.pins[ranked[k]].x == copy.pins[ranked[k - 1]].x && copy.pins[ranked[k]].y == copy.pins[ranked[k - 1]].y) }
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    for i in at {
+    for i in sorted_as_kicad(at, ranked, same) {
         for n in pad_numbers(copy.pins[i].number) {
             if seen.insert(n.clone()) { out.push(n.clone()) }
         }
@@ -208,14 +194,24 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     d
 }
 
-/// Every field but the standard ones, each with the text of the first unit that has one.
-priv fn own_fields(model: eeschema.erc.Model, units: [u64], private: Vec<str>) -> Vec<(str, str)> {
+/// Every field of `units` but the standard and the private ones, each with the text of the first unit that has one.
+priv fn own_fields(model: eeschema.erc.Model, more: Extras, units: [u64]) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    let seen: Set<str> = Set.new()
+    let place: Map<str, u64> = Map.new()
     for i in units {
-        for f in model.symbols[i].fields {
-            if standard(f.name) || private.contains(f.name) || !seen.insert(f.name.clone()) { continue }
-            out.push((f.name.clone(), field_of(model, units, f.name)))
+        let sym = model.symbols[i]
+        let private: Vec<str> = []
+        if more.facts.lookup(model.sheets[sym.sheet].file) is .Some(facts) {
+            if facts.placed.lookup(sym.id) is .Some(p) { private = p.private.clone() }
+        }
+        for f in sym.fields {
+            if standard(f.name) || private.contains(f.name) { continue }
+            let t = shown_field(sym, f.name)
+            if place.lookup(f.name) is .Some(k) { if out[k].1.is_empty() { out[k].1 = t } }
+            else {
+                place.insert(f.name.clone(), out.len())
+                out.push((f.name.clone(), t))
+            }
         }
     }
     out
@@ -251,7 +247,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     }
 
     // The list of fields follows the first unit, the properties the one that speaks.
-    let own = own_fields(model, part.symbols, placed.private)
+    let own = own_fields(model, more, family(model, part))
     let fields = doc("fields", [])
     for f in own { fields.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
     for name in ["Footprint", "Datasheet", "Description"] {
@@ -261,7 +257,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
 
     let (lib, name) = lib_part(shape)
     c.kids.push(doc("libsource", [("lib", lib), ("part", name), ("description", copy_field(copy, "Description").trim())]))
-    for f in own_fields(model, by_voice(model, part), shape.private) { c.kids.push(property_doc(f.0, f.1)) }
+    for f in own_fields(model, more, [speaker(model, part)]) { c.kids.push(property_doc(f.0, f.1)) }
 
     let sheet_name = project.clone()
     let sheet_fields: Vec<(str, str)> = []
@@ -289,7 +285,14 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
             let v = doc("variant", [("name", ch.variant.clone())])
             for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
             if !ch.other.is_empty() { v.kids.push(property_doc("symbol_override", ch.other)) }
-            let said = ch.fields.clone()
+            // Only what differs from the symbol's own text, by name.
+            let said: Vec<(str, str)> = []
+            for f in ch.fields {
+                let base = ""
+                for g in sym.fields { if g.name == f.0 { base = g.text.clone(); break } }
+                if f.1 != base { said.push(f.clone()) }
+            }
+            said.sort_by { a, b => a.0.cmp(b.0) }
             if more.others.lookup(ch.other) is .Some(o) {
                 for f in other_fields(o) {
                     let given = false
@@ -302,7 +305,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
                 for f in said { list.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
                 v.kids.push(list)
             }
-            all.kids.push(v)
+            if !v.kids.is_empty() { all.kids.push(v) }
         }
         for ch in up.changes {
             if ch.flags.is_empty() { continue }
@@ -348,11 +351,22 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     ids.texts.push(model.symbols[voice].id.clone())
     c.kids.push(ids)
 
+    let by_voice: Vec<u64> = [voice]
+    for i in part.symbols { if i != voice { by_voice.push(i) } }
     let units = doc("units", [])
     for u in 1..copy.units + 1 {
-        let one = doc("unit", [("name", unit_name(copy, u))])
+        // A placed unit may have a library copy of its own.
+        let own = copy.clone()
+        for i in by_voice {
+            if model.symbols[i].unit != u { continue }
+            if facts.placed.lookup(model.symbols[i].id) is .Some(p) {
+                if facts.copies.lookup(p.copy) is .Some(c) && u <= c.units { own = c }
+            }
+            break
+        }
+        let one = doc("unit", [("name", unit_name(own, u))])
         let pins = doc("pins", [])
-        for n in unit_pins(copy, u) { pins.kids.push(doc("pin", [("num", n.clone())])) }
+        for n in unit_pins(own, u) { pins.kids.push(doc("pin", [("num", n.clone())])) }
         one.kids.push(pins)
         units.kids.push(one)
     }
@@ -380,25 +394,16 @@ priv fn libpart_doc(lib: str, name: str, copy: LibCopy) -> Doc {
     for f in copy.filters.replace("\n", " ").split(" ") { if !f.is_empty() { filters.kids.push(text_doc("fp", [], f)) } }
     if !filters.kids.is_empty() { d.kids.push(filters) }
     let fields = doc("fields", [])
+    for _ in 0..copy.hidden_texts { fields.kids.push(doc("field", [("name", "Field42")])) }
     for n in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
         fields.kids.push(text_doc("field", [("name", n.clone())], copy_field(copy, n)))
     }
     for f in copy.fields { if !standard(f.0) { fields.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) } }
     d.kids.push(fields)
 
-    let at: Vec<u64> = []
-    for i in 0..copy.pins.len() { if copy.pins[i].style <= 1 { at.push(i) } }
-    at.sort_by { a, b =>
-        let c = str_num_cmp(copy.pins[a].number, copy.pins[b].number)
-        if c is .Equal { a.cmp(b) } else { c }
-    }
     let pins = doc("pins", [])
-    let last: Option<u64> = .None
-    for i in at {
+    for i in device_pins(copy) {
         let p = copy.pins[i]
-        // A number is listed once.
-        if last is .Some(k) && copy.pins[k].number == p.number { continue }
-        last = .Some(i)
         for n in pad_numbers(p.number) {
             pins.kids.push(doc("pin", [("num", n.clone()), ("name", p.name.clone()), ("type", p.etype.clone())]))
         }
@@ -536,7 +541,7 @@ priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: 
         if copies.contains(placed.copy) { continue }
         let .Some(copy) = facts.copies.lookup(placed.copy) else { continue }
         copies.insert(placed.copy.clone(), copy)
-        let (lib, name) = lib_part(placed)
+        let (lib, name) = split_lib_id(placed.copy)
         ids.push((lib, name, placed.copy.clone()))
     }
     top.kids.push(comps)
