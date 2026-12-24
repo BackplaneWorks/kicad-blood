@@ -1,0 +1,418 @@
+/// KiCad's stroke font laid out exactly as its FONT classes do.
+namespace kicad_plot
+
+priv const UNIT: f64 = 1.0 / 21.0
+
+struct Glyph {
+    width: f64
+    /// Points in em units; a stroke is `ends[i-1]..ends[i]`.
+    pts: Vec<PF>
+    ends: Vec<u64>
+}
+
+/// Parsed glyphs, kept between strings.
+pub struct Font {
+    at: Map<u32, u64>
+    glyphs: Vec<Glyph>
+}
+
+pub fn Font.new() -> Font { Font { at: Map.new(), glyphs: [] } }
+
+fn parse_glyph(raw: str) -> Glyph {
+    if raw.len() < 2 { return Glyph { width: 0.0, pts: [], ends: [] } }
+    let start = (raw.byte(0).to_f64() - 82.0) * UNIT
+    let end = (raw.byte(1).to_f64() - 82.0) * UNIT
+    let w = end - start
+    let g = Glyph { width: if w > 0.0 { w } else { 0.0 }, pts: [], ends: [] }
+    let i: u64 = 2
+    while i + 1 < raw.len() {
+        let a = raw.byte(i)
+        let b = raw.byte(i + 1)
+        i += 2
+        if a == ' ' && b == 'R' {
+            g.ends.push(g.pts.len())
+            continue
+        }
+        g.pts.push(PF { x: (a.to_f64() - 82.0) * UNIT - start, y: (b.to_f64() - 82.0 - 8.0) * UNIT })
+    }
+    g.ends.push(g.pts.len())
+    g
+}
+
+fn Font.index(mut f: Font, c: u32) -> u64 {
+    if f.at.lookup(c) is .Some(i) { return i }
+    let raw = kicad_scene.newstroke_glyph(if c >= 32 && c <= 0xFFFF { c } else { 63 })
+    let i = f.glyphs.len()
+    f.glyphs.push(parse_glyph(raw))
+    f.at.insert(c, i)
+    i
+}
+
+// Text with `~{}`, `_{}`, `^{}` read into runs. `kind` is the markup character,
+// 't' for plain text and 'u' for a link.
+struct Node {
+    kind: u8
+    text: str
+    kids: Vec<Node>
+}
+
+fn is_word(c: u8) -> bool {
+    c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// The end of `{identifier}` at `i`, or 0.
+fn escape_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i + 2 >= n || s.byte(i) != '{' { return 0 }
+    let c = s.byte(i + 1)
+    if !is_word(c) || c >= '0' && c <= '9' { return 0 }
+    let j = i + 1
+    while j < n && is_word(s.byte(j)) { j += 1 }
+    if j < n && s.byte(j) == '}' { j + 1 } else { 0 }
+}
+
+fn braces(s: str, i: u64) -> Option<(Node, u64)> {
+    let n = s.len()
+    if i + 1 >= n || s.byte(i + 1) != '{' { return .None }
+    let kind = s.byte(i)
+    if kind != '~' && kind != '_' && kind != '^' { return .None }
+    let kids: Vec<Node> = []
+    let from = i + 2
+    let j = i + 2
+    while j < n {
+        if braces(s, j) is .Some(hit) {
+            let (kid, after) = hit
+            if j > from { kids.push(Node { kind: 't', text: s[from..j].clone(), kids: [] }) }
+            kids.push(kid)
+            j = after
+            from = j
+            continue
+        }
+        let e = escape_end(s, j)
+        if e > 0 {
+            j = e
+            continue
+        }
+        if s.byte(j) == '}' {
+            if j > from { kids.push(Node { kind: 't', text: s[from..j].clone(), kids: [] }) }
+            return .Some((Node { kind, text: "", kids }, j + 1))
+        }
+        j += 1
+    }
+    .None
+}
+
+fn link_at(s: str, i: u64) -> bool {
+    if s.byte(i) != 'h' { return false }
+    let rest: view str = s[i..s.len()]
+    let skip: u64 = if rest.starts_with("http://") { 7 } else if rest.starts_with("https://") { 8 } else { return false }
+    rest.len() > skip && rest.byte(skip) != ' '
+}
+
+fn markup(s: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 128 {
+            i += 1
+            continue
+        }
+        if braces(s, i) is .Some(hit) {
+            let (kid, after) = hit
+            if i > from { out.push(Node { kind: 't', text: s[from..i].clone(), kids: [] }) }
+            out.push(kid)
+            i = after
+            from = i
+        } else if link_at(s, i) {
+            if i > from { out.push(Node { kind: 't', text: s[from..i].clone(), kids: [] }) }
+            let j = i
+            while j < s.len() && s.byte(j) != ' ' { j += 1 }
+            out.push(Node { kind: 'u', text: s[i..j].clone(), kids: [] })
+            i = j
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    if i > from { out.push(Node { kind: 't', text: s[from..i].clone(), kids: [] }) }
+    out
+}
+
+@derive(Copy)
+struct Limits {
+    set: bool
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+}
+
+fn Limits.merge(mut b: Limits, ax: i64, ay: i64, bx: i64, by: i64) {
+    let x0 = low(ax, bx)
+    let x1 = high(ax, bx)
+    let y0 = low(ay, by)
+    let y1 = high(ay, by)
+    if !b.set {
+        b = Limits { set: true, x0, y0, x1, y1 }
+        return
+    }
+    b.x0 = low(b.x0, x0)
+    b.y0 = low(b.y0, y0)
+    b.x1 = high(b.x1, x1)
+    b.y1 = high(b.y1, y1)
+}
+
+@derive(Copy)
+struct Setting {
+    w: i64
+    h: i64
+    italic: bool
+    angle: f64
+    mirror: bool
+    origin: P
+    draw: bool
+}
+
+@derive(Copy)
+pub struct Seg {
+    pub a: P
+    pub b: P
+}
+
+struct Layout {
+    box: Limits
+    segs: Vec<Seg>
+    /// End index in `segs` of each glyph drawn.
+    glyphs: Vec<u64>
+}
+
+fn place(s: Setting, x: f64, y: f64) -> P {
+    let o = PF { x: s.origin.x.to_f64(), y: s.origin.y.to_f64() }
+    let px = if s.mirror { o.x - (x - o.x) } else { x }
+    if s.angle == 0.0 { return P { x: px.to_i64(), y: y.to_i64() } }
+    let r = spin(PF { x: px - o.x, y: y - o.y }, s.angle)
+    P { x: (r.x + o.x).to_i64(), y: (r.y + o.y).to_i64() }
+}
+
+fn Font.run(mut f: Font, text: str, at: P, s: Setting, sub: bool, sup: bool, mut out: Layout) -> P {
+    let gw = s.w.to_f64()
+    let gh = s.h.to_f64()
+    let cx = at.x
+    let cy = at.y
+    if sub || sup {
+        gw *= 0.8
+        gh *= 0.8
+        cy = (cy.to_f64() + gh * (if sub { 0.15 } else { -0.35 })).to_i64()
+    }
+    let space = f.glyphs[f.index(32)].width
+    let count: i64 = 0
+    for c in text.chars() {
+        if c == 9 {
+            count = (count / 4 + 1) * 4 - 1
+            let next = ((at.x + s.w * count).to_f64() + s.w.to_f64() * space).to_i64()
+            while s.w > 0 && next <= cx {
+                count += 4
+                next += s.w * 4
+            }
+            cx = next
+        } else if c == 32 {
+            cx += near(gw * space)
+        } else {
+            let k = f.index(c)
+            if s.draw {
+                let first: u64 = 0
+                for e in 0..f.glyphs[k].ends.len() {
+                    let last = f.glyphs[k].ends[e]
+                    let prev = P { x: 0, y: 0 }
+                    for i in first..last {
+                        let p = f.glyphs[k].pts[i]
+                        let x = p.x * gw
+                        let y = p.y * gh
+                        if s.italic { x -= y * 0.125 }
+                        let q = place(s, x + cx.to_f64(), y + cy.to_f64())
+                        if i > first { out.segs.push(Seg { a: prev, b: q }) }
+                        prev = q
+                    }
+                    first = last
+                }
+                out.glyphs.push(out.segs.len())
+            }
+            cx += near(f.glyphs[k].width * gw)
+        }
+        count += 1
+    }
+    out.box.merge(at.x, at.y, cx - near(gw * 0.2), (cy.to_f64() - gh).to_i64())
+    P { x: cx, y: at.y }
+}
+
+fn Font.nodes(mut f: Font, all: [Node], at: P, s: Setting, sub: bool, sup: bool, mut out: Layout) -> P {
+    let pos = at
+    for n in all {
+        if n.kind == 't' || n.kind == 'u' {
+            pos = f.run(n.text, pos, s, sub, sup, mut out)
+            continue
+        }
+        let start = pos
+        pos = f.nodes(n.kids, pos, s, sub || n.kind == '_', sup || n.kind == '^', mut out)
+        if n.kind == '~' && s.draw {
+            let trim = s.w.to_f64() * 0.1
+            let y = start.y.to_f64() - s.h.to_f64() * 1.23
+            let a = place(s, start.x.to_f64() + trim, y)
+            let b = place(s, pos.x.to_f64() - trim, y)
+            out.segs.push(Seg { a, b })
+            out.glyphs.push(out.segs.len())
+        }
+    }
+    pos
+}
+
+fn blank() -> Layout {
+    Layout { box: Limits { set: false, x0: 0, y0: 0, x1: 0, y1: 0 }, segs: [], glyphs: [] }
+}
+
+fn plain(w: i64, h: i64, italic: bool) -> Setting {
+    Setting { w, h, italic, angle: 0.0, mirror: false, origin: P { x: 0, y: 0 }, draw: false }
+}
+
+/// StringBoundaryLimits: the size of one line, with room for the pen.
+pub fn Font.limits(mut f: Font, text: str, w: i64, h: i64, thick: i64, italic: bool) -> P {
+    let out = blank()
+    f.nodes(markup(text), P { x: 0, y: 0 }, plain(w, h, italic), false, false, mut out)
+    let grow = near(thick.to_f64() * 1.5)
+    P { x: inflated(out.box.x1 - out.box.x0, grow), y: inflated(out.box.y1 - out.box.y0, grow) }
+}
+
+fn inflated(size: i64, by: i64) -> i64 {
+    let n = size + by * 2
+    if n < 0 { 0 } else { n }
+}
+
+/// The distance between lines, before it is cut to a whole number.
+pub fn line_pitch(h: i64) -> f64 { h.to_f64() * 1.68 * 0.9583 }
+
+pub struct Line {
+    pub text: str
+    pub at: P
+    pub extent: P
+}
+
+/// Where each line of a text starts, before the text is turned.
+pub fn Font.lines(mut f: Font, t: Label, pen: i64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let pitch = line_pitch(t.h).to_i64()
+    let height: i64 = 0
+    let i: i64 = 0
+    let set = plain(t.w, t.h, t.italic)
+    for s in t.text.split("\n") {
+        let at = P { x: t.at.x, y: t.at.y + i * pitch }
+        let skip = blank()
+        let end = f.nodes(markup(s), at, set, false, false, mut skip)
+        height += if i == 0 { (t.h.to_f64() * 1.17).to_i64() } else { pitch }
+        out.push(Line { text: s.clone(), at, extent: P { x: end.x - at.x, y: end.y - at.y } })
+        i += 1
+    }
+    let ox = (pen.to_f64() / 1.52).to_i64()
+    let oy = (t.h.to_f64() - pen.to_f64() * 0.052).to_i64()
+    if t.vjust == MID { oy -= height / 2 }
+    if t.vjust == HIGH { oy -= height }
+    for k in 0..out.len() {
+        let w = out[k].extent.x
+        let x = if t.hjust == LOW { ox } else if t.hjust == MID { -w / 2 } else { -(w + ox) }
+        out[k].at = P { x: t.at.x + x, y: t.at.y + oy + k.to_i64() * pitch }
+    }
+    out
+}
+
+/// The strokes of a text, in drawing order.
+pub fn Font.strokes(mut f: Font, t: Label, pen: i64) -> Vec<Seg> {
+    let out = blank()
+    let s = Setting { w: t.w, h: t.h, italic: t.italic, angle: turn(t.angle), mirror: t.mirror, origin: t.at, draw: true }
+    let lines = f.lines(t, pen)
+    for l in lines { f.nodes(markup(l.text), l.at, s, false, false, mut out) }
+    out.segs
+}
+
+@derive(Copy)
+pub struct Box {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+pub fn Box.right(b: Box) -> i64 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> i64 { b.y + b.h }
+pub fn Box.center(b: Box) -> P { P { x: b.x + b.w / 2, y: b.y + b.h / 2 } }
+
+pub fn Box.meets(a: Box, b: Box) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+
+pub fn Box.join(a: Box, b: Box) -> Box {
+    let x = low(a.x, b.x)
+    let y = low(a.y, b.y)
+    Box { x, y, w: high(a.right(), b.right()) - x, h: high(a.bottom(), b.bottom()) - y }
+}
+
+pub fn Box.grown(b: Box, by: i64) -> Box {
+    Box { x: b.x - by, y: b.y - by, w: b.w + 2 * by, h: b.h + 2 * by }
+}
+
+pub fn box_of(a: P, b: P) -> Box {
+    Box { x: low(a.x, b.x), y: low(a.y, b.y), w: size_of(a.x - b.x), h: size_of(a.y - b.y) }
+}
+
+/// EDA_TEXT::GetTextBox, before the text is turned.
+pub fn Font.text_box(mut f: Font, t: Label, thick: i64, multiline: bool) -> Box {
+    let lines: Vec<str> = []
+    if multiline { for s in t.text.split("\n") { lines.push(s.clone()) } } else { lines.push(t.text.clone()) }
+    let first = f.limits(lines[0], t.w, t.h, thick, t.italic)
+    let fudge = near(first.y.to_f64() * 0.17)
+    let w = first.x
+    let h = first.y + fudge
+    for i in 1..lines.len() { w = high(w, f.limits(lines[i], t.w, t.h, thick, t.italic).x) }
+    h += (lines.len().to_i64() - 1) * near(line_pitch(t.h))
+    if lines[0].contains("~{") { h += first.y / 6 }
+    let lean = if t.italic { near(t.h.to_f64() * 0.125) } else { 0 }
+    let x = t.at.x
+    let y = t.at.y
+    if t.hjust == MID { x -= (w - lean) / 2 }
+    if t.hjust == LOW && t.mirror || t.hjust == HIGH && !t.mirror { x -= w - lean }
+    if t.vjust == LOW { y -= fudge }
+    if t.vjust == MID { y -= h / 2 }
+    if t.vjust == HIGH { y = y - h + fudge }
+    Box { x, y, w, h }
+}
+
+/// ClampTextPenSize.
+pub fn clamp_pen(pen: i64, w: i64, h: i64) -> i64 {
+    low(pen, near(low(size_of(w), size_of(h)).to_f64() * 0.25))
+}
+
+/// GetEffectiveTextPenWidth for a text of thickness `thick` (0 for none given).
+pub fn text_pen(thick: i64, w: i64, h: i64, bold: bool, fallback: i64) -> i64 {
+    let pen = thick
+    if pen <= 1 {
+        pen = fallback
+        if bold { pen = near(w.to_f64() / 5.0) } else if pen <= 1 { pen = near(w.to_f64() / 8.0) }
+    } else if bold {
+        pen = near(pen.to_f64() * 1.6)
+    }
+    clamp_pen(pen, w, h)
+}
+
+test "markup nests and falls back to plain text" {
+    let a = markup("A~{B_{2}{slash}C}D")
+    assert a.len() == 3 && a[1].kind == '~' && a[1].kids.len() == 3 && a[1].kids[2].text == "{slash}C"
+    let b = markup("x ~{open")
+    assert b.len() == 1 && b[0].text == "x ~{open"
+}
+
+test "a centred letter has strokes around its anchor" {
+    let f = Font.new()
+    let t = Label { text: "H", at: P { x: 0, y: 0 }, w: 12700, h: 12700 }
+    let s = f.strokes(t, 1500)
+    assert s.len() == 3
+    assert s.all { q => q.a.x > -12700 && q.a.x < 12700 }
+}

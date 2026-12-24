@@ -1,0 +1,170 @@
+namespace pcbnew.router;
+
+@derive(std.Json)
+pub struct BoardShove {
+    pub replaced: Vec<str>,
+    pub path: Vec<Segment>,
+    pub displaced: Vec<Segment>,
+    pub ids_required: u64,
+}
+
+priv fn describe_shove(r: Request) -> Option<BoardShove> {
+    let .Some(change) = propagate(r.path,r.world,r.margin,r.budget) else { return .None }
+    let replaced: Vec<str> = []
+    for i in change.removed { replaced.push(r.world_ids[i].clone()) }
+    let count = r.path.len()
+    for s in change.added { if s.a != s.b { count += 1 } }
+    .Some(BoardShove { replaced:move replaced,path:r.path.clone(),displaced:change.added.clone(),ids_required:count })
+}
+
+priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool {
+    let it = b.items[i]
+    let movable = it.net > 0 && !it.locked && !it.uuid.is_empty() && it.mask_margin.is_none() && it.net.to_i64() != r.path[0].trace.net
+    for g in b.groups { if g.members.contains(it.uuid) { movable = false } }
+    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,
+        width:it.width,clearance:gap,movable }
+    if !valid_trace(trace) { return false }
+    r.world.push(Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace })
+    r.world_ids.push(it.uuid.clone())
+    true
+}
+
+// A via drags incident straight endpoints. A stationary branch contributes
+// a fixed point to the local world, without replacing its original UUID.
+priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut seen: Set<u64>) -> bool {
+    let it = b.items[i]
+    let via = it.kind == .Via
+    let trunk = r.world[r.world.len()-1]
+    for j in kicad_geom.query(idx.tree,rect_of(it.bb,1)) {
+        let e = idx.entries[j]
+        if e.item == i || e.kind != .Clearance || e.net != it.net.to_i64() || (e.layers & it.layers) == 0 { continue }
+        let other = b.items[e.item]
+        if it.shapes.is_empty() { return false }
+        let p = b.geo.prims[it.shapes[0].span.first]
+        let q = b.geo.prims[e.prim]
+        if pcbnew.geom.prim_gap(b.geo,p,q,1).d > 0.0 { continue }
+        if via {
+            if other.kind != .Track || (other.at != it.at && other.end != it.at) { return false }
+            if seen.insert(e.item) {
+                if !add_copper(mut r,b,e.item,idx.limits.copper) { return false }
+                // Only via contacts recurse, and only into a straight track.
+                if !contacts(mut r,b,idx,e.item,mut seen) { return false }
+            }
+        } else {
+            let anchored = false
+            if other.kind == .Track || other.kind == .Arc || other.kind == .Via {
+                for end in [other.at,other.end] {
+                    let point = Point { x:end.x,y:end.y }
+                    if !on_span(trunk,point) { continue }
+                    let trace = trunk.trace
+                    trace.movable = false
+                    trace.layers &= e.layers
+                    r.world.push(Segment { a:point,b:point,trace })
+                    r.world_ids.push("")
+                    anchored = true
+                    if other.at == other.end { break }
+                }
+            }
+            if anchored || other.at == it.at || other.at == it.end || other.end == it.at || other.end == it.end { continue }
+            if !pcbnew.drc.near_point(b,pcbnew.geom.Span { first:e.prim,len:1 },it.at,0) &&
+                !pcbnew.drc.near_point(b,pcbnew.geom.Span { first:e.prim,len:1 },it.end,0) { return false }
+        }
+    }
+    true
+}
+
+// Grow the local obstacle set from actual collisions. Each iteration
+// checks the entire proposal against board geometry, including new bends
+// outside the original pointer sweep. Stop if a hit cannot be resolved.
+priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> Option<Request> {
+    let .Some(net) = b.net_ids.lookup(q.net) else { return .None }
+    if net == 0 { return .None }
+    let r = Request { op:"shove",path:q.path.clone(),world:[],margin:q.margin,budget:q.budget,
+                      ids:q.ids.clone(),drill:q.drill }
+    let copper = b.enabled & pcbnew.board.ALL_CU
+    for i in 0..r.path.len() {
+        let s = r.path[i]
+        if s.a == s.b && (q.drill <= 0 || q.drill >= s.trace.width || s.trace.layers != copper) { return .None }
+        if i > 0 && (r.path[i-1].b != s.a || (r.path[i-1].trace.layers & s.trace.layers) == 0) { return .None }
+        if s.trace.layers & b.enabled & pcbnew.board.ALL_CU != s.trace.layers { return .None }
+        if s.a != s.b && s.trace.layers & (s.trace.layers-1) != 0 { return .None }
+        r.path[i].trace.net = net.to_i64()
+    }
+    for area in q.keepouts {
+        let .Some(proxy) = fence(Guard { actor_id:"",area }) else { return .None }
+        r.world.push(proxy)
+        r.world_ids.push("")
+    }
+    let owners: Set<u64> = Set.new()
+    let fixed: Set<u64> = Set.new()
+    for _ in 0..q.budget {
+        let .Some(change) = propagate(r.path,r.world,r.margin,r.budget) else { return .None }
+        let proposed = r.path.clone()
+        for s in change.added { proposed.push(s) }
+        let added = false
+        for s in proposed {
+            let .Some(hits) = blockers(mut b,idx,s) else { return .None }
+            for hit in hits {
+                let e = idx.entries[hit.0]
+                let item = b.items[e.item]
+                if item.kind == .Track || item.kind == .Via {
+                    if owners.insert(e.item) {
+                        if !add_copper(mut r,b,e.item,hit.1) { return .None }
+                        if r.world[r.world.len()-1].trace.movable && !contacts(mut r,b,idx,e.item,mut owners) { return .None }
+                        added = true
+                    } else {
+                        for k in 0..r.world_ids.len() {
+                            if r.world_ids[k] != item.uuid || change.removed.contains(k) { continue }
+                            if r.world[k].trace.clearance < hit.1 {
+                                r.world[k].trace.clearance = hit.1
+                                added = true
+                            } else if !added { return .None }
+                        }
+                    }
+                } else {
+                    if !fixed.insert(hit.0) {
+                        if !added { return .None }
+                        continue
+                    }
+                    let box = b.geo.prims[e.prim].bb
+                    let guard = Guard { actor_id:"",layers:e.layers,area:Area {
+                        min_x:box.x0,min_y:box.y0,max_x:box.x1,max_y:box.y1 } }
+                    let .Some(proxy) = fence(guard) else { return .None }
+                    proxy.trace.clearance = hit.1
+                    r.world.push(proxy)
+                    r.world_ids.push(item.uuid.clone())
+                    added = true
+                }
+            }
+        }
+        if !added {
+            for order in 0..b.copper {
+                let layer = pcbnew.board.stack_layer(b,order)
+                r.layers.push(Layer { mask:pcbnew.board.bit(layer),name:pcbnew.board.layer_name(layer) })
+            }
+            let named: Set<u64> = Set.new()
+            for s in proposed {
+                let id = s.trace.net.to_u64()
+                if named.insert(id) { r.names.push(Names { net:s.trace.net,name:b.nets[id].name.clone() }) }
+            }
+            return .Some(move r)
+        }
+    }
+    .None
+}
+
+priv fn configured_shove(mut state: RuleBoard,q: BoardQuery) -> Option<Request> {
+    shove_world(mut state.board,state.index,q)
+}
+
+// Recompute using the snapshot matching base_seq. A foreign hold rejects
+// the plan in protected_delta. Never trust a client's obstacle or net IDs.
+pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
+        reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
+    let q = std.json.decode<BoardQuery>(input) catch { std.json.Bad { .. } => { return .None } }
+    if !q.shove || !valid_query(q) || !prepare_snapshot(mut snap,q) { return .None }
+    let req = if configured(q) { configured_shove(mut snap.configured[0],q) }
+              else { shove_world(mut snap.board,snap.index,q) }
+    let .Some(r) = req else { return .None }
+    protected_delta(actor,base_seq,r,reg)
+}

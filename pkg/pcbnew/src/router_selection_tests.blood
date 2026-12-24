@@ -1,0 +1,54 @@
+namespace pcbnew.router;
+
+priv fn chain_board() -> str {
+    r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 3 4) (end 2 3) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 3 4) (end 5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 6 3) (end 5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003")))"#
+}
+
+test "selection follows reversed tracks once, commits all replacements and undoes atomically" {
+    let text = chain_board()
+    let b = pcbnew.board.parse(text)?
+    let id = "10000000-0000-4000-8000-000000000002"
+    let .Some(plan) = optimize_selection(b,[id.clone(),id.clone()],true,"","") else { assert false
+        return }
+    assert plan.considered == 1 && plan.optimized == 1
+    assert plan.changed.len() == 1 && plan.removed.len() == 3
+    assert plan.changed[0].a == pt(2000000,3000000) && plan.changed[0].b == pt(6000000,3000000)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(d) = selection_delta(b,plan,"agent",0,["20000000-0000-4000-8000-000000000001"],reg) else { assert false
+        return }
+    let doc = kicad_doc.open(text)?
+    assert commit_route(mut doc.doc,[],d,0) == "OK"
+    assert kicad_doc.count(doc.doc) == 1
+    assert kicad_doc.undo(mut doc.doc,"agent")
+    assert kicad_doc.render(doc)? == text
+    assert optimize_selection(b,["missing"],false,"","").is_none()
+}
+
+test "selection skips whole locked and arc lines and ignores collinear simplification" {
+    let text = chain_board()
+    let id = "10000000-0000-4000-8000-000000000002"
+    let locked = pcbnew.board.parse(text.replace("(end 2 3)","(end 2 3) (locked yes)"))?
+    let a = optimize_selection(locked,[id.clone()],false,"","") ?? LineChanges {}
+    assert a.skipped_locked == 1 && a.optimized == 0
+    let arc = pcbnew.board.parse(text.replace("(segment (start 6 3)","(arc (start 6 3) (mid 5.7 3.7)"))?
+    let b = optimize_selection(arc,[id.clone()],false,"","") ?? LineChanges {}
+    assert b.skipped_arcs == 1 && b.optimized == 0
+    let collinear = pcbnew.board.parse(text.replace("2 3)","2 4)").replace("6 3)","6 4)"))?
+    let c = optimize_selection(collinear,[id.clone()],false,"","") ?? LineChanges {}
+    assert c.considered == 1 && c.optimized == 0
+}
+
+test "branch terminals separate selections and paired nets skip once" {
+    let id = "10000000-0000-4000-8000-000000000002"
+    let text = chain_board()
+    let tee = pcbnew.board.parse(text.replace("(start 6 3) (end 5 4)", "(start 3 6) (end 3 4)"))?
+    let a = optimize_selection(tee,[id.clone(),"10000000-0000-4000-8000-000000000003"],false,"","") ?? LineChanges {}
+    assert a.considered == 2 && a.optimized == 0
+    let pair = pcbnew.board.parse(text.replace("(layers",r#"(segment (start 1 9) (end 2 9) (width 0.25) (layer "F.Cu") (net "USB-")) (layers"#).replace(r#""A""#,r#""USB+""#))?
+    let c = optimize_selection(pair,[id.clone(),id.clone()],false,"","") ?? LineChanges {}
+    assert c.considered == 1 && c.skipped_diff_pair == 1 && c.optimized == 0
+}

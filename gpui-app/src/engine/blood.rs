@@ -9,8 +9,26 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "children.rs"]
+mod children;
+pub use children::Child;
+#[path = "review.rs"]
+mod review;
 #[path = "placement.rs"]
 mod placement;
+#[path = "board_edits.rs"]
+mod board_edits;
+use board_edits::Batch;
+#[path = "fill.rs"]
+mod fill;
+#[path = "routing.rs"]
+mod routing;
+#[path = "update_pcb.rs"]
+mod update_pcb;
+pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
+pub use board_edits::length;
+pub use routing::Sizes;
+pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
 pub(super) type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
@@ -109,6 +127,8 @@ struct Doc {
     rev: u64,
     kind: u32,
     project: String,
+    /// Where the file was opened: the project's own libraries are beside it.
+    folder: PathBuf,
     items: Vec<Raw>,
     ids: Vec<u64>,
     index: HashMap<u64, usize>,
@@ -116,6 +136,9 @@ struct Doc {
     strings: Vec<u8>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
+    /// The record each of the scene's shapes was drawn for.
+    owners: Vec<u32>,
+    rules: routing::Rules,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -222,6 +245,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
     doc.refresh()?;
     agents::offer(h, path, stamp);
     Ok(Box::new(doc))
@@ -296,7 +320,7 @@ impl Doc {
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
-        let mut passes: [Vec<Item>; 9] = Default::default();
+        let mut passes: [Vec<(Item, u32)>; 9] = Default::default();
         let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
         let front = layer_id("F.Cu");
         let back = layer_id("B.Cu");
@@ -349,12 +373,7 @@ impl Doc {
             };
             let out = &mut passes[pass];
             let mut emit = |shape| {
-                out.push(Item {
-                    id,
-                    layer,
-                    color,
-                    shape,
-                })
+                out.push((Item { id, layer, color, shape }, p.item))
             };
             let a = xy(p.x0, p.y0);
             let b = xy(p.x1, p.y1);
@@ -420,9 +439,27 @@ impl Doc {
                 k => return Err(format!("Unsupported Blood primitive {k}")),
             }
         }
+        if info.kind == KB_DOC_BOARD {
+            // Planes and inner tracks lie as they do in the board, seen from the front.
+            let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
+                let name = l.name.as_str();
+                let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
+                (l.id, match name {
+                    "F.Cu" => 0,
+                    "B.Cu" => usize::MAX,
+                    _ => inner.unwrap_or(usize::MAX - 1),
+                })
+            }).collect();
+            for pass in &mut passes[..3] {
+                pass.sort_by_key(|(i, _)| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
+            }
+        }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
-        for pass in passes {
-            out.extend(pass);
+        self.owners.clear();
+        self.owners.reserve(out.capacity());
+        for (item, owner) in passes.into_iter().flatten() {
+            out.push(item);
+            self.owners.push(owner);
         }
         profile.mark("scene_convert");
         let mut scene = Scene::new(out);
@@ -555,11 +592,28 @@ impl Doc {
     }
 }
 
+/// What the undo history calls an edit.
+fn op_label(edit: &Edit) -> &'static str {
+    match edit {
+        Edit::Flip { .. } => "Flip",
+        Edit::Duplicate { .. } => "Duplicate",
+        Edit::Drag { .. } => "Drag",
+        Edit::Zone { .. } => "Add zone",
+        Edit::Graphic { .. } => "Draw",
+        Edit::Text { .. } => "Add text",
+        _ => "Edit properties",
+    }
+}
+
 fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     let bytes = read(4096, call)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
 }
 
+fn uuid_text(hi: u64, lo: u64) -> String {
+    let d = format!("{hi:016x}{lo:016x}");
+    format!("{}-{}-{}-{}-{}", &d[..8], &d[8..12], &d[12..16], &d[16..20], &d[20..])
+}
 fn uuid_words(address: &str) -> Option<(u64, u64)> {
     let bytes = address.as_bytes();
     if bytes.len() != 36
@@ -578,20 +632,35 @@ fn uuid_words(address: &str) -> Option<(u64, u64)> {
 }
 
 impl Session for Doc {
+    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
+        self.route_start(path, at, layer, reach)
+    }
+    fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> R<Lead> {
+        self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+    }
+    fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
+        self.via_fits(net, at, sizes)
+    }
+    fn start_fill(&mut self) -> R<Fill> {
+        Doc::start_fill(self)
+    }
+    fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
+        Doc::install_fill(self, actor, filled)
+    }
     fn uuid(&self, id: u64) -> R<String> {
         let t = self.get(id)?;
         if (t.uuid_hi, t.uuid_lo) == (0, 0) {
             return Err(format!("Item {id} has no UUID"));
         }
-        let digits = format!("{:016x}{:016x}", t.uuid_hi, t.uuid_lo);
-        Ok(format!(
-            "{}-{}-{}-{}-{}",
-            &digits[..8],
-            &digits[8..12],
-            &digits[12..16],
-            &digits[16..20],
-            &digits[20..]
-        ))
+        Ok(uuid_text(t.uuid_hi, t.uuid_lo))
+    }
+    fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
+        Doc::review(self, focus)
+    }
+    fn child(&mut self, address: &str) -> R<Child> {
+        self.find_child(address)
     }
     fn find(&mut self, address: &str) -> R<u64> {
         let address = address.trim();
@@ -784,6 +853,7 @@ impl Session for Doc {
         self.strings = std::mem::take(&mut doc.strings);
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
+        self.owners = std::mem::take(&mut doc.owners);
         Some((changes, unsaved))
     }
     fn take_over(&mut self) -> R<String> {
@@ -866,6 +936,18 @@ impl Session for Doc {
             }
         }
     }
+    fn plan_update(&mut self, parts: &sexpr::Sexpr, sheets: update_pcb::Sheets, options: UpdateOptions) -> R<BoardUpdate> {
+        self.plan_board_update(parts, sheets, options)
+    }
+    fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> R<Vec<u64>> {
+        if update.revision != self.rev {
+            return Err("The board changed since this list was made. Look at the new one".into());
+        }
+        self.commit_batch(actor, "Update PCB from schematic", update.batch)
+    }
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
+        self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
+    }
     fn revision(&self) -> u64 {
         self.rev
     }
@@ -946,6 +1028,16 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
+            let mut batch = if *shove {
+                self.shove(&net, &path, *via_drill, nodes)?
+            } else {
+                Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
+            };
+            self.split_at_joints(&net, legs, vias, &mut batch)?;
+            return self.commit_batch(actor, "Route", batch);
+        }
         if matches!(
             edit,
             Edit::Route { .. }
@@ -957,6 +1049,24 @@ impl Session for Doc {
                 | Edit::Label { .. }
         ) {
             return self.insert(actor, edit);
+        }
+        if matches!(edit, Edit::FillZones) {
+            let filled = self.start_fill()?.run()?;
+            return self.install_fill(actor, &filled);
+        }
+        if let Edit::UpdateFromSchematic { path } = edit {
+            // The person may be on a sheet inside; a board belongs to the whole schematic.
+            let whole = self.folder.join(format!("{}.kicad_sch", self.project));
+            let (netlist, sheets) = update_pcb::schematic(if whole.is_file() { &whole } else { path })?;
+            let options = UpdateOptions { replace: true, ..Default::default() };
+            let update = self.plan_board_update(&netlist, sheets, options)?;
+            if update.lines.is_empty() {
+                return Err(update_pcb::MATCHES.into());
+            }
+            return self.commit_update(actor, update);
+        }
+        if let Some(batch) = self.rewrite(edit)? {
+            return self.commit_batch(actor, op_label(edit), batch);
         }
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
@@ -1035,8 +1145,15 @@ impl Session for Doc {
         ];
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
             let node = self.expression(t)?;
+            if self.kind == KB_DOC_BOARD {
+                let own = self.board_properties(&node);
+                fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
+                fields.extend(own);
+            }
             for f in node.all("property") {
-                fields.push((f.arg(0), f.arg(1), true))
+                if f.items().len() > 2 && f.items()[1].items().is_empty() {
+                    fields.push((f.arg(0), f.arg(1), true))
+                }
             }
         }
         Ok(fields)

@@ -1,0 +1,184 @@
+namespace pcbnew.drc
+
+// Near-parallel edges of a bend belong to one continuous feature.
+// Wait until the chain turns back by 160 degrees before measuring.
+priv fn turns_back(a: f64, b: f64) -> bool {
+    let d = if a < b { b-a } else { a-b }
+    d >= 2.792526803190927 && d <= 3.490658503988659
+}
+
+priv fn internal_hits(pts: [pcbnew.geom.P], closed: bool, width: i64, clearance: i64) -> Vec<pcbnew.geom.Hit> {
+    let hits: Vec<pcbnew.geom.Hit> = []
+    if pts.len() < 3 || clearance <= EPS { return hits }
+    let n = if closed { pts.len() } else { pts.len()-1 }
+    let angles: Vec<f64> = []
+    let angle = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i+1)%pts.len()]
+        if pcbnew.geom.norm(a,b) > (2*EPS).to_f64() {
+            angle = pcbnew.geom.angle_of(a,b)
+            break
+        }
+    }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i+1)%pts.len()]
+        if pcbnew.geom.norm(a,b) > (2*EPS).to_f64() { angle = pcbnew.geom.angle_of(a,b) }
+        angles.push(angle)
+    }
+    let reach = clearance+width-EPS
+    for i in 0..n {
+        let start = i+1
+        while start < n && !turns_back(angles[i],angles[start]) { start += 1 }
+        if start == n { continue }
+        let last = n-1
+        if closed {
+            last = (i+n-1)%n
+            while last != start && !turns_back(angles[i],angles[last]) { last = (last+n-1)%n }
+            if last < i { last = n-1 }
+        }
+        let a = pts[i]
+        let b = pts[(i+1)%pts.len()]
+        let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),a,reach),b,reach)
+        for j in start..last+1 {
+            let c = pts[j]
+            let d = pts[(j+1)%pts.len()]
+            if (c.x < box.x0 && d.x < box.x0) || (c.x > box.x1 && d.x > box.x1) ||
+               (c.y < box.y0 && d.y < box.y0) || (c.y > box.y1 && d.y > box.y1) { continue }
+            let h = pcbnew.geom.seg_seg(a,b,c,d)
+            if h.d >= reach.to_f64()*reach.to_f64() { continue }
+            h.d = h.d.sqrt()
+            h.at = pcbnew.geom.mid(h.at,pcbnew.geom.seg_seg(c,d,a,b).at)
+            if !hits.is_empty() {
+                let k = hits.len()-1
+                if pcbnew.geom.norm(h.at,hits[k].at) < (clearance*2).to_f64() {
+                    if h.d < hits[k].d { hits[k] = h }
+                    continue
+                }
+            }
+            hits.push(h)
+        }
+    }
+    hits
+}
+
+priv fn internal_clearance(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u64]) {
+    for i in on {
+        let it = b.items[i]
+        if it.kind == .Shape {
+            if !(b.shapes[it.sub].form is .Poly | .Curve | .Arc) { continue }
+        } else if it.kind != .Zone || b.zones[it.sub].rule_area { continue }
+        for l in 0..b.copper {
+            let layer = pcbnew.board.stack_layer(b,l)
+            let span = copper(b,i,pcbnew.board.bit(layer))
+            if span.len == 0 { continue }
+            let rule = pcbnew.rules.find(s.rules,b,.Physical,i,NONE,layer)
+            let gap = rule.min ?? 0
+            if gap <= EPS || rule.severity == .Ignore { continue }
+            let hits: Vec<pcbnew.geom.Hit> = []
+            let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+            for j in span.first..span.first+span.len {
+                let p = b.geo.prims[j]
+                if it.kind == .Shape {
+                    hits = internal_hits(b.geo.pts[p.first..p.first+p.len],p.closed,it.width,gap)
+                    break
+                }
+                let path: Vec<pcbnew.polygon.Point> = []
+                for k in p.first..p.first+p.len {
+                    let v = b.geo.pts[k]
+                    path.push(pcbnew.polygon.point(v.x,v.y))
+                }
+                paths.push(move path)
+            }
+            // Fracture bridges are storage artifacts. Restore the hole
+            // contours before looking for internal zone clearance errors.
+            if !paths.is_empty() {
+                let outers: Vec<Vec<pcbnew.geom.P>> = []
+                for ring in pcbnew.polygon.boolean(paths,[],.Union) {
+                    let pts: Vec<pcbnew.geom.P> = []
+                    for v in ring { pts.push(pcbnew.geom.pt(v.x,v.y)) }
+                    if pcbnew.outline.area2(pts) < 0.0 {
+                        for h in internal_hits(pts,true,0,gap) { hits.push(h) }
+                        continue
+                    }
+                    // Each edge of a later outline can produce one
+                    // clearance marker against an earlier outline.
+                    for outer in outers {
+                        for j in 0..pts.len() {
+                            let a = pts[j]
+                            let z = pts[(j+1)%pts.len()]
+                            let best = pcbnew.geom.Hit { at:a, d:pcbnew.geom.FAR }
+                            for k in 0..outer.len() {
+                                let h = pcbnew.geom.seg_seg(a,z,outer[k],outer[(k+1)%outer.len()])
+                                if h.d < best.d { best = h }
+                            }
+                            best.d = best.d.sqrt()
+                            if best.d < (gap-EPS).to_f64() { hits.push(best) }
+                        }
+                    }
+                    outers.push(move pts)
+                }
+            }
+            for h in hits {
+                let v = single("clearance",i,h.at,layer)
+                v.rule = rule.rule
+                v.actual = pcbnew.geom.round(h.d)
+                v.limit = gap
+                add(mut log,b,s,move v)
+            }
+        }
+    }
+}
+
+// Edge cuts pass through every physical layer. Drills also project onto
+// the technical layers of the face on which they open.
+priv fn barcode_clearance(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.visual.len == 0 || it.layers == 0 { continue }
+        let layer = low(it.layers)
+        for j in 0..b.items.len() {
+            if i == j || (!live(run,b,i) && !live(run,b,j)) { continue }
+            let o = b.items[j]
+            if o.kind == .Zone || o.layers == 0 { continue }
+            let other = on_layer(b,j,layer)
+            if o.visual.len > 0 {
+                if j < i || it.layers & o.layers == 0 { continue }
+                other = o.visual
+            } else if pcbnew.board.has(o.layers,pcbnew.board.EDGE) {
+                other = on_layer(b,j,NONE)
+            } else if other.len == 0 && o.hr > 0 && (layer is 1 | 3 | 5 | 7 | 9 | 11 | 13 | 15 | 29 | 31) {
+                let side = if layer is 1 | 5 | 9 | 13 | 31 { 0 } else { 2 }
+                if pcbnew.board.has(o.layers,side) { other = o.hole }
+            }
+            if other.len == 0 { continue }
+            let rule = pcbnew.rules.find(s.rules,b,.Physical,i,j,layer)
+            let gap = rule.min ?? 0
+            if gap <= EPS || rule.severity == .Ignore { continue }
+            let h = pcbnew.geom.gap(b.geo,other,it.visual,gap)
+            if !hits(h,gap-EPS) { continue }
+            // gap can report either witness. KiCad places the marker on
+            // the barcode boundary for separated shapes.
+            if h.d > 0.0 {
+                let rect = b.geo.prims[it.visual.first]
+                let best = pcbnew.geom.FAR
+                let witness = h.at
+                for k in 0..rect.len {
+                    let a = b.geo.pts[rect.first+k]
+                    let z = b.geo.pts[rect.first+(k+1)%rect.len]
+                    let q = pcbnew.geom.point_seg(witness,a,z)
+                    if q.d < best {
+                        best = q.d
+                        h.at = q.at
+                    }
+                }
+            }
+            let v = both("clearance",i,j,h.at,layer)
+            v.rule = rule.rule
+            v.limit = gap
+            v.actual = pcbnew.geom.round(h.d)
+            add(mut log,b,s,move v)
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace kicad_ipc
+
+// Projection of native board instances into the assembly API's STEP frame.
+priv fn mb_vec(r: Reader, i: u64, key: str) -> XYZ {
+    let .Some(t) = kicad_sexpr.child(r.text, r.nodes, i, key) else { return XYZ {} }
+    XYZ { x: std.num.parse_f64(word(r,t,0)) ?? 0.0, y: std.num.parse_f64(word(r,t,1)) ?? 0.0,
+          z: std.num.parse_f64(word(r,t,2)) ?? 0.0 }
+}
+
+priv fn mb_bool(v: str) -> bool { v == "yes" || v == "1" || v == "true" }
+
+priv fn mb_connector(r: Reader, i: u64, reference: str) -> bool {
+    let key = reference.lower()
+    if key.starts_with("cn") || key.starts_with("con") { return true }
+    if key.len() >= 2 && (key.starts_with("j") || key.starts_with("p") || key.starts_with("x"))
+        && key.byte(1) >= '0' && key.byte(1) <= '9' { return true }
+    let label = word(r,i,0).lower()
+    let j = i+3
+    while j < r.nodes[i].after {
+        let h = head(r.text,r.nodes,j)
+        if h == "property" || h == "fp_text" {
+            let name = word(r,j,0)
+            if name == "MB_CONNECTOR" && mb_bool(word(r,j,1)) { return true }
+            if name.lower() == "value" { label.push(" "); label.push(word(r,j,1).lower()) }
+        }
+        j = r.nodes[j].after
+    }
+    for token in ["connector","pinheader","pinsocket","header","mezz","conn_"] {
+        if label.contains(token) { return true }
+    }
+    false
+}
+
+priv struct MatePin { pos: XYZ, angle: f64, bottom: bool }
+
+priv fn mb_pin(s: Server, path: str, src: str, reference: str) -> Option<MatePin> needs { std.sys.Fs } {
+    let file = if src.starts_with("/") { src.clone() } else { std.path.normalize(std.path.join(cut(path).0, src)) }
+    let r = assembly_board(s, file) catch { _ => return .None }
+    let thickness = 1.6
+    if kicad_sexpr.child(r.text,r.nodes,0,"general") is .Some(g) {
+        thickness = std.num.parse_f64(pin_field(r,g,"thickness")) ?? 1.6
+    }
+    let i: u64 = 2
+    while i < r.nodes.len() {
+        if head(r.text,r.nodes,i) == "footprint" {
+            let (name, _, _, _) = parse_fp_pose(r.text,r.nodes,i)
+            if name == reference && mb_connector(r,i,name) {
+                let at = mb_vec(r,i,"at")
+                let bottom = pin_field(r,i,"layer") == "B.Cu"
+                let pos = XYZ { x: at.x, y: -at.y, z: if bottom { 0.0 } else { thickness } }
+                return .Some(MatePin { pos, angle: at.z, bottom })
+            }
+        }
+        i = r.nodes[i].after
+    }
+    .None
+}
+
+priv fn native_manifest(s: Server, path: str, move raw: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let nodes = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "invalid multiboard assembly" } }
+    if nodes.is_empty() || head(raw,nodes,0) != "kicad_mbasm" { fail Failed { why: "invalid multiboard assembly" } }
+    let r = Reader { text: move raw, nodes: move nodes }
+    let name = pin_field(r,0,"name")
+    if name.is_empty() { name = "multiboard_assembly" }
+    let anchor = ""
+    let ids: Vec<str> = []
+    let files: Map<str,str> = Map.new()
+    let poses: Map<str,Pose> = Map.new()
+    let known: Set<str> = Set.new()
+    let mates: Vec<u64> = []
+    let i: u64 = 2
+    while i < r.nodes[0].after {
+        let h = head(r.text,r.nodes,i)
+        if h == "board_instance" {
+            let id = word(r,i,0)
+            if id.is_empty() || poses.contains(id) { fail Failed { why: "duplicate or empty instance id: $id" } }
+            ids.push(id.clone())
+            files.insert(id.clone(),pin_field(r,i,"pcb"))
+            poses.insert(id.clone(),Pose { pos: mb_vec(r,i,"translation"), rot: mb_vec(r,i,"rotation") })
+            if mb_bool(pin_field(r,i,"fixed")) {
+                if anchor.is_empty() { anchor = id.clone() }
+                let _ = known.insert(id)
+            }
+        } else if h == "connector_mate" { mates.push(i) }
+        i = r.nodes[i].after
+    }
+    if anchor.is_empty() && !ids.is_empty() { anchor = ids[0].clone(); let _ = known.insert(anchor.clone()) }
+    let done: Set<u64> = Set.new()
+    while done.len() < mates.len() {
+        let before = done.len()
+        let pending = ""
+        for m in mates {
+            if done.contains(m) { continue }
+            let id = word(r,m,0)
+            let a = pin_field(r,m,"from")
+            let b = pin_field(r,m,"to")
+            if !poses.contains(a) || !poses.contains(b) { fail Failed { why: "Mate '$id' references unknown board instance." } }
+            if !known.contains(a) { if pending.is_empty() { pending = id.clone() }; continue }
+            let x = if kicad_sexpr.child(r.text,r.nodes,m,"from") is .Some(k) { word(r,k,1) } else { "" }
+            let y = if kicad_sexpr.child(r.text,r.nodes,m,"to") is .Some(k) { word(r,k,1) } else { "" }
+            let error = "Mate '$id' could not find connectors $a:$x / $b:$y."
+            let .Some(pin) = mb_pin(s,path,files.lookup(a) ?? "",x) else { fail Failed { why: error } }
+            let .Some(other) = mb_pin(s,path,files.lookup(b) ?? "",y) else { fail Failed { why: error } }
+            let .Some(parent) = poses.lookup(a) else { fail Failed { why: error } }
+            let d = mb_vec(r,m,"offset")
+            let height = std.num.parse_f64(pin_field(r,m,"standoff")) ?? 8.0
+            let yaw = std.num.parse_f64(pin_field(r,m,"rotate")) ?? 0.0
+            let flip = pin_field(r,m,"flip")
+            let local = XYZ { x: pin.pos.x+d.x, y: pin.pos.y+d.y, z: pin.pos.z + (if pin.bottom { -height } else { height }) }
+            let rot = XYZ { y: if flip.is_empty() || mb_bool(flip) { 180.0 } else { 0.0 }, z: pin.angle-other.angle+yaw }
+            let target = compose_pose(parent,Pose { pos: local, rot })
+            let off = asm_rotate(other.pos,target.rot)
+            let pos = XYZ { x: target.pos.x-off.x, y: target.pos.y-off.y, z: target.pos.z-off.z }
+            poses.insert(b.clone(),Pose { pos, rot: target.rot })
+            let _ = known.insert(b)
+            let _ = done.insert(m)
+        }
+        if done.len() == before { fail Failed { why: "Mate '$pending' could not be resolved (cyclic or disconnected anchor)." } }
+    }
+    let out = "{\"schema\":1,\"name\":${std.json.encode(name)},\"anchor\":${std.json.encode(anchor)},\"mates\":[],\"electrical\":{},\"instances\":["
+    for j in 0..ids.len() {
+        let id = ids[j]
+        let .Some(p) = poses.lookup(id) else { fail Failed { why: "missing instance" } }
+        let src = files.lookup(id) ?? ""
+        let pos: Vec<f64> = [p.pos.x,p.pos.y,p.pos.z]
+        let rot: Vec<f64> = [p.rot.x,p.rot.y,p.rot.z]
+        if j > 0 { out.push(",") }
+        out.push("{\"id\":${std.json.encode(id)},\"source\":${std.json.encode(src)},\"kind\":\"board\",\"connector_pins\":{},\"folded\":false,")
+        out.push("\"transform\":{\"translation\":${std.json.encode(pos)},\"rotation\":${std.json.encode(rot)}}}")
+    }
+    out.push("]}")
+    out
+}

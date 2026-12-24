@@ -10,6 +10,7 @@ pub mod export_dialog;
 pub mod icons;
 pub mod layers_panel;
 pub mod properties_panel;
+pub mod review_banner;
 pub mod selection_filter;
 pub mod status_bar;
 pub mod toolbar;
@@ -94,6 +95,10 @@ pub use layers_panel::{
 pub use properties_panel::{
     PropertyField, PropertyValue, PropertiesPanelState, SelectedItemSummary,
 };
+pub use review_banner::{
+    REVIEW_DIM_STEPS, ReviewBannerCallout, ReviewBannerNet, ReviewBannerState,
+    render_review_banner,
+};
 pub use selection_filter::{FilterCategory, SelectionFilterState};
 pub use status_bar::{GridStyle, IpcStatus, StartupTimings, StatusBarState, format_coord};
 pub use toolbar::{EditorMode, ToolKind, ToolbarState};
@@ -168,6 +173,18 @@ pub enum UiAction {
     Annotate,
     UpdatePcbFromSchematic,
     TogglePanel(PanelId),
+
+    // Intermediate Review Views (`review-view`)
+    ClearReviewFocus,
+    ZoomToReviewFocus,
+    ToggleReviewNet(String),
+    CycleReviewDim,
+    ToggleReviewCallouts,
+    FocusReviewCallout {
+        id: u64,
+        x_mm: f64,
+        y_mm: f64,
+    },
 }
 
 /// Dockable panel identifiers for show/hide toggles.
@@ -188,8 +205,11 @@ pub struct UiState {
     pub selection_filter: SelectionFilterState,
     pub command_palette: CommandPaletteState,
     pub export_dialog: ExportDialogState,
+    /// The check of the page on screen, and the other page's.
     pub erc_drc: ErcDrcPanelState,
+    other_check: ErcDrcPanelState,
     pub status_bar: StatusBarState,
+    pub review_banner: ReviewBannerState,
     pub show_layers: bool,
     pub show_properties: bool,
     pub show_selection_filter: bool,
@@ -206,7 +226,9 @@ impl Default for UiState {
             command_palette: CommandPaletteState::default(),
             export_dialog: ExportDialogState::default(),
             erc_drc: ErcDrcPanelState::default(),
+            other_check: ErcDrcPanelState { kind: ViolationKind::Erc, ..Default::default() },
             status_bar: StatusBarState::default(),
+            review_banner: ReviewBannerState::default(),
             show_layers: true,
             show_properties: true,
             show_selection_filter: true,
@@ -216,6 +238,16 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn show_check(&mut self, kind: ViolationKind) {
+        if self.erc_drc.kind != kind {
+            std::mem::swap(&mut self.erc_drc, &mut self.other_check);
+        }
+    }
+    /// Drops the results of a document that is no longer open.
+    pub fn forget_check(&mut self, kind: ViolationKind) {
+        let check = if self.erc_drc.kind == kind { &mut self.erc_drc } else { &mut self.other_check };
+        *check = ErcDrcPanelState { kind, filter: check.filter, ..Default::default() };
+    }
     /// Apply pure UI-local state transitions for a `UiAction`.
     /// Returns `true` if the action mutated UI state (callers also forward engine mutations to Blood).
     pub fn apply_local(&mut self, action: &UiAction) -> bool {
@@ -330,6 +362,23 @@ impl UiState {
                     }
                     PanelId::ErcDrc => self.show_erc_drc = !self.show_erc_drc,
                 }
+                true
+            }
+            UiAction::ClearReviewFocus => {
+                self.review_banner.clear();
+                true
+            }
+            UiAction::ToggleReviewNet(name) => self.review_banner.toggle_net(name),
+            UiAction::CycleReviewDim => {
+                self.review_banner.cycle_dim();
+                true
+            }
+            UiAction::ToggleReviewCallouts => {
+                self.review_banner.toggle_callouts_drawer();
+                true
+            }
+            UiAction::FocusReviewCallout { id, .. } => {
+                self.review_banner.selected_callout = Some(*id);
                 true
             }
             _ => false,

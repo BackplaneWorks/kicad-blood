@@ -1,0 +1,368 @@
+namespace eeschema.workflow
+
+// Get/SetSchematicErcRules: severities, the pin conflict matrix and exclusions in the project file.
+// Rules, severities, pin types and pin errors go by their numbers in KiCad's API.
+
+@derive(std.Json)
+pub struct RuleSeverity { pub rule_type: i64, pub severity: i64 }
+
+@derive(std.Json)
+pub struct PinPair { pub first: i64, pub second: i64, pub severity: i64 }
+
+@derive(std.Json)
+pub struct RulesRequest {
+    pub path: str, pub texts: Map<str, str>,
+    pub severities: Vec<RuleSeverity> = [], pub pin_map: Vec<PinPair> = [], pub reset_pin_map: bool = false,
+    /// JSON objects `{"marker": ..., "comment": ...}`, as the project file has them.
+    pub add_exclusions: Vec<str> = [], pub clear_exclusions: bool = false,
+}
+
+@derive(std.Json)
+pub struct RulesReply {
+    pub severities: Vec<RuleSeverity> = [], pub pin_map: Vec<PinPair> = [], pub exclusions: Vec<str> = [],
+    pub files: Vec<FileText> = [], pub error: str = "",
+}
+
+// ---- JSON that keeps every number and string as it is written ----
+
+enum Js { Raw(str), Arr(Vec<Js>), Obj(Vec<(str, Js)>) }
+
+fn js(c: std.json.Cursor) -> Js fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => {
+            let out: Vec<(str, Js)> = []
+            let at = c
+            while at.next_field()? is .Some(f) { out.push((f.key_str()?, js(f.value)?)) }
+            .Obj(move out)
+        }
+        .Array => {
+            let out: Vec<Js> = []
+            let at = c
+            while at.next_elem()? is .Some(e) { out.push(js(e)?) }
+            .Arr(move out)
+        }
+        _ => .Raw(std.text.from_utf8(c.raw()?.to_vec()) ?? ""),
+    }
+}
+
+fn quoted_js(s: str) -> str { std.json.encode(s.clone()) }
+
+/// As KiCad writes its settings: two blanks a level.
+fn Js.write(j: Js, mut out: str, depth: u64) {
+    let gap = "\n"
+    for _ in 0..depth { gap.push("  ") }
+    match j {
+        .Raw(s) => out.push(s),
+        .Arr(items) => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(gap)
+                out.push("  ")
+                items[i].write(mut out, depth + 1)
+            }
+            out.push(gap)
+            out.push("]")
+        }
+        .Obj(items) => {
+            if items.is_empty() { out.push("{}"); return }
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(gap)
+                out.push("  ")
+                out.push(quoted_js(items[i].0))
+                out.push(": ")
+                items[i].1.write(mut out, depth + 1)
+            }
+            out.push(gap)
+            out.push("}")
+        }
+    }
+}
+
+fn Js.text(j: Js) -> str {
+    let out = ""
+    j.write(mut out, 0)
+    out
+}
+
+fn Js.get(j: Js, key: str) -> Option<Js> {
+    if j is .Obj(items) { for x in items { if x.0 == key { return .Some(x.1.clone()) } } }
+    .None
+}
+
+/// With `key` set; a new one goes where the alphabet has it.
+fn Js.set(j: Js, key: str, value: Js) -> Js {
+    let items: Vec<(str, Js)> = if j is .Obj(own) { own.clone() } else { [] }
+    let out: Vec<(str, Js)> = []
+    let put = items.any { x => x.0 == key }
+    for x in items {
+        if x.0 == key { out.push((key.clone(), value.clone())); continue }
+        if !put && x.0 > key {
+            put = true
+            out.push((key.clone(), value.clone()))
+        }
+        out.push(x.clone())
+    }
+    if !put { out.push((key.clone(), value.clone())) }
+    .Obj(move out)
+}
+
+fn Js.without(j: Js, keys: Vec<str>) -> Js {
+    if j is .Obj(items) { return .Obj(items.filter { x => !keys.contains(x.0) }) }
+    j.clone()
+}
+
+fn Js.string(j: Js) -> Option<str> {
+    if j is .Raw(s) && s.starts_with("\"") { return (try std.json.decode<str>(s)).ok() }
+    .None
+}
+
+fn word(s: str) -> Js { .Raw(quoted_js(s)) }
+
+fn parsed(text: str) -> Option<Js> { (try js(std.json.Cursor.new(text))).ok() }
+
+// ---- Rules ----
+
+/// Project-file keys by their number in ErcErrorType. Those from 53 to 58 can't be set.
+fn rule_keys() -> Vec<str> {
+    ["", "duplicate_sheet_names", "endpoint_off_grid", "pin_not_connected", "pin_not_driven", "power_pin_not_driven", "hier_label_mismatch",
+        "no_connect_connected", "no_connect_dangling", "label_dangling", "similar_labels", "similar_power", "similar_label_and_power",
+        "single_global_label", "same_local_global_label", "same_local_global_power", "different_unit_footprint", "missing_power_pin",
+        "missing_input_pin", "missing_bidi_pin", "missing_unit", "different_unit_net", "bus_definition_conflict", "multiple_net_names",
+        "net_not_bus_member", "bus_to_bus_conflict", "bus_to_net_conflict", "ground_pin_not_ground", "isolated_pin_label",
+        "unresolved_variable", "undefined_netclass", "simulation_model_issue", "wire_dangling", "lib_symbol_issues", "lib_symbol_mismatch",
+        "footprint_link_issues", "footprint_filter", "unannotated", "extra_units", "unit_value_mismatch", "duplicate_reference",
+        "bus_entry_needed", "four_way_junction", "label_multiple_wires", "unconnected_wire_endpoint", "stacked_pin_name", "pin_map_bad_pad",
+        "pin_map_unmapped_pin", "pin_map_duplicate_pad", "pin_map_stale_pin", "empty_label_name", "variant_symbol_invalid",
+        "variant_symbol_incompatible", "", "", "", "", "", "", "field_name_whitespace", "wired_implicit_power", "empty_power_value",
+        "duplicate_sheet_suffix", "ref_suffix_mismatch", "lib_part_not_released"]
+}
+
+fn severity_name(n: i64) -> str { match n { 1 => "warning", 2 => "error", 4 => "ignore", _ => "" } }
+
+const PIN_KINDS: u64 = 12
+
+struct Rules { keys: Vec<str>, levels: Map<str, i64>, map: Vec<i64>, exclusions: Vec<Js>, erc: Js }
+
+fn read_rules(pro: Js) -> Rules {
+    let out = Rules { keys: rule_keys(), levels: Map.new(), map: [], exclusions: [], erc: .Obj([]) }
+    if pro.get("erc") is .Some(e) { out.erc = e }
+    let given = out.erc.get("rule_severities")
+    for k in out.keys {
+        if k.is_empty() { continue }
+        let level: i64 = 2
+        if eeschema.erc.Rule.from_key(k) is .Some(r) { level = match r.default_severity() { .Warning => 1, .Error => 2, .Ignore => 4 } }
+        if given is .Some(all) { if all.get(k) is .Some(v) { level = match v.string() ?? "" { "warning" => 1, "ignore" => 4, _ => 2 } } }
+        out.levels.insert(k.clone(), level)
+    }
+    out.map = default_map()
+    if out.erc.get("pin_map") is .Some(m) && m is .Arr(rows) && rows.len() == PIN_KINDS {
+        for i in 0..PIN_KINDS {
+            if !(rows[i] is .Arr(_)) { break }
+            if rows[i] is .Arr(cells) {
+                if cells.len() != PIN_KINDS { break }
+                for j in 0..PIN_KINDS {
+                    if cells[j] is .Raw(s) && whole(s) is .Some(v) && v >= 0 && v <= 3 { out.map[i * PIN_KINDS + j] = v }
+                }
+            }
+        }
+    }
+    let old = is_old(out.erc)
+    if out.erc.get("erc_exclusions") is .Some(all) && all is .Arr(items) {
+        for x in items {
+            if x is .Obj(_) {
+                if !old { out.add_exclusion(x) }
+            } else if old { if from_legacy(x) is .Some(y) { out.add_exclusion(y) } }
+        }
+    }
+    out
+}
+
+fn default_map() -> Vec<i64> {
+    let out: Vec<i64> = []
+    for v in eeschema.erc.Settings.new().pin_map { out.push(v.to_i64()) }
+    out
+}
+
+/// Whether the ERC settings are from before exclusions became objects.
+fn is_old(erc: Js) -> bool {
+    let .Some(meta) = erc.get("meta") else { return true }
+    if meta.get("version") is .Some(v) && v is .Raw(s) { return (whole(s) ?? 0) < 1 }
+    true
+}
+
+/// Adds an exclusion unless there is one of the same marker.
+fn Rules.add_exclusion(mut r: Rules, x: Js) {
+    let y = tidy(x)
+    let .Some(marker) = y.get("marker") else { return }
+    for o in r.exclusions { if o.get("marker") is .Some(m) && m.text() == marker.text() { return } }
+    r.exclusions.push(y)
+}
+
+/// Without what a report adds to a marker and what a new name of a sheet would change.
+fn tidy(x: Js) -> Js {
+    let .Some(m) = x.get("marker") else { return x.clone() }
+    let marker = m.without(["description", "severity", "excluded"])
+    for k in ["sheet_specific_path", "main_item_sheet_path", "aux_item_sheet_path"] {
+        if marker.get(k) is .Some(p) { marker = marker.set(k, p.without(["path_human_readable"])) }
+    }
+    let out = x.set("marker", marker)
+    if out.get("comment") is .Some(c) && (c.string() ?? "").is_empty() { out.without(["comment"]) } else { out }
+}
+
+fn valued(id: str) -> Js { .Obj([("value", word(id))]) }
+
+fn path_js(path: str) -> Js {
+    let out: Vec<Js> = []
+    for p in path.split("/") { if !p.is_empty() { out.push(valued(p)) } }
+    .Obj([("path", .Arr(move out))])
+}
+
+const NIL: str = "00000000-0000-0000-0000-000000000000"
+
+/// An exclusion of before: `rule|x|y|item|item`, perhaps with three sheet paths, alone or with its comment.
+fn from_legacy(x: Js) -> Option<Js> {
+    let line = x.string() ?? ""
+    let comment = ""
+    if x is .Arr(items) {
+        if items.is_empty() { return .None }
+        line = items[0].string() ?? ""
+        if items.len() > 1 { comment = items[1].string() ?? "" }
+    }
+    let part = line.split("|")
+    if part.len() != 5 && part.len() != 8 { return .None }
+    let name = match part[0] { "duplicate_pins" => "DUPLICATE_PIN_ERROR", "pin_to_pin" => "PIN_TO_PIN_WARNING", "generic-warning" => "GENERIC_WARNING", "generic-error" => "GENERIC_ERROR", _ => "" }
+    let keys = rule_keys()
+    for i in 1..keys.len() { if keys[i] == part[0] { name = rule_name(i) } }
+    if name.is_empty() { return .None }
+    let marker: Js = .Obj([("error_type", word("ERCET_$name"))])
+    let position: Js = .Obj([])
+    for w in [("x_nm", 1u64), ("y_nm", 2u64)] {
+        let v = whole(part[w.1]) ?? 0
+        if v != 0 { position = position.set(w.0, word("${v * 100}")) }
+    }
+    marker = marker.set("position", position)
+    let ids: Vec<Js> = []
+    if part[3] != NIL && !part[3].is_empty() { ids.push(valued(part[3])) }
+    if (part[0] == "unresolved_variable" || part[0].starts_with("generic-")) && !ids.is_empty() && !part[4].is_empty() && part[4] != NIL {
+        marker = marker.set("child", .Obj([("text_value", word(part[4]))]))
+    } else if !part[4].is_empty() && part[4] != NIL { ids.push(valued(part[4])) }
+    if !ids.is_empty() { marker = marker.set("items", .Arr(ids)) }
+    if part.len() == 8 {
+        for w in [("sheet_specific_path", 5u64), ("main_item_sheet_path", 6u64), ("aux_item_sheet_path", 7u64)] {
+            if !part[w.1].is_empty() { marker = marker.set(w.0, path_js(part[w.1])) }
+        }
+    }
+    let out: Js = .Obj([("marker", marker)])
+    .Some(if comment.is_empty() { out } else { out.set("comment", word(comment)) })
+}
+
+/// The API's name of a rule by its number.
+fn rule_name(n: u64) -> str {
+    let names = ["", "DUPLICATE_SHEET_NAME", "ENDPOINT_OFF_GRID", "PIN_NOT_CONNECTED", "PIN_NOT_DRIVEN", "POWERPIN_NOT_DRIVEN", "HIERARCHICAL_LABEL",
+        "NOCONNECT_CONNECTED", "NOCONNECT_NOT_CONNECTED", "LABEL_NOT_CONNECTED", "SIMILAR_LABELS", "SIMILAR_POWER", "SIMILAR_LABEL_AND_POWER",
+        "SINGLE_GLOBAL_LABEL", "SAME_LOCAL_GLOBAL_LABEL", "SAME_LOCAL_GLOBAL_POWER", "DIFFERENT_UNIT_FP", "MISSING_POWER_INPUT_PIN",
+        "MISSING_INPUT_PIN", "MISSING_BIDI_PIN", "MISSING_UNIT", "DIFFERENT_UNIT_NET", "BUS_ALIAS_CONFLICT", "DRIVER_CONFLICT",
+        "BUS_ENTRY_CONFLICT", "BUS_TO_BUS_CONFLICT", "BUS_TO_NET_CONFLICT", "GROUND_PIN_NOT_GROUND", "LABEL_SINGLE_PIN",
+        "UNRESOLVED_VARIABLE", "UNDEFINED_NETCLASS", "SIMULATION_MODEL", "WIRE_DANGLING", "LIB_SYMBOL_ISSUES", "LIB_SYMBOL_MISMATCH",
+        "FOOTPRINT_LINK_ISSUES", "FOOTPRINT_FILTERS", "UNANNOTATED", "EXTRA_UNITS", "DIFFERENT_UNIT_VALUE", "DUPLICATE_REFERENCE",
+        "BUS_ENTRY_NEEDED", "FOUR_WAY_JUNCTION", "LABEL_MULTIPLE_WIRES", "UNCONNECTED_WIRE_ENDPOINT", "STACKED_PIN_SYNTAX", "PIN_MAP_BAD_PAD",
+        "PIN_MAP_UNMAPPED_PIN", "PIN_MAP_DUPLICATE_PAD", "PIN_MAP_STALE_PIN", "EMPTY_LABEL_NAME", "VARIANT_SYMBOL_INVALID",
+        "VARIANT_SYMBOL_INCOMPATIBLE", "", "", "", "", "", "", "FIELD_NAME_WHITESPACE", "WIRED_IMPLICIT_POWER", "EMPTY_POWER_VALUE",
+        "DUPLICATE_SHEET_SUFFIX", "REF_SUFFIX_MISMATCH", "LIB_PART_NOT_RELEASED"]
+    names[n].clone()
+}
+
+fn Rules.reply(r: Rules) -> RulesReply {
+    let out = RulesReply {}
+    for i in 1..r.keys.len() {
+        if !r.keys[i].is_empty() { out.severities.push(RuleSeverity { rule_type: i.to_i64(), severity: r.levels.lookup(r.keys[i]) ?? 2 }) }
+    }
+    for i in 0..PIN_KINDS {
+        for j in i..PIN_KINDS { out.pin_map.push(PinPair { first: i.to_i64() + 1, second: j.to_i64() + 1, severity: r.map[i * PIN_KINDS + j] + 1 }) }
+    }
+    for x in r.exclusions { out.exclusions.push(x.text()) }
+    out
+}
+
+fn project_file(path: str, texts: Map<str, str>) -> (str, str) needs { std.sys.Fs } fails { Refused } {
+    let top = std.path.normalize(path)
+    if text_of(top, texts) is .None { fail no("cannot read '$top'") }
+    let dir = std.path.parent(top) catch { _ => "." }
+    let pro = "$dir/${stem(top)}.kicad_pro"
+    (pro.clone(), text_of(pro, texts) ?? "{\n  \"meta\": {\n    \"filename\": ${quoted_js("${stem(top)}.kicad_pro")},\n    \"version\": 3\n  }\n}\n")
+}
+
+pub fn get_rules(r: RulesRequest) -> RulesReply needs { std.sys.Fs } {
+    try {
+        let at = project_file(r.path, r.texts)?
+        let .Some(pro) = parsed(at.1) else { fail no("'${at.0}' is not valid JSON") }
+        read_rules(pro).reply()
+    } catch { Refused.Because { why } => RulesReply { error: why } }
+}
+
+pub fn set_rules(r: RulesRequest) -> RulesReply needs { std.sys.Fs } {
+    try { rules_set(r)? } catch { Refused.Because { why } => RulesReply { error: why } }
+}
+
+fn rules_set(r: RulesRequest) -> RulesReply needs { std.sys.Fs } fails { Refused } {
+    let at = project_file(r.path, r.texts)?
+    let .Some(pro) = parsed(at.1) else { fail no("'${at.0}' is not valid JSON") }
+    let now = read_rules(pro)
+    // Everything is checked before anything changes.
+    for s in r.severities {
+        if s.rule_type < 1 || s.rule_type >= now.keys.len().to_i64() || now.keys[s.rule_type.to_u64()].is_empty() {
+            fail no("unsupported or unknown ErcErrorType ${s.rule_type}")
+        }
+        if severity_name(s.severity).is_empty() { fail no("a rule's severity must be a warning, an error or ignore") }
+    }
+    for p in r.pin_map {
+        if p.first < 1 || p.first > 12 || p.second < 1 || p.second > 12 { fail no("pin_map entries require valid ElectricalPinType values") }
+        if p.severity < 1 || p.severity > 4 { fail no("pin_map entries require a valid ErcPinError severity") }
+    }
+    let more: Vec<Js> = []
+    for x in r.add_exclusions {
+        let .Some(y) = parsed(x) else { fail no("an exclusion is not valid JSON") }
+        if y.get("marker") is .None { fail no("an exclusion needs a marker") }
+        more.push(y)
+    }
+
+    let erc = now.erc.clone()
+    if !r.severities.is_empty() {
+        let all = erc.get("rule_severities") ?? .Obj([])
+        for s in r.severities {
+            let key = now.keys[s.rule_type.to_u64()].clone()
+            now.levels.insert(key.clone(), s.severity)
+            all = all.set(key, word(severity_name(s.severity)))
+        }
+        erc = erc.set("rule_severities", all)
+    }
+    if r.reset_pin_map || !r.pin_map.is_empty() {
+        if r.reset_pin_map { now.map = default_map() }
+        for p in r.pin_map {
+            now.map[(p.first.to_u64() - 1) * PIN_KINDS + p.second.to_u64() - 1] = p.severity - 1
+            now.map[(p.second.to_u64() - 1) * PIN_KINDS + p.first.to_u64() - 1] = p.severity - 1
+        }
+        let rows: Vec<Js> = []
+        for i in 0..PIN_KINDS {
+            let row: Vec<Js> = []
+            for j in 0..PIN_KINDS { row.push(.Raw("${now.map[i * PIN_KINDS + j]}")) }
+            rows.push(.Arr(move row))
+        }
+        erc = erc.set("pin_map", .Arr(move rows))
+    }
+    if r.clear_exclusions || !more.is_empty() {
+        if r.clear_exclusions { now.exclusions = [] }
+        for x in more { now.add_exclusion(x) }
+        // KiCad drops objects from settings of version 0, where exclusions were lines of text.
+        erc = erc.set("erc_exclusions", .Arr(now.exclusions.clone()))
+        if is_old(erc) { erc = erc.set("meta", (erc.get("meta") ?? .Obj([])).set("version", .Raw("1"))) }
+    }
+    let out = now.reply()
+    let text = "${pro.set("erc", erc).text()}\n"
+    if parsed(at.1) is .Some(same) && "${same.text()}\n" != text { out.files.push(FileText { path: at.0.clone(), text }) }
+    out
+}

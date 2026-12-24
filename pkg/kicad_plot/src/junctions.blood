@@ -1,0 +1,334 @@
+/// What KiCad does to the wires and dots of a sheet when it opens one: an older file gains
+/// the dots it implies, needless dots go, and wires that overlap or continue each other join.
+namespace kicad_plot
+
+/// Newest schematic format; files of this version already hold every junction.
+const CURRENT_FORMAT: u64 = 20261130
+
+struct Run {
+    bus: bool
+    a: P
+    b: P
+    locked: bool = false
+    /// Stroke as written, and with the default style as solid.
+    stroke: str = ""
+    look: str = ""
+    /// The item this came from.
+    from: u64 = 0
+    gone: bool = false
+    changed: bool = false
+}
+
+struct Entry {
+    a: P
+    b: P
+}
+
+struct Meeting {
+    runs: Vec<Run>
+    /// Symbol and sheet pins, once per symbol.
+    pins: Vec<P>
+    labels: Vec<(P, bool)>
+    entries: Vec<Entry>
+    dots: Vec<P>
+}
+
+fn is_at(a: P, b: P) -> bool { a.x == b.x && a.y == b.y }
+
+fn before(a: P, b: P) -> bool { if a.x == b.x { a.y < b.y } else { a.x < b.x } }
+
+fn on_segment(a: P, b: P, p: P) -> bool {
+    let v = minus(b, a)
+    let w = minus(p, a)
+    if v.x * w.y != v.y * w.x { return false }
+    v.x * w.x + v.y * w.y >= w.x * w.x + w.y * w.y
+}
+
+fn same_way(a: P, b: P) -> bool { a.x * b.y == a.y * b.x && a.x * b.x + a.y * b.y > 0 }
+
+fn add_way(mut ways: Vec<P>, d: P) {
+    for w in ways { if same_way(w, d) { return } }
+    ways.push(d)
+}
+
+/// JUNCTION_HELPERS::AnalyzePoint: whether three or more ways of one kind meet at `p`, and
+/// whether a dot may stand there. `crossing` also counts wires that only pass through.
+fn Meeting.joins(m: Meeting, p: P, crossing: bool) -> (bool, bool) {
+    let dot = false
+    for d in m.dots { if is_at(d, p) { dot = true } }
+    let entries: u64 = 0
+    let near_entry = false
+    for e in m.entries {
+        if is_at(e.a, p) || is_at(e.b, p) { entries += 1 }
+        if box_of(e.a, e.b).grown(1).meets(box_of(p, p)) { near_entry = true }
+    }
+    let count = [0u64, 0]
+    let bus_ends: u64 = 0
+    for k in 0..2 {
+        let bus = k == 1
+        let ends: Vec<P> = []
+        let mids: Vec<P> = []
+        for r in m.runs {
+            if r.gone || r.bus != bus || is_at(r.a, r.b) { continue }
+            if is_at(r.a, p) {
+                add_way(mut ends, minus(r.b, p))
+                if bus { bus_ends += 1 }
+            } else if is_at(r.b, p) {
+                add_way(mut ends, minus(r.a, p))
+                if bus { bus_ends += 1 }
+            } else if on_segment(r.a, r.b, p) {
+                add_way(mut mids, minus(r.a, p))
+                add_way(mut mids, minus(r.b, p))
+            }
+        }
+        // Two ends in line are one wire passing through, as is an end that lies on such a wire.
+        if ends.len() < 3 && !dot && !crossing {
+            if ends.len() == 2 && same_way(ends[0], P { x: -ends[1].x, y: -ends[1].y }) {
+                add_way(mut mids, ends[0])
+                add_way(mut mids, ends[1])
+                ends = []
+            }
+            let left: Vec<P> = []
+            for e in ends {
+                let inside = false
+                for w in mids { if same_way(w, e) { inside = true } }
+                if !inside { left.push(e) }
+            }
+            ends = left
+        }
+        let extra = entries
+        let broken = !ends.is_empty() || crossing
+        if !bus { for q in m.pins { if is_at(q, p) { extra += 1 } } }
+        for q in m.labels { if is_at(q.0, p) && q.1 == bus { broken = true } }
+        if broken || extra > 0 { for w in mids { add_way(mut ends, w) } }
+        count[k] = ends.len() + extra
+    }
+    let joint = count[0] >= 3 || count[1] >= 3
+    let fork = count[1] >= entries + 3 && bus_ends >= 1
+    (joint, joint && (!(near_entry || entries > 0) || count[0] > 2 && count[1] == 1 || fork))
+}
+
+/// The places that need a dot and have none, left to right.
+fn Meeting.missing(m: Meeting) -> Vec<P> {
+    let all: Vec<P> = []
+    for r in m.runs {
+        all.push(r.a)
+        all.push(r.b)
+    }
+    for q in m.pins { all.push(q) }
+    for q in m.labels { all.push(q.0) }
+    for e in m.entries {
+        all.push(e.a)
+        all.push(e.b)
+    }
+    all.sort_by() { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let out: Vec<P> = []
+    for i in 0..all.len() {
+        if i > 0 && is_at(all[i], all[i - 1]) { continue }
+        let known = false
+        for d in m.dots { if is_at(d, all[i]) { known = true } }
+        if !known && m.joins(all[i], false).1 { out.push(all[i]) }
+    }
+    out
+}
+
+/// SCH_LINE::MergeOverlap: the wire that covers both, when they lie on one line and touch.
+fn Meeting.merged(m: Meeting, one: Run, two: Run) -> Option<(P, P)> {
+    if one.stroke != two.stroke { return .None }
+    let a = if before(one.a, one.b) { (one.a, one.b) } else { (one.b, one.a) }
+    let b = if before(two.a, two.b) { (two.a, two.b) } else { (two.b, two.a) }
+    if before(b.0, a.0) { let t = a; a = b; b = t }
+    if before(a.1, b.0) { return .None }
+    let d = minus(a.1, a.0)
+    let u = minus(b.0, a.0)
+    let v = minus(b.1, a.0)
+    if u.y * d.x != u.x * d.y || v.y * d.x != v.x * d.y { return .None }
+    if before(b.1, a.1) { return .Some(a) }
+    if is_at(a.1, b.0) && m.joins(a.1, false).0 { return .None }
+    .Some((a.0, b.1))
+}
+
+/// The wire part of SCHEMATIC::CleanUp.
+fn Meeting.tidy(mut m: Meeting) {
+    let again = true
+    while again {
+        again = false
+        let order: Vec<(i64, u64)> = []
+        for i in 0..m.runs.len() { if !m.runs[i].gone { order.push((low(m.runs[i].a.x, m.runs[i].b.x), i)) } }
+        order.sort_by() { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for n in 0..order.len() {
+            let i = order[n].1
+            let one = m.runs[i].clone()
+            if one.gone { continue }
+            if is_at(one.a, one.b) && !one.locked {
+                m.runs[i].gone = true
+                again = true
+                continue
+            }
+            let edge = high(one.a.x, one.b.x)
+            for k in (n + 1)..order.len() {
+                if order[k].0 > edge { break }
+                let j = order[k].1
+                if m.runs[j].gone || m.runs[j].bus != one.bus { continue }
+                let two = m.runs[j].clone()
+                if !box_of(one.a, one.b).meets(box_of(two.a, two.b)) { continue }
+                let d = minus(one.b, one.a)
+                let e = minus(two.b, two.a)
+                if d.x * e.y != d.y * e.x || one.look != two.look { continue }
+                if (is_at(one.a, two.a) || is_at(one.b, two.a)) && (is_at(one.a, two.b) || is_at(one.b, two.b)) {
+                    if !two.locked { m.runs[j].gone = true } else if !one.locked { m.runs[i].gone = true } else { continue }
+                    again = true
+                    if m.runs[i].gone { break }
+                    continue
+                }
+                if one.locked || two.locked { continue }
+                if m.merged(one, two) is .Some(ends) {
+                    m.runs[i].gone = true
+                    m.runs[j].gone = true
+                    let whole = one.clone()
+                    whole.a = ends.0
+                    whole.b = ends.1
+                    whole.changed = true
+                    m.runs.push(whole)
+                    again = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn pair(name: str, p: P) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [kicad_sexpr.unfixed(p.x, 4), kicad_sexpr.unfixed(p.y, 4)]) }
+
+/// A sheet's items once KiCad has opened it; `old` when the root is of an earlier format.
+fn opened(items: [kicad_sexpr.Tree], pins: [P], old: bool) -> Vec<kicad_sexpr.Tree> fails { Unsupported } {
+    let m = Meeting { runs: [], pins: [], labels: [], entries: [], dots: [] }
+    for q in pins { m.pins.push(q) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let crosses: Vec<P> = []
+    let dots: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        let kind = x.head()
+        if kind == "no_connect" {
+            let at = point(x, "at")
+            let twice = false
+            for c in crosses { if is_at(c, at) { twice = true } }
+            if twice && !has_word(x, "locked") { continue }
+            crosses.push(at)
+        }
+        if kind == "junction" {
+            m.dots.push(point(x, "at"))
+            dots.push(move x)
+            continue
+        }
+        if kind == "bus_entry" {
+            let at = point(x, "at")
+            m.entries.push(Entry { a: at, b: plus(at, point(x, "size")) })
+        }
+        if kind == "label" {
+            let s = x.arg(0)
+            m.labels.push((point(x, "at"), s.contains("{") && s.ends_with("}") || s.contains("[") && s.contains("..") && s.contains("]")))
+        }
+        if kind == "global_label" || kind == "hierarchical_label" { m.labels.push((point(x, "at"), false)) }
+        if kind == "sheet" { for f in x.items() { if f is .List(_) && f.head() == "pin" { m.pins.push(point(f, "at")) } } }
+        if kind == "wire" || kind == "bus" {
+            let pts = read_points(x, false)?
+            if pts.len() == 2 {
+                let s = stroke_of(x)
+                let color = ""
+                let style = ""
+                if x.find("stroke") is .Some(k) {
+                    style = k.value("type", 0)
+                    if s.color.is_some() { if k.find("color") is .Some(c) { color = c.pretty() } }
+                }
+                let plain = if style == "default" || style.is_empty() { "solid" } else { style.clone() }
+                m.runs.push(Run {
+                    bus: kind == "bus", a: pts[0], b: pts[1], locked: has_word(x, "locked"), stroke: "${s.width} $style $color"
+                    look: "${s.width} $plain $color", from: i
+                })
+                continue
+            }
+        }
+        out.push(move x)
+    }
+    if old {
+        for p in m.missing() {
+            m.dots.push(p)
+            // The dot takes the look of the net it sits on.
+            let owner = ""
+            for i in 0..m.runs.len() {
+                let r = m.runs[i].clone()
+                if !on_segment(r.a, r.b, p) { continue }
+                if owner.is_empty() || !r.bus { owner = items[r.from].value("uuid", 0) }
+                if is_at(r.a, p) || is_at(r.b, p) { continue }
+                m.runs[i].b = p
+                m.runs[i].changed = true
+                r.a = p
+                r.changed = true
+                m.runs.push(r)
+            }
+            let dot: Vec<kicad_sexpr.Tree> = [
+                kicad_sexpr.atom("junction"), pair("at", p), kicad_sexpr.atoms("diameter", ["0"]), kicad_sexpr.strings("uuid", [owner])
+            ]
+            dots.push(.List(dot))
+        }
+    }
+    // Dots nothing needs, and second ones, go.
+    let kept: Vec<P> = []
+    for x in dots {
+        let at = point(x, "at")
+        let keep = has_word(x, "locked")
+        if !keep {
+            keep = m.joins(at, true).1
+            for q in kept { if is_at(q, at) { keep = false } }
+        }
+        if !keep { continue }
+        kept.push(at)
+        out.push(x.clone())
+    }
+    m.dots = kept
+    m.tidy()
+    for r in m.runs {
+        if r.gone { continue }
+        if !r.changed {
+            out.push(items[r.from].clone())
+            continue
+        }
+        let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts"), pair("xy", r.a), pair("xy", r.b)]
+        out.push(items[r.from].with("pts", .List(pts)))
+    }
+    out
+}
+
+fn wire_run(a: P, b: P) -> Run { Run { bus: false, a, b } }
+
+test "a dot belongs where three wires meet but not at a crossing" {
+    let o = P { x: 0, y: 0 }
+    let m = Meeting { runs: [wire_run(P { x: -5, y: 0 }, P { x: 5, y: 0 }), wire_run(P { x: 0, y: -5 }, P { x: 0, y: 5 })], pins: [], labels: [], entries: [], dots: [] }
+    assert !m.joins(o, false).1 && m.joins(o, true).1
+    m.runs[1] = wire_run(o, P { x: 0, y: 5 })
+    assert m.joins(o, false).1 && m.missing().len() == 1
+    m.dots = [o]
+    assert m.missing().is_empty()
+    m.dots = []
+    m.runs = [wire_run(P { x: -5, y: 0 }, o), wire_run(o, P { x: 5, y: 0 })]
+    assert !m.joins(o, false).1
+    m.pins.push(o)
+    assert m.joins(o, false).1
+}
+
+test "wires in line join unless something branches off between them" {
+    let o = P { x: 0, y: 0 }
+    let m = Meeting {
+        runs: [wire_run(P { x: 5, y: 0 }, o), wire_run(P { x: -5, y: 0 }, o), wire_run(P { x: -5, y: 0 }, P { x: 3, y: 0 })], pins: [], labels: [], entries: []
+        dots: []
+    }
+    m.tidy()
+    let left: Vec<Run> = []
+    for r in m.runs { if !r.gone { left.push(r.clone()) } }
+    assert left.len() == 1 && left[0].a.x == -5 && left[0].b.x == 5
+    m.runs = [wire_run(P { x: 5, y: 0 }, o), wire_run(P { x: -5, y: 0 }, o), wire_run(o, P { x: 0, y: 4 })]
+    m.tidy()
+    assert m.runs.len() == 3 && !m.runs[0].gone
+}

@@ -19,6 +19,8 @@ pub struct Thermal {
     /// Per-layer pad primitives already expanded by the thermal gap.
     /// If omitted, use the circular pad specified by center and radius.
     pub knockout: Vec<Obstacle> = []
+    /// Optional drilled hole knockout (re-subtracted after adding spokes).
+    pub hole: Vec<Vec<Point>> = []
 }
 
 @derive(std.Json)
@@ -29,7 +31,9 @@ pub struct Zone {
     pub net: i64 = 0
     pub clearance: i64 = 0
     pub minimum: i64 = 0
+    pub max_error: i64 = 0
     pub half_steps: u64 = 8
+    pub board_clip: Vec<Vec<Point>> = []
     pub obstacles: Vec<Obstacle> = []
     pub thermals: Vec<Thermal> = []
     pub anchors: Vec<Point> = []
@@ -82,20 +86,34 @@ priv fn in_ring(path: Vec<Point>, p: Point) -> bool {
 
 // The innermost enclosing ring owns an anchor. A negative owner is a
 // void. A hole is attached only to its immediate exterior, even if nested.
+// Checking candidates in ascending |area| order lets us stop at the very first hit.
 priv fn owner(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>,
-              p: Point, min_area: i64) -> u64 {
+              p: Point, min_area: i64, skip_connected: Set<u64>, check_skip: bool) -> u64 {
     let pos = kicad_geom.Point { x: p.x, y: p.y }
-    let best = paths.len()
-    let limit = std.i64.MAX
-    for i in kicad_geom.query(tree,kicad_geom.bounds(pos,pos)) {
+    let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
+    if hits.is_empty() { return paths.len() }
+    let cands: Vec<u64> = []
+    for i in hits {
         let size = if areas[i] < 0 { -areas[i] } else { areas[i] }
-        if size <= min_area || size >= limit { continue }
-        if in_ring(paths[i],p) {
-            best = i
-            limit = size
-        }
+        if size > min_area { cands.push(i) }
     }
-    best
+    if cands.is_empty() { return paths.len() }
+    cands.sort_by { a, b =>
+        let sa = if areas[a] < 0 { -areas[a] } else { areas[a] }
+        let sb = if areas[b] < 0 { -areas[b] } else { areas[b] }
+        sa.cmp(sb)
+    }
+    for ci in 0..cands.len() {
+        let i = cands[ci]
+        // Only safe to skip in_ring when `i` is the outermost (last) candidate and
+        // already connected; skipping an inner candidate without testing in_ring
+        // would falsely hide an enclosing outer ring that actually contains `p`.
+        if check_skip && ci + 1 == cands.len() && areas[i] > 0 && skip_connected.contains(i) {
+            return i
+        }
+        if in_ring(paths[i], p) { return i }
+    }
+    paths.len()
 }
 
 priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
@@ -106,10 +124,10 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     for i in 0..paths.len() {
         let p = paths[i][0]
         let q = kicad_geom.Point { x: p.x, y: p.y }
-        let box = kicad_geom.bounds(q,q)
+        let box = kicad_geom.bounds(q, q)
         for v in paths[i] {
             let a = kicad_geom.Point { x: v.x, y: v.y }
-            box = kicad_geom.merge(box,kicad_geom.bounds(a,a))
+            box = kicad_geom.merge(box, kicad_geom.bounds(a, a))
         }
         entries.push(kicad_geom.Entry { area: box, id: i })
         areas.push(area2([paths[i].clone()]))
@@ -117,15 +135,59 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     }
     let tree = kicad_geom.pack(move entries)
     let total = areas.clone()
+    let empty_set: Set<u64> = Set.new()
     for i in 0..paths.len() {
         if areas[i] >= 0 { continue }
-        let id = owner(paths,tree,areas,paths[i][0],-areas[i])
+        // Fast path: a hole ring from boolean() always lies inside an exterior ring.
+        // If only one larger ring's bbox covers it, that ring is guaranteed to be its parent.
+        let p = paths[i][0]
+        let pos = kicad_geom.Point { x: p.x, y: p.y }
+        let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
+        let larger: u64 = 0
+        let only_id = paths.len()
+        for h in hits {
+            let sz = if areas[h] < 0 { -areas[h] } else { areas[h] }
+            if sz > -areas[i] {
+                larger += 1
+                only_id = h
+            }
+        }
+        let id = if larger == 1 { only_id } else { owner(paths, tree, areas, p, -areas[i], empty_set, false) }
         parent[i] = id
         if id < paths.len() { total[id] += areas[i] }
     }
     for p in z.anchors {
-        let id = owner(paths,tree,areas,p,0)
+        let id = owner(paths, tree, areas, p, 0, connected, true)
         if id < paths.len() && areas[id] > 0 { let _ = connected.insert(id) }
+    }
+    // Thermal-relief TH pads have their center inside the drilled hole; check their
+    // spoke/annular-ring points so an island bridging 2+ thermal pads is kept, while
+    // an orphaned island touching only a single thermal pad (and no other copper) is pruned
+    // (matching KiCad's IsOrphaned() / RemoveIsolatedIslands).
+    if !z.thermals.is_empty() {
+        let first_thermal: Vec<i64> = []
+        for _ in 0..paths.len() { first_thermal.push(-1) }
+        for tidx in 0..z.thermals.len() {
+            let t = z.thermals[tidx]
+            if t.width <= 0 || t.hole.is_empty() { continue }
+            let ring_r = t.radius / 2
+            for k in 0..4 {
+                let a = t.angle_rad + k.to_f64() * 1.5707963267948966
+                let probe = point(
+                    t.center.x + std.f64.round(ring_r.to_f64() * std.f64.cos(a)).to_i64(),
+                    t.center.y + std.f64.round(ring_r.to_f64() * std.f64.sin(a)).to_i64()
+                )
+                let id = owner(paths, tree, areas, probe, 0, connected, true)
+                if id < paths.len() && areas[id] > 0 && !connected.contains(id) {
+                    let prev = first_thermal[id]
+                    if prev < 0 {
+                        first_thermal[id] = tidx.to_i64()
+                    } else if prev != tidx.to_i64() {
+                        let _ = connected.insert(id)
+                    }
+                }
+            }
+        }
     }
     let keep: Vec<Vec<Point>> = []
     for i in 0..paths.len() {
@@ -138,47 +200,400 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     keep
 }
 
-priv fn relief(t: Thermal, steps: u64) -> Vec<Vec<Point>> {
-    let reach = t.radius + t.gap
-    let clearance: Vec<Vec<Point>> = []
-    if t.knockout.is_empty() {
-        clearance.push(capsule(t.center, t.center, reach, steps))
-    } else {
-        for primitive in t.knockout {
-            for ring in offset(primitive.rings, primitive.gap, steps) {
-                clearance.push(ring.clone())
+priv fn drop_small_polygons(paths: Vec<Vec<Point>>, min_size: i64) -> Vec<Vec<Point>> {
+    if min_size <= 0 { return paths.clone() }
+    let keep: Vec<Vec<Point>> = []
+    for ring in paths {
+        if ring.len() < 3 { continue }
+        let area = area2([ring.clone()])
+        if area < 0 {
+            keep.push(ring.clone())
+            continue
+        }
+        let lo = ring[0]
+        let hi = lo
+        for p in ring {
+            lo.x = std.num.min(lo.x, p.x)
+            lo.y = std.num.min(lo.y, p.y)
+            hi.x = std.num.max(hi.x, p.x)
+            hi.y = std.num.max(hi.y, p.y)
+        }
+        if (hi.x - lo.x) >= min_size || (hi.y - lo.y) >= min_size {
+            keep.push(ring.clone())
+        }
+    }
+    keep
+}
+
+priv fn rings_bounds(a: Vec<Vec<Point>>) -> Option<(Point, Point)> {
+    let found = false
+    let lo = point(0, 0)
+    let hi = point(0, 0)
+    for ring in a {
+        for p in ring {
+            if !found {
+                lo = p
+                hi = p
+                found = true
+            } else {
+                lo.x = std.num.min(lo.x, p.x)
+                lo.y = std.num.min(lo.y, p.y)
+                hi.x = std.num.max(hi.x, p.x)
+                hi.y = std.num.max(hi.y, p.y)
             }
         }
     }
-    if t.width <= 0 { return clearance }
-    let bars: Vec<Vec<Point>> = []
-    for i in 0..2 {
-        let angle = t.angle_rad + i.to_f64() * 1.5707963267948966
-        bars.push(capsule(radial(t.center, reach, angle),
-                          radial(t.center, -reach, angle), t.width / 2, steps))
+    if found { .Some((lo, hi)) } else { .None }
+}
+
+priv fn overlaps_box(lo: Point, hi: Point, b: Vec<Vec<Point>>, gap: i64) -> bool {
+    let left = true
+    let right = true
+    let top = true
+    let bottom = true
+    for ring in b {
+        for p in ring {
+            left = left && p.x < lo.x - gap
+            right = right && p.x > hi.x + gap
+            top = top && p.y < lo.y - gap
+            bottom = bottom && p.y > hi.y + gap
+        }
     }
-    boolean(clearance, bars, .Difference)
+    !(left || right || top || bottom)
+}
+
+@derive(std.Json)
+pub struct ThermalSpokeReport {
+    pub center: Point
+    pub resolved_spokes: u64
+    pub spoke_connected: Vec<bool>
+    pub spoke_width_nm: i64
+}
+
+/// Ray-exit distance from `origin` along unit direction `(dx, dy)` to the furthest
+/// intersection with any edge in `rings`. Falls back to `fallback` if none.
+priv fn ray_exit_dist(origin: Point, dx: f64, dy: f64, rings: Vec<Vec<Point>>, fallback: i64) -> i64 {
+    let best: f64 = 0.0
+    for ring in rings {
+        let n = ring.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1) % n]
+            let sx = (b.x - a.x).to_f64()
+            let sy = (b.y - a.y).to_f64()
+            let denom = dx * sy - dy * sx
+            if std.f64.abs(denom) < 1.0e-9 { continue }
+            let ox = (a.x - origin.x).to_f64()
+            let oy = (a.y - origin.y).to_f64()
+            let t = (ox * sy - oy * sx) / denom
+            let u = (ox * dy - oy * dx) / denom
+            if t > 0.0 && u >= -1.0e-6 && u <= 1.0 + 1.0e-6 {
+                if t > best { best = t }
+            }
+        }
+    }
+    if best > 0.0 { std.f64.round(best).to_i64() } else { fallback }
+}
+
+priv fn thermal_clearance_rings(t: Thermal, steps: u64, max_error: i64) -> Vec<Vec<Point>> {
+    let reach = t.radius + t.gap
+    let clearance: Vec<Vec<Point>> = []
+    let outside = max_error > 0
+    if t.knockout.is_empty() {
+        let s = if outside { arc_steps(reach, max_error) } else { steps }
+        let ring = if outside { capsule_outside(t.center, t.center, reach, s) } else { capsule(t.center, t.center, reach, s) }
+        clearance.push(move ring)
+    } else {
+        for primitive in t.knockout {
+            if primitive.gap == 0 {
+                for ring in primitive.rings { clearance.push(ring.clone()) }
+            } else {
+                let s = if outside { arc_steps(primitive.gap, max_error) } else { steps }
+                for ring in offset_with_mode(primitive.rings, primitive.gap, s, .Round, false, outside) {
+                    clearance.push(ring.clone())
+                }
+            }
+        }
+    }
+    clearance
+}
+
+/// Fast point-in-polygon check against a prebuilt R-tree of filled copper rings.
+priv fn point_in_copper(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>, p: Point) -> bool {
+    let pos = kicad_geom.Point { x: p.x, y: p.y }
+    let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
+    if hits.is_empty() { return false }
+    let cands: Vec<u64> = []
+    for i in hits { cands.push(i) }
+    cands.sort_by { a, b =>
+        let sa = if areas[a] < 0 { -areas[a] } else { areas[a] }
+        let sb = if areas[b] < 0 { -areas[b] } else { areas[b] }
+        sa.cmp(sb)
+    }
+    for i in cands {
+        if in_ring(paths[i], p) { return areas[i] > 0 }
+    }
+    false
+}
+
+priv fn build_ring_index(paths: Vec<Vec<Point>>) -> (kicad_geom.RTree, Vec<i64>) {
+    let entries: Vec<kicad_geom.Entry> = []
+    let areas: Vec<i64> = []
+    for i in 0..paths.len() {
+        let p = paths[i][0]
+        let q = kicad_geom.Point { x: p.x, y: p.y }
+        let box = kicad_geom.bounds(q, q)
+        for v in paths[i] {
+            let a = kicad_geom.Point { x: v.x, y: v.y }
+            box = kicad_geom.merge(box, kicad_geom.bounds(a, a))
+        }
+        entries.push(kicad_geom.Entry { area: box, id: i })
+        areas.push(area2([paths[i].clone()]))
+    }
+    (kicad_geom.pack(move entries), move areas)
+}
+
+/// Classify resolved thermal relief spokes for each thermal pad against filled zone copper.
+pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, half_steps: u64, max_error: i64) -> Vec<ThermalSpokeReport> {
+    let (tree, areas) = build_ring_index(copper)
+    let reports: Vec<ThermalSpokeReport> = []
+    for t in thermals {
+        let connected: Vec<bool> = []
+        let count: u64 = 0
+        if t.width > 0 {
+            let clearance = thermal_clearance_rings(t, half_steps, max_error)
+            let reach = t.radius + t.gap
+            for k in 0..4 {
+                let angle = t.angle_rad + k.to_f64() * 1.5707963267948966
+                let dx = std.f64.cos(angle)
+                let dy = std.f64.sin(angle)
+                let exit_d = ray_exit_dist(t.center, dx, dy, clearance, reach)
+                let probe_extra = std.num.max(t.width / 4, 10)
+                let probe = point(
+                    t.center.x + std.f64.round((exit_d + probe_extra).to_f64() * dx).to_i64(),
+                    t.center.y + std.f64.round((exit_d + probe_extra).to_f64() * dy).to_i64()
+                )
+                let ok = point_in_copper(copper, tree, areas, probe)
+                connected.push(ok)
+                if ok { count += 1 }
+            }
+        } else {
+            for _ in 0..4 { connected.push(false) }
+        }
+        reports.push(ThermalSpokeReport {
+            center: t.center,
+            resolved_spokes: count,
+            spoke_connected: move connected,
+            spoke_width_nm: t.width
+        })
+    }
+    reports
 }
 
 pub fn fill(z: Zone) -> Vec<Vec<Point>> {
     let copper = boolean(z.outline, [], .Union)
+    if !z.board_clip.is_empty() {
+        copper = boolean(copper, z.board_clip, .Intersection)
+    }
+    let max_extents = copper.clone()
+    let .Some((lo, hi)) = rings_bounds(copper) else { return [] }
+    let outside = z.max_error > 0
     let cuts: Vec<Vec<Point>> = []
     for item in z.obstacles {
-        if !overlaps(z.outline, item.rings, item.gap) { continue }
-        let exclusion = offset(item.rings, item.gap, z.half_steps)
-        for path in exclusion { cuts.push(path.clone()) }
+        if !overlaps_box(lo, hi, item.rings, item.gap) { continue }
+        if item.gap == 0 {
+            for path in item.rings { cuts.push(path.clone()) }
+        } else {
+            let s = if outside { arc_steps(item.gap, z.max_error) } else { z.half_steps }
+            let exclusion = offset_with_mode(item.rings, item.gap, s, .Round, false, outside)
+            for path in exclusion { cuts.push(path.clone()) }
+        }
     }
+    let non_thermal_end = cuts.len()
+    // Subtract full thermal clearance rings first; connecting spokes are added back
+    // only where they actually reach valid zone copper outside the thermal gap.
+    let active_thermals: Vec<Thermal> = []
+    let thermal_clearances: Vec<Vec<Vec<Point>>> = []
     for t in z.thermals {
-        if !overlaps(z.outline, [[t.center]], t.radius + t.gap) { continue }
-        for path in relief(t, z.half_steps) { cuts.push(path.clone()) }
+        let reach = t.radius + t.gap
+        if t.center.x < lo.x - reach || t.center.x > hi.x + reach || t.center.y < lo.y - reach || t.center.y > hi.y + reach {
+            continue
+        }
+        let clr = thermal_clearance_rings(t, z.half_steps, z.max_error)
+        for path in clr { cuts.push(path.clone()) }
+        if t.width > 0 {
+            active_thermals.push(t.clone())
+            thermal_clearances.push(move clr)
+        }
     }
     if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
     copper = hatch(copper, z.hatch_pitch, z.hatch_width)
-    // KiCad zone_filler.cpp retains a 1 um tolerance on either side.
+    // KiCad zone_filler.cpp retains a 1 um tolerance on either side and intersects
+    // the re-inflated fill with preDeflate so corners never bulge into clearance holes.
     let radius = z.minimum / 2 - 1000
     if radius > 1000 {
-        let core = offset(copper, -radius, z.half_steps)
-        copper = boolean(copper, offset(core, radius, z.half_steps), .Intersection)
+        let pre_deflate = copper.clone()
+        let s = if outside { arc_steps(radius, z.max_error) } else { z.half_steps }
+        let core = offset_with(copper, -radius, s, .Chamfer, true)
+        core = drop_small_polygons(core, z.minimum)
+        let inflated = offset_with(core, radius, s, .Round, true)
+        copper = boolean(pre_deflate, inflated, .Intersection)
+    }
+    // Emit only thermal spokes whose outer end actually meets filled zone copper
+    // (or bridges to another same-net thermal pad's spoke, matching KiCad zone_filler.cpp),
+    // clipped against zone extents, board perimeter, drilled holes and all non-thermal obstacles.
+    if !active_thermals.is_empty() && !copper.is_empty() {
+        let (tree, areas) = build_ring_index(copper)
+        let spokes: Vec<Vec<Point>> = []
+        let hole_cuts: Vec<Vec<Point>> = []
+        let cand_tidx: Vec<u64> = []
+        let cand_ring: Vec<Vec<Point>> = []
+        let cand_test: Vec<Point> = []
+        let cand_kept: Vec<bool> = []
+        let cand_entries: Vec<kicad_geom.Entry> = []
+        for idx in 0..active_thermals.len() {
+            let t = active_thermals[idx]
+            let clr = thermal_clearances[idx]
+            let reach = t.radius + t.gap
+            let bar_r = t.width / 2
+            let bar_s = if outside { arc_steps(bar_r, z.max_error) } else { z.half_steps }
+            let probe_near: i64 = 5000
+            let probe_mid = std.num.max(std.num.min(bar_r / 2, 50000), 10000)
+            let lat_off = std.num.max(bar_r / 2, 10000)
+            let tip_ext = std.num.max(bar_r, 50000)
+            for k in 0..4 {
+                let angle = t.angle_rad + k.to_f64() * 1.5707963267948966
+                let dx = std.f64.cos(angle)
+                let dy = std.f64.sin(angle)
+                let px = -dy
+                let py = dx
+                let exit_d = ray_exit_dist(t.center, dx, dy, clr, reach)
+                let hits_copper = false
+                for d_off in [probe_near, probe_mid, bar_r] {
+                    if hits_copper { break }
+                    let dist = (exit_d + d_off).to_f64()
+                    let bx = t.center.x.to_f64() + dist * dx
+                    let by = t.center.y.to_f64() + dist * dy
+                    for s_off in [0i64, lat_off, -lat_off] {
+                        let probe = point(
+                            std.f64.round(bx + s_off.to_f64() * px).to_i64(),
+                            std.f64.round(by + s_off.to_f64() * py).to_i64()
+                        )
+                        if point_in_copper(copper, tree, areas, probe) {
+                            hits_copper = true
+                            break
+                        }
+                    }
+                }
+                let tip = point(
+                    t.center.x + std.f64.round((exit_d + tip_ext).to_f64() * dx).to_i64(),
+                    t.center.y + std.f64.round((exit_d + tip_ext).to_f64() * dy).to_i64()
+                )
+                let test_pt = point(
+                    t.center.x + std.f64.round((exit_d + probe_mid).to_f64() * dx).to_i64(),
+                    t.center.y + std.f64.round((exit_d + probe_mid).to_f64() * dy).to_i64()
+                )
+                let ring = capsule(t.center, tip, bar_r, bar_s)
+                let ci = cand_ring.len()
+                let p0 = ring[0]
+                let q0 = kicad_geom.Point { x: p0.x, y: p0.y }
+                let rb = kicad_geom.bounds(q0, q0)
+                for v in ring {
+                    let a = kicad_geom.Point { x: v.x, y: v.y }
+                    rb = kicad_geom.merge(rb, kicad_geom.bounds(a, a))
+                }
+                cand_entries.push(kicad_geom.Entry { area: rb, id: ci })
+                cand_tidx.push(idx)
+                cand_ring.push(move ring)
+                cand_test.push(test_pt)
+                cand_kept.push(hits_copper)
+            }
+        }
+        if cand_ring.len() > 1 {
+            let cand_tree = kicad_geom.pack(move cand_entries)
+            for i in 0..cand_ring.len() {
+                if cand_kept[i] { continue }
+                let tp = cand_test[i]
+                let pos = kicad_geom.Point { x: tp.x, y: tp.y }
+                for j in kicad_geom.query(cand_tree, kicad_geom.bounds(pos, pos)) {
+                    if cand_tidx[j] == cand_tidx[i] { continue }
+                    if in_ring(cand_ring[j], tp) && in_ring(cand_ring[i], cand_test[j]) {
+                        cand_kept[i] = true
+                        break
+                    }
+                }
+            }
+        }
+        let thermal_has_spoke: Vec<bool> = []
+        for _ in 0..active_thermals.len() { thermal_has_spoke.push(false) }
+        for i in 0..cand_ring.len() {
+            if cand_kept[i] {
+                spokes.push(cand_ring[i].clone())
+                thermal_has_spoke[cand_tidx[i]] = true
+            }
+        }
+        for idx in 0..active_thermals.len() {
+            if thermal_has_spoke[idx] && !active_thermals[idx].hole.is_empty() {
+                for hr in active_thermals[idx].hole { hole_cuts.push(hr.clone()) }
+            }
+        }
+        if !spokes.is_empty() {
+            let sp_entries: Vec<kicad_geom.Entry> = []
+            for si in 0..spokes.len() {
+                let p = spokes[si][0]
+                let q = kicad_geom.Point { x: p.x, y: p.y }
+                let b = kicad_geom.bounds(q, q)
+                for v in spokes[si] {
+                    let a = kicad_geom.Point { x: v.x, y: v.y }
+                    b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
+                }
+                sp_entries.push(kicad_geom.Entry { area: b, id: si })
+            }
+            let sp_tree = kicad_geom.pack(move sp_entries)
+            // Trim spokes against overlapping non-thermal obstacles, drilled holes, and zone extents.
+            let spoke_cuts: Vec<Vec<Point>> = hole_cuts
+            for ci in 0..non_thermal_end {
+                let ring = cuts[ci]
+                if ring.is_empty() { continue }
+                let p = ring[0]
+                let q = kicad_geom.Point { x: p.x, y: p.y }
+                let b = kicad_geom.bounds(q, q)
+                for v in ring {
+                    let a = kicad_geom.Point { x: v.x, y: v.y }
+                    b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
+                }
+                if !kicad_geom.query(sp_tree, b).is_empty() {
+                    spoke_cuts.push(ring.clone())
+                }
+            }
+            spokes = boolean(spokes, max_extents, .Intersection)
+            if !spoke_cuts.is_empty() && !spokes.is_empty() {
+                spokes = boolean(spokes, spoke_cuts, .Difference)
+            }
+            if !spokes.is_empty() {
+                // Only pass copper rings whose bbox overlaps at least one spoke into the union.
+                let touching: Vec<Vec<Point>> = []
+                let untouched: Vec<Vec<Point>> = []
+                for ci in 0..copper.len() {
+                    let p = copper[ci][0]
+                    let q = kicad_geom.Point { x: p.x, y: p.y }
+                    let b = kicad_geom.bounds(q, q)
+                    for v in copper[ci] {
+                        let a = kicad_geom.Point { x: v.x, y: v.y }
+                        b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
+                    }
+                    if kicad_geom.query(sp_tree, b).is_empty() {
+                        untouched.push(copper[ci].clone())
+                    } else {
+                        touching.push(copper[ci].clone())
+                    }
+                }
+                let merged = boolean(touching, spokes, .Union)
+                for ring in untouched { merged.push(ring.clone()) }
+                copper = move merged
+            }
+        }
     }
     if z.remove_islands { return islands(copper, z) }
     copper
@@ -295,6 +710,108 @@ pub fn teardrop(center: Point, end: Point, radius: i64, width: i64, length: i64)
      radial(tip, width / 2, normal), radial(center, radius, normal)]
 }
 
+@derive(Copy, std.Json)
+pub struct TeardropParams {
+    pub best_length_ratio: f64 = 0.5
+    pub best_width_ratio: f64 = 1.0
+    pub max_length: i64 = 1000000
+    pub max_width: i64 = 2000000
+    pub filter_ratio: f64 = 0.9
+    pub curved_edges: bool = false
+    pub half_steps: u64 = 6
+}
+
+/// Full KiCad-style pad/via teardrop supporting round, oval and rectangular pads
+/// and optional curved (concave parabolic/fillet) edges.
+pub fn teardrop_pad(center: Point, end: Point, pad_w: i64, pad_h: i64, pad_angle_rad: f64,
+                    track_width: i64, params: TeardropParams) -> Vec<Point> {
+    let u = sub(end, center)
+    let dist = std.f64.sqrt((u.x * u.x + u.y * u.y).to_f64())
+    if track_width <= 0 || dist <= 1.0 { return [] }
+    let angle = std.f64.atan2(u.y.to_f64(), u.x.to_f64())
+    // Project pad dimensions onto the direction perpendicular and parallel to the track.
+    let rel = angle - pad_angle_rad
+    let cr = std.f64.abs(std.f64.cos(rel))
+    let sr = std.f64.abs(std.f64.sin(rel))
+    let along = pad_w.to_f64() * cr + pad_h.to_f64() * sr
+    let across = pad_w.to_f64() * sr + pad_h.to_f64() * cr
+    if across <= 0.0 || track_width.to_f64() >= across * params.filter_ratio { return [] }
+    let base_w = std.f64.min(across * params.best_width_ratio, params.max_width.to_f64())
+    let base_r = std.f64.round(base_w * 0.5).to_i64()
+    if base_r <= track_width / 2 { return [] }
+    let td_len = std.f64.min(along * params.best_length_ratio, params.max_length.to_f64())
+    let tip_dist = std.f64.min(dist, along * 0.5 + td_len)
+    if tip_dist <= along * 0.25 { return [] }
+    let normal = angle + 1.5707963267948966
+    let tip = radial(center, std.f64.round(tip_dist).to_i64(), angle)
+    let half_tw = track_width / 2
+    if !params.curved_edges {
+        return [
+            radial(center, -base_r, normal),
+            radial(tip, -half_tw, normal),
+            radial(tip, half_tw, normal),
+            radial(center, base_r, normal)
+        ]
+    }
+    let steps = std.num.clamp(params.half_steps, 2, 32)
+    let ring: Vec<Point> = []
+    // Curved right flank from center (-base_r) to tip (-half_tw)
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let along_d = std.f64.round(tip_dist * t).to_i64()
+        let w = base_r.to_f64() * (1.0 - t) * (1.0 - t) + half_tw.to_f64() * (1.0 - (1.0 - t) * (1.0 - t))
+        let base_pt = radial(center, along_d, angle)
+        ring.push(radial(base_pt, -std.f64.round(w).to_i64(), normal))
+    }
+    // Curved left flank from tip (+half_tw) back to center (+base_r)
+    for i in 0..=steps {
+        let t = (steps - i).to_f64() / steps.to_f64()
+        let along_d = std.f64.round(tip_dist * t).to_i64()
+        let w = base_r.to_f64() * (1.0 - t) * (1.0 - t) + half_tw.to_f64() * (1.0 - (1.0 - t) * (1.0 - t))
+        let base_pt = radial(center, along_d, angle)
+        ring.push(radial(base_pt, std.f64.round(w).to_i64(), normal))
+    }
+    ring
+}
+
+/// Via teardrop convenience wrapper.
+pub fn teardrop_via(center: Point, end: Point, via_radius: i64, track_width: i64, params: TeardropParams) -> Vec<Point> {
+    teardrop_pad(center, end, via_radius * 2, via_radius * 2, 0.0, track_width, params)
+}
+
+/// T-junction teardrop between a main track (`main_a`..`main_b`, width `main_width`)
+/// and a branch track leaving `junction` toward `branch_end` (width `branch_width`).
+pub fn teardrop_tjunction(junction: Point, branch_end: Point, main_a: Point, main_b: Point,
+                          main_width: i64, branch_width: i64, params: TeardropParams) -> Vec<Point> {
+    let ub = sub(branch_end, junction)
+    let blen = std.f64.sqrt((ub.x * ub.x + ub.y * ub.y).to_f64())
+    let um = sub(main_b, main_a)
+    let mlen = std.f64.sqrt((um.x * um.x + um.y * um.y).to_f64())
+    if blen <= 1.0 || mlen <= 1.0 || main_width <= 0 || branch_width <= 0 { return [] }
+    let b_angle = std.f64.atan2(ub.y.to_f64(), ub.x.to_f64())
+    let m_angle = std.f64.atan2(um.y.to_f64(), um.x.to_f64())
+    let b_norm = b_angle + 1.5707963267948966
+    let reach_m = std.f64.min(
+        std.f64.min(std.f64.sqrt(((junction.x - main_a.x) * (junction.x - main_a.x) + (junction.y - main_a.y) * (junction.y - main_a.y)).to_f64()),
+                    std.f64.sqrt(((main_b.x - junction.x) * (main_b.x - junction.x) + (main_b.y - junction.y) * (main_b.y - junction.y)).to_f64())),
+        std.f64.min(branch_width.to_f64() * params.best_width_ratio, params.max_width.to_f64())
+    )
+    let reach_b = std.f64.min(blen, std.f64.min(main_width.to_f64() * params.best_length_ratio + main_width.to_f64() * 0.5, params.max_length.to_f64()))
+    if reach_m <= branch_width.to_f64() * 0.5 || reach_b <= main_width.to_f64() * 0.25 { return [] }
+    let rm = std.f64.round(reach_m).to_i64()
+    let rb = std.f64.round(reach_b).to_i64()
+    let tip = radial(junction, rb, b_angle)
+    let p_a = radial(junction, -rm, m_angle)
+    let p_b = radial(junction, rm, m_angle)
+    let tip_r = radial(tip, -branch_width / 2, b_norm)
+    let tip_l = radial(tip, branch_width / 2, b_norm)
+    let ring = [p_a, tip_r, tip_l, p_b]
+    if area2([ring.clone()]) < 0 {
+        return [p_b, tip_l, tip_r, p_a]
+    }
+    ring
+}
+
 pub fn fill_json(input: str) -> str fails { std.json.Bad } {
     let z = std.json.decode<Zone>(input)?
     std.json.encode(fill(z))
@@ -336,6 +853,36 @@ priv struct Batch {
     fills: Vec<Vec<Vec<Point>>>
 }
 
+@derive(Copy, std.Json)
+priv struct DropPadRequest {
+    center: Point
+    end: Point
+    pad_w: i64
+    pad_h: i64
+    pad_angle_rad: f64 = 0.0
+    track_width: i64
+    params: TeardropParams = TeardropParams {}
+}
+
+@derive(Copy, std.Json)
+priv struct DropTRequest {
+    junction: Point
+    branch_end: Point
+    main_a: Point
+    main_b: Point
+    main_width: i64
+    branch_width: i64
+    params: TeardropParams = TeardropParams {}
+}
+
+@derive(std.Json)
+priv struct SpokeRequest {
+    copper: Vec<Vec<Point>>
+    thermals: Vec<Thermal>
+    half_steps: u64 = 8
+    max_error: i64 = 5000
+}
+
 /// Text boundary for kicad_ffi. None indicates an unknown operation.
 pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     if op == "zone.fill" { return .Some(fill_json(input)?) }
@@ -354,6 +901,18 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     if op == "zone.teardrop" {
         let d = std.json.decode<DropRequest>(input)?
         return .Some(std.json.encode(teardrop(d.center, d.end, d.radius, d.width, d.length)))
+    }
+    if op == "zone.teardrop_pad" {
+        let d = std.json.decode<DropPadRequest>(input)?
+        return .Some(std.json.encode(teardrop_pad(d.center, d.end, d.pad_w, d.pad_h, d.pad_angle_rad, d.track_width, d.params)))
+    }
+    if op == "zone.teardrop_tjunction" {
+        let d = std.json.decode<DropTRequest>(input)?
+        return .Some(std.json.encode(teardrop_tjunction(d.junction, d.branch_end, d.main_a, d.main_b, d.main_width, d.branch_width, d.params)))
+    }
+    if op == "zone.classify_spokes" {
+        let req = std.json.decode<SpokeRequest>(input)?
+        return .Some(std.json.encode(classify_thermal_spokes(req.copper, req.thermals, req.half_steps, req.max_error)))
     }
     if op == "polygon.boolean" {
         let c = std.json.decode<ClipRequest>(input)?

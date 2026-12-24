@@ -1,0 +1,117 @@
+namespace kicad_ipc
+
+priv struct AssemblyLeaf {
+    id: str
+    file: str
+    pose: Pose
+    folded: bool
+    legacy: bool
+    part: bool
+}
+
+priv fn compose_pose(parent: Pose, child: Pose) -> Pose {
+    let d = asm_rotate(child.pos, parent.rot)
+    let p = parent.pos
+    let pos = XYZ { x: p.x+d.x, y: p.y+d.y, z: p.z+d.z }
+    let axes: Vec<XYZ> = []
+    for e in [XYZ { x: 1.0 }, XYZ { y: 1.0 }, XYZ { z: 1.0 }] {
+        axes.push(asm_rotate(asm_rotate(e, child.rot), parent.rot))
+    }
+    Pose { pos, rot: asm_angles(axes) }
+}
+
+priv fn flatten_assembly(m: std.json.Value, path: str) -> Vec<AssemblyLeaf> needs { std.sys.Fs } fails { Failed } {
+    let leaves: Vec<AssemblyLeaf> = []
+    let active: Set<str> = Set.new()
+    flatten_children(m, path, "", Pose { pos: XYZ {}, rot: XYZ {} }, mut active, mut leaves)?
+    leaves
+}
+
+/// A child may be reused under multiple parents. Only its active ancestors
+/// participate in cycle detection. Each file has a separate mate graph.
+priv fn flatten_children(m: std.json.Value, path: str, prefix: str, parent: Pose,
+                         mut active: Set<str>, mut leaves: Vec<AssemblyLeaf>) needs { std.sys.Fs } fails { Failed } {
+    if active.len() > 32 { fail Failed { why: "nested assembly depth exceeds 32" } }
+    let solved = apply_mates(m) catch {
+        Failed { why } => {
+            if why == "assembly mate constraints could not be applied" { fail Failed { why: "nested assembly mates could not be applied" } }
+            fail Failed { why: why.clone() }
+        }
+    }
+    let .Some(parts) = solved.get_view("instances") else { fail Failed { why: "instances are required" } }
+    for i in 0..parts.len() {
+        let .Some(row) = parts.at_view(i) else { fail Failed { why: "invalid instance" } }
+        let id = "$prefix${js(row, "id")}"
+        let src = js(row, "source")
+        let legacy = src.is_empty()
+        if legacy { src = js(row, "board_path") }
+        if src.is_empty() { src = js(row, "board") }
+        if src.is_empty() { src = js(row, "path") }
+        let file = if src.starts_with("/") || path.is_empty() { std.path.normalize(src) } else { std.path.normalize(std.path.join(cut(path).0, src)) }
+        let pose = compose_pose(parent, asm_pose(row)?)
+        if js(row, "kind") == "assembly" {
+            if !active.insert(file.clone()) { fail Failed { why: "nested assembly cycle at: $src" } }
+            let raw = std.sys.Fs.read_text(file) catch { _ => fail Failed { why: "could not read assembly $file" } }
+            let child = std.json.Value.parse(raw) catch { _ => fail Failed { why: "invalid manifest JSON" } }
+            flatten_children(child, file, "$id/", pose, mut active, mut leaves)?
+            let _ = active.remove(file)
+        } else {
+            leaves.push(AssemblyLeaf { id, file, pose, folded: jb(row, "folded"), legacy, part: js(row, "kind") == "part" })
+        }
+    }
+}
+
+priv fn component_list(r: Reader, instance: str) -> str {
+    let numbers: Map<str, str> = Map.new()
+    let codes: Map<str, u64> = Map.new()
+    codes.insert("", 0)
+    let out = "{\"instance\":${std.json.encode(instance)},\"components\":["
+    let first = true
+    let i: u64 = 2
+    while i < r.nodes.len() {
+        let h = head(r.text, r.nodes, i)
+        if h == "net" && i + 3 < r.nodes[i].after {
+            let name = word(r, i, 1)
+            numbers.insert(word(r, i, 0), name.clone())
+            if !codes.contains(name) { codes.insert(name, codes.len()) }
+        }
+        if h == "footprint" {
+            let (reference, xx, yy, aa) = parse_fp_pose(r.text, r.nodes, i)
+            if kicad_sexpr.child(r.text, r.nodes, i, "transform") is .Some(t) {
+                if kicad_sexpr.child(r.text, r.nodes, t, "translate") is .Some(tr) {
+                    xx = kicad_scene.nano(word(r, tr, 0))
+                    yy = kicad_scene.nano(word(r, tr, 1))
+                }
+                aa = kicad_scene.nano(pin_field(r, t, "rotate"))
+            }
+            let x = xx.to_f64()/1000000.0
+            let y = yy.to_f64()/1000000.0
+            let rot = aa.to_f64()/1000000.0
+            let side = if pin_field(r, i, "layer") == "B.Cu" { "bottom" } else { "top" }
+            let uuid = pin_field(r, i, "uuid")
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"reference\":${std.json.encode(reference)},\"uuid\":${std.json.encode(uuid)},\"side\":\"$side\",")
+            out.push("\"x_mm\":$x,\"y_mm\":$y,\"rotation_deg\":$rot,\"pads\":[")
+            let models: Vec<str> = []
+            let sep = ""
+            let j = i+3
+            while j < r.nodes[i].after {
+                let tag = head(r.text, r.nodes, j)
+                if tag == "model" { models.push(word(r, j, 0)) }
+                if tag == "pad" {
+                    let name = assembly_pad_net(r, j, numbers)
+                    if !codes.contains(name) { codes.insert(name.clone(), codes.len()) }
+                    let code = codes.lookup(name) ?? 0
+                    out.push("$sep{\"number\":${std.json.encode(word(r, j, 0))},\"net_code\":$code,\"net_name\":${std.json.encode(name)}}")
+                    sep = ","
+                }
+                j = r.nodes[j].after
+            }
+            out.push("],\"models\":${std.json.encode(models)}}")
+        }
+        i = r.nodes[i].after
+    }
+    out.push("]}")
+    out
+}

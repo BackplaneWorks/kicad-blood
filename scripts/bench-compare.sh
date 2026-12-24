@@ -277,7 +277,7 @@ for name, pcb, sch in boards:
     rows.append((
         f"Export STEP ({name})",
         bench([kicad_cli, "pcb", "export", "step", "--board-only", "-o", os.path.join(out_dir, f"{name}_kc.step"), pcb]),
-        bench([blood_cli, "pcb", "export", "step", "-o", os.path.join(out_dir, f"{name}_bc.step"), pcb]),
+        bench([blood_cli, "pcb", "export", "step", "--board-only", "-o", os.path.join(out_dir, f"{name}_bc.step"), pcb]),
     ))
 
     # Optional extended exporters (auto-included once blood-kicad-cli implements them)

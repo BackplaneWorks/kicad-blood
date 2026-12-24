@@ -19,7 +19,7 @@ World and path are segment arrays. Clearance uses the larger trace rule.
 | shove | path | replacement world including path or null |
 | optimize-tracks | path | simplified path or null |
 | diff-pair | path, dx, dy, net, gap | positive and translated negative traces or null |
-| meander | single-segment path, extra, count | tuned path or null |
+| meander | path, count and one of extra, target_nm or reference | tuned path or null |
 
 SketchRoute uses supplied connection order and offsets intermediate guide
 anchors per lane. A* visits capsule corners with 45-degree elbows, default
@@ -28,10 +28,23 @@ the connection alternate, via_width and via_layers covering the whole span.
 Shove reroutes movable blockers between fixed endpoints. Split paths at
 fixed junctions and rule changes before optimization.
 
-Missing features include board selection, general route commits, arbitrary polygons,
-automatic lane assignment, recursive shove, mid-leg vias, arcs, general skew
-tuning and drill, annulus and topology verification. Review candidates with
-full DRC. Distance comparisons use f64. Stateless C ABI previews are available. Document writes require the trusted co-edit adapter.
+For length tuning, use a connected path with a uniform trace. The tuner
+tries each straight span, including diagonal and oblique spans. It keeps
+the endpoints and inserts `count` rectangular lobes on one side. An explicit
+`extra` must match the measured length increase in rounded nm. With
+`target_nm` or a reference path plus signed `skew_nm`, the tolerance is
+1 nm. A request that cannot fit returns null.
+
+For a rounded pair, supply `radius_nm`, `side` (1 or -1), `net` and `gap`.
+Set `match_skew` to tune positive length minus negative length to
+`skew_nm`. The tuner adjusts a straight section while preserving the arcs.
+The pair probe accepts `rotated` to exercise two diagonal legs with a bend.
+
+For board selections, `optimize_selection` follows UUIDs through same-width
+chains until a branch or terminal. Use `selection_delta` with fresh IDs
+and the same board revision. Review the staged result with
+`commit_checked_route`, including its list of unchecked rules. Stateless
+previews alone do not verify the complete board or commit changes.
 
 ## Verification
 

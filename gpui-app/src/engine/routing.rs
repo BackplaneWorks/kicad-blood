@@ -1,0 +1,393 @@
+//! Interactive routing. While a track is drawn, the engine answers from the board as it stands and
+//! the project's own rules: whether the way is clear, how to go round, what would have to give way.
+//! Poured copper does not count, since it is poured again afterwards.
+use super::board_edits::Batch;
+use super::*;
+use crate::editors::sexpr::{Sexpr, num, quote};
+#[cfg(test)]
+use crate::editors::tools::Leg;
+use crate::editors::tools::{Lead, Pushed, Start, Way};
+use serde_json::json;
+
+/// The project's settings and custom rules, read when a route is started.
+#[derive(Default, Clone)]
+pub(super) struct Rules {
+    project: String,
+    dru: String,
+    clearance: f64,
+    /// The engine could not use them, so only the net class's clearance is kept.
+    refused: bool,
+    /// They have been used once, so a later refusal is about the route.
+    proven: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub width: f64,
+    pub via: f64,
+    pub drill: f64,
+}
+
+fn at_nm(p: XY) -> R<Value> {
+    Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))
+}
+fn point_of(v: &Value) -> Option<XY> {
+    Some(xy(v["x"].as_i64()?, v["y"].as_i64()?))
+}
+fn away(a: XY, b: XY) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+/// The nearest point to `p` on the run from `a` to `b`.
+fn onto(p: XY, a: XY, b: XY) -> XY {
+    let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+    let len = dx * dx + dy * dy;
+    if len < 1e-12 {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len).clamp(0., 1.);
+    [a[0] + t * dx, a[1] + t * dy]
+}
+
+impl Doc {
+    fn mask(&self, layer: &str) -> R<u64> {
+        let l = self.layers.iter().find(|l| l.copper && l.name == layer).ok_or("Tracks run on copper layers")?;
+        if (0..64).contains(&l.id) { Ok(1 << l.id) } else { Err("Unknown copper layer".into()) }
+    }
+    fn all_copper(&self) -> u64 {
+        self.layers.iter().filter(|l| l.copper && (0..64).contains(&l.id)).map(|l| 1u64 << l.id).sum()
+    }
+
+    /// Where a track would join copper at `at`: the middle of a pad or via, or the end of a track.
+    fn joint(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
+        let layers: Vec<i32> =
+            self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
+        let (x, y, r) = (units(at[0])?, units(at[1])?, units(reach)?);
+        let hits = read(16, |p, n, want| unsafe {
+            api().kb_hit_test(self.h, x, y, r, layers.as_ptr(), layers.len(), p, n, want)
+        })?;
+        let mut track = None;
+        for i in hits {
+            let t = self.items[i as usize];
+            if t.net_len == 0 || !matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) {
+                continue;
+            }
+            let name = self.text_at(t.net_off, t.net_len)?;
+            if net.is_some_and(|n| n != name) {
+                continue;
+            }
+            let name = name.to_owned();
+            if t.kind != KB_ITEM_TRACK {
+                return Ok(Some((name, xy(t.at_x, t.at_y), t.layer)));
+            }
+            if track.is_none() {
+                let s = self.expression(t)?;
+                let end = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
+                if let (Some(a), Some(b)) = (end("start"), end("end")) {
+                    let close = if away(at, a) < away(at, b) { a } else { b };
+                    let p = if away(at, close) <= reach.max(0.1) { close } else if s.key() == "arc" { close } else { onto(at, a, b) };
+                    // On the nanometre, where tracks end.
+                    track = Some((name, [mm(units(p[0])?), mm(units(p[1])?)], t.layer));
+                }
+            }
+        }
+        Ok(track)
+    }
+
+    /// Take up a route on the copper at `at`. A pad that is only on another layer changes to it.
+    pub(super) fn route_start(&mut self, path: &std::path::Path, at: XY, layer: &str, reach: f64) -> R<Start> {
+        let found = match self.joint(at, Some(layer), reach, None)? {
+            Some(j) => Some(j),
+            None => self.joint(at, None, reach, None)?,
+        };
+        let (net, at, on) = found.ok_or("Start on a pad, via or track that has a net")?;
+        let same = self.joint(at, Some(layer), 1e-3, Some(&net))?.is_some();
+        let layer = if same {
+            layer.to_owned()
+        } else {
+            self.layers.iter().find(|l| l.id == on && l.copper).map_or_else(|| layer.to_owned(), |l| l.name.clone())
+        };
+        let beside = |e| std::fs::read_to_string(path.with_extension(e)).unwrap_or_default();
+        let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
+        let mut start = Start { net, at, layer, ..Start::default() };
+        if !rules.project.is_empty() {
+            let class = dispatch(
+                "pcb.query_netclass",
+                &json!({ "project": path.with_extension("kicad_pro"), "net": start.net }),
+            )?;
+            let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
+            start.width = size("track_width_nm");
+            start.via_size = size("via_diameter_nm");
+            start.via_drill = size("via_drill_nm");
+            rules.clearance = size("clearance_nm").unwrap_or(rules.clearance);
+        }
+        self.rules = rules;
+        Ok(start)
+    }
+
+    fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {
+        let rules = self.rules.clone();
+        let ruled = !rules.project.is_empty() && !rules.refused;
+        let gap = if ruled { 0 } else { units(rules.clearance)? };
+        let mut input = json!({
+            "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
+        });
+        if ruled {
+            input["project"] = json!(rules.project);
+            input["rules"] = json!(rules.dru);
+            input["drill"] = json!(units(drill)?);
+        } else if shove {
+            input["drill"] = json!(units(drill)?);
+        }
+        match self.zone_read(op, &input) {
+            Ok(text) => {
+                self.rules.proven |= ruled;
+                serde_json::from_str(&text).map_err(|e| format!("Invalid Blood reply: {e}"))
+            }
+            // How Blood says that there is no room to push.
+            Err(_) if shove && (rules.proven || !ruled) => Ok(Value::Null),
+            Err(_) if ruled && !rules.proven => {
+                self.rules.refused = true;
+                self.ask_route(op, net, path, drill, shove)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn legs(&self, points: &[XY], width: f64, mask: u64) -> R<Vec<Value>> {
+        points
+            .windows(2)
+            .map(|p| {
+                Ok(json!({ "a": at_nm(p[0])?, "b": at_nm(p[1])?, "trace": { "net": 1, "width": units(width)?, "layers": mask } }))
+            })
+            .collect()
+    }
+    fn clear(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
+        Ok(path.is_empty() || self.ask_route("route.board_hits", net, path, drill, false)?.as_array().is_some_and(|a| a.is_empty()))
+    }
+
+    /// The way from `from` to `to`, or onto copper of its own net within `reach` of `raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> R<Lead> {
+        let mask = self.mask(layer)?;
+        let joint = self.joint(raw, Some(layer), reach, Some(net))?.map(|j| j.1).filter(|p| away(*p, from) > 1e-6);
+        let to = joint.unwrap_or(to);
+        let lead = |points: Vec<XY>, clear, pushed| Lead { points, clear, joined: joint.is_some(), pushed };
+        let elbow = |straight| -> Vec<XY> {
+            let mut run = vec![from];
+            run.extend(crate::editors::tools::elbow45(from, to, straight));
+            run
+        };
+        if away(from, to) < 1e-6 {
+            return Ok(lead(vec![], true, vec![]));
+        }
+        for turn in [straight, !straight] {
+            let run = elbow(turn);
+            if self.clear(net, &self.legs(&run, sizes.width, mask)?, sizes.drill)? {
+                return Ok(lead(run[1..].to_vec(), true, vec![]));
+            }
+        }
+        let direct = elbow(straight);
+        match way {
+            Way::Free => {}
+            Way::Walk => {
+                let whole = self.legs(&[from, to], sizes.width, mask)?;
+                let found = self.ask_route("route.board_walk", net, &whole, sizes.drill, false)?;
+                let points: Option<Vec<XY>> =
+                    found.as_array().and_then(|a| a.iter().map(|s| point_of(&s["b"])).collect());
+                if let Some(points) = points.filter(|p| p.last().is_some_and(|l| away(*l, to) < 2e-6)) {
+                    return Ok(lead(points, true, vec![]));
+                }
+            }
+            Way::Shove => {
+                for turn in [straight, !straight] {
+                    let run = elbow(turn);
+                    let path = self.legs(&run, sizes.width, mask)?;
+                    let found = self.ask_route("route.board_hits", net, &path, sizes.drill, true)?;
+                    if found.is_null() {
+                        continue;
+                    }
+                    let pushed = self.pushed(&found)?;
+                    return Ok(lead(run[1..].to_vec(), true, pushed));
+                }
+            }
+        }
+        Ok(lead(direct[1..].to_vec(), false, vec![]))
+    }
+    fn pushed(&self, found: &Value) -> R<Vec<Pushed>> {
+        let mut out = vec![];
+        for s in found["displaced"].as_array().ok_or("Invalid shove")? {
+            let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
+            let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
+            out.push(Pushed {
+                layer: layer.ok_or("Invalid shove layer")?.name.clone(),
+                from: point_of(&s["a"]).ok_or("Invalid shove")?,
+                to: point_of(&s["b"]).ok_or("Invalid shove")?,
+                width: mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Where a route joins the middle of a track, make that two tracks that end at the join, as
+    /// KiCad does. Otherwise its rules check calls the new end loose.
+    pub(super) fn split_at_joints(&mut self, net: &str, legs: &[crate::editors::tools::Leg], vias: &[XY], batch: &mut Batch) -> R<()> {
+        let mut joints: Vec<(XY, Option<&str>)> = vec![];
+        for leg in legs {
+            for p in [leg.points.first(), leg.points.last()].into_iter().flatten() {
+                joints.push((*p, Some(&leg.layer)));
+            }
+        }
+        joints.extend(vias.iter().map(|v| (*v, None)));
+        let mut cut: HashMap<(u64, u64), (Raw, Vec<XY>)> = HashMap::new();
+        for (at, layer) in joints {
+            let layers: Vec<i32> =
+                self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
+            let hits = read(16, |p, n, want| unsafe {
+                api().kb_hit_test(self.h, units(at[0]).unwrap_or(0), units(at[1]).unwrap_or(0), 1, layers.as_ptr(), layers.len(), p, n, want)
+            })?;
+            for i in hits {
+                let t = self.items[i as usize];
+                if t.kind == KB_ITEM_TRACK && self.text_at(t.net_off, t.net_len)? == net {
+                    let points = &mut cut.entry((t.uuid_hi, t.uuid_lo)).or_insert((t, vec![])).1;
+                    if !points.iter().any(|p| away(*p, at) < 2e-6) {
+                        points.push(at);
+                    }
+                }
+            }
+        }
+        for (_, (t, mut points)) in cut {
+            let s = self.expression(t)?;
+            let end = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
+            let (Some(a), Some(b)) = (end("start"), end("end")) else { continue };
+            // A point off the middle of the track touches only its edge.
+            points.retain(|p| away(*p, a) > 2e-6 && away(*p, b) > 2e-6 && away(onto(*p, a, b), *p) < 2e-6);
+            if s.key() != "segment" || points.is_empty() || batch.gone.iter().any(|g| (g.uuid_hi, g.uuid_lo) == (t.uuid_hi, t.uuid_lo)) {
+                continue;
+            }
+            points.sort_by(|p, q| away(*p, a).total_cmp(&away(*q, a)));
+            points.insert(0, a);
+            points.push(b);
+            for (i, run) in points.windows(2).enumerate() {
+                let mut part = s.clone();
+                *part.get_mut("start").ok_or("A track without ends")? = place("start", run[0]);
+                *part.get_mut("end").ok_or("A track without ends")? = place("end", run[1]);
+                if i > 0 {
+                    let id = crate::editors::library::uuid().text();
+                    *part.get_mut("uuid").ok_or("A track without a UUID")? = sexpr::list("uuid", [quote(&id)]);
+                }
+                batch.put.push(part);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a through via fits here.
+    pub(super) fn via_fits(&mut self, net: &str, at: XY, sizes: Sizes) -> R<bool> {
+        let via = json!({ "a": at_nm(at)?, "b": at_nm(at)?,
+            "trace": { "net": 1, "width": units(sizes.via)?, "layers": self.all_copper() } });
+        self.clear(net, &[via], sizes.drill)
+    }
+
+    /// The route in `path` with what it pushes aside: the new places of what moves, and what goes.
+    pub(super) fn shove(&mut self, net: &str, path: &[Value], drill: f64, mut put: Vec<Sexpr>) -> R<Batch> {
+        let mut batch = Batch::default();
+        if self.clear(net, path, drill)? {
+            batch.made = (0..put.len()).collect();
+            batch.put = put;
+            return Ok(batch);
+        }
+        let found = self.ask_route("route.board_hits", net, path, drill, true)?;
+        if found.is_null() {
+            return Err("Nothing here can be pushed out of the way".into());
+        }
+        // What was there, with the points it hung on. Those stay where they were.
+        let mut old = vec![];
+        for uuid in found["replaced"].as_array().ok_or("Invalid shove")? {
+            let uuid = uuid.as_str().ok_or("Invalid shove")?;
+            let id = uuid_words(uuid).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
+            let raw = self.get(*id)?;
+            old.push((raw, self.expression(raw)?));
+        }
+        batch.made = (0..put.len()).collect();
+        let spot = |n: &Sexpr, k: &str| n.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
+        let near = |a: Option<XY>, b: XY| a.is_some_and(|a| away(a, b) < 2e-6);
+        let name = |n: &Sexpr| n.get("net").map(|c| c.arg(0)).unwrap_or_default();
+        let moved = found["displaced"].as_array().ok_or("Invalid shove")?;
+        let mut kept = std::collections::HashSet::new();
+        // The engine numbers nets its own way. An end that stayed put tells which is which.
+        let mut nets: HashMap<i64, String> = HashMap::new();
+        for s in moved {
+            let code = s["trace"]["net"].as_i64().ok_or("Invalid shove net")?;
+            for p in [&s["a"], &s["b"]] {
+                let p = point_of(p).ok_or("Invalid shove")?;
+                if let Some((_, n)) = old.iter().find(|(_, n)| near(spot(n, "start"), p) || near(spot(n, "end"), p)) {
+                    nets.entry(code).or_insert_with(|| name(n));
+                }
+            }
+        }
+        for s in moved {
+            let code = s["trace"]["net"].as_i64().unwrap_or(0);
+            let net = nets.get(&code).ok_or("Blood pushed a track without saying which")?;
+            let (a, b) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
+            let width = mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?);
+            let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
+            let mut like: Vec<_> = old.iter().filter(|(_, n)| name(n) == *net).collect();
+            if a == b {
+                like.retain(|(t, n)| n.key() == "via" && !kept.contains(&(t.uuid_hi, t.uuid_lo)));
+                like.sort_by(|x, y| {
+                    let d = |n: &Sexpr| spot(n, "at").map_or(f64::MAX, |p| away(p, a));
+                    d(&x.1).total_cmp(&d(&y.1))
+                });
+                let (t, via) = like.first().ok_or("Blood pushed an unknown via")?;
+                kept.insert((t.uuid_hi, t.uuid_lo));
+                let mut via = via.clone();
+                *via.get_mut("at").ok_or("A via without a place")? = place("at", a);
+                put.push(via);
+                continue;
+            }
+            let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
+            let layer = layer.ok_or("Invalid shove layer")?.name.clone();
+            like.retain(|(_, n)| {
+                n.key() == "segment"
+                    && n.get("layer").is_some_and(|l| l.arg(0) == layer)
+                    && n.get("width").and_then(|w| w.num(0)).is_some_and(|w| (w - width).abs() < 2e-6)
+            });
+            let mut track = like.first().ok_or("Blood pushed an unknown track")?.1.clone();
+            for (key, value) in [("start", place("start", a)), ("end", place("end", b))] {
+                *track.get_mut(key).ok_or("A track without ends")? = value;
+            }
+            *track.get_mut("uuid").ok_or("A track without a UUID")? = sexpr::list("uuid", [quote(&crate::editors::library::uuid().text())]);
+            put.push(track);
+        }
+        batch.gone = old.iter().filter(|(t, _)| !kept.contains(&(t.uuid_hi, t.uuid_lo))).map(|o| o.0).collect();
+        batch.put = put;
+        Ok(batch)
+    }
+}
+fn place(key: &str, p: XY) -> Sexpr {
+    sexpr::list(key, p.map(num))
+}
+
+impl Document {
+    pub fn route_start(&mut self, at: XY, layer: &str, reach: f64) -> Result<Start, String> {
+        let _turn = agents::person();
+        self.engine.route_start(&self.path, at, layer, reach)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: [f64; 3], from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> Result<Lead, String> {
+        let _turn = agents::person();
+        let sizes = Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] };
+        self.engine.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+    }
+    pub fn via_fits(&mut self, net: &str, at: XY, sizes: [f64; 3]) -> Result<bool, String> {
+        let _turn = agents::person();
+        self.engine.via_fits(net, at, Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] })
+    }
+}
+
+#[cfg(test)]
+#[path = "routing_tests.rs"]
+mod tests;

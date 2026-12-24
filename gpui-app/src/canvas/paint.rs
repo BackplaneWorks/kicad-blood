@@ -8,7 +8,7 @@ fn screen([x, y]: XY) -> Point<Pixels> {
 /// Batches consecutive same-colour convex shapes without a Lyon tessellation
 /// per wire, glyph or grid dot. Preserve painter order across colour changes.
 #[derive(Default, Debug)]
-struct Batch {
+pub(super) struct Batch {
     capture: Option<image::RgbImage>,
     paths: Vec<(Path<Pixels>, u32)>,
     color: u32,
@@ -40,10 +40,10 @@ impl Batch {
             b = c;
         }
     }
-    fn rect(&mut self, color: u32, [x, y, r, b]: Rect) {
+    pub(super) fn rect(&mut self, color: u32, [x, y, r, b]: Rect) {
         self.convex(color, &[[x, y], [r, y], [r, b], [x, b]]);
     }
-    fn line(&mut self, color: u32, [x, y]: XY, [r, b]: XY, width: f64) {
+    pub(super) fn line(&mut self, color: u32, [x, y]: XY, [r, b]: XY, width: f64) {
         let (dx, dy) = (r - x, b - y);
         let len = dx.hypot(dy);
         if len < 1e-8 {
@@ -382,7 +382,7 @@ pub fn prepare(scene: &Scene, frame: Rect) -> Prepared {
     let bounds = scene.bounds();
     view.measure(frame);
     view.fit(bounds);
-    ensure_mesh(None, &view, scene, frame);
+    ensure_mesh(None, &view, &view.cache, scene, frame);
     let cache = view.cache.take().expect("mesh initialized");
     debug_assert!(cache.stream.is_none() && !cache.failed);
     Prepared {
@@ -405,12 +405,13 @@ impl Viewport {
 fn ensure_mesh(
     executor: Option<&gpui::BackgroundExecutor>,
     view: &Viewport,
+    slot: &std::cell::RefCell<Option<Cache>>,
     scene: &Scene,
     frame: Rect,
 ) {
     let t = view.transform();
     let [x, y, width, height] = frame;
-    let mut slot = view.cache.borrow_mut();
+    let mut slot = slot.borrow_mut();
     if let Some(c) = slot.as_mut() {
         c.receive();
     }
@@ -500,7 +501,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     batch.paths.clear();
     let t = view.transform();
     let [x, y, width, height] = frame;
-    ensure_mesh(Some(cx.background_executor()), view, scene, frame);
+    ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
     let slot = view.cache.borrow();
     let cache = slot.as_ref().unwrap();
     if cache.stream.is_some() {
@@ -518,8 +519,26 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     {
         cache.mesh.paint(w, t);
     }
+    let mut complete = cache.stream.is_none() && !cache.failed;
+    match &scene.review {
+        None => drop(view.review.take()),
+        Some(review) => {
+            batch.rect(review.veil(), [x, y, x + width, y + height]);
+            batch.flush();
+            batch.paint(w, [0.; 2]);
+            batch.paths.clear();
+            ensure_mesh(Some(cx.background_executor()), view, &view.review, &review.visible(scene), frame);
+            let slot = view.review.borrow();
+            let cache = slot.as_ref().unwrap();
+            complete &= cache.stream.is_none() && !cache.failed;
+            if cache.stream.is_some() {
+                w.request_animation_frame();
+            }
+            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t);
+        }
+    }
 
-    overlays(&mut batch, scene, t, frame);
+    overlays(&mut batch, scene, t, frame, false);
     if let Some(cursor) = view.cursor {
         let [a, b] = t.project(view.snap(cursor)).map(f64::floor);
         batch.rect(0xcbf1ffa0, [x, b, x + width, b + 1.]);
@@ -533,7 +552,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     view.stats.set(super::FrameStats {
         submitted: Some(submitted),
         paint_time: submitted - start,
-        complete: cache.stream.is_none() && !cache.failed,
+        complete,
         frames: frame,
         items: scene.items.len(),
         ..last
@@ -557,7 +576,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     });
 }
 
-fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect) {
+fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool) {
     let badges = super::presence::layout(&scene.presence, t, [x, y, width, height]);
     for badge in &badges {
         let [a, b, r, d] = badge.region;
@@ -628,7 +647,8 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             0.,
         );
     }
-    for marker in &scene.markers {
+    let markers = scene.review.as_ref().is_none_or(|r| r.markers);
+    for marker in scene.markers.iter().filter(|_| markers) {
         let [a, b] = t.project(marker.at);
         if a < x - 10. || a > x + width + 10. || b < y - 10. || b > y + height + 10. {
             continue;
@@ -636,6 +656,9 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         batch.arc(0x10161eff, [a, b], 7., 0., 360., 4.);
         batch.arc(marker.color, [a, b], 7., 0., 360., 2.);
         batch.disk(marker.color, [a, b], 2.);
+    }
+    if let Some(review) = &scene.review {
+        super::review::notes(batch, review, t, [x, y, x + width, y + height], picture);
     }
 }
 
@@ -650,7 +673,7 @@ fn segments(r: f64) -> usize {
     ((PI * (2. * r).sqrt()).ceil() as usize).clamp(12, 2048)
 }
 impl Batch {
-    fn disk(&mut self, color: u32, [x, y]: XY, r: f64) {
+    pub(super) fn disk(&mut self, color: u32, [x, y]: XY, r: f64) {
         let n = segments(r);
         let mut a = [x + r, y];
         for i in 1..=n {
@@ -710,7 +733,7 @@ impl Batch {
         }
         self.convex(color, &points);
     }
-    fn text(&mut self, color: u32, p: XY, text: &str, h: f64, angle: f64) {
+    pub(super) fn text(&mut self, color: u32, p: XY, text: &str, h: f64, angle: f64) {
         if h < 1.5 {
             return;
         }
@@ -721,13 +744,8 @@ impl Batch {
             let row = (index as f64 - (lines as f64 - 1.) * 0.5) * 1.6;
             super::text::layout(line, |x, advance, run, glyph| {
                 let at = |dx, dy| rotate([(x - center + dx) * h, (row + dy) * h], rot, p);
-                let width = (h * run.scale
-                    / if glyph.starts_with(b"Po") {
-                        15.
-                    } else {
-                        7.
-                    })
-                .max(0.8);
+                let width =
+                    (h * run.scale / if glyph.starts_with(b"Po") { 15. } else { 7. }).max(0.8);
                 if let Some(y) = run.bar {
                     self.stroke(color, at(0., y), at(advance, y), width);
                 }
@@ -768,7 +786,11 @@ fn geometry<'a>(
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let color = if scene.selected.contains(&item.id) {
+        let color = if item.layer == super::PAD_NUMBER_LAYER
+            && (scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
+        {
+            0x10161eff
+        } else if scene.selected.contains(&item.id) {
             0xffe26aff
         } else if scene.highlighted.contains(&item.id) {
             0x48fff3ff
@@ -819,6 +841,47 @@ fn geometry<'a>(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn highlighted_pad_keeps_a_contrasting_number() {
+    use super::Item;
+    let mut scene = Scene::new(vec![
+        Item {
+            id: 1,
+            layer: 0,
+            color: 0xff0000ff,
+            shape: Shape::Rect([0., 0.], [2., 2.], 0., 0.),
+        },
+        Item {
+            id: 1,
+            layer: super::PAD_NUMBER_LAYER,
+            color: 0xffffffff,
+            shape: Shape::Text([0., 0.], "1".into(), 1., 0.),
+        },
+    ]);
+    for (selected, fill) in [(false, 0x48fff3ff), (true, 0xffe26aff)] {
+        scene.highlighted.insert(1);
+        if selected {
+            scene.selected.insert(1);
+        }
+        let mut batch = Batch::default();
+        overlays(
+            &mut batch,
+            &scene,
+            Transform {
+                offset: [20., 20.],
+                scale: 10.,
+            },
+            [0., 0., 40., 40.],
+            false,
+        );
+        batch.flush();
+        assert_eq!(
+            batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            [fill, 0x10161eff]
+        );
     }
 }
 
@@ -911,7 +974,12 @@ pub fn capture_png(
         frame,
         scene.items.iter().zip(scene.boxes.iter().copied()),
     );
-    overlays(&mut batch, scene, t, frame);
+    if let Some(review) = &scene.review {
+        batch.rect(review.veil(), frame);
+        let shown = review.visible(scene);
+        geometry(&mut batch, &shown, t, frame, shown.items.iter().zip(shown.boxes.iter().copied()));
+    }
+    overlays(&mut batch, scene, t, frame, true);
     let mut data = Vec::new();
     image::codecs::png::PngEncoder::new(&mut data)
         .write_image(
@@ -1067,7 +1135,7 @@ fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
     let first = prepared.cache.mesh.chunks[0].clone();
     let mut view = Viewport::default();
     view.adopt(prepared);
-    ensure_mesh(None, &view, &scene, frame);
+    ensure_mesh(None, &view, &view.cache, &scene, frame);
     let reused = || {
         Arc::ptr_eq(
             &first,
@@ -1077,10 +1145,10 @@ fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
     assert!(reused());
     let smaller = [44., 32., 500., 350.];
     view.measure(smaller);
-    ensure_mesh(None, &view, &scene, smaller);
+    ensure_mesh(None, &view, &view.cache, &scene, smaller);
     assert!(!reused());
     scene.hidden.insert(1);
-    ensure_mesh(None, &view, &scene, smaller);
+    ensure_mesh(None, &view, &view.cache, &scene, smaller);
     assert!(
         view.cache
             .borrow()

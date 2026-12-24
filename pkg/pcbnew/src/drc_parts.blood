@@ -14,6 +14,7 @@ pub fn items(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
 
 /// Checks that need all footprints or microvias together.
 pub fn whole(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    drawing_sheet(mut log, s, b)
     matched(mut log, s, b)
     footprint_types(mut log, r, s, b)
     microvias(mut log, r, s, b, on)
@@ -134,9 +135,43 @@ priv fn span_of(b: pcbnew.board.Board, i: u64) -> (u64, u64) {
     (lo, hi)
 }
 
+// Generated stacks declare a layer range even when their vias are
+// staggered. Check membership independently of the physical columns.
+priv fn broken_span(b: pcbnew.board.Board, g: pcbnew.board.Group, hops: Map<str, (u64, u64)>) -> bool {
+    let enabled = pcbnew.board.copper_mask(b.copper)
+    let valid = g.start_layer != g.end_layer && pcbnew.board.has(enabled, g.start_layer) && pcbnew.board.has(enabled, g.end_layer)
+    let lo = if valid { pcbnew.board.stack_order(b, g.start_layer) } else { 0 }
+    let hi = if valid { pcbnew.board.stack_order(b, g.end_layer) } else { 0 }
+    let covered: u64 = 0
+    let seen: Map<str, bool> = Map.new()
+    for id in g.members {
+        let .Ok(pair) = try hops.get(id) else { continue }
+        if seen.contains(id) { continue }
+        seen.insert(id.clone(), true)
+        if !valid || pair.0 >= pair.1 || pair.1 - pair.0 != 1 { return true }
+        if pair.0 < std.num.min(lo, hi) || pair.1 > std.num.max(lo, hi) { return true }
+        if pcbnew.board.has(covered, pair.0) { return true }
+        covered |= pcbnew.board.bit(pair.0)
+    }
+    covered != 0 && seen.len() != std.num.max(lo, hi) - std.num.min(lo, hi)
+}
+
 priv fn microvias(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
     let all = s.micro
     if all.is_empty() { return }
+    let hops: Map<str, (u64, u64)> = Map.new()
+    for g in b.groups {
+        if g.stack_item == NONE { continue }
+        if hops.is_empty() {
+            for i in all { hops.insert(b.items[i].uuid.clone(), span_of(b, i)) }
+        }
+        if broken_span(b, g, hops) {
+            let it = b.items[g.stack_item]
+            let v = pcbnew.drc.single("malformed_microvia_stack_span", g.stack_item, it.at, pcbnew.drc.low(it.layers))
+            v.description = "Microvia stack has malformed span"
+            pcbnew.drc.add(mut log, b, s, move v)
+        }
+    }
     // Dielectrics between neighbouring copper layers: how many, and whether one is a core.
     let gaps: Vec<(u64, bool)> = []
     for x in b.stack {
@@ -279,6 +314,30 @@ priv fn off_centre(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcb
 
 // ---- text ----
 
+// KiCad default worksheet text anchors, measured from the lower right
+// including the 10 mm margins. Only four of nine comments are printed.
+const SHEET_FIELDS: [(str, i64, i64); 8] = [
+    ("ISSUE_DATE", 97000000, 16900000), ("REVISION", 34000000, 16900000)
+    ("TITLE", 119000000, 20700000), ("COMPANY", 119000000, 30000000)
+    ("COMMENT1", 119000000, 33000000), ("COMMENT2", 119000000, 36000000)
+    ("COMMENT3", 119000000, 39000000), ("COMMENT4", 119000000, 42000000)
+]
+
+pub fn drawing_sheet(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    if b.custom_sheet { return }
+    for field in SHEET_FIELDS {
+        let text = pcbnew.board.sheet_field(b, field.0)
+        if !open_ref(text) { continue }
+        let at = pcbnew.geom.pt(b.paper_width - field.1, b.paper_height - field.2)
+        let warned = notes(mut log, at, s, b, NONE, text, r"${DRC_WARNING", "generic_warning", 0)
+        let failed = notes(mut log, at, s, b, NONE, text, r"${DRC_ERROR", "generic_error", 0)
+        if warned || failed { continue }
+        pcbnew.drc.add(mut log, b, s, pcbnew.drc.Violation {
+            kind: "unresolved_variable", severity: "", items: [], at, layer: 0
+        })
+    }
+}
+
 priv fn variables(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
     for i in on {
         let it = b.items[i]
@@ -286,8 +345,8 @@ priv fn variables(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbn
         let raw: view str = b.texts[it.sub].text
         if !raw.contains(r"${") { continue }
         let l = pcbnew.drc.low(it.layers)
-        let warned = notes(mut log, r, s, b, i, raw, r"${DRC_WARNING", "generic_warning", l)
-        let failed = notes(mut log, r, s, b, i, raw, r"${DRC_ERROR", "generic_error", l)
+        let warned = notes(mut log, it.at, s, b, i, raw, r"${DRC_WARNING", "generic_warning", l)
+        let failed = notes(mut log, it.at, s, b, i, raw, r"${DRC_ERROR", "generic_error", l)
         if warned || failed { continue }
         if open_ref(pcbnew.board.shown(b, i)) { pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("unresolved_variable", i, it.at, l)) }
     }
@@ -315,7 +374,7 @@ priv fn path_name(n: str) -> bool {
         || n.ends_with("_TEMPLATE_DIR") || n.ends_with("_3RD_PARTY") || n.ends_with("_DESIGN_BLOCK_DIR")
 }
 
-priv fn notes(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, t: str, tag: str, kind: str, l: u64) -> bool {
+priv fn notes(mut log: Vec<pcbnew.drc.Violation>, at: pcbnew.geom.P, s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, t: str, tag: str, kind: str, l: u64) -> bool {
     let any = false
     let k: u64 = 0
     while k + tag.len() <= t.len() {
@@ -324,7 +383,16 @@ priv fn notes(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.d
             while e < t.len() && t.byte(e) != '}' { e += 1 }
             if e == t.len() { break }
             any = true
-            pcbnew.drc.add(mut log, b, s, pcbnew.drc.single(kind, i, b.items[i].at, l))
+            let start = k + tag.len()
+            while start < e && (t.byte(start) is 9 | 10 | 13 | 32) { start += 1 }
+            let v = pcbnew.drc.Violation { kind: kind.clone(), severity: "", items: [], at, layer: l }
+            if i == NONE {
+                v.description = "${t[start..e]} (in drawing sheet)"
+            } else {
+                v.description = "${t[start..e]}"
+                v.items.push(i)
+            }
+            pcbnew.drc.add(mut log, b, s, move v)
             k = e
         }
         k += 1
@@ -821,4 +889,32 @@ priv fn terminal_contains(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span,
     let right = if a < first { first } else { std.f64.min(pi * 0.5, left + delta) }
     let normal = (left + right) * 0.5
     x.to_f64() * normal.cos() + y.to_f64() * normal.sin() <= r * ((right - left) * 0.5).cos()
+}
+
+test "generated microvia stacks tile either direction with one hop per dielectric" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+        (layers (0 F.Cu signal) (4 In1.Cu signal) (6 In2.Cu signal) (2 B.Cu signal))
+        (generated (uuid "s") (type via_stack) (layer F.Cu)
+            (origin (xy 1 2)) (start_layer In2.Cu) (end_layer F.Cu) (members "b" "a")))"#)?
+    let g = b.groups[0]
+    assert b.items[g.stack_item].uuid == "s"
+    assert b.items[g.stack_item].at == pcbnew.geom.pt(1000000, 2000000)
+    let hops: Map<str, (u64, u64)> = Map.new()
+    assert !broken_span(b, g, hops)
+    hops.insert("a", (0, 1))
+    assert broken_span(b, g, hops)
+    hops.insert("b", (1, 2))
+    assert !broken_span(b, g, hops)
+    g.start_layer = 0
+    g.end_layer = 6
+    assert !broken_span(b, g, hops)
+    hops.insert("b", (0, 1))
+    assert broken_span(b, g, hops)
+    hops.insert("b", (0, 2))
+    assert broken_span(b, g, hops)
+    hops.insert("b", (1, 2))
+    g.end_layer = 8
+    assert broken_span(b, g, hops)
+    g.end_layer = 0
+    assert broken_span(b, g, hops)
 }

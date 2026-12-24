@@ -46,3 +46,6 @@ test ! -e "$ISO/invalid.csv"
 
 echo "==> Running differential parity & benchmark suite against kicad-cli 10.99.0-bp.17.4..."
 python3 "$ROOT/test/parity/compare_parity.py" "$BIN"
+
+echo "==> Comparing file format upgrades with kicad-cli..."
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/upgrade_diff.py" "$BIN"

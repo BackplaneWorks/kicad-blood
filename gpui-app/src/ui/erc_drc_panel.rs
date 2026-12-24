@@ -82,6 +82,10 @@ pub struct ErcDrcPanelState {
     pub filter: ViolationFilter,
     pub violations: Vec<ViolationEntry>,
     pub selected_id: Option<u64>,
+    /// The document's revision that was checked. None until a check has finished.
+    pub checked: Option<u64>,
+    /// The document has changed since then.
+    pub outdated: bool,
 }
 
 impl ErcDrcPanelState {
@@ -97,6 +101,19 @@ impl ErcDrcPanelState {
             }
         }
         (errors, warnings, unconnected)
+    }
+
+    /// An empty list means "clean" only after a check of the document as it stands.
+    fn empty_note(&self) -> (Icon, bool, String) {
+        let name = if self.kind == ViolationKind::Erc { "ERC" } else { "DRC" };
+        match self.checked {
+            None => (Icon::Info, false, format!("Not checked yet. Run {name} to check this document.")),
+            Some(_) if self.outdated => {
+                (Icon::Warning, false, format!("Changed since the last check. Run {name} again."))
+            }
+            Some(_) if self.violations.is_empty() => (Icon::Success, true, format!("{name} found no violations.")),
+            Some(_) => (Icon::Filter, false, "No violations match this filter.".into()),
+        }
     }
 
     pub fn filtered(&self) -> Vec<&ViolationEntry> {
@@ -189,6 +206,7 @@ pub fn render_erc_drc_panel(
         .flex_col();
 
     if visible.is_empty() {
+        let (note_icon, clean, note) = state.empty_note();
         rows = rows.child(
             div()
                 .flex()
@@ -198,9 +216,9 @@ pub fn render_erc_drc_panel(
                 .px_3()
                 .py_3()
                 .text_size(px(11.0))
-                .text_color(theme.ok())
-                .child(icon(Icon::Success).size(px(14.0)).text_color(theme.ok()))
-                .child("0 violations matching current filter."),
+                .text_color(if clean { theme.ok() } else { theme.dim() })
+                .child(icon(note_icon).size(px(14.0)).text_color(if clean { theme.ok() } else { theme.dim() }))
+                .child(note),
         );
     } else {
         for v in visible.into_iter().take(500) {
@@ -378,62 +396,38 @@ pub fn render_erc_drc_panel(
                                 )
                                 .child(run_label),
                         )
-                        .child(
+                        .children(state.checked.map(|_| {
+                            let count = |image, color, text: String| {
+                                let color = if state.outdated { theme.dim() } else { color };
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(11.0))
+                                    .text_color(color)
+                                    .child(icon(image).size(px(12.0)).text_color(color))
+                                    .child(SharedString::from(text))
+                            };
+                            let (image, color) =
+                                if err_count > 0 { (Icon::Error, theme.danger()) } else { (Icon::Success, theme.ok()) };
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .text_color(if err_count > 0 {
-                                    theme.danger()
-                                } else {
-                                    theme.ok()
+                                .gap_3()
+                                .child(count(image, color, format!("Errors: {err_count}")))
+                                .child(count(Icon::Warning, theme.warn(), format!("Warnings: {warn_count}")))
+                                .child(count(Icon::Unconnected, theme.info(), format!("Unconnected: {unconn_count}")))
+                                .when(state.outdated, |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.warn())
+                                            .child("Out of date: run again"),
+                                    )
                                 })
-                                .child(
-                                    icon(if err_count > 0 {
-                                        Icon::Error
-                                    } else {
-                                        Icon::Success
-                                    })
-                                    .size(px(12.0))
-                                    .text_color(if err_count > 0 {
-                                        theme.danger()
-                                    } else {
-                                        theme.ok()
-                                    }),
-                                )
-                                .child(SharedString::from(format!("Errors: {}", err_count))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .text_color(theme.warn())
-                                .child(icon(Icon::Warning).size(px(12.0)).text_color(theme.warn()))
-                                .child(SharedString::from(format!("Warnings: {}", warn_count))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.0))
-                                .text_color(theme.info())
-                                .child(
-                                    icon(Icon::Unconnected)
-                                        .size(px(12.0))
-                                        .text_color(theme.info()),
-                                )
-                                .child(SharedString::from(format!(
-                                    "Unconnected: {}",
-                                    unconn_count
-                                ))),
-                        ),
+                        })),
                 )
                 .child(filter_bar),
         )
@@ -445,11 +439,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unchecked_or_changed_document_is_not_called_clean() {
+        let mut state = ErcDrcPanelState::default();
+        assert!(!state.empty_note().1);
+        state.checked = Some(3);
+        assert!(state.empty_note().1);
+        state.outdated = true;
+        assert!(!state.empty_note().1);
+    }
+
+    #[test]
+    fn erc_and_drc_keep_their_own_results() {
+        let mut ui = crate::ui::UiState::default();
+        ui.erc_drc.checked = Some(3);
+        ui.show_check(ViolationKind::Erc);
+        assert_eq!((ui.erc_drc.kind, ui.erc_drc.checked), (ViolationKind::Erc, None));
+        ui.show_check(ViolationKind::Drc);
+        assert_eq!(ui.erc_drc.checked, Some(3));
+        ui.show_check(ViolationKind::Erc);
+        ui.forget_check(ViolationKind::Drc);
+        ui.show_check(ViolationKind::Drc);
+        assert_eq!(ui.erc_drc.checked, None);
+    }
+
+    #[test]
     fn erc_drc_counts_and_filters_accurately() {
         let state = ErcDrcPanelState {
             kind: ViolationKind::Drc,
             filter: ViolationFilter::Errors,
             selected_id: None,
+            checked: Some(1),
+            outdated: false,
             violations: vec![
                 ViolationEntry {
                     id: 1,

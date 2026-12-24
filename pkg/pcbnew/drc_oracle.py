@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compares pcbnew.drc with `kicad-cli pcb drc` over a folder of boards.
 
-usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME]
+usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME] [--strict-ratsnest]
+Set KICAD_SHARE to the oracle's share/kicad directory. KICAD_FP_TABLE
+optionally points to a global fp-lib-table instead of the template table.
 CORPUS/<name>/ holds x.kicad_pcb (or any one board), its project and rules, and
 drc.json from: kicad-cli pcb drc --format json --severity-all --all-track-errors.
 Violations match on type and the set of item uuids, counted with repeats.
@@ -16,13 +18,15 @@ ap = argparse.ArgumentParser()
 ap.add_argument("probe"); ap.add_argument("corpus")
 ap.add_argument("-t"); ap.add_argument("-v", action="store_true"); ap.add_argument("-n")
 ap.add_argument("-j", type=int, default=8)
+ap.add_argument("--strict-ratsnest", action="store_true",
+                help="compare open-connection endpoint UUIDs and severity instead of just counts")
 A = ap.parse_args()
 
 def one(d):
     pcb = [p for p in glob.glob(d + "/*.kicad_pcb") if not p.endswith("-bak")]
     if not pcb or not os.path.exists(d + "/drc.json"): return d, None, "no board or report", 0
     t = time.time()
-    try: r = subprocess.run([A.probe, pcb[0]], capture_output=True, text=True, timeout=120)
+    try: r = subprocess.run([A.probe, os.path.realpath(pcb[0])], capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired: return d, None, "timeout", 120
     dt = time.time() - t
     if r.returncode: return d, None, f"exit {r.returncode} {(r.stdout + r.stderr)[-200:]}", dt
@@ -66,7 +70,7 @@ with cf.ThreadPoolExecutor(A.j) as pool:
         ours, ref, sev, rsev, info = res; good = True
         for t in set(ours) | set(ref):
             o, r = ours.get(t, collections.Counter()), ref.get(t, collections.Counter())
-            if t == "unconnected_items":   # pairs depend on the ratsnest's choice: compare counts
+            if t == "unconnected_items" and not A.strict_ratsnest:   # pairs depend on the ratsnest's choice: compare counts
                 o, r = collections.Counter({(): sum(o.values())}), collections.Counter({(): sum(r.values())})
             both, miss, extra = o & r, r - o, o - r
             if t in ("copper_edge_clearance", "silk_edge_clearance") and miss and extra:
@@ -81,7 +85,7 @@ with cf.ThreadPoolExecutor(A.j) as pool:
             if capped: c["capped"] += 1; c["beyond"] += sum(extra.values())
             else: c["extra"] += sum(extra.values())
             severity_diff = sum(min(o[k], r[k]) - sum((sev[t, k] & rsev[t, k]).values())
-                                for k in both if t != "unconnected_items" and o[k])
+                                for k in both if (t != "unconnected_items" or A.strict_ratsnest) and o[k])
             c["sev"] += severity_diff
             if severity_diff or miss or (extra and not capped): c["boards"] += 1; good = False
             if A.t in (None, t):

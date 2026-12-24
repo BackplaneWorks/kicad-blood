@@ -29,6 +29,8 @@ pub struct Record {
     pub clearance: i64
     pub priority: i64
     pub keepout: bool
+    pub island_area_min: i64 = 0
+    pub footprint_local: bool = false
 }
 
 priv fn atom(s: str, n: kicad_sexpr.Node) -> str {
@@ -110,17 +112,61 @@ priv fn record(s: str, ns: [kicad_sexpr.Node], z: u64, layer: str) -> Record fai
     if kicad_sexpr.child(s, ns, z, "connect_pads") is .Some(pads) {
         clearance = nm(field(s, ns, pads, "clearance")) ?? 0
     }
+    let island_area_min: i64 = 0
+    if kicad_sexpr.child(s, ns, z, "fill") is .Some(fl) {
+        let raw_area = field(s, ns, fl, "island_area_min")
+        if !raw_area.is_empty() {
+            let mm2 = std.num.parse_f64(raw_area) ?? 0.0
+            if mm2 > 0.0 { island_area_min = std.f64.round(mm2 * 1000000000000.0).to_i64() }
+        }
+    }
     let net = field(s, ns, z, "net_name")
     if net.is_empty() { net = field(s, ns, z, "net") }
     Record { uuid: field(s, ns, z, "uuid"), net: move net, layer: layer.clone(),
              outline: move outline, sweeps: move sweeps, pours: move pours, minimum: nm(field(s, ns, z, "min_thickness")) ?? 0,
              clearance, priority: std.num.parse_i64(field(s, ns, z, "priority")) ?? 0,
-             keepout: kicad_sexpr.child(s, ns, z, "keepout").is_some() }
+             keepout: kicad_sexpr.child(s, ns, z, "keepout").is_some(),
+             island_area_min, footprint_local: false }
 }
 
-/// Query only top-level zone records. The caller can reuse the document's
-/// preorder span index, skipping every unrelated subtree in constant time.
-pub fn query(s: str, ns: [kicad_sexpr.Node], layer: str, net: Option<str>) -> Vec<Record> fails { kicad_sexpr.Bad } {
+priv fn transform_pt(p: pcbnew.polygon.Point, tx: i64, ty: i64, deg: f64) -> pcbnew.polygon.Point {
+    if deg == 0.0 {
+        return pcbnew.polygon.point(p.x + tx, p.y + ty)
+    }
+    let rad = -deg * 0.017453292519943295
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let x = p.x.to_f64() * c - p.y.to_f64() * s
+    let y = p.x.to_f64() * s + p.y.to_f64() * c
+    pcbnew.polygon.point(tx + std.f64.round(x).to_i64(), ty + std.f64.round(y).to_i64())
+}
+
+priv fn fp_transform(s: str, ns: [kicad_sexpr.Node], fp: u64) -> (i64, i64, f64) {
+    if kicad_sexpr.child(s, ns, fp, "transform") is .Some(tr) {
+        let tx: i64 = 0
+        let ty: i64 = 0
+        let deg: f64 = 0.0
+        if kicad_sexpr.child(s, ns, tr, "translate") is .Some(tl) && tl + 4 <= ns[tl].after {
+            tx = nm(atom(s, ns[tl + 2])) ?? 0
+            ty = nm(atom(s, ns[tl + 3])) ?? 0
+        }
+        if kicad_sexpr.child(s, ns, tr, "rotate") is .Some(rt) && rt + 3 <= ns[rt].after {
+            deg = std.num.parse_f64(atom(s, ns[rt + 2])) ?? 0.0
+        }
+        return (tx, ty, deg)
+    }
+    if kicad_sexpr.child(s, ns, fp, "at") is .Some(at) && at + 4 <= ns[at].after {
+        let tx = nm(atom(s, ns[at + 2])) ?? 0
+        let ty = nm(atom(s, ns[at + 3])) ?? 0
+        let deg = if at + 5 <= ns[at].after { std.num.parse_f64(atom(s, ns[at + 4])) ?? 0.0 } else { 0.0 }
+        return (tx, ty, deg)
+    }
+    (0, 0, 0.0)
+}
+
+/// Query top-level zone records, optionally also visiting footprint-local zones
+/// transformed into board coordinates.
+pub fn query_all(s: str, ns: [kicad_sexpr.Node], layer: str, net: Option<str>, include_footprints: bool) -> Vec<Record> fails { kicad_sexpr.Bad } {
     let out: Vec<Record> = []
     if ns.is_empty() || !matches(s, ns, 0, "kicad_pcb") { fail kicad_sexpr.Bad { at: 0 } }
     let i: u64 = 2
@@ -130,10 +176,183 @@ pub fn query(s: str, ns: [kicad_sexpr.Node], layer: str, net: Option<str>) -> Ve
                 field(s, ns, i, "net") == name || field(s, ns, i, "net_name") == name
             } else { true }
             if include { out.push(record(s, ns, i, layer)?) }
+        } else if include_footprints && matches(s, ns, i, "footprint") {
+            let (tx, ty, deg) = fp_transform(s, ns, i)
+            let j = i + 2
+            while j < ns[i].after {
+                if matches(s, ns, j, "zone") && on_layer(s, ns, j, layer) {
+                    let include = if net is .Some(name) {
+                        field(s, ns, j, "net") == name || field(s, ns, j, "net_name") == name
+                    } else { true }
+                    if include {
+                        let rec = record(s, ns, j, layer)?
+                        rec.footprint_local = true
+                        for r in 0..rec.outline.len() {
+                            for p in 0..rec.outline[r].len() {
+                                rec.outline[r][p] = transform_pt(rec.outline[r][p], tx, ty, deg)
+                            }
+                        }
+                        for sw in 0..rec.sweeps.len() {
+                            rec.sweeps[sw].mid = transform_pt(rec.sweeps[sw].mid, tx, ty, deg)
+                        }
+                        out.push(move rec)
+                    }
+                }
+                j = ns[j].after
+            }
         }
         i = ns[i].after
     }
     out
+}
+
+/// Query only top-level zone records. The caller can reuse the document's
+/// preorder span index, skipping every unrelated subtree in constant time.
+pub fn query(s: str, ns: [kicad_sexpr.Node], layer: str, net: Option<str>) -> Vec<Record> fails { kicad_sexpr.Bad } {
+    query_all(s, ns, layer, net, false)?
+}
+
+priv fn ring_contains_pt(ring: [pcbnew.polygon.Point], q: pcbnew.polygon.Point) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let odd = false
+    let a = ring[n - 1]
+    for b in ring {
+        if (a.y > q.y) != (b.y > q.y) {
+            let t = (q.y - a.y).to_f64() / (b.y - a.y).to_f64()
+            if q.x.to_f64() < a.x.to_f64() + t * (b.x - a.x).to_f64() { odd = !odd }
+        }
+        a = b
+    }
+    odd
+}
+
+/// Fracture positive-area exteriors and negative-area holes into KiCad's
+/// single-contour `filled_polygon` representation with doubled hole bridges.
+pub fn fracture(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Pour> {
+    let areas: Vec<i64> = []
+    let exts: Vec<u64> = []
+    let holes: Vec<u64> = []
+    for i in 0..rings.len() {
+        if rings[i].len() < 3 {
+            areas.push(0)
+            continue
+        }
+        let a = pcbnew.polygon.area2([rings[i].clone()])
+        areas.push(a)
+        if a > 0 { exts.push(i) } else if a < 0 { holes.push(i) }
+    }
+    // Group each hole under its smallest enclosing exterior ring.
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..exts.len() { children.push([]) }
+    for hi in holes {
+        let p = rings[hi][0]
+        let ha = -areas[hi]
+        let best = exts.len()
+        let best_area = std.i64.MAX
+        for ei in 0..exts.len() {
+            let ea = areas[exts[ei]]
+            if ea <= ha || ea >= best_area { continue }
+            if ring_contains_pt(rings[exts[ei]], p) {
+                best = ei
+                best_area = ea
+            }
+        }
+        if best < exts.len() { children[best].push(hi) }
+    }
+    let pours: Vec<Pour> = []
+    for ei in 0..exts.len() {
+        let contour = rings[exts[ei]].clone()
+        let my_holes = children[ei]
+        // Sort holes by rightmost vertex X descending so each bridge only meets
+        // vertices to its right (never crossing an already-bridged hole).
+        let h_max_x: Vec<i64> = []
+        let h_best_v: Vec<u64> = []
+        let h_order: Vec<u64> = []
+        for k in 0..my_holes.len() {
+            let hr = rings[my_holes[k]]
+            let bx = hr[0].x
+            let bv: u64 = 0
+            for v in 1..hr.len() {
+                if hr[v].x > bx || (hr[v].x == bx && hr[v].y < hr[bv].y) {
+                    bx = hr[v].x
+                    bv = v
+                }
+            }
+            h_max_x.push(bx)
+            h_best_v.push(bv)
+            h_order.push(k)
+        }
+        h_order.sort_by { a, b => h_max_x[b].cmp(h_max_x[a]) }
+        for k in h_order {
+            let hr = rings[my_holes[k]]
+            let hv = h_best_v[k]
+            let hp = hr[hv]
+            // Exact horizontal-ray bridge insertion (+X ray from hp to first intersected contour edge).
+            // Because holes are sorted by rightmost vertex X descending, this horizontal bridge
+            // stays strictly inside the current contour and never crosses any edge or other hole.
+            let cn = contour.len()
+            let best_edge: u64 = cn
+            let best_x: f64 = 1.0e38
+            let best_exact_v: u64 = cn
+            for ev in 0..cn {
+                let a = contour[ev]
+                let b = contour[(ev + 1) % cn]
+                // Skip edges that don't straddle hp.y (use half-open [min, max) except exact vertex match)
+                if a.y == hp.y && a.x >= hp.x {
+                    let fx = a.x.to_f64()
+                    if fx < best_x {
+                        best_x = fx
+                        best_edge = ev
+                        best_exact_v = ev
+                    }
+                }
+                if (a.y > hp.y) != (b.y > hp.y) {
+                    let ix = a.x.to_f64() + (hp.y - a.y).to_f64() * (b.x - a.x).to_f64() / (b.y - a.y).to_f64()
+                    if ix >= hp.x.to_f64() - 0.5 && ix < best_x {
+                        best_x = ix
+                        best_edge = ev
+                        best_exact_v = cn
+                    }
+                }
+            }
+            let merged: Vec<pcbnew.polygon.Point> = []
+            let hn = hr.len()
+            if best_exact_v < cn {
+                for idx in 0..=best_exact_v { merged.push(contour[idx]) }
+                for step in 0..=hn { merged.push(hr[(hv + step) % hn]) }
+                for idx in best_exact_v..cn { merged.push(contour[idx]) }
+            } else if best_edge < cn {
+                let bridge_pt = pcbnew.polygon.point(std.f64.round(best_x).to_i64(), hp.y)
+                for idx in 0..=best_edge { merged.push(contour[idx]) }
+                merged.push(bridge_pt)
+                for step in 0..=hn { merged.push(hr[(hv + step) % hn]) }
+                merged.push(bridge_pt)
+                for idx in (best_edge + 1)..cn { merged.push(contour[idx]) }
+            } else {
+                // Fallback: nearest vertex
+                let best_e: u64 = 0
+                let best_d2: f64 = 1.0e38
+                for ev in 0..cn {
+                    let dx = (contour[ev].x - hp.x).to_f64()
+                    let dy = (contour[ev].y - hp.y).to_f64()
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_e = ev
+                    }
+                }
+                for idx in 0..=best_e { merged.push(contour[idx]) }
+                for step in 0..=hn { merged.push(hr[(hv + step) % hn]) }
+                for idx in best_e..cn { merged.push(contour[idx]) }
+            }
+            contour = move merged
+        }
+        if contour.len() >= 3 {
+            pours.push(Pour { points: move contour, island: false })
+        }
+    }
+    pours
 }
 
 priv fn mm(value: i64) -> str {
@@ -189,6 +408,7 @@ pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { 
 priv struct Query {
     layer: str
     net: Option<str> = .None
+    include_footprints: bool = false
 }
 
 @derive(std.Json)
@@ -204,11 +424,15 @@ pub fn dispatch(op: str, source: str, input: str) -> Option<str> fails { kicad_s
     if op == "QueryNetPoursAndIslands" {
         let q = std.json.decode<Query>(input)?
         let ns = kicad_sexpr.parse(source)?
-        return .Some(std.json.encode(query(source, ns, q.layer, q.net)?))
+        return .Some(std.json.encode(query_all(source, ns, q.layer, q.net, q.include_footprints)?))
     }
     if op == "zone.patch" {
         let req = std.json.decode<Replacement>(input)?
         return .Some(patch(source, req.uuid, req.layer, req.pours)?)
+    }
+    if op == "zone.fracture" {
+        let rings = std.json.decode<Vec<Vec<pcbnew.polygon.Point>>>(input)?
+        return .Some(std.json.encode(fracture(rings)))
     }
     .None
 }
