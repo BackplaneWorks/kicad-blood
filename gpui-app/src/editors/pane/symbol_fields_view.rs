@@ -1,5 +1,6 @@
 //! How the Symbol Fields Table looks.
 use super::*;
+use super::manager::Command as Variant;
 use super::formats::{Command as Fmt, Field};
 use super::presets::Command as View;
 use ui::{Icon, icon, tooltip};
@@ -282,8 +283,24 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                                 Action::NextVariant, false, true)
                                 .w(px(154.)).overflow_hidden()
                                 .tooltip(tooltip("Next assembly variant. Edits affect only the displayed variant.", None, t))))
+                        .child(button("variant-manager", Icon::Settings, "Variants", Action::Manage(Variant::Toggle), table.manager.open, true)
+                            .tooltip(tooltip("Create and manage assembly variants", None, t)))
                         .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
+                .when(table.manager.open, |d| {
+                    let e = &table.manager;
+                    d.child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1()
+                        .border_b_1().border_color(t.line())
+                        .child(button("variant-new", Icon::New, "New", Action::Manage(Variant::New), false, true))
+                        .child(box_("variant-name", Icon::Layers, 164., Action::Manage(Variant::Name), now(Typing::VariantName),
+                            if e.name.is_empty() { "Variant name".into() } else { e.name.clone() }, !e.name.is_empty()))
+                        .child(box_("variant-desc", Icon::Text, 220., Action::Manage(Variant::Description), now(Typing::VariantDescription),
+                            if e.description.is_empty() { "Description".into() } else { e.description.clone() }, !e.description.is_empty()))
+                        .child(button("variant-save", Icon::Save, if e.new { "Create" } else { "Save variant" }, Action::Manage(Variant::Save), false, table.views.can_save())
+                            .tooltip(tooltip("Writes the project now. Save changed sheets with Ctrl+S.", None, t)))
+                        .child(button("variant-delete", Icon::Delete, if e.confirm { "Confirm delete" } else { "Delete variant" },
+                            Action::Manage(Variant::Delete), false, !e.new && table.views.can_save())))
+                })
                 .when(table.formats.open, |d| {
                     let field = |id, label: &'static str, field, width| {
                         div().flex().items_center().gap_1().text_color(t.dim()).child(label)
