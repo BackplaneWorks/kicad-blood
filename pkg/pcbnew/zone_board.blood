@@ -7,6 +7,8 @@ pub struct Index {
     priv tree: kicad_geom.RTree
     priv zones: Map<str, u64>
     priv board_clip: Vec<Vec<pcbnew.polygon.Point>>
+    /// Stands in for the board where its outline is broken: the box round the edges.
+    priv yard: Vec<Vec<pcbnew.polygon.Point>>
 }
 
 priv fn bounds(b: pcbnew.geom.Box2) -> kicad_geom.Box {
@@ -39,10 +41,9 @@ priv fn build_board_clip(board: pcbnew.board.Board) -> Vec<Vec<pcbnew.polygon.Po
         }
     }
     if edge_ids.is_empty() { return [] }
-    let joined = pcbnew.outline.join(board, edge_ids, 2000)
-    if !joined.open.is_empty() || joined.rings.is_empty() { return [] }
+    let .Some(rings) = pcbnew.outline.sound(board, edge_ids) else { return [] }
     let raw: Vec<Vec<pcbnew.polygon.Point>> = []
-    for r in joined.rings {
+    for r in rings {
         let pts: Vec<pcbnew.polygon.Point> = []
         for p in r {
             let q = pt(p)
@@ -93,7 +94,15 @@ priv fn index_with_clip(board: pcbnew.board.Board, layer_id: u64, board_clip: Ve
         if it.kind == .Pad { gap = std.num.max(gap, board.pads[it.sub].thermal_gap) }
         entries.push(kicad_geom.Entry { area: bounds(pcbnew.geom.box_grow(it.bb, gap)), id: i })
     }
-    Index { layer_id, layer, tree: kicad_geom.pack(move entries), zones: move zones, board_clip: board_clip.clone() }
+    let yard: Vec<Vec<pcbnew.polygon.Point>> = []
+    if board_clip.is_empty() {
+        let around = pcbnew.geom.box_empty()
+        for it in board.items { if it.kind == .Shape && pcbnew.board.has(it.layers, pcbnew.board.EDGE) { around = pcbnew.geom.box_union(around, it.bb) } }
+        if around.x1 > around.x0 && around.y1 > around.y0 {
+            yard.push([pcbnew.polygon.point(around.x0, around.y0), pcbnew.polygon.point(around.x1, around.y0), pcbnew.polygon.point(around.x1, around.y1), pcbnew.polygon.point(around.x0, around.y1)])
+        }
+    }
+    Index { layer_id, layer, tree: kicad_geom.pack(move entries), zones: move zones, board_clip: board_clip.clone(), yard: move yard }
 }
 
 priv fn outlines(zone: pcbnew.board.Zone) -> Vec<Vec<pcbnew.polygon.Point>> {
@@ -129,20 +138,76 @@ priv fn stroke(mut job: pcbnew.polygon.Zone, a: pcbnew.geom.P, b: pcbnew.geom.P,
 @derive(Copy, Eq)
 priv enum Outline { Pad, Rect, Area }
 
+/// MergePrimitivesAsPolygon: a custom pad is one area before it is grown.
+priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom.Span, gap: i64, hull: bool) {
+    let tmp = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
+    exclude(mut tmp, g, s, 0, 0, .Area)
+    let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for o in tmp.obstacles {
+        let drawn = if o.gap > 0 { pcbnew.polygon.offset_with_mode(o.rings, o.gap, pcbnew.polygon.arc_steps(o.gap, job.max_error), .Round, false, false) } else { o.rings.clone() }
+        for ring in drawn { parts.push(ring.clone()) }
+    }
+    if parts.is_empty() { return }
+    let grown = pcbnew.polygon.Obstacle { rings: pcbnew.polygon.boolean(parts, [], .Union), gap: gap + job.max_error, inscribed: true }
+    if hull { grown = pcbnew.polygon.Obstacle { rings: [pcbnew.polygon.convex_hull(pcbnew.polygon.offset_with_mode(grown.rings, grown.gap, pcbnew.polygon.arc_steps(grown.gap, job.max_error), .Round, false, false))] } }
+    job.obstacles.push(move grown)
+}
+
+/// Cuts a pad, whatever its shape.
+priv fn exclude_pad(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, s: pcbnew.geom.Span, gap: i64) {
+    let p = b.pads[it.sub]
+    if p.shape == .Custom && job.max_error > 0 { exclude_custom(mut job, b.geo, s, gap, p.hull_in_zone) } else { exclude(mut job, b.geo, s, gap, 0, .Pad) }
+}
+
 priv fn outline_kind(b: pcbnew.board.Board, it: pcbnew.board.Item) -> Outline {
     if it.kind == .Pad { return .Pad }
     if it.kind == .Shape && b.shapes[it.sub].form == .Rect { return .Rect }
     .Area
 }
 
-/// Cut a shape and `gap` around it from a zone.
-priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom.Span, gap: i64, ignore_width: bool, form: Outline) {
+/// Cuts whatever is drawn. A rectangle with round corners is a run of straight
+/// pens and arcs, or one grown area when it is filled.
+priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, s: pcbnew.geom.Span, gap: i64, bare: i64) {
+    let form = outline_kind(b, it)
+    if form != .Rect || b.shapes[it.sub].radius <= 0 || job.max_error <= 0 || (it.fp != pcbnew.board.NONE && !pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)) {
+        exclude(mut job, b.geo, s, gap, bare, form)
+        return
+    }
+    let pen = std.num.max(it.width / 2 - bare, 0) + gap
+    let (lo, hi) = (it.at, it.end)
+    let r = std.num.min(b.shapes[it.sub].radius, std.num.min(hi.x - lo.x, hi.y - lo.y) / 2)
+    if b.shapes[it.sub].filled {
+        let core: Vec<pcbnew.polygon.Point> = [pcbnew.polygon.point(lo.x + r, lo.y + r), pcbnew.polygon.point(hi.x - r, lo.y + r), pcbnew.polygon.point(hi.x - r, hi.y - r), pcbnew.polygon.point(lo.x + r, hi.y - r)]
+        job.obstacles.push(pcbnew.polygon.Obstacle { rings: [pcbnew.polygon.rounded_outline(core, r + pen, job.max_error)] })
+        return
+    }
+    if pen <= 0 { return }
+    let ends = [pcbnew.geom.pt(lo.x + r, lo.y), pcbnew.geom.pt(hi.x - r, lo.y), pcbnew.geom.pt(hi.x, lo.y + r), pcbnew.geom.pt(hi.x, hi.y - r)
+        pcbnew.geom.pt(hi.x - r, hi.y), pcbnew.geom.pt(lo.x + r, hi.y), pcbnew.geom.pt(lo.x, hi.y - r), pcbnew.geom.pt(lo.x, lo.y + r)]
+    // How far the middle of a corner lies from its square corner.
+    let k = r - pcbnew.geom.round(r.to_f64() * 0.70710678118654752)
+    let mids = [pcbnew.polygon.point(hi.x - k, lo.y + k), pcbnew.polygon.point(hi.x - k, hi.y - k), pcbnew.polygon.point(lo.x + k, hi.y - k), pcbnew.polygon.point(lo.x + k, lo.y + k)]
+    for i in 0..4 {
+        let from = ends[2 * i + 1]
+        let to = ends[(2 * i + 2) % 8]
+        if ends[2 * i] != from { stroke(mut job, ends[2 * i], from, pen, 8) }
+        if pcbnew.polygon.chord_arc(pt(from), mids[i], pt(to)) is .Some(arc) {
+            let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, pen, job.max_error)
+            if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+        } else {
+            stroke(mut job, from, to, pen, 8)
+        }
+    }
+}
+
+/// Cut a shape and `gap` around it from a zone. `bare` is what to leave off its pen.
+priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom.Span, gap: i64, bare: i64, form: Outline) {
     let least: u64 = if form == .Pad { 16 } else { 8 }
     for i in s.first..s.first+s.len {
         let p = g.prims[i]
         if p.len == 0 { continue }
-        let radius = (if ignore_width { 0 } else { p.r }) + gap
-        if p.fill && p.len >= 3 && !ignore_width {
+        let radius = std.num.max(p.r - bare, 0) + gap
+        if p.fill && p.len >= 3 {
             let ring: Vec<pcbnew.polygon.Point> = []
             for k in p.first..p.first+p.len { ring.push(pt(g.pts[k])) }
             if job.max_error > 0 && form == .Pad && p.len == 4 {
@@ -156,6 +221,15 @@ priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom
             }
         } else if p.bow != pcbnew.board.NONE && job.max_error > 0 {
             let bow = g.bows[p.bow]
+            if bow.mid is .Some(m) {
+                if pcbnew.polygon.chord_arc(pt(bow.a), pt(m), pt(bow.z)) is .Some(arc) {
+                    let ring = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, radius, job.max_error)
+                    if !ring.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move ring }) }
+                } else {
+                    stroke(mut job, bow.a, bow.z, radius, least)
+                }
+                continue
+            }
             let rings = pcbnew.polygon.arc_outline(pt(bow.c), bow.r, bow.from, bow.span, radius, job.max_error)
             if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
         } else {
@@ -215,6 +289,15 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .HoleClearance) + b.setup.max_error + 500)
         search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Edge) + b.setup.max_error + 500)
     }
+    // zoneKnockoutMayInteract: how near a higher zone has to be for this one to
+    // be pruned a second time, whether or not it loses copper to it.
+    let sway: i64 = 0
+    if r is .Some(rules) {
+        for kind in [pcbnew.rules.Ct.Clearance, pcbnew.rules.Ct.Physical, pcbnew.rules.Ct.PhysicalHole, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.Edge, pcbnew.rules.Ct.HoleToHole] {
+            sway = std.num.max(sway, pcbnew.rules.worst(rules, b, kind))
+        }
+        sway += b.setup.max_error + 500 + z.min_thickness
+    }
     let job = pcbnew.polygon.Zone {
         uuid: uuid.clone(),
         outline: outlines(z),
@@ -224,7 +307,12 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         minimum: z.min_thickness,
         max_error: b.setup.max_error,
         board_clip: idx.board_clip.clone(),
-        remove_islands: z.island_mode == 0 || z.island_mode == 2,
+        yard: if !idx.yard.is_empty() { idx.yard.clone() } else if z.smoothing > 0 { idx.board_clip.clone() } else { [] },
+        smoothing: z.smoothing,
+        smooth_radius: z.smooth_radius,
+        outer_fillets: b.setup.outer_fillets,
+        // A zone without a net has no islands.
+        remove_islands: owner.net != 0 && (z.island_mode == 0 || z.island_mode == 2),
         island_area_nm2: if z.island_mode == 2 { z.island_area_min } else { 0 },
         hatch_width: if z.hatch_mode { z.hatch_thickness } else { 0 },
         hatch_gap: if z.hatch_mode { z.hatch_gap } else { 0 },
@@ -282,6 +370,8 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
     }
     job.preserve_if_all_isolated = !other_layer_connected
     let same_net: Vec<u64> = []
+    // Pads that got a relief, to give a pad its twin covers no spokes of its own.
+    let relieved: Vec<(u64, i64)> = []
     // Pruning runs over one minimum width of the zones this one touches, so
     // what keeps clear of that strip shapes our edge as well.
     let apron: i64 = 0
@@ -294,7 +384,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             if pcbnew.geom.gap(b.geo, z.area, other.area, 0).d == 0.0 { apron = z.min_thickness; break }
         }
     }
-    let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, search_margin + apron)))
+    let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, std.num.max(search_margin + apron, sway))))
     ids.sort()
     for i in ids {
         if i == id { continue }
@@ -304,15 +394,17 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             let is_edge_cut = pcbnew.board.has(it.layers, pcbnew.board.EDGE)
             let edge_gap = b.setup.edge
             if r is .Some(rules) {
-                if pcbnew.rules.find(rules, b, .Edge, id, i, idx.layer_id).min is .Some(v) {
+                // A custom rule replaces the board's own distance, smaller or not.
+                if pcbnew.rules.find(rules, b, .Edge, id, i, idx.layer_id).min is .Some(v) { edge_gap = v }
+                if pcbnew.rules.find(rules, b, .Physical, id, i, idx.layer_id).min is .Some(v) {
                     edge_gap = std.num.max(edge_gap, v)
                 }
             }
-            if edge_gap > 0 {
+            if edge_gap >= 0 {
                 for shape in it.shapes {
                     if !pcbnew.board.has(shape.mask, pcbnew.board.EDGE) && !pcbnew.board.has(shape.mask, pcbnew.board.MARGIN) { continue }
                     if pcbnew.geom.gap(b.geo, z.area, shape.span, edge_gap + apron).d <= (edge_gap + apron).to_f64() {
-                        exclude(mut job, b.geo, shape.span, edge_gap + extra, is_edge_cut, .Rect)
+                        exclude_drawn(mut job, b, it, shape.span, edge_gap + extra, if is_edge_cut { it.width / 2 } else { 0 })
                     }
                 }
             }
@@ -349,7 +441,8 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 }
                 continue
             }
-            if same {
+            if it.net == owner.net {
+                if other.priority != z.priority && !other.teardrop && other.area.len > 0 { job.poured_twice = true }
                 if other.teardrop || other.area.len == 0 || pcbnew.geom.gap(b.geo, z.area, other.area, 0).d != 0.0 { continue }
                 if !walled_off(b, idx, id, i) {
                     for path in outlines(other) { job.neighbor_outlines.push(path.clone()) }
@@ -376,6 +469,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
             // clearance by the project arc error and the 0.5 um margin.
             clearance += b.setup.max_error + 500
+            if !other.teardrop && sway > 0 && other.area.len > 0 && !job.pruned_twice && pcbnew.geom.gap(b.geo, z.area, other.area, sway).d <= sway.to_f64() { job.pruned_twice = true }
             // A higher-priority zone can leave room around drills and between
             // islands. Refill it here so a stale saved polygon cannot expose
             // a short. Priority, then UUID, is a strict order, so this ends. Reuse each winner within this layer's request.
@@ -410,7 +504,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                     if (shape.mask & idx.layer) == 0 { continue }
                     used_filled = true
                     if pcbnew.geom.gap(b.geo, z.area, shape.span, filled_clr).d <= filled_clr.to_f64() {
-                        exclude(mut job, b.geo, shape.span, filled_clr, false, .Area)
+                        exclude(mut job, b.geo, shape.span, filled_clr, 0, .Area)
                     }
                 }
             }
@@ -419,7 +513,17 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             }
             continue
         }
+        // Off its own layers only an unplated hole is in the way; a blind
+        // via's drill stops short of this layer.
+        if !on_layer && (it.kind == .Via || (it.kind == .Pad && b.pads[it.sub].kind != .Unplated)) { continue }
         let connect = z.connect
+        // Unused rings are gone from this layer unless a zone or a trace needs them.
+        if on_layer && conditional(b, i, idx.layer_id) {
+            if !zone_reaches(b, idx, i) {
+                same = false
+                if !traced(b, idx, i) { on_layer = false }
+            }
+        }
         if it.kind == .Pad {
             let pad = b.pads[it.sub]
             // PAD::FlashLayer suppresses an NPTH annulus entirely consumed
@@ -429,20 +533,18 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 pad.drill.x >= pad.size.x && pad.drill.y >= pad.size.y {
                 on_layer = false
             }
-            if (pad.no_zone & idx.layer) != 0 {
-                connect = 0
-            } else if pad.zone_connect >= 0 {
+            if pad.zone_connect >= 0 {
                 connect = pad.zone_connect
             } else if it.fp != pcbnew.board.NONE && b.fps[it.fp].zone_connect >= 0 {
                 connect = b.fps[it.fp].zone_connect
             }
             if r is .Some(rules) {
                 let rc = pcbnew.rules.find(rules, b, .ZoneConnect, id, i, idx.layer_id)
-                if rc.rule != pcbnew.rules.NONE { connect = rc.flags.to_i64() }
+                if rc.rule != pcbnew.rules.NONE && pad.zone_connect < 0 { connect = rc.flags.to_i64() }
             }
             if connect == 3 { connect = if pad.kind == .Plated { 1 } else { 2 } }
-        } else if it.kind == .Via {
-            if (b.vias[it.sub].no_zone & idx.layer) != 0 { same = false }
+        } else if on_layer && !same && ties_net(b, id, i, idx.layer) {
+            continue
         }
         if on_layer && same && (it.kind != .Pad || connect != 0) {
             job.anchors.push(pt(it.at))
@@ -452,7 +554,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 for shape in it.shapes {
                     if (shape.mask & idx.layer) == 0 { continue }
                     if pcbnew.geom.gap(b.geo, z.area, shape.span, 0).d <= 0.0 {
-                        exclude(mut tmp, b.geo, shape.span, 0, false, outline_kind(b, it))
+                        exclude_drawn(mut tmp, b, it, shape.span, 0, 0)
                     }
                 }
                 for obs in tmp.obstacles {
@@ -464,14 +566,25 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 let thermal_gap = if pad.thermal_gap > 0 { pad.thermal_gap } else { z.thermal_gap }
                 let width = if pad.thermal_width > 0 { pad.thermal_width } else { z.thermal_width }
                 if r is .Some(rules) {
-                    if pcbnew.rules.find(rules, b, .ThermalGap, id, i, idx.layer_id).min is .Some(v) {
-                        thermal_gap = v
+                    // A pad's own values win over any rule.
+                    if pad.thermal_gap <= 0 {
+                        if pcbnew.rules.find(rules, b, .ThermalGap, id, i, idx.layer_id).min is .Some(v) { thermal_gap = v }
                     }
-                    if pcbnew.rules.find(rules, b, .ThermalWidth, id, i, idx.layer_id).min is .Some(v) {
-                        width = v
+                    if pad.thermal_width <= 0 {
+                        let rule = pcbnew.rules.find(rules, b, .ThermalWidth, id, i, idx.layer_id)
+                        let wanted = if rule.opt.is_some() { rule.opt } else { rule.min }
+                        if wanted is .Some(v) {
+                            width = std.num.max(v, rule.min ?? 0)
+                            if rule.max is .Some(most) { width = std.num.min(width, most) }
+                        }
                     }
                 }
-                if thermal_gap > 0 {
+                if thermal_gap >= 0 {
+                    let twin = false
+                    for entry in relieved {
+                        if entry.1 == thermal_gap && same_relief(b, b.items[entry.0], it) { twin = true }
+                    }
+                    if twin { continue }
                     let shape = for candidate in it.shapes {
                         if (candidate.mask & idx.layer) != 0 { break candidate.span }
                     } else { pcbnew.geom.Span {} }
@@ -479,6 +592,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                     let round_pad = pad.shape == .Circle || (pad.shape == .Oval && pad.size.x == pad.size.y)
                     let turn = -it.deg * 0.017453292519943295
                     let (center, half) = pad_frame(b.geo, shape, if round_pad { 0.0 } else { turn })
+                    if pad.thermal_width > 0 { width = std.num.max(width, z.min_thickness) }
                     width = std.num.min(width, std.num.min(pad.size.x,pad.size.y))
                     if width < z.min_thickness { width = 0 }
                     let spoke_deg = if pad.thermal_angle >= 0.0 { pad.thermal_angle } else if pad.shape == .Circle { 45.0 } else { 0.0 }
@@ -494,17 +608,18 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                         // KiCad finds a sharp-cornered pad that only meets the
                         // edge to touch it, but not one drawn with a pen.
                         let sharp = b.geo.prims[shape.first].r == 0
-                        exclude(mut beside, b.geo, shape, if sharp { 10 } else { 0 }, false, .Pad)
+                        exclude(mut beside, b.geo, shape, if sharp { 10 } else { 0 }, 0, .Pad)
                         for obs in beside.obstacles { for ring in obs.rings { own.push(ring.clone()) } }
                     }
                     // Preserve rotated pad geometry including the roundrect
                     // corner radius. A disk would overcut the short axis.
                     let cut = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
-                    exclude(mut cut, b.geo, shape, thermal_gap, false, .Pad)
+                    exclude_pad(mut cut, b, it, shape, thermal_gap)
                     let hole_rings: Vec<Vec<pcbnew.polygon.Point>> = []
                     if it.hr > 0 && it.hole.len > 0 {
                         hole_rings.push(pcbnew.polygon.oval_outline(pt(it.ha), pt(it.hb), it.hr, std.num.max(job.max_error, 1000), 8))
                     }
+                    relieved.push((i, thermal_gap))
                     job.thermals.push(pcbnew.polygon.Thermal { center: pt(center),
                         radius: if round_pad { half.x } else { pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(0, 0), pcbnew.geom.pt(half.x, half.y))) },
                         gap: thermal_gap, width,
@@ -518,7 +633,11 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             }
             continue
         }
-        if it.hr > 0 && it.hole.len > 0 {
+        // A pad of our own net that stays out of the zone keeps the zone's own
+        // clearance, whatever the net classes say.
+        let kept_out = on_layer && same && it.kind == .Pad
+        if kept_out { clearance = std.num.max(owner.clearance ?? 0, physical) }
+        if it.hr > 0 && it.hole.len > 0 && !kept_out {
             let hole_rule = b.setup.hole_clearance
             if r is .Some(rules) {
                 if pcbnew.rules.find(rules, b, .HoleClearance, id, i, idx.layer_id).min is .Some(v) {
@@ -549,10 +668,19 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             }
         }
         if !on_layer { continue }
+        let slack = if kept_out { 0 } else { extra }
+        if (it.kind is .Text | .Field) && !b.texts[it.sub].knockout {
+            if b.texts[it.sub].visible { exclude_text(mut job, b, it, idx.layer, clearance + slack) }
+            continue
+        }
         for shape in it.shapes {
             if (shape.mask & idx.layer) == 0 { continue }
             if pcbnew.geom.gap(b.geo,z.area, shape.span, clearance + apron).d <= (clearance + apron).to_f64() {
-                exclude(mut job, b.geo, shape.span, clearance + extra, false, outline_kind(b, it))
+                if it.kind == .Pad {
+                    exclude_pad(mut job, b, it, shape.span, clearance + slack)
+                } else {
+                    exclude_drawn(mut job, b, it, shape.span, clearance + slack, 0)
+                }
             }
         }
     }
@@ -575,6 +703,153 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         }
     }
     .Some(move job)
+}
+
+/// Can this pad's or via's ring be left out of a copper layer?
+priv fn conditional(b: pcbnew.board.Board, i: u64, layer: u64) -> bool {
+    let it = b.items[i]
+    if it.kind == .Pad {
+        let p = b.pads[it.sub]
+        return p.remove_unused && p.kind == .Plated && !(p.keep_ends && (layer == 0 || layer == 2))
+    }
+    if it.kind != .Via || !b.vias[it.sub].remove_unused { return false }
+    if !b.vias[it.sub].keep_ends { return true }
+    let l = pcbnew.board.stack_order(b, layer)
+    l > 0 && l + 1 < b.copper &&
+        pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, l - 1)) &&
+        pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, l + 1))
+}
+
+/// Does the zone's outline hold the point, or pass within `reach` of it?
+priv fn outline_holds(z: pcbnew.board.Zone, at: pcbnew.geom.P, reach: i64) -> bool {
+    let odd = false
+    for ring in z.outline {
+        if ring.len() < 3 { continue }
+        let a = ring[ring.len() - 1]
+        for c in ring {
+            if reach > 0 && pcbnew.geom.point_seg(at, a, c).d.sqrt() <= reach.to_f64() { return true }
+            if (a.y > at.y) != (c.y > at.y) {
+                let t = (at.y - a.y).to_f64() / (c.y - a.y).to_f64()
+                if at.x.to_f64() < a.x.to_f64() + t * (c.x - a.x).to_f64() { odd = !odd }
+            }
+            a = c
+        }
+    }
+    odd
+}
+
+/// ZONE_FILLER::Fill settles this from the outlines before it pours: a zone of
+/// the item's net holds its centre, and no pour keepout does.
+priv fn zone_reaches(b: pcbnew.board.Board, idx: Index, i: u64) -> bool {
+    let it = b.items[i]
+    let reach = if it.kind == .Via { b.vias[it.sub].drill / 2 + 1 } else { 0 }
+    let found = false
+    for j in kicad_geom.query(idx.tree, bounds(it.bb)) {
+        let o = b.items[j]
+        if o.kind != .Zone || (o.layers & idx.layer) == 0 { continue }
+        let z = b.zones[o.sub]
+        if z.rule_area {
+            if z.no_pour && outline_holds(z, it.at, 0) { return false }
+        } else if !found && o.net == it.net && outline_holds(z, it.at, reach) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn span_on(it: pcbnew.board.Item, mask: u64) -> pcbnew.geom.Span {
+    for s in it.shapes { if (s.mask & mask) != 0 { return s.span } }
+    pcbnew.geom.Span {}
+}
+
+/// Does a track, arc, via or pad of its net touch the item on this layer?
+/// Rings that are themselves in question only count with their holes.
+priv fn traced(b: pcbnew.board.Board, idx: Index, i: u64) -> bool {
+    let it = b.items[i]
+    let ring = span_on(it, idx.layer)
+    for j in kicad_geom.query(idx.tree, bounds(it.bb)) {
+        let o = b.items[j]
+        if j == i || o.net != it.net || (o.layers & idx.layer) == 0 { continue }
+        if it.fp != pcbnew.board.NONE && it.fp == o.fp { continue }
+        if o.kind == .Track || o.kind == .Arc {
+            if pcbnew.geom.gap(b.geo, ring, span_on(o, idx.layer), 0).d == 0.0 { return true }
+            continue
+        }
+        if o.kind != .Pad && o.kind != .Via { continue }
+        if it.kind == .Pad && o.kind == .Pad && b.pads[o.sub].remove_unused { continue }
+        let theirs = if conditional(b, j, idx.layer_id) && !zone_reaches(b, idx, j) { o.hole } else { span_on(o, idx.layer) }
+        if it.hole.len > 0 && theirs.len > 0 && pcbnew.geom.gap(b.geo, it.hole, theirs, 0).d == 0.0 { return true }
+    }
+    false
+}
+
+/// A net tie's own copper that touches a pad of the zone's net, or a pad tied
+/// to one, is part of the tie and not in the zone's way.
+priv fn ties_net(b: pcbnew.board.Board, zone: u64, i: u64, mask: u64) -> bool {
+    let it = b.items[i]
+    let net = b.items[zone].net
+    if net == 0 || it.fp == pcbnew.board.NONE || it.kind == .Via || it.kind == .Track || it.kind == .Arc { return false }
+    let fp = b.fps[it.fp]
+    if fp.net_ties.is_empty() { return false }
+    if it.kind == .Field && (b.texts[it.sub].name == "Reference" || b.texts[it.sub].name == "Value") { return false }
+    let mine = span_on(it, mask)
+    if mine.len == 0 { return false }
+    for k in fp.first..fp.first + fp.count {
+        let p = b.items[k]
+        if p.kind != .Pad || (p.layers & mask) == 0 { continue }
+        let ours = p.net == net
+        for group in fp.net_ties {
+            if ours { break }
+            if !group.contains(b.pads[p.sub].number) { continue }
+            for q in fp.first..fp.first + fp.count {
+                if b.items[q].kind == .Pad && b.items[q].net == net && group.contains(b.pads[b.items[q].sub].number) { ours = true }
+            }
+        }
+        if ours && pcbnew.geom.gap(b.geo, span_on(p, mask), mine, 0).d == 0.0 { return true }
+    }
+    false
+}
+
+/// PCB_TEXT::buildBoundingHull: text keeps a zone out of the box around its letters.
+priv fn exclude_text(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, mask: u64, gap: i64) {
+    let turn = -b.texts[it.sub].style.deg * 0.017453292519943295
+    let c = std.f64.cos(turn)
+    let n = std.f64.sin(turn)
+    let tmp = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
+    for shape in it.shapes {
+        if (shape.mask & mask) != 0 { exclude(mut tmp, b.geo, shape.span, 0, 0, .Area) }
+    }
+    let found = false
+    let x0: f64 = 0.0; let y0: f64 = 0.0; let x1: f64 = 0.0; let y1: f64 = 0.0
+    for o in tmp.obstacles {
+        for ring in o.rings {
+            for q in ring {
+                let dx = (q.x - it.at.x).to_f64()
+                let dy = (q.y - it.at.y).to_f64()
+                let x = dx * c + dy * n
+                let y = dy * c - dx * n
+                if !found { x0 = x; x1 = x; y0 = y; y1 = y; found = true }
+                x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x)
+                y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
+            }
+        }
+    }
+    if !found { return }
+    let grow = (gap + job.max_error).to_f64()
+    x0 -= grow; y0 -= grow; x1 += grow; y1 += grow
+    let hull: Vec<pcbnew.polygon.Point> = []
+    for q in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        hull.push(pcbnew.polygon.point(it.at.x + pcbnew.geom.round(q.0 * c - q.1 * n), it.at.y + pcbnew.geom.round(q.0 * n + q.1 * c)))
+    }
+    job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move hull] })
+}
+
+/// ZONE_FILLER's PAD_KNOCKOUT_KEY: coincident pads of one shape share a relief.
+priv fn same_relief(b: pcbnew.board.Board, a: pcbnew.board.Item, c: pcbnew.board.Item) -> bool {
+    let p = b.pads[a.sub]
+    let q = b.pads[c.sub]
+    a.at.x == c.at.x && a.at.y == c.at.y && a.deg == c.deg && p.shape == q.shape && p.shape != .Custom &&
+        p.size.x == q.size.x && p.size.y == q.size.y && p.offset.x == q.offset.x && p.offset.y == q.offset.y
 }
 
 /// ZONE::BuildSmoothedPoly (#13915): zones of other nets that outrank a

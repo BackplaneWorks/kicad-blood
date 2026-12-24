@@ -46,13 +46,37 @@ priv fn spacing(a: Trace, b: Trace) -> i64 {
     a.width + b.width + 2 * std.num.max(a.clearance, b.clearance)
 }
 
+// KiMath SEG::SquaredDistance(segment) compares the four nearest
+// lattice points. The point overload used for a disk instead rounds the
+// squared distance itself. Preserve the unrounded test for guide fitting.
+priv fn track_near(p: Point,s: Segment,r: f64) -> bool {
+    let dx = (s.b.x-s.a.x).to_f64()
+    let dy = (s.b.y-s.a.y).to_f64()
+    let x = (p.x-s.a.x).to_f64()
+    let y = (p.y-s.a.y).to_f64()
+    let dot = x*dx+y*dy
+    let len = dx*dx+dy*dy
+    if dot >= len {
+        x -= dx
+        y -= dy
+    } else if dot > 0.0 {
+        x -= (dot*dx/len).round()
+        y -= (dot*dy/len).round()
+    }
+    x*x+y*y < r*r
+}
+
+// SHAPE_SEGMENT::Collide rounds the query half-width up and the other
+// half-width down. The order matters for tracks of different parity.
 pub fn collision(a: Segment, b: Segment) -> bool {
     if (a.trace.layers & b.trace.layers) == 0 { return false }
     if a.trace.net > 0 && a.trace.net == b.trace.net { return false }
-    let r = spacing(a.trace, b.trace).to_f64() / 2.0
+    let r = ((a.trace.width+1)/2+b.trace.width/2+std.num.max(a.trace.clearance,b.trace.clearance)).to_f64()
+    if a.a == a.b { return pcbnew.geom.point_seg(plane(a.a),plane(b.a),plane(b.b)).d.round() < r*r }
+    if b.a == b.b { return pcbnew.geom.point_seg(plane(b.a),plane(a.a),plane(a.b)).d.round() < r*r }
     if cross(a.a, a.b, b.a) * cross(a.a, a.b, b.b) < 0.0 &&
         cross(b.a, b.b, a.a) * cross(b.a, b.b, a.b) < 0.0 { return true }
-    near(a.a, b, r) || near(a.b, b, r) || near(b.a, a, r) || near(b.b, a, r)
+    track_near(a.a,b,r) || track_near(a.b,b,r) || track_near(b.a,a,r) || track_near(b.b,a,r)
 }
 
 pub fn highlight(path: Vec<Segment>, world: Vec<Segment>) -> Vec<u64> {
@@ -850,8 +874,75 @@ pub fn assign_lanes(cs: Vec<Connection>,guide: Vec<Point>) -> Vec<Connection> {
     move lanes
 }
 
+// Try a shared path before walking each trace independently. Reserve
+// one extra pitch on either side of the outer lane centres. Ignore
+// member nets only for fitting: every actual lane still sees the board.
+priv fn fit_bundle(cs: Vec<Connection>,g: Vec<Point>,world: Vec<Segment>,tree: Index,
+                   margin: i64,budget: u64) -> Option<Vec<Point>> {
+    if g.len() < 2 || cs.len() < 2 || world.is_empty() || margin <= 0 || budget == 0 { return .None }
+    let pitch = sketch_pitch(cs)
+    if pitch <= 0 || pitch > 5000000000/(cs.len()+1).to_i64() { return .None }
+    let nets: Set<i64> = Set.new()
+    let width = pitch*(cs.len()+1).to_i64()
+    let spine = Trace { net:0,width,layers:cs[0].trace.layers }
+    for c in cs {
+        if c.offset.x != 0 || c.offset.y != 0 { return .None }
+        spine.layers = spine.layers & c.trace.layers
+        spine.clearance = std.num.max(spine.clearance,c.trace.clearance)
+        if c.trace.net > 0 { let _ = nets.insert(c.trace.net) }
+    }
+    if spine.layers == 0 { return .None }
+    let narrow = std.num.min(margin,width/2+2*pitch)
+    let wide = std.num.min(margin,std.num.max(3000000,2*width))
+    let fitted: Vec<Point> = [g[0]]
+    let changed = false
+    let a = g[0]
+    for i in 1..g.len() {
+        let b = g[i]
+        let local: Vec<Segment> = []
+        for j in query(tree,bounds(a,b,wide+radius(spine))) {
+            let s = world[j]
+            if (s.trace.layers & spine.layers) != 0 && !nets.contains(s.trace.net) { local.push(s) }
+        }
+        // A stroke can pass straight through an obstacle at a vertex.
+        // Bridge over that vertex to the next reachable anchor.
+        if i+1 < g.len() && !visible(Segment { a:b,b,trace:spine },local) {
+            changed = true
+            continue
+        }
+        if aligned(a,b) && visible(Segment { a,b,trace:spine },local) {
+            guide_append(mut fitted,b)
+        } else {
+            let path = walk(a,b,spine,local,narrow,budget)
+            if path.is_none() && wide > narrow { path = walk(a,b,spine,local,wide,budget) }
+            let .Some(legs) = path else { return .None }
+            // The ordinary walk starts diagonal-first. Keep the bundle
+            // tangent to the sketch at the fanout if the opposite elbow
+            // clears the same obstacles.
+            if legs.len() >= 2 && (a.x == b.x || a.y == b.y) {
+                let bend = legs[0].b
+                let next = legs[1].b
+                let later = shift(a,next.x-bend.x,next.y-bend.y)
+                if (later.x == a.x && a.x == b.x || later.y == a.y && a.y == b.y) &&
+                    visible(Segment { a,b:later,trace:spine },local) &&
+                    visible(Segment { a:later,b:next,trace:spine },local) {
+                    legs[0].b = later
+                    legs[1].a = later
+                }
+            }
+            for s in legs { guide_append(mut fitted,s.b) }
+            changed = true
+        }
+        a = b
+    }
+    if changed && fitted.len() >= 2 { .Some(move fitted) } else { .None }
+}
+
 pub fn bundle(connections: Vec<Connection>, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Bundle {
-    let snapped = snap_guide(connections,guide)
+    let raw = snap_guide(connections,guide)
+    let snapped = if raw.len() >= 2 && connections.len() >= 2 && !world.is_empty() {
+        fit_bundle(connections,raw,world,index(world),margin,budget) ?? move raw
+    } else { move raw }
     let lanes = if snapped.len() < 2 { point_lanes(connections,snapped) } else { connections.clone() }
     let offsets = sketch_offsets(connections,snapped)
     let occupied = world.clone()

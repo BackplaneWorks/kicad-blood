@@ -46,6 +46,11 @@ pub struct Zone {
     pub max_error: i64 = 0
     pub half_steps: u64 = 8
     pub board_clip: Vec<Vec<Point>> = []
+    /// How the outline's corners are cut: 0 not at all, 1 chamfer, 2 fillet.
+    pub smoothing: i64 = 0
+    pub smooth_radius: i64 = 0
+    /// Fillets may then fill inner corners beyond the outline.
+    pub outer_fillets: bool = false
     /// Outlines of the same-net zones this one touches. Pruning may reach
     /// one minimum width into them, so no divots open along the shared edge.
     pub neighbor_outlines: Vec<Vec<Point>> = []
@@ -64,6 +69,13 @@ pub struct Zone {
     /// Fully connected vias, which a hatch keeps on its bars.
     pub solid_vias: Vec<Vec<Point>> = []
     pub remove_islands: bool = false
+    /// A zone of the same net with another priority lies here, so KiCad pours
+    /// this one a second time even if it loses no island.
+    pub poured_twice: bool = false
+    /// Does a higher zone of another net stand near enough to prune this one again?
+    pub pruned_twice: bool = false
+    /// Copper that lies mostly outside of this is no use.
+    pub yard: Vec<Vec<Point>> = []
     pub preserve_if_all_isolated: bool = false
     pub island_area_nm2: i64 = 0
     pub hatch_offset: Point = Point { x: 0, y: 0 }
@@ -478,7 +490,7 @@ priv fn join_neighbors(mut own: Pieces, z: Zone) {
             let owned = if z.hatch_width > 0 { z.outline.clone() } else { own.paths.clone() }
             for ring in owned { job.reservations.push(ring.clone()) }
         }
-        sets.push(pieces(fill_raw(job), job))
+        sets.push(pieces(fill_raw(job).copper, job))
     }
     // Spread from the connected pieces until nothing new is reached.
     let queue: Vec<(u64, u64)> = []
@@ -964,12 +976,41 @@ priv fn hatch_guards(webs: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, z: Zone, exte
 
 /// KiCad's ZONE_FILLER::fillCopperZone, one layer of one zone.
 pub fn fill(z: Zone) -> Vec<Vec<Point>> {
-    let copper = fill_raw(z)
-    if z.remove_islands { islands(copper, z) } else { copper }
+    let copper = fill_anywhere(z)
+    if z.yard.is_empty() || copper.is_empty() { return copper }
+    // A piece goes when less than half of it lies on the board. Tiny ones are
+    // not looked at.
+    let own = pieces(copper, z)
+    let gone: Set<u64> = Set.new()
+    for i in 0..copper.len() {
+        if own.areas[i] <= 0 || own.total[i] / 2 < z.minimum * z.minimum * 3 { continue }
+        let whole: Vec<Vec<Point>> = [copper[i].clone()]
+        for j in 0..copper.len() { if j != i && own.areas[j] < 0 && own.parent[j] == i { whole.push(copper[j].clone()) } }
+        if area2(boolean(whole, z.yard, .Intersection)) < own.total[i] / 2 { let _ = gone.insert(i) }
+    }
+    if gone.is_empty() { return copper }
+    let keep: Vec<Vec<Point>> = []
+    for i in 0..copper.len() { if !gone.contains(own.parent[i]) { keep.push(copper[i].clone()) } }
+    keep
+}
+
+priv fn fill_anywhere(z: Zone) -> Vec<Vec<Point>> {
+    let poured = fill_raw(z)
+    let copper = if z.remove_islands { islands(poured.copper, z) } else { poured.copper.clone() }
+    if poured.again.is_empty() || !(z.poured_twice || copper.len() != poured.copper.len()) { return copper }
+    if z.remove_islands { islands(poured.again, z) } else { poured.again.clone() }
+}
+
+/// A fill, and what a second pour makes of it: that one gives spokes which
+/// ended in a higher zone's clearance another try, now on this zone's own
+/// copper with its other spokes. Empty if there are none.
+priv struct Poured {
+    copper: Vec<Vec<Point>>
+    again: Vec<Vec<Point>> = []
 }
 
 /// The fill before its islands are removed.
-priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
+priv fn fill_raw(z: Zone) -> Poured {
     let max_extents = boolean(z.outline, [], .Union)
     if !z.board_clip.is_empty() { max_extents = boolean(max_extents, z.board_clip, .Intersection) }
     let copper = max_extents.clone()
@@ -982,7 +1023,21 @@ priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
         copper = boolean(copper, shared, .Union)
         if !z.board_clip.is_empty() { copper = boolean(copper, z.board_clip, .Intersection) }
     }
-    let .Some((lo, hi)) = rings_bounds(copper) else { return [] }
+    if z.smoothing > 0 && z.smooth_radius > 0 {
+        // The corners are cut with the neighbours joined on, so that none is
+        // cut where two zones meet.
+        let fillet = z.smoothing == 2
+        let own = boolean(z.outline, [], .Union)
+        if z.outer_fillets { own = boolean(own, smooth_corners(own, fillet, z.smooth_radius, z.max_error), .Union) }
+        let joined = boolean(z.outline, z.neighbor_outlines, .Union)
+        if !z.board_clip.is_empty() { joined = boolean(joined, z.board_clip, .Intersection) }
+        let smooth = smooth_corners(joined, fillet, z.smooth_radius, z.max_error)
+        let reach = if z.minimum > 0 { grow(z, own, z.minimum, .Round, false) } else { own.clone() }
+        if !z.outer_fillets { reach = boolean(reach, joined, .Intersection) }
+        copper = boolean(smooth, reach, .Intersection)
+        max_extents = boolean(smooth, own, .Intersection)
+    }
+    let .Some((lo, hi)) = rings_bounds(copper) else { return Poured { copper: [] } }
     let cuts: Vec<Vec<Point>> = []
     let pours: Vec<Vec<Point>> = []
     for item in z.obstacles {
@@ -1000,7 +1055,7 @@ priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
         }
     }
     let hatched = z.hatch_width > 0
-    let max_apron = if z.thermals.is_empty() && pours.is_empty() { [] } else { copper.clone() }
+    let max_apron = if z.thermals.is_empty() && pours.is_empty() && !z.pruned_twice { [] } else { copper.clone() }
     let reach_extra = (if outside { z.max_error } else { 0 }) + (if hatched { z.hatch_width } else { z.minimum }) / 2
     let reliefs: Vec<Vec<Point>> = []
     let spokes: Vec<Vec<Point>> = []
@@ -1036,8 +1091,17 @@ priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
     }
     // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
+    let refused: Vec<Vec<Point>> = []
     if !spokes.is_empty() && !copper.is_empty() {
         let kept = kept_spokes(spokes, if pours.is_empty() { copper.clone() } else { boolean(copper, pours, .Difference) }, radius, z)
+        if !hatched {
+            if rings_bounds(pours) is .Some((from, to)) {
+                for i in 0..spokes.len() {
+                    let end = spokes[i][3]
+                    if !kept[i] && end.x >= from.x && end.x <= to.x && end.y >= from.y && end.y <= to.y { refused.push(spokes[i].clone()) }
+                }
+            }
+        }
         let bars: Vec<Vec<Point>> = []
         let boxes: Vec<kicad_geom.Entry> = []
         for i in 0..spokes.len() {
@@ -1081,16 +1145,79 @@ priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
     } else if hatched {
         copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
     }
-    if copper.is_empty() { return copper }
+    if copper.is_empty() { return Poured { copper: [] } }
     // Reinflated corners and spokes may stand beyond the zone, in a clearance
     // or in a drill. The outside of the zone is one more thing to stay clear of.
     for path in drills { cuts.push(path.clone()) }
-    let .Some((flo, fhi)) = rings_bounds(copper) else { return [] }
+    let .Some((flo, fhi)) = rings_bounds(copper) else { return Poured { copper: [] } }
     let frame: Vec<Vec<Point>> = [rectangle(std.num.min(flo.x, lo.x) - 1000, std.num.min(flo.y, lo.y) - 1000,
         std.num.max(fhi.x, hi.x) + 1000, std.num.max(fhi.y, hi.y) + 1000)]
+    // The strip beyond the zone keeps clear of the holes alone.
+    let holes = cuts.clone()
     for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
     copper = boolean(copper, cuts, .Difference)
-    if !pours.is_empty() && !copper.is_empty() {
+    let again: Vec<Vec<Point>> = []
+    let landed = landings(refused, copper, pours, z)
+    if !landed.is_empty() {
+        landed = boolean(boolean(landed, max_extents, .Intersection), cuts, .Difference)
+        again = give_way(z, boolean(copper, landed, .Union), pours, holes, max_apron, max_extents, radius)
+        if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
+    }
+    copper = give_way(z, copper, pours, holes, max_apron, max_extents, radius)
+    if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
+    Poured { copper: move copper, again: move again }
+}
+
+/// Which refused spokes now end on the finished copper, half a minimum width
+/// clear of the higher zones.
+priv fn landings(refused: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, pours: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for s in refused {
+        let end = s[3]
+        let depth: i64 = 0
+        for ring in copper { if in_ring(ring, end) { if area2([ring.clone()]) > 0 { depth += 1 } else { depth -= 1 } } }
+        if depth <= 0 { continue }
+        let reach = z.minimum / 2
+        let square = rectangle(end.x - reach, end.y - reach, end.x + reach, end.y + reach)
+        let close = false
+        for ring in boolean([square], pours, .Intersection) {
+            if in_ring(ring, end) && area2([ring.clone()]) > 0 { close = true }
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let c = ring[(i + 1) % ring.len()]
+                // The square's own sides are no copper's edge.
+                if (a.x == c.x && (a.x - end.x).abs() == reach) || (a.y == c.y && (a.y - end.y).abs() == reach) { continue }
+                let wx = (c.x - a.x).to_f64()
+                let wy = (c.y - a.y).to_f64()
+                let dx = (a.x - end.x).to_f64()
+                let dy = (a.y - end.y).to_f64()
+                let len2 = wx * wx + wy * wy
+                if len2 > 0.0 {
+                    let t = std.f64.max(0.0, std.f64.min(1.0, -(dx * wx + dy * wy) / len2))
+                    dx += t * wx
+                    dy += t * wy
+                }
+                if dx * dx + dy * dy < reach.to_f64() * reach.to_f64() { close = true }
+            }
+        }
+        if !close {
+            let bar = s.clone()
+            if area2([bar.clone()]) < 0 {
+                bar = []
+                for k in 0..s.len() { bar.push(s[s.len() - 1 - k]) }
+            }
+            out.push(move bar)
+        }
+    }
+    if out.is_empty() { out } else { boolean(out, [], .Union) }
+}
+
+/// Takes the higher zones of other nets out of a finished fill and prunes
+/// what that leaves too narrow.
+priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, max_apron: Vec<Vec<Point>>, max_extents: Vec<Vec<Point>>, radius: i64) -> Vec<Vec<Point>> {
+    let copper = whole_copper.clone()
+    let pours = higher.clone()
+    if (!pours.is_empty() || z.pruned_twice) && !copper.is_empty() {
         for path in cuts { pours.push(path.clone()) }
         copper = boolean(copper, pours, .Difference)
         if radius > 1000 && !copper.is_empty() {
@@ -1110,7 +1237,6 @@ priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
             copper = boolean(regrow(z, core, links, radius), copper, .Intersection)
         }
     }
-    if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
     copper
 }
 

@@ -1213,62 +1213,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "startup benchmark, run on an idle machine"]
+    fn unix_socket_startup_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut samples = Vec::new();
+        for i in 0..21 {
+            let bridge = IpcBridge::start(Some(dir.path().join(format!("{i}.sock")))).unwrap();
+            samples.push(bridge.ready_ms());
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!("Unix IPC ready (ms), median {:.3}, p95 {:.3}, max {:.3}",
+            samples[10], samples[19], samples[20]);
+        assert!(samples[10] < 50.0, "median startup exceeded 50 ms: {samples:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_socket_roundtrips_ndjson_request() {
         use std::os::unix::net::UnixStream;
 
-        let dir = std::env::temp_dir().join(format!(
-            "kicad-blood-ipc-test-{}",
-            std::process::id()
-        ));
-        let sock = dir.join("ipc.sock");
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ipc.sock");
         let bridge = IpcBridge::start(Some(sock.clone())).unwrap();
-        assert!(bridge.ready_ms() < 50.0);
-
-        let sock_c = sock.clone();
-        let client_thread = thread::spawn(move || {
-            let mut stream = UnixStream::connect(&sock_c).unwrap();
-            writeln!(
-                stream,
-                "{}",
-                json!({"id": 42, "cmd": "camera.set", "params": {"actor_id": "agent-rf", "document": "rf.kicad_pcb", "tx_id": 7, "x_mm": 12.0, "y_mm": 34.0, "px_per_mm": 8.0}})
-            )
-            .unwrap();
-            stream.flush().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
+        // The listener must accept a connection as soon as start returns.
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let timeout = Duration::from_secs(5);
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let (wake, ready) = mpsc::channel();
+        bridge.set_waker(Arc::new(move || { let _ = wake.send(()); }));
+        writeln!(
+            stream,
+            "{}",
+            json!({"id": 42, "cmd": "camera.set", "params": {"actor_id": "agent-rf", "document": "rf.kicad_pcb", "tx_id": 7, "x_mm": 12.0, "y_mm": 34.0, "px_per_mm": 8.0}})
+        )
+        .unwrap();
+        ready.recv_timeout(timeout).expect("socket request did not wake the UI");
+        let mut requests = bridge.drain_requests();
+        assert_eq!(requests.len(), 1);
+        let env = requests.pop().unwrap();
+        let IpcCommand::CameraSet { center_mm, px_per_mm } = &env.command else {
+            panic!("unexpected command: {:?}", env.command);
+        };
+        let reply = json!({
+            "center_mm": center_mm,
+            "px_per_mm": px_per_mm,
+            "actor": env.actor,
+            "document": env.document,
+            "tx_id": env.tx_id,
         });
-
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            let reqs = bridge.drain_requests();
-            if !reqs.is_empty() {
-                for env in reqs {
-                    let cmd = env.command.clone();
-                    let actor = env.actor.clone();
-                    let doc = env.document.clone();
-                    let tx_id = env.tx_id;
-                    match cmd {
-                        IpcCommand::CameraSet {
-                            center_mm,
-                            px_per_mm,
-                        } => env.reply_ok(json!({
-                            "center_mm": center_mm,
-                            "px_per_mm": px_per_mm,
-                            "actor": actor,
-                            "document": doc,
-                            "tx_id": tx_id,
-                        })),
-                        other => env.reply_err(format!("unexpected: {:?}", other)),
-                    }
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-
-        let resp = client_thread.join().unwrap();
+        env.reply_ok(reply);
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let resp = serde_json::from_str::<Value>(&line).unwrap();
+        assert_eq!(resp["result"]["center_mm"], json!([12.0, 34.0]));
         assert_eq!(resp["id"], 42);
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["result"]["px_per_mm"], 8.0);
@@ -1276,7 +1274,7 @@ mod tests {
         assert_eq!(resp["result"]["document"], "rf.kicad_pcb");
         assert_eq!(resp["result"]["tx_id"], 7);
         drop(bridge);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!sock.exists());
     }
 }
 

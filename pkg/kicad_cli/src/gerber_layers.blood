@@ -1,0 +1,141 @@
+namespace kicad_cli.gerber;
+
+pub fn display_name(layer: str) -> str {
+    match layer {
+        "F.SilkS" => "F.Silkscreen", "B.SilkS" => "B.Silkscreen",
+        "F.Adhes" => "F.Adhesive", "B.Adhes" => "B.Adhesive",
+        "F.CrtYd" => "F.Courtyard", "B.CrtYd" => "B.Courtyard",
+        "Dwgs.User" => "User.Drawings", "Cmts.User" => "User.Comments",
+        "Eco1.User" => "User.Eco1", "Eco2.User" => "User.Eco2",
+        _ => layer.clone(),
+    }
+}
+
+pub fn layer_file(board: kicad_cli.model.BoardModel, layer: str, protel: bool) -> str {
+    let name = display_name(layer)
+    for l in board.layers {
+        if l.name == layer && !l.label.trim().is_empty() { name = l.label.trim().clone(); break }
+    }
+    for ch in ["/","\\",".","%",":","*","?","\"","<",">","|"] { name = name.replace(ch, "_") }
+    let ext = if !protel { "gbr" } else if layer == "F.Adhes" { "gta" }
+        else if layer == "B.Adhes" { "gba" } else { protel_extension(layer, board.copper_layers) }
+    "${board.name}-$name.$ext"
+}
+
+fn file_role(layer: str, count: i64) -> str {
+    match layer {
+        "F.Adhes" => "Glue,Top", "B.Adhes" => "Glue,Bot",
+        "Dwgs.User" => "OtherDrawing,Comment", "Cmts.User" => "Other,Comment",
+        "Eco1.User" => "Other,ECO1", "Eco2.User" => "Other,ECO2",
+        "Margin" | "F.CrtYd" | "B.CrtYd" => "Other,User",
+        _ => if layer.starts_with("User.") { "Other,User" } else { x2_file_function(layer,count) },
+    }
+}
+
+// Plot all selected layers, but omit non-manufacturing layers from the job.
+pub fn layer_job(board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str) -> str {
+    let listed: Vec<str> = []
+    for l in layers {
+        if l != "Margin" && !l.ends_with(".CrtYd") { listed.push(l.clone()) }
+    }
+    // Rewrite each manifest row independently. A custom label may itself
+    // be another layer's default name, so global substitutions can cascade.
+    let job = job_with_project(board, listed, protel, project)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for line in job.split("\n") {
+        if i < listed.len() && line.trim().starts_with("\"Path\":") {
+            let name = layer_file(board,listed[i],protel)
+            out.push_str("      \"Path\": ${std.json.encode(name)},")
+        } else if i < listed.len() && line.trim().starts_with("\"FileFunction\":") {
+            let layer = listed[i]
+            if layer.ends_with(".User") || layer.starts_with("User.") || layer.ends_with(".Adhes") {
+                let role = if layer.ends_with(".Adhes") { file_role(layer,board.copper_layers) } else { "Other,User" }
+                out.push_str("      \"FileFunction\": ${std.json.encode(role)},")
+            } else { out.push_str(line) }
+            i += 1
+        } else { out.push_str(line) }
+        out.push_byte(10)
+    }
+    out.to_str() ?? job
+}
+
+pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions,Vec<str>,Vec<str>,bool,Vec<str>)> {
+    let tree = kicad_sexpr.parse(src) catch { _ => return .None }
+    let setup = kicad_sexpr.child(src, tree, 0, "setup") ?? 0
+    let p = kicad_sexpr.child(src, tree, setup, "pcbplotparams") ?? 0
+    let mask = kicad_cli.model.child_arg(src,tree,p,"layerselection",0).lower().replace("_","")
+    let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).lower().replace("_","")
+    let format = kicad_cli.model.child_arg(src,tree,p,"outputformat",0)
+    let pdf: Vec<str> = []
+    if format == "4" {
+        // The saved plotter wins even when the job uses Gerber extensions.
+        pdf = ["pcb","export","pdf","--mode-single"]
+        let switches: [(str,str)] = [
+            ("plotframeref","--include-border-title"), ("plot_black_and_white","--black-and-white"),
+            ("sketchpadsonfab","--sp"), ("plotpadnumbers","--spn"), ("hidednponfab","--hdnp"),
+            ("sketchdnponfab","--sdnp"), ("crossoutdnponfab","--cdnp"),
+            ("subtractmaskfromsilk","--subtract-soldermask"), ("mirror","--mirror")
+        ]
+        for flag in switches {
+            if kicad_cli.model.child_arg(src,tree,p,flag.0,0) == "yes" { pdf.push(flag.1.clone()) }
+        }
+        let drill = kicad_cli.model.child_arg(src,tree,p,"drillshape",0)
+        if !drill.is_empty() { pdf.push("--drill-shape-opt"); pdf.push(drill) }
+    } else if !format.is_empty() && format != "1" { return .None }
+    for key in ["disableapertmacros","plotframeref","mirror","psnegative"] {
+        if !pdf.is_empty() && key != "psnegative" { continue }
+        if kicad_cli.model.child_arg(src,tree,p,key,0) == "yes" { return .None }
+    }
+    if !mask.is_empty() && !mask.starts_with("0x") && kicad_cli.model.parse_i64_loose(mask) == 0 { return .None }
+    let layers: Vec<str> = []
+    let overlays: Vec<str> = []
+    for l in board.layers {
+        if l.id < 0 || l.id >= 128 { return .None }
+        let id = l.id.to_u64()
+        let on = if mask.is_empty() { supports_overlay(l.name) }
+            else if !mask.starts_with("0x") { l.name.ends_with(".SilkS") }
+            else { selected(mask[2..mask.len()],id) }
+        if l.name.ends_with(".Cu") || on { layers.push(l.name.clone()) }
+    }
+    // A saved mask can refer to disabled inner copper and user layers.
+    if common.starts_with("0x") {
+        for name in ["B.Fab","B.CrtYd","B.Adhes","B.Mask","B.Paste","B.SilkS","F.Adhes","F.Mask","F.Paste","F.SilkS","F.CrtYd","F.Fab","Dwgs.User","Cmts.User","Eco1.User","Eco2.User","Edge.Cuts","Margin"] {
+            for l in board.layers {
+                if l.name == name && selected(common[2..common.len()],l.id.to_u64()) { overlays.push(name.clone()) }
+            }
+        }
+        for l in board.layers {
+            if !overlays.contains(l.name) && selected(common[2..common.len()],l.id.to_u64()) { overlays.push(l.name.clone()) }
+        }
+    }
+    let opts = GerberOptions {
+        x2: kicad_cli.model.child_arg(src,tree,p,"usegerberattributes",0) != "no",
+        netlist: kicad_cli.model.child_arg(src,tree,p,"usegerberadvancedattributes",0) != "no",
+        protel_ext: kicad_cli.model.child_arg(src,tree,p,"usegerberextensions",0) == "yes",
+        drill_origin: kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0) == "yes",
+        precision: if kicad_cli.model.child_arg(src,tree,p,"gerberprecision",0) == "5" { 5 } else { 6 },
+    }
+    let subtract = kicad_cli.model.child_arg(src,tree,p,"subtractmaskfromsilk",0) == "yes"
+    .Some((opts,move layers,move overlays,subtract,move pdf))
+}
+
+pub fn render_layer(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, common: [str], subtract: bool) -> str {
+    let tab = new_aperture_table()
+    let body = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..=common.len() {
+        let l = if i == 0 { layer.clone() } else { common[i-1].clone() }
+        if i > 0 && l == layer { continue }
+        draw(mut tab,mut body,board,l,opts,[])
+        if subtract && (l == "F.SilkS" || l == "B.SilkS") {
+            body.push_str("%LPC*%\n")
+            draw(mut tab,mut body,board,if l == "F.SilkS" { "F.Mask" } else { "B.Mask" },opts,[])
+            body.push_str("%LPD*%\n")
+        }
+    }
+    let role = file_role(layer,board.copper_layers)
+    let data = finish(tab,body,board,layer,opts,if layer == "Edge.Cuts" { "" } else { role })
+    if layer.ends_with(".Cu") || layer.ends_with(".Mask") || layer.ends_with(".Paste") ||
+        layer.ends_with(".Adhes") || layer.ends_with(".SilkS") { return data }
+    data.replace("%TF.FilePolarity,Positive*%\n","")
+}

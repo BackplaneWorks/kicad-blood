@@ -6,7 +6,7 @@ check judges each result with the pours refilled.
 
 The tracks differ; compared are the connections found, how many were closed, that
 no design rule error is new, and that what is said to be closed is connected."""
-import collections, json, re, shutil, struct, subprocess, sys, tempfile
+import collections, json, os, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from kipc import RUNTIME, fields, ld, one
@@ -14,6 +14,10 @@ from plan_route_test import nets_of, plain, tree
 from zone_test import ORACLE, session
 
 NETS = 30
+# Bound the product of the two pools. Each board can run two servers
+# and a full KiCad DRC at once. Use one worker on memory-limited hosts.
+JOBS = max(1, int(os.environ.get("KICAD_SKETCH_JOBS", "3")))
+PER_BOARD = min(3, JOBS)
 
 
 def stripped(board, root):
@@ -61,7 +65,7 @@ def compare(server, board):
         copy, cut, pads = stripped(board, root)
         if not cut:
             return print(f"{Path(board).stem}: no net to strip") or (0, 0, 0)
-        with ThreadPoolExecutor(3) as pool:
+        with ThreadPoolExecutor(PER_BOARD) as pool:
             a, b, c = pool.submit(route, [server], copy, pads), pool.submit(route, ORACLE, copy, pads), pool.submit(judged, copy)
             (mine, (errors, loose, got)), (ref, (kerrors, kloose, _)), (before, open0, _) = a.result(), b.result(), c.result()
     bad = []
@@ -84,7 +88,7 @@ def compare(server, board):
 
 
 if __name__ == "__main__":
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(JOBS // PER_BOARD) as pool:
         rows = list(pool.map(lambda b: compare(sys.argv[1], b), sys.argv[2:]))
     print(f"closed {sum(r[1] for r in rows)} here, {sum(r[2] for r in rows)} in KiCad")
     # Either router may find a way the other misses; far fewer is a fault.

@@ -271,7 +271,7 @@ def leftovers(want, have):
 
 def export(cli, fmt, board, dest):
     flags = ["--compression", "none"] if fmt == "odb" else []
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")} | {"BLOOD_KICAD_UNVERIFIED": "1"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
     t = time.monotonic()
     r = subprocess.run([cli, "pcb", "export", fmt, *flags, "-o", str(dest), str(board)], capture_output=True, text=True, env=env)
     if r.returncode or not dest.exists(): raise RuntimeError(f"{cli} {fmt} {board.name}: status {r.returncode}\n{r.stderr or r.stdout}")
@@ -307,7 +307,7 @@ def main():
     for b in boards:
         if not b.is_file(): sys.exit(f"missing board: {b}")
     jobs = [(cli, f, b, "-v" in sys.argv) for f in formats for b in boards]
-    with concurrent.futures.ProcessPoolExecutor(min(6, len(jobs))) as pool: results = list(pool.map(compare, jobs))
+    with concurrent.futures.ProcessPoolExecutor(min(int(os.environ.get("KICAD_INTERCHANGE_JOBS", "1")), len(jobs))) as pool: results = list(pool.map(compare, jobs))
     for _, text in results: print(text)
     sys.exit(any(bad for bad, _ in results))
 
