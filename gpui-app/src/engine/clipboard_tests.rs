@@ -64,28 +64,36 @@ fn other_text_is_refused() {
 
 #[test]
 fn hierarchical_sheet_clipboard_renews_uuids_shifts_and_deduplicates() {
-    let text = r#"(lib_symbols)
-    (sheet (at 20 20) (size 30 20) (uuid "sh-1")
+    let sh_uuid = "11111111-1111-4111-8111-111111111111";
+    let text = format!(
+        r#"(lib_symbols)
+    (sheet (at 20 20) (size 30 20) (uuid "{sh_uuid}")
       (property "Sheetname" "Channel 1" (at 20 19 0))
       (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
-      (pin "VIN" input (at 20 25 180) (uuid "pin-1"))
-      (instances (project "old" (path "/old-root" (page "2")))))"#;
-    let mut clip = Clip::parse(text).unwrap();
+      (pin "VIN" input (at 20 25 180) (uuid "22222222-2222-4222-8222-222222222222"))
+      (instances (project "demo" (path "/root-1" (page "2")))))"#
+    );
+    let mut clip = Clip::parse(&text).unwrap();
     assert!(!clip.board && clip.left_out == 0 && clip.items.len() == 1);
+    let orig = HashMap::from([(0usize, clip.items[0].clone())]);
 
+    // Copy+paste while original sheet is still present: UUID renews, Sheetname deduplicates.
     renew(&mut clip.items);
     board_edits::shift(&mut clip.items[0], [10.0, 5.0]);
-    let target = sexpr::parse(r#"(kicad_sch (uuid "root-1")
-      (sheet (at 20 20) (size 30 20) (uuid "existing")
+    let target = sexpr::parse(&format!(
+        r#"(kicad_sch (uuid "root-1")
+      (sheet (at 20 20) (size 30 20) (uuid "{sh_uuid}")
         (property "Sheetname" "Channel 1" (at 20 19 0))
         (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
-        (instances (project "demo" (path "/root-1" (page "2"))))))"#).unwrap();
+        (instances (project "demo" (path "/root-1" (page "2"))))))"#
+    ))
+    .unwrap();
     let paths = sexpr::parse(r#"(instances (project "demo" (path "/root-1")))"#).unwrap();
-    fit_pasted_sheets(&mut clip.items, &target, &paths);
+    fit_pasted_sheets(&mut clip.items, &target, &paths, std::path::Path::new(""), &orig).unwrap();
 
     let sh = &clip.items[0];
-    assert_ne!(sh.get("uuid").unwrap().arg(0), "sh-1");
-    assert_ne!(sh.get("pin").unwrap().get("uuid").unwrap().arg(0), "pin-1");
+    assert_ne!(sh.get("uuid").unwrap().arg(0), sh_uuid);
+    assert_ne!(sh.get("pin").unwrap().get("uuid").unwrap().arg(0), "22222222-2222-4222-8222-222222222222");
     assert_eq!(sh.get("at").unwrap().compact(), "(at 30 25)");
     assert_eq!(sh.get("size").unwrap().compact(), "(size 30 20)");
     assert_eq!(sh.get("pin").unwrap().get("at").unwrap().compact(), "(at 30 30 180)");
@@ -95,6 +103,42 @@ fn hierarchical_sheet_clipboard_renews_uuids_shifts_and_deduplicates() {
     assert_eq!(file, "channel.kicad_sch");
     assert_eq!(sh.at(&["instances", "project", "path"]).unwrap().arg(0), "/root-1");
     assert_eq!(sh.at(&["instances", "project", "path", "page"]).unwrap().arg(0), "3");
+
+    // Cut+paste back into the same parent (original sheet no longer in target): preserves sheet UUID + Sheetname + page.
+    let mut cut_clip = Clip::parse(&text).unwrap();
+    renew(&mut cut_clip.items);
+    let empty_target = sexpr::parse(r#"(kicad_sch (uuid "root-1"))"#).unwrap();
+    fit_pasted_sheets(&mut cut_clip.items, &empty_target, &paths, std::path::Path::new(""), &orig).unwrap();
+    let cut_sh = &cut_clip.items[0];
+    assert_eq!(cut_sh.get("uuid").unwrap().arg(0), sh_uuid);
+    assert_eq!(cut_sh.all("property").find(|p| p.arg(0) == "Sheetname").unwrap().arg(1), "Channel 1");
+    assert_eq!(cut_sh.at(&["instances", "project", "path", "page"]).unwrap().arg(0), "2");
+
+    assert_eq!(cut_sh.at(&["pin", "uuid"]).unwrap().arg(0), "22222222-2222-4222-8222-222222222222");
+    let mut other = Clip::parse(&text).unwrap();
+    renew(&mut other.items);
+    let dest = sexpr::parse(r#"(instances (project "demo" (path "/root-1/other")))"#).unwrap();
+    fit_pasted_sheets(&mut other.items, &empty_target, &dest, std::path::Path::new(""), &orig).unwrap();
+    assert_ne!(other.items[0].get("uuid").unwrap().arg(0), sh_uuid);
+
+    // Direct and indirect recursive sheet paste are both refused.
+    let dir = std::env::temp_dir().join(format!("kb-sheet-cycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("channel.kicad_sch"),
+        r#"(kicad_sch (uuid "ch-file-uuid") (sheet (uuid "sub") (property "Sheetfile" "root.kicad_sch")))"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("root.kicad_sch"), r#"(kicad_sch (uuid "root-1"))"#).unwrap();
+    let mut self_clip = Clip::parse(&text).unwrap();
+    let ch_target = sexpr::parse(r#"(kicad_sch (uuid "ch-file-uuid"))"#).unwrap();
+    let err_self = fit_pasted_sheets(&mut self_clip.items, &ch_target, &paths, &dir, &orig).unwrap_err();
+    assert!(err_self.contains("recursive"), "unexpected error: {err_self}");
+    let mut indirect_clip = Clip::parse(&text).unwrap();
+    let err_indirect = fit_pasted_sheets(&mut indirect_clip.items, &empty_target, &paths, &dir, &orig).unwrap_err();
+    assert!(err_indirect.contains("recursive"), "unexpected error: {err_indirect}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -120,10 +164,12 @@ fn hierarchical_sheet_cut_copy_paste_and_undo() {
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before, "undo duplicate sheet restores exact bytes");
 
-    // Cut and paste back in place: preserves Sheetname and restores count; undo restores exact bytes.
+    // Cut and paste back in place: preserves Sheet UUID + Sheetname and restores count; undo restores exact bytes.
+    let orig_uuid = doc.uuid(sheet_id).unwrap();
     doc.apply(&Edit::Delete { ids: vec![sheet_id] }).unwrap();
     let made_back = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [0., 0.], taken: None }).unwrap();
     assert_eq!(made_back.len(), 1);
+    assert_eq!(doc.uuid(made_back[0]).unwrap(), orig_uuid, "cut+paste back preserves sheet UUID for child instance paths");
     doc.undo().unwrap();
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before, "undo cut+paste sheet restores exact bytes");
@@ -293,4 +339,50 @@ fn footprint_internal_groups_reference_the_new_shapes() {
     let shape = items[0].at(&["fp_line", "uuid"]).unwrap().arg(0);
     assert_ne!(shape, "b");
     assert_eq!(items[0].at(&["group", "members"]).unwrap().arg(0), shape);
+}
+
+#[test]
+#[ignore = "KICAD_TEST_ROOT pointing at the Quad Power Profiler schematic and a real Blood library"]
+fn moved_repeated_sheet_keeps_child_references_and_board_links() {
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_ROOT").unwrap());
+    let mut doc = Document::open(&root).unwrap();
+    let before = doc.text().unwrap();
+    let parse_file = |path: PathBuf| sexpr::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let child = parse_file(root.with_file_name("channel.kicad_sch"));
+    let pcb = parse_file(root.with_extension("kicad_pcb"));
+    let check = |source: &str| {
+        let parent = sexpr::parse(source).unwrap();
+        let sheet = parent.all("sheet").find(|s| s.all("property").any(|p|
+            p.arg(0) == "Sheetname" && p.arg(1) == "Channel 4")).unwrap();
+        let uuid = sheet.get("uuid").unwrap().arg(0);
+        let path = format!("/{}/{}", parent.get("uuid").unwrap().arg(0), uuid);
+        let mut symbols = HashMap::new();
+        for sym in child.all("symbol") {
+            if let Some(reference) = instances::reference(sym, "quad_power_profiler", Some(&path)) {
+                symbols.insert(format!("/{uuid}/{}", sym.get("uuid").unwrap().arg(0)), reference);
+            }
+        }
+        assert!(symbols.values().any(|r| r == "D514"));
+        let mut linked = 0;
+        for fp in pcb.all("footprint") {
+            if let Some(key) = fp.get("path").map(|p| p.arg(0))
+                && let Some(reference) = symbols.get(&key) {
+                assert_eq!(fp.all("property").find(|p| p.arg(0) == "Reference").unwrap().arg(1), *reference);
+                linked += 1;
+            }
+        }
+        assert!(linked > 100);
+        eprintln!("{} symbol paths, {linked} footprint links", symbols.len());
+        (uuid, sheet.get("instances").unwrap().compact(), symbols,
+            sheet.all("pin").map(|p| p.get("uuid").unwrap().arg(0)).collect::<Vec<_>>())
+    };
+    let expected = check(&before);
+    let id = doc.find(&expected.0).unwrap();
+    let text = doc.copy_out(&[id], [0.; 2]).unwrap();
+    doc.apply(&Edit::Delete { ids: vec![id] }).unwrap();
+    doc.apply(&Edit::Paste { text, from: [0.; 2], to: [5.08, 0.], taken: None }).unwrap();
+    assert!(check(&doc.text().unwrap()) == expected);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
 }

@@ -7,6 +7,11 @@ namespace pcbnew.polygon
 pub struct Obstacle {
     pub rings: Vec<Vec<Point>>
     pub gap: i64 = 0
+    /// `gap` already holds the arc error, so the corners' chords may cut in.
+    pub inscribed: bool = false
+    /// Copper of a higher zone on another net. It comes out of the finished
+    /// fill, which is then pruned a second time.
+    pub late: bool = false
 }
 
 @derive(std.Json)
@@ -16,9 +21,16 @@ pub struct Thermal {
     pub gap: i64
     pub width: i64
     pub angle_rad: f64 = 0.0
+    /// Half extents of the pad in its own frame, and that frame's turn.
+    /// Zero extents mean a round pad: a square of `radius` at `angle_rad`.
+    pub half: Point = Point { x: 0, y: 0 }
+    pub turn_rad: f64 = 0.0
     /// Per-layer pad primitives already expanded by the thermal gap.
     /// If omitted, use the circular pad specified by center and radius.
     pub knockout: Vec<Obstacle> = []
+    /// The pad's own copper, given when it lies just outside the zone. It then
+    /// gets a relief only if the apron over the neighbours reaches it.
+    pub beside: Vec<Vec<Point>> = []
     /// Optional drilled hole knockout (re-subtracted after adding spokes).
     pub hole: Vec<Vec<Point>> = []
 }
@@ -34,16 +46,23 @@ pub struct Zone {
     pub max_error: i64 = 0
     pub half_steps: u64 = 8
     pub board_clip: Vec<Vec<Point>> = []
-    /// Outlines touching a boundary between same-net copper and a hatch.
-    pub hatch_neighbors: Vec<Vec<Point>> = []
-    /// Higher-priority same-net hatches own the voids between their bars.
-    pub hatch_reservations: Vec<Vec<Point>> = []
+    /// Outlines of the same-net zones this one touches. Pruning may reach
+    /// one minimum width into them, so no divots open along the shared edge.
+    pub neighbor_outlines: Vec<Vec<Point>> = []
+    /// What higher-priority zones of the same net keep for themselves: their
+    /// copper, or for a hatch its whole outline.
+    pub reservations: Vec<Vec<Point>> = []
+    /// Unfilled jobs of the touching same-net zones. They are filled only
+    /// when an island of this zone finds no pad, track or via of its own.
+    pub same_net: Vec<Zone> = []
     pub obstacles: Vec<Obstacle> = []
     pub thermals: Vec<Thermal> = []
     pub anchors: Vec<Point> = []
     /// Same-net track/arc copper shapes that connect any island they overlap
     /// (e.g. a track crossing a hatched zone with endpoints outside or in hatch holes).
     pub anchor_shapes: Vec<Vec<Point>> = []
+    /// Fully connected vias, which a hatch keeps on its bars.
+    pub solid_vias: Vec<Vec<Point>> = []
     pub remove_islands: bool = false
     pub preserve_if_all_isolated: bool = false
     pub island_area_nm2: i64 = 0
@@ -96,10 +115,29 @@ priv fn build_hatch_hole(hole_size: i64, gap: i64, min_thick: i64, level: i64, s
     base
 }
 
+/// Grow or shrink as KiCad does; plain steps when no arc error is given.
+priv fn grow(z: Zone, paths: Vec<Vec<Point>>, distance: i64, strategy: CornerStrategy, normalized: bool) -> Vec<Vec<Point>> {
+    if z.max_error > 0 { return inflate(paths, distance, z.max_error, strategy, normalized) }
+    offset_with(paths, distance, z.half_steps, strategy, normalized)
+}
+
+priv fn encloses_any(hole: Vec<Point>, rings: Vec<Vec<Point>>, tree: kicad_geom.RTree) -> bool {
+    let box = ring_box(hole, 0)
+    for i in kicad_geom.query(tree, box) {
+        let b = ring_box(rings[i], 0)
+        if b.lo.x < box.lo.x || b.lo.y < box.lo.y || b.hi.x > box.hi.x || b.hi.y > box.hi.y { continue }
+        if !in_ring(hole, point((b.lo.x + b.hi.x) / 2, (b.lo.y + b.hi.y) / 2)) { continue }
+        let within = true
+        for p in rings[i] { if !in_ring(hole, p) { within = false; break } }
+        if within { return true }
+    }
+    false
+}
+
 /// KiCad `ZONE_FILLER::fillHatchZone` (zone_filler.cpp:5746-5900):
 /// rotated grid of chamfered/filleted square holes, clipped by deflated fill border
 /// and filtered by `hatch_min_hole_area`.
-priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone, protect: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
     if paths.is_empty() { return paths.clone() }
     let gap = if z.hatch_gap > 0 { z.hatch_gap } else if z.hatch_pitch > z.hatch_width { z.hatch_pitch - z.hatch_width } else { 0 }
     if gap <= 0 || z.hatch_width <= 0 { return paths.clone() }
@@ -161,8 +199,7 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         std.num.max(thickness - z.minimum, max_err * 2)
     }
     let clip_poly = if deflate_d > 0 {
-        let clip_steps = if max_err > 0 { arc_steps(deflate_d, max_err) } else { z.half_steps }
-        offset_with(paths, -deflate_d, clip_steps, .Chamfer, true)
+        grow(z, paths, -deflate_d, .Chamfer, true)
     } else {
         paths.clone()
     }
@@ -171,19 +208,28 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     // The core may reach across a shared edge. Keep openings inside the
     // original zone by a full minimum thickness before reinflation.
     if z.minimum > 0 && z.hatch_gap > 0 {
-        let steps = if max_err > 0 { arc_steps(z.minimum, max_err) } else { z.half_steps }
-        let inset = offset_with(z.outline, -z.minimum, steps, .Chamfer, true)
+        let inset = grow(z, z.outline, -z.minimum, .Chamfer, true)
         clipped = boolean(clipped, inset, .Intersection)
     }
     if clipped.is_empty() { return paths.clone() }
 
     // Filter out truncated holes smaller than `hatch_min_hole_area`
     let kept_holes: Vec<Vec<Point>> = []
+    let guards: Vec<Vec<Point>> = []
+    let guard_boxes: Vec<kicad_geom.Entry> = []
+    for ring in protect {
+        if ring.is_empty() || area2([ring.clone()]) <= 0 { continue }
+        guard_boxes.push(kicad_geom.Entry { area: ring_box(ring, 0), id: guards.len() })
+        guards.push(ring.clone())
+    }
+    let guard_tree = kicad_geom.pack(move guard_boxes)
     for ring in clipped {
         let a2 = area2([ring.clone()])
-        if a2 < 0 || a2 >= min_area2 {
-            kept_holes.push(ring.clone())
-        }
+        if a2 >= 0 && a2 < min_area2 { continue }
+        // A hole around a whole relief, clearance or via would leave it
+        // without a bar to stand on.
+        if a2 >= 0 && !guards.is_empty() && encloses_any(ring, guards, guard_tree) { continue }
+        kept_holes.push(ring.clone())
     }
     if kept_holes.is_empty() { return paths.clone() }
     boolean(paths, kept_holes, .Difference)
@@ -300,25 +346,24 @@ priv fn owner(paths: Vec<Vec<Point>>, rays: Vec<Vec<RayBlock>>, tree: kicad_geom
     paths.len()
 }
 
-priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
-    let entries: Vec<kicad_geom.Entry> = []
-    let areas: Vec<i64> = []
-    let parent: Vec<u64> = []
-    let connected: Set<u64> = Set.new()
-    for i in 0..paths.len() {
-        let p = paths[i][0]
-        let q = kicad_geom.Point { x: p.x, y: p.y }
-        let box = kicad_geom.bounds(q, q)
-        for v in paths[i] {
-            let a = kicad_geom.Point { x: v.x, y: v.y }
-            box = kicad_geom.merge(box, kicad_geom.bounds(a, a))
-        }
-        entries.push(kicad_geom.Entry { area: box, id: i })
-        areas.push(area2([paths[i].clone()]))
-        parent.push(i)
-    }
-    let tree = kicad_geom.pack(move entries)
+/// Exterior rings with their holes, the area each covers, and which of them
+/// hold a pad, track or via of the net.
+priv struct Pieces {
+    paths: Vec<Vec<Point>>
+    rays: Vec<Vec<RayBlock>>
+    tree: kicad_geom.RTree
+    areas: Vec<i64>
+    parent: Vec<u64>
+    total: Vec<i64>
+    connected: Set<u64>
+}
+
+priv fn pieces(paths: Vec<Vec<Point>>, z: Zone) -> Pieces {
+    let (tree, areas) = build_ring_index(paths)
     let rays = ray_index(paths)
+    let parent: Vec<u64> = []
+    for i in 0..paths.len() { parent.push(i) }
+    let connected: Set<u64> = Set.new()
     let total = areas.clone()
     let empty_set: Set<u64> = Set.new()
     for i in 0..paths.len() {
@@ -327,10 +372,9 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         // If only one larger ring's bbox covers it, that ring is guaranteed to be its parent.
         let p = paths[i][0]
         let pos = kicad_geom.Point { x: p.x, y: p.y }
-        let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
         let larger: u64 = 0
         let only_id = paths.len()
-        for h in hits {
+        for h in kicad_geom.query(tree, kicad_geom.bounds(pos, pos)) {
             let sz = if areas[h] < 0 { -areas[h] } else { areas[h] }
             if sz > -areas[i] {
                 larger += 1
@@ -345,73 +389,140 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         let id = owner(paths, rays, tree, areas, p, 0, connected, true)
         if id < paths.len() && areas[id] > 0 { let _ = connected.insert(id) }
     }
-    // Thermal-relief TH pads have their center inside the drilled hole; check their
-    // spoke/annular-ring points so any island connected to at least one thermal pad
-    // is kept (matching KiCad's IsOrphaned() == (m_originPad == nullptr)).
-    if !z.thermals.is_empty() {
-        for tidx in 0..z.thermals.len() {
-            let t = z.thermals[tidx]
-            if t.width <= 0 || t.hole.is_empty() { continue }
-            let ring_r = t.radius / 2
-            for k in 0..4 {
-                let a = t.angle_rad + k.to_f64() * 1.5707963267948966
-                let probe = point(
-                    t.center.x + std.f64.round(ring_r.to_f64() * std.f64.cos(a)).to_i64(),
-                    t.center.y + std.f64.round(ring_r.to_f64() * std.f64.sin(a)).to_i64()
-                )
-                let id = owner(paths, rays, tree, areas, probe, 0, connected, true)
-                if id < paths.len() && areas[id] > 0 {
-                    let _ = connected.insert(id)
-                }
-            }
-        }
-    }
-    // A track may cut a shared edge into several independent bridges.
-    // Check each component against the overlap before trimming the apron.
-    if !z.hatch_neighbors.is_empty() {
-        for i in 0..paths.len() {
-            if areas[i] <= 0 || connected.contains(i) { continue }
-            let component: Vec<Vec<Point>> = [paths[i].clone()]
-            if !overlaps(component, z.hatch_neighbors, 0) { continue }
-            for j in 0..paths.len() {
-                if areas[j] < 0 && parent[j] == i { component.push(paths[j].clone()) }
-            }
-            if !boolean(component, z.hatch_neighbors, .Intersection).is_empty() {
-                let _ = connected.insert(i)
-            }
-        }
-    }
     if !z.anchor_shapes.is_empty() {
         // A track can anchor several islands. Restrict the exact intersection
         // to its local candidates instead of clipping every track per island.
         let (anchors, _) = build_ring_index(z.anchor_shapes)
         for i in 0..paths.len() {
             if areas[i] <= 0 || connected.contains(i) { continue }
-            let component: Vec<Vec<Point>> = [paths[i].clone()]
-            let .Some((lo, hi)) = rings_bounds(component) else { continue }
-            let box = kicad_geom.bounds(kicad_geom.Point { x: lo.x, y: lo.y }, kicad_geom.Point { x: hi.x, y: hi.y })
             let nearby: Vec<Vec<Point>> = []
-            for j in kicad_geom.query(anchors, box) { nearby.push(z.anchor_shapes[j].clone()) }
+            for j in kicad_geom.query(anchors, ring_box(paths[i], 0)) { nearby.push(z.anchor_shapes[j].clone()) }
             if nearby.is_empty() { continue }
+            let component: Vec<Vec<Point>> = [paths[i].clone()]
             for j in 0..paths.len() {
                 if areas[j] < 0 && parent[j] == i { component.push(paths[j].clone()) }
             }
-            if !boolean(component, nearby, .Intersection).is_empty() {
-                let _ = connected.insert(i)
+            if !boolean(component, nearby, .Intersection).is_empty() { let _ = connected.insert(i) }
+        }
+    }
+    Pieces { paths: paths.clone(), rays: move rays, tree: move tree, areas: move areas, parent: move parent, total: move total, connected: move connected }
+}
+
+/// Is `p` in `piece` or, give or take rounding, on its edge?
+priv fn holds(s: Pieces, piece: u64, p: Point) -> bool {
+    let grown = kicad_geom.Box { lo: kicad_geom.Point { x: p.x - 2, y: p.y - 2 }, hi: kicad_geom.Point { x: p.x + 2, y: p.y + 2 } }
+    let inside = false
+    for i in kicad_geom.query(s.tree, grown) {
+        if s.parent[i] != piece { continue }
+        if on_edge(s.paths[i], s.rays[i], p) { return true }
+        if indexed_hit(s.paths[i], s.rays[i], p) {
+            if i == piece { inside = true } else { return false }
+        }
+    }
+    inside
+}
+
+priv fn on_edge(path: Vec<Point>, blocks: Vec<RayBlock>, p: Point) -> bool {
+    let a = path[path.len()-1]
+    let start: u64 = 0
+    let k: u64 = 0
+    while start < path.len() {
+        let end = if blocks.is_empty() { path.len() } else { std.num.min(start + 32, path.len()) }
+        if !blocks.is_empty() {
+            let block = blocks[k]
+            k += 1
+            if p.y < block.ymin - 2 || p.y > block.ymax + 2 || p.x < block.xmin - 2 || p.x > block.xmax + 2 {
+                a = path[end-1]
+                start = end
+                continue
             }
         }
+        for j in start..end {
+            let b = path[j]
+            if p.x >= std.num.min(a.x, b.x) - 2 && p.x <= std.num.max(a.x, b.x) + 2 &&
+                p.y >= std.num.min(a.y, b.y) - 2 && p.y <= std.num.max(a.y, b.y) + 2 {
+                let u = sub(b, a)
+                let len = std.f64.sqrt(u.x.to_f64() * u.x.to_f64() + u.y.to_f64() * u.y.to_f64())
+                if len == 0.0 || std.f64.abs(cross(u, sub(p, a)).to_f64()) <= 2.0 * len { return true }
+            }
+            a = b
+        }
+        start = end
+    }
+    false
+}
+
+/// Two pieces of different zones touch when a corner of one lies in the other.
+priv fn touch(a: Pieces, i: u64, b: Pieces, j: u64) -> bool {
+    let ba = ring_box(a.paths[i], 2)
+    let bb = ring_box(b.paths[j], 2)
+    if ba.lo.x > bb.hi.x || bb.lo.x > ba.hi.x || ba.lo.y > bb.hi.y || bb.lo.y > ba.hi.y { return false }
+    for p in a.paths[i] {
+        if p.x >= bb.lo.x && p.x <= bb.hi.x && p.y >= bb.lo.y && p.y <= bb.hi.y && holds(b, j, p) { return true }
+    }
+    for p in b.paths[j] {
+        if p.x >= ba.lo.x && p.x <= ba.hi.x && p.y >= ba.lo.y && p.y <= ba.hi.y && holds(a, i, p) { return true }
+    }
+    false
+}
+
+/// Pieces of this zone that reach a connected piece through the copper of the
+/// same-net zones around it.
+priv fn join_neighbors(mut own: Pieces, z: Zone) {
+    let sets: Vec<Pieces> = [own.clone()]
+    for n in z.same_net {
+        // The lower zone pours up to this one's copper, the higher zone has
+        // already taken its share.
+        let job = n.clone()
+        if z.priority > n.priority {
+            let owned = if z.hatch_width > 0 { z.outline.clone() } else { own.paths.clone() }
+            for ring in owned { job.reservations.push(ring.clone()) }
+        }
+        sets.push(pieces(fill_raw(job), job))
+    }
+    // Spread from the connected pieces until nothing new is reached.
+    let queue: Vec<(u64, u64)> = []
+    for k in 0..sets.len() {
+        for i in 0..sets[k].paths.len() { if sets[k].connected.contains(i) { queue.push((k, i)) } }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let (k, i) = queue[at]
+        at += 1
+        let box = ring_box(sets[k].paths[i], 2)
+        for n in 0..sets.len() {
+            if n == k { continue }
+            for j in kicad_geom.query(sets[n].tree, box) {
+                if sets[n].areas[j] <= 0 || sets[n].connected.contains(j) { continue }
+                if touch(sets[k], i, sets[n], j) {
+                    let _ = sets[n].connected.insert(j)
+                    queue.push((n, j))
+                }
+            }
+        }
+    }
+    own.connected = sets[0].connected.clone()
+}
+
+priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    if paths.is_empty() { return paths.clone() }
+    let own = pieces(paths, z)
+    if !z.same_net.is_empty() {
+        let loose = false
+        for i in 0..paths.len() { if own.areas[i] > 0 && !own.connected.contains(i) { loose = true } }
+        if loose { join_neighbors(mut own, z) }
     }
     // KiCad ZONE_FILLER::RemoveIslands (zone_filler.cpp:907):
     // When every outline across all layers of a zone is isolated (unconnected pour),
     // skip island removal and preserve the pour as-is.
-    if connected.is_empty() && z.preserve_if_all_isolated {
+    if own.connected.is_empty() && z.preserve_if_all_isolated {
         return paths.clone()
     }
     let keep: Vec<Vec<Point>> = []
     for i in 0..paths.len() {
-        let id = parent[i]
+        let id = own.parent[i]
         if id >= paths.len() { continue }
-        if connected.contains(id) || (z.island_area_nm2 > 0 && total[id] / 2 >= z.island_area_nm2) {
+        if own.connected.contains(id) || (z.island_area_nm2 > 0 && own.total[id] / 2 >= z.island_area_nm2) {
             keep.push(paths[i].clone())
         }
     }
@@ -423,24 +534,143 @@ priv fn drop_small_polygons(paths: Vec<Vec<Point>>, min_size: i64) -> Vec<Vec<Po
     let keep: Vec<Vec<Point>> = []
     for ring in paths {
         if ring.len() < 3 { continue }
-        let area = area2([ring.clone()])
-        if area < 0 {
-            keep.push(ring.clone())
-            continue
-        }
-        let lo = ring[0]
-        let hi = lo
-        for p in ring {
-            lo.x = std.num.min(lo.x, p.x)
-            lo.y = std.num.min(lo.y, p.y)
-            hi.x = std.num.max(hi.x, p.x)
-            hi.y = std.num.max(hi.y, p.y)
-        }
-        if (hi.x - lo.x) >= min_size || (hi.y - lo.y) >= min_size {
-            keep.push(ring.clone())
-        }
+        if area2([ring.clone()]) < 0 || spans(ring, min_size) { keep.push(ring.clone()) }
     }
     keep
+}
+
+priv fn spans(ring: Vec<Point>, size: i64) -> bool {
+    let box = ring_box(ring, 0)
+    box.hi.x - box.lo.x >= size || box.hi.y - box.lo.y >= size
+}
+
+/// Two corners of the deflated copper that stand within a minimum width of
+/// each other. KiCad runs a zero-width line between them.
+@derive(Copy)
+priv struct Bridge {
+    ring: u64
+    from: Point
+    to: Point
+}
+
+@derive(Copy)
+priv struct Corner {
+    at: Point
+    before: Point
+    after: Point
+    ring: u64
+    /// Where it stands along its ring, by count and by length.
+    slot: u64
+    along: f64
+}
+
+priv fn turn(a: Point, b: Point, c: Point) -> i64 {
+    (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+}
+
+priv fn dot_box(p: Point, grow: i64) -> kicad_geom.Box {
+    kicad_geom.Box { lo: kicad_geom.Point { x: p.x - grow, y: p.y - grow }, hi: kicad_geom.Point { x: p.x + grow, y: p.y + grow } }
+}
+
+/// Whether no inward corner stands in the triangle a corner makes with its
+/// neighbours; `ring` limits the search to one ring.
+priv fn is_ear(c: Corner, dents: Vec<Corner>, tree: kicad_geom.RTree, ring: Option<u64>) -> bool {
+    for i in kicad_geom.query(tree, ring_box([c.before, c.at, c.after], 0)) {
+        let d = dents[i]
+        if ring is .Some(only) { if d.ring != only { continue } }
+        if d.at == c.before || d.at == c.after { continue }
+        if turn(c.before, c.at, d.at) >= 0 && turn(c.at, c.after, d.at) >= 0 && turn(c.after, c.before, d.at) >= 0 { return false }
+    }
+    true
+}
+
+/// ZONE_FILLER::connect_nearby_polys.
+priv fn bridges(paths: Vec<Vec<Point>>, reach: i64) -> Vec<Bridge> {
+    let out: Vec<Bridge> = []
+    let corners: Vec<Corner> = []
+    let lengths: Vec<f64> = []
+    let counts: Vec<u64> = []
+    let spots: Vec<kicad_geom.Entry> = []
+    for r in 0..paths.len() {
+        let along: f64 = 0.0
+        let n = paths[r].len()
+        for i in 0..n {
+            let at = paths[r][i]
+            let after = paths[r][(i + 1) % n]
+            let before = paths[r][(i + n - 1) % n]
+            if turn(before, at, after) > 0 {
+                spots.push(kicad_geom.Entry { area: dot_box(at, 0), id: corners.len() })
+                corners.push(Corner { at, before, after, ring: r, slot: i, along })
+            }
+            let step = sub(after, at)
+            along += std.f64.sqrt((step.x * step.x + step.y * step.y).to_f64())
+        }
+        lengths.push(along)
+        counts.push(n)
+    }
+    if corners.len() < 2 { return out }
+    let tree = kicad_geom.pack(move spots)
+    let dents: Vec<Corner> = []
+    let dent_tree = kicad_geom.pack([])
+    let indexed = false
+    let taken: Set<(u64, u64)> = Set.new()
+    for i in 0..corners.len() {
+        let c = corners[i]
+        if taken.contains((c.ring, c.slot)) { continue }
+        let near: Vec<(i64, u64)> = []
+        for j in kicad_geom.query(tree, dot_box(c.at, reach)) {
+            let d = corners[j]
+            if d.ring == c.ring {
+                let way = std.f64.abs(d.along - c.along)
+                if std.f64.min(way, lengths[c.ring] - way) < reach.to_f64() { continue }
+            }
+            let v = sub(d.at, c.at)
+            let far = v.x * v.x + v.y * v.y
+            if far > 0 && far < reach * reach { near.push((far, j)) }
+        }
+        if near.is_empty() { continue }
+        if !indexed {
+            indexed = true
+            let entries: Vec<kicad_geom.Entry> = []
+            for r in 0..paths.len() {
+                let n = paths[r].len()
+                for k in 0..n {
+                    let at = paths[r][k]
+                    let before = paths[r][(k + n - 1) % n]
+                    let after = paths[r][(k + 1) % n]
+                    if turn(before, at, after) > 0 { continue }
+                    entries.push(kicad_geom.Entry { area: dot_box(at, 0), id: dents.len() })
+                    dents.push(Corner { at, before, after, ring: r, slot: k, along: 0.0 })
+                }
+            }
+            dent_tree = kicad_geom.pack(move entries)
+        }
+        if !is_ear(c, dents, dent_tree, .None) { continue }
+        near.sort()
+        for entry in near {
+            let d = corners[entry.1]
+            if !is_ear(d, dents, dent_tree, .Some(d.ring)) { continue }
+            let _ = taken.insert((c.ring, c.slot))
+            if !taken.contains((d.ring, d.slot)) {
+                out.push(Bridge { ring: c.ring, from: c.at, to: d.at })
+                // One bridge does for the corners around it.
+                for e in [c, d] {
+                    let n = counts[e.ring]
+                    for k in 0..5 { let _ = taken.insert((e.ring, (e.slot + n + n + k - 2) % n)) }
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Inflate deflated copper together with its bridges.
+priv fn regrow(z: Zone, core: Vec<Vec<Point>>, links: Vec<Bridge>, radius: i64) -> Vec<Vec<Point>> {
+    if links.is_empty() { return grow(z, core, radius, .Round, true) }
+    let spikes: Vec<(u64, Point, Point)> = []
+    for link in links { spikes.push((link.ring, link.from, link.to)) }
+    inflate_spiked(core, spikes, radius, z.max_error, z.half_steps)
 }
 
 priv fn rings_bounds(a: Vec<Vec<Point>>) -> Option<(Point, Point)> {
@@ -610,242 +840,277 @@ pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, 
     reports
 }
 
-pub fn fill(z: Zone) -> Vec<Vec<Point>> {
-    let copper = boolean(z.outline, [], .Union)
-    if !z.board_clip.is_empty() {
-        copper = boolean(copper, z.board_clip, .Intersection)
+/// The four thermal spokes of KiCad's ZONE_FILLER::buildThermalSpokes. Each
+/// is a flat-ended bar from the pad's centre to just beyond the relief; the
+/// point at index 3 is the one tested against the zone's copper.
+priv fn thermal_spokes(t: Thermal, reach: i64) -> Vec<Vec<Point>> {
+    let round_pad = t.half.x <= 0 || t.half.y <= 0
+    let hx = ((if round_pad { t.radius } else { t.half.x }) + reach).to_f64()
+    let hy = ((if round_pad { t.radius } else { t.half.y }) + reach).to_f64()
+    let turn = if round_pad { t.angle_rad } else { t.turn_rad }
+    let cos_t = std.f64.cos(turn)
+    let sin_t = std.f64.sin(turn)
+    let half_w = (t.width / 2).to_f64()
+    let out: Vec<Vec<Point>> = []
+    for k in 0..4 {
+        let angle = t.angle_rad - turn + k.to_f64() * 1.5707963267948966
+        let dx = std.f64.cos(angle)
+        let dy = std.f64.sin(angle)
+        if std.f64.abs(dx) < 1.0e-9 { dx = 0.0 }
+        if std.f64.abs(dy) < 1.0e-9 { dy = 0.0 }
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let ex: f64 = 0.0
+        let ey: f64 = 0.0
+        if dx == 0.0 {
+            sx = half_w
+            ey = if dy > 0.0 { hy } else { -hy }
+        } else if dy == 0.0 {
+            sy = half_w
+            ex = if dx > 0.0 { hx } else { -hx }
+        } else {
+            let dist_x = hx / std.f64.abs(dx)
+            let dist_y = hy / std.f64.abs(dy)
+            if dist_x < dist_y {
+                sy = half_w / dx
+                ex = dx * dist_x
+                ey = dy * dist_x
+            } else {
+                sx = half_w / dy
+                ex = dx * dist_y
+                ey = dy * dist_y
+            }
+        }
+        let ring: Vec<Point> = []
+        for q in [(sx, sy), (-sx, -sy), (ex - sx, ey - sy), (ex, ey), (ex + sx, ey + sy)] {
+            ring.push(point(
+                t.center.x + std.f64.round(q.0 * cos_t - q.1 * sin_t).to_i64(),
+                t.center.y + std.f64.round(q.0 * sin_t + q.1 * cos_t).to_i64()
+            ))
+        }
+        out.push(move ring)
     }
-    let max_extents = copper.clone()
+    out
+}
+
+priv fn ring_box(ring: Vec<Point>, grow: i64) -> kicad_geom.Box {
+    let lo = ring[0]
+    let hi = lo
+    for p in ring {
+        lo.x = std.num.min(lo.x, p.x)
+        lo.y = std.num.min(lo.y, p.y)
+        hi.x = std.num.max(hi.x, p.x)
+        hi.y = std.num.max(hi.y, p.y)
+    }
+    kicad_geom.Box { lo: kicad_geom.Point { x: lo.x - grow, y: lo.y - grow }, hi: kicad_geom.Point { x: hi.x + grow, y: hi.y + grow } }
+}
+
+/// Which spokes KiCad keeps: those ending on copper that survives the
+/// minimum width, and pairs that end inside each other.
+priv fn kept_spokes(spokes: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, radius: i64, z: Zone) -> Vec<bool> {
+    // Opening looks no further than a few minimum widths, so only the copper
+    // around the spoke ends has to go through it.
+    let reach = std.num.max(3 * z.minimum, 1000)
+    let windows: Vec<Vec<Point>> = []
+    for s in spokes { windows.push(rectangle(s[3].x - reach, s[3].y - reach, s[3].x + reach, s[3].y + reach)) }
+    let area = boolean(windows, [], .Union)
+    let ends: Vec<kicad_geom.Entry> = []
+    for i in 0..windows.len() { ends.push(kicad_geom.Entry { area: ring_box(windows[i], 0), id: i }) }
+    let near = kicad_geom.pack(move ends)
+    let local: Vec<Vec<Point>> = []
+    for ring in copper {
+        if !kicad_geom.query(near, ring_box(ring, 0)).is_empty() { local.push(ring.clone()) }
+    }
+    local = boolean(area, local, .Intersection)
+    if radius > 1000 {
+        local = grow(z, grow(z, local, -radius, .Chamfer, true), radius, .Chamfer, true)
+    }
+    let kept: Vec<bool> = []
+    let entries: Vec<kicad_geom.Entry> = []
+    let (tree, areas) = build_ring_index(local)
+    let rays = ray_index(local)
+    for i in 0..spokes.len() {
+        let end = spokes[i][3]
+        // An end on the very edge of the copper holds too.
+        let hit = !local.is_empty() && point_in_copper(local, rays, tree, areas, end)
+        if !hit {
+            let pos = kicad_geom.Point { x: end.x, y: end.y }
+            for j in kicad_geom.query(tree, kicad_geom.bounds(pos, pos)) { if on_edge(local[j], rays[j], end) { hit = true; break } }
+        }
+        kept.push(hit)
+        entries.push(kicad_geom.Entry { area: ring_box(spokes[i], 0), id: i })
+    }
+    let spoke_tree = kicad_geom.pack(move entries)
+    for i in 0..spokes.len() {
+        if kept[i] { continue }
+        let end = spokes[i][3]
+        let pos = kicad_geom.Point { x: end.x, y: end.y }
+        for j in kicad_geom.query(spoke_tree, kicad_geom.bounds(pos, pos)) {
+            if j != i && in_ring(spokes[j], end) && in_ring(spokes[i], spokes[j][3]) {
+                kept[i] = true
+                break
+            }
+        }
+    }
+    kept
+}
+
+priv fn hatch_guards(webs: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, z: Zone, extents: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    let all = webs.clone()
+    for ring in cuts { all.push(ring.clone()) }
+    for ring in boolean(z.solid_vias, extents, .Intersection) { all.push(ring.clone()) }
+    boolean(all, [], .Union)
+}
+
+/// KiCad's ZONE_FILLER::fillCopperZone, one layer of one zone.
+pub fn fill(z: Zone) -> Vec<Vec<Point>> {
+    let copper = fill_raw(z)
+    if z.remove_islands { islands(copper, z) } else { copper }
+}
+
+/// The fill before its islands are removed.
+priv fn fill_raw(z: Zone) -> Vec<Vec<Point>> {
+    let max_extents = boolean(z.outline, [], .Union)
+    if !z.board_clip.is_empty() { max_extents = boolean(max_extents, z.board_clip, .Intersection) }
+    let copper = max_extents.clone()
+    let outside = z.max_error > 0
     // BuildSmoothedPoly allows minimum-width pruning to extend one
     // minimum thickness into adjacent same-net copper before trimming.
-    if !z.hatch_neighbors.is_empty() && z.minimum > 0 {
-        let steps = if z.max_error > 0 { arc_steps(z.minimum, z.max_error) } else { z.half_steps }
-        let apron = offset_with(z.outline, z.minimum, steps, .Round, true)
-        let shared = boolean(apron, z.hatch_neighbors, .Intersection)
+    if !z.neighbor_outlines.is_empty() && z.minimum > 0 {
+        let apron = grow(z, z.outline, z.minimum, .Round, false)
+        let shared = boolean(apron, boolean(z.neighbor_outlines, [], .Union), .Intersection)
         copper = boolean(copper, shared, .Union)
         if !z.board_clip.is_empty() { copper = boolean(copper, z.board_clip, .Intersection) }
     }
     let .Some((lo, hi)) = rings_bounds(copper) else { return [] }
-    let outside = z.max_error > 0
     let cuts: Vec<Vec<Point>> = []
+    let pours: Vec<Vec<Point>> = []
     for item in z.obstacles {
         if !overlaps_box(lo, hi, item.rings, item.gap) { continue }
-        if item.gap == 0 {
+        if item.late {
+            for path in (if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) { pours.push(path.clone()) }
+        } else if item.gap == 0 {
             for path in item.rings { cuts.push(path.clone()) }
+        } else if item.inscribed {
+            for path in grow(z, item.rings, item.gap, .Round, false) { cuts.push(path.clone()) }
         } else {
             let s = if outside { arc_steps(item.gap, z.max_error) } else { z.half_steps }
             let exclusion = offset_with_mode(item.rings, item.gap, s, .Round, false, outside)
             for path in exclusion { cuts.push(path.clone()) }
         }
     }
-    let non_thermal_end = cuts.len()
-    // Subtract full thermal clearance rings first; connecting spokes are added back
-    // only where they actually reach valid zone copper outside the thermal gap.
-    let active_thermals: Vec<Thermal> = []
-    let thermal_clearances: Vec<Vec<Vec<Point>>> = []
+    let hatched = z.hatch_width > 0
+    let max_apron = if z.thermals.is_empty() && pours.is_empty() { [] } else { copper.clone() }
+    let reach_extra = (if outside { z.max_error } else { 0 }) + (if hatched { z.hatch_width } else { z.minimum }) / 2
+    let reliefs: Vec<Vec<Point>> = []
+    let spokes: Vec<Vec<Point>> = []
+    let drills: Vec<Vec<Point>> = []
+    let webs: Vec<Vec<Point>> = []
     for t in z.thermals {
         let reach = t.radius + t.gap
         if t.center.x < lo.x - reach || t.center.x > hi.x + reach || t.center.y < lo.y - reach || t.center.y > hi.y + reach {
             continue
         }
+        if !t.beside.is_empty() && boolean(max_apron, t.beside, .Intersection).is_empty() { continue }
         let clr = thermal_clearance_rings(t, z.half_steps, z.max_error)
-        for path in clr { cuts.push(path.clone()) }
+        for path in t.hole { drills.push(path.clone()) }
         if t.width > 0 {
-            active_thermals.push(t.clone())
-            thermal_clearances.push(move clr)
+            for s in thermal_spokes(t, t.gap + reach_extra) { spokes.push(s.clone()) }
+            if hatched {
+                // A hatch leads its bars to a ring around the relief.
+                let ring = boolean(grow(z, clr, t.width, .Round, false), clr, .Difference)
+                for path in ring { webs.push(path.clone()) }
+            }
         }
+        for path in clr { reliefs.push(path.clone()) }
     }
-    if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
-    // KiCad zone_filler.cpp retains a 1 um tolerance on either side and intersects
-    // the re-inflated fill with preDeflate so corners never bulge into clearance holes.
-    // For hatched zones, `hatch_zone` runs on the deflated core (before re-inflation by
-    // `min_thickness / 2`) so the final hole size equals `hatch_gap` and borders stay crisp.
-    let radius = z.minimum / 2 - 1000
-    if radius > 1000 {
-        let pre_deflate = copper.clone()
-        let s = if outside { arc_steps(radius, z.max_error) } else { z.half_steps }
-        let core = offset_with(copper, -radius, s, .Chamfer, true)
-        core = drop_small_polygons(core, z.minimum)
-        core = hatch_zone(core, z)
-        let inflated = offset_with(core, radius, s, .Round, true)
-        copper = boolean(pre_deflate, inflated, .Intersection)
+    if !webs.is_empty() {
+        // The rings go in before the clearances come out.
+        webs = boolean(boolean(webs, [], .Union), copper, .Intersection)
+        copper = boolean(boolean(copper, reliefs, .Difference), webs, .Union)
+        if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
     } else {
-        copper = hatch_zone(copper, z)
+        let all = cuts.clone()
+        for path in reliefs { all.push(path.clone()) }
+        if !all.is_empty() { copper = boolean(copper, all, .Difference) }
     }
-    // Emit only thermal spokes whose outer end actually meets filled zone copper
-    // (or bridges to another same-net thermal pad's spoke, matching KiCad zone_filler.cpp),
-    // clipped against zone extents, board perimeter, drilled holes and all non-thermal obstacles.
-    if !active_thermals.is_empty() && !copper.is_empty() {
-        let (tree, areas) = build_ring_index(copper)
-        let rays = ray_index(copper)
-        let spokes: Vec<Vec<Point>> = []
-        let hole_cuts: Vec<Vec<Point>> = []
-        let cand_tidx: Vec<u64> = []
-        let cand_ring: Vec<Vec<Point>> = []
-        let cand_bridge: Vec<Vec<Point>> = []
-        let cand_dx: Vec<f64> = []
-        let cand_dy: Vec<f64> = []
-        let cand_test: Vec<Point> = []
-        let cand_kept: Vec<bool> = []
-        let cand_entries: Vec<kicad_geom.Entry> = []
-        for idx in 0..active_thermals.len() {
-            let t = active_thermals[idx]
-            let clr = thermal_clearances[idx]
-            let reach = t.radius + t.gap
-            let bar_r = t.width / 2
-            let bar_s = if outside { arc_steps(bar_r, z.max_error) } else { z.half_steps }
-            let probe_near = std.num.min(5000i64, std.num.max(bar_r / 2, 100))
-            let probe_mid = std.num.min(50000i64, std.num.max(bar_r / 2, 100))
-            let tip_ext = std.num.max(bar_r, 50000)
-            let bridge_ext = std.num.min(bar_r, 150000)
-            for k in 0..4 {
-                let angle = t.angle_rad + k.to_f64() * 1.5707963267948966
-                let dx = std.f64.cos(angle)
-                let dy = std.f64.sin(angle)
-                let exit_d = ray_exit_dist(t.center, dx, dy, clr, reach)
-                // Probe only along the spoke centerline (matching KiCad zone_filler.cpp's
-                // single-point spoke.CPoint(3) hit-test) so wide thermal bridges never reach
-                // sideways into adjacent spokes and merge separate spokes into one continuous arc.
-                let hits_copper = false
-                for d_off in [probe_near, probe_mid] {
-                    let dist = (exit_d + d_off).to_f64()
-                    let probe = point(
-                        std.f64.round(t.center.x.to_f64() + dist * dx).to_i64(),
-                        std.f64.round(t.center.y.to_f64() + dist * dy).to_i64()
-                    )
-                    if point_in_copper(copper, rays, tree, areas, probe) {
-                        hits_copper = true
-                        break
-                    }
-                }
-                let tip = point(
-                    t.center.x + std.f64.round((exit_d + tip_ext).to_f64() * dx).to_i64(),
-                    t.center.y + std.f64.round((exit_d + tip_ext).to_f64() * dy).to_i64()
-                )
-                let btip = point(
-                    t.center.x + std.f64.round((exit_d + bridge_ext).to_f64() * dx).to_i64(),
-                    t.center.y + std.f64.round((exit_d + bridge_ext).to_f64() * dy).to_i64()
-                )
-                let test_pt = point(
-                    t.center.x + std.f64.round((exit_d + probe_mid).to_f64() * dx).to_i64(),
-                    t.center.y + std.f64.round((exit_d + probe_mid).to_f64() * dy).to_i64()
-                )
-                let ring = capsule(t.center, tip, bar_r, bar_s)
-                let bring = capsule(t.center, btip, bar_r, bar_s)
-                let ci = cand_ring.len()
-                let p0 = bring[0]
-                let q0 = kicad_geom.Point { x: p0.x, y: p0.y }
-                let rb = kicad_geom.bounds(q0, q0)
-                for v in bring {
-                    let a = kicad_geom.Point { x: v.x, y: v.y }
-                    rb = kicad_geom.merge(rb, kicad_geom.bounds(a, a))
-                }
-                cand_entries.push(kicad_geom.Entry { area: rb, id: ci })
-                cand_tidx.push(idx)
-                cand_ring.push(move ring)
-                cand_bridge.push(move bring)
-                cand_dx.push(dx)
-                cand_dy.push(dy)
-                cand_test.push(test_pt)
-                cand_kept.push(hits_copper)
+    // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
+    let radius = z.minimum / 2 - 1000
+    if !spokes.is_empty() && !copper.is_empty() {
+        let kept = kept_spokes(spokes, if pours.is_empty() { copper.clone() } else { boolean(copper, pours, .Difference) }, radius, z)
+        let bars: Vec<Vec<Point>> = []
+        let boxes: Vec<kicad_geom.Entry> = []
+        for i in 0..spokes.len() {
+            if !kept[i] { continue }
+            let bar = spokes[i].clone()
+            if area2([bar.clone()]) < 0 {
+                let back: Vec<Point> = []
+                for k in 0..bar.len() { back.push(bar[bar.len() - 1 - k]) }
+                bar = move back
             }
+            boxes.push(kicad_geom.Entry { area: ring_box(bar, 0), id: bars.len() })
+            bars.push(move bar)
         }
-        if cand_ring.len() > 1 {
-            let cand_tree = kicad_geom.pack(move cand_entries)
-            for i in 0..cand_ring.len() {
-                if cand_kept[i] { continue }
-                let tp = cand_test[i]
-                let pos = kicad_geom.Point { x: tp.x, y: tp.y }
-                for j in kicad_geom.query(cand_tree, kicad_geom.bounds(pos, pos)) {
-                    if cand_tidx[j] == cand_tidx[i] { continue }
-                    // Only bridge opposing spokes (facing each other head-on); perpendicular
-                    // wide spokes meeting in empty/cut space must not falsely bridge.
-                    if cand_dx[i] * cand_dx[j] + cand_dy[i] * cand_dy[j] >= -0.5 { continue }
-                    if in_ring(cand_bridge[j], tp) && in_ring(cand_bridge[i], cand_test[j]) {
-                        cand_kept[i] = true
-                        break
-                    }
-                }
+        if !bars.is_empty() {
+            // Kept spokes join whole and are pruned with the rest of the copper.
+            let tree = kicad_geom.pack(move boxes)
+            let bar_cuts: Vec<Vec<Point>> = []
+            for ring in cuts {
+                if !ring.is_empty() && !kicad_geom.query(tree, ring_box(ring, 0)).is_empty() { bar_cuts.push(ring.clone()) }
             }
-        }
-        let thermal_has_spoke: Vec<bool> = []
-        for _ in 0..active_thermals.len() { thermal_has_spoke.push(false) }
-        for i in 0..cand_ring.len() {
-            if cand_kept[i] {
-                spokes.push(cand_ring[i].clone())
-                thermal_has_spoke[cand_tidx[i]] = true
+            bars = boolean(bars, bar_cuts, .Difference)
+            let touching: Vec<Vec<Point>> = []
+            let merged: Vec<Vec<Point>> = []
+            for ring in copper {
+                if kicad_geom.query(tree, ring_box(ring, 0)).is_empty() { merged.push(ring.clone()) } else { touching.push(ring.clone()) }
             }
-        }
-        for idx in 0..active_thermals.len() {
-            if thermal_has_spoke[idx] && !active_thermals[idx].hole.is_empty() {
-                for hr in active_thermals[idx].hole { hole_cuts.push(hr.clone()) }
-            }
-        }
-        if !spokes.is_empty() {
-            let sp_entries: Vec<kicad_geom.Entry> = []
-            for si in 0..spokes.len() {
-                let p = spokes[si][0]
-                let q = kicad_geom.Point { x: p.x, y: p.y }
-                let b = kicad_geom.bounds(q, q)
-                for v in spokes[si] {
-                    let a = kicad_geom.Point { x: v.x, y: v.y }
-                    b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
-                }
-                sp_entries.push(kicad_geom.Entry { area: b, id: si })
-            }
-            let sp_tree = kicad_geom.pack(move sp_entries)
-            // Trim spokes against overlapping non-thermal obstacles, drilled holes, and zone extents.
-            let spoke_cuts: Vec<Vec<Point>> = hole_cuts
-            for ci in 0..non_thermal_end {
-                let ring = cuts[ci]
-                if ring.is_empty() { continue }
-                let p = ring[0]
-                let q = kicad_geom.Point { x: p.x, y: p.y }
-                let b = kicad_geom.bounds(q, q)
-                for v in ring {
-                    let a = kicad_geom.Point { x: v.x, y: v.y }
-                    b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
-                }
-                if !kicad_geom.query(sp_tree, b).is_empty() {
-                    spoke_cuts.push(ring.clone())
-                }
-            }
-            spokes = boolean(spokes, max_extents, .Intersection)
-            if !spoke_cuts.is_empty() && !spokes.is_empty() {
-                spokes = boolean(spokes, spoke_cuts, .Difference)
-            }
-            if !spokes.is_empty() {
-                // Only pass copper rings whose bbox overlaps at least one spoke into the union.
-                let touching: Vec<Vec<Point>> = []
-                let untouched: Vec<Vec<Point>> = []
-                for ci in 0..copper.len() {
-                    let p = copper[ci][0]
-                    let q = kicad_geom.Point { x: p.x, y: p.y }
-                    let b = kicad_geom.bounds(q, q)
-                    for v in copper[ci] {
-                        let a = kicad_geom.Point { x: v.x, y: v.y }
-                        b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
-                    }
-                    if kicad_geom.query(sp_tree, b).is_empty() {
-                        untouched.push(copper[ci].clone())
-                    } else {
-                        touching.push(copper[ci].clone())
-                    }
-                }
-                let merged = boolean(touching, spokes, .Union)
-                for ring in untouched { merged.push(ring.clone()) }
-                copper = move merged
-            }
+            for ring in boolean(touching, bars, .Union) { merged.push(ring.clone()) }
+            copper = move merged
         }
     }
-    // Keep the same-net connection through the shared boundary during
-    // island classification. Then assign the hatch its entire outline,
-    // including cells which would otherwise be backfilled by this plane.
-    if z.remove_islands { copper = islands(copper, z) }
-    if !z.hatch_neighbors.is_empty() { copper = boolean(copper, max_extents, .Intersection) }
-    if !z.hatch_reservations.is_empty() {
-        copper = boolean(copper, z.hatch_reservations, .Difference)
+    if radius > 1000 {
+        let core = drop_small_polygons(grow(z, copper, -radius, .Chamfer, true), z.minimum)
+        // The hatch is laid out while the fill is deflated, so its holes come
+        // out at `hatch_gap`.
+        if hatched {
+            webs = grow(z, webs, -radius, .Chamfer, false)
+            core = hatch_zone(core, z, hatch_guards(webs, cuts, z, max_extents))
+        }
+        copper = regrow(z, core, bridges(core, z.minimum), radius)
+        if !webs.is_empty() { copper = boolean(copper, webs, .Union) }
+    } else if hatched {
+        copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
     }
+    if copper.is_empty() { return copper }
+    // Reinflated corners and spokes may stand beyond the zone, in a clearance
+    // or in a drill. The outside of the zone is one more thing to stay clear of.
+    for path in drills { cuts.push(path.clone()) }
+    let .Some((flo, fhi)) = rings_bounds(copper) else { return [] }
+    let frame: Vec<Vec<Point>> = [rectangle(std.num.min(flo.x, lo.x) - 1000, std.num.min(flo.y, lo.y) - 1000,
+        std.num.max(fhi.x, hi.x) + 1000, std.num.max(fhi.y, hi.y) + 1000)]
+    for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
+    copper = boolean(copper, cuts, .Difference)
+    if !pours.is_empty() && !copper.is_empty() {
+        for path in cuts { pours.push(path.clone()) }
+        copper = boolean(copper, pours, .Difference)
+        if radius > 1000 && !copper.is_empty() {
+            let whole = copper.clone()
+            // The strip over the zones of this net stands in for them again.
+            let strip = boolean(boolean(max_apron, max_extents, .Difference), pours, .Difference)
+            if !strip.is_empty() { whole = boolean(whole, grow(z, strip, 1000, .Round, false), .Union) }
+            let core = grow(z, whole, -radius, .Chamfer, true)
+            let links = bridges(core, z.minimum)
+            for i in 0..core.len() {
+                // A bridge counts towards the size of the piece it starts from.
+                let reach = core[i].clone()
+                for link in links { if link.ring == i { reach.push(link.to) } }
+                if area2([core[i].clone()]) < 0 || spans(reach, z.minimum) { continue }
+                core[i] = []
+            }
+            copper = boolean(regrow(z, core, links, radius), copper, .Intersection)
+        }
+    }
+    if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
     copper
 }
 
@@ -917,14 +1182,15 @@ pub fn advance(mut job: Refill, zones: Vec<Zone>) -> Option<u64> {
         for j in job.order {
             if j == i { break }
             if z.net != 0 && z.net == zones[j].net {
-                if zones[j].priority > z.priority && zones[j].hatch_width > 0 && overlaps(z.outline, zones[j].outline, 0) {
-                    for path in zones[j].outline { z.hatch_reservations.push(path.clone()) }
+                if zones[j].priority > z.priority && overlaps(z.outline, zones[j].outline, 0) {
+                    let owned = if zones[j].hatch_width > 0 { zones[j].outline.clone() } else { job.staged[j].clone() }
+                    for path in owned { z.reservations.push(path.clone()) }
                 }
                 continue
             }
             let gap = std.num.max(z.clearance, zones[j].clearance)
             if overlaps(z.outline, job.staged[j], gap) {
-                z.obstacles.push(Obstacle { rings: job.staged[j].clone(), gap })
+                z.obstacles.push(Obstacle { rings: job.staged[j].clone(), gap, late: true })
             }
         }
         let output = fill(z)

@@ -590,6 +590,112 @@ priv fn ray_steps(f: Edge, mx: i64, my: i64, u: Point) -> (i64, i64) {
     (left, right)
 }
 
+/// Snap rounding (Hobby): every end and every rounded crossing marks the
+/// nanometre square around it, and each edge runs through the centres of all
+/// marked squares it passes. No edges cross afterwards. Only `dirty` edges may
+/// still cross others.
+priv fn snap_round(edges: Vec<Edge>, dirty: [bool]) -> Vec<Edge> {
+    let boxes: Vec<kicad_geom.Entry> = Vec.with_capacity(edges.len())
+    let marks: Vec<Point> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        boxes.push(kicad_geom.Entry { area: edge_box(e), id: i })
+        marks.push(e.a)
+        marks.push(e.b)
+    }
+    let tree = kicad_geom.pack(move boxes)
+    for i in 0..edges.len() {
+        if !dirty[i] { continue }
+        let e = edges[i]
+        let u = sub(e.b, e.a)
+        for j in kicad_geom.query(tree, edge_box(e)) {
+            let f = edges[j]
+            let v = sub(f.b, f.a)
+            let d = cross(u, v)
+            if d == 0 { continue }
+            let w = sub(f.a, e.a)
+            let n = cross(w, v)
+            let m = cross(w, u)
+            if !between(n, 0, d) || !between(m, 0, d) { continue }
+            let sign: i64 = if d < 0 { -1 } else { 1 }
+            marks.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign)))
+        }
+    }
+    marks.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+    let cuts: Vec<Vec<Point>> = Vec.with_capacity(edges.len())
+    for _ in edges { cuts.push([]) }
+    for k in 0..marks.len() {
+        let p = marks[k]
+        if k > 0 && marks[k - 1] == p { continue }
+        let here = kicad_geom.Point { x: p.x, y: p.y }
+        for i in kicad_geom.query(tree, kicad_geom.bounds(here, here)) {
+            let e = edges[i]
+            if p == e.a || p == e.b { continue }
+            let u = sub(e.b, e.a)
+            let off = cross(u, sub(p, e.a))
+            let span = (if u.x < 0 { -u.x } else { u.x }) + (if u.y < 0 { -u.y } else { u.y })
+            if off <= span / 2 && off >= -(span / 2) { cuts[i].push(p) }
+        }
+    }
+    let out: Vec<Edge> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if cuts[i].is_empty() { out.push(e); continue }
+        let u = sub(e.b, e.a)
+        let through = cuts[i].clone()
+        through.sort_by { a, b => 0i64.cmp((b.x - a.x) * u.x + (b.y - a.y) * u.y) }
+        let from = e.a
+        for p in through {
+            if p != from { out.push(Edge { a: from, b: p, second: e.second }) }
+            from = p
+        }
+        if from != e.b { out.push(Edge { a: from, b: e.b, second: e.second }) }
+    }
+    out
+}
+
+/// Snap rounding around the `dirty` edges only. Edges it bends may meet others
+/// further along, so it returns which to test again.
+priv fn snap_round_near(edges: Vec<Edge>, dirty: [bool]) -> (Vec<Edge>, Vec<bool>) {
+    let spots: Vec<kicad_geom.Entry> = []
+    let lo = edges[0].a
+    let hi = lo
+    let first = true
+    for i in 0..edges.len() {
+        if !dirty[i] { continue }
+        let b = edge_box(edges[i])
+        spots.push(kicad_geom.Entry { area: b, id: i })
+        if first { lo = point(b.lo.x, b.lo.y); hi = point(b.hi.x, b.hi.y); first = false }
+        lo = point(std.num.min(lo.x, b.lo.x), std.num.min(lo.y, b.lo.y))
+        hi = point(std.num.max(hi.x, b.hi.x), std.num.max(hi.y, b.hi.y))
+    }
+    let tree = kicad_geom.pack(move spots)
+    let near: Vec<Edge> = []
+    let near_dirty: Vec<bool> = []
+    let out: Vec<Edge> = Vec.with_capacity(edges.len())
+    let bent: Vec<bool> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let b = edge_box(e)
+        if dirty[i] || (b.hi.x >= lo.x && b.lo.x <= hi.x && b.hi.y >= lo.y && b.lo.y <= hi.y && !kicad_geom.query(tree, b).is_empty()) {
+            near.push(e)
+            near_dirty.push(dirty[i])
+        } else {
+            out.push(e)
+            bent.push(false)
+        }
+    }
+    for e in snap_round(near, near_dirty) {
+        out.push(e)
+        bent.push(true)
+    }
+    (move out, move bent)
+}
+
+priv fn edge_box(e: Edge) -> kicad_geom.Box {
+    kicad_geom.bounds(kicad_geom.Point { x: e.a.x, y: e.a.y }, kicad_geom.Point { x: e.b.x, y: e.b.y })
+}
+
 priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, positive_only: bool) -> Vec<Vec<Point>> {
     if subject.is_empty() && (op == .Difference || op == .Intersection) { return [] }
     if clip.is_empty() && op == .Intersection { return [] }
@@ -608,8 +714,19 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true)
             pieces = move refined
             dirty = move next_dirty
-            if !more || pieces.len() == prev_len { break }
+            if !more || pieces.len() == prev_len { snapped = false; break }
         }
+        // Two edges a nanometre apart can cross again just beyond every
+        // snapped crossing, and rounds would creep along them without end.
+        for _ in 0..8 {
+            if !snapped { break }
+            let (rounded, bent) = snap_round_near(pieces, dirty)
+            let (refined, next_dirty, more) = fragments_sweep(rounded, bent, true)
+            pieces = move refined
+            dirty = move next_dirty
+            snapped = more
+        }
+        if snapped { pieces = snap_round(pieces, dirty) }
     }
     let m = pieces.len()
     let x2_lo: Vec<i64> = Vec.with_capacity(m)
@@ -940,7 +1057,11 @@ priv fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
 /// loop). Sharp returning corners fall back to the detour via `p` whose
 /// negative-winding loop drops out in the positive union.
 priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
-    let clean = simplify_ring(path)
+    parallel_ring(simplify_ring(path), distance, steps, strategy, outside, fixed_step)
+}
+
+/// The ring must be clean, but for spikes: a line out to a point and back.
+priv fn parallel_ring(clean: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy, outside: bool, fixed_step: f64) -> Vec<Point> {
     let result: Vec<Point> = []
     let pi: f64 = 3.141592653589793
     let n = clean.len()
@@ -956,7 +1077,7 @@ priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerSt
             result.push(radial(p, distance, from_angle))
             continue
         }
-        if (turn > 0) == (distance > 0) {
+        if (turn > 0) == (distance > 0) || (turn == 0 && distance > 0) {
             result.push(radial(p, distance, from_angle))
             match strategy {
                 .Round => {
@@ -981,7 +1102,21 @@ priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerSt
                         }
                     }
                 }
-                .Chamfer => {}
+                .Chamfer => {
+                    // Clipper's square join: a face at `distance` from the
+                    // corner, across the bisector. Nearly straight turns
+                    // are mitred.
+                    let sharp = std.f64.cos(sweep) <= 0.999
+                    let corner = std.f64.round(distance.to_f64() / std.f64.cos(if sharp { sweep * 0.25 } else { sweep * 0.5 })).to_i64()
+                    let _ = result.pop() catch { NotFound { .. } => { break } }
+                    if sharp {
+                        result.push(radial(p, corner, from_angle + sweep * 0.25))
+                        result.push(radial(p, corner, from_angle + sweep * 0.75))
+                    } else {
+                        result.push(radial(p, corner, from_angle + sweep * 0.5))
+                    }
+                    continue
+                }
                 .Miter => {
                     let half = sweep * 0.5
                     let c = std.f64.cos(half)
@@ -1031,6 +1166,187 @@ pub fn offset_with(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64, strat
 
 pub fn offset(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64) -> Vec<Vec<Point>> {
     offset_with(paths, distance, half_steps, .Round, false)
+}
+
+/// KiCad's SHAPE_POLY_SET::Inflate: `.Round` turns in fixed steps and only the
+/// last chord is shorter, `.Chamfer` is a square join.
+pub fn inflate(paths: Vec<Vec<Point>>, distance: i64, max_error: i64, strategy: CornerStrategy, normalized: bool) -> Vec<Vec<Point>> {
+    if paths.is_empty() { return [] }
+    let base = if normalized { paths } else { boolean(paths, [], .Union) }
+    if distance == 0 { return base }
+    let size = if distance < 0 { -distance } else { distance }
+    let step = 6.283185307179586 / circle_segments(size, max_error).to_f64()
+    if distance > 0 && base.len() == 1 && is_convex_positive(base[0]) {
+        return [parallel(base[0], distance, 2, strategy, false, step)]
+    }
+    let shifted: Vec<Vec<Point>> = []
+    for path in base { shifted.push(parallel(path, distance, 2, strategy, false, step)) }
+    clip_paths(shifted, [], .Union, true)
+}
+
+/// KiCad's GetArcToSegmentCount for an arc of `span` radians.
+/// Inflate clean copper that carries spikes: zero-width lines from a corner of
+/// ring `ring` to a corner nearby, which swell into round-ended bars.
+pub fn inflate_spiked(paths: Vec<Vec<Point>>, spikes: Vec<(u64, Point, Point)>, distance: i64, max_error: i64, half_steps: u64) -> Vec<Vec<Point>> {
+    let step = 6.283185307179586 / (if max_error > 0 { circle_segments(distance, max_error) } else { 2 * half_steps }).to_f64()
+    let shifted: Vec<Vec<Point>> = []
+    for i in 0..paths.len() {
+        let ring: Vec<Point> = []
+        for p in simplify_ring(paths[i]) {
+            ring.push(p)
+            for spike in spikes {
+                if spike.0 == i && spike.1 == p && spike.2 != p {
+                    ring.push(spike.2)
+                    ring.push(p)
+                }
+            }
+        }
+        shifted.push(parallel_ring(ring, distance, 2, .Round, false, step))
+    }
+    clip_paths(shifted, [], .Union, true)
+}
+
+priv fn arc_segments(radius: i64, max_error: i64, span: f64) -> u64 {
+    let r = std.num.max(radius, 1).to_f64()
+    let ratio = std.f64.min(std.num.max(max_error, 1).to_f64() / r, 2.0)
+    let step = std.f64.min(0.7853981633974483, 2.0 * std.f64.acos(1.0 - ratio))
+    std.num.clamp(std.f64.round(std.f64.abs(span) / step).to_u64(), 2, 4096)
+}
+
+priv fn circle_segments(radius: i64, max_error: i64) -> u64 { arc_segments(radius, max_error, 6.283185307179586) }
+
+/// How far the corners of a circumscribed polygon stand off its circle.
+priv fn corner_reach(radius: i64, segments: f64) -> i64 {
+    std.f64.round(std.f64.abs(radius.to_f64() * (1.0 - 1.0 / std.f64.cos(3.141592653589793 / segments)))).to_i64()
+}
+
+priv fn whole_circle(radius: i64, max_error: i64, least: u64) -> u64 {
+    // A multiple of eight keeps 45 degree tangents on the grid.
+    (std.num.max(circle_segments(radius, max_error), least) + 7) / 8 * 8
+}
+
+/// TransformCircleToPolygon and TransformOvalToPolygon with the error outside.
+pub fn oval_outline(a: Point, b: Point, radius: i64, max_error: i64, least: u64) -> Vec<Point> {
+    let ring: Vec<Point> = []
+    if radius <= 0 { return ring }
+    let n = whole_circle(radius, max_error, least)
+    let far = radius + corner_reach(radius, n.to_f64())
+    let delta = 6.283185307179586 / n.to_f64()
+    if a == b {
+        for i in 0..n { ring.push(radial(a, far, (i.to_f64() + 0.5) * delta)) }
+        return ring
+    }
+    let u = sub(b, a)
+    let from = std.f64.atan2(u.y.to_f64(), u.x.to_f64()) - 1.5707963267948966
+    ring.push(radial(b, radius, from))
+    for i in 0..n / 2 { ring.push(radial(b, far, from + (i.to_f64() + 0.5) * delta)) }
+    ring.push(radial(b, radius, from + 3.141592653589793))
+    ring.push(radial(a, radius, from + 3.141592653589793))
+    for i in 0..n / 2 { ring.push(radial(a, far, from + 3.141592653589793 + (i.to_f64() + 0.5) * delta)) }
+    ring.push(radial(a, radius, from))
+    ring
+}
+
+priv fn append_arc(mut out: Vec<Point>, c: Point, radius: f64, from: f64, span: f64, max_error: i64, outside: bool) {
+    let r = std.f64.round(radius).to_i64()
+    let n = if r >= max_error { arc_segments(r, max_error, span) + 1 } else { 2 }
+    let delta = span / n.to_f64()
+    if !outside {
+        for i in 0..=n { out.push(at_angle(c, radius, from + delta * i.to_f64())) }
+        return
+    }
+    let far = radius + corner_reach(r, std.f64.round(n.to_f64() * 6.283185307179586 / std.f64.abs(span))).to_f64()
+    out.push(at_angle(c, radius, from))
+    for i in 0..n { out.push(at_angle(c, far, from + delta * (i.to_f64() + 0.5))) }
+    out.push(at_angle(c, radius, from + span))
+}
+
+priv fn at_angle(c: Point, r: f64, angle: f64) -> Point {
+    point(c.x + std.f64.round(r * std.f64.cos(angle)).to_i64(), c.y + std.f64.round(r * std.f64.sin(angle)).to_i64())
+}
+
+/// TransformArcToPolygon with the error outside: an arc of `span` radians
+/// drawn with a round pen of radius `pen`. A whole turn is a ring.
+pub fn arc_outline(c: Point, radius: f64, from: f64, span: f64, pen: i64, max_error: i64) -> Vec<Vec<Point>> {
+    if pen <= 0 { return [] }
+    let pi = 3.141592653589793
+    if std.f64.abs(span) > 2.0 * pi - 1.0e-6 {
+        let r = std.f64.round(radius).to_i64()
+        let rings: Vec<Vec<Point>> = [oval_outline(c, c, r + pen, max_error, 8)]
+        if r > pen {
+            let n = whole_circle(r - pen, max_error, 8)
+            let hole: Vec<Point> = []
+            for i in 0..n { hole.push(radial(c, r - pen, -(i.to_f64() + 0.5) * 2.0 * pi / n.to_f64())) }
+            rings.push(move hole)
+        }
+        return rings
+    }
+    let start = if span < 0.0 { from + span } else { from }
+    let turn = std.f64.abs(span)
+    let ring: Vec<Point> = []
+    append_arc(mut ring, at_angle(c, radius, start), pen.to_f64(), start - pi, pi, max_error, true)
+    append_arc(mut ring, c, radius + pen.to_f64(), start, turn, max_error, true)
+    append_arc(mut ring, at_angle(c, radius, start + turn), pen.to_f64(), start + turn, pi, max_error, true)
+    if radius > pen.to_f64() { append_arc(mut ring, c, radius - pen.to_f64(), start + turn, -turn, max_error, false) }
+    [ring]
+}
+
+/// CornerListToPolygon with the error outside: a convex outline grown by
+/// `radius`, whose corners are cut where the arc's chords cross the sides.
+pub fn rounded_outline(corners: Vec<Point>, radius: i64, max_error: i64) -> Vec<Point> {
+    let ring = simplify_ring(corners)
+    if area2([ring.clone()]) < 0 {
+        let back: Vec<Point> = []
+        for i in 0..ring.len() { back.push(ring[ring.len() - 1 - i]) }
+        ring = move back
+    }
+    if radius <= 0 { return ring }
+    let out: Vec<Point> = []
+    let r = radius.to_f64()
+    let n = std.num.max(circle_segments(radius, max_error), 16)
+    let delta = 6.283185307179586 / n.to_f64()
+    let far = (radius + corner_reach(radius, n.to_f64())).to_f64()
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let u = sub(p, ring[(i + ring.len() - 1) % ring.len()])
+        let v = sub(ring[(i + 1) % ring.len()], p)
+        let from = std.f64.atan2(-u.x.to_f64(), u.y.to_f64())
+        let end = std.f64.atan2(cross(u, v).to_f64(), (u.x * v.x + u.y * v.y).to_f64())
+        let turn = end
+        let rest = end
+        while rest > delta + 1.0e-9 { rest -= delta }
+        let pos = (delta + rest) / 2.0
+        let before = 0.0
+        // Until a chord crosses the side, the two sides meet in one corner.
+        let along = r * std.f64.tan(turn / 2.0)
+        while pos < end - 1.0e-9 {
+            let depth = far * std.f64.cos(pos)
+            if depth < r {
+                let first = far * std.f64.cos(before)
+                let cut = (first - r) / (first - depth)
+                along = far * std.f64.sin(before) + cut * (far * std.f64.sin(pos) - far * std.f64.sin(before))
+                out.push(beside(p, r, along, from))
+                out.push(at_angle(p, far, from + pos))
+                pos += delta
+                break
+            }
+            end -= delta
+            before = pos
+            pos += delta
+        }
+        while pos < end - 1.0e-9 {
+            out.push(at_angle(p, far, from + pos))
+            pos += delta
+        }
+        out.push(beside(p, r, -along, from + turn))
+    }
+    out
+}
+
+priv fn beside(c: Point, r: f64, along: f64, angle: f64) -> Point {
+    let cos_a = std.f64.cos(angle)
+    let sin_a = std.f64.sin(angle)
+    point(c.x + std.f64.round(r * cos_a - along * sin_a).to_i64(), c.y + std.f64.round(r * sin_a + along * cos_a).to_i64())
 }
 
 /// Inflate legacy linked-hole pours with KiCad's full-circle segment

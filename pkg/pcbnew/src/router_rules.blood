@@ -22,6 +22,9 @@ priv fn configure(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard
     let idx = board_index(b,limits_of(q))
     let kinds: Vec<pcbnew.rules.Ct> = [.Clearance,.HoleClearance,.Edge,.PairGap,.Physical,.PhysicalHole,.HoleToHole]
     for k in kinds { idx.reach = std.num.max(idx.reach,pcbnew.rules.worst(r,b,k)) }
+    // PNS enables both physical queries when either user constraint exists.
+    // The implicit barcode clearance is absent from the custom rule index.
+    if b.has_barcodes && physical_enabled(r) { idx.reach = std.num.max(idx.reach,1000000) }
     idx.drill = q.drill
     idx.compiled.push(move r)
     .Some(RuleBoard { board:move b,index:move idx,project:q.project.clone(),rules:q.rules.clone() })
@@ -75,34 +78,49 @@ priv fn minimum(f: pcbnew.rules.Found) -> i64 {
     if f.severity == .Ignore { 0 } else { f.min ?? 0 }
 }
 
+priv fn physical_enabled(r: pcbnew.rules.Rules) -> bool {
+    pcbnew.rules.has_rules(r,.Physical) || pcbnew.rules.has_rules(r,.PhysicalHole)
+}
+
 priv fn candidate_gap(b: pcbnew.board.Board,r: pcbnew.rules.Rules,i: u64,e: Obstacle,floor: i64) -> i64 {
     if e.kind == .Disallow { return floor }
     let mask = e.layers & b.items[i].layers
     let same = e.net > 0 && e.net == b.items[i].net.to_i64()
-    let gap = if same { -1 } else { floor }
+    let waive = same || e.free_pad
+    if e.free_pad && !physical_enabled(r) { return -1 }
+    let gap = if waive { -1 } else { floor }
     for layer in 0..64u64 {
         if !pcbnew.board.has(mask,layer) { continue }
         let k = if e.kind == .Clearance && pcbnew.rules.coupled(r,b,i,e.item) &&
             pcbnew.rules.has_rules(r,.PairGap) { pcbnew.rules.Ct.PairGap } else { e.kind }
-        if !same {
+        if !waive {
             gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,k,i,e.item,layer)))
         }
-        // Compare the actual drill, even when the copper may merge on
-        // the same net and the annular ring exceeds the required gap.
+        let bore_gap: i64 = -1
         if b.items[i].hr > 0 && (e.kind == .HoleClearance || (e.kind == .Clearance && !same)) {
             let bore: pcbnew.rules.Ct = if e.kind == .HoleClearance { .HoleToHole } else { .HoleClearance }
-            let required = minimum(pcbnew.rules.find(r,b,bore,i,e.item,layer))
-            let h = b.geo.prims[b.items[i].hole.first]
-            let hit = pcbnew.geom.prim_gap(b.geo,h,b.geo.prims[e.prim],required)
-            if hit.d <= 0.0 || hit.d < required.to_f64() {
-                let ring = (b.items[i].width+1)/2-b.items[i].hr
-                gap = std.num.max(gap,std.num.max(0,required-ring))
+            bore_gap = minimum(pcbnew.rules.find(r,b,bore,i,e.item,layer))
+        }
+        if physical_enabled(r) {
+            let required = minimum(pcbnew.rules.find(r,b,.Physical,i,e.item,layer))
+            if required > 0 { gap = std.num.max(gap,required) }
+            if pcbnew.rules.has_rules(r,.PhysicalHole) && (e.kind == .HoleClearance || b.items[i].hr > 0) {
+                let drill_gap = minimum(pcbnew.rules.find(r,b,.PhysicalHole,i,e.item,layer))
+                if drill_gap > 0 {
+                    if e.kind == .HoleClearance { gap = std.num.max(gap,drill_gap) }
+                    else { bore_gap = std.num.max(bore_gap,drill_gap) }
+                }
             }
         }
-        let physical: pcbnew.rules.Ct = if e.kind == .HoleClearance { .PhysicalHole } else { .Physical }
-        if pcbnew.rules.has_rules(r,physical) {
-            let required = minimum(pcbnew.rules.find(r,b,physical,i,e.item,layer))
-            if required > 0 { gap = std.num.max(gap,required) }
+        // Test the proposed bore first, then express its constraint relative
+        // to the via rim. Same-net copper can overlap outside the drill gap.
+        if bore_gap >= 0 {
+            let h = b.geo.prims[b.items[i].hole.first]
+            let hit = pcbnew.geom.prim_gap(b.geo,h,b.geo.prims[e.prim],bore_gap)
+            if hit.d <= 0.0 || hit.d < bore_gap.to_f64() {
+                let ring = (b.items[i].width+1)/2-b.items[i].hr
+                gap = std.num.max(gap,std.num.max(0,bore_gap-ring))
+            }
         }
     }
     gap

@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "connection.rs"]
+pub(crate) mod connection;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
@@ -776,6 +778,13 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
         Edit::Text { .. } => "Add text",
+        Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
+            Some(("Locked", "yes")) => "Lock",
+            Some(("Locked", _)) => "Unlock",
+            Some(("Width", _)) => "Track width",
+            Some(("Size", _)) => "Via size",
+            _ => "Edit properties",
+        },
         _ => "Edit properties",
     }
 }
@@ -1162,6 +1171,9 @@ impl Session for Doc {
     }
     fn revision(&self) -> u64 {
         self.rev
+    }
+    fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
+        Doc::connection(self, ids, reach)
     }
     fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         Doc::copy_out(self, ids, from)
