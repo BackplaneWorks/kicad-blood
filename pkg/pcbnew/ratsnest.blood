@@ -7,6 +7,9 @@ pub struct PadNode {
     pub id: u64,
     pub ref_des: str,
     pub pad_num: str,
+    /// Shared electrical links inside a component. Use distinct names
+    /// across instances when the reference designator is not unique.
+    pub jumper_groups: Vec<str> = [],
     pub net_id: i64,
     pub x_nm: i64,
     pub y_nm: i64,
@@ -188,6 +191,18 @@ pub fn solve_net_ratsnest(
 
     // DSU indices: [0..np) pads, [np..np+nt) tracks, [np+nt..np+nt+nv) vias
     let dsu = Dsu.new(np + nt + nv)
+
+    // Internal shorts apply even between pads on opposite faces.
+    // A pad may participate in multiple overlapping jumper groups.
+    let first: Map<(str, str), u64> = Map.new()
+    for i in 0..np {
+        for group in pads[i].jumper_groups {
+            if group.is_empty() { continue }
+            let key = (pads[i].ref_des.clone(), group.clone())
+            if first.lookup(key) is .Some(j) { dsu.union(i, j) }
+            else { first.insert(move key, i) }
+        }
+    }
 
     // 1. Pad-to-pad overlap on shared layers
     for i in 0..np {
@@ -413,6 +428,19 @@ pub fn extract_from_board(b: pcbnew.board.Board) -> (Vec<PadNode>, Vec<TrackSeg>
             .Pad => {
                 let ref_des = if it.fp < b.fps.len() { b.fps[it.fp].reference.clone() } else { "" }
                 let pad_num = if it.sub < b.pads.len() { b.pads[it.sub].number.clone() } else { "" }
+                let groups: Vec<str> = []
+                if it.fp < b.fps.len() && it.sub < b.pads.len() {
+                    let fp = b.fps[it.fp]
+                    let pad = b.pads[it.sub]
+                    let bare = pad.kind == .Unplated && (pad.shape is .Circle | .Oval) &&
+                        pad.offset == pcbnew.geom.pt(0, 0) && pad.drill.x >= pad.size.x && pad.drill.y >= pad.size.y
+                    if !bare {
+                        if fp.same_number_jumpers { groups.push("${it.fp}:pad:$pad_num") }
+                        for k in 0..fp.jumpers.len() {
+                            if fp.jumpers[k].contains(pad_num) { groups.push("${it.fp}:group:$k") }
+                        }
+                    }
+                }
                 let rad = if it.sub < b.pads.len() {
                     let sz = b.pads[it.sub].size
                     std.num.max(sz.x, sz.y) / 2
@@ -422,7 +450,7 @@ pub fn extract_from_board(b: pcbnew.board.Board) -> (Vec<PadNode>, Vec<TrackSeg>
                 pads.push(PadNode {
                     id: pad_id,
                     ref_des,
-                    pad_num,
+                    pad_num, jumper_groups: move groups,
                     net_id: nid,
                     x_nm: it.at.x,
                     y_nm: it.at.y,
@@ -555,7 +583,16 @@ pub fn dispatch(op: str, input_json: str) -> Option<str> fails { std.json.Bad } 
     if v.get_view("pads") is .Some(arr) {
         for i in 0..arr.len() {
             if arr.at_view(i) is .Some(pv) {
+                let groups: Vec<str> = []
+                if pv.get_view("jumper_groups") is .Some(names) {
+                    for j in 0..names.len() {
+                        if names.at_view(j) is .Some(n) && n.as_str() is .Some(label) {
+                            groups.push(label.clone())
+                        }
+                    }
+                }
                 pads.push(PadNode {
+                    jumper_groups: move groups,
                     id: match pv.get_view("id") { .Some(x) => x.as_u64() ?? i, .None => i },
                     ref_des: match pv.get_view("ref") { .Some(x) => x.as_str() ?? "", .None => "" },
                     pad_num: match pv.get_view("pad") { .Some(x) => x.as_str() ?? "", .None => "" },

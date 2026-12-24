@@ -592,7 +592,27 @@ priv fn contact_list(s: State, b: pcbnew.board.Board, i: u64, higher_only: bool)
             if pcbnew.geom.gap(b.geo, a, z.span, 0).d == 0.0 { out.push(n + f) }
         }
     }
+    add_jumpers(b, i, higher_only, mut out)
     out
+}
+
+/// Does the part itself connect some of its pads (KiCad updateJumperPads)?
+priv fn has_jumpers(fp: pcbnew.board.Footprint) -> bool { fp.same_number_jumpers || !fp.jumpers.is_empty() }
+
+priv fn add_jumpers(b: pcbnew.board.Board, i: u64, higher_only: bool, mut out: Vec<u64>) {
+    let it = b.items[i]
+    if it.kind != .Pad || it.fp == NONE { return }
+    let fp = b.fps[it.fp]
+    if !has_jumpers(fp) { return }
+    let number = b.pads[it.sub].number
+    for j in fp.first..fp.first + fp.count {
+        if j == i || (higher_only && j < i) || b.items[j].kind != .Pad || !conductive(b, j) || out.contains(j) { continue }
+        if bare_hole(b, j) { continue }
+        let other = b.pads[b.items[j].sub].number
+        let joined = fp.same_number_jumpers && other == number
+        for g in fp.jumpers { if g.contains(number) && g.contains(other) { joined = true } }
+        if joined { out.push(j) }
+    }
 }
 
 /// Fills of other zones on the same net, with a higher number, that fill `f` touches.
@@ -1688,9 +1708,19 @@ priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pc
 /// How far beyond a clearance two items are still looked at by KiCad's own steps.
 const NIGH: i64 = 1000
 
+/// Is there an arc in `x` with a radius of half a metre or more? Its circle can outgrow 32 bits, and what KiCad finds near it follows
+/// from its steps alone, not from where the arc runs.
+priv fn vast(b: pcbnew.board.Board, x: pcbnew.geom.Span) -> bool {
+    for k in x.first..x.first + x.len {
+        let q = b.geo.prims[k].bow
+        if q != NONE && b.geo.bows[q].r >= pcbnew.parts.VAST { return true }
+    }
+    false
+}
+
 /// What KiCad finds between `i` and `j`, where the plain distance `h` says they are near enough to look.
 priv fn settled_hit(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit, bore: bool = false, drilled: bool = false) -> pcbnew.geom.Hit {
-    if h.d == pcbnew.geom.FAR { return h }
+    if h.d == pcbnew.geom.FAR && !vast(b, x) && !vast(b, y) { return h }
     pcbnew.parts.touching(b, i, x, j, y, std.num.max(0i64, clearance - EPS), bore, drilled) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
 }
 
@@ -2167,13 +2197,19 @@ priv fn edge_candidate(b: pcbnew.board.Board, i: u64) -> bool {
 // the individual strokes collide. KiCad compares their centres.
 priv fn straddles(b: pcbnew.board.Board, outline: pcbnew.outline.Area, span: pcbnew.geom.Span) -> bool {
     if span.len < 2 || pcbnew.outline.is_empty(outline) { return false }
-    let inside = false
+    let first: Option<bool> = .None
     for k in span.first..span.first+span.len {
-        let bb = b.geo.prims[k].bb
-        let mid = pcbnew.geom.pt((bb.x0+bb.x1)/2,(bb.y0+bb.y1)/2)
-        let on = pcbnew.outline.holds(b.geo,outline,mid)
-        if k != span.first && on != inside { return true }
-        inside = on
+        let q = b.geo.prims[k]
+        // The frame of a text box is four lines to KiCad.
+        let sides = if q.closed && !q.fill && q.len > 2 { q.len } else { 1 }
+        for e in 0..sides {
+            let bb = if sides == 1 { q.bb } else {
+                pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.geo.pts[q.first + e], 0), b.geo.pts[q.first + (e + 1) % q.len], 0)
+            }
+            let on = pcbnew.outline.holds(b.geo,outline,silk_box_center(bb))
+            if first is .Some(was) && was != on { return true }
+            first = .Some(on)
+        }
     }
     false
 }
@@ -2281,18 +2317,22 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
         if it.kind == .Pad && (b.pads[it.sub].kind == .Edge || b.pads[it.sub].prop == "pad_prop_castellated") { continue }
         let near = pcbnew.boxes.query(s.edge_tree, pcbnew.geom.box_grow(it.bb, far))
         // Copper and silk checks share KiCad's (item, edge, position) key.
-        let seen: Vec<(u64, pcbnew.geom.P)> = []
+        let pending: Vec<Violation> = []
         for pass in 0..2 {
             if (pass == 0 && !cu) || (pass == 1 && !silk) { continue }
-            let done = false
             for part in it.shapes {
-                if done { break }
+                // Each distinct padstack shape or zone fill gets its own
+                // first hit against Edge.Cuts and another against Margin.
+                let stopped: u64 = 0
                 for e in near {
                     let g = s.edges[e]
+                    let layers = b.items[g.item].layers & (pcbnew.board.bit(pcbnew.board.EDGE) | pcbnew.board.bit(pcbnew.board.MARGIN))
+                    if stopped & layers != 0 { continue }
                     let f = pcbnew.rules.find(s.rules, b, if pass == 0 { .Edge } else { .Silk }, g.item, i, 64)
                     let c = f.min ?? 0
                     if f.severity == .Ignore || c < 0 { continue }
-                    let h = pcbnew.geom.gap(b.geo, part.span, g.span, c)
+                    let h = if vast(b, part.span) || vast(b, g.span) { settled_hit(b, i, part.span, g.item, g.span, c, pcbnew.geom.Hit { d: 0.0, at: it.at }) }
+                        else { pcbnew.geom.gap(b.geo, part.span, g.span, c) }
                     if !(h.d < pcbnew.geom.FAR && hit(h, c)) { continue }
                     // KiCad can miss a curve that only grazes such a text by a nanometre.
                     if pcbnew.knockout.is_one(b, i) && pcbnew.parts.marker(b, i, part.span, g.item, g.span, std.num.max(0i64, c - EPS)) is .None { continue }
@@ -2306,21 +2346,23 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                         }
                         if ok { continue }
                     }
-                    if seen.contains((g.item, h.at)) { continue }
-                    seen.push((g.item, h.at))
+                    // A coincident hit still ends this search.
+                    if !wire || run.first_track_error { stopped |= layers }
                     let v = both(if pass == 0 { "copper_edge_clearance" } else { "silk_edge_clearance" }, g.item, i, h.at, low(part.mask))
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
-                    add(mut log, b, s, move v)
-                    if !wire || run.first_track_error {
-                        done = true
-                        break
+                    let k: u64 = 0
+                    while k < pending.len() && (pending[k].items[0] != g.item || pending[k].at != h.at) { k += 1 }
+                    if k == pending.len() { pending.push(move v) }
+                    else if v.layer < pending[k].layer || (v.layer == pending[k].layer && v.actual < pending[k].actual) {
+                        pending[k] = move v
                     }
                 }
             }
         }
-        if silk && seen.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
+        for v in pending { add(mut log, b, s, v.clone()) }
+        if silk && pending.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
             split_silk(mut log,s,b,i,mut cut)
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
@@ -2910,7 +2952,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     // A table counts together with its cells.
                     if it.plotted_annotation || o.plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
                     // Two items on silk are tried by KiCad's own steps once they are near enough.
-                    if l == first && hits(h, c) && !pcbnew.board.is_table(b, i) && !pcbnew.board.is_table(b, j) {
+                    if l == first && (hits(h, c) || vast(b, sh) || vast(b, face(s, b, i, first))) && !pcbnew.board.is_table(b, i) && !pcbnew.board.is_table(b, j) {
                         h = pcbnew.parts.touching(b, i, face(s, b, i, first), j, sh, c) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
                     }
                     // KiCad indexes the physical drill as a second shape on

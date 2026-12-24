@@ -128,6 +128,7 @@ struct Sheet {
     warned: bool,
     /// The revision on the canvas.
     shown: u64,
+    field_sources: Option<sheet_pages::FieldSources>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -322,7 +323,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -531,10 +532,16 @@ impl Sheet {
     }
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
-        if let Some((id, at)) = self.tools.to_hold() {
-            let held = self.doc.hold_track(id, at);
-            self.tools.take_hold(held.as_ref().ok().cloned().flatten());
-            held?;
+        if let Some((ids, at, free)) = self.tools.to_hold() {
+            let held = self.doc.hold_track(&ids, at, free).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
+            // What cannot be dragged with its tracks is not torn off them either.
+            match held {
+                Ok(held) => self.tools.take_hold(held),
+                Err(why) => {
+                    self.tools.let_go();
+                    return Err(why);
+                }
+            }
         }
         if let Some(held) = self.tools.has_hold() {
             let lead = self.doc.drag_lead(held, self.tools.at(), self.tools.way)?;
@@ -1875,6 +1882,9 @@ impl KicadBloodPane {
                     Some(Err(e)) => caught = Err(e),
                     _ => {}
                 }
+                if let Some(tree) = self.hierarchy.tree.as_ref() {
+                    caught = caught.and(sheet_pages::follow_fields(tree, &project, sheet, &mut self.parked_schematics));
+                }
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
             match sheet.doc.behind() {
@@ -2896,7 +2906,7 @@ impl KicadBloodPane {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | Rotate | RotateBack | Flip | FlipVertical) {
+                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | Flip | FlipVertical) {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
@@ -2939,6 +2949,7 @@ impl KicadBloodPane {
             Delete => edits = tools.delete(&mut pick),
             Move => tools.pick_up(false, false, &mut pick),
             Drag => tools.pick_up(true, false, &mut pick),
+            DragFree => tools.pick_up_free(&mut pick),
             Duplicate => tools.pick_up(false, true, &mut pick),
             Rotate => edits = tools.rotate(90., center, &mut pick),
             RotateBack => edits = tools.rotate(-90., center, &mut pick),
@@ -4064,6 +4075,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.select" => Command::Cancel,
         "tool.move" => Command::Move,
         "tool.drag" => Command::Drag,
+        "tool.drag_free" => Command::DragFree,
         "tool.rotate" => Command::Rotate,
         "tool.flip" => Command::Flip,
         "tool.delete" => Command::Delete,

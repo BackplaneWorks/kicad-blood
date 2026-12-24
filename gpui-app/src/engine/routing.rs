@@ -55,6 +55,9 @@ fn onto(p: XY, a: XY, b: XY) -> XY {
 }
 
 impl Rules {
+    pub(super) fn clearance(&self) -> f64 {
+        self.clearance
+    }
     /// The project's settings and custom rules, or nothing when the engine could not use them.
     pub(super) fn texts(&self) -> (&str, &str) {
         if self.refused { ("", "") } else { (&self.project, &self.dru) }

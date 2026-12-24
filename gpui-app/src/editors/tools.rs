@@ -213,8 +213,9 @@ pub struct Part {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
     Move { ids: Vec<u64>, delta: XY },
-    /// Drag a track or a via of a board from one point to another with what is joined to it.
-    DragTrack { id: u64, from: XY, to: XY, #[serde(default)] way: Way },
+    /// Drag a track, a via or several tracks of a board from one point to another with what is
+    /// joined to them; `free` at any angle.
+    DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool },
     /// Move, keeping attached wires or tracks connected.
     Drag { ids: Vec<u64>, delta: XY },
     Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
@@ -680,6 +681,8 @@ pub struct Tools {
     /// last had room.
     held: Option<Option<Held>>,
     grabbed: XY,
+    /// The drag bends tracks at any angle.
+    free: bool,
     dragged: Option<Dragged>,
     pub selection: BTreeSet<u64>,
     /// The points of the selected item, when it is one that has some.
@@ -740,6 +743,7 @@ impl Default for Tools {
             keeps_wires: false,
             pulled: None,
             held: None,
+            free: false,
             grabbed: [0.; 2],
             dragged: None,
             selection: BTreeSet::new(),
@@ -989,8 +993,14 @@ impl Tools {
         !self.selection.is_empty()
     }
 
+    /// `G`: the nearest corner of a track, or a via, follows the cursor at any angle.
+    pub fn pick_up_free(&mut self, doc: &mut dyn Picker) {
+        self.pick_up(true, false, doc);
+        self.free = true;
+    }
     /// `M`, `D` or Ctrl+D: the selection follows the cursor until a click.
     pub fn pick_up(&mut self, drag: bool, copy: bool, doc: &mut dyn Picker) {
+        self.free = false;
         self.grabbed = self.cursor;
         self.set_mode(Mode::Select);
         (self.pulled, self.held, self.dragged) = (None, None, None);
@@ -1152,11 +1162,16 @@ impl Tools {
         let on = self.keeps_wires && self.pulled.is_none() && matches!(self.phase, Phase::Carry { drag: true, .. });
         on.then(|| self.ids())
     }
-    /// A single thing that the mouse or a key drags on a board, until it is looked up.
-    pub fn to_hold(&self) -> Option<(u64, XY)> {
+    /// What the mouse or a key drags on a board and where, until it is looked up; and whether at any angle.
+    pub fn to_hold(&self) -> Option<(Vec<u64>, XY, bool)> {
         let Phase::Carry { from, drag, picked, copy: false, .. } = self.phase else { return None };
-        let one = self.held.is_none() && self.each.is_none() && (drag || !picked) && self.selection.len() == 1;
-        Some((*self.selection.iter().next().filter(|_| one)?, if picked { from } else { self.grabbed }))
+        let on = self.held.is_none() && self.each.is_none() && (drag || !picked) && !self.selection.is_empty();
+        on.then(|| (self.ids(), if picked { from } else { self.grabbed }, self.free))
+    }
+    /// What was picked up stays where it is.
+    pub fn let_go(&mut self) {
+        (self.pulled, self.held, self.dragged) = (None, None, None);
+        self.phase = Phase::Idle;
     }
     pub fn at(&self) -> XY {
         self.cursor
@@ -1389,6 +1404,7 @@ impl Tools {
             Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
                 let (from, hit, mods) = (*from, *hit, *mods);
                 (self.pulled, self.held, self.dragged) = (None, None, None);
+                self.free = false;
                 self.phase = match hit {
                     Some(id) => {
                         if !self.selection.contains(&id) {
@@ -1772,8 +1788,7 @@ impl Tools {
         let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
         self.pulled = None;
         if held.is_some() && !copy {
-            let id = self.selection.iter().next().copied();
-            let edit = id.zip(dragged).map(|(id, d)| Edit::DragTrack { id, from: self.grabbed, to: d.to, way: self.way });
+            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.to, way: self.way, free: self.free });
             return edit.into_iter().collect();
         }
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
