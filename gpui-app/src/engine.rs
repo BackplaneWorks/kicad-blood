@@ -1003,7 +1003,7 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
-pub(crate) use blood::look::picked;
+pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
