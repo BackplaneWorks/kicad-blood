@@ -519,8 +519,8 @@ priv fn segment_free_of_others(mut b: pcbnew.board.Board, idx: pcbnew.router.Boa
     true
 }
 
-/// Handle `kiapi.backplane.OptimizeTracks`.
-pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Random } {
+/// Handle `kiapi.backplane.OptimizeTracks` via W1's `pcbnew.router.optimize_selection`.
+pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if d.kind != DOC_PCB { return refuse(BAD, "OptimizeTracks requires a PCB document") }
     if !d.numbered.is_empty() {
         return refuse(BAD, "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here")
@@ -541,10 +541,10 @@ pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
     let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
 
     // Verify all requested UUIDs exist on the board.
-    let by_uuid: Map<str, u64> = Map.new()
+    let by_uuid: Set<str> = Set.new()
     for i in 0..b.items.len() {
         if !b.items[i].uuid.is_empty() {
-            by_uuid.insert(b.items[i].uuid.lower(), i)
+            let _ = by_uuid.insert(b.items[i].uuid.lower())
         }
     }
     for id in req_ids {
@@ -553,267 +553,56 @@ pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
         }
     }
 
-    // Collect all tracks and arcs, plus pad/via terminal coordinates.
-    let tracks: Vec<TrackRec> = []
-    let item_to_track: Map<u64, u64> = Map.new()
-    let endpoints: Map<str, Vec<u64>> = Map.new()
-    let terminals: Set<str> = Set.new()
-
-    for i in 0..b.items.len() {
-        let it = b.items[i]
-        if it.kind == .Pad || it.kind == .Via {
-            for l in 0u64..64 {
-                if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 {
-                    let _ = terminals.insert(pt_key(it.at.x, it.at.y, l, it.net))
-                }
-            }
-            continue
-        }
-        if it.kind != .Track && it.kind != .Arc { continue }
-        let bl = pcbnew.board.NO_LAYER
-        for l in 0u64..64 {
-            if pcbnew.board.is_copper(l) && (it.layers & pcbnew.board.bit(l)) != 0 { bl = l; break }
-        }
-        if bl == pcbnew.board.NO_LAYER { continue }
-        let net_name = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
-        let ti = tracks.len()
-        let rec = TrackRec {
-            item_idx: i,
-            uuid: it.uuid.lower(),
-            is_arc: it.kind == .Arc,
-            locked: it.locked,
-            net_id: it.net,
-            net_name: move net_name,
-            bl,
-            api_layer: board_layer_to_api(bl),
-            width: it.width,
-            ax: it.at.x,
-            ay: it.at.y,
-            bx: it.end.x,
-            by: it.end.y,
-        }
-        let ka = pt_key(rec.ax, rec.ay, bl, rec.net_id)
-        let kb = pt_key(rec.bx, rec.by, bl, rec.net_id)
-        if endpoints.remove(ka) is .Some(v) { v.push(ti); endpoints.insert(move ka, move v) } else { endpoints.insert(move ka, [ti]) }
-        if endpoints.remove(kb) is .Some(v) { v.push(ti); endpoints.insert(move kb, move v) } else { endpoints.insert(move kb, [ti]) }
-        item_to_track.insert(i, ti)
-        tracks.push(move rec)
+    let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
+    let dru = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? ""
+    let .Some(ch) = pcbnew.router.optimize_selection(b, req_ids, require_obtuse, project, dru) else {
+        return refuse(INTERNAL, "track optimization failed")
     }
 
-    let limits = pcbnew.router.BoardLimits {
-        copper: std.num.max(b.setup.clearance, 150000),
-        edge: b.setup.edge,
-        hole: b.setup.hole_clearance,
-        cached_pours: true,
-    }
-    let idx = pcbnew.router.board_index(b, limits)
-    let clr = std.num.max(b.setup.clearance, 150000)
-
-    let visited_tracks: Set<u64> = Set.new()
-    let considered: i64 = 0
-    let optimized: i64 = 0
-    let skipped: i64 = 0
-    let skipped_diff_pair: i64 = 0
-    let skipped_arcs: i64 = 0
-    let skipped_locked: i64 = 0
-    let changed_ids: Vec<str> = []
-    let removed_ids: Vec<str> = []
     let edits: Vec<kicad_doc.Edit> = []
+    let removed_ids: Vec<str> = []
+    for uid in ch.removed {
+        let low = uid.lower()
+        edits.push(edit(d, low.clone(), .None))
+        removed_ids.push(move low)
+    }
 
-    for id in req_ids {
-        let .Some(bi) = by_uuid.lookup(id) else { continue }
-        let .Some(seed_ti) = item_to_track.lookup(bi) else { continue }
-        if visited_tracks.contains(seed_ti) { continue }
-
-        // Trace maximal unbranched line containing seed_ti (same net, layer, width).
-        let seed = tracks[seed_ti]
-        let chain_rev: Vec<(u64, bool)> = [] // (track_idx, reversed)
-
-        // Walk backward from seed.a
-        let cur_ti = seed_ti
-        let cur_x = seed.ax
-        let cur_y = seed.ay
-        let seen_local: Set<u64> = Set.new()
-        let _ = seen_local.insert(seed_ti)
-        loop {
-            let k = pt_key(cur_x, cur_y, seed.bl, seed.net_id)
-            if terminals.contains(k) { break }
-            let .Some(adj) = endpoints.get_view(k) else { break }
-            if adj.len() != 2 { break }
-            let nxt = if adj[0] == cur_ti { adj[1] } else { adj[0] }
-            if seen_local.contains(nxt) { break }
-            let nt = tracks[nxt]
-            if nt.width != seed.width { break }
-            let _ = seen_local.insert(nxt)
-            if nt.bx == cur_x && nt.by == cur_y {
-                chain_rev.push((nxt, false))
-                cur_x = nt.ax; cur_y = nt.ay
-            } else {
-                chain_rev.push((nxt, true))
-                cur_x = nt.bx; cur_y = nt.by
-            }
-            cur_ti = nxt
+    let changed_ids: Vec<str> = []
+    for seg in ch.changed {
+        if seg.a.x == seg.b.x && seg.a.y == seg.b.y { continue }
+        let bl = pcbnew.board.F_CU
+        for l in 0u64..64 {
+            if pcbnew.board.is_copper(l) && (seg.trace.layers & pcbnew.board.bit(l)) != 0 { bl = l; break }
         }
-
-        // Build ordered chain: reversed(chain_rev) + seed + forward walk from seed.b
-        let chain: Vec<(u64, bool)> = []
-        let k = chain_rev.len()
-        while k > 0 {
-            k -= 1
-            chain.push(chain_rev[k])
+        let net_u = if seg.trace.net > 0 { seg.trace.net.to_u64() } else { 0 }
+        let net_name = if net_u < b.nets.len() { b.nets[net_u].name.clone() } else { "" }
+        let nid = fresh_id()
+        let m = Copper {
+            kind: TRACE,
+            id: nid.clone(),
+            start: Pos { x: seg.a.x, y: seg.a.y },
+            end: Pos { x: seg.b.x, y: seg.b.y },
+            width: seg.trace.width,
+            layer: board_layer_to_api(bl),
+            net: move net_name,
         }
-        chain.push((seed_ti, false))
-
-        cur_ti = seed_ti
-        cur_x = seed.bx
-        cur_y = seed.by
-        loop {
-            let key = pt_key(cur_x, cur_y, seed.bl, seed.net_id)
-            if terminals.contains(key) { break }
-            let .Some(adj) = endpoints.get_view(key) else { break }
-            if adj.len() != 2 { break }
-            let nxt = if adj[0] == cur_ti { adj[1] } else { adj[0] }
-            if seen_local.contains(nxt) { break }
-            let nt = tracks[nxt]
-            if nt.width != seed.width { break }
-            let _ = seen_local.insert(nxt)
-            if nt.ax == cur_x && nt.ay == cur_y {
-                chain.push((nxt, false))
-                cur_x = nt.bx; cur_y = nt.by
-            } else {
-                chain.push((nxt, true))
-                cur_x = nt.ax; cur_y = nt.ay
-            }
-            cur_ti = nxt
-        }
-
-        for pair in chain { let _ = visited_tracks.insert(pair.0) }
-        considered += 1
-
-        // Check skip conditions
-        let has_arc = false
-        let has_locked = false
-        let line_items: Set<u64> = Set.new()
-        for pair in chain {
-            let tr = tracks[pair.0]
-            if tr.is_arc { has_arc = true }
-            if tr.locked { has_locked = true }
-            let _ = line_items.insert(tr.item_idx)
-        }
-        if is_diff_pair_net(d, b, seed.net_name) {
-            skipped += 1
-            skipped_diff_pair += 1
-            continue
-        }
-        if has_arc {
-            skipped += 1
-            skipped_arcs += 1
-            continue
-        }
-        if has_locked {
-            skipped += 1
-            skipped_locked += 1
-            continue
-        }
-        if chain.len() <= 1 { continue }
-
-        // Extract ordered vertices P[0..=chain.len()]
-        let pts: Vec<Pos> = []
-        for idx_c in 0..chain.len() {
-            let pair = chain[idx_c]
-            let tr = tracks[pair.0]
-            let sx = if pair.1 { tr.bx } else { tr.ax }
-            let sy = if pair.1 { tr.by } else { tr.ay }
-            let ex = if pair.1 { tr.ax } else { tr.bx }
-            let ey = if pair.1 { tr.ay } else { tr.by }
-            if idx_c == 0 { pts.push(Pos { x: sx, y: sy }) }
-            pts.push(Pos { x: ex, y: ey })
-        }
-
-        // Pass 1: merge consecutive collinear points
-        let simp: Vec<Pos> = [pts[0]]
-        for i in 1..pts.len() - 1 {
-            let prev = simp[simp.len() - 1]
-            let cur = pts[i]
-            let nxt = pts[i + 1]
-            if is_collinear_forward(prev.x, prev.y, cur.x, cur.y, nxt.x, nxt.y) { continue }
-            simp.push(cur)
-        }
-        simp.push(pts[pts.len() - 1])
-
-        // Pass 2: greedy 45/90-aligned collision-free shortcutting
-        let out_pts: Vec<Pos> = [simp[0]]
-        let at: u64 = 0
-        while at + 1 < simp.len() {
-            let best = at + 1
-            let j = simp.len() - 1
-            while j > at + 1 {
-                let pa = simp[at]
-                let pb = simp[j]
-                if is_45_aligned(pa.x, pa.y, pb.x, pb.y) {
-                    let angle_ok = true
-                    if require_obtuse {
-                        if out_pts.len() >= 2 {
-                            let p0 = out_pts[out_pts.len() - 2]
-                            if !is_obtuse_or_collinear(p0.x, p0.y, pa.x, pa.y, pb.x, pb.y) { angle_ok = false }
-                        }
-                        if angle_ok && j + 1 < simp.len() {
-                            let p2 = simp[j + 1]
-                            if !is_obtuse_or_collinear(pa.x, pa.y, pb.x, pb.y, p2.x, p2.y) { angle_ok = false }
-                        }
-                    }
-                    if angle_ok && segment_free_of_others(mut b, idx, pa.x, pa.y, pb.x, pb.y, seed.net_id.to_i64(), seed.width, seed.bl, clr, line_items) {
-                        best = j
-                        break
-                    }
-                }
-                j -= 1
-            }
-            out_pts.push(simp[best])
-            at = best
-        }
-
-        let new_seg_count = out_pts.len() - 1
-        if new_seg_count >= chain.len() { continue }
-
-        // Delete old tracks and create optimized replacements.
-        for pair in chain {
-            let tr = tracks[pair.0]
-            edits.push(edit(d, tr.uuid.clone(), .None))
-            removed_ids.push(tr.uuid.clone())
-        }
-        for i in 0..new_seg_count {
-            let pa = out_pts[i]
-            let pb = out_pts[i + 1]
-            if pa.x == pb.x && pa.y == pb.y { continue }
-            let nid = fresh_id()
-            let m = Copper {
-                kind: TRACE,
-                id: nid.clone(),
-                start: pa,
-                end: pb,
-                width: seed.width,
-                layer: seed.api_layer,
-                net: seed.net_name.clone(),
-            }
-            edits.push(edit(d, nid.clone(), .Some(to_text(m))))
-            changed_ids.push(move nid)
-        }
-        optimized += 1
+        edits.push(edit(d, nid.clone(), .Some(to_text(m))))
+        changed_ids.push(move nid)
     }
 
     if apply_edits(mut d, c, "Optimize tracks", move edits) is .Some(err) {
         return move err
     }
 
+    let skipped = (ch.skipped_diff_pair + ch.skipped_arcs + ch.skipped_locked).to_i64()
     let o = std.bytes.Bytes.new()
-    put_int(mut o, 1, considered)
-    put_int(mut o, 2, optimized)
+    put_int(mut o, 1, ch.considered.to_i64())
+    put_int(mut o, 2, ch.optimized.to_i64())
     put_int(mut o, 3, skipped)
     for id in changed_ids { put_id(mut o, 4, id) }
     for id in removed_ids { put_id(mut o, 5, id) }
-    put_int(mut o, 6, skipped_diff_pair)
-    put_int(mut o, 7, skipped_arcs)
-    put_int(mut o, 8, skipped_locked)
+    put_int(mut o, 6, ch.skipped_diff_pair.to_i64())
+    put_int(mut o, 7, ch.skipped_arcs.to_i64())
+    put_int(mut o, 8, ch.skipped_locked.to_i64())
     good("kiapi.backplane.OptimizeTracksResponse", move o)
 }
