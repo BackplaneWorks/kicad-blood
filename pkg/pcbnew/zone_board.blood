@@ -177,6 +177,48 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         hatch_min_hole_area: if z.hatch_mode { z.hatch_min_hole_area } else { 0.3 }
     }
     let area = pcbnew.geom.span_box(b.geo, z.area)
+    // KiCad ZONE_FILLER::RemoveIslands (zone_filler.cpp:907): preserve an unconnected
+    // zone pour as-is when every outline across all of the zone's layers is isolated.
+    let other_layers = owner.layers - (owner.layers & idx.layer)
+    let other_layer_connected = false
+    if other_layers != 0 && owner.net != 0 {
+        for j in 0..b.items.len() {
+            if j == id { continue }
+            let oit = b.items[j]
+            if oit.net != owner.net || (oit.layers & other_layers) == 0 { continue }
+            if oit.bb.x1 < area.x0 || oit.bb.x0 > area.x1 || oit.bb.y1 < area.y0 || oit.bb.y0 > area.y1 { continue }
+            if oit.kind == .Footprint { continue }
+            if oit.kind == .Zone {
+                let oz = b.zones[oit.sub]
+                if oz.rule_area { continue }
+                if pcbnew.geom.gap(b.geo, z.area, oz.area, 0).d == 0.0 {
+                    other_layer_connected = true
+                    break
+                }
+                continue
+            }
+            if oit.kind == .Pad {
+                let pad = b.pads[oit.sub]
+                let shared = other_layers & oit.layers
+                if (shared - (shared & pad.no_zone)) == 0 { continue }
+                let conn = if pad.zone_connect >= 0 { pad.zone_connect } else if oit.fp != pcbnew.board.NONE && b.fps[oit.fp].zone_connect >= 0 { b.fps[oit.fp].zone_connect } else { z.connect }
+                if conn == 0 { continue }
+                other_layer_connected = true
+                break
+            }
+            if oit.kind == .Via {
+                let shared = other_layers & oit.layers
+                if (shared - (shared & b.vias[oit.sub].no_zone)) == 0 { continue }
+                other_layer_connected = true
+                break
+            }
+            if oit.kind == .Track || oit.kind == .Arc {
+                other_layer_connected = true
+                break
+            }
+        }
+    }
+    job.preserve_if_all_isolated = !other_layer_connected
     let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, search_margin)))
     ids.sort()
     for i in ids {
@@ -312,7 +354,19 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         }
         if on_layer && same && (it.kind != .Pad || connect != 0) {
             job.anchors.push(pt(it.at))
-            if it.kind == .Track || it.kind == .Arc { job.anchors.push(pt(it.end)) }
+            if it.kind == .Track || it.kind == .Arc {
+                job.anchors.push(pt(it.end))
+                let tmp = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: 4 }
+                for shape in it.shapes {
+                    if (shape.mask & idx.layer) == 0 { continue }
+                    if pcbnew.geom.gap(b.geo, z.area, shape.span, 0).d <= 0.0 {
+                        exclude(mut tmp, b.geo, shape.span, 0, false)
+                    }
+                }
+                for obs in tmp.obstacles {
+                    for ring in obs.rings { job.anchor_shapes.push(ring.clone()) }
+                }
+            }
             if it.kind == .Pad && connect == 1 {
                 let pad = b.pads[it.sub]
                 let thermal_gap = if pad.thermal_gap > 0 { pad.thermal_gap } else { z.thermal_gap }
