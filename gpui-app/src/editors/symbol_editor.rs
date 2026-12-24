@@ -37,6 +37,57 @@ pub fn unit_of(child: &Sexpr) -> Option<Unit> {
     Some(Unit { number, style })
 }
 
+/// Style zero is common to every body. Modern libraries also record names
+/// for styles whose geometry is still empty.
+pub fn style_count(cell: &Sexpr) -> u32 {
+    let declared = cell.get("body_styles").map_or(1, |s| {
+        if s.arg(0) == "demorgan" { 2 } else { s.items().len().saturating_sub(1) as u32 }
+    });
+    cell.all("symbol").filter_map(unit_of).map(|u| u.style).max().unwrap_or(1).max(declared).max(1)
+}
+
+/// Clone every standard unit, including unit zero (common to all units),
+/// but keep style-zero items shared. This is one undoable symbol edit.
+pub fn add_alternate(cell: &mut Sexpr, legacy: bool) -> Result<(), String> {
+    if cell.key() != "symbol" || cell.items().len() < 2 {
+        return Err("Select a symbol first".into());
+    }
+    if cell.get("extends").is_some() {
+        return Err("Create the alternate body on the base symbol".into());
+    }
+    if style_count(cell) > 1 {
+        return Err("This symbol already has an alternate body".into());
+    }
+    let name = cell.arg(0);
+    let copies: Vec<_> = cell.all("symbol").filter_map(|child| {
+        let u = unit_of(child).filter(|u| u.style == 1)?;
+        let mut copy = child.clone();
+        copy.items_mut()[1] = quote(&format!("{name}_{}_2", u.number));
+        for item in copy.items_mut() {
+            if let Some(id) = item.get_mut("uuid") {
+                *id = list("uuid", [super::library::uuid()]);
+            }
+        }
+        Some(copy)
+    }).collect();
+    // KiCad >= 20250827 prunes drawings outside the declared style count.
+    let styles = list("body_styles", [atom("demorgan")]);
+    if let Some(old) = cell.get_mut("body_styles") {
+        *old = styles;
+    } else if !legacy {
+        let pos = if cell.get("power").is_some() { 3 } else { 2 };
+        cell.items_mut().insert(pos, styles);
+    }
+    if copies.is_empty() {
+        cell.items_mut().push(list("symbol", [quote(&format!("{name}_1_2"))]));
+    }
+    let at = cell.items().iter().rposition(|c| c.key() == "symbol").map(|i| i + 1);
+    if let Some(at) = at {
+        cell.items_mut().splice(at..at, copies);
+    }
+    Ok(())
+}
+
 pub fn units(doc: &LibDoc, cell: &Sexpr) -> u32 {
     let count = |c: &Sexpr| c.all("symbol").filter_map(unit_of).map(|u| u.number).max().unwrap_or(1).max(1);
     if cell.get("extends").is_some() { doc.base(cell).map_or(1, |b| count(&b)) } else { count(cell) }
@@ -110,6 +161,9 @@ fn draw_pin(pen: &mut Pen, key: u64, n: &Sexpr, offset: f64, hide_names: bool, h
         line(pen, [at[0] - k, at[1] - k], [at[0] + k, at[1] + k]);
         line(pen, [at[0] - k, at[1] + k], [at[0] + k, at[1] - k]);
     }
+    // A hidden, zero-length power pin sits on the power glyph. Its labels
+    // would obscure that drawing. Keep the selectable ring and the pin table.
+    if hidden && len == 0. { return; }
     let upright = if (c.abs()) < 0.5 { 90. } else { 0. };
     let label = |k: &str| {
         let l = n.get(k)?;
@@ -487,6 +541,47 @@ mod tests {
 
     fn doc() -> LibDoc {
         LibDoc::from_text(Path::new("t.kicad_sym"), LIB).unwrap()
+    }
+
+    #[test]
+    fn legacy_alternate_needs_no_new_tokens() {
+        let mut d = doc();
+        let a = d.parts()[0].0;
+        d.edit(&SymbolKind, a, |c| add_alternate(c, true)).unwrap();
+        let c = d.cell(a).unwrap();
+        assert_eq!(style_count(c), 2);
+        assert!(c.get("body_styles").is_none());
+        assert!(add_alternate(&mut atom("kicad_symbol_lib"), true).is_err());
+    }
+
+    #[test]
+    fn alternate_copies_all_units_without_duplicating_shared_items() {
+        let mut d = doc();
+        let a = d.parts()[0].0;
+        let b = d.parts()[1].0;
+        d.edit(&SymbolKind, a, |c| {
+            holder(c, Unit { number: 2, style: 1 });
+            holder(c, Unit { number: 1, style: 0 });
+            Ok(())
+        }).unwrap();
+        let before = d.text();
+        assert!(d.edit(&SymbolKind, b, |c| add_alternate(c, false)).is_err());
+        d.edit(&SymbolKind, a, |c| add_alternate(c, false)).unwrap();
+        let c = d.cell(a).unwrap();
+        assert_eq!(style_count(c), 2);
+        assert_eq!(c.get("body_styles").unwrap().arg(0), "demorgan");
+        assert_eq!(c.all("symbol").count(), 7);
+        assert_eq!(c.all("symbol").filter(|n| n.arg(0) == "A_1_0").count(), 1);
+        assert!(c.all("symbol").any(|n| n.arg(0) == "A_2_2"));
+        assert_eq!(style_count(&d.base(d.cell(b).unwrap()).unwrap()), 2);
+        let alt = SymbolKind.draw(&d, c, Unit { number: 1, style: 2 });
+        let id = hit(&alt, [-6.5, -1.27], 0.1).unwrap();
+        assert_eq!(c.items()[(id >> 32) as usize].arg(0), "A_1_2");
+        assert!(d.edit(&SymbolKind, a, |c| add_alternate(c, false)).is_err());
+        assert!(d.undo());
+        assert_eq!(d.text(), before);
+        assert!(d.redo());
+        assert_eq!(style_count(d.cell(a).unwrap()), 2);
     }
 
     #[test]
