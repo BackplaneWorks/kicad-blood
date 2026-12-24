@@ -8,6 +8,7 @@ pub const KOT_SCH_NO_CONNECT: u64 = 20
 pub const KOT_SCH_BUS_WIRE_ENTRY: u64 = 21
 pub const KOT_SCH_BUS_BUS_ENTRY: u64 = 22
 pub const KOT_SCH_LINE: u64 = 23
+pub const KOT_SCH_SHAPE: u64 = 24
 pub const KOT_SCH_TEXT: u64 = 27
 pub const KOT_SCH_LABEL: u64 = 30
 pub const KOT_SCH_GLOBAL_LABEL: u64 = 31
@@ -22,6 +23,7 @@ pub fn sch_kind_of(item_text: str) -> u64 {
         "(no_connect" => KOT_SCH_NO_CONNECT,
         "(bus_entry" => KOT_SCH_BUS_WIRE_ENTRY,
         "(wire" | "(bus" | "(polyline" => KOT_SCH_LINE,
+        "(rectangle" => KOT_SCH_SHAPE,
         "(text" => KOT_SCH_TEXT,
         "(label" => KOT_SCH_LABEL,
         "(global_label" => KOT_SCH_GLOBAL_LABEL,
@@ -38,6 +40,7 @@ pub fn sch_type_name(kind: u64) -> str {
         20 => "kiapi.schematic.types.NoConnectMarker",
         21 | 22 => "kiapi.schematic.types.BusEntry",
         23 => "kiapi.schematic.types.SchematicLine",
+        24 => "kiapi.schematic.types.SchematicGraphicShape",
         27 => "kiapi.schematic.types.SchematicText",
         30 => "kiapi.schematic.types.LocalLabel",
         31 => "kiapi.schematic.types.GlobalLabel",
@@ -261,6 +264,64 @@ priv fn use_value(src: str, nodes: [kicad_sexpr.Node], at: u64) -> str {
     if at == 0 || at + 2 >= nodes[at].after { "" } else { atom(src, nodes, at + 2) }
 }
 
+priv fn shape_field(src: str, nodes: [kicad_sexpr.Node], parent: u64, key: str) -> str {
+    use_value(src, nodes, kicad_sexpr.child(src, nodes, parent, key) ?? 0)
+}
+
+priv fn put_sch_color(mut out: std.bytes.Bytes, field: u64, src: str, nodes: [kicad_sexpr.Node], parent: u64) {
+    let .Some(at) = kicad_sexpr.child(src, nodes, parent, "color") else { return }
+    if at+5 >= nodes[at].after { return }
+    let color = std.bytes.Bytes.new()
+    for i in 0..4 {
+        let v = std.num.parse_f64(atom(src, nodes, at+2+i)) ?? 0.0
+        put_double(mut color, i+1, if i == 3 { v } else { v/255.0 })
+    }
+    if color.len() > 0 { put_message(mut out, field, color) }
+}
+
+priv fn sch_rectangle(src: str, nodes: [kicad_sexpr.Node], id: str) -> std.bytes.Bytes {
+    let stroke = std.bytes.Bytes.new()
+    let fill = std.bytes.Bytes.new()
+    let style: u64 = 1
+    let width: i64 = 0
+    let line = kicad_sexpr.child(src, nodes, 0, "stroke")
+    if line is .Some(n) {
+        width = kicad_scene.nano(shape_field(src, nodes, n, "width"))
+        style = match shape_field(src, nodes, n, "type") {
+            "solid" => 2, "dash" => 3, "dot" => 4, "dash_dot" => 5, "dash_dot_dot" => 6, _ => 1,
+        }
+    }
+    put_distance(mut stroke, 1, width)
+    put_uint(mut stroke, 2, style)
+    if line is .Some(n) { put_sch_color(mut stroke, 3, src, nodes, n) }
+    if kicad_sexpr.child(src, nodes, 0, "fill") is .Some(n) {
+        let mode: u64 = match shape_field(src, nodes, n, "type") {
+            "outline" => 2, "color" => 3, "background" => 4, "hatch" => 5,
+            "reverse_hatch" => 6, "cross_hatch" => 7, _ => 1,
+        }
+        put_uint(mut fill, 1, mode)
+        put_sch_color(mut fill, 2, src, nodes, n)
+    } else { put_uint(mut fill, 1, 1) }
+    let attributes = std.bytes.Bytes.new()
+    put_message(mut attributes, 1, stroke)
+    put_message(mut attributes, 2, fill)
+    let rect = std.bytes.Bytes.new()
+    for key in ["start", "end"] {
+        let .Some(n) = kicad_sexpr.child(src, nodes, 0, key) else { continue }
+        let pt = read_at_node(src, nodes, n)
+        put_pos(mut rect, if key == "start" { 1 } else { 2 }, Pos { x: pt.0, y: pt.1 })
+    }
+    put_distance(mut rect, 3, kicad_scene.nano(shape_field(src, nodes, 0, "radius")))
+    let shape = std.bytes.Bytes.new()
+    put_message(mut shape, 3, attributes)
+    put_message(mut shape, 5, rect)
+    let out = std.bytes.Bytes.new()
+    put_message(mut out, 1, shape)
+    put_id(mut out, 2, id)
+    put_uint(mut out, 3, if shape_field(src, nodes, 0, "locked") == "yes" { 2 } else { 1 })
+    out
+}
+
 /// Encode any schematic item S-expression as `(type_name, protobuf_bytes)`.
 /// `sheet_id` may be a single sheet UUID, a slash-separated hierarchical UUID path
 /// (`"/<root>/<sub_uuid>"`), or `"<uuid_path>|<human_path>"`.
@@ -269,6 +330,7 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
     if kind == 0 { return .None }
     let nodes = kicad_sexpr.parse(item_text) catch { _ => return .None }
     if nodes.is_empty() { return .None }
+    if kind == KOT_SCH_SHAPE { return .Some((sch_type_name(kind), sch_rectangle(item_text, nodes, id))) }
     let o = std.bytes.Bytes.with_capacity(256)
     put_id(mut o, 1, id)
 
