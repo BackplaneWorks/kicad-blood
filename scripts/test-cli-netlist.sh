@@ -132,5 +132,58 @@ for label, sch in boards:
         print(f"  mismatched nets ({len(mismatched)}): {mismatched[:10]}")
     assert not only_b_pins and not only_k_pins and not mismatched, f"{label} netlist mismatch"
 
-print(f"PASS: sch export netlist matched kicad-cli on {len(boards)}/{len(boards)} schematics")
+    # Also verify kicadxml format via ElementTree
+    import xml.etree.ElementTree as ET
+    bx = os.path.join(tmp, f"{label}.blood.xml")
+    kx = os.path.join(tmp, f"{label}.kicad.xml")
+    subprocess.run([blood_cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", bx, sch], check=True, env=env)
+    subprocess.run([oracle_cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", kx, sch], check=True)
+    def parse_xml_netlist(p):
+        root = ET.parse(p).getroot()
+        cs = {c.attrib["ref"] for c in root.findall("./components/comp")}
+        pm = {}
+        for n in root.findall("./nets/net"):
+            nm = n.attrib["name"]
+            for nd in n.findall("./node"):
+                pm[(nd.attrib["ref"], nd.attrib["pin"])] = nm
+        return cs, pm
+    bx_c, bx_p = parse_xml_netlist(bx)
+    kx_c, kx_p = parse_xml_netlist(kx)
+    assert bx_c == kx_c and bx_p == kx_p, f"{label} kicadxml mismatch"
+
+    # Also verify allegro format ($NETS pin->net map, case-insensitive net names)
+    ba = os.path.join(tmp, f"{label}.blood.tel")
+    ka = os.path.join(tmp, f"{label}.kicad.tel")
+    subprocess.run([blood_cli, "sch", "export", "netlist", "--format", "allegro", "-o", ba, sch], check=True, env=env)
+    subprocess.run([oracle_cli, "sch", "export", "netlist", "--format", "allegro", "-o", ka, sch], check=True)
+    def parse_allegro_nets(p):
+        lines = open(p, encoding="utf-8").read().splitlines()
+        in_nets = False
+        cur_net = None
+        pm = {}
+        for ln in lines:
+            s = ln.strip()
+            if s == "$NETS":
+                in_nets = True; continue
+            if s == "$END":
+                break
+            if not in_nets or not s:
+                continue
+            if ";" in s:
+                net_part, rest = s.split(";", 1)
+                cur_net = net_part.strip().strip("'").upper()
+                tokens = rest.strip()
+            else:
+                tokens = s
+            for tok in tokens.split(","):
+                tok = tok.strip()
+                if "." in tok:
+                    r, pin = tok.rsplit(".", 1)
+                    pm[(r.strip(), pin.strip())] = cur_net
+        return pm
+    ba_p = parse_allegro_nets(ba)
+    ka_p = parse_allegro_nets(ka)
+    assert ba_p == ka_p, f"{label} allegro mismatch: diff={len(set(ba_p.items()) ^ set(ka_p.items()))}"
+
+print(f"PASS: sch export netlist (kicadsexpr + kicadxml + allegro) matched kicad-cli on {len(boards)}/{len(boards)} schematics")
 PY
