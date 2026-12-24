@@ -123,6 +123,8 @@ fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
                         c.set(list("translate", f(p).map(num)));
                     }
                 }
+                // KiCad writes the barcode's GetPosition(), already in board coordinates.
+                "barcode" => map_points(c, f),
                 "property" | "fp_text" | "fp_text_box" => {
                     if let Some(rc) = c.get_mut("render_cache") {
                         map_render_cache(rc, f);
@@ -314,15 +316,14 @@ fn flip_pad(pad: &mut Sexpr) {
 
 /// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
 pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
-    if let Some(odd) = fp.items().iter().find(|c| matches!(c.key(), "barcode" | "table" | "dimension" | "image")) {
+    if let Some(odd) = fp.items().iter().find(|c| matches!(c.key(), "dimension" | "image")) {
         return Err(format!("Footprints with a {} cannot be flipped yet", odd.key()));
     }
     move_to(fp, &|p| [2. * x - p[0], p[1]]);
     let half = |a: f64| 180. - a;
-    if let Some(r) = fp.get_mut("transform").and_then(|t| t.get_mut("rotate")) {
-        let a = half_turned(half(r.num(0).unwrap_or(0.)));
-        r.items_mut().truncate(1);
-        r.items_mut().push(a);
+    if let Some(t) = fp.get_mut("transform") {
+        let angle = t.get("rotate").and_then(|r| r.num(0)).unwrap_or(0.);
+        t.set(list("rotate", [half_turned(half(angle))]));
     } else {
         map_angle(fp, half);
     }
@@ -368,6 +369,11 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 } else if let Some(rc) = c.get_mut("render_cache") {
                     update_render_cache_angle(rc, |a| -a);
                 }
+            }
+            "barcode" => plates::flip(c),
+            "table" => {
+                map_points(c, &up);
+                plates::flip_footprint_table(c);
             }
             "zone" => {
                 map_points(c, &up);
@@ -1228,6 +1234,12 @@ fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
     } else {
         map_angle(fp, |_| angle);
     }
+    if let Some(origin) = origin {
+        for barcode in fp.items_mut().iter_mut().filter(|c| c.key() == "barcode") {
+            map_points(barcode, &rotate_ccw(origin, by));
+            map_angle(barcode, |a| a + by);
+        }
+    }
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
         if c.key() == "fp_text_box" {
             let new_angle = if let Some(a) = c.get_mut("angle") {
@@ -1518,4 +1530,43 @@ mod render_cache_tests {
         assert!(fp.get("property").unwrap().get("render_cache").is_none());
         std::mem::forget(doc);
     }
+}
+
+#[test]
+fn embedded_table_and_barcode_flip_in_their_own_frames() {
+    let mut fp = sexpr::parse(r#"(footprint "Label" (layer "F.Cu")
+        (transform (translate 20 30) (rotate 30))
+        (barcode (at 25 33 60) (layer "F.SilkS") (size 2 2))
+        (table (column_count 2) (layer "F.SilkS") (column_widths 2 3) (row_heights 1 1)
+            (cells
+                (table_cell "A" (start 0 1) (end 2 2) (angle 30) (layer "F.SilkS") (effects (justify left)))
+                (table_cell "B" (start 2 1) (end 5 2) (layer "F.SilkS") (effects))
+                (table_cell "C" (start 0 2) (end 2 3) (layer "F.SilkS") (effects))
+                (table_cell "D" (start 2 2) (end 5 3) (layer "F.SilkS") (effects)))))"#).unwrap();
+    let original = fp.clone();
+    flip_footprint(&mut fp, 18., 2).unwrap();
+    assert_eq!(anchor(&fp), Some([16., 30.]));
+    let code = fp.get("barcode").unwrap();
+    assert_eq!(code.xy("at"), Some([11., 33.]));
+    assert_eq!(code.get("at").unwrap().num(2), Some(300.));
+    assert_eq!(code.get("layer").unwrap().arg(0), "B.SilkS");
+    let table = fp.get("table").unwrap();
+    assert_eq!(table.get("column_widths").unwrap().num(0), Some(3.));
+    let cells: Vec<_> = table.get("cells").unwrap().all("table_cell").collect();
+    assert_eq!(cells.iter().map(|c| c.arg(0)).collect::<Vec<_>>(), ["B", "A", "D", "C"]);
+    assert_eq!(cells[1].xy("start"), Some([0., -1.]));
+    assert_eq!(cells[1].get("angle").unwrap().num(0), Some(150.));
+    assert_eq!(cells[0].get("angle").unwrap().num(0), Some(180.));
+    assert!(cells[1].at(&["effects", "justify"]).unwrap().flag("mirror"));
+    flip_footprint(&mut fp, 18., 2).unwrap();
+    assert_eq!(fp, original);
+    shift(&mut fp, [3., 1.]);
+    set_footprint_angle(&mut fp, 120.);
+    assert_eq!(fp.get("barcode").unwrap().xy("at"), Some([26., 26.]));
+    assert_eq!(fp.get("barcode").unwrap().get("at").unwrap().num(2), Some(150.));
+    assert_eq!(fp.get("table"), original.get("table"));
+
+    fp.get_mut("transform").unwrap().items_mut().retain(|n| n.key() != "rotate");
+    flip_footprint(&mut fp, 23., 2).unwrap();
+    assert_eq!(fp.at(&["transform", "rotate"]).unwrap().num(0), Some(180.));
 }

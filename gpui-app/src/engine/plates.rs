@@ -241,6 +241,30 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
     Ok(true)
 }
 
+/// FOOTPRINT::Flip reflects local Y before turning the parent. PCB_TABLE::Flip
+/// reverses every row in this frame, including cells covered by a span.
+pub(super) fn flip_footprint_table(table: &mut Sexpr) {
+    let columns = across(table);
+    if let Some(widths) = table.get_mut("column_widths") {
+        widths.items_mut()[1..].reverse();
+    }
+    for cell in cells_mut(table) {
+        let angle = cell.get("angle").and_then(|a| a.num(0)).unwrap_or(0.);
+        let reflected = (180. - angle).rem_euclid(360.);
+        cell.items_mut().retain(|n| !matches!(n.key(), "render_cache" | "angle"));
+        if reflected != 0. {
+            let pos = cell.items().iter().position(|n| n.key() == "layer").unwrap_or(cell.items().len());
+            cell.items_mut().insert(pos, list("angle", [num(reflected)]));
+        }
+        flip_text(cell);
+    }
+    if let Some(cells) = table.get_mut("cells") {
+        for row in cells.items_mut()[1..].chunks_exact_mut(columns) {
+            row.reverse();
+        }
+    }
+}
+
 /// The rest of a flip from left to right, after the points and the layers.
 pub(super) fn flip(n: &mut Sexpr) {
     let mirrored = |a: f64| num((-a).rem_euclid(360.));
