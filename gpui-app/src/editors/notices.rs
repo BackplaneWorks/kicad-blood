@@ -181,9 +181,27 @@ fn deferred_review_window() {
                         );
                         let mut sheet = Sheet::new((doc, scene, layers, picture));
                         sheet.review.expanded = true;
-                        pane.ui.toolbar.mode = EditorMode::Pcb;
+                        let [left, top, right, bottom] = sheet.scene.bounds();
+                        let (w, h) = (right - left, bottom - top);
+                        for (actor, x, y, operation) in [
+                            ("agent-power", 0.20, 0.34, "Routing"),
+                            ("agent-rf", 0.57, 0.63, "Placing"),
+                        ] {
+                            let a = left + x * w;
+                            let b = top + y * h;
+                            sheet
+                                .shared
+                                .lease(
+                                    actor,
+                                    actor,
+                                    [a, b, a + w * 0.19, b + h * 0.18],
+                                    vec![],
+                                    operation,
+                                )
+                                .unwrap();
+                        }
                         pane.sheets.insert(EditorMode::Pcb, sheet);
-                        pane.sync();
+                        pane.enter(EditorMode::Pcb, cx);
                         pane
                     })
                 })
@@ -192,12 +210,18 @@ fn deferred_review_window() {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 let _ = cx.update(|cx| {
-                    check.set(window.update(cx, |pane,_,_| {
-                    let sheet = pane.sheets.get_mut(&EditorMode::Pcb).unwrap();
-                    sheet.review.rows == history
-                        && sheet.view.frame_stats().first_complete.is_some()
-                        && sheet.doc.notices(Some("agent-layout"),true).unwrap()[0]["item"] == uuid
-                }).unwrap());
+                    let verified = window
+                        .update(cx, |pane, _, _| {
+                            let sheet = pane.sheets.get_mut(&EditorMode::Pcb).unwrap();
+                            let notices = sheet.doc.notices(Some("agent-layout"), true).unwrap();
+                            sheet.review.rows == history
+                                && sheet.view.frame_stats().first_complete.is_some()
+                                && sheet.scene.presence.len() == 2
+                                && sheet.mirrored.len() == 2
+                                && notices[0]["item"] == uuid
+                        })
+                        .unwrap();
+                    check.set(verified);
                     cx.quit();
                 });
             })
