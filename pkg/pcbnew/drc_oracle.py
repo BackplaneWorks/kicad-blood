@@ -54,7 +54,10 @@ def one(d):
     j = json.load(open(d + "/drc.json"))
     for v in j["violations"] + j["unconnected_items"]:
         k = tuple(sorted(identity(i["uuid"]) for i in v["items"][:2]))
-        if v["type"] == "invalid_outline": k = ()
+        # The board itself has no stable item ID. Keep both graphic IDs
+        # for malformed contours, including a lone arc paired with itself.
+        if v["type"] == "invalid_outline" and len(v["items"]) == 1 and v["items"][0]["description"] == "PCB":
+            k = ()
         ref[v["type"]][k] += 1; rsev[v["type"], k][v["severity"], v.get("excluded", False)] += 1
         info.setdefault((v["type"], k), v["description"] + " " + str([i.get("pos") for i in v["items"]]))
 
