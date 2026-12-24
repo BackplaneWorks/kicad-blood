@@ -40,6 +40,8 @@ struct CffFont {
     picks: u64
     upem: i64
     parts: Vec<CffPart>
+    /// The letters of a Type 1 font by Adobe's standard encoding, below 0 for none; no other has these.
+    accents: Vec<i64>
 }
 
 @derive(Copy)
@@ -388,7 +390,7 @@ fn FontFile.read_cff(f: FontFile) -> Option<CffFont> {
     let d = f.cff_dict(from, to)
     let at = f.cff_num(d, 17, 0)
     if at <= 0 || f.cff_num(d, 262, 2) != 2 { return .None }
-    let c = CffFont { two, store: 0, letters: base + at.to_u64(), globals, charset: f.cff_num(d, 15, 0).to_u64(), cid: (try d.get(286)).ok() is .Some(_), picks: 0, upem: 0, parts: [] }
+    let c = CffFont { two, store: 0, letters: base + at.to_u64(), globals, charset: f.cff_num(d, 15, 0).to_u64(), cid: (try d.get(286)).ok() is .Some(_), picks: 0, upem: 0, parts: [], accents: [] }
     if two {
         // It is always in parts; how long the store is comes before it.
         c.cid = true
@@ -442,14 +444,19 @@ fn FontFile.cff_pick(f: FontFile, c: CffFont, g: u64) -> u64 {
     if k >= c.parts.len() { c.parts.len() - 1 } else { k }
 }
 
-// The letter for a character of Adobe's standard encoding, for accents put on letters.
-fn FontFile.cff_standard(f: FontFile, c: CffFont, code: i64) -> Option<u64> {
+// The standard string for a character of Adobe's standard encoding.
+fn standard_sid(code: i64) -> u64 {
     let sid: i64 = 0
     for (a, b, to) in [
         (32i64, 126i64, 1i64), (161, 175, 96), (177, 180, 111), (182, 189, 115), (191, 191, 123), (193, 200, 124), (202, 203, 132), (205, 208, 134), (225, 225, 138), (227, 227, 139)
         (232, 235, 140), (241, 241, 144), (245, 245, 145), (248, 251, 146)
     ] { if code >= a && code <= b { sid = to + code - a } }
-    let want = sid.to_u64()
+    sid.to_u64()
+}
+
+// The letter for a character of Adobe's standard encoding, for accents put on letters.
+fn FontFile.cff_standard(f: FontFile, c: CffFont, code: i64) -> Option<u64> {
+    let want = standard_sid(code)
     if want == 0 { return .Some(0) }
     if c.charset == 0 { return if want < f.glyphs { .Some(want) } else { .None } }
     if c.charset < 3 || c.cid { return .None }
@@ -677,6 +684,10 @@ struct CffPen {
     most: u64
     kind: i64
     weights: Vec<Vec<i64>>
+    /// Of a Type 1 font: how far to the left and below its hints are measured from, and whether there
+    /// are too many of them to use any.
+    bearing: [i64; 2]
+    plain: bool
 }
 
 fn CffPen.build(mut p: CffPen, start: bool, mask: [bool], lift: i64) -> CffMap {
@@ -742,7 +753,20 @@ fn CffPen.ends_of(p: CffPen, i: u64, lift: i64) -> [CffEdge; 2] {
     out
 }
 
+// Hints that come from here on take the place of those before.
+fn CffPen.forget_stems(mut p: CffPen) {
+    p.stems = []
+    p.uprights = 0
+    p.mask = []
+    p.masked = false
+    p.fresh = true
+}
+
 fn CffPen.remap(mut p: CffPen) {
+    if p.plain {
+        p.now = CffMap { edges: [], valid: true }
+        return
+    }
     let all: Vec<bool> = []
     for _ in 0..p.stems.len() + p.uprights { all.push(true) }
     if !p.first.valid { p.first = p.build(true, all, p.lift) }
@@ -943,9 +967,9 @@ fn CffPen.clear(mut p: CffPen) {
     p.whole = []
 }
 
-fn CffPen.add_stems(mut p: CffPen, up: bool) {
+fn CffPen.add_stems(mut p: CffPen, up: bool, from: i64 = 0) {
     let i = p.st.len() & 1
-    let at: i64 = 0
+    let at = from
     while i + 1 < p.st.len() {
         let a = at + p.st[i]
         at = a + p.st[i + 1]
@@ -1151,20 +1175,14 @@ fn CffPen.curves(mut p: CffPen, op: u64) {
     p.clear()
 }
 
-// Draws a letter's program with the pen at a place.
-fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i64, inner: bool) {
-    let .Some(item) = f.index_item(c.letters, g, c.two) else {
-        p.bad = true
-        return
-    }
+// Starts a letter with the pen at a place.
+fn CffPen.restart(mut p: CffPen, x: i64, y: i64) {
     p.x = x
     p.y = y
     p.lift = y
-    p.stems = []
-    p.uprights = 0
-    p.mask = []
-    p.masked = false
+    p.forget_stems()
     p.fresh = false
+    p.plain = false
     p.first = CffMap.new()
     p.now = CffMap.new()
     p.ring = CffMap.new()
@@ -1176,6 +1194,15 @@ fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i
     p.clear()
     p.store = []
     for _ in 0..32 { p.store.push(0) }
+}
+
+// Draws a letter's program with the pen at a place.
+fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i64, inner: bool) {
+    let .Some(item) = f.index_item(c.letters, g, c.two) else {
+        p.bad = true
+        return
+    }
+    p.restart(x, y)
     let calls: Vec<(u64, u64)> = []
     let (at, to) = item
     let two = c.two
@@ -1344,10 +1371,10 @@ fn SizedFont.cff_outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupporte
     part.ready_zones(fine)
     let p = CffPen {
         part: part.clone(), wide: fine, tall: fine, stems: [], uprights: 0, mask: [], masked: false, fresh: false, lift: 0, first: CffMap.new(), ring: CffMap.new(), now: CffMap.new()
-        x: 0, y: 0, sx: 0, sy: 0, px: 0, py: 0, pending: true, open: false, closing: false, held: [], o: Outline.new(), begun: false, st: [], whole: [], store: [], bad: false, steps: 0, most: if c.two { 513 } else { 48 }, kind: part.kind, weights: []
+        x: 0, y: 0, sx: 0, sy: 0, px: 0, py: 0, pending: true, open: false, closing: false, held: [], o: Outline.new(), begun: false, st: [], whole: [], store: [], bad: false, steps: 0, most: if c.two && c.accents.is_empty() { 513 } else { 48 }, kind: part.kind, weights: [], bearing: [0, 0], plain: false
     }
     p.o.cubic = true
-    s.f.cff_run(c, mut p, g, 0, 0, false)
+    if c.accents.is_empty() { s.f.cff_run(c, mut p, g, 0, 0, false) } else { s.f.old_run(c, mut p, g, 0, 0, false) }
     if p.bad { fail bad }
     p.end_ring()
     let o = p.o.clone()
