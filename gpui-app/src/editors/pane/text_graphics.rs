@@ -265,7 +265,20 @@ impl Style {
                 line: Some(size("line_width", 0.1)),
                 ..Self::default()
             };
-            return style.write(about, n, manner);
+            style.write(about, n, manner);
+            if let Some(mut dimension) = crate::engine::Dimension::read(n) {
+                // PCB_DIMENSION_BASE::StyleFromSettings leaves the arrow and extension alone.
+                let d = crate::engine::dimensions::Style::read(defaults);
+                dimension.units = d.units;
+                dimension.unit_style = d.unit_style;
+                dimension.precision = d.precision;
+                dimension.short = d.short;
+                dimension.place = d.place;
+                dimension.turns = d.turns;
+                dimension.settle();
+                dimension.write(n);
+            }
+            return;
         }
         if let Some(layer) = &self.layer {
             let new = list("layer", [quote(layer)]);
@@ -863,3 +876,25 @@ impl KicadBloodPane {
 #[cfg(test)]
 #[path = "text_graphics_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dimension_tests {
+    use super::{About, Manner, Style, list, quote};
+
+    #[test]
+    fn dimension_defaults_refresh_the_measurement_but_preserve_arrow_and_offset() {
+        use crate::engine::dimensions;
+        let d = dimensions::Style::default().start(dimensions::Kind::Aligned, "F.Fab", [0., 0.])
+            .drawn([25.4, 0.], Some([0., -5.]));
+        let mut n = d.node("F.Fab", list("uuid", [quote("12345678-1234-1234-1234-123456789abc")]));
+        let defaults = serde_json::json!({
+            "dimension_units": 0, "dimension_precision": 2,
+            "dimensions": {"suppress_zeroes": false, "arrow_length": 900000, "extension_offset": 0, "text_position": 1}
+        });
+        let style = Style { layers: Some(defaults), ..Style::default() };
+        style.write(&About::default(), &mut n, Manner { board: true, ..Manner::default() });
+        let changed = dimensions::Dimension::read(&n).unwrap();
+        assert_eq!(changed.words.text, "1.00");
+        assert_eq!((changed.place, changed.arrow, changed.gap), (1, d.arrow, d.gap));
+    }
+}
