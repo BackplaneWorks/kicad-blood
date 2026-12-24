@@ -202,7 +202,7 @@ impl Pen {
             .children(rows.iter().map(|&r| ends(line().children(widths.iter().enumerate().map(|(c, w)| self.cell(s, Cell(table, r, c), *w))), tail(r))))
     }
     fn gone(&self, table: Table, row: usize) -> Stateful<Div> {
-        self.small((["layer", "board", "limit", "class", "pattern", "track", "via", "pair", "drc", "erc"][table as usize], row), Icon::Delete, "Remove", Action::Remove(table, row))
+        self.small((["layer", "board", "limit", "class", "pattern", "track", "via", "pair", "drc", "erc", "name"][table as usize], row), Icon::Delete, "Remove", Action::Remove(table, row))
     }
     /// Label and value, one below the other.
     fn list(&self, s: &BoardSetup, table: Table, wide: f32) -> Div {
@@ -447,6 +447,12 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
         tab => {
             let inside = match tab {
                 Tab::Stackup => pen.stackup(s),
+                Tab::Layers => {
+                    let rows: Vec<usize> = (0..s.rows(Table::Name)).collect();
+                    div()
+                        .child(pen.hint("The type tells an autorouter how a copper layer is used. A name of your own is shown in KiCad instead of the usual one."))
+                        .child(pen.grid(s, Table::Name, &rows, &[Some(160.), Some(160.), Some(300.)], |_| vec![]))
+                }
                 Tab::Limits => div().child(pen.hint("The least this board allows, whatever the net classes say.")).child(pen.list(s, Table::Limit, 300.)),
                 Tab::Classes => pen.classes(s),
                 Tab::Sizes => pen.sizes(s),

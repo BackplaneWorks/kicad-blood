@@ -16,6 +16,7 @@ pub use view::{SetupCallback, render};
 pub enum Tab {
     #[default]
     Stackup,
+    Layers,
     Limits,
     Classes,
     Sizes,
@@ -23,9 +24,9 @@ pub enum Tab {
     Rules,
 }
 impl Tab {
-    pub const ALL: [Self; 6] = [Self::Stackup, Self::Limits, Self::Classes, Self::Sizes, Self::Severity, Self::Rules];
+    pub const ALL: [Self; 7] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Constraints", "Net Classes", "Tracks & Vias", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 
@@ -41,6 +42,8 @@ pub enum Table {
     Pair,
     Drc,
     Erc,
+    /// The layers themselves, with their names.
+    Name,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +100,11 @@ const LAYER: &[Column] = &[
     col("color", "Color", Text),
     col("epsilon_r", "Epsilon r", Number),
     col("loss_tangent", "Loss tan", Number),
+];
+const NAME: &[Column] = &[
+    col("", "Layer", Text),
+    col("type", "Type", Choice(&["signal", "power", "mixed", "jumper"])),
+    col("name", "Your name for it", Text),
 ];
 const CLASS: &[Column] = &[
     col("name", "Net class", Text),
@@ -157,6 +165,7 @@ impl Table {
             Self::Track => TRACK,
             Self::Via => VIA,
             Self::Pair => PAIR,
+            Self::Name => NAME,
             Self::Drc | Self::Erc => &[],
         }
     }
@@ -173,7 +182,7 @@ impl Table {
             Self::Drc => "/board/design_settings/rule_severities",
             Self::Erc => "/erc/rule_severities",
             Self::Limit => "/board/design_settings/rules",
-            Self::Layer | Self::Board => "",
+            Self::Layer | Self::Board | Self::Name => "",
         }
     }
     /// The first entry of the size lists stands for "from the net class" and is not shown.
@@ -310,6 +319,7 @@ impl BoardSetup {
         match table {
             Table::Layer => self.parts().len(),
             Table::Board => if self.has_stackup() { BOARD.len() } else { 0 },
+            Table::Name => self.part("layers").items().len() - 1,
             Table::Limit => LIMIT.len(),
             Table::Drc => self.checks[0].len(),
             Table::Erc => self.checks[1].len(),
@@ -327,7 +337,7 @@ impl BoardSetup {
     }
     fn json_at(&self, Cell(table, row, column): Cell) -> Option<&Value> {
         match table {
-            Table::Layer | Table::Board => None,
+            Table::Layer | Table::Board | Table::Name => None,
             Table::Limit => self.project.pointer(&Self::limit_path(LIMIT[row].key)),
             Table::Drc | Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
             Table::Track => self.entries(table).get(row + 1),
@@ -336,6 +346,10 @@ impl BoardSetup {
     }
     /// The stored figure or word: lengths in mm. `None` when the file says nothing.
     fn raw(&self, cell: Cell) -> Option<String> {
+        if let Table::Name = cell.0 {
+            // `(0 "F.Cu" signal "Top")`
+            return self.part("layers").items().get(cell.1 + 1)?.items().get(cell.2 + 1).map(Sexpr::text);
+        }
         if let Table::Layer | Table::Board = cell.0 {
             return self.layer_value(cell);
         }
@@ -359,6 +373,7 @@ impl BoardSetup {
             // KiCad finds the default class by its name.
             Cell(Table::Class, row, 0) => !self.is_default(row),
             Cell(Table::Layer, ..) => self.layer_has(cell),
+            Cell(Table::Name, row, column) => column == 2 || column == 1 && self.text(Cell(Table::Name, row, 0)).ends_with(".Cu"),
             _ => true,
         }
     }
@@ -378,14 +393,17 @@ impl BoardSetup {
         }
         let Cell(table, row, column) = cell;
         let optional = table == Table::Class && column > 0 && !self.is_default(row)
-            || matches!(cell, Cell(Table::Layer, _, 2 | 4) | Cell(Table::Board, 0, _));
+            || matches!(cell, Cell(Table::Layer, _, 2 | 4) | Cell(Table::Name, _, 2) | Cell(Table::Board, 0, _));
         let value = match (typed, kind_of(cell)) {
             ("", _) if optional => None,
             ("", _) => return Err("A value is needed here".into()),
             (_, Text | Choice(_)) => Some(typed.to_owned()),
             (_, kind) => Some(plain(self.number(typed, kind)?)),
         };
-        if let (Table::Layer | Table::Board, _) = (table, 0) {
+        if table == Table::Name {
+            return self.name_layer(row, column, value);
+        }
+        if matches!(table, Table::Layer | Table::Board) {
             return self.set_layer_value(cell, value);
         }
         match (table, column) {
@@ -686,6 +704,27 @@ impl BoardSetup {
     pub fn copper(&self) -> Vec<String> {
         let layers = self.part("layers").items().iter();
         layers.filter(|n| !n.items().is_empty()).map(|n| n.arg(0)).filter(|n| n.ends_with(".Cu")).collect()
+    }
+    fn name_layer(&mut self, row: usize, column: usize, value: Option<String>) -> Result<(), String> {
+        let layers = self.part_mut("layers").items_mut();
+        if let (2, Some(new)) = (column, &value) {
+            if let Some(c) = new.chars().find(|c| "%$\"<>|*?:/\\".contains(*c)) {
+                return Err(format!("A layer's name cannot have {c} in it"));
+            }
+            let taken = |(i, n): (usize, &Sexpr)| i != row + 1 && n.items().iter().skip(1).any(|w| w.text().eq_ignore_ascii_case(new));
+            if layers.iter().enumerate().any(taken) {
+                return Err(format!("There already is a layer \"{new}\""));
+            }
+        }
+        let words = layers[row + 1].items_mut();
+        match (column, value) {
+            (1, Some(kind)) => words[2] = atom(&kind),
+            (_, value) => {
+                words.truncate(3);
+                words.extend(value.map(|v| quote(&v)));
+            }
+        }
+        Ok(())
     }
     fn make_stackup(&mut self) {
         let copper = self.copper();
