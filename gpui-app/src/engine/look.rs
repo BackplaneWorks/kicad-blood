@@ -308,6 +308,12 @@ pub(super) fn outline(shape: &Shape) -> Option<(Vec<XY>, f64)> {
     })
 }
 
+/// The library editor uses the same outline clipping and line spacing as
+/// placed symbols. A missing pattern means the normal fill path applies.
+pub(crate) fn symbol_hatch(kind: &str, shape: &Shape, color: u32) -> Vec<(Shape, u32)> {
+    hatch::Pattern::read(kind).map_or_else(Vec::new, |p| p.lines(shape, color))
+}
+
 impl Doc {
     /// Hatch colours follow the fill, falling back to the outline.
     pub(super) fn hatching(&self, item: Raw, body: Option<Look>, layer: u32) -> Option<impl FnOnce(Shape) -> Vec<(Shape, u32)> + use<>> {

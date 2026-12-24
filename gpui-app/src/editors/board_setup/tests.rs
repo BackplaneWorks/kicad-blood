@@ -220,3 +220,27 @@ fn a_finished_board_takes_new_settings() {
     assert!(!s.is_open, "{:?}", s.error);
     doc.save().unwrap();
 }
+
+#[test]
+fn dimension_defaults_round_trip_as_indices_flags_and_nanometres() {
+    let (dir, mut doc, mut setup) = board(project());
+    let cell = |row| Cell(Table::Dimension, row, 0);
+    assert_eq!(setup.text(cell(0)), "automatic");
+    assert_eq!(setup.text(cell(6)), "1.27");
+    for row in 0..6 {
+        setup.act(Action::Edit(cell(row)), &mut doc);
+    }
+    setup.set(cell(6), "60 mil").unwrap();
+    setup.set(cell(7), "0.25 mm").unwrap();
+    assert!(setup.set(cell(6), "-1").is_err());
+    assert_eq!(setup.project.pointer("/board/design_settings/defaults/dimensions/arrow_length"), Some(&json!(1524000)));
+    setup.act(Action::Save, &mut doc);
+    assert!(!setup.is_open, "{:?}", setup.error);
+    let d = dimensions::Style::of(doc.path());
+    assert_eq!((d.units, d.unit_style, d.precision, d.place), (0, 1, 5, 1));
+    assert!(!d.short && !d.turns);
+    assert_eq!((d.arrow, d.gap), (1.524, 0.25));
+    let reopened = BoardSetup::open(&doc, true).unwrap();
+    assert_eq!(reopened.text(cell(6)), "60");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -44,8 +44,8 @@ pub fn main() -> u8 {
         if args.len() < 1 { return 2 }
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
-        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify") {
-            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile", args[2] == "route-verify")
+        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify" || args[2] == "route-all") {
+            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile", args[2] == "route-verify", args[2] == "route-all")
         }
         if args.len() == 4 && args[2] == "repeat-job" {
             return drc_probe.dirty.repeat_job(args[0], args[1], args[3])
@@ -483,11 +483,64 @@ pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if cache.preparations == 1 && cache.state_hits == 7 && cache.report_hits == 6 { 0 } else { 1 }
 }
 
+// Capture coordinates that slide_route can change, including drilled vias
+// and analytic arcs whose chord points alone would miss a displaced centre.
+priv fn route_geometry(b: pcbnew.board.Board, i: u64) -> Vec<i64> {
+    let it = b.items[i]
+    let coords: Vec<i64> = [it.at.x,it.at.y,it.end.x,it.end.y,it.bb.x0,it.bb.y0,it.bb.x1,it.bb.y1]
+    if it.kind == .Via {
+        coords.push(it.ha.x)
+        coords.push(it.ha.y)
+        coords.push(it.hb.x)
+        coords.push(it.hb.y)
+    } else {
+        coords.push(it.mid.x)
+        coords.push(it.mid.y)
+    }
+    let ids: Vec<u64> = []
+    for shape in it.shapes {
+        for k in shape.span.first..shape.span.first + shape.span.len { ids.push(k) }
+    }
+    if it.hr > 0 { ids.push(it.hole.first) }
+    if it.machined_hole != pcbnew.rules.NONE { ids.push(it.machined_hole) }
+    for k in ids {
+        let q = b.geo.prims[k]
+        coords.push(q.bb.x0)
+        coords.push(q.bb.y0)
+        coords.push(q.bb.x1)
+        coords.push(q.bb.y1)
+        for j in q.first..q.first + q.len {
+            coords.push(b.geo.pts[j].x)
+            coords.push(b.geo.pts[j].y)
+        }
+        if q.bow != pcbnew.rules.NONE {
+            let arc = b.geo.bows[q.bow]
+            for point in [arc.c,arc.a,arc.z,arc.mid ?? arc.c] {
+                coords.push(point.x)
+                coords.push(point.y)
+            }
+        }
+    }
+    coords
+}
+
+test "route snapshot detects movement of arc geometry without moving its item" {
+    let b = pcbnew.board.parse("(kicad_pcb (version 20250926) (arc (start 1 0) (mid 0 1) (end -1 0) (width 0.1) (layer F.Cu)))")?
+    let before = route_geometry(b,0)
+    let k = b.items[0].shapes[0].span.first
+    b.geo.slide(k,pcbnew.geom.pt(1,0))
+    assert before != route_geometry(b,0)
+    b.geo.slide(k,pcbnew.geom.pt(-1,0))
+    assert before == route_geometry(b,0)
+}
+
 /// Refit successive graphic or route moves and merge partial findings. The final
 /// complete check uses independently rebuilt indexes and connectivity.
 /// With route-verify, replay each accepted move on a separately parsed board
 /// and compare the cumulative report before the next move can hide an error.
-pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+/// route-all includes rejected moves via full preparation. Reparse to
+/// restore authored nets before propagating the new contact graph.
+pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fallback: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 10
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -503,6 +556,7 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) ->
     let sum = slow
     let moves: u64 = 0
     let rejected: u64 = 0
+    let history: Vec<(u64,pcbnew.geom.P)> = []
     let reference: Vec<pcbnew.board.Board> = []
     if verify {
         let copy = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
@@ -517,39 +571,75 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) ->
         } else if b.items[i].kind != .Shape { continue }
         let d = if route { pcbnew.geom.pt(10000, if moves % 2 == 0 { 5000 } else { -5000 }) }
             else { pcbnew.geom.pt(150000, if moves % 2 == 0 { 100000 } else { -250000 }) }
+        let before = if fallback { route_geometry(b,i) } else { [] }
         let start = std.sys.Clock.now()
         let change = if route { pcbnew.drc.translate_route_parallel(mut s, mut b, i, d) }
             else { pcbnew.drc.translate_drawing(mut s, mut b, i, d) }
-        if change.is_none() { rejected += 1
-            continue }
-        let elapsed = std.sys.Clock.now() - start
-        if elapsed > update { update = elapsed }
-        let partial = pcbnew.drc.check(s, b, change).found
-        let total = std.sys.Clock.now() - start
-        if profile {
-            // Replay serially outside the measured update and parallel check.
-            let begin = std.sys.Clock.now()
-            let plan = pcbnew.drc.schedule(s, b, change)
-            let scheduling = std.sys.Clock.now() - begin
-            let worst = zero - zero
-            let part: u64 = 0
-            for j in plan.jobs {
-                let t = std.sys.Clock.now()
-                let _ = pcbnew.drc.execute(plan, s, b, j)
-                let cost = std.sys.Clock.now() - t
-                if cost > worst { worst = cost
-                    part = j.part }
+        if fallback { history.push((i,d)) }
+        if change.is_none() {
+            rejected += 1
+            if !fallback { continue }
+            let prior: Vec<str> = []
+            let rolled: Vec<str> = []
+            for v in old { prior.push(line(b,v)) }
+            for v in pcbnew.drc.check(s,b,.None).found { rolled.push(line(b,v)) }
+            if before != route_geometry(b,i) || !same_lines(mut detail, move prior, move rolled) {
+                let diff = detail.to_str() ?? ""
+                std.sys.Stdio.write_out("#rollback mismatch item $i ${b.items[i].uuid}\n$diff") catch { std.sys.IoError { .. } => { return 3 } }
+                return 1
             }
-            detail.push_str("#route $moves item $i ${b.items[i].uuid} ${b.items[i].kind} total_ns $total refit_ns $elapsed schedule_ns $scheduling slowest_part $part job_ns $worst\n")
+            let neighbors = s.links.near[i].clone()
+            let rebuild = std.sys.Clock.now()
+            b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+            if !drc_probe.check.settings(mut b, project, base, text) { return 5 }
+            for edit in history { nudge(mut b,edit.0,edit.1) }
+            s = pcbnew.drc.prepare(mut b,project,dru)
+            old = pcbnew.drc.check(s,b,.None).found
+            let cost = std.sys.Clock.now() - rebuild
+            detail.push_str("#fallback item $i rebuild_ns $cost")
+            for j in neighbors { if !s.links.near[i].contains(j) { detail.push_str(" lost $j") } }
+            for j in s.links.near[i] { if !neighbors.contains(j) { detail.push_str(" gained $j") } }
+            detail.push_str("\n")
+        } else {
+            let elapsed = std.sys.Clock.now() - start
+            if elapsed > update { update = elapsed }
+            let partial = pcbnew.drc.check(s, b, change).found
+            let total = std.sys.Clock.now() - start
+            if profile {
+                // Replay serially outside the measured update and parallel check.
+                let begin = std.sys.Clock.now()
+                let plan = pcbnew.drc.schedule(s, b, change)
+                let scheduling = std.sys.Clock.now() - begin
+                let worst = zero - zero
+                let part: u64 = 0
+                for j in plan.jobs {
+                    let t = std.sys.Clock.now()
+                    let _ = pcbnew.drc.execute(plan, s, b, j)
+                    let cost = std.sys.Clock.now() - t
+                    if cost > worst { worst = cost
+                        part = j.part }
+                }
+                detail.push_str("#route $moves item $i ${b.items[i].uuid} ${b.items[i].kind} total_ns $total refit_ns $elapsed schedule_ns $scheduling slowest_part $part job_ns $worst\n")
+            }
+            if total > slow { slow = total }
+            sum += total
+            let run = pcbnew.drc.affected(s, b, change)
+            for v in old { if !pcbnew.drc.stale(run, s, b, v) { partial.push(v.clone()) } }
+            old = move partial
         }
-        if total > slow { slow = total }
-        sum += total
         moves += 1
-        let run = pcbnew.drc.affected(s, b, change)
-        for v in old { if !pcbnew.drc.stale(run, s, b, v) { partial.push(v.clone()) } }
-        old = move partial
-        if verify {
-            nudge(mut reference[0], i, d)
+        if fallback {
+            let copy = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+            if !drc_probe.check.settings(mut copy, project, base, text) { return 5 }
+            for edit in history { nudge(mut copy,edit.0,edit.1) }
+            if route_geometry(b,i) != route_geometry(copy,i) {
+                std.sys.Stdio.write_out("#geometry mismatch item $i ${b.items[i].uuid}\n") catch { std.sys.IoError { .. } => { return 3 } }
+                return 1
+            }
+            reference.push(move copy)
+        }
+        if verify || fallback {
+            if verify { nudge(mut reference[0], i, d) }
             let fresh = pcbnew.drc.prepare(mut reference[0], project, dru)
             let want: Vec<str> = []
             let got: Vec<str> = []
@@ -561,6 +651,7 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) ->
                 return 1
             }
         }
+        if fallback { reference.clear() }
     }
     let got: Vec<str> = []
     for v in old { got.push(line(b, v)) }
@@ -568,8 +659,10 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) ->
     let want: Vec<str> = []
     for v in pcbnew.drc.check(fresh, b, .None).found { want.push(line(b, v)) }
     let ok = same_lines(mut detail, move want, move got)
-    if profile || !ok { std.sys.Stdio.write_out(detail.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } } }
-    std.sys.Stdio.write_out("#refit $moves update_max_ns $update partial_max_ns $slow total_ns $sum rejected $rejected match $ok\n") catch { std.sys.IoError { .. } => { return 3 } }
+    if profile || fallback || !ok { std.sys.Stdio.write_out(detail.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } } }
+    let summary = if fallback { "#route-all $moves retained ${moves - rejected} fallback $rejected retained_max_ns $slow retained_total_ns $sum match $ok\n" }
+        else { "#refit $moves update_max_ns $update partial_max_ns $slow total_ns $sum rejected $rejected match $ok\n" }
+    std.sys.Stdio.write_out(summary) catch { std.sys.IoError { .. } => { return 3 } }
     if ok { 0 } else { 1 }
 }
 

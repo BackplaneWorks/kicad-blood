@@ -16,6 +16,8 @@ pub(super) struct SheetNets {
     pins: HashMap<String, usize>,
     /// Each bus and its labels, with the nets in it.
     pub(super) buses: Vec<(Vec<u64>, Vec<String>)>,
+    /// What each of those is called, on its sheet and in the project.
+    bus_names: Vec<[String; 2]>,
     /// Each bus entry with its net.
     pub(super) entries: Vec<(u64, String)>,
     /// The nets of each sheet pin, by UUID as it is no item of its own, and whether it is on a bus.
@@ -278,6 +280,8 @@ impl Doc {
             // Pins are the ones that are not known as items.
             let pins = uuids.iter().filter(|u| id(u).is_none()).filter_map(|u| uuid_words(u));
             found.sheet_pins.extend(pins.map(|p| (p, (inside.clone(), true))));
+            let sheet = project.and_then(|p| p.sheet.as_deref()).unwrap_or("/").trim_end_matches('/');
+            found.bus_names.push([format!("{sheet}/{name}"), name]);
             found.buses.push((ids, inside));
         }
         for (entry, wire) in buses.entries {
@@ -309,6 +313,14 @@ impl Doc {
     pub(super) fn drawn_nets(&mut self) -> R<(&HashMap<u64, String>, &SheetNets)> {
         let nets = self.sheet_nets()?;
         Ok((&nets.of, nets))
+    }
+    pub(super) fn sheet_item_nets(&mut self) -> R<Vec<(String, String)>> {
+        let nets = self.sheet_nets()?;
+        let mut all: Vec<(u64, String)> = nets.of.iter().map(|(id, net)| (*id, net.clone())).chain(nets.entries.iter().cloned()).collect();
+        for ((ids, _), names) in nets.buses.iter().zip(&nets.bus_names) {
+            all.extend(ids.iter().flat_map(|id| names.iter().map(|n| (*id, n.clone()))));
+        }
+        all.into_iter().map(|(id, net)| Ok((self.uuid(id)?, net))).collect()
     }
     pub(super) fn sheet_net_items(&mut self, net: &str) -> R<Vec<u64>> {
         Ok(self.sheet_nets()?.items.get(net).cloned().unwrap_or_default())

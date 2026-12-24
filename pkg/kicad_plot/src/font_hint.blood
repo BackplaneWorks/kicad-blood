@@ -1,0 +1,1163 @@
+/// Runs the small programs a TrueType font carries to fit its letters to a pixel grid, the way
+/// FreeType's version 40 interpreter does: at KiCad's size they move points up and down only.
+namespace kicad_plot
+
+priv const ON: u64 = 1
+priv const TOUCH_X: u64 = 8
+priv const TOUCH_Y: u64 = 16
+
+// How distances are rounded.
+priv const TO_GRID: u64 = 0
+priv const TO_HALF: u64 = 1
+priv const TO_DOUBLE: u64 = 2
+priv const DOWN: u64 = 3
+priv const UP: u64 = 4
+priv const FREE: u64 = 5
+priv const SUPER: u64 = 6
+priv const SUPER_45: u64 = 7
+
+fn mul_fix(a: i64, b: i64) -> i64 {
+    let ab = a * b
+    (ab + 0x8000 + (ab >> 63)) >> 16
+}
+
+fn mul_div(a: i64, b: i64, c: i64) -> i64 {
+    let minus = (a < 0) != (b < 0) != (c < 0)
+    let d = size_of(c)
+    let q = if d == 0 { 0x7FFFFFFF } else { (size_of(a) * size_of(b) + (d >> 1)) / d }
+    if minus { -q } else { q }
+}
+
+fn div_fix(a: i64, b: i64) -> i64 {
+    let minus = (a < 0) != (b < 0)
+    let d = size_of(b)
+    let q = if d == 0 { 0x7FFFFFFF } else { ((size_of(a) << 16) + (d >> 1)) / d }
+    if minus { -q } else { q }
+}
+
+fn mul_14(a: i64, b: i64) -> i64 {
+    let ab = a * b
+    (ab + 0x2000 + (ab >> 63)) >> 14
+}
+
+fn dot_14(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let c = ax * bx + ay * by
+    (c + 0x2000 + (c >> 63)) >> 14
+}
+
+fn pixel(v: i64) -> i64 { (v + 32) & -64 }
+
+fn two_to(n: i64) -> i64 {
+    let v: i64 = 1
+    for _ in 0..n { v = v * 2 }
+    v
+}
+
+fn short(v: i64) -> i64 {
+    let w = v & 0xFFFF
+    if w >= 0x8000 { w - 0x10000 } else { w }
+}
+
+fn word32(v: i64) -> i64 {
+    let w = v & 0xFFFFFFFF
+    if w >= 0x80000000 { w - 0x100000000 } else { w }
+}
+
+// A direction of length one, in 16.16, and how long it was.
+@overflow(wrap)
+fn norm_len(vx: i64, vy: i64) -> (i64, i64, i64) {
+    let x = size_of(word32(vx))
+    let y = size_of(word32(vy))
+    let sx: i64 = if vx < 0 { -1 } else { 1 }
+    let sy: i64 = if vy < 0 { -1 } else { 1 }
+    if x == 0 { return (0, if y > 0 { sy * 0x10000 } else { 0 }, y) }
+    if y == 0 { return (sx * 0x10000, 0, x) }
+    let l = if x > y { x + (y >> 1) } else { y + (x >> 1) }
+    let shift: i64 = 31
+    let top = l
+    while top > 1 {
+        top = top >> 1
+        shift -= 1
+    }
+    shift -= 15 + if l * two_to(shift) >= 0xAAAAAAAA - 0xAAAAAAAA % two_to(shift) { 1 } else { 0 }
+    if shift > 0 {
+        x = (x << shift) & 0xFFFFFFFF
+        y = (y << shift) & 0xFFFFFFFF
+        l = if x > y { x + (y >> 1) } else { y + (x >> 1) }
+    } else {
+        let s = -shift
+        x = x >> s
+        y = y >> s
+        l = l >> s
+    }
+    let b = 0x10000 - word32(l)
+    let u: i64 = 0
+    let v: i64 = 0
+    while true {
+        u = (x + (word32(x * b) >> 16)) & 0xFFFFFFFF
+        v = (y + (word32(y * b) >> 16)) & 0xFFFFFFFF
+        let z = -word32(u * u + v * v) / 0x200
+        z = word32(z * ((0x10000 + b) >> 8)) / 0x10000
+        b += z
+        if z <= 0 { break }
+    }
+    l = (0x10000 + word32(u * x + v * y) / 0x10000) & 0xFFFFFFFF
+    l = if shift > 0 { (l + two_to(shift - 1)) >> shift } else { l * two_to(-shift) }
+    (sx * word32(u), sy * word32(v), l)
+}
+
+// The same in 2.14.
+fn unit_14(vx: i64, vy: i64) -> (i64, i64) {
+    let (x, y, _) = norm_len(vx, vy)
+    (short(x / 4), short(y / 4))
+}
+
+/// What the programs set and later ones start from.
+@derive(Copy)
+struct Graphics {
+    rp0: i64
+    rp1: i64
+    rp2: i64
+    dual_x: i64
+    dual_y: i64
+    proj_x: i64
+    proj_y: i64
+    free_x: i64
+    free_y: i64
+    many: i64
+    least: i64
+    round: u64
+    flip: bool
+    cut_in: i64
+    width_in: i64
+    width: i64
+    delta_base: i64
+    delta_shift: i64
+    control: i64
+    zp0: u64
+    zp1: u64
+    zp2: u64
+}
+
+fn plain_graphics() -> Graphics {
+    Graphics {
+        rp0: 0, rp1: 0, rp2: 0, dual_x: 0x4000, dual_y: 0, proj_x: 0x4000, proj_y: 0, free_x: 0x4000, free_y: 0, many: 1, least: 64
+        round: TO_GRID, flip: true, cut_in: 68, width_in: 0, width: 0, delta_base: 9, delta_shift: 3, control: 0, zp0: 1, zp1: 1, zp2: 1
+    }
+}
+
+/// A function of the font: which program it is in and where.
+@derive(Copy)
+priv struct Def { range: u64, start: i64, end: i64 }
+
+@derive(Copy)
+priv struct Call { range: u64, ip: i64, left: i64, def: Def }
+
+/// The interpreter with its points. Points of the "twilight zone" come first in the lists, the
+/// letter's own after them, in 26.6 pixels.
+struct Hinter {
+    codes: Vec<Vec<u8>>
+    /// The program running and the kind of program that was started: 0 font, 1 size, 2 letter.
+    range: u64
+    from: u64
+    ip: i64
+    long: i64
+    op: u64
+    st: Vec<i64>
+    /// Where the arguments start, and where the stack ends after this step.
+    args: i64
+    top: i64
+    room: i64
+    store: Vec<i64>
+    cvt: Vec<i64>
+    funcs: Map<i64, Def>
+    extra: Map<i64, Def>
+    calls: Vec<Call>
+    g: Graphics
+    start: Graphics
+    move_x: i64
+    move_y: i64
+    compat: u64
+    composite: bool
+    period: i64
+    phase: i64
+    threshold: i64
+    /// From font units to 26.6 pixels in 16.16, and the same for the points as they are compared.
+    scale: i64
+    unit: i64
+    ppem: i64
+    size: i64
+    twilight: u64
+    ox: Vec<i64>
+    oy: Vec<i64>
+    cx: Vec<i64>
+    cy: Vec<i64>
+    ux: Vec<i64>
+    uy: Vec<i64>
+    tags: Vec<u64>
+    ends: Vec<u64>
+    glyphs: i64
+    loops: i64
+    loops_most: i64
+    jumps: i64
+    bad: bool
+}
+
+fn Hinter.point(mut h: Hinter, x: i64, y: i64, tag: u64) {
+    h.ox.push(x)
+    h.oy.push(y)
+    h.cx.push(x)
+    h.cy.push(y)
+    h.ux.push(x)
+    h.uy.push(y)
+    h.tags.push(tag)
+}
+
+fn Hinter.clear_points(mut h: Hinter) {
+    let n = h.twilight
+    h.ox = h.ox.slice(0, n)
+    h.oy = h.oy.slice(0, n)
+    h.cx = h.cx.slice(0, n)
+    h.cy = h.cy.slice(0, n)
+    h.ux = h.ux.slice(0, n)
+    h.uy = h.uy.slice(0, n)
+    h.tags = h.tags.slice(0, n)
+    h.ends = []
+}
+
+fn Hinter.count(h: Hinter) -> u64 { h.ox.len() - h.twilight }
+
+// Where point `p` of a zone is in the lists, if the zone has it.
+fn Hinter.spot(h: Hinter, zone: u64, p: i64) -> Option<u64> {
+    let k = (p & 0xFFFF).to_u64()
+    if zone == 0 { if k < h.twilight { .Some(k) } else { .None } } else if k < h.count() { .Some(h.twilight + k) } else { .None }
+}
+
+fn Hinter.arg(h: Hinter, i: i64) -> i64 {
+    let k = h.args + i
+    if k < 0 || k >= h.st.len().to_i64() { 0 } else { h.st[k.to_u64()] }
+}
+
+fn Hinter.put(mut h: Hinter, i: i64, v: i64) {
+    let k = h.args + i
+    if k < 0 || k >= h.st.len().to_i64() { h.bad = true } else { h.st[k.to_u64()] = v }
+}
+
+@overflow(wrap)
+fn Hinter.project(h: Hinter, dx: i64, dy: i64) -> i64 {
+    if h.g.proj_x == 0x4000 { dx } else if h.g.proj_y == 0x4000 { dy } else { dot_14(dx, dy, h.g.proj_x, h.g.proj_y) }
+}
+
+@overflow(wrap)
+fn Hinter.dual(h: Hinter, dx: i64, dy: i64) -> i64 {
+    if h.g.dual_x == 0x4000 { dx } else if h.g.dual_y == 0x4000 { dy } else { dot_14(dx, dy, h.g.dual_x, h.g.dual_y) }
+}
+
+// From `b` to `a` as the points stand now, and as they stood at first.
+@overflow(wrap)
+fn Hinter.now(h: Hinter, a: u64, b: u64) -> i64 { h.project(h.cx[a] - h.cx[b], h.cy[a] - h.cy[b]) }
+
+@overflow(wrap)
+fn Hinter.before(h: Hinter, a: u64, b: u64) -> i64 { h.dual(h.ox[a] - h.ox[b], h.oy[a] - h.oy[b]) }
+
+@overflow(wrap)
+fn Hinter.drawn(h: Hinter, a: u64, b: u64) -> i64 { h.dual(h.ux[a] - h.ux[b], h.uy[a] - h.uy[b]) }
+
+@overflow(wrap)
+fn Hinter.turned(mut h: Hinter) {
+    let f = (h.g.proj_x * h.g.free_x + h.g.proj_y * h.g.free_y + 0x2000) >> 14
+    if f >= 0x3FFE {
+        h.move_x = h.g.free_x * 4
+        h.move_y = h.g.free_y * 4
+    } else if -0x400 < f && f < 0x400 {
+        h.move_x = 0
+        h.move_y = 0
+    } else {
+        h.move_x = h.g.free_x * 0x10000 / f
+        h.move_y = h.g.free_y * 0x10000 / f
+    }
+}
+
+@overflow(wrap)
+fn Hinter.shift(mut h: Hinter, p: u64, d: i64) {
+    if h.move_x != 0 {
+        if h.compat == 0 { h.cx[p] += mul_fix(d, h.move_x) }
+        h.tags[p] = h.tags[p] | TOUCH_X
+    }
+    if h.move_y != 0 {
+        if h.compat != 7 { h.cy[p] += mul_fix(d, h.move_y) }
+        h.tags[p] = h.tags[p] | TOUCH_Y
+    }
+}
+
+@overflow(wrap)
+fn Hinter.shift_first(mut h: Hinter, p: u64, d: i64) {
+    if h.move_x != 0 { h.ox[p] += mul_fix(d, h.move_x) }
+    if h.move_y != 0 { h.oy[p] += mul_fix(d, h.move_y) }
+}
+
+@overflow(wrap)
+fn Hinter.nudge(mut h: Hinter, p: u64, dx: i64, dy: i64, touch: bool) {
+    if h.g.free_x != 0 {
+        if h.compat == 0 { h.cx[p] += dx }
+        if touch { h.tags[p] = h.tags[p] | TOUCH_X }
+    }
+    if h.g.free_y != 0 {
+        if h.compat != 7 { h.cy[p] += dy }
+        if touch { h.tags[p] = h.tags[p] | TOUCH_Y }
+    }
+}
+
+@overflow(wrap)
+fn Hinter.rounded(h: Hinter, d: i64) -> i64 {
+    let m = if d < 0 { -d } else { d }
+    let v = match h.g.round {
+        0 => (m + 32) & -64
+        1 => (m & -64) + 32
+        2 => (m + 16) & -32
+        3 => m & -64
+        4 => (m + 63) & -64
+        5 => m
+        6 => {
+            let r = ((m + h.threshold - h.phase) & -h.period) + h.phase
+            if r < 0 { h.phase } else { r }
+        }
+        _ => {
+            let r = if h.period == 0 { 0 } else { (m + h.threshold - h.phase) / h.period * h.period } + h.phase
+            if r < 0 { h.phase } else { r }
+        }
+    }
+    if d < 0 { -v } else { v }
+}
+
+fn Hinter.super_round(mut h: Hinter, grid: i64, how: i64) {
+    let kind = how & 0xC0
+    h.period = if kind == 0 { grid / 2 } else if kind == 0x80 { grid * 2 } else { grid }
+    let step = how & 0x30
+    h.phase = if step == 0 { 0 } else if step == 0x10 { h.period / 4 } else if step == 0x20 { h.period / 2 } else { h.period * 3 / 4 }
+    h.threshold = if how & 0x0F == 0 { h.period - 1 } else { ((how & 0x0F) - 4) * h.period / 8 }
+    h.period = h.period >> 8
+    h.phase = h.phase >> 8
+    h.threshold = h.threshold >> 8
+}
+
+fn Hinter.enter(mut h: Hinter, def: Def, times: i64) {
+    if h.calls.len() >= 32 {
+        h.bad = true
+        return
+    }
+    h.calls.push(Call { range: h.range, ip: h.ip + 1, left: times, def })
+    h.goto(def.range, def.start)
+}
+
+fn Hinter.goto(mut h: Hinter, range: u64, ip: i64) {
+    if ip > h.codes[range].len().to_i64() {
+        h.bad = true
+        return
+    }
+    h.range = range
+    h.ip = ip
+    h.long = 0
+}
+
+// Goes to the next instruction without running it.
+fn Hinter.skip(mut h: Hinter) -> bool {
+    h.ip += h.long
+    let size = h.codes[h.range].len().to_i64()
+    if h.ip >= size {
+        h.bad = true
+        return false
+    }
+    h.op = h.codes[h.range][h.ip.to_u64()].to_u64()
+    h.long = 1
+    if h.op >= 0xB0 && h.op < 0xB8 { h.long = (h.op - 0xB0 + 2).to_i64() } else if h.op >= 0xB8 && h.op < 0xC0 {
+        h.long = ((h.op - 0xB8) * 2 + 3).to_i64()
+    } else if h.op == 0x40 || h.op == 0x41 {
+        if h.ip + 1 >= size {
+            h.bad = true
+            return false
+        }
+        let n = h.codes[h.range][(h.ip + 1).to_u64()].to_i64()
+        h.long = 2 + if h.op == 0x40 { n } else { 2 * n }
+    }
+    true
+}
+
+fn Hinter.jump(mut h: Hinter, by: i64) {
+    if by == 0 && h.args == 0 {
+        h.bad = true
+        return
+    }
+    h.ip = h.ip + word32(by)
+    if h.ip < 0 || (!h.calls.is_empty() && h.ip > h.calls[h.calls.len() - 1].def.end) {
+        h.bad = true
+        return
+    }
+    h.long = 0
+    if by < 0 {
+        h.jumps += 1
+        if h.jumps > h.loops_most { h.bad = true }
+    }
+}
+
+// Puts `n` numbers from the program on the stack, `wide` ones of two bytes.
+fn Hinter.push_from(mut h: Hinter, at: i64, n: i64, wide: bool) {
+    let step = if wide { 2 } else { 1 }
+    if at + n * step >= h.codes[h.range].len().to_i64() || h.args + n > h.room {
+        h.bad = true
+        return
+    }
+    for k in 0..n.to_u64() {
+        let i = (at + 1).to_u64() + k * step.to_u64()
+        let v = if wide { short(h.codes[h.range][i].to_i64() * 256 + h.codes[h.range][i + 1].to_i64()) } else { h.codes[h.range][i].to_i64() }
+        h.st[h.args.to_u64() + k] = v
+    }
+    h.ip = at + n * step
+}
+
+fn Hinter.define(mut h: Hinter, extra: bool) {
+    if h.from == 2 {
+        h.bad = true
+        return
+    }
+    let name = h.arg(0)
+    let (range, start) = (h.range, h.ip + 1)
+    while h.skip() {
+        if h.op == 0x89 || h.op == 0x2C {
+            h.bad = true
+            return
+        }
+        if h.op == 0x2D {
+            let def = Def { range, start, end: h.ip }
+            if extra { let _ = h.extra.insert(name, def) } else { let _ = h.funcs.insert(name, def) }
+            return
+        }
+    }
+}
+
+// Takes the points a loop works on from the stack, the last pushed first.
+fn Hinter.looped(mut h: Hinter) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n = h.g.many
+    h.g.many = 1
+    if h.top < n { return out }
+    h.top -= n
+    for k in 1..n + 1 { out.push(h.arg(-k)) }
+    out
+}
+
+// A line through two points as a direction, or square to it.
+@overflow(wrap)
+fn leaning(ax: i64, ay: i64, square: bool) -> (i64, i64) {
+    if ax == 0 && ay == 0 { return unit_14(0x4000, 0) }
+    if square { unit_14(-ay, ax) } else { unit_14(ax, ay) }
+}
+
+@overflow(wrap)
+fn Hinter.along(h: Hinter) -> Option<(i64, i64)> {
+    let a = h.spot(h.g.zp1, h.arg(0))?
+    let b = h.spot(h.g.zp2, h.arg(1))?
+    .Some(leaning(h.cx[a] - h.cx[b], h.cy[a] - h.cy[b], h.op & 1 != 0))
+}
+
+// How far the reference point has moved, as the move to make, and which point it is.
+@overflow(wrap)
+fn Hinter.moved(h: Hinter) -> Option<(i64, i64, u64)> {
+    let p = if h.op & 1 != 0 { h.spot(h.g.zp0, h.g.rp1)? } else { h.spot(h.g.zp1, h.g.rp2)? }
+    let d = h.project(h.cx[p] - h.ox[p], h.cy[p] - h.oy[p])
+    .Some((mul_fix(d, h.move_x), mul_fix(d, h.move_y), p))
+}
+
+// The distance between two points in the font's drawing, or in the twilight zone as first set.
+fn Hinter.designed(h: Hinter, a: u64, b: u64) -> i64 {
+    if h.g.zp0 == 0 || h.g.zp1 == 0 { h.before(a, b) } else { mul_fix(h.drawn(a, b), h.unit) }
+}
+
+fn Hinter.at_least(h: Hinter, first: i64, d: i64) -> i64 {
+    if h.op & 8 == 0 { d } else if first >= 0 { if d < h.g.least { h.g.least } else { d } } else if d > -h.g.least { -h.g.least } else { d }
+}
+
+@overflow(wrap)
+fn Hinter.mdrp(mut h: Hinter) {
+    let p = h.arg(0) & 0xFFFF
+    if h.spot(h.g.zp1, p) is .Some(a) {
+        if h.spot(h.g.zp0, h.g.rp0) is .Some(b) {
+            let first = h.designed(a, b)
+            if h.g.width_in > 0 && first < h.g.width + h.g.width_in && first > h.g.width - h.g.width_in { first = if first >= 0 { h.g.width } else { -h.g.width } }
+            let d = h.at_least(first, if h.op & 4 != 0 { h.rounded(first) } else { first })
+            h.shift(a, d - h.now(a, b))
+        }
+    }
+    h.g.rp1 = h.g.rp0
+    h.g.rp2 = p
+    if h.op & 16 != 0 { h.g.rp0 = p }
+}
+
+@overflow(wrap)
+fn Hinter.mirp(mut h: Hinter) {
+    let p = h.arg(0) & 0xFFFF
+    let entry = h.arg(1)
+    if h.spot(h.g.zp1, p) is .Some(a) {
+        if h.spot(h.g.zp0, h.g.rp0) is .Some(b) && entry >= -1 && entry < h.cvt.len().to_i64() {
+            let want = if entry < 0 { 0 } else { h.cvt[entry.to_u64()] }
+            if size_of(want - h.g.width) < h.g.width_in { want = if want >= 0 { h.g.width } else { -h.g.width } }
+            if h.g.zp1 == 0 {
+                h.ox[a] = h.ox[b] + mul_14(want, h.g.free_x)
+                h.oy[a] = h.oy[b] + mul_14(want, h.g.free_y)
+                h.cx[a] = h.ox[a]
+                h.cy[a] = h.oy[a]
+            }
+            let first = h.before(a, b)
+            let now = h.now(a, b)
+            if h.g.flip && (first ^ want) < 0 { want = -want }
+            let d = want
+            if h.op & 4 != 0 {
+                if h.g.zp0 == h.g.zp1 && size_of(want - first) > h.g.cut_in { want = first }
+                d = h.rounded(want)
+            }
+            h.shift(a, h.at_least(first, d) - now)
+        }
+    }
+    h.g.rp1 = h.g.rp0
+    h.g.rp2 = p
+    if h.op & 16 != 0 { h.g.rp0 = p }
+}
+
+@overflow(wrap)
+fn Hinter.miap(mut h: Hinter) {
+    let p = h.arg(0) & 0xFFFF
+    let entry = h.arg(1)
+    if h.spot(h.g.zp0, p) is .Some(a) {
+        if entry >= 0 && entry < h.cvt.len().to_i64() {
+            let d = h.cvt[entry.to_u64()]
+            if h.g.zp0 == 0 {
+                h.ox[a] = mul_14(d, h.g.free_x)
+                h.oy[a] = mul_14(d, h.g.free_y)
+                h.cx[a] = h.ox[a]
+                h.cy[a] = h.oy[a]
+            }
+            let now = h.project(h.cx[a], h.cy[a])
+            if h.op & 1 != 0 {
+                if size_of(d - now) > h.g.cut_in { d = now }
+                d = h.rounded(d)
+            }
+            h.shift(a, d - now)
+        }
+    }
+    h.g.rp0 = p
+    h.g.rp1 = p
+}
+
+@overflow(wrap)
+fn Hinter.msirp(mut h: Hinter) {
+    let p = h.arg(0) & 0xFFFF
+    let .Some(a) = h.spot(h.g.zp1, p) else { return }
+    let .Some(b) = h.spot(h.g.zp0, h.g.rp0) else { return }
+    if h.g.zp1 == 0 {
+        h.ox[a] = h.ox[b]
+        h.oy[a] = h.oy[b]
+        h.shift_first(a, h.arg(1))
+        h.cx[a] = h.ox[a]
+        h.cy[a] = h.oy[a]
+    }
+    h.shift(a, h.arg(1) - h.now(a, b))
+    h.g.rp1 = h.g.rp0
+    h.g.rp2 = p
+    if h.op & 1 != 0 { h.g.rp0 = p }
+}
+
+@overflow(wrap)
+fn Hinter.isect(mut h: Hinter) {
+    let .Some(p) = h.spot(h.g.zp2, h.arg(0)) else { return }
+    let .Some(a0) = h.spot(h.g.zp1, h.arg(1)) else { return }
+    let .Some(a1) = h.spot(h.g.zp1, h.arg(2)) else { return }
+    let .Some(b0) = h.spot(h.g.zp0, h.arg(3)) else { return }
+    let .Some(b1) = h.spot(h.g.zp0, h.arg(4)) else { return }
+    let (dbx, dby) = (h.cx[b1] - h.cx[b0], h.cy[b1] - h.cy[b0])
+    let (dax, day) = (h.cx[a1] - h.cx[a0], h.cy[a1] - h.cy[a0])
+    let (dx, dy) = (h.cx[b0] - h.cx[a0], h.cy[b0] - h.cy[a0])
+    let cross = mul_div(dax, -dby, 0x40) + mul_div(day, dbx, 0x40)
+    let dot = mul_div(dax, dbx, 0x40) + mul_div(day, dby, 0x40)
+    if 19 * size_of(cross) > size_of(dot) {
+        let v = mul_div(dx, -dby, 0x40) + mul_div(dy, dbx, 0x40)
+        h.cx[p] = h.cx[a0] + mul_div(v, dax, cross)
+        h.cy[p] = h.cy[a0] + mul_div(v, day, cross)
+    } else {
+        h.cx[p] = (h.cx[a0] + h.cx[a1] + h.cx[b0] + h.cx[b1]) / 4
+        h.cy[p] = (h.cy[a0] + h.cy[a1] + h.cy[b0] + h.cy[b1]) / 4
+    }
+    h.tags[p] = h.tags[p] | TOUCH_X | TOUCH_Y
+}
+
+@overflow(wrap)
+fn Hinter.interpolate(mut h: Hinter) {
+    let .Some(base) = h.spot(h.g.zp0, h.g.rp1) else {
+        let _ = h.looped()
+        return
+    }
+    let first = h.g.zp0 == 0 || h.g.zp1 == 0 || h.g.zp2 == 0
+    let old: i64 = 0
+    let new: i64 = 0
+    if h.spot(h.g.zp1, h.g.rp2) is .Some(q) {
+        old = if first { h.before(q, base) } else { h.drawn(q, base) }
+        new = h.now(q, base)
+    }
+    for k in h.looped() {
+        if k < 0 || k > 0xFFFF { continue }
+        let .Some(p) = h.spot(h.g.zp2, k) else { continue }
+        let was = if first { h.before(p, base) } else { h.drawn(p, base) }
+        let want = if was == 0 { 0 } else if old != 0 { mul_div(was, new, old) } else { was }
+        h.shift(p, want - h.now(p, base))
+    }
+}
+
+@overflow(wrap)
+fn spread_run(o: [i64], mut c: Vec<i64>, u: [i64], from: u64, to: u64, one: u64, two: u64) {
+    if from > to { return }
+    let (a, b) = if u[one] > u[two] { (two, one) } else { (one, two) }
+    let (d1, d2) = (c[a] - o[a], c[b] - o[b])
+    let flat = c[a] == c[b] || u[a] == u[b]
+    let (c1, scale) = (c[a], if flat { 0 } else { div_fix(c[b] - c[a], u[b] - u[a]) })
+    for i in from..to + 1 {
+        let x = o[i]
+        c[i] = if x <= o[a] { x + d1 } else if x >= o[b] { x + d2 } else if flat { c1 } else { c1 + mul_fix(u[i] - u[a], scale) }
+    }
+}
+
+// Moves the points no instruction touched along with their neighbours that were.
+@overflow(wrap)
+fn settle_run(o: [i64], mut c: Vec<i64>, u: [i64], tags: [u64], ends: [u64], base: u64, count: u64, mask: u64) {
+    let p: u64 = 0
+    for e in ends {
+        let end = if e >= count { count - 1 } else { e }
+        let first = p
+        while p <= end && tags[base + p] & mask == 0 { p += 1 }
+        if p > end { continue }
+        let start = p
+        let last = p
+        p += 1
+        while p <= end {
+            if tags[base + p] & mask != 0 {
+                spread_run(o, mut c, u, base + last + 1, base + p - 1, base + last, base + p)
+                last = p
+            }
+            p += 1
+        }
+        if last == start {
+            let d = c[base + last] - o[base + last]
+            for i in first..end + 1 { if i != last { c[base + i] += d } }
+        } else {
+            spread_run(o, mut c, u, base + last + 1, base + end, base + last, base + start)
+            if start > 0 { spread_run(o, mut c, u, base + first, base + start - 1, base + last, base + start) }
+        }
+    }
+}
+
+fn Hinter.deltas(mut h: Hinter, later: i64, cvt: bool) {
+    let n = h.arg(0)
+    if n < 0 || n > h.top / 2 { n = h.top / 2 }
+    h.top -= 2 * n
+    let p = h.ppem - h.g.delta_base - later
+    if p < 0 || p > 15 { return }
+    let step = two_to(6 - h.g.delta_shift)
+    for k in 0..n {
+        let at = h.arg(-1 - 2 * k)
+        let b = h.arg(-2 - 2 * k)
+        if (b & 0xF0) >> 4 != p { continue }
+        let d = (b & 0xF) - 8
+        if d >= 0 { d += 1 }
+        d = d * step
+        if cvt {
+            if at >= 0 && at < h.cvt.len().to_i64() { h.cvt[at.to_u64()] += d }
+            continue
+        }
+        let .Some(q) = h.spot(h.g.zp0, at) else { continue }
+        if h.compat == 0 || h.compat != 7 && (h.composite && h.g.free_y != 0 || h.tags[q] & TOUCH_Y != 0) { h.shift(q, d) }
+    }
+}
+
+fn Hinter.other(mut h: Hinter) { if (try h.extra.get(h.op.to_i64())).ok() is .Some(d) { h.enter(d, 1) } else { h.bad = true } }
+
+// How many numbers each instruction takes from the stack, and how many it leaves.
+priv const EFFECT: [u8; 144] = [
+    0, 0, 0, 0, 0, 0, 32, 32, 32, 32, 32, 32, 2, 2, 0, 80, 16, 16, 16, 16, 16, 16, 16, 16,
+    0, 0, 16, 0, 16, 16, 16, 16, 18, 16, 0, 34, 1, 17, 16, 32, 0, 16, 32, 16, 16, 0, 16, 16,
+    0, 0, 0, 0, 16, 16, 16, 16, 16, 0, 32, 32, 0, 0, 32, 32, 0, 0, 32, 17, 32, 17, 17, 17,
+    32, 33, 33, 1, 1, 0, 0, 16, 33, 33, 33, 33, 33, 33, 17, 17, 16, 0, 33, 33, 17, 16, 16, 16,
+    33, 33, 33, 33, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 32, 16, 16, 16, 16, 16, 16, 16,
+    32, 32, 0, 0, 0, 0, 16, 16, 0, 32, 32, 0, 0, 16, 32, 32, 17, 16, 51, 33, 33, 16, 32, 0
+]
+
+fn pops(op: u64) -> i64 { if op >= 0xE0 { 2 } else if op >= 0xC0 { 1 } else if op >= 0x90 { 0 } else { EFFECT[op].to_i64() / 16 } }
+
+fn pushes(op: u64) -> i64 {
+    if op >= 0xC0 { 0 } else if op >= 0xB8 { (op - 0xB8 + 1).to_i64() } else if op >= 0xB0 { (op - 0xB0 + 1).to_i64() } else if op >= 0x90 { 0 } else {
+        EFFECT[op].to_i64() % 16
+    }
+}
+
+fn truth(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+@overflow(wrap)
+fn Hinter.sum(mut h: Hinter) {
+    let (a, b) = (h.arg(0), h.arg(1))
+    let v = match h.op {
+        0x50 => truth(a < b)
+        0x51 => truth(a <= b)
+        0x52 => truth(a > b)
+        0x53 => truth(a >= b)
+        0x54 => truth(a == b)
+        0x55 => truth(a != b)
+        0x56 => truth(h.rounded(a) & 127 == 64)
+        0x57 => truth(h.rounded(a) & 127 == 0)
+        0x5A => truth(a != 0 && b != 0)
+        0x5B => truth(a != 0 || b != 0)
+        0x5C => truth(a == 0)
+        0x60 => a + b
+        0x61 => a - b
+        0x62 => {
+            if b == 0 { h.bad = true }
+            let q = if b == 0 { 0 } else { size_of(a) * 64 / size_of(b) }
+            if (a < 0) != (b < 0) { -q } else { q }
+        }
+        0x63 => mul_div(a, b, 64)
+        0x64 => if a < 0 { -a } else { a }
+        0x65 => -a
+        0x66 => a & -64
+        0x67 => (a + 63) & -64
+        0x8B => if b > a { b } else { a }
+        _ => if b < a { b } else { a }
+    }
+    h.put(0, v)
+}
+
+fn Hinter.information(h: Hinter) -> i64 {
+    let ask = h.arg(0)
+    let k: i64 = if ask & 1 != 0 { 40 } else { 0 }
+    if ask & 64 != 0 { k += 8192 }
+    if ask & 1024 != 0 { k += 131072 }
+    if ask & 2048 != 0 { k += 262144 }
+    if ask & 4096 != 0 { k += 524288 }
+    k
+}
+
+@overflow(wrap)
+fn Hinter.step(mut h: Hinter) {
+    let op = h.op
+    if op >= 0xE0 { h.mirp() } else if op >= 0xC0 { h.mdrp() } else if op >= 0xB8 { h.push_from(h.ip, (op - 0xB7).to_i64(), true) } else if op >= 0xB0 {
+        h.push_from(h.ip, (op - 0xAF).to_i64(), false)
+    } else if op >= 0x50 && op <= 0x67 && op != 0x58 && op != 0x59 && op != 0x5D && op != 0x5E && op != 0x5F || op == 0x8B || op == 0x8C { h.sum() } else if op >= 0x68 && op <= 0x6B {
+        h.put(0, h.rounded(h.arg(0)))
+    } else if op >= 0x6C && op <= 0x6F {} else { h.rest() }
+}
+
+@overflow(wrap)
+fn Hinter.rest(mut h: Hinter) {
+    match h.op {
+        0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 => {
+            let x: i64 = if h.op & 1 != 0 { 0x4000 } else { 0 }
+            if h.op < 4 {
+                h.g.proj_x = x
+                h.g.proj_y = x ^ 0x4000
+                h.g.dual_x = x
+                h.g.dual_y = x ^ 0x4000
+            }
+            if h.op & 2 == 0 {
+                h.g.free_x = x
+                h.g.free_y = x ^ 0x4000
+            }
+            h.turned()
+        }
+        0x06 | 0x07 => if h.along() is .Some((x, y)) {
+            h.g.proj_x = x
+            h.g.proj_y = y
+            h.g.dual_x = x
+            h.g.dual_y = y
+            h.turned()
+        }
+        0x08 | 0x09 => if h.along() is .Some((x, y)) {
+            h.g.free_x = x
+            h.g.free_y = y
+            h.turned()
+        }
+        0x0A | 0x0B => {
+            let (a, b) = (short(h.arg(0)), short(h.arg(1)))
+            if a != 0 || b != 0 {
+                let (x, y) = unit_14(a, b)
+                if h.op == 0x0A {
+                    h.g.proj_x = x
+                    h.g.proj_y = y
+                } else {
+                    h.g.free_x = x
+                    h.g.free_y = y
+                }
+            }
+            if h.op == 0x0A {
+                h.g.dual_x = h.g.proj_x
+                h.g.dual_y = h.g.proj_y
+            }
+            h.turned()
+        }
+        0x0C => {
+            h.put(0, h.g.proj_x)
+            h.put(1, h.g.proj_y)
+        }
+        0x0D => {
+            h.put(0, h.g.free_x)
+            h.put(1, h.g.free_y)
+        }
+        0x0E => {
+            h.g.free_x = h.g.proj_x
+            h.g.free_y = h.g.proj_y
+            h.turned()
+        }
+        0x0F => h.isect()
+        0x10 => h.g.rp0 = h.arg(0) & 0xFFFF
+        0x11 => h.g.rp1 = h.arg(0) & 0xFFFF
+        0x12 => h.g.rp2 = h.arg(0) & 0xFFFF
+        0x13 | 0x14 | 0x15 | 0x16 => {
+            let z = h.arg(0)
+            if z == 0 || z == 1 {
+                if h.op == 0x13 || h.op == 0x16 { h.g.zp0 = z.to_u64() }
+                if h.op == 0x14 || h.op == 0x16 { h.g.zp1 = z.to_u64() }
+                if h.op == 0x15 || h.op == 0x16 { h.g.zp2 = z.to_u64() }
+            }
+        }
+        0x17 => {
+            let n = h.arg(0)
+            if n < 0 { h.bad = true } else { h.g.many = if n > 0xFFFF { 0xFFFF } else { n } }
+        }
+        0x18 => h.g.round = TO_GRID
+        0x19 => h.g.round = TO_HALF
+        0x1A => h.g.least = h.arg(0)
+        0x1B => h.skip_else()
+        0x1C => h.jump(h.arg(0))
+        0x1D => h.g.cut_in = h.arg(0)
+        0x1E => h.g.width_in = h.arg(0)
+        0x1F => h.g.width = mul_fix(h.arg(0), h.scale)
+        0x20 => h.put(1, h.arg(0))
+        0x21 | 0x59 | 0x7E | 0x7F | 0x85 | 0x8D => {}
+        0x22 => h.top = 0
+        0x23 => {
+            let a = h.arg(0)
+            h.put(0, h.arg(1))
+            h.put(1, a)
+        }
+        0x24 => h.put(0, h.args)
+        0x25 => {
+            let n = h.arg(0)
+            h.put(0, if n <= 0 || n > h.args { 0 } else { h.arg(-n) })
+        }
+        0x26 => {
+            let n = h.arg(0)
+            if n > 0 && n <= h.args {
+                let v = h.arg(-n)
+                for k in 1..n { h.put(k - n - 1, h.arg(k - n)) }
+                h.put(-1, v)
+            }
+        }
+        0x27 => {
+            let a = h.spot(h.g.zp1, h.arg(0))
+            let b = h.spot(h.g.zp0, h.arg(1))
+            if a is .Some(p) { if b is .Some(q) {
+                let d = h.now(q, p) / 2
+                h.shift(p, d)
+                h.shift(q, -d)
+            } }
+        }
+        0x29 => if h.spot(h.g.zp0, h.arg(0)) is .Some(p) {
+            if h.g.free_x != 0 { h.tags[p] = h.tags[p] & 0xF7 }
+            if h.g.free_y != 0 { h.tags[p] = h.tags[p] & 0xEF }
+        }
+        0x2A => {
+            let n = h.arg(0)
+            if (try h.funcs.get(h.arg(1))).ok() is .Some(d) {
+                if n > 0 {
+                    h.enter(d, n)
+                    h.loops += n
+                    if h.loops > h.loops_most { h.bad = true }
+                }
+            } else { h.bad = true }
+        }
+        0x2B => if (try h.funcs.get(h.arg(0))).ok() is .Some(d) { h.enter(d, 1) } else { h.bad = true }
+        0x2C => h.define(false)
+        0x2D => {
+            let n = h.calls.len()
+            if n == 0 { h.bad = true } else {
+                let c = h.calls[n - 1]
+                if c.left > 1 {
+                    h.calls[n - 1].left = c.left - 1
+                    h.ip = c.def.start
+                    h.long = 0
+                } else {
+                    h.calls = h.calls.slice(0, n - 1)
+                    h.goto(c.range, c.ip)
+                }
+            }
+        }
+        0x2E | 0x2F => {
+            let p = h.arg(0) & 0xFFFF
+            if h.spot(h.g.zp0, p) is .Some(a) {
+                let now = h.project(h.cx[a], h.cy[a])
+                h.shift(a, if h.op & 1 != 0 { h.rounded(now) - now } else { 0 })
+                h.g.rp0 = p
+                h.g.rp1 = p
+            }
+        }
+        0x30 | 0x31 => if h.compat != 7 {
+            if h.compat != 0 { h.compat = h.compat | 1 << (h.op & 1) }
+            let n = h.count()
+            if n > 0 && !h.ends.is_empty() {
+                if h.op & 1 != 0 { settle_run(h.ox, mut h.cx, h.ux, h.tags, h.ends, h.twilight, n, TOUCH_X) } else {
+                    settle_run(h.oy, mut h.cy, h.uy, h.tags, h.ends, h.twilight, n, TOUCH_Y)
+                }
+            }
+        }
+        0x32 | 0x33 => {
+            if h.top >= h.g.many && h.moved() is .None { h.top -= h.g.many } else {
+                let list = h.looped()
+                if h.moved() is .Some((dx, dy, _)) { for k in list { if h.spot(h.g.zp2, k) is .Some(p) { h.nudge(p, dx, dy, true) } } }
+            }
+        }
+        0x34 | 0x35 => {
+            let k = (h.arg(0) & 0xFFFF).to_u64()
+            if k < if h.g.zp2 == 0 { 1 } else { h.ends.len() } {
+                if h.moved() is .Some((dx, dy, p)) {
+                    let base = if h.g.zp2 == 0 { 0 } else { h.twilight }
+                    let from = if k == 0 { 0 } else { h.ends[k - 1] + 1 }
+                    let to = if h.g.zp2 == 0 { h.twilight } else { h.ends[k] + 1 }
+                    for i in base + from..base + to { if i != p { h.nudge(i, dx, dy, true) } }
+                }
+            }
+        }
+        0x36 | 0x37 => if h.arg(0) == 0 || h.arg(0) == 1 {
+            if h.moved() is .Some((dx, dy, p)) {
+                let base = if h.g.zp2 == 0 { 0 } else { h.twilight }
+                let to = if h.g.zp2 == 0 { h.twilight } else if h.ends.is_empty() { 0 } else { h.ends[h.ends.len() - 1] + 1 }
+                for i in base..base + to { if i != p { h.nudge(i, dx, dy, false) } }
+            }
+        }
+        0x38 => {
+            let first = h.g.zp0 == 0 || h.g.zp1 == 0 || h.g.zp2 == 0
+            let dx = mul_14(h.arg(0), h.g.free_x)
+            let dy = mul_14(h.arg(0), h.g.free_y)
+            for k in h.looped() {
+                let .Some(p) = h.spot(h.g.zp2, k) else { continue }
+                if h.compat == 0 { h.nudge(p, dx, dy, true) } else if first || h.compat != 7 && (h.composite && h.g.free_y != 0 || h.tags[p] & TOUCH_Y != 0) {
+                    h.nudge(p, 0, dy, true)
+                }
+            }
+        }
+        0x39 => h.interpolate()
+        0x3A | 0x3B => h.msirp()
+        0x3C => {
+            let list = h.looped()
+            if h.spot(h.g.zp0, h.g.rp0) is .Some(b) { for k in list { if h.spot(h.g.zp1, k) is .Some(p) { h.shift(p, -h.now(p, b)) } } }
+        }
+        0x3D => h.g.round = TO_DOUBLE
+        0x3E | 0x3F => h.miap()
+        0x40 | 0x41 => {
+            if h.ip + 1 >= h.codes[h.range].len().to_i64() { h.bad = true } else {
+                let n = h.codes[h.range][(h.ip + 1).to_u64()].to_i64()
+                h.push_from(h.ip + 1, n, h.op == 0x41)
+                h.top += n
+            }
+        }
+        0x42 => if h.arg(0) >= 0 && h.arg(0) < h.store.len().to_i64() { h.store[h.arg(0).to_u64()] = h.arg(1) }
+        0x43 => h.put(0, if h.arg(0) >= 0 && h.arg(0) < h.store.len().to_i64() { h.store[h.arg(0).to_u64()] } else { 0 })
+        0x44 | 0x70 => if h.arg(0) >= 0 && h.arg(0) < h.cvt.len().to_i64() {
+            h.cvt[h.arg(0).to_u64()] = if h.op == 0x44 { h.arg(1) } else { mul_fix(h.arg(1), h.scale) }
+        }
+        0x45 => h.put(0, if h.arg(0) >= 0 && h.arg(0) < h.cvt.len().to_i64() { h.cvt[h.arg(0).to_u64()] } else { 0 })
+        0x46 | 0x47 => {
+            let v: i64 = 0
+            if h.spot(h.g.zp2, h.arg(0)) is .Some(p) { v = if h.op & 1 != 0 { h.dual(h.ox[p], h.oy[p]) } else { h.project(h.cx[p], h.cy[p]) } }
+            h.put(0, v)
+        }
+        0x48 => if h.spot(h.g.zp2, h.arg(0)) is .Some(p) {
+            h.shift(p, h.arg(1) - h.project(h.cx[p], h.cy[p]))
+            if h.g.zp2 == 0 {
+                h.ox[p] = h.cx[p]
+                h.oy[p] = h.cy[p]
+            }
+        }
+        0x49 | 0x4A => {
+            let v: i64 = 0
+            if h.spot(h.g.zp0, h.arg(0)) is .Some(a) { if h.spot(h.g.zp1, h.arg(1)) is .Some(b) { v = if h.op & 1 != 0 { h.now(a, b) } else { h.designed(a, b) } } }
+            h.put(0, v)
+        }
+        0x4B => h.put(0, h.ppem)
+        0x4C => h.put(0, h.size)
+        0x4D => h.g.flip = true
+        0x4E => h.g.flip = false
+        0x58 => if h.arg(0) == 0 { h.skip_if() }
+        0x5D => h.deltas(0, false)
+        0x5E => h.g.delta_base = h.arg(0) & 0xFFFF
+        0x5F => if h.arg(0) < 0 || h.arg(0) > 6 { h.bad = true } else { h.g.delta_shift = h.arg(0) }
+        0x71 => h.deltas(16, false)
+        0x72 => h.deltas(32, false)
+        0x73 => h.deltas(0, true)
+        0x74 => h.deltas(16, true)
+        0x75 => h.deltas(32, true)
+        0x76 => {
+            h.super_round(0x4000, h.arg(0))
+            h.g.round = SUPER
+        }
+        0x77 => {
+            h.super_round(0x2D41, h.arg(0))
+            h.g.round = SUPER_45
+        }
+        0x78 => if h.arg(1) != 0 { h.jump(h.arg(0)) }
+        0x79 => if h.arg(1) == 0 { h.jump(h.arg(0)) }
+        0x7A => h.g.round = FREE
+        0x7C => h.g.round = UP
+        0x7D => h.g.round = DOWN
+        0x80 => {
+            let list = h.looped()
+            if h.compat != 7 { for k in list { if h.spot(1, k) is .Some(p) { h.tags[p] = h.tags[p] ^ ON } } }
+        }
+        0x81 | 0x82 => if h.compat != 7 {
+            if h.spot(1, h.arg(0)) is .Some(a) { if h.spot(1, h.arg(1)) is .Some(b) {
+                for p in a..b + 1 { h.tags[p] = if h.op == 0x81 { h.tags[p] | ON } else { h.tags[p] & 0xFE } }
+            } }
+        }
+        0x86 | 0x87 => {
+            let a = h.spot(h.g.zp1, h.arg(0))
+            let b = h.spot(h.g.zp2, h.arg(1))
+            if a is .Some(p) { if b is .Some(q) {
+                let square = h.op & 1 != 0
+                let still = h.ox[p] == h.ox[q] && h.oy[p] == h.oy[q]
+                let (x, y) = leaning(h.ox[p] - h.ox[q], h.oy[p] - h.oy[q], square)
+                h.g.dual_x = x
+                h.g.dual_y = y
+                let (v, w) = leaning(h.cx[p] - h.cx[q], h.cy[p] - h.cy[q], square && !still)
+                h.g.proj_x = v
+                h.g.proj_y = w
+                h.turned()
+            } }
+        }
+        0x88 => h.put(0, h.information())
+        0x89 => h.define(true)
+        0x8A => {
+            let (a, b, c) = (h.arg(2), h.arg(1), h.arg(0))
+            h.put(2, c)
+            h.put(1, a)
+            h.put(0, b)
+        }
+        0x8E => {
+            let (l, k) = (h.arg(0), h.arg(1))
+            if k >= 1 && k <= 3 {
+                let bit = two_to(k - 1)
+                if l == 0 || l == bit { if h.from == 1 { h.g.control = (h.g.control & (7 ^ bit)) | l } else if h.from == 2 && k == 3 { h.compat = if l == 0 { 4 } else { 0 } } }
+            }
+        }
+        _ => h.other()
+    }
+}
+
+fn Hinter.skip_if(mut h: Hinter) {
+    let deep: u64 = 1
+    while h.skip() {
+        if h.op == 0x58 { deep += 1 } else if h.op == 0x1B && deep == 1 { return } else if h.op == 0x59 {
+            deep -= 1
+            if deep == 0 { return }
+        }
+    }
+}
+
+fn Hinter.skip_else(mut h: Hinter) {
+    let deep: u64 = 1
+    while h.skip() {
+        if h.op == 0x58 { deep += 1 } else if h.op == 0x59 {
+            deep -= 1
+            if deep == 0 { return }
+        }
+    }
+}
+
+/// Runs one of the three programs. Says whether it came to its end; the points stay where they
+/// got to when it did not.
+fn Hinter.run(mut h: Hinter, which: u64) -> bool {
+    if h.codes[which].is_empty() { return true }
+    let n = h.count().to_i64()
+    let cvt = h.cvt.len().to_i64()
+    h.loops = 0
+    h.jumps = 0
+    h.loops_most = if n > 0 { high(50, 10 * n) + high(50, cvt / 10) } else { 300 + 22 * cvt }
+    if h.loops_most > 100 * h.glyphs { h.loops_most = 100 * h.glyphs }
+    h.g = h.start
+    h.turned()
+    h.compat = h.compat & 4
+    h.calls = []
+    h.range = which
+    h.from = which
+    h.ip = 0
+    h.bad = false
+    let top: i64 = 0
+    for _ in 0..1000000 {
+        h.op = h.codes[h.range][h.ip.to_u64()].to_u64()
+        h.long = 1
+        let need = pops(h.op)
+        h.args = top - need
+        if h.args < 0 {
+            for i in 0..need.to_u64() { h.st[i] = 0 }
+            h.args = 0
+        }
+        h.top = h.args + pushes(h.op)
+        if h.top > h.room { return false }
+        h.step()
+        if h.bad { return false }
+        top = h.top
+        h.ip += h.long
+        if h.ip >= h.codes[h.range].len().to_i64() { return h.calls.is_empty() }
+    }
+    false
+}
+
+/// An interpreter for a font at a size, its own programs run, or nothing when they fail.
+fn hinter_of(font: [u8], prep: [u8], values: [i64], stack: u64, store: u64, twilight: u64, glyphs: u64, scale: i64, ppem: i64) -> Option<Hinter> {
+    let h = Hinter {
+        codes: [font.to_vec(), prep.to_vec(), []], range: 0, from: 0, ip: 0, long: 0, op: 0, st: [], args: 0, top: 0, room: stack.to_i64() + 32, store: []
+        cvt: [], funcs: Map.new(), extra: Map.new(), calls: [], g: plain_graphics(), start: plain_graphics(), move_x: 0, move_y: 0, compat: 0
+        composite: false, period: 64, phase: 0, threshold: 0, scale, unit: scale, ppem, size: mul_div(ppem, 64 * 72, 1152), twilight: twilight + 4, ox: []
+        oy: [], cx: [], cy: [], ux: [], uy: [], tags: [], ends: [], glyphs: glyphs.to_i64(), loops: 0, loops_most: 0, jumps: 0, bad: false
+    }
+    for _ in 0..stack + 64 { h.st.push(0) }
+    for _ in 0..store { h.store.push(0) }
+    for _ in values { h.cvt.push(0) }
+    for _ in 0..twilight + 4 { h.point(0, 0, 0) }
+    if !h.run(0) { return .None }
+    for i in 0..store { h.store[i] = 0 }
+    for i in 0..values.len() { h.cvt[i] = mul_fix(values[i], scale) }
+    h.start = plain_graphics()
+    if !h.run(1) { return .None }
+    // What the font set for this size, without its vectors, zones and rounding.
+    let g = plain_graphics()
+    g.least = h.g.least
+    g.cut_in = h.g.cut_in
+    g.width_in = h.g.width_in
+    g.width = h.g.width
+    g.delta_base = h.g.delta_base
+    g.delta_shift = h.g.delta_shift
+    g.flip = h.g.flip
+    g.control = h.g.control
+    h.start = g
+    .Some(h)
+}
+
+test "directions have length one" {
+    assert unit_14(5, 0) == (0x4000, 0) && unit_14(0, -9) == (0, -0x4000)
+    let (x, y) = unit_14(300, 400)
+    assert size_of(x - 9830) <= 1 && size_of(y - 13107) <= 1
+}
+
+test "a program adds and moves a point up" {
+    // Pushes 64 and point 0, points the vectors up, and rounds the point to the grid.
+    let code: Vec<u8> = [0xB0, 0, 0x00, 0x2F]
+    let .Some(h) = hinter_of([], [], [], 16, 4, 4, 10, 0x10000, 100) else { return }
+    h.point(10, 40, 1)
+    h.codes[2] = code.clone()
+    h.compat = 4
+    assert h.run(2)
+    assert h.cy[8] == 64 && h.cx[8] == 10
+}

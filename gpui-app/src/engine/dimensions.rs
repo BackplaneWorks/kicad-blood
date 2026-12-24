@@ -642,7 +642,7 @@ impl Style {
         let project: serde_json::Value = project.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Self::read(&project["board"]["design_settings"]["defaults"])
     }
-    fn read(v: &serde_json::Value) -> Self {
+    pub(crate) fn read(v: &serde_json::Value) -> Self {
         let d = &v["dimensions"];
         let int = |v: &serde_json::Value, none: u64, most: u64| v.as_u64().filter(|n| *n <= most).unwrap_or(none) as u8;
         let mm = |v: &serde_json::Value, none: f64| v.as_f64().filter(|n| *n >= 0.).map_or(none, |n| n / 1e6);
@@ -844,11 +844,11 @@ impl Dimension {
     }
 }
 const FRAMES: [&str; 3] = ["none", "rectangle", "circle"];
-const UNITS: [&str; 4] = ["inches", "mils", "millimetres", "automatic"];
-const UNIT_STYLES: [&str; 3] = ["no", "plain", "in brackets"];
-const PLACES: [&str; 3] = ["outside", "inline", "by hand"];
+pub(crate) const UNITS: [&str; 4] = ["inches", "mils", "millimetres", "automatic"];
+pub(crate) const UNIT_STYLES: [&str; 3] = ["no", "plain", "in brackets"];
+pub(crate) const PLACES: [&str; 3] = ["outside", "inline", "by hand"];
 /// The last four depend on the unit.
-const PRECISIONS: [&str; 10] =
+pub(crate) const PRECISIONS: [&str; 10] =
     ["0", "0.0", "0.00", "0.000", "0.0000", "0.00000", "0.00 in / 0 mil / 0.0 mm", "0.000 in / 0 mil / 0.00 mm", "0.0000 in / 0.0 mil / 0.000 mm", "0.00000 in / 0.00 mil / 0.0000 mm"];
 
 #[cfg(test)]

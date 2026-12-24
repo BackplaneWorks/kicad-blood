@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from interchange_diff import BOARDS, ORACLE, export, features, leftovers
+from interchange_diff import BOARDS, ORACLE, export, features, ipc2581, leftovers
 
 
 def geometry(cli, board, folder):
@@ -13,6 +13,11 @@ def geometry(cli, board, folder):
     data = defaultdict(list)
     for name in ("steps/pcb/profile", "steps/pcb/layers/rout/features"):
         features(name, (folder / name).read_text(), data)
+    if board.stem.startswith("issue24875"):
+        xml = folder.with_suffix(".xml")
+        export(cli, "ipc2581", board, xml)
+        data["IPC-2581 profile"] = ipc2581(xml)["profile"]
+        assert data["IPC-2581 profile"]
     return data
 
 
@@ -31,6 +36,7 @@ if __name__ == "__main__":
     boards = list(map(Path, sys.argv[2:])) or [
         *BOARDS, demos / "constraints/constraints.kicad_pcb",
         demos / "stickhub/StickHub.kicad_pcb",
-        demos.parent / "qa/data/pcbnew/issue24875/issue24875.kicad_pcb",
+        *(demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb")
+          for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround")),
     ]
     sys.exit(not all([compare(sys.argv[1], board) for board in boards]))

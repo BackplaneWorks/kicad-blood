@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "zone_shapes.rs"]
+pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "groups.rs"]
@@ -176,6 +178,7 @@ struct Doc {
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    redo_count: u64,
     kind: u32,
     project: String,
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
@@ -317,6 +320,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
+    status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
     doc.project = path
         .file_stem()
         .unwrap_or_default()
@@ -349,6 +353,7 @@ impl Doc {
         profile.mark("blood_info");
         self.kind = info.kind;
         self.rev = info.revision;
+        self.redo_count = info.redo_count;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
@@ -909,7 +914,7 @@ impl Doc {
                     .items_mut()
                     .get_mut(2)
                     .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { node.compact() };
+                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
                 unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
             }
             _ => return Err("Unsupported edit".into()),
@@ -929,6 +934,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::MergeZones { .. } => "Merge zones",
+        Edit::CutZone { .. } => "Add zone cutout",
+        Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
@@ -1030,6 +1038,12 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn shown_copy(&self) -> Option<(String, String)> {
+        self.here.clone()
+    }
+    fn item_nets(&mut self) -> R<Vec<(String, String)>> {
+        self.sheet_item_nets()
     }
     fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
@@ -1256,6 +1270,7 @@ impl Session for Doc {
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;
+        self.redo_count = doc.redo_count;
         self.kind = doc.kind;
         self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
@@ -1373,6 +1388,9 @@ impl Session for Doc {
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
     }
+    fn has_redo(&self) -> bool {
+        self.redo_count != 0
+    }
     fn revision(&self) -> u64 {
         self.rev
     }
@@ -1384,6 +1402,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
+        Doc::merging(self, ids)
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)

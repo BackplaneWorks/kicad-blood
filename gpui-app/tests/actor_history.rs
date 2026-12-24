@@ -30,28 +30,51 @@ fn actor_history_on_one_sheet() {
     doc.undo_actor(agent).unwrap();
     assert_eq!(doc.text().unwrap(), mine);
 
-    // Blood requires the dependent edit to be undone by its actor first.
-    // A failed request must not consume the person's history or change the sheet.
-    let overlap = movement(first, [0., 2.54]);
-    doc.apply_actor(agent, &overlap).unwrap();
-    let both = doc.text().unwrap();
-    let error = doc.undo().unwrap_err();
-    assert!(error.contains(agent), "{error}");
-    assert_eq!(doc.text().unwrap(), both);
+    // The second dependency touches only the second item of the first.
+    let bridge = Edit::Move {
+        ids: vec![first, other],
+        delta: [0., 2.54],
+    };
+    doc.apply_actor(agent, &bridge).unwrap();
+    let last = "agent-routing";
+    doc.apply_actor(last, &movement(other, [0., 1.27])).unwrap();
+    let all = doc.text().unwrap();
+    let seq = doc.revision();
+    doc.hold(other, true).unwrap();
+    assert!(doc.undo().is_err());
+    assert_eq!(doc.revision(), seq);
+    assert_eq!(doc.text().unwrap(), all);
+    doc.hold(other, false).unwrap();
+    doc.undo().unwrap();
+    assert_eq!(doc.revision(), seq + 3);
+    assert_eq!(doc.steps(), (false, true));
+    assert_eq!(doc.text().unwrap(), original);
+    assert!(!doc.dirty());
+    let changes = doc.changes(seq, 3).unwrap();
+    for (i, who) in [last, agent, ""].iter().enumerate() {
+        assert_eq!(changes["changes"][i]["actor"], *who);
+    }
+    for (who, rev) in [(agent, seq - 1), (last, seq)] {
+        let notices = doc.notices(Some(who), true).unwrap();
+        let notice = notices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["kind"] == "undo_took_back")
+            .unwrap();
+        assert_eq!(notice["by"], "person");
+        assert_eq!(notice["seq"], rev);
+        assert!(notice["because"].is_string() && notice["description"].is_string());
+    }
+    doc.redo_actor(last).unwrap();
+    assert_eq!(doc.text().unwrap(), all);
     assert_eq!(doc.steps(), (true, false));
-    doc.undo_actor(agent).unwrap();
-    assert_eq!(doc.text().unwrap(), mine);
     doc.undo().unwrap();
     assert_eq!(doc.text().unwrap(), original);
-
-    doc.apply_actor(agent, &overlap).unwrap();
+    doc.apply_actor(agent, &movement(first, [0., 2.54]))
+        .unwrap();
+    assert_eq!(doc.steps(), (false, false));
     let theirs = doc.text().unwrap();
-    let error = doc.redo().unwrap_err();
-    assert!(error.contains(agent), "{error}");
-    assert_eq!(doc.steps(), (false, true));
+    assert!(doc.redo().is_err());
     assert_eq!(doc.text().unwrap(), theirs);
-    doc.undo_actor(agent).unwrap();
-    assert_eq!(doc.text().unwrap(), original);
-    doc.redo().unwrap();
-    assert_eq!(doc.text().unwrap(), mine);
 }

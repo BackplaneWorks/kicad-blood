@@ -53,6 +53,9 @@ impl Steps {
     pub(super) fn edit(&mut self) {
         self.edited = SAME.get().unwrap_or_else(next);
         self.done.push(self.edited);
+        self.clear_redo();
+    }
+    pub(super) fn clear_redo(&mut self) {
         for (step, _) in self.undone.drain(..) {
             self.pages.remove(&step);
         }
