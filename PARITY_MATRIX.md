@@ -371,6 +371,10 @@ Knockout text is checked as KiCad has it, a box with the letters cut out, so som
 
 Keepout markers are also checked on generated boards: `python3 pkg/pcbnew/keepout_oracle.py KICAD_CLI PROBE 150 SEED` draws rule areas of any outline, with holes, crossing themselves or in turned footprints, under pads of every shape, vias, tracks and arcs. Seeds 1 to 8 gave 12,937 markers on 1,200 boards, all on the coordinate `kicad-cli` 17.4 reports, none missing or extra. Outlines that cross themselves are cleaned and cut as KiCad's `CacheTriangulation` does: every small set tried (10,500) and 799 of 800 large tangled ones gave the same triangles in the same order. The fractured rings differ on 6 of the 800 large ones.
 
+Board outlines are checked the same way: `python3 pkg/pcbnew/outline_oracle.py KICAD_CLI PROBE 60 SEED` draws open, crossing, nested and nearly closed edges out of lines, arcs, circles, rectangles, polygons and curves, on the board and in footprints. Seeds 7, 8, 9 and 31 gave the same `invalid_outline` findings, items and coordinates on all 240 boards. KiCad seeds its search for open shapes from a set of pointers, so which shape it names can depend on memory addresses; Blood takes them in file order. One of 17 boards examined for this depended on it.
+
+`creepage_oracle.py` compares creepage around slots, cutouts, unplated holes, tracks and zones, between pads, vias, tracks and arcs: 354 of 354 findings had the same distance and marker. Where a path starts at exactly opposite points of a round cutout KiCad can compute a distance that is not a number, and which end of a footprint's edge comes first there follows random IDs; neither is copied.
+
 | Marker type | Exact QA coordinates | QA boards ≥199 |
 | --- | ---: | ---: |
 | `clearance` | 4,791/4,791 | 7 |
