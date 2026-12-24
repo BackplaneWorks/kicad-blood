@@ -1,0 +1,222 @@
+use super::*;
+
+const BOARD: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+	(general (thickness 1.6) (legacy_teardrops no))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+	(setup (pad_to_mask_clearance 0))
+	(segment (start 0 0) (end 5 0) (width 0.2) (layer "F.Cu") (net "A") (uuid "11111111-1111-4111-8111-111111111111"))
+)"#;
+
+fn board(project: Value) -> (PathBuf, Document, BoardSetup) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("blood-setup-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.kicad_pcb"), BOARD).unwrap();
+    std::fs::write(dir.join("a.kicad_pro"), project_text(&project).unwrap()).unwrap();
+    let doc = Document::open(&dir.join("a.kicad_pcb")).unwrap();
+    let setup = BoardSetup::open(&doc, false).unwrap();
+    (dir, doc, setup)
+}
+fn project() -> Value {
+    json!({ "net_settings": {
+        "classes": [
+            { "name": "Default", "priority": 2147483647, "clearance": 0.2, "track_width": 0.2, "via_diameter": 0.6, "via_drill": 0.3 },
+            { "name": "Power", "priority": 0, "track_width": 0.5 },
+            { "name": "Pulse", "priority": 1 },
+        ],
+        "netclass_assignments": { "/X": ["Power"], "/Y": ["Pulse", "Power"] },
+        "netclass_patterns": [{ "netclass": "Power", "pattern": "V*" }],
+    } })
+}
+fn put(s: &mut BoardSetup, doc: &mut Document, cell: Cell, text: &str) -> Option<String> {
+    s.act(Action::Edit(cell), doc);
+    s.paste(text);
+    s.key("enter", false, false, None);
+    let why = s.error.clone();
+    if why.is_some() {
+        s.key("escape", false, false, None);
+    }
+    why
+}
+
+#[test]
+fn figures_take_units_and_refuse_nonsense() {
+    let (dir, mut doc, mut s) = board(project());
+    let track = Cell(Table::Class, 0, 2);
+    assert_eq!(put(&mut s, &mut doc, track, "10 mil"), None);
+    assert_eq!(s.text(track), "0.254");
+    assert_eq!(put(&mut s, &mut doc, track, "0,3"), None);
+    assert_eq!(s.text(track), "0.3");
+    for bad in ["", "0", "-1", "wide", "nan", "1e9"] {
+        assert!(put(&mut s, &mut doc, track, bad).is_some(), "{bad}");
+    }
+    // Looking at a figure in mils does not change it.
+    s.mils = true;
+    assert_eq!(s.text(track), "11.811");
+    s.begin(track);
+    s.key("enter", false, false, None);
+    assert_eq!(s.raw(track).unwrap(), "0.3");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_class_keeps_its_nets_through_a_new_name_and_loses_them_with_itself() {
+    let (dir, mut doc, mut s) = board(project());
+    assert_eq!(s.inherited(Cell(Table::Class, 1, 1)).as_deref(), Some("0.2"));
+    assert!(!s.open_to(Cell(Table::Class, 0, 0)));
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Class, 1, 0), "Supply"), None);
+    assert!(put(&mut s, &mut doc, Cell(Table::Class, 2, 0), "Supply").is_some());
+    assert_eq!(s.project.pointer("/net_settings/netclass_patterns/0/netclass").unwrap(), "Supply");
+    assert_eq!(s.project.pointer("/net_settings/netclass_assignments/~1Y").unwrap(), &json!(["Pulse", "Supply"]));
+    // Emptied, a figure comes from the default class again.
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Class, 1, 2), " "), None);
+    assert!(s.project.pointer("/net_settings/classes/1/track_width").is_none());
+    // A pattern finds its class by the beginning of the name.
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Pattern, 0, 1), "pu"), None);
+    assert_eq!(s.text(Cell(Table::Pattern, 0, 1)), "Pulse");
+    assert!(put(&mut s, &mut doc, Cell(Table::Pattern, 0, 1), "none").is_some());
+    s.act(Action::Lower(1), &mut doc);
+    assert_eq!(s.class_rows(), [2, 1, 0]);
+    s.act(Action::Remove(Table::Class, 1), &mut doc);
+    assert_eq!(s.project.pointer("/net_settings/netclass_assignments").unwrap(), &json!({ "/Y": ["Pulse"] }));
+    s.act(Action::Remove(Table::Class, 0), &mut doc);
+    assert_eq!(s.rows(Table::Class), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saving_writes_only_what_changed_and_never_over_someone_else() {
+    let (dir, mut doc, mut s) = board(project());
+    let read = |f: &str| std::fs::read_to_string(dir.join(f));
+    let was = read("a.kicad_pro").unwrap();
+    s.act(Action::Save, &mut doc);
+    assert!(!s.is_open && read("a.kicad_pro").unwrap() == was && read("a.kicad_dru").is_err());
+
+    let mut s = BoardSetup::open(&doc, false).unwrap();
+    s.act(Action::Add(Table::Via), &mut doc);
+    assert_eq!(s.entries(Table::Via).len(), 2, "KiCad's entry for the net class comes first");
+    s.act(Action::Edit(Cell(Table::Via, 0, 1)), &mut doc);
+    s.paste("0.7");
+    s.act(Action::Save, &mut doc);
+    assert!(s.is_open && s.error.as_deref().unwrap().contains("does not fit"), "{:?}", s.error);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Via, 0, 1), "0.35"), None);
+    // Closing asks once.
+    s.act(Action::Close, &mut doc);
+    assert!(s.is_open && s.leaving);
+    std::fs::write(dir.join("a.kicad_pro"), "{}\n").unwrap();
+    s.act(Action::Save, &mut doc);
+    assert!(s.is_open && s.error.as_deref().unwrap().contains("another program"));
+    assert_eq!(read("a.kicad_pro").unwrap(), "{}\n");
+    std::fs::write(dir.join("a.kicad_pro"), &was).unwrap();
+    s.act(Action::Save, &mut doc);
+    assert!(!s.is_open && read("a.kicad_pro").unwrap().contains("\"drill\": 0.35"));
+    // The routing tools offer it, without the entry that stands for the net class.
+    assert_eq!(sizes(&dir.join("a.kicad_pcb"), "Via size"), [[0.6, 0.35]]);
+    assert!(sizes(&dir.join("a.kicad_pcb"), "Track width").is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rules_are_looked_over_before_they_are_saved() {
+    let ok = "(version 1)\n# a ( comment\n(rule \"a )\"\n\t(constraint clearance (min 0.2mm)))\n";
+    assert_eq!(check_rules(ok), Ok(()));
+    assert_eq!(check_rules(""), Ok(()));
+    for (text, line) in [
+        ("(version 1)\n(rule a\n (constraint clearance (min 1mm))\n", 2),
+        ("(version 1)\n)\n", 2),
+        ("(rule a (constraint disallow track))", 1),
+        ("(version 1)\n\n(rule a)\n", 3),
+        ("(version 1)\n(rule a (constraint disallow track))\n(rule a (constraint disallow via))", 3),
+        ("(version 1)\n(rule \"a (constraint disallow track))", 2),
+        ("(version 1)\n(ruel a)", 2),
+        ("(version 1)\n(rule a (constraint disallow via))\n\nrule\n", 4),
+    ] {
+        assert_eq!(check_rules(text).unwrap_err().0, line, "{text}");
+    }
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_stackup_is_made_and_grows_in_one_undo_step() {
+    let (dir, mut doc, mut s) = board(project());
+    let was = doc.text().unwrap();
+    s.act(Action::MakeStackup, &mut doc);
+    assert_eq!(s.rows(Table::Layer), 9);
+    assert!((s.thickness() - 1.6).abs() < 1e-9);
+    s.act(Action::Copper(true), &mut doc);
+    assert_eq!(s.copper(), ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+    s.act(Action::Copper(true), &mut doc);
+    s.act(Action::Copper(false), &mut doc);
+    assert_eq!(s.copper().len(), 4);
+    // A name and a type for a layer, and the name taken back.
+    s.act(Action::Edit(Cell(Table::Name, 1, 1)), &mut doc);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 1, 2), "Ground"), None);
+    assert!(put(&mut s, &mut doc, Cell(Table::Name, 2, 2), "ground").is_some() && put(&mut s, &mut doc, Cell(Table::Name, 2, 2), "a/b").is_some());
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 0, 2), "Top"), None);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 0, 2), ""), None);
+    assert!(s.act(Action::Save, &mut doc), "{:?}", s.error);
+    assert_eq!(doc.layers().unwrap().iter().filter(|l| l.copper).count(), 4);
+    let text = doc.text().unwrap();
+    assert!(text.contains("(0 \"F.Cu\" signal)") && text.contains("(4 \"In1.Cu\" power \"Ground\")") && text.contains("dielectric 3"), "{text}");
+    doc.undo().unwrap();
+    assert_eq!(doc.text().unwrap(), was);
+    assert_eq!(doc.layers().unwrap().iter().filter(|l| l.copper).count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every kind of change on a finished board, saved where `KICAD_TEST_OUT` says, for KiCad to read.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn a_finished_board_takes_new_settings() {
+    let from = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    let at = out.join(from.file_name().unwrap());
+    for ext in ["kicad_pcb", "kicad_pro", "kicad_dru"] {
+        if from.with_extension(ext).is_file() {
+            std::fs::copy(from.with_extension(ext), at.with_extension(ext)).unwrap();
+        }
+    }
+    let mut doc = Document::open(&at).unwrap();
+    let (text, pro) = (doc.text().unwrap(), std::fs::read_to_string(at.with_extension("kicad_pro")).unwrap());
+    let mut s = BoardSetup::open(&doc, false).unwrap();
+    assert_eq!(project_text(&s.project).unwrap(), pro, "an unchanged project is written as KiCad wrote it");
+    let row = (0..s.rows(Table::Layer)).find(|r| s.open_to(Cell(Table::Layer, *r, 1))).unwrap();
+    let was = s.thickness();
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Layer, row, 3), "0.3"), None);
+    println!("{} rows of stackup, {was} mm, then {}", s.rows(Table::Layer), s.thickness());
+    s.act(Action::Copper(false), &mut doc);
+    println!("fewer layers: {:?}", s.error);
+    let began = std::time::Instant::now();
+    assert!(s.act(Action::Save, &mut doc), "{:?}", s.error);
+    println!("board saved in {:?}", began.elapsed());
+    assert_eq!(std::fs::read_to_string(at.with_extension("kicad_pro")).unwrap(), pro);
+    let new = doc.text().unwrap();
+    let (a, b): (Vec<_>, Vec<_>) = (text.lines().collect(), new.lines().collect());
+    println!("lines that differ: {} of {}", a.iter().zip(&b).filter(|(a, b)| a != b).count() + a.len().abs_diff(b.len()), a.len());
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == text, "undo gives the same bytes");
+    doc.redo().unwrap();
+    let mut s = BoardSetup::open(&doc, false).unwrap();
+    s.act(Action::Copper(true), &mut doc);
+    s.act(Action::Add(Table::Class), &mut doc);
+    let class = s.rows(Table::Class) - 1;
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Class, class, 1), "0.6"), None);
+    s.act(Action::Add(Table::Pattern), &mut doc);
+    s.paste("GND");
+    s.act(Action::Edit(Cell(Table::Pattern, s.rows(Table::Pattern) - 1, 1)), &mut doc);
+    s.paste("New class");
+    s.act(Action::Raise(class), &mut doc);
+    s.act(Action::Add(Table::Track), &mut doc);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Limit, 1, 0), "0.17"), None);
+    s.act(Action::Show(Tab::Rules), &mut doc);
+    if s.rules.text.is_empty() {
+        s.paste("(version 1)\n");
+    }
+    s.key("end", true, false, None);
+    s.paste("(rule \"wide vias\" (condition \"A.Type == 'Via'\") (constraint via_diameter (min 0.95mm)))");
+    s.act(Action::Save, &mut doc);
+    assert!(!s.is_open, "{:?}", s.error);
+    doc.save().unwrap();
+}

@@ -214,10 +214,9 @@ priv fn on_span(s: Segment,p: Point) -> bool {
 
 // Route in original station order, independent of obstacle enumeration.
 // Moving a via changes the first point, not the locations of its branches.
-priv fn anchored_walk(s: Segment,start: Point,finish: Point,world: Vec<Segment>,
+priv fn anchored_walk(s: Segment,origin: Point,start: Point,finish: Point,world: Vec<Segment>,
                       fixed: Vec<Segment>,margin: i64,budget: u64) -> Option<Vec<Segment>> {
     let junctions: Vec<Point> = []
-    let origin = if finish == s.b { s.a } else { s.b }
     for other in world {
         if other.trace.net != s.trace.net || (other.trace.layers & s.trace.layers) == 0 { continue }
         for p in [other.a,other.b] {
@@ -232,14 +231,84 @@ priv fn anchored_walk(s: Segment,start: Point,finish: Point,world: Vec<Segment>,
     sketch_route(points,s.trace,fixed,margin,budget)
 }
 
-priv fn relocate(i: u64, world: Vec<Segment>, fixed: Vec<Segment>, removed: Vec<u64>,
+// Where two tracks of one line meet and nothing else holds them.
+@derive(Copy, Eq, std.Json)
+priv struct Joint { priv at: Point, priv net: i64, priv layers: u64 }
+
+priv struct Reach { priv at: Point, priv taken: Vec<u64> }
+
+// From one end of a track along its line, past every joint that is too
+// close to something fixed and past at least `least` joints where it has them.
+priv fn reach(j: u64,from: Point,least: u64,world: Vec<Segment>,joints: Vec<Joint>,
+              fixed: Vec<Segment>,removed: Vec<u64>) -> Option<Reach> {
+    let trace = world[j].trace
+    let out = Reach { at:from,taken:[] }
+    for _ in 0..world.len() {
+        let clear = visible(Segment { a:out.at,b:out.at,trace },fixed)
+        if clear && out.taken.len() >= least { return .Some(move out) }
+        let next: Option<u64> = .None
+        if joints.contains(Joint { at:out.at,net:trace.net,layers:trace.layers }) {
+            for k in 0..world.len() {
+                let s = world[k]
+                if k == j || s.a == s.b || !s.trace.movable || s.trace.net != trace.net || s.trace.layers != trace.layers { continue }
+                if (s.a != out.at && s.b != out.at) || removed.contains(k) || out.taken.contains(k) { continue }
+                let branched = false
+                for o in world {
+                    if o.trace.net != trace.net || (o.trace.layers & trace.layers) == 0 { continue }
+                    if on_span(s,o.a) || on_span(s,o.b) { branched = true }
+                }
+                if !branched { next = .Some(k) }
+            }
+        }
+        let .Some(k) = next else {
+            if clear { return .Some(move out) }
+            return .None
+        }
+        out.at = if world[k].a == out.at { world[k].b } else { world[k].a }
+        out.taken.push(k)
+    }
+    .None
+}
+
+// A track goes round what is fixed between the nearest places on its line
+// that can stay. When there is no way between those, the line gives more.
+priv fn detour(j: u64,world: Vec<Segment>,joints: Vec<Joint>,fixed: Vec<Segment>,removed: Vec<u64>,
+               margin: i64,budget: u64) -> Option<Displacement> {
+    let s = world[j]
+    let tried: u64 = 0
+    for least in 0..4u64 {
+        let .Some(a) = reach(j,s.a,least,world,joints,fixed,removed) else { return .None }
+        let gone = removed.clone()
+        for k in a.taken { gone.push(k) }
+        let .Some(b) = reach(j,s.b,least,world,joints,fixed,gone) else { return .None }
+        if least > 0 && a.taken.len()+b.taken.len() == tried { return .None }
+        tried = a.taken.len()+b.taken.len()
+        if anchored_walk(s,s.a,a.at,b.at,world,fixed,margin,budget) is .Some(leg) {
+            let out: Vec<u64> = [j]
+            for k in a.taken { out.push(k) }
+            for k in b.taken { out.push(k) }
+            return .Some(Displacement { removed:move out,added:move leg })
+        }
+    }
+    .None
+}
+
+priv fn relocate(i: u64, world: Vec<Segment>, joints: Vec<Joint>, fixed: Vec<Segment>, removed: Vec<u64>,
                  margin: i64, budget: u64) -> Option<Displacement> {
     let via = world[i]
     let links: Vec<u64> = [i]
+    let ends: Vec<Point> = []
+    for s in world {
+        if s.trace.net != via.trace.net || (s.trace.layers & via.trace.layers) == 0 { continue }
+        if s.a == via.a { ends.push(s.b) }
+        if s.b == via.a { ends.push(s.a) }
+    }
     for j in 0..world.len() {
         let s = world[j]
         if j == i || s.trace.net != via.trace.net || (s.trace.layers & via.trace.layers) == 0 { continue }
         if s.a != via.a && s.b != via.a {
+            // The next track of a short one's line keeps hold of that one.
+            if s.a != s.b && (ends.contains(s.a) || ends.contains(s.b)) { continue }
             // A contact in the interior cannot be dragged as an endpoint.
             if near(via.a,s,(via.trace.width+s.trace.width).to_f64()/2.0) { return .None }
             continue
@@ -247,50 +316,80 @@ priv fn relocate(i: u64, world: Vec<Segment>, fixed: Vec<Segment>, removed: Vec<
         if !s.trace.movable || removed.contains(j) || s.a == s.b { return .None }
         links.push(j)
     }
-    let best: Option<Displacement> = .None
-    let distance = std.i64.MAX
+    // Beside the bounds of what is in the way, or off it in any direction.
+    let places: Vec<Point> = []
     for obstacle in fixed {
         if !collision(via,obstacle) { continue }
         let rect = bounds(obstacle.a,obstacle.b,(spacing(via.trace,obstacle.trace)+1)/2+1)
         for x in [via.a.x,rect.left,rect.right] {
-            for y in [via.a.y,rect.top,rect.bottom] {
-                let p = Point { x,y }
-                let d = abs_nm(x-via.a.x)+abs_nm(y-via.a.y)
-                if d >= distance || d > margin || !valid_point(p) { continue }
-                let moved = Segment { a:p,b:p,trace:via.trace }
-                if !visible(moved,fixed) { continue }
-                let added: Vec<Segment> = [moved]
-                let ok = true
-                for j in links {
-                    if j == i { continue }
-                    let s = world[j]
-                    let anchor = if s.a == via.a { s.b } else { s.a }
-                    let .Some(leg) = anchored_walk(s,p,anchor,world,fixed,margin,budget) else {
-                        ok = false
-                        break
-                    }
-                    for t in leg { added.push(t) }
-                }
-                if ok {
-                    distance = d
-                    best = .Some(Displacement { removed:links.clone(),added:move added })
+            for y in [via.a.y,rect.top,rect.bottom] { places.push(Point { x,y }) }
+        }
+    }
+    for x in [-1i64,0,1] {
+        for y in [-1i64,0,1] {
+            if x == 0 && y == 0 { continue }
+            for k in 1..81i64 {
+                let p = shift(via.a,x*(k*25000+1),y*(k*25000+1))
+                if visible(Segment { a:p,b:p,trace:via.trace },fixed) {
+                    places.push(p)
+                    break
                 }
             }
+        }
+    }
+    let best: Option<Displacement> = .None
+    let distance = std.i64.MAX
+    for p in places {
+        let d = abs_nm(p.x-via.a.x)+abs_nm(p.y-via.a.y)
+        if d >= distance || d > margin || !valid_point(p) { continue }
+        let moved = Segment { a:p,b:p,trace:via.trace }
+        if !visible(moved,fixed) { continue }
+        let added: Vec<Segment> = [moved]
+        let gone = links.clone()
+        for k in removed { gone.push(k) }
+        let ok = true
+        for j in links {
+            if j == i { continue }
+            let s = world[j]
+            let anchor = if s.a == via.a { s.b } else { s.a }
+            let .Some(far) = reach(j,anchor,0,world,joints,fixed,gone) else {
+                ok = false
+                break
+            }
+            let .Some(leg) = anchored_walk(s,via.a,p,far.at,world,fixed,margin,budget) else {
+                ok = false
+                break
+            }
+            for k in far.taken { gone.push(k) }
+            for t in leg { added.push(t) }
+        }
+        if ok {
+            distance = d
+            best = .Some(Displacement { removed:move gone,added:move added })
         }
     }
     move best
 }
 
 priv fn propagate(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Displacement> {
+    for s in world {
+        if !s.trace.movable && !visible(s,path) { return .None }
+    }
+    displace(path,world,[],margin,budget)
+}
+
+// For a caller that checks the path itself. Capsules standing in for pads
+// may reach farther than the pads do and touch a path that is clear of them.
+priv fn displace(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, margin: i64, budget: u64) -> Option<Displacement> {
     let fixed = path.clone()
     for s in world {
         if !s.trace.movable {
-            if !visible(s,path) { return .None }
             fixed.push(s)
         }
     }
     let result = Displacement { removed:[],added:[] }
-    let pending = highlight(path,world)
+    let pending: Vec<u64> = []
+    for i in highlight(path,world) { if world[i].trace.movable { pending.push(i) } }
     let cursor: u64 = 0
     while cursor < pending.len() {
         if cursor >= budget { return .None }
@@ -308,15 +407,15 @@ priv fn propagate(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: 
         let s = world[i]
         if !s.trace.movable || s.trace.net <= 0 { return .None }
         let change = if s.a == s.b {
-            let .Some(v) = relocate(i,world,fixed,result.removed,margin,budget) else { return .None }
+            let .Some(v) = relocate(i,world,joints,fixed,result.removed,margin,budget) else { return .None }
             move v
         } else {
-            let .Some(leg) = anchored_walk(s,s.a,s.b,world,fixed,margin,budget) else { return .None }
-            Displacement { removed:[i],added:move leg }
+            let .Some(v) = detour(i,world,joints,fixed,result.removed,margin,budget) else { return .None }
+            move v
         }
-        for j in change.removed { result.removed.push(j) }
+        for j in change.removed { if !result.removed.contains(j) { result.removed.push(j) } }
         for j in highlight(change.added,world) {
-            if !pending.contains(j) && !result.removed.contains(j) { pending.push(j) }
+            if world[j].trace.movable && !pending.contains(j) && !result.removed.contains(j) { pending.push(j) }
         }
         for t in change.added {
             fixed.push(t)
@@ -532,6 +631,12 @@ priv struct Request {
     priv names: Vec<Names> = [],
     priv layers: Vec<Layer> = [],
     priv drill: i64 = 0,
+    // The world comes from a board, against which the path was checked.
+    priv joints: Vec<Joint> = [],
+}
+
+priv fn displaced(r: Request) -> Option<Displacement> {
+    displace(r.path,r.world,r.joints,r.margin,r.budget)
 }
 
 // Bound JSON arithmetic before using signed differences and scaled costs.

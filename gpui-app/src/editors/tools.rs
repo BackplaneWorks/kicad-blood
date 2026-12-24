@@ -140,7 +140,7 @@ pub enum Edit {
     /// The same for the two halves of a pair, which stay side by side.
     ReshapePair { ids: Two<u64>, points: Two<Vec<XY>> },
     /// Both traces of a differential pair, the positive one first.
-    RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64 },
+    RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64, shove: bool },
     Zone {
         layer: String,
         points: Vec<XY>,
@@ -576,6 +576,14 @@ impl Tools {
         match self.phase {
             Phase::Carry { from, to, drag: false, copy: false, .. } => Some(sub(to, from)),
             _ => None,
+        }
+    }
+    /// The nets being drawn.
+    pub fn drawing(&self) -> Vec<&str> {
+        match &self.phase {
+            Phase::Routing { .. } => vec![&self.net],
+            Phase::Pairing { nets, .. } => nets.iter().map(String::as_str).collect(),
+            _ => vec![],
         }
     }
     /// While a track is drawn: its net, where it began and where it now ends.
@@ -1024,7 +1032,7 @@ impl Tools {
                     vias: vias.iter().map(|v| v[i]).collect(),
                 });
                 let r = &self.rules;
-                vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill }]
+                vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, shove: self.way == Way::Shove }]
             }
             (Phase::Routing { mut legs, vias }, _) => {
                 for leg in &mut legs {
@@ -1063,6 +1071,10 @@ impl Tools {
         let run = |points: &[XY], width: f64, color: u32| -> Vec<Item> {
             points.windows(2).map(|p| item(color, Shape::Line(p[0], p[1], width))).collect()
         };
+        let giving_way = |p: &Pushed| {
+            let shape = if p.from == p.to { Shape::Circle(p.from, p.width / 2., 0.) } else { Shape::Line(p.from, p.to, p.width) };
+            item((color(&p.layer) & !0xff) | 0xb0, shape)
+        };
         let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
         match &self.phase {
             Phase::Idle if self.mode == Mode::Tune => self.tuned.iter().flat_map(|t| {
@@ -1095,6 +1107,7 @@ impl Tools {
                     Some(lead) => {
                         let shade = if lead.clear { (color(&last.layer) & !0xff) | 0xd0 } else { 0xffe14dff };
                         out.extend(lead.traces.iter().flat_map(|t| run(t, width, shade)));
+                        out.extend(lead.pushed.iter().map(giving_way));
                     }
                     // Nothing fits: say where it would have to come from.
                     None => out.extend(run(&[pair::middle(last.from), self.cursor], hair, 0xffe14dff)),
@@ -1116,14 +1129,7 @@ impl Tools {
                 let blocked = self.lead.as_ref().is_some_and(|l| !l.clear);
                 let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
                 out.extend(run(&tail, self.rules.width, shade));
-                for p in self.lead.iter().flat_map(|l| &l.pushed) {
-                    let shade = (color(&p.layer) & !0xff) | 0xb0;
-                    if p.from == p.to {
-                        out.push(item(shade, Shape::Circle(p.from, p.width / 2., 0.)));
-                    } else {
-                        out.extend(run(&[p.from, p.to], p.width, shade));
-                    }
-                }
+                out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
                 for &at in vias {
                     out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
                     out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
@@ -1360,7 +1366,7 @@ mod tests {
             let end = (vias || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
             let line: Vec<XY> = leg.corners.iter().chain(&corners).copied().collect();
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
-            PairLead { corners: line, traces, clear: to[0] < 30., end, gathered: None }
+            PairLead { corners: line, traces, clear: to[0] < 30., end, ..Default::default() }
         }
     }
 

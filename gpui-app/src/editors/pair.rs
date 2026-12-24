@@ -1,6 +1,6 @@
 //! The shape of a differential pair: two traces that leave their pads, come together at the gap,
 //! and turn as one about a line between them.
-use super::tools::{elbow45, simplify};
+use super::tools::{Pushed, elbow45, simplify};
 use crate::canvas::XY;
 
 /// The positive and the negative one of anything.
@@ -71,6 +71,8 @@ pub struct PairLead {
     pub end: Option<Two>,
     /// Each trace went alone to here, where the pair starts.
     pub gathered: Option<Two>,
+    /// Where other tracks go to make room.
+    pub pushed: Vec<Pushed>,
 }
 
 pub fn plus(a: XY, d: XY, by: f64) -> XY {

@@ -165,7 +165,12 @@ priv fn width_candidates(b: pcbnew.board.Board, flash: [u64], widths: [i64], lay
     let epsilon = 2 * (EPS + b.setup.max_error + 500)
     let hits: Vec<WidthCandidate> = []
     let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+    let pours: Vec<u64> = []
+    if ids.len() > 16 {
+        for i in ids { if b.items[i].kind == .Zone { pours.push(i) } }
+    }
     for i in ids {
+        if !pours.is_empty() && covered_route(b, i, layer, pours, pcbnew.geom.pt(0,0)) { continue }
         if (b.items[i].kind is .Via | .Pad) && !pcbnew.board.has(flash[i], layer) { continue }
         width_paths(mut paths, b, i, layer)
     }
@@ -218,7 +223,7 @@ priv fn width_candidates(b: pcbnew.board.Board, flash: [u64], widths: [i64], lay
     hits
 }
 
-priv fn width_layer(b: pcbnew.board.Board, flash: [u64], widths: [i64], layer: u64) -> WidthLayer {
+priv fn width_groups(b: pcbnew.board.Board, layer: u64) -> Vec<WidthNet> {
     let nets: Vec<WidthNet> = []
     for _ in b.nets { nets.push(WidthNet { ids: [], hits: [] }) }
     for i in 0..b.items.len() {
@@ -227,6 +232,65 @@ priv fn width_layer(b: pcbnew.board.Board, flash: [u64], widths: [i64], layer: u
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         nets[it.net].ids.push(i)
     }
+    nets
+}
+
+// Compare the exact inputs of width_paths. Source positions and item IDs
+// can shift after a splice. Hits store only geometry and the width limit,
+// so report_widths can resolve their owners again on the edited board.
+priv fn same_width_paths(b: pcbnew.board.Board, flash: [u64], ids: [u64], before: pcbnew.board.Board, old_flash: [u64], old: [u64], layer: u64) -> bool {
+    if ids.len() != old.len() { return false }
+    for k in 0..ids.len() {
+        let i = ids[k]
+        let j = old[k]
+        if b.items[i].kind != before.items[j].kind { return false }
+        if b.items[i].kind is .Via | .Pad {
+            if pcbnew.board.has(flash[i], layer) != pcbnew.board.has(old_flash[j], layer) { return false }
+        }
+        let span = on_layer(b, i, layer)
+        let prior = on_layer(before, j, layer)
+        if span.len != prior.len { return false }
+        for t in 0..span.len {
+            let a = b.geo.prims[span.first + t]
+            let c = before.geo.prims[prior.first + t]
+            if a.r != c.r || a.len != c.len || a.closed != c.closed { return false }
+            for v in 0..a.len {
+                if b.geo.pts[a.first + v] != before.geo.pts[c.first + v] { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn reuse_widths(s: State, b: pcbnew.board.Board, prior: State, before: pcbnew.board.Board) -> Vec<WidthLayer> needs { std.tasks.Tasks } {
+    let widths = width_limits(s, b)
+    if widths.is_empty() { return [] }
+    if b.copper != before.copper || b.copper != prior.width_index.len() || b.setup.max_error != before.setup.max_error {
+        return index_widths(s, b)
+    }
+    let old = width_limits(prior, before)
+    if old.len() != widths.len() { return index_widths(s, b) }
+    for i in 0..old.len() { if old[i] != widths[i] { return index_widths(s, b) } }
+    let layers: Vec<u64> = []
+    for l in 0..b.copper { layers.push(l) }
+    std.tasks.par_map_dynamic(layers, 1, |l: u64| -> WidthLayer {
+        let layer = pcbnew.board.stack_layer(b, l)
+        let nets = width_groups(b, layer)
+        for n in 0..nets.len() {
+            if nets[n].ids.is_empty() { continue }
+            if n < prior.width_index[l].nets.len() && same_width_paths(b, s.flash, nets[n].ids, before, prior.flash, prior.width_index[l].nets[n].ids, layer) {
+                nets[n].hits = prior.width_index[l].nets[n].hits.clone()
+            } else {
+                let hits = width_candidates(b, s.flash, widths, layer, nets[n].ids)
+                nets[n].hits = move hits
+            }
+        }
+        WidthLayer { nets: move nets }
+    })
+}
+
+priv fn width_layer(b: pcbnew.board.Board, flash: [u64], widths: [i64], layer: u64) -> WidthLayer {
+    let nets = width_groups(b, layer)
     for n in 0..nets.len() {
         if nets[n].ids.is_empty() { continue }
         let candidates = width_candidates(b, flash, widths, layer, nets[n].ids)
@@ -262,11 +326,19 @@ priv fn index_widths(s: State, b: pcbnew.board.Board) -> Vec<WidthLayer> needs {
     std.tasks.par_map_dynamic(layers, 1, |layer: u64| -> WidthLayer { width_layer(b, s.flash, widths, layer) })
 }
 
-// A straight track or arc swept entirely inside a fixed same-net pour
+// A track, arc or via swept entirely inside a fixed same-net pour
 // leaves its union unchanged. Test the circumference including hole
 // boundaries and allow for circumscribed caps and integer rounding.
 priv fn covered_route(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], delta: pcbnew.geom.P) -> bool {
-    if !(b.items[item].kind is .Track | .Arc) { return false }
+    if b.items[item].kind == .Via {
+        // A via can move between layers of contact on the same padstack.
+        // Refresh any layer on which that could toggle another annulus.
+        for i in ids {
+            let it = b.items[i]
+            if it.kind == .Pad && b.pads[it.sub].remove_unused { return false }
+            if it.kind == .Via && b.vias[it.sub].remove_unused { return false }
+        }
+    } else if !(b.items[item].kind is .Track | .Arc) { return false }
     let span = on_layer(b, item, layer)
     if span.len != 1 { return false }
     let trace = b.geo.prims[span.first]
@@ -290,11 +362,27 @@ priv fn covered_route(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], 
 /// net's complete outline, including distant copper on the same island.
 priv fn refresh_widths(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, flash: [u64], widths: [i64], item: u64, delta: pcbnew.geom.P) {
     let net = b.items[item].net
+    for l in dirty_width_layers(index, b, item, delta) {
+        let layer = pcbnew.board.stack_layer(b, l)
+        let hits = width_candidates(b, flash, widths, layer, index[l].nets[net].ids)
+        index[l].nets[net].hits = move hits
+    }
+}
+
+priv fn dirty_width_layers(index: [WidthLayer], b: pcbnew.board.Board, item: u64, delta: pcbnew.geom.P) -> Vec<u64> {
+    let dirty: Vec<u64> = []
+    let net = b.items[item].net
     for l in 0..index.len() {
         let layer = pcbnew.board.stack_layer(b, l)
         if !pcbnew.board.has(b.items[item].layers, layer) { continue }
         if covered_route(b, item, layer, index[l].nets[net].ids, delta) { continue }
-        let hits = width_candidates(b, flash, widths, layer, index[l].nets[net].ids)
-        index[l].nets[net].hits = move hits
+        dirty.push(l)
     }
+    dirty
+}
+
+priv fn layer_updates(s: State, b: pcbnew.board.Board, widths: [i64], layers: [u64], net: u64) -> Vec<Vec<WidthCandidate>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(layers, 1, |l: u64| -> Vec<WidthCandidate> {
+        width_candidates(b, s.flash, widths, pcbnew.board.stack_layer(b,l), s.width_index[l].nets[net].ids)
+    })
 }

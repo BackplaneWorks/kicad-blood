@@ -9,6 +9,7 @@ pub mod erc_drc_panel;
 pub mod export_dialog;
 pub mod icons;
 pub mod layers_panel;
+pub mod net_inspector;
 pub mod properties_panel;
 pub mod review_banner;
 pub mod selection_filter;
@@ -120,6 +121,9 @@ pub enum UiAction {
     ApplyLayerPreset(LayerPreset),
     ToggleObjectVisibility(String),
     HighlightNet(Option<String>),
+    SortNets(net_inspector::NetColumn),
+    /// Begin to type the net inspector's filter.
+    FilterNets,
 
     // Properties Inspector
     SetProperty {
@@ -172,6 +176,8 @@ pub enum UiAction {
     Export(ExportFormat),
     Annotate,
     UpdatePcbFromSchematic,
+    OpenBoardSetup,
+    NextTheme,
     TogglePanel(PanelId),
 
     // Intermediate Review Views (`review-view`)
@@ -194,6 +200,7 @@ pub enum PanelId {
     Properties,
     SelectionFilter,
     ErcDrc,
+    NetInspector,
 }
 
 /// Combined state for all UI chrome and panels, held by `KicadBloodPane`.
@@ -214,6 +221,7 @@ pub struct UiState {
     pub show_properties: bool,
     pub show_selection_filter: bool,
     pub show_erc_drc: bool,
+    pub nets: net_inspector::NetInspectorState,
 }
 
 impl Default for UiState {
@@ -233,6 +241,7 @@ impl Default for UiState {
             show_properties: true,
             show_selection_filter: true,
             show_erc_drc: false,
+            nets: Default::default(),
         }
     }
 }
@@ -295,6 +304,14 @@ impl UiState {
             UiAction::ToggleObjectVisibility(name) => self.layers.toggle_object(name),
             UiAction::HighlightNet(net) => {
                 self.layers.highlighted_net = net.clone();
+                true
+            }
+            UiAction::SortNets(column) => {
+                self.nets.sort_by(*column);
+                true
+            }
+            UiAction::FilterNets => {
+                self.nets.typing = true;
                 true
             }
             UiAction::ToggleSelectionFilter(cat) => {
@@ -361,6 +378,10 @@ impl UiState {
                         self.show_selection_filter = !self.show_selection_filter
                     }
                     PanelId::ErcDrc => self.show_erc_drc = !self.show_erc_drc,
+                    PanelId::NetInspector => {
+                        self.nets.is_open = !self.nets.is_open;
+                        self.nets.typing = false;
+                    }
                 }
                 true
             }

@@ -4,7 +4,7 @@ use gpui::{MouseButton, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::canvas::class;
 use crate::theme::{Theme, layer_color_u32};
-use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
+use crate::ui::{PanelId, Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Active tab in the Appearance Manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -516,6 +516,28 @@ pub fn render_layers_panel(
                 .flex()
                 .flex_col()
                 .py_1();
+            let cb = on_action.clone();
+            let hover = theme.hover();
+            list = list.child(
+                div()
+                    .id("open-net-inspector")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(3.0))
+                    .border_b_1()
+                    .border_color(theme.line())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .text_size(px(10.0))
+                    .text_color(theme.accent())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cb(UiAction::TogglePanel(PanelId::NetInspector), window, cx);
+                    })
+                    .child(icon(Icon::Nets).size(px(12.0)).text_color(theme.accent()))
+                    .child("Lengths, vias and classes"),
+            );
             if state.highlighted_net.is_some() {
                 let cb = on_action.clone();
                 list = list.child(

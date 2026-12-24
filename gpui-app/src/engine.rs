@@ -369,6 +369,8 @@ trait Session {
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
+    fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
+    fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
@@ -376,6 +378,7 @@ trait Session {
     fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String>;
     fn hit_seen(&mut self, at: XY, tolerance_mm: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
+    fn net_rows(&mut self, path: &Path) -> Result<Vec<NetRow>, String>;
     fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
     fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String>;
     fn connects(&mut self, at: XY) -> Result<bool, String>;
@@ -643,6 +646,11 @@ impl Document {
         }
         self.engine.hit_seen(at, tolerance_mm, scene)
     }
+    /// Every net of a board: its class, its parts and its length.
+    pub fn net_rows(&mut self) -> Result<Vec<NetRow>, String> {
+        let _turn = agents::person();
+        self.engine.net_rows(&self.path)
+    }
     /// The nets of the last read board that still miss connections.
     pub fn unrouted(&mut self) -> Result<Vec<Unrouted>, String> {
         self.engine.unrouted()
@@ -731,6 +739,15 @@ impl Document {
             engine.apply(id, edit)
         })
     }
+    /// A board's `general`, `layers` or `setup`, as it is now.
+    pub fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String> {
+        let _turn = agents::person();
+        self.engine.section(name)
+    }
+    /// Replace some of those sections in one undo step.
+    pub fn put_sections(&mut self, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String> {
+        self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_sections(id, label, sections))
+    }
     pub fn undo(&mut self) -> Result<(), String> {
         self.mutate(Actor::Person, Step::Undo, |engine, id| engine.undo(id))
     }
@@ -769,7 +786,7 @@ impl Document {
 pub mod agents;
 mod annotate;
 mod blood;
-pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, Unrouted};
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;

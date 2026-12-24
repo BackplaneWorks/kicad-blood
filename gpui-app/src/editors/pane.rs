@@ -1,5 +1,6 @@
 //! `KicadBloodPane`: the whole editor as one GPUI view, for the standalone window and for embedding
 //! in Backplane. Keys, menus and IPC requests all end in the same methods here.
+use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::project::{self, ProjectManager};
@@ -48,6 +49,9 @@ pub struct Options {
     pub timings: bool,
 }
 
+/// What stands out: items by id, and nets by `canvas::net_key`.
+type Lit = (HashSet<u64>, HashSet<u64>);
+
 /// One open document and everything the person has set on it.
 struct Sheet {
     review: notices::Review,
@@ -80,6 +84,8 @@ struct Sheet {
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
+    /// The nets being drawn, and what stood out before.
+    lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
 }
@@ -245,7 +251,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
+        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -254,6 +260,7 @@ impl Sheet {
         self.shown = self.doc.revision();
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
+        self.layers = self.doc.layers()?;
         self.show_unrouted(Default::default());
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
@@ -261,6 +268,20 @@ impl Sheet {
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
         self.refresh_review_focus()
+    }
+    /// The layers for the panel beside the canvas.
+    fn layer_entries(&self) -> Vec<ui::LayerEntry> {
+        self
+            .layers
+            .iter()
+            .map(|l| {
+                let mut entry =
+                    ui::LayerEntry::new(&l.name, l.copper, l.name.starts_with("F."), l.name.starts_with("B."));
+                entry.color = l.color >> 8;
+                entry.visible = !self.scene.hidden.contains(&l.id);
+                entry
+            })
+            .collect()
     }
     /// Take in what agents did through the KiCad API. True when the canvas changed.
     fn catch_up(&mut self) -> Result<bool, String> {
@@ -437,11 +458,32 @@ impl Sheet {
     }
     /// Highlight a net; its name again, or `None`, clears it.
     fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
-        self.scene.highlighted = match net {
-            Some(net) => self.doc.net_items(net)?.into_iter().collect(),
-            None => Default::default(),
-        };
+        match net {
+            Some(net) => {
+                let lit = self.lit_by(&[net.to_owned()])?;
+                self.light(lit);
+            }
+            None => self.light(Default::default()),
+        }
         Ok(())
+    }
+    /// While a track is drawn its own net stands out, and this waits.
+    fn light(&mut self, lit: Lit) {
+        match &mut self.lit {
+            Some((_, after)) => *after = lit,
+            None => (self.scene.highlighted, self.scene.lit_nets) = lit,
+        }
+    }
+    /// What stands out for `nets`. On a board a pad does so alone, not with its whole footprint.
+    fn lit_by(&mut self, nets: &[String]) -> Result<Lit, String> {
+        if self.scene.nets.is_empty() {
+            let mut ids = HashSet::new();
+            for net in nets {
+                ids.extend(self.doc.net_items(net)?);
+            }
+            return Ok((ids, HashSet::new()));
+        }
+        Ok((HashSet::new(), nets.iter().map(|n| canvas::net_key(n)).collect()))
     }
     fn color(layers: &[LayerInfo], name: &str) -> u32 {
         layers
@@ -454,9 +496,25 @@ impl Sheet {
         let still = |line: &&[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
         self.scene.airwires = self.unrouted.iter().flat_map(|u| u.lines.iter().filter(still).copied()).collect();
     }
+    /// The nets being drawn stand out until they are done. Then what stood out before does again.
+    fn light_drawn_nets(&mut self) -> Result<(), String> {
+        let nets: Vec<String> = self.tools.drawing().into_iter().map(str::to_owned).collect();
+        if self.lit.as_ref().map_or(nets.is_empty(), |l| l.0 == nets) {
+            return Ok(());
+        }
+        let before = self.lit.take().map_or_else(|| (self.scene.highlighted.clone(), self.scene.lit_nets.clone()), |l| l.1);
+        if nets.is_empty() {
+            (self.scene.highlighted, self.scene.lit_nets) = before;
+            return Ok(());
+        }
+        (self.scene.highlighted, self.scene.lit_nets) = self.lit_by(&nets)?;
+        self.lit = Some((nets, before));
+        Ok(())
+    }
     /// Where the carried items connect, and what the drawn track still has to reach.
     fn show_guides(&mut self) -> Result<(), String> {
         self.scene.guides.clear();
+        self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
         if let Some([dx, dy]) = self.tools.carried() {
             if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
@@ -536,7 +594,9 @@ impl Prompt {
         let value = self.value.trim();
         let found = self.matches();
         self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| {
-            (self.typed && !value.is_empty() && !found.is_empty()).then_some(0)
+            // A figure is meant as it is typed, whatever it is the beginning of.
+            let figure = matches!(&self.ask, Ask::Option(o) if o.is_size());
+            (self.typed && !figure && !value.is_empty() && !found.is_empty()).then_some(0)
         })
     }
     fn answer(&self) -> String {
@@ -613,6 +673,7 @@ pub struct KicadBloodPane {
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    board_setup: BoardSetup,
 }
 
 enum Loaded {
@@ -789,6 +850,7 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             bom_editor: BomEditorState::default(),
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
             options,
         };
@@ -971,6 +1033,8 @@ impl KicadBloodPane {
                     match one {
                         Ok((mode, Loaded::Library(doc))) => {
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
+                            let theme = this.theme;
+                            editor.update(cx, |l, cx| l.set_theme(theme, cx));
                             cx.subscribe(&editor, |this, _, _: &LibraryEvent, cx| {
                                 this.title(cx);
                                 cx.notify();
@@ -1088,17 +1152,7 @@ impl KicadBloodPane {
         self.open_partner(mode, cx);
         self.title(cx);
         if let Some(sheet) = self.sheets.get_mut(&mode) {
-            self.ui.layers.layers = sheet
-                .layers
-                .iter()
-                .map(|l| {
-                    let mut entry =
-                        ui::LayerEntry::new(&l.name, l.copper, l.name.starts_with("F."), l.name.starts_with("B."));
-                    entry.color = l.color >> 8;
-                    entry.visible = !sheet.scene.hidden.contains(&l.id);
-                    entry
-                })
-                .collect();
+            self.ui.layers.layers = sheet.layer_entries();
             self.ui.layers.active_layer = sheet.tools.layer.clone();
             self.ui.layers.objects = ui::layers_panel::objects(mode == EditorMode::Pcb, sheet.scene.veiled);
             self.ui.layers.nets.clear();
@@ -1152,6 +1206,19 @@ impl KicadBloodPane {
         self.ui.status_bar.unrouted = (mode == EditorMode::Pcb).then(|| open.values().sum());
         for net in &mut self.ui.layers.nets {
             net.unrouted = open.get(net.name.as_str()).copied().unwrap_or_default();
+        }
+        self.inspect_nets();
+    }
+
+    /// The net inspector's figures, while it is open.
+    fn inspect_nets(&mut self) {
+        if !self.ui.nets.is_open || self.mode() != EditorMode::Pcb {
+            return;
+        }
+        let rows = self.sheets.get_mut(&EditorMode::Pcb).map_or(Ok(vec![]), |s| s.doc.net_rows());
+        match rows {
+            Ok(rows) => self.ui.nets.set_rows(rows),
+            Err(e) => self.message = Some(e),
         }
     }
 
@@ -1308,7 +1375,17 @@ impl KicadBloodPane {
     }
     fn refresh(&mut self, mode: EditorMode) -> Result<(), String> {
         self.stale_3d |= mode == EditorMode::Pcb;
-        self.sheets.get_mut(&mode).ok_or("That document is not open")?.refresh()
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        sheet.refresh()?;
+        // The board may have more or fewer of them now.
+        if mode == self.ui.toolbar.mode && !self.ui.layers.layers.iter().map(|l| &l.name).eq(sheet.layers.iter().map(|l| &l.name)) {
+            self.ui.layers.layers = sheet.layer_entries();
+            if !sheet.layers.iter().any(|l| l.name == sheet.tools.layer) {
+                sheet.tools.layer = "F.Cu".into();
+            }
+            self.ui.layers.active_layer = sheet.tools.layer.clone();
+        }
+        Ok(())
     }
     fn commit(&mut self, edits: Vec<Edit>) {
         let result = self.apply(&edits).map(|_| ());
@@ -1801,8 +1878,13 @@ impl KicadBloodPane {
     /// What a setting of this name can be.
     fn choices(&mut self, key: &str) -> Vec<String> {
         let board = self.mode() == EditorMode::Pcb;
+        let mils = self.ui.status_bar.use_mils;
         let Ok(sheet) = self.sheet() else { return vec![] };
         match key {
+            "Track width" | "Via size" | "Pair width" if board => board_setup::sizes(sheet.doc.path(), key)
+                .into_iter()
+                .map(|sizes| sizes.into_iter().map(|mm| tool_options::shown(mm, mils)).collect::<Vec<_>>().join(" / "))
+                .collect(),
             "Net" if board => {
                 let mut nets: Vec<String> = sheet.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
                 nets.retain(|n| !n.is_empty());
@@ -1917,6 +1999,9 @@ impl KicadBloodPane {
         if self.symbol_browser.is_open {
             return self.symbol_browser_key(&k.key, typed, window, cx);
         }
+        if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb && self.ui.nets.key(&k.key, typed.as_deref()) {
+            return;
+        }
         if self.annotate_dialog.is_open {
             if k.key == "escape" {
                 self.annotate_dialog.is_open = false;
@@ -1935,6 +2020,22 @@ impl KicadBloodPane {
             if k.key == "escape" {
                 self.update_pcb_dialog.is_open = false;
                 self.refocus = true;
+            }
+            return;
+        }
+        if self.board_setup.is_open {
+            let (action, clip) = self.board_setup.key(&k.key, cmd, m.shift, typed.as_deref());
+            match clip {
+                Some(board_setup::Clip::Copy(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Some(board_setup::Clip::Paste) => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.board_setup.paste(&text);
+                    }
+                }
+                None => {}
+            }
+            if let Some(action) = action {
+                self.handle_board_setup(action, cx);
             }
             return;
         }
@@ -2321,6 +2422,20 @@ impl KicadBloodPane {
                 cx.notify();
                 return;
             }
+            UiAction::NextTheme => {
+                let preset = self.theme.preset.next();
+                self.set_theme(Theme::from_preset(preset), cx);
+                self.message = Some(match preset.remember() {
+                    Ok(()) => format!("{} theme", preset.label()),
+                    Err(why) => format!("{} theme, for now only: {why}", preset.label()),
+                });
+                return;
+            }
+            UiAction::OpenBoardSetup => {
+                self.open_board_setup();
+                cx.notify();
+                return;
+            }
             UiAction::ZoomIn | UiAction::ZoomOut => {
                 if let Ok(sheet) = self.sheet() {
                     let ([x, y], scale) = sheet.view.camera();
@@ -2387,6 +2502,9 @@ impl KicadBloodPane {
             _ => {
                 self.ui.apply_local(&action);
                 self.list_nets();
+                if matches!(action, UiAction::TogglePanel(ui::PanelId::NetInspector)) {
+                    self.inspect_nets();
+                }
                 if matches!(action, UiAction::ToggleObjectVisibility(_)) {
                     let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
                     if let Ok(sheet) = self.sheet() {
@@ -2759,7 +2877,8 @@ impl KicadBloodPane {
             }
             HighlightSet { ids, net: None } => {
                 let sheet = sheet!();
-                sheet.scene.highlighted = sheet.resolve(ids)?.into_iter().collect();
+                let ids = sheet.resolve(ids)?.into_iter().collect();
+                sheet.light((ids, Default::default()));
                 done()
             }
             HighlightClear => {
@@ -2985,6 +3104,9 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
         "view.3d" => Command::Page(EditorMode::Viewer3D),
+        "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
+        "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
         "mode.project" => return mode(EditorMode::Project),
@@ -3080,7 +3202,8 @@ impl Render for KicadBloodPane {
             || self.annotate_dialog.is_open
             || self.bom_editor.is_open
             || self.update_pcb_dialog.is_open
-            || self.spice_sim.is_open;
+            || self.spice_sim.is_open
+            || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
@@ -3278,6 +3401,10 @@ impl Render for KicadBloodPane {
         let cb_upd: schematic_dialogs::UpdatePcbCallback = Rc::new(move |action, window, cx| {
             let _ = weak_upd.update(cx, |this, cx| this.handle_update_pcb_action(action, window, cx));
         });
+        let weak_setup = cx.weak_entity();
+        let cb_setup: board_setup::SetupCallback = Rc::new(move |action, _, cx| {
+            let _ = weak_setup.update(cx, |this, cx| this.handle_board_setup(action, cx));
+        });
         let weak_spice = cx.weak_entity();
         let cb_spice: schematic_dialogs::SpiceSimCallback = Rc::new(move |action, window, cx| {
             let _ = weak_spice.update(cx, |this, cx| this.handle_spice_action(action, window, cx));
@@ -3312,6 +3439,10 @@ impl Render for KicadBloodPane {
             .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
             })
+            .when(mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
+                let lit = self.ui.layers.highlighted_net.as_deref();
+                d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
+            })
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
@@ -3327,6 +3458,7 @@ impl Render for KicadBloodPane {
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
+            .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
                 d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))
             })
@@ -3627,6 +3759,46 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    /// Dress the whole pane anew. A host calls this when its own theme changes.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.project.update(cx, |p, cx| p.set_theme(theme, cx));
+        for library in self.libraries.values() {
+            library.update(cx, |l, cx| l.set_theme(theme, cx));
+        }
+        cx.notify();
+    }
+    fn open_board_setup(&mut self) {
+        let mils = self.ui.status_bar.use_mils;
+        let opened = match self.sheets.get(&EditorMode::Pcb) {
+            Some(board) => BoardSetup::open(&board.doc, mils),
+            None => Err("Open the board first".into()),
+        };
+        match opened {
+            Ok(setup) => self.board_setup = setup,
+            Err(why) => self.message = Some(why),
+        }
+    }
+    fn handle_board_setup(&mut self, action: board_setup::Action, cx: &mut Context<Self>) {
+        let saving = action == board_setup::Action::Save;
+        let Some(board) = self.sheets.get_mut(&EditorMode::Pcb) else { return };
+        let redraw = self.board_setup.act(action, &mut board.doc);
+        if !self.board_setup.is_open {
+            self.refocus = true;
+        }
+        if redraw {
+            board.shared.record(HUMAN_ACTOR_ID, "board setup", vec![]);
+            let result = self.refresh(EditorMode::Pcb);
+            self.say(result);
+        }
+        if saving && !self.board_setup.is_open {
+            // The classes may be others now.
+            self.inspect_nets();
+            self.sync();
+        }
+        cx.notify();
+    }
+
     fn open_update_pcb_dialog(&mut self) {
         self.update_pcb_dialog.is_open = true;
         self.refresh_update_preview();
@@ -3793,6 +3965,12 @@ mod tests {
         assert_eq!(p.answer(), "GND");
         p.value = String::new();
         assert_eq!(p.answer(), "");
+        // 0.1 is not the beginning of 0.15.
+        let choices = ["0.15 mm", "0.2 mm"].map(String::from).to_vec();
+        let mut p = Prompt { ask: Ask::Option(Opt::TrackWidth), value: "0.1".into(), choices, typed: true, at: None };
+        assert_eq!(p.answer(), "0.1");
+        p.step(1);
+        assert_eq!(p.answer(), "0.15 mm");
     }
 
     #[test]

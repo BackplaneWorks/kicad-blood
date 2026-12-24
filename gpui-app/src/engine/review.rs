@@ -368,7 +368,7 @@ impl Doc {
 #[derive(Clone)]
 pub(super) struct Copper {
     owner: u32,
-    layer: i32,
+    pub(super) layer: i32,
     kind: u32,
     shape: Shape,
     area: Rect,

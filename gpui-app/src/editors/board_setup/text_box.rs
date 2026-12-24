@@ -1,0 +1,230 @@
+//! Text being typed: one line in a table, or a whole file.
+
+#[derive(Debug, Clone, Default)]
+pub struct TextBox {
+    pub text: String,
+    /// Byte offsets. What lies between them is selected.
+    pub caret: usize,
+    pub anchor: usize,
+    lines: bool,
+    past: Vec<(String, usize)>,
+    future: Vec<(String, usize)>,
+    /// The caret after the last typed letter, which the next one joins into one undo step.
+    run: Option<usize>,
+    /// Up and Down keep to this column across shorter lines.
+    column: Option<usize>,
+}
+
+/// What a key asks of the clipboard.
+#[derive(Debug, PartialEq)]
+pub enum Clip {
+    Copy(String),
+    Paste,
+}
+
+impl TextBox {
+    /// One line, all of it selected, so the first key replaces it.
+    pub fn line(text: String) -> Self {
+        Self { anchor: 0, caret: text.len(), text, ..Self::default() }
+    }
+    pub fn lines(text: String) -> Self {
+        Self { text, lines: true, ..Self::default() }
+    }
+    pub fn selected(&self) -> std::ops::Range<usize> {
+        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+    }
+    /// The line `at` is on, and its start and end.
+    pub fn line_of(&self, at: usize) -> (usize, usize, usize) {
+        let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.text[at..].find('\n').map_or(self.text.len(), |i| at + i);
+        (self.text[..at].matches('\n').count(), start, end)
+    }
+    pub fn go(&mut self, at: usize, keep: bool) {
+        self.caret = at;
+        if !keep {
+            self.anchor = at;
+        }
+        (self.run, self.column) = (None, None);
+    }
+    pub fn select_word(&mut self, at: usize) {
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        let start = self.text[..at].char_indices().rev().take_while(|c| part(c.1)).last().map_or(at, |c| c.0);
+        let end = at + self.text[at..].chars().take_while(|c| part(*c)).map(char::len_utf8).sum::<usize>();
+        self.go(start, false);
+        self.go(end, true);
+    }
+    pub fn insert(&mut self, new: &str) {
+        let new = new.replace("\r\n", "\n");
+        let new = if self.lines { new } else { new.replace('\n', " ").trim().to_owned() };
+        self.put(&new, false);
+    }
+    fn put(&mut self, new: &str, typed: bool) {
+        let range = self.selected();
+        if range.is_empty() && new.is_empty() {
+            return;
+        }
+        if !(typed && range.is_empty() && self.run == Some(self.caret)) {
+            self.past.push((self.text.clone(), self.caret));
+        }
+        self.future.clear();
+        self.text.replace_range(range.clone(), new);
+        self.go(range.start + new.len(), false);
+        self.run = typed.then_some(self.caret);
+    }
+    fn turn(&mut self, redo: bool) {
+        let (from, to) = if redo { (&mut self.future, &mut self.past) } else { (&mut self.past, &mut self.future) };
+        if let Some((text, caret)) = from.pop() {
+            to.push((std::mem::replace(&mut self.text, text), self.caret));
+            self.go(caret, false);
+        }
+    }
+    fn before(&self, at: usize) -> usize {
+        self.text[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+    }
+    fn after(&self, at: usize) -> usize {
+        self.text[at..].chars().next().map_or(at, |c| at + c.len_utf8())
+    }
+    fn by_word(&self, at: usize, back: bool) -> usize {
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        let step = |at| if back { self.before(at) } else { self.after(at) };
+        let next = |at: usize| if back { self.text[..at].chars().next_back() } else { self.text[at..].chars().next() };
+        let mut at = at;
+        while next(at).is_some_and(|c| !part(c)) {
+            at = step(at);
+        }
+        while next(at).is_some_and(part) {
+            at = step(at);
+        }
+        at
+    }
+    fn by_lines(&mut self, n: isize) -> usize {
+        let (_, start, _) = self.line_of(self.caret);
+        let column = self.column.unwrap_or_else(|| self.text[start..self.caret].chars().count());
+        let mut at = self.caret;
+        for _ in 0..n.unsigned_abs() {
+            let (_, start, end) = self.line_of(at);
+            at = match n < 0 {
+                true if start == 0 => return 0,
+                true => start - 1,
+                false if end == self.text.len() => return end,
+                false => end + 1,
+            };
+        }
+        let (_, start, end) = self.line_of(at);
+        self.column = Some(column);
+        self.text[start..end].char_indices().nth(column).map_or(end, |c| start + c.0)
+    }
+    /// Every key of a text field that is not for the dialog around it.
+    pub fn key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>) -> Option<Clip> {
+        let range = self.selected();
+        let to = match (key, cmd) {
+            ("left", false) if !range.is_empty() && !shift => range.start,
+            ("right", false) if !range.is_empty() && !shift => range.end,
+            ("left", false) => self.before(self.caret),
+            ("right", false) => self.after(self.caret),
+            ("left", true) => self.by_word(self.caret, true),
+            ("right", true) => self.by_word(self.caret, false),
+            ("home", true) => 0,
+            ("end", true) => self.text.len(),
+            ("home", false) => self.line_of(self.caret).1,
+            ("end", false) => self.line_of(self.caret).2,
+            ("up" | "down" | "pageup" | "pagedown", _) if self.lines => {
+                let n = if key.starts_with("page") { 20 } else { 1 };
+                let at = self.by_lines(if key.ends_with("up") { -n } else { n });
+                let column = self.column;
+                self.go(at, shift);
+                self.column = column;
+                return None;
+            }
+            ("a", true) => {
+                self.go(0, false);
+                self.go(self.text.len(), true);
+                return None;
+            }
+            ("c" | "x", true) => {
+                if range.is_empty() {
+                    return None;
+                }
+                let text = self.text[range].to_owned();
+                if key == "x" {
+                    self.put("", false);
+                }
+                return Some(Clip::Copy(text));
+            }
+            ("v", true) => return Some(Clip::Paste),
+            ("z", true) => return { self.turn(shift); None },
+            ("y", true) => return { self.turn(true); None },
+            ("backspace" | "delete", _) => {
+                if range.is_empty() {
+                    self.anchor = match (key == "backspace", cmd) {
+                        (true, true) => self.by_word(self.caret, true),
+                        (true, false) => self.before(self.caret),
+                        (false, true) => self.by_word(self.caret, false),
+                        (false, false) => self.after(self.caret),
+                    };
+                }
+                return { self.put("", false); None };
+            }
+            ("enter", _) if self.lines => {
+                let (_, start, _) = self.line_of(range.start);
+                let indent: String = self.text[start..range.start].chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+                return { self.put(&format!("\n{indent}"), false); None };
+            }
+            ("tab", false) if self.lines => return { self.put("\t", false); None },
+            _ => {
+                if let Some(typed) = typed {
+                    self.put(typed, true);
+                }
+                return None;
+            }
+        };
+        self.go(to, shift);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(b: &mut TextBox, keys: &[&str]) {
+        for k in keys {
+            let (cmd, rest) = k.strip_prefix('^').map_or((false, *k), |r| (true, r));
+            let (shift, rest) = rest.strip_prefix('+').map_or((false, rest), |r| (true, r));
+            b.key(rest, cmd, shift, (!cmd && rest.chars().count() == 1).then_some(rest));
+        }
+    }
+
+    #[test]
+    fn typing_replaces_the_selection_and_undoes_as_one() {
+        let mut b = TextBox::line("0.2".into());
+        keys(&mut b, &["0", ".", "3"]);
+        assert_eq!(b.text, "0.3");
+        keys(&mut b, &["^z"]);
+        // The first letter replaced a selection; the rest joined it.
+        assert_eq!(b.text, "0.2");
+        keys(&mut b, &["^+z"]);
+        assert_eq!(b.text, "0.3");
+    }
+
+    #[test]
+    fn lines_words_and_letters_wider_than_a_byte() {
+        let mut b = TextBox::lines("(rule µm\n\t(x)\n)".into());
+        keys(&mut b, &["end", "backspace", "backspace"]);
+        assert_eq!(b.text, "(rule \n\t(x)\n)");
+        keys(&mut b, &["down", "end", "enter", "y"]);
+        assert_eq!(b.text, "(rule \n\t(x)\n\ty\n)");
+        keys(&mut b, &["^home", "right", "^+right"]);
+        assert_eq!(&b.text[b.selected()], "rule");
+        assert_eq!(b.key("c", true, false, None), Some(Clip::Copy("rule".into())));
+        keys(&mut b, &["pagedown"]);
+        assert_eq!(b.caret, b.text.len());
+        // Up and down come back to the column they left.
+        let mut b = TextBox::lines("abcdef\nx\nabcdef".into());
+        b.go(4, false);
+        keys(&mut b, &["down", "down"]);
+        assert_eq!(b.caret, 13);
+        b.insert("1\r\n2");
+        assert!(b.text.ends_with("abcd1\n2ef"));
+    }
+}

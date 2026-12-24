@@ -1,6 +1,7 @@
 //! Length tuning on a real board: how long a net is, as KiCad counts it, and room for bumps.
 use super::*;
 use super::board_edits::Batch;
+use super::review::Copper;
 use crate::editors::pair::{apart, partner, span};
 use crate::editors::sexpr::{self, Sexpr, num, quote};
 use crate::editors::pair::Two;
@@ -40,7 +41,7 @@ fn arc(a: XY, m: XY, b: XY) -> f64 {
 
 impl Doc {
     /// Where each copper layer begins and ends, from the top of the board, from the stackup or spread over the thickness.
-    fn depths(&mut self) -> R<Vec<(i32, f64, f64)>> {
+    pub(super) fn depths(&mut self) -> R<Vec<(i32, f64, f64)>> {
         let copper: Vec<(i32, String)> = self.layers.iter().filter(|l| l.copper).map(|l| (l.id, l.name.clone())).collect();
         let text = crate::engine::decode_snapshot(self.render()?)?;
         let list = |key: &str| -> Option<Sexpr> {
@@ -89,56 +90,67 @@ impl Doc {
 
     /// Tracks, and vias as far as the net uses them.
     pub(super) fn net_length(&mut self, net: &str) -> R<f64> {
-        let mut total = 0.;
+        let mut items = vec![];
+        for (i, t) in self.items.iter().enumerate() {
+            if t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA) && self.text_at(t.net_off, t.net_len)? == net {
+                items.push(i);
+            }
+        }
+        let depths = if items.iter().any(|&i| self.items[i].kind == KB_ITEM_VIA) { self.depths()? } else { vec![] };
+        self.lengths(net, &items, &depths, None).map(|(tracks, vias)| tracks + vias)
+    }
+    /// The length of these tracks of `net`, and how far its current goes down these vias. Without
+    /// the net's `pads`, the board is searched for them.
+    pub(super) fn lengths(&mut self, net: &str, items: &[usize], depths: &[(i32, f64, f64)], pads: Option<&[Copper]>) -> R<(f64, f64)> {
+        let (mut tracks, mut down) = (0., 0.);
         let mut touched: Vec<(i32, XY)> = vec![];
         let mut vias = vec![];
-        for i in 0..self.items.len() {
+        for &i in items {
             let t = self.items[i];
-            if t.net_len == 0 || !matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA) || self.text_at(t.net_off, t.net_len)? != net {
-                continue;
-            }
-            if t.kind == KB_ITEM_VIA {
-                let size = self.expression(t)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
-                vias.push((xy(t.at_x, t.at_y), size / 2.));
-                continue;
-            }
             let s = self.expression(t)?;
+            if t.kind == KB_ITEM_VIA {
+                vias.push((xy(t.at_x, t.at_y), s.get("size").and_then(|s| s.num(0)).unwrap_or(0.) / 2.));
+                continue;
+            }
             let Some([a, b]) = ends(&s) else { continue };
-            total += match s.get("mid").and_then(|p| Some([p.num(0)?, p.num(1)?])) {
+            tracks += match s.get("mid").and_then(|p| Some([p.num(0)?, p.num(1)?])) {
                 Some(m) => arc(a, m, b),
                 None => span(&[a, b]),
             };
             touched.extend([(t.layer, a), (t.layer, b)]);
         }
-        if !vias.is_empty() {
-            let depths = self.depths()?;
-            for (v, ring) in vias {
-                // Tracks that end on it and pads it sits in. One that only passes does not count.
-                let mut used = vec![];
-                for d in &depths {
-                    if touched.iter().any(|(l, p)| *l == d.0 && span(&[*p, v]) < ring) {
-                        used.push(*d);
-                        continue;
-                    }
-                    let hits = read(16, |p, n, want| unsafe {
-                        api().kb_hit_test(self.h, units(v[0]).unwrap_or(0), units(v[1]).unwrap_or(0), 1, &d.0, 1, p, n, want)
-                    })?;
-                    for i in hits {
-                        let t = self.items[i as usize];
-                        if t.kind == KB_ITEM_PAD && self.text_at(t.net_off, t.net_len)? == net {
-                            used.push(*d);
-                            break;
-                        }
-                    }
+        for (v, ring) in vias {
+            // Tracks that end on it and pads it sits in. One that only passes does not count.
+            let mut used = vec![];
+            for d in depths {
+                if touched.iter().any(|(l, p)| *l == d.0 && span(&[*p, v]) < ring) {
+                    used.push(*d);
+                    continue;
                 }
-                // From the top of the upper track to the bottom of the lower one.
-                if used.iter().any(|d| d.0 != used[0].0) {
-                    let top = used.iter().map(|d| d.1).fold(f64::MAX, f64::min);
-                    total += used.iter().map(|d| d.2).fold(0., f64::max) - top;
+                if let Some(pads) = pads {
+                    if pads.iter().any(|p| p.layer == d.0 && p.holds(v, 0., None)) {
+                        used.push(*d);
+                    }
+                    continue;
+                }
+                let hits = read(16, |p, n, want| unsafe {
+                    api().kb_hit_test(self.h, units(v[0]).unwrap_or(0), units(v[1]).unwrap_or(0), 1, &d.0, 1, p, n, want)
+                })?;
+                for i in hits {
+                    let t = self.items[i as usize];
+                    if t.kind == KB_ITEM_PAD && self.text_at(t.net_off, t.net_len)? == net {
+                        used.push(*d);
+                        break;
+                    }
                 }
             }
+            // From the top of the upper track to the bottom of the lower one.
+            if used.iter().any(|d| d.0 != used[0].0) {
+                let top = used.iter().map(|d| d.1).fold(f64::MAX, f64::min);
+                down += used.iter().map(|d| d.2).fold(0., f64::max) - top;
+            }
         }
-        Ok(total)
+        Ok((tracks, down))
     }
 
     /// The straight track under `at`, right under it before near it, and on `layer` before any other.
@@ -348,7 +360,7 @@ impl Doc {
             let layer = self.layers.iter().find(|l| l.id == raw.layer).map(|l| l.name.clone()).unwrap_or_default();
             let width = self.expression(*raw)?.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
             let legs = self.legs(points, width, self.mask(&layer)?)?;
-            let hits = self.ask_route("route.board_hits", &net, &legs, 0., false)?;
+            let hits = self.ask_route("route.board_hits", &net, &legs, 0.)?;
             let own = |id: Uuid| raws.iter().any(|r| uuid_of(r) == id) || rest.iter().any(|r| r.0 == id);
             let hits = hits.as_array().ok_or("Invalid clearance answer")?;
             if !hits.iter().all(|h| h["uuid"].as_str().and_then(uuid_words).is_some_and(own)) {

@@ -43,7 +43,7 @@ impl Digest {
 
 impl Doc {
     /// Calls `each` with every copper shape that has a net.
-    fn each_copper<'a>(&'a self, mut each: impl FnMut(&'a str, &'a Item, u32, Raw)) -> R<()> {
+    pub(super) fn each_copper<'a>(&'a self, mut each: impl FnMut(&'a str, &'a Item, u32, Raw)) -> R<()> {
         let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
         if self.kind != KB_DOC_BOARD || self.owners.len() != scene.items().len() {
             return Ok(());

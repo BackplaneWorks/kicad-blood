@@ -1,0 +1,149 @@
+namespace pcbnew.via_drops
+
+priv fn field(s: str, ns: [kicad_sexpr.Node], i: u64, key: str) -> str {
+    let .Some(k) = kicad_sexpr.child(s,ns,i,key) else { return "" }
+    if k+2 >= ns[k].after { return "" }
+    kicad_sexpr.unquote(s[ns[k+2].start..ns[k+2].end].clone())
+}
+
+priv struct Params { length: f64, limit: i64, filter: f64, width: i64, prefer: bool }
+
+priv fn parameters(s: str) -> Map<str,Params> {
+    let out: Map<str,Params> = Map.new()
+    if !s.contains("(teardrops") { return move out }
+    let ns = kicad_sexpr.parse(s) ?? []
+    if ns.is_empty() { return move out }
+    let i: u64 = 2
+    while i < ns[0].after {
+        let via = i
+        i = ns[via].after
+        if i <= via+1 || s[ns[via+1].start..ns[via+1].end] != "via" { continue }
+        let .Some(k) = kicad_sexpr.child(s,ns,via,"teardrops") else { continue }
+        if field(s,ns,k,"enabled") != "yes" || field(s,ns,k,"curved_edges") == "yes" { continue }
+        if (std.num.parse_f64(field(s,ns,k,"best_width_ratio")) ?? 1.0) != 1.0 { continue }
+        let id = field(s,ns,via,"uuid")
+        if id.is_empty() { continue }
+        out.insert(id,Params {
+            length:std.num.parse_f64(field(s,ns,k,"best_length_ratio")) ?? 0.5,
+            limit:pcbnew.geom.round((std.num.parse_f64(field(s,ns,k,"max_length")) ?? 1.0)*1000000.0),
+            width:pcbnew.geom.round((std.num.parse_f64(field(s,ns,k,"max_width")) ?? 2.0)*1000000.0),
+            filter:std.num.parse_f64(field(s,ns,k,"filter_ratio")) ?? 0.9,
+            prefer:field(s,ns,k,"prefer_zone_connections") == "yes",
+        })
+    }
+    move out
+}
+
+priv fn position(p: pcbnew.geom.P,dx: f64,dy: f64,u: i64,v: i64) -> pcbnew.polygon.Point {
+    pcbnew.polygon.point(p.x+pcbnew.geom.round(dx*u.to_f64()-dy*v.to_f64()),
+                         p.y+pcbnew.geom.round(dy*u.to_f64()+dx*v.to_f64()))
+}
+
+// A generated drop must not extend into a different conductor. Compare
+// both containment directions as well as distances between the edges.
+priv fn obstructed(b: pcbnew.board.Board,t: pcbnew.board.Item,outline: [pcbnew.polygon.Point]) -> bool {
+    let ring: Vec<kicad_geom.Point> = []
+    let box = pcbnew.geom.box_empty()
+    for p in outline {
+        ring.push(kicad_geom.Point { x:p.x,y:p.y })
+        box = pcbnew.geom.box_add(box,pcbnew.geom.pt(p.x,p.y),0)
+    }
+    for item in b.items {
+        if item.net == t.net || item.kind == .Zone || item.layers & t.layers == 0 { continue }
+        let gap = std.num.max(b.setup.clearance,item.clearance ?? 0)
+        let search = pcbnew.geom.box_grow(box,gap)
+        if !pcbnew.geom.box_hits(search,item.bb) { continue }
+        for shape in item.shapes {
+            if shape.mask & t.layers == 0 { continue }
+            for j in shape.span.first..shape.span.first+shape.span.len {
+                let q = b.geo.prims[j]
+                if q.len == 0 || !pcbnew.geom.box_hits(search,q.bb) { continue }
+                let p = b.geo.pts[q.first]
+                if kicad_geom.ring(ring,kicad_geom.Point { x:p.x,y:p.y }) != .Outside { return true }
+                let a = pcbnew.geom.pt(outline[0].x,outline[0].y)
+                if pcbnew.geom.inside(b.geo,q,a) { return true }
+                let reach = (q.r+gap).to_f64()
+                let count = if q.closed || q.len == 1 { q.len } else { q.len-1 }
+                for k in 0..count {
+                    let u = b.geo.pts[q.first+k]
+                    let v = b.geo.pts[q.first+(k+1)%q.len]
+                    for i in 1..outline.len()+1 {
+                        let point = outline[i%outline.len()]
+                        let z = pcbnew.geom.pt(point.x,point.y)
+                        if pcbnew.geom.seg_seg(a,z,u,v).d <= reach*reach { return true }
+                        a = z
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Straight radial entries along a symmetry axis of the inscribed via polygon.
+priv fn candidate(b: pcbnew.board.Board,v: pcbnew.board.Item,t: pcbnew.board.Item,p: Params,priority: i64) -> Option<str> {
+    if t.width <= 0 || t.width.to_f64() >= p.filter*v.width.to_f64() || (p.width > 0 && p.width < v.width) { return .None }
+    let end = if t.at == v.at { t.end } else { t.at }
+    let x = end.x-v.at.x
+    let y = end.y-v.at.y
+    if x != 0 && y != 0 && x != y && x != -y { return .None }
+    let dist = (x.to_f64()*x.to_f64()+y.to_f64()*y.to_f64()).sqrt()
+    let radius = v.width/2
+    let count = std.num.max(16,2*pcbnew.polygon.arc_steps(radius,b.max_error))
+    if count%8 != 0 { return .None }
+    let angle = 3.141592653589793/count.to_f64()
+    let edge = pcbnew.geom.round(radius.to_f64()*std.f64.cos(angle))
+    let side = pcbnew.geom.round(radius.to_f64()*std.f64.sin(angle))
+    let length = pcbnew.geom.round(v.width.to_f64()*p.length)
+    if p.limit > 0 { length = std.num.min(length,p.limit) }
+    let tip = edge+length
+    if length <= 0 || tip.to_f64() > dist { return .None }
+    let dx = x.to_f64()/dist
+    let dy = y.to_f64()/dist
+    let probe = pcbnew.geom.pt(v.at.x+pcbnew.geom.round(dx*edge.to_f64()),v.at.y+pcbnew.geom.round(dy*edge.to_f64()))
+    for it in b.items {
+        if it.kind != .Zone || it.layers & t.layers == 0 { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area && (z.no_tracks || z.no_pour) && pcbnew.drc.near_point(b,z.area,v.at,tip) { return .None }
+        if it.net != v.net { continue }
+        if (z.teardrop || p.prefer) && pcbnew.drc.near_point(b,z.area,probe,0) { return .None }
+    }
+    let outline: Vec<pcbnew.polygon.Point> = [position(v.at,dx,dy,tip,t.width/2),position(v.at,dx,dy,tip,-t.width/2),
+        position(v.at,dx,dy,side,-edge),position(v.at,dx,dy,edge-radius-1000,0),position(v.at,dx,dy,side,edge)]
+    if obstructed(b,t,outline) { return .None }
+    // The minimum thickness of a generated zone is 25.4 um. KiCad
+    // shrinks and regrows by half that thickness minus its 1 um epsilon.
+    let core = pcbnew.polygon.offset([outline.clone()],-11700,4)
+    let fill = pcbnew.polygon.inflate_linked(core,11700,b.max_error)
+    if fill.len() != 1 { return .None }
+    for layer in 0..64u64 {
+        if pcbnew.board.has(t.layers,layer) {
+            return .Some(pcbnew.zone_io.via_drop(b.nets[v.net].name,pcbnew.board.layer_name(layer),outline,fill[0],priority))
+        }
+    }
+    .None
+}
+
+pub fn missing(b: pcbnew.board.Board,raw: str) -> Vec<str> {
+    let params = parameters(raw)
+    let out: Vec<str> = []
+    if params.is_empty() { return move out }
+    let tracks: Vec<Vec<u64>> = []
+    for _ in 0..b.nets.len() { tracks.push([]) }
+    for i in 0..b.items.len() {
+        let t = b.items[i]
+        if t.kind == .Track && t.net != 0 {
+            tracks[t.net].push(i)
+        }
+    }
+    for v in b.items {
+        if v.kind != .Via || !b.vias[v.sub].normal { continue }
+        let .Some(p) = params.get_view(v.uuid) else { continue }
+        for i in tracks[v.net] {
+            let t = b.items[i]
+            if t.layers & v.layers == 0 || (t.at != v.at && t.end != v.at) { continue }
+            if candidate(b,v,t,p,30000+out.len().to_i64()) is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    move out
+}
