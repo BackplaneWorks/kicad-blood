@@ -263,6 +263,9 @@ On usb-test-board the oracle needs access to installed fonts. With an isolated h
 
 For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
 
+At `cc2ff99`, the strict comparison matched all 374 readable QA boards with the 17.4 libraries. Omitting `KICAD_SHARE` selected this host's `/usr/share/kicad` and added six `lib_footprint_mismatch` warnings across `api_kitchen_sink`, `issue25101` and `KiCAD_Fiducial`. The invalid `fakeboard` fixture has no KiCad report. Across the 374 boards and three projects, incremental and full Blood checks agreed for 970 sampled moves (`PROBE BOARD 3`), 659 deletions and 659 restorations (`PROBE BOARD 3 splice`).
+
+
 | Set | Result |
 | --- | --- |
 | FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched with both strict flags, including library checks and the three previously missing text strokes |
@@ -349,6 +352,8 @@ All nine FCC outliers spent over 10 ms updating the prepared state. Eight were v
 | VCU118 | 21.472 | 1.210 | 5,436,451 | 192.526 |
 
 VCU118's uncapped full response contained 205,849,624 bytes.
+
+`PROBE BOARD stream-known` replays an unchanged snapshot with every revision from the first dirty reply. At `cc2ff99`, net propagation invalidates only contact components touching the dirty region. For the same VCU118 box, the initial reply fell from 174,999 findings (65,700,832 bytes) to 12,844 (5,436,813 bytes). Five subsequent calls returned 425 bytes each with no changes or removals. Median dispatch took 0.243 ms. This measurement excludes request construction, parsing and actual board edits.
 
 The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs, cached text outlines and custom `.kicad_wks` drawing sheets (`8685faa`, verified 9/9 against live `kicad-cli` + 10/10 native & 1/1 VM). Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper (dimension lines are covered) and uncached or multi-contour TrueType glyphs. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
 
