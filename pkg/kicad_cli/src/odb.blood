@@ -284,31 +284,16 @@ priv fn xform_rot(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_
 
 /// Compute center (cx, cy) and CW flag in ODB++ Y-up coordinates for a 3-point arc (start, mid, end in KiCad Y-down).
 priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> Option<(i64, i64, bool)> {
-    // Work in ODB++ Y-up: (x1, -y1), (mx, -my), (x2, -y2)
-    let ax = x1.to_f64(); let ay = (-y1).to_f64()
-    let bx = mx.to_f64(); let by = (-my).to_f64()
-    let cx = x2.to_f64(); let cy = (-y2).to_f64()
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if d > -1.0 && d < 1.0 { return .None }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
-    let d_e = a_e - a_s
-    while d_e < 0.0 { d_e += two_pi }
-    while d_e >= two_pi { d_e -= two_pi }
-    let d_m = a_m - a_s
-    while d_m < 0.0 { d_m += two_pi }
-    while d_m >= two_pi { d_m -= two_pi }
-    // If d_m <= d_e, sweep is CCW (positive angle in Y-up) -> cw = false; else CW -> cw = true
-    let cw = d_m > d_e
-    let rcx = if ux >= 0.0 { (ux + 0.5).to_i64() } else { (ux - 0.5).to_i64() }
-    let rcy = if uy >= 0.0 { (uy + 0.5).to_i64() } else { (uy - 0.5).to_i64() }
+    // Work in board coordinates until the final Y inversion. KiCad snaps
+    // the centre to an equally distant grid point for near-circular arcs.
+    let turn = (mx-x1).to_f64()*(y2-y1).to_f64() - (my-y1).to_f64()*(x2-x1).to_f64()
+    if turn == 0.0 { return .None }
+    let c = kicad_plot.whole_center(kicad_plot.P { x:x1, y:y1 },
+                                    kicad_plot.P { x:mx, y:my },
+                                    kicad_plot.P { x:x2, y:y2 })
+    let rcx = kicad_plot.near(c.x)
+    let rcy = -kicad_plot.near(c.y)
+    let cw = turn > 0.0
     .Some((rcx, rcy, cw))
 }
 
@@ -752,6 +737,22 @@ priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) ->
     nets
 }
 
+priv fn emit_curve(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64,
+                   curve: kicad_cli.model.GrCurve, error: i64) {
+    let pts = curve.pts
+    if pts.len() != 4 { return }
+    let sym = sym_intern(mut syms, "r${fmt_um(curve.width_nm)}")
+    let path = pcbnew.bezier.points(pcbnew.geom.pt(pts[0].x, pts[0].y), pcbnew.geom.pt(pts[1].x, pts[1].y),
+                                   pcbnew.geom.pt(pts[2].x, pts[2].y), pcbnew.geom.pt(pts[3].x, pts[3].y), error.to_f64())
+    for index in 1..path.len() {
+        let a = path[index-1]
+        let b = path[index]
+        if a.x == b.x && a.y == b.y { continue }
+        push_line_rec(mut body, a.x, a.y, b.x, b.y, sym, ";;")
+        feat_count += 1
+    }
+}
+
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                             board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
@@ -759,6 +760,9 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
         push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
         feat_count += 1
+    }
+    for c in board.gr_curves {
+        if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
     }
     for a in board.gr_arcs {
         if canon_layer(a.layer) != lay { continue }
@@ -819,6 +823,9 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
             let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
             push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
             feat_count += 1
+        }
+        for c in fp.curves {
+            if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
         }
         for a in fp.arcs {
             if canon_layer(a.layer) != lay { continue }
