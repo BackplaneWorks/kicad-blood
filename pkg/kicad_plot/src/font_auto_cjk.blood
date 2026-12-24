@@ -1,0 +1,287 @@
+/// Fits Chinese, Japanese and Korean letters, and every sign no script claims, as FreeType's
+/// auto-hinter does. The pieces are found as in Latin letters; pairing and placing differ.
+namespace kicad_plot
+
+fn gap_of(a: Straight, b: Straight) -> i64 { size_of(a.pos - b.pos) }
+
+fn Hints.pair_cjk(mut h: Hints, d: u64) {
+    let list = h.sides[d].pieces.clone()
+    let major = h.sides[d].major
+    let least = 8 * h.upem / 2048
+    let far = div_fix(192, h.sides[d].scale)
+    let n = list.len()
+    for i in 0..n {
+        if list[i].dir != major { continue }
+        for j in 0..n {
+            let (a, b) = (list[i], list[j])
+            if i == j || a.dir + b.dir != 0 || b.pos < a.pos { continue }
+            let dist = b.pos - a.pos
+            let len = low(a.high, b.high) - high(a.low, b.low)
+            if len < least { continue }
+            if dist * 8 < a.score * 9 && (dist * 8 < a.score * 7 || a.len < len) {
+                list[i].score = dist
+                list[i].len = len
+                list[i].link = j
+            }
+            if dist * 8 < b.score * 9 && (dist * 8 < b.score * 7 || b.len < len) {
+                list[j].score = dist
+                list[j].len = len
+                list[j].link = i
+            }
+        }
+    }
+    // A stem inside another: the shorter one is not taken for a stem.
+    for i in 0..n {
+        let l = list[i].link
+        if l == NOT_ONE || list[l].link != i || list[l].pos <= list[i].pos || list[i].score >= far { continue }
+        for j in 0..n {
+            if list[j].pos > list[i].pos || i == j { continue }
+            let m = list[j].link
+            if m == NOT_ONE || list[m].link != j || list[m].pos < list[l].pos { continue }
+            if list[i].pos == list[j].pos && list[l].pos == list[m].pos { continue }
+            if list[j].score <= list[i].score || list[i].score * 4 <= list[j].score { continue }
+            if list[i].len < list[j].len * 3 {
+                list[i].link = NOT_ONE
+                list[l].link = NOT_ONE
+                break
+            }
+            for k in 0..n {
+                let to = list[k].link
+                if to == j {
+                    list[k].link = NOT_ONE
+                    list[k].serif = l
+                } else if to == m {
+                    list[k].link = NOT_ONE
+                    list[k].serif = i
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let j = list[i].link
+        if j == NOT_ONE || list[j].link == i { continue }
+        list[i].link = NOT_ONE
+        if list[j].score < far || list[i].score < list[j].score * 4 { list[i].serif = list[j].link }
+    }
+    h.sides[d].pieces = move list
+}
+
+fn Hints.edges_cjk(mut h: Hints, d: u64, near_units: i64) {
+    let scale = h.sides[d].scale
+    let near = if mul_fix(near_units, scale) > 16 { div_fix(16, scale) } else { near_units }
+    h.sides[d].edges = []
+    for i in 0..h.sides[d].pieces.len() {
+        let p = h.sides[d].pieces[i]
+        let found = NOT_ONE
+        let best: i64 = 0xFFFF
+        for e in 0..h.sides[d].edges.len() {
+            let g = h.sides[d].edges[e]
+            let dist = size_of(p.pos - g.fpos)
+            if g.dir != p.dir || dist >= near || dist >= best { continue }
+            if p.link != NOT_ONE {
+                let k = g.first
+                let gap: i64 = 0
+                while true {
+                    let l = h.sides[d].pieces[k].link
+                    if l != NOT_ONE {
+                        gap = gap_of(h.sides[d].pieces[p.link], h.sides[d].pieces[l])
+                        if gap >= near { break }
+                    }
+                    k = h.sides[d].pieces[k].edge_next
+                    if k == g.first { break }
+                }
+                if gap >= near { continue }
+            }
+            best = dist
+            found = e
+        }
+        if found == NOT_ONE { h.sides[d].add_edge(i, false) } else { h.sides[d].onto_edge(i, found) }
+    }
+    h.sides[d].tie_edges()
+}
+
+fn Hints.find_cjk(mut h: Hints, d: u64, a: Axis) {
+    h.find_pieces(d)
+    h.pair_cjk(d)
+    h.edges_cjk(d, a.near)
+    let most = low(mul_fix(h.upem / 40, a.scale), 32)
+    let major = h.sides[d].major
+    for e in 0..h.sides[d].edges.len() {
+        let g = h.sides[d].edges[e]
+        let best = most
+        for b in a.blues {
+            if b.flags & ACTIVE == 0 || (b.flags & TOP != 0) == (g.dir == major) { continue }
+            let shoot = size_of(g.fpos - b.ref_org) > size_of(g.fpos - b.shoot_org)
+            let dist = mul_fix(size_of(g.fpos - if shoot { b.shoot_org } else { b.ref_org }), a.scale)
+            if dist < best {
+                best = dist
+                g.blued = true
+                g.blue = if shoot { b.shoot_fit } else { b.ref_fit }
+            }
+        }
+        h.sides[d].edges[e] = g
+    }
+}
+
+fn Axis.stem_cjk(a: Axis, width: i64) -> i64 {
+    let dist = size_of(width)
+    if !a.widths.is_empty() && size_of(dist - a.widths[0].cur) < 40 { dist = high(a.widths[0].cur, 48) } else if dist < 54 { dist += (54 - dist) / 2 } else if dist < 192 {
+        let part = dist & 63
+        dist = (dist & -64) + if part < 10 { part } else if part < 22 { 10 } else if part < 42 { part } else if part < 54 { 54 } else { part }
+    }
+    if width < 0 { -dist } else { dist }
+}
+
+fn Hints.align_cjk(mut h: Hints, a: Axis, d: u64, base: u64, other: u64) {
+    let (b, o) = (h.sides[d].edges[base], h.sides[d].edges[other])
+    h.sides[d].edges[other].pos = b.pos + a.stem_cjk(o.opos - b.opos)
+}
+
+// Puts a stem where one of its sides is on the grid, and says how far that moved it.
+fn Hints.place_stem(mut h: Hints, a: Axis, d: u64, e: u64, two: u64, by: i64) -> i64 {
+    let (g, t) = (h.sides[d].edges[e], h.sides[d].edges[two])
+    let len = a.stem_cjk(t.opos - g.opos)
+    let from = (g.opos + t.opos) / 2 + by - len / 2
+    let to = from + len
+    let (d1, d2) = (from & 63, to & 63)
+    let (u1, u2) = (64 - d1, 64 - d2)
+    let delta: i64 = 0
+    if d1 == 0 || d2 == 0 {} else if len <= 64 {
+        if d2 < len { delta = if u1 <= d2 { u1 } else { -d2 } }
+    } else {
+        let part = len & 63
+        if part >= 32 || u1 > part && d2 > part {
+            if part >= 32 { part = 0 }
+            let (x1, y1) = (64 - u1, u1 - part)
+            let (y2, x2) = (64 - d2, d2 - part)
+            let one = if x1 <= y1 { -x1 } else { y1 }
+            let other = if x2 <= y2 { -x2 } else { y2 }
+            delta = if size_of(one) <= size_of(other) { one } else { other }
+        }
+    }
+    let at = from + delta
+    let forward = g.opos < t.opos
+    h.sides[d].edges[e].pos = if forward { at } else { at + len }
+    h.sides[d].edges[two].pos = if forward { at + len } else { at }
+    delta
+}
+
+fn Hints.set_cjk(mut h: Hints, a: Axis, d: u64) {
+    let count = h.sides[d].edges.len()
+    let anchor = NOT_ONE
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 { continue }
+        let (one, two) = (NOT_ONE, g.link)
+        if g.blued { one = e } else if two != NOT_ONE && h.sides[d].edges[two].blued {
+            one = two
+            two = e
+        }
+        if one == NOT_ONE { continue }
+        h.sides[d].edges[one].pos = h.sides[d].edges[one].blue
+        h.sides[d].edges[one].flags |= DONE
+        if two != NOT_ONE && !h.sides[d].edges[two].blued {
+            h.align_cjk(a, d, one, two)
+            h.sides[d].edges[two].flags |= DONE
+        }
+        if anchor == NOT_ONE { anchor = e }
+    }
+    let left: u64 = 0
+    let after_stem = false
+    let stem_at: i64 = 0
+    let delta: i64 = 0
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 { continue }
+        if g.link == NOT_ONE || after_stem && (g.pos < stem_at + 64 || h.sides[d].edges[g.link].pos < stem_at + 64) {
+            left += 1
+            continue
+        }
+        let two = g.link
+        if h.sides[d].edges[two].blued || two < e {
+            let blued = h.sides[d].edges[two].blued
+            h.align_cjk(a, d, two, e)
+            h.sides[d].edges[e].flags |= DONE
+            if !blued {
+                after_stem = true
+                stem_at = h.sides[d].edges[e].pos
+            }
+            continue
+        }
+        if d == 0 && anchor == NOT_ONE { delta = h.place_stem(a, d, e, two, 0) } else { let _ = h.place_stem(a, d, e, two, delta) }
+        anchor = e
+        h.sides[d].edges[e].flags |= DONE
+        h.sides[d].edges[two].flags |= DONE
+        after_stem = true
+        stem_at = h.sides[d].edges[two].pos
+    }
+    if d == 0 && (count == 6 || count == 12) {
+        let k: [u64; 3] = if count == 6 { [0, 2, 4] } else { [1, 5, 9] }
+        let (p, q, r) = (h.sides[0].edges[k[0]], h.sides[0].edges[k[1]], h.sides[0].edges[k[2]])
+        if p.link == k[0] + 1 && q.link == k[1] + 1 && r.link == k[2] + 1 && size_of(q.opos - p.opos - (r.opos - q.opos)) < 8 { h.even_out(k, r.link) }
+    }
+    if left == 0 { return }
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 || g.serif == NOT_ONE { continue }
+        let s = h.sides[d].edges[g.serif]
+        h.sides[d].edges[e].pos = s.pos + g.opos - s.opos
+        h.sides[d].edges[e].flags |= DONE
+        left -= 1
+    }
+    if left == 0 { return }
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 { continue }
+        let (before, after) = (NOT_ONE, NOT_ONE)
+        let k = e
+        while k > 0 && before == NOT_ONE {
+            k -= 1
+            if h.sides[d].edges[k].flags & DONE != 0 { before = k }
+        }
+        for j in e + 1..count {
+            if h.sides[d].edges[j].flags & DONE != 0 {
+                after = j
+                break
+            }
+        }
+        if before == NOT_ONE && after == NOT_ONE { continue }
+        if before == NOT_ONE || after == NOT_ONE {
+            let s = h.sides[d].edges[if before == NOT_ONE { after } else { before }]
+            h.sides[d].edges[e].pos = s.pos + g.opos - s.opos
+            continue
+        }
+        let (b, f) = (h.sides[d].edges[before], h.sides[d].edges[after])
+        h.sides[d].edges[e].pos = if f.fpos == b.fpos { b.pos } else { b.pos + mul_div(g.fpos - b.fpos, f.pos - b.pos, f.fpos - b.fpos) }
+    }
+}
+
+/// Moves the points on edges as far as those moved.
+fn Hints.shift_edges(mut h: Hints, d: u64) {
+    for g in h.sides[d].edges.clone() {
+        let i = g.first
+        while true {
+            let s = h.sides[d].pieces[i]
+            let p = s.first
+            while true {
+                h.dots[p].at[d] += g.pos - g.opos
+                h.dots[p].flags |= TOUCHED << d
+                if p == s.last { break }
+                p = h.dots[p].next
+            }
+            i = s.edge_next
+            if i == g.first { break }
+        }
+    }
+}
+
+/// Fits a letter that is laid out, with what its script's letters have in common.
+fn Hints.fit_cjk(mut h: Hints, axes: [Axis; 2]) {
+    for d in 0..2 { h.find_cjk(d, axes[d]) }
+    for d in 0..2 {
+        h.set_cjk(axes[d], d)
+        h.shift_edges(d)
+        h.move_strong(d)
+        h.move_weak(d)
+    }
+}

@@ -1,0 +1,1022 @@
+/// Tells which script each letter of a font belongs to, and measures what a script's letters have
+/// in common, for fitting letters without programs in the font.
+namespace kicad_plot
+
+/// A script as the table has it.
+struct Script {
+    name: str
+    tag: str
+    kind: str
+    hangs: bool
+    letters: str
+    ranges: Vec<(u64, u64)>
+    marks: Vec<(u64, u64)>
+    blues: Vec<(u64, str)>
+}
+
+/// A script and the kind of its letters: small capitals and such by the font feature that makes
+/// them, none for its usual ones.
+struct Style { script: u64, feature: str }
+
+/// What the letters of a style have in common.
+struct Fit { kind: str, hangs: bool, axes: [Axis; 2] }
+
+struct AutoFit {
+    scripts: Vec<Script>
+    styles: Vec<Style>
+    /// The style of each letter, and which are marks.
+    of: Vec<u64>
+    marks: Vec<bool>
+    fits: Vec<Fit>
+    known: Map<u64, u64>
+    /// What is done about accents, by style and letter.
+    accents: Map<u64, Vec<u64>>
+    none: u64
+}
+
+priv const FEATURES: [str; 9] = ["c2cp", "c2sc", "ordn", "pcap", "sinf", "smcp", "subs", "sups", "titl"]
+
+fn hex_of(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u64()
+        v = v * 16 + if c >= 97 { c - 87 } else { c - 48 }
+    }
+    v
+}
+
+fn spans_of(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in s.split(" ") {
+        if p.is_empty() { continue }
+        let ends: Vec<str> = []
+        for e in p.split("-") { ends.push(e.clone()) }
+        out.push((hex_of(ends[0]), hex_of(ends[1])))
+    }
+    out
+}
+
+fn auto_scripts() -> Vec<Script> {
+    let out: Vec<Script> = []
+    for line in SCRIPTS.split("\n") {
+        let w: Vec<str> = []
+        for x in line.split("\t") { w.push(x.clone()) }
+        let s = Script { name: w[0].clone(), tag: w[1].clone(), kind: w[2].clone(), hangs: w[4] == "T", letters: w[5].clone(), ranges: spans_of(w[6]), marks: spans_of(w[7]), blues: [] }
+        let i: u64 = 8
+        while i + 1 < w.len() {
+            s.blues.push((hex_of(w[i]), w[i + 1].clone()))
+            i += 2
+        }
+        out.push(s)
+    }
+    out
+}
+
+// The tags a script goes by in GSUB and GPOS, the newest first.
+fn Script.tags(s: Script) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.tag == "-" { return out }
+    for (name, new_tag) in [("Beng", "bng"), ("Deva", "dev"), ("Gujr", "gjr"), ("Guru", "gur"), ("Knda", "knd"), ("Mlym", "mlm"), ("Orya", "ory"), ("Taml", "tml"), ("Telu", "tel"), ("Mymr", "mym")] {
+        if s.tag != name { continue }
+        if name != "Mymr" { out.push(tag_of("${new_tag}3")) }
+        out.push(tag_of("${new_tag}2"))
+    }
+    out.push(match s.tag {
+        "Laoo" => tag_of("lao ")
+        "Nkoo" => tag_of("nko ")
+        "Vaii" => tag_of("vai ")
+        _ => tag_of(s.tag) | 0x20000000
+    })
+    out
+}
+
+/// Every lookup of the scripts, for all their languages, of one feature or of all.
+fn FontFile.all_lookups(f: FontFile, base: u64, tags: [u64], feature: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if base == 0 { return out }
+    let list = base + f.u16(base + 4)
+    let features = base + f.u16(base + 6)
+    let picked: Vec<u64> = []
+    for want in tags {
+        for i in 0..f.u16(list) {
+            let r = list + 2 + 6 * i
+            if f.u32(r) != want { continue }
+            let at = list + f.u16(r + 4)
+            let systems: Vec<u64> = []
+            if f.u16(at) != 0 { systems.push(at + f.u16(at)) }
+            for j in 0..f.u16(at + 2) { systems.push(at + f.u16(at + 8 + 6 * j)) }
+            for y in systems {
+                if feature.is_empty() && f.u16(y + 2) != 0xFFFF { picked.push(f.u16(y + 2)) }
+                for j in 0..f.u16(y + 4) {
+                    let k = f.u16(y + 6 + 2 * j)
+                    if (feature.is_empty() || f.u32(features + 2 + 6 * k) == tag_of(feature)) && !picked.contains(k) { picked.push(k) }
+                }
+            }
+            break
+        }
+    }
+    for k in picked { f.feature_lookups(features + f.u16(features + 6 + 6 * k), mut out) }
+    if f.u16(base + 2) >= 1 && f.u32(base + 10) != 0 {
+        // Lookups that take the place of a feature's own in some instances of a variable font.
+        let v = base + f.u32(base + 10)
+        for i in 0..f.u32(v + 4) {
+            let s = f.u32(v + 8 + 8 * i + 4)
+            if s == 0 { continue }
+            for j in 0..f.u16(v + s + 4) {
+                let r = v + s + 6 + 6 * j
+                if picked.contains(f.u16(r)) { f.feature_lookups(v + s + f.u32(r + 2), mut out) }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.cmp(b))
+    out
+}
+
+fn FontFile.feature_lookups(f: FontFile, at: u64, mut out: Vec<u64>) {
+    for i in 0..f.u16(at + 2) {
+        let l = f.u16(at + 4 + 2 * i)
+        if !out.contains(l) { out.push(l) }
+    }
+}
+
+/// The letters of a coverage table, in order.
+fn FontFile.covered(f: FontFile, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if f.u16(at) == 1 { for i in 0..f.u16(at + 2) { out.push(f.u16(at + 4 + 2 * i)) } }
+    if f.u16(at) == 2 {
+        for i in 0..f.u16(at + 2) {
+            let r = at + 4 + 6 * i
+            for g in f.u16(r)..f.u16(r + 2) + 1 { out.push(g) }
+        }
+    }
+    out
+}
+
+// The subtables of a lookup and what kind they are.
+fn FontFile.parts_of(f: FontFile, base: u64, which: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let list = base + f.u16(base + 8)
+    if which >= f.u16(list) { return out }
+    let at = list + f.u16(list + 2 + 2 * which)
+    for n in 0..f.u16(at + 4) {
+        let sub = at + f.u16(at + 6 + 2 * n)
+        let kind = f.u16(at)
+        if kind == 7 {
+            kind = f.u16(sub + 2)
+            sub += f.u32(sub + 4)
+        }
+        out.push((kind, sub))
+    }
+    out
+}
+
+/// Marks every letter a GSUB lookup can give.
+fn FontFile.gives(f: FontFile, base: u64, which: u64, mut seen: Vec<u64>, mut set: Vec<bool>) {
+    if seen.contains(which) { return }
+    seen.push(which)
+    for (kind, at) in f.parts_of(base, which) {
+        let from = f.covered(at + f.u16(at + 2))
+        let got: Vec<u64> = []
+        if kind == 1 {
+            for i in 0..from.len() { if f.u16(at) == 1 { got.push((from[i] + f.u16(at + 4)) % 65536) } else if i < f.u16(at + 4) { got.push(f.u16(at + 6 + 2 * i)) } }
+        } else if kind == 2 || kind == 3 {
+            for i in 0..low(from.len().to_i64(), f.u16(at + 4).to_i64()).to_u64() {
+                let s = at + f.u16(at + 6 + 2 * i)
+                for j in 0..f.u16(s) { got.push(f.u16(s + 2 + 2 * j)) }
+            }
+        } else if kind == 4 {
+            for i in 0..low(from.len().to_i64(), f.u16(at + 4).to_i64()).to_u64() {
+                let s = at + f.u16(at + 6 + 2 * i)
+                for j in 0..f.u16(s) { got.push(f.u16(s + f.u16(s + 2 + 2 * j))) }
+            }
+        } else if kind == 5 || kind == 6 {
+            for l in f.rule_lookups(at, kind == 6) { f.gives(base, l, mut seen, mut set) }
+        } else if kind == 8 {
+            let p = at + 4 + 2 * f.u16(at + 4) + 2
+            p += 2 + 2 * f.u16(p)
+            for i in 0..f.u16(p) { got.push(f.u16(p + 2 + 2 * i)) }
+        }
+        for g in got { if g < set.len() { set[g] = true } }
+    }
+}
+
+// The lookups that the rules of a context name.
+fn FontFile.rule_lookups(f: FontFile, at: u64, chain: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let spots: Vec<u64> = []
+    if f.u16(at) == 3 { spots.push(at + 2) } else {
+        let list = at + if f.u16(at) == 1 { 4 } else if chain { 10 } else { 6 }
+        for i in 0..f.u16(list) {
+            let s = f.u16(list + 2 + 2 * i)
+            if s == 0 { continue }
+            for j in 0..f.u16(at + s) { spots.push(at + s + f.u16(at + s + 2 + 2 * j)) }
+        }
+    }
+    let whole = f.u16(at) == 3
+    for p in spots {
+        let (n, r) = (0u64, 0u64)
+        if chain {
+            let q = p + 2 + 2 * f.u16(p)
+            q += 2 + 2 * (f.u16(q) - if whole || f.u16(q) == 0 { 0 } else { 1 })
+            q += 2 + 2 * f.u16(q)
+            n = f.u16(q)
+            r = q + 2
+        } else {
+            n = f.u16(p + 2)
+            r = p + 4 + 2 * (f.u16(p) - if whole || f.u16(p) == 0 { 0 } else { 1 })
+        }
+        for i in 0..n {
+            let l = f.u16(r + 4 * i + 2)
+            if !out.contains(l) { out.push(l) }
+        }
+    }
+    out
+}
+
+/// Whether a lookup would change a letter that stands alone.
+fn FontFile.changes(f: FontFile, base: u64, which: u64, g: u64) -> bool {
+    for (kind, at) in f.parts_of(base, which) {
+        if kind <= 3 && f.covers(at + f.u16(at + 2), g) is .Some(_) { return true }
+        if kind == 4 {
+            let .Some(k) = f.covers(at + f.u16(at + 2), g) else { continue }
+            let s = at + f.u16(at + 6 + 2 * k)
+            for j in 0..f.u16(s) { if f.u16(s + f.u16(s + 2 + 2 * j) + 2) == 1 { return true } }
+        }
+    }
+    false
+}
+
+/// Marks every letter a GPOS lookup starts from.
+fn FontFile.takes(f: FontFile, base: u64, which: u64, mut set: Vec<bool>) {
+    for (k, p) in f.parts_of(base, which) {
+        let (kind, at) = (k, p)
+        let spots: Vec<u64> = [at + f.u16(at + 2)]
+        if kind == 9 {
+            kind = f.u16(at + 2)
+            at += f.u32(at + 4)
+            spots = [at + f.u16(at + 2)]
+        }
+        if kind >= 4 && kind <= 6 { spots.push(at + f.u16(at + 4)) }
+        for s in spots { for g in f.covered(s) { if g < set.len() { set[g] = true } } }
+        if kind == 2 && f.u16(at) == 1 {
+            let size = 2 + 2 * bits_of(f.u16(at + 4)) + 2 * bits_of(f.u16(at + 6))
+            for i in 0..f.u16(at + 8) {
+                let s = at + f.u16(at + 10 + 2 * i)
+                for j in 0..f.u16(s) {
+                    let g = f.u16(s + 2 + j * size)
+                    if g < set.len() { set[g] = true }
+                }
+            }
+        }
+        if kind == 2 && f.u16(at) == 2 { for g in 0..set.len() { if f.class_of(at + f.u16(at + 10), g) != 0 { set[g] = true } } }
+    }
+}
+
+/// Every character of the font with its letter, in order.
+fn FontFile.all_chars(f: FontFile) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let m = f.map
+    if f.map_kind == 12 {
+        for i in 0..low(f.u32(m + 12).to_i64(), 1000000).to_u64() {
+            let r = m + 16 + 12 * i
+            for c in f.u32(r)..f.u32(r + 4) + 1 {
+                let g = f.u32(r + 8) + c - f.u32(r)
+                if g != 0 && g < f.glyphs { out.push((c, g)) }
+            }
+        }
+    } else if f.map_kind == 6 { for c in f.u16(m + 6)..f.u16(m + 6) + f.u16(m + 8) { out.push((c, f.glyph_of(c))) } } else {
+        let twice = f.u16(m + 6)
+        for i in 0..twice / 2 {
+            let e = m + 14 + 2 * i
+            let first = f.u16(e + twice + 2)
+            for c in first..f.u16(e) + 1 {
+                if !out.is_empty() && c <= out[out.len() - 1].0 { continue }
+                let g = f.glyph_of(c)
+                if g != 0 && g < f.glyphs { out.push((c, g)) }
+            }
+        }
+    }
+    out
+}
+
+/// Gives every letter its style. The first that wants a letter gets it.
+fn FontFile.styles_of(f: FontFile) -> AutoFit {
+    let scripts = auto_scripts()
+    let a = AutoFit { scripts: [], styles: [], of: [], marks: [], fits: [], known: Map.new(), accents: Map.new(), none: 0 }
+    for _ in 0..f.glyphs {
+        a.of.push(NOT_ONE)
+        a.marks.push(false)
+    }
+    let chars = f.all_chars()
+    let (gsub, _) = f.table("GSUB")
+    let (gpos, _) = f.table("GPOS")
+    for i in 0..scripts.len() {
+        let s = scripts[i]
+        if s.name == "latn" || s.name == "grek" || s.name == "cyrl" {
+            for x in FEATURES {
+                a.styles.push(Style { script: i, feature: x.clone() })
+                f.claim(mut a, s, x, gsub, gpos, s.tags())
+            }
+        }
+        let n = a.styles.len()
+        a.styles.push(Style { script: i, feature: "" })
+        if s.name == "none" { a.none = n }
+        for (from, to) in s.ranges {
+            for (c, g) in chars[first_at(chars, from)..first_at(chars, to + 1)] { if a.of[g] == NOT_ONE { a.of[g] = n } }
+        }
+        for (from, to) in s.marks {
+            for (c, g) in chars[first_at(chars, from)..first_at(chars, to + 1)] { if a.of[g] == n { a.marks[g] = true } }
+        }
+    }
+    let count = a.styles.len()
+    for n in 0..count {
+        if !a.styles[n].feature.is_empty() { continue }
+        let s = scripts[a.styles[n].script]
+        f.claim_at(mut a, n, f.all_lookups(gsub, s.tags(), ""), gsub)
+    }
+    for n in 0..count {
+        let s = scripts[a.styles[n].script]
+        if s.name == "latn" && a.styles[n].feature.is_empty() { f.claim_at(mut a, n, f.all_lookups(gsub, [LATIN, 0x44464C54], ""), gsub) }
+    }
+    // Chinese stands in for every script that is not known. It is the last.
+    for g in 0..a.of.len() { if a.of[g] == NOT_ONE { a.of[g] = count - 1 } }
+    a.scripts = move scripts
+    a
+}
+
+fn first_at(chars: Vec<(u64, u64)>, c: u64) -> u64 {
+    let (lo, hi) = (0u64, chars.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if chars[m].0 < c { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+fn FontFile.claim_at(f: FontFile, mut a: AutoFit, n: u64, lookups: Vec<u64>, gsub: u64) {
+    let set: Vec<bool> = []
+    for _ in 0..f.glyphs { set.push(false) }
+    for l in lookups {
+        let seen: Vec<u64> = []
+        f.gives(gsub, l, mut seen, mut set)
+    }
+    for g in 0..set.len() { if set[g] && a.of[g] == NOT_ONE { a.of[g] = n } }
+}
+
+// Takes the letters only a feature gives, when it changes any that are measured and does not also
+// move them.
+fn FontFile.claim(f: FontFile, mut a: AutoFit, s: Script, feature: str, gsub: u64, gpos: u64, tags: Vec<u64>) {
+    let lookups = f.all_lookups(gsub, tags, feature)
+    if lookups.is_empty() { return }
+    let found = false
+    for (_, text) in s.blues { for c in chars_of(text) { if c != 32 && !found { for l in lookups { if f.changes(gsub, l, f.glyph_of(c)) { found = true } } } } }
+    if !found { return }
+    let set: Vec<bool> = []
+    let moved: Vec<bool> = []
+    for _ in 0..f.glyphs {
+        set.push(false)
+        moved.push(false)
+    }
+    for l in lookups {
+        let seen: Vec<u64> = []
+        f.gives(gsub, l, mut seen, mut set)
+    }
+    for l in f.all_lookups(gpos, tags, feature) { f.takes(gpos, l, mut moved) }
+    let n = a.styles.len() - 1
+    for g in 0..set.len() { if set[g] && !moved[g] && a.of[g] == NOT_ONE { a.of[g] = n } }
+}
+
+/// The letters a piece of a table's text becomes, and how high each is put; none when the feature
+/// asked for does nothing to it.
+fn SizedFont.cluster(s: SizedFont, text: str, feature: str) -> Vec<(u64, i64)> fails { Unsupported } {
+    let out: Vec<(u64, i64)> = []
+    let any = false
+    for c in chars_of(text) { if s.f.glyph_of(c) != 0 { any = true } }
+    if !any { return out }
+    let cells = s.f.shape_at(text, 0x10000 * s.f.upem, s.f.upem, feature, true)?
+    if !feature.is_empty() {
+        let plain = s.f.shape_at(text, 0x10000 * s.f.upem, s.f.upem, "", true)?
+        let same = plain.len() == cells.len()
+        if same { for i in 0..cells.len() { if cells[i].g != plain[i].g { same = false } } }
+        if same { return out }
+    }
+    for c in cells { out.push((c.g, c.tall)) }
+    out
+}
+
+/// A letter in the font's units.
+fn SizedFont.raw(mut s: SizedFont, g: u64) -> Outline fails { Unsupported } {
+    let (scale, hinted) = (s.scale, s.hinted)
+    s.scale = 0x10000
+    s.hinted = false
+    let o = Outline.new()
+    let ends = s.load(g, 0, mut o) catch { e => {
+        s.scale = scale
+        s.hinted = hinted
+        fail e
+    } }
+    s.scale = scale
+    s.hinted = hinted
+    if ends.left != 0 { for i in 0..o.x.len() { o.x[i] -= ends.left } }
+    o
+}
+
+// Stem widths from narrow to wide, those close together made one.
+fn merge_widths(mut w: Vec<i64>, near: i64) -> Vec<i64> {
+    // FreeType makes one width of nothing out of none.
+    if w.is_empty() { return [0] }
+    let n = w.len()
+    if n == 1 { return w.clone() }
+    w.sort_by(|a, b| a.cmp(b))
+    let from: u64 = 0
+    let value = w[0]
+    for i in 1..n {
+        if w[i] - value <= near && i != n - 1 { continue }
+        let end = if w[i] - value <= near { i + 1 } else { i }
+        let sum: i64 = 0
+        for j in from..end {
+            sum += w[j]
+            w[j] = 0
+        }
+        w[from] = sum / end.to_i64()
+        if i < n - 1 {
+            from = i + 1
+            value = w[from]
+        }
+    }
+    let out: Vec<i64> = [w[0]]
+    for i in 1..n { if w[i] != 0 { out.push(w[i]) } }
+    out
+}
+
+/// Measures the stems of a style on its first letter that the font has.
+fn SizedFont.stem_widths(mut s: SizedFont, letters: str, feature: str) -> [Axis; 2] fails { Unsupported } {
+    let axes = [Axis.new(), Axis.new()]
+    let g: u64 = 0
+    for t in letters.split(" ") {
+        let c = s.cluster(t, feature)?
+        if c.len() == 1 && c[0].0 != 0 {
+            g = c[0].0
+            break
+        }
+    }
+    let o = if g != 0 { s.raw(g)? } else { Outline.new() }
+    for d in 0..2 {
+        if !o.x.is_empty() {
+            let h = Hints.of(o, s.f.upem, 0x10000, 0x10000)
+            // Nothing is on the grid yet, so the sides do not matter to each other.
+            h.find_pieces(d)
+            h.pair_pieces(d, 0)
+            let w: Vec<i64> = []
+            let list = h.sides[d].pieces.clone()
+            for i in 0..list.len() {
+                let j = list[i].link
+                if j != NOT_ONE && j > i && list[j].link == i && w.len() < 16 { w.push(size_of(list[i].pos - list[j].pos)) }
+            }
+            for v in merge_widths(mut w, s.f.upem / 100) { axes[d].widths.push(Width { org: v, cur: 0 }) }
+        }
+        axes[d].standard = if axes[d].widths.is_empty() { 50 * s.f.upem / 2048 } else { axes[d].widths[0].org }
+        axes[d].near = axes[d].standard / 5
+    }
+    axes
+}
+
+/// The height of one letter's top or bottom, and whether it is round there.
+@derive(Copy)
+priv struct Tip { y: i64, round: bool, up: i64, down: i64, skip: bool }
+
+// `kind` is what the table says of the line: 1 a top, 2 a lower top, 4 neither, 16 a long one.
+fn tip_of(o: Outline, kind: u64, lift: i64, upem: i64, was: Tip) -> Option<Tip> {
+    if o.x.len() <= 2 { return .None }
+    let (up, down) = (was.up, was.down)
+    let top = kind & 3 != 0
+    let best = NOT_ONE
+    let y: i64 = 0
+    let (first, last) = (0u64, 0u64)
+    let from: u64 = 0
+    for e in o.ends {
+        if e > from {
+            let hit = false
+            for p in from..e + 1 {
+                if best == NOT_ONE || if top { o.y[p] > y } else { o.y[p] < y } {
+                    best = p
+                    y = o.y[p]
+                    hit = true
+                    if top { up = high(up, y + lift) } else { down = low(down, y + lift) }
+                } else if top { down = low(down, o.y[p] + lift) } else { up = high(up, o.y[p] + lift) }
+            }
+            if hit {
+                first = from
+                last = e
+            }
+        }
+        from = e + 1
+    }
+    if best == NOT_ONE { return .Some(Tip { y: 0, round: false, up, down, skip: false }) }
+    let x = o.x[best]
+    let ring = GlyphRing { first, last }
+    // How far the outline stays at that height, both ways.
+    let (seg_a, seg_b) = (best, best)
+    let (on_a, on_b) = if o.on[best] { (best, best) } else { (NOT_ONE, NOT_ONE) }
+    let p = best
+    let q = best
+    let dist: i64 = 0
+    while true {
+        p = ring.back(p)
+        dist = size_of(o.y[p] - y)
+        if dist > 5 && size_of(o.x[p] - x) <= 20 * dist { break }
+        seg_a = p
+        if o.on[p] {
+            on_a = p
+            if on_b == NOT_ONE { on_b = p }
+        }
+        if p == best { break }
+    }
+    while true {
+        q = ring.ahead(q)
+        dist = size_of(o.y[q] - y)
+        if dist > 5 && size_of(o.x[q] - x) <= 20 * dist { break }
+        seg_b = q
+        if o.on[q] {
+            on_b = q
+            if on_a == NOT_ONE { on_a = q }
+        }
+        if q == best { break }
+    }
+    if kind & 16 != 0 {
+        let least = upem / 25
+        dist = size_of(o.x[seg_b] - o.x[seg_a])
+        if dist < least && seg_b.to_i64() - seg_a.to_i64() + 2 <= last.to_i64() - first.to_i64() {
+            // Too short: a longer one near that height is looked for.
+            p = best
+            while true {
+                p = ring.back(p)
+                if o.x[p] != x || p == best { break }
+            }
+            if p == best { return .Some(Tip { y: 0, round: false, up, down, skip: true }) }
+            let right = o.x[p] < x
+            let i = seg_b
+            let j = seg_b
+            let hit = false
+            let (a, b) = (NOT_ONE, NOT_ONE)
+            while true {
+                if !hit {
+                    i = j
+                    a = if o.on[i] { i } else { NOT_ONE }
+                    b = a
+                    hit = true
+                }
+                j = ring.ahead(j)
+                let step = size_of(o.y[j] - o.y[i])
+                if size_of(y - o.y[i]) > upem / 4 { hit = false } else {
+                    dist = step
+                    if dist > 5 && size_of(o.x[j] - o.x[i]) <= 20 * dist { hit = false } else {
+                        if o.on[j] {
+                            b = j
+                            if a == NOT_ONE { a = j }
+                        }
+                        if (o.x[i] < o.x[j]) == right && size_of(o.x[j] - o.x[i]) >= least {
+                            while true {
+                                j = ring.ahead(j)
+                                if size_of(o.y[j] - o.y[i]) > 5 && size_of(o.x[q] - o.x[i]) <= 20 * dist {
+                                    j = ring.back(j)
+                                    break
+                                }
+                                b = j
+                                if o.on[j] && a == NOT_ONE { a = j }
+                                if j == seg_a { break }
+                            }
+                            y = o.y[i]
+                            seg_a = i
+                            seg_b = j
+                            on_a = a
+                            on_b = b
+                            break
+                        }
+                    }
+                }
+                if j == seg_a { break }
+            }
+        }
+    }
+    let flat = on_a != NOT_ONE && on_b != NOT_ONE && size_of(o.x[on_b] - o.x[on_a]) > upem / 14
+    let round = !flat && (!o.on[seg_a] || !o.on[seg_b])
+    if round && kind & 4 != 0 { return .Some(Tip { y: 0, round: false, up, down, skip: true }) }
+    .Some(Tip { y: y + lift, round, up, down, skip: false })
+}
+
+priv struct GlyphRing { first: u64, last: u64 }
+
+fn GlyphRing.back(r: GlyphRing, i: u64) -> u64 { if i > r.first { i - 1 } else { r.last } }
+
+fn GlyphRing.ahead(r: GlyphRing, i: u64) -> u64 { if i < r.last { i + 1 } else { r.first } }
+
+/// Finds the heights a Latin style's letters share.
+fn SizedFont.latin_blues(mut s: SizedFont, lines: Vec<(u64, str)>, feature: str) -> Vec<Blue> fails { Unsupported } {
+    let out: Vec<Blue> = []
+    for (kind, text) in lines {
+        let flats: Vec<i64> = []
+        let rounds: Vec<i64> = []
+        let (up, down): (i64, i64) = (0, 0)
+        let top = kind & 1 != 0
+        for t in text.split(" ") {
+            let best = if top { -FAR } else { FAR }
+            let round = false
+            for (g, lift) in s.cluster(t, feature)? {
+                if g == 0 { continue }
+                let o = s.raw(g)?
+                let .Some(tip) = tip_of(o, kind, lift, s.f.upem, Tip { y: 0, round: false, up, down, skip: false }) else { continue }
+                up = tip.up
+                down = tip.down
+                if tip.skip { continue }
+                if if top { tip.y > best } else { tip.y < best } {
+                    best = tip.y
+                    round = tip.round
+                }
+            }
+            if size_of(best) == FAR { continue }
+            if round { rounds.push(best) } else { flats.push(best) }
+        }
+        if flats.is_empty() && rounds.is_empty() { continue }
+        rounds.sort_by(|a, b| a.cmp(b))
+        flats.sort_by(|a, b| a.cmp(b))
+        let shoot = if rounds.is_empty() { flats[flats.len() / 2] } else { rounds[rounds.len() / 2] }
+        let flat = if flats.is_empty() { shoot } else { flats[flats.len() / 2] }
+        if shoot != flat && (kind & 3 != 0) != (shoot > flat) {
+            shoot = (shoot + flat) / 2
+            flat = shoot
+        }
+        let flags: u64 = 0
+        for (bit, is) in [(1u64, TOP), (2, SUB_TOP), (4, NEITHER), (8, X_HEIGHT), (32, BOTTOM), (64, SMALL_BOTTOM)] { if kind & bit != 0 { flags |= is } }
+        out.push(Blue { ref_org: flat, ref_cur: 0, ref_fit: 0, shoot_org: shoot, shoot_cur: 0, shoot_fit: 0, up, down, flags })
+    }
+    // No height may reach over the next.
+    let order: Vec<u64> = []
+    for i in 0..out.len() {
+        order.push(i)
+        let j = i
+        while j > 0 && out[order[j]].base() < out[order[j - 1]].base() {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    for k in 1..order.len() {
+        let (a, b) = (out[order[k - 1]], out[order[k]])
+        let most = if b.flags & (TOP | SUB_TOP) != 0 { b.shoot_org } else { b.ref_org }
+        if a.flags & (TOP | SUB_TOP) != 0 { if a.shoot_org > most { out[order[k - 1]].shoot_org = most } } else if a.ref_org > most { out[order[k - 1]].ref_org = most }
+    }
+    out
+}
+
+fn Blue.base(b: Blue) -> i64 { if b.flags & (TOP | SUB_TOP) != 0 { b.ref_org } else { b.shoot_org } }
+
+/// The top and bottom Chinese letters fill, from letters that do and, after a bar, ones that don't.
+fn SizedFont.cjk_blues(mut s: SizedFont, lines: Vec<(u64, str)>) -> Vec<Blue> fails { Unsupported } {
+    let out: Vec<Blue> = []
+    for (kind, text) in lines {
+        let top = kind & 1 != 0
+        let fills: Vec<i64> = []
+        let flats: Vec<i64> = []
+        let fill = true
+        for t in text.split(" ") {
+            if t == "|" {
+                fill = false
+                continue
+            }
+            let c = s.cluster(t, "")?
+            if c.len() != 1 || c[0].0 == 0 { continue }
+            let o = s.raw(c[0].0)?
+            if o.x.len() <= 2 { continue }
+            let y = if top { -FAR } else { FAR }
+            let from: u64 = 0
+            for e in o.ends {
+                if e > from { for i in from..e + 1 { y = if top { high(y, o.y[i]) } else { low(y, o.y[i]) } } }
+                from = e + 1
+            }
+            if size_of(y) == FAR { y = 0 }
+            if fill { fills.push(y) } else { flats.push(y) }
+        }
+        if fills.is_empty() && flats.is_empty() { continue }
+        fills.sort_by(|a, b| a.cmp(b))
+        flats.sort_by(|a, b| a.cmp(b))
+        let base = if fills.is_empty() { flats[flats.len() / 2] } else { fills[fills.len() / 2] }
+        let shoot = if flats.is_empty() { base } else { flats[flats.len() / 2] }
+        if shoot != base && top != (shoot < base) {
+            base = (shoot + base) / 2
+            shoot = base
+        }
+        out.push(Blue { ref_org: base, ref_cur: 0, ref_fit: 0, shoot_org: shoot, shoot_cur: 0, shoot_fit: 0, up: 0, down: 0, flags: if top { TOP } else { 0 } })
+    }
+    out
+}
+
+/// Brings what is known of a style to the font's size.
+fn Axis.size_latin(mut a: Axis, d: u64, scale: i64, upem: i64, tops: Vec<Blue>) {
+    a.scale = scale
+    if d == 1 {
+        for b in tops {
+            if b.flags & X_HEIGHT == 0 { continue }
+            // Small letters get a whole number of pixels, when that changes the size little.
+            let tall = mul_fix(b.shoot_org, scale)
+            let fit = (tall + 40) & -64
+            if tall != fit {
+                let new_scale = mul_div(scale, fit, tall)
+                let most = upem
+                for c in tops { most = high(most, high(c.up, -c.down)) }
+                if size_of(mul_fix(most, new_scale - scale)) < 128 { a.scale = new_scale }
+            }
+            break
+        }
+    }
+    for i in 0..a.widths.len() { a.widths[i].cur = mul_fix(a.widths[i].org, a.scale) }
+    a.light = mul_fix(a.standard, a.scale) < 40
+    for i in 0..a.blues.len() {
+        let b = a.blues[i]
+        b.ref_cur = mul_fix(b.ref_org, a.scale)
+        b.ref_fit = b.ref_cur
+        b.shoot_cur = mul_fix(b.shoot_org, a.scale)
+        b.shoot_fit = b.shoot_cur
+        let dist = mul_fix(b.ref_org - b.shoot_org, a.scale)
+        if size_of(dist) <= 48 {
+            let by: i64 = if size_of(dist) < 32 { 0 } else if size_of(dist) < 48 { 32 } else { 64 }
+            b.ref_fit = pixel(b.ref_cur)
+            b.shoot_fit = b.ref_fit - if dist < 0 { -by } else { by }
+            b.flags |= ACTIVE
+        }
+        a.blues[i] = b
+    }
+    for i in 0..a.blues.len() {
+        let b = a.blues[i]
+        if b.flags & SUB_TOP == 0 || b.flags & ACTIVE == 0 { continue }
+        for c in a.blues {
+            if c.flags & SUB_TOP == 0 && c.flags & ACTIVE != 0 && c.ref_fit <= b.shoot_fit && c.shoot_fit >= b.ref_fit {
+                a.blues[i].flags -= ACTIVE
+                break
+            }
+        }
+    }
+}
+
+fn Axis.size_cjk(mut a: Axis, scale: i64) {
+    a.scale = scale
+    for i in 0..a.blues.len() {
+        let b = a.blues[i]
+        b.ref_cur = mul_fix(b.ref_org, scale)
+        b.ref_fit = b.ref_cur
+        b.shoot_cur = mul_fix(b.shoot_org, scale)
+        b.shoot_fit = b.shoot_cur
+        if size_of(mul_fix(b.ref_org - b.shoot_org, scale)) <= 48 {
+            b.ref_fit = pixel(b.ref_cur)
+            let off = div_fix(b.ref_fit, scale) - b.shoot_org
+            let by = mul_fix(size_of(off), scale)
+            by = if by < 32 { 0 } else { pixel(by) }
+            b.shoot_fit = b.ref_fit - if off < 0 { -by } else { by }
+            b.flags |= ACTIVE
+        }
+        a.blues[i] = b
+    }
+}
+
+/// What a letter's style has in common, worked out the first time it is asked for.
+fn SizedFont.fit_of(mut s: SizedFont, g: u64) -> u64 fails { Unsupported } {
+    let n = s.auto[0].of[g]
+    if (try s.auto[0].known.get(n)).ok() is .Some(k) { return k }
+    let y = Script { name: "", tag: "", kind: "", hangs: false, letters: "", ranges: [], marks: [], blues: [] }
+    let feature = s.auto[0].styles[n].feature.clone()
+    y = s.auto[0].scripts[s.auto[0].styles[n].script].clone()
+    let axes = [Axis.new(), Axis.new()]
+    if y.kind != "D" {
+        axes = s.stem_widths(y.letters, feature)?
+        let blues: Vec<Blue> = if y.kind == "L" { s.latin_blues(y.blues, feature)? } else if y.kind == "C" { s.cjk_blues(y.blues)? } else { [] }
+        if y.kind == "L" && blues.is_empty() {
+            // Letters without any shared height are not fitted at all.
+            let none = s.auto[0].none
+            for i in 0..s.auto[0].of.len() { if s.auto[0].of[i] == n { s.auto[0].of[i] = none } }
+            return s.fit_of(g)?
+        }
+        axes[1].blues = blues.clone()
+        for d in 0..2 { if y.kind == "L" { axes[d].size_latin(d, s.asked, s.f.upem, blues) } else { axes[d].size_cjk(s.asked) } }
+        // FreeType does not size the widths of Chinese stems, which leaves them at nothing.
+    }
+    let k = s.auto[0].fits.len()
+    s.auto[0].fits.push(Fit { kind: y.kind.clone(), hangs: y.hangs, axes })
+    let _ = s.auto[0].known.insert(n, k)
+    if y.kind == "L" {
+        let list = s.f.accents_of(y)
+        let _ = s.auto[0].accents.insert(k, list)
+    }
+    k
+}
+
+/// The outline of a letter, fitted without programs.
+fn SizedFont.auto_outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupported } {
+    if g >= s.f.glyphs { fail Unsupported { what: NO_FONT } }
+    if s.auto.is_empty() { s.auto.push(s.f.styles_of()) }
+    let k = s.fit_of(g)?
+    let fit = s.auto[0].fits[k].clone()
+    let o = s.raw(g)?
+    if o.x.is_empty() { return o }
+    if fit.kind == "D" {
+        let h = Hints.of(o, s.f.upem, s.asked, s.asked)
+        return h.outline(0, o)
+    }
+    let h = Hints.of(o, s.f.upem, fit.axes[0].scale, fit.axes[1].scale)
+    if fit.kind != "L" {
+        h.fit_cjk(fit.axes)
+        return h.outline(0, o)
+    }
+    let what: u64 = 0
+    if (try s.auto[0].accents.get(k)).ok() is .Some(list) { what = list[g] }
+    let flat = s.f.is_italic()
+    if !flat { h.find_latin(0, fit.axes[0], false) }
+    h.ready_tildes(what)
+    h.find_latin(1, fit.axes[1], fit.hangs)
+    let tallest = h.ready_accents(fit.axes[1], what)
+    if !s.auto[0].marks[g] { h.find_blues(fit.axes[1]) }
+    for d in 0..2 {
+        if d == 0 && flat { continue }
+        h.set_edges(fit.axes[d], d, d == 1 && fit.hangs)
+        h.move_edges(d)
+        h.move_strong(d)
+        h.move_weak(d)
+    }
+    h.part_accents(what, tallest)
+    h.outline(h.left_end(), o)
+}
+
+fn FontFile.is_italic(f: FontFile) -> bool {
+    let (os2, _) = f.table("OS/2")
+    if os2 != 0 && f.u16(os2) != 0xFFFF { return f.u16(os2 + 62) & 0x201 != 0 }
+    f.flags_mac() & 2 != 0
+}
+
+fn FontFile.flags_mac(f: FontFile) -> u64 {
+    let (head, _) = f.table("head")
+    f.u16(head + 44)
+}
+
+/// FreeType's table of numbers, in whose order substitutions are gone through.
+struct NumTable { size: u64, used: u64, keys: Vec<u64>, values: Vec<u64> }
+
+fn NumTable.new(size: u64) -> NumTable {
+    let t = NumTable { size, used: 0, keys: [], values: [] }
+    for _ in 0..size {
+        t.keys.push(NOT_ONE)
+        t.values.push(0)
+    }
+    t
+}
+
+fn NumTable.spot(t: NumTable, key: u64) -> u64 {
+    let v = key & 0xFF
+    v = v * 31 + ((key >> 8) & 0xFF)
+    v = v * 31 + ((key >> 16) & 0xFF)
+    v = v * 31 + ((key >> 24) & 0xFF)
+    let i = v % t.size
+    while t.keys[i] != NOT_ONE && t.keys[i] != key { i = if i == 0 { t.size - 1 } else { i - 1 } }
+    i
+}
+
+fn NumTable.get(t: NumTable, key: u64) -> Option<u64> {
+    let i = t.spot(key)
+    if t.keys[i] == NOT_ONE { .None } else { .Some(t.values[i]) }
+}
+
+// Whether the number was not there yet.
+fn NumTable.put(mut t: NumTable, key: u64, value: u64, over: bool) -> bool {
+    let i = t.spot(key)
+    if t.keys[i] != NOT_ONE {
+        if over { t.values[i] = value }
+        return false
+    }
+    t.keys[i] = key
+    t.values[i] = value
+    if t.used >= t.size / 3 {
+        let n = NumTable.new(t.size * 2)
+        for k in 0..t.size {
+            if t.keys[k] == NOT_ONE { continue }
+            let j = n.spot(t.keys[k])
+            n.keys[j] = t.keys[k]
+            n.values[j] = t.values[k]
+        }
+        t.size = n.size
+        t.keys = n.keys.clone()
+        t.values = n.values.clone()
+    }
+    t.used += 1
+    true
+}
+
+// Notes what a lookup makes of single letters, when that is all it does.
+fn FontFile.swaps(f: FontFile, base: u64, which: u64, mut t: NumTable) {
+    let parts = f.parts_of(base, which)
+    for (kind, at) in parts {
+        if kind != 1 && kind != 3 || f.u16(at) == 0 || f.u16(at) > if kind == 1 { 2 } else { 1 } { return }
+        if (kind == 3 || f.u16(at) == 2) && f.covered(at + f.u16(at + 2)).len() != f.u16(at + 4) { return }
+    }
+    for (kind, at) in parts {
+        let from = f.covered(at + f.u16(at + 2))
+        for i in 0..from.len() {
+            if kind == 1 { t.swap(from[i], if f.u16(at) == 1 { (from[i] + f.u16(at + 4)) % 65536 } else { f.u16(at + 6 + 2 * i) }) } else {
+                let s = at + f.u16(at + 6 + 2 * i)
+                for j in 0..f.u16(s) { t.swap(from[i], f.u16(s + 2 + 2 * j)) }
+            }
+        }
+    }
+}
+
+// The first substitute is under the letter, with how many more there are; those are under it and
+// their number.
+fn NumTable.swap(mut t: NumTable, g: u64, to: u64) {
+    let .Some(v) = t.get(g) else {
+        let _ = t.put(g, to, true)
+        return
+    }
+    let _ = t.put(g | ((v & 0xFFFF0000) + 0x10000), to, true)
+    let _ = t.put(g, v + 0x10000, true)
+}
+
+fn NumTable.spread(mut t: NumTable, swaps: NumTable, g: u64, value: u64, c: u64) {
+    let n = value >> 16
+    for i in 0..n + 1 {
+        let to = if i == 0 { value & 0xFFFF } else { swaps.get(g + (i << 16)) ?? NOT_ONE }
+        if to == NOT_ONE || !t.put(to, c, false) { continue }
+        if swaps.get(to) is .Some(v) { t.spread(swaps, to, v, c) }
+    }
+}
+
+/// What is done about the accents of each letter, going by the character it is or comes from.
+fn FontFile.accents_of(f: FontFile, s: Script) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..f.glyphs { out.push(0) }
+    let kinds: Map<u64, u64> = Map.new()
+    let chars = NumTable.new(241)
+    for line in ACCENTS.split("\n") {
+        for (c, what) in spans_of(line) {
+            let _ = kinds.insert(c, what)
+            let g = f.glyph_of(c)
+            if g != 0 { let _ = chars.put(g, c, true) }
+        }
+    }
+    let (gsub, _) = f.table("GSUB")
+    let tags = s.tags()
+    if gsub != 0 && !tags.is_empty() {
+        let swaps = NumTable.new(241)
+        for l in f.all_lookups(gsub, [tags[0]], "") { f.swaps(gsub, l, mut swaps) }
+        for i in 0..swaps.size {
+            let g = swaps.keys[i]
+            if g == NOT_ONE || g >> 16 != 0 { continue }
+            if chars.get(g) is .Some(c) { chars.spread(swaps, g, swaps.values[i], c) }
+        }
+    }
+    for i in 0..chars.size {
+        let g = chars.keys[i]
+        if g != NOT_ONE && g < out.len() { out[g] = (try kinds.get(chars.values[i])).ok() ?? 0 }
+    }
+    out
+}
+
+test "the scripts FreeType fits and their letters" {
+    let all = auto_scripts()
+    assert all.len() == 60
+    let latin: u64 = 0
+    let han: u64 = 0
+    for s in all {
+        if s.tag == "Latn" && s.letters.starts_with("o") {
+            latin += 1
+            assert s.kind == "L"
+            assert s.ranges[0].0 == 0x20
+            assert !s.blues.is_empty()
+        }
+        if s.tag == "Hani" {
+            han += 1
+            assert s.kind == "C"
+        }
+    }
+    assert latin == 1
+    assert han == 1
+}
+
+test "stem widths close together become one" {
+    let none: Vec<i64> = []
+    assert merge_widths(mut none, 5).len() == 1
+    let some: Vec<i64> = [90, 88, 92, 20]
+    let w = merge_widths(mut some, 5)
+    assert w[0] == 20
+    assert w.len() < 4
+    let one: Vec<i64> = [40]
+    assert merge_widths(mut one, 5)[0] == 40
+}
+
+test "a table of numbers grows and keeps what it has" {
+    let t = NumTable.new(11)
+    for k in 0u64..200 { assert t.put(k * 257, k, false) }
+    assert !t.put(257, 9, false)
+    assert t.get(257) == .Some(1)
+    assert !t.put(257, 9, true)
+    assert t.get(257) == .Some(9)
+    assert t.get(199 * 257) == .Some(199)
+    assert t.get(3).is_none()
+}

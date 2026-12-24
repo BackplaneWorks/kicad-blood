@@ -1,0 +1,930 @@
+/// Fits letters to the pixel grid without programs in the font, as FreeType 2.14's auto-hinter
+/// does: finds the straight pieces of an outline, pairs them into stems, puts those on the grid
+/// and moves everything else along. FitSide 0 is across, side 1 is up and down.
+namespace kicad_plot
+
+/// No point, segment or edge.
+priv const NOT_ONE: u64 = 0xFFFFFFFF
+
+// What is known of a point.
+priv const CONTROL: u64 = 1
+priv const TOUCHED: u64 = 4
+priv const WEAK: u64 = 16
+priv const SKIP: u64 = 64
+
+// What is known of an edge or segment.
+priv const ROUND: u64 = 1
+priv const SERIF: u64 = 2
+priv const DONE: u64 = 4
+priv const NEUTRAL: u64 = 8
+priv const NO_BLUE: u64 = 16
+
+// Directions; the other way is minus the same.
+priv const NO_WAY: i64 = 4
+priv const ACROSS: i64 = 1
+priv const UPWARD: i64 = 2
+
+/// A point: in the font's units, scaled, and where it is now.
+@derive(Copy)
+struct Dot {
+    flags: u64
+    into: i64
+    out: i64
+    f: [i64; 2]
+    o: [i64; 2]
+    at: [i64; 2]
+    u: i64
+    v: i64
+    next: u64
+    prev: u64
+}
+
+/// A straight piece of an outline.
+@derive(Copy)
+struct Straight {
+    flags: u64
+    dir: i64
+    pos: i64
+    delta: i64
+    low: i64
+    high: i64
+    height: i64
+    edge: u64
+    edge_next: u64
+    link: u64
+    serif: u64
+    score: i64
+    len: i64
+    first: u64
+    last: u64
+}
+
+/// A line that pieces lie on.
+@derive(Copy)
+struct FitEdge {
+    fpos: i64
+    opos: i64
+    pos: i64
+    flags: u64
+    dir: i64
+    scale: i64
+    blued: bool
+    blue: i64
+    link: u64
+    serif: u64
+    first: u64
+    last: u64
+}
+
+struct FitSide { pieces: Vec<Straight>, edges: Vec<FitEdge>, major: i64, scale: i64 }
+
+/// A width of a stem in the font's units, and scaled.
+@derive(Copy)
+struct Width { org: i64, cur: i64 }
+
+/// A height that letters share: where flat ones end and where round ones do.
+@derive(Copy)
+struct Blue {
+    ref_org: i64
+    ref_cur: i64
+    ref_fit: i64
+    shoot_org: i64
+    shoot_cur: i64
+    shoot_fit: i64
+    up: i64
+    down: i64
+    flags: u64
+}
+
+// What a shared height is.
+priv const ACTIVE: u64 = 1
+priv const TOP: u64 = 2
+priv const SUB_TOP: u64 = 4
+priv const NEITHER: u64 = 8
+priv const X_HEIGHT: u64 = 16
+priv const BOTTOM: u64 = 32
+priv const SMALL_BOTTOM: u64 = 64
+
+/// What a script's letters have in common on one side.
+struct Axis { scale: i64, widths: Vec<Width>, near: i64, standard: i64, light: bool, blues: Vec<Blue> }
+
+struct Hints {
+    dots: Vec<Dot>
+    rings: Vec<u64>
+    lows: Vec<i64>
+    highs: Vec<i64>
+    sides: [FitSide; 2]
+    upem: i64
+}
+
+priv const FAR: i64 = 0x3FFFFFFFFFFFFFFF
+
+fn Axis.new() -> Axis { Axis { scale: 0, widths: [], near: 0, standard: 0, light: false, blues: [] } }
+
+fn Straight.new() -> Straight {
+    Straight { flags: 0, dir: 0, pos: 0, delta: 0, low: 0, high: 0, height: 0, edge: NOT_ONE, edge_next: NOT_ONE, link: NOT_ONE, serif: NOT_ONE, score: 32000, len: 0, first: 0, last: 0 }
+}
+
+// The main way a step goes, when it goes much further that way than the other.
+fn heading(dx: i64, dy: i64) -> i64 {
+    let (dir, long, short_arm) = if dy >= dx {
+        if dy >= -dx { (UPWARD, dy, dx) } else { (-ACROSS, -dx, dy) }
+    } else {
+        if dy >= -dx { (ACROSS, dx, dy) } else { (-UPWARD, -dy, dx) }
+    }
+    if long <= 14 * size_of(short_arm) { NO_WAY } else { dir }
+}
+
+fn rough_length(x: i64, y: i64) -> i64 {
+    let (a, b) = (size_of(x), size_of(y))
+    if a > b { a + (3 * b >> 3) } else { b + (3 * a >> 3) }
+}
+
+fn is_flat_corner(ix: i64, iy: i64, ox: i64, oy: i64) -> bool {
+    let whole = rough_length(ix + ox, iy + oy)
+    rough_length(ix, iy) + rough_length(ox, oy) - whole < whole >> 4
+}
+
+fn same_sign(a: i64, b: i64) -> bool { (a < 0) == (b < 0) }
+
+// Whether an outline is filled to the left of its way.
+fn Outline.fills_left(o: Outline) -> bool {
+    if o.x.is_empty() { return false }
+    let (x0, x1, y0, y1) = (o.x[0], o.x[0], o.y[0], o.y[0])
+    for i in 0..o.x.len() {
+        x0 = low(x0, o.x[i])
+        x1 = high(x1, o.x[i])
+        y0 = low(y0, o.y[i])
+        y1 = high(y1, o.y[i])
+    }
+    if x0 == x1 || y0 == y1 { return false }
+    let area: i64 = 0
+    let from: u64 = 0
+    for e in o.ends {
+        let last = e
+        for i in from..e + 1 {
+            area += (o.y[i] - o.y[last]) * (o.x[i] + o.x[last])
+            last = i
+        }
+        from = e + 1
+    }
+    area > 0
+}
+
+/// Lays out a letter that is in the font's units.
+fn Hints.of(o: Outline, upem: i64, across: i64, up: i64) -> Hints {
+    let left = o.fills_left()
+    let h = Hints {
+        dots: [], rings: [], lows: [], highs: [], upem
+        sides: [
+            FitSide { pieces: [], edges: [], major: if left { -UPWARD } else { UPWARD }, scale: across }
+            FitSide { pieces: [], edges: [], major: if left { ACROSS } else { -ACROSS }, scale: up }
+        ]
+    }
+    let from: u64 = 0
+    for e in o.ends {
+        h.rings.push(from)
+        h.lows.push(0)
+        h.highs.push(0)
+        for i in from..e + 1 {
+            let f = [o.x[i], o.y[i]]
+            let p = [mul_fix(f[0], across), mul_fix(f[1], up)]
+            h.dots.push(Dot { flags: if o.on[i] { 0 } else { CONTROL }, into: NO_WAY, out: NO_WAY, f, o: p, at: p, u: 0, v: 0, next: if i == e { from } else { i + 1 }, prev: if i == from { e } else { i - 1 } })
+        }
+        from = e + 1
+    }
+    h.look_round()
+    h
+}
+
+// Which way the outline goes into and out of each point, and which points matter.
+fn Hints.look_round(mut h: Hints) {
+    let near = 20 * h.upem / 2048
+    for r in h.rings.clone() {
+        let first = r
+        let point = first
+        let prev = h.dots[first].prev
+        while prev != first {
+            if size_of(h.dots[point].f[0] - h.dots[prev].f[0]) + size_of(h.dots[point].f[1] - h.dots[prev].f[1]) >= 2 * near - 1 { break }
+            point = prev
+            prev = h.dots[prev].prev
+        }
+        first = point
+        let now = first
+        // `u` and `v` hold how far it is to the next and last point that is not near.
+        h.dots[now].u = 0
+        h.dots[first].v = 0
+        let (ox, oy): (i64, i64) = (0, 0)
+        let next = first
+        while true {
+            point = next
+            next = h.dots[point].next
+            ox += h.dots[next].f[0] - h.dots[point].f[0]
+            oy += h.dots[next].f[1] - h.dots[point].f[1]
+            if size_of(ox) + size_of(oy) < near {
+                h.dots[next].flags |= WEAK
+                if next == first { break }
+                continue
+            }
+            h.dots[now].u = next.to_i64() - now.to_i64()
+            h.dots[next].v = -h.dots[now].u
+            let way = heading(ox, oy)
+            h.dots[now].out = way
+            now = h.dots[now].next
+            while now != next {
+                h.dots[now].into = way
+                h.dots[now].out = way
+                now = h.dots[now].next
+            }
+            h.dots[next].into = way
+            h.dots[now].u = first.to_i64() - now.to_i64()
+            h.dots[first].v = -h.dots[now].u
+            ox = 0
+            oy = 0
+            if next == first { break }
+        }
+    }
+    for i in 0..h.dots.len() {
+        let p = h.dots[i]
+        if p.flags & WEAK != 0 || p.into != NO_WAY || p.out != NO_WAY { continue }
+        let (b, a) = (h.beside(i, p.u), h.beside(i, p.v))
+        let (n, m) = (h.dots[b].f, h.dots[a].f)
+        if same_sign(p.f[0] - m[0], n[0] - p.f[0]) && same_sign(p.f[1] - m[1], n[1] - p.f[1]) {
+            h.dots[i].flags |= WEAK
+            h.join(a, b)
+        }
+    }
+    for i in 0..h.dots.len() {
+        let p = h.dots[i]
+        if p.flags & WEAK != 0 { continue }
+        let weak = p.flags & CONTROL != 0
+        if weak {} else if p.out == p.into {
+            weak = p.out != NO_WAY
+            if !weak {
+                let (b, a) = (h.beside(i, p.u), h.beside(i, p.v))
+                let (n, m) = (h.dots[b].f, h.dots[a].f)
+                if is_flat_corner(p.f[0] - m[0], p.f[1] - m[1], n[0] - p.f[0], n[1] - p.f[1]) {
+                    h.join(a, b)
+                    weak = true
+                }
+            }
+        } else { weak = p.into == -p.out }
+        if weak { h.dots[i].flags |= WEAK }
+    }
+}
+
+fn Hints.beside(h: Hints, i: u64, by: i64) -> u64 { (i.to_i64() + by).to_u64() }
+
+fn Hints.join(mut h: Hints, a: u64, b: u64) {
+    h.dots[a].u = b.to_i64() - a.to_i64()
+    h.dots[b].v = -h.dots[a].u
+}
+
+/// How far a piece reaches while it is followed.
+@derive(Copy)
+struct Reach { p0: i64, p1: i64, c0: i64, c1: i64, f0: u64, f1: u64, on0: i64, on1: i64 }
+
+fn Reach.none() -> Reach { Reach { p0: 32000, p1: -32000, c0: 32000, c1: -32000, f0: 0, f1: 0, on0: 32000, on1: -32000 } }
+
+fn Reach.add(mut r: Reach, p: Dot) {
+    if p.u < r.p0 { r.p0 = p.u }
+    if p.u > r.p1 { r.p1 = p.u }
+    if p.v < r.c0 {
+        r.c0 = p.v
+        r.f0 = p.flags
+    }
+    if p.v > r.c1 {
+        r.c1 = p.v
+        r.f1 = p.flags
+    }
+    if p.flags & CONTROL == 0 {
+        r.on0 = low(r.on0, p.v)
+        r.on1 = high(r.on1, p.v)
+    }
+}
+
+fn Straight.put(mut s: Straight, r: Reach, last: u64, flat: i64) {
+    s.last = last
+    s.pos = (r.p0 + r.p1) >> 1
+    s.delta = (r.p1 - r.p0) >> 1
+    if (r.f0 | r.f1) & CONTROL != 0 && r.on1 - r.on0 < flat { s.flags |= ROUND }
+    s.low = r.c0
+    s.high = r.c1
+    s.height = r.c1 - r.c0
+}
+
+/// Finds the straight pieces of a side.
+fn Hints.find_pieces(mut h: Hints, d: u64) {
+    let flat = h.upem / 14
+    let major = size_of(h.sides[d].major)
+    let list: Vec<Straight> = []
+    for i in 0..h.dots.len() {
+        h.dots[i].u = h.dots[i].f[d]
+        h.dots[i].v = h.dots[i].f[1 - d]
+    }
+    for r in h.rings {
+        let point = r
+        let last = h.dots[point].prev
+        if h.dots[point].flags & SKIP == 0 && size_of(h.dots[last].out) == major && size_of(h.dots[point].out) == major {
+            last = point
+            while true {
+                point = h.dots[point].prev
+                if size_of(h.dots[point].out) != major {
+                    point = h.dots[point].next
+                    break
+                }
+                if point == last { break }
+            }
+        }
+        last = point
+        let passed = false
+        let on = false
+        let way: i64 = 0
+        let old = NOT_ONE
+        let now = Reach.none()
+        let was = Reach.none()
+        while true {
+            let p = h.dots[point]
+            if on {
+                now.add(p)
+                if p.flags & SKIP != 0 || p.out != way || point == last {
+                    let k = list.len() - 1
+                    if p.flags & SKIP != 0 || old == NOT_ONE || list[k].first != list[old].last {
+                        let s = list[k]
+                        s.put(now, point, flat)
+                        list[k] = s
+                        old = k
+                        was = now
+                    } else {
+                        // It starts where the last one ended: they are one.
+                        let s = list[old]
+                        if h.dots[s.last].into == p.into {
+                            if was.p0 < now.p0 { now.p0 = was.p0 }
+                            if was.p1 > now.p1 { now.p1 = was.p1 }
+                            if was.c0 < now.c0 {
+                                now.c0 = was.c0
+                                now.f0 = was.f0
+                            }
+                            if was.c1 > now.c1 {
+                                now.c1 = was.c1
+                                now.f1 = was.f1
+                            }
+                            now.on0 = low(now.on0, was.on0)
+                            now.on1 = high(now.on1, was.on1)
+                            s.flags = s.flags & ~ROUND
+                            s.put(now, point, flat)
+                        } else if size_of(was.c1 - was.c0) > size_of(now.c1 - now.c0) {
+                            was.p0 = low(was.p0, now.p0)
+                            was.p1 = high(was.p1, now.p1)
+                            s.last = point
+                            s.pos = (was.p0 + was.p1) >> 1
+                            s.delta = (was.p1 - was.p0) >> 1
+                        } else {
+                            now.p0 = low(now.p0, was.p0)
+                            now.p1 = high(now.p1, was.p1)
+                            s = list[k]
+                            s.put(now, point, flat)
+                            was = now
+                        }
+                        list[old] = s
+                        let _ = (try list.pop()).ok()
+                    }
+                    on = false
+                }
+            }
+            if point == last {
+                if passed { break }
+                passed = true
+            }
+            if p.flags & SKIP == 0 && !on && (size_of(p.out) == major || point == p.prev) {
+                if list.len() > 1000 {
+                    h.sides[d].pieces = []
+                    return
+                }
+                way = p.out
+                let s = Straight.new()
+                s.dir = way
+                s.first = point
+                s.last = point
+                now = Reach { p0: p.u, p1: p.u, c0: p.v, c1: p.v, f0: p.flags, f1: p.flags, on0: if p.flags & CONTROL != 0 { 32000 } else { p.v }, on1: if p.flags & CONTROL != 0 { -32000 } else { p.v } }
+                on = true
+                if point == p.prev {
+                    s.pos = p.u
+                    if p.flags & CONTROL != 0 { s.flags = ROUND }
+                    s.low = p.v
+                    s.high = p.v
+                    on = false
+                }
+                list.push(s)
+            }
+            point = p.next
+        }
+    }
+    // A bit more height for those that go on past their ends.
+    for i in 0..list.len() {
+        let s = list[i]
+        let (a, b) = (h.dots[s.first], h.dots[s.last])
+        let (before, after) = (h.dots[a.prev].v, h.dots[b.next].v)
+        if a.v < b.v {
+            if before < a.v { s.height += (a.v - before) >> 1 }
+            if after > b.v { s.height += (after - b.v) >> 1 }
+        } else {
+            if before > a.v { s.height += (before - a.v) >> 1 }
+            if after < b.v { s.height += (b.v - after) >> 1 }
+        }
+        list[i] = s
+    }
+    h.sides[d].pieces = move list
+}
+
+/// Pairs the pieces that are the two sides of a stem.
+fn Hints.pair_pieces(mut h: Hints, d: u64, widest: i64) {
+    let list = h.sides[d].pieces.clone()
+    let major = h.sides[d].major
+    let least = high(8 * h.upem / 2048, 1)
+    let weight = 6000 * h.upem / 2048
+    for i in 0..list.len() {
+        if list[i].dir != major { continue }
+        for j in 0..list.len() {
+            let (a, b) = (list[i], list[j])
+            if a.dir + b.dir != 0 || b.pos <= a.pos { continue }
+            let len = low(a.high, b.high) - high(a.low, b.low)
+            if len < least { continue }
+            let dist = b.pos - a.pos
+            let bad = dist
+            if widest != 0 {
+                let delta = (dist << 10) / widest - 1024
+                bad = if delta > 10000 { 32000 } else if delta > 0 { delta * delta / 3000 } else { 0 }
+            }
+            let score = bad + weight / len
+            if score < a.score {
+                list[i].score = score
+                list[i].link = j
+            }
+            if score < b.score {
+                list[j].score = score
+                list[j].link = i
+            }
+        }
+    }
+    for i in 0..list.len() {
+        let j = list[i].link
+        if j != NOT_ONE && list[j].link != i {
+            list[i].link = NOT_ONE
+            list[i].serif = list[j].link
+        }
+    }
+    h.sides[d].pieces = move list
+}
+
+/// Puts a new edge for a piece in its place among the others.
+fn FitSide.add_edge(mut s: FitSide, i: u64, hangs: bool) {
+    let p = s.pieces[i]
+    let opos = mul_fix(p.pos, s.scale)
+    let e = FitEdge { fpos: p.pos, opos, pos: opos, flags: 0, dir: p.dir, scale: 0, blued: false, blue: 0, link: NOT_ONE, serif: NOT_ONE, first: i, last: i }
+    let at = s.edges.len()
+    s.edges.push(e)
+    while at > 0 {
+        let b = s.edges[at - 1]
+        if if hangs { b.fpos > p.pos } else { b.fpos < p.pos } { break }
+        if b.fpos == p.pos && p.dir == s.major { break }
+        s.edges[at] = b
+        at -= 1
+    }
+    s.edges[at] = e
+    s.pieces[i].edge_next = i
+}
+
+fn FitSide.onto_edge(mut s: FitSide, i: u64, e: u64) {
+    let last = s.edges[e].last
+    s.pieces[i].edge_next = s.edges[e].first
+    s.pieces[last].edge_next = i
+    s.edges[e].last = i
+}
+
+/// Says how edges belong together from how their pieces do.
+fn FitSide.tie_edges(mut s: FitSide) {
+    for e in 0..s.edges.len() {
+        let i = s.edges[e].first
+        while true {
+            s.pieces[i].edge = e
+            i = s.pieces[i].edge_next
+            if i == s.edges[e].first { break }
+        }
+    }
+    for e in 0..s.edges.len() {
+        let (round, straight): (u64, u64) = (0, 0)
+        let i = s.edges[e].first
+        while true {
+            let p = s.pieces[i]
+            if p.flags & ROUND != 0 { round += 1 } else { straight += 1 }
+            let foot = p.serif != NOT_ONE && s.pieces[p.serif].edge != NOT_ONE && s.pieces[p.serif].edge != e
+            if p.link != NOT_ONE && s.pieces[p.link].edge != NOT_ONE || foot {
+                let other = if foot { p.serif } else { p.link }
+                let to = if foot { s.edges[e].serif } else { s.edges[e].link }
+                if to == NOT_ONE || size_of(p.pos - s.pieces[other].pos) < size_of(s.edges[e].fpos - s.edges[to].fpos) { to = s.pieces[other].edge }
+                if foot {
+                    s.edges[e].serif = to
+                    s.edges[to].flags |= SERIF
+                } else { s.edges[e].link = to }
+            }
+            i = p.edge_next
+            if i == s.edges[e].first { break }
+        }
+        s.edges[e].flags = if round > 0 && round >= straight { ROUND } else { 0 }
+        if s.edges[e].serif != NOT_ONE && s.edges[e].link != NOT_ONE { s.edges[e].serif = NOT_ONE }
+    }
+}
+
+/// Gathers the pieces of a Latin letter into edges.
+fn Hints.find_edges(mut h: Hints, d: u64, near_units: i64, hangs: bool) {
+    let scale = h.sides[d].scale
+    let shortest = if d == 0 { div_fix(64, h.sides[1].scale) } else { 0 }
+    let widest = div_fix(32, scale)
+    let near = div_fix(low(mul_fix(near_units, scale), 16), scale)
+    h.sides[d].edges = []
+    for turn in 0..2 {
+        for i in 0..h.sides[d].pieces.len() {
+            let p = h.sides[d].pieces[i]
+            if (p.dir == NO_WAY) != (turn == 1) { continue }
+            if turn == 0 && (p.height < shortest || p.delta > widest || p.serif != NOT_ONE && 2 * p.height < 3 * shortest) { continue }
+            let found = NOT_ONE
+            for e in 0..h.sides[d].edges.len() {
+                let g = h.sides[d].edges[e]
+                if size_of(p.pos - g.fpos) < near && (turn == 1 || g.dir == p.dir) {
+                    found = e
+                    break
+                }
+            }
+            if found != NOT_ONE { h.sides[d].onto_edge(i, found) } else if turn == 0 { h.sides[d].add_edge(i, hangs) }
+        }
+    }
+    h.sides[d].tie_edges()
+}
+
+fn Hints.find_latin(mut h: Hints, d: u64, a: Axis, hangs: bool) {
+    h.find_pieces(d)
+    h.pair_pieces(d, if a.widths.is_empty() { 0 } else { a.widths[a.widths.len() - 1].org })
+    h.find_edges(d, a.near, hangs)
+}
+
+/// Finds the shared height each edge of a Latin letter lies at.
+fn Hints.find_blues(mut h: Hints, a: Axis) {
+    let most = low(mul_fix(h.upem / 40, a.scale), 32)
+    let major = h.sides[1].major
+    for e in 0..h.sides[1].edges.len() {
+        let g = h.sides[1].edges[e]
+        if g.flags & NO_BLUE != 0 { continue }
+        let best = most
+        for b in a.blues {
+            if b.flags & ACTIVE == 0 { continue }
+            let top = b.flags & (TOP | SUB_TOP) != 0
+            let neutral = b.flags & NEITHER != 0
+            if top == (g.dir == major) && !neutral { continue }
+            let dist = mul_fix(size_of(g.fpos - b.ref_org), a.scale)
+            if dist < best {
+                best = dist
+                g.blued = true
+                g.blue = b.ref_fit
+                g.flags = if neutral { g.flags | NEUTRAL } else { g.flags & ~NEUTRAL }
+            }
+            if g.flags & ROUND != 0 && dist != 0 && !neutral && top != (g.fpos < b.ref_org) {
+                let over = mul_fix(size_of(g.fpos - b.shoot_org), a.scale)
+                if over < best {
+                    best = over
+                    g.blued = true
+                    g.blue = b.shoot_fit
+                    g.flags = g.flags & ~NEUTRAL
+                }
+            }
+        }
+        h.sides[1].edges[e] = g
+    }
+}
+
+/// The width a stem gets. FreeType also looks at the size here when it is under 30 pixels, which
+/// KiCad's never is.
+fn Axis.stem(a: Axis, d: u64, width: i64, base: u64, other: u64) -> i64 {
+    if a.light { return width }
+    let dist = size_of(width)
+    let done = false
+    if other & SERIF != 0 && d == 1 && dist < 192 { done = true } else if base & ROUND != 0 {
+        if dist < 80 { dist = 64 }
+    } else if dist < 56 { dist = 56 }
+    if !done && !a.widths.is_empty() {
+        if size_of(dist - a.widths[0].cur) < 40 { dist = high(a.widths[0].cur, 48) } else if dist < 192 {
+            let part = dist & 63
+            dist = (dist & -64) + if part < 10 { part } else if part < 32 { 10 } else if part < 54 { 54 } else { part }
+        } else { dist = (dist + 32) & -64 }
+    }
+    if width < 0 { -dist } else { dist }
+}
+
+fn Hints.align(mut h: Hints, a: Axis, d: u64, base: u64, other: u64) {
+    let (b, o) = (h.sides[d].edges[base], h.sides[d].edges[other])
+    h.sides[d].edges[other].pos = b.pos + a.stem(d, o.opos - b.opos, b.flags, o.flags)
+}
+
+// Keeps an edge from passing the one before it, unless its stem would go away.
+fn Hints.hold_back(mut h: Hints, d: u64, e: u64, hangs: bool) {
+    if e == 0 { return }
+    let (g, b) = (h.sides[d].edges[e], h.sides[d].edges[e - 1])
+    if if hangs { g.pos > b.pos } else { g.pos < b.pos } {
+        if g.link != NOT_ONE && size_of(h.sides[d].edges[g.link].pos - b.pos) > 16 { h.sides[d].edges[e].pos = b.pos }
+    }
+}
+
+// Where a stem narrower than a pixel and a half goes: its middle to the nearest good place.
+fn middle_of(center: i64, len: i64) -> i64 {
+    let (up, down): (i64, i64) = if len <= 64 { (32, 32) } else { (38, 26) }
+    let at = pixel(center)
+    if size_of(center - (at - up)) < size_of(center - (at + down)) { at - up } else { at + down }
+}
+
+fn Hints.edge_reach(h: Hints, d: u64, e: u64) -> (i64, i64) {
+    let g = h.sides[d].edges[e]
+    let (a, b) = (h.sides[d].pieces[g.first], h.sides[d].pieces[g.last])
+    let v = [h.dots[a.first].v, h.dots[a.last].v, h.dots[b.first].v, h.dots[b.last].v]
+    (low(low(v[0], v[1]), low(v[2], v[3])), high(high(v[0], v[1]), high(v[2], v[3])))
+}
+
+// Whether an edge near its serif's has no other between them that overlaps.
+fn Hints.real_serif(h: Hints, d: u64, e: u64) -> bool {
+    let s = h.sides[d].edges[e].serif
+    let up = h.sides[d].edges[s].opos - h.sides[d].edges[e].opos >= 0
+    let (top, bottom) = if up { (s, e) } else { (e, s) }
+    let (a, b) = (h.edge_reach(d, top), h.edge_reach(d, bottom))
+    let (lo, hi) = (low(a.0, b.0), high(a.1, b.1))
+    for k in bottom + 1..high(top.to_i64(), bottom.to_i64() + 1).to_u64() {
+        let (x, y) = h.edge_reach(d, k)
+        if !(x < lo && y < lo || x > hi && y > hi) { return false }
+    }
+    true
+}
+
+/// Puts the edges of a Latin letter on the grid.
+fn Hints.set_edges(mut h: Hints, a: Axis, d: u64, hangs: bool) {
+    let count = h.sides[d].edges.len()
+    let anchor = NOT_ONE
+    if d == 1 {
+        for e in 0..count {
+            let g = h.sides[1].edges[e]
+            if g.flags & DONE != 0 { continue }
+            let (one, two) = (NOT_ONE, g.link)
+            if g.blued && two != NOT_ONE && h.sides[1].edges[two].blued {
+                if h.sides[1].edges[two].flags & NEUTRAL != 0 {
+                    h.sides[1].edges[two].blued = false
+                    h.sides[1].edges[two].flags -= NEUTRAL
+                } else if g.flags & NEUTRAL != 0 {
+                    h.sides[1].edges[e].blued = false
+                    h.sides[1].edges[e].flags -= NEUTRAL
+                }
+            }
+            if h.sides[1].edges[e].blued { one = e } else if two != NOT_ONE && h.sides[1].edges[two].blued {
+                one = two
+                two = e
+            }
+            if one == NOT_ONE { continue }
+            h.sides[1].edges[one].pos = h.sides[1].edges[one].blue
+            h.sides[1].edges[one].flags |= DONE
+            if two != NOT_ONE && !h.sides[1].edges[two].blued {
+                h.align(a, 1, one, two)
+                h.sides[1].edges[two].flags |= DONE
+            }
+            if anchor == NOT_ONE { anchor = e }
+        }
+    }
+    let single = false
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 { continue }
+        if g.link == NOT_ONE {
+            single = true
+            continue
+        }
+        let two = g.link
+        let t = h.sides[d].edges[two]
+        if t.blued {
+            h.align(a, d, two, e)
+            h.sides[d].edges[e].flags |= DONE
+            continue
+        }
+        let len = t.opos - g.opos
+        let now = a.stem(d, len, g.flags, t.flags)
+        if anchor == NOT_ONE {
+            if now < 96 { h.sides[d].edges[e].pos = middle_of(g.opos + (len >> 1), now) - now / 2 } else { h.sides[d].edges[e].pos = pixel(g.opos) }
+            anchor = e
+            h.sides[d].edges[e].flags |= DONE
+            h.align(a, d, e, two)
+            continue
+        }
+        let at = h.sides[d].edges[anchor].pos + g.opos - h.sides[d].edges[anchor].opos
+        let center = at + (len >> 1)
+        if t.flags & DONE != 0 { h.sides[d].edges[e].pos = t.pos - now } else if now < 96 {
+            let m = middle_of(center, now)
+            h.sides[d].edges[e].pos = m - now / 2
+            h.sides[d].edges[two].pos = m + now / 2
+        } else {
+            let one_way = pixel(at)
+            let other_way = pixel(at + len) - now
+            let to = if size_of(one_way + (now >> 1) - center) < size_of(other_way + (now >> 1) - center) { one_way } else { other_way }
+            h.sides[d].edges[e].pos = to
+            h.sides[d].edges[two].pos = to + now
+        }
+        h.sides[d].edges[e].flags |= DONE
+        h.sides[d].edges[two].flags |= DONE
+        h.hold_back(d, e, hangs)
+    }
+    // The three stems of an m stay evenly spaced.
+    if d == 0 && (count == 6 || count == 12) {
+        let k: [u64; 3] = if count == 6 { [0, 2, 4] } else { [1, 5, 9] }
+        let (p, q, r) = (h.sides[0].edges[k[0]], h.sides[0].edges[k[1]], h.sides[0].edges[k[2]])
+        if size_of(q.opos - p.opos - (r.opos - q.opos)) < 8 { h.even_out(k, r.link) }
+    }
+    if !single && anchor != NOT_ONE { return }
+    for e in 0..count {
+        let g = h.sides[d].edges[e]
+        if g.flags & DONE != 0 { continue }
+        let gap: i64 = 1000
+        if g.serif != NOT_ONE {
+            gap = size_of(h.sides[d].edges[g.serif].opos - g.opos)
+            if gap < 96 && !h.real_serif(d, e) { continue }
+        }
+        let to: i64 = 0
+        if gap < 80 {
+            let s = h.sides[d].edges[g.serif]
+            to = s.pos + g.opos - s.opos
+        } else if anchor == NOT_ONE {
+            to = pixel(g.opos)
+            anchor = e
+        } else {
+            let (before, after) = (NOT_ONE, NOT_ONE)
+            let k = e
+            while k > 0 && before == NOT_ONE {
+                k -= 1
+                if h.sides[d].edges[k].flags & DONE != 0 { before = k }
+            }
+            for j in e + 1..count {
+                if h.sides[d].edges[j].flags & DONE != 0 {
+                    after = j
+                    break
+                }
+            }
+            if before != NOT_ONE && after != NOT_ONE {
+                let (b, f) = (h.sides[d].edges[before], h.sides[d].edges[after])
+                to = if f.opos == b.opos { b.pos } else { b.pos + mul_div(g.opos - b.opos, f.pos - b.pos, f.opos - b.opos) }
+            } else {
+                let n = h.sides[d].edges[anchor]
+                to = n.pos + ((g.opos - n.opos + 16) & -32)
+            }
+        }
+        h.sides[d].edges[e].pos = to
+        h.sides[d].edges[e].flags |= DONE
+        h.hold_back(d, e, hangs)
+        if e + 1 < count && h.sides[d].edges[e + 1].flags & DONE != 0 {
+            let (n, now) = (h.sides[d].edges[e + 1], h.sides[d].edges[e])
+            if if hangs { now.pos < n.pos } else { now.pos > n.pos } {
+                // FreeType looks before the first edge here, at whatever is there; it is hardly ever near.
+                if now.link != NOT_ONE && (e == 0 || size_of(h.sides[d].edges[now.link].pos - h.sides[d].edges[e - 1].pos) > 16) { h.sides[d].edges[e].pos = n.pos }
+            }
+        }
+    }
+}
+
+// Moves the last of three stems so that all are as far apart.
+fn Hints.even_out(mut h: Hints, k: [u64; 3], link: u64) {
+    let delta = h.sides[0].edges[k[2]].pos - (2 * h.sides[0].edges[k[1]].pos - h.sides[0].edges[k[0]].pos)
+    h.sides[0].edges[k[2]].pos -= delta
+    if link != NOT_ONE { h.sides[0].edges[link].pos -= delta }
+    if h.sides[0].edges.len() == 12 {
+        h.sides[0].edges[8].pos -= delta
+        h.sides[0].edges[11].pos -= delta
+    }
+    h.sides[0].edges[k[2]].flags |= DONE
+    if link != NOT_ONE { h.sides[0].edges[link].flags |= DONE }
+}
+
+/// Moves the points on edges to where those went.
+fn Hints.move_edges(mut h: Hints, d: u64) {
+    for s in h.sides[d].pieces {
+        if s.edge == NOT_ONE { continue }
+        let to = h.sides[d].edges[s.edge].pos
+        let p = s.first
+        while true {
+            h.dots[p].at[d] = to
+            h.dots[p].flags |= TOUCHED << d
+            if p == s.last { break }
+            p = h.dots[p].next
+        }
+    }
+}
+
+/// Moves the other points that matter with the edges they lie between.
+fn Hints.move_strong(mut h: Hints, d: u64) {
+    let count = h.sides[d].edges.len()
+    if count == 0 { return }
+    for i in 0..h.dots.len() {
+        let p = h.dots[i]
+        if p.flags & (WEAK | (TOUCHED << d)) != 0 { continue }
+        let (u, o) = (p.f[d], p.o[d])
+        let (first, last) = (h.sides[d].edges[0], h.sides[d].edges[count - 1])
+        let to: i64 = 0
+        if first.fpos >= u { to = first.pos - (first.opos - o) } else if u >= last.fpos { to = last.pos + o - last.opos } else {
+            let (lo, hi) = (0u64, count)
+            let on = NOT_ONE
+            if hi <= 8 {
+                while lo < hi && h.sides[d].edges[lo].fpos < u { lo += 1 }
+                if h.sides[d].edges[lo].fpos == u { on = lo }
+            } else {
+                while lo < hi {
+                    let m = (lo + hi) >> 1
+                    let f = h.sides[d].edges[m].fpos
+                    if u < f { hi = m } else if u > f { lo = m + 1 } else {
+                        on = m
+                        break
+                    }
+                }
+            }
+            if on != NOT_ONE { to = h.sides[d].edges[on].pos } else {
+                let (b, a) = (h.sides[d].edges[lo - 1], h.sides[d].edges[lo])
+                if b.scale == 0 {
+                    b.scale = div_fix(a.pos - b.pos, a.fpos - b.fpos)
+                    h.sides[d].edges[lo - 1].scale = b.scale
+                }
+                to = b.pos + mul_fix(u - b.fpos, b.scale)
+            }
+        }
+        h.dots[i].at[d] = to
+        h.dots[i].flags |= TOUCHED << d
+    }
+}
+
+fn Hints.between(mut h: Hints, from: u64, to: u64, a: u64, b: u64) {
+    let (p, q) = (h.dots[a], h.dots[b])
+    if p.v > q.v {
+        p = h.dots[b]
+        q = h.dots[a]
+    }
+    let flat = p.u == q.u || p.v == q.v
+    let scale = if flat { 0 } else { div_fix(q.u - p.u, q.v - p.v) }
+    for i in from..to {
+        let v = h.dots[i].v
+        h.dots[i].u = if v <= p.v { v + p.u - p.v } else if v >= q.v { v + q.u - q.v } else if flat { p.u } else { p.u + mul_fix(v - p.v, scale) }
+    }
+}
+
+/// Moves the points left with those on either side of them.
+fn Hints.move_weak(mut h: Hints, d: u64) {
+    for i in 0..h.dots.len() {
+        h.dots[i].u = h.dots[i].at[d]
+        h.dots[i].v = h.dots[i].o[d]
+    }
+    for start in h.rings.clone() {
+        let end = h.dots[start].prev + 1
+        let first = NOT_ONE
+        let last = NOT_ONE
+        for i in start..end {
+            if h.dots[i].flags & (TOUCHED << d) == 0 { continue }
+            if first == NOT_ONE { first = i } else { h.between(last + 1, i, last, i) }
+            last = i
+        }
+        if first == NOT_ONE { continue }
+        if first == last {
+            let delta = h.dots[first].u - h.dots[first].v
+            if delta != 0 { for i in start..end { if i != first { h.dots[i].u = h.dots[i].v + delta } } }
+            continue
+        }
+        h.between(last + 1, end, last, first)
+        h.between(start, first, last, first)
+    }
+    for i in 0..h.dots.len() { h.dots[i].at[d] = h.dots[i].u }
+}
+
+/// The outline as it is now.
+fn Hints.outline(h: Hints, by: i64, o: Outline) -> Outline {
+    let out = Outline.new()
+    for p in h.dots {
+        out.x.push(p.at[0] - by)
+        out.y.push(p.at[1])
+        out.on.push(p.flags & CONTROL == 0)
+    }
+    out.ends = o.ends.clone()
+    out
+}
+
+/// How far the letter's own left end moved, in whole pixels.
+fn Hints.left_end(h: Hints) -> i64 {
+    if h.sides[0].edges.len() < 2 { return 0 }
+    let e = h.sides[0].edges[0]
+    let moved = e.pos - e.opos - if e.opos < 24 { 8 } else { 0 }
+    let to = pixel(moved)
+    if to >= e.pos && e.opos > 0 { to - 64 } else { to }
+}
+
+test "the way a step goes" {
+    assert heading(100, 7) == ACROSS
+    assert heading(-100, 7) == -ACROSS
+    assert heading(0, 5) == UPWARD
+    assert heading(1, -50) == -UPWARD
+    assert heading(100, 8) == NO_WAY
+}
