@@ -2780,7 +2780,8 @@ impl KicadBloodPane {
             }
             Picture => self.ask_picture(cx)?,
             DrillMap => self.add_drill_map()?,
-            DrillChart => self.hold_drill_chart()?,
+            DrillChart => self.hold_table("drill_chart", "drill chart")?,
+            StackupTable => self.hold_table("stackup_table", "stackup table")?,
             TextBox | Table | Barcode | Point => {
                 match self.mode() {
                     EditorMode::Pcb => self.board_sizes()?,
@@ -4045,6 +4046,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.point" => Command::Point,
         "tool.drill_map" => Command::DrillMap,
         "tool.drill_chart" => Command::DrillChart,
+        "tool.stackup_table" => Command::StackupTable,
         "tool.picture" => Command::Picture,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,

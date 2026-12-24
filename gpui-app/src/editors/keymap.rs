@@ -57,6 +57,7 @@ pub enum Command {
     Point,
     DrillMap,
     DrillChart,
+    StackupTable,
     Picture,
     Route,
     RoutePair,

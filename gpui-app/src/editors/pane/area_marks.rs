@@ -18,6 +18,45 @@ fn points(node: &Sexpr) -> impl Iterator<Item = Pt> + '_ {
         .filter_map(|p| Some([p.num(0)?, p.num(1)?]))
 }
 
+/// Endpoints and stationary points suffice because sheet symbols turn by
+/// quarter turns. The library stores the centre Y-up but angles Y-down.
+fn ellipse_extrema(item: &Sexpr, mut take: impl FnMut(Pt)) {
+    use crate::editors::corners::Oval;
+    let Some([x, y]) = item.xy("center") else {
+        return;
+    };
+    let value = |key| item.get(key).and_then(|n| n.num(0)).unwrap_or_default();
+    let oval = Oval {
+        center: [x, -y],
+        long: value("major_radius"),
+        short: value("minor_radius"),
+        turn: value("rotation_angle"),
+        part: (item.key() == "ellipse_arc").then(|| [value("start_angle"), value("end_angle")]),
+    };
+    let (s, c) = oval.turn.to_radians().sin_cos();
+    let mut emit = |angle| {
+        let [u, v] = oval.at(angle);
+        take([u, -v]);
+    };
+    let [from, to] = oval.part.unwrap_or([0., 360.]);
+    if oval.part.is_some() {
+        emit(from);
+        emit(to);
+    }
+    let sweep = if (to - from).abs() >= 360. {
+        360.
+    } else {
+        (to - from).rem_euclid(360.)
+    };
+    let dx = (-oval.short * s).atan2(oval.long * c).to_degrees();
+    let dy = (oval.short * c).atan2(oval.long * s).to_degrees();
+    for angle in [dx, dx + 180., dy, dy + 180.] {
+        if (angle - from).rem_euclid(360.) <= sweep {
+            emit(angle);
+        }
+    }
+}
+
 // Clip each edge to the box. If none touches, the box is either entirely
 // inside or entirely outside, decided by a ray from its lower corner.
 fn intersects(poly: &[Pt], lo: Pt, hi: Pt) -> bool {
@@ -166,6 +205,7 @@ impl<'a> Areas<'a> {
                             }
                         }
                     }
+                    "ellipse" | "ellipse_arc" => ellipse_extrema(item, &mut take),
                     "circle" => {
                         if let Some([x, y]) = item.xy("center") {
                             let r = item
@@ -238,6 +278,28 @@ fn area_flags_follow_geometry_and_sheet_instances_without_stamping_parts() {
             symbols
                 .iter()
                 .all(|s| !s.values.contains_key(DNP) && !s.values.contains_key(BOM))
+        );
+    }
+}
+
+#[test]
+fn partial_ellipses_use_only_extrema_in_the_sweep() {
+    use crate::editors::sexpr::parse;
+    let arc=parse("(ellipse_arc (center 12 3) (major_radius 4) (minor_radius 1) (rotation_angle 90) (start_angle 315) (end_angle 45))").unwrap();
+    let mut pts = vec![];
+    ellipse_extrema(&arc, |p| pts.push(p));
+    assert_eq!(pts.len(), 3);
+    assert!(pts.iter().all(|p| p[1] < 0.2));
+    assert!(pts.iter().any(|p| (p[1] + 1.).abs() < 1e-9));
+    let sheet=parse(r#"(kicad_sch
+       (rule_area (dnp yes) (polyline (pts (xy 3.5 -1)(xy 5 -1)(xy 5 1)(xy 3.5 1))))
+       (lib_symbols (symbol "x:A" (symbol "A_1_1" (ellipse (center 0 0) (major_radius 5) (minor_radius 1) (rotation_angle 45))))))"#).unwrap();
+    let areas = Areas::read(&sheet);
+    for (x, expected) in [(0., true), (-0.2, false)] {
+        let symbol = parse(&format!("(symbol (at {x} 0 0))")).unwrap();
+        assert_eq!(
+            areas.symbol(&symbol, "x:A", 1, Inherited::default()).0[0],
+            expected
         );
     }
 }
