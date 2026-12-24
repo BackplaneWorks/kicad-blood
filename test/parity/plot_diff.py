@@ -358,8 +358,10 @@ def run(cli, case, board, work):
     if a.returncode:
         return board, case, 0, 0, 0, 0, [f"kicad-cli failed: {a.stderr or a.stdout}"], False
     notes = [f"exit {b.returncode}: {b.stderr[-400:]}"] if b.returncode else []
-    # Drawn otherwise than KiCad on purpose, and said so: no match, whatever the shapes say.
-    notes += [f"not drawn natively: {n[9:]}" for n in b.stderr.splitlines() if n.startswith("warning: ")]
+    # Drawn otherwise than KiCad on purpose, and said so: no match, whatever the shapes say. A font
+    # taken in place of a missing one is KiCad's own choice, which the shapes below have to bear out.
+    notes += [f"not drawn natively: {n[9:]}" for n in b.stderr.splitlines()
+              if n.startswith("warning: ") and not n.endswith(", as KiCad does")]
     files = sorted(p.name for p in ref.iterdir())
     for extra in sorted({p.name for p in got.iterdir()} - set(files)):
         notes.append(f"unexpected file {extra}")

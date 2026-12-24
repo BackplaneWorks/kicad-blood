@@ -24,6 +24,9 @@ if [ -d "$ref" ]; then
     fonts=$!
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-pages pcb-pdf-top pcb-pdf-clear "$ref/demos/tiny_tapeout/tinytapeout-demo"
     wait $fonts
+    # Gerbers with such text, two boards whose fonts are not installed everywhere, and arcs too short to be one.
+    python3 "$ROOT/test/parity/gerber_bytes.py" "$bin" "$ref/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb" \
+        "$ref/qa/data/pcbnew/issue14549.kicad_pcb" "$ref/qa/data/pcbnew/issue22475/issue22475.kicad_pcb"
     # Schematics: net class flags, global labels, bus patterns, several root sheets, and old files
     # with hidden power pins, half-turn arcs and overlapping symbols. Then text boxes, wire hops,
     # rule areas and net chains that set classes, label texts that differ from page to page,
@@ -37,12 +40,13 @@ if [ -d "$ref" ]; then
     sch+=("$ref/qa/data/pcbnew/drc_net_chain_tuning_profiles/test_drc_net_chain_tuning_profiles" "$ref/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213" "$ref/demos/interf_u/interf_u" "$ref/demos/tiny_tapeout/tinytapeout-demo")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
 fi
-# A board whose font is not installed: the letters it stores, with a warning, same as with the font.
-# Only the font is hidden; the colours still come from the person's KiCad settings.
+# A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
+# the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")
 board=$(python3 -c "import sys; sys.path.insert(0, '$ROOT/test/parity'); import plot_diff; print(plot_diff.BOARDS['FCC'])")
-env -u BLOOD_KICAD_BRIDGE "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/with.svg" "$board.kicad_pcb" > /dev/null
-env -u BLOOD_KICAD_BRIDGE HOME="$seen" XDG_DATA_HOME="$seen" KICAD_CONFIG_HOME="${KICAD_CONFIG_HOME:-$HOME/.config/kicad}" "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/without.svg" "$board.kicad_pcb" > /dev/null 2> "$seen/said"
-grep -q "warning: font .* is not installed" "$seen/said"
-diff <(grep -v '<title>\|date' "$seen/with.svg" | sed 's/without/with/') <(grep -v '<title>\|date' "$seen/without.svg" | sed 's/without/with/') > /dev/null
-echo "PASS missing font: drawn with the letters stored in the board"
+oracle=$(python3 -c "import sys; sys.path.insert(0, '$ROOT/test/parity'); import plot_diff; print(plot_diff.ORACLE)")
+hidden=(env -u BLOOD_KICAD_BRIDGE HOME="$seen" XDG_DATA_HOME="$seen" KICAD_CLI="$oracle" KICAD_CONFIG_HOME="${KICAD_CONFIG_HOME:-$HOME/.config/kicad}" PYTHONPATH="$(python3 -m site --user-site)")
+"${hidden[@]}" "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/without.svg" "$board.kicad_pcb" > /dev/null 2> "$seen/said"
+grep -q "warning: font .* is not installed: drawn in" "$seen/said"
+"${hidden[@]}" python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-back pcb-svg-clear pcb-pdf-top "$board"
+echo "PASS missing font: drawn in the font KiCad takes for it"
