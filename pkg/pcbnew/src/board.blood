@@ -46,7 +46,19 @@ pub fn is_barcode(b: Board, i: u64) -> bool { b.items[i].kind == .Other && b.ite
 
 /// Copper of one item on the layers in `mask`.
 @derive(Copy)
-pub struct LayerShape { pub mask: u64, pub span: pcbnew.geom.Span, pub size: i64 = 0, pub ring: i64 = -1 }
+pub struct LayerShape {
+    pub mask: u64
+    pub span: pcbnew.geom.Span
+    pub size: i64 = 0
+    pub ring: i64 = -1
+    /// Size of a pad on these layers, and how far it lies from the pad's place before it turns.
+    pub box: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    pub offset: pcbnew.geom.P = pcbnew.geom.P { x: 0, y: 0 }
+    /// Corner radius of a round rectangle, else -1.
+    pub corner: i64 = -1
+    /// The same copper of a turned custom pad about the origin before it turns, which is how KiCad joins its parts.
+    pub unturned: pcbnew.geom.Span = pcbnew.geom.Span {}
+}
 
 pub struct Item {
     pub kind: Kind
@@ -628,6 +640,17 @@ priv fn length(d: Doc, i: u64, name: str) -> i64 {
     if k == NONE { 0 } else { len_at(d, arg(d, k, 0)) }
 }
 
+/// The thickness of a stackup layer with its sublayers, which follow the word `addsublayer`.
+priv fn sheet_height(d: Doc, i: u64) -> i64 {
+    let total: i64 = 0
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list && head(d, j) == "thickness" { total += len_at(d, arg(d, j, 0)) }
+        j = d.n[j].after
+    }
+    total
+}
+
 priv fn maybe_length(d: Doc, i: u64, name: str) -> Option<i64> {
     let k = kid(d, i, name)
     if k == NONE { .None } else { .Some(len_at(d, arg(d, k, 0))) }
@@ -1077,17 +1100,32 @@ priv fn pad_size(d: Doc, node: u64) -> pcbnew.geom.P {
     if size.x <= 0 || size.y <= 0 { pcbnew.geom.pt(1000, 1000) } else { size }
 }
 
+priv fn pad_box(d: Doc, node: u64, form: PadShape, g: Growth) -> pcbnew.geom.P {
+    if form == .Circle { g.even(pad_size(d, node)) } else { g.of(pad_size(d, node)) }
+}
+
+/// Corners are rounded for the size in the library, whatever the footprint grows to.
+priv fn corner_radius(d: Doc, node: u64, form: PadShape) -> i64 {
+    if form != .RoundRect || (kid(d, node, "chamfer") != NONE && num_at(d, kid_arg(d, node, "chamfer_ratio")) > 0.0) { return -1 }
+    let small = pad_size(d, node)
+    pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * num_at(d, kid_arg(d, node, "roundrect_rratio")))
+}
+
+priv fn pad_offset(d: Doc, node: u64) -> pcbnew.geom.P {
+    let off = pcbnew.geom.pt(0, 0)
+    let dr = kid(d, node, "drill")
+    if dr != NONE && kid(d, dr, "offset") != NONE { off = point(d, kid(d, dr, "offset")) }
+    if kid(d, node, "offset") != NONE { off = point(d, kid(d, node, "offset")) }
+    off
+}
+
 /// Builds the copper of one pad layer from `node`, which holds size, offset and the rest.
 priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.geom.P, deg: f64, g: Growth) -> pcbnew.geom.Span {
     let first = b.geo.prims.len()
     // Corners are rounded for the size in the library, whatever the footprint grows to.
     let small = pad_size(d, node)
-    let size = if form == .Circle { g.even(small) } else { g.of(small) }
-    let off = pcbnew.geom.pt(0, 0)
-    let dr = kid(d, node, "drill")
-    if dr != NONE && kid(d, dr, "offset") != NONE { off = point(d, kid(d, dr, "offset")) }
-    if kid(d, node, "offset") != NONE { off = point(d, kid(d, node, "offset")) }
-    let c = pcbnew.geom.add(at, pcbnew.geom.rotate(g.of(off), deg))
+    let size = pad_box(d, node, form, g)
+    let c = pcbnew.geom.add(at, pcbnew.geom.rotate(g.of(pad_offset(d, node)), deg))
     let hx = size.x / 2
     let hy = size.y / 2
     let kind = form
@@ -1152,6 +1190,12 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
         }
     }
     pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
+}
+
+/// The copper of a turned custom pad once more as its file has it.
+priv fn custom_copper(mut b: Board, d: Doc, node: u64, form: PadShape, deg: f64, g: Growth) -> pcbnew.geom.Span {
+    if form != .Custom || deg == 0.0 { return pcbnew.geom.Span {} }
+    pad_copper(mut b, d, node, form, pcbnew.geom.pt(0, 0), 0.0, g)
 }
 
 priv fn corner_node(i: u64) -> u64 { if i == NONE { 0 } else { i } }
@@ -1276,7 +1320,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
                 if m != 0 {
                     let lf = pad_shape(string(d, j, "shape"))
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
-                    it.shapes.push(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g) })
+                    let unturned = custom_copper(mut b, d, j, lf, it.deg, g)
+                    it.shapes.push(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), unturned })
                     rest &= ~m
                 }
             }
@@ -1284,8 +1329,9 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
         }
     }
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
+    let unturned = custom_copper(mut b, d, i, form, it.deg, g)
     // Technical layers of a pad follow the front copper shape.
-    it.shapes.push(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g) })
+    it.shapes.push(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), unturned })
     it.sub = b.pads.len()
     b.pads.push(move p)
     let _ = put(mut b, move it)
@@ -2506,7 +2552,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
             while j < d.n[layers].after {
                 if d.n[j].list && head(d, j) == "layer" {
                     let t = string(d, j, "type")
-                    let height = length(d, j, "thickness")
+                    let height = sheet_height(d, j)
                     if t == "copper" {
                         let name = word(d, j, 0)
                         b.copper_z.push(depth + (if name == "F.Cu" { 0 } else if name == "B.Cu" { height } else { height / 2 }))
