@@ -77,6 +77,8 @@ pub struct State {
     members: Vec<Vec<u64>>
     air_root: Vec<u64>
     air_net: Vec<u64>
+    /// Items that took the net of the copper they touch.
+    turned: Vec<u64> = []
     /// Largest distance asked for by any rule.
     far: Far
     /// Do rules depend on where items lie relative to zones or courtyards?
@@ -153,9 +155,8 @@ priv fn bare_hole(b: pcbnew.board.Board, i: u64) -> bool {
 }
 
 pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs { std.tasks.Tasks } {
-    let s = geometry_state(mut b, project, dru)
+    let s = linked_state(mut b, project, dru)
     s.fill_tips = index_tips(s, b, [], [], b)
-    finish_links(mut s, b)
     s.width_index = index_widths(s, b)
     s
 }
@@ -163,10 +164,21 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs
 /// Prepare an edited board while retaining normalized corners of unchanged
 /// fills and width candidates for unchanged copper. Copper visibility and rules always use the new board.
 pub fn prepare_reusing(mut b: pcbnew.board.Board, project: str, dru: str, prior: State, before: pcbnew.board.Board) -> State needs { std.tasks.Tasks } {
-    let s = geometry_state(mut b, project, dru)
+    let s = linked_state(mut b, project, dru)
     s.fill_tips = index_tips(s, b, prior.fills, prior.fill_tips, before)
-    finish_links(mut s, b)
     s.width_index = reuse_widths(s, b, prior, before)
+    s
+}
+
+/// Nets decide clearances and ties, so when copper takes the net it touches everything is worked out again.
+priv fn linked_state(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs { std.tasks.Tasks } {
+    let s = geometry_state(mut b, project, dru)
+    finish_links(mut s, b)
+    let turned = spread_nets(s, mut b)
+    if turned.is_empty() { return s }
+    s = geometry_state(mut b, project, dru)
+    finish_links(mut s, b)
+    s.turned = move turned
     s
 }
 
@@ -364,6 +376,7 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
                 let first = b.geo.pts.len()
                 for q in 0..p.len { b.geo.pts.push(b.geo.pts[p.first + q]) }
                 let id = b.geo.seal(first, r, p.closed, p.fill)
+                b.geo.prims[id].bow = p.bow
                 add_edge(mut s, mut es, b, i, id)
             }
         }
@@ -405,7 +418,7 @@ priv fn join(mut s: State, x: u64, y: u64, same: bool) {
 
 priv fn conductive(b: pcbnew.board.Board, i: u64) -> bool {
     let k = b.items[i].kind
-    pcbnew.rules.connected(b, i) && k != .Zone
+    pcbnew.rules.connected(b, i) && !(k is .Zone | .TextBox)
 }
 
 /// Can KiCad change the net of this item to match what it touches?
@@ -736,6 +749,22 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         refresh_air_nets(mut run, s, b, c, area)
     }
     let first = area
+    // Copper may have taken or lost a net along with the contact.
+    let turned: Vec<u64> = if c.contacts_unchanged { [] } else { s.turned.clone() }
+    if !c.contacts_unchanged {
+        for i in pcbnew.boxes.query(s.whole, first) {
+            if !run.hot[i] && conductive(b, i) && loose(b, i) && !run.air.contains(b.items[i].net) { turned.push(i) }
+        }
+    }
+    let at: u64 = 0
+    while at < turned.len() {
+        let i = turned[at]
+        at += 1
+        if run.hot[i] { continue }
+        run.hot[i] = true
+        area = pcbnew.geom.box_union(area, b.items[i].bb)
+        for j in s.links.near[i] { if j < b.items.len() && !run.hot[j] && b.items[j].net == 0 && loose(b, j) { turned.push(j) } }
+    }
     for i in pcbnew.boxes.query(s.whole, pcbnew.geom.box_grow(first, far + EPS)) {
         if run.hot[i] { continue }
         let it = b.items[i]
@@ -878,8 +907,7 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
     let widths: Vec<i64> = if run.drawing_only { [] } else { width_limits(s, b) }
     for p in 0..PARTS {
         // Art on a technical layer cannot change copper or board topology.
-        // Keep the whole-board barcode pass for same-layer graphic collisions.
-        if run.drawing_only && p >= ONCE && p != 21 { continue }
+        if run.drawing_only && p >= ONCE { continue }
         if p == WIDTHS {
             if !widths.is_empty() {
                 for l in 0..b.copper { jobs.push(Job { part: p, from: l, end: l + 1 }) }
@@ -966,7 +994,7 @@ const NOT_CHECKED: [str; 8] = [
 @derive(Copy)
 pub struct Job { pub part: u64, from: u64, end: u64 }
 
-const PARTS: u64 = 22
+const PARTS: u64 = 21
 const HOLES: u64 = 2
 const POURS: u64 = 4
 const THERMALS: u64 = 12
@@ -984,6 +1012,7 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         3 => {
             copper_gaps(mut log, run, s, b, on)
             if pcbnew.rules.has_rules(s.rules, .Physical) { internal_clearance(mut log, s, b, on) }
+            physical(mut log, run, s, b, on)
         }
         POURS => pour_gaps(mut log, run, s, b, on)
         5 => edge_gaps(mut log, run, s, b, on)
@@ -1000,7 +1029,6 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
         18 => slivers(mut log, s, b, on)
         20 => creepage(mut log, s, b)
-        21 => { if b.has_barcodes { barcode_clearance(mut log, run, s, b) } }
         _ => outline_ok(mut log, run, s, b)
     }
     log
@@ -1258,9 +1286,10 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         }
         if !(it.kind is .Text | .Field | .TextBox | .Dimension) { continue }
         let t = b.texts[it.sub]
-        if !t.visible { continue }
         let l = low(it.layers)
         let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
+        if t.border is .Some(pen) { range(mut log, run, s, b, "line_width", i, f, pen, pen, it.at, l) }
+        if !t.visible { continue }
         if t.outline_font {
             let minimum = f.min ?? 0
             if f.severity != .Ignore && collapsed(b.geo, t.cache, minimum) {
@@ -1534,7 +1563,7 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let lit_y = s.flash[j] & bit != 0
     if b.pads[x.sub].kind == .Unplated && !lit_x { gaps = false }
     if pads && b.pads[y.sub].kind == .Unplated && !lit_y { gaps = false }
-    if y.kind is .Track | .Arc | .Via | .Shape | .TextBox { gaps = false }
+    if (y.kind is .Track | .Arc | .Via | .Shape) || (y.kind == .TextBox && !pcbnew.board.is_cell(b, j)) { gaps = false }
     let ny = net_of(b, j)
     if ny == NONE { ny = 0 }
     if ny != 0 && ny == x.net {
@@ -1818,7 +1847,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     let f = pcbnew.rules.find(s.rules, b, if pass == 0 { .Edge } else { .Silk }, g.item, i, 64)
                     let c = f.min ?? 0
                     if f.severity == .Ignore || c < 0 { continue }
-                    let h = pcbnew.geom.gap(b.geo, g.span, part.span, c)
+                    let h = pcbnew.geom.gap(b.geo, part.span, g.span, c)
                     if !(h.d < pcbnew.geom.FAR && hit(h, c)) { continue }
                     let wire = it.kind is .Track | .Arc
                     if wire {
@@ -2255,7 +2284,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
     let custom = pcbnew.rules.has_rules(s.rules, .Silk)
     for i in on {
         let it = b.items[i]
-        if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) { continue }
+        if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) || pcbnew.board.is_cell(b, i) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         // The silk side of a pair leads, so look from every silk item near the change.
         let mine_on = live(run, b, i)
@@ -2264,7 +2293,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
             let first: u64 = if side == 0 { 5 } else { 7 }
             if !pcbnew.board.has(it.layers, first) { continue }
             for j in near {
-                if j == i || hidden_text(b, j) { continue }
+                if j == i || hidden_text(b, j) || pcbnew.board.is_cell(b, j) { continue }
                 let o = b.items[j]
                 if o.kind == .Zone && b.zones[o.sub].rule_area { continue }
                 if !mine_on && !live(run, b, j) { continue }
@@ -2288,6 +2317,8 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     if c < 0 { continue }
                     let extra = if is_mask { extra_of(s, b, j) } else { 0 }
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
+                    // A table counts together with its cells.
+                    if it.plotted_annotation || o.plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
                     // KiCad indexes the physical drill as a second shape on
                     // each pad layer. A small or offset land need not cover it.
                     if o.kind == .Pad && o.hole.len > 0 && !hits(h, c) {
@@ -2323,8 +2354,10 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     for j in near {
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
+        if pcbnew.board.is_cell(b, j) { continue }
         let extra = extra_of(s, b, j)
         let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, c + extra)), extra)
+        if b.items[i].plotted_annotation || b.items[j].plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
         if hits(h, c) {
             let v = single("silk_over_copper", i, h.at, first)
             v.actual = h.d.to_i64()
@@ -2334,6 +2367,22 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
             return
         }
     }
+}
+
+priv fn nearer(a: pcbnew.geom.Hit, b: pcbnew.geom.Hit) -> pcbnew.geom.Hit { if b.d < a.d { b } else { a } }
+
+/// Gap between two items of which at least one is a table, going by the cells.
+priv fn table_gap(b: pcbnew.board.Board, i: u64, j: u64, limit: i64) -> pcbnew.geom.Hit {
+    let left = pcbnew.board.cells(b, i)
+    let right = pcbnew.board.cells(b, j)
+    left.push(i)
+    right.push(j)
+    let best = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: b.items[i].at }
+    for x in left { for y in right {
+        if x == i && y == j { continue }
+        best = nearer(best, pcbnew.geom.gap(b.geo, on_layer(b, x, NONE), on_layer(b, y, NONE), std.num.max(0i64, limit)))
+    } }
+    best
 }
 
 /// Mask openings without copper of their own.

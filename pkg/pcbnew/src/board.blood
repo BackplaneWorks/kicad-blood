@@ -160,8 +160,15 @@ pub struct Text {
     /// The frame of a text box.
     pub frame: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub cell: bool = false
+    /// The item of the table a cell is part of.
+    pub table: u64 = NONE
+    /// Line width of a text box that has its border switched on.
+    pub border: Option<i64> = .None
     /// The `(dimension ..)` list a dimension is drawn from.
     pub dimension: Option<kicad_sexpr.Tree> = .None
+    /// How many leading prims of a dimension are its text, and the width its lines are drawn with.
+    pub words: u64 = 0
+    pub pen: i64 = 0
 }
 
 @derive(Copy)
@@ -1023,6 +1030,25 @@ priv fn graphic_fill(d: Doc, i: u64, fallback: bool) -> bool {
 }
 
 /// Adds the prims of one graphic. Returns its form, whether it is filled, and its start and end.
+/// KiCad takes whichever arc between the ends has its middle within a radius of the stored middle.
+/// The one it takes misses a middle point that was stored close to an end; then this returns its own middle.
+priv fn drawn_mid(a: pcbnew.geom.P, m: pcbnew.geom.P, e: pcbnew.geom.P) -> pcbnew.geom.P {
+    let c = pcbnew.geom.arc_center(a, m, e) ?? return m
+    let from = pcbnew.geom.angle_of(c.0, a)
+    let turn = pcbnew.geom.angle_of(c.0, e) - from
+    while turn < 0.0 { turn += TAU }
+    let r = pcbnew.geom.norm(c.0, a)
+    let half = from + turn * 0.5
+    let x = c.0.x.to_f64() + r * half.cos() - m.x.to_f64()
+    let y = c.0.y.to_f64() + r * half.sin() - m.y.to_f64()
+    let forward = x * x + y * y <= r * r
+    if forward == (pcbnew.geom.arc_sweep(a, m, e, c.0) > 0.0) { return m }
+    if !forward { half += TAU * 0.5 }
+    pcbnew.geom.pt(c.0.x + pcbnew.geom.round(r * half.cos()), c.0.y + pcbnew.geom.round(r * half.sin()))
+}
+
+const TAU: f64 = 6.283185307179586
+
 priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> (Shape, pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P) {
     let h: view str = head(d, i)
     let r = width / 2
@@ -1032,7 +1058,7 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         let _ = b.geo.seg(a, e, r)
         return (Shape { form: .Line }, a, e, pcbnew.geom.mid(a, e))
     }
-    if h.ends_with("_arc") {
+    if h.ends_with("_arc") && !h.ends_with("_ellipse_arc") {
         let angle = kid_arg(d, i, "angle")
         if angle != NONE && kid(d, i, "mid") == NONE {
             // Legacy (start) is the centre and (end) is the first point.
@@ -1044,14 +1070,16 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             let _ = b.geo.arc(start, mid, end, r)
             return (Shape { form: .Arc }, start, end, mid)
         }
-        let m = place(f, point(d, kid(d, i, "mid")))
-        let _ = b.geo.arc(a, m, e, r)
+        let m = drawn_mid(a, place(f, point(d, kid(d, i, "mid"))), e)
+        // KiCad turns its ends round when it sweeps the other way, and measures from the ends in that order.
+        let back = if pcbnew.geom.arc_center(a, m, e) is .Some(c) { pcbnew.geom.arc_sweep(a, m, e, c.0) < 0.0 } else { false }
+        let _ = if back { b.geo.arc(e, m, a, r) } else { b.geo.arc(a, m, e, r) }
         return (Shape { form: .Arc }, a, e, m)
     }
     if h.ends_with("_circle") {
         let c = place(f, point(d, kid(d, i, "center")))
         let rad = pcbnew.geom.round(pcbnew.geom.norm(c, e))
-        let _ = b.geo.circle(c, rad, r, fill)
+        let _ = if fill { b.geo.circle(c, rad, r, true) } else { b.geo.ring(c, e, r) }
         return (Shape { form: .Circle, filled: fill, radius: rad }, c, e, c)
     }
     if h.ends_with("_rect") {
@@ -1371,7 +1399,11 @@ priv fn boxed(mut b: Board, d: Doc, i: u64, f: Frame, mut it: Item, mut t: Text)
     t.style.deg = deg
     t.upright = false
     let sk = kid(d, i, "stroke")
-    let width: i64 = if sk == NONE { -1 } else { length(d, sk, "width") }
+    let asked: i64 = if sk == NONE { -1 } else { length(d, sk, "width") }
+    // KiCad outlines every text box and table cell, without a width if none is given.
+    let width = std.num.max(0i64, asked)
+    let drawn = if b.version < 20230825 { asked >= 0 } else { string(d, i, "border") != "no" }
+    if drawn && !t.cell { t.border = .Some(width) }
     let (q, c) = corners_of(d, i, f, deg)
     let plain = pcbnew.geom.round(width.to_f64() / 2.0) + pcbnew.geom.round(t.height.to_f64() * 0.75)
     let room: [i64; 4] = [plain, plain, plain, plain]
@@ -1391,15 +1423,13 @@ priv fn boxed(mut b: Board, d: Doc, i: u64, f: Frame, mut it: Item, mut t: Text)
     if t.style.v == .Top { off.y = room[1] }
     if t.style.v == .Bottom { off.y = -room[3] }
     t.anchor = .Some(pcbnew.geom.add(at, pcbnew.geom.rotate(off, deg)))
-    if width >= 0 {
-        let first = b.geo.pts.len()
-        if kid(d, i, "start") == NONE { for p in poly_points(d, i) { b.geo.pts.push(place(f, p)) } } else {
-            for p in [pcbnew.geom.pt(q.x0, q.y0), pcbnew.geom.pt(q.x1, q.y0), pcbnew.geom.pt(q.x1, q.y1), pcbnew.geom.pt(q.x0, q.y1)] { b.geo.pts.push(p) }
-        }
-        it.width = width
-        t.frame = one(b.geo.seal(first, width / 2, true, false))
-        it.shapes.push(LayerShape { mask: it.layers, span: t.frame, size: width })
+    let first = b.geo.pts.len()
+    if kid(d, i, "start") == NONE { for p in poly_points(d, i) { b.geo.pts.push(place(f, p)) } } else {
+        for p in [pcbnew.geom.pt(q.x0, q.y0), pcbnew.geom.pt(q.x1, q.y0), pcbnew.geom.pt(q.x1, q.y1), pcbnew.geom.pt(q.x0, q.y1)] { b.geo.pts.push(p) }
     }
+    it.width = width
+    t.frame = one(b.geo.seal(first, width / 2, true, false))
+    it.shapes.push(LayerShape { mask: it.layers, span: t.frame, size: width })
 }
 
 /// A dimension keeps its list: its lines depend on how large its text comes out.
@@ -1492,13 +1522,17 @@ priv fn read_table(mut b: Board, d: Doc, i: u64) {
     let _ = put(mut b, move it)
 }
 
-priv fn read_cells(mut b: Board, d: Doc, i: u64) {
+priv fn read_cells(mut b: Board, d: Doc, i: u64, table: u64) {
     let world = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0, fp: NONE }
     let cs = kid(d, i, "cells")
     if cs == NONE { return }
     let j = cs + 2
     while j < d.n[cs].after {
-        if d.n[j].list && head(d, j) == "table_cell" { read_text(mut b, d, j, world, .TextBox, word(d, j, 0), "") }
+        if d.n[j].list && head(d, j) == "table_cell" {
+            let me = b.items.len()
+            read_text(mut b, d, j, world, .TextBox, word(d, j, 0), "")
+            b.texts[b.items[me].sub].table = table
+        }
         j = d.n[j].after
     }
 }
@@ -1833,7 +1867,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         entry = d.n[entry].after
     }
     let world = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0, fp: NONE }
-    let tables: Vec<u64> = []
+    let tables: Vec<(u64, u64)> = []
     let j: u64 = 2
     while j < d.n[0].after {
         if d.n[j].list {
@@ -1855,8 +1889,8 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
             } else if h == "dimension" {
                 read_dimension(mut b, d, j)
             } else if h == "table" {
+                tables.push((j, b.items.len()))
                 read_table(mut b, d, j)
-                tables.push(j)
             } else if h == "barcode" || h == "target" {
                 let it = blank(.Other, uuid(d, j))
                 it.at = point(d, kid(d, j, "at"))
@@ -1905,7 +1939,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         j = d.n[j].after
     }
     // Cells follow all other items, so those keep the order of the file.
-    for t in tables { read_cells(mut b, d, t) }
+    for t in tables { read_cells(mut b, d, t.0, t.1) }
     let paper = kid(d, 0, "paper")
     if paper != NONE {
         let size = page_size(d, paper)
@@ -2156,6 +2190,8 @@ pub fn letter(mut b: Board, again: bool) {
                 let empty = b.texts[sub].text == ""
                 let w = pcbnew.dimension.Words { q: level_box(b, font, i), at, deg: st.deg, width: st.width, pen: b.texts[sub].thick, empty }
                 let art = pcbnew.dimension.art(t, w)
+                b.texts[sub].words = b.geo.prims.len() - first
+                b.texts[sub].pen = art.width
                 for l in art.lines { let _ = b.geo.seg(l.a, l.b, 0) }
                 if art.ring is .Some(q) { let _ = b.geo.circle(q.0, q.1, 0, true) }
             }
@@ -2167,7 +2203,24 @@ pub fn letter(mut b: Board, again: bool) {
         let mask = b.items[i].layers
         b.items[i].shapes.push(LayerShape { mask, span, size: r * 2 })
         b.items[i].bb = pcbnew.geom.span_box(b.geo, span)
+        let table = b.texts[sub].table
+        if table != NONE {
+            if b.items[table].sub == NONE { b.items[table].sub = i }
+            b.items[table].bb = pcbnew.geom.box_union(b.items[table].bb, b.items[i].bb)
+        }
     }
+}
+
+/// Cells of a table, in the order they are written.
+pub fn cells(b: Board, table: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = b.items[table].sub
+    if !is_table(b, table) || i == NONE { return out }
+    while i < b.items.len() && is_cell(b, i) && b.texts[b.items[i].sub].table == table {
+        out.push(i)
+        i += 1
+    }
+    out
 }
 
 /// The box KiCad reckons for a text from its font size and widths, before it is turned.

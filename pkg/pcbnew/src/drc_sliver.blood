@@ -210,6 +210,7 @@ priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u
     for i in on {
         let it = b.items[i]
         if it.kind == .Track { route_slivers(mut log,s,b,i) }
+        if it.kind == .Dimension { stroke_slivers(mut log, s, b, i) }
         if !(it.kind is .Shape | .Zone | .Pad | .Text | .Field | .TextBox) { continue }
         for shape in it.shapes {
             let mask = shape.mask & layers
@@ -299,11 +300,96 @@ priv fn sliver_arc(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> {
     pcbnew.shapes.clean(path)
 }
 
-priv fn sliver_track(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> {
-    let a = if it.at.x <= it.end.x { it.at } else { it.end }
-    let b = if it.at.x <= it.end.x { it.end } else { it.at }
+priv fn sliver_track(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> { sliver_stroke(it.at, it.end, it.width / 2) }
+
+priv fn sliver_disc(c: pcbnew.geom.P, r: i64) -> Vec<pcbnew.polygon.Point> {
+    let n = (pcbnew.outgrow.chords(r, 20000) + 7) / 8 * 8
+    let out: Vec<pcbnew.polygon.Point> = []
+    for k in 0..n {
+        let t = 2.0 * SLIVER_PI * (k.to_f64() + 0.5) / n.to_f64()
+        out.push(pcbnew.polygon.point(c.x + pcbnew.geom.round(r.to_f64() * t.cos()), c.y + pcbnew.geom.round(r.to_f64() * t.sin())))
+    }
+    out
+}
+
+/// The copper KiCad merges for an item before it looks for slivers. A dimension counts with its lines, not its text.
+priv fn sliver_parts(mut parts: Vec<Vec<pcbnew.polygon.Point>>, b: pcbnew.board.Board, i: u64, layer: u64) {
+    let it = b.items[i]
+    if it.kind == .Track { parts.push(sliver_track(it)); return }
+    if it.kind == .Arc { parts.push(sliver_arc(it)); return }
+    let span = on_layer(b, i, layer)
+    let skip = if it.kind == .Dimension { b.texts[it.sub].words } else { 0 }
+    let more = if it.kind == .Dimension { b.texts[it.sub].pen / 2 } else { 0 }
+    for k in span.first + skip..span.first + span.len {
+        let q = b.geo.prims[k]
+        if q.len == 1 { parts.push(sliver_disc(b.geo.pts[q.first], q.r + more)); continue }
+        if q.closed && q.fill && q.r == 0 {
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for j in q.first..q.first + q.len { ring.push(pcbnew.polygon.point(b.geo.pts[j].x, b.geo.pts[j].y)) }
+            if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+            parts.push(move ring)
+            continue
+        }
+        let sides = if q.closed { q.len } else { q.len - 1 }
+        for j in 0..sides { parts.push(sliver_stroke(b.geo.pts[q.first + j], b.geo.pts[q.first + (j + 1) % q.len], q.r + more)) }
+    }
+}
+
+/// Slivers where the lines of a dimension meet each other and the copper they touch.
+priv fn stroke_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64) {
+    let pen = b.texts[b.items[i].sub].pen
+    for l in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b, l)
+        if !pcbnew.board.has(b.items[i].layers, layer) { continue }
+        let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+        sliver_parts(mut parts, b, i, layer)
+        let area = pcbnew.geom.box_grow(b.items[i].bb, pen)
+        for j in pcbnew.boxes.query(s.copper[l], area) {
+            if j == i || !(b.items[j].kind is .Track | .Arc | .Shape | .Dimension | .Pad | .Via) { continue }
+            sliver_parts(mut parts, b, j, layer)
+        }
+        for h in pcbnew.boxes.query(s.pours[l], area) {
+            let q = b.geo.prims[s.fills[h].span.first]
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for j in q.first..q.first + q.len { ring.push(pcbnew.polygon.point(b.geo.pts[j].x, b.geo.pts[j].y)) }
+            if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+            parts.push(move ring)
+        }
+        merged_slivers(mut log, s, b, layer, parts, .Some(area))
+    }
+}
+
+/// Merges the parts and reports the acute corners of what comes out, within `area` when given.
+priv fn merged_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, layer: u64, parts: Vec<Vec<pcbnew.polygon.Point>>, area: Option<pcbnew.geom.Box2>) {
+    for ring in pcbnew.polygon.boolean(parts,[],.Union) {
+        if pcbnew.shapes.twice(ring) <= 0 { continue }
+        let contour: Vec<pcbnew.geom.P> = []
+        // Clipper drops collinear intermediate vertices before the
+        // minimum-edge walk. They can otherwise change the shoulder.
+        let n = ring.len()
+        for k in 0..n {
+            let a = ring[(k+n-1)%n]
+            let c = ring[(k+1)%n]
+            let v = ring[k]
+            if !pcbnew.shapes.on_segment(a,c,v) { contour.push(pcbnew.geom.pt(v.x,v.y)) }
+        }
+        let out: Vec<pcbnew.geom.P> = []
+        tips(contour,mut out)
+        for p in out {
+            if area is .Some(q) { if p.x < q.x0 || p.x > q.x1 || p.y < q.y0 || p.y > q.y1 { continue } }
+            let seen = false
+            for v in log { if v.at == p && v.layer == layer { seen = true; break } }
+            if seen { continue }
+            let name = if b.names[layer].is_empty() { pcbnew.board.layer_name(layer) } else { b.names[layer].clone() }
+            add(mut log,b,s,Violation { kind:"copper_sliver", severity:"", at:p, items:[], layer, description:"Copper sliver ($name)" })
+        }
+    }
+}
+
+priv fn sliver_stroke(from: pcbnew.geom.P, to: pcbnew.geom.P, r: i64) -> Vec<pcbnew.polygon.Point> {
+    let a = if from.x <= to.x { from } else { to }
+    let b = if from.x <= to.x { to } else { from }
     let length = pcbnew.geom.norm(a,b)
-    let r = it.width/2
     let n = ((pcbnew.outgrow.chords(r,20000) + 7) / 8) * 4
     let path: Vec<pcbnew.polygon.Point> = []
     let angle = pcbnew.geom.angle_of(a,b)
@@ -359,27 +445,6 @@ priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
             if o.kind == .Arc { parts.push(sliver_arc(o)); continue }
             parts.push(sliver_track(o))
         }
-        for ring in pcbnew.polygon.boolean(parts,[],.Union) {
-            if pcbnew.shapes.twice(ring) <= 0 { continue }
-            let contour: Vec<pcbnew.geom.P> = []
-            // Clipper drops collinear intermediate vertices before the
-            // minimum-edge walk. They can otherwise change the shoulder.
-            let n = ring.len()
-            for k in 0..n {
-                let a = ring[(k+n-1)%n]
-                let c = ring[(k+1)%n]
-                let v = ring[k]
-                if !pcbnew.shapes.on_segment(a,c,v) { contour.push(pcbnew.geom.pt(v.x,v.y)) }
-            }
-            let out: Vec<pcbnew.geom.P> = []
-            tips(contour,mut out)
-            for p in out {
-                let seen = false
-                for v in log { if v.at == p && v.layer == layer { seen = true; break } }
-                if seen { continue }
-                let name = if b.names[layer].is_empty() { pcbnew.board.layer_name(layer) } else { b.names[layer].clone() }
-                add(mut log,b,s,Violation { kind:"copper_sliver", severity:"", at:p, items:[], layer, description:"Copper sliver ($name)" })
-            }
-        }
+        merged_slivers(mut log, s, b, layer, parts, .None)
     }
 }

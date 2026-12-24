@@ -24,6 +24,8 @@ pub struct Prim {
     pub fill: bool = false
     pub grid: u64 = NONE
     pub bb: Box2
+    /// The circular arc the chords stand for: an index into `Geo.bows`, or `NONE`.
+    pub bow: u64 = NONE
 }
 
 /// Speeds up large polygons. Bands list the edges at a height, for inside tests. Boxes
@@ -46,7 +48,12 @@ pub struct Geo {
     pub pts: Vec<P>
     pub prims: Vec<Prim>
     pub grids: Vec<Grid>
+    pub bows: Vec<Bow> = []
 }
+
+/// A circular arc or whole circle, for distances that KiCad works out from the arcs themselves.
+@derive(Copy)
+pub struct Bow { pub c: P, pub r: f64, pub a: P, pub z: P, pub from: f64, pub span: f64 }
 
 /// A run of prims.
 @derive(Copy)
@@ -188,6 +195,11 @@ pub fn Geo.slide(mut g: Geo, k: u64, d: P) {
     let q = g.prims[k]
     for e in q.first..q.first + q.len { g.pts[e] = add(g.pts[e], d) }
     g.prims[k].bb = box_slide(q.bb, d)
+    if q.bow != NONE {
+        g.bows[q.bow].c = add(g.bows[q.bow].c, d)
+        g.bows[q.bow].a = add(g.bows[q.bow].a, d)
+        g.bows[q.bow].z = add(g.bows[q.bow].z, d)
+    }
     if q.grid == NONE { return }
     g.grids[q.grid].y0 += d.y
     for i in 0..g.grids[q.grid].runs.len() { g.grids[q.grid].runs[i] = box_slide(g.grids[q.grid].runs[i], d) }
@@ -284,7 +296,20 @@ pub fn Geo.arc(mut g: Geo, a: P, m: P, b: P, r: i64) -> u64 {
     let run: Vec<P> = [a]
     arc_points(mut run, a, m, b)
     for p in run { g.pts.push(p) }
-    g.seal(f, r, false, false)
+    let id = g.seal(f, r, false, false)
+    if arc_center(a, m, b) is .Some(c) {
+        g.prims[id].bow = g.bows.len()
+        g.bows.push(Bow { c: c.0, r: norm(c.0, a), a, z: b, from: angle_of(c.0, a), span: arc_sweep(a, m, b, c.0) })
+    }
+    id
+}
+
+/// The outline of a circle through `start`.
+pub fn Geo.ring(mut g: Geo, c: P, start: P, r: i64) -> u64 {
+    let id = g.circle(c, round(norm(c, start)), r, false)
+    g.prims[id].bow = g.bows.len()
+    g.bows.push(Bow { c, r: norm(c, start), a: start, z: start, from: angle_of(c, start), span: 6.28318530717958647692 })
+    id
 }
 
 pub fn Geo.circle(mut g: Geo, c: P, radius: i64, r: i64, fill: bool) -> u64 {
@@ -394,9 +419,124 @@ pub fn prim_gap(g: Geo, a: Prim, b: Prim, limit: i64) -> Hit {
     if !box_hits(box_grow(a.bb, limit), b.bb) { return Hit { d: FAR, at: pt(0, 0) } }
     if inside(g, b, g.pts[a.first]) { return Hit { d: 0.0, at: g.pts[a.first] } }
     if inside(g, a, g.pts[b.first]) { return Hit { d: 0.0, at: g.pts[b.first] } }
+    if a.len == 1 && b.bow != NONE { if enclosed(g, a, b) is .Some(h) { return h } }
+    if b.len == 1 && a.bow != NONE { if enclosed(g, b, a) is .Some(h) { return h } }
+    if a.bow != NONE && b.bow != NONE { return bow_gap(g.bows[a.bow], g.bows[b.bow], a.r + b.r) }
     // Walk the smaller prim and look up edges of the larger one.
     if a.len > b.len { return edges_gap(g, b, a, limit) }
     edges_gap(g, a, b, limit)
+}
+
+/// KiCad measures an arc against the rim of a disc, so an arc wholly inside it is as far away as its nearer end is from the rim.
+priv fn enclosed(g: Geo, disc: Prim, arc: Prim) -> Option<Hit> {
+    let c = g.pts[disc.first]
+    let r = disc.r.to_f64()
+    for i in arc.first..arc.first + arc.len { if norm(c, g.pts[i]) >= r { return .None } }
+    let q = g.bows[arc.bow]
+    let at = if norm(c, q.a) > norm(c, q.z) { q.a } else { q.z }
+    .Some(Hit { d: std.f64.max(0.0, r - norm(c, at) - arc.r.to_f64()), at })
+}
+
+/// Is the direction of `p` within the sweep?
+priv fn swept(q: Bow, p: P) -> bool {
+    let tau = 6.28318530717958647692
+    if q.a == q.z { return true }
+    let t = angle_of(q.c, p) - q.from
+    if q.span < 0.0 { t = -t }
+    while t < 0.0 { t += tau }
+    while t >= tau { t -= tau }
+    t <= std.f64.abs(q.span)
+}
+
+/// The point of the whole circle nearest to `p`, or with `far` the one farthest from it.
+priv fn on_circle(q: Bow, p: P, far: bool) -> P {
+    let x = (p.x - q.c.x).to_f64()
+    let y = (p.y - q.c.y).to_f64()
+    if far {
+        x = -x
+        y = -y
+    }
+    if x == 0.0 && y == 0.0 { x = 1.0 }
+    let k = q.r / (x * x + y * y).sqrt()
+    pt(q.c.x + round(x * k), q.c.y + round(y * k))
+}
+
+priv fn crossings(p: Bow, q: Bow) -> Vec<P> {
+    let out: Vec<P> = []
+    let d = norm(p.c, q.c)
+    if d == 0.0 || d > p.r + q.r || d < std.f64.abs(p.r - q.r) { return out }
+    let x = (d * d + p.r * p.r - q.r * q.r) / (2.0 * d)
+    let y = std.f64.max(0.0, p.r * p.r - x * x).sqrt()
+    let ux = (q.c.x - p.c.x).to_f64() / d
+    let uy = (q.c.y - p.c.y).to_f64() / d
+    out.push(pt(p.c.x + round(ux * x - uy * y), p.c.y + round(uy * x + ux * y)))
+    out.push(pt(p.c.x + round(ux * x + uy * y), p.c.y + round(uy * x - ux * y)))
+    out
+}
+
+priv fn slim(d: f64, widths: i64, x: P, y: P) -> Hit { Hit { d: std.f64.max(0.0, d - widths.to_f64()), at: mid(x, y) } }
+
+/// KiCad's nearest points of two arcs, taken in its order. An end that lies within the other arc's sweep
+/// replaces a nearer pair found before it, and arcs about one centre keep their widths.
+priv fn bow_gap(p: Bow, q: Bow, widths: i64) -> Hit {
+    let same = norm(p.c, q.c) < round(std.f64.min(p.r, q.r) / 1000.0).to_f64()
+    let d = FAR
+    let x = p.a
+    let y = q.a
+    for u in [p.a, p.z] { for v in [q.a, q.z] {
+        let e = norm(u, v)
+        if e < d {
+            d = e
+            x = u
+            y = v
+        }
+        if d == 0.0 { return Hit { d, at: u } }
+    } }
+    for u in [p.a, p.z] {
+        if !swept(q, u) { continue }
+        x = u
+        y = on_circle(q, u, false)
+        d = norm(x, y)
+        if d == 0.0 { return Hit { d, at: u } }
+        if same { return slim(d, widths, x, y) }
+    }
+    for v in [q.a, q.z] {
+        if !swept(p, v) { continue }
+        x = on_circle(p, v, false)
+        y = v
+        d = norm(x, y)
+        if d == 0.0 { return Hit { d, at: v } }
+        if same { return slim(d, widths, x, y) }
+    }
+    if same { return Hit { d, at: mid(x, y) } }
+    for c in crossings(p, q) { if swept(p, c) && swept(q, c) { return Hit { d: 0.0, at: c } } }
+    let inner = norm(p.c, q.c) < std.f64.abs(p.r - q.r)
+    let u = on_circle(p, q.c, inner && p.r <= q.r)
+    let v = on_circle(q, p.c, inner && p.r > q.r)
+    let left = swept(p, u)
+    let right = swept(q, v)
+    if left && right {
+        let e = norm(u, v)
+        if e < d { return slim(e, widths, u, v) }
+        return slim(d, widths, x, y)
+    }
+    if right { for w in [p.a, p.z] {
+        let e = norm(w, v)
+        if e < d {
+            d = e
+            x = w
+            y = v
+        }
+    } }
+    if left { for w in [q.a, q.z] {
+        let e = norm(w, u)
+        if e < d {
+            d = e
+            x = u
+            y = w
+        }
+    } }
+    slim(d, widths, x, y)
 }
 
 priv fn edges_gap(g: Geo, a: Prim, b: Prim, limit: i64) -> Hit {
