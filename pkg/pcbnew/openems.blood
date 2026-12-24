@@ -1,0 +1,856 @@
+namespace pcbnew.openems
+
+/// Options for OpenEMS merged copper-json export (schema_version 1),
+/// matching `kicad-cli pcb export copper-json`.
+@derive(std.Json)
+pub struct Options {
+    pub layers: Vec<str> = []
+    pub nets: Vec<str> = []
+    pub merge_polygons: bool = true
+    pub max_error_mm: f64 = 0.01
+}
+
+@derive(std.Json)
+priv struct DispatchReq {
+    pcb: str
+    board_file: str = ""
+    layers: Vec<str> = []
+    nets: Vec<str> = []
+    merge_polygons: bool = true
+    max_error_mm: f64 = 0.01
+}
+
+priv struct StackLayer {
+    name: str
+    layer_id: Option<str>
+    kind: str
+    material: str
+    thickness_nm: i64
+    has_er: bool
+    epsilon_r: f64
+    has_tand: bool
+    loss_tangent: f64
+    z_bottom_nm: i64
+    z_top_nm: i64
+}
+
+priv struct CuLayerZ {
+    z_bottom_nm: i64
+    z_top_nm: i64
+    thickness_nm: i64
+}
+
+priv fn pt(p: pcbnew.geom.P) -> pcbnew.polygon.Point {
+    pcbnew.polygon.point(p.x, p.y)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Format integer nanometers as decimal millimeters rounded to 1 nm (up to 6 decimal places,
+/// trimming trailing zeros just like nlohmann::json double serialization).
+priv fn push_nm_mm(mut out: std.bytes.Bytes, nm: i64) {
+    if nm == 0 {
+        out.push_str("0.0")
+        return
+    }
+    let neg = nm < 0
+    let v: u64 = if neg { (-nm).to_u64() } else { nm.to_u64() }
+    if neg { out.push_byte('-') }
+    let whole = v / 1000000
+    let frac = v % 1000000
+    out.push_str("$whole")
+    if frac == 0 {
+        out.push_str(".0")
+        return
+    }
+    out.push_byte('.')
+    let d0 = (frac / 100000) % 10
+    let d1 = (frac / 10000) % 10
+    let d2 = (frac / 1000) % 10
+    let d3 = (frac / 100) % 10
+    let d4 = (frac / 10) % 10
+    let d5 = frac % 10
+    let digits: [u64; 6] = [d0, d1, d2, d3, d4, d5]
+    let last: u64 = 6
+    while last > 1 && digits[last - 1] == 0 { last -= 1 }
+    for i in 0..last {
+        out.push_byte((48u64 + digits[i]).to_u8())
+    }
+}
+
+priv fn push_f64_clean(mut out: std.bytes.Bytes, v: f64) {
+    let nm = std.f64.round(v * 1000000.0).to_i64()
+    push_nm_mm(mut out, nm)
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        raw[1..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn node_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if !nodes[idx].list || idx + 1 >= nodes[idx].after { return "" }
+    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
+}
+
+priv fn node_atom(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    unquote(src[nodes[idx].start..nodes[idx].end].clone())
+}
+
+/// Canonical copper layer ordering (top to bottom): F.Cu, In1.Cu, In2.Cu, ..., B.Cu.
+priv fn copper_stack_order(b: pcbnew.board.Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pcbnew.board.has(b.enabled, pcbnew.board.F_CU) { out.push(pcbnew.board.F_CU) }
+    for n in 1..31 {
+        let lid = 2 * n + 2
+        if lid < 64 && pcbnew.board.has(b.enabled, lid) { out.push(lid) }
+    }
+    if pcbnew.board.has(b.enabled, pcbnew.board.B_CU) { out.push(pcbnew.board.B_CU) }
+    out
+}
+
+priv fn canonical_cu_name(lid: u64) -> str {
+    if lid == pcbnew.board.F_CU { return "F.Cu" }
+    if lid == pcbnew.board.B_CU { return "B.Cu" }
+    if lid >= 4 && lid % 2 == 0 {
+        let n = (lid - 2) / 2
+        return "In${n}.Cu"
+    }
+    pcbnew.board.layer_name(lid)
+}
+
+priv fn board_layer_name(b: pcbnew.board.Board, lid: u64) -> str {
+    if lid < b.names.len() && !b.names[lid].is_empty() { return b.names[lid].clone() }
+    canonical_cu_name(lid)
+}
+
+/// Parse `(setup (stackup (layer ...)))` and compute bottom-up Z heights in nm.
+priv fn parse_stackup(src: str, b: pcbnew.board.Board) -> (Vec<StackLayer>, Map<u64, CuLayerZ>, i64) {
+    let raw_layers: Vec<StackLayer> = []
+    let nodes = kicad_sexpr.parse(src) catch { _ => [] }
+    if !nodes.is_empty() && nodes[0].list {
+        let j: u64 = 2
+        while j < nodes[0].after {
+            if nodes[j].list && node_head(src, nodes, j) == "setup" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && node_head(src, nodes, k) == "stackup" {
+                        let m = k + 2
+                        while m < nodes[k].after {
+                            if nodes[m].list && node_head(src, nodes, m) == "layer" {
+                                let lname = if m + 2 < nodes[m].after && !nodes[m + 2].list {
+                                    node_atom(src, nodes, m + 2)
+                                } else { "" }
+                                let kind_str = ""
+                                let mats: Vec<str> = []
+                                let thicks: Vec<i64> = []
+                                let ers: Vec<f64> = []
+                                let tands: Vec<f64> = []
+                                let has_er = false
+                                let has_tand = false
+                                let c = m + 3
+                                while c < nodes[m].after {
+                                    if nodes[c].list {
+                                        let ch = node_head(src, nodes, c)
+                                        if ch == "type" && c + 2 < nodes[c].after {
+                                            kind_str = node_atom(src, nodes, c + 2)
+                                        } else if ch == "material" && c + 2 < nodes[c].after {
+                                            mats.push(node_atom(src, nodes, c + 2))
+                                        } else if ch == "thickness" && c + 2 < nodes[c].after {
+                                            let tv = std.num.parse_f64(node_atom(src, nodes, c + 2)) ?? 0.0
+                                            thicks.push(std.f64.round(tv * 1000000.0).to_i64())
+                                        } else if ch == "epsilon_r" && c + 2 < nodes[c].after {
+                                            has_er = true
+                                            ers.push(std.num.parse_f64(node_atom(src, nodes, c + 2)) ?? 1.0)
+                                        } else if ch == "loss_tangent" && c + 2 < nodes[c].after {
+                                            has_tand = true
+                                            tands.push(std.num.parse_f64(node_atom(src, nodes, c + 2)) ?? 0.0)
+                                        }
+                                    }
+                                    c = nodes[c].after
+                                }
+                                let norm_kind = if kind_str == "copper" { "copper" }
+                                    else if kind_str == "core" || kind_str == "prepreg" { "dielectric" }
+                                    else if kind_str.contains("Solder Mask") { "soldermask" }
+                                    else { "" }
+                                if !lname.is_empty() && !norm_kind.is_empty() {
+                                    let sub_count = std.num.max(1u64, thicks.len())
+                                    let is_board_layer = norm_kind == "copper" || norm_kind == "soldermask"
+                                    for sub in 0..sub_count {
+                                        let t_nm = if sub < thicks.len() {
+                                            std.num.max(0i64, thicks[sub])
+                                        } else if norm_kind == "copper" {
+                                            35000
+                                        } else if norm_kind == "soldermask" {
+                                            10000
+                                        } else {
+                                            0
+                                        }
+                                        let mat = if sub < mats.len() { mats[sub].clone() }
+                                            else if !mats.is_empty() { mats[0].clone() }
+                                            else { "" }
+                                        let er = if sub < ers.len() { ers[sub] }
+                                            else if !ers.is_empty() { ers[0] }
+                                            else { 0.0 }
+                                        let tand = if sub < tands.len() { tands[sub] }
+                                            else if !tands.is_empty() { tands[0] }
+                                            else { 0.0 }
+                                        let display_name = if is_board_layer {
+                                            let lid = pcbnew.board.layer_id(lname)
+                                            if lid < 64 && lid < b.names.len() && !b.names[lid].is_empty() {
+                                                b.names[lid].clone()
+                                            } else { lname.clone() }
+                                        } else if sub_count > 1 {
+                                            "${lname} (${sub + 1}/${sub_count})"
+                                        } else {
+                                            lname.clone()
+                                        }
+                                        let lid_opt: Option<str> = if is_board_layer { .Some(lname.clone()) } else { .None }
+                                        raw_layers.push(StackLayer {
+                                            name: move display_name,
+                                            layer_id: move lid_opt,
+                                            kind: norm_kind.clone(),
+                                            material: move mat,
+                                            thickness_nm: t_nm,
+                                            has_er,
+                                            epsilon_r: er,
+                                            has_tand,
+                                            loss_tangent: tand,
+                                            z_bottom_nm: 0,
+                                            z_top_nm: 0,
+                                        })
+                                    }
+                                }
+                            }
+                            m = nodes[m].after
+                        }
+                    }
+                    k = nodes[k].after
+                }
+            }
+            j = nodes[j].after
+        }
+    }
+
+    if raw_layers.is_empty() {
+        let cu_list = copper_stack_order(b)
+        let cu_t: i64 = 35000
+        let mask_t: i64 = 10000
+        let total = if b.thickness > 0 { b.thickness } else { 1600000 }
+        let n_diel = if cu_list.len() > 1 { cu_list.len() - 1 } else { 1 }
+        let rem = total - (cu_list.len().to_i64() * cu_t) - 2 * mask_t
+        let diel_t = std.num.max(100000i64, rem / n_diel.to_i64())
+        raw_layers.push(StackLayer {
+            name: "F.Mask", layer_id: .Some("F.Mask"), kind: "soldermask", material: "",
+            thickness_nm: mask_t, has_er: false, epsilon_r: 0.0, has_tand: false, loss_tangent: 0.0,
+            z_bottom_nm: 0, z_top_nm: 0,
+        })
+        for ci in 0..cu_list.len() {
+            let lid = cu_list[ci]
+            let cname = canonical_cu_name(lid)
+            raw_layers.push(StackLayer {
+                name: board_layer_name(b, lid), layer_id: .Some(move cname), kind: "copper", material: "",
+                thickness_nm: cu_t, has_er: false, epsilon_r: 0.0, has_tand: false, loss_tangent: 0.0,
+                z_bottom_nm: 0, z_top_nm: 0,
+            })
+            if ci + 1 < cu_list.len() {
+                raw_layers.push(StackLayer {
+                    name: "dielectric ${ci + 1}", layer_id: .None, kind: "dielectric", material: "FR4",
+                    thickness_nm: diel_t, has_er: true, epsilon_r: 4.5, has_tand: true, loss_tangent: 0.02,
+                    z_bottom_nm: 0, z_top_nm: 0,
+                })
+            }
+        }
+        raw_layers.push(StackLayer {
+            name: "B.Mask", layer_id: .Some("B.Mask"), kind: "soldermask", material: "",
+            thickness_nm: mask_t, has_er: false, epsilon_r: 0.0, has_tand: false, loss_tangent: 0.0,
+            z_bottom_nm: 0, z_top_nm: 0,
+        })
+    }
+
+    // Compute bottom-up Z heights
+    let z_cursor: i64 = 0
+    let cu_z: Map<u64, CuLayerZ> = Map.new()
+    let rev_idx = raw_layers.len()
+    while rev_idx > 0 {
+        rev_idx -= 1
+        let t_nm = raw_layers[rev_idx].thickness_nm
+        raw_layers[rev_idx].z_bottom_nm = z_cursor
+        raw_layers[rev_idx].z_top_nm = z_cursor + t_nm
+        z_cursor += t_nm
+        if raw_layers[rev_idx].kind == "copper" {
+            if raw_layers[rev_idx].layer_id is .Some(lid_str) {
+                let lid = pcbnew.board.layer_id(lid_str)
+                if pcbnew.board.is_copper(lid) {
+                    cu_z.insert(lid, CuLayerZ {
+                        z_bottom_nm: raw_layers[rev_idx].z_bottom_nm,
+                        z_top_nm: raw_layers[rev_idx].z_top_nm,
+                        thickness_nm: t_nm,
+                    })
+                }
+            }
+        }
+    }
+    let board_thick = if z_cursor > 0 { z_cursor } else { b.thickness }
+    (move raw_layers, move cu_z, board_thick)
+}
+
+priv fn ring_contains_pt(ring: [pcbnew.polygon.Point], q: pcbnew.polygon.Point) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let odd = false
+    let a = ring[n - 1]
+    for b in ring {
+        if (a.y > q.y) != (b.y > q.y) {
+            let t = (q.y - a.y).to_f64() / (b.y - a.y).to_f64()
+            if q.x.to_f64() < a.x.to_f64() + t * (b.x - a.x).to_f64() { odd = !odd }
+        }
+        a = b
+    }
+    odd
+}
+
+priv fn ring_bbox(ring: [pcbnew.polygon.Point]) -> kicad_geom.Box {
+    let p0 = ring[0]
+    let q0 = kicad_geom.Point { x: p0.x, y: p0.y }
+    let b = kicad_geom.bounds(q0, q0)
+    for v in ring {
+        let a = kicad_geom.Point { x: v.x, y: v.y }
+        b = kicad_geom.merge(b, kicad_geom.bounds(a, a))
+    }
+    b
+}
+
+priv struct PolyWithHoles {
+    outline: Vec<pcbnew.polygon.Point>
+    holes: Vec<Vec<pcbnew.polygon.Point>>
+}
+
+/// Group signed polygon rings (area2 > 0 outer, area2 < 0 hole) into `{ outline, holes }`.
+priv fn group_rings(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<PolyWithHoles> {
+    let outers: Vec<Vec<pcbnew.polygon.Point>> = []
+    let outer_areas: Vec<i64> = []
+    let holes: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in rings {
+        if r.len() < 3 { continue }
+        let a = pcbnew.polygon.area2([r.clone()])
+        if a > 0 {
+            outers.push(r.clone())
+            outer_areas.push(a)
+        } else if a < 0 {
+            holes.push(r.clone())
+        }
+    }
+    let result: Vec<PolyWithHoles> = []
+    for o in outers {
+        result.push(PolyWithHoles { outline: o.clone(), holes: [] })
+    }
+    if holes.is_empty() || outers.is_empty() { return result }
+
+    let entries: Vec<kicad_geom.Entry> = []
+    for i in 0..outers.len() {
+        entries.push(kicad_geom.Entry { area: ring_bbox(outers[i]), id: i })
+    }
+    let tree = kicad_geom.pack(move entries)
+    for h in holes {
+        let p = h[0]
+        let pos = kicad_geom.Point { x: p.x, y: p.y }
+        let cands = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
+        let best_idx = outers.len()
+        let best_area: i64 = 0
+        for ci in cands {
+            if best_idx < outers.len() && outer_areas[ci] >= best_area { continue }
+            if ring_contains_pt(outers[ci], p) {
+                best_idx = ci
+                best_area = outer_areas[ci]
+            }
+        }
+        if best_idx < result.len() {
+            result[best_idx].holes.push(h.clone())
+        }
+    }
+    result
+}
+
+priv fn push_chain_json(mut out: std.bytes.Bytes, ring: [pcbnew.polygon.Point]) {
+    out.push_byte('[')
+    for i in 0..ring.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_nm_mm(mut out, ring[i].x)
+        out.push_byte(',')
+        push_nm_mm(mut out, ring[i].y)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_polys_json(mut out: std.bytes.Bytes, polys: [PolyWithHoles]) {
+    out.push_byte('[')
+    for i in 0..polys.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"outline\":")
+        push_chain_json(mut out, polys[i].outline)
+        out.push_str(",\"holes\":[")
+        for h in 0..polys[i].holes.len() {
+            if h > 0 { out.push_byte(',') }
+            push_chain_json(mut out, polys[i].holes[h])
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+}
+
+priv fn build_board_outline(b: pcbnew.board.Board) -> Vec<PolyWithHoles> {
+    let edge_ids: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Shape && pcbnew.board.has(it.layers, pcbnew.board.EDGE) {
+            edge_ids.push(i)
+        }
+    }
+    if edge_ids.is_empty() { return [] }
+    let joined = pcbnew.outline.join(b, edge_ids, 2000)
+    if !joined.open.is_empty() || joined.rings.is_empty() { return [] }
+    let raw: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in joined.rings {
+        let pts: Vec<pcbnew.polygon.Point> = []
+        for p in r {
+            let q = pt(p)
+            if pts.is_empty() || pts[pts.len() - 1] != q { pts.push(q) }
+        }
+        while pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
+            let _ = pts.pop() catch { NotFound { .. } => { break } }
+        }
+        if pts.len() >= 3 { raw.push(move pts) }
+    }
+    let oriented: Vec<Vec<pcbnew.polygon.Point>> = []
+    for i in 0..raw.len() {
+        let nested = false
+        for j in 0..raw.len() {
+            if i != j && ring_contains_pt(raw[j], raw[i][0]) { nested = !nested }
+        }
+        let ring = raw[i].clone()
+        let area = pcbnew.polygon.area2([ring.clone()])
+        if (area < 0) != nested {
+            let rev: Vec<pcbnew.polygon.Point> = []
+            for k in 0..ring.len() { rev.push(ring[ring.len() - 1 - k]) }
+            ring = move rev
+        }
+        oriented.push(move ring)
+    }
+    group_rings(oriented)
+}
+
+priv fn append_span_rings(mut dst: Vec<Vec<pcbnew.polygon.Point>>, g: pcbnew.geom.Geo,
+                          s: pcbnew.geom.Span, max_error_nm: i64) {
+    for i in s.first..s.first + s.len {
+        let p = g.prims[i]
+        if p.len == 0 { continue }
+        if p.fill && p.len >= 3 {
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for k in p.first..p.first + p.len {
+                let q = pt(g.pts[k])
+                if ring.is_empty() || ring[ring.len() - 1] != q { ring.push(q) }
+            }
+            while ring.len() > 1 && ring[0] == ring[ring.len() - 1] {
+                let _ = ring.pop() catch { NotFound { .. } => { break } }
+            }
+            if ring.len() < 3 { continue }
+            if p.r > 0 {
+                let steps = pcbnew.polygon.arc_steps(p.r, max_error_nm)
+                let expanded = pcbnew.polygon.offset_with_mode([move ring], p.r, steps, .Round, false, false)
+                for er in expanded { dst.push(er.clone()) }
+            } else {
+                // Preserve hole orientation for negative-area zone holes; keep outer positive
+                dst.push(move ring)
+            }
+        } else if p.r > 0 {
+            let steps = pcbnew.polygon.arc_steps(p.r, max_error_nm)
+            if p.len == 1 {
+                let a = pt(g.pts[p.first])
+                dst.push(pcbnew.polygon.capsule(a, a, p.r, steps))
+            } else {
+                if p.closed {
+                    dst.push(pcbnew.polygon.capsule(pt(g.pts[p.first + p.len - 1]), pt(g.pts[p.first]), p.r, steps))
+                }
+                for k in 1..p.len {
+                    dst.push(pcbnew.polygon.capsule(pt(g.pts[p.first + k - 1]), pt(g.pts[p.first + k]), p.r, steps))
+                }
+            }
+        }
+    }
+}
+
+priv fn via_type_str(k: pcbnew.board.ViaType) -> str {
+    match k {
+        .Through => "through",
+        .Blind => "blind",
+        .Buried => "buried",
+        .Micro => "micro",
+    }
+}
+
+/// Export merged copper polygons and stackup Z-heights as OpenEMS copper-json (schema_version 1).
+pub fn export_copper_json(text: str, board_file: str, opts: Options) -> str {
+    let .Ok(b) = try pcbnew.board.parse(text) else { return "{\"error\":\"failed to parse board\"}" }
+    let max_err_mm = if opts.max_error_mm < 0.0001 { 0.0001 } else { opts.max_error_mm }
+    let max_err_nm = std.num.max(100i64, std.f64.round(max_err_mm * 1000000.0).to_i64())
+
+    // 1. Stackup & Z-heights
+    let (stack_layers, cu_z, board_thick_nm) = parse_stackup(text, b)
+
+    // 2. Selected copper layers
+    let all_cu = copper_stack_order(b)
+    let selected_layers: Vec<u64> = []
+    if opts.layers.is_empty() {
+        selected_layers = all_cu.clone()
+    } else {
+        let seen: Set<u64> = Set.new()
+        for lname in opts.layers {
+            let lid = pcbnew.board.layer_id(lname)
+            if pcbnew.board.is_copper(lid) && pcbnew.board.has(b.enabled, lid) && !seen.contains(lid) {
+                let _ = seen.insert(lid)
+                selected_layers.push(lid)
+            }
+        }
+    }
+    let selected_mask: u64 = 0
+    for lid in selected_layers { selected_mask |= pcbnew.board.bit(lid) }
+
+    // 3. Net filter
+    let net_filter: Set<str> = Set.new()
+    for n in opts.nets { let _ = net_filter.insert(n.clone()) }
+    let use_net_filter = !net_filter.is_empty()
+
+    // 4. Board outline & bbox
+    let outline_polys = build_board_outline(b)
+    let has_bbox = false
+    let min_x: i64 = 0
+    let min_y: i64 = 0
+    let max_x: i64 = 0
+    let max_y: i64 = 0
+    for poly in outline_polys {
+        for p in poly.outline {
+            if !has_bbox {
+                min_x = p.x; max_x = p.x; min_y = p.y; max_y = p.y
+                has_bbox = true
+            } else {
+                min_x = std.num.min(min_x, p.x)
+                max_x = std.num.max(max_x, p.x)
+                min_y = std.num.min(min_y, p.y)
+                max_y = std.num.max(max_y, p.y)
+            }
+        }
+    }
+    if !has_bbox {
+        for it in b.items {
+            if it.bb.x1 < it.bb.x0 { continue }
+            if !has_bbox {
+                min_x = it.bb.x0; max_x = it.bb.x1; min_y = it.bb.y0; max_y = it.bb.y1
+                has_bbox = true
+            } else {
+                min_x = std.num.min(min_x, it.bb.x0)
+                max_x = std.num.max(max_x, it.bb.x1)
+                min_y = std.num.min(min_y, it.bb.y0)
+                max_y = std.num.max(max_y, it.bb.y1)
+            }
+        }
+    }
+
+    // 5. Collect vias + per-layer drill holes + per-(layer, net) copper rings
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"units\":\"mm\",\"coord_system\":\"kicad_pcb\",\"board_file\":")
+    push_json_str(mut out, board_file)
+    out.push_str(",\"board_thickness_mm\":")
+    push_nm_mm(mut out, board_thick_nm)
+    out.push_str(",\"board_bbox_mm\":")
+    if has_bbox {
+        out.push_str("{\"min_x\":")
+        push_nm_mm(mut out, min_x)
+        out.push_str(",\"min_y\":")
+        push_nm_mm(mut out, min_y)
+        out.push_str(",\"max_x\":")
+        push_nm_mm(mut out, max_x)
+        out.push_str(",\"max_y\":")
+        push_nm_mm(mut out, max_y)
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"board_outline\":")
+    push_polys_json(mut out, outline_polys)
+
+    // Stackup array
+    out.push_str(",\"stackup\":[")
+    for si in 0..stack_layers.len() {
+        if si > 0 { out.push_byte(',') }
+        let sl = stack_layers[si]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, sl.name)
+        out.push_str(",\"layer_id\":")
+        if sl.layer_id is .Some(lid_s) {
+            push_json_str(mut out, lid_s)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"type\":")
+        push_json_str(mut out, sl.kind)
+        out.push_str(",\"material\":")
+        push_json_str(mut out, sl.material)
+        out.push_str(",\"thickness_mm\":")
+        push_nm_mm(mut out, sl.thickness_nm)
+        out.push_str(",\"z_bottom_mm\":")
+        push_nm_mm(mut out, sl.z_bottom_nm)
+        out.push_str(",\"z_top_mm\":")
+        push_nm_mm(mut out, sl.z_top_nm)
+        out.push_str(",\"z_center_mm\":")
+        push_nm_mm(mut out, (sl.z_bottom_nm + sl.z_top_nm) / 2)
+        if sl.has_er {
+            out.push_str(",\"epsilon_r\":")
+            push_f64_clean(mut out, sl.epsilon_r)
+        }
+        if sl.has_tand {
+            out.push_str(",\"loss_tangent\":")
+            push_f64_clean(mut out, sl.loss_tangent)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    // Filters
+    out.push_str(",\"filters\":{\"layers\":[")
+    for i in 0..selected_layers.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, canonical_cu_name(selected_layers[i]))
+    }
+    out.push_str("],\"nets\":[")
+    for i in 0..opts.nets.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, opts.nets[i])
+    }
+    out.push_str("],\"merged\":")
+    out.push_str(if opts.merge_polygons { "true" } else { "false" })
+    out.push_str(",\"max_error_mm\":")
+    push_f64_clean(mut out, max_err_mm)
+    out.push_byte('}')
+
+    // Pre-collect per-layer copper & holes
+    out.push_str(",\"layers\":[")
+    for li in 0..selected_layers.len() {
+        if li > 0 { out.push_byte(',') }
+        let lid = selected_layers[li]
+        let lbit = pcbnew.board.bit(lid)
+        let cname = canonical_cu_name(lid)
+        let dname = board_layer_name(b, lid)
+        let (zb, zt, th) = if (try cu_z.get(lid)) is .Ok(z) {
+            (z.z_bottom_nm, z.z_top_nm, z.thickness_nm)
+        } else {
+            (0i64, 0i64, 0i64)
+        }
+        out.push_str("{\"name\":")
+        push_json_str(mut out, dname)
+        out.push_str(",\"canonical_name\":")
+        push_json_str(mut out, cname)
+        out.push_str(",\"thickness_mm\":")
+        push_nm_mm(mut out, th)
+        out.push_str(",\"z_bottom_mm\":")
+        push_nm_mm(mut out, zb)
+        out.push_str(",\"z_top_mm\":")
+        push_nm_mm(mut out, zt)
+        out.push_str(",\"z_center_mm\":")
+        push_nm_mm(mut out, (zb + zt) / 2)
+        out.push_str(",\"nets\":[")
+
+        // Collect drill holes on this layer
+        let holes: Vec<Vec<pcbnew.polygon.Point>> = []
+        let hole_entries: Vec<kicad_geom.Entry> = []
+        // Collect copper rings grouped by net name
+        let net_names: Vec<str> = []
+        let net_map: Map<str, u64> = Map.new()
+        let net_codes: Vec<u64> = []
+        let net_rings: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+
+        for it in b.items {
+            if it.kind == .Footprint || it.kind == .Dimension || it.kind == .Other { continue }
+            let on_layer = (it.layers & lbit) != 0
+            // Drill holes
+            if opts.merge_polygons && it.hr > 0 && it.hole.len > 0 {
+                let is_npth = it.kind == .Pad && b.pads[it.sub].kind == .Unplated
+                if is_npth || on_layer {
+                    let steps = pcbnew.polygon.arc_steps(it.hr, max_err_nm)
+                    let hr = pcbnew.polygon.capsule(pt(it.ha), pt(it.hb), it.hr, steps)
+                    let hi = holes.len()
+                    hole_entries.push(kicad_geom.Entry { area: ring_bbox(hr), id: hi })
+                    holes.push(move hr)
+                }
+            }
+            if !on_layer { continue }
+            if it.kind == .Pad && b.pads[it.sub].kind == .Unplated { continue }
+            if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+
+            let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+            if use_net_filter && !net_filter.contains(nname) { continue }
+
+            let bucket: u64 = if (try net_map.get(nname)) is .Ok(bi) {
+                bi
+            } else {
+                let bi = net_names.len()
+                net_map.insert(nname.clone(), bi)
+                net_names.push(nname.clone())
+                net_codes.push(it.net)
+                net_rings.push([])
+                bi
+            }
+            for shape in it.shapes {
+                if (shape.mask & lbit) == 0 { continue }
+                append_span_rings(mut net_rings[bucket], b.geo, shape.span, max_err_nm)
+            }
+        }
+
+        let hole_tree = kicad_geom.pack(move hole_entries)
+
+        // Sort nets lexicographically by name to match KiCad std::map<wxString, ...>
+        let order: Vec<u64> = []
+        for ni in 0..net_names.len() { order.push(ni) }
+        order.sort_by { a, c => net_names[a].cmp(net_names[c]) }
+
+        let emitted_nets: u64 = 0
+        for ni in order {
+            let rings = net_rings[ni].clone()
+            if rings.is_empty() { continue }
+            let final_rings = if opts.merge_polygons {
+                let merged = pcbnew.polygon.boolean(rings, [], .Union)
+                if !merged.is_empty() && !holes.is_empty() {
+                    // Find only drill holes whose bbox overlaps this net's merged copper
+                    let lo = merged[0][0]
+                    let hi = lo
+                    for mr in merged {
+                        for v in mr {
+                            lo.x = std.num.min(lo.x, v.x)
+                            lo.y = std.num.min(lo.y, v.y)
+                            hi.x = std.num.max(hi.x, v.x)
+                            hi.y = std.num.max(hi.y, v.y)
+                        }
+                    }
+                    let nb = kicad_geom.Box {
+                        lo: kicad_geom.Point { x: lo.x, y: lo.y },
+                        hi: kicad_geom.Point { x: hi.x, y: hi.y },
+                    }
+                    let h_hits = kicad_geom.query(hole_tree, nb)
+                    if !h_hits.is_empty() {
+                        let local_holes: Vec<Vec<pcbnew.polygon.Point>> = []
+                        for hid in h_hits { local_holes.push(holes[hid].clone()) }
+                        pcbnew.polygon.boolean(merged, local_holes, .Difference)
+                    } else {
+                        move merged
+                    }
+                } else {
+                    move merged
+                }
+            } else {
+                move rings
+            }
+            let polys = group_rings(final_rings)
+            if polys.is_empty() { continue }
+            if emitted_nets > 0 { out.push_byte(',') }
+            emitted_nets += 1
+            out.push_str("{\"net\":")
+            push_json_str(mut out, net_names[ni])
+            out.push_str(",\"net_code\":${net_codes[ni]},\"polygons\":")
+            push_polys_json(mut out, polys)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+
+    // Vias array
+    out.push_str(",\"vias\":[")
+    let emitted_vias: u64 = 0
+    for it in b.items {
+        if it.kind != .Via { continue }
+        let v_mask = it.layers & selected_mask
+        if v_mask == 0 { continue }
+        let nname = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+        if use_net_filter && !net_filter.contains(nname) { continue }
+        let via = b.vias[it.sub]
+        let top_lid = pcbnew.board.F_CU
+        let bot_lid = pcbnew.board.B_CU
+        let found_top = false
+        for cl in all_cu {
+            if pcbnew.board.has(it.layers, cl) {
+                if !found_top {
+                    top_lid = cl
+                    found_top = true
+                }
+                bot_lid = cl
+            }
+        }
+        let z_start = if (try cu_z.get(top_lid)) is .Ok(z) { z.z_top_nm } else { board_thick_nm }
+        let z_end = if (try cu_z.get(bot_lid)) is .Ok(z) { z.z_bottom_nm } else { 0 }
+        let diam = if it.width > 0 { it.width } else if !it.shapes.is_empty() { it.shapes[0].size } else { 0 }
+
+        if emitted_vias > 0 { out.push_byte(',') }
+        emitted_vias += 1
+        out.push_str("{\"net\":")
+        push_json_str(mut out, nname)
+        out.push_str(",\"net_code\":${it.net},\"x_mm\":")
+        push_nm_mm(mut out, it.at.x)
+        out.push_str(",\"y_mm\":")
+        push_nm_mm(mut out, it.at.y)
+        out.push_str(",\"diameter_mm\":")
+        push_nm_mm(mut out, diam)
+        out.push_str(",\"drill_mm\":")
+        push_nm_mm(mut out, via.drill)
+        out.push_str(",\"start_layer\":")
+        push_json_str(mut out, canonical_cu_name(top_lid))
+        out.push_str(",\"end_layer\":")
+        push_json_str(mut out, canonical_cu_name(bot_lid))
+        out.push_str(",\"z_start_mm\":")
+        push_nm_mm(mut out, z_start)
+        out.push_str(",\"z_end_mm\":")
+        push_nm_mm(mut out, z_end)
+        out.push_str(",\"via_type\":")
+        push_json_str(mut out, via_type_str(via.kind))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+/// Typed JSON dispatch entrypoint for Wing 2 CLI / IPC / FFI callers.
+pub fn dispatch(op: str, payload: str) -> Option<str> {
+    if op == "openems.copper_json" {
+        let req = std.json.decode<DispatchReq>(payload) catch { _ => return .Some("{\"error\":\"invalid request\"}") }
+        let opts = Options {
+            layers: req.layers,
+            nets: req.nets,
+            merge_polygons: req.merge_polygons,
+            max_error_mm: req.max_error_mm,
+        }
+        return .Some(export_copper_json(req.pcb, req.board_file, opts))
+    }
+    .None
+}
