@@ -94,6 +94,13 @@ pub struct Zone {
     pub hatch_smoothing_level: i64 = 0
     pub hatch_smoothing_value: f64 = 0.0
     pub hatch_min_hole_area: f64 = 0.3
+    /// Dummy copper on a grid: 1 dots, 2 squares, 3 a mesh. 0 is a plain zone.
+    pub thieving: i64 = 0
+    pub thieving_size: i64 = 0
+    pub thieving_gap: i64 = 0
+    pub thieving_width: i64 = 0
+    pub thieving_stagger: bool = false
+    pub thieving_orientation_deg: f64 = 0.0
 }
 
 priv fn rotate_pt(p: Point, cos_a: f64, sin_a: f64) -> Point {
@@ -983,6 +990,84 @@ priv fn hatch_guards(webs: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, z: Zone, exte
     boolean(all, [], .Union)
 }
 
+/// Replaces deflated copper by stamps on a grid, or cuts a mesh into it
+/// (ZONE_FILLER::addCopperThievingPattern). Only whole stamps stay.
+priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let mesh = z.thieving == 3
+    let none: Vec<Vec<Point>> = []
+    if z.thieving_gap <= 0 || (if mesh { z.thieving_width } else { z.thieving_size }) <= 0 || core.is_empty() { return none }
+    let turned = z.thieving_orientation_deg != 0.0
+    // KiCad positive angles rotate clockwise in board coordinates.
+    let rad = -z.thieving_orientation_deg * 0.017453292519943295
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let field = if turned { rotated(core, c, -s) } else { core.clone() }
+    let offset = if turned { rotate_pt(z.hatch_offset, c, -s) } else { z.hatch_offset }
+    let .Some((lo, hi)) = rings_bounds(field) else { return none }
+    let out: Vec<Vec<Point>> = []
+    if mesh {
+        // The voids shrink by the minimum width when the copper grows back.
+        let void = z.thieving_gap + z.minimum
+        let stride = z.thieving_width + z.thieving_gap
+        let interior = grow(z, core, -z.thieving_width, .Chamfer, true)
+        if interior.is_empty() { return core.clone() }
+        let x0 = grid_start(lo.x, stride, offset.x + stride / 2, void / 2)
+        let y = grid_start(lo.y, stride, offset.y + stride / 2, void / 2)
+        while y <= hi.y + void {
+            let x = x0
+            while x <= hi.x + void {
+                out.push(rectangle(x - void / 2, y - void / 2, x + void / 2, y + void / 2))
+                x += stride
+            }
+            y += stride
+        }
+        if turned { out = rotated(out, c, s) }
+        return boolean(core, boolean(out, interior, .Intersection), .Difference)
+    }
+    let square = z.thieving == 2
+    let stride = z.thieving_size + z.thieving_gap
+    let radius = std.num.max(z.thieving_size / 2 - z.minimum / 2, 1)
+    let side = std.num.max(z.thieving_size - z.minimum, 1)
+    // KiCad rounds the drawn half up, but not the one it tests with.
+    let half = (side + 1) / 2
+    let centres = grow(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
+    let (tree, areas) = build_ring_index(centres)
+    let rays = ray_index(centres)
+    let x0 = grid_start(lo.x, stride, offset.x, 0)
+    let y = grid_start(lo.y, stride, offset.y, 0)
+    let odd = false
+    while y <= hi.y + radius {
+        let x = if z.thieving_stagger && odd { x0 + stride / 2 } else { x0 }
+        while x <= hi.x + radius {
+            let at = point(x, y)
+            if point_in_copper(centres, rays, tree, areas, at) {
+                out.push(if square { rectangle(x - half, y - half, x + half, y + half) } else { oval_outline(at, at, radius, z.max_error, 8) })
+            }
+            x += stride
+        }
+        y += stride
+        odd = !odd
+    }
+    if turned { rotated(out, c, s) } else { out }
+}
+
+/// The first grid line, moved by `shift`, which is no more than `reach` past `from`.
+priv fn grid_start(from: i64, stride: i64, shift: i64, reach: i64) -> i64 {
+    let at = from - from % stride + shift
+    while at - reach > from { at -= stride }
+    at
+}
+
+priv fn rotated(rings: Vec<Vec<Point>>, c: f64, s: f64) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for ring in rings {
+        let turned: Vec<Point> = []
+        for p in ring { turned.push(rotate_pt(p, c, s)) }
+        out.push(move turned)
+    }
+    out
+}
+
 /// KiCad's ZONE_FILLER::fillCopperZone, one layer of one zone.
 pub fn fill(z: Zone) -> Vec<Vec<Point>> {
     let (copper, _, _) = fill_told(z, .None)
@@ -1130,7 +1215,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     }
     let .Some((lo, hi)) = rings_bounds(copper) else { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     let cuts: Vec<Vec<Point>> = []
-    let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0
+    let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0 && z.thieving == 0
     let points = z.far_points
     for item in z.obstacles {
         if !overlaps_box(lo, hi, item.rings, item.gap) {
@@ -1236,10 +1321,12 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
             webs = grow(z, webs, -radius, .Chamfer, false)
             core = hatch_zone(core, z, hatch_guards(webs, cuts, z, max_extents))
         }
-        copper = regrow(z, core, bridges(core, z.minimum), radius)
+        copper = if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else { regrow(z, core, bridges(core, z.minimum), radius) }
         if !webs.is_empty() { copper = boolean(copper, webs, .Union) }
     } else if hatched {
         copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
+    } else if z.thieving > 0 {
+        copper = boolean(thieve(copper, z), [], .Union)
     }
     if copper.is_empty() { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     // Reinflated corners and spokes may stand beyond the zone, in a clearance
