@@ -150,6 +150,7 @@ pub struct Rules {
     pub back: Vec<pcbnew.outline.Area>
     /// Open courtyard chains per footprint.
     pub bad_courtyard: Vec<u64>
+    pub component_classes: Vec<Vec<str>>
     pub keepouts: Vec<u64>
     pub ties: Vec<Vec<u64>>
     pub has_pair_gap: bool = false
@@ -829,11 +830,108 @@ pub fn mate_name(net: str) -> Option<str> {
 
 // ---- preparation ----
 
+priv fn assignment_text(v: view std.json.Value, key: str) -> str {
+    let .Some(q) = v.get_view(key) else { return "" }
+    (q.as_str() ?? "").trim()
+}
+
+// Build comparisons from literal operands. Only CUSTOM contains rule syntax.
+priv fn assignment_term(mut r: Rules, key: str, a: str, b: str) -> u64 {
+    if a.is_empty() { return NONE }
+    if key == "CUSTOM" {
+        let x = Lex { s: a.clone(), at: 0, bad: "" }
+        let node = parse_or(mut r, mut x)
+        skip(mut x)
+        if !x.bad.is_empty() || x.at != x.s.len() {
+            r.notes.push("invalid component class expression: $a")
+            return put(mut r, Node { op: .Num, num: 0.0, args: [] })
+        }
+        return node
+    }
+    if key == "REFERENCE" {
+        let prop = put(mut r, Node { op: .Prop, text: "reference", args: [] })
+        let any = NONE
+        for part in a.split(",") {
+            let lit = put(mut r, Node { op: .Str, text: part.trim(), args: [] })
+            let term = two(mut r, .Eq, prop, lit)
+            any = if any == NONE { term } else { two(mut r, .Or, any, term) }
+        }
+        return any
+    }
+    if key == "FOOTPRINT_FIELD" || key == "SHEET_NAME" {
+        let lit = put(mut r, Node { op: .Str, text: a.clone(), args: [] })
+        if key == "SHEET_NAME" { return put(mut r, Node { op: .Call, text: "memberofsheet", args: [lit] }) }
+        if b.is_empty() { return NONE }
+        let prop = put(mut r, Node { op: .Call, text: "getfield", args: [lit] })
+        let target = put(mut r, Node { op: .Str, text: b.clone(), args: [] })
+        return two(mut r, .Eq, prop, target)
+    }
+    let prop = NONE
+    let lit = NONE
+    if key == "ROTATION" {
+        let parsed: Option<i64> = try std.num.parse_i64(a)
+        let .Some(angle) = parsed else { return NONE }
+        prop = put(mut r, Node { op: .Prop, text: "orientation", args: [] })
+        lit = put(mut r, Node { op: .Num, num: angle.to_f64(), args: [] })
+    } else if key == "SIDE" && a != "Any" {
+        prop = put(mut r, Node { op: .Prop, text: "layer", args: [] })
+        lit = put(mut r, Node { op: .Str, text: if a == "Front" { "F.Cu" } else { "B.Cu" }, args: [] })
+    } else if key == "FOOTPRINT" {
+        prop = put(mut r, Node { op: .Prop, text: "library link", args: [] })
+        lit = put(mut r, Node { op: .Str, text: a.clone(), args: [] })
+    } else { return NONE }
+    two(mut r, .Eq, prop, lit)
+}
+
+// Retain board-authored classes when the project changes. Dynamic
+// memberships belong to the prepared rule set, never to the source.
+priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
+    for fp in b.fps { r.component_classes.push(fp.classes.clone()) }
+    let .Some(settings) = root.get_view("component_class_settings") else { return }
+    let sheets = false
+    if settings.get_view("sheet_component_classes") is .Some(q) {
+        if q.get_view("enabled") is .Some(e) { sheets = e.as_bool() ?? false }
+    }
+    let terms: Vec<(str,u64)> = []
+    if settings.get_view("assignments") is .Some(rows) {
+        for j in 0..rows.len() {
+            let .Some(row) = rows.at_view(j) else { continue }
+            let name = assignment_text(row,"component_class")
+            if name.is_empty() { continue }
+            let op = if assignment_text(row,"conditions_operator") == "ALL" { Op.And } else { Op.Or }
+            let predicate = NONE
+            if row.get_view("conditions") is .Some(q) {
+                if q is .Object { keys, values } {
+                    for k in 0..keys.len() {
+                        let a = assignment_text(values[k],"primary")
+                        let v = assignment_text(values[k],"secondary")
+                        let node = assignment_term(mut r,keys[k],a,v)
+                        if node == NONE { continue }
+                        predicate = if predicate == NONE { node } else { two(mut r,op,predicate,node) }
+                    }
+                }
+            }
+            terms.push((name,predicate))
+        }
+    }
+    for i in 0..b.fps.len() {
+        let fp = b.fps[i]
+        let names = fp.classes.clone()
+        let c = Case { kind: .Assertion, a: fp.item, b: NONE, layer: if fp.back { 2 } else { 0 } }
+        for t in terms {
+            if (t.1 == NONE || holds(r,b,t.1,c)) && !names.contains(t.0) { names.push(t.0.clone()) }
+        }
+        if sheets && !fp.sheet.is_empty() && fp.sheet != "/" && !names.contains(fp.sheet) { names.push(fp.sheet.clone()) }
+        names.sort()
+        r.component_classes[i] = move names
+    }
+}
+
 /// Builds everything rule lookups need. `project` and `dru` may be empty.
 pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
     let r = Rules {
         rules: [], nets: [], index: [], notes: [], missing_profiles: [], conflicting_chains: [], nodes: [], areas: [], front: [], back: []
-        bad_courtyard: [], keepouts: [], ties: []
+        bad_courtyard: [], component_classes: [], keepouts: [], ties: []
     }
     for _ in 0..40 { r.index.push([]) }
     let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
@@ -863,6 +961,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
         r.back.push(if bk.open.is_empty() { pcbnew.outline.store(mut b.geo, bk.rings, 5000) } else { pcbnew.outline.none() })
     }
     for i in 0..b.items.len() { r.ties.push(tie_nets(b, i)) }
+    assign_components(mut r, b, root)
     load(mut r, b, dru)
     r
 }
@@ -930,9 +1029,9 @@ priv fn same(r: Rules, b: pcbnew.board.Board, x: Val, y: Val) -> Option<bool> {
         return .Some(like(text_of(r, y), r.nets[net].name))
     }
     if x is .Parts { fp } {
-        if y is .Parts { fp: other } { return .Some(b.fps[fp].classes == b.fps[other].classes) }
+        if y is .Parts { fp: other } { return .Some(r.component_classes[fp] == r.component_classes[other]) }
         if y is .Text { s } {
-            for c in b.fps[fp].classes { if like(s, c) { return .Some(true) } }
+            for c in r.component_classes[fp] { if like(s, c) { return .Some(true) } }
         }
         return .Some(false)
     }
@@ -977,7 +1076,17 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
             if it == NONE { return .Undef }
             property(r, b, it, n.text, c)
         }
-        .Call => yes(call(r, b, n, c))
+        .Call => {
+            if n.text == "getfield" && n.args.len() == 1 {
+                let i = subject(b, n, c)
+                if i == NONE || b.items[i].fp == NONE { return .Undef }
+                let key = text_of(r, value(r, b, n.args[0], c))
+                let f = b.fps[b.items[i].fp]
+                if f.fields.get_view(key) is .Some(v) { return txt(v.to_owned()) }
+                return txt("")
+            }
+            yes(call(r, b, n, c))
+        }
     }
 }
 
@@ -1121,7 +1230,7 @@ priv fn property(r: Rules, b: pcbnew.board.Board, i: u64, p: str, c: Case) -> Va
         if p == "do not populate" { return yes(f.dnp) }
         if p == "component class" {
             let s = ""
-            for k in f.classes { s = if s.is_empty() { k.clone() } else { "$s,$k" } }
+            for k in r.component_classes[it.fp] { s = if s.is_empty() { k.clone() } else { "$s,$k" } }
             return txt(s)
         }
         if it.kind != .Footprint { return property(r, b, f.item, p, c) }
@@ -1168,7 +1277,7 @@ priv fn call(r: Rules, b: pcbnew.board.Board, n: Node, c: Case) -> bool {
             }
             false
         }
-        "memberoffootprint" => it.fp != NONE && it.kind != .Footprint && selects(b, it.fp, arg)
+        "memberoffootprint" => it.fp != NONE && it.kind != .Footprint && selects(r, b, it.fp, arg)
         "memberofsheet" => it.fp != NONE && (wild(arg, b.fps[it.fp].sheet) || wild("$arg/", b.fps[it.fp].sheet))
         "memberofsheetorchildren" => it.fp != NONE && (wild("$arg*", b.fps[it.fp].sheet))
         "indiffpair" => {
@@ -1186,18 +1295,18 @@ priv fn call(r: Rules, b: pcbnew.board.Board, n: Node, c: Case) -> bool {
         "hasexactnetclass" => connected(b, i) && r.nets[it.net].name == arg
         "hascomponentclass" => {
             if it.fp == NONE { return false }
-            for k in b.fps[it.fp].classes { if wild(arg, k) { return true } }
+            for k in r.component_classes[it.fp] { if wild(arg, k) { return true } }
             false
         }
         _ => false
     }
 }
 
-priv fn selects(b: pcbnew.board.Board, fp: u64, arg: str) -> bool {
+priv fn selects(r: Rules, b: pcbnew.board.Board, fp: u64, arg: str) -> bool {
     let f = b.fps[fp]
     if arg.starts_with(r"${Class:") {
         let k: view str = arg[8..arg.len() - 1]
-        for c in f.classes { if like(k, c) { return true } }
+        for c in r.component_classes[fp] { if like(k, c) { return true } }
         return false
     }
     if arg.contains(":") { wild(arg, f.lib_id) } else { wild(arg, f.reference) }
@@ -1219,7 +1328,7 @@ priv fn in_courtyard(r: Rules, b: pcbnew.board.Board, i: u64, arg: str, c: Case,
         let bk = r.back[f]
         let near = pcbnew.geom.box_hits(it.bb, fr.bb) || pcbnew.geom.box_hits(it.bb, bk.bb)
         if !near { continue }
-        if to - from > 1 && !selects(b, f, arg) { continue }
+        if to - from > 1 && !selects(r, b, f, arg) { continue }
         let flip = b.fps[f].back
         let use_front = sides == 3 || (sides == 1) != flip
         let use_back = sides == 3 || (sides == 2) != flip

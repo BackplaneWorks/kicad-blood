@@ -1124,6 +1124,71 @@ priv fn net_of(b: pcbnew.board.Board, i: u64) -> u64 {
     if !pcbnew.rules.connected(b, i) || (it.kind == .Shape && it.net == 0) { NONE } else { it.net }
 }
 
+// Arc tessellation error is comparable to the DRC epsilon. Measure
+// against the circular centreline for tracks and point-like vias.
+priv fn circular_gap(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P,
+                     u: pcbnew.geom.P, v: pcbnew.geom.P, radii: i64) -> Option<pcbnew.geom.Hit> {
+    let .Some(circle) = pcbnew.geom.arc_center(a,m,z) else { return .None }
+    let c = circle.0
+    let radius = pcbnew.geom.norm(c,a)
+    if radius < 1.0 || radius >= 1073741823.0 { return .None }
+    let start = pcbnew.geom.angle_of(c,a)
+    let span = pcbnew.geom.arc_sweep(a,m,z,c)
+    let left = pcbnew.geom.point_seg(a,u,v)
+    let right = pcbnew.geom.point_seg(z,u,v)
+    let best = if left.d < right.d { left } else { right }
+    best.d = best.d.sqrt()
+    let points: Vec<pcbnew.geom.P> = [u]
+    if u != v {
+        points.push(v)
+        points.push(pcbnew.geom.point_seg(c,u,v).at)
+        let dx = (v.x-u.x).to_f64()
+        let dy = (v.y-u.y).to_f64()
+        let x = (c.x-u.x).to_f64()
+        let y = (c.y-u.y).to_f64()
+        let len2 = dx*dx+dy*dy
+        let projection = (x*dx+y*dy)/len2
+        let cross = x*dy-y*dx
+        let delta = (radius*radius-cross*cross/len2)/len2
+        if delta >= 0.0 {
+            for t in [projection-delta.sqrt(),projection+delta.sqrt()] {
+                if t >= 0.0 && t <= 1.0 {
+                    points.push(pcbnew.geom.pt(u.x+pcbnew.geom.round(dx*t),u.y+pcbnew.geom.round(dy*t)))
+                }
+            }
+        }
+    }
+    for p in points {
+        let angle = pcbnew.geom.angle_of(c,p)-start
+        if span < 0.0 { angle = -angle }
+        if angle < 0.0 { angle += 6.283185307179586 }
+        if angle > (if span < 0.0 { -span } else { span }) { continue }
+        let d = pcbnew.geom.norm(c,p)-radius
+        let dist = if d < 0.0 { -d } else { d }
+        if dist < best.d {
+            best.d = dist
+            best.at = p
+        }
+    }
+    best.d = std.f64.max(0.0,best.d-radii.to_f64())
+    .Some(best)
+}
+
+priv fn wire_gap(b: pcbnew.board.Board, i: u64, j: u64, sx: pcbnew.geom.Span,
+                 sy: pcbnew.geom.Span, limit: i64) -> pcbnew.geom.Hit {
+    if sx.len == 1 && sy.len == 1 && (b.items[i].kind == .Arc || b.items[j].kind == .Arc) {
+        let (x,y) = if b.items[i].kind == .Arc { (i,j) } else { (j,i) }
+        let arc = b.items[x]
+        let other = b.items[y]
+        if other.kind is .Track | .Via {
+            let end = if other.kind == .Via { other.at } else { other.end }
+            let radii = b.geo.prims[sx.first].r + b.geo.prims[sy.first].r
+            if circular_gap(arc.at,arc.mid,arc.end,other.at,end,radii) is .Some(h) { return h }
+        }
+    }
+    pcbnew.geom.gap(b.geo,sx,sy,limit)
+}
+
 /// Track, via or graphic `i` against non-zone copper `j` on one layer.
 priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, from: u64, to: u64, layer: u64) {
     let r = s.rules
@@ -1153,7 +1218,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     return
                 }
             }
-            let h = pcbnew.geom.gap(b.geo, sx, sy, c)
+            let h = wire_gap(b, i, j, sx, sy, c)
             if h.d < pcbnew.geom.FAR && hit(h, c) {
                 if (nx != NONE && nx != 0 && tied(b, nx, layer, h.at, j)) || (ny != NONE && ny != 0 && tied(b, ny, layer, h.at, i)) {
                     // Allowed by the net tie.
