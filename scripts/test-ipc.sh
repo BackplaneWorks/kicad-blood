@@ -31,6 +31,7 @@ if [ $# -gt 0 ]; then BOARDS=("$@"); else
         "$P/private_middle/private_middle.kicad_pcb")
 fi
 
+python3 -c "import shapely.geometry, shapely.ops" || { echo "Refill geometry checks require Python Shapely" >&2; exit 1; }
 echo "==> Types and unit tests"
 blood check pkg/kicad_ipc pkg/kicad_ipc_server
 # Let Blood select the VM for deterministic fiber tests. The native engine
@@ -70,7 +71,7 @@ echo "==> Footprint preservation and FlipItems geometry"
 python3 pkg/kicad_ipc/test/footprint_test.py "$BIN" "$COEDIT"
 echo "==> Zones read, edited and saved as KiCad does"
 python3 pkg/kicad_ipc/test/zone_test.py "$BIN" "${BOARDS[@]}"
-echo "==> Pours refilled as KiCad does"
+echo "==> Compare refilled copper by zone and layer, including missing and extra pieces"
 python3 pkg/kicad_ipc/test/refill_test.py "$BIN" "${BOARDS[@]}"
 echo "==> KiCad DRC on saved IPC fills versus KiCad's own refill"
 python3 pkg/kicad_ipc/test/refill_drc_live.py "$BIN" \

@@ -1,35 +1,56 @@
 """RefillZones against KiCad's own api-server: copper area and island count
 of every zone on every layer after both refill the same board.
 
-Fails when a pour is lost or appears, or a board's copper is off by more than
-0.5 %. Smaller differences of single pours are printed: the fill engine still
-has some, mostly specks under vias of the same net.
-
-KNOWN lists boards the fill engine still gets wrong: they are run and reported,
-and do not fail the check. Take a board off the list once it passes.
+Fails on a lost or new pour, a total-area error above 0.5%, or any single
+connected missing or extra piece above 0.01 mm² in a zone on one layer.
+Requires Shapely to compare geometry, including holes.
 
   refill_test.py SERVER BOARD.kicad_pcb ...   boards are copied, never written"""
-import sys, time
+import os, sys, time
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 from concurrent.futures import ThreadPoolExecutor
 from kipc import fields, ld, one
 from zone_test import ORACLE, session, zones
 
 
-KNOWN = {}
+MAX_PIECE_MM2 = 0.01
 
 
 def signed(v):
     return v - (1 << 64) if v >> 63 else v
 
 
-def area(line):
-    """Shoelace area in mm2 of a ring of points."""
+def ring(line):
     pts = []
     for n, _, node in fields(line):
         if n == 1:
             p = one(node, 1)
             pts.append((signed(one(p, 1, 0)) / 1e6, signed(one(p, 2, 0)) / 1e6))
-    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))) / 2
+    return pts
+
+
+def copper(polys):
+    # KiCad fractures holes into the outline with zero-width bridges.
+    # Clean these before the union so a bridge never counts as copper.
+    shapes = []
+    for p in polys:
+        shape = Polygon(ring(one(p, 1)), [ring(h) for k, _, h in fields(p) if k == 2])
+        shapes.append(shape if shape.is_valid else shape.buffer(0))
+    return unary_union(shapes)
+
+
+def largest(shape):
+    if shape.is_empty:
+        return 0.0
+    if shape.geom_type == "Polygon":
+        return shape.area
+    return max((largest(part) for part in getattr(shape, "geoms", ())), default=0.0)
+
+
+def pieces(mine, ref):
+    # Do not let a gain offset a loss or join them through a shared edge.
+    return largest(ref.difference(mine)), largest(mine.difference(ref))
 
 
 def middle(line):
@@ -40,7 +61,7 @@ def middle(line):
 
 
 def filled(z):
-    """{(zone, layer): (islands, mm2)}. A teardrop gets a new id when KiCad
+    """{(zone, layer): (islands, geometry)}. A teardrop gets a new id when KiCad
     refills, so it goes by its place."""
     out = {}
     for uid, b in z.items():
@@ -50,9 +71,9 @@ def filled(z):
             if n != 10:
                 continue
             polys = [p for k, _, p in fields(one(f, 2)) if k == 1]
-            total = sum(area(one(p, 1)) - sum(area(h) for k, _, h in fields(p) if k == 2) for p in polys)
-            out[uid, one(f, 1, 0)] = (len(polys), total)
-    return out
+            key = uid, one(f, 1, 0)
+            out.setdefault(key, []).extend(polys)
+    return {k: (len(v), copper(v)) for k, v in out.items()}
 
 
 def run(argv, board):
@@ -74,7 +95,7 @@ def run(argv, board):
 
 def main(server, boards):
     bad = 0
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(int(os.environ.get("REFILL_JOBS", "3"))) as pool:
         jobs = [(b, pool.submit(run, [server], b), pool.submit(run, ORACLE, b)) for b in boards]
     for b, x, y in jobs:
         name = b.split("/")[-1]
@@ -83,22 +104,33 @@ def main(server, boards):
         except AssertionError as e:
             print(name, "FAILED", e); bad += 1; continue
         off, gone = [], []
+        worst = (0.0, None, 0.0, 0.0)
+        empty = (0, Polygon())
         for k in sorted(mine.keys() | ref.keys()):
-            (i, a), (j, c) = mine.get(k, (0, 0.0)), ref.get(k, (0, 0.0))
+            i, actual = mine.get(k, empty)
+            j, expected = ref.get(k, empty)
+            a, c = actual.area, expected.area
+            missing, extra = pieces(actual, expected)
             if min(a, c) < 0.01 < max(a, c) and max(a, c) > 0.1:
-                gone.append((k, a, c))
-            if i != j or abs(a - c) > max(0.02, 0.002 * c):
-                off.append((abs(a - c), k, i, a, j, c))
-        print(f"{name}: {len(ref)} fills, {len(off)} differ, total {sum(v[1] for v in mine.values()):.2f} / KiCad {sum(v[1] for v in ref.values()):.2f} mm2, {t1:.2f} s / {t2:.2f} s")
-        total = [sum(v[1] for v in x.values()) for x in (mine, ref)]
-        wrong = gone or abs(total[0] - total[1]) > 0.005 * total[1]
+                gone.append(k)
+            peak = max(missing, extra)
+            if peak > worst[0]:
+                worst = (peak, k, missing, extra)
+            if peak > MAX_PIECE_MM2 or i != j or abs(a - c) > max(0.02, 0.002 * c):
+                off.append((peak, k, missing, extra, i, a, j, c))
+        total = [sum(v[1].area for v in fills.values()) for fills in (mine, ref)]
+        over = sum(row[0] > MAX_PIECE_MM2 for row in off)
+        wrong = bool(gone or over or abs(total[0] - total[1]) > 0.005 * total[1])
+        bad += wrong
+        print(f"{name}: {len(ref)} fills, {len(off)} outside tolerance, "
+              f"total {total[0]:.2f} / KiCad {total[1]:.2f} mm2, {t1:.2f} s / {t2:.2f} s")
+        if worst[1] is not None and not off:
+            print(f"   worst {worst[1][0]} layer {worst[1][1]}: missing {worst[2]:.8f}, extra {worst[3]:.8f} mm2")
         if wrong:
-            bad += name not in KNOWN
-            print("   KNOWN FAILURE, " + KNOWN[name] if name in KNOWN else "   FAILED", "-", len(gone), "pours lost or new", gone[:3])
-        elif name in KNOWN:
-            print("   passes now: take it off KNOWN")
-        for _, k, i, a, j, c in sorted(off, reverse=True)[:4]:
-            print(f"   {k[0][:20] if k[0][0] == 't' else k[0][:8]} layer {k[1]}: {i} islands {a:.3f} mm2, KiCad {j} islands {c:.3f} mm2")
+            print(f"   FAILED: {len(gone)} pours lost or new, fills with a piece > {MAX_PIECE_MM2} mm2: {over}")
+        for _, k, missing, extra, i, a, j, c in sorted(off, reverse=True)[:max(4, over)]:
+            print(f"   {k[0]} layer {k[1]}: largest missing {missing:.6f}, extra {extra:.6f} mm2, "
+                  f"{i} islands {a:.3f} mm2, KiCad {j} islands {c:.3f} mm2")
     return bad
 
 
