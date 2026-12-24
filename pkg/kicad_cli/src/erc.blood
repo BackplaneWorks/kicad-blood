@@ -8,14 +8,20 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
 }
 
 priv fn library_home() -> eeschema.erc.LibraryHome needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "."
-    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
-    let config = std.sys.Env.var("KICAD_CONFIG_HOME") ?? "$xdg/kicad"
-    let runtime = std.sys.Env.var("KICAD_RUNTIME") ?? "/usr"
-    let stock = std.sys.Env.var("KICAD_STOCK_DATA_HOME") ?? "$runtime/share/kicad"
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    let root = if std.os.windows() { std.sys.Env.var("APPDATA") ?? "$home/AppData/Roaming" }
+        else if std.os.macos() { "$home/Library/Preferences" }
+        else { std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config" }
+    let config = kicad_cli.paths.portable(std.sys.Env.var("KICAD_CONFIG_HOME") ?? "$root/kicad")
+    let runtime = std.sys.Env.var("KICAD_RUNTIME") ?? (if std.os.windows() {
+        let programs = std.sys.Env.var("ProgramFiles") ?? "C:/Program Files"
+        "$programs/KiCad/10.99"
+    } else if std.os.macos() { "/Applications/KiCad/KiCad.app/Contents" } else { "/usr" })
+    let data = if std.os.macos() { "$runtime/SharedSupport" } else { "$runtime/share/kicad" }
+    let stock = kicad_cli.paths.portable(std.sys.Env.var("KICAD_STOCK_DATA_HOME") ?? data)
     let h = eeschema.erc.LibraryHome.new("$config/10.99", stock)
     for key in ["KICAD10_SYMBOL_DIR","KICAD10_FOOTPRINT_DIR","KICAD10_TEMPLATE_DIR"] {
-        if std.sys.Env.var(key) is .Some(v) { h.vars.insert(key.clone(), move v) }
+        if std.sys.Env.var(key) is .Some(v) { h.vars.insert(key.clone(), kicad_cli.paths.portable(v)) }
     }
     h
 }
@@ -33,7 +39,8 @@ priv fn check(path: str, name: str, defines: [(str,str)]) -> eeschema.erc.ErcRun
     for pair in defines { settings.text_vars.insert(pair.0.clone(), pair.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings)?
     let model = eeschema.erc.Model.build(move screens, settings, name)
-    let dir = std.path.parent(path) catch { _ => "." }
+    let folder = kicad_cli.paths.parent(path)
+    let dir = if folder.is_empty() { "." } else { folder.clone() }
     model.check_libraries(home, dir, file.is_some(), settings.symbol_parity)
     if !settings.drawing_sheet.is_empty() { model.check_drawing_sheet(home, dir, settings.drawing_sheet, settings) }
     let report = eeschema.erc.report(model, settings, eeschema.erc.check(model, settings))
@@ -115,16 +122,15 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let parts = v.split("=")
                 if parts.len() < 2 || parts[0].is_empty() { return error("Expected KEY=VALUE") }
                 defines.push((parts[0].clone(),v[parts[0].len()+1..v.len()].clone()))
-            } else { dest = v.clone() }
+            } else { dest = kicad_cli.paths.portable(v) }
         } else if a.starts_with("-") || !path.is_empty() { return error("Unexpected argument $a") }
-        else { path = a.clone() }
+        else { path = kicad_cli.paths.portable(a) }
     }
     if path.is_empty() { return error("Missing input file") }
     if fmt != "json" && fmt != "report" { return error("Invalid report format") }
     if unit != "mm" && unit != "mils" && unit != "in" { return error("Invalid units specified") }
     if !errors && !warnings && !exclusions { errors = true; warnings = true }
-    let parts = path.split("/")
-    let source = parts[parts.len()-1].clone()
+    let source = kicad_cli.paths.leaf(path)
     let stem = if source.ends_with(".kicad_sch") { source[0..source.len()-10].clone() } else { source.clone() }
     if dest.is_empty() { dest = if fmt == "json" { "$stem-erc.json" } else { "$stem-erc.rpt" } }
     let result = check(path, stem, defines) catch {
@@ -161,9 +167,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let raw = report.rpt(result.model, result.settings, date)
         format_report(raw, labels, unit)
     }
-    if (try std.path.parent(dest)).ok() is .Some(dir) {
-        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Stdio.eprintln("Failed to create $dir"); return 4 } } }
-    }
+    let dir = kicad_cli.paths.parent(dest)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Stdio.eprintln("Failed to create $dir"); return 4 } } }
     std.sys.write_text(dest, text) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 4 } }
     let count = report.rows.len()
     std.sys.Stdio.write_out("Found $count violations\nSaved ERC Report to $dest\n") catch { _ => return 4 }

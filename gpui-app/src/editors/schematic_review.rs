@@ -136,18 +136,16 @@ fn parse_lib_symbols(root: &Sexpr) -> HashMap<String, LibSymbolPins> {
 
 /// Transform a symbol-local Y-up pin position into sheet Y-down coordinates.
 fn transform_pin(sym_at: XY, angle_deg: f64, mirror_x: bool, mirror_y: bool, pin_xy: XY) -> XY {
-    let mut px = pin_xy[0];
-    let mut py = pin_xy[1];
-    if mirror_x {
-        py = -py;
-    }
-    if mirror_y {
-        px = -px;
-    }
+    // KiCad mirrors about the sheet axes, after rotating the library
+    // pin. Reversing this order swaps opposite pins on 90° jumpers.
+    let [px, py] = pin_xy;
     let (s, c) = angle_deg.to_radians().sin_cos();
     let rx = px * c - py * s;
     let ry = px * s + py * c;
-    [sym_at[0] + rx, sym_at[1] - ry]
+    [
+        sym_at[0] + if mirror_y { -rx } else { rx },
+        sym_at[1] + if mirror_x { ry } else { -ry },
+    ]
 }
 
 /// Kind of schematic item matched by a Review Focus query.
@@ -214,6 +212,9 @@ pub struct SheetConnectivity {
     pub net_uuids: BTreeMap<String, Vec<String>>,
     /// Net name -> component symbol UUIDs connected to this net.
     pub net_symbols: BTreeMap<String, Vec<String>>,
+    /// Names the project assigned to each locally drawn net. A label on
+    /// a reused sheet can stand for a different net on each instance.
+    pub project_names: BTreeMap<String, BTreeSet<String>>,
     /// Net name -> representative anchor point in mm (for callout pins).
     pub net_anchors: HashMap<String, XY>,
     /// Net name -> bounding box of all wire/label/pin geometry on this sheet.
@@ -254,7 +255,11 @@ impl SheetConnectivity {
 
     pub fn from_str(file: PathBuf, name: String, text: &str) -> Result<Self, String> {
         let root = sexpr::parse(text).map_err(|e| format!("{}: {e}", file.display()))?;
-        let lib_pins = parse_lib_symbols(&root);
+        Self::with_netlist(file, name, &root, None)
+    }
+
+    pub(crate) fn with_netlist(file: PathBuf, name: String, root: &Sexpr, netlist: Option<&Sexpr>) -> Result<Self, String> {
+        let lib_pins = parse_lib_symbols(root);
 
         let mut wires = Vec::new();
         let mut labels = Vec::new();
@@ -484,6 +489,51 @@ impl SheetConnectivity {
             canonical_nets.entry(r).or_default().extend(names);
         }
 
+        // Match through component pins, never by comparing just the last
+        // path segment. A child named EN can connect to e.g. /USB_EN2.
+        // The local geometry remains authoritative for wire and label UUIDs.
+        let mut project_names = BTreeMap::<String, BTreeSet<String>>::new();
+        if let Some(nets) = netlist.and_then(|n| n.get("nets")) {
+            let mut by_pin = HashMap::new();
+            for net in nets.all("net") {
+                let Some(name) = net.get("name").map(|n| n.arg(0)) else { continue };
+                for pin in net.all("node") {
+                    if let (Some(r), Some(p)) = (pin.get("ref"), pin.get("pin")) {
+                        by_pin.insert((r.arg(0), p.arg(0)), name.clone());
+                    }
+                }
+            }
+            let mut instance_refs = HashMap::new();
+            for sym in root.all("symbol") {
+                let Some(instances) = sym.get("instances") else { continue };
+                let refs: BTreeSet<_> = instances.all("project")
+                    .flat_map(|project| project.all("path"))
+                    .filter_map(|p| p.get("reference").map(|r| r.arg(0)))
+                    .collect();
+                instance_refs.insert(node_uuid(sym), refs);
+            }
+            let mut resolved = HashMap::<usize, BTreeSet<String>>::new();
+            for s in symbols.iter().filter(|s| !s.is_power) {
+                for (number, p) in &s.pin_positions {
+                    let r = dsu.find(pt_id[&bucket(*p)]);
+                    let Some(local) = canonical_nets.get(&r) else { continue };
+                    for reference in std::iter::once(&s.reference)
+                        .chain(instance_refs.get(&s.uuid).into_iter().flatten())
+                    {
+                        if let Some(net) = by_pin.get(&(reference.clone(), number.clone())) {
+                            resolved.entry(r).or_default().insert(net.clone());
+                            for alias in local {
+                                project_names.entry(alias.clone()).or_default().insert(net.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for (point, names) in resolved {
+                canonical_nets.entry(point).or_default().extend(names);
+            }
+        }
+
         let mut net_uuids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut net_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut net_anchors: HashMap<String, XY> = HashMap::new();
@@ -608,6 +658,7 @@ impl SheetConnectivity {
         Ok(Self {
             file,
             name,
+            project_names,
             net_uuids: net_uuids
                 .into_iter()
                 .map(|(k, v)| (k, v.into_iter().collect()))
@@ -866,12 +917,45 @@ mod tests {
         assert_eq!(conn.ref_uuids.get("R1").unwrap(), &vec!["sym-r1".to_string()]);
     }
 
+    #[test]
+    fn mirrored_quarter_turn_preserves_jumper_pin_order() {
+        let at = [10., 10.];
+        assert_eq!(transform_pin(at, 90., true, false, [-4., 0.]), [10., 6.]);
+        assert_eq!(transform_pin(at, 90., true, false, [4., 0.]), [10., 14.]);
+        assert_eq!(transform_pin(at, 270., false, true, [0., 4.]), [6., 10.]);
+    }
+
+    #[test]
+    fn repeated_sheet_uses_each_parent_net_name_on_the_same_wire() {
+        let text = SAMPLE_SCH.replace(
+            r#"(uuid "sym-r1")"#,
+            r#"(uuid "sym-r1") (instances (project "demo"
+                (path "/root/a" (reference "R1"))
+                (path "/root/b" (reference "R2"))))"#,
+        );
+        let root = sexpr::parse(&text).unwrap();
+        let list = sexpr::parse(r#"(export (nets
+            (net (name "/Data1") (node (ref "R1") (pin "2")))
+            (net (name "/Data2") (node (ref "R2") (pin "2")))
+            (net (name "+3V3") (node (ref "R1") (pin "1")))))"#).unwrap();
+        let sheet = SheetConnectivity::with_netlist(
+            PathBuf::new(), String::new(), &root, Some(&list),
+        ).unwrap();
+        for net in ["/Data1", "/Data2"] {
+            assert_eq!(sheet.net_uuids[net], sheet.net_uuids["I2C_SDA"]);
+            assert!(!sheet.net_uuids[net].iter().any(|id| id == "w-vcc-1"));
+        }
+    }
+
     /// Compares with KiCad's netlist: `kicad-cli sch export netlist --format kicadsexpr`.
     #[test]
     #[ignore = "requires KICAD_TEST_SCH and KICAD_TEST_NET"]
     fn nets_reach_the_same_parts_as_in_kicad() {
         let var = |v| PathBuf::from(std::env::var_os(v).unwrap());
-        let conn = SheetConnectivity::from_file(&var("KICAD_TEST_SCH")).unwrap();
+        let path = var("KICAD_TEST_SCH");
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let conn = doc.review_connectivity().unwrap();
+        let local = SheetConnectivity::from_file(&path).unwrap();
         let text = std::fs::read_to_string(var("KICAD_TEST_NET")).unwrap();
         let list = sexpr::parse(&text).unwrap();
         let of: HashMap<&str, &str> =
@@ -882,20 +966,19 @@ mod tests {
             nets.insert(net.get("name").unwrap().arg(0), refs.collect());
         }
         let (mut same, mut other, mut wrong) = (0, vec![], vec![]);
-        for (name, ids) in &conn.net_symbols {
+        for (name, ids) in &local.net_symbols {
             let ours: BTreeSet<String> = ids.iter().map(|id| of[id.as_str()].to_owned()).collect();
-            // A label's net has the sheet's path in front.
-            let theirs: Vec<_> = nets.iter().filter(|(n, r)| (*n == name || n.ends_with(&format!("/{name}"))) && !r.is_empty()).collect();
+            let theirs: Vec<_> = nets.iter().filter(|(n, r)| conn.project_names.get(name).is_some_and(|names| names.contains(*n)) && !r.is_empty()).collect();
             if theirs.is_empty() {
                 other.push(name);
-            } else if theirs.iter().any(|(_, r)| **r == ours) {
+            } else if theirs.iter().any(|(net, r)| **r == ours && conn.net_symbols.get(*net) == Some(ids) && conn.net_uuids.contains_key(*net)) {
                 same += 1;
             } else {
                 wrong.push(format!("{name}: {ours:?} {theirs:?}"));
             }
         }
         eprintln!("{same} same, {} named otherwise {other:?}", other.len());
-        assert!(wrong.is_empty() && (same > 0 || conn.net_symbols.is_empty()), "{wrong:#?}");
+        assert!(wrong.is_empty() && other.is_empty() && same == local.net_symbols.len(), "{wrong:#?}");
     }
 
     #[test]

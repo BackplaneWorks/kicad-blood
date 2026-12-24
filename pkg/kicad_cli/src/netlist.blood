@@ -121,6 +121,8 @@ priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sy
 
     if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
     if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
+    if format == "kicadxml" { return kicadxml_text(model, path, proj_name, timestamp()) }
+    if format == "allegro" { return allegro_text(model, excluded, path, timestamp()) }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("(export\n\t(version \"E\")\n\t(design\n")
     o.push_str("\t\t(source ${esc(path)})\n")
@@ -331,6 +333,189 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
     nets
 }
 
+priv fn xml_esc(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { o.push_str("&amp;") }
+        else if c == '<' { o.push_str("&lt;") }
+        else if c == '>' { o.push_str("&gt;") }
+        else if c == '"' { o.push_str("&quot;") }
+        else { o.push_byte(c) }
+    }
+    o.to_str() ?? s.clone()
+}
+
+priv fn kicadxml_text(model: eeschema.erc.Model, path: str, proj_name: str, now_ts: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<export version=\"E\">\n  <design>\n")
+    o.push_str("    <source>${xml_esc(path)}</source>\n")
+    o.push_str("    <date>${xml_esc(now_ts)}</date>\n")
+    o.push_str("    <tool>Eeschema 10.99.0-bp.17.4</tool>\n")
+    for sh in model.sheets {
+        let num = if sh.page.is_empty() { "1" } else { sh.page.clone() }
+        let ts = sheet_tstamps(sh.uuid_path)
+        let src_base = base_name(sh.file)
+        o.push_str("    <sheet number=\"${xml_esc(num)}\" name=\"${xml_esc(sh.human_path)}\" tstamps=\"${xml_esc(ts)}\">\n")
+        o.push_str("      <title_block>\n")
+        o.push_str("        <title>${xml_esc(sh.title_block.title)}</title>\n")
+        o.push_str("        <company>${xml_esc(sh.title_block.company)}</company>\n")
+        o.push_str("        <rev>${xml_esc(sh.title_block.rev)}</rev>\n")
+        if sh.title_block.date.is_empty() { o.push_str("        <date/>\n") }
+        else { o.push_str("        <date>${xml_esc(sh.title_block.date)}</date>\n") }
+        o.push_str("        <source>${xml_esc(src_base)}</source>\n")
+        o.push_str("      </title_block>\n    </sheet>\n")
+    }
+    o.push_str("  </design>\n")
+
+    let comp_indices: Vec<(str, u64)> = []
+    let seen_refs: Set<str> = Set.new()
+    for i in 0..model.symbols.len() {
+        let sym = model.symbols[i]
+        if sym.power || sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
+        if !seen_refs.insert(sym.reference.clone()) { continue }
+        comp_indices.push((sym.reference.clone(), i))
+    }
+    comp_indices.sort_by { a, b => a.0.cmp(b.0) }
+
+    let libparts_seen: Set<str> = Set.new()
+    let libparts_list: Vec<(str, str)> = []
+    let libs_seen: Set<str> = Set.new()
+    let libs_list: Vec<str> = []
+
+    o.push_str("  <components>\n")
+    for pair in comp_indices {
+        let sym = model.symbols[pair.1]
+        let (lib_name, part_name) = split_lib_id(sym.lib_id)
+        if !lib_name.is_empty() && libs_seen.insert(lib_name.clone()) { libs_list.push(lib_name.clone()) }
+        if !sym.lib_id.is_empty() && libparts_seen.insert(sym.lib_id.clone()) {
+            libparts_list.push((lib_name.clone(), part_name.clone()))
+        }
+        let sh = model.sheets[sym.sheet]
+        let ts = sheet_tstamps(sh.uuid_path)
+        o.push_str("    <comp ref=\"${xml_esc(sym.reference)}\">\n")
+        o.push_str("      <value>${xml_esc(sym.value)}</value>\n")
+        if !sym.footprint.is_empty() { o.push_str("      <footprint>${xml_esc(sym.footprint)}</footprint>\n") }
+        o.push_str("      <fields>\n")
+        for f in sym.fields {
+            if f.name == "Reference" || f.name == "Value" { continue }
+            if f.shown.is_empty() {
+                o.push_str("        <field name=\"${xml_esc(f.name)}\"/>\n")
+            } else {
+                o.push_str("        <field name=\"${xml_esc(f.name)}\">${xml_esc(f.shown)}</field>\n")
+            }
+        }
+        o.push_str("      </fields>\n")
+        o.push_str("      <libsource lib=\"${xml_esc(lib_name)}\" part=\"${xml_esc(part_name)}\"/>\n")
+        o.push_str("      <sheetpath names=\"${xml_esc(sh.human_path)}\" tstamps=\"${xml_esc(ts)}\"/>\n")
+        o.push_str("      <tstamps>${xml_esc(sym.id)}</tstamps>\n")
+        o.push_str("    </comp>\n")
+    }
+    o.push_str("  </components>\n")
+
+    libparts_list.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
+    o.push_str("  <libparts>\n")
+    for lp in libparts_list {
+        o.push_str("    <libpart lib=\"${xml_esc(lp.0)}\" part=\"${xml_esc(lp.1)}\"/>\n")
+    }
+    o.push_str("  </libparts>\n")
+
+    libs_list.sort_by { a, b => a.cmp(b) }
+    o.push_str("  <libraries>\n")
+    for ln in libs_list {
+        o.push_str("    <library logical=\"${xml_esc(ln)}\"/>\n")
+    }
+    o.push_str("  </libraries>\n")
+
+    let nets = net_rows(model)
+    o.push_str("  <nets>\n")
+    for idx in 0..nets.len() {
+        let nr = nets[idx]
+        let xname = nr.name.replace("{slash}", "/")
+        o.push_str("    <net code=\"${idx + 1}\" name=\"${xml_esc(xname)}\" class=\"Default\">\n")
+        for nd in nr.nodes {
+            if nd.pin_fn.is_empty() {
+                o.push_str("      <node ref=\"${xml_esc(nd.ref_des)}\" pin=\"${xml_esc(nd.pin)}\" pintype=\"${xml_esc(nd.pin_type)}\"/>\n")
+            } else {
+                o.push_str("      <node ref=\"${xml_esc(nd.ref_des)}\" pin=\"${xml_esc(nd.pin)}\" pinfunction=\"${xml_esc(nd.pin_fn)}\" pintype=\"${xml_esc(nd.pin_type)}\"/>\n")
+            }
+        }
+        o.push_str("    </net>\n")
+    }
+    let _p = proj_name
+    o.push_str("  </nets>\n</export>\n")
+    o.to_str() ?? ""
+}
+
+priv fn allegro_sanitize_pkg(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            o.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            o.push_byte(c + 32)
+        } else {
+            o.push_byte('_')
+        }
+    }
+    o.to_str() ?? s.clone()
+}
+
+priv fn allegro_text(model: eeschema.erc.Model, excluded: Set<str>, path: str, now_ts: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("(NETLIST)\n(Source: $path)\n(Date: $now_ts)\n$$PACKAGES\n")
+
+    // Group non-power on-board components by (footprint, value)
+    let pkg_groups: Map<str, Vec<str>> = Map.new()
+    let pkg_order: Vec<(str, str, str)> = []
+    let seen_refs: Set<str> = Set.new()
+    for sym in model.symbols {
+        if sym.power || sym.reference.is_empty() || sym.reference.starts_with("#") || excluded.contains(sym.id) { continue }
+        if !seen_refs.insert(sym.reference.clone()) { continue }
+        let dev = allegro_sanitize_pkg("${sym.value}_${sym.footprint}")
+        let key = "$dev\u{0}${sym.value}"
+        if pkg_groups.lookup(key) is .Some(refs) {
+            let next_refs = refs.clone()
+            next_refs.push(sym.reference.clone())
+            pkg_groups.insert(key, move next_refs)
+        } else {
+            pkg_groups.insert(key.clone(), [sym.reference.clone()])
+            pkg_order.push((key, dev, sym.value.clone()))
+        }
+    }
+    pkg_order.sort_by { a, b => a.0.cmp(b.0) }
+    for row in pkg_order {
+        if pkg_groups.lookup(row.0) is .Some(refs) {
+            let sorted_refs = refs.clone()
+            sorted_refs.sort_by { a, b => a.cmp(b) }
+            o.push_str("! '${row.1}' ! '${row.2}' ; ")
+            for i in 0..sorted_refs.len() {
+                if i > 0 { o.push_str(",\n\t") }
+                o.push_str(sorted_refs[i])
+            }
+            o.push_str("\n")
+        }
+    }
+
+    o.push_str("$$NETS\n")
+    let nets = net_rows(model)
+    for nr in nets {
+        let aname = nr.name.replace("'", "?")
+        o.push_str("'$aname'; ")
+        for i in 0..nr.nodes.len() {
+            if i > 0 { o.push_str(",\n\t") }
+            o.push_str("${nr.nodes[i].ref_des}.${nr.nodes[i].pin}")
+        }
+        o.push_str("\n")
+    }
+    o.push_str("$$END\n")
+    o.to_str() ?? ""
+}
+
 /// CLI entrypoint for `blood-kicad-cli sch export netlist`.
 /// Returns 0 on success, 1 on error, 254 to delegate unsupported formats/variants to bridge.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
@@ -357,9 +542,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
             i += 1
         }
     }
-    if format != "kicadsexpr" && format != "orcadpcb2" && format != "pads" && format != "cadstar" { return 254 }
+    if format != "kicadsexpr" && format != "kicadxml" && format != "allegro" && format != "orcadpcb2" && format != "pads" && format != "cadstar" { return 254 }
     if input.is_empty() { return 1 }
-    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else { "net" }
+    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "tel" } else { "net" }
     let name = "${file_stem(input)}.$ext"
     if output.is_empty() { output = name }
     else if output.ends_with("/") { output = std.path.join(output,name) }
