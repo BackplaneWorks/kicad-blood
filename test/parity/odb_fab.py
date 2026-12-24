@@ -34,7 +34,7 @@ def check(cli, board, legacy=False):
             assert want["user.drawings: line"]
             assert want["overlay: arc"] and want["overlay: line"]
             assert want["user.eco1: surface"] and want["user.eco2: surface"]
-            keys.extend(["eda nets", "matrix", "matrix/stackup.xml", "files"])
+            keys.extend(["eda packages", "eda nets", "matrix", "matrix/stackup.xml", "files"])
             sheets = sorted(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
             assert "steps/pcb/layers/dielectric_3_2/attrlist" in sheets
             keys.extend(sheets)
