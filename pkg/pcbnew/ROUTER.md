@@ -712,6 +712,23 @@ blood run router_probe.fanout.main -- "$BASE"
 | `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
 
+On Linux, run the stack probe through the KiCad DRC loader with
+`KICAD_CLI` set to the executable.
+
+```sh
+blood build router_probe.stack_drag.main -o "$TMPDIR/stack_drag"
+python3 pkg/router_probe/stack_reopen.py "$TMPDIR/stack_drag" "$QA/drc_via_stack" --cli "$KICAD_CLI"
+```
+
+The probe emits committed bytes only after verifying undo. Original and
+edited boards use anonymous buffers without project sidecars. KiCad 17.4
+confirmed 33 moved via positions across 15 selections, each shifted by
+(+0.1, −0.05) mm. The comparison checks finding type, severity, layer,
+exclusion, item IDs and item positions. It normalizes the transient
+board UUID for the missing outline and ignores marker positions and
+message wording. The fixtures have existing errors. These are drag
+checks and do not exercise the multi-stack shove search.
+
 For a shove, give `fanout` a second argument containing a JSON request.
 The probe loads the sibling project and design rules and allocates item
 IDs for the preview. Add `"atomic":true` to exercise `commit_checked_refill`
