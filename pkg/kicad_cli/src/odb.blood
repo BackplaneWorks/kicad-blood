@@ -1,11 +1,39 @@
 /// Native ODB++ v8.1 directory tree exporter (`pcb export odb`).
-/// Produces `misc/info`, `matrix/matrix`, `steps/pcb/{stephdr,profile}`,
-/// `steps/pcb/layers/<layer>/features`, `steps/pcb/layers/drill/features`,
-/// and `steps/pcb/layers/comp_+_{top,bot}/components`.
+/// Emits real stitched Edge.Cuts profile + cutouts, fractional-um ODB++ symbols
+/// (`r`, `rect`, `oval`, `rect...xr...`), pad rotations, custom pad surfaces,
+/// copper, mask, paste, silkscreen, drill features, and top/bottom components.
 namespace kicad_cli.odb;
+
+@derive(Copy)
+priv struct Seg2 { x1: i64, y1: i64, x2: i64, y2: i64 }
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
+    abs_i64(x1 - x2) <= 1000 && abs_i64(y1 - y2) <= 1000
+}
 
 priv fn push_mm(mut out: std.bytes.Bytes, nm: i64) {
     kicad_cli.model.push_nm_mm(mut out, nm, 6)
+}
+
+/// Format nanometers in micrometers with up to 3 fractional digits (no truncation to integer um!).
+priv fn fmt_um(nm: i64) -> str {
+    let v = std.num.max(nm, 1)
+    let whole = v / 1000
+    let frac = v % 1000
+    let b = std.bytes.Bytes.new()
+    b.push_i64(whole)
+    if frac != 0 {
+        b.push_byte('.')
+        let d1 = frac / 100
+        let d2 = (frac / 10) % 10
+        let d3 = frac % 10
+        b.push_byte((48 + d1).to_u8())
+        if d2 != 0 || d3 != 0 { b.push_byte((48 + d2).to_u8()) }
+        if d3 != 0 { b.push_byte((48 + d3).to_u8()) }
+    }
+    b.to_str() ?? "1"
 }
 
 priv fn odb_layer_name(kicad_name: str) -> str {
@@ -39,11 +67,198 @@ priv fn xform(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_cli.
     kicad_cli.model.Pt { x: ox + rx, y: oy + ry }
 }
 
+priv fn norm_mdeg(angle_mdeg: i64) -> i64 {
+    let m = angle_mdeg % 360000
+    if m < 0 { m + 360000 } else { m }
+}
+
+/// ODB++ orientation field for `P` record: 0=0°, 1=90°, 2=180°, 3=270°, or `8 <angle>` for arbitrary rotation.
+priv fn odb_orient(angle_mdeg: i64) -> str {
+    let m = norm_mdeg(angle_mdeg)
+    if m == 0 { return "0" }
+    if m == 90000 { return "1" }
+    if m == 180000 { return "2" }
+    if m == 270000 { return "3" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("8 ")
+    kicad_cli.model.push_nm_mm(mut b, m * 1000, 3)
+    b.to_str() ?? "0"
+}
+
 priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
     for l in pad.layers {
-        if l == lay || l == "*.Cu" { return true }
+        if l == lay { return true }
+        if lay.ends_with(".Cu") && (l == "*.Cu" || (lay == "F.Cu" && l == "F.*") || (lay == "B.Cu" && l == "B.*")) { return true }
+        if lay.ends_with(".Mask") && (l == "*.Mask" || (lay == "F.Mask" && l == "F.*") || (lay == "B.Mask" && l == "B.*")) { return true }
+        if lay.ends_with(".Paste") && (l == "*.Paste" || (lay == "F.Paste" && l == "F.*") || (lay == "B.Paste" && l == "B.*")) { return true }
     }
     false
+}
+
+priv fn pad_symbol_name(pad: kicad_cli.model.Pad, expand_nm: i64) -> str {
+    let sx = std.num.max(pad.sx + expand_nm * 2, 1000)
+    let sy = std.num.max(pad.sy + expand_nm * 2, 1000)
+    if pad.shape == "circle" { return "r${fmt_um(sx)}" }
+    if pad.shape == "oval" { return "oval${fmt_um(sx)}x${fmt_um(sy)}" }
+    if pad.shape == "roundrect" {
+        let mn = std.num.min(sx, sy)
+        let rad = if pad.rratio_ppb > 0 { (mn.to_f64() * (pad.rratio_ppb.to_f64() / 1000000000.0)).to_i64() } else { mn / 4 }
+        let safe_r = std.num.min(std.num.max(rad, 1000), mn / 2)
+        return "rect${fmt_um(sx)}x${fmt_um(sy)}xr${fmt_um(safe_r)}"
+    }
+    "rect${fmt_um(sx)}x${fmt_um(sy)}"
+}
+
+priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, steps: u64) {
+    let ax = x1.to_f64(); let ay = y1.to_f64()
+    let bx = mx.to_f64(); let by = my.to_f64()
+    let cx = x2.to_f64(); let cy = y2.to_f64()
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d > -1.0 && d < 1.0 {
+        if !pts_near(x1, y1, x2, y2) { segs.push(Seg2 { x1, y1, x2, y2 }) }
+        return
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let r = std.f64.sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))
+    let two_pi = 6.283185307179586
+    let a_s = std.f64.atan2(ay - uy, ax - ux)
+    let a_m = std.f64.atan2(by - uy, bx - ux)
+    let a_e = std.f64.atan2(cy - uy, cx - ux)
+    let d_e = a_e - a_s
+    while d_e < 0.0 { d_e += two_pi }
+    while d_e >= two_pi { d_e -= two_pi }
+    let d_m = a_m - a_s
+    while d_m < 0.0 { d_m += two_pi }
+    while d_m >= two_pi { d_m -= two_pi }
+    let sweep = if d_m <= d_e { d_e } else { d_e - two_pi }
+    let px = x1; let py = y1
+    for k in 1u64..steps + 1 {
+        let nx = if k == steps { x2 } else { (ux + r * std.f64.cos(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
+        let ny = if k == steps { y2 } else { (uy + r * std.f64.sin(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
+        if !pts_near(px, py, nx, ny) {
+            segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
+            px = nx; py = ny
+        }
+    }
+}
+
+priv fn poly_area2(pts: [kicad_cli.model.Pt]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let s = 0.0
+    for i in 0..n {
+        let p = pts[i]; let q = pts[(i + 1) % n]
+        s += p.x.to_f64() * q.y.to_f64() - q.x.to_f64() * p.y.to_f64()
+    }
+    s
+}
+
+priv fn extract_edge_loops(board: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cli.model.Pt>> {
+    let loops: Vec<Vec<kicad_cli.model.Pt>> = []
+    let segs: Vec<Seg2> = []
+    for l in board.gr_lines {
+        if l.layer == "Edge.Cuts" && !pts_near(l.x1, -l.y1, l.x2, -l.y2) {
+            segs.push(Seg2 { x1: l.x1, y1: -l.y1, x2: l.x2, y2: -l.y2 })
+        }
+    }
+    for a in board.gr_arcs {
+        if a.layer == "Edge.Cuts" { sample_arc(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 16) }
+    }
+    for r in board.gr_rects {
+        if r.layer == "Edge.Cuts" {
+            let x0 = std.num.min(r.x1, r.x2); let x1 = std.num.max(r.x1, r.x2)
+            let y0 = std.num.min(-r.y1, -r.y2); let y1 = std.num.max(-r.y1, -r.y2)
+            loops.push([
+                kicad_cli.model.Pt { x: x0, y: y0 }, kicad_cli.model.Pt { x: x1, y: y0 },
+                kicad_cli.model.Pt { x: x1, y: y1 }, kicad_cli.model.Pt { x: x0, y: y1 },
+            ])
+        }
+    }
+    for p in board.gr_polys {
+        if p.layer == "Edge.Cuts" && p.pts.len() >= 3 {
+            let ring: Vec<kicad_cli.model.Pt> = []
+            for pt in p.pts { ring.push(kicad_cli.model.Pt { x: pt.x, y: -pt.y }) }
+            loops.push(move ring)
+        }
+    }
+    let used: Vec<bool> = []
+    for _ in 0..segs.len() { used.push(false) }
+    for si in 0..segs.len() {
+        if used[si] { continue }
+        used[si] = true
+        let chain: Vec<kicad_cli.model.Pt> = [
+            kicad_cli.model.Pt { x: segs[si].x1, y: segs[si].y1 },
+            kicad_cli.model.Pt { x: segs[si].x2, y: segs[si].y2 },
+        ]
+        loop {
+            let tail = chain[chain.len() - 1]
+            if chain.len() >= 3 && pts_near(tail.x, tail.y, chain[0].x, chain[0].y) {
+                let _ = chain.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
+                loops.push(move chain)
+                break
+            }
+            let found = false
+            for j in 0..segs.len() {
+                if used[j] { continue }
+                let s = segs[j]
+                if pts_near(tail.x, tail.y, s.x1, s.y1) {
+                    used[j] = true; chain.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 }); found = true; break
+                } else if pts_near(tail.x, tail.y, s.x2, s.y2) {
+                    used[j] = true; chain.push(kicad_cli.model.Pt { x: s.x1, y: s.y1 }); found = true; break
+                }
+            }
+            if !found { break }
+        }
+    }
+    if loops.len() > 1 {
+        let best_i: u64 = 0
+        let best_a = std.f64.abs(poly_area2(loops[0]))
+        for i in 1..loops.len() {
+            let a = std.f64.abs(poly_area2(loops[i]))
+            if a > best_a { best_a = a; best_i = i }
+        }
+        if best_i != 0 {
+            let tmp = loops[0].clone()
+            loops[0] = loops[best_i].clone()
+            loops[best_i] = move tmp
+        }
+    }
+    move loops
+}
+
+priv fn intern_sym(mut syms: Map<str, u64>, mut list: Vec<str>, sname: str) -> u64 {
+    if syms.lookup(sname) is .Some(id) { return id }
+    let id = list.len()
+    list.push(sname.clone())
+    syms.insert(sname.clone(), id)
+    id
+}
+
+priv fn emit_odb_pad(mut body: std.bytes.Bytes, mut syms: Map<str, u64>, mut list: Vec<str>,
+                     fp: kicad_cli.model.Footprint, pad: kicad_cli.model.Pad, expand_nm: i64) {
+    if pad.shape == "custom" && !pad.custom_polys.is_empty() && pad.custom_polys[0].pts.len() >= 3 {
+        body.push_str("S P 0\n")
+        let pts = pad.custom_polys[0].pts
+        let p0 = xform(fp.x, fp.y, fp.angle_mdeg, xform(pad.x, pad.y, pad.angle_mdeg, pts[0].x, pts[0].y).x, xform(pad.x, pad.y, pad.angle_mdeg, pts[0].x, pts[0].y).y)
+        body.push_str("OB "); push_mm(mut body, p0.x); body.push_byte(' '); push_mm(mut body, -p0.y); body.push_str(" I\n")
+        for i in 1..pts.len() {
+            let loc = xform(pad.x, pad.y, pad.angle_mdeg, pts[i].x, pts[i].y)
+            let q = xform(fp.x, fp.y, fp.angle_mdeg, loc.x, loc.y)
+            body.push_str("OS "); push_mm(mut body, q.x); body.push_byte(' '); push_mm(mut body, -q.y); body.push_byte('\n')
+        }
+        body.push_str("OS "); push_mm(mut body, p0.x); body.push_byte(' '); push_mm(mut body, -p0.y); body.push_byte('\n')
+        body.push_str("OE\nSE\n")
+        return
+    }
+    let p = xform(fp.x, fp.y, fp.angle_mdeg, pad.x, pad.y)
+    let sid = intern_sym(mut syms, mut list, pad_symbol_name(pad, expand_nm))
+    let ori = odb_orient(fp.angle_mdeg + pad.angle_mdeg)
+    body.push_str("P "); push_mm(mut body, p.x); body.push_byte(' '); push_mm(mut body, -p.y); body.push_byte(' ')
+    body.push_u64(sid); body.push_str(" P 0 "); body.push_str(ori); body.push_byte('\n')
 }
 
 priv fn write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
@@ -52,6 +267,17 @@ priv fn write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
 
 priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+}
+
+priv fn flush_features(out_dir: str, oname: str, sym_list: [str], body: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if !ensure_dir("$out_dir/steps/pcb/layers/$oname") { return false }
+    let feat = std.bytes.Bytes.with_capacity(body.len() + 256)
+    feat.push_str("UNITS=MM\n")
+    for i in 0..sym_list.len() {
+        feat.push_byte('$'); feat.push_u64(i); feat.push_byte(' '); feat.push_str(sym_list[i]); feat.push_byte('\n')
+    }
+    feat.push_bytes(body.view_of())
+    write_file("$out_dir/steps/pcb/layers/$oname/features", feat.to_str() ?? "")
 }
 
 /// Export ODB++ v8.1 directory tree at `out_dir`. Returns true on success.
@@ -94,87 +320,53 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     // 3. steps/pcb/stephdr
     if !write_file("$out_dir/steps/pcb/stephdr", "UNITS=MM\nX_DATUM=0\nY_DATUM=0\nX_ORIGIN=0\nY_ORIGIN=0\n") { return false }
 
-    // 4. steps/pcb/profile
-    let bb = kicad_cli.model.bbox_empty()
-    for l in board.gr_lines {
-        if l.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, l.x1, l.y1)
-            bb = kicad_cli.model.bbox_include(bb, l.x2, l.y2)
-        }
-    }
-    for r in board.gr_rects {
-        if r.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, r.x1, r.y1)
-            bb = kicad_cli.model.bbox_include(bb, r.x2, r.y2)
-        }
-    }
-    for a in board.gr_arcs {
-        if a.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, a.x1, a.y1)
-            bb = kicad_cli.model.bbox_include(bb, a.mx, a.my)
-            bb = kicad_cli.model.bbox_include(bb, a.x2, a.y2)
-        }
-    }
+    // 4. steps/pcb/profile (real stitched Edge.Cuts polygon + cutouts)
+    let loops = extract_edge_loops(board)
     let prof = std.bytes.Bytes.new()
     prof.push_str("UNITS=MM\n")
-    if bb.valid {
-        prof.push_str("S P 0\nOB "); push_mm(mut prof, bb.min_x); prof.push_byte(' '); push_mm(mut prof, -bb.min_y); prof.push_str(" I\n")
-        prof.push_str("OS "); push_mm(mut prof, bb.max_x); prof.push_byte(' '); push_mm(mut prof, -bb.min_y); prof.push_byte('\n')
-        prof.push_str("OS "); push_mm(mut prof, bb.max_x); prof.push_byte(' '); push_mm(mut prof, -bb.max_y); prof.push_byte('\n')
-        prof.push_str("OS "); push_mm(mut prof, bb.min_x); prof.push_byte(' '); push_mm(mut prof, -bb.max_y); prof.push_byte('\n')
-        prof.push_str("OS "); push_mm(mut prof, bb.min_x); prof.push_byte(' '); push_mm(mut prof, -bb.min_y); prof.push_byte('\n')
-        prof.push_str("OE\nSE\n")
+    if !loops.is_empty() {
+        prof.push_str("S P 0\n")
+        for li in 0..loops.len() {
+            let ring = loops[li]
+            if ring.len() < 3 { continue }
+            let kind = if li == 0 { "I" } else { "H" }
+            prof.push_str("OB "); push_mm(mut prof, ring[0].x); prof.push_byte(' '); push_mm(mut prof, ring[0].y); prof.push_str(" $kind\n")
+            for pi in 1..ring.len() {
+                prof.push_str("OS "); push_mm(mut prof, ring[pi].x); prof.push_byte(' '); push_mm(mut prof, ring[pi].y); prof.push_byte('\n')
+            }
+            prof.push_str("OS "); push_mm(mut prof, ring[0].x); prof.push_byte(' '); push_mm(mut prof, ring[0].y); prof.push_byte('\n')
+            prof.push_str("OE\n")
+        }
+        prof.push_str("SE\n")
     }
     if !write_file("$out_dir/steps/pcb/profile", prof.to_str() ?? "") { return false }
 
     // 5. Copper layers features
     for l in board.layers {
         if !l.name.ends_with(".Cu") { continue }
-        let oname = odb_layer_name(l.name)
-        if !ensure_dir("$out_dir/steps/pcb/layers/$oname") { return false }
-
         let syms: Map<str, u64> = Map.new()
         let sym_list: Vec<str> = []
         let body = std.bytes.Bytes.new()
 
         for seg in board.segments {
             if seg.layer != l.name { continue }
-            let um = std.num.max(seg.width_nm / 1000, 1)
-            let sname = "r$um"
-            let sid = if syms.lookup(sname) is .Some(id) { id } else {
-                let id = sym_list.len()
-                sym_list.push(sname.clone())
-                syms.insert(move sname, id)
-                id
-            }
+            let sid = intern_sym(mut syms, mut sym_list, "r${fmt_um(seg.width_nm)}")
             body.push_str("L ")
-            push_mm(mut body, seg.x1); body.push_byte(' ')
-            push_mm(mut body, -seg.y1); body.push_byte(' ')
-            push_mm(mut body, seg.x2); body.push_byte(' ')
-            push_mm(mut body, -seg.y2); body.push_byte(' ')
+            push_mm(mut body, seg.x1); body.push_byte(' '); push_mm(mut body, -seg.y1); body.push_byte(' ')
+            push_mm(mut body, seg.x2); body.push_byte(' '); push_mm(mut body, -seg.y2); body.push_byte(' ')
             body.push_u64(sid); body.push_str(" P 0\n")
         }
-
+        for via in board.vias {
+            let sid = intern_sym(mut syms, mut sym_list, "r${fmt_um(via.size_nm)}")
+            body.push_str("P "); push_mm(mut body, via.x); body.push_byte(' '); push_mm(mut body, -via.y); body.push_byte(' ')
+            body.push_u64(sid); body.push_str(" P 0 0\n")
+        }
         for fp in board.footprints {
             for pad in fp.pads {
                 if !pad_on_layer(pad, l.name) { continue }
-                let p = xform(fp.x, fp.y, fp.angle_mdeg, pad.x, pad.y)
-                let um_x = std.num.max(pad.sx / 1000, 1)
-                let um_y = std.num.max(pad.sy / 1000, 1)
-                let sname = if pad.shape == "circle" { "r$um_x" } else { "rect${um_x}x$um_y" }
-                let sid = if syms.lookup(sname) is .Some(id) { id } else {
-                    let id = sym_list.len()
-                    sym_list.push(sname.clone())
-                    syms.insert(move sname, id)
-                    id
-                }
-                body.push_str("P ")
-                push_mm(mut body, p.x); body.push_byte(' ')
-                push_mm(mut body, -p.y); body.push_byte(' ')
-                body.push_u64(sid); body.push_str(" P 0 0\n")
+                emit_odb_pad(mut body, mut syms, mut sym_list, fp, pad, 0)
             }
         }
-
         for zf in board.zones {
             if zf.layer != l.name { continue }
             for poly in zf.polys {
@@ -188,26 +380,57 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
                 body.push_str("OE\nSE\n")
             }
         }
-
-        let feat = std.bytes.Bytes.with_capacity(body.len() + 256)
-        feat.push_str("UNITS=MM\n")
-        for i in 0..sym_list.len() {
-            feat.push_byte('$'); feat.push_u64(i); feat.push_byte(' '); feat.push_str(sym_list[i]); feat.push_byte('\n')
-        }
-        feat.push_bytes(body.view_of())
-        if !write_file("$out_dir/steps/pcb/layers/$oname/features", feat.to_str() ?? "") { return false }
+        if !flush_features(out_dir, odb_layer_name(l.name), sym_list, body) { return false }
     }
 
-    // 6. Drill features
+    // 6. Mask & Paste layers features
+    for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste"] {
+        let is_mask = lay.ends_with(".Mask")
+        let syms: Map<str, u64> = Map.new()
+        let sym_list: Vec<str> = []
+        let body = std.bytes.Bytes.new()
+        for fp in board.footprints {
+            for pad in fp.pads {
+                if !pad_on_layer(pad, lay) { continue }
+                let exp = if is_mask { pad.mask_margin } else { pad.paste_margin }
+                emit_odb_pad(mut body, mut syms, mut sym_list, fp, pad, exp)
+            }
+        }
+        if !flush_features(out_dir, odb_layer_name(lay), sym_list, body) { return false }
+    }
+
+    // 7. Silkscreen layers features
+    for lay in ["F.SilkS", "B.SilkS"] {
+        let syms: Map<str, u64> = Map.new()
+        let sym_list: Vec<str> = []
+        let body = std.bytes.Bytes.new()
+        for l in board.gr_lines {
+            if l.layer != lay { continue }
+            let sid = intern_sym(mut syms, mut sym_list, "r${fmt_um(std.num.max(l.width_nm, 100000))}")
+            body.push_str("L "); push_mm(mut body, l.x1); body.push_byte(' '); push_mm(mut body, -l.y1); body.push_byte(' ')
+            push_mm(mut body, l.x2); body.push_byte(' '); push_mm(mut body, -l.y2); body.push_byte(' ')
+            body.push_u64(sid); body.push_str(" P 0\n")
+        }
+        for fp in board.footprints {
+            for l in fp.lines {
+                if l.layer != lay { continue }
+                let a = xform(fp.x, fp.y, fp.angle_mdeg, l.x1, l.y1)
+                let b = xform(fp.x, fp.y, fp.angle_mdeg, l.x2, l.y2)
+                let sid = intern_sym(mut syms, mut sym_list, "r${fmt_um(std.num.max(l.width_nm, 100000))}")
+                body.push_str("L "); push_mm(mut body, a.x); body.push_byte(' '); push_mm(mut body, -a.y); body.push_byte(' ')
+                push_mm(mut body, b.x); body.push_byte(' '); push_mm(mut body, -b.y); body.push_byte(' ')
+                body.push_u64(sid); body.push_str(" P 0\n")
+            }
+        }
+        if !flush_features(out_dir, odb_layer_name(lay), sym_list, body) { return false }
+    }
+
+    // 8. Drill features (circular & slotted drills)
     let d_syms: Map<str, u64> = Map.new()
     let d_list: Vec<str> = []
     let d_body = std.bytes.Bytes.new()
     for via in board.vias {
-        let um = std.num.max(via.drill_nm / 1000, 1)
-        let sname = "r$um"
-        let sid = if d_syms.lookup(sname) is .Some(id) { id } else {
-            let id = d_list.len(); d_list.push(sname.clone()); d_syms.insert(move sname, id); id
-        }
+        let sid = intern_sym(mut d_syms, mut d_list, "r${fmt_um(via.drill_nm)}")
         d_body.push_str("P "); push_mm(mut d_body, via.x); d_body.push_byte(' '); push_mm(mut d_body, -via.y); d_body.push_byte(' ')
         d_body.push_u64(sid); d_body.push_str(" P 0 0\n")
     }
@@ -215,24 +438,28 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
         for pad in fp.pads {
             if pad.drill_nm <= 0 { continue }
             let p = xform(fp.x, fp.y, fp.angle_mdeg, pad.x, pad.y)
-            let um = std.num.max(pad.drill_nm / 1000, 1)
-            let sname = "r$um"
-            let sid = if d_syms.lookup(sname) is .Some(id) { id } else {
-                let id = d_list.len(); d_list.push(sname.clone()); d_syms.insert(move sname, id); id
+            if pad.drill_oval && pad.drill_y_nm > 0 && pad.drill_y_nm != pad.drill_nm {
+                let d_w = std.num.min(pad.drill_nm, pad.drill_y_nm)
+                let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
+                let half = (d_l - d_w) / 2
+                let extra = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
+                let rot = norm_mdeg(fp.angle_mdeg + pad.angle_mdeg + extra)
+                let p1 = xform(p.x, p.y, rot, -half, 0)
+                let p2 = xform(p.x, p.y, rot, half, 0)
+                let sid = intern_sym(mut d_syms, mut d_list, "r${fmt_um(d_w)}")
+                d_body.push_str("L "); push_mm(mut d_body, p1.x); d_body.push_byte(' '); push_mm(mut d_body, -p1.y); d_body.push_byte(' ')
+                push_mm(mut d_body, p2.x); d_body.push_byte(' '); push_mm(mut d_body, -p2.y); d_body.push_byte(' ')
+                d_body.push_u64(sid); d_body.push_str(" P 0\n")
+            } else {
+                let sid = intern_sym(mut d_syms, mut d_list, "r${fmt_um(pad.drill_nm)}")
+                d_body.push_str("P "); push_mm(mut d_body, p.x); d_body.push_byte(' '); push_mm(mut d_body, -p.y); d_body.push_byte(' ')
+                d_body.push_u64(sid); d_body.push_str(" P 0 0\n")
             }
-            d_body.push_str("P "); push_mm(mut d_body, p.x); d_body.push_byte(' '); push_mm(mut d_body, -p.y); d_body.push_byte(' ')
-            d_body.push_u64(sid); d_body.push_str(" P 0 0\n")
         }
     }
-    let d_feat = std.bytes.Bytes.with_capacity(d_body.len() + 128)
-    d_feat.push_str("UNITS=MM\n")
-    for i in 0..d_list.len() {
-        d_feat.push_byte('$'); d_feat.push_u64(i); d_feat.push_byte(' '); d_feat.push_str(d_list[i]); d_feat.push_byte('\n')
-    }
-    d_feat.push_bytes(d_body.view_of())
-    if !write_file("$out_dir/steps/pcb/layers/drill/features", d_feat.to_str() ?? "") { return false }
+    if !flush_features(out_dir, "drill", d_list, d_body) { return false }
 
-    // 7. Top / Bottom component placement files
+    // 9. Top / Bottom component placement files
     let top_cmp = std.bytes.Bytes.new()
     let bot_cmp = std.bytes.Bytes.new()
     top_cmp.push_str("UNITS=MM\n")
@@ -241,7 +468,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     let bot_idx: u64 = 0
     for fp in board.footprints {
         let is_bot = fp.layer == "B.Cu"
-        let deg = (fp.angle_mdeg / 1000) % 360
+        let deg = norm_mdeg(fp.angle_mdeg) / 1000
         if is_bot {
             bot_cmp.push_str("CMP "); bot_cmp.push_u64(bot_idx); bot_cmp.push_byte(' ')
             push_mm(mut bot_cmp, fp.x); bot_cmp.push_byte(' '); push_mm(mut bot_cmp, -fp.y); bot_cmp.push_byte(' ')
@@ -259,4 +486,39 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     if !write_file("$out_dir/steps/pcb/layers/comp_+_top/components", top_cmp.to_str() ?? "") { return false }
     if !write_file("$out_dir/steps/pcb/layers/comp_+_bot/components", bot_cmp.to_str() ?? "") { return false }
     true
+}
+
+test "odb emits fractional-um roundrect/oval symbols, pad rotations, mask/paste/silk, and stitched profile" {
+    provide { std.sys.SystemFs } {
+        let pcb = r#"(kicad_pcb
+            (version 20261031)
+            (general (thickness 1.6))
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+            (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+            (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+            (gr_line (start 20 10) (end 10 15) (layer "Edge.Cuts"))
+            (gr_line (start 10 15) (end 0 10) (layer "Edge.Cuts"))
+            (gr_line (start 0 10) (end 0 0) (layer "Edge.Cuts"))
+            (gr_line (start 2 2) (end 8 2) (width 0.12) (layer "F.SilkS"))
+            (footprint "Test:FP"
+                (layer "F.Cu")
+                (at 10 5 45)
+                (property "Reference" "J1" (at 0 0) (layer "F.SilkS"))
+                (property "Value" "CONN" (at 0 1) (layer "F.Fab"))
+                (pad "1" smd roundrect (at 0 0) (size 1.2505 0.8) (roundrect_rratio 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "SIG"))
+            )
+        )"#
+        let dir = "/home/user/.cache/bp-tmp/test-odb-parity-unit"
+        let b = kicad_cli.model.parse_board(pcb, "t")
+        assert(export_odb_dir(b, dir))
+        let prof = std.sys.Fs.read_text("$dir/steps/pcb/profile") catch { _ => "" }
+        assert(prof.contains("OS 10.000000 -15.000000"))
+        let fcu = std.sys.Fs.read_text("$dir/steps/pcb/layers/f_cu/features") catch { _ => "" }
+        assert(fcu.contains("rect1250.5x800xr200"))
+        assert(fcu.contains("P 0 8 45"))
+        let fmask = std.sys.Fs.read_text("$dir/steps/pcb/layers/f_mask/features") catch { _ => "" }
+        assert(fmask.contains("rect1250.5x800xr200"))
+        let fsilk = std.sys.Fs.read_text("$dir/steps/pcb/layers/f_silks/features") catch { _ => "" }
+        assert(fsilk.contains("L 2.000000 -2.000000 8.000000 -2.000000"))
+    }
 }
