@@ -967,7 +967,8 @@ priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c:
     let dy = (c.ey - c.cy).to_f64()
     let rad = std.f64.sqrt(dx * dx + dy * dy)
     // Twice the rounded radius; a filled circle's stroke widens it.
-    let diam = round_i64(rad) * 2 + if c.fill || c.hatch { std.num.max(c.width_nm, 0) } else { 0 }
+    // KiCad writes one of no size as the smallest there is.
+    let diam = std.num.max(round_i64(rad), 1) * 2 + if c.fill || c.hatch { std.num.max(c.width_nm, 0) } else { 0 }
     if diam <= 0 { return }
     let b = std.bytes.Bytes.new()
     b.push_str("<UserSpecial><Circle diameter=\""); push_length(mut b, diam, prec); b.push_str("\"")
@@ -1189,7 +1190,7 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
             width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
             angle: t.angle_mdeg * 1000, spacing: 1000000, flags: t.flags,
         }
-        let strokes = ipc_strokes(kicad_scene.stroke_text(drawn, at, style))
+        let strokes = ipc_strokes(kicad_scene.stroke_text(kicad_cli.model.strokable(drawn), at, style))
         for run in strokes.runs {
             let start = run.first.to_u64()
             let cnt = run.count.to_u64()
@@ -1255,7 +1256,7 @@ priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.G
         b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectCenter>")
     }
     b.push_str("</UserSpecial>")
-    let body = b.to_str() ?? ""
+    let body = (b.to_str() ?? "").replace("lineEnd=\"ROUND\"", "lineEnd=\"ROUND\"${line_property(t.border_style)}")
     let uid = intern_usr(mut d, "URECT", body, body)
     out.push_str("<Location x=\""); push_length(mut out, mx, prec)
     out.push_str("\" y=\""); push_length(mut out, -my, prec)
@@ -1518,7 +1519,10 @@ priv fn grown(paths: Vec<Vec<pcbnew.polygon.Point>>, by: i64) -> Vec<Vec<pcbnew.
     move out
 }
 
-pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> { custom_paths(pad, exp, true) }
+
+/// The same, with round shapes kept within what they stand for, or around it.
+priv fn custom_paths(pad: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
     let error = 5000i64
     let zero = kicad_plot.P { x: 0, y: 0 }
     let whole = kicad_plot.PolySet.new()
@@ -1550,7 +1554,7 @@ pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.po
         if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0) } else { drawn.hoop(at, radius, c.width_nm, error, true) }
     }
     for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0) }
-    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, true) }
+    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, within) }
     drawn = drawn.simplified()
     if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
@@ -1581,7 +1585,7 @@ priv fn trapezoid(pad: kicad_cli.model.Pad) -> Vec<kicad_cli.model.Pt> {
 priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, prec: Dimensions) -> (bool, str) {
     let pad = if whole.lands.is_empty() { whole.clone() } else { kicad_cli.model.pad_on(whole, lay) }
     if (bare_hole(pad) || pad.bare.contains(lay)) && lay.ends_with(".Cu") {
-        let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+        let diam = round_drill(pad)
         return (true, intern_hollow_circle(mut d, diam, prec))
     }
     let extra = kicad_cli.model.land_margin(pad, lay)
@@ -1664,12 +1668,12 @@ priv fn padstack_layers_order(cu_layers: [str]) -> Vec<str> {
 priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], turn: i64, prec: Dimensions) -> str {
     let body = std.bytes.Bytes.new()
     if pad.drill_nm > 0 && !is_drill_slot(pad) {
-        let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+        let diam = round_drill(pad)
         let dy = if pad.drill_y_nm > 0 { pad.drill_y_nm } else { pad.drill_nm }
         let prefix = if pad.kind == "np_thru_hole" { "NPTH" } else { "PTH" }
         let plating = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
         body.push_str("          <PadstackHoleDef name=\"")
-        body.push_str(prefix); body.push_i64(pad.drill_nm); body.push_str("_"); body.push_i64(dy)
+        body.push_str(prefix); body.push_i64(pad.drill_nm); body.push_str("_"); body.push_i64(if pad.drill_named_nm > 0 { pad.drill_named_nm } else { dy })
         body.push_str("\" diameter=\""); push_length(mut body, diam, prec)
         body.push_str("\" platingStatus=\""); body.push_str(plating)
         body.push_str("\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"${fmt_length(pad.offset_x, prec)}\" y=\"${fmt_length(-pad.offset_y, prec)}\"/>\n")
@@ -1763,18 +1767,44 @@ priv struct HoleLayers {
     cap: str = ""
 }
 
-priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str], hole: HoleLayers, tent_f: str, tent_b: str, prec: Dimensions) -> (str, str) {
+/// How wide a round hole is: the smaller of its sizes, where a file gives two.
+priv fn round_drill(pad: kicad_cli.model.Pad) -> i64 {
+    let least = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+    if pad.drill_named_nm > 0 { std.num.min(least, pad.drill_named_nm) } else { least }
+}
+
+/// What is done to a side of a via, by its place in the file: covered in front and behind, plugged,
+/// tented. Gives how wide, which may be zero, or less than zero when it is not done.
+priv fn side_size(via: kicad_cli.model.Via, k: u64) -> i64 {
+    let done = match k { 0 => via.cover_front, 1 => via.cover_back, 2 => via.plug_front, 3 => via.plug_back, 4 => via.tent_front, _ => via.tent_back }
+    if !done { return -1 }
+    if k == 2 || k == 3 { via.drill_nm } else { kicad_cli.model.via_size_on(via, if k % 2 == 0 { "F.Cu" } else { "B.Cu" }) }
+}
+
+priv fn mask_opening(via: kicad_cli.model.Via, outer: str) -> i64 { std.num.max(kicad_cli.model.via_size_on(via, outer) + 2 * via.mask_margin, 0) }
+
+priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str], hole: HoleLayers, sides: [str], open: [bool], prec: Dimensions) -> (str, str) {
     let prim = intern_hollow_circle(mut d, via.size_nm, prec)
     let body = std.bytes.Bytes.new()
     body.push_str("          <PadstackHoleDef name=\"PH"); body.push_i64(via.drill_nm)
     body.push_str("\" diameter=\""); push_length(mut body, via.drill_nm, prec)
     body.push_str("\" platingStatus=\"VIA\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"0.0\" y=\"0.0\"/>\n")
     let rows: Vec<(str, str)> = []
-    for lay in copper { rows.push((label_of(d, lay), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, lay), prec))) }
+    // Openings in the mask come after the outer layer they are over.
+    for k in [0u64, 1u64] {
+        let outer = if k == 0 { "F.Cu" } else { "B.Cu" }
+        let reached = false
+        for lay in copper { if lay == outer { reached = true; break } }
+        if reached { rows.push((label_of(d, outer), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, outer), prec))) }
+        if open[k] { rows.push((label_of(d, if k == 0 { "F.Mask" } else { "B.Mask" }), intern_hollow_circle(mut d, mask_opening(via, outer), prec))) }
+    }
+    for lay in copper { if lay != "F.Cu" && lay != "B.Cu" { rows.push((label_of(d, lay), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, lay), prec))) } }
     if via.filling { rows.push((hole.fill.clone(), intern_hollow_circle(mut d, via.drill_nm, prec))) }
     if via.capping { rows.push((hole.cap.clone(), intern_hollow_circle(mut d, via.drill_nm, prec))) }
-    if via.tent_front { rows.push((tent_f.clone(), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, "F.Cu"), prec))) }
-    if via.tent_back { rows.push((tent_b.clone(), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, "B.Cu"), prec))) }
+    for k in [2u64, 0u64, 4u64, 3u64, 1u64, 5u64] {
+        let size = side_size(via, k)
+        if size >= 0 { rows.push((sides[k].clone(), intern_hollow_circle(mut d, size, prec))) }
+    }
     for row in rows {
         body.push_str("          <PadstackPadDef layerRef=\""); push_xml_esc(mut body, row.0)
         body.push_str("\" padUse=\"REGULAR\"><Location x=\"0.0\" y=\"0.0\"/><UserPrimitiveRef id=\"")
@@ -2249,7 +2279,8 @@ priv fn other_corners(names: [str]) -> Vec<str> {
 
 // Circumscribe each rounded corner at the 20 µm hull tolerance, clipping
 // the two end chords against the straight sides of the land.
-priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64) {
+// Corners named in `cuts` are cut straight, `cut` from the corner.
+priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64, cuts: [str], cut: i64) {
     let pi = 3.141592653589793
     let n = if r <= 20000 { 16i64 } else {
         std.num.max(16, round_i64(pi / std.f64.acos(1.0 - 20000.0 / r.to_f64())))
@@ -2278,12 +2309,17 @@ priv fn outer_roundrect(mut pts: Vec<kicad_cli.model.Pt>, x: i64, y: i64, r: i64
     }
     if arc.is_empty() { arc.push(kicad_cli.model.Pt { x:r, y:r }) }
     else { arc.push(kicad_cli.model.Pt { x:clip, y:r }) }
-    for v in arc {
-        for sx in [-1i64,1i64] {
-            for sy in [-1i64,1i64] {
-                pts.push(kicad_cli.model.Pt { x:sx*(x-r+v.x), y:sy*(y-r+v.y) })
-            }
+    let names = [(-1i64, -1i64, "top_left"), (1i64, -1i64, "top_right"), (-1i64, 1i64, "bottom_left"), (1i64, 1i64, "bottom_right")]
+    for c in names {
+        let off = false
+        for name in cuts { if name == c.2 { off = true; break } }
+        if off {
+            pts.push(kicad_cli.model.Pt { x: c.0 * (x - cut), y: c.1 * y })
+            pts.push(kicad_cli.model.Pt { x: c.0 * x, y: c.1 * (y - cut) })
+            continue
         }
+        if r == 0 && !cuts.is_empty() { pts.push(kicad_cli.model.Pt { x: c.0 * x, y: c.1 * y }); continue }
+        for v in arc { pts.push(kicad_cli.model.Pt { x: c.0 * (x - r + v.x), y: c.1 * (y - r + v.y) }) }
     }
 }
 
@@ -2293,7 +2329,7 @@ priv fn hull_text(mut pts: Vec<kicad_cli.model.Pt>, txt: str, at: kicad_cli.mode
                   angle: i64, style: kicad_scene.TextStyle, lower: i64) {
     let local = style.clone()
     local.angle = 0
-    let lines = kicad_scene.stroke_text(txt, kicad_scene.Pt { x:0, y:0 }, local)
+    let lines = kicad_scene.stroke_text(kicad_cli.model.strokable(txt), kicad_scene.Pt { x:0, y:0 }, local)
     let ink = kicad_plot.PolySet.new()
     let r = style.thick/2
     if r <= 0 { return }
@@ -2418,9 +2454,9 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
             let c = fp_local_pt(fp, w.x, w.y, unflip)
             around_circle(mut pts, c.x, c.y, x, 16)
         }
-        else if pad.shape == "custom" { for ring in custom_pad_paths(pad, 20000) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
+        else if pad.shape == "custom" { for ring in custom_paths(pad, 20000, false) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
         else if pad.shape == "roundrect" {
-            outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }))
+            outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }), pad.chamfers, round_i64(std.num.min(pad.sx, pad.sy).to_f64() * pad.chamfer_ppb.to_f64() / 1000000000.0))
         }
         else if pad.shape == "trapezoid" { own = trapezoid(pad) }
         else {
@@ -2582,9 +2618,8 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         let lc = fp_local_pt(fp, c.cx, c.cy, unflip)
         let le = fp_local_pt(fp, c.ex, c.ey, unflip)
         let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
-        let rad = round_i64(std.f64.sqrt(dx * dx + dy * dy))
+        let rad = std.num.max(round_i64(std.f64.sqrt(dx * dx + dy * dy)), 1)
         let diam = rad * 2
-        if diam <= 0 { continue }
         let hw = c.width_nm / 2
         bb = kicad_cli.model.bbox_include(bb, lc.x - rad - hw, lc.y - rad - hw)
         bb = kicad_cli.model.bbox_include(bb, lc.x + rad + hw, lc.y + rad + hw)
@@ -2632,7 +2667,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
             angle: tang * 1000, spacing: 1000000, flags: if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags },
         }
-        let strokes = ipc_strokes(kicad_scene.stroke_text(txt, at, style))
+        let strokes = ipc_strokes(kicad_scene.stroke_text(kicad_cli.model.strokable(txt), at, style))
         let tbuf = std.bytes.Bytes.new()
         for run in strokes.runs {
             let start = run.first.to_u64()
@@ -2914,10 +2949,13 @@ priv fn push_net(mut out: std.bytes.Bytes, mut aliases: Map<str, str>, mut d: Di
 
 pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
     let board = with_layer_names(input)
+    let via_open: Vec<Vec<bool>> = []
     for via in mut board.vias {
         let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
-        if first > 1 { via.tent_front = false }
-        if last < board.copper_layers { via.tent_back = false }
+        // Only a side that is reached has a mask over it.
+        via_open.push([first <= 1 && !via.tent_front, last >= board.copper_layers && !via.tent_back])
+        if first > 1 { via.tent_front = false; via.cover_front = false; via.plug_front = false }
+        if last < board.copper_layers { via.tent_back = false; via.cover_back = false; via.plug_back = false }
     }
     split_masked(mut board.gr_lines, mut board.gr_arcs, mut board.gr_rects, mut board.gr_circles, mut board.gr_polys, mut board.gr_curves)
     for fp in mut board.footprints {
@@ -3024,8 +3062,6 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         }
     }
     if has_slots || pad_holes { holes.push(HoleLayers { span: through, name: "" }) }
-    let any_tent_front = false
-    let any_tent_back = false
     for via in board.vias {
         // via_span counts from one.
         let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
@@ -3034,8 +3070,6 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for i in 0..holes.len() { if holes[i].span == span { at = i; break } }
         if at == holes.len() { holes.push(HoleLayers { span, name: "" }) }
         via_hole.push(at)
-        if via.tent_front { any_tent_front = true }
-        if via.tent_back { any_tent_back = true }
     }
     for i in 0..holes.len() {
         let (lo, hi) = holes[i].span
@@ -3056,8 +3090,12 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     }
     let front = label_of(dicts, "F.Cu")
     let back = label_of(dicts, "B.Cu")
-    let tent_f = if any_tent_front { fresh_name(mut dicts, front) } else { "" }
-    let tent_b = if any_tent_back { fresh_name(mut dicts, back) } else { "" }
+    let sides: Vec<str> = []
+    for k in 0u64..6 {
+        let any = false
+        for via in board.vias { if side_size(via, k) >= 0 { any = true; break } }
+        sides.push(if !any { "" } else if k % 2 == 0 { fresh_name(mut dicts, front) } else { fresh_name(mut dicts, back) })
+    }
 
     // Reserve package padstacks before via and placed custom padstacks.
     let fp_pad_ps: Vec<Vec<str>> = []
@@ -3151,7 +3189,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for vi in 0..board.vias.len() {
             if board.vias[vi].net != vn { continue }
             let via = board.vias[vi]
-            via_ps[vi] = intern_via_padstack(mut dicts, via, via_cu[vi], holes[via_hole[vi]], tent_f, tent_b, prec)
+            via_ps[vi] = intern_via_padstack(mut dicts, via, via_cu[vi], holes[via_hole[vi]], sides, via_open[vi], prec)
         }
     }
 
@@ -3321,6 +3359,32 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         }
         let gr_set = std.bytes.Bytes.new()
         emit_layer_graphics(mut gr_set, mut dicts, board, lay, mut nets, prec)
+        // Vias the mask leaves open share a set with the tracks it does.
+        let holes_in = std.bytes.Bytes.new()
+        if lay == "F.Mask" || lay == "B.Mask" {
+            let k: u64 = if lay == "F.Mask" { 0 } else { 1 }
+            for vi in 0..board.vias.len() {
+                if !via_open[vi][k] { continue }
+                let via = board.vias[vi]
+                let size = mask_opening(via, if k == 0 { "F.Cu" } else { "B.Cu" })
+                holes_in.push_str("<Pad padstackDefRef=\""); holes_in.push_str(via_ps[vi].0)
+                holes_in.push_str("\"><Location x=\""); push_length(mut holes_in, via.x, prec)
+                holes_in.push_str("\" y=\""); push_length(mut holes_in, -via.y, prec)
+                holes_in.push_str("\"/><StandardPrimitiveRef id=\""); holes_in.push_str(intern_pad_std_prim(mut dicts, "circle", size, size, 0, prec)); holes_in.push_str("\"/></Pad>")
+            }
+        }
+        if !holes_in.is_empty() {
+            let had = gr_set.to_str() ?? ""
+            let opened = "          <Set><Features><UserSpecial>"
+            let all = std.bytes.Bytes.new()
+            if had.starts_with(opened) {
+                let end = had.find("</Set>") ?? 0
+                all.push_str("          <Set padUsage=\"VIA\">"); all.push_str(had[15..end]); all.push_bytes(holes_in.view_of()); all.push_str(had[end..had.len()])
+            } else {
+                all.push_str("          <Set padUsage=\"VIA\">"); all.push_bytes(holes_in.view_of()); all.push_str("</Set>\n"); all.push_str(had)
+            }
+            gr_set = move all
+        }
         if !pad_set.is_empty() || !gr_set.is_empty() {
             lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, lay)); lf_buf.push_str("\">\n")
             if !pad_set.is_empty() {
@@ -3331,29 +3395,16 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         }
     }
 
-    // 3) Via tenting COATINGNONCOND LayerFeatures (F.Cu_2 / B.Cu_2)
-    if any_tent_front {
-        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, tent_f); lf_buf.push_str("\">\n          <Set>")
+    // 3) What covers, plugs and tents vias
+    for k in 0u64..6 {
+        if sides[k].is_empty() { continue }
+        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, sides[k]); lf_buf.push_str("\">\n          <Set>")
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
-            if !via.tent_front { continue }
-            let (ps_id, _) = via_ps[vi]
-            let prim_id = intern_hollow_circle(mut dicts, kicad_cli.model.via_size_on(via, "F.Cu"), prec)
-            lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
-            lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
-            lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
-            lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
-        }
-        lf_buf.push_str("</Set>\n        </LayerFeature>\n")
-    }
-    if any_tent_back {
-        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, tent_b); lf_buf.push_str("\">\n          <Set>")
-        for vi in 0..board.vias.len() {
-            let via = board.vias[vi]
-            if !via.tent_back { continue }
-            let (ps_id, _) = via_ps[vi]
-            let prim_id = intern_hollow_circle(mut dicts, kicad_cli.model.via_size_on(via, "B.Cu"), prec)
-            lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
+            let size = side_size(via, k)
+            if size < 0 { continue }
+            let prim_id = intern_hollow_circle(mut dicts, size, prec)
+            lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(via_ps[vi].0)
             lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
             lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
             lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
@@ -3420,7 +3471,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             for pi in 0..fp.pads.len() {
                 let pad = fp.pads[pi]
                 if pad.drill_nm <= 0 || is_drill_slot(pad) { continue }
-                let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+                let diam = round_drill(pad)
                 let plated = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
                 lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(fp_pad_ps[fi][pi]); lf_buf.push_str("\"")
                 if opts.include_nets && !pad.net.is_empty() {
@@ -3534,8 +3585,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         if !holes[i].drill.is_empty() { declared_layers.push((holes[i].drill.clone(), "DRILL", "ALL", spans[i].clone())) }
         if !holes[i].rout.is_empty() { declared_layers.push((holes[i].rout.clone(), "ROUT", "ALL", spans[i].clone())) }
     }
-    if any_tent_front { declared_layers.push((tent_f.clone(), "COATINGNONCOND", "TOP", "")) }
-    if any_tent_back { declared_layers.push((tent_b.clone(), "COATINGNONCOND", "BOTTOM", "")) }
+    for k in 0u64..6 {
+        if !sides[k].is_empty() { declared_layers.push((sides[k].clone(), if k == 2 || k == 3 { "HOLEFILL" } else { "COATINGNONCOND" }, if k % 2 == 0 { "TOP" } else { "BOTTOM" }, "")) }
+    }
     for i in 0..holes.len() {
         let (lo, hi) = holes[i].span
         let side = if lo == 0 && hi == through.1 { "ALL" } else if lo == 0 { "TOP" } else if hi == through.1 { "BOTTOM" } else { "INTERNAL" }
@@ -4234,6 +4286,25 @@ test "tracks open the mask, footprints cut the board, and unused rings leave the
         assert loops.len() == 2
         let xml = export_ipc2581(board, Ipc2581Options {})
         assert xml.contains("<Line startX=\"1.000000\" startY=\"-2.000000\" endX=\"3.000000\" endY=\"-2.000000\"><LineDesc lineWidth=\"2.200000\"")
+    }
+}
+
+test "a via left open opens the mask, and what covers, plugs and tents it has layers of its own" {
+    let src = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0.05)) (gr_rect (start 0 0) (end 50 50) (stroke (width 0.1) (type solid)) (fill no) (layer \"Edge.Cuts\")) (via (at 5 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (tenting (front no) (back yes)) (covering (front yes) (back no)) (plugging (front yes) (back no))) (via (at 9 5) (size 0) (drill 0.1) (layers \"F.Cu\" \"B.Cu\")) (footprint \"H\" (layer \"F.Cu\") (at 20 20) (pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 1.3 1) (layers \"*.Cu\"))))"
+    provide { std.tasks.Tasks.Deterministic } {
+        let known = kicad_cli.model.settled(src, "")
+        let board = kicad_cli.model.checked_board(src, "t", false, known) catch { _ => fail_board() }
+        let xml = export_ipc2581(board, Ipc2581Options {})
+        assert xml.contains("<LayerFeature layerRef=\"F.Mask\">\n          <Set padUsage=\"VIA\"><Pad")
+        assert !xml.contains("<LayerFeature layerRef=\"B.Mask\">")
+        assert xml.contains("diameter=\"0.700000\"")
+        // Covered, plugged, tented: the front's second, third and fourth layers.
+        assert xml.contains("<Layer name=\"F.Cu_2\" layerFunction=\"COATINGNONCOND\" polarity=\"POSITIVE\" side=\"TOP\"")
+        assert xml.contains("<Layer name=\"F.Cu_3\" layerFunction=\"HOLEFILL\" polarity=\"POSITIVE\" side=\"TOP\"")
+        assert xml.contains("<Layer name=\"B.Cu_2\" layerFunction=\"COATINGNONCOND\" polarity=\"POSITIVE\" side=\"BOTTOM\"")
+        // A via without land is tented all the same.
+        assert xml.contains("<LayerFeature layerRef=\"F.Cu_4\">\n          <Set><Pad")
+        assert xml.contains("name=\"PTH1300000_1000000\" diameter=\"1.000000\"")
     }
 }
 

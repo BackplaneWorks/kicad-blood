@@ -138,7 +138,11 @@ def attributes(line, names, texts):
     for a in filter(None, tail.split(";")[0].split(",")):
         k, eq, v = a.partition("=")
         key = names.get(k, k)
-        found.append((key, texts.get(v, v) if key in (".geometry", ".string", ".net_name") else value(v) if eq else ""))
+        if key in (".ipc_via_type_top", ".ipc_via_type_bottom"):
+            # IPC-4761 types are text attributes even when the text is a digit.
+            found.append((key, texts[v]))
+        else:
+            found.append((key, texts.get(v, v) if key in (".geometry", ".string", ".net_name") else value(v) if eq else ""))
     return body.split(), tuple(sorted(found, key=repr))
 
 

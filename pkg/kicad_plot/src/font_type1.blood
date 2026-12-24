@@ -1,0 +1,1068 @@
+/// PostScript Type 1 fonts (.pfb, .pfa): their dictionaries and letters, read as FreeType reads them.
+/// They are turned into the tables that other fonts have, so that the rest need not tell them apart.
+namespace kicad_plot
+
+// Where the reader of a dictionary is.
+struct OldReader { d: Vec<u8>, at: u64, end: u64, bad: bool }
+
+/// What a Type 1 font says: its letters by name, their programs and subroutines, and its measures.
+struct OldFont {
+    names: Vec<str>
+    codes: Vec<Vec<u8>>
+    subs: Vec<Vec<u8>>
+    part: CffPart
+    box: Vec<i64>
+    /// How many bytes before each program mean nothing, or below 0 when nothing is hidden.
+    lead: i64
+    /// Only the names of the letters are wanted.
+    short: bool
+    /// It is several fonts to be mixed.
+    many: bool
+    inside: bool
+    again: bool
+    had_subs: bool
+}
+
+fn OldReader.here(r: OldReader) -> u64 { if r.at < r.end { r.d[r.at].to_u64() } else { 0 } }
+
+fn OldReader.says(r: OldReader, word: str) -> bool {
+    if r.at + word.len() > r.end { return false }
+    for i in 0..word.len() { if r.d[r.at + i] != word.byte(i) { return false } }
+    true
+}
+
+fn is_gap(c: u64) -> bool { c == 32 || c == 13 || c == 10 || c == 9 || c == 12 || c == 0 }
+
+fn ends_word(c: u64) -> bool { is_gap(c) || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+
+// Whether a word stands here by itself.
+fn OldReader.is_word(r: OldReader, word: str) -> bool {
+    r.says(word) && (r.at + word.len() == r.end || ends_word(r.d[r.at + word.len()].to_u64()))
+}
+
+fn OldReader.skip_comment(mut r: OldReader) { while r.at < r.end && r.here() != 10 && r.here() != 13 { r.at += 1 } }
+
+fn OldReader.skip_blanks(mut r: OldReader) {
+    while r.at < r.end {
+        if !is_gap(r.here()) {
+            if r.here() != '%' { return }
+            r.skip_comment()
+        }
+        r.at += 1
+    }
+    r.at = r.end
+}
+
+fn OldReader.skip_text(mut r: OldReader) {
+    let deep: i64 = 0
+    while r.at < r.end {
+        let c = r.here()
+        r.at += 1
+        if c == 92 { r.at += 1 } else if c == '(' { deep += 1 } else if c == ')' {
+            deep -= 1
+            if deep == 0 { return }
+        }
+    }
+    r.at = r.end
+    r.bad = true
+}
+
+fn hex_digit(c: u64) -> i64 {
+    if c >= '0' && c <= '9' { c.to_i64() - 48 } else if c >= 'a' && c <= 'f' { c.to_i64() - 87 } else if c >= 'A' && c <= 'F' { c.to_i64() - 55 } else { -1 }
+}
+
+fn OldReader.skip_hex(mut r: OldReader) {
+    r.at += 1
+    while r.at < r.end && (is_gap(r.here()) || hex_digit(r.here()) >= 0) { r.at += 1 }
+    if r.here() != '>' { r.bad = true } else { r.at += 1 }
+}
+
+fn OldReader.skip_program(mut r: OldReader) {
+    let deep: i64 = 0
+    while r.at < r.end && !r.bad {
+        let c = r.here()
+        if c == '{' { deep += 1 } else if c == '}' {
+            deep -= 1
+            if deep == 0 {
+                r.at += 1
+                return
+            }
+        } else if c == '(' { r.skip_text() } else if c == '<' { r.skip_hex() } else if c == '%' { r.skip_comment() }
+        r.at += 1
+    }
+    r.at = low(r.at.to_i64(), r.end.to_i64()).to_u64()
+    r.bad = true
+}
+
+fn OldReader.skip_word(mut r: OldReader) {
+    r.skip_blanks()
+    if r.at >= r.end { return }
+    let from = r.at
+    let c = r.here()
+    if c == '[' || c == ']' { r.at += 1 } else if c == '{' { r.skip_program() } else if c == '(' { r.skip_text() } else if c == '<' {
+        if r.says("<<") { r.at += 2 } else { r.skip_hex() }
+    } else if c == '>' { if r.says(">>") { r.at += 2 } else {
+        r.at += 1
+        r.bad = true
+    } } else {
+        if c == '/' { r.at += 1 }
+        while r.at < r.end && !ends_word(r.here()) { r.at += 1 }
+    }
+    if r.at < r.end && r.at == from { r.bad = true }
+}
+
+// A whole number to some base. It stays where it is when there is none.
+fn OldReader.digits(mut r: OldReader, base: i64) -> i64 {
+    let from = r.at
+    let minus = r.here() == '-'
+    if minus || r.here() == '+' { r.at += 1 }
+    if r.at >= r.end || r.here() == '-' || r.here() == '+' {
+        r.at = from
+        return 0
+    }
+    let v: i64 = 0
+    while r.at < r.end {
+        let c = r.here()
+        let n = if c >= '0' && c <= '9' { c.to_i64() - 48 } else if c >= 'a' && c <= 'z' { c.to_i64() - 87 } else if c >= 'A' && c <= 'Z' { c.to_i64() - 55 } else { 99i64 }
+        if n >= base { break }
+        v = low(v * base + n, 0x7FFFFFFF)
+        r.at += 1
+    }
+    if minus { -v } else { v }
+}
+
+fn OldReader.whole(mut r: OldReader) -> i64 {
+    r.skip_blanks()
+    let from = r.at
+    let v = r.digits(10)
+    if r.at > from && r.here() == '#' && v >= 2 && v <= 36 {
+        let mark = r.at
+        r.at += 1
+        let w = r.digits(v)
+        if r.at > mark + 1 { return w }
+        r.at = from
+        return 0
+    }
+    v
+}
+
+// A number in 16.16, times ten to `more`.
+fn OldReader.fixed(mut r: OldReader, more: i64) -> i64 {
+    let from = r.at
+    let minus = r.here() == '-'
+    if minus || r.here() == '+' { r.at += 1 }
+    if r.at >= r.end || r.here() == '-' || r.here() == '+' {
+        r.at = from
+        return 0
+    }
+    let (v, part, by, ten): (i64, i64, i64, i64) = (0, 0, 1, more)
+    let far = false
+    if r.here() != '.' {
+        let mark = r.at
+        v = r.digits(10)
+        if r.at == mark {
+            r.at = from
+            return 0
+        }
+        if v > 0x7FFF { far = true } else { v = v << 16 }
+    }
+    if r.here() == '.' {
+        r.at += 1
+        while r.here() >= '0' && r.here() <= '9' {
+            if by < 0xCCCCCCC && part < 0xCCCCCCC {
+                part = part * 10 + r.here().to_i64() - 48
+                if v == 0 && ten > 0 { ten -= 1 } else { by = by * 10 }
+            }
+            r.at += 1
+        }
+    }
+    let tiny = false
+    if r.at + 1 < r.end && (r.here() == 'e' || r.here() == 'E') {
+        r.at += 1
+        let mark = r.at
+        let e = r.digits(10)
+        if r.at == mark {
+            r.at = from
+            return 0
+        }
+        if e > 1000 { far = true } else if e < -1000 { tiny = true } else { ten += e }
+    }
+    if v == 0 && part == 0 || tiny && !far { return 0 }
+    while ten > 0 && !far {
+        if v >= 0xCCCCCCC { far = true } else {
+            v = v * 10
+            if part >= 0xCCCCCCC { if by == 1 { far = true } else { by = by / 10 } } else { part = part * 10 }
+            ten -= 1
+        }
+    }
+    while ten < 0 && !far {
+        v = v / 10
+        if by < 0xCCCCCCC { by = by * 10 } else { part = part / 10 }
+        if v == 0 && part == 0 { return 0 }
+        ten += 1
+    }
+    if far { v = 0x7FFFFFFF } else if part != 0 { v += div_fix(part, by) }
+    if minus { -v } else { v }
+}
+
+// The numbers of a list in 16.16, or the one that stands alone.
+fn OldReader.fixed_list(mut r: OldReader, most: u64, more: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    r.skip_blanks()
+    let last: u64 = if r.here() == '[' { ']' } else if r.here() == '{' { '}' } else { 0 }
+    if last != 0 { r.at += 1 }
+    while r.at < r.end {
+        r.skip_blanks()
+        if last != 0 && r.here() == last {
+            r.at += 1
+            break
+        }
+        if out.len() >= most { break }
+        let mark = r.at
+        let v = r.fixed(more)
+        if r.at == mark { return [] }
+        out.push(v)
+        if last == 0 { break }
+    }
+    out
+}
+
+// The whole numbers of a list, or nothing when there is no list.
+fn OldReader.whole_list(mut r: OldReader, most: u64) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    r.skip_blanks()
+    if r.here() != '[' && r.here() != '{' {
+        r.skip_word()
+        return .None
+    }
+    let last: u64 = if r.here() == '[' { ']' } else { '}' }
+    r.at += 1
+    r.skip_blanks()
+    while r.at < r.end && r.here() != last && !r.bad {
+        let mark = r.at
+        let v = r.whole()
+        if out.len() < most { out.push(v) }
+        r.at = mark
+        r.skip_word()
+        r.skip_blanks()
+    }
+    r.at = low(r.at.to_i64() + 1, r.end.to_i64()).to_u64()
+    .Some(out)
+}
+
+// The bytes after a count and a word: where they start and end.
+fn OldReader.hidden(mut r: OldReader) -> Option<(u64, u64)> {
+    r.skip_blanks()
+    if r.here() >= '0' && r.here() <= '9' {
+        let n = r.whole()
+        r.skip_word()
+        let from = r.at + 1
+        if n >= 0 && from < r.end && n.to_u64() < r.end - from {
+            r.at += n.to_u64() + 1
+            return if r.bad { .None } else { .Some((from, from + n.to_u64())) }
+        }
+    }
+    r.bad = true
+    .None
+}
+
+// Undoes how the format hides its programs, and leaves out some bytes at the start.
+@overflow(wrap)
+fn unhide(d: [u8], from: u64, to: u64, key: u64, skip: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let k = key
+    for i in from..to {
+        let c = d[i].to_u64()
+        if i - from >= skip { out.push_byte(((c ^ (k >> 8)) & 255).to_u8()) }
+        k = ((c + k) * 52845 + 22719) & 0xFFFF
+    }
+    out.view_of().to_vec()
+}
+
+fn OldFont.program(f: OldFont, r: OldReader, at: (u64, u64)) -> Option<Vec<u8>> {
+    if f.short { return .Some([]) }
+    if f.lead < 0 { return .Some(r.d[at.0..at.1].to_vec()) }
+    if at.1 - at.0 < f.lead.to_u64() { return .None }
+    .Some(unhide(r.d.view_of(), at.0, at.1, 4330, f.lead.to_u64()))
+}
+
+fn OldFont.read_subs(mut f: OldFont, mut r: OldReader) {
+    r.skip_blanks()
+    if r.here() == '[' {
+        r.skip_word()
+        r.skip_blanks()
+        if r.here() != ']' { r.bad = true }
+        return
+    }
+    let count = r.whole()
+    if count < 0 { r.bad = true }
+    r.skip_word()
+    if r.bad { return }
+    r.skip_blanks()
+    while r.at + 4 < r.end && r.says("dup") {
+        r.skip_word()
+        let k = r.whole()
+        let .Some(at) = r.hidden() else { return }
+        r.skip_word()
+        if r.bad { return }
+        r.skip_blanks()
+        if r.at + 4 < r.end && r.says("put") {
+            r.skip_word()
+            r.skip_blanks()
+        }
+        if f.had_subs { continue }
+        if k < 0 || k >= 65536 {
+            r.bad = true
+            return
+        }
+        let .Some(code) = f.program(r, at) else {
+            r.bad = true
+            return
+        }
+        while f.subs.len() <= k.to_u64() { f.subs.push([]) }
+        f.subs[k.to_u64()] = move code
+    }
+    if count > 0 { f.had_subs = true }
+}
+
+fn OldFont.read_letters(mut f: OldFont, mut r: OldReader) {
+    let count = r.whole()
+    if count < 0 { r.bad = true }
+    if count == 0 || r.bad { return }
+    let had = !f.names.is_empty()
+    let (n, plain): (u64, Option<u64>) = (0, .None)
+    while true {
+        r.skip_blanks()
+        if r.at >= r.end { break }
+        let short_word = r.at + 3 < r.end && ends_word(r.d[r.at + 3].to_u64())
+        if short_word && (r.says("def") && n > 0 || r.says("end")) { break }
+        let from = r.at
+        r.skip_word()
+        if r.at >= r.end { r.bad = true }
+        if r.bad { return }
+        if r.d[from] != '/' { continue }
+        let name = std.bytes.Bytes.new()
+        for i in from + 1..r.at { name.push_byte(r.d[i]) }
+        let .Some(at) = r.hidden() else { return }
+        if had { continue }
+        let .Some(code) = f.program(r, at) else {
+            r.bad = true
+            return
+        }
+        let word = (move name).into_str_lossy()
+        if word == ".notdef" { plain = .Some(n) }
+        f.names.push(word)
+        f.codes.push(move code)
+        n += 1
+    }
+    if had { return }
+    if n == 0 {
+        r.bad = true
+        return
+    }
+    // The letter for whatever is missing comes first; one that has none gets an empty one.
+    let k = plain ?? n
+    if plain is .None {
+        f.names.push(".notdef")
+        f.codes.push([0x8B, 0xF7, 0xE1, 0x0D, 0x0E])
+    }
+    if k != 0 {
+        let (name, code) = (f.names[0].clone(), f.codes[0].clone())
+        f.names[0] = f.names[k].clone()
+        f.codes[0] = f.codes[k].clone()
+        f.names[k] = name
+        f.codes[k] = move code
+    }
+}
+
+fn OldFont.read_matrix(mut f: OldFont, mut r: OldReader) {
+    let v = r.fixed_list(6, 3)
+    if v.len() < 6 || v[3] == 0 {
+        r.bad = true
+        return
+    }
+    let by = size_of(v[3])
+    if by != 0x10000 {
+        f.part.upem = div_fix(1000, by) & 0xFFFF
+        for i in 0..6 { if i != 3 { v[i] = div_fix(v[i], by) } }
+        v[3] = if v[3] < 0 { -0x10000 } else { 0x10000 }
+    }
+    f.part.matrix = [v[0], v[1], v[2], v[3]]
+    f.part.shift = [v[4] >> 16, v[5] >> 16]
+}
+
+fn blue_list(v: Option<Vec<i64>>, was: [i64]) -> Vec<i64> {
+    let .Some(all) = v else { return was.to_vec() }
+    let out: Vec<i64> = []
+    for x in all { out.push(short(x) << 16) }
+    out
+}
+
+// A word with a meaning: what comes after it. Those of one dictionary mean nothing in the other.
+fn OldFont.take(mut f: OldFont, mut r: OldReader, word: str) {
+    if f.again && word != "CharStrings" { return }
+    if !f.inside {
+        match word {
+            "FontMatrix" => f.read_matrix(mut r)
+            "FontBBox" => {
+                f.box = r.fixed_list(4, 0)
+                if f.box.len() < 4 { r.bad = true }
+            }
+            "Private" => f.inside = true
+            "BlendDesignPositions" | "BlendDesignMap" => f.many = true
+            _ => {}
+        }
+        return
+    }
+    match word {
+        "lenIV" => f.lead = r.whole()
+        "LanguageGroup" => f.part.group = r.whole()
+        "BlueShift" => f.part.blue_shift = r.whole()
+        "BlueFuzz" => f.part.blue_fuzz = r.whole()
+        "BlueScale" => {
+            r.skip_blanks()
+            f.part.blue_scale = r.fixed(3)
+        }
+        "BlueValues" => f.part.blues = blue_list(r.whole_list(14), f.part.blues.view_of())
+        "OtherBlues" => f.part.other = blue_list(r.whole_list(10), f.part.other.view_of())
+        "FamilyBlues" => f.part.family = blue_list(r.whole_list(14), f.part.family.view_of())
+        "FamilyOtherBlues" => f.part.family_other = blue_list(r.whole_list(10), f.part.family_other.view_of())
+        "Subrs" => f.read_subs(mut r)
+        "CharStrings" => f.read_letters(mut r)
+        _ => {}
+    }
+}
+
+fn OldFont.read(mut f: OldFont, mut r: OldReader) {
+    let (count_at, counted): (u64, bool) = (0, false)
+    r.skip_blanks()
+    while r.at < r.end && !r.bad {
+        let c = r.here()
+        if r.is_word("eexec") || r.is_word("closefile") { return }
+        let digit = c >= '0' && c <= '9'
+        if r.is_word("FontDirectory") {
+            if f.inside { f.again = true }
+            r.at += 13
+        } else if digit {
+            count_at = r.at
+            r.skip_word()
+        } else if counted && r.at + 6 < r.end && (r.says("RD") || r.says("-|")) {
+            r.at = count_at
+            let _ = r.hidden()
+        } else if c == '/' && r.at + 2 < r.end {
+            r.at += 1
+            let from = r.at
+            if ends_word(r.here()) { if r.here() == '/' {} else { r.skip_word() } } else { r.skip_word() }
+            if !r.bad && r.at > from && r.at - from < 22 && r.at < r.end {
+                let word = std.bytes.Bytes.new()
+                for i in from..r.at { word.push_byte(r.d[i]) }
+                f.take(mut r, (move word).into_str_lossy())
+            }
+        } else { r.skip_word() }
+        counted = digit
+        r.skip_blanks()
+    }
+}
+
+fn is_old_font(d: [u8]) -> bool {
+    let at: u64 = if d.len() > 6 && d[0] == 0x80 && d[1] == 1 { 6 } else { 0 }
+    for word in ["%!PS-AdobeFont", "%!FontType"] {
+        if d.len() < at + word.len() { continue }
+        let same = true
+        for i in 0..word.len() { if d[at + i] != word.byte(i) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+fn little(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { d[at].to_u64() | d[at + 1].to_u64() << 8 | d[at + 2].to_u64() << 16 | d[at + 3].to_u64() << 24 } }
+
+/// Reads a Type 1 font, or nothing when it is not a sound one.
+fn read_old_font(d: [u8], short: bool) -> Option<OldFont> {
+    if !is_old_font(d) { return .None }
+    let part = CffPart {
+        blues: [], other: [], family: [], family_other: [], blue_scale: 2596864, blue_shift: 7, blue_fuzz: 1, group: 0, locals: 0, kind: 0, matrix: [0x10000, 0, 0, 0x10000], shift: [0, 0]
+        upem: 1000, fixed: true, zones: [], box: [], snap: false, move_near: 0, ready: 0
+    }
+    let f = OldFont { names: [], codes: [], subs: [], part, box: [0, 0, 0, 0], lead: 4, short, many: false, inside: false, again: false, had_subs: false }
+    let cased = d[0] == 0x80
+    let end = if cased { low(6 + little(d, 2).to_i64(), d.len().to_i64()).to_u64() } else { d.len() }
+    let r = OldReader { d: d.to_vec(), at: if cased { 6 } else { 0 }, end, bad: false }
+    f.read(mut r)
+    if r.bad { return .None }
+    // The rest is hidden: in blocks of its own, or after the word `eexec`, there also as hex digits.
+    let all: Vec<u8> = []
+    if cased {
+        let at = end
+        while at + 6 <= d.len() && d[at] == 0x80 && d[at + 1] == 2 {
+            let to = low((at + 6 + little(d, at + 2)).to_i64(), d.len().to_i64()).to_u64()
+            for i in at + 6..to { all.push(d[i]) }
+            at = to
+        }
+    } else {
+        r.at = 0
+        r.skip_blanks()
+        while r.at < r.end && !r.bad && !(r.says("eexec") && r.at + 9 < r.end) {
+            r.skip_word()
+            r.skip_blanks()
+        }
+        if r.bad || r.at >= r.end { return .None }
+        r.at += 5
+        // A line's end is not part of what follows; one of a kind that ends no line here may be.
+        let (feed, back) = (r.at, r.at)
+        while feed < r.end && r.d[feed] != 10 { feed += 1 }
+        while back < r.end && r.d[back] != 13 { back += 1 }
+        let returns = feed >= r.end || back < r.end && feed > back
+        while r.at < r.end && (r.here() == 32 || r.here() == 9 || r.here() == 10 || returns && r.here() == 13) { r.at += 1 }
+        let digits = r.at + 3 < r.end
+        for i in 0..4 { if digits && hex_digit(r.d[r.at + i].to_u64()) < 0 { digits = false } }
+        if digits {
+            let half: i64 = -1
+            for i in r.at..r.end {
+                let c = r.d[i].to_u64()
+                if is_gap(c) { continue }
+                let v = hex_digit(c)
+                if v < 0 { break }
+                if half < 0 { half = v } else {
+                    all.push((half * 16 + v).to_u8())
+                    half = -1
+                }
+            }
+        } else { for i in r.at..r.end { all.push(r.d[i]) } }
+    }
+    if all.len() < 4 { return .None }
+    let open = unhide(all.view_of(), 0, all.len(), 55665, 0)
+    for i in 0..4 { open[i] = 32 }
+    let n = open.len()
+    let inner = OldReader { d: move open, at: 0, end: n, bad: false }
+    f.read(mut inner)
+    if inner.bad || f.names.is_empty() || f.many { return .None }
+    let p = f.part.clone()
+    if p.blues.len() % 2 != 0 { f.part.blues.truncate(p.blues.len() - 1) }
+    if p.blue_shift < 0 || p.blue_shift > 1000 { f.part.blue_shift = 7 }
+    if p.blue_fuzz < 0 || p.blue_fuzz > 1000 { f.part.blue_fuzz = 1 }
+    .Some(f)
+}
+
+/// The characters that letters are named for.
+fn letter_names() -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for l in LETTER_NAMES.split("\n") {
+        for one in l.split("|") {
+            let n = one.len()
+            out.insert(one[0..n - 5].clone(), from_hex(one[n - 4..n]))
+        }
+    }
+    out
+}
+
+// The character a letter is named for, 0 for none, and whether it is a variant of it.
+fn named_letter(name: str, all: Map<str, u64>) -> (u64, bool) {
+    for (start, least, most) in [("uni", 4u64, 4u64), ("u", 4, 6)] {
+        if !name.starts_with(start) { continue }
+        let i = start.len()
+        let v: u64 = 0
+        while i < name.len() && i < start.len() + most {
+            let c = name.byte(i).to_u64()
+            if c >= 'a' || hex_digit(c) < 0 { break }
+            v = v * 16 + hex_digit(c).to_u64()
+            i += 1
+        }
+        if i >= start.len() + least {
+            if i == name.len() { return (v, false) }
+            if name.byte(i) == '.' { return (v, true) }
+        }
+    }
+    let dot = (try name.find(".")).ok() ?? name.len()
+    if dot == 0 { return (0, false) }
+    (all.lookup(name[0..dot]) ?? 0, dot < name.len())
+}
+
+// Which letter each character has, in order.
+fn letters_by_name(names: [str], all: Map<str, u64>) -> Vec<(u64, u64)> {
+    // Some names stand for a second character, unless another letter is there for that.
+    let extra = [
+        (0x394u64, "Delta"), (0x3A9, "Omega"), (0x2215, "fraction"), (0xAD, "hyphen"), (0x2C9, "macron"), (0x3BC, "mu"), (0x2219, "periodcentered"), (0xA0, "space")
+        (0x21A, "Tcommaaccent"), (0x21B, "tcommaaccent")
+    ]
+    let more: Vec<Option<u64>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None]
+    let taken: Vec<bool> = [false, false, false, false, false, false, false, false, false, false]
+    let list: Vec<(u64, bool, u64)> = []
+    for g in 0..names.len() {
+        for k in 0..10 { if extra[k].1 == names[g] && more[k] is .None { more[k] = .Some(g) } }
+        let (c, variant) = named_letter(names[g], all)
+        if c == 0 { continue }
+        if !variant { for k in 0..10 { if extra[k].0 == c { taken[k] = true } } }
+        list.push((c, variant, g))
+    }
+    for k in 0..10 { if more[k] is .Some(g) { if !taken[k] { list.push((extra[k].0, false, g)) } } }
+    list.sort_by() { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let c = list[i].0
+        // Of several letters for a character, FreeType takes the one its search meets.
+        let (lo, hi) = (0u64, list.len())
+        let mid = hi / 2
+        let g: u64 = 0
+        while lo < hi {
+            let at = list[mid].0
+            if at == c { g = list[mid].2 }
+            if at == c && !list[mid].1 { break }
+            let ahead: u64 = 0
+            if at < c {
+                lo = mid + 1
+                ahead = c - at
+            } else {
+                hi = mid
+                if at > c { ahead = 0x100000000 }
+            }
+            mid += ahead
+            if mid >= hi || mid < lo { mid = lo + (hi - lo) / 2 }
+        }
+        if g != 0 { out.push((c, g)) }
+        while i < list.len() && list[i].0 == c { i += 1 }
+    }
+    out
+}
+
+fn push_big(mut b: std.bytes.Bytes, v: u64, size: u64) { for k in 0..size { b.push_byte((v >> (8 * (size - 1 - k)) & 255).to_u8()) } }
+
+// A list of programs as the second version of CFF keeps them.
+fn push_index(mut b: std.bytes.Bytes, list: [Vec<u8>]) {
+    push_big(mut b, list.len(), 4)
+    push_big(mut b, 4, 1)
+    let at: u64 = 1
+    push_big(mut b, at, 4)
+    for c in list {
+        at += c.len()
+        push_big(mut b, at, 4)
+    }
+    for c in list { for x in c { b.push_byte(x) } }
+}
+
+fn push_map(mut b: std.bytes.Bytes, list: [(u64, u64)]) {
+    push_big(mut b, 12 << 16, 4)
+    push_big(mut b, 16 + 12 * list.len(), 4)
+    push_big(mut b, 0, 4)
+    push_big(mut b, list.len(), 4)
+    for (c, g) in list {
+        push_big(mut b, c, 4)
+        push_big(mut b, c, 4)
+        push_big(mut b, g, 4)
+    }
+}
+
+/// Which characters a Type 1 font has, as a map that other fonts have.
+fn old_map(d: [u8], all: Map<str, u64>) -> Option<Vec<u8>> {
+    let f = read_old_font(d, true)?
+    let b = std.bytes.Bytes.new()
+    push_map(mut b, letters_by_name(f.names.view_of(), all).view_of())
+    .Some(b.view_of().to_vec())
+}
+
+fn read_type1(d: [u8]) -> FontFile fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    let .Some(old) = read_old_font(d, false) else { fail bad }
+    let chars = letters_by_name(old.names.view_of(), letter_names())
+    if chars.is_empty() { fail bad }
+    let b = std.bytes.Bytes.new()
+    push_big(mut b, 0, 4)
+    let c = CffFont { two: true, store: 0, letters: b.len(), globals: 0, charset: 0, cid: false, picks: 0, upem: old.part.upem, parts: [], accents: [] }
+    push_index(mut b, old.codes.view_of())
+    let part = old.part.clone()
+    part.locals = b.len()
+    push_index(mut b, old.subs.view_of())
+    let hhea = b.len()
+    let count = old.names.len()
+    push_big(mut b, 0, 4)
+    push_big(mut b, ((old.box[3] + 0xFFFF) >> 16 & 0xFFFF).to_u64(), 2)
+    push_big(mut b, (old.box[1] >> 16 & 0xFFFF).to_u64(), 2)
+    for _ in 0..26 { b.push_byte(0) }
+    push_big(mut b, count, 2)
+    let hmtx = b.len()
+    for code in old.codes {
+        push_big(mut b, (old_width(code.view_of(), old.subs.view_of()) & 0xFFFF).to_u64(), 2)
+        push_big(mut b, 0, 2)
+    }
+    let cmap = b.len()
+    push_map(mut b, chars.view_of())
+    // The letters that accents are put together from go by Adobe's standard encoding.
+    let by_name: Map<str, u64> = Map.new()
+    for g in 0..count { if by_name.lookup(old.names[g]) is .None { by_name.insert(old.names[g].clone(), g) } }
+    let standard = STANDARD_NAMES.split(" ")
+    for code in 0..256 { c.accents.push(if by_name.lookup(standard[standard_sid(code.to_i64())]) is .Some(g) { g.to_i64() } else { -1 }) }
+    c.parts.push(part)
+    let f = FontFile { d: b.view_of().to_vec(), tables: Map.new(), upem: old.part.upem, flags: 0, wide_places: false, glyphs: count, advances: count, map: cmap, map_kind: 12, up: 0, down: 0, vary: [], cff: [] }
+    f.tables.insert(tag_of("hhea"), (hhea, 36))
+    f.tables.insert(tag_of("hmtx"), (hmtx, 4 * count))
+    f.up = f.i16(hhea + 4)
+    f.down = f.i16(hhea + 6)
+    f.cff.push(move c)
+    f
+}
+
+// The width a program starts with, 0 when it does not.
+fn old_width(code: [u8], subs: [Vec<u8>]) -> i64 {
+    let st: Vec<i64> = []
+    let big = false
+    let calls: Vec<(Vec<u8>, u64)> = []
+    let (d, at) = (code.to_vec(), 0u64)
+    for _ in 0..100000 {
+        if at >= d.len() { return 0 }
+        let op = d[at].to_u64()
+        at += 1
+        if op >= 32 {
+            let v: i64 = op.to_i64() - 139
+            if op == 255 {
+                if at + 4 > d.len() { return 0 }
+                v = word32((be32(d.view_of(), at)).to_i64())
+                at += 4
+                if v > 32000 || v < -32000 {
+                    if big { return 0 }
+                    big = true
+                }
+            } else if op >= 247 {
+                if at >= d.len() { return 0 }
+                let w = d[at].to_i64()
+                v = if op < 251 { (op.to_i64() - 247) * 256 + w + 108 } else { -(op.to_i64() - 251) * 256 - w - 108 }
+                at += 1
+            }
+            if st.len() >= 256 { return 0 }
+            st.push(if big { v } else { v << 16 })
+            continue
+        }
+        let more: u64 = if op == 12 && at < d.len() { d[at].to_u64() } else { 0 }
+        if op == 12 { at += 1 }
+        let n = st.len()
+        if op == 12 && more == 12 {
+            if n < 2 { return 0 }
+            let v = div_fix(st[n - 2], st[n - 1])
+            st.truncate(n - 2)
+            st.push(v)
+            big = false
+            continue
+        }
+        if big { return 0 }
+        let wide: Option<i64> = if op == 13 && n >= 2 { .Some(st[n - 1]) } else if op == 12 && more == 7 && n >= 4 { .Some(st[n - 2]) } else { .None }
+        if wide is .Some(v) { return (v + 0x8000 - (if v < 0 { 1 } else { 0i64 })) >> 16 }
+        if op == 10 && n >= 1 {
+            let k = st[n - 1] >> 16
+            st.truncate(n - 1)
+            if k < 0 || k.to_u64() >= subs.len() || calls.len() > 16 { return 0 }
+            calls.push((d.clone(), at))
+            d = subs[k.to_u64()].clone()
+            at = 0
+        } else if op == 11 && !calls.is_empty() {
+            let back = calls[calls.len() - 1].clone()
+            calls.truncate(calls.len() - 1)
+            d = back.0
+            at = back.1
+        } else { return 0 }
+    }
+    0
+}
+
+// Draws a letter's program with the pen at a place. It is run twice: first for all its hints.
+fn FontFile.old_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i64, inner: bool) {
+    let .Some(item) = f.index_item(c.letters, g, true) else {
+        p.bad = true
+        return
+    }
+    p.restart(x, y)
+    let (cx, cy) = (x, y)
+    let calls: Vec<(u64, u64)> = []
+    let (at, to) = item
+    let (ready, big, bending) = (false, false, false)
+    // Numbers that a helper leaves: how many are waiting already, and those still to come.
+    let known: u64 = 0
+    let left: Vec<i64> = []
+    let bend: Vec<i64> = []
+    let bends: u64 = 0
+    while !p.bad {
+        p.steps += 1
+        if p.steps > 2000000 {
+            p.bad = true
+            return
+        }
+        let op = if at < to { f.u8(at) } else if calls.is_empty() { 14 } else { 11u64 }
+        at += 1
+        if !ready && op < 32 && op != 1 && op != 3 && op != 10 && op != 11 && op != 12 && op != 13 && op != 14 {
+            p.clear()
+            continue
+        }
+        if op != 10 && op != 11 && op != 12 && op < 32 { left = [] }
+        if op < 32 && op != 12 { big = false }
+        if op >= 32 || op == 28 {
+            if op == 28 {
+                p.push(f.i16(at) << 16, true)
+                at += 2
+            } else if op <= 246 { p.push((op.to_i64() - 139) << 16, true) } else if op <= 250 {
+                p.push(((op.to_i64() - 247) * 256 + f.u8(at).to_i64() + 108) << 16, true)
+                at += 1
+            } else if op <= 254 {
+                p.push((-(op.to_i64() - 251) * 256 - f.u8(at).to_i64() - 108) << 16, true)
+                at += 1
+            } else {
+                let v = f.i32(at)
+                if v > 32000 || v < -32000 { big = true }
+                p.push(v << 16, true)
+                at += 4
+            }
+            if at > to { p.bad = true }
+            continue
+        }
+        let n = p.st.len()
+        match op {
+            1 | 3 => {
+                let base = p.bearing[if op == 1 { 1 } else { 0u64 }]
+                p.add_stems(op == 3, base)
+            }
+            4 | 21 | 22 => {
+                if op != 22 { cy = word32(cy + p.pop()) }
+                if op != 4 { cx = word32(cx + p.pop()) }
+                if !bending { p.move_to(cx, cy) }
+            }
+            5 => {
+                let i: u64 = 0
+                while i < n {
+                    cx += p.arg(i)
+                    cy += p.arg(i + 1)
+                    p.line_to(cx, cy)
+                    i += 2
+                }
+            }
+            6 | 7 => for i in 0..n {
+                if (op == 6) == (i % 2 == 0) { cx += p.arg(i) } else { cy += p.arg(i) }
+                p.line_to(cx, cy)
+            }
+            8 | 30 | 31 => {
+                // These start from the pen, which a font may have left elsewhere.
+                if cx != p.x || cy != p.y { p.bad = true }
+                p.curves(op)
+                cx = p.x
+                cy = p.y
+            }
+            9 => p.close()
+            10 => {
+                let k = p.pop_whole()
+                let sub: Option<(u64, u64)> = if k < 0 || calls.len() > 16 { .None } else { f.index_item(p.part.locals, k.to_u64(), true) }
+                let .Some(s) = sub else {
+                    p.bad = true
+                    return
+                }
+                calls.push((at, to))
+                at = s.0
+                to = s.1
+                continue
+            }
+            11 => {
+                if calls.is_empty() {
+                    p.bad = true
+                    return
+                }
+                let back = calls[calls.len() - 1]
+                calls.truncate(calls.len() - 1)
+                at = back.0
+                to = back.1
+                continue
+            }
+            13 => {
+                let _ = p.pop()
+                let side = p.pop()
+                p.bearing[0] += side
+                if ready { cx += side }
+            }
+            14 => {
+                if ready {
+                    p.close()
+                    return
+                }
+                p.plain = p.stems.len() + p.uprights > 96
+                p.move_to(cx, cy)
+                ready = true
+                p.forget_stems()
+                calls = []
+                at = item.0
+                to = item.1
+            }
+            12 => {
+                let more = f.u8(at)
+                at += 1
+                if more == 8 || more == 13 || more == 19 || more == 25 || more == 31 || more == 32 || more >= 38 { p.clear() } else if more >= 34 { p.bad = true } else if !left.is_empty() && more != 17 { left = [] } else {
+                    match more {
+                        0 => {}
+                        1 | 2 => {
+                            let (a, b, d) = (p.arg(0), p.arg(2), p.arg(4))
+                            if p.bad { return }
+                            p.st[2] = b - a - p.st[1]
+                            p.st[4] = d - b - p.st[3]
+                            let base = p.bearing[if more == 1 { 0 } else { 1u64 }]
+                            p.add_stems(more == 1, base)
+                        }
+                        6 => {
+                            let (top, low_one) = (p.pop_whole(), p.pop_whole())
+                            let up = p.pop()
+                            let over = p.pop()
+                            let side = p.pop()
+                            let spot = over + p.bearing[0] - side
+                            if inner || top < 0 || top > 255 || low_one < 0 || low_one > 255 || c.accents[top.to_u64()] < 0 || c.accents[low_one.to_u64()] < 0 { p.bad = true }
+                            if p.bad { return }
+                            f.old_run(c, mut p, c.accents[low_one.to_u64()].to_u64(), 0, 0, true)
+                            p.bearing = [0, 0]
+                            if !p.bad { f.old_run(c, mut p, c.accents[top.to_u64()].to_u64(), spot, up, true) }
+                            return
+                        }
+                        7 => {
+                            let _ = p.pop()
+                            let _ = p.pop()
+                            let up = p.pop()
+                            let side = p.pop()
+                            p.bearing[0] += side
+                            p.bearing[1] += up
+                            if ready {
+                                cx += side
+                                cy += up
+                            }
+                        }
+                        12 => {
+                            if big {
+                                let (b, a) = (p.pop_whole(), p.pop_whole())
+                                p.push(div_fix(a, b), false)
+                                big = false
+                            } else { let _ = p.reckon(12) }
+                            continue
+                        }
+                        16 => {
+                            let which = p.pop_whole()
+                            let count = p.pop_whole()
+                            if p.bad || count < 0 || count.to_u64() > p.st.len() || which < 0 {
+                                p.bad = true
+                                return
+                            }
+                            known = 0
+                            let wants: i64 = match which {
+                                0 => 3
+                                1 | 2 => 0
+                                3 => 1
+                                20 | 21 | 22 | 23 => 2
+                                27 => 4
+                                _ => count
+                            }
+                            // Helpers that mix several fonts, or play dice, are not for a font by itself.
+                            if count != wants || which >= 14 && which <= 19 || which == 24 || which == 25 || which == 28 { p.bad = true }
+                            match which {
+                                0 => {
+                                    if ready && (!bending || bends != 7) { p.bad = true }
+                                    p.push(cx, false)
+                                    p.push(cy, false)
+                                    known = 2
+                                }
+                                1 => if ready {
+                                    bending = true
+                                    bends = 0
+                                    bend = []
+                                }
+                                2 => if ready {
+                                    if !bending { p.bad = true }
+                                    // The first only says where the bend is measured from.
+                                    if bends > 0 && bends < 7 {
+                                        bend.push(cx)
+                                        bend.push(cy)
+                                        if bend.len() == 6 {
+                                            p.curve_to([bend[0], bend[1], bend[2], bend[3], bend[4], bend[5]])
+                                            bend = []
+                                        }
+                                    }
+                                    bends += 1
+                                }
+                                3 => {
+                                    if ready { p.forget_stems() }
+                                    known = 1
+                                }
+                                12 | 13 => p.clear()
+                                20 | 21 | 22 | 23 | 27 => {
+                                    if which == 23 && p.st[p.st.len() - 1] == 0 { p.bad = true }
+                                    let _ = p.reckon(match which {
+                                        20 => 10
+                                        21 => 11
+                                        22 => 24
+                                        23 => 12
+                                        _ => 22
+                                    })
+                                    known = 1
+                                }
+                                _ => {
+                                    let take = low(count, 3).to_u64()
+                                    let back: Vec<i64> = []
+                                    for _ in 0..take { back.push(p.pop()) }
+                                    for i in 0..take { left.push(back[take - 1 - i]) }
+                                }
+                            }
+                            continue
+                        }
+                        17 => {
+                            if known > 0 { known -= 1 } else if left.is_empty() { p.bad = true } else {
+                                let v = left[left.len() - 1]
+                                left.truncate(left.len() - 1)
+                                p.push(v, false)
+                            }
+                            continue
+                        }
+                        33 => if ready {
+                            cy = p.pop()
+                            cx = p.pop()
+                            bending = false
+                        }
+                        23 => p.bad = true
+                        _ => if p.reckon(more) { continue }
+                    }
+                }
+            }
+            0 | 2 | 15 | 16 | 17 => {}
+            _ => p.bad = true
+        }
+        p.clear()
+    }
+}
+
+test "letters go by their names" {
+    let all = letter_names()
+    assert named_letter("A", all) == (0x41, false) && named_letter("A.swash", all) == (0x41, true) && named_letter(".notdef", all) == (0, false)
+    assert named_letter("uni20AC", all) == (0x20AC, false) && named_letter("uni20acx", all) == (0, false) && named_letter("u1F600", all) == (0x1F600, false)
+    // A hyphen is a soft one too, but a letter of its own for that comes first; variants come last.
+    assert letters_by_name([".notdef", "hyphen", "A.sc", "A"], all) == [(0x2Du64, 1u64), (0x41, 3), (0xAD, 1)]
+    assert letters_by_name([".notdef", "hyphen", "uni00AD", "B.sc"], all) == [(0x2Du64, 1u64), (0x42, 3), (0xAD, 2)]
+}
+
+fn reader_of(text: str) -> OldReader {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    OldReader { d: b.view_of().to_vec(), at: 0, end: text.len(), bad: false }
+}
+
+test "numbers and lists in Type 1 dictionaries" {
+    let r = reader_of("0.039625 -12.5 16#FF 3 % note\n[ -15 0 662 677 ] {1 2} /x (a (b) \\) c) 7")
+    assert r.fixed(3) == 2596864 && !r.bad
+    r.skip_blanks()
+    assert r.fixed(0) == -819200
+    assert r.whole() == 255 && r.whole() == 3
+    let .Some(blues) = r.whole_list(14) else {
+        assert false
+        return
+    }
+    assert blues == [-15i64, 0, 662, 677]
+    r.skip_word()
+    r.skip_word()
+    r.skip_word()
+    assert r.whole() == 7 && !r.bad
+}
+
+test "a Type 1 letter starts with its width" {
+    assert old_width([0x8B, 0xF7, 0xE1, 0x0D, 0x0E], []) == 333
+    // One that calls a subroutine for it, and one that says it as a part of a large number.
+    let sub: Vec<u8> = [0x8B, 0xF7, 0xE1, 0x0B]
+    assert old_width([0x8B, 0x0A, 0x0D, 0x0E], [sub]) == 333
+    assert old_width([0x8B, 0xFF, 0x00, 0x01, 0x86, 0xA0, 0xEF, 0x0C, 0x0C, 0x0D], []) == 1000
+    assert old_width([0x0E], []) == 0
+}

@@ -80,6 +80,7 @@ pub struct Item {
     pub width: i64 = 0
     pub bb: pcbnew.geom.Box2
     pub plotted_annotation: bool = false
+    pub table_columns: u64 = 0
     pub visual: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub shapes: Vec<LayerShape>
     pub locked: bool = false
@@ -1168,11 +1169,16 @@ priv fn pad_box(d: Doc, node: u64, form: PadShape, g: Growth) -> pcbnew.geom.P {
     if form == .Circle { g.even(pad_size(d, node)) } else { g.of(pad_size(d, node)) }
 }
 
+priv fn ratio_or(d: Doc, node: u64, key: str, fallback: f64) -> f64 {
+    let a = kid_arg(d, node, key)
+    if a == NONE { fallback } else { num_at(d, a) }
+}
+
 /// Corners are rounded for the size in the library, whatever the footprint grows to.
 priv fn corner_radius(d: Doc, node: u64, form: PadShape) -> i64 {
-    if form != .RoundRect || (kid(d, node, "chamfer") != NONE && num_at(d, kid_arg(d, node, "chamfer_ratio")) > 0.0) { return -1 }
+    if form != .RoundRect || (kid(d, node, "chamfer") != NONE && ratio_or(d, node, "chamfer_ratio", 0.20) > 0.0) { return -1 }
     let small = pad_size(d, node)
-    pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * num_at(d, kid_arg(d, node, "roundrect_rratio")))
+    pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * ratio_or(d, node, "roundrect_rratio", 0.25))
 }
 
 priv fn pad_offset(d: Doc, node: u64) -> pcbnew.geom.P {
@@ -1189,14 +1195,14 @@ priv fn corner_cuts(d: Doc, node: u64, size: pcbnew.geom.P) -> ([bool; 4], i64, 
     let small = pad_size(d, node)
     let side = std.num.min(size.x, size.y).to_f64()
     let round = std.num.min(small.x, small.y).to_f64()
-    let rr = num_at(d, kid_arg(d, node, "roundrect_rratio"))
+    let rr = ratio_or(d, node, "roundrect_rratio", 0.25)
     let flags: [bool; 4] = [
         flag(d, corner_node(corner), "top_left") && corner != NONE
         flag(d, corner_node(corner), "top_right") && corner != NONE
         flag(d, corner_node(corner), "bottom_right") && corner != NONE
         flag(d, corner_node(corner), "bottom_left") && corner != NONE
     ]
-    (flags, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * num_at(d, kid_arg(d, node, "chamfer_ratio"))))
+    (flags, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * ratio_or(d, node, "chamfer_ratio", 0.20)))
 }
 
 priv fn cut_corners(q: LayerShape, d: Doc, node: u64, g: Growth) -> LayerShape {
@@ -1225,7 +1231,7 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
         let anchor = if o == NONE { "" } else { string(d, o, "anchor") }
         kind = if anchor == "rect" { PadShape.Rect } else { PadShape.Circle }
     }
-    let ratio = num_at(d, kid_arg(d, node, "chamfer_ratio"))
+    let ratio = ratio_or(d, node, "chamfer_ratio", 0.20)
     let corner = kid(d, node, "chamfer")
     if kind == .RoundRect && corner != NONE && ratio > 0.0 { kind = .Chamfered }
     if kind == .Circle {
@@ -1237,7 +1243,7 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     } else if kind == .Rect {
         let _ = b.geo.rect(c, hx, hy, deg, 0)
     } else if kind == .RoundRect {
-        let rr = num_at(d, kid_arg(d, node, "roundrect_rratio"))
+        let rr = ratio_or(d, node, "roundrect_rratio", 0.25)
         let r = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * rr)
         // A lopsided scale can leave a side shorter than its corners; then KiCad's inner box turns inside out.
         let _ = if hx - r < 100 && hy - r < 100 && r > 0 { b.geo.seg(c, c, r) } else { b.geo.rect(c, abs(hx - r), abs(hy - r), deg, r) }
@@ -1267,7 +1273,16 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
             let fr = Frame { at: c, deg, sx: g.x, sy: g.y, fp: 0, pad: true }
             let j = p + 2
             while j < d.n[p].after {
-                if d.n[j].list && head(d, j).starts_with("gr_") && head(d, j) != "gr_vector" { let _ = draw(mut b, d, j, fr, length(d, j, "width"), graphic_fill(d, j, false)) }
+                if d.n[j].list {
+                    let h: view str = head(d, j)
+                    // Number boxes and thermal spoke templates are not copper.
+                    if h.starts_with("gr_") && h != "gr_vector" && h != "gr_bbox" {
+                        let width = graphic_width(d, j)
+                        let filled = graphic_fill(d, j, implicit_fill(h, width, false))
+                        if width <= 0 && !filled { width = 100000 }
+                        let _ = draw(mut b, d, j, fr, width, filled)
+                    }
+                }
                 j = d.n[j].after
             }
         }
@@ -1292,7 +1307,7 @@ priv fn kid_arg(d: Doc, i: u64, name: str) -> u64 {
 // standard pad shapes. Each entry of a custom stack has its own dimensions.
 priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: Growth) -> i64 {
     if !(form is .Circle | .Oval | .Rect | .RoundRect | .Chamfered) { return -1 }
-    if num_at(d,kid_arg(d,node,"chamfer_ratio")) > 0.30 { return -1 }
+    if ratio_or(d,node,"chamfer_ratio",0.20) > 0.30 { return -1 }
     let hole = kid(d,node,"drill")
     if hole != NONE && kid(d,hole,"offset") != NONE { return -1 }
     if kid(d,node,"offset") != NONE { return -1 }
@@ -1348,7 +1363,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
     if form == .RoundRect {
         let small = pad_size(d, i)
-        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * num_at(d, kid_arg(d, i, "roundrect_rratio")))
+        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * ratio_or(d, i, "roundrect_rratio", 0.25))
     }
     if form == .Trapezoid {
         let t = point(d, kid(d, i, "rect_delta"))
@@ -1357,7 +1372,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let cut = kid(d, i, "chamfer")
     if cut != NONE {
         p.shape = .Chamfered
-        p.cut = pcbnew.geom.round(std.num.min(size.x, size.y).to_f64() * num_at(d, kid_arg(d, i, "chamfer_ratio")))
+        p.cut = pcbnew.geom.round(std.num.min(size.x, size.y).to_f64() * ratio_or(d, i, "chamfer_ratio", 0.20))
         p.cuts = [flag(d, cut, "top_left"), flag(d, cut, "top_right"), flag(d, cut, "bottom_right"), flag(d, cut, "bottom_left")]
     }
     p.die_length = length(d, i, "die_length")
@@ -1523,6 +1538,19 @@ priv fn cached_polygon(mut geo: pcbnew.geom.Geo, d: Doc, node: u64) {
         for p in pour.points { geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
         let _ = geo.seal(from,0,true,true)
     }
+}
+
+priv fn graphic_width(d: Doc, i: u64) -> i64 {
+    let stroke = kid(d, i, "stroke")
+    length(d, if stroke == NONE { i } else { stroke }, "width")
+}
+
+// KiCad reads custom pad primitives and board graphics with the same
+// shape parser. Legacy polygons off Edge.Cuts are solid, as are circles
+// and rectangles with a zero-width pen unless explicitly unfilled.
+priv fn implicit_fill(h: view str, width: i64, edge: bool) -> bool {
+    (width == 0 && (h.ends_with("_rect") || h.ends_with("_circle"))) ||
+        (h.ends_with("_poly") && !edge)
 }
 
 priv fn graphic_fill(d: Doc, i: u64, fallback: bool) -> bool {
@@ -1906,19 +1934,15 @@ priv fn trim_arc(mut g: pcbnew.geom.Geo, body: u64, front: i64, rear: i64) {
 
 priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = listed(.Shape, d, i)
-    let s = kid(d, i, "stroke")
-    it.width = if s == NONE { length(d, i, "width") } else { length(d, s, "width") }
+    it.width = graphic_width(d, i)
     it.fp = f.fp
     it.layers = mask_of(d, i, copper_mask(b.copper))
     it.net = net_of(mut b, d, i)
     it.locked = flag(d, i, "locked")
     it.mask_margin = maybe_length(d, i, "solder_mask_margin")
     let first = b.geo.prims.len()
-    // Legacy files imply fill on zero-width rectangles and circles, and
-    // on polygons outside Edge.Cuts. Only filled artwork may omit a pen.
     let h: view str = head(d, i)
-    let legacy = (it.width == 0 && (h.ends_with("_rect") || h.ends_with("_circle"))) ||
-        (h.ends_with("_poly") && !has(it.layers, 25))
+    let legacy = implicit_fill(h, it.width, has(it.layers, 25))
     let filled = graphic_fill(d, i, legacy)
     // Hatched counts as filled here.
     let hatched = string(d, i, "fill").ends_with("hatch")
@@ -2199,6 +2223,7 @@ priv fn read_table(mut b: Board, d: Doc, i: u64) {
     it.locked = flag(d, i, "locked")
     let cs = kid(d, i, "cells")
     let columns = std.num.parse_u64(string(d, i, "column_count")) ?? 0
+    it.table_columns = columns
     let rings: Vec<Vec<pcbnew.geom.P>> = []
     let spans: Vec<(u64, u64)> = []
     let deg = 0.0
@@ -2845,6 +2870,16 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             if id < 64 && user != NONE { b.names[id] = text_at(d, user) }
             j = d.n[j].after
         }
+    }
+    // Without a layer table KiCad keeps BOARD_DESIGN_SETTINGS defaults.
+    if ls == NONE {
+        for i in 0..TECH.len() { b.enabled |= bit(2 * i + 1) }
+        for i in 1..5 { b.enabled |= bit(37 + 2 * i) }
+    }
+    // A partial table can omit copper too. Mask checks index both outer pours.
+    if b.copper == 0 {
+        b.copper = 2
+        b.enabled |= copper_mask(b.copper)
     }
     let su = kid(d, 0, "setup")
     if su != NONE {

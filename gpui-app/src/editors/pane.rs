@@ -50,6 +50,8 @@ pub use routing::Sort as ViaSort;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/statistics.rs"]
+mod statistics;
 #[path = "pane/sync_pins.rs"]
 mod sync_pins;
 #[path = "pane/text_variables.rs"]
@@ -844,6 +846,8 @@ pub struct KicadBloodPane {
     assign: Option<symbol_fields::assign::Assign>,
     variables: Option<text_variables::Variables>,
     sync_pins: Option<sync_pins::Sync>,
+    statistics: Option<statistics::Counted>,
+    count_options: crate::engine::statistics::Options,
     /// The open schematic file and its sheets when the tree was last compared with them.
     seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
@@ -1080,6 +1084,8 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             assign: None,
+            statistics: None,
+            count_options: Default::default(),
             variables: None,
             sync_pins: None,
             seen_sheets: None,
@@ -2516,6 +2522,9 @@ impl KicadBloodPane {
         if self.assign.is_some() {
             return self.assign_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.statistics.is_some() {
+            return self.statistics_key(&k.key, cmd, cx);
+        }
         if self.back_annotation.is_some() {
             return self.back_annotation_key(&k.key, cx);
         }
@@ -3016,6 +3025,12 @@ impl KicadBloodPane {
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Statistics) => {
+                        let opened = self.open_statistics(cx);
                         self.say(opened);
                         cx.notify();
                         return;
@@ -3892,6 +3907,7 @@ enum Entry {
     PageSettings,
     Fields,
     Assign,
+    Statistics,
     Bulk(bulk::Kind),
     Variables,
     SheetPage,
@@ -3917,6 +3933,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
+        "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
         "edit.sheet_page" => return Some(SheetPage),
         "file.export" => Command::Export,
@@ -4147,6 +4164,7 @@ impl Render for KicadBloodPane {
             || self.annotate_dialog.is_open
             || self.fields.is_some()
             || self.assign.is_some()
+            || self.statistics.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
             || self.spice_sim.is_open
@@ -4462,6 +4480,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
+            .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))

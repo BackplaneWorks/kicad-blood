@@ -1,0 +1,138 @@
+namespace pcbnew.drc
+
+// QueryCollidingPreparedCopper visits the packed tree in Hilbert order.
+// Build ranks only on layers where an initiating track hit several objects.
+priv struct CopperOrder {
+    start: Vec<u64>
+    ranks: Vec<u64>
+    count: Vec<u64>
+    reach: i64
+}
+
+priv fn track_leaves(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<pcbnew.parts.Leaf> {
+    let list = pcbnew.parts.leaves(b,i,shape(s,b,i,layer))
+    // SHAPE_ARC::BBox rounds the quadrant radius before adding the pen.
+    // A single nanometre can change the integer centre used by the tree.
+    let it = b.items[i]
+    if it.kind == .Shape && b.shapes[it.sub].form == .Circle && it.width > 0 && !list.is_empty() {
+        let r = b.shapes[it.sub].radius + (it.width + 1) / 2 + 1
+        list[list.len()-1].bb = pcbnew.geom.box_add(pcbnew.geom.box_empty(),it.at,r)
+    }
+    if b.items[i].kind == .Pad && b.items[i].hole.len > 0 {
+        let holes = pcbnew.parts.leaves(b,i,b.items[i].hole,true)
+        list.append_move(move holes)
+    }
+    move list
+}
+
+priv fn track_ranks(s: State, b: pcbnew.board.Board, layer: u64) -> CopperOrder {
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let starts: Vec<u64> = Vec.with_capacity(b.items.len()+1)
+    let counts: Vec<u64> = Vec.with_capacity(b.items.len())
+    let items: Vec<(u64,u64)> = []
+    let bit = pcbnew.board.bit(layer)
+    for i in 0..b.items.len() {
+        starts.push(0)
+        counts.push(0)
+        let it = b.items[i]
+        if (it.kind is .Footprint | .Zone) || reach(b,i) & bit == 0 { continue }
+        if it.kind == .Field && hidden_text(b,i) { continue }
+        // DRC_TEST_PROVIDER enumerates tracks, drawings, then each
+        // footprint's fields, pads and graphics. Equal centres depend on it.
+        let group: u64 = match it.kind {
+            .Track | .Arc | .Via => 0
+            .Field => if it.fp == NONE { 1 } else { 0 }
+            .Pad => 1
+            _ => 2
+        }
+        items.push((if it.fp == NONE { group } else { 4 + it.fp * 4 + group },i))
+    }
+    items.sort_by { x,y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    for item in items {
+        let i = item.1
+        starts[i] = boxes.len()
+        for leaf in track_leaves(s,b,i,layer) { boxes.push(leaf.bb) }
+        counts[i] = boxes.len() - starts[i]
+    }
+    let order = packed(boxes)
+    let ranks: Vec<u64> = Vec.with_capacity(order.len())
+    for k in 0..order.len() { ranks.push(0) }
+    for k in 0..order.len() { ranks[order[k]] = k }
+    // The initial R-tree collision uses the board-wide maximum, before
+    // the provider evaluates the pair's own clearance.
+    let far = std.num.max(std.num.max(s.far.copper, s.far.hole), std.num.max(s.far.drill, s.far.edge))
+    far = std.num.max(far, pcbnew.rules.worst(s.rules,b,.Physical))
+    far = std.num.max(far, pcbnew.rules.worst(s.rules,b,.PhysicalHole))
+    // GetBiggestClearanceValue includes the implicit 1 mm barcode
+    // separation even if there are no barcodes on the board.
+    CopperOrder { start: move starts, ranks: move ranks, count: move counts, reach: std.num.max(far,1000000) }
+}
+
+// A compound pad or drawing enters the search on its first colliding
+// piece, even if other parts of the same item are earlier in the tree.
+priv fn first_leaf(order: CopperOrder, s: State, b: pcbnew.board.Board, row: TrackRow) -> u64 {
+    let i = row.other
+    let start = order.start[i]
+    let end = start + order.count[i]
+    if start == end { return NONE }
+    if start+1 == end { return order.ranks[start] }
+    let a = track_leaves(s,b,row.owner,row.layer)
+    let list = track_leaves(s,b,i,row.layer)
+    let best = NONE
+    for k in 0..list.len() {
+        if order.ranks[start+k] >= best { continue }
+        for leaf in a {
+            if pcbnew.parts.leaf_touch(leaf,list[k],order.reach) is .Some(_) {
+                best = order.ranks[start+k]
+                break
+            }
+        }
+    }
+    best
+}
+
+priv struct TrackRow { layer: u64, owner: u64, other: u64, index: u64 }
+
+priv fn select_track_rows(move found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Vec<Violation> {
+    let rows: Vec<TrackRow> = []
+    for k in 0..found.len() {
+        let v = found[k]
+        // Pad queries can independently report a via hole and pours
+        // are visited separately. Only the track query is throttled.
+        let i = v.track_query
+        if i == NONE { continue }
+        let j = if v.items[0] == i { v.items[1] } else { v.items[0] }
+        rows.push(TrackRow { layer: v.layer, owner: i, other: j, index: k })
+    }
+    rows.sort_by { a,z => a.layer.cmp(z.layer).then(a.owner.cmp(z.owner)).then(a.index.cmp(z.index)) }
+    let drop_row: Map<u64,bool> = Map.new()
+    let layer = NONE
+    let ranks = CopperOrder { start: [], ranks: [], count: [], reach: 0 }
+    let k: u64 = 0
+    while k < rows.len() {
+        let first = rows[k]
+        k += 1
+        let best = first
+        while k < rows.len() && rows[k].layer == first.layer && rows[k].owner == first.owner {
+            let next = rows[k]
+            k += 1
+            if layer != first.layer {
+                layer = first.layer
+                ranks = track_ranks(s,b,layer)
+            }
+            let replace = first_leaf(ranks,s,b,next) < first_leaf(ranks,s,b,best)
+            if replace {
+                drop_row.insert(best.index,true)
+                best = next
+            } else { drop_row.insert(next.index,true) }
+        }
+    }
+    if drop_row.is_empty() { return move found }
+    let kept: Vec<Violation> = []
+    let n: u64 = 0
+    for v in move found {
+        if !drop_row.contains(n) { kept.push(move v) }
+        n += 1
+    }
+    move kept
+}

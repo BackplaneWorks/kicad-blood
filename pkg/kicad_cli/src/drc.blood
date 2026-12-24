@@ -46,6 +46,38 @@ priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> Result<str
     .Ok(move out)
 }
 
+priv fn mm(v: i64) -> str {
+    let a = v.abs()
+    let frac = "${1000000 + a % 1000000}"
+    let end: u64 = 7
+    while end > 3 && frac.byte(end - 1) == '0' { end -= 1 }
+    "${if v < 0 { "-" } else { "" }}${a / 1000000}.${frac[1..end]}"
+}
+
+priv fn message_of(s: pcbnew.drc.State, v: pcbnew.drc.Violation) -> str {
+    let message = v.kind.replace("_", " ")
+    if !v.description.is_empty() { message = v.description.clone() }
+    else if v.kind == "line_width" && v.actual < 0 { message = "Line width out of range (TrueType font characters with insufficient stroke weight)" }
+    else if v.limit >= 0 { message.push(" (required ${mm(v.limit)} mm; actual ${mm(v.actual)} mm)") }
+    // These count spokes, vias and dielectrics.
+    if v.kind == "starved_thermal" || v.kind == "microvia_stack_depth" || v.kind == "microvia_spans_dielectrics" {
+        message = "${v.kind.replace("_", " ")} (required ${v.limit}; actual ${v.actual})"
+    }
+    if v.rule != pcbnew.board.NONE { message.push(", rule ${s.rules.rules[v.rule].name}") }
+    message
+}
+
+/// A marker and its participants have independent positions. A board-level
+/// marker has no stored item UUID.
+priv fn participant(b: pcbnew.board.Board, i: u64, unit: str, mut items: str, mut report: str) {
+    let uid = if i == pcbnew.board.NONE { "" } else { b.items[i].uuid.clone() }
+    let pt = pcbnew.drc.item_position(b, i)
+    let label = pcbnew.drc.item_description(b, i)
+    if items.len() > 1 { items.push(",") }
+    items.push("{\"description\":${std.json.encode(label)},\"pos\":{\"x\":${scale_coord(pt.x, unit)},\"y\":${scale_coord(pt.y, unit)}},\"uuid\":${std.json.encode(uid)}}")
+    report.push("    @(${fmt_coord(pt.x, unit)} $unit, ${fmt_coord(pt.y, unit)} $unit): $label\n")
+}
+
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
 /// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`).
 /// Returns 254 when `--schematic-parity` is combined with `--variant`.
@@ -59,6 +91,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let inc_warn = false
     let inc_excl = false
     let exit_code = false
+    let all_tracks = false
     let sch_parity = false
     let refill_zones = false
     let save_board = false
@@ -70,7 +103,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--severity-error" { inc_err = true }
         else if a == "--severity-warning" { inc_warn = true }
         else if a == "--severity-exclusions" { inc_excl = true }
-        else if a == "--all-track-errors" {}
+        else if a == "--all-track-errors" { all_tracks = true }
         else if a == "--exit-code-violations" { exit_code = true }
         else if a == "--schematic-parity" { sch_parity = true }
         else if a == "--refill-zones" { refill_zones = true }
@@ -101,90 +134,63 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = if source.ends_with(".kicad_pcb") { source[0..source.len() - 10].clone() } else { source.clone() }
     if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
 
-    let board_text_override: Option<str> = .None
+    let pcb_text = std.sys.Fs.read_text(path) catch { _ => return error("Failed to read $path") }
     if refill_zones {
-        let raw_pcb = std.sys.Fs.read_text(path) catch { _ => return error("Failed to read $path") }
-        let filled = match refill_board_zones(path, raw_pcb, variant) {
-            .Ok(s) => s
+        pcb_text = match refill_board_zones(path, pcb_text, variant) {
+            .Ok(s) => move s
             .Err(msg) => return error("Failed to refill zones in $path: $msg")
         }
         if save_board {
-            std.sys.write_text(path, filled) catch { _ => return error("Failed to save refilled board $path") }
+            std.sys.write_text(path, pcb_text) catch { _ => return error("Failed to save refilled board $path") }
         }
-        board_text_override = .Some(move filled)
     }
-
-    // Texts in outline fonts whose letters the board does not hold are checked with those KiCad would draw.
-    let now = board_text_override ?? ((try std.sys.Fs.read_text(path)).ok() ?? "")
-    if kicad_cli.plot.lettered(path, now, variant) is .Some(full) { board_text_override = .Some(full) }
-
-    let req = "{\"path\":${std.json.encode(path)}"
-    if board_text_override is .Some(txt) {
-        req.push(",\"text\":${std.json.encode(txt)}")
+    if kicad_cli.plot.lettered(path, pcb_text, variant) is .Some(full) { pcb_text = move full }
+    let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let rules = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    let b = pcbnew.board.parse_variant(pcb_text, variant) catch { pcbnew.board.Bad { why } => return error("DRC error: $why") }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b, project) catch { _ => return error("DRC error: malformed project") }
+    } else if (try std.sys.Fs.read_text("$base.pro")).ok() is .Some(legacy) {
+        pcbnew.board.read_legacy_variables(mut b, legacy)
     }
-    if !variant.is_empty() {
-        req.push(",\"variant\":${std.json.encode(variant)}")
-    }
-    req.push("}")
-    let raw_opt: Option<str> = .None
-    provide { std.tasks.Tasks.Deterministic } {
-        raw_opt = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => .None }
-    }
-    let .Some(raw_json) = raw_opt else { return error("Failed to run DRC on $path") }
-    let root = std.json.Value.parse(raw_json) catch { _ => return error("Internal DRC JSON parse error") }
-    if root.get_view("error") is .Some(ev) {
-        return error("DRC error: ${ev.as_str() ?? "failed to load board"}")
-    }
+    let _ = pcbnew.drc.load_drawing_sheet(mut b, pcb_text, path)
+    if pcbnew.drc.asks_region(rules) { pcbnew.drc.load_structure(mut b, pcbnew.drc.structure_source(path, .None)) }
+    let state = pcbnew.drc.prepare(mut b, project, rules)
+    let result = if all_tracks { pcbnew.drc.check(state, b, .None) } else { pcbnew.drc.check_default(state, b) }
+    pcbnew.drc.check_structure(mut result, b, pcb_text, path, .None)
 
     let viol_rows: Vec<str> = []
     let unconn_rows: Vec<str> = []
     let rpt_viol = ""
     let rpt_unconn = ""
-    if root.get_view("violations") is .Some(varr) {
-        if varr.is_array() {
-            for vi in 0..varr.len() {
-                let .Some(el) = varr.at_view(vi) else { continue }
-                let excluded = if el.get_view("excluded") is .Some(x) { x.as_bool() ?? false } else { false }
-                let sev = if el.get_view("severity") is .Some(x) { x.as_str() ?? "error" } else { "error" }
-                let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
-                if !keep { continue }
-                let code = if el.get_view("code") is .Some(x) { x.as_str() ?? "" } else { "" }
-                let msg = if el.get_view("message") is .Some(x) { x.as_str() ?? code.clone() } else { code.clone() }
-                let layer_s = if el.get_view("layer") is .Some(x) { x.as_str() ?? "" } else { "" }
-                let ax: i64 = 0
-                let ay: i64 = 0
-                if el.get_view("at_nm") is .Some(pt) {
-                    if pt.get_view("x") is .Some(vx) { ax = vx.as_i64() ?? 0 }
-                    if pt.get_view("y") is .Some(vy) { ay = vy.as_i64() ?? 0 }
-                }
-                let items_json = "["
-                let rpt_items = ""
-                if el.get_view("uuids") is .Some(uarr) {
-                    if uarr.is_array() {
-                        for ui in 0..uarr.len() {
-                            let .Some(uv) = uarr.at_view(ui) else { continue }
-                            let uid = uv.as_str() ?? ""
-                            if ui > 0 { items_json.push(",") }
-                            items_json.push("{\"description\":\"\",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}},\"uuid\":${std.json.encode(uid)}}")
-                            rpt_items.push("    @(${fmt_coord(ax, unit)} $unit, ${fmt_coord(ay, unit)} $unit): uuid $uid\n")
-                        }
-                    }
-                }
-                items_json.push("]")
-                let row = "{\"description\":${std.json.encode(msg)},\"items\":$items_json"
-                if !layer_s.is_empty() { row.push(",\"layer\":${std.json.encode(layer_s)}") }
-                row.push(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}},\"severity\":${std.json.encode(sev)},\"type\":${std.json.encode(code)}")
-                if excluded { row.push(",\"excluded\":true") }
-                row.push("}")
-                let rpt_entry = "[$code]: $msg\n    Severity: $sev\n$rpt_items"
-                if code == "unconnected_items" {
-                    unconn_rows.push(row)
-                    rpt_unconn.push(rpt_entry)
-                } else {
-                    viol_rows.push(row)
-                    rpt_viol.push(rpt_entry)
-                }
-            }
+    for v in result.found {
+        let excluded = v.excluded
+        let sev = v.severity
+        let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
+        if !keep { continue }
+        let code = v.kind
+        let msg = message_of(state, v)
+        let layer_s = if v.layer < 64 { pcbnew.board.layer_name(v.layer) } else { "" }
+        let ax = v.at.x
+        let ay = v.at.y
+        let items_json = "["
+        let rpt_items = ""
+        for id in v.items { participant(b, id, unit, mut items_json, mut rpt_items) }
+        if v.items.is_empty() { participant(b, pcbnew.board.NONE, unit, mut items_json, mut rpt_items) }
+        items_json.push("]")
+        let row = "{\"description\":${std.json.encode(msg)},\"items\":$items_json"
+        if !layer_s.is_empty() { row.push(",\"layer\":${std.json.encode(layer_s)}") }
+        row.push(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}},\"severity\":${std.json.encode(sev)},\"type\":${std.json.encode(code)}")
+        if excluded { row.push(",\"excluded\":true") }
+        row.push("}")
+        let rpt_entry = "[$code]: $msg\n    Severity: $sev\n$rpt_items"
+        if code == "unconnected_items" {
+            unconn_rows.push(row)
+            rpt_unconn.push(rpt_entry)
+        } else {
+            viol_rows.push(row)
+            rpt_viol.push(rpt_entry)
         }
     }
 
@@ -196,36 +202,24 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else { "$path.kicad_sch" }
         let sch_exists = std.sys.Fs.exists(sch_path) catch { _ => false }
         if sch_exists {
-            let pcb_text = match board_text_override {
-                .Some(txt) => txt.clone()
-                .None => std.sys.Fs.read_text(path) catch { _ => "" }
-            }
-            let proj_opt: Option<eeschema.schematic.SchematicProject> = try {
-                .Some(eeschema.schematic.load_project_schematic(sch_path)?)
-            } catch {
-                eeschema.schematic.ParseError { .. } => .None
-            }
-            if proj_opt is .Some(proj) {
-                let nl = eeschema.netlist.extract_project_netlist(proj)
-                let knet = eeschema.netlist.export_kicad_netlist(nl)
-                let findings = pcbnew.drc_parity.check(pcb_text, knet, Map.new())
-                for f in findings {
-                    let keep = if f.severity == "error" { inc_err } else if f.severity == "warning" { inc_warn } else { false }
-                    if !keep { continue }
-                    let px_nm = (f.x_mm * 1_000_000.0).to_i64()
-                    let py_nm = (f.y_mm * 1_000_000.0).to_i64()
-                    let items_json = "["
-                    let rpt_items = ""
-                    for ui in 0..f.items.len() {
-                        if ui > 0 { items_json.push(",") }
-                        items_json.push("{\"description\":${std.json.encode(f.items[ui])},\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}}}")
-                        rpt_items.push("    @(${fmt_coord(px_nm, unit)} $unit, ${fmt_coord(py_nm, unit)} $unit): ${f.items[ui]}\n")
-                    }
-                    items_json.push("]")
-                    let row = "{\"description\":${std.json.encode(f.message)},\"items\":$items_json,\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}},\"severity\":${std.json.encode(f.severity)},\"type\":${std.json.encode(f.code)}}"
-                    parity_rows.push(move row)
-                    rpt_parity.push("[${f.code}]: ${f.message}\n    Severity: ${f.severity}\n$rpt_items")
+            let knet = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", Map.new(), .Some(kicad_cli.erc.library_home())) catch { _ => return error("Failed to load $sch_path") }
+            let findings = pcbnew.drc_parity.check(pcb_text, knet, b.setup.severities)
+            let by_uuid: Map<str, u64> = Map.new()
+            for j in 0..b.items.len() { by_uuid.insert(b.items[j].uuid.clone(), j) }
+            for f in findings {
+                let keep = if f.severity == "error" { inc_err } else if f.severity == "warning" { inc_warn } else { false }
+                if !keep { continue }
+                let px_nm = (f.x_mm * 1_000_000.0).to_i64()
+                let py_nm = (f.y_mm * 1_000_000.0).to_i64()
+                let items_json = "["
+                let rpt_items = ""
+                for id in f.items {
+                    participant(b, by_uuid.lookup(id) ?? pcbnew.board.NONE, unit, mut items_json, mut rpt_items)
                 }
+                items_json.push("]")
+                let row = "{\"description\":${std.json.encode(f.message)},\"items\":$items_json,\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}},\"severity\":${std.json.encode(f.severity)},\"type\":${std.json.encode(f.code)}}"
+                parity_rows.push(move row)
+                rpt_parity.push("[${f.code}]: ${f.message}\n    Severity: ${f.severity}\n$rpt_items")
             }
         }
     }
@@ -302,6 +296,8 @@ test "pcb drc --variant evaluates board variant rules natively" {
         let prod_j = std.sys.Fs.read_text("/prod.json")?
         assert !def_j.contains("prod_check")
         assert prod_j.contains("prod_check")
+        assert prod_j.contains("Footprint R1")
+        assert prod_j.contains("00000000-0000-4000-8000-000000000001")
     }
 }
 

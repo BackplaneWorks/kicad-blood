@@ -1,0 +1,154 @@
+namespace pcbnew.drc
+
+// Participant positions are independent of the collision marker.
+pub fn item_position(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
+    if i == pcbnew.board.NONE { return pcbnew.geom.pt(0,0) }
+    let it = b.items[i]
+    if it.kind == .Dimension && b.texts[it.sub].dimension is .Some(t) { return pcbnew.dimension.origin(t) }
+    if it.kind == .Arc {
+        if pcbnew.geom.arc_center(it.at,it.mid,it.end) is .Some(c) { return c.0 }
+    }
+    if it.kind == .Shape && b.shapes[it.sub].form == .Arc {
+        let mid = b.shapes[it.sub].stored_mid ?? it.mid
+        if pcbnew.geom.arc_center(it.at,mid,it.end) is .Some(c) { return c.0 }
+    }
+    if it.kind == .Zone {
+        let rings = b.zones[it.sub].outline
+        if !rings.is_empty() && !rings[0].is_empty() { return rings[0][0] }
+    }
+    it.at
+}
+
+priv fn report_layer(b: pcbnew.board.Board, id: u64) -> str {
+    if id < b.names.len() && !b.names[id].is_empty() { return b.names[id].clone() }
+    pcbnew.board.long_name(id)
+}
+
+priv fn report_layers(b: pcbnew.board.Board, mask: u64, via: bool) -> str {
+    let names: Vec<str> = []
+    for k in 0..b.copper {
+        // Vias report their physical endpoints. Layer lists use numeric layer IDs.
+        let id = if via { pcbnew.board.stack_layer(b,k) } else { 2*k }
+        if pcbnew.board.has(mask,id) { names.push(report_layer(b,id)) }
+    }
+    if via && !names.is_empty() { return "${names[0]} - ${names[names.len()-1]}" }
+    if names.is_empty() {
+        for id in 0..64u64 {
+            if pcbnew.board.has(mask,id) { names.push(report_layer(b,id)) }
+        }
+    }
+    match names.len() {
+        0 => "",
+        1 => names[0].clone(),
+        2 => "${names[0]} and ${names[1]}",
+        3 => "${names[0]}, ${names[1]} and ${names[2]}",
+        _ => "${names[0]}, ${names[1]} and ${names.len()-2} more",
+    }
+}
+
+// PCB_ARC::GetAngle normalizes the two half-sweeps independently.
+// On imported arcs the middle point can lie beyond the endpoint.
+priv fn half_turn(a: f64) -> f64 {
+    if a > 3.141592653589793 { return a-6.283185307179586 }
+    if a <= -3.141592653589793 { return a+6.283185307179586 }
+    a
+}
+
+priv fn report_length(b: pcbnew.board.Board,i: u64) -> str {
+    let it = b.items[i]
+    let nm = pcbnew.geom.norm(it.at,it.end)
+    if it.kind == .Arc {
+        let c = item_position(b,i)
+        let a = pcbnew.geom.angle_of(c,it.at)
+        let m = pcbnew.geom.angle_of(c,it.mid)
+        let z = pcbnew.geom.angle_of(c,it.end)
+        let sweep = half_turn(m-a)+half_turn(z-m)
+        nm = std.f64.min(1073741823.5,pcbnew.geom.norm(it.at,c))*std.f64.max(sweep,-sweep)
+    }
+    let value = nm/1000000.0
+    let text = std.text.fmt_f64_fixed_ties_even(value,4)
+    if text != "0.0000" || value <= 0.0 { return move text }
+    let power: i64 = 0
+    let mantissa = value
+    while mantissa < 1.0 && power < 99 { mantissa *= 10.0; power += 1 }
+    let digits = std.text.fmt_f64_fixed_ties_even(mantissa,3)
+    if digits == "10.000" { digits = "1.000"; power -= 1 }
+    if power < 10 { "${digits}e-0$power" } else { "${digits}e-$power" }
+}
+
+/// English participant label in a millimetre DRC report.
+pub fn item_description(b: pcbnew.board.Board, i: u64) -> str {
+    if i == pcbnew.board.NONE { return "PCB" }
+    let it = b.items[i]
+    let reference = if it.fp < b.fps.len() { b.fps[it.fp].reference.clone() } else { "" }
+    if it.kind == .Footprint {
+        if reference.is_empty() { return "Footprint <no reference designator>" }
+        return "Footprint $reference"
+    }
+    let parent = if it.fp >= b.fps.len() { "" } else { " of $reference" }
+    let net = if it.net < b.nets.len() && !b.nets[it.net].name.is_empty() {
+        "[${b.nets[it.net].name.replace("{slash}", "/")}]"
+    } else { "[<no net>]" }
+    let layer = report_layers(b,it.layers,it.kind == .Via)
+    if pcbnew.board.barcode_text(b,i) is .Some(text) { return "Barcode '$text' on $layer" }
+    if pcbnew.board.is_table(b,i) { return "${it.table_columns} column table" }
+    if it.kind == .Other {
+        for g in b.groups { if g.stack_item == i { return "Microvia Stack" } }
+    }
+    match it.kind {
+        .Pad => {
+            let p = b.pads[it.sub]
+            if p.kind == .Unplated { return "NPTH pad$parent" }
+            let number = if p.number.is_empty() { "" } else { " ${p.number}" }
+            let info = if parent.is_empty() { "" } else { " $net$parent" }
+            if p.kind == .Plated { "PTH pad$number$info" } else { "Pad$number$info on $layer" }
+        }
+        .Track | .Arc => {
+            let label = if it.kind == .Arc { "Track (arc)" } else { "Track" }
+            let len = report_length(b,i)
+            "$label $net on $layer, length $len mm"
+        }
+        .Via => {
+            let label = match b.vias[it.sub].kind {
+                .Through => "Via", .Blind => "Blind via", .Buried => "Buried via", .Micro => "Micro via",
+            }
+            "$label $net on $layer"
+        }
+        .Shape => {
+            let form = match b.shapes[it.sub].form {
+                .Line => "Segment", .Circle => "Circle", .Arc => "Arc",
+                .Rect => "Rectangle", .Poly => "Polygon", .Curve => "Curve",
+            }
+            let info = if (it.layers & pcbnew.board.ALL_CU) != 0 { " $net" } else { "" }
+            "$form$info$parent on $layer"
+        }
+        .Zone => {
+            let z = b.zones[it.sub]
+            let name = if z.name.is_empty() { "" } else { " '${z.name}'" }
+            if z.rule_area {
+                if name.is_empty() { "Rule Area on $layer" } else { "Rule area$name on $layer" }
+            } else if z.teardrop { "Teardrop $net on $layer" }
+            else { "Zone$name $net on $layer, priority ${z.priority}" }
+        }
+        .Dimension => "Dimension '${pcbnew.board.shown(b,i)}' on $layer",
+        .Text | .Field | .TextBox => {
+            let content = pcbnew.board.shown(b,i)
+            if it.kind == .TextBox {
+                let t = b.texts[it.sub]
+                if t.column is .Some(w) {
+                    content = pcbnew.stroke.wrap(pcbnew.stroke.Font.new(),content,w,t.thick,t.style)
+                }
+                return "PCB text box '$content' on $layer"
+            }
+            if it.kind == .Field {
+                let name = b.texts[it.sub].name
+                if name == "Reference" { return "Reference field$parent" }
+                if name.is_empty() { return "Field$parent ($content)" }
+                return "$name field$parent ($content)"
+            }
+            if !parent.is_empty() { "Footprint text$parent ($content)" }
+            else { "PCB text '$content' on $layer" }
+        }
+        _ => "PCB item$parent on $layer",
+    }
+}

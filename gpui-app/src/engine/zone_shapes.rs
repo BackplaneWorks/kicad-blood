@@ -95,14 +95,17 @@ pub(super) fn place(p: Point) -> XY {
 /// An arc as the straight pieces that KiCad takes for it (`SHAPE_ARC::ConvertToPolyline`), without its end.
 pub(super) fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
     // A fifth of what it takes for boards elsewhere, `getArcPolygonizationMaxError`.
-    const ERROR: f64 = 1000.;
+    straightened_within(a, m, b, 1000.)
+}
+/// The same, off the arc by no more than `error` in nm.
+pub(super) fn straightened_within(a: XY, m: XY, b: XY, error: f64) -> Vec<XY> {
     let [a, m, b] = [a, m, b].map(|p| p.map(|v| (v * 1e6).round()));
     let (p, q) = ([m[0] - a[0], m[1] - a[1]], [b[0] - a[0], b[1] - a[1]]);
     let d = 2. * (p[0] * q[1] - p[1] * q[0]);
     let start = a.map(|v| v / 1e6);
     let whole = a == b;
     let sagitta = if whole { f64::INFINITY } else { (d / 2.).abs() / q[0].hypot(q[1]) };
-    if !whole && (d == 0. || sagitta < ERROR / 2.) {
+    if !whole && (d == 0. || sagitta < error / 2.) {
         return vec![start];
     }
     let c = if whole {
@@ -112,7 +115,7 @@ pub(super) fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
         [a[0] + (q[1] * s - p[1] * t) / d, a[1] + (p[0] * t - q[0] * s) / d].map(f64::round)
     };
     let mut r = (a[0] - c[0]).hypot(a[1] - c[1]);
-    if r < ERROR / 2. {
+    if r < error / 2. {
         return vec![start];
     }
     let angle = |p: XY| (p[1] - c[1]).atan2(p[0] - c[0]);
@@ -120,7 +123,7 @@ pub(super) fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
     let turn = std::f64::consts::TAU;
     let (mid, end) = ((angle(m) - from).rem_euclid(turn), (angle(b) - from).rem_euclid(turn));
     let sweep = if whole { turn } else if mid < end { end } else { end - turn };
-    let parts = |r: f64| (2. * (1. - ERROR / r.floor().max(1.)).max(-1.).acos()).min(turn / 8.);
+    let parts = |r: f64| (2. * (1. - error / r.floor().max(1.)).max(-1.).acos()).min(turn / 8.);
     let n = ((sweep.abs() / parts(r)).round()).max(2.);
     // The pieces lie on both sides of the arc, half of the error each.
     let round = (n * turn / sweep.abs()).floor().max(3.);

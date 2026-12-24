@@ -2,11 +2,12 @@
 """Compares pcbnew.drc with `kicad-cli pcb drc` over a folder of boards.
 
 usage: drc_oracle.py PROBE CORPUS [-t TYPE] [-v] [-n NAME] [--strict-ratsnest] [--strict-edges]
-                     [--positions TYPE] [--fail-on-diff]
+                     [--positions TYPE] [--default-track-errors] [--fail-on-diff]
 Set KICAD_SHARE to the oracle's share/kicad directory. KICAD_FP_TABLE
 optionally points to a global fp-lib-table instead of the template table.
 CORPUS/<name>/ holds x.kicad_pcb (or any one board), its project and rules, and
 drc.json from: kicad-cli pcb drc --format json --severity-all --all-track-errors.
+With --default-track-errors, read drc-default.json captured without --all-track-errors.
 Violations match on type and the set of item uuids, counted with repeats.
 Anonymous missing-edge markers also match on position. --positions TYPE adds exact
 nanometre coordinates to the key for that type (repeatable, or use "all").
@@ -31,6 +32,8 @@ ap.add_argument("--strict-ratsnest", action="store_true",
                 help="compare open-connection endpoint UUIDs and severity instead of just counts")
 ap.add_argument("--positions", action="append", default=[], metavar="TYPE",
                 help="match marker coordinates and exact item IDs for TYPE or all (repeatable)")
+ap.add_argument("--default-track-errors", action="store_true",
+                help="compare the default track error selection against drc-default.json")
 ap.add_argument("--fail-on-diff", action="store_true",
                 help="exit nonzero on any differing or unreadable board, regardless of -t")
 A = ap.parse_args()
@@ -47,9 +50,13 @@ def marker_key(ids, x, y):
 
 def one(d):
     pcb = [p for p in glob.glob(d + "/*.kicad_pcb") if not p.endswith("-bak")]
-    if not pcb or not os.path.exists(d + "/drc.json"): return d, None, "no board or report", 0
+    report = os.path.join(d, "drc-default.json" if A.default_track_errors else "drc.json")
+    if not pcb or not os.path.exists(report): return d, None, "no board or report", 0
     t = time.time()
-    try: r = subprocess.run([A.probe, os.path.realpath(pcb[0])], capture_output=True, text=True, timeout=120)
+    command = [A.probe, os.path.realpath(pcb[0])]
+    if A.default_track_errors:
+        command.append("--default-track-errors")
+    try: r = subprocess.run(command, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired: return d, None, "timeout", 120
     dt = time.time() - t
     if r.returncode: return d, None, f"exit {r.returncode} {(r.stdout + r.stderr)[-200:]}", dt
@@ -77,7 +84,7 @@ def one(d):
         excluded = False
         info[f[0], k] = line
     ref = collections.defaultdict(collections.Counter); rsev = collections.defaultdict(collections.Counter)
-    j = json.load(open(d + "/drc.json"))
+    j = json.load(open(report))
     for v in j["violations"] + j["unconnected_items"]:
         k = tuple(identity(i["uuid"]) for i in v["items"][:2])
         if v["type"] not in EDGE_TYPES: k = tuple(sorted(k))

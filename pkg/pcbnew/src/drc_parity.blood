@@ -32,6 +32,7 @@ priv struct SchComp {
     exclude_from_bom: bool
     exclude_from_sim: bool
     exclude_from_board: bool
+    fp_filters: Vec<str>
     fields: Vec<(str, str)>
     pins: Map<str, str>
     pin_order: Vec<str>
@@ -99,6 +100,41 @@ priv fn is_blank_datasheet(s: str) -> bool {
     s.is_empty() || s == "~"
 }
 
+priv fn set_comp_field(mut sc: SchComp, name: str, val: str) {
+    for i in 0..sc.fields.len() {
+        if sc.fields[i].0 == name {
+            sc.fields[i] = (name.clone(), val.clone())
+            return
+        }
+    }
+    sc.fields.push((name.clone(), val.clone()))
+}
+
+priv fn split_filters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+priv fn fp_item_name(fpid: str) -> str {
+    if (try fpid.find(":")) is .Ok(colon) {
+        return fpid[colon + 1..fpid.len()].clone()
+    }
+    fpid.clone()
+}
+
 /// Parse KiCad S-expression `.net` (version E) netlist into schematic components
 /// and their pin->net maps.
 priv fn parse_netlist(src: str) -> Vec<SchComp> {
@@ -118,7 +154,7 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                         let sc = SchComp {
                             ref_des: "", value: "", fpid: "",
                             dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_board: false,
-                            fields: [], pins: Map.new(), pin_order: [],
+                            fp_filters: [], fields: [], pins: Map.new(), pin_order: [],
                         }
                         let k = c + 2
                         while k < nodes[c].after {
@@ -131,9 +167,9 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                 } else if kh == "footprint" && k + 2 < nodes[k].after {
                                     sc.fpid = node_atom(src, nodes, k + 2)
                                 } else if kh == "datasheet" && k + 2 < nodes[k].after {
-                                    sc.fields.push(("Datasheet", node_atom(src, nodes, k + 2)))
+                                    set_comp_field(mut sc, "Datasheet", node_atom(src, nodes, k + 2))
                                 } else if kh == "description" && k + 2 < nodes[k].after {
-                                    sc.fields.push(("Description", node_atom(src, nodes, k + 2)))
+                                    set_comp_field(mut sc, "Description", node_atom(src, nodes, k + 2))
                                 } else if kh == "property" {
                                     let pname = ""
                                     let pval = ""
@@ -150,8 +186,9 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     else if pname == "exclude_from_bom" { sc.exclude_from_bom = true }
                                     else if pname == "exclude_from_sim" { sc.exclude_from_sim = true }
                                     else if pname == "exclude_from_board" { sc.exclude_from_board = true }
-                                    else if !pname.is_empty() && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" && pname != "ki_fp_filters" {
-                                        sc.fields.push((move pname, move pval))
+                                    else if pname == "ki_fp_filters" { sc.fp_filters = split_filters(pval) }
+                                    else if !pname.is_empty() && pname != "exclude_from_pos_files" && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" {
+                                        set_comp_field(mut sc, pname, pval)
                                     }
                                 } else if kh == "fields" {
                                     let f = k + 2
@@ -169,7 +206,7 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                                 p = nodes[p].after
                                             }
                                             if !fname.is_empty() {
-                                                sc.fields.push((move fname, move fval))
+                                                set_comp_field(mut sc, fname, fval)
                                             }
                                         }
                                         f = nodes[f].after
@@ -180,7 +217,9 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                         }
                         if !sc.ref_des.is_empty() && !sc.exclude_from_board {
                             let idx = comps.len()
-                            comp_idx.insert(sc.ref_des.clone(), idx)
+                            if !comp_idx.contains(sc.ref_des) {
+                                comp_idx.insert(sc.ref_des.clone(), idx)
+                            }
                             comps.push(move sc)
                         }
                     }
@@ -212,9 +251,11 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     if !nref.is_empty() && !npin.is_empty() {
                                         if (try comp_idx.get(nref)) is .Ok(ci) {
                                             if !comps[ci].pins.contains(npin) {
+                                                // A second symbol with the same reference cannot
+                                                // replace the first connection for this pin.
                                                 comps[ci].pin_order.push(npin.clone())
+                                                comps[ci].pins.insert(move npin, net_name.clone())
                                             }
-                                            comps[ci].pins.insert(move npin, net_name.clone())
                                         }
                                     }
                                 }
@@ -240,7 +281,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
     // Legacy net id -> name table (for KiCad 7/8/9 boards where pads carry `(net N "name")`)
     let j: u64 = 2
     while j < nodes[0].after {
-        if nodes[j].list && node_head(src, nodes, j) == "footprint" {
+        if nodes[j].list && (node_head(src, nodes, j) == "footprint" || node_head(src, nodes, j) == "module") {
             let fpid = if j + 2 < nodes[j].after && !nodes[j + 2].list {
                 node_atom(src, nodes, j + 2)
             } else { "" }
@@ -254,7 +295,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
             while k < nodes[j].after {
                 if nodes[k].list {
                     let kh = node_head(src, nodes, k)
-                    if kh == "uuid" && k + 2 < nodes[k].after {
+                    if (kh == "uuid" || kh == "tstamp") && k + 2 < nodes[k].after {
                         fp.uuid = node_atom(src, nodes, k + 2)
                     } else if kh == "at" && k + 3 < nodes[k].after {
                         fp.x_mm = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 0.0
@@ -295,6 +336,13 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                         else if kind == "value" && fp.value.is_empty() { fp.value = move val }
                     } else if kh == "pad" && k + 2 < nodes[k].after {
                         let pnum = node_atom(src, nodes, k + 2)
+                        let ptype = if k + 3 < nodes[k].after && !nodes[k + 3].list {
+                            node_atom(src, nodes, k + 3)
+                        } else { "" }
+                        if ptype == "np_thru_hole" {
+                            k = nodes[k].after
+                            continue
+                        }
                         let puuid = ""
                         let pnet = ""
                         let is_nc = false
@@ -302,7 +350,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                         while p < nodes[k].after {
                             if nodes[p].list {
                                 let ph = node_head(src, nodes, p)
-                                if ph == "uuid" && p + 2 < nodes[p].after {
+                                if (ph == "uuid" || ph == "tstamp") && p + 2 < nodes[p].after {
                                     puuid = node_atom(src, nodes, p + 2)
                                 } else if ph == "net" {
                                     // KiCad 10: (net "name"); KiCad 7-9: (net N "name")
@@ -317,9 +365,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                             }
                             p = nodes[p].after
                         }
-                        if !pnum.is_empty() {
-                            fp.pads.push(PcbPad { number: move pnum, uuid: move puuid, net: move pnet, is_nc })
-                        }
+                        fp.pads.push(PcbPad { number: move pnum, uuid: move puuid, net: move pnet, is_nc })
                     }
                 }
                 k = nodes[k].after
@@ -347,14 +393,14 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
 
     // 1. Duplicate footprints on board (case-insensitive reference, skipping board_only)
     let seen_refs: Map<str, u64> = Map.new()
-    let dup_sev = rule_severity(severities, "duplicate_footprint", "error")
+    let dup_sev = rule_severity(severities, "duplicate_footprints", rule_severity(severities, "duplicate_footprint", "warning"))
     for i in 0..fps.len() {
         let key = fps[i].ref_des.lower()
         if key.is_empty() { continue }
         if (try seen_refs.get(key)) is .Ok(first_idx) {
             if !fps[i].board_only && dup_sev != "ignore" {
                 findings.push(Finding {
-                    code: "duplicate_footprint",
+                    code: "duplicate_footprints",
                     severity: dup_sev.clone(),
                     message: "Duplicate footprint ${fps[i].ref_des}",
                     x_mm: fps[i].x_mm,
@@ -367,11 +413,12 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
         }
     }
 
-    let miss_sev = rule_severity(severities, "missing_footprint", "error")
-    let par_sev = rule_severity(severities, "footprint_symbol_mismatch", rule_severity(severities, "schematic_parity", "error"))
-    let field_sev = rule_severity(severities, "schematic_fields_parity", "ignore")
-    let net_sev = rule_severity(severities, "net_conflict", "error")
-    let extra_sev = rule_severity(severities, "extra_footprint", "error")
+    let miss_sev = rule_severity(severities, "missing_footprint", "warning")
+    let par_sev = rule_severity(severities, "footprint_symbol_mismatch", rule_severity(severities, "schematic_parity", "warning"))
+    let filter_sev = rule_severity(severities, "footprint_filters_mismatch", rule_severity(severities, "footprint_filters", "ignore"))
+    let field_sev = rule_severity(severities, "footprint_symbol_field_mismatch", rule_severity(severities, "schematic_fields_parity", "warning"))
+    let net_sev = rule_severity(severities, "net_conflict", "warning")
+    let extra_sev = rule_severity(severities, "extra_footprint", "warning")
 
     let comp_refs: Set<str> = Set.new()
     for comp in comps {
@@ -452,13 +499,52 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
             }
         }
 
+        // 2b. Footprint filter parity
+        if filter_sev != "ignore" && !comp.fp_filters.is_empty() {
+            let lib_low = fp.fpid.lower()
+            let item_low = fp_item_name(fp.fpid).lower()
+            let ok = false
+            for pat in comp.fp_filters {
+                let p = pat.lower()
+                if p.contains(":") {
+                    if kicad_doc.netclass.wild(p, lib_low) { ok = true; break }
+                } else {
+                    if kicad_doc.netclass.wild(p, item_low) { ok = true; break }
+                }
+            }
+            if !ok {
+                let joined = ""
+                for fi2 in 0..comp.fp_filters.len() {
+                    if fi2 > 0 { joined.push(" ") }
+                    joined.push(comp.fp_filters[fi2])
+                }
+                findings.push(Finding {
+                    code: "footprint_filters_mismatch",
+                    severity: filter_sev.clone(),
+                    message: "${fp.fpid} doesn't match symbol's footprint filters (${joined})",
+                    x_mm: fp.x_mm, y_mm: fp.y_mm,
+                    items: [fp.uuid.clone()],
+                })
+            }
+        }
+
         // 3. Custom field parity
         if field_sev != "ignore" {
             for pair in comp.fields {
-                let fname = pair.0
+                let fname = pair.0.clone()
                 let fval = pair.1
                 if fname == "Reference" || fname == "Value" || fname == "Footprint" || fname == "Component Class" {
                     continue
+                }
+                // KiCad disambiguates user fields shadowing a mandatory field
+                // case-insensitively when loading the schematic.
+                for reserved in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+                    if fname != reserved && fname.lower() == reserved.lower() {
+                        let claimed = reserved == "Reference" || reserved == "Value" || reserved == "Footprint"
+                        for other in comp.fields { if other.0 == reserved { claimed = true } }
+                        if claimed { fname.push("_1") }
+                        break
+                    }
                 }
                 if (try fp.fields.get(fname)) is .Ok(fp_val) {
                     if fname == "Datasheet" && is_blank_datasheet(fp_val) && is_blank_datasheet(fval) {
@@ -466,7 +552,7 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                     }
                     if fp_val != fval {
                         findings.push(Finding {
-                            code: "schematic_fields_parity",
+                            code: "footprint_symbol_field_mismatch",
                             severity: field_sev.clone(),
                             message: "Field '${fname}' differs (PCB: '${fp_val}', Schematic: '${fval}')",
                             x_mm: fp.x_mm, y_mm: fp.y_mm,
@@ -475,8 +561,9 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                         break
                     }
                 } else {
+                    if fname == "Datasheet" && is_blank_datasheet(fval) { continue }
                     findings.push(Finding {
-                        code: "schematic_fields_parity",
+                        code: "footprint_symbol_field_mismatch",
                         severity: field_sev.clone(),
                         message: "Missing symbol field '${fname}' in footprint",
                         x_mm: fp.x_mm, y_mm: fp.y_mm,
@@ -491,9 +578,11 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
         if net_sev != "ignore" {
             let fp_pad_nums: Set<str> = Set.new()
             for pad in fp.pads {
-                let _ = fp_pad_nums.insert(pad.number.clone())
-                let has_pin = comp.pins.contains(pad.number)
-                let sch_net = if (try comp.pins.get(pad.number)) is .Ok(sn) { sn.clone() } else { "" }
+                if !pad.number.is_empty() { let _ = fp_pad_nums.insert(pad.number.clone()) }
+                let has_pin = !pad.number.is_empty() && comp.pins.contains(pad.number)
+                let sch_net = if has_pin {
+                    if (try comp.pins.get(pad.number)) is .Ok(sn) { sn.clone() } else { "" }
+                } else { "" }
                 if !pad.net.is_empty() && !has_pin {
                     findings.push(Finding {
                         code: "net_conflict",
@@ -502,7 +591,7 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                         x_mm: fp.x_mm, y_mm: fp.y_mm,
                         items: [pad.uuid.clone()],
                     })
-                } else if pad.net.is_empty() && !sch_net.is_empty() && !sch_net.starts_with("unconnected-") {
+                } else if pad.net.is_empty() && !sch_net.is_empty() {
                     findings.push(Finding {
                         code: "net_conflict",
                         severity: net_sev.clone(),
@@ -510,11 +599,10 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                         x_mm: fp.x_mm, y_mm: fp.y_mm,
                         items: [pad.uuid.clone()],
                     })
-                } else if has_pin && pad.net != sch_net {
+                } else if pad.net != sch_net {
                     let unc_ok = pad.net.starts_with("unconnected-") && pad.net.starts_with(sch_net)
                     let nc_ok = pad.is_nc && pad.net.starts_with("${sch_net}_")
-                    let both_unc = pad.net.is_empty() && sch_net.starts_with("unconnected-")
-                    if !unc_ok && !nc_ok && !both_unc {
+                    if !unc_ok && !nc_ok {
                         findings.push(Finding {
                             code: "net_conflict",
                             severity: net_sev.clone(),
@@ -572,4 +660,18 @@ pub fn dispatch(op: str, payload: str) -> Option<str> {
         return .Some(std.json.encode(DispatchResp { schematic_parity: move findings }))
     }
     .None
+}
+
+test "parity preserves tstamp participants and the first net of a repeated reference" {
+    let pcb = r#"(kicad_pcb (version 20221018)
+      (footprint "R" (tstamp "part") (property "Reference" "R1") (property "Value" "1k")
+        (pad "1" smd rect (net 1 "A") (tstamp "pad"))))"#
+    let net = r#"(export (components
+      (comp (ref "R1") (value "1k") (footprint "R") (property (name "exclude_from_pos_files")))
+      (comp (ref "R1") (value "1k") (footprint "R")))
+      (nets (net (name "A") (node (ref "R1") (pin "1")))
+            (net (name "A_1") (node (ref "R1") (pin "1")))))"#
+    let found = check(pcb, net, Map.new())
+    assert found.len() == 1
+    assert found[0].code == "net_conflict" && found[0].items[0] == "pad"
 }

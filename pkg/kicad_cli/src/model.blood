@@ -113,6 +113,12 @@ pub struct Via {
     pub redrills: Vec<(i64, str, str)> = []
     pub filling: bool = false
     pub capping: bool = false
+    pub cover_front: bool = false
+    pub cover_back: bool = false
+    pub plug_front: bool = false
+    pub plug_back: bool = false
+    /// What an opening in the mask adds around it.
+    pub mask_margin: i64 = 0
     pub tent_front: bool
     pub tent_back: bool
     pub x: i64
@@ -222,6 +228,7 @@ pub struct GrText {
     pub frame: Vec<Pt> = []
     pub frame_free: bool = false
     pub border_nm: Option<i64> = .None
+    pub border_style: str = ""
     pub stored_angle_mdeg: i64 = 0
     pub unlocked: bool = false
     pub family: str = ""
@@ -293,6 +300,8 @@ pub struct Pad {
     pub circle_anchor: bool
     pub drill_nm: i64
     pub drill_y_nm: i64
+    // The second size given for a round hole, which KiCad only names it by.
+    pub drill_named_nm: i64 = 0
     pub drill_oval: bool
     pub layers: Vec<str>
     pub net: str
@@ -672,8 +681,11 @@ pub fn via_span(v: Via, count: i64) -> (i64, i64) {
     if a > b { (b, a) } else { (a, b) }
 }
 
-fn tented(src: str, nodes: [kicad_sexpr.Node], parent: u64, side: str, inherited: bool) -> bool {
-    if find_child(src, nodes, parent, "tenting") is .Some(t) {
+fn tented(src: str, nodes: [kicad_sexpr.Node], parent: u64, side: str, inherited: bool) -> bool { protected(src, nodes, parent, "tenting", side, inherited) }
+
+/// Whether one side of a via, or of all of them, is tented, covered or plugged.
+fn protected(src: str, nodes: [kicad_sexpr.Node], parent: u64, how: str, side: str, inherited: bool) -> bool {
+    if find_child(src, nodes, parent, how) is .Some(t) {
         let value = child_arg(src, nodes, t, side, 0)
         if value == "yes" { return true }
         if value == "no" { return false }
@@ -1140,6 +1152,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
         defaults.ratio = parse_scaled_i64(child_arg(src, nodes, setup, "pad_to_paste_clearance_ratio", 0), 9)
     }
     let fill_vias = false
+    let cover_front = false; let cover_back = false
+    let plug_front = false; let plug_back = false
     let cap_vias = false
     let tent_front = true
     let tent_back = true
@@ -1191,6 +1205,10 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 board.aux_y = mm_to_nm(child_arg(src, nodes, cur, "aux_axis_origin", 1))
                 fill_vias = child_arg(src,nodes,cur,"filling",0) == "yes"
                 cap_vias = child_arg(src,nodes,cur,"capping",0) == "yes"
+                cover_front = protected(src, nodes, cur, "covering", "front", false)
+                cover_back = protected(src, nodes, cur, "covering", "back", false)
+                plug_front = protected(src, nodes, cur, "plugging", "front", false)
+                plug_back = protected(src, nodes, cur, "plugging", "back", false)
                 tent_front = tented(src, nodes, cur, "front", true)
                 tent_back = tented(src, nodes, cur, "back", true)
             } else if h == "general" {
@@ -1273,6 +1291,11 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                     capping: cap == "yes" || (cap != "no" && cap_vias),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
                     back_cut: machining(src,nodes,cur,"back_post_machining"),
+                    cover_front: protected(src, nodes, cur, "covering", "front", cover_front),
+                    cover_back: protected(src, nodes, cur, "covering", "back", cover_back),
+                    plug_front: protected(src, nodes, cur, "plugging", "front", plug_front),
+                    plug_back: protected(src, nodes, cur, "plugging", "back", plug_back),
+                    mask_margin: defaults.mask,
                     tent_front: tented(src, nodes, cur, "front", tent_front),
                     tent_back: tented(src, nodes, cur, "back", tent_back),
                     x: vx, y: vy, size_nm: sz, drill_nm: dr, layers: vlayers, net: net, kind: kind })
@@ -1498,7 +1521,7 @@ priv fn barred(s: str) -> str { if s.contains("~") { eeschema.erc.new_overbars(s
 
 // PCB_TEXT::SetTextAngle accepts an absolute angle even on transformed footprints.
 priv fn text_unlocked(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
-    child_arg(src, nodes, idx, "unlocked", 0) == "yes" || child_arg(src, nodes, idx, "at", 3) == "unlocked"
+    child_arg(src, nodes, idx, "unlocked", 0) == "yes" || child_arg(src, nodes, idx, "at", 3) == "unlocked" || child_arg(src, nodes, idx, "at", 2) == "unlocked"
 }
 
 priv fn footprint_text_angle(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i64 {
@@ -1606,12 +1629,15 @@ priv fn layer_lands(src: str, nodes: [kicad_sexpr.Node], item: u64, via: bool) -
             let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
             let second = child_arg(src, nodes, k, "size", 1)
             let (wide, high) = if via { (sx, sx) } else { land_size(sx, if second.is_empty() { sx } else { mm_to_nm(second) }) }
+            // Without a shape of its own a pad's is the front's.
+            let shape = child_arg(src, nodes, k, "shape", 0)
+            if shape.is_empty() && !via { shape = nth_arg(src, nodes, item, 2) }
             out.push(LayerLand {
-                layer: nth_arg(src, nodes, k, 0), shape: child_arg(src, nodes, k, "shape", 0),
+                layer: nth_arg(src, nodes, k, 0), shape,
                 sx: wide, sy: high,
-                rratio_ppb: parse_scaled_i64(child_arg(src, nodes, k, "roundrect_rratio", 0), 9),
+                rratio_ppb: round_ratio(src, nodes, k),
                 delta_x: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)), delta_y: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1)),
-                chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, k, "chamfer_ratio", 0), 9), chamfers: word_list(src, nodes, k, "chamfer"),
+                chamfer_ppb: chamfer_ratio(src, nodes, k), chamfers: word_list(src, nodes, k, "chamfer"),
                 offset_x: mm_to_nm(child_arg(src, nodes, k, "offset", 0)), offset_y: mm_to_nm(child_arg(src, nodes, k, "offset", 1)),
             })
         }
@@ -1635,6 +1661,18 @@ pub fn land_margin(p: Pad, layer: str) -> Pt {
     Pt { x: 0, y: 0 }
 }
 
+/// How round the corners of a land are, of its shorter side; a quarter if the file does not say.
+fn round_ratio(src: str, nodes: [kicad_sexpr.Node], pad: u64) -> i64 {
+    if find_child(src, nodes, pad, "roundrect_rratio") is .None { return 250000000 }
+    parse_scaled_i64(child_arg(src, nodes, pad, "roundrect_rratio", 0), 9)
+}
+
+/// How much of its shorter side is cut off a land's corners; a fifth if the file does not say.
+fn chamfer_ratio(src: str, nodes: [kicad_sexpr.Node], pad: u64) -> i64 {
+    if find_child(src, nodes, pad, "chamfer_ratio") is .None { return 200000000 }
+    parse_scaled_i64(child_arg(src, nodes, pad, "chamfer_ratio", 0), 9)
+}
+
 pub fn land_radius(p: Pad, extra: Pt) -> i64 {
     if p.shape == "rect" { return std.num.max(0, extra.x) }
     if extra.x != extra.y {
@@ -1642,7 +1680,7 @@ pub fn land_radius(p: Pad, extra: Pt) -> i64 {
         return paste_delta(adjusted, p.rratio_ppb)
     }
     let span = std.num.min(p.sx, p.sy)
-    let base = if p.rratio_ppb > 0 { paste_delta(span, p.rratio_ppb) } else { span / 4 }
+    let base = paste_delta(span, p.rratio_ppb)
     std.num.max(0, base + std.num.min(extra.x, extra.y))
 }
 
@@ -1810,7 +1848,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let pang = deg_to_mdeg(pang_s)
                 let bp = transform_fp_pt(fx, fy, fang, lx, ly)
                 let (sx, sy) = land_size(mm_to_nm(child_arg(src, nodes, cur, "size", 0)), mm_to_nm(child_arg(src, nodes, cur, "size", 1)))
-                let rratio = parse_scaled_i64(child_arg(src, nodes, cur, "roundrect_rratio", 0), 9)
+                let rratio = round_ratio(src, nodes, cur)
                 let cuts: Vec<str> = []
                 if find_child(src, nodes, cur, "chamfer") is .Some(c) {
                     let k = c + 2
@@ -1818,6 +1856,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 }
                 let drill_nm: i64 = 0
                 let drill_y_nm: i64 = 0
+                let drill_named_nm: i64 = 0
                 let offset_x: i64 = 0
                 let offset_y: i64 = 0
                 let drill_oval = false
@@ -1833,6 +1872,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     } else if !d0.is_empty() {
                         drill_nm = mm_to_nm(d0)
                         drill_y_nm = drill_nm
+                        drill_named_nm = mm_to_nm(nth_arg(src, nodes, dr, 1))
                     }
                 }
                 let players = Vec.new<str>()
@@ -1925,7 +1965,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     rratio_ppb: rratio,
                     delta_x: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 0)),
                     delta_y: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 1)),
-                    chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, cur, "chamfer_ratio", 0), 9),
+                    chamfer_ppb: chamfer_ratio(src, nodes, cur),
                     chamfers: move cuts,
                     mask_margin: effective.mask, offset_x: offset_x, offset_y: offset_y,
                     paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
@@ -1936,6 +1976,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     circle_anchor: circle_anchor,
                     drill_nm: drill_nm,
                     drill_y_nm: drill_y_nm,
+                    drill_named_nm,
                     drill_oval: drill_oval,
                     layers: players,
                     net: pnet,
@@ -2335,4 +2376,32 @@ test "a shape that does not say whether it is filled is when KiCad fills it, and
     assert(b.gr_polys[0].fill && !b.gr_polys[1].fill)
     assert(b.gr_circles[0].fill && !b.gr_circles[1].fill)
     assert(b.footprints[0].pads[0].net == "/~{INT}")
+}
+
+/// Text as KiCad's stroke font draws it: `?` for each character past the ones it holds.
+pub fn strokable(s: str) -> str {
+    let far = false
+    for c in s.chars() { if c >= 0xFFEF { far = true } }
+    if !far { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for c in s.chars() {
+        let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if c >= 0xFFEF { out.push_str("?") } else { out.push_str(s[i..i + n]) }
+        i += n
+    }
+    out.to_str() ?? s.clone()
+}
+
+test "characters outside the stroke font are drawn as question marks" {
+    assert(strokable("MCU-é😀") == "MCU-é?")
+}
+
+test "a land's corners are a quarter round and a fifth cut where the file does not say" {
+    let b = parse_board("(kicad_pcb (version 20260206) (footprint \"x\" (layer \"F.Cu\") (at 0 0) (pad \"1\" thru_hole roundrect (at 0 0) (size 3 2) (drill 1) (layers \"*.Cu\") (chamfer top_left) (padstack (mode front_inner_back) (layer \"B.Cu\" (size 4 3)))) (pad \"2\" smd roundrect (at 9 0) (size 3 2) (layers \"F.Cu\") (roundrect_rratio 0))))", "t")
+    let p = b.footprints[0].pads[0]
+    assert(p.rratio_ppb == 250000000 && p.chamfer_ppb == 200000000)
+    let back = pad_on(p, "B.Cu")
+    assert(back.shape == "roundrect" && back.rratio_ppb == 250000000 && back.chamfers.is_empty())
+    assert(land_radius(b.footprints[0].pads[1], Pt { x: 0, y: 0 }) == 0)
 }
