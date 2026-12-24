@@ -773,3 +773,27 @@ pub(crate) fn review_state(cmd: &str, actor: &str, params: Value) -> Result<Valu
         }
     }
 }
+
+#[test]
+#[ignore = "isolated process with KB_TEST_BOARD and Blood library with review support"]
+fn review_revision_and_pending_focus() {
+    use crate::ipc::review::{SET,GET,CLEAR};
+    let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let mut doc = crate::engine::Document::open(&path).unwrap();
+    let original = doc.text().unwrap();
+    let actor = "agent:review";
+    let spec = json!({"nets":["GND*"],"refs":["U1"],"dim_others":0.18});
+    let set = review_state(SET,actor,json!({"doc_id":"pcb","spec":spec,"if_revision":0})).unwrap();
+    assert_eq!(set["revision"],1);
+    assert_eq!(set["spec"],spec);
+    assert_eq!(take_review(&path),Some(set.clone()));
+    assert_eq!(review_state(GET,actor,json!({"doc_id":path})).unwrap(),set);
+    assert_eq!(review_state(CLEAR,actor,json!({"if_revision":0})).unwrap()["ok"],false);
+    assert!(take_review(&path).is_none());
+    let cleared=review_state(CLEAR,actor,json!({"if_revision":1})).unwrap();
+    assert_eq!(cleared["revision"],2);
+    assert!(cleared["spec"].is_null());
+    assert_eq!(take_review(&path),Some(cleared));
+    assert_eq!(original,doc.text().unwrap());
+    assert!(!doc.dirty());
+}
