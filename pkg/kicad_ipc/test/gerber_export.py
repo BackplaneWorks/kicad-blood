@@ -34,15 +34,25 @@ def check(server, oracle, board, decline):
         try:
             # Only request declared layers. Some fixtures omit Edge.Cuts.
             # Include inner copper, where padstack shapes can change.
-            declared = re.findall(r'^\s*\(\d+\s+"([^"]+)"\s+', path.read_text(), re.M)
+            source_text = path.read_text()
+            declared = re.findall(r'^\s*\(\d+\s+"([^"]+)"\s+', source_text, re.M)
             layers = [name for name in declared
                       if name.endswith((".Cu", ".Mask", ".Paste")) or name in ("Edge.Cuts", "F.Fab")]
             assert "F.Cu" in layers, board
             if decline:
-                request = ld(1, json.dumps({"format": "gerbers", "layers": layers}))
-                status, message, _, _ = client.send("kiapi.backplane.v2.Export", request)
-                assert status == "AS_BAD_REQUEST" and message.startswith("cannot export Gerbers:"), message
-                print(board.name, "declined", message)
+                # A drill chart contributes marks even when its drawing layer is omitted.
+                chart = "(drill_chart" in source_text
+                cases = [{"layers": layers}]
+                if chart:
+                    cases.extend([{}, {"layers": ["F.Cu"]}, {"layers": ["Dwgs.User"]}])
+                for case in cases:
+                    request = ld(1, json.dumps({"format": "gerbers", **case}))
+                    status, message, _, body = client.send("kiapi.backplane.v2.Export", request)
+                    assert status == "AS_BAD_REQUEST" and not body, (case, status, message)
+                    assert message.startswith("cannot export Gerbers:"), message
+                    if chart:
+                        assert "drill_chart" in message, (case, message)
+                print(board.name, len(cases), "requests declined without files", message)
                 return
             reply = client.ask("Export", format="gerbers", layers=layers)
             files = {row["name"]: row["contents"] for row in reply["files"]}
