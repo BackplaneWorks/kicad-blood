@@ -771,6 +771,9 @@ impl Doc {
     pub(super) fn copper(&self) -> usize {
         self.layers.iter().filter(|l| l.copper).count()
     }
+    pub(super) fn has_net(&self, name: &str) -> bool {
+        self.items.iter().any(|t| t.net_len > 0 && self.text_at(t.net_off, t.net_len) == Ok(name))
+    }
     pub(super) fn known_layer(&self, name: &str) -> R<()> {
         self.layers.iter().any(|l| l.name == name).then_some(()).ok_or_else(|| format!("The board has no layer {name}"))
     }
@@ -959,6 +962,12 @@ impl Doc {
                     fresh(),
                 ],
             )),
+            Edit::SetProperty { id, key, value } if board && pieces::is_pad(*id) => {
+                let (owner, at) = self.pad_place(*id)?;
+                let mut n = self.expression(self.get(owner)?)?;
+                self.set_pad_row(&mut n, at, key, value)?;
+                batch.put.push(n);
+            }
             Edit::SetProperty { id, key, value } if board && pieces::is_piece(*id) => {
                 batch.put = self.with_pieces(&[*id], &mut |n| self.set_board_property(n, key, value))?;
             }
@@ -979,7 +988,9 @@ impl Doc {
                             *place.entry(owner).or_insert(batch.put.len() - 1)
                         }
                     };
-                    if pieces::is_piece(*id) {
+                    if pieces::is_pad(*id) {
+                        self.set_pad_row(&mut batch.put[at], self.pad_place(*id)?.1, key, value)?;
+                    } else if pieces::is_piece(*id) {
                         self.change_piece(&mut batch.put[at], *id, &mut |n| self.set_board_property(n, key, value))?;
                     } else {
                         self.set_board_property(&mut batch.put[at], key, value)?;
@@ -1319,8 +1330,7 @@ impl Doc {
                 if value.is_empty() {
                     n.items_mut().retain(|c| c.key() != "net");
                 } else {
-                    let known = self.items.iter().any(|t| t.net_len > 0 && self.text_at(t.net_off, t.net_len) == Ok(value));
-                    if !known {
+                    if !self.has_net(value) {
                         return Err(format!("The board has no net {value}"));
                     }
                     let net = list("net", [quote(value)]);

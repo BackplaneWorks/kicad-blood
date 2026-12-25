@@ -406,11 +406,13 @@ priv fn expand_sheets(
     parent_id: Option<u64>,
     subsheet_uuid: str,
     depth: u64,
+    suffix: str, fields: Map<str,str>, mut suffixes: Map<str,str>,
     mut out: Vec<SheetInstance>
 ) {
     if depth > 32 {
         return
     }
+    if !suffix.is_empty() { suffixes.insert(uuid_path.clone(),suffix.clone()) }
     let my_id = out.len()
     out.push(SheetInstance {
         id: my_id
@@ -440,6 +442,11 @@ priv fn expand_sheets(
                     break
                 }
             }
+            let scope = fields.clone()
+            for key in sub.user_fields.keys_view() {
+                scope.insert(key.clone(), kicad_doc.text_vars.unescaped(sub.user_fields.lookup(key) ?? ""))
+            }
+            let own = kicad_doc.text_vars.drawn(sub.ref_suffix, 0) { key, _ => scope.lookup(key) }
             expand_sheets(
                 proj,
                 child_file,
@@ -450,6 +457,7 @@ priv fn expand_sheets(
                 .Some(my_id),
                 sub.uuid.clone(),
                 depth + 1,
+                "$suffix$own", scope, mut suffixes,
                 mut out
             )
         }
@@ -466,16 +474,16 @@ priv struct PendingBusEntry {
     p2: eeschema.schematic.Pt
 }
 
-pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
-    // Legacy sheet definitions take precedence over project aliases.
-    // Both ends of a hierarchical bus must expand the same member names.
-    let aliases: Map<str,Vec<str>> = Map.new()
-    for a in proj.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
-    for path in proj.sheets_by_file.keys_view() {
-        if proj.sheets_by_file.get_view(path) is .Some(sheet) {
-            for a in sheet.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
-        }
-    }
+// Package references are shared by the component collector and pin solver.
+// Annotation must still edit the stored reference without a sheet suffix.
+pub struct ProjectRefs {
+    pub sheets: Vec<SheetInstance>
+    pub suffixes: Map<str,str>
+    pub packages: Map<str,str>
+}
+
+pub fn project_refs(proj: eeschema.schematic.SchematicProject) -> ProjectRefs {
+    let suffixes: Map<str,str> = Map.new()
     // 1. Expand sheet hierarchy
     let sheets: Vec<SheetInstance> = []
     let root_uuid_path = "/${proj.root_uuid}"
@@ -489,9 +497,67 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
         .None,
         "",
         0,
+        "", Map.new(), mut suffixes,
         mut sheets
     )
 
+    let packages: Map<str,str> = Map.new()
+    if !suffixes.is_empty() {
+        // KiCad uses the lowest suffix across distinct units. Repeated
+        // units indicate separate packages that keep their own suffixes.
+        let units: Set<str> = Set.new()
+        let repeated: Set<str> = Set.new()
+        for si in sheets {
+            let .Some(sh) = proj.sheets_by_file.get_view(si.file_path) else { continue }
+            let suffix = suffixes.lookup(si.uuid_path) ?? ""
+            for sym in sh.symbols {
+                let .Some(lib) = find_lib_symbol(sh, proj, sym.lib_id, sym.lib_name) else { continue }
+                if lib.unit_count < 2 { continue }
+                for inst in sym.instances {
+                    if inst.path != si.uuid_path || inst.reference.is_empty() || inst.reference.ends_with("?") { continue }
+                    let key = "${sym.lib_id}:${inst.reference}"
+                    let unit = "$key:${inst.unit}"
+                    if units.contains(unit) { let _ = repeated.insert(key.clone()); let _ = packages.remove(key) }
+                    if repeated.contains(key) { break }
+                    let _ = units.insert(unit)
+                    if suffix < (packages.lookup(key) ?? suffix.clone()) || !packages.contains(key) {
+                        packages.insert(key, suffix.clone())
+                    }
+                    break
+                }
+            }
+        }
+    }
+    ProjectRefs { sheets, suffixes, packages }
+}
+
+pub fn project_ref(refs: ProjectRefs, sym: eeschema.schematic.PlacedSymbol, path: str) -> str {
+    let base = eeschema.schematic.resolve_symbol_ref(sym, path)
+    if refs.suffixes.is_empty() || base.is_empty() || base.ends_with("?") { return base }
+    for inst in sym.instances {
+        if inst.path == path {
+            let suffix = refs.packages.lookup("${sym.lib_id}:$base") ?? refs.suffixes.lookup(path) ?? ""
+            return "$base$suffix"
+        }
+    }
+    base
+}
+
+pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
+    solve_with_refs(proj, project_refs(proj))
+}
+
+pub fn solve_with_refs(proj: eeschema.schematic.SchematicProject, refs: ProjectRefs) -> ConnectivityResult {
+    // Legacy sheet definitions take precedence over project aliases.
+    // Both ends of a hierarchical bus must expand the same member names.
+    let aliases: Map<str,Vec<str>> = Map.new()
+    for a in proj.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
+    for path in proj.sheets_by_file.keys_view() {
+        if proj.sheets_by_file.get_view(path) is .Some(sheet) {
+            for a in sheet.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
+        }
+    }
+    let sheets = refs.sheets.clone()
     let dsu = dsu_new()
     let pt_nodes: Map<str, u64> = Map.new()           // "sheet:x:y" -> dsu node
     let local_label_nodes: Map<str, u64> = Map.new()  // "sheet:NAME" -> dsu node
@@ -701,7 +767,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
 
             // Register symbols and their active pins
             for sym in sh.symbols {
-                let refdes = eeschema.schematic.resolve_symbol_ref(sym, si.uuid_path)
+                let refdes = project_ref(refs, sym, si.uuid_path)
                 let unit = eeschema.schematic.resolve_symbol_unit(sym, si.uuid_path)
                 let value = eeschema.schematic.get_property(sym.properties, "Value")
                 let footprint = eeschema.schematic.get_property(sym.properties, "Footprint")

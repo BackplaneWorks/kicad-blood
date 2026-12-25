@@ -9,6 +9,8 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use serde::{Deserialize, Serialize};
 
+pub use super::pad_pieces::rows::choices as pad_choices;
+
 /// The word in the file, what a person reads, whether it has a hole, and whether it joins a net.
 pub const KINDS: [(&str, &str, bool, bool); 6] = [
     ("thru_hole", "Through hole", true, true),
@@ -303,7 +305,7 @@ fn same(a: f64, b: f64) -> bool {
 fn rounded(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
-fn turned(a: f64) -> f64 {
+pub(super) fn turned(a: f64) -> f64 {
     let a = rounded(a).rem_euclid(360.);
     if a > 180. { a - 360. } else { a }
 }
@@ -759,7 +761,7 @@ impl Look {
         }
     }
 }
-fn on_back(fp: &Sexpr) -> bool {
+pub(super) fn on_back(fp: &Sexpr) -> bool {
     fp.get("layer").is_some_and(|l| l.arg(0) == "B.Cu")
 }
 
@@ -830,14 +832,8 @@ impl Doc {
         Ok(first)
     }
 
-    /// One pad becomes `to`, and what `push` means becomes like it, all in one step.
-    pub(super) fn set_pad(&mut self, actor: &str, id: u64, pad: usize, to: &Look, push: Option<Push>) -> R<Vec<u64>> {
-        to.check()?;
-        let copper = self.copper_names();
-        let (_, mut fp) = self.pad_part(id)?;
-        let place = Place::of(&fp)?;
-        let source = fp.all("pad").nth(pad).ok_or("The footprint has no such pad")?.clone();
-        let was = Look::read(&source, &place, &copper);
+    /// The pad `source`, which was `was`, as `to`.
+    pub(super) fn remade(&self, source: &Sexpr, was: &Look, to: &Look, place: &Place, copper: &[String]) -> R<Sexpr> {
         if to.net != was.net {
             self.named_nets()?;
             if source.get("net").is_some_and(|n| n.items().len() > 2) {
@@ -853,13 +849,24 @@ impl Doc {
             return Err("Draw a custom shape in the footprint editor".into());
         }
         let mut new = source.clone();
-        to.write(&was, &mut new, &place, &copper);
+        to.write(was, &mut new, place, copper);
         if stack_of(&new).any(|l| l.get("shape").is_some_and(|s| s.arg(0) == "custom") && l.get("primitives").is_none()) {
             return Err("Draw a custom shape in the footprint editor".into());
         }
         if to.machining != was.machining || to.hole != was.hole {
-            to.machining.check(to.hole[0].max(to.hole[1]), &copper)?;
+            to.machining.check(to.hole[0].max(to.hole[1]), copper)?;
         }
+        Ok(new)
+    }
+    /// One pad becomes `to`, and what `push` means becomes like it, all in one step.
+    pub(super) fn set_pad(&mut self, actor: &str, id: u64, pad: usize, to: &Look, push: Option<Push>) -> R<Vec<u64>> {
+        to.check()?;
+        let copper = self.copper_names();
+        let (_, mut fp) = self.pad_part(id)?;
+        let place = Place::of(&fp)?;
+        let source = fp.all("pad").nth(pad).ok_or("The footprint has no such pad")?.clone();
+        let was = Look::read(&source, &place, &copper);
+        let new = self.remade(&source, &was, to, &place, &copper)?;
         let mut batch = Batch::default();
         if new != source {
             let slot = fp.items_mut().iter_mut().filter(|c| c.key() == "pad").nth(pad);

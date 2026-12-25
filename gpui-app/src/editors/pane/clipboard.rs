@@ -24,19 +24,21 @@ impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
-        // As in KiCad one locked item keeps all from being cut, before anything is copied.
-        if cut && !filter.is_enabled(ui::FilterCategory::LockedItems) {
-            for id in sheet.tools.ordered() {
-                if sheet.doc.kind(id)?.1 {
-                    return Err("Nothing was cut, as some of it is locked. L unlocks it".into());
-                }
-            }
-        }
+        let spared = cut && !filter.is_enabled(ui::FilterCategory::LockedItems);
         let _turn = sheet.doc.turn()?;
         let (tools, mut pick) = sheet.picking(filter);
         let ids = tools.asked(&mut pick);
         if ids.is_empty() {
             return Err(format!("Select what to {}", if cut { "cut" } else { "copy" }));
+        }
+        // As in KiCad one locked item keeps all from being cut, before anything is copied, also when it is only
+        // under the cursor.
+        if spared {
+            for id in &ids {
+                if sheet.doc.kind(*id)?.1 {
+                    return Err("Nothing was cut, as some of it is locked. L unlocks it".into());
+                }
+            }
         }
         // Held by the cursor when that is among the items, else by their middle.
         let area = sheet.bounds_of(&ids).unwrap_or_default();

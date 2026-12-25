@@ -2526,7 +2526,11 @@ impl KicadBloodPane {
                 let (key, now) = &fields[*index];
                 self.sheet().map(|s| s.doc.sheet_choices(*id, key, now)).unwrap_or_default()
             }
-            Ask::Property { fields, index, .. } => self.choices(&fields[*index].0),
+            Ask::Property { id, fields, index } => {
+                let key = &fields[*index].0;
+                let own = if is_pad(*id) { crate::engine::pads::pad_choices(key) } else { vec![] };
+                if own.is_empty() { self.choices(key) } else { own }
+            }
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
