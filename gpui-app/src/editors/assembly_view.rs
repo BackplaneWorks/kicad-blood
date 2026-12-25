@@ -1108,24 +1108,30 @@ impl AssemblyView {
     }
 }
 
-fn assembly_textbox_utf16_selection(tb: &TextBox) -> gpui::UTF16Selection {
-    let a = tb.text[..tb.anchor.min(tb.text.len())].encode_utf16().count();
-    let c = tb.text[..tb.caret.min(tb.text.len())].encode_utf16().count();
-    gpui::UTF16Selection {
-        range: a.min(c)..a.max(c),
-        reversed: c < a,
+fn apply_ime_commit(tb: &mut TextBox, range_utf16: Option<std::ops::Range<usize>>, raw: &str) -> bool {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if !raw.is_empty() && clean.is_empty() {
+        return false;
     }
+    if clean.is_empty() && range_utf16.is_none() {
+        return false;
+    }
+    tb.replace_utf16_range(range_utf16, &clean);
+    true
 }
 
 impl gpui::EntityInputHandler for AssemblyView {
     fn text_for_range(
         &mut self,
-        _: std::ops::Range<usize>,
-        _: &mut Option<std::ops::Range<usize>>,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        let (_, tb) = self.typing.as_ref()?;
+        let (text, adj) = tb.text_for_utf16_range(range_utf16);
+        *adjusted_range = Some(adj);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -1134,9 +1140,7 @@ impl gpui::EntityInputHandler for AssemblyView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<gpui::UTF16Selection> {
-        self.typing
-            .as_ref()
-            .map(|(_, tb)| assembly_textbox_utf16_selection(tb))
+        self.typing.as_ref().map(|(_, tb)| tb.utf16_selection())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
@@ -1152,17 +1156,15 @@ impl gpui::EntityInputHandler for AssemblyView {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<std::ops::Range<usize>>,
+        range_utf16: Option<std::ops::Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.ime_marked_utf16 = 0;
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !clean.is_empty()
-            && let Some((_, tb)) = &mut self.typing
+        if let Some((_, tb)) = &mut self.typing
+            && apply_ime_commit(tb, range_utf16, text)
         {
-            tb.insert(&clean);
             cx.notify();
         }
     }
@@ -2177,5 +2179,18 @@ mod tests {
         // Another part of a board lights the board alone.
         assert_eq!(lit_by(&a, &point_out(&a, &[("c", "R7")])), Lit { boards: [2].into(), mates: [].into() });
         assert_eq!(lit_by(&a, &[]), Lit::default());
+    }
+
+    #[test]
+    fn assembly_ime_commit_rejects_control_only_input_even_with_explicit_range() {
+        let mut tb = TextBox::line("A😀B".into());
+        assert!(!apply_ime_commit(&mut tb, Some(1..3), "\r"));
+        assert_eq!(tb.text, "A😀B");
+        assert!(!apply_ime_commit(&mut tb, None, ""));
+        assert_eq!(tb.text, "A😀B");
+        assert!(apply_ime_commit(&mut tb, Some(1..3), ""));
+        assert_eq!(tb.text, "AB");
+        assert!(apply_ime_commit(&mut tb, Some(1..1), "2.5"));
+        assert_eq!(tb.text, "A2.5B");
     }
 }
