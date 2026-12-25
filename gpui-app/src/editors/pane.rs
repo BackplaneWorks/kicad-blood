@@ -3442,6 +3442,7 @@ impl KicadBloodPane {
                         if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
                             self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                             self.spice_sim.source_schematic = root;
+                            self.spice_sim.analysis_overridden = false;
                             self.spice_sim.deck.clear();
                             self.spice_sim.result = None;
                             self.spice_sim.error = None;
@@ -5529,16 +5530,32 @@ impl KicadBloodPane {
         cx.notify();
     }
 
-    fn collect_unsaved_schematic_sheets(&self) -> Vec<(PathBuf, String)> {
-        crate::engine::unsaved_files()
-            .into_iter()
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"))
-            })
-            .filter_map(|p| crate::engine::text_of(&p).ok().map(|text| (p, text)))
-            .collect()
+    fn collect_unsaved_schematic_sheets(&self, root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+        let Some(root_dir) = root.parent() else {
+            return Ok(Vec::new());
+        };
+        let canonical_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let mut out = Vec::new();
+        for p in crate::engine::unsaved_files() {
+            let is_sch = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"));
+            if !is_sch {
+                continue;
+            }
+            let in_project = p.starts_with(root_dir)
+                || std::fs::canonicalize(&p)
+                    .ok()
+                    .is_some_and(|c| c.starts_with(&canonical_root));
+            if !in_project {
+                continue;
+            }
+            let text = crate::engine::text_of(&p)
+                .map_err(|e| format!("Cannot read unsaved schematic {}: {e}", p.display()))?;
+            out.push((p, text));
+        }
+        Ok(out)
     }
 
     fn handle_spice_action(
@@ -5577,11 +5594,21 @@ impl KicadBloodPane {
                     cx.notify();
                     return;
                 };
-                let unsaved = self.collect_unsaved_schematic_sheets();
+                let unsaved = match self.collect_unsaved_schematic_sheets(&root) {
+                    Ok(sheets) => sheets,
+                    Err(err) => {
+                        self.spice_sim.set_load_error(Some(root), err);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let cli = find_blood_cli();
-                let analysis = self.spice_sim.analysis;
-                let first_load = self.spice_sim.deck.trim().is_empty()
-                    || self.spice_sim.source_schematic.as_deref() != Some(root.as_path());
+                let same_root = self.spice_sim.source_schematic.as_deref() == Some(root.as_path());
+                if !same_root {
+                    self.spice_sim.analysis_overridden = false;
+                }
+                let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
+                let fallback_analysis = self.spice_sim.analysis;
                 self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 let seq = self.spice_run_seq;
                 self.spice_sim.source_schematic = Some(root.clone());
@@ -5594,31 +5621,11 @@ impl KicadBloodPane {
                         &unsaved,
                         cli.as_deref(),
                     )?;
-                    let (final_analysis, deck) = if first_load {
-                        if let Some(detected) = schematic_dialogs::detect_deck_analysis(&raw_deck) {
-                            let has_print = raw_deck.lines().any(|l| {
-                                l.split_whitespace()
-                                    .next()
-                                    .is_some_and(|t| t.eq_ignore_ascii_case(".print"))
-                            });
-                            let prepared = if has_print {
-                                raw_deck
-                            } else {
-                                schematic_dialogs::apply_analysis_to_deck(&raw_deck, detected)
-                            };
-                            (detected, prepared)
-                        } else {
-                            (
-                                analysis,
-                                schematic_dialogs::apply_analysis_to_deck(&raw_deck, analysis),
-                            )
-                        }
-                    } else {
-                        (
-                            analysis,
-                            schematic_dialogs::apply_analysis_to_deck(&raw_deck, analysis),
-                        )
-                    };
+                    let (final_analysis, deck) = schematic_dialogs::prepare_schematic_deck(
+                        &raw_deck,
+                        mode_override,
+                        fallback_analysis,
+                    );
                     let run_res = schematic_dialogs::run_ngspice_in(&deck, root.parent());
                     Ok::<_, String>((root, final_analysis, deck, run_res))
                 });
