@@ -127,7 +127,7 @@ pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
 #[path = "sheet_settings.rs"]
-mod sheet_settings;
+pub(crate) mod sheet_settings;
 #[path = "autoplace.rs"]
 mod autoplace;
 use joints::Doing;

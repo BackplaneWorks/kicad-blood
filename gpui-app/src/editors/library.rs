@@ -126,7 +126,13 @@ pub enum FieldKind {
     Word(&'static str, &'static [&'static str]),
     /// `(key token)` chosen by label. The empty token means the list is absent.
     Named(&'static [(&'static str, &'static str)]),
+    /// `(color r g b a)`, typed as `#RRGGBB`.
+    Color,
 }
+
+/// KiCad's line styles.
+pub const LINES: FieldKind =
+    FieldKind::Named(&[("default", "default"), ("solid", "solid"), ("dash", "dash"), ("dot", "dot"), ("dash_dot", "dash-dot"), ("dash_dot_dot", "dash-dot-dot")]);
 
 /// One editable value: argument `index` of the list reached through `path`.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +160,10 @@ pub fn field(node: &Sexpr, label: &str, path: &[&'static str], index: usize, kin
         FieldKind::Number => {
             let written = node.at(path)?.arg(index);
             if written.is_empty() { "0".into() } else { written }
+        }
+        FieldKind::Color => {
+            node.at(&path[..path.len() - 1])?;
+            crate::engine::color_name(node.at(path))
         }
         FieldKind::Text | FieldKind::Choice(_) => node.at(path)?.arg(index),
     };
@@ -213,6 +223,21 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
         }
         return Ok(());
     }
+    if f.kind == FieldKind::Color {
+        let new = crate::engine::read_color(value.trim())?;
+        let (key, parents) = f.path.split_last().ok_or_else(missing)?;
+        let n = parents.iter().fold(node, |n, k| ensure(n, k));
+        n.items_mut().retain(|c| c.key() != *key);
+        if parents == ["fill"] {
+            // Only this kind of fill and the hatches have a colour.
+            let old = n.get("type").map(|t| t.arg(0)).unwrap_or_default();
+            if !old.ends_with("hatch") {
+                n.set(list("type", [atom(if new.is_some() { "color" } else if old == "color" { "none" } else { &old })]));
+            }
+        }
+        n.items_mut().extend(new);
+        return Ok(());
+    }
     if f.kind == FieldKind::Flag {
         let (key, parents) = f.path.split_last().ok_or_else(missing)?;
         let n = parents.iter().fold(node, |n, k| ensure(n, k));
@@ -245,6 +270,13 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
         FieldKind::Choice(_) => return Err(format!("{value} is not a {}", f.label.to_lowercase())),
         _ => quote(value),
     };
+    if f.path == ["fill", "type"] && let Some(fill) = node.get_mut("fill") {
+        match value {
+            "color" if fill.get("color").is_none() => fill.items_mut().push(list("color", [255., 255., 194., 1.].map(num))),
+            "none" | "outline" | "background" => fill.items_mut().retain(|c| c.key() != "color"),
+            _ => {}
+        }
+    }
     let mut n = node;
     for k in &f.path {
         n = n.get_mut(k).ok_or_else(missing)?;
@@ -764,6 +796,16 @@ impl Pen {
     }
 
     /// A graphic item common to both formats. `fill` is the colour of its inside.
+    /// What was drawn from `first` on gets the line style of `n`. Its whole outline stays to be clicked, unseen.
+    pub fn dash(&mut self, first: usize, n: &Sexpr) {
+        for i in first..self.items.len() {
+            let Some(marks) = crate::engine::dashes(&self.items[i].shape, n) else { continue };
+            let seen = self.items[i].clone();
+            self.items[i].color &= !0xff;
+            self.items.extend(marks.into_iter().map(|shape| Item { shape, ..seen.clone() }));
+        }
+    }
+
     pub fn graphic(&mut self, id: u64, n: &Sexpr, color: u32, fill: Option<u32>, w: f64) {
         let p = |k: &str| n.xy(k).map(|p| self.flip(p));
         let mut closed: Option<Vec<XY>> = None;

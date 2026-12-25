@@ -83,7 +83,7 @@ fn colors(n: &Sexpr) -> Vec<(&'static str, &'static [&'static str])> {
     out
 }
 /// `#RRGGBB`, with two more digits when it is not opaque. KiCad takes a clear black for none.
-fn color_name(c: Option<&Sexpr>) -> String {
+pub(crate) fn color_name(c: Option<&Sexpr>) -> String {
     let Some(c) = c else { return "default".into() };
     let v = [0, 1, 2].map(|i| c.num(i).unwrap_or(0.).round() as u8);
     let a = c.num(3).unwrap_or(1.);
@@ -94,7 +94,7 @@ fn color_name(c: Option<&Sexpr>) -> String {
     }
 }
 /// `None` for the theme's own.
-fn color(value: &str) -> R<Option<Sexpr>> {
+pub(crate) fn color(value: &str) -> R<Option<Sexpr>> {
     if value.is_empty() || value.eq_ignore_ascii_case("default") {
         return Ok(None);
     }
