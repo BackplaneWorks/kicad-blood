@@ -56,10 +56,13 @@ fn turn_over(n: &mut Sexpr, copper: usize) {
         }
     }
     // As in KiCad, which takes it from the line, also where the file said something else.
-    let line: Vec<Sexpr> = n.get("base_line").and_then(|l| l.get("pts")).into_iter().flat_map(|p| p.all("xy")).cloned().collect();
-    if let [first, .., last] = &line[..] {
-        n.set(sexpr::list("origin", [first.clone()]));
-        n.set(sexpr::list("end", [last.clone()]));
+    let line = n.get("base_line").and_then(|l| l.get("pts")).map(|p| p.items()[1..].to_vec()).unwrap_or_default();
+    // A curve in the line stands there with its own ends.
+    let point = |n: &Sexpr, end: &str| if n.key() == "arc" { n.xy(end) } else { n.xy("xy").or_else(|| Some([n.num(0)?, n.num(1)?])) };
+    let ends = line.first().and_then(|a| point(a, "start")).zip(line.last().and_then(|b| point(b, "end")));
+    if let Some((a, b)) = ends {
+        n.set(sexpr::list("origin", [place("xy", a)]));
+        n.set(sexpr::list("end", [place("xy", b)]));
     }
     // As in KiCad, for which all but `right` comes out as `right`.
     if let Some(side) = n.get_mut("initial_side") {
@@ -197,7 +200,8 @@ impl Doc {
     /// Stacks go with the first of their vias, and tuning patterns with the first of their tracks. What is left of one is plain copper.
     pub(super) fn stacks_deleted(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         let gone: Vec<Key> = self.made_of(ids, true)?.into_iter().map(|s| s.0).collect();
-        Ok(gone.into_iter().map(|k| self.known(k)).collect())
+        // A cut names them itself.
+        Ok(gone.into_iter().map(|k| self.known(k)).filter(|id| !ids.contains(id)).collect())
     }
     /// Copies of stacks for copies of their vias: `new` gives the UUID of each copy by that of the original.
     pub(super) fn stacks_copied(&self, ids: &[u64], new: &HashMap<Key, String>, to: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {

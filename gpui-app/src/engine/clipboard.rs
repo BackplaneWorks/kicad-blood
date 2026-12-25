@@ -519,29 +519,16 @@ fn include_groups(board: &Sexpr, items: &mut Vec<Sexpr>) -> R<()> {
 }
 
 impl crate::engine::Document {
-    /// Group metadata has no canvas shape. Cut it in the same transaction
-    /// as the geometry, and refuse to leave a partial group dangling.
+    /// What goes with a cut: groups have no shape, and those that are cut whole go with what is in them.
+    /// One that loses only some of its members keeps the rest, as when they are deleted.
     pub(crate) fn cut_ids(&mut self, text: &str, ids: &[u64]) -> R<Vec<u64>> {
         if !text.trim_start().starts_with("(kicad_pcb") { return Ok(ids.to_vec()); }
         let _turn = self.turn()?;
         let clip = Clip::parse(text)?;
         let mut cut = vec![];
-        let mut selected = HashSet::new();
         for n in &clip.items {
             let name = n.get("uuid").ok_or("Missing clipboard UUID")?.arg(0);
             cut.push(self.find(&name)?);
-            selected.insert(name);
-        }
-        let source = self.text()?;
-        if source.contains("(group") {
-            let board = sexpr::parse(&source).map_err(|e| e.to_string())?;
-            for group in board.all("group") {
-                let Some(m) = group.get("members") else { continue };
-                if (1..m.items().len()).any(|i| selected.contains(&m.arg(i-1)))
-                    && !identity(group).is_some_and(|u| selected.contains(&u.arg(0))) {
-                    return Err("Select the entire group to cut it".into());
-                }
-            }
         }
         Ok(cut)
     }
