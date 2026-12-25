@@ -349,6 +349,13 @@ priv fn indexed_geometry(mut b: pcbnew.board.Board, project: str, dru: str,
                 pair.1 = if back.first == front.first { pair.0 } else { opened(mut b, i, back, extra) }
             }
         }
+        if (b.items[i].kind is .Track | .Arc | .Via) && on_mask(b, i) != 0 {
+            let extra = extra_of(s, b, i)
+            if extra < 0 {
+                if on_mask(b, i) & 2 != 0 { pair.0 = shrunk(mut b, face(s, b, i, 1), extra) }
+                if on_mask(b, i) & 8 != 0 { pair.1 = shrunk(mut b, face(s, b, i, 3), extra) }
+            }
+        }
         s.mouths.push(pair)
     }
     if s.swell > 0 { s.swell += 10000 }
@@ -2967,10 +2974,9 @@ priv fn opened(mut b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i
 }
 
 /// Expansion still to be added to what `face` gives on a mask layer.
-/// A drawing on a mask layer alone keeps its size: KiCad only grows it where the openings of a side are joined.
+/// Drawings keep their size, on copper or not: KiCad only grows them where the openings of a side are joined.
 priv fn extra_of(s: State, b: pcbnew.board.Board, i: u64) -> i64 {
-    let it = b.items[i]
-    if it.kind == .Pad || (it.kind == .Shape && it.layers & pcbnew.board.ALL_CU == 0) { 0 } else { mask_extra(b, i) }
+    if b.items[i].kind is .Pad | .Shape { 0 } else { mask_extra(b, i) }
 }
 
 /// Shape of an item on a technical or outer copper layer.
@@ -2986,10 +2992,39 @@ priv fn face(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom
     on_layer(b, i, layer)
 }
 
+/// Lines and discs drawn thinner by `extra`, or nothing where a filled polygon is among them. Taking `extra` off a distance
+/// afterwards says nothing about copper that lies deeper inside.
+priv fn shrunk(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        if (q.closed && q.fill && q.len > 2) || q.r + extra < 0 { return pcbnew.geom.Span {} }
+    }
+    let first = b.geo.prims.len()
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        q.r += extra
+        q.bb = pcbnew.geom.box_grow(q.bb, extra)
+        b.geo.prims.push(q)
+    }
+    pcbnew.geom.Span { first, len: sp.len }
+}
+
+/// An item on a mask layer and how much is still to be added to it.
+priv fn mouth(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> (pcbnew.geom.Span, i64) {
+    if !(layer is 1 | 3) { return (face(s, b, i, layer), 0) }
+    if b.items[i].kind != .Pad && !s.mouths.is_empty() {
+        let m = if layer == 1 { s.mouths[i].0 } else { s.mouths[i].1 }
+        if m.len > 0 { return (m, 0) }
+    }
+    (face(s, b, i, layer), extra_of(s, b, i))
+}
+
 /// Distance between two items on given layers, counting mask expansion.
 priv fn face_gap(s: State, b: pcbnew.board.Board, i: u64, li: u64, j: u64, lj: u64, limit: i64) -> pcbnew.geom.Hit {
-    let grow = (if li is 1 | 3 { extra_of(s, b, i) } else { 0 }) + (if lj is 1 | 3 { extra_of(s, b, j) } else { 0 })
-    let h = pcbnew.geom.gap(b.geo, face(s, b, i, li), face(s, b, j, lj), std.num.max(0, limit + grow))
+    let x = mouth(s, b, i, li)
+    let y = mouth(s, b, j, lj)
+    let grow = x.1 + y.1
+    let h = pcbnew.geom.gap(b.geo, x.0, y.0, std.num.max(0, limit + grow))
     swollen(h, grow)
 }
 
@@ -3052,7 +3087,13 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     let c: i64 = if f.severity == .Ignore { -1 } else { f.min ?? -1 }
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
                     if c < 0 { continue }
-                    let extra = if is_mask { extra_of(s, b, j) } else { 0 }
+                    let extra: i64 = 0
+                    if is_mask {
+                        let m = mouth(s, b, j, l)
+                        extra = m.1
+                        // A tented via shows its hole.
+                        if o.kind != .Via || sh.first != o.hole.first { sh = m.0 }
+                    }
                     // `settle_silk` has the last word on what comes this near.
                     let want = c
                     if exact_silk(b, i, j) { c += NIGH }
@@ -3251,7 +3292,8 @@ priv fn waived(s: State, b: pcbnew.board.Board, i: u64, l: u64) -> bool {
 
 /// A pad or via opening over the copper pour of another net.
 priv fn mask_on_pour(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u64, side: u64) {
-    let extra = extra_of(s, b, i)
+    let me = mouth(s, b, i, mask_l)
+    let extra = me.1
     let c = b.setup.mask_to_copper
     let l = if side == 0 { 0 } else { b.copper - 1 }
     let net = net_of(b, i)
@@ -3259,7 +3301,7 @@ priv fn mask_on_pour(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(b.items[i].bb, std.num.max(0, extra) + c)) {
         let z = s.fills[f].item
         if done.contains(z) || !(live(run, b, i) || live(run, b, z)) || (net != NONE && net > 0 && b.items[z].net == net) { continue }
-        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, mask_l), s.fills[f].span, std.num.max(0, c + extra)), extra)
+        let h = swollen(pcbnew.geom.gap(b.geo, me.0, s.fills[f].span, std.num.max(0, c + extra)), extra)
         if hits(h, c) {
             done.push(z)
             add(mut log, b, s, both("solder_mask_bridge", i, z, h.at, mask_l))
@@ -3282,8 +3324,7 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
         if i == j || net == NONE || net == 0 || !pcbnew.board.has(o.layers, cu_l) { continue }
         if o.kind == .Zone {
             if b.zones[o.sub].rule_area { continue }
-            let extra = extra_of(s, b, i)
-            let me = face(s, b, i, mask_l)
+            let (me, extra) = mouth(s, b, i, mask_l)
             let l = if cu_l == 0 { 0 } else { b.copper - 1 }
             for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + c)) {
                 if s.fills[f].item != j { continue }
