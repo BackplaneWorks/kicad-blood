@@ -73,6 +73,8 @@ pub struct SchematicOptions {
     pub variant: str = ""
     pub variant_about: str = ""
     pub texts: Map<str, str> = Map.new()
+    /// The files of other variants, by name, for texts that ask what a part is there.
+    pub others: Map<str, Map<str, str>> = Map.new()
 }
 
 /// The ids of the symbols in every file of a schematic, in the order KiCad's tree gives them once it is open and
@@ -162,8 +164,6 @@ struct Placed {
 
 struct Plotter {
     links: bool
-    /// Drawn as one of the variants of the design.
-    varied: bool = false
     popups: bool
     /// Written before junctions were always stored.
     old: bool
@@ -263,11 +263,6 @@ fn asks_model(s: str) -> bool {
     said.any({ k => s.contains("$${$k") }) || s.contains(":")
 }
 
-// The model knows no variants, which change what a part says of being fitted.
-fn Plotter.check_text(p: Plotter, s: str) fails { Unsupported } {
-    if !p.varied || !s.contains("$${") { return }
-    if s.contains("DNP}") || s.contains("EXCLUDE_") { fail Unsupported { what: "variable of a variant" } }
-}
 
 fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
     // The first files called the paper a page.
@@ -329,7 +324,6 @@ fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color,
     let name = x.arg(shift)
     let fx = effects_of(x, p.version, p.font)?
     if fx.hide || has_word(x, "hide") { return .None }
-    p.check_text(x.arg(shift + 1))?
     let text = p.world.work(shown)?
     if has_word(x, "show_name") && !shown.is_empty() { text = "${if of_label && name == "Netclass" { "Net Class" } else { name }}: $text" }
     .Some(DrawnField { text, at: point(x, "at"), angle: number(x.value("at", 2)), fx, color: fx.color ?? color })
@@ -457,7 +451,6 @@ fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupporte
         let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
         return p.world.drawn(with_folders(raw, said)?)?
     }
-    p.check_text(text)?
     let facts = PageFacts {
         number: "", count: 0, name: "", path: "", file: "", paper: "", w: 0.0, h: 0.0, first: false, version: "", title: Map.new(), vars: Map.new()
     }
@@ -625,7 +618,6 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         s.says.push((name.clone(), shown.clone()))
         if p.popups && shown.is_empty() { titles.push(name.clone()) }
         if p.popups && !shown.is_empty() {
-            p.check_text(listed ?? raw)?
             let says = shown.clone()
             // The names every symbol has are read in any case, once. KiCad renames a
             // second field of the same name.
@@ -855,7 +847,6 @@ fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.M
     let raw = x.arg(0)
     let shown = eeschema.erc.unescape(raw)
     if raw.contains("$${") {
-        p.check_text(raw)?
         // The model shows a flag without fields by its text.
         let s = p.texts.lookup("${p.sheet}|~f$id/$FLAG_TEXT")
         if s.is_none() { if p.facts.lookup("${p.sheet}|$id") is .Some(i) { s = .Some(model.facts[i].shown.clone()) } }
@@ -986,7 +977,6 @@ fn Plotter.shown_refs(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P,
 /// The text of a label's field with its variables filled in.
 fn Plotter.field_text(p: Plotter, id: str, f: kicad_sexpr.Tree, model: eeschema.erc.Model) -> str fails { Unsupported } {
     let raw = f.arg(1)
-    p.check_text(raw)?
     if !raw.contains("$${") {
         return p.world.work(eeschema.erc.unescape(raw))?
     }
@@ -1065,7 +1055,6 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let told = x.find("effects").is_some()
     if told { way = told_way(way, fx) }
     let raw = x.arg(0)
-    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if raw.contains("$${") || raw.contains("@{") {
         let .Some(i) = p.facts.lookup("${p.sheet}|$id") else { fail Unsupported { what: "variable in a label" } }
@@ -1290,7 +1279,6 @@ fn Plotter.root_named(p: Plotter, raw: str, shown: str) -> str {
 fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
     let fx = effects_of(x, p.version, p.font)?
     let raw = x.arg(0)
-    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if !raw.contains("$${") { shown = p.world.drawn(shown)? }
     if raw.contains("$${") {
@@ -1345,7 +1333,6 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool,
     p.c.pen.width = high(fx.pen(p.look.line), THIN)
     p.c.touch(p.c.pen.width)
     let raw = words ?? x.arg(0)
-    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if !raw.contains("$${") { shown = p.world.drawn(shown)? }
     if raw.contains("$${") {
@@ -2075,6 +2062,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let tops: Set<str> = Set.new()
     tops.insert(screens[0].file.clone())
     let cells: Map<str, Vec<(str, str)>> = Map.new()
+    let answers = other_answers(path, stem, options, settings, screens)?
     for t in settings.top_level_sheets { tops.insert(eeschema.erc.child_file(screens[0].file, t.filename)) }
     for k in 0..screens.len() {
         for c in screens[k].sheets {
@@ -2083,6 +2071,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         }
         let kept = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
         let text = options.texts.lookup(screens[k].file) ?? kept.clone()
+        text = with_answers(text, answers)
         if !tops.contains(screens[k].file) { text = readable_part(text)? }
         world.learn(text, path)
         if text.contains("$${CURRENT_DATE}") {
@@ -2166,7 +2155,6 @@ fn plot_model(
     let p = Plotter {
         c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), held: Map.new(), sheets: [], footprints: Map.new(), root_name: base_name(path), world: world.clone(), links: options.links, popups: options.popups
-        varied: !options.variant.is_empty()
     }
     if options.places is .Some(places) { p.font.prefer(options.family, places)? }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }

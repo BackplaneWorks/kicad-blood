@@ -1,0 +1,144 @@
+/// References to another part, `${R1:VALUE}`, say what the part is without a variant, and `${R1:VALUE:B}` what it is in B,
+/// whichever variant is drawn. The model knows one variant, so what the others say is put in the text before it is read.
+namespace kicad_plot
+
+/// The start of what `plot_schematic` fails with when it needs the files of a variant that is not drawn.
+pub const OTHER_VARIANT: str = "the files of variant "
+
+priv const NO_MORE: u64 = 0xffffffff
+
+struct AskedPart {
+    /// As it is in the file, `R1:VALUE:B`.
+    token: str
+    who: str
+    name: str
+    variant: str
+}
+
+// Every reference in the text of a file, but for those after a backslash or with a variable inside.
+fn references(text: str) -> Vec<AskedPart> {
+    let out: Vec<AskedPart> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    loop {
+        i = std.text.find_from(text, "$${", i) ?? NO_MORE
+        if i == NO_MORE { return out }
+        let from = i + 2
+        let e = from
+        while e < text.len() && !(text.byte(e) is '}' | '{' | '"' | '\n' | '\\') { e += 1 }
+        let closed = i > 0 && text.byte(i - 1) == '\\'
+        i = from
+        if closed || e >= text.len() || text.byte(e) != '}' { continue }
+        let token = text[from..e].clone()
+        let first = token.find(":") catch { _ => continue }
+        if token.starts_with("ERC_") || token.starts_with("DRC_") || !seen.insert(token.clone()) { continue }
+        let rest = token[first + 1..token.len()].clone()
+        let second = (try rest.find(":")).ok() ?? rest.len()
+        out.push(AskedPart {
+            who: token[0..first].clone(), name: rest[0..second].clone()
+            variant: if second < rest.len() { rest[second + 1..rest.len()].clone() } else { "" }, token
+        })
+    }
+}
+
+/// What is to stand in the files instead of `${key}`, for each key that the drawn variant does not answer itself.
+fn other_answers(path: str, stem: str, options: SchematicOptions, settings: eeschema.erc.Settings, screens: Vec<eeschema.erc.Screen>) -> Map<str, str>
+    needs { std.sys.Fs } fails { Unsupported }
+{
+    let out: Map<str, str> = Map.new()
+    let sheets: Set<str> = Set.new()
+    for s in screens { for c in s.sheets { sheets.insert(eeschema.erc.lower(c.id)) } }
+    let wanted: Map<str, Vec<AskedPart>> = Map.new()
+    let order: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for s in screens {
+        let text = options.texts.lookup(s.file) ?? ((try std.sys.Fs.read_text(s.file)).ok() ?? "")
+        for a in references(text) {
+            if a.variant == options.variant && a.token == "${a.who}:${a.name}" || !seen.insert(a.token.clone()) { continue }
+            let last = eeschema.erc.lower(a.who)
+            for k in 0..last.len() { if last.byte(last.len() - 1 - k) == '/' { last = last[last.len() - k..last.len()].clone(); break } }
+            if sheets.contains(last) { continue }
+            if a.variant == options.variant {
+                out.insert(a.token.clone(), "$${${a.who}:${a.name}}")
+                continue
+            }
+            if wanted.lookup(a.variant).is_none() { order.push(a.variant.clone()) }
+            let list = wanted.lookup(a.variant) ?? []
+            list.push(a.clone())
+            wanted.insert(a.variant.clone(), list)
+        }
+    }
+    for name in order {
+        let texts: Map<str, str> = Map.new()
+        if !name.is_empty() {
+            let .Some(t) = options.others.lookup(name) else { fail Unsupported { what: "$OTHER_VARIANT$name" } }
+            texts = t.clone()
+        }
+        let them = eeschema.erc.load_screens_with_settings(path, texts, settings) catch { _ => fail Unsupported { what: "schematic file" } }
+        let list = wanted.lookup(name) ?? []
+        for i in 0..list.len() {
+            them[0].texts.push(eeschema.erc.RawText {
+                id: "~v$i", text: "$${${list[i].who}:${list[i].name}}", at: eeschema.erc.Point { x: 0, y: 0 }, boxed: true, no_sim: true
+            })
+        }
+        number_pages(mut them)
+        let model = eeschema.erc.Model.build(move them, settings, base_name(stem))
+        for t in model.texts {
+            if !t.item.starts_with("~v") { continue }
+            let i = std.num.parse_u64(t.item[2..t.item.len()]) catch { _ => continue }
+            if i < list.len() { out.insert(list[i].token.clone(), quoted_text(t.shown)) }
+        }
+    }
+    out
+}
+
+// A text as it is between the quotes of a file.
+fn quoted_text(s: str) -> str {
+    let out = std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")
+    std.text.replace(std.text.replace(out, "\n", "\\n"), "\r", "\\r")
+}
+
+/// The text of a file with the answers in it. An answer is not looked at again.
+fn with_answers(text: str, answers: Map<str, str>) -> str {
+    if answers.is_empty() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let done: u64 = 0
+    let i: u64 = 0
+    loop {
+        i = std.text.find_from(text, "$${", i) ?? NO_MORE
+        if i == NO_MORE { break }
+        let from = i + 2
+        let closed = i > 0 && text.byte(i - 1) == '\\'
+        let e = std.text.find_from(text, "}", from) ?? NO_MORE
+        if e == NO_MORE { break }
+        i = from
+        if closed { continue }
+        let .Some(v) = answers.lookup(text[from..e].clone()) else { continue }
+        out.push_str(text[done..from - 2])
+        out.push_str(v)
+        done = e + 1
+        i = done
+    }
+    out.push_str(text[done..text.len()])
+    out.into_str_lossy()
+}
+
+test "references are found with the variant they name" {
+    let all = references("(text \"$${X1:VALUE} $${X1:DNP:B} $${TITLE} \\\\$${X2:DNP} $${X1:VALUE}\")")
+    assert all.len() == 2
+    assert all[0].who == "X1" && all[0].name == "VALUE" && all[0].variant.is_empty()
+    assert all[1].name == "DNP" && all[1].variant == "B"
+}
+
+test "an answer is written as a file holds it" {
+    let answers: Map<str, str> = Map.new()
+    answers.insert("X1:VALUE", quoted_text("1\" \\ 2"))
+    assert with_answers("(text \"$${X1:VALUE} $${X1:DNP}\")", answers) == "(text \"1\\\" \\\\ 2 $${X1:DNP}\")"
+}
+
+test "an answer that is a reference itself is not answered again" {
+    let answers: Map<str, str> = Map.new()
+    answers.insert("X1:F9:B", "$${X1:F9}")
+    answers.insert("X1:F9", "plain")
+    assert with_answers("$${X1:F9} $${X1:F9:B} \\$${X1:F9}", answers) == "plain $${X1:F9} \\$${X1:F9}"
+}

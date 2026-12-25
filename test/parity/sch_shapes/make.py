@@ -193,6 +193,12 @@ def symbol(ref, x, y, way, mirror, items, dnp=False, more="", keywords=""):
         spot("position", x, y), way, mirror, label("Reference", ref), label("Value", "Shapes"), "true" if dnp else "false", kids, keywords, more)
 
 
+def variant(name, fields, **flags):
+    """What the variant NAME changes about a symbol: its FIELDS, and any FLAGS."""
+    return 'variants { variants { name: "%s" attributes { %s } %s } }' % (
+        name, " ".join("%s: true" % f for f in flags), " ".join('fields { key: "%s" value: "%s" }' % f for f in fields.items()))
+
+
 BODY = [
     shape(rect(-12.7, -10.16, 10.16, 7.62, 1.905), 0.254, fill="FILLED_WITH_BACKGROUND_BODY_COLOR"),
     shape(rect(0, -10.16, 7.62, 5.08, 1.27), 0, fill="HATCH"),
@@ -245,6 +251,7 @@ PHOTOS = [
 
 OF_PARTS = ["DNP", "UNIT", "VARIANT", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "SYMBOL_NAME", "SYMBOL_LIBRARY", "SYMBOL_DESCRIPTION",
             "SYMBOL_KEYWORDS", "SHORT_REFERENCE", "NET_NAME(1)", "SHORT_NET_NAME(1)", "NET_CLASS(1)", "PIN_NAME(2)", "NET_NAME(9)", "UNIT(1)", "REFERENCE(1)"]
+WITH_VARIANT = ["VALUE", "DNP", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "VARIANT", "VARIANT_DESC"]
 OF_NETS = ["NET_NAME", "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "DNP", "EXCLUDE_FROM_BOM", "OP", "SHEETNAME"]
 TWO_PINS = [shape(rect(-5.08, -5.08, 10.16, 10.16), 0.254), pin("1", "A", -10.16, 0, "RIGHT"), pin("2", "B", 10.16, 0, "LEFT")]
 
@@ -294,6 +301,17 @@ SHEETS = {
             lambda said, i: label("Directive", "F " + said, 177.8, 76.2 + 15.24 * i, ["x " + said], "DOT", size("pin_length", 2.54)))],
         symbol("X1", 203.2, 38.1, 0, "", TWO_PINS + [text("\\\\${DNP} ${REFERENCE}", -5.08, -10.16)],
                more="user_fields " + told("F0", "\\\\${VALUE} ${VALUE}", 200, 50.8)),
+    ],
+    "variants": [
+        *[symbol(ref, x, 50.8, 0, "", TWO_PINS + [text("${REFERENCE} ${VALUE} ${DNP}${EXCLUDE_FROM_BOM}", -5.08, -10.16)], dnp,
+                 " ".join("user_fields " + told("F%d" % i, f, x - 5.08, 63.5 + 2.54 * i) for i, f in enumerate(asks(WITH_VARIANT + ["F9"]) + ["plain"] * 2
+                          + asks(["VALUE", "DNP"], "X1:"))) + " " + more)
+          for ref, x, dnp, more in (("X1", 50.8, False, variant("B", {"Value": "Other", "F9": "changed"}, do_not_populate=1, exclude_from_bill_of_materials=1)),
+                                    ("X2", 111.76, True, variant("B", {"F9": "too"}, exclude_from_board=1, exclude_from_simulation=1)), ("X3", 172.72, True, ""))],
+        *[text(said, x, 116.84 + 3.81 * i) for x, of, how in ((25.4, "", ""), (76.2, "X1:", ""), (127, "X2:", ""), (177.8, "X1:", ":B"), (228.6, "X3:", ":none"))
+          for i, said in enumerate(asks([n + how for n in WITH_VARIANT + ["F9", "REFERENCE"]], of))],
+        *wire((60.96, 50.8), (101.6, 50.8)), label("Local", "NET ${X1:VALUE}", 66.04, 50.8, ["${X1:VALUE} ${X1:DNP}", "${VARIANT} ${DNP}"]),
+        box("${X1:VALUE} ${VARIANT} ${VARIANT_DESC}", 25.4, 160.02, 50.8, 7.62),
     ],
     "spins": [label("Global", "WAY%d" % i, 50.8 + 50.8 * i, 50.8 + 63.5 * j, ["first", "${SHORT_NET_NAME}", "a longer third"], shape, way=way)
               for j, shape in enumerate(["OUTPUT", "BIDI"]) for i, way in enumerate(["LEFT", "UP", "RIGHT", "BOTTOM"])],
@@ -381,12 +399,16 @@ SHEETS = {
 }
 
 
+# The variants of the sheets that have any.
+VARIANTS = {"variants": [("B", "the second one")]}
+
+
 def draw(cli, name):
     path = HERE / name / (name + ".kicad_sch")
-    fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])])
+    fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])], VARIANTS.get(name, []))
 
 
-def fill(cli, path, kind, items):
+def fill(cli, path, kind, items, variants=()):
     """Puts ITEMS on an empty document: a schematic is of KIND 1, a board of 3."""
     name = path.stem
     if kind == 1 and "(uuid" in path.read_text().split("(lib_symbols", 1)[-1]:
@@ -409,6 +431,8 @@ def fill(cli, path, kind, items):
                 return r[3]
             doc = one(ask("OpenDocument", varint(8) + varint(kind) + ld(2, str(path))), 1)
             head = ld(1, ld(1, doc))
+            for v in variants:
+                ask("AddVariant", ld(1, doc) + ld(2, v[0]) + ld(3, v[1]))
             made = ask("CreateItems", head + b"".join(ld(2, ld(1, "type.googleapis.com/" + k) + ld(2, encode(k, t))) for k, t in items))
             ask("SaveDocument", ld(1, doc))
             print(name, len(items), "shapes,", len(made), "bytes of answer")
