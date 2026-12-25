@@ -183,7 +183,7 @@ test "assembly.proto and multiboard.proto real components, move, collisions, STE
     let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000010")) (footprint "R_0603" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000011") (at 10 10) (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS")) (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu"))))"#
     std.sys.Fs.write(bpath, std.bytes.of_str(pcb)) ?? ()
     let apath = "/meta-sys.backplane-assembly.json"
-    let mbpath = "/meta-sys.kicad_mbasm"
+    let mbpath = "/meta-sys.kicad_mbsch"
     let s = server("")
 
     // SaveAssembly -> GetAssembly
@@ -272,100 +272,65 @@ test "assembly.proto and multiboard.proto real components, move, collisions, STE
     let rtab = dispatch_backplane_meta(s, meta_call("kiapi.backplane.OpenAssemblyTab", "human"), [])
     if rtab is .Some(rep) { assert rep.code == UNIMPLEMENTED }
 
-    // EditMultiBoard create + update + delete + duplicate ERC detection
     let ed = std.bytes.Bytes.new()
     put_text(mut ed, 2, mbpath)
-    put_text(mut ed, 3, "(kicad_mbasm (version 20261031))")
-    let e1 = std.bytes.Bytes.new()
-    put_text(mut e1, 1, "create")
-    put_text(mut e1, 6, "(instance \"board1\" (at 0 0))")
-    put_message(mut ed, 4, e1)
-    let e2 = std.bytes.Bytes.new()
-    put_text(mut e2, 1, "update")
-    put_text(mut e2, 2, "instance")
-    put_text(mut e2, 3, "board1")
-    put_text(mut e2, 6, "(instance \"board1\" (at 5 5))")
-    put_message(mut ed, 4, e2)
+    put_text(mut ed, 3, "(kicad_mbsch (version 20261208))")
+    let e = std.bytes.Bytes.new()
+    put_text(mut e, 1, "create")
+    put_text(mut e, 2, "module")
+    put_text(mut e, 3, "main")
+    put_text(mut e, 6, "(module main (pcb asm-board.kicad_pcb))")
+    put_message(mut ed, 4, e)
     put_bool(mut ed, 5, true)
-    let red = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), ed.view_of())
-    if red is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 1).contains("(at 5 5)") }
-
-    // ValidateMultiBoard catches duplicate instance ids
-    let val = std.bytes.Bytes.new()
-    put_text(mut val, 3, "(kicad_mbasm (instance \"dup\") (instance \"dup\"))")
-    let rval = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ValidateMultiBoard", "human"), val.view_of())
-    if rval is .Some(rep) { assert rep.code == OK && text(rep.body.view_of(), 2).contains("duplicate instance id") }
-
-    let stale = std.bytes.Bytes.new()
-    put_text(mut stale, 2, mbpath)
-    put_text(mut stale, 6, "(wrong)")
-    let rstale = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), stale.view_of())
-    if rstale is .Some(rep) { assert rep.code == MISMATCH }
-
-    // ApplyMultiBoardEco: preview via ValidateMultiBoard, reject stale diff, selectively import without writing disk, and push
-    let des_mb = "(kicad_mbasm (version 20261031)\n  (instance \"board1\" (at 10 20))\n  (module \"mod_a\")\n  (module \"mod_b\")\n)"
-    let vprev = std.bytes.Bytes.new()
-    put_text(mut vprev, 2, mbpath)
-    put_text(mut vprev, 3, des_mb)
-    let rvprev = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ValidateMultiBoard", "human"), vprev.view_of())
-    let diff_json = match rvprev {
-        .Some(rep) => {
-            assert rep.code == OK
-            text(rep.body.view_of(), 3)
-        }
-        .None => ""
-    }
-    assert diff_json.contains("add_mod:mod_a") && diff_json.contains("pose:board1")
-
-    // Stale expected_diff_json is refused with MISMATCH
-    let eco_stale = std.bytes.Bytes.new()
-    put_text(mut eco_stale, 2, mbpath)
-    put_text(mut eco_stale, 3, des_mb)
-    put_text(mut eco_stale, 5, "[]")
-    let reco_stale = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ApplyMultiBoardEco", "human"), eco_stale.view_of())
-    if reco_stale is .Some(rep) { assert rep.code == MISMATCH }
-
-    // Selective import applies only add_mod:mod_a and leaves disk unchanged
-    let eco_imp = std.bytes.Bytes.new()
-    put_text(mut eco_imp, 2, mbpath)
-    put_text(mut eco_imp, 3, des_mb)
-    put_text(mut eco_imp, 5, diff_json)
-    put_text(mut eco_imp, 6, "add_mod:mod_a")
-    let reco_imp = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ApplyMultiBoardEco", "human"), eco_imp.view_of())
-    if reco_imp is .Some(rep) {
-        assert rep.code == OK
-        let staged = text(rep.body.view_of(), 1)
-        assert staged.contains("(module \"mod_a\")") && !staged.contains("(module \"mod_b\")")
-        assert text(rep.body.view_of(), 3).contains("add_mod:mod_a")
-    }
-    assert !(std.sys.Fs.read_text(mbpath) ?? "").contains("mod_a")
-
-    // Push mode returns push_diff_json for selected actions
-    let eco_push = std.bytes.Bytes.new()
-    put_text(mut eco_push, 2, mbpath)
-    put_text(mut eco_push, 3, des_mb)
-    put_bool(mut eco_push, 4, true)
-    put_text(mut eco_push, 5, diff_json)
-    put_text(mut eco_push, 6, "pose:board1")
-    let reco_push = dispatch_backplane_meta(s, meta_call("kiapi.backplane.assembly.ApplyMultiBoardEco", "human"), eco_push.view_of())
-    if reco_push is .Some(rep) {
-        assert rep.code == OK && text(rep.body.view_of(), 4).contains("pose:board1")
-    }
+    let red = handle_multiboard(meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), ed.view_of())
+    assert red.code == OK
+    let get = std.bytes.Bytes.new()
+    put_text(mut get, 2, mbpath)
+    let got = handle_multiboard(meta_call("kiapi.backplane.assembly.GetMultiBoard", "human"), get.view_of())
+    assert got.code == OK && text(got.body.view_of(), 1) == text(red.body.view_of(), 1)
+    assert text(got.body.view_of(), 1).contains("asm-board.kicad_pcb")
+    put_text(mut ed, 6, "stale")
+    assert handle_multiboard(meta_call("kiapi.backplane.assembly.EditMultiBoard", "human"), ed.view_of()).code == BAD
     }
 }
 
-test "ApplyMultiBoardEco cannot acknowledge a push without a child PCB commit" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
-        let s = opened()
-        let spec = std.bytes.Bytes.new()
-        put_uint(mut spec, 1, DOC_PCB)
-        put_text(mut spec, 4, "b.kicad_pcb")
-        let body = std.bytes.Bytes.new()
-        put_message(mut body, 1, spec)
-        put_bool(mut body, 4, true)
-        let req = request("agent", "kiapi.backplane.assembly.ApplyMultiBoardEco", body)
-        let result = handle(mut s, req.view_of(), 1, 1)
-        assert uint(part(result.bytes.view_of(), 2), 1) == UNIMPLEMENTED
+test "multiboard.proto validation gives actionable previews and push commits only once" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        for anonymous in [false, true] {
+            let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (footprint "lib:PinHeader" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000011") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000012"))))"#
+            if anonymous {
+                pcb = r#"(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 0 "") (net 1 "OLD") (net 2 "NEW") (footprint "lib:PinHeader" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "OLD"))))"#
+            }
+            std.sys.Fs.write("/child.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+            let s = server("")
+            assert preload(mut s, "/child.kicad_pcb").is_none()
+            let req = std.bytes.Bytes.new()
+            put_text(mut req, 2, "/sys.kicad_mbsch")
+            put_text(mut req, 3, "(kicad_mbsch (version 20261208) (module a (entry J2 (pin 1))) (module m (pcb child.kicad_pcb) (entry J1 (pin 1))) (connection c (from a J2) (to m J1) (pin_map 1 1 (system_net NEW))))")
+            let preview = handle_multiboard(meta_call("kiapi.backplane.assembly.ValidateMultiBoard", "human"), req.view_of())
+            assert preview.code == OK
+            let diff = text(preview.body.view_of(), 4)
+            assert diff.contains("ECO_PUSH_1")
+            assert !text(preview.body.view_of(), 5).is_empty()
+            assert !text(preview.body.view_of(), 6).is_empty()
+            let c = meta_call("kiapi.backplane.assembly.ApplyMultiBoardEco", "agent")
+            let base = kicad_doc.sequence(s.docs[0].src.doc)
+            put_bool(mut req, 4, true)
+            put_text(mut req, 6, "ECO_PUSH_1")
+            assert mb_push(mut s.docs[0], c, req.view_of()).code == BAD
+            assert kicad_doc.sequence(s.docs[0].src.doc) == base
+            put_text(mut req, 5, diff)
+            let pushed = mb_push(mut s.docs[0], c, req.view_of())
+            assert pushed.words == ""
+            assert pushed.code == OK
+            assert kicad_doc.sequence(s.docs[0].src.doc) == base + 1
+            assert (kicad_doc.render(s.docs[0].src) ?? "").contains(if anonymous { "(layers \"F.Cu\") (net 2 \"NEW\")" } else { "(net \"NEW\")" })
+            assert mb_push(mut s.docs[0], c, req.view_of()).code == BAD
+            assert (std.sys.Fs.read_text("/child.kicad_pcb") ?? "") == pcb
+            assert kicad_doc.undo(mut s.docs[0].src.doc, "agent")
+            assert (kicad_doc.render(s.docs[0].src) ?? "") == pcb
+            assert mb_push(mut s.docs[0], c, req.view_of()).code == OK
+        }
     }
 }
 
