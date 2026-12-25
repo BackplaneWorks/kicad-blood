@@ -401,10 +401,25 @@ priv fn edges_box(raw: str, path: str) -> Option<kicad_plot.Box> needs { std.sys
     .Some(r)
 }
 
+// IDF_EXPORTER::getOrigin scales user input by MILS_PER_IU in mils mode,
+// then passes the result as millimetres. Grid and drill offsets are always in mm.
+priv fn user_offset_nm(value: f64, thou: bool) -> i64 {
+    std.f64.round(if thou { value / 0.0254 } else { value }).to_i64()
+}
+
+test "idf user origin scales only explicit coordinates in mils mode" {
+    assert user_offset_nm(25400.0, true) == 1000000
+    assert user_offset_nm(-50800.0, true) == -2000000
+    assert user_offset_nm(25400.0, false) == 25400
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let out_path = ""
     let input_path = ""
     let opts = IdfOptions { date: stamp() }
+    let defined: Map<str, str> = Map.new()
+    let user_x = 0.0
+    let user_y = 0.0
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -421,10 +436,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             opts.origin = args[i + 1].lower()
             i += 2
         } else if a == "--user-origin-x" && i + 1 < args.len() {
-            opts.user_x_nm = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_i64()
+            user_x = std.num.parse_f64(args[i + 1]) ?? return 1
             i += 2
         } else if a == "--user-origin-y" && i + 1 < args.len() {
-            opts.user_y_nm = (std.num.parse_f64(args[i + 1]) ?? 0.0).to_i64()
+            user_y = std.num.parse_f64(args[i + 1]) ?? return 1
             i += 2
         } else if a == "--no-unspecified" {
             opts.no_unspecified = true
@@ -438,8 +453,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if a == "--part-number-field" && i + 1 < args.len() {
             opts.part_number_field = args[i + 1].clone()
             i += 2
-        } else if a == "-h" || a == "--help" || a == "-D" || a == "--define-var" {
-            return 254
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            let pair = args[i + 1]
+            let eq = pair.find("=") ?? return 1
+            defined.insert(pair[0..eq].clone(), pair[eq + 1..pair.len()].clone())
+            i += 2
         } else if !a.starts_with("-") {
             input_path = kicad_cli.paths.portable(a)
             i += 1
@@ -450,10 +468,21 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
     let leaf = kicad_cli.paths.leaf(input_path)
     let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Board file does not exist or is not accessible"); return 3 } }
+    if opts.origin == "user" {
+        opts.user_x_nm = user_offset_nm(user_x, opts.thou)
+        opts.user_y_nm = user_offset_nm(user_y, opts.thou)
+    }
+    if !defined.is_empty() {
+        let pairs: Vec<(str, str)> = []
+        for key in defined.keys() { pairs.push((key.clone(), defined.lookup(key) ?? "")) }
+        if kicad_cli.board_vars.filled_with(raw, input_path, pairs, ("", "")) is .Some(filled) { raw = filled }
+        out_path = kicad_sexpr.expand(out_path, defined)
+    }
+    out_path = kicad_cli.board_vars.output_path(out_path, raw, input_path)
     let base = if out_path.is_empty() { stem } else { output_base(out_path) }
     let emn_path = "$base.emn"
     let emp_path = "$base.emp"
-    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
     if opts.origin == "grid" || opts.origin == "drill" {
         let nodes = kicad_sexpr.parse(raw) catch { _ => return 1 }
         let key = if opts.origin == "grid" { "grid_origin" } else { "aux_axis_origin" }

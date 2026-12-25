@@ -1,6 +1,9 @@
 """Compare IDF board and library records against KiCad, ignoring header time and row order.
 
-Usage: python3 test/parity/idf_diff.py BLOOD_CLI BOARD... [--units mm|mils]
+For boards with STEP models, set KICAD10_3DMODEL_DIR to the same library as
+the oracle and BACKPLANE_STEP2GLB to the model converter.
+
+Usage: python3 test/parity/idf_diff.py BLOOD_CLI BOARD... [--units mm|mils] [--user-origin]
 """
 import argparse
 from collections import Counter
@@ -59,6 +62,8 @@ def main():
     parser.add_argument("cli")
     parser.add_argument("boards", nargs="+", type=Path)
     parser.add_argument("--units", choices=["mm", "mils"], default="mm")
+    parser.add_argument("--user-origin", action="store_true",
+                        help="exercise user offsets and repeated output variable overrides")
     args = parser.parse_args()
     bad = 0
     for board in args.boards:
@@ -67,9 +72,18 @@ def main():
             for label, exe in (("oracle", os.environ.get("KICAD_ORACLE_CLI", "kicad-cli")),
                                ("blood", args.cli)):
                 base = Path(tmp) / label
-                subprocess.run([exe, "pcb", "export", "idf", "--units", args.units,
-                                "-o", base.with_suffix(".out"), board], check=True,
-                               env=dict(os.environ, BLOOD_KICAD_BRIDGE="/nonexistent"),
+                options = ["--units", args.units]
+                target = base.with_suffix(".out")
+                if args.user_origin:
+                    target = base / "${SUBDIR}" / "${PROJECTNAME}.out"
+                    base = base / "export" / board.stem
+                    options = ["--origin", "user", "--user-origin-x", "25400",
+                               "--user-origin-y", "-50800", "-D", "SUBDIR=ignored",
+                               "--define-var", "SUBDIR=export", *options]
+                subprocess.run([exe, "pcb", "export", "idf", *options,
+                                "-o", target, board], check=True,
+                               env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1",
+                                        BLOOD_KICAD_BRIDGE="/nonexistent"),
                                stdout=subprocess.DEVNULL)
                 outputs.append(records(base))
             want, got = outputs
