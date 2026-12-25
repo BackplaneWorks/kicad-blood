@@ -259,10 +259,7 @@ impl AssemblyView {
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.editor.selected_instance.clone() else { return };
-        let Some(idx) = self.editor.assembly.instance_index(&id) else { return };
-        let mut at = self.editor.assembly.instances[idx].at;
-        at[axis] += delta;
-        match self.editor.move_instance(&id, at) {
+        match self.editor.nudge_instance_translation(&id, axis, delta) {
             Ok(()) => {
                 self.message = None;
                 self.sync_viewer(cx);
@@ -274,10 +271,7 @@ impl AssemblyView {
 
     pub fn nudge_selected_rotation(&mut self, axis: usize, delta: f64, cx: &mut Context<Self>) {
         let Some(id) = self.editor.selected_instance.clone() else { return };
-        let Some(idx) = self.editor.assembly.instance_index(&id) else { return };
-        let mut deg = self.editor.assembly.instances[idx].deg;
-        deg[axis] = (deg[axis] + delta) % 360.0;
-        match self.editor.rotate_instance(&id, deg) {
+        match self.editor.nudge_instance_rotation(&id, axis, delta) {
             Ok(()) => {
                 self.message = None;
                 self.sync_viewer(cx);
@@ -285,6 +279,41 @@ impl AssemblyView {
             Err(e) => self.message = Some(e),
         }
         cx.notify();
+    }
+
+    pub fn detach_selected_instance(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.selected_instance.clone() else { return };
+        let Some(mate_id) = self.editor.driving_mate(&id).map(|m| m.id.clone()) else {
+            return;
+        };
+        if self.editor.remove_mate(&mate_id) {
+            self.message = Some(format!("Detached mate '{mate_id}' for free placement"));
+            self.sync_viewer(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn nudge_selected_mate_offset(&mut self, axis: usize, delta: f64, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.selected_mate.clone() else { return };
+        let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
+        let mut offset = self.editor.assembly.mates[idx].offset;
+        offset[axis] += delta;
+        if self.editor.set_mate_offset(&id, offset) {
+            self.message = None;
+            self.sync_viewer(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn nudge_selected_mate_rotate(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.selected_mate.clone() else { return };
+        let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
+        let next = (self.editor.assembly.mates[idx].deg + delta) % 360.0;
+        if self.editor.set_mate_rotate(&id, next) {
+            self.message = None;
+            self.sync_viewer(cx);
+            cx.notify();
+        }
     }
 
     pub fn toggle_selected_fixed(&mut self, cx: &mut Context<Self>) {
@@ -566,6 +595,7 @@ impl Render for AssemblyView {
                     .children(list_rows);
 
                 if let Some(inst) = selected_inst {
+                    let driving_mate = self.editor.driving_mate(&inst.id).cloned();
                     let axis_row = |label: &'static str,
                                     val: f64,
                                     unit: &'static str,
@@ -584,7 +614,7 @@ impl Render for AssemblyView {
                             .py(px(2.))
                             .child(
                                 div()
-                                    .w(px(36.))
+                                    .w(px(64.))
                                     .text_size(px(11.))
                                     .text_color(t.dim())
                                     .child(label),
@@ -647,63 +677,138 @@ impl Render for AssemblyView {
                             )
                     };
 
-                    panel = panel.child(
-                        div()
-                            .p_2()
-                            .bg(t.panel())
-                            .border_t_1()
-                            .border_color(t.line())
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                    let mut details = div()
+                        .p_2()
+                        .bg(t.panel())
+                        .border_t_1()
+                        .border_color(t.line())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(t.text())
+                                        .child(SharedString::from(format!(
+                                            "Instance: {}",
+                                            inst.id
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .id("toggle-fixed")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .cursor_pointer()
+                                        .bg(t.raise())
+                                        .border_1()
+                                        .border_color(t.line())
+                                        .text_size(px(10.))
+                                        .text_color(if inst.fixed {
+                                            t.warn()
+                                        } else {
+                                            t.text()
+                                        })
+                                        .child(if inst.fixed { "Fixed" } else { "Movable" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_selected_fixed(cx);
+                                        })),
+                                ),
+                        );
+
+                    if let Some(mate) = driving_mate {
+                        details = details
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .py(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(t.text())
+                                            .text_size(px(10.))
+                                            .text_color(t.accent())
                                             .child(SharedString::from(format!(
-                                                "Instance: {}",
-                                                inst.id
+                                                "Mated via {}",
+                                                mate.id
                                             ))),
                                     )
                                     .child(
                                         div()
-                                            .id("toggle-fixed")
+                                            .id("detach-mate")
                                             .px_2()
-                                            .py(px(2.))
+                                            .py(px(1.))
                                             .cursor_pointer()
                                             .bg(t.raise())
                                             .border_1()
                                             .border_color(t.line())
                                             .text_size(px(10.))
-                                            .text_color(if inst.fixed {
-                                                t.warn()
-                                            } else {
-                                                t.text()
-                                            })
-                                            .child(if inst.fixed { "Fixed" } else { "Movable" })
+                                            .text_color(t.warn())
+                                            .child("Detach")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_selected_fixed(cx);
+                                                this.detach_selected_instance(cx);
                                             })),
                                     ),
                             )
+                            .child(axis_row(
+                                "Offset X",
+                                mate.offset[0],
+                                "mm",
+                                0,
+                                false,
+                                step_mm,
+                                inst.fixed,
+                            ))
+                            .child(axis_row(
+                                "Offset Y",
+                                mate.offset[1],
+                                "mm",
+                                1,
+                                false,
+                                step_mm,
+                                inst.fixed,
+                            ))
+                            .child(axis_row(
+                                "Standoff",
+                                mate.standoff,
+                                "mm",
+                                2,
+                                false,
+                                step_mm,
+                                inst.fixed,
+                            ))
+                            .child(axis_row(
+                                "Mate RZ",
+                                mate.deg,
+                                "°",
+                                2,
+                                true,
+                                step_deg,
+                                inst.fixed,
+                            ));
+                    } else {
+                        details = details
                             .child(axis_row("X", inst.at[0], "mm", 0, false, step_mm, inst.fixed))
                             .child(axis_row("Y", inst.at[1], "mm", 1, false, step_mm, inst.fixed))
                             .child(axis_row("Z", inst.at[2], "mm", 2, false, step_mm, inst.fixed))
                             .child(axis_row("RX", inst.deg[0], "°", 0, true, step_deg, inst.fixed))
                             .child(axis_row("RY", inst.deg[1], "°", 1, true, step_deg, inst.fixed))
-                            .child(axis_row("RZ", inst.deg[2], "°", 2, true, step_deg, inst.fixed))
-                            .child(
-                                div()
-                                    .pt_1()
-                                    .text_size(px(10.))
-                                    .text_color(t.faint())
-                                    .child(SharedString::from(format!("PCB: {}", inst.pcb))),
-                            ),
+                            .child(axis_row("RZ", inst.deg[2], "°", 2, true, step_deg, inst.fixed));
+                    }
+
+                    panel = panel.child(
+                        details.child(
+                            div()
+                                .pt_1()
+                                .text_size(px(10.))
+                                .text_color(t.faint())
+                                .child(SharedString::from(format!("PCB: {}", inst.pcb))),
+                        ),
                     );
                 }
                 panel
@@ -834,6 +939,183 @@ impl Render for AssemblyView {
                                                     .child("+")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.nudge_selected_standoff(step_mm, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(t.dim())
+                                            .child("Offset X"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("mate-ox-minus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("-")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_offset(
+                                                            0, -step_mm, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.))
+                                                    .text_size(px(11.))
+                                                    .child(SharedString::from(format!(
+                                                        "{} mm",
+                                                        fmt_val(mate.offset[0])
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("mate-ox-plus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("+")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_offset(
+                                                            0, step_mm, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(t.dim())
+                                            .child("Offset Y"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("mate-oy-minus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("-")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_offset(
+                                                            1, -step_mm, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.))
+                                                    .text_size(px(11.))
+                                                    .child(SharedString::from(format!(
+                                                        "{} mm",
+                                                        fmt_val(mate.offset[1])
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("mate-oy-plus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("+")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_offset(
+                                                            1, step_mm, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(t.dim())
+                                            .child("Rotate"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("mate-rot-minus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("-")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_rotate(
+                                                            -step_deg, cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.))
+                                                    .text_size(px(11.))
+                                                    .child(SharedString::from(format!(
+                                                        "{} °",
+                                                        fmt_val(mate.deg)
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("mate-rot-plus")
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .bg(t.raise())
+                                                    .border_1()
+                                                    .border_color(t.line())
+                                                    .cursor_pointer()
+                                                    .child("+")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.nudge_selected_mate_rotate(
+                                                            step_deg, cx,
+                                                        );
                                                     })),
                                             ),
                                     ),
@@ -1189,5 +1471,22 @@ mod tests {
         invalidate_check_state(&mut seq, &mut checking, &mut report);
         assert_eq!(seq, 3);
         assert!(report.is_none());
+    }
+
+    #[test]
+    fn public_sample_standoff_and_offset_edits_update_inspector_and_preview() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/multiboard_sample/system.kicad_mbasm");
+        if !sample.is_file() {
+            return;
+        }
+        let mut ed = MbAssemblyEditor::open(sample).unwrap();
+        let before = summary_for_assembly(&ed);
+        // daughter is driven by MATE_J1; nudging Z updates standoff and changes preview summary.
+        ed.nudge_instance_translation("daughter", 2, 2.5).unwrap();
+        assert!((ed.assembly.mates[0].standoff - 12.5).abs() < 1e-9);
+        let after = summary_for_assembly(&ed);
+        assert_ne!(before, after);
+        assert!(ed.assembly.to_sexpr_text().contains("(standoff 12.5)"));
     }
 }
