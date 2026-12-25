@@ -246,6 +246,10 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use blood::preview;
+/// A request to Blood that needs no open document. It can run on a background worker.
+pub(crate) fn ask(name: &str, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+    blood::dispatch(name, input)
+}
 pub(crate) use blood::pictures::LibraryPictures;
 use serde_json::Value;
 use crate::editors::via_stacks::Stack;
