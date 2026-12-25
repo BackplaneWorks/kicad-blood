@@ -1,0 +1,640 @@
+namespace kicad_import
+
+// The board in KiCad's own files from before version 4 ("PCBNEW-BOARD"), as KiCad reads it today: its sections, sheet,
+// settings, nets, tracks, drawings and zones. The footprints are in legacy_parts.blood.
+
+struct Leg {
+    t: LegText, b: Board
+    /// Whether pad names are single letters and not UTF-8.
+    old: bool
+    /// The number of copper layers its layer numbers go by.
+    copper: i64 = 16
+    /// The board's net for each of the file's.
+    codes: Vec<u64> = [], net_of: Map<str, u64>
+    /// How far zones stay away, and the holes of vias that do not say.
+    gap: i64 = 500000, drill: i64 = 300000, tiny: i64 = 100000
+    classes: Vec<str> = [], segments: bool = false
+}
+
+/// Whether KiCad takes a file for one of its old boards.
+pub fn is_legacy(d: [u8]) -> bool { if leg_version(d) is .Some(_) { true } else { false } }
+
+fn leg_version(d: [u8]) -> Option<i64> {
+    let head = "PCBNEW-BOARD"
+    if d.len() < head.len() { return .None }
+    for i in 0..head.len() { if small(d[i]) != small(head.byte(i)) { return .None } }
+    if d.len() > head.len() && d[head.len()] != 0 && !leg_gap(d[head.len()]) { return .None }
+    // The number counts only after these very letters.
+    let i: u64 = 0
+    for c in std.bytes.of_str("PCBNEW-BOARD Version ") {
+        if c == ' ' {
+            while i < d.len() && leg_space(d[i]) && d[i] != '\n' { i += 1 }
+            continue
+        }
+        if i >= d.len() || d[i] != c { return .Some(1) }
+        i += 1
+    }
+    let (v, digits): (i64, u64) = (0, 0)
+    if i < d.len() && d[i] == '-' { return if i + 1 < d.len() && is_digit(d[i + 1]) { .Some(0) } else { .Some(1) } }
+    if i < d.len() && d[i] == '+' { i += 1 }
+    while i < d.len() && is_digit(d[i]) && digits < 9 { v = v * 10 + (d[i] - '0').to_i64(); i += 1; digits += 1 }
+    if digits == 0 { v = 1 }
+    if v == 7 { v = 2 }
+    if v > 2 { .None } else { .Some(v) }
+}
+
+/// KiCad's layer for a number of the file on a board of `copper` layers.
+fn leg_layer(copper: i64, n: i64) -> i64 {
+    if n == 15 { return F_CU }
+    if n == 0 { return B_CU }
+    if n > 0 && n < 15 {
+        let k = copper - 1 - n
+        return if k <= 0 { F_CU } else { 2 * k + 2 }
+    }
+    match n { 16 => B_ADHES, 17 => F_ADHES, 18 => B_PASTE, 19 => F_PASTE, 20 => B_SILK, 21 => F_SILK, 22 => B_MASK, 23 => F_MASK, 24 => DWGS, 26 => ECO1, 27 => 23, 28 => EDGE, _ => CMTS }
+}
+
+fn Leg.layer(g: Leg, n: i64) -> i64 { leg_layer(g.copper, n) }
+
+fn Leg.layers(g: Leg, mask: u64) -> Layers {
+    let (out, left) = (NO_LAYERS, mask)
+    if left & 0xffff == 0xffff { out = ALL_COPPER; left ^= 0xffff }
+    for i in 0..32u64 { if (left >> i) & 1 == 1 { out.put(g.layer(i.to_i64())) } }
+    out
+}
+
+/// The board's net for a number of the file.
+fn Leg.net(g: Leg, code: i64) -> u64 {
+    if code < 0 { return 0 }
+    let n = code.to_u64()
+    if n < g.codes.len() { return g.codes[n] }
+    if n < g.b.nets.len() { n } else { 0 }
+}
+
+/// Whether KiCad finds a net for a number; at a pad it stops short without one.
+fn Leg.known(g: Leg, code: i64) -> bool { code >= 0 && (code.to_u64() < g.codes.len() || code.to_u64() < g.b.nets.len()) }
+
+fn Leg.set_copper(mut g: Leg, n: i64) fails { Broken } {
+    if n < 2 || n > 16 { fail broken("") }
+    g.copper = n
+    g.b.copper = n
+    g.b.enabled = g.b.enabled.less(ALL_COPPER).either(layers_of(copper_of(n)))
+}
+
+fn Leg.size_nets(mut g: Leg, n: i64) fails { Broken } {
+    if n < 0 || n > 1000000 { fail broken("") }
+    while g.codes.len() > n.to_u64() { let _ = g.codes.pop() catch { _ => 0u64 } }
+    while g.codes.len() < n.to_u64() { g.codes.push(0) }
+}
+
+fn Leg.general(mut g: Leg) fails { Broken } {
+    let counted = false
+    while g.t.next()? {
+        if g.t.is("Units") {
+            let save: u64 = 0
+            let word = g.t.token(5, mut save)? ?? fail broken("")
+            if leg_text(g.t.rest(word)?) == "mm" { g.t.unit = 1000000.0 }
+        } else if g.t.is("LayerCount") { g.set_copper(g.t.int(10)?.0)?; counted = true }
+        else if g.t.is("EnabledLayers") {
+            if !counted { fail broken("Missing '$$GENERAL's LayerCount") }
+            g.b.enabled = g.layers(g.t.hex(13)?).less(ALL_COPPER).either(layers_of([F_YARD, B_YARD, EDGE, MARGIN])).either(layers_of(copper_of(g.copper)))
+            g.b.bare = true
+        } else if g.t.is("Ly") {
+            if counted { continue }
+            let (mask, n) = (g.t.hex(2)? & 0xffff, 0i64)
+            for i in 0..16u64 { if (mask >> i) & 1 == 1 { n += 1 } }
+            g.set_copper(n)?
+            counted = true
+        } else if g.t.is("BoardThickness") { g.b.thick = g.t.size(14)?.0 }
+        else if g.t.is("Di") { let _ = g.t.sizes(2, 4)? }
+        else if g.t.is("Nnets") { g.size_nets(g.t.int(5)?.0)? }
+        else if g.t.is("Nn") { g.size_nets(g.t.int(2)?.0)? }
+        else if g.t.is("$$EndGENERAL") { return }
+    }
+    fail broken("Missing '$$EndGENERAL'")
+}
+
+const LEG_SHEETS: [str; 16] = ["A5", "A4", "A3", "A2", "A1", "A0", "A", "B", "C", "D", "E", "GERBER", "USLetter", "USLegal", "USLedger", "User"]
+
+fn Leg.sheet(mut g: Leg) fails { Broken } {
+    let titles: Map<str, str> = Map.new()
+    let kinds: Vec<(str, str)> = [("Title", "title"), ("Date", "date"), ("Rev", "rev"), ("Comp", "company")]
+    for i in 1..10 { kinds.push(("Comment$i", "comment $i")) }
+    while g.t.next()? {
+        if g.t.is("Sheet") {
+            let save: u64 = 0
+            let .Some(at) = g.t.token(5, mut save)? else { continue }
+            let name = leg_text(g.t.rest(at)?)
+            let kind = ""
+            for s in LEG_SHEETS { if all_small(s) == all_small(name) { kind = s.clone() } }
+            if kind.is_empty() { fail broken("Unknown sheet type '$name' on line: ${g.t.n}.") }
+            let wide = g.t.token(save, mut save)?
+            let high = g.t.token(save, mut save)?
+            let way = g.t.token(save, mut save)?
+            let upright = if way is .Some(w) { leg_text(g.t.rest(w)?) == "portrait" } else { false }
+            g.b.page = .None
+            if kind != "User" { g.b.paper = "${quoted(kind)}${if upright { " portrait" } else { "" }}"; continue }
+            let (w, h): (f64, f64) = (17000.0, 11000.0)
+            if wide is .Some(x) { if high is .Some(y) {
+                w = std.f64.max(10.0, g.t.int(x)?.0.to_f64())
+                h = std.f64.max(10.0, g.t.int(y)?.0.to_f64())
+            } }
+            if upright && h <= w { let old = w; w = h; h = old }
+            g.b.page = .Some((w * 25.4 / 1000.0, h * 25.4 / 1000.0))
+        } else if g.t.is("$$EndSHEETDESCR") {
+            g.b.title = []
+            for k in kinds { if titles.lookup(k.1) is .Some(v) { if !v.is_empty() { g.b.title.push((k.1.clone(), v.clone())) } } }
+            return
+        } else { for k in kinds { if g.t.is(k.0) { titles.insert(k.1.clone(), g.t.words(0, 260)?) } } }
+    }
+    fail broken("Missing '$$EndSHEETDESCR'")
+}
+
+const PLOT_FLAGS: [str; 25] = ["disableapertmacros", "usegerberextensions", "usegerberattributes", "usegerberadvancedattributes", "creategerberjobfile", "pngantialias", "plotframeref", "useauxorigin", "pdf_front_fp_property_popups", "pdf_back_fp_property_popups", "pdf_metadata", "pdf_single_document", "dxfpolygonmode", "dxfimperialunits", "dxfusepcbnewfont", "psnegative", "psa4output", "plot_black_and_white", "sketchpadsonfab", "plotpadnumbers", "hidednponfab", "sketchdnponfab", "crossoutdnponfab", "subtractmaskfromsilk", "mirror"]
+/// Settings KiCad knows, but no board this old has.
+const PLOT_LATE: [str; 8] = ["plot_on_all_layers_selection", "gerberprecision", "dashed_line_dash_ratio", "dashed_line_gap_ratio", "svgprecision", "pngdpi", "pcbplotparams", "outputformat"]
+
+fn plot_flag(s: str) -> bool fails { Broken } { match s { "true" | "yes" => true, "false" | "no" => false, _ => fail broken("") } }
+
+/// The settings for plotting, all on one line.
+fn Leg.plotting(mut g: Leg) fails { Broken } {
+    let row = std.text.from_utf8_slice(g.t.rest(13)?) ?? fail broken("")
+    if row.contains("\\") { fail broken("") }
+    let t = kicad_sexpr.tree(row.trim()) catch { _ => fail broken("") }
+    if t.head() != "pcbplotparams" { fail broken("") }
+    let out: Map<str, str> = Map.new()
+    let parts = t.items()
+    for i in 1..parts.len() {
+        let .List(x) = parts[i] else { fail broken("") }
+        let key = parts[i].head()
+        if key.is_empty() { fail broken("") }
+        let value = if x.len() == 2 { x[1].raw() } else { "" }
+        let whole = !value.is_empty()
+        for k in 0..value.len() { if !is_digit(value.byte(k)) && !(k == 0 && value.byte(k) == '-' && value.len() > 1) { whole = false } }
+        if PLOT_FLAGS.any({ f => f == key }) { out.insert(key, if plot_flag(value)? { "yes" } else { "no" }) }
+        else if key == "outputformat" || key == "drillshape" || key == "scaleselection" {
+            if !whole || value.len() > 5 { fail broken("") }
+            let v = std.num.parse_f64(value) catch { _ => fail broken("") }
+            let most = match key { "outputformat" => 5, "drillshape" => 2, _ => 4 }
+            if key == "outputformat" && (v < 0.0 || v > 5.0) { fail broken("") }
+            out.insert(key, "${held(0, v.to_i64(), most)}")
+        } else if PLOT_LATE.any({ f => f == key }) { fail broken("") }
+        else if key == "layerselection" {
+            if !whole { fail broken("") }
+            out.insert(key, "0x00000000_00000000_55555555_555555f5")
+        } else if key == "excludeedgelayer" { if !plot_flag(value)? { out.insert("plot_on_all_layers_selection", "0x00000000_00000000_00000000_02000000") } }
+        else if key == "viasonmask" { g.b.tents = plot_flag(value)? }
+        else if key == "svguseinch" || key == "plotinvisibletext" { let _ = plot_flag(value)? }
+        else if key == "mode" || key.starts_with("hpglpen") {
+            // KiCad skips the names it does not know, whatever they hold.
+            if (key == "mode" || key == "hpglpennumber" || key == "hpglpenspeed" || key == "hpglpenoverlay") && !whole { fail broken("") }
+        } else if key == "pscolor" { if value.is_empty() { fail broken("") } }
+        else if key == "outputdirectory" { if value.is_empty() { fail broken("") }; out.insert(key, quoted(x[1].text())) }
+    }
+    g.b.plot = []
+    let names = out.keys_view().to_vec()
+    names.sort()
+    for n in names { g.b.plot.push((n.clone(), out.lookup(n) ?? "")) }
+}
+
+/// Settings of one length and of two that a board does not keep, but that must be numbers all the same.
+const LEG_ONE: [str; 15] = ["TrackWidth", "TrackWidthList", "TrackClearence", "TrackMinWidth", "DrawSegmWidth", "EdgeSegmWidth", "ViaMinSize", "MicroViaMinSize", "ViaSize", "ViaMinDrill", "MicroViaSize", "MicroViaMinDrill", "TextPcbWidth", "EdgeModWidth", "TextModWidth"]
+const LEG_TWO: [str; 3] = ["TextPcbSize", "TextModSize", "PadSize"]
+
+fn Leg.setup(mut g: Leg) fails { Broken } {
+    while g.t.next()? {
+        if g.t.is("PcbPlotParams") { g.plotting()? }
+        else if g.t.is("AuxiliaryAxisOrg") { g.b.origin = g.spot(16)?.0 }
+        else if g.t.starts("Layer[") {
+            let (n, end) = g.t.int(6)?
+            let save: u64 = 0
+            let k = g.layer(n)
+            let .Some(at) = g.t.token(end + 1, mut save)? else { continue }
+            let name = leg_text(g.t.rest(at)?)
+            let on = g.b.enabled.has(k)
+            if on && !name.contains("\"") { g.b.names.insert(k, name) }
+            let .Some(kind) = g.t.token(save, mut save)? else { continue }
+            if !on { continue }
+            let word = leg_text(g.t.rest(kind)?)
+            g.b.kinds.insert(k, match word { "power" | "mixed" | "jumper" | "auxiliary" | "front" | "back" => word, _ => "signal" })
+        } else if g.t.is("ZoneClearence") { g.gap = g.t.size(13)?.0 }
+        else if g.t.is("ViaDrill") { g.drill = g.t.size(8)?.0 }
+        else if g.t.is("MicroViaDrill") { g.tiny = g.t.size(13)?.0 }
+        else if g.t.is("ViaSizeList") {
+            let (_, end) = g.t.size(11)?
+            if g.t.token(end, mut end)? is .Some(at) { let _ = g.t.size(at)? }
+        } else if g.t.is("PadDrill") { let _ = g.t.size(8)? }
+        else if g.t.is("Pad2MaskClearance") { g.b.mask = g.t.size(17)?.0 }
+        else if g.t.is("SolderMaskMinWidth") { g.b.mask_least = g.t.size(18)?.0 }
+        else if g.t.is("Pad2PasteClearance") { g.b.paste = g.t.size(18)?.0 }
+        else if g.t.is("Pad2PasteClearanceRatio") { g.b.share = g.t.lead_real(23)? }
+        else if g.t.is("GridOrigin") { g.b.grid = .Some(g.spot(10)?.0) }
+        else if g.t.is("$$EndSETUP") { return }
+        else {
+            for k in LEG_ONE { if g.t.is(k) { let _ = g.t.size(k.len())? } }
+            for k in LEG_TWO { if g.t.is(k) { let _ = g.t.sizes(k.len(), 2)? } }
+        }
+    }
+    // KiCad goes on over lists that it has never filled.
+    fail broken("")
+}
+
+/// A point and where it ends.
+fn Leg.spot(g: Leg, at: u64) -> (kicad_plot.P, u64) fails { Broken } { let (v, end) = g.t.sizes(at, 2)?; (pt(v[0], v[1]), end) }
+
+fn Leg.equipot(mut g: Leg) fails { Broken } {
+    let named: Option<(i64, str)> = .None
+    while g.t.next()? {
+        if g.t.is("Na") {
+            let (code, end) = g.t.int(2)?
+            let name = new_bars(g.t.words(end, 1024)?)
+            if named.is_some() { fail broken("Two net definitions in  '$$EQUIPOT' block") }
+            named = .Some((code, name))
+        } else if g.t.is("$$EndEQUIPOT") {
+            let .Some(n) = named else { return }
+            if n.0 <= 0 { return }
+            if g.codes.len().to_i64() <= n.0 { g.size_nets(n.0 + 1)? }
+            let to = g.net_of.lookup(n.1) ?? g.b.nets.len()
+            if to == g.b.nets.len() { g.b.nets.push(n.1.clone()); g.net_of.insert(n.1.clone(), to) }
+            g.codes[n.0.to_u64()] = to
+            return
+        }
+    }
+    fail broken("Missing '$$EndEQUIPOT'")
+}
+
+fn Leg.net_class(mut g: Leg) fails { Broken } {
+    // Its nets come too late for KiCad, which goes by the usual class.
+    let name = ""
+    while g.t.next()? {
+        if g.t.is("AddNet") { let _ = g.t.words(6, 1024)? }
+        else if g.t.is("Name") { name = g.t.words(4, 1024)? }
+        else if g.t.is("$$EndNCLASS") {
+            if g.classes.any({ o => o == name }) { fail broken("Duplicate NETCLASS name '$name'.") }
+            g.classes.push(name)
+            return
+        } else { for k in ["Clearance", "TrackWidth", "ViaDia", "ViaDrill", "uViaDia", "uViaDrill"] { if g.t.is(k) { let _ = g.t.size(k.len())? } } }
+    }
+    fail broken("Missing '$$EndNCLASS'")
+}
+
+/// Tracks and vias, each on two lines. Those that once filled zones are left out.
+fn Leg.tracks(mut g: Leg, keep: bool) fails { Broken } {
+    while g.t.next()? {
+        if g.t.line[0] == '$' { return }
+        let (reach, end) = g.t.int(2)?
+        let (v, on) = g.t.sizes(end, 5)?
+        let save: u64 = 0
+        let drill: i64 = -1
+        if g.t.token(on, mut save)? is .Some(at) { drill = g.t.size(at)?.0 }
+        let _ = g.t.next()?
+        let (layer, a) = g.t.int(2)?
+        let (kind, b) = g.t.int(a)?
+        let (code, c) = g.t.int(b)?
+        let word = g.t.token(c, mut save)?
+        if !keep { continue }
+        let stamp = g.t.stamp(word)?
+        let net = g.net(code)
+        let from = pt(v[0], v[1])
+        if kind != 1 {
+            if layer != 15 && (layer >= g.copper || layer < 0) { continue }
+            g.b.tracks.push(Track { a: from, m: from, b: pt(v[2], v[3]), center: from, round: false, width: v[4], layer: g.layer(layer), net, stamp })
+            continue
+        }
+        let (front, back) = (F_CU, B_CU)
+        if reach == 1 || reach == 2 {
+            back = g.layer((layer >> 4) & 15)
+            front = g.layer(layer & 15)
+            // KiCad asks this of its own numbers for the layers, not of the file's.
+            if back >= g.copper || front >= g.copper { continue }
+            if (front == B_CU && back != B_CU) || (back != B_CU && back < front) { let old = front; front = back; back = old }
+        }
+        // One that does not say its hole gets it at the end.
+        if drill < 0 { drill = -1 }
+        g.b.vias.push(Via { at: from, size: v[4], drill, from: front, to: back, kind: match reach { 1 => 3, 2 => 1, _ => 0 }, net, locked: false, tent_front: true, tent_back: true, mode: 0, sizes: [], usual_tents: true, stamp })
+    }
+    fail broken("Missing '$$EndTRACK'")
+}
+
+/// The end of an arc that starts at `a`.
+fn leg_arc_end(a: kicad_plot.P, c: kicad_plot.P, angle: f64) -> kicad_plot.P {
+    let by = angle
+    while by < -360.0 { by += 360.0 }
+    while by >= 360.0 { by -= 360.0 }
+    kicad_plot.spin_about(a, c, -by)
+}
+
+fn leg_arc(c: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn {
+    Drawn { layer, form: Form.Arc, a, m: kicad_plot.spin_about(a, c, -sweep_of(a, b, c) / 2.0), b, c: .Some(c), width }
+}
+
+fn Leg.draw(mut g: Leg) fails { Broken } {
+    let (placed, layered, ended) = (false, false, false)
+    let (shape, a, b, c, width, layer, stamp) = (0i64, pt(0, 0), pt(0, 0), pt(0, 0), 0i64, CMTS, 0u64)
+    while g.t.next()? {
+        if g.t.is("Po") {
+            let (kind, end) = g.t.int(2)?
+            let (v, _) = g.t.sizes(end, 5)?
+            if kind < 0 || kind > 3 { fail broken("") }
+            shape = kind
+            width = std.num.max(0, v[4])
+            if shape == 2 { c = pt(v[0], v[1]); a = pt(v[2], v[3]) } else { a = pt(v[0], v[1]); b = pt(v[2], v[3]) }
+            placed = true
+        } else if g.t.is("De") {
+            let save: u64 = 0
+            let word = g.t.token(2, mut save)?
+            let i: u64 = 0
+            while word is .Some(at) {
+                match i {
+                    0 => { layer = g.layer(held(16, g.t.int(at)?.0, 28)); layered = true }
+                    2 => { let (angle, _) = g.t.angle(at)?; if shape == 2 { b = leg_arc_end(a, c, angle); ended = true } }
+                    3 => stamp = g.t.stamp(word)?
+                    5 | 6 | 7 | 8 => { let _ = g.t.size(at)? }
+                    _ => {}
+                }
+                word = g.t.token(save, mut save)?
+                i += 1
+            }
+        } else if g.t.is("$$EndDRAWSEGMENT") {
+            if !placed || !layered || (shape == 2 && !ended) { fail broken("") }
+            let d = if shape == 2 { leg_arc(c, a, b, width, layer) } else { line(a, b, width, layer) }
+            if shape == 1 { d.form = Form.Box }
+            if shape == 3 { d.form = Form.Circle }
+            d.stamp = stamp
+            g.b.drawn.push(d)
+            return
+        }
+    }
+    fail broken("Missing '$$EndDRAWSEGMENT'")
+}
+
+/// How a word puts a text: -1, 0 or 1.
+fn Leg.justified(g: Leg, word: Option<u64>, low: str, high: str) -> i64 fails { Broken } {
+    let .Some(at) = word else { return 0 }
+    let s = leg_text(g.t.rest(at)?)
+    if s == low { -1 } else if s == high { 1 } else { 0 }
+}
+
+fn Leg.board_text(mut g: Leg) fails { Broken } {
+    let w = plain_words("", CMTS, pt(0, 0), FIELD_SIZE, 0)
+    let (placed, styled) = (false, false)
+    while g.t.next()? {
+        if g.t.is("Te") { w.text = new_bars(g.t.words(2, 1024)?) }
+        else if g.t.is("nl") { w.text = "${w.text}\n${g.t.words(2, 1024)?}" }
+        else if g.t.is("Po") {
+            let (v, end) = g.t.sizes(2, 5)?
+            w.angle = g.t.angle(end)?.0
+            w.at = pt(v[0], v[1])
+            w.wide = text_size(v[2]); w.high = text_size(v[3])
+            if v[4] < 0 { fail broken("") }
+            w.pen = v[4]
+            placed = true
+        } else if g.t.is("De") {
+            let (n, a) = g.t.int(2)?
+            let (straight, save) = g.t.int(a)?
+            let stamp = g.t.token(save, mut save)?
+            let style = g.t.token(save, mut save)? ?? fail broken("")
+            let across = g.t.token(save, mut save)?
+            let down = g.t.token(save, mut save)?
+            w.mirror = straight == 0
+            w.stamp = g.t.stamp(stamp)?
+            w.italic = leg_text(g.t.rest(style)?) == "Italic"
+            if across.is_some() { w.across = g.justified(across, "L", "R")? }
+            if down.is_some() { w.down = g.justified(down, "T", "B")? }
+            let layer = held(0, n, 28)
+            w.layer = if layer >= 15 || layer < g.copper { g.layer(layer) } else { F_CU }
+            styled = true
+        } else if g.t.is("$$EndTEXTPCB") {
+            if !placed || !styled { fail broken("") }
+            g.b.words.push(w)
+            return
+        }
+    }
+    fail broken("Missing '$$EndTEXTPCB'")
+}
+
+fn Leg.target(mut g: Leg) fails { Broken } {
+    while g.t.next()? {
+        if g.t.is("$$EndPCB_TARGET") || g.t.is("$$EndMIREPCB") { return }
+        if !g.t.is("Po") { continue }
+        let (shape, a) = g.t.int(2)?
+        let (layer, b) = g.t.int(a)?
+        let (v, save) = g.t.sizes(b, 4)?
+        let stamp = g.t.token(save, mut save)?
+        g.b.targets.push(Target { cross: shape != 0, at: pt(v[0], v[1]), size: v[2], width: v[3], layer: g.layer(held(16, layer, 28)), stamp: g.t.stamp(stamp)? })
+    }
+    fail broken("Missing '$$EndDIMENSION'")
+}
+
+fn Leg.dimension(mut g: Leg) fails { Broken } {
+    let d = Dimension { kind: 0, layer: DWGS, a: pt(0, 0), b: pt(0, 0), unit: 0, unit_text: 1, precision: 4, line: 200000, words: plain_words("", DWGS, pt(0, 0), FIELD_SIZE, 0) }
+    let (from, to) = (pt(0, 0), pt(0, 0))
+    let seen: Set<str> = Set.new()
+    while g.t.next()? {
+        if g.t.is("$$endCOTATION") {
+            if seen.len() != 5 { fail broken("") }
+            // How far the line is from the start, on the side where the first of its ends lies.
+            let (high, bar) = (minus(from, d.a), minus(to, from))
+            let far = length(high).to_i64()
+            d.height = if high.x.to_f64() * bar.y.to_f64() - high.y.to_f64() * bar.x.to_f64() > 0.0 { -far } else { far }
+            d.words.layer = d.layer
+            d.words.stamp = d.stamp
+            d.settle()
+            if d.says is .Some(s) { d.words.text = s.clone() }
+            g.b.dimensions.push(d)
+            return
+        } else if g.t.is("Va") { let _ = g.t.size(2)? }
+        else if g.t.is("Ge") {
+            let (_, a) = g.t.int(2)?
+            let (layer, save) = g.t.int(a)?
+            let stamp = g.t.token(save, mut save)?
+            d.layer = g.layer(layer)
+            d.stamp = g.t.stamp(stamp)?
+            let _ = seen.insert("Ge")
+        } else if g.t.is("Te") { d.says = .Some(g.t.words(2, 2048)?); d.unit_text = 0; d.unit = 3 }
+        else if g.t.is("Po") {
+            let (v, end) = g.t.sizes(2, 5)?
+            let (_, save) = g.t.angle(end)?
+            if v[4] < 0 { fail broken("") }
+            d.words.wide = text_size(v[2]); d.words.high = text_size(v[3]); d.words.pen = v[4]
+            let word = g.t.token(save, mut save)?
+            d.words.mirror = if word is .Some(at) { g.t.byte(at)? == '0' } else { false }
+            let _ = seen.insert("Po")
+        } else if g.t.is("Sb") {
+            let (v, _) = g.t.sizes(2, 6)?
+            to = pt(v[1], v[2]); from = pt(v[3], v[4])
+            d.line = v[5]
+            let _ = seen.insert("Sb")
+        } else if g.t.is("Sd") || g.t.is("Sg") {
+            let (_, a) = g.t.int(2)?
+            let (v, _) = g.t.sizes(a, 4)?
+            if g.t.is("Sd") { d.a = pt(v[0], v[1]); let _ = seen.insert("Sd") } else { d.b = pt(v[0], v[1]); let _ = seen.insert("Sg") }
+        } else if g.t.is("S1") || g.t.is("S2") || g.t.is("S3") || g.t.is("S4") { let _ = g.t.sizes(g.t.int(2)?.1, 4)? }
+    }
+    fail broken("Missing '$$endCOTATION'")
+}
+
+fn Leg.zone(mut g: Leg) fails { Broken } {
+    let z = Zone { layers: NO_LAYERS, rings: [], clear: g.gap, edge: false, no_tracks: true, no_vias: true }
+    let (over, fill): (bool, Option<kicad_plot.PolySet>) = (false, .None)
+    let ring = Ring.new()
+    let rings: Vec<Ring> = []
+    while g.t.next()? {
+        if g.t.is("ZCorner") {
+            let (p, end) = g.spot(7)?
+            if over { rings.push(move ring); ring = Ring.new() }
+            ring.point(p)
+            over = g.t.int(end)?.0 != 0
+        } else if g.t.is("ZInfo") {
+            let save: u64 = 0
+            let word = g.t.token(5, mut save)?
+            let (code, end) = g.t.int(save)?
+            if g.t.quoted(end, 1024)?.1 - end > 1024 { fail broken("ZInfo netname too long") }
+            z.stamp = g.t.stamp(word)?
+            // KiCad keeps a net only for what is on copper by now, so mostly none.
+            z.net = if z.layers.both(ALL_COPPER).count() == 0 { 0 } else { g.net(code) }
+        } else if g.t.is("ZLayer") {
+            let on = layers_of([g.layer(g.t.int(6)?.0)])
+            if !on.same(z.layers) { fill = .None }
+            z.layers = on
+        } else if g.t.is("ZAux") {
+            let (_, save) = g.t.int(4)?
+            let bad = "Bad ZAux for CZONE_CONTAINER '${g.b.nets[z.net]}'"
+            let at = g.t.token(save, mut save)? ?? fail broken(bad)
+            match g.t.byte(at)? { 'N' => { z.edge = false; z.all_lines = false }, 'E' => { z.edge = true; z.all_lines = false }, 'F' => z.all_lines = true, _ => fail broken(bad) }
+        } else if g.t.is("ZSmoothing") {
+            let (kind, end) = g.t.int(10)?
+            let (by, _) = g.t.size(end)?
+            if kind == -1 || by < 0 { fail broken("") }
+            if kind < 0 || kind > 2 { fail broken("Bad ZSmoothing for CZONE_CONTAINER '${g.b.nets[z.net]}'") }
+            z.ease = kind.to_u64()
+            z.ease_by = by
+        } else if g.t.is("ZKeepout") {
+            z.rule = true
+            let save: u64 = 0
+            let word = g.t.token(8, mut save)?
+            while word is .Some(at) {
+                let what = leg_text(g.t.rest(at)?)
+                if what == "tracks" || what == "vias" || what == "copperpour" {
+                    let said = g.t.token(save, mut save)?
+                    let no = if said is .Some(k) { g.t.byte(k)? == 'N' } else { false }
+                    match what { "tracks" => z.no_tracks = no, "vias" => z.no_vias = no, _ => z.no_pour = no }
+                }
+                word = g.t.token(save, mut save)?
+            }
+        } else if g.t.is("ZOptions") {
+            let (lines, a) = g.t.int(8)?
+            let (_, b) = g.t.int(a)?
+            z.filled = g.t.byte(b + 1)? == 'S'
+            let (v, _) = g.t.sizes(b + 2, 2)?
+            z.gap = v[0]; z.spoke = v[1]
+            if lines != 0 && !g.segments {
+                g.segments = true
+                g.b.tell(1, "The legacy segment zone fill mode is no longer supported.\nZone fills will be converted on a best-effort basis.")
+            }
+        } else if g.t.is("ZClearance") {
+            let (clear, save) = g.t.size(10)?
+            let at = g.t.token(save, mut save)? ?? fail broken("")
+            z.join = match g.t.byte(at)? { 'I' => 1, 'T' => 0, 'H' => 3, 'X' => 2, _ => fail broken("Bad ZClearance padoption for CZONE_CONTAINER '${g.b.nets[z.net]}'") }
+            z.clear = clear
+        } else if g.t.is("ZMinThickness") { z.thin = g.t.size(13)?.0 }
+        else if g.t.is("ZPriority") {
+            z.priority = g.t.int(9)?.0
+            if z.priority < 0 { fail broken("") }
+        } else if g.t.is("$$POLYSCORNERS") {
+            let (all, way): (kicad_plot.PolySet, Vec<kicad_plot.P>) = (kicad_plot.PolySet.new(), [])
+            while g.t.next()? {
+                if g.t.is("$$endPOLYSCORNERS") { break }
+                let (p, end) = g.spot(0)?
+                way.push(p)
+                if g.t.int(end)?.0 != 0 { all.add(way); way = [] }
+            }
+            if !way.is_empty() { all.add(way) }
+            if z.layers.count() == 0 { fail broken("") }
+            fill = .Some(move all)
+        } else if g.t.is("$$FILLSEGMENTS") {
+            while g.t.next()? {
+                if g.t.is("$$endFILLSEGMENTS") { break }
+                let _ = g.t.sizes(0, 4)?
+            }
+        } else if g.t.is("$$endCZONE_OUTLINE") {
+            if z.layers.count() == 0 { fail broken("") }
+            rings.push(move ring)
+            let corners: u64 = 0
+            for r in rings { corners += r.nodes.len() }
+            if corners <= 2 { return }
+            if z.rule || z.layers.both(ALL_COPPER).count() == 0 { z.net = 0 }
+            if fill is .Some(f) { if !f.polys.is_empty() { z.fills.push((z.layers.list()[0], f.penned(z.thin))) } }
+            if z.rule { z.clear = 0 }
+            z.rings = move rings
+            g.b.zones.push(z)
+            return
+        }
+    }
+    fail broken("Missing '$$endCZONE_OUTLINE'")
+}
+
+/// The board in one of KiCad's own files from before version 4. An empty reason leaves the file to KiCad.
+/// `told` gets what was worth saying before a failure.
+pub fn read_legacy(move d: Vec<u8>, name: str) -> Board fails { Broken } {
+    let version = leg_version(d) ?? fail broken("")
+    let g = Leg { t: LegText.new(move d, name), b: Board.new(), old: version == 1, net_of: Map.new() }
+    g.b.thick = 1600000
+    g.net_of.insert("", 0)
+    g.read() catch { Broken { what } => {
+        // KiCad has said things by then, and in an order of its own.
+        if !g.b.notes.is_empty() { fail broken("") }
+        fail broken(what)
+    } }
+    // Holes of vias that leave them to the board's settings, which do not reach what has no net.
+    for i in 0..g.b.vias.len() { let v = g.b.vias[i].clone(); if v.drill < 0 { g.b.vias[i].drill = if v.kind == 3 { if v.net == 0 { 100000 } else { g.tiny } } else if v.net == 0 { 300000 } else { g.drill } } }
+    // KiCad writes these by layer and id.
+    let order: Vec<(i64, str, u64)> = []
+    for i in 0..g.b.targets.len() { order.push((g.b.targets[i].layer, stamp_id(g.b.targets[i].stamp), i)) }
+    order.sort()
+    let targets: Vec<Target> = []
+    for o in order { targets.push(g.b.targets[o.2].clone()) }
+    g.b.targets = move targets
+    let order: Vec<(i64, str, u64)> = []
+    for i in 0..g.b.dimensions.len() { order.push((g.b.dimensions[i].layer, stamp_id(g.b.dimensions[i].stamp), i)) }
+    order.sort()
+    let dimensions: Vec<Dimension> = []
+    for o in order { dimensions.push(g.b.dimensions[o.2].clone()) }
+    g.b.dimensions = move dimensions
+    g.b.grid_too = false
+    g.b.name_layers()
+    g.b.clone()
+}
+
+fn Leg.read(mut g: Leg) fails { Broken } {
+    // The first line is the head.
+    let _ = g.t.next()?
+    while g.t.next()? {
+        if g.t.is("$$MODULE") { g.part()? }
+        else if g.t.is("$$DRAWSEGMENT") { g.draw()? }
+        else if g.t.is("$$EQUIPOT") { g.equipot()? }
+        else if g.t.is("$$TEXTPCB") { g.board_text()? }
+        else if g.t.is("$$TRACK") { g.tracks(true)? }
+        else if g.t.is("$$NCLASS") { g.net_class()? }
+        else if g.t.is("$$CZONE_OUTLINE") { g.zone()? }
+        else if g.t.is("$$COTATION") { g.dimension()? }
+        else if g.t.is("$$PCB_TARGET") || g.t.is("$$MIREPCB") { g.target()? }
+        else if g.t.is("$$ZONE") { g.tracks(false)? }
+        else if g.t.is("$$GENERAL") { g.general()? }
+        else if g.t.is("$$SHEETDESCR") { g.sheet()? }
+        else if g.t.is("$$SETUP") { g.setup()? }
+        else if g.t.is("$$EndBOARD") { return }
+    }
+    fail broken("Missing '$$EndBOARD'")
+}
+
+fn leg_version_of(s: str) -> Option<i64> { leg_version(std.bytes.of_str(s)) }
+
+test "the first line tells an old board" {
+    assert leg_version_of("PCBNEW-BOARD Version 1 date") == .Some(1) && leg_version_of("PCBNEW-BOARD Version 7") == .Some(2) && leg_version_of("pcbnew-board Version 2") == .Some(1) && leg_version_of("PCBNEW-BOARD\n") == .Some(1)
+    assert leg_version_of("PCBNEW-BOARD Version 3") is .None && leg_version_of("PCBNEW-BOARDS") is .None && leg_version_of("<?xml") is .None
+}
+
+test "layers are counted from the back" {
+    assert leg_layer(4, 15) == F_CU && leg_layer(4, 0) == B_CU && leg_layer(4, 2) == IN1_CU && leg_layer(4, 1) == IN1_CU + 2 && leg_layer(2, 5) == F_CU && leg_layer(2, 28) == EDGE && leg_layer(2, -1) == CMTS
+}

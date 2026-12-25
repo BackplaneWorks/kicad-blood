@@ -1,0 +1,290 @@
+namespace kicad_import
+
+// The footprints of KiCad's boards from before version 4.
+
+/// A footprint's name with the letters no file may have written as numbers.
+fn leg_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c { '\\' | '/' | ':' | '"' | '<' | '>' | '|' | '*' | '?' => { out.push_byte('%'); out.push_str("0123456789abcdef"[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]); out.push_str("0123456789abcdef"[(c & 15).to_u64()..(c & 15).to_u64() + 1]) }, _ => out.push_byte(c) }
+    }
+    (move out).into_str_lossy()
+}
+
+/// An angle over minus and up to half a turn.
+fn leg_turn(a: f64) -> f64 {
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
+}
+
+fn Leg.part(mut g: Leg) fails { Broken } {
+    let name = std.text.from_utf8_slice(g.t.purged(7)?) ?? fail broken("")
+    for i in 0..name.len() { if name.byte(i) < 32 { fail broken("") } }
+    let f = Foot { lib: "", name: leg_name(name), back: false, at: pt(0, 0), angle: 0.0, reference: plain_words("", F_SILK, pt(0, 0), FIELD_SIZE, 0), value: plain_words("", F_FAB, pt(0, 0), FIELD_SIZE, 0) }
+    let (placed, named, valued) = (false, false, false)
+    while g.t.next()? {
+        let second = g.t.line[1]
+        if small(g.t.line[0]) == 'd' && (second == 'S' || second == 'C' || second == 'A' || second == 'P' || second == 0) {
+            if !placed { fail broken("") }
+            g.part_shape(mut f, second)?
+        } else if g.t.is("$$PAD") {
+            if !placed { fail broken("") }
+            g.part_pad(mut f)?
+        } else if small(g.t.line[0]) == 't' {
+            if !placed { fail broken("") }
+            let (kind, _) = g.t.int(1)?
+            let w = g.part_text(f)?
+            if kind == 0 { f.reference = w; named = true } else if kind == 1 { f.value = w; valued = true }
+            else if w.hidden { f.more.push(("", w)) } else { f.texts.push(w) }
+        } else if g.t.is("Po") {
+            if placed || !f.pads.is_empty() || !f.shapes.is_empty() { fail broken("") }
+            let (at, a) = g.spot(2)?
+            let (turn, b) = g.t.int(a)?
+            let (n, c) = g.t.int(b)?
+            // The time of the last change comes next.
+            let save: u64 = c
+            while leg_space(g.t.byte(save)?) { save += 1 }
+            if g.t.byte(save)? == '-' || g.t.byte(save)? == '+' { fail broken("") }
+            let from = save
+            while hex_digit(g.t.byte(save)?) { save += 1 }
+            if save - from > 16 || small(g.t.byte(save)?) == 'x' { fail broken("") }
+            if save == from { save = c }
+            let word = g.t.token(save, mut save)?
+            let flags = g.t.token(save + 1, mut save)?
+            if flags is .Some(k) {
+                f.locked = g.t.byte(k)? == 'F'
+                f.placed = g.t.byte(k)? != 0 && g.t.byte(k + 1)? == 'P'
+            }
+            let layer = g.layer(n)
+            if layer != F_CU && layer != B_CU { fail broken("") }
+            f.back = layer == B_CU
+            if turn > 1000000 || turn < -1000000 { fail broken("") }
+            f.at = at
+            f.angle = leg_turn(turn.to_f64() / 10.0)
+            f.stamp = g.t.stamp(word)?
+            placed = true
+        } else if g.t.is("Sc") {
+            let save: u64 = 0
+            let word = g.t.token(2, mut save)?
+            f.stamp = g.t.stamp(word)?
+        } else if g.t.is("At") {
+            let s = leg_letters(g.t.rest(2)?)
+            f.kinds = if s.contains("SMD") { "smd" } else if s.contains("VIRTUAL") { "exclude_from_pos_files exclude_from_bom" } else { "through_hole exclude_from_pos_files" }
+        } else if g.t.is("AR") {
+            let save: u64 = 0
+            if g.t.token(2, mut save)? is .Some(at) {
+                f.path = ""
+                for step in leg_text(g.t.rest(at)?).split("/") { if !step.is_empty() { f.path.push("/${id_of_text(step)}") } }
+            }
+        } else if g.t.is("$$SHAPE3D") { g.part_model(mut f)? }
+        else if g.t.is("Cd") { f.about = leg_text(g.t.purged(2)?) }
+        else if g.t.is("Kw") { f.tags = leg_text(g.t.purged(2)?) }
+        else if g.t.is(".SolderPasteRatio") { f.share = .Some(std.f64.min(0.0, std.f64.max(-0.5, g.t.lead_real(17)?))) }
+        else if g.t.is(".SolderPaste") { f.paste = .Some(g.t.size(12)?.0) }
+        else if g.t.is(".SolderMask") { f.mask = .Some(g.t.size(11)?.0) }
+        else if g.t.is(".LocalClearance") { f.clear = .Some(g.t.size(15)?.0) }
+        else if g.t.is(".ZoneConnection") { let v = g.t.int(15)?.0; if v < -1 { fail broken("") }; f.join = if v == -1 { .None } else { .Some(v) } }
+        else if g.t.is(".ThermalWidth") { let _ = g.t.size(13)? }
+        else if g.t.is(".ThermalGap") { let _ = g.t.size(11)? }
+        else if g.t.is("$$EndMODULE") {
+            if !named { f.reference.at = f.at; f.reference.angle = f.angle }
+            if !valued { f.value.at = f.at; f.value.angle = f.angle }
+            f.name_fields()
+            g.b.foots.push(f)
+            return
+        }
+    }
+    fail broken("Missing '$$EndMODULE' for MODULE '${f.name}'.")
+}
+
+/// Texts that were hidden become fields, after the two that every footprint has.
+fn Foot.name_fields(mut f: Foot) {
+    if f.more.is_empty() { return }
+    let all: Vec<(str, Words)> = []
+    for k in ["Datasheet", "Description"] { let w = plain_words("", F_FAB, f.at, FIELD_SIZE, 0); w.angle = f.angle; w.hidden = true; all.push((k.clone(), w)) }
+    for i in 0..f.more.len() { all.push(("Field${i + 42}", f.more[i].1.clone())) }
+    f.more = move all
+}
+
+fn Leg.part_shape(mut g: Leg, mut f: Foot, kind: u8) fails { Broken } {
+    let d = line(pt(0, 0), pt(0, 0), 0, F_SILK)
+    let layer: i64 = 0
+    match kind {
+        'A' => {
+            let (v, a) = g.t.sizes(2, 4)?
+            let (angle, b) = g.t.angle(a)?
+            let (width, e) = g.t.size(b)?
+            layer = g.t.int(e)?.0
+            let (c, from) = (pt(v[0], v[1]), pt(v[2], v[3]))
+            let to = leg_arc_end(from, c, angle)
+            d = if angle < 0.0 { leg_arc(c, to, from, width, 0) } else { leg_arc(c, from, to, width, 0) }
+        }
+        'S' | 'C' => {
+            let (v, end) = g.t.sizes(2, 5)?
+            layer = g.t.int(end)?.0
+            d = line(pt(v[0], v[1]), pt(v[2], v[3]), v[4], 0)
+            if kind == 'C' { d.form = Form.Circle }
+        }
+        'P' => {
+            let (_, a) = g.t.sizes(2, 4)?
+            let (n, b) = g.t.int(a)?
+            let (width, e) = g.t.size(b)?
+            layer = g.t.int(e)?.0
+            if n < 0 || n > 1000000 { fail broken("") }
+            let ring = Ring.new()
+            for i in 0..n {
+                if !g.t.next()? { fail broken("S_POLGON point count mismatch.") }
+                if !g.t.is("Dl") { fail broken("Missing Dl point def") }
+                ring.point(g.spot(2)?.0)
+            }
+            d.form = Form.Poly
+            d.width = width
+            d.rings = [ring]
+        }
+        _ => fail broken("")
+    }
+    d.layer = g.layer(if layer < 0 || layer > 28 { 21 } else { layer })
+    d.turn(pt(0, 0), f.angle)
+    d.shift(f.at)
+    if d.form == Form.Arc { if d.c is .Some(c) { d.m = kicad_plot.spin_about(d.a, c, -sweep_of(d.a, d.b, c) / 2.0) } }
+    f.drawn.push(d)
+}
+
+fn Leg.part_text(mut g: Leg, f: Foot) -> Words fails { Broken } {
+    let (_, a) = g.t.int(1)?
+    let (v, b) = g.t.sizes(a, 4)?
+    let (angle, c) = g.t.angle(b)?
+    let (pen, data) = g.t.size(c)?
+    let (said, after) = g.t.quoted(data, 0)?
+    let save: u64 = 0
+    let mirror = g.t.token(data, mut save)?
+    let hide = g.t.token(save, mut save)?
+    let layer = g.t.token(save, mut save)?
+    let n = if layer is .Some(at) { g.t.int(at)?.0 } else { 21 }
+    let slant = g.t.token(save, mut save)?
+    let across = g.t.token(after, mut save)?
+    let down = g.t.token(save, mut save)?
+    let w = plain_words(new_bars(leg_text(said).replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}")), F_SILK, f.outside(pt(v[0], v[1])), FIELD_SIZE, 0)
+    w.high = text_size(v[2]); w.wide = text_size(v[3])
+    w.angle = angle
+    w.pen = std.num.max(0, pen)
+    if mirror is .Some(at) { w.mirror = g.t.byte(at)? == 'M' }
+    if hide is .Some(at) { w.hidden = g.t.byte(at)? == 'I' }
+    if slant is .Some(at) { w.italic = g.t.byte(at)? == 'I' }
+    w.across = g.justified(across, "L", "R")?
+    w.down = g.justified(down, "T", "B")?
+    w.layer = if n < 0 { B_CU } else if n > 28 { EDGE } else if n == 0 { B_SILK } else if n <= 15 { F_SILK } else { g.layer(n) }
+    w
+}
+
+fn Leg.part_model(mut g: Leg, mut f: Foot) fails { Broken } {
+    let m = Shape3 { file: "", offset: P3 { x: 0.0, y: 0.0, z: 0.0 }, turn: P3 { x: 0.0, y: 0.0, z: 0.0 }, opacity: 1.0, outside: true, scale: .Some(P3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    while g.t.next()? {
+        if g.t.is("Na") {
+            let name = g.t.quoted(2, 512)?.0
+            for c in name { if c >= 0x80 { fail broken("") } }
+            m.file = leg_text(name)
+        } else if g.t.is("Sc") { m.scale = .Some(g.t.three(2)? ?? fail broken("Invalid scale values in 3D model")) }
+        else if g.t.is("Of") { m.offset = g.t.three(2)? ?? fail broken("Invalid offset values in 3D model") }
+        else if g.t.is("Ro") { m.turn = g.t.three(2)? ?? fail broken("Invalid rotation values in 3D model") }
+        else if g.t.is("$$EndSHAPE3D") { if !m.file.is_empty() { f.shapes.push(m) }; return }
+    }
+    fail broken("Missing '$$EndSHAPE3D'")
+}
+
+/// A name of which KiCad knew no letter outside ASCII.
+fn leg_marks(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in d { out.push_byte(if c < 0x80 { c } else { '?' }) }
+    out.into_str_lossy()
+}
+
+/// Whether a pad can have a net as it is by now: a bare hole needs a ring.
+fn Pad.on_copper(p: Pad, l: Land) -> bool {
+    if p.mount == Mount.Bare && l.offset.x == 0 && l.offset.y == 0 && l.size.x <= p.drill.x && (l.look == Look.Circle || (l.look == Look.Oval && l.size.y <= p.drill.y)) { return false }
+    p.layers.both(ALL_COPPER).count() > 0
+}
+
+fn Leg.part_pad(mut g: Leg, mut f: Foot) fails { Broken } {
+    let l = Land { layer: F_CU, look: Look.Circle, size: pt(1524000, 1524000), offset: pt(0, 0), spoke: .Some(45.0) }
+    let layers = ALL_COPPER.either(layers_of([F_MASK, B_MASK]))
+    // 0 through, 1 on one side, 2 a contact, 3 a bare hole.
+    let kind: u64 = 0
+    let at = pt(0, 0)
+    let p = Pad { name: "", net: 0, at: f.at, angle: f.angle, mount: Mount.Plated, drill: pt(762000, 762000), slot: false, layers, mode: 0, lands: [] }
+    while g.t.next()? {
+        if g.t.is("Sh") {
+            let (name, end) = g.t.quoted(3, 50)?
+            let i = end + 1
+            // An end of a line counts for a space here, and what was behind it is read.
+            while leg_gap(g.t.byte(i)?) || g.t.byte(i)? == 0 { i += 1 }
+            let shape = g.t.byte(i)?
+            let (v, on) = g.t.sizes(i + 1, 4)?
+            let (angle, _) = g.t.angle(on)?
+            l.look = match shape { 'C' => Look.Circle, 'O' => Look.Oval, 'R' | 'T' => Look.Box, _ => {
+                if shape < 32 || shape > 126 { fail broken("") }
+                let low = "0123456789abcdef"
+                let (hi, lo) = ((shape >> 4).to_u64(), (shape & 15).to_u64())
+                fail broken("Unknown padshape '${leg_letters([shape])}=0x${low[hi..hi + 1]}${low[lo..lo + 1]}' on line: ${g.t.n} of footprint: '${f.name}'.")
+            } }
+            l.slant = shape == 'T'
+            p.name = if g.old { leg_marks(name) } else { leg_text(name) }
+            l.size = pt(v[0], v[1])
+            l.lean = if v[2] != 0 || v[3] != 0 { .Some(pt(v[2], v[3])) } else { .None }
+            p.angle = angle
+        } else if g.t.is("Dr") {
+            let (v, end) = g.t.sizes(2, 3)?
+            let save: u64 = 0
+            p.drill = pt(v[0], v[0])
+            p.slot = false
+            if g.t.token(end, mut save)? is .Some(k) { if g.t.byte(k)? == 'O' {
+                p.slot = true
+                p.drill.x = g.t.size(g.t.token(save, mut save)? ?? fail broken(""))?.0
+                p.drill.y = g.t.size(g.t.token(save, mut save)? ?? fail broken(""))?.0
+            } }
+            l.offset = pt(v[1], v[2])
+        } else if g.t.is("At") {
+            let save: u64 = 0
+            let word = leg_text(g.t.rest(g.t.token(2, mut save)? ?? fail broken(""))?)
+            let _ = g.t.token(save, mut save)?
+            p.layers = g.layers(g.t.hex(g.t.token(save, mut save)? ?? fail broken(""))?)
+            let to: u64 = match word { "SMD" => 1, "CONN" => 2, "HOLE" => 3, _ => 0 }
+            if to == kind { continue }
+            kind = to
+            if kind == 0 { p.layers = p.layers.either(ALL_COPPER) }
+            if kind == 1 || kind == 2 {
+                let copper = p.layers.both(ALL_COPPER)
+                if copper.count() > 1 {
+                    p.layers = p.layers.less(ALL_COPPER)
+                    p.layers.put(if copper.has(B_CU) { B_CU } else { copper.list()[0] })
+                }
+                p.drill = pt(0, 0)
+                p.slot = false
+            }
+            if kind == 3 { p.name = ""; p.net = 0 }
+            p.mount = match kind { 0 => Mount.Plated, 3 => Mount.Bare, _ => Mount.Smd }
+            p.contact = kind == 2
+        } else if g.t.is("Ne") { let (code, end) = g.t.int(2)?; if !g.known(code) { fail broken("") }; p.net = if p.on_copper(l) { g.net(code) } else { 0 }; let _ = g.t.quoted(end, 1024)? }
+        else if g.t.is("Po") { p.at = f.outside(g.spot(2)?.0) }
+        else if g.t.is("Le") { p.die = g.t.size(2)?.0 }
+        else if g.t.is(".SolderMask") { p.mask = .Some(g.t.size(11)?.0) }
+        else if g.t.is(".SolderPasteRatio") { p.share = .Some(g.t.lead_real(17)?) }
+        else if g.t.is(".SolderPaste") { p.paste = .Some(g.t.size(12)?.0) }
+        else if g.t.is(".LocalClearance") { p.clear = .Some(g.t.size(15)?.0) }
+        else if g.t.is(".ZoneConnection") { let v = g.t.int(15)?.0; if v < -1 { fail broken("") }; l.join = if v == -1 { .None } else { .Some(v) } }
+        else if g.t.is(".ThermalWidth") { l.bridge = .Some(g.t.size(13)?.0) }
+        else if g.t.is(".ThermalGap") { l.gap = .Some(g.t.size(11)?.0) }
+        else if g.t.is("$$EndPAD") {
+            if l.size.x <= 0 || l.size.y <= 0 { g.b.tell(2, "Invalid zero-sized pad ignored in\nfile: ${g.t.name}"); return }
+            p.lands = [l]
+            f.pads.push(p)
+            return
+        }
+    }
+    fail broken("Missing '$$EndPAD'")
+}
+
+test "names of footprints" { assert leg_name("a/b:c") == "a%2fb%3ac" && leg_name("R3") == "R3" }
