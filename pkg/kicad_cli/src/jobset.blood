@@ -661,7 +661,7 @@ priv fn native_type(t: str) -> bool {
         "pcb_export_copper_json" | "pcb_export_ipc2581" | "pcb_export_odb" | "pcb_export_3d" | "pcb_drc" => true,
         "pcb_export_ps" | "pcb_export_stackup" | "pcb_export_gencad" | "pcb_export_idf" | "pcb_export_stats" | "pcb_export_specctra_dsn" | "pcb_export_bom" => true,
         "sch_erc" | "sch_export_netlist" | "sch_export_bom" | "sch_export_plot_svg" | "sch_export_plot_pdf" | "sch_export_plot_dxf" | "sch_export_plot_ps" | "sch_export_plot_png" => true,
-        "special_copyfiles" | "special_archive" => true,
+        "special_copyfiles" | "special_archive" | "special_execute" => true,
         _ => false,
     }
 }
@@ -671,12 +671,11 @@ priv fn is_known_bridged_type(t: str) -> bool {
     match t {
         "pcb_export_hpgl" => true,
         "pcb_render" | "sch_export_plot_hpgl" => true,
-        "special_execute" => true,
         _ => false,
     }
 }
 
-priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: str, stem: str) -> Runs needs { std.sys.Fs } {
+priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: str, stem: str, job_id: str = "") -> Runs needs { std.sys.Fs } {
     if !native_type(kind) { return if is_known_bridged_type(kind) { .Companion } else { .Wrong { msg: "unknown job type: $kind" } } }
     if kind == "special_copyfiles" {
         if !j_bool(settings, "overwrite", true) { return .Companion }
@@ -706,6 +705,32 @@ priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: s
         let out_rel = file_in(Place { dir: dir.clone(), name: raw_out, stem: stem.clone() }, "${stem}.zip")
         let argv: Vec<str> = ["special_archive", "--project-dir", proj_dir, "-o", out_rel]
         if !j_bool(settings, "include_extra_files", true) { argv.push("--no-extra-files") }
+        return .Native { argvs: [argv] }
+    }
+    if kind == "special_execute" {
+        let raw_cmd = j_str(settings, "command")
+        if raw_cmd.is_empty() { return .Wrong { msg: "special_execute requires a command" } }
+        let proj_dir = parent_dir(pcb)
+        let py = if std.path.host_flavor() is .Windows { "python" } else { "python3" }
+        let cmd = raw_cmd
+            .replace(r#"${KIPRJMOD}"#, proj_dir).replace(r#"$(KIPRJMOD)"#, proj_dir)
+            .replace(r#"${PROJECTNAME}"#, stem).replace(r#"$(PROJECTNAME)"#, stem)
+            .replace(r#"${KICAD_PYTHON}"#, py).replace(r#"$(KICAD_PYTHON)"#, py)
+            .replace(r#"${KICAD_PROJECT_PCB}"#, pcb).replace(r#"$(KICAD_PROJECT_PCB)"#, pcb)
+            .replace(r#"${KICAD_PROJECT_SCH}"#, sch).replace(r#"$(KICAD_PROJECT_SCH)"#, sch)
+        // Leave unknown variable expressions (other than JOBSET_OUTPUT_WORK_PATH) to KiCad.
+        let probe = cmd.replace(r#"${JOBSET_OUTPUT_WORK_PATH}"#, "").replace(r#"$(JOBSET_OUTPUT_WORK_PATH)"#, "")
+        if probe.contains(r#"${"#) || probe.contains(r#"$("#) { return .Companion }
+        let argv: Vec<str> = ["special_execute", "--command", cmd, "--cwd", proj_dir]
+        if j_bool(settings, "record_output", true) {
+            let raw_out = norm_slashes(j_str(settings, "output_filename")).replace(r#"${PROJECTNAME}"#, stem)
+            if raw_out.contains(r#"${"#) || raw_out.contains(r#"$("#) { return .Companion }
+            if raw_out.split("/").contains("..") { return .Wrong { msg: "output must stay inside destination: $raw_out" } }
+            let default_log = if job_id.is_empty() { "execute.log" } else { "${job_id}.log" }
+            let out_rel = file_in(Place { dir: dir.clone(), name: raw_out, stem: stem.clone() }, default_log)
+            push_two(mut argv, "-o", out_rel)
+        }
+        if j_bool(settings, "ignore_exit_code", false) { argv.push("--ignore-exit-code") }
         return .Native { argvs: [argv] }
     }
     // The jobs that write many files keep a folder.
@@ -790,9 +815,10 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
         for ji in chosen {
             let .Some(job_obj) = jobs_val.at_view(ji) else { continue }
             let jtype = j_str(job_obj, "type")
+            let jid = j_str(job_obj, "id")
             // Files are named within a folder of their own, and reach the destination once every job is done.
-            let runs = if job_obj.get_view("settings") is .Some(sv) { plan_job(jtype, sv, "", pcb_path, sch_path, proj_stem) }
-                else { plan_job(jtype, empty_obj, "", pcb_path, sch_path, proj_stem) }
+            let runs = if job_obj.get_view("settings") is .Some(sv) { plan_job(jtype, sv, "", pcb_path, sch_path, proj_stem, jid) }
+                else { plan_job(jtype, empty_obj, "", pcb_path, sch_path, proj_stem, jid) }
             match runs {
                 .Companion => return .NeedBridge,
                 .Wrong { msg } => return .Error { msg },
