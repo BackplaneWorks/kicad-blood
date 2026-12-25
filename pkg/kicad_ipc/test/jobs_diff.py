@@ -1,6 +1,10 @@
 """What both servers answer to the board's export jobs, and the files these write.
 
-usage: [ONLY=Drill,Gerbers] python3 jobs_diff.py SERVER_BINARY BOARD.kicad_pcb ..."""
+usage: [ONLY=Drill,Gerbers] [EDIT=1] python3 jobs_diff.py SERVER_BINARY BOARD.kicad_pcb ...
+
+With EDIT=1 a track is deleted first. Our jobs write the board as it is in the editor, saved or not, as KiCad's window
+does. Its server without a window reads the file the first time it needs it, so there the board is saved. Saving sorts
+the file, so the lines of the files are then compared without their order."""
 import os, re, sys, tempfile, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +55,7 @@ JOBS = [
     ("Pdf", "out/", "plot_settings { %s hide_dnp_footprints_on_fab_layers: true } page_mode: BJPM_EACH_LAYER_OWN_FILE" % FULL),
     ("Pdf", "out.pdf", "plot_settings { %s } single_document: true page_mode: BJPM_EACH_LAYER_OWN_PAGE" % FULL),
     ("Png", "out/", "plot_settings { %s } dpi: 150 plot_background_color: true" % FULL),
+    ("Png", "out.png", "plot_settings { %s black_and_white: true } antialiasing: AAM_NONE dpi: 150 page_mode: BJPM_ALL_LAYERS_ONE_PAGE" % PLOT),
     ("Png", "out", "plot_settings { %s } dpi: 20" % PLOT),
     ("Svg", "out", "plot_settings { %s } page_mode: BJPM_EACH_LAYER_OWN_PAGE" % PLOT),
     ("Drill", "out", "units: U_MILS"),
@@ -59,15 +64,18 @@ JOBS = [
 ]
 if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
+EDIT = os.environ.get("EDIT") == "1"
 # Who made a file, and when.
 OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|\"(Vendor|Application|Version)\"|SoftwarePackage|Person |[Dd]ate|DATE|DRILL file|\d{4}[-/]\d\d[-/]\d\d|^P  JOB")
 
 
-def words(path):
+def words(path, top):
     with open(path, "rb") as f:
-        b = f.read()
+        b = f.read().replace(top.encode(), b"DIR")
     if path.endswith(".png"):
-        return [b[16:24].hex().encode()]  # Its size: the pictures have a check of their own.
+        from PIL import Image
+        with Image.open(path) as im:
+            return [str(im.size).encode(), im.convert("RGB").tobytes()]
     if path.endswith(".pdf"):
         # The drawings alone: the order and the numbers of the objects are the writer's own.
         out = []
@@ -76,7 +84,12 @@ def words(path):
                 out.append(zlib.decompressobj().decompress(m.group(1)))
             except zlib.error:
                 pass
-        b = b"\n".join(sorted(s for s in out if b" m\n" in s or b" l " in s))
+        b = re.sub(rb"/GS\d+ gs\n", b"", b"\n".join(sorted(s for s in out if b" m\n" in s or b" l " in s)))
+    elif path.endswith(".svg"):
+        # The groups that hold a colour are cut up in other places.
+        b = re.sub(rb"</?g[^>]*>|</g>", b"", b)
+    elif path.endswith(".xml"):
+        b = re.sub(rb">\s*<", b">\n<", b)
     out, now, want = [], {}, {}
     for s in b.split(b"\n"):
         if OWN.search(s):
@@ -84,14 +97,25 @@ def words(path):
         # A colour or a width counts where it takes effect.
         kind = {b"RG": 0, b"rg": 0, b"setrgbcolor": 0, b"w": 1, b"setlinewidth": 1}.get(s.split()[-1] if s.split() else b"") if path.endswith((".pdf", ".ps")) else None
         if kind is not None:
-            want[kind] = s
+            want[kind] = s.split(b" RG")[0].split(b" rg ")[-1] if kind == 0 else s
             continue
-        for k in want:
+        for k in want if s not in (b"showpage", b"grestore") and not s.startswith(b"%") else ():
             if now.get(k) != want[k]:
                 out.append(want[k])
                 now[k] = want[k]
-        out.append(s)
-    return out
+        # Of the parts that share a shape in GenCAD, KiCad names the one that lies first in its memory.
+        if not s.startswith(b'PART "') and s.strip():
+            out.append(s)
+    return sorted(out) if EDIT else out
+
+
+def same(name, a, b):
+    if name.endswith(".png") and a[0] == b[0]:
+        # The edges of lines are not blended alike.
+        import numpy as np
+        x, y = (np.frombuffer(p[1], np.uint8).reshape(-1, 3).astype(int) for p in (a, b))
+        return (abs(x - y).max(axis=1) > 96).mean() < 0.001
+    return a == b
 
 
 def answer(side, n, job, where, settings):
@@ -104,7 +128,7 @@ def answer(side, n, job, where, settings):
     files = {}
     for at, _, names in os.walk(root):
         for f in names:
-            files[os.path.relpath(os.path.join(at, f), root)] = words(os.path.join(at, f))
+            files[os.path.relpath(os.path.join(at, f), root)] = words(os.path.join(at, f), side.dir)
     return reply.replace(root, "ROOT").replace(side.dir, "DIR"), files
 
 
@@ -119,12 +143,13 @@ def one_board(server, board):
                     if "not ready" not in said: break
                     time.sleep(0.5)
                 if status != "AS_OK": return board, [("open", said)], clock
-                # A track goes and the file is not saved: the jobs write the board as it is in the editor.
                 with open(s.path, encoding="utf-8") as f:
                     gone = re.search(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(uuid "([^"]+)"', f.read())
-                if gone:
+                if gone and EDIT:
                     status, said, _, _ = s.ask(C + "DeleteItems", encode(C + "DeleteItems",
                         'header { document { type: DOCTYPE_PCB board_filename: "%s" } } item_ids { value: "%s" }' % (s.file, gone.group(1))))
+                    if status == "AS_OK" and s.tag == "k":
+                        status, said, _, _ = s.ask(C + "SaveDocument", encode(C + "SaveDocument", 'document { type: DOCTYPE_PCB board_filename: "%s" }' % s.file))
                     if status != "AS_OK": return board, [("delete", said)], clock
             for n, (job, where, settings) in enumerate(JOBS):
                 got = []
@@ -138,7 +163,7 @@ def one_board(server, board):
                 for f in sorted(fa.keys() | fb.keys()):
                     if f not in fb: why.append(f"{f} missing")
                     elif f not in fa: why.append(f"{f} too many")
-                    elif fa[f] != fb[f]:
+                    elif not same(f, fa[f], fb[f]):
                         a, b = fa[f], fb[f]
                         i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                         x, y = (z[i][:90] if i < len(z) else b"end" for z in (a, b))
