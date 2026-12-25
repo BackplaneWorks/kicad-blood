@@ -48,7 +48,8 @@ CASES = {
     "pcb_export_gencad": ({}, NAMED + [{w: True} for w in ("flip_bottom_pads", "use_individual_shapes", "store_origin_coords", "use_drill_origin", "use_unique_pins")]),
     "pcb_export_hyperlynx": ({}, NAMED),
     "pcb_export_specctra_dsn": ({}, NAMED),
-    "pcb_export_idf": ({}, NAMED + [{"units": "mils"}] + [{"origin": o, "user_origin.x": 10.0, "user_origin.y": 20.0} for o in ("drill", "grid", "center", "user")]
+    "pcb_export_idf": ({}, NAMED + [{"units": n} for n in (0, 1, 2)]  # numbers in this job alone: KiCad drops it for a word
+        + [{"origin": o, "units": u, "user_origin.x": 10.0, "user_origin.y": 20.0} for o in range(5) for u in (0, 1)]
         + [{"include_unspecified": False}, {"include_dnp": False}, {"calculate_height_from_models": False}, {"part_number_field": "MPN"}]),
     "pcb_export_stats": ({}, NAMED + [{"output_format": f, **c} for f in ("report", "json", 0, 1) for c in [{}, {"units": "in"}, {"units": "mm"}]] + [{w: True} for w in
         ("exclude_footprints_without_pads", "subtract_holes_from_board", "subtract_holes_from_copper")]),
@@ -75,12 +76,16 @@ for kind in ("svg", "pdf", "dxf", "ps"):
     CASES["sch_export_plot_" + kind] = ({"format": "post" if kind == "ps" else kind}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}, {"format": "pdf"}, {"format": "pdf", "plot_all": False, "sheet_path": AMPLI}] + SCH_PLOT
         + ([{"pdf_property_popups": False}, {"pdf_hierarchical_links": False}, {"pdf_metadata": False}] if kind == "pdf" else []))
 
+# A value KiCad does not know is the first of its words, which is seldom the usual one.
+for kind, keys in {"pcb_export_stats": "output_format units", "pcb_export_pos": "side units format", "pcb_export_dxf": "units gen_mode drill_shape", "pcb_export_pdf": "pdf_gen_mode drill_shape",
+        "pcb_export_svg": "gen_mode drill_shape", "pcb_export_ps": "gen_mode drill_shape", "pcb_export_stackup": "output_format units", "pcb_drc": "units format", "sch_erc": "units format",
+        "pcb_export_drill": "format drill_origin units zero_format map_format", "sch_export_netlist": "format", "sch_export_bom": "filter_scope", "sch_export_plot_svg": "page_size format", "sch_export_plot_pdf": "page_size format"}.items():
+    for key in keys.split(): CASES[kind][1].extend({key: v, **({"generate_map": True} if key == "map_format" else {})} for v in ("no such word", 2))
+
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.
 KNOWN = [("pcb_drc", None, "the wording and lengths of the report"), 
          ("pcb_export_drill", "map_format", "the drawing of maps that are not PDF"),
          ("pcb_export_dxf", "subtract_solder_mask_from_silk", "KiCad loses the silkscreen when it draws in outlines"),
-         ("pcb_export_idf", "units", "KiCad loses a job with units or an origin when it reads the file"),
-         ("pcb_export_idf", "origin", "KiCad loses a job with units or an origin when it reads the file"),
          ("pcb_export_pos", "format", "the corner a Gerber courtyard starts from")]
 
 DATES = [rb"\d{4}-\d\d-\d\d[T ,]+\d\d:\d\d(:\d\d)?([+-]\d\d:?\d\d|Z)?", rb"\d{4}/\d\d/\d\d?[ .-]\d\d?:\d\d?:\d\d?", rb"/CreationDate ?\([^)]*\)", rb"\d{2}-\w{3}-\d{4}\s+\d\d:\d\d(:\d\d)?",
@@ -194,8 +199,7 @@ def compare(cli, pro, kind, base, change):
         if (left.startswith("{VERSION=") and right.startswith("{VERSION=")
                 and left.splitlines()[:3] == right.splitlines()[:3] and not compare_hyp(left, right)):
             return "KNOWN", "HyperLynx comparison passed, text differs: " + why[0]
-    lost = kind == "pcb_export_idf" and not a[1]
-    if a[0] == b[0] and (a[1].keys() == b[1].keys() or lost) and any(k == kind and (w is None or w in change) for k, w, _ in KNOWN): return "KNOWN", "; ".join(why[:1])
+    if a[0] == b[0] and a[1].keys() == b[1].keys() and any(k == kind and (w is None or w in change) for k, w, _ in KNOWN): return "KNOWN", "; ".join(why[:1])
     return "DIFF", "; ".join(why[:3]) + (f" (+{len(why) - 3})" if len(why) > 3 else "")
 
 def main():

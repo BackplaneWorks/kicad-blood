@@ -206,6 +206,68 @@ priv fn drill_word(settings: std.json.Value) -> str {
     if shape.is_empty() || shape == "full" { "2" } else if shape == "small" { "1" } else { "0" }
 }
 
+/// The words of a setting that takes one of a few, in KiCad's order. No words where the setting is not of that kind.
+priv fn words_of(kind: str, key: str) -> Vec<str> {
+    let said = if key == "drill_shape" { "none small full" } else if key == "gen_mode" { "multi single" } else if key == "filter_scope" { "reference visible all" } else {
+        match (kind, key) {
+            ("pcb_drc", "units") | ("sch_erc", "units") => "in mm mils"
+            ("pcb_drc", "format") | ("sch_erc", "format") => "report json"
+            ("pcb_export_pos", "side") => "front back both"
+            ("pcb_export_pos", "format") => "ascii csv gerber"
+            ("pcb_export_stackup", "output_format") => "csv json"
+            ("pcb_export_stats", "output_format") => "report json"
+            ("pcb_export_pdf", "pdf_gen_mode") => "all-layers-one-file all-layers-separate-files one-page-per-layer-one-file"
+            ("pcb_export_drill", "format") => "excellon gerber"
+            ("pcb_export_drill", "drill_origin") => "abs plot"
+            ("pcb_export_drill", "zero_format") => "decimal surpress_leading surpress_trailing keep_zeros"
+            ("pcb_export_drill", "map_format") => "dxf gerberx2 pdf postscript svg"
+            ("pcb_export_3d", "format") => "unknown stpz step brep glb vrml xao ply stl u3d pdf"
+            ("pcb_export_3d", "vrml_units") => "in m mm tenths"
+            ("pcb_export_ipc2581", "version") => "B C"
+            ("pcb_export_ipc2581", "ref_des") => "include omit"
+            (_, "net_names") => "include anonymize"
+            (_, "data_set") => "unknown userdef bom stackup fabrication assembly test stencil dfx"
+            ("pcb_export_odb", "compression") => "none zip tgz"
+            ("pcb_export_odb", "variant_packaging") => "separate combined"
+            ("pcb_export_odb", "origin") => "absolute aux grid"
+            ("pcb_render", "format") => "jpeg png"
+            ("pcb_render", "quality") => "basic high user"
+            ("pcb_render", "bg_style") => "default opaque transparent"
+            ("pcb_render", "side") => "back bottom front left right top"
+            ("sch_export_netlist", "format") => "kicad xml allegro pads cadstar orcadpcb2 spice spicemodel"
+            (_, "page_size") => "auto A4 A"
+            (_, "format") => if kind.starts_with("sch_export_plot_") { "hpgl pdf post svg dxf png" } else { "" }
+            (_, "units") => if kind == "pcb_export_idf" { "" } else { "in mm" }
+            _ => ""
+        }
+    }
+    if said.is_empty() { [] } else { said.split(" ") }
+}
+
+/// The settings as KiCad understands them: a value that is none of the words of its setting is the first of them,
+/// not the usual one. IDF jobs number their units and origins.
+priv fn in_words(kind: str, given: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = given else { return given.clone() }
+    let out = values.clone()
+    for i in 0..keys.len() { out[i] = worded(kind, keys[i], values[i]) }
+    .Object { keys: keys.clone(), values: out }
+}
+
+priv fn worded(kind: str, key: str, v: std.json.Value) -> std.json.Value {
+    if kind == "pcb_export_idf" {
+        let .Some(n) = v.as_i64() else { return v.clone() }
+        // A number out of range is read as the last of these words.
+        if key == "units" { return .Str { value: if n == 1 { "mils" } else { "mm" } } }
+        if key == "origin" { return .Str { value: if n == 0 { "drill" } else if n == 1 { "grid" } else if n == 3 { "user" } else { "center" } } }
+        return v.clone()
+    }
+    let words = words_of(kind, key)
+    if words.is_empty() || words.contains(v.as_str() ?? "") { return v.clone() }
+    // Older jobs number the formats of statistics.
+    let json = kind == "pcb_export_stats" && key == "output_format" && (v.as_i64() ?? 0) == 1
+    .Str { value: if json { "json" } else { words[0].clone() } }
+}
+
 priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> Runs {
     let argv: Vec<str> = ["pcb", "export"]
     let common = j_str_list(settings, "layers_to_include_on_all_layers")
@@ -384,8 +446,7 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
         let field = j_str(settings, "part_number_field")
         if !field.is_empty() { push_two(mut argv, "--part-number-field", field) }
     } else if kind == "pcb_export_stats" {
-        // Older jobs number the formats.
-        let json = j_str(settings, "output_format") == "json" || j_i64(settings, "output_format", 0) == 1
+        let json = j_str(settings, "output_format") == "json"
         argv.push("stats")
         push_two(mut argv, "-o", file_in(p, "${p.stem}_statistics.${if json { "json" } else { "rpt" }}"))
         push_two(mut argv, "--format", if json { "json" } else { "report" })
@@ -590,6 +651,7 @@ priv fn solid(settings: std.json.Value, p: Place, board: str) -> Runs {
     if j_str(settings, "format") == "vrml" { return vrml_job(settings, p, board) }
     let bare = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
     let fmt = or_word(j_str(settings, "format"), "step")
+    if fmt == "unknown" { return .Wrong { msg: "Unknown export format" } }
     if fmt != "step" && fmt != "stpz" && fmt != "brep" && fmt != "xao" && fmt != "stl" && fmt != "ply" && fmt != "glb" { return .Companion }
     // KiCad knows no usual name for a packed one.
     if fmt == "stpz" && (p.name.is_empty() || p.name.ends_with("/")) { return .Companion }
@@ -795,6 +857,7 @@ priv fn plan_job(kind: str, settings: std.json.Value, job_id: str, project: Proj
     if raw_name.contains("{") || raw_report.contains("{") {
         names.title = kicad_cli.job_paths.title_of(if special { "" } else { std.sys.Fs.read_text(source) catch { _ => "" } })
     }
+    let known = in_words(kind, settings)
     let argvs: Vec<Vec<str>> = []
     for variant in variants_of(kind, settings, raw_name) {
         names.variant = variant.clone()
@@ -816,7 +879,7 @@ priv fn plan_job(kind: str, settings: std.json.Value, job_id: str, project: Proj
             if j_bool(settings, "ignore_exit_code", false) { argv.push("--ignore-exit-code") }
             return .Native { argvs: [argv] }
         }
-        let planned = if kind.starts_with("pcb_") { board_job(kind, settings, p, source) } else { schematic_job(kind, settings, p, source) }
+        let planned = if kind.starts_with("pcb_") { board_job(kind, known, p, source) } else { schematic_job(kind, known, p, source) }
         let runs: Vec<Vec<str>> = match planned {
             .Native { argvs: all } => all.clone(),
             .Companion => return .Companion,
