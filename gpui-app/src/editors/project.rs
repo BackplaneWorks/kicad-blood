@@ -477,11 +477,79 @@ impl ProjectManager {
 
     fn start_naming(&mut self, cx: &mut Context<Self>) {
         let beside = self.project.as_ref().and_then(|p| p.file.parent()?.parent());
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = beside.map(Path::to_path_buf).or(home).unwrap_or_default();
+        let base = beside
+            .map(Path::to_path_buf)
+            .or_else(user_home_dir)
+            .unwrap_or_default();
         self.naming = Some(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
         self.message = None;
         cx.notify();
+    }
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+}
+
+/// Normalize a path typed or pasted by a person (quotes, `file://` / `file:///C:/...`, and `~/`).
+pub(crate) fn plain_path(text: &str) -> String {
+    plain_path_with(text, user_home_dir().as_deref())
+}
+
+fn plain_path_with(text: &str, home: Option<&Path>) -> String {
+    let text = text.trim().trim_matches(['"', '\'']);
+    let text = if let Some(uri) = text
+        .strip_prefix("file://localhost")
+        .or_else(|| text.strip_prefix("file://"))
+    {
+        let bytes = uri.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            &uri[1..]
+        } else {
+            uri
+        }
+    } else {
+        text
+    };
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        if let Some(home) = home {
+            return home.join(rest).display().to_string();
+        }
+    }
+    text.to_owned()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn plain_path_handles_windows_file_uris_and_tilde() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            plain_path_with("file:///C:/Users/dev/logo.svg", Some(home)),
+            "C:/Users/dev/logo.svg"
+        );
+        assert_eq!(
+            plain_path_with("file://localhost/D:/drawings/a.dxf", Some(home)),
+            "D:/drawings/a.dxf"
+        );
+        assert_eq!(
+            plain_path_with("\"file:///home/user/logo.svg\"", Some(home)),
+            "/home/user/logo.svg"
+        );
+        assert_eq!(
+            plain_path_with("~/drawings/a.dxf", Some(home)),
+            "/home/user/drawings/a.dxf"
+        );
     }
 }
 

@@ -204,12 +204,17 @@ pub fn world_box(pose: Pose, local: Box3) -> Box3 {
     Box3 { min: lo, max: hi }
 }
 
-/// Signed clearance between two 3D AABBs in mm.
-/// Positive = Euclidean gap between boxes; negative = negated minimum penetration depth.
-pub fn box3_clearance_mm(a: Box3, b: Box3) -> f64 {
+priv fn box_axis_gaps(a: Box3, b: Box3) -> (f64,f64,f64) {
     let dx = std.f64.max(a.min.x - b.max.x, b.min.x - a.max.x)
     let dy = std.f64.max(a.min.y - b.max.y, b.min.y - a.max.y)
     let dz = std.f64.max(a.min.z - b.max.z, b.min.z - a.max.z)
+    (dx,dy,dz)
+}
+
+/// Signed clearance between two 3D AABBs in mm.
+/// Positive = Euclidean gap between boxes; negative = negated minimum penetration depth.
+pub fn box3_clearance_mm(a: Box3, b: Box3) -> f64 {
+    let (dx,dy,dz) = box_axis_gaps(a,b)
     if dx > 0.0 || dy > 0.0 || dz > 0.0 {
         let gx = if dx > 0.0 { dx } else { 0.0 }
         let gy = if dy > 0.0 { dy } else { 0.0 }
@@ -371,6 +376,67 @@ pub fn check_collisions(m: Manifest, min_clearance_mm: f64) -> Vec<Collision> {
     hits
 }
 
+pub struct BoundsError { pub why: str }
+
+priv fn bound_vector(row: std.json.Value, key: str) -> Vec3 fails { BoundsError } {
+    let .Some(data) = row.get_view(key) else { return Vec3 {} }
+    if !data.is_array() || data.len() != 3 { fail BoundsError { why: "$key must contain three values" } }
+    let coords = [0.0f64,0.0,0.0]
+    for i in 0..3 {
+        let .Some(value) = data.at_view(i) else { fail BoundsError { why: "missing $key coordinate" } }
+        let n = value.as_f64() ?? fail BoundsError { why: "invalid $key coordinate" }
+        if !std.f64.is_finite(n) { fail BoundsError { why: "nonfinite $key coordinate" } }
+        coords[i] = n
+    }
+    vec3(coords[0],coords[1],coords[2])
+}
+
+/// Project one KiCad manifest instance into world space. Pass the
+/// resolved transform when mates apply. No bounds means no box.
+pub fn manifest_box(row: std.json.Value) -> Option<Box3> fails { BoundsError } {
+    let .Some(bb) = row.get_view("bounds") else { return .None }
+    if !bb.is_object() { fail BoundsError { why: "invalid bounds" } }
+    let lo = bound_vector(bb,"minimum")?
+    let hi = bound_vector(bb,"maximum")?
+    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { fail BoundsError { why: "invalid bounds" } }
+    let pose = Pose {}
+    if row.get_view("transform") is .Some(t) {
+        if !t.is_object() { fail BoundsError { why: "invalid transform" } }
+        pose = Pose { pos: bound_vector(t,"translation")?, rot: bound_vector(t,"rotation")? }
+    }
+    .Some(world_box(pose,Box3 { min: lo, max: hi }))
+}
+
+/// KiCad CheckAssemblyBounds compares each axis inclusively and reports
+/// the largest positive separation. It uses the supplied poses as-is.
+pub fn check_bounds(manifest: std.json.Value, clearance_mm: f64) -> Vec<Collision> fails { BoundsError } {
+    if !manifest.is_object() { fail BoundsError { why: "assembly manifest must be an object" } }
+    if manifest.get_view("schema") is .Some(v) && v.as_i64() != .Some(1) {
+        fail BoundsError { why: "unsupported assembly schema" }
+    }
+    let .Some(rows) = manifest.get_view("instances") else { return [] }
+    if !rows.is_array() { fail BoundsError { why: "invalid instances" } }
+    let boxes: Vec<(str,Box3)> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(bb) = manifest_box(row)? else { continue }
+        let .Some(id) = row.get_view("id") else { fail BoundsError { why: "missing instance id" } }
+        let name = id.as_str() ?? fail BoundsError { why: "invalid instance id" }
+        boxes.push((name.clone(),bb))
+    }
+    let hits: Vec<Collision> = []
+    for i in 0..boxes.len() {
+        for j in i+1..boxes.len() {
+            let (x,y,z) = box_axis_gaps(boxes[i].1,boxes[j].1)
+            let gap = std.f64.max(0.0,std.f64.max(x,std.f64.max(y,z)))
+            if gap <= clearance_mm {
+                hits.push(Collision { first_instance: boxes[i].0.clone(), second_instance: boxes[j].0.clone(), clearance_mm: gap })
+            }
+        }
+    }
+    hits
+}
+
 /// Check pin/anchor alignment for every mate in world coordinates.
 pub fn check_alignment(m: Manifest, tol_mm: f64) -> Vec<Alignment> {
     let id_to_idx: Map<str, u64> = Map.new()
@@ -480,6 +546,12 @@ pub fn sync_electrical(m: Manifest) -> ElectricalSync {
 }
 
 @derive(std.Json)
+priv struct BoundsRequest {
+    manifest: std.json.Value
+    clearance_mm: f64 = 0.0
+}
+
+@derive(std.Json)
 priv struct CollisionReq {
     manifest: Manifest
     min_clearance_mm: f64 = 0.0
@@ -502,6 +574,13 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     if op == "assembly.resolve_mates" {
         let m = std.json.decode<Manifest>(input)?
         return .Some(std.json.encode(resolve_mates(m)))
+    }
+    if op == "assembly.check_bounds" {
+        let req = std.json.decode<BoundsRequest>(input)?
+        let hits = check_bounds(req.manifest,req.clearance_mm) catch {
+            BoundsError { why } => { return .Some("{\"error\":${std.json.encode(why)}}") }
+        }
+        return .Some(std.json.encode(hits))
     }
     if op == "assembly.check_collisions" {
         let req = std.json.decode<CollisionReq>(input)?

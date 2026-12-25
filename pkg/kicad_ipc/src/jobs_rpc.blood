@@ -1,0 +1,881 @@
+/// Native IPC handlers for KiCad export jobs (`kiapi.board.jobs.RunBoardJobExport*`,
+/// `kiapi.schematic.jobs.RunSchematicJobExport*`, `kiapi.backplane.RunBoardStructureExport3D`)
+/// and async task/check RPCs (`Start*Task`, `GetTaskStatus`, `Get*TaskResult`, `RunChecks`).
+namespace kicad_ipc
+
+priv const JS_SUCCESS: u64 = 1
+priv const JS_WARNING: u64 = 2
+priv const JS_ERROR: u64 = 3
+
+priv const TS_COMPLETED: u64 = 2
+priv const TS_FAILED: u64 = 3
+
+priv const JOBS_RPC_COMMANDS: [(str, str, bool); 25] = [
+    ("kiapi.board.jobs.RunBoardJobExportSvg", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportDxf", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportPdf", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportPs", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportPng", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportGerbers", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportDrill", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportPosition", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportGencad", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportSpecctraDsn", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportIpc2581", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportIpcD356", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportODB", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportStats", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportIdf", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExport3D", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.board.jobs.RunBoardJobExportRender", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.backplane.RunBoardStructureExport3D", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportSvg", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportDxf", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportPdf", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportPs", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportPng", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportNetlist", "kiapi.common.types.RunJobResponse", true),
+    ("kiapi.schematic.jobs.RunSchematicJobExportBOM", "kiapi.common.types.RunJobResponse", true),
+]
+
+priv fn encode_job_response(status: u64, paths: [str], msg: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, status)
+    for p in paths { if !p.is_empty() { put_text(mut o, 2, p) } }
+    if !msg.is_empty() { put_text(mut o, 3, msg) }
+    good("kiapi.common.types.RunJobResponse", move o)
+}
+
+priv fn job_ok(path: str) -> Reply { encode_job_response(JS_SUCCESS, [path.clone()], "") }
+
+priv fn job_err(msg: str) -> Reply { encode_job_response(JS_ERROR, [], msg) }
+
+priv fn job_from_rc(rc: u8, out_path: str, err_msg: str) -> Reply {
+    if rc == 0 { job_ok(out_path) }
+    else if !err_msg.is_empty() { job_err(err_msg) }
+    else { job_err("export failed with exit code $rc") }
+}
+
+priv fn job_doc_path(s: Server, settings: [u8], want_kind: u64) -> Option<str> {
+    let spec = part(settings, 1)
+    let file = text(spec, 4)
+    if find_doc(s, want_kind, file) is .Some(idx) {
+        return .Some(s.docs[idx].path.clone())
+    }
+    if !file.is_empty() { return .Some(file) }
+    .None
+}
+
+priv fn job_layers_csv(plot_settings: [u8], field_num: u64) -> str {
+    let nums = uints(plot_settings, field_num)
+    let out = "".clone()
+    for n in nums {
+        let name = layer_text(n)
+        if !name.is_empty() {
+            if !out.is_empty() { out.push(",") }
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn append_board_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str, include_border_flag: str) {
+    let layers = job_layers_csv(ps, 1)
+    let common = job_layers_csv(ps, 2)
+    if !out_path.is_empty() { argv.push("-o"); argv.push(out_path.clone()) }
+    if !layers.is_empty() { argv.push("--layers"); argv.push(layers) }
+    if !common.is_empty() { argv.push("--common-layers"); argv.push(common) }
+    let theme = text(ps, 3)
+    if !theme.is_empty() { argv.push("--theme"); argv.push(theme) }
+    let sheet = text(ps, 4)
+    if !sheet.is_empty() { argv.push("--drawing-sheet"); argv.push(sheet) }
+    let variant = text(ps, 5)
+    if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
+    if uint(ps, 6) != 0 { argv.push("--mirror") }
+    if uint(ps, 7) != 0 { argv.push("--black-and-white") }
+    if uint(ps, 8) != 0 { argv.push("--negative") }
+    if has(ps, 9) {
+        let sc = double(ps, 9)
+        if sc > 0.0 { argv.push("--scale"); argv.push("$sc") }
+    }
+    if uint(ps, 10) != 0 { argv.push("--sketch-pads-on-fab-layers") }
+    if uint(ps, 11) != 0 { argv.push("--hide-dnp-footprints-on-fab-layers") }
+    if uint(ps, 12) != 0 { argv.push("--sketch-dnp-footprints-on-fab-layers") }
+    if uint(ps, 13) != 0 { argv.push("--crossout-dnp-footprints-on-fab-layers") }
+    if has(ps, 14) && uint(ps, 14) == 0 { argv.push("--exclude-value") }
+    if has(ps, 15) && uint(ps, 15) == 0 { argv.push("--exclude-refdes") }
+    if uint(ps, 16) != 0 && !include_border_flag.is_empty() { argv.push(include_border_flag.clone()) }
+    if uint(ps, 17) != 0 { argv.push("--subtract-soldermask") }
+    if uint(ps, 18) != 0 { argv.push("--plot-pad-numbers") }
+    let dm = uint(ps, 19)
+    if dm == 1 { argv.push("--drill-shape-opt"); argv.push("0") }
+    else if dm == 2 { argv.push("--drill-shape-opt"); argv.push("1") }
+    else if dm == 3 { argv.push("--drill-shape-opt"); argv.push("2") }
+    if uint(ps, 20) != 0 { argv.push("--use-drill-origin") }
+    if uint(ps, 21) != 0 { argv.push("--check-zones") }
+}
+
+priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str) {
+    if !out_path.is_empty() { argv.push("-o"); argv.push(out_path.clone()) }
+    let sheet = text(ps, 1)
+    if !sheet.is_empty() { argv.push("--drawing-sheet"); argv.push(sheet) }
+    let font = text(ps, 2)
+    if !font.is_empty() { argv.push("--default-font"); argv.push(font) }
+    let variant = text(ps, 3)
+    if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
+    if has(ps, 5) && uint(ps, 5) == 0 { argv.push("--exclude-drawing-sheet") }
+    let pages_f = every(ps, 6)
+    if !pages_f.is_empty() {
+        let pages = "".clone()
+        for f in pages_f {
+            let s = std.bytes.to_str(ps[f.from..f.to]) ?? ""
+            if !s.is_empty() {
+                if !pages.is_empty() { pages.push(",") }
+                pages.push(s)
+            }
+        }
+        if !pages.is_empty() { argv.push("--pages"); argv.push(pages) }
+    }
+    if uint(ps, 7) != 0 { argv.push("--draw-hop-over") }
+    if uint(ps, 8) != 0 { argv.push("--black-and-white") }
+    if has(ps, 10) && uint(ps, 10) == 0 { argv.push("--no-background-color") }
+    let theme = text(ps, 12)
+    if !theme.is_empty() { argv.push("--theme"); argv.push(theme) }
+}
+
+priv fn unit_name_mm_in(u: u64) -> str {
+    // kiapi.common.types.Units: 1=INCHES, 2=MILLIMETERS, 3=MILS
+    if u == 1 { "in" } else { "mm" }
+}
+
+priv fn run_board_plot_job(kind: str, board_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let ps = part(body, 2)
+    let argv: Vec<str> = ["pcb", "export"]
+    if kind == "kiapi.board.jobs.RunBoardJobExportSvg" {
+        argv.push("svg")
+        append_board_plot_args(mut argv, ps, out_path, "")
+        if has(ps, 16) && uint(ps, 16) == 0 { argv.push("--exclude-drawing-sheet") }
+        if uint(body, 3) != 0 { argv.push("--fit-page-to-board") }
+        let prec = uint(body, 4)
+        if prec >= 3 && prec <= 6 { argv.push("--precision"); argv.push("$prec") }
+        let pm = uint(body, 5)
+        if pm == 3 { argv.push("--mode-multi") } else { argv.push("--mode-single") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.plot.board_svg(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportDxf" {
+        argv.push("dxf")
+        append_board_plot_args(mut argv, ps, out_path, "--include-border-title")
+        if uint(body, 3) != 0 { argv.push("--use-contours") }
+        else if uint(body, 4) != 0 { argv.push("--polygon-mode") }
+        let u = uint(body, 5)
+        if u != 0 { argv.push("--output-units"); argv.push(unit_name_mm_in(u)) }
+        let pm = uint(body, 6)
+        if pm == 1 { argv.push("--mode-single") } else { argv.push("--mode-multi") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.plot.board_dxf(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportPdf" {
+        argv.push("pdf")
+        append_board_plot_args(mut argv, ps, out_path, "--include-border-title")
+        if has(body, 3) && uint(body, 3) == 0 { argv.push("--no-front-popups") }
+        if has(body, 4) && uint(body, 4) == 0 { argv.push("--no-back-popups") }
+        if has(body, 5) && uint(body, 5) == 0 { argv.push("--no-metadata") }
+        let pm = uint(body, 7)
+        if pm == 2 || uint(body, 6) != 0 { argv.push("--mode-multipage") }
+        else if pm == 3 { argv.push("--mode-separate") }
+        else { argv.push("--mode-single") }
+        let bg = text(body, 8)
+        if !bg.is_empty() { argv.push("--background-color=$bg") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.plot.board_pdf(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportPs" {
+        argv.push("ps")
+        append_board_plot_args(mut argv, ps, out_path, "--include-border-title")
+        let pm = uint(body, 3)
+        if pm == 1 { argv.push("--mode-single") } else { argv.push("--mode-multi") }
+        if has(body, 4) { argv.push("-C"); argv.push("${double(body, 4)}") }
+        if has(body, 5) { argv.push("-X"); argv.push("${double(body, 5)}") }
+        if has(body, 6) { argv.push("-Y"); argv.push("${double(body, 6)}") }
+        if uint(body, 7) != 0 { argv.push("--force-a4") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.plot.board_ps(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportPng" {
+        argv.push("png")
+        append_board_plot_args(mut argv, ps, out_path, "")
+        let dpi = uint(body, 3)
+        if dpi >= 72 && dpi <= 2400 { argv.push("--dpi"); argv.push("$dpi") }
+        if uint(body, 4) == 1 { argv.push("--no-antialias") }
+        if uint(body, 6) != 0 { argv.push("--use-theme-background") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.plot.board_png(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    job_err("unsupported board plot job: $kind")
+}
+
+priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportNetlist" {
+        let fmt_id = uint(body, 2)
+        let fmt = match fmt_id {
+            1 => "kicadxml", 2 => "kicadsexpr", 3 => "orcadpcb2", 4 => "cadstar",
+            5 => "spice", 6 => "spicemodel", 7 => "pads", 8 => "allegro", _ => "kicadsexpr"
+        }
+        let argv: Vec<str> = ["--format", fmt, "-o", out_path.clone()]
+        let variant = text(body, 3)
+        if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.netlist.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportBOM" {
+        let argv: Vec<str> = ["sch", "export", "bom", "-o", out_path.clone()]
+        let fmt = part(body, 2)
+        let f_delim = text(fmt, 2)
+        if !f_delim.is_empty() { argv.push("--field-delimiter=$f_delim") }
+        let s_delim = text(fmt, 3)
+        if !s_delim.is_empty() { argv.push("--string-delimiter=$s_delim") }
+        let r_delim = text(fmt, 4)
+        if !r_delim.is_empty() { argv.push("--ref-delimiter=$r_delim") }
+        let rr_delim = text(fmt, 5)
+        if !rr_delim.is_empty() { argv.push("--ref-range-delimiter=$rr_delim") }
+        if uint(fmt, 6) != 0 { argv.push("--keep-tabs") }
+        if uint(fmt, 7) != 0 { argv.push("--keep-line-breaks") }
+        if uint(fmt, 8) != 0 { argv.push("--include-byte-order-mark") }
+        let flds = part(body, 3)
+        let sort_f = text(flds, 3)
+        if !sort_f.is_empty() { argv.push("--sort-field=$sort_f") }
+        if uint(flds, 4) == 2 { argv.push("--sort-descending=true") }
+        let flt = text(flds, 5)
+        if !flt.is_empty() { argv.push("--filter=$flt") }
+        if uint(body, 4) != 0 { argv.push("--exclude-dnp") }
+        if has(body, 5) && uint(body, 5) == 0 { argv.push("--no-group-symbols=true") }
+        let variant = text(body, 6)
+        if !variant.is_empty() { argv.push("--variant"); argv.push(variant) }
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.bom_table.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    let ps = part(body, 2)
+    let argv: Vec<str> = ["sch", "export"]
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportSvg" {
+        argv.push("svg")
+        append_sch_plot_args(mut argv, ps, out_path)
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.plot.schematic_svg(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportDxf" {
+        argv.push("dxf")
+        append_sch_plot_args(mut argv, ps, out_path)
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.plot.schematic_dxf(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportPdf" {
+        argv.push("pdf")
+        append_sch_plot_args(mut argv, ps, out_path)
+        if has(body, 3) && uint(body, 3) == 0 { argv.push("--exclude-pdf-property-popups") }
+        if has(body, 4) && uint(body, 4) == 0 { argv.push("--exclude-pdf-hierarchical-links") }
+        if has(body, 5) && uint(body, 5) == 0 { argv.push("--exclude-pdf-metadata") }
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.plot.schematic_pdf(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportPs" {
+        argv.push("ps")
+        append_sch_plot_args(mut argv, ps, out_path)
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.plot.schematic_ps(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.schematic.jobs.RunSchematicJobExportPng" {
+        argv.push("png")
+        append_sch_plot_args(mut argv, ps, out_path)
+        let dpi = uint(body, 3)
+        if dpi >= 72 && dpi <= 2400 { argv.push("--dpi"); argv.push("$dpi") }
+        if uint(body, 4) == 1 { argv.push("--no-antialias") }
+        argv.push(sch_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.plot.schematic_png(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    job_err("unsupported schematic job: $kind")
+}
+
+priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if kind == "kiapi.board.jobs.RunBoardJobExportODB" {
+        return job_err("ODB++ export is unverified")
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportRender" {
+        return job_err("3D raytracing render is not available headless")
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportGencad" {
+        let argv: Vec<str> = ["pcb", "export", "gencad", "-o", out_path.clone()]
+        if uint(body, 2) != 0 { argv.push("--flip-bottom-pads") }
+        if uint(body, 3) != 0 { argv.push("--unique-footprints") }
+        if uint(body, 4) != 0 { argv.push("--store-origin-coord") }
+        if uint(body, 5) != 0 { argv.push("--use-drill-origin") }
+        if uint(body, 6) != 0 { argv.push("--unique-pins") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.gencad.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportSpecctraDsn" {
+        let argv: Vec<str> = ["-o", out_path.clone(), board_path.clone()]
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.specctra.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportStats" {
+        let fmt = if uint(body, 2) == 2 { "json" } else { "report" }
+        let argv: Vec<str> = ["-o", out_path.clone(), "--format", fmt]
+        let u = uint(body, 3)
+        if u != 0 { argv.push("--units"); argv.push(unit_name_mm_in(u)) }
+        if uint(body, 4) != 0 { argv.push("--exclude-footprints-without-pads") }
+        if uint(body, 5) != 0 { argv.push("--subtract-holes-from-board") }
+        if uint(body, 6) != 0 { argv.push("--subtract-holes-from-copper") }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture() } {
+            let rc = kicad_cli.stats.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportIdf" {
+        let argv: Vec<str> = ["-o", out_path.clone()]
+        let u = uint(body, 2)
+        if u == 3 { argv.push("--units"); argv.push("mils") } else { argv.push("--units"); argv.push("mm") }
+        let om = uint(body, 3)
+        if om == 2 { argv.push("--origin"); argv.push("grid") }
+        else if om == 3 { argv.push("--origin"); argv.push("drill") }
+        else if om == 4 { argv.push("--origin"); argv.push("user") }
+        else { argv.push("--origin"); argv.push("center") }
+        if has(body, 5) && uint(body, 5) == 0 { argv.push("--no-unspecified") }
+        if has(body, 6) && uint(body, 6) == 0 { argv.push("--no-dnp") }
+        if uint(body, 7) != 0 { argv.push("--explicit-height") }
+        let pnf = text(body, 8)
+        if !pnf.is_empty() { argv.push("--part-number-field"); argv.push(pnf) }
+        argv.push(board_path.clone())
+        provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let rc = kicad_cli.idf.run(argv.view_of())
+            let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+            return job_from_rc(rc, out_path, err.trim())
+        }
+    }
+    let raw = std.sys.Fs.read_text(board_path) catch { _ => return job_err("could not read board $board_path") }
+    let model = kicad_cli.model.checked_board(kicad_cli.plot.known_layers(raw), board_path) catch {
+        kicad_sexpr.Bad { at } => return job_err("malformed board $board_path at byte $at")
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportIpcD356" {
+        let content = kicad_cli.ipcd356.export_ipcd356(model, kicad_cli.ipcd356.IpcD356Options {})
+        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
+        return job_ok(out_path)
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportIpc2581" {
+        let cfg = kicad_cli.ipc2581.Ipc2581Config {
+            inches: uint(body, 4) == 1,
+            precision: if has(body, 6) { uint(body, 6) } else { 6 },
+            bom_rev: text(body, 13),
+        }
+        let xml = kicad_cli.ipc2581.export_ipc2581_with_config(model, cfg)
+        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(xml)) catch { _ => return job_err("failed to write $out_path") }
+        return job_ok(out_path)
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportPosition" {
+        let side_n = uint(body, 10)
+        let side = if side_n == 1 { "front" } else if side_n == 2 { "back" } else { "both" }
+        let fmt_n = uint(body, 12)
+        let opts = kicad_cli.pos.PosOptions {
+            ascii: fmt_n != 2,
+            side,
+            inches: uint(body, 11) == 1,
+            pos_origin: !has(body, 2) || uint(body, 2) != 0,
+            smd_only: uint(body, 3) != 0,
+            exclude_th: uint(body, 4) != 0,
+            exclude_dnp: uint(body, 5) != 0,
+            exclude_bom: uint(body, 6) != 0,
+            negate_bottom: uint(body, 7) != 0,
+        }
+        let content = kicad_cli.pos.export_pos(model, opts)
+        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
+        return job_ok(out_path)
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportDrill" {
+        let dir = if out_path.is_empty() { "." } else { out_path.clone() }
+        std.sys.Fs.make_dir_all(dir) catch { _ => return job_err("failed to create $dir") }
+        let exc = part(body, 6)
+        let opts = kicad_cli.drill.DrillOptions {
+            gerber: uint(body, 2) == 2,
+            inches: uint(body, 3) == 1,
+            plot_origin: uint(body, 4) == 2,
+            split_pth_npth: !has(exc, 3) || uint(exc, 3) == 0,
+            mirror: uint(exc, 1) != 0,
+            minimal: uint(exc, 2) != 0,
+            route: uint(exc, 4) != 0,
+            precision: if uint(body, 12) == 1 { 5 } else { 6 },
+            tenting: uint(body, 13) != 0,
+        }
+        let out = kicad_cli.drill.export_excellon(model, opts)
+        let written: Vec<str> = []
+        let leaf = kicad_cli.paths.leaf(board_path)
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..(leaf.len() - 10)].clone() } else { leaf }
+        if !opts.split_pth_npth && !out.merged.is_empty() {
+            let p = kicad_cli.paths.join(dir, "$stem.drl")
+            std.sys.Fs.write_atomic(p, std.bytes.of_str(out.merged)) catch { _ => return job_err("failed to write $p") }
+            written.push(p)
+        } else {
+            if !out.pth.is_empty() {
+                let p = kicad_cli.paths.join(dir, "$stem-PTH.drl")
+                std.sys.Fs.write_atomic(p, std.bytes.of_str(out.pth)) catch { _ => return job_err("failed to write $p") }
+                written.push(p)
+            }
+            if !out.npth.is_empty() {
+                let p = kicad_cli.paths.join(dir, "$stem-NPTH.drl")
+                std.sys.Fs.write_atomic(p, std.bytes.of_str(out.npth)) catch { _ => return job_err("failed to write $p") }
+                written.push(p)
+            }
+        }
+        return encode_job_response(JS_SUCCESS, written.view_of(), "")
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExportGerbers" {
+        let dir = if out_path.is_empty() { "." } else { out_path.clone() }
+        std.sys.Fs.make_dir_all(dir) catch { _ => return job_err("failed to create $dir") }
+        let ps = part(body, 2)
+        let nums = uints(ps, 1)
+        let layers: Vec<str> = []
+        for n in nums {
+            let name = layer_text(n)
+            if !name.is_empty() { layers.push(name) }
+        }
+        if layers.is_empty() { layers = ["F.Cu", "B.Cu", "Edge.Cuts"] }
+        let common_nums = uints(ps, 2)
+        let common: Vec<str> = []
+        for n in common_nums {
+            let name = layer_text(n)
+            if !name.is_empty() { common.push(name) }
+        }
+        let use_protel = !has(body, 8) || uint(body, 8) != 0
+        let gopts = kicad_cli.gerber.GerberOptions {
+            precision: if uint(body, 9) == 1 { 5 } else { 6 },
+            drill_origin: uint(ps, 20) != 0,
+            negative: uint(ps, 8) != 0,
+            macros: uint(body, 7) == 0,
+            x2: !has(body, 6) || uint(body, 6) != 0,
+            netlist: !has(body, 5) || uint(body, 5) != 0,
+            protel_ext: use_protel,
+        }
+        let leaf = kicad_cli.paths.leaf(board_path)
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..(leaf.len() - 10)].clone() } else { leaf }
+        let written: Vec<str> = []
+        for lay in layers {
+            let gbr = kicad_cli.gerber.export_with_overlays(model, lay, gopts, common.view_of())
+            let safe = lay.replace(".", "_")
+            let ext = if use_protel { kicad_cli.gerber.protel_extension(lay, model.copper_layers) } else { "gbr" }
+            let p = kicad_cli.paths.join(dir, "$stem-$safe.$ext")
+            std.sys.Fs.write_atomic(p, std.bytes.of_str(gbr)) catch { _ => return job_err("failed to write $p") }
+            written.push(p)
+        }
+        return encode_job_response(JS_SUCCESS, written.view_of(), "")
+    }
+    if kind == "kiapi.board.jobs.RunBoardJobExport3D" {
+        let fmt = uint(body, 3)
+        // 1=STEP, 2=STEPZ, 3=BREP, 4=XAO, 5=GLB, 6=VRML, 7=PLY, 8=STL
+        let sopts = kicad_cli.step.StepOptions {
+            drill_origin: uint(body, 10) != 0,
+            infer_outline: true,
+        }
+        if fmt == 0 || fmt == 1 {
+            let step = kicad_cli.step.export_step(model, sopts)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(step)) catch { _ => return job_err("failed to write $out_path") }
+            return job_ok(out_path)
+        }
+        if fmt == 3 {
+            let content = kicad_cli.brep.export_brep(model, sopts)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
+            return job_ok(out_path)
+        }
+        if fmt == 4 {
+            let content = kicad_cli.brep.export_xao(model, sopts, kicad_cli.paths.leaf(board_path))
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
+            return job_ok(out_path)
+        }
+        if fmt == 5 {
+            let ox = if uint(body, 10) != 0 { model.aux_x } else { 0 }
+            let oy = if uint(body, 10) != 0 { model.aux_y } else { 0 }
+            let glb = kicad_cli.mesh3d.export_glb_with_origin(model, ox, oy)
+            std.sys.Fs.write_atomic(out_path, glb.view_of()) catch { _ => return job_err("failed to write $out_path") }
+            return job_ok(out_path)
+        }
+        if fmt == 8 {
+            let ox = if uint(body, 10) != 0 { model.aux_x } else { 0 }
+            let oy = if uint(body, 10) != 0 { model.aux_y } else { 0 }
+            let stl = kicad_cli.mesh3d.export_stl_binary_with_origin(model, ox, oy)
+            std.sys.Fs.write_atomic(out_path, stl.view_of()) catch { _ => return job_err("failed to write $out_path") }
+            return job_ok(out_path)
+        }
+        return job_err("3D export format $fmt is not supported headless")
+    }
+    job_err("unsupported board export job: $kind")
+}
+
+/// Dispatcher for `RunBoardJobExport*`, `RunSchematicJobExport*`, and `RunBoardStructureExport3D`.
+priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    if c.kind == "kiapi.backplane.RunBoardStructureExport3D" {
+        let inner = part(body, 1)
+        let settings = part(inner, 1)
+        let out_path = text(settings, 2)
+        let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
+        return .Some(run_board_fab_job("kiapi.board.jobs.RunBoardJobExport3D", bp, out_path, inner))
+    }
+    if c.kind.starts_with("kiapi.board.jobs.RunBoardJobExport") {
+        let settings = part(body, 1)
+        let out_path = text(settings, 2)
+        let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
+        if c.kind == "kiapi.board.jobs.RunBoardJobExportSvg" || c.kind == "kiapi.board.jobs.RunBoardJobExportDxf"
+            || c.kind == "kiapi.board.jobs.RunBoardJobExportPdf" || c.kind == "kiapi.board.jobs.RunBoardJobExportPs"
+            || c.kind == "kiapi.board.jobs.RunBoardJobExportPng" {
+            return .Some(run_board_plot_job(c.kind, bp, out_path, body))
+        }
+        return .Some(run_board_fab_job(c.kind, bp, out_path, body))
+    }
+    if c.kind.starts_with("kiapi.schematic.jobs.RunSchematicJobExport") {
+        let settings = part(body, 1)
+        let out_path = text(settings, 2)
+        let .Some(sp) = job_doc_path(s, settings, DOC_SCH) else { return .Some(job_err("no open schematic document")) }
+        return .Some(run_sch_job(c.kind, sp, out_path, body))
+    }
+    .None
+}
+
+test "jobs_rpc builds board and schematic plot CLI arguments from proto" {
+    let ps = std.bytes.Bytes.new()
+    put_uint(mut ps, 1, F_CU)
+    put_uint(mut ps, 1, B_CU)
+    put_text(mut ps, 3, "user")
+    put_bool(mut ps, 7, true)
+    put_uint(mut ps, 19, 2)
+    let argv: Vec<str> = []
+    append_board_plot_args(mut argv, ps.view_of(), "/out/b.svg", "--include-border-title")
+    let joined = std.text.join(argv, " ")
+    assert joined.contains("-o /out/b.svg")
+    assert joined.contains("--layers F.Cu,B.Cu")
+    assert joined.contains("--theme user")
+    assert joined.contains("--black-and-white")
+    assert joined.contains("--drill-shape-opt 1")
+}
+
+priv struct TaskRecord {
+    token: str
+    kind: str
+    state: u64
+    error: str = ""
+    result_kind: str = ""
+    result_body: std.bytes.Bytes
+}
+
+priv const JOBS_TASK_COMMANDS: [(str, str, bool); 7] = [
+    ("kiapi.board.tasks.StartRefillZonesTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.board.tasks.StartDrcTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.board.tasks.GetDrcTaskResult", "kiapi.board.tasks.DrcTaskResult", false),
+    ("kiapi.schematic.tasks.StartErcTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.schematic.tasks.GetErcTaskResult", "kiapi.schematic.tasks.ErcTaskResult", false),
+    ("kiapi.common.tasks.GetTaskStatus", "kiapi.common.tasks.TaskStatusResponse", false),
+    ("kiapi.backplane.embed.RunChecks", "kiapi.backplane.embed.RunChecksResponse", true),
+]
+
+priv fn encode_start_task_response(token: str) -> Reply {
+    let tok = std.bytes.Bytes.new()
+    put_text(mut tok, 1, token)
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, tok)
+    good("kiapi.common.tasks.StartTaskResponse", move o)
+}
+
+priv fn encode_task_status_response(state: u64, err: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, state)
+    if !err.is_empty() { put_text(mut o, 2, err) }
+    good("kiapi.common.tasks.TaskStatusResponse", move o)
+}
+
+priv fn encode_run_checks_response(progress_id: u64) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, progress_id)
+    good("kiapi.backplane.embed.RunChecksResponse", move o)
+}
+
+priv fn sev_proto(sev: str) -> u64 {
+    if sev == "error" { 1 }
+    else if sev == "warning" { 2 }
+    else if sev == "ignore" { 3 }
+    else if sev == "exclusion" { 4 }
+    else { 0 }
+}
+
+priv fn encode_drc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    let excluded_count: i64 = 0
+    let lists: [str; 3] = ["violations", "unconnected_items", "schematic_parity"]
+    for lname in lists {
+        if v.get_view(lname) is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(item) = arr.at_view(i) else { continue }
+                let m = std.bytes.Bytes.new()
+                let pos_v = item.get_view("pos")
+                if pos_v is .Some(pv) {
+                    let pmsg = std.bytes.Bytes.new()
+                    let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
+                    let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
+                    put_int(mut pmsg, 1, x)
+                    put_int(mut pmsg, 2, y)
+                    put_message(mut m, 2, pmsg)
+                }
+                if item.get_view("items") is .Some(its) && its.is_array() {
+                    for j in 0..its.len() {
+                        let .Some(it) = its.at_view(j) else { continue }
+                        let uid = js(it, "uuid")
+                        if !uid.is_empty() {
+                            let km = std.bytes.Bytes.new()
+                            put_text(mut km, 1, uid)
+                            put_message(mut m, 3, km)
+                        }
+                    }
+                }
+                let rule = js(item, "type")
+                if !rule.is_empty() { put_text(mut m, 5, rule) }
+                let desc = js(item, "description")
+                if !desc.is_empty() { put_text(mut m, 6, desc) }
+                let sev = sev_proto(js(item, "severity"))
+                if sev != 0 { put_uint(mut m, 7, sev) }
+                let is_excl = jb(item, "excluded") || sev == 4
+                if is_excl {
+                    put_bool(mut m, 8, true)
+                    excluded_count += 1
+                }
+                put_message(mut out, 1, m)
+            }
+        }
+    }
+    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    out
+}
+
+priv fn encode_erc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    let excluded_count: i64 = 0
+    if v.get_view("sheets") is .Some(sheets) && sheets.is_array() {
+        for si in 0..sheets.len() {
+            let .Some(sh) = sheets.at_view(si) else { continue }
+            if sh.get_view("violations") is .Some(arr) && arr.is_array() {
+                for i in 0..arr.len() {
+                    let .Some(item) = arr.at_view(i) else { continue }
+                    let m = std.bytes.Bytes.new()
+                    if item.get_view("pos") is .Some(pv) {
+                        let pmsg = std.bytes.Bytes.new()
+                        let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
+                        let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
+                        put_int(mut pmsg, 1, x)
+                        put_int(mut pmsg, 2, y)
+                        put_message(mut m, 2, pmsg)
+                    }
+                    let desc = js(item, "description")
+                    if !desc.is_empty() { put_text(mut m, 8, desc) }
+                    let sev = sev_proto(js(item, "severity"))
+                    if sev != 0 { put_uint(mut m, 9, sev) }
+                    let is_excl = jb(item, "excluded") || sev == 4
+                    if is_excl {
+                        put_bool(mut m, 10, true)
+                        excluded_count += 1
+                    }
+                    put_message(mut out, 1, m)
+                }
+            }
+        }
+    }
+    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    out
+}
+
+test "jobs_rpc encodes DrcTaskResult, ErcTaskResult, and TaskStatusResponse" {
+    let drc_json = r#"{"violations":[{"type":"clearance","description":"Clearance violation","severity":"error","pos":{"x":1.5,"y":2.0},"items":[{"uuid":"u-1"}]},{"type":"silk","description":"Ignored","severity":"exclusion","excluded":true}]}"#
+    let dres = encode_drc_task_result_from_json(drc_json)
+    assert every(dres.view_of(), 1).len() == 2
+    assert int(dres.view_of(), 3) == 1
+
+    let erc_json = r#"{"sheets":[{"violations":[{"description":"Pin not connected","severity":"error","pos":{"x":10.0,"y":20.0}}]}]}"#
+    let eres = encode_erc_task_result_from_json(erc_json)
+    assert every(eres.view_of(), 1).len() == 1
+    assert int(eres.view_of(), 3) == 0
+
+    let st = encode_start_task_response("drc-1")
+    assert st.code == OK && text(part(st.body.view_of(), 1), 1) == "drc-1"
+    let ts = encode_task_status_response(TS_COMPLETED, "")
+    assert ts.code == OK && uint(ts.body.view_of(), 1) == TS_COMPLETED
+    let rc = encode_run_checks_response(7)
+    assert rc.code == OK && uint(rc.body.view_of(), 1) == 7
+}
+
+priv fn run_drc_for_doc(s: Server, idx: u64, all_tracks: bool, parity: bool) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let d = s.docs[idx]
+    let now = kicad_doc.render(d.src) catch { _ => return (false, "the board cannot be written", std.bytes.Bytes.new()) }
+    if d.version < 20200922 { now = kicad_cli.plot.known_layers(now) }
+    if kicad_cli.plot.lettered(d.path, now, "") is .Some(full) { now = move full }
+    let home = s.libraries ?? kicad_cli.erc.library_home()
+    let req = "{\"path\":${std.json.encode(d.path)},\"text\":${std.json.encode(now)},\"all_track_errors\":$all_tracks,\"schematic_parity\":$parity,\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
+    let out: Option<str> = .None
+    provide { std.tasks.Tasks.Deterministic } {
+        out = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => return (false, "DRC failed", std.bytes.Bytes.new()) }
+    }
+    let raw = out ?? "{}"
+    (true, "", encode_drc_task_result_from_json(raw))
+}
+
+priv fn run_erc_for_doc(s: Server, idx: u64) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env } {
+    let d = s.docs[idx]
+    let now = kicad_doc.render(d.src) catch { _ => return (false, "the schematic cannot be written", std.bytes.Bytes.new()) }
+    let home = s.libraries ?? kicad_cli.erc.library_home()
+    let path_j = std.json.encode(d.path)
+    let req = "{\"path\":$path_j,\"texts\":{$path_j:${std.json.encode(now)}},\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
+    let out = eeschema.erc.dispatch("SchRunErc", req) catch { _ => return (false, "ERC failed", std.bytes.Bytes.new()) }
+    let raw = out ?? "{}"
+    (true, "", encode_erc_task_result_from_json(raw))
+}
+
+/// Dispatcher for `StartRefillZonesTask`, `StartDrcTask`, `GetDrcTaskResult`,
+/// `StartErcTask`, `GetErcTaskResult`, `GetTaskStatus`, and `RunChecks`.
+priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    if c.kind == "kiapi.common.tasks.GetTaskStatus" {
+        let tok = text(part(body, 1), 1)
+        for t in s.tasks {
+            if t.token == tok { return .Some(encode_task_status_response(t.state, t.error)) }
+        }
+        return .Some(refuse(BAD, "unknown task token: $tok"))
+    }
+    if c.kind == "kiapi.board.tasks.GetDrcTaskResult" || c.kind == "kiapi.schematic.tasks.GetErcTaskResult" {
+        let tok = text(part(body, 1), 1)
+        for t in s.tasks {
+            if t.token == tok {
+                if t.state != TS_COMPLETED { return .Some(refuse(INTERNAL, if t.error.is_empty() { "task did not complete" } else { t.error })) }
+                return .Some(good(t.result_kind, t.result_body.clone()))
+            }
+        }
+        return .Some(refuse(INTERNAL, "unknown task token: $tok"))
+    }
+    if c.kind == "kiapi.board.tasks.StartRefillZonesTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "refill-${s.jobs}"
+        let rep = refill_zones(mut s.docs[idx], c, body)
+        let ok = rep.code == OK
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "refill",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: if ok { "" } else { rep.words.clone() },
+            result_kind: "google.protobuf.Empty",
+            result_body: std.bytes.Bytes.new(),
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.board.tasks.StartDrcTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "drc-${s.jobs}"
+        let all_tracks = uint(body, 2) != 0
+        let parity = uint(body, 3) != 0
+        let (ok, err, res_bytes) = run_drc_for_doc(s, idx, all_tracks, parity)
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "drc",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: err,
+            result_kind: "kiapi.board.tasks.DrcTaskResult",
+            result_body: move res_bytes,
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.schematic.tasks.StartErcTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "erc-${s.jobs}"
+        let (ok, err, res_bytes) = run_erc_for_doc(s, idx)
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "erc",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: err,
+            result_kind: "kiapi.schematic.tasks.ErcTaskResult",
+            result_body: move res_bytes,
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.backplane.embed.RunChecks" {
+        let fkind = uint(body, 1)
+        if fkind == 1 {
+            let .Some(idx) = find_doc(s, DOC_PCB, "") else { return .Some(unhandled(c.kind)) }
+            if uint(body, 2) != 0 {
+                let _ = refill_zones(mut s.docs[idx], c, [])
+            }
+            let _ = run_drc_for_doc(s, idx, false, uint(body, 3) != 0)
+            s.jobs += 1
+            return .Some(encode_run_checks_response(s.jobs))
+        }
+        if fkind == 2 {
+            let .Some(idx) = find_doc(s, DOC_SCH, "") else { return .Some(unhandled(c.kind)) }
+            let _ = run_erc_for_doc(s, idx)
+            s.jobs += 1
+            return .Some(encode_run_checks_response(s.jobs))
+        }
+        return .Some(refuse(BAD, "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"))
+    }
+    .None
+}
