@@ -45,6 +45,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
         ),
         "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
+        "table" => Figure::Table(Box::new(plates::table_box(n)?)),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
         "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
         "gr_curve" => Figure::Curve(corners(n)?.try_into().ok()?),
@@ -83,6 +84,7 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             }
         }
         ("image", Figure::Picture(p)) => pictures::write_box(n, p),
+        ("table", Figure::Table(t)) => plates::write_table_box(n, t)?,
         ("gr_circle", Figure::Circle(c, e)) => {
             set("center", c);
             set("end", e);
@@ -253,6 +255,23 @@ mod tests {
         let doubled = moved.moved(Grip::Corner(0, 2), [tl[0] + (br[0] - tl[0]) * 2., tl[1] + (br[1] - tl[1]) * 2.]);
         put(&mut img, &doubled).unwrap();
         assert!((img.get("scale").and_then(|s| s.num(0)).unwrap() - 2.).abs() < 1e-4);
+
+        // Table handles resize columns and rows and re-lay out cells.
+        let mut tbl = sexpr::parse(
+            r#"(table (column_count 2) (layer "F.SilkS") (column_widths 4 6) (row_heights 2 3)
+                (cells
+                    (table_cell "A1" (start 0 0) (end 4 2))
+                    (table_cell "B1" (start 4 0) (end 10 2))
+                    (table_cell "A2" (start 0 2) (end 4 5))
+                    (table_cell "B2" (start 4 2) (end 10 5))))"#,
+        )
+        .unwrap();
+        let tf = figure(&tbl).unwrap();
+        let resized = tf.moved(Grip::Side(0, 0), [7., 2.5]).moved(Grip::Side(1, 0), [6.5, 4.]);
+        put(&mut tbl, &resized).unwrap();
+        assert_eq!(tbl.get("column_widths").and_then(|w| w.num(0)), Some(7.));
+        assert_eq!(tbl.get("row_heights").and_then(|h| h.num(0)), Some(4.));
+        assert_eq!(tbl.get("cells").unwrap().all("table_cell").nth(1).unwrap().xy("start"), Some([7., 0.]));
     }
 
     /// On KICAD_TEST_BOARD: every zone and drawing has a corner moved, some get or lose one, and

@@ -187,6 +187,41 @@ fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
 pub(super) fn layout(table: &mut Sexpr) -> R<()> {
     layout_table(table, None)
 }
+
+pub(super) fn table_box(table: &Sexpr) -> Option<crate::editors::corners::TableBox> {
+    if table.key() != "table" {
+        return None;
+    }
+    let read_sizes = |key: &str| -> Option<Vec<f64>> {
+        let s = table.get(key)?;
+        let vals: Option<Vec<f64>> = (0..s.items().len().saturating_sub(1)).map(|i| s.num(i)).collect();
+        vals.filter(|v| !v.is_empty() && v.iter().all(|&x| x > 0.))
+    };
+    let widths = read_sizes("column_widths")?;
+    let heights = read_sizes("row_heights")?;
+    let all = cells(table);
+    if all.is_empty() || widths.len().checked_mul(heights.len()) != Some(all.len()) {
+        return None;
+    }
+    let (origin, angle) = if let Some(at) = all[0].xy("at") {
+        (at, all[0].get("at").and_then(|a| a.num(2)).unwrap_or(0.))
+    } else {
+        let a = all[0].xy("start")?;
+        let b = all[0].xy("end")?;
+        let angle = all[0].get("angle").and_then(|v| v.num(0)).unwrap_or(0.);
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let center = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        let (hw, hh) = (widths[0] / 2., heights[0] / 2.);
+        ([center[0] - cos * hw - sin * hh, center[1] - cos * hh + sin * hw], angle)
+    };
+    Some(crate::editors::corners::TableBox { origin, angle, widths, heights })
+}
+
+pub(super) fn write_table_box(table: &mut Sexpr, box_: &crate::editors::corners::TableBox) -> R<()> {
+    table.set(list("column_widths", box_.widths.iter().map(|&v| num(v))));
+    table.set(list("row_heights", box_.heights.iter().map(|&v| num(v))));
+    layout_table(table, None)
+}
 fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {

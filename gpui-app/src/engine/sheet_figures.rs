@@ -53,6 +53,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
         ),
         "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
+        "table" => Figure::Table(Box::new(plates::table_box(n)?)),
         "circle" => {
             let (c, r) = (n.xy("center")?, n.get("radius")?.num(0)?);
             Figure::Circle(c, [c[0] + r, c[1]])
@@ -104,6 +105,12 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             let mut p = **p;
             p.center = p.center.map(exact);
             pictures::write_box(n, &p);
+        }
+        Figure::Table(t) => {
+            let mut t = (**t).clone();
+            t.widths.iter_mut().for_each(|v| *v = exact(*v));
+            t.heights.iter_mut().for_each(|v| *v = exact(*v));
+            plates::write_table_box(n, &t)?;
         }
         Figure::Circle(c, e) => {
             set("center", c);
