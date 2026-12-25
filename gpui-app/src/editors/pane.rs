@@ -159,7 +159,17 @@ type RouteAim = (u64, String, XY, Vec<crate::engine::RouteTarget>);
 
 fn nearest_target(aim: &RouteAim, head: XY) -> Option<crate::engine::RouteTarget> {
     let distance = |p: XY| (head[0] - p[0]).powi(2) + (head[1] - p[1]).powi(2);
-    aim.3.iter().min_by(|a, b| distance(a.at).total_cmp(&distance(b.at))).copied()
+    // Island iteration order varies. Break ties by position, then prefer the
+    // widest bore at a shared endpoint so a track cannot hide a through via.
+    let coord = |a: f64, b: f64| if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) };
+    aim.3.iter().min_by(|a, b| {
+        distance(a.at).total_cmp(&distance(b.at))
+            .then_with(|| coord(a.at[0], b.at[0]))
+            .then_with(|| coord(a.at[1], b.at[1]))
+            .then_with(|| b.hole_layers.count_ones().cmp(&a.hole_layers.count_ones()))
+            .then_with(|| b.layers.count_ones().cmp(&a.layers.count_ones()))
+            .then_with(|| (a.layers, a.hole_layers).cmp(&(b.layers, b.hole_layers)))
+    }).copied()
 }
 
 struct Pick<'a> {
@@ -5028,6 +5038,14 @@ mod tests {
         let mut aim: RouteAim = (1, "N".into(), [0.; 2], vec![back, inner]);
         assert_eq!(nearest_target(&aim, [5., 0.]), Some(back));
         assert_eq!(nearest_target(&aim, [0., 1.]), Some(inner));
+        let through = RouteTarget { at: [6., -0.], layers: 85, hole_layers: 85 };
+        let blind = RouteTarget { layers: 68, hole_layers: 68, ..back };
+        aim.3.extend([blind, through]);
+        for _ in 0..2 {
+            assert_eq!(nearest_target(&aim, [6., 0.]), Some(through));
+            assert_eq!(nearest_target(&aim, [3., 1.]), Some(inner));
+            aim.3.reverse();
+        }
         aim.3.clear();
         assert_eq!(nearest_target(&aim, [0.; 2]), None);
     }
