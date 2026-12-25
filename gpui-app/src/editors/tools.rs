@@ -1361,7 +1361,7 @@ impl Tools {
     }
     /// Whether what is selected are pins of sheets, which go along the edges.
     fn holds_pins(&self) -> bool {
-        self.keeps_wires && !self.selection.is_empty() && self.selection.iter().all(|id| crate::engine::is_piece(*id))
+        self.keeps_wires && !self.selection.is_empty() && self.selection.iter().all(|id| crate::engine::is_piece(*id) && !crate::engine::is_sheet_field(*id))
     }
     /// How the next part lies at `at`.
     fn lies(&self, at: XY) -> Twist {
@@ -1932,7 +1932,7 @@ impl Tools {
                             self.select(if with.contains(id) { with } else { pulls }, mods);
                         }
                         if self.keeps_wires && !self.holds_pins() {
-                            self.selection.retain(|id| !crate::engine::is_piece(*id));
+                            self.selection.retain(|id| !crate::engine::is_piece(*id) || crate::engine::is_sheet_field(*id));
                         }
                         Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
                     }

@@ -128,6 +128,9 @@ impl Doc {
             return Ok(Pivot::At(self.middle_of_sheet(ids[0])?));
         }
         if let [id] = ids {
+            if pieces::is_sheet_field(*id) {
+                return Ok(Pivot::At(self.field_node(*id)?.xy("at").ok_or("The field has no place")?));
+            }
             let t = self.raw(*id)?;
             let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
             if (t.uuid_hi, t.uuid_lo) == (0, 0) {
@@ -143,6 +146,11 @@ impl Doc {
         // Texts do not count beside others. Alone, the middle is that of their places.
         let (mut rest, mut sum) = (vec![], [0.; 2]);
         for id in ids {
+            // The room that a field takes counts, as that of any item.
+            if pieces::is_sheet_field(*id) {
+                rest.push(*id);
+                continue;
+            }
             let t = self.get(*id)?;
             if t.kind == KB_ITEM_LABEL || t.kind == KB_ITEM_TEXT && self.expression(t)?.key() == "text" {
                 sum = [sum[0] + mm(t.at_x) as f64, sum[1] + mm(t.at_y) as f64];

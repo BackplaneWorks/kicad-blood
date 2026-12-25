@@ -132,6 +132,8 @@ mod sheet_rule_area;
 pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
+#[path = "sheet_fields.rs"]
+mod sheet_fields;
 #[path = "sheet_settings.rs"]
 pub(crate) mod sheet_settings;
 #[path = "autoplace.rs"]
@@ -2149,7 +2151,10 @@ impl Session for Doc {
         }
         if let Some(mut batch) = self.rewrite(edit)? {
             let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
-            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. });
+            // A field is written with its symbol, but no pin goes anywhere.
+            let ids = crate::editors::shared::touches(edit).0;
+            let fields = !ids.is_empty() && ids.iter().all(|id| pieces::is_sheet_field(*id));
+            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -2252,6 +2257,9 @@ impl Session for Doc {
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
         let t = self.raw(id)?;
+        if pieces::is_sheet_field(id) {
+            return self.field_properties(id);
+        }
         if pieces::is_piece(id) && self.kind == KB_DOC_SCHEMATIC {
             let say = |k: &str, v: &str| (k.to_owned(), v.to_owned(), false);
             let place = [say("X", &mm(t.at_x).to_string()), say("Y", &mm(t.at_y).to_string())];

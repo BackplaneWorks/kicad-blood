@@ -412,9 +412,12 @@ impl Doc {
         if self.are_sheet_pins(ids) {
             return self.drag_pins(ids, delta);
         }
-        self.dragged_on_sheet(&self.pulled(ids)?, ids, delta)
+        let pulled = self.pulled(ids)?;
+        let mut batch = self.dragged_on_sheet(&pulled, ids, delta)?;
+        self.drag_fields(ids, &pulled.ids, delta, &mut batch)?;
+        Ok(batch)
     }
-    /// What `pulled` makes of the sheet. Pins among it are left to the caller.
+    /// What `pulled` makes of the sheet. Pins and fields among it are left to the caller.
     pub(super) fn dragged_on_sheet(&self, pulled: &Pulled, ids: &[u64], delta: XY) -> R<Batch> {
         let laid = pulled.lay(delta);
         let mut batch = Batch::default();

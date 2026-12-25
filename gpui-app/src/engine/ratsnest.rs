@@ -212,24 +212,30 @@ impl Doc {
 
     /// Like `hit`, among what `scene` shows.
     pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
-        // On a sheet this asks for the symbol, not for its pin.
+        // On a sheet this asks for the symbol, not for its pin or its field.
         let sheet = self.kind == KB_DOC_SCHEMATIC;
-        Ok(self.hits_seen(at, t, scene)?.into_iter().find(|id| !sheet || !pieces::is_piece(*id)))
+        let Some(id) = self.hits_seen(at, t, scene)?.into_iter().find(|id| !sheet || !pieces::is_piece(*id) || pieces::is_sheet_field(*id)) else { return Ok(None) };
+        if sheet { self.owner(id).map(Some) } else { Ok(Some(id)) }
     }
     /// All of what `hit_seen` takes the first of, so that a caller can pass over some.
     pub(super) fn hits_seen(&self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
         let mut found = vec![];
+        let mut near = vec![];
         for (i, id) in self.places_matching(at, t, scene, |_| true)? {
             // What can be picked by itself comes before what it belongs to.
             found.extend(self.pieces.of.get(i as usize).copied().filter(|p| *p != 0));
-            found.push(id);
+            // A symbol is not where its fields are.
+            if !found.last().is_some_and(|f| pieces::is_sheet_field(*f)) {
+                found.push(id);
+            }
         }
         if self.kind == KB_DOC_SCHEMATIC {
-            self.pins_first(at, &mut found)?;
+            near = self.pins_first(at, &mut found)?;
         }
         if found.is_empty() && self.kind == KB_DOC_SCHEMATIC {
             found.extend(self.body_at(at, scene));
         }
+        found.extend(near);
         Ok(found)
     }
     /// The symbol whose body has `at` in its box, also where nothing is drawn: the one with the nearest middle.
