@@ -1,54 +1,88 @@
-"""Compares item properties in custom rules with KiCad.
-property_oracle.py KICAD_CLI PROBE BOARDS SEED [names]. PROBE is drc_probe.check. Writes boards with random items of every kind and assertion rules on their properties to a temporary directory; DUMP=dir keeps them. Boards with 199 reports reached KiCad's limit and are left out."""
-import collections,json,os,random,re,shutil,subprocess,sys,tempfile
+"""What ${PROPERTY.NAME} reads in random footprints, against KiCad.
+
+Each footprint's value names one property; the parity check says what it reads, as no symbol has that value.
+
+usage: property_oracle.py KICAD_CLI OURS [BOARDS] [SEED]     (OURS is kicad_cli.main.main; DUMP=1 prints KiCad's side)"""
+import json, os, random, re, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
-sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-from property_boards import Gen,PROPERTIES,HEAD,build
-K,P,N,S=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); ONLY=sys.argv[5].split(',') if len(sys.argv)>5 else None
-ROOT=os.environ.get('DUMP') or tempfile.mkdtemp()
-def rule(r,g,name,kind):
-    f='A.'+name.replace(' ',r.choice('_ ') if False else '_')
-    if kind=='bool': return f'{f} {r.choice(["==","!="])} {r.choice("01")}*1'
-    if kind=='size':
-        if r.random()<.1: return f'{f} {r.choice(["==","!="])} null'
-        v=r.choice(g.nums+[0,0.1,0.5,1]); o=r.choice(['==','==','>','>=','<','!='])
-        return f'{f} {o} {r.choice([v,v,v,round(v/2,4),-v])}mm'
-    if kind=='number':
-        if r.random()<.1: return f'{f} == null'
-        return f'{f} {r.choice(["==",">",">=","<"])} {r.choice(g.nums+[0,1,2,7,45,90,180,270,-90,30.5,600,820,900,30,300,1000])}*1'
-    v=r.choice(list(kind)+g.strs) if isinstance(kind,tuple) else r.choice(g.strs+['','*','?*'])
-    if r.random()<.1: v=v[:2]+'*'
-    return f"{f} {r.choice(['==','==','!='])} '{v}'"
+from pathlib import Path
+
+KICAD, OURS = sys.argv[1:3]
+BOARDS, SEED = [int(x) for x in sys.argv[3:5] + ["4", "1"][len(sys.argv) - 3:]]
+NAMES = """Layer|Orientation|Scale X|Scale Y|Reference|Library Link|Library Description|Keywords|Height|Component Class|Footprint Type
+Not in Schematic|Exclude From Position Files|Exclude From Bill of Materials|Exclude From Simulation|Do not Populate
+Exempt From Courtyard Requirement|Clearance Override|Solderpaste Margin Override|Solderpaste Margin Ratio Override|Zone Connection Style
+Parent|Position X|Position Y|Locked|Region|Regional Stack|Allowed Copper|Type|Value|Datasheet|Description|Note|My Field|odd_name|Width|""".replace("\n", "|").split("|")
+
+
+def make(r, d):
+    n, parts, symbols = 0, [], []
+    root = str(uuid.UUID(int=r.getrandbits(128)))
+    num = lambda *a: "%.6g" % r.uniform(*a)
+    for name in NAMES * 3:
+        n += 1
+        key = r.choice([name, name, name.lower(), name.upper()]).replace(" ", r.choice(["_", " "]))
+        form = r.choice(["${PROPERTY.%s}", "${PROPERTY.%s}", "<${PROPERTY.%s}>", "${property.%s}", "${%s}"] if r.random() < .3 else ["${PROPERTY.%s}"]) % key
+        some = lambda text, p=.5: text if r.random() < p else ""
+        attr = " ".join(r.sample("dnp exclude_from_bom exclude_from_sim exclude_from_pos_files board_only allow_missing_courtyard".split(), r.randint(0, 4)))
+        lib = r.choice(["Lib:Part", "Part", "Lib:A/B"])
+        note = r.choice(["plain", "${VALUE}", "${PROPERTY.Layer}", "a{slash}b", "", "${Datasheet}"])
+        parts.append(f'''(footprint "{lib}" {some("(locked yes)")} (layer "{r.choice(["F.Cu", "B.Cu"])}") (uuid "{uuid.UUID(int=r.getrandbits(128))}")
+  (at {num(-200, 200)} {num(-1, 200)} {r.choice(["0", "90", "180", "270", "-90", "45", num(-360, 360), "359.96", "0.04"])})
+  {some('(descr "%s")' % r.choice(["some words", "${VALUE}", "a{slash}b"]))} {some('(tags "one two")')}
+  (property "Reference" "R{n}" (at 0 0 0) (layer "F.SilkS") (uuid "{uuid.UUID(int=r.getrandbits(128))}") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "{form}" (at 0 0 0) (layer "F.Fab") (uuid "{uuid.UUID(int=r.getrandbits(128))}") (effects (font (size 1 1) (thickness 0.15))))
+  {some('(property "Datasheet" "http://x" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % uuid.UUID(int=r.getrandbits(128)))}
+  {some('(property "Note" "%s" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % (note, uuid.UUID(int=r.getrandbits(128))))}
+  {some('(property "My Field" "m" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % uuid.UUID(int=r.getrandbits(128)))}
+  {some('(property "odd_name" "o" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % uuid.UUID(int=r.getrandbits(128)))}
+  {some('(component_classes (class "%s"))' % r.choice(["CLS", '1" (class "0']).replace('" (class "', '") (class "'))}
+  {some(f'(solder_paste_margin {num(-1, 1)})')} {some(f'(solder_paste_ratio {num(-1, 1)})')} {some(f'(clearance {num(0, 2)})')} {some(f'(zone_connect {r.randint(0, 3)})')}
+  (attr {r.choice(["smd", "through_hole", ""])} {attr}))''')
+        symbols.append(f'''(symbol (lib_id "t:P") (at {n % 20 * 10} {n // 20 * 10} 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (uuid "{uuid.UUID(int=r.getrandbits(128))}")
+  (property "Reference" "R{n}" (at 0 0 0) (effects (font (size 1 1)))) (property "Value" "zz" (at 0 0 0) (effects (font (size 1 1))))
+  (property "Footprint" "{lib}" (at 0 0 0) (effects (font (size 1 1)))) (instances (project "b" (path "/{root}" (reference "R{n}") (unit 1)))))''')
+    (d / "b.kicad_pcb").write_text('''(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4")
+(layers (0 "F.Cu" signal "Top") (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user "F.Silkscreen") (7 "B.SilkS" user "B.Silkscreen") (25 "Edge.Cuts" user) (35 "F.Fab" user) (33 "B.Fab" user))
+''' + "\n".join(parts) + ")")
+    (d / "b.kicad_sch").write_text(f'''(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.99") (uuid "{root}") (paper "A4")
+(lib_symbols (symbol "t:P" (exclude_from_sim no) (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0) (effects (font (size 1 1)))) (property "Value" "P" (at 0 0 0) (effects (font (size 1 1)))) (symbol "P_0_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0) (type default)) (fill (type none))))))
+{chr(10).join(symbols)} (sheet_instances (path "/" (page "1"))))''')
+    (d / "b.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"rule_severities": {"footprint_symbol_mismatch": "error"}}}}))
+
+
+def read(exe, d, name):
+    out = d / (name + ".json")
+    p = subprocess.run([exe, "pcb", "drc", "--schematic-parity", "--severity-error", "--format", "json", "-o", str(out), str(d / "b.kicad_pcb")], capture_output=True, text=True, timeout=100)
+    if not out.exists():
+        sys.exit("%s: %s" % (exe, p.stdout + p.stderr))
+    said = {}
+    for v in json.load(open(out))["schematic_parity"]:
+        m = re.match(r"Value \((.*)\) doesn't match symbol value", v["description"], re.S)
+        if m:
+            said[v["items"][0]["uuid"]] = m[1]
+    return said
+
+
 def one(k):
-    r=random.Random(S*100000+k); g=Gen(r); body=[]
-    makers=[g.track,g.via,g.shape,g.text,g.box,g.table,g.dim,g.target,g.barcode,g.zone,g.fp,g.masked]
-    for i in range(r.randint(2,4)): body.append(r.choice(makers)(20+i*40,30))
-    flex=build(g) if r.random()<.4 or ONLY and set(ONLY)&{'Region','Regional Stack','Allowed Copper'} else ''
-    names=ONLY or list(PROPERTIES); rules=[]
-    for q in range(40):
-        n=r.choice(names); rules.append((n,rule(r,g,n,PROPERTIES[n])))
-    d=f'{ROOT}/{S}_{k}'; os.makedirs(d,exist_ok=True)
-    open(d+'/x.kicad_pcb','w').write(HEAD+'\n'.join(body)+')'); open(d+'/x.kicad_pro','w').write('{}')
-    if flex: open(d+'/x.kicad_pcb.backplane.json','w').write(flex)
-    open(d+'/x.kicad_dru','w').write('(version 1)\n'+''.join(f'(rule r{q} (constraint assertion "!({t})"))\n' for q,(n,t) in enumerate(rules)))
-    p=subprocess.run([K,'pcb','drc','--severity-all','--format','json','-o',d+'/d.json',d+'/x.kicad_pcb'],capture_output=True,text=True)
-    if not os.path.exists(d+'/d.json'): return k,'unread',p.stdout+p.stderr,[],rules,g
-    v=[x for x in json.load(open(d+'/d.json'))['violations'] if x['type']=='assertion_failure']
-    if len(v)>=199: return k,'full','',[],rules,g
-    a=collections.Counter((x['items'][0]['uuid'],int(re.search(r"r(\d+)",x['description'])[1])) for x in v if x['items'][0]['uuid'] in g.ids)
-    o=subprocess.run([P,d+'/x.kicad_pcb','rules'],capture_output=True,text=True).stdout
-    b=collections.Counter((l.split()[-2],int(l.split()[-1][1:])) for l in o.split('\n') if l.startswith('assertion_failure') and l.split()[-2] in g.ids)
-    return k,'',[('missing',)+x for x in a-b]+[('extra',)+x for x in b-a],a,rules,g
-if __name__=='__main__':
-    kinds=collections.defaultdict(list); state=collections.Counter(); hit=collections.Counter(); bad=0
-    with ThreadPoolExecutor(min(20,os.cpu_count())) as ex:
-        for k,s,diff,a,rules,g in ex.map(one,range(N)):
-            state[s]+=1
-            if s=='unread' and state[s]<4: print(k,diff[:300])
-            if s: continue
-            bad+=bool(diff)
-            for u,q in a: hit[rules[q][0]]+=1
-            for w,u,q in diff: kinds[(rules[q][0],g.ids[u].split(' /')[0],w)].append((k,rules[q][1]))
-    for x,l in sorted(kinds.items()): print(*x,len(l),*l[0])
-    print(N,'boards',sum(hit.values()),'findings on',len(hit),'properties;',bad,'boards differ;',dict(state)); print('never seen:',[n for n in (ONLY or PROPERTIES) if not hit[n]])
-    if 'DUMP' not in os.environ: shutil.rmtree(ROOT,ignore_errors=True)
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        make(random.Random(SEED * 1000 + k), d)
+        asked = dict(re.findall(r'\(uuid "([^"]+)"\)\s*\(at (?:.*\n)*?.*?"Value" "([^"]*)"', (d / "b.kicad_pcb").read_text()))
+        return asked, read(KICAD, d, "k"), read(OURS, d, "o")
+
+
+same = bad = 0
+with ThreadPoolExecutor(3) as ex:
+    for asked, k, o in ex.map(one, range(BOARDS)):
+        for u in sorted(set(k) | set(o), key=lambda u: asked.get(u, "")):
+            if os.environ.get("DUMP"):
+                print(asked.get(u), "=>", k.get(u))
+            if k.get(u) == o.get(u):
+                same += 1
+            else:
+                bad += 1
+                if bad < 40:
+                    print(asked.get(u), "KiCad", repr(k.get(u)), "ours", repr(o.get(u)))
+print(same, "texts the same,", bad, "differ")
+sys.exit(bad > 0)
