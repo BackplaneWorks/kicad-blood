@@ -16,6 +16,8 @@ const MOST: usize = 10_000;
 pub(super) struct Ground {
     /// What is selected, parts first and by number.
     pub held: Vec<Spot>,
+    /// The chosen pads, whose footprints are held, when no footprint was chosen itself.
+    pub pads: Vec<Spot>,
     /// Every footprint, by number.
     pub parts: Vec<Spot>,
     pub middle: XY,
@@ -27,9 +29,12 @@ impl Ground {
         let origin = self.origins.iter().find(|o| o.0 == name).map(|o| o.1);
         origin.or_else(|| self.parts.iter().find(|p| p.reference.as_deref() == Some(name)).map(|p| p.at))
     }
-    /// What Position Relative goes by: the leftmost footprint, or without one the leftmost item.
+    /// What Position Relative goes by, as in KiCad: the leftmost footprint, or else pad, or else item.
     fn lead(&self) -> Option<&Spot> {
         let left = |a: &&Spot, b: &&Spot| a.at[0].total_cmp(&b.at[0]).then(a.at[1].total_cmp(&b.at[1]));
+        if let Some(pad) = self.pads.iter().min_by(left) {
+            return Some(pad);
+        }
         self.held.iter().filter(|s| s.reference.is_some()).min_by(left).or_else(|| self.held.iter().min_by(left))
     }
 }
@@ -355,7 +360,7 @@ mod tests {
         assert_eq!(held.iter().map(|s| s.id).collect::<Vec<_>>(), [2, 1, 3]);
         f.selected = [1, 2, 3].into();
         let parts = vec![spot(9, 50., 40., "U1"), spot(1, 20., 10., "R10")];
-        f.ground = Ground { held, parts, middle: [15., 10.], origins: vec![("the page's corner".into(), [0.; 2]), ("the drill origin".into(), [100., 50.])] };
+        f.ground = Ground { held, pads: vec![], parts, middle: [15., 10.], origins: vec![("the page's corner".into(), [0.; 2]), ("the drill origin".into(), [100., 50.])] };
         f.lay_out(&[]);
         f
     }
@@ -398,6 +403,11 @@ mod tests {
         let (_, say) = f.edit().unwrap();
         assert_eq!(say, "R2 goes to 45 mm, 40 mm, and 2 items with it");
         assert_eq!(deltas(&f), [[35., 30.]; 3]);
+        // Without a chosen footprint a chosen pad leads, and its footprint goes along.
+        f.ground.pads = vec![Spot { id: 77, at: [22., 11.], reference: Some("Pad 1 of R10".into()) }, Spot { id: 78, at: [21., 12.], reference: Some("Pad 2 of R10".into()) }];
+        assert_eq!(f.ground.lead().unwrap().id, 78);
+        let (moves, _, _) = parts(&f);
+        assert!(moves.iter().all(|m| ![77, 78].contains(&m.0)));
     }
     #[test]
     fn a_grid_is_counted_as_kicad_does() {

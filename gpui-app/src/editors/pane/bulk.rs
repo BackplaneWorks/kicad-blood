@@ -633,6 +633,12 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
+        // As in KiCad what is under the cursor, when nothing is selected.
+        if kind.places() && self.sheet()?.tools.selection.is_empty() && !self.sheet()?.tools.busy() {
+            let (sheet, filter) = self.picked()?;
+            let (tools, mut pick) = sheet.picking(filter);
+            tools.asked(&mut pick);
+        }
         if matches!(kind, Kind::Move | Kind::Relative) {
             self.leave_locked()?;
         }
@@ -643,10 +649,23 @@ impl KicadBloodPane {
         let path = sheet.doc.path().to_owned();
         let mut ground = arrange::Ground::default();
         if kind.places() {
+            let chosen: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+            if kind == Kind::Relative && !chosen.iter().any(|id| !crate::engine::is_piece(*id) && sheet.doc.kind(*id).is_ok_and(|k| k.0 == "footprint")) {
+                let pads: Vec<u64> = chosen.into_iter().filter(|id| crate::engine::is_pad(*id)).collect();
+                ground.pads = sheet.doc.spots(&pads, false)?;
+                for pad in &mut ground.pads {
+                    let own = sheet.doc.properties(pad.id)?;
+                    let of = |key: &str| own.iter().find(|p| p.0 == key).map_or("", |p| p.1.as_str());
+                    pad.reference = Some(format!("Pad {} of {}", of("Number"), of("Footprint")));
+                }
+            }
             sheet.for_pads_their_parts()?;
             let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
             if ids.is_empty() {
                 return Err("Select something first".into());
+            }
+            if matches!(kind, Kind::Array | Kind::Ring) && ids.iter().any(|id| crate::engine::is_piece(*id)) {
+                return Err("A text of a footprint cannot be copied into an array".into());
             }
             ground.held = sheet.doc.spots(&ids, false)?;
             arrange::by_number(&mut ground.held);
