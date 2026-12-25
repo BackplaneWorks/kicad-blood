@@ -25,7 +25,13 @@ def run(server, board):
                 assert a[0] == "AS_OK" and a == b, (op, data, a, b)
                 return a[3]
 
-            for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings",
+            # A headless board has no selected items. SketchRoute needs some,
+            # whereas OptimizeTracks can return an empty successful response.
+            for name in ("SketchRoute", "OptimizeTracks"):
+                for body in (b"", doc, doc + ld(2, ld(1, "00000000-0000-4000-8000-999999999999"))):
+                    op = "kiapi.backplane." + name
+                    assert ref.ask(op, body) == local.ask(op, body), (op, body)
+            for name in ("GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings",
                          "ListAssemblyComponents"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])

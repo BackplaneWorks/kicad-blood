@@ -140,30 +140,9 @@ pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
 
     let req_ids: Vec<str> = []
     for f in every(body, 2) {
-        let id = text(body[f.from..f.to], 1).lower()
-        if !id.is_empty() { req_ids.push(move id) }
+        req_ids.push(text(body[f.from..f.to], 1))
     }
-    let guide = decode_guide(body)
-    let pref_api = uint(body, 4)
-    let pref_bl = if pref_api == 0 { pcbnew.board.NO_LAYER } else { api_layer_to_board(pref_api) }
-    if pref_api != 0 && (pref_bl == pcbnew.board.NO_LAYER || !d.layers.contains(pref_api)) {
-        return refuse(BAD, "preferred_layer $pref_api is not an enabled copper layer on this board")
-    }
-    let _corner_mode = uint(body, 5)
-    let disallow_vias = uint(body, 6) != 0
-    let time_limit_ms = uint(body, 7)
-    let req_width = int(part(body, 8), 1)
-    let min_width = int(part(body, 9), 1)
-    if req_width < 0 || min_width < 0 {
-        return refuse(BAD, "track_width and min_track_width must be non-negative")
-    }
-
-    // Empty item list: headless server has no GUI selection, so 0 connections.
-    if req_ids.is_empty() {
-        let o = std.bytes.Bytes.new()
-        put_double(mut o, 7, (route_millis() - t0).to_f64())
-        return good("kiapi.backplane.SketchRouteResponse", move o)
-    }
+    if req_ids.is_empty() { return refuse(BAD, "no pads, footprints, tracks or vias to route") }
 
     let now_text = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be rendered") }
     let b = pcbnew.board.parse(now_text) catch { pcbnew.board.Bad { why } => return refuse(INTERNAL, "board parse failed: $why") }
@@ -179,11 +158,32 @@ pub fn sketch_route(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
 
     let picked: Set<u64> = Set.new()
     for id in req_ids {
-        let .Some(idx) = by_uuid.lookup(id) else { return refuse(BAD, "item not found on board: $id") }
+        let .Some(idx) = by_uuid.lookup(id.lower()) else {
+            if kicad_doc.item(d.src.doc, id.lower()).is_some() { continue }
+            return refuse(BAD, "item $id is not on the board")
+        }
         let it = b.items[idx]
-        if it.kind != .Footprint { let _ = picked.insert(idx); continue }
+        if it.kind != .Footprint {
+            if it.kind == .Pad || it.kind == .Via || it.kind == .Track || it.kind == .Arc || it.kind == .Zone { let _ = picked.insert(idx) }
+            continue
+        }
         for j in 0..b.items.len() { if b.items[j].kind == .Pad && b.items[j].fp == it.fp { let _ = picked.insert(j) } }
     }
+
+    if picked.is_empty() { return refuse(BAD, "no pads, footprints, tracks or vias to route") }
+    let req_width = int(part(body, 8), 1)
+    let min_width = int(part(body, 9), 1)
+    if req_width < 0 || req_width > 2147483647 { return refuse(BAD, "track_width is out of range") }
+    if min_width < 0 || min_width > 2147483647 { return refuse(BAD, "min_track_width is out of range") }
+    let guide = decode_guide(body)
+    let pref_api = uint(body, 4)
+    let pref_bl = if pref_api == 0 { pcbnew.board.NO_LAYER } else { api_layer_to_board(pref_api) }
+    if pref_api != 0 && (pref_bl == pcbnew.board.NO_LAYER || !d.layers.contains(pref_api)) {
+        return refuse(BAD, "the preferred layer is not an enabled copper layer")
+    }
+    let _corner_mode = uint(body, 5)
+    let disallow_vias = uint(body, 6) != 0
+    let time_limit_ms = uint(body, 7)
 
     // Gaps between two picked items, or else those that touch one.
     let probe = b.clone()
@@ -375,8 +375,7 @@ pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
 
     let req_ids: Vec<str> = []
     for f in every(body, 2) {
-        let id = text(body[f.from..f.to], 1).lower()
-        if !id.is_empty() { req_ids.push(move id) }
+        req_ids.push(text(body[f.from..f.to], 1))
     }
     let require_obtuse = uint(body, 3) != 0
 
@@ -395,9 +394,12 @@ pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
             let _ = by_uuid.insert(b.items[i].uuid.lower())
         }
     }
-    for id in req_ids {
+    for i in 0..req_ids.len() {
+        let id = req_ids[i].lower()
         if !by_uuid.contains(id) && kicad_doc.item(d.src.doc, id).is_none() {
-            return refuse(BAD, "item not found on board: $id")
+            return refuse(BAD, "item ${req_ids[i]} is not on the board")
+        } else {
+            req_ids[i] = move id
         }
     }
 
@@ -454,4 +456,21 @@ pub fn optimize_tracks(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sy
     put_int(mut o, 7, ch.skipped_arcs.to_i64())
     put_int(mut o, 8, ch.skipped_locked.to_i64())
     good("kiapi.backplane.OptimizeTracksResponse", move o)
+}
+
+/// Unlike document commands with an implicit target, these handlers require
+/// a board specifier and the filename of an open PCB.
+priv fn dispatch_route(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if find_doc(s, DOC_PCB, "").is_none() { return unhandled(c.kind) }
+    if !has(body, 1) {
+        return refuse(BAD, "${cut_dots(c.kind)} needs `board` (the board's DocumentSpecifier)")
+    }
+    let spec = part(body, 1)
+    if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
+    let file = text(spec, 4)
+    let missing = "the requested document $file is not open"
+    if file.is_empty() { return refuse(BAD, missing) }
+    let .Some(i) = find_doc(s, DOC_PCB, file) else { return refuse(BAD, missing) }
+    if c.kind == "kiapi.backplane.SketchRoute" { return sketch_route(mut s.docs[i], c, body) }
+    optimize_tracks(mut s.docs[i], c, body)
 }
