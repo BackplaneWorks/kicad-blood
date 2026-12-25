@@ -1,0 +1,155 @@
+namespace kicad_import
+
+// The text of a Protel Autotrax or Easytrax board: a word a line for the kind of thing, then lines with its numbers and names.
+
+@derive(Copy, Eq)
+enum Trax { Track, Arc, Via, Pad, Fill, Text }
+
+/// One thing drawn, in mils with up as the way of Y. An arc has its middle in `x`, `y` and its radius in `u`, a pad or via its size in `u`, `v`.
+/// `code` is an arc's quarters, a pad's shape or a text's turn; `planes` a pad's wish for a plane.
+struct TraxItem { kind: Trax, x: f64 = 0.0, y: f64 = 0.0, u: f64 = 0.0, v: f64 = 0.0, width: f64 = 0.0, drill: f64 = 0.0, layer: i64 = 0, code: i64 = 0, planes: i64 = 0, text: str = "" }
+
+/// A part. Its labels have a place each, when they have one, and may be hidden.
+struct TraxPart { name: str = "", kind: str = "", value: str = "", x: f64 = 0.0, y: f64 = 0.0, name_at: Option<TraxItem> = .None, value_at: Option<TraxItem> = .None, name_on: bool = true, value_on: bool = true, items: Vec<TraxItem> = [] }
+
+/// `pins` are nets with a pin each.
+struct TraxFile { lines: Vec<str>, at: u64 = 0, notes: Vec<str> = [], items: Vec<TraxItem> = [], parts: Vec<TraxPart> = [], pins: Vec<(str, str)> = [] }
+
+fn bare_line(s: str) -> str {
+    let (a, z): (u64, u64) = (0, s.len())
+    while a < z && is_gap(s.byte(a)) { a += 1 }
+    while z > a && is_gap(s.byte(z - 1)) { z -= 1 }
+    s[a..z].clone()
+}
+
+/// The lines without the space around them. What is no UTF-8 has a letter a byte.
+fn trax_lines(d: [u8]) -> Vec<str> {
+    let text = if (try std.text.from_utf8_slice(d)).ok() is .Some(t) { t.clone() } else {
+        let out = std.bytes.Bytes.new()
+        for c in d { put_letter(mut out, c.to_u64()) }
+        out.into_str_lossy()
+    }
+    // Empty lines at the very end are none.
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..end { if text.byte(i) == '\n' { out.push(bare_line(text[from..i])); from = i + 1 } }
+    out.push(bare_line(text[from..end]))
+    out
+}
+
+/// Whether the file starts as Autotrax' or Easytrax' do.
+pub fn is_autotrax(d: [u8]) -> bool {
+    for l in trax_lines(d[0..std.num.min(d.len(), 4096)]) { if !l.is_empty() && l.byte(0) != '#' { return l.starts_with("PCB FILE 4") || l.starts_with("PCB FILE 5") } }
+    false
+}
+
+fn trax_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() { let c = s.byte(i); if c != ' ' && c != '\t' && c != '\r' && c != '\n' { continue } }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// A number, 0 for what is none. Only C reads some words as numbers, and places metres away are KiCad's too.
+fn trax_real(s: str) -> f64 fails { Broken } {
+    let low = all_small(if s.starts_with("-") || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() })
+    if low.starts_with("inf") || low.starts_with("nan") || low.starts_with("0x") { fail broken("") }
+    let v = start_real(s, 0.0)
+    if std.f64.abs(v) > 30000.0 { fail broken("") }
+    v
+}
+
+fn TraxFile.line(mut t: TraxFile) -> Option<str> {
+    if t.at >= t.lines.len() { return .None }
+    t.at += 1
+    .Some(t.lines[t.at - 1].clone())
+}
+
+fn TraxFile.lacking(mut t: TraxFile, what: str) { t.notes.push("Autotrax import, line ${t.at}: insufficient $what fields") }
+
+/// The place and look of a text, from its line of numbers.
+fn TraxFile.label(mut t: TraxFile, l: str) -> Option<TraxItem> fails { Broken } {
+    let w = trax_words(l)
+    if w.len() < 6 { t.lacking("text"); return .None }
+    .Some(TraxItem { kind: Trax.Text, x: trax_real(w[0])?, y: trax_real(w[1])?, u: trax_real(w[2])?, code: int_or(w[3], 0), width: trax_real(w[4])?, layer: int_or(w[5], 0) })
+}
+
+fn TraxFile.item(mut t: TraxFile, kind: Trax) -> Option<TraxItem> fails { Broken } {
+    let l = t.line() ?? return .None
+    if kind == Trax.Text {
+        let q = t.label(l)? ?? return .None
+        q.text = t.line() ?? ""
+        return .Some(q)
+    }
+    let w = trax_words(l)
+    let (least, what): (u64, str) = match kind { .Track => (6, "track"), .Arc => (6, "arc"), .Via => (4, "via"), .Pad => (8, "pad"), _ => (5, "fill") }
+    if w.len() < least { t.lacking(what); if kind == Trax.Pad { let _ = t.line() }; return .None }
+    let q = TraxItem { kind, x: trax_real(w[0])?, y: trax_real(w[1])?, u: trax_real(w[2])? }
+    match kind {
+        .Track => { q.v = trax_real(w[3])?; q.width = trax_real(w[4])?; q.layer = int_or(w[5], 0) }
+        .Arc => { q.code = int_or(w[3], 0); q.width = trax_real(w[4])?; q.layer = int_or(w[5], 0) }
+        .Via => { q.v = q.u; q.drill = trax_real(w[3])? }
+        .Pad => { q.v = trax_real(w[3])?; q.code = int_or(w[4], 0); q.drill = trax_real(w[5])?; q.planes = int_or(w[6], 0); q.layer = int_or(w[7], 0); q.text = t.line() ?? "" }
+        _ => { q.v = trax_real(w[3])?; q.layer = int_or(w[4], 0) }
+    }
+    .Some(q)
+}
+
+/// The kind of thing a word stands for, after `F` for one on the board or `C` for one of a part.
+fn trax_kind(l: str, first: u8) -> Option<Trax> {
+    if l.len() != 2 || l.byte(0) != first { return .None }
+    match l.byte(1) { 'T' => .Some(Trax.Track), 'A' => .Some(Trax.Arc), 'V' => .Some(Trax.Via), 'P' => .Some(Trax.Pad), 'F' => .Some(Trax.Fill), 'S' => .Some(Trax.Text), _ => .None }
+}
+
+fn TraxFile.part(mut t: TraxFile) fails { Broken } {
+    let p = TraxPart { name: t.line() ?? "", kind: t.line() ?? "", value: t.line() ?? "" }
+    if t.line() is .Some(l) { p.value_at = t.label(l)? }
+    if t.line() is .Some(l) { p.name_at = t.label(l)? }
+    if t.line() is .Some(l) {
+        let w = trax_words(l)
+        if w.len() >= 2 {
+            p.x = trax_real(w[0])?; p.y = trax_real(w[1])?
+            if w.len() >= 4 { p.name_on = int_or(w[2], 0) != 2; p.value_on = int_or(w[3], 0) != 2 }
+        } else { t.lacking("component") }
+    }
+    while t.line() is .Some(l) {
+        if l.starts_with("ENDCOMP") { break }
+        if trax_kind(l, 'C') is .Some(k) { if t.item(k)? is .Some(q) { p.items.push(q) } }
+    }
+    t.parts.push(p)
+}
+
+/// One net with its pins; the lists of parts and of nodes within are passed over.
+fn TraxFile.net(mut t: TraxFile) {
+    let name = t.line() ?? return
+    let (inside, table) = (false, false)
+    while t.line() is .Some(l) {
+        if l.starts_with("ENDPCB") { t.at -= 1; return }
+        if l.is_empty() { continue }
+        match l.byte(0) {
+            '[' => { while t.line() is .Some(q) { if q == "]" { break } } }
+            '(' => { inside = true }
+            ')' => { return }
+            '{' => { table = true }
+            '}' => { table = false }
+            _ => { if inside && !table && !name.is_empty() { t.pins.push((name.clone(), l.clone())) } }
+        }
+    }
+}
+
+fn read_trax(d: [u8]) -> TraxFile fails { Broken } {
+    let t = TraxFile { lines: trax_lines(d) }
+    while t.line() is .Some(l) {
+        if l.starts_with("ENDPCB") { break }
+        if l.starts_with("NETDEF") { t.net() }
+        else if l.starts_with("COMP") { t.part()? }
+        else if trax_kind(l, 'F') is .Some(k) { if t.item(k)? is .Some(q) { t.items.push(q) } }
+    }
+    t
+}
