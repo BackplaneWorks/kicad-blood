@@ -322,7 +322,8 @@ fn tessellate_arc(
     let center = if multi_quad {
         [start[0] + ij[0], start[1] + ij[1]]
     } else {
-        // Single-quadrant mode: I, J are unsigned; pick the sign combination whose radius matches end.
+        // Single-quadrant mode (G74): I, J are unsigned; pick the candidate whose
+        // radius matches end AND whose directed sweep is within [0, 90° + eps].
         let candidates = [
             [start[0] + ij[0], start[1] + ij[1]],
             [start[0] - ij[0], start[1] + ij[1]],
@@ -330,13 +331,21 @@ fn tessellate_arc(
             [start[0] - ij[0], start[1] - ij[1]],
         ];
         let mut best = candidates[0];
-        let mut best_err = f64::INFINITY;
+        let mut best_score = (true, f64::INFINITY);
         for c in candidates {
             let r1 = ((start[0] - c[0]).powi(2) + (start[1] - c[1]).powi(2)).sqrt();
             let r2 = ((end[0] - c[0]).powi(2) + (end[1] - c[1]).powi(2)).sqrt();
             let err = (r1 - r2).abs();
-            if err < best_err {
-                best_err = err;
+            let a0 = (start[1] - c[1]).atan2(start[0] - c[0]);
+            let a1 = (end[1] - c[1]).atan2(end[0] - c[0]);
+            let mut sweep = if cw { a0 - a1 } else { a1 - a0 };
+            if sweep < -1e-9 {
+                sweep += 2.0 * PI;
+            }
+            let over_quadrant = sweep > PI * 0.5 + 1e-2;
+            let score = (over_quadrant, err);
+            if score.0 < best_score.0 || (score.0 == best_score.0 && score.1 < best_score.1) {
+                best_score = score;
                 best = c;
             }
         }
@@ -538,35 +547,54 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
                     out.push(GerbPrimitive::Polygon { pts, clear });
                 }
             }
-            // 5: Regular polygon (exposure, n_verts, cx, cy, dia, rot)
+            // 5: Regular polygon (exposure, n_verts, cx, cy, dia, rot) — rotates about origin
             5 => {
                 let clear = val(1) < 0.5;
                 let n = (val(2).round() as usize).max(3);
                 let cx = val(3) * unit_scale;
                 let cy = val(4) * unit_scale;
                 let r = (val(5) * unit_scale * 0.5).max(0.025);
-                let rot = val(6).to_radians();
+                let rot_deg = val(6);
                 let pts = (0..n)
                     .map(|k| {
-                        let a = rot + (k as f64) * 2.0 * PI / (n as f64);
-                        [cx + r * a.cos(), -(cy + r * a.sin())]
+                        let a = (k as f64) * 2.0 * PI / (n as f64);
+                        let p = rotate_pt_ccw([cx + r * a.cos(), cy + r * a.sin()], rot_deg);
+                        [p[0], -p[1]]
                     })
                     .collect();
                 out.push(GerbPrimitive::Polygon { pts, clear });
             }
-            // 20: Vector line (exposure, width, sx, sy, ex, ey, rot)
+            // 20: Vector line (exposure, width, sx, sy, ex, ey, rot) — flat-ended rectangle
             20 => {
                 let clear = val(1) < 0.5;
-                let width = (val(2) * unit_scale).max(0.05);
+                let half_w = (val(2) * unit_scale * 0.5).max(0.025);
+                let sx = val(3) * unit_scale;
+                let sy = val(4) * unit_scale;
+                let ex = val(5) * unit_scale;
+                let ey = val(6) * unit_scale;
                 let rot = val(7);
-                let a = rotate_pt_ccw([val(3) * unit_scale, val(4) * unit_scale], rot);
-                let b = rotate_pt_ccw([val(5) * unit_scale, val(6) * unit_scale], rot);
-                out.push(GerbPrimitive::Stroke {
-                    a: [a[0], -a[1]],
-                    b: [b[0], -b[1]],
-                    width,
-                    clear,
-                });
+                let dx = ex - sx;
+                let dy = ey - sy;
+                let len = (dx * dx + dy * dy).sqrt();
+                let (nx, ny) = if len > 1e-12 {
+                    (-dy / len * half_w, dx / len * half_w)
+                } else {
+                    (0.0, half_w)
+                };
+                let corners = [
+                    [sx + nx, sy + ny],
+                    [ex + nx, ey + ny],
+                    [ex - nx, ey - ny],
+                    [sx - nx, sy - ny],
+                ];
+                let pts = corners
+                    .into_iter()
+                    .map(|p| {
+                        let r = rotate_pt_ccw(p, rot);
+                        [r[0], -r[1]]
+                    })
+                    .collect();
+                out.push(GerbPrimitive::Polygon { pts, clear });
             }
             // 21: Center line rectangle (exposure, w, h, cx, cy, rot)
             21 => {
@@ -1101,6 +1129,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut unit_scale = 1.0f64;
     let mut int_digits = 3u32;
     let mut dec_digits = 3u32;
+    let mut explicit_format = false;
     let mut trailing_zeros = false;
     let mut tools: BTreeMap<u32, f64> = BTreeMap::new();
     let mut cur_tool: Option<u32> = None;
@@ -1119,6 +1148,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
                     int_digits = id;
                     dec_digits = dd;
+                    explicit_format = true;
                 }
             }
             continue;
@@ -1128,22 +1158,26 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         }
         if upper.starts_with("METRIC") {
             unit_scale = 1.0;
-            int_digits = 3;
-            dec_digits = 3;
-            if upper.contains("0000.00") {
-                int_digits = 4;
-                dec_digits = 2;
-            } else if upper.contains("00.0000") {
-                int_digits = 2;
-                dec_digits = 4;
+            if !explicit_format {
+                int_digits = 3;
+                dec_digits = 3;
+                if upper.contains("0000.00") {
+                    int_digits = 4;
+                    dec_digits = 2;
+                } else if upper.contains("00.0000") {
+                    int_digits = 2;
+                    dec_digits = 4;
+                }
             }
             trailing_zeros = upper.contains("LZ");
             continue;
         }
         if upper.starts_with("INCH") {
             unit_scale = 25.4;
-            int_digits = 2;
-            dec_digits = 4;
+            if !explicit_format {
+                int_digits = 2;
+                dec_digits = 4;
+            }
             trailing_zeros = upper.contains("LZ");
             continue;
         }
@@ -1170,7 +1204,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             let dia = cur_tool
                 .and_then(|t| tools.get(&t).copied())
                 .unwrap_or(0.8)
-                .max(0.1);
+                .max(0.01);
             let meta = GerbMeta { dcode: tcode, net: None, component: None };
             if let Some((left, right)) = upper.split_once("G85") {
                 let x1 = take_axis(left, 'X')
@@ -1295,7 +1329,7 @@ pub fn build_scene_highlighted(
 ) -> Scene {
     let base_alpha = if xray { 0x99u32 } else { 0xe6u32 };
     let filtering = *highlight != GerbHighlight::None;
-    let clear_color = (bg_rgb << 8) | 0xff;
+    let clear_color = (bg_rgb << 8) | if xray { 0x99u32 } else { 0xffu32 };
     let mut items = Vec::new();
     let mut next_id = 1u64;
 
@@ -1342,7 +1376,7 @@ pub fn build_scene_highlighted(
             };
             items.push(Item {
                 id: next_id,
-                layer: if filtering && matched { z + 1000 } else { z },
+                layer: z,
                 color,
                 shape,
             });
@@ -1675,18 +1709,18 @@ impl Render for GerbView {
         let has_attrs = !nets.is_empty() || !comps.is_empty() || !dcodes.is_empty();
         let highlight_chips: Vec<_> = nets
             .into_iter()
-            .take(8)
+            .take(32)
             .map(|n| (format!("Net:{n}"), GerbHighlight::Net(n)))
             .chain(
                 comps
                     .into_iter()
-                    .take(8)
+                    .take(32)
                     .map(|c| (format!("Comp:{c}"), GerbHighlight::Component(c))),
             )
             .chain(
                 dcodes
                     .into_iter()
-                    .take(8)
+                    .take(32)
                     .map(|d| (format!("D{d}"), GerbHighlight::Dcode(d))),
             )
             .enumerate()
@@ -2094,6 +2128,52 @@ M02*
                 assert!((radius * 2.0 - 0.8001).abs() < 1e-3);
             }
             _ => panic!("expected drill circle"),
+        }
+    }
+
+    #[test]
+    fn g74_arc_macro_rotation_flat_vector_line_and_excellon_lz_file_format() {
+        // G74 CW (0,0) -> (2,0) with unsigned I=1, J=1 must pick center (1,-1) for a 90° CW arc (y >= 0).
+        let pts = tessellate_arc([0.0, 0.0], [2.0, 0.0], [1.0, 1.0], true, false);
+        assert!(pts.len() >= 3);
+        let mid = pts[pts.len() / 2];
+        assert!(mid[1] > 0.0, "G74 CW arc should bulge +Y (center (1,-1)), got {mid:?}");
+
+        // Macro 5 rotates center around origin; Macro 20 is a flat-ended rectangle with X in [0, 2].
+        let macro_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%AMPOLY5*\n5,1,4,2,0,1,90*%\n%AMVLINE*\n20,1,1,0,0,2,0,0*%\n%ADD10POLY5*%\n%ADD11VLINE*%\nD10*\nX0Y0D03*\nD11*\nX0Y0D03*\nM02*\n";
+        let mlayer = parse_gerber(PathBuf::from("macros.gbr"), macro_gbr).unwrap();
+        assert_eq!(mlayer.primitives.len(), 2);
+        let b0 = prim_bounds(&mlayer.primitives[0]).unwrap();
+        let cx0 = 0.5 * (b0[0] + b0[2]);
+        let cy0 = 0.5 * (b0[1] + b0[3]);
+        assert!(cx0.abs() < 1e-5 && (cy0 - (-2.0)).abs() < 1e-5, "macro 5 center ({cx0}, {cy0})");
+        let b1 = prim_bounds(&mlayer.primitives[1]).unwrap();
+        assert!(b1[0].abs() < 1e-5 && (b1[2] - 2.0).abs() < 1e-5, "macro 20 flat X bounds {b1:?}");
+
+        // Excellon INCH,LZ 2:4 pads X01Y02 -> 25.4 / 50.8 mm, keeps 0.003 in = 0.0762 mm drill, and respects ;FILE_FORMAT=2:5.
+        let lz = "M48\nINCH,LZ\nT1C0.003\n%\nT1\nX01Y02\nX01Y02G85X02Y02\nM30\n";
+        let dlz = parse_excellon(PathBuf::from("lz.drl"), lz).unwrap();
+        match dlz.primitives[0] {
+            GerbPrimitive::Circle { center, radius, .. } => {
+                assert!((center[0] - 25.4).abs() < 1e-4);
+                assert!((center[1] - (-50.8)).abs() < 1e-4);
+                assert!((radius * 2.0 - 0.0762).abs() < 1e-4);
+            }
+            _ => panic!("expected microvia circle"),
+        }
+        match dlz.primitives[1] {
+            GerbPrimitive::Stroke { a, b, width, .. } => {
+                assert!((a[0] - 25.4).abs() < 1e-4 && (b[0] - 50.8).abs() < 1e-4);
+                assert!((width - 0.0762).abs() < 1e-4);
+            }
+            _ => panic!("expected routed slot"),
+        }
+
+        let ff25 = "M48\n;FILE_FORMAT=2:5\nINCH,TZ\nT1C0.02\n%\nT1\nX100000Y0\nM30\n";
+        let d25 = parse_excellon(PathBuf::from("ff25.drl"), ff25).unwrap();
+        match d25.primitives[0] {
+            GerbPrimitive::Circle { center, .. } => assert!((center[0] - 25.4).abs() < 1e-4),
+            _ => panic!("expected 2:5 drill circle"),
         }
     }
 }
