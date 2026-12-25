@@ -747,42 +747,102 @@ fn js_text(s: str) -> str {
     out.into_str_lossy()
 }
 
-// The folder of KiCad's own files that `key` had in another version, such as KICAD9_SYMBOL_DIR.
-fn stock_folder(key: str, vars: Map<str, str>) -> Option<str> {
+// Which of KiCad's own folders `key` is the name of in some version, such as KICAD9_SYMBOL_DIR.
+fn stock_kind(key: str) -> str {
     for kind in ["SYMBOL_DIR", "3DMODEL_DIR", "FOOTPRINT_DIR", "3RD_PARTY"] {
         let versioned = key.starts_with("KICAD") && key.ends_with("_$kind") && key.len() > kind.len() + 6
         if versioned { for k in 5..key.len() - kind.len() - 1 { if key.byte(k) < '0' || key.byte(k) > '9' { versioned = false } } }
-        if versioned || kind == "SYMBOL_DIR" && key == "KICAD_SYMBOL_DIR" || kind == "3DMODEL_DIR" && key.contains("KISYS3DMOD") {
-            return vars.lookup("KICAD10_$kind")
-        }
+        if versioned || kind == "SYMBOL_DIR" && key == "KICAD_SYMBOL_DIR" || kind == "3DMODEL_DIR" && key.contains("KISYS3DMOD") { return kind.clone() }
     }
-    .None
+    ""
 }
 
-// A link with its variables filled in. Unknown ones stay as they are.
+// The folder it has now.
+fn stock_folder(key: str, vars: Map<str, str>) -> Option<str> {
+    let kind = stock_kind(key)
+    if kind.is_empty() { .None } else { vars.lookup("KICAD10_$kind") }
+}
+
+// A link with its variables filled in (ResolveUriByEnvVars): once as a text's are, then the environment's as long as any is found.
 fn target_of(raw: str, info: PdfInfo) -> str fails { Unsupported } {
-    if raw.contains("$$(") { fail Unsupported { what: "variable in a link" } }
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < raw.len() {
-        let from = i + 2
-        let e = from
-        if raw.byte(i) == '$' && from < raw.len() && raw.byte(i + 1) == '{' { while e < raw.len() && raw.byte(e) != '}' { e += 1 } } else { e = raw.len() }
-        if e >= raw.len() {
-            out.push_byte(raw.byte(i))
-            i += 1
+    // A backslash parts folders here and protects nothing.
+    let marked = std.text.replace(std.text.replace(raw, "\\$${", "\\\u{2}$${"), "\\@{", "\\\u{2}@{")
+    let once = std.text.replace(kicad_doc.text_vars.once(marked, 1, 0) { key, _ => link_word(key, info) }, "\u{2}", "")
+    // For each byte the names whose values it came from: a name within its own value stays as it is.
+    let from: Vec<Set<str>> = [Set.new()]
+    let of: Vec<u64> = []
+    for _ in 0..once.len() { of.push(0) }
+    while true {
+        let (next, next_of, found) = opened_once(once, of, mut from, info)
+        once = next
+        of = next_of
+        if !found || !may_name(once) { break }
+    }
+    for word in WORLD_WORDS { if once.contains("$${$word}") { fail Unsupported { what: "variable in a link" } } }
+    once
+}
+
+fn link_word(key: str, info: PdfInfo) -> Option<str> { if key == "KIPRJMOD" { .Some(info.folder.clone()) } else { info.vars.lookup(key) } }
+
+fn may_name(s: str) -> bool {
+    let first = s.len()
+    let last = s.len()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if first == s.len() && (c is '{' | '(' | '%') { first = i }
+        if c is '}' | ')' | '%' { last = i }
+    }
+    first < s.len() && last < s.len() && first != last
+}
+
+// One time over a path (KIwxExpandEnvVars): `$${NAME}`, `$(NAME)` and `$NAME`, up to the first character no name has.
+fn opened_once(s: str, of: [u64], mut from: Vec<Set<str>>, info: PdfInfo) -> (str, Vec<u64>, bool) {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let out_of: Vec<u64> = []
+    let found = false
+    let n: u64 = 0
+    while n < s.len() {
+        let start = n
+        if s.byte(n) != '$' {
+            out.push_byte(s.byte(n))
+            out_of.push(of[n])
+            n += 1
             continue
         }
-        let key = raw[from..e].clone()
-        if key == "KIPRJMOD" { out.push_str(info.folder) } else if info.vars.lookup(key.clone()) is .Some(v) {
-            if v.contains("$$") { fail Unsupported { what: "variable in a link" } }
+        let close: u8 = 0
+        if n + 1 < s.len() && s.byte(n + 1) == '(' { close = ')' }
+        if n + 1 < s.len() && s.byte(n + 1) == '{' { close = '}' }
+        let name_at = n + (if close == 0 { 1 } else { 2 })
+        // One at the very end is dropped, with its bracket.
+        if name_at >= s.len() { break }
+        let m = name_at
+        while m < s.len() && (is_word(s.byte(m)) || s.byte(m) == ':' || s.byte(m) >= 128) { m += 1 }
+        let name = s[name_at..m].clone()
+        n = if close != 0 && m < s.len() && s.byte(m) == close { m + 1 } else { m }
+        let line = of[start]
+        let all: Set<str> = Set.new()
+        let mixed = false
+        for k in start..n {
+            if of[k] != line { mixed = true }
+        }
+        if mixed {
+            for k in start..n { for x in from[of[k]].items_view() { all.insert(x.clone()) } }
+            from.push(all)
+            line = from.len() - 1
+        }
+        let itself = from[line].contains(name)
+        let said: Option<str> = if itself { .None } else if link_word(name, info) is .Some(v) { .Some(v) } else { stock_folder(name, info.vars) }
+        if said is .Some(v) {
+            let names = from[line].clone()
+            names.insert(name)
+            from.push(names)
+            line = from.len() - 1
             out.push_str(v)
-        } else if stock_folder(key, info.vars) is .Some(v) { out.push_str(v) } else if key.starts_with("KI") || key.contains("_DIR") || key == "PROJECTNAME" || is_world_word(key) {
-            fail Unsupported { what: "variable in a link" }
-        } else { out.push_str(raw[i..e + 1]) }
-        i = e + 1
+            found = true
+        } else if close != 0 || itself || stock_kind(name).is_empty() { out.push_str(s[start..n]) }
+        while out_of.len() < out.len() { out_of.push(line) }
     }
-    out.into_str_lossy()
+    (out.into_str_lossy(), out_of, found)
 }
 
 /// NormalizeFileUri, but for the colon of a Windows drive. KiCad 17.4 takes out every colon and writes `file:///C/a`,
@@ -1126,7 +1186,20 @@ test "a folder of KiCad's own is found under the name it had before" {
     let info = PdfInfo { creator: "", title: "", date: "", vars }
     assert (target_of("$${KICAD9_SYMBOL_DIR}/a.sp", info) catch { _ => "" }) == "/k/symbols/a.sp"
     assert (target_of("$${KICAD_SYMBOL_DIR}/a.sp", info) catch { _ => "" }) == "/k/symbols/a.sp"
-    assert (target_of("$${KICADX_SYMBOL_DIR}/a.sp", info) catch { _ => "none" }) == "none"
+    assert (target_of("$${KICADX_SYMBOL_DIR}/a.sp", info) catch { _ => "none" }) == "$${KICADX_SYMBOL_DIR}/a.sp"
+}
+
+test "variables of a link are opened as far as they go" {
+    let vars: Map<str, str> = Map.new()
+    for x in [("TV", "tv"), ("TVV", "$${TV}/w"), ("LOOP", "$${LOOP}"), ("ONE", "V"), ("HOME", "/h"), ("KICAD10_SYMBOL_DIR", "/k/s")] { vars.insert(x.0.clone(), x.1.clone()) }
+    let info = PdfInfo { creator: "", title: "", date: "", folder: "/p", vars }
+    // What kicad-cli writes for them.
+    for x in [("/a/$${KIPRJMOD}", "/a//p"), ("/a/$${TVV}", "/a/tv/w"), ("/a/$${LOOP}", "/a/$${LOOP}"), ("/a/$(HOME)/x", "/a//h/x"), ("/a/$$HOME/y", "/a//h/y"), ("/a/$", "/a/"),
+        ("/a/$(NOPE)/$$NOPE/$$KICAD9_SYMBOL_DIR", "/a/$(NOPE)/$$NOPE//k/s"), ("/a/\\$${TV}", "/a/\\tv"), ("/a/$${A$${TV}}", "/a/$${Atv}"), ("/a/@{1+1}", "/a/@{1+1}"), ("/a/$${TV", "/a/tv"),
+        ("/a/$${X-Y}", "/a/$${X-Y}"), ("/a/$(TV", "/a/tv"), ("/a/$${T$${ONE}}", "/a/tv"), ("/a/$${NOPE}", "/a/$${NOPE}"), ("$${ERC_ERROR x}/b", "/b")] {
+        let got = target_of(x.0, info) catch { _ => "" }
+        assert got == x.1
+    }
 }
 
 test "PDF menu preserves Windows drive colons in simulation library links" {

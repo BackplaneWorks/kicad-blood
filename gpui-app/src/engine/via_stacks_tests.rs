@@ -149,3 +149,194 @@ fn a_stack_out_of_micro_vias_and_one_in_a_route() {
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
 }
+
+/// A tuning pattern of a pair, in a group with a plain track.
+const TUNED: &str = r#"
+	(segment (start 5 5) (end 8 5) (width 0.2) (layer "F.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000021"))
+	(segment (start 8 5) (end 9 6) (width 0.2) (layer "F.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000022"))
+	(segment (start 5 5.5) (end 9 6.5) (width 0.2) (layer "F.Cu") (net "N") (uuid "30000000-0000-4000-8000-000000000023"))
+	(segment (start 12 5) (end 14 5) (width 0.2) (layer "F.Cu") (net "Q") (uuid "30000000-0000-4000-8000-000000000024"))
+	(generated (uuid "30000000-0000-4000-8000-000000000025") (type tuning_pattern) (name "Tuning Pattern") (layer "F.Cu")
+		(base_line (pts (xy 5 5) (xy 8 5) (xy 9 6))) (base_line_coupled (pts (xy 5 5.5) (xy 9 6.5))) (corner_radius_percent 80)
+		(end (xy 9 6)) (initial_side "left") (last_netname "P") (last_status "tuned") (max_amplitude 1) (min_amplitude 0.2) (min_spacing 0.6)
+		(origin (xy 5 5)) (rounded yes) (single_sided no) (target_length 1000000) (tuning_mode "diff_pair")
+		(members "30000000-0000-4000-8000-000000000021" "30000000-0000-4000-8000-000000000022" "30000000-0000-4000-8000-000000000023"))
+	(group "Both" (uuid "30000000-0000-4000-8000-000000000026") (members "30000000-0000-4000-8000-000000000021" "30000000-0000-4000-8000-000000000024" "30000000-0000-4000-8000-000000000025"))
+)"#;
+
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn tuning_patterns_go_with_their_tracks() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("tuned.kicad_pcb");
+    std::fs::write(&path, format!("{}{TUNED}", BOARD.strip_suffix(")").unwrap())).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let blank = doc.text().unwrap();
+    let tracks: Vec<u64> = (21..24).map(|n| id(&mut doc, n)).collect();
+    let near = |a: &[XY], b: &[XY]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| close(*a, *b)), "{a:?} is not {b:?}");
+    let line = |n: &Sexpr, key: &str| -> Vec<XY> { n.get(key).unwrap().get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect() };
+    // Its lines and ends say where its tracks are, and its layer theirs.
+    let checked = |doc: &mut Document, how: &dyn Fn(XY) -> XY, layer: &str, side: &str| {
+        let made = generated(doc);
+        let n = made.iter().find(|n| n.get("uuid").unwrap().arg(0).ends_with("25")).unwrap().clone();
+        near(&line(&n, "base_line"), &[[5., 5.], [8., 5.], [9., 6.]].map(how));
+        near(&line(&n, "base_line_coupled"), &[[5., 5.5], [9., 6.5]].map(how));
+        near(&["origin", "end"].map(|k| n.get(k).unwrap().xy("xy").unwrap()), &[[5., 5.], [9., 6.]].map(how));
+        assert_eq!((n.get("layer").unwrap().arg(0), n.get("initial_side").unwrap().arg(0)), (layer.into(), side.into()));
+        let whole = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let first = whole.all("segment").find(|s| s.get("uuid").unwrap().arg(0).ends_with("21")).unwrap();
+        near(&["start", "end"].map(|k| first.xy(k).unwrap()), &[[5., 5.], [8., 5.]].map(how));
+        assert_eq!(first.get("layer").unwrap().arg(0), layer);
+    };
+    checked(&mut doc, &|p| p, "F.Cu", "left");
+    let ids = tracks.clone();
+    let steps: [(Edit, &dyn Fn(XY) -> XY, &str, &str); 4] = [
+        (Edit::Move { ids: ids.clone(), delta: [1., 20.] }, &|p| [p[0] + 1., p[1] + 20.], "F.Cu", "left"),
+        (Edit::Rotate { ids: ids.clone(), center: [5., 5.], degrees: 90. }, &|p| [5. + p[1] - 5., 5. - (p[0] - 5.)], "F.Cu", "left"),
+        (Edit::Flip { ids: ids.clone(), center: [10., 10.], mirror: Default::default() }, &|p| [20. - p[0], p[1]], "B.Cu", "right"),
+        (Edit::Flip { ids, center: [10., 10.], mirror: crate::editors::tools::Mirror::Vertical }, &|p| [p[0], 20. - p[1]], "B.Cu", "right"),
+    ];
+    for (edit, how, layer, side) in steps {
+        doc.apply(&edit).unwrap();
+        checked(&mut doc, how, layer, side);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == blank);
+    }
+    // Its ends come from its line when it is turned over, also when the file has them elsewhere.
+    let stale = path.with_file_name("stale.kicad_pcb");
+    std::fs::write(&stale, blank.replace("(origin\n\t\t\t(xy 5 5)", "(origin\n\t\t\t(xy 4 5)").replace("(origin (xy 5 5))", "(origin (xy 4 5))")).unwrap();
+    let mut other = Document::open(&stale).unwrap();
+    assert_eq!(generated(&mut other)[0].get("origin").unwrap().xy("xy"), Some([4., 5.]));
+    let ids: Vec<u64> = (21..24).map(|n| id(&mut other, n)).collect();
+    other.apply(&Edit::Flip { ids, center: [10., 10.], mirror: Default::default() }).unwrap();
+    checked(&mut other, &|p| [20. - p[0], p[1]], "B.Cu", "right");
+
+    // Also where the line starts or ends with a curve, or is one.
+    let arc = "(arc (start 5 5) (mid 6 4) (end 7 5))";
+    let back = "(arc (start 8 5) (mid 9 5) (end 9 6))";
+    for (points, last) in [(format!("{arc} (xy 8 5) (xy 9 6)"), [9., 6.]), (format!("(xy 5 5) {back}"), [9., 6.]), (arc.to_owned(), [7., 5.])] {
+        let mut n = sexpr::parse(&format!(r#"(generated (type tuning_pattern) (layer "F.Cu") (base_line (pts {points})) (origin (xy 1 1)) (end (xy 2 2)))"#)).unwrap();
+        board_edits::move_to(&mut n, &|p| [20. - p[0], p[1]]);
+        turn_over(&mut n, 6);
+        near(&["origin", "end"].map(|k| n.get(k).unwrap().xy("xy").unwrap()), &[[15., 5.], [20. - last[0], last[1]]]);
+    }
+
+    // One of its tracks stands for all when it is clicked, and they are not pulled apart.
+    let mut all = doc.whole_stacks(&tracks[1..2]).unwrap();
+    all.sort();
+    let mut own = tracks.clone();
+    own.sort();
+    assert_eq!(all, own);
+    let plain = id(&mut doc, 24);
+    assert_eq!(doc.whole_stacks(&[plain]).unwrap(), [plain]);
+    assert!(doc.hold_track(&all, [8., 5.], false, false).unwrap().is_none());
+    assert!(doc.hold_track(&[plain], [13., 5.], false, false).unwrap().is_some());
+    doc.apply(&Edit::Drag { ids: all, delta: [1., 20.] }).unwrap();
+    checked(&mut doc, &|p| [p[0] + 1., p[1] + 20.], "F.Cu", "left");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == blank);
+
+    // Dragged, it keeps its shape, also with a via on its end, and the track that leads to it follows.
+    let joined = path.with_file_name("joined.kicad_pcb");
+    let more = r#"(segment (start 2 5) (end 5 5) (width 0.2) (layer "F.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000027"))
+	(via (at 9 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000028")))"#;
+    std::fs::write(&joined, format!("{}{}\n{more}", BOARD.strip_suffix(")").unwrap(), TUNED.trim_end().strip_suffix(")").unwrap())).unwrap();
+    let mut other = Document::open(&joined).unwrap();
+    let ids: Vec<u64> = (21..24).map(|n| id(&mut other, n)).collect();
+    other.apply(&Edit::Drag { ids, delta: [1., 2.] }).unwrap();
+    checked(&mut other, &|p| [p[0] + 1., p[1] + 2.], "F.Cu", "left");
+    let after = sexpr::parse(&other.text().unwrap()).unwrap();
+    let ends: Vec<XY> = after.all("segment").filter(|s| s.get("net").unwrap().arg(0) == "P").flat_map(|s| ["start", "end"].map(|k| s.xy(k).unwrap())).collect();
+    assert_eq!(ends.iter().filter(|p| close(**p, [6., 7.])).count(), 2, "it is still joined: {ends:?}");
+    assert!(ends.iter().any(|p| close(*p, [2., 5.])));
+
+    // One of its tracks alone does not take it along.
+    doc.apply(&Edit::Move { ids: tracks[..1].to_vec(), delta: [0., 1.] }).unwrap();
+    near(&line(&generated(&mut doc)[0], "base_line"), &[[5., 5.], [8., 5.], [9., 6.]]);
+    doc.undo().unwrap();
+
+    // A group given by its own id, with the pattern in it.
+    let group = id(&mut doc, 26);
+    doc.apply(&Edit::Flip { ids: vec![group], center: [10., 10.], mirror: Default::default() }).unwrap();
+    checked(&mut doc, &|p| [20. - p[0], p[1]], "B.Cu", "right");
+    let whole = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!(whole.all("segment").find(|s| s.get("uuid").unwrap().arg(0).ends_with("24")).unwrap().get("layer").unwrap().arg(0), "B.Cu");
+    assert_eq!(whole.get("group").unwrap().get("members").unwrap().items().len(), 4);
+    doc.save().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == blank);
+
+    // The pattern by its own id, and all of the group from one of its tracks.
+    let own = id(&mut doc, 25);
+    doc.apply(&Edit::Flip { ids: vec![own], center: [10., 10.], mirror: Default::default() }).unwrap();
+    checked(&mut doc, &|p| [20. - p[0], p[1]], "B.Cu", "right");
+    doc.undo().unwrap();
+    let (_, mut within) = doc.parent_group(&tracks[..1], false).unwrap().unwrap();
+    within.sort();
+    let mut everything: Vec<u64> = (21..25).map(|n| id(&mut doc, n)).collect();
+    everything.sort();
+    assert_eq!(within, everything);
+
+    // A copy is a pattern of its own.
+    let made = doc.apply(&Edit::Duplicate { ids: tracks.clone(), delta: [0., 10.], numbers: None }).unwrap();
+    let all = generated(&mut doc);
+    let copy = all.iter().find(|n| !n.get("uuid").unwrap().arg(0).ends_with("25")).unwrap();
+    near(&line(copy, "base_line"), &[[5., 15.], [8., 15.], [9., 16.]]);
+    let own: Vec<String> = made.iter().map(|m| doc.uuid(*m).unwrap()).collect();
+    assert_eq!((members(copy).len(), all.len()), (3, 2));
+    assert!(members(copy).iter().all(|m| own.iter().any(|u| uuid_words(u) == Some(*m))));
+    doc.undo().unwrap();
+
+    // What is left of one is plain copper.
+    doc.apply(&Edit::Delete { ids: tracks[..1].to_vec() }).unwrap();
+    assert!(generated(&mut doc).is_empty());
+    let left = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!(left.get("group").unwrap().get("members").unwrap().items().len(), 2, "its group no longer names it");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == blank);
+    doc.apply(&Edit::Delete { ids: everything }).unwrap();
+    let left = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert!(left.get("group").is_none() && left.get("generated").is_none());
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == blank);
+}
+
+/// The group with the pattern lies in another one: cut, both go as one step, and the outer one keeps the rest.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn a_group_with_a_tuning_pattern_is_cut_out_of_another() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("inner.kicad_pcb");
+    let more = r#"(segment (start 40 2) (end 44 2) (width 0.2) (layer "F.Cu") (net "Q") (uuid "30000000-0000-4000-8000-000000000031"))
+	(group "Outer" (uuid "30000000-0000-4000-8000-000000000030") (members "30000000-0000-4000-8000-000000000026" "30000000-0000-4000-8000-000000000031")))"#;
+    std::fs::write(&path, format!("{}{}\n{more}", BOARD.strip_suffix(")").unwrap(), TUNED.trim_end().strip_suffix(")").unwrap())).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let blank = doc.text().unwrap();
+    let groups = |doc: &mut Document| -> Vec<(String, usize)> {
+        let all = sexpr::parse(&doc.text().unwrap()).unwrap();
+        all.all("group").map(|g| (g.arg(0), g.get("members").unwrap().items().len() - 1)).collect()
+    };
+    let inner: Vec<u64> = (21..25).map(|n| id(&mut doc, n)).collect();
+    // All of the inner group, then only its pattern.
+    for (ids, whole) in [(inner.clone(), true), (inner[..3].to_vec(), false)] {
+        let text = doc.copy_out(&ids, [0.; 2]).unwrap();
+        let mut gone = doc.cut_ids(&text, &ids).unwrap();
+        let many = gone.len();
+        gone.sort();
+        gone.dedup();
+        assert_eq!((many, gone.len()), if whole { (6, 6) } else { (4, 4) });
+        doc.apply(&Edit::Delete { ids: gone }).unwrap();
+        assert!(generated(&mut doc).is_empty());
+        assert_eq!(groups(&mut doc), if whole { vec![("Outer".to_owned(), 1)] } else { vec![("Both".to_owned(), 1), ("Outer".to_owned(), 2)] });
+        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0., 20.], numbers: None }).unwrap();
+        let now = generated(&mut doc);
+        assert_eq!((now.len(), members(&now[0]).len()), (1, 3));
+        let own: BTreeSet<Key> = made.iter().map(|m| uuid_words(&doc.uuid(*m).unwrap()).unwrap()).collect();
+        assert!(members(&now[0]).iter().all(|m| own.contains(m)));
+        assert_eq!(groups(&mut doc).len(), 2);
+        // The pattern that was pasted is known as one.
+        let first = doc.whole_stacks(&made[..1]).unwrap().len();
+        assert!(first == 3 || first == 1 && whole, "{first}");
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == blank);
+    }
+}

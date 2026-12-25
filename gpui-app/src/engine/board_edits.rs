@@ -53,13 +53,12 @@ const POINTS: [&str; 6] = ["at", "start", "mid", "end", "center", "xy"];
 fn map_points(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     let Sexpr::List(items) = n else { return };
     for c in items.iter_mut() {
-        if POINTS.contains(&c.key()) {
-            if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
-                let p = f([x, y]);
-                let v = c.items_mut();
-                v[1] = num(p[0]);
-                v[2] = num(p[1]);
-            }
+        // A tuning pattern has its points as `(end (xy 1 2))`.
+        if POINTS.contains(&c.key()) && let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+            let p = f([x, y]);
+            let v = c.items_mut();
+            v[1] = num(p[0]);
+            v[2] = num(p[1]);
         } else if !matches!(c.key(), "hatch_position" | "effects" | "stroke" | "render_cache") {
             map_points(c, f);
         }
@@ -105,7 +104,7 @@ fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
 
 /// `PCB_TEXT::KeepUpright`, which `FOOTPRINT::Rotate` ends with: a text that would stand on its
 /// head is turned half round and aligned the other way, so that it stays where it is.
-fn settle_texts(fp: &mut Sexpr) {
+pub(super) fn settle_texts(fp: &mut Sexpr) {
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
         let angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
         if c.flag("unlocked") || angle < 180. {
@@ -743,6 +742,7 @@ impl Doc {
         match edit {
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
+                let ids = &if board { self.drawn_items(ids)? } else { ids.clone() };
                 for t in self.owners(ids)? {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
@@ -844,6 +844,7 @@ impl Doc {
             Edit::SheetPins { id, labels } if !board => batch = self.sheet_pins(*id, labels)?,
             Edit::Graphic { shape, width, .. } if !board => batch = self.sheet_shape(shape, *width)?,
             Edit::ChangeText { ids, to, grid } if !board => batch = self.change_texts(ids, *to, *grid)?,
+            Edit::SwapLabels { rows } if !board => batch.put = self.swap_labels(rows)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
                 batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn, "")];
@@ -1485,7 +1486,7 @@ fn settle_text(n: &mut Sexpr) {
     }
 }
 /// Pads and texts store their angle on the board, so they turn with the footprint.
-fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
+pub(super) fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
     let by = angle - was;
     let origin = anchor(fp);

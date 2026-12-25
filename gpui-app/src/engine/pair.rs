@@ -4,7 +4,7 @@ use super::board_edits::Batch;
 use super::routing::Sizes;
 use super::*;
 use crate::editors::pair::*;
-use crate::editors::tools::{Half, Pushed, Way, elbow45};
+use crate::editors::tools::{Half, Pushed, Span, Way, elbow45};
 
 /// A way off two pads that clears the board: where the traces are side by side, heading `dir`.
 #[derive(Clone, Debug)]
@@ -30,6 +30,10 @@ struct Ask<'a> {
     nets: &'a Two<String>,
     layer: &'a str,
     sizes: PairSizes,
+    /// The vias that it ends on.
+    span: Option<&'a Span>,
+    /// Those that it began with.
+    began: Option<(Two, f64, f64)>,
 }
 
 fn sizes_of(s: PairSizes) -> Sizes {
@@ -92,6 +96,7 @@ impl Doc {
             layer: start.layer,
             via_size: start.via_size,
             via_drill: start.via_drill,
+            micro: start.micro,
             ..PairStart::default()
         };
         if !positive {
@@ -108,7 +113,21 @@ impl Doc {
         Ok(out)
     }
 
+    /// Whether each trace keeps off the via of the other, of this size and hole: the board does not have them yet.
+    fn keeps_off(&self, sizes: &PairSizes, vias: Option<(Two, f64, f64)>, traces: &Two<Vec<XY>>) -> bool {
+        let Some((at, size, drill)) = vias else { return true };
+        let least = (size / 2. + sizes.gap).max(drill / 2. + self.least_rule("min_hole_clearance")) + sizes.width / 2. - 3e-6;
+        (0..2).all(|i| apart(&[at[i], at[i]], &traces[1 - i]) >= least)
+    }
+    fn least_rule(&self, key: &str) -> f64 {
+        let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
+        project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.)
+    }
+
     fn pair_clear(&mut self, ask: &Ask, traces: &Two<Vec<XY>>) -> R<bool> {
+        if !self.keeps_off(&ask.sizes, ask.began, traces) {
+            return Ok(false);
+        }
         let mask = self.mask(ask.layer)?;
         for (net, run) in ask.nets.iter().zip(traces) {
             let legs = self.legs(run, ask.sizes.width, mask)?;
@@ -121,12 +140,19 @@ impl Doc {
 
     /// What gives way to both traces, and the vias they end on.
     fn pair_push(&mut self, ask: &Ask, traces: &Two<Vec<XY>>, vias: Option<Two>) -> R<Option<Vec<Pushed>>> {
+        let ends = vias.map(|at| (at, ask.sizes.via, ask.sizes.drill));
+        if !self.keeps_off(&ask.sizes, ask.began, traces) || !self.keeps_off(&ask.sizes, ends, traces) {
+            return Ok(None);
+        }
         let mask = self.mask(ask.layer)?;
         let mut paths = [vec![], vec![]];
         for i in 0..2 {
             paths[i] = self.legs(&traces[i], ask.sizes.width, mask)?;
             if let Some(at) = vias {
-                paths[i].push(self.via(at[i], ask.sizes.via)?);
+                paths[i].push(match ask.span {
+                    Some(span) if self.sort(span)?.is_some() => self.span_copper(at[i], span)?,
+                    _ => self.via(at[i], ask.sizes.via)?,
+                });
             }
         }
         self.push_aside(&[(&ask.nets[0], &paths[0]), (&ask.nets[1], &paths[1])], ask.sizes.drill, &[])
@@ -134,7 +160,7 @@ impl Doc {
 
     /// The nearest clear way off two pads in each of the eight directions.
     fn fans(&mut self, ask: &Ask, ends: Two, way: Way) -> R<Vec<Fan>> {
-        let key = format!("{} {way:?} {ends:?} {} {:?}", self.rev, ask.layer, ask.sizes);
+        let key = format!("{} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.began);
         if let Some(known) = self.fans.0.iter().find(|f| f.0 == key) {
             return Ok(known.1.clone());
         }
@@ -177,17 +203,19 @@ impl Doc {
     /// ends on two of them instead.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
     ) -> R<PairLead> {
+        // Vias of another kind have a size of their own.
+        let sizes = vias.map_or(sizes, |s| PairSizes { via: s.size, drill: s.drill, ..sizes });
         let lead = self.pair_lead_to(nets, leg, sizes, to, raw, straight, way, reach, vias)?;
         if lead.clear || way == Way::Free {
             return Ok(lead);
         }
-        let ask = Ask { nets, layer: &leg.layer, sizes };
-        if let Some(end) = lead.end.filter(|_| !vias) {
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
+        if let Some(end) = lead.end.filter(|_| vias.is_none()) {
             return Ok(self.finish_alone(&ask, leg, end)?.unwrap_or(lead));
         }
-        if vias {
+        if vias.is_some() {
             let began = std::time::Instant::now();
             for near in around(to) {
                 let other = self.pair_lead_to(nets, leg, sizes, near, raw, straight, way, reach, vias)?;
@@ -297,7 +325,10 @@ impl Doc {
             for n in &ways[1] {
                 let cost = span(p) + span(n);
                 if best.as_ref().is_none_or(|b| cost < b.0) && apart(p, n) >= least {
-                    best = Some((cost, [p.clone(), n.clone()]));
+                    let both = [p.clone(), n.clone()];
+                    if self.keeps_off(&ask.sizes, ask.began, &both) {
+                        best = Some((cost, both));
+                    }
                 }
             }
         }
@@ -497,12 +528,12 @@ impl Doc {
 
     #[allow(clippy::too_many_arguments)]
     fn pair_lead_to(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
     ) -> R<PairLead> {
-        let ask = Ask { nets, layer: &leg.layer, sizes };
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
         let pitch = sizes.pitch();
         let mut end = None;
-        for (i, net) in nets.iter().enumerate().filter(|_| !vias) {
+        for (i, net) in nets.iter().enumerate().filter(|_| vias.is_none()) {
             let Some((_, at, _)) = self.joint(raw, None, Some(&leg.layer), reach, Some(net))? else { continue };
             if leg.from.iter().any(|p| far(*p, at) < 1e-6) {
                 continue;
@@ -533,12 +564,13 @@ impl Doc {
             }
             None => vec![vec![to]],
         };
+        let between = self.between_vias(&sizes);
         let shape = |line: &[XY]| -> Option<(Two<Vec<XY>>, Option<Two>)> {
             // It leaves its pads the way it came off them.
-            let there = if vias {
+            let there = if vias.is_some() {
                 let [.., a, b] = line else { return None };
                 let d = toward(*a, *b)?;
-                let half = (sizes.via + sizes.gap) / 2.;
+                let half = (sizes.via + between) / 2.;
                 let centre = plus(*b, d, (half - pitch / 2.).max(0.));
                 let from = [leg.from[0][0] - leg.from[1][0], leg.from[0][1] - leg.from[1][1]];
                 let side = dot(from, left(toward(line[0], line[1])?)).signum();
@@ -599,7 +631,7 @@ impl Doc {
             return Ok(lead(found.remove(0), true));
         }
         for i in 0..found.len().min(TRIES) {
-            if self.pair_clear(&ask, &found[i].2)? && self.vias_fit(&ask, found[i].3.filter(|_| vias))? {
+            if self.pair_clear(&ask, &found[i].2)? && self.vias_fit(&ask, found[i].3.filter(|_| vias.is_some()), &found[i].2)? {
                 return Ok(lead(found.swap_remove(i), true));
             }
         }
@@ -609,7 +641,7 @@ impl Doc {
                 if began.elapsed() > PATIENCE * 4 {
                     break;
                 }
-                if let Some(pushed) = self.pair_push(&ask, &found[i].2, found[i].3.filter(|_| vias))? {
+                if let Some(pushed) = self.pair_push(&ask, &found[i].2, found[i].3.filter(|_| vias.is_some()))? {
                     return Ok(PairLead { pushed, ..lead(found.swap_remove(i), true) });
                 }
             }
@@ -653,7 +685,7 @@ impl Doc {
             line.extend(way);
             line.extend(&b[1..]);
             let Some((runs, there)) = shape(&line) else { continue };
-            if self.pair_clear(&ask, &runs)? && self.vias_fit(&ask, there.filter(|_| vias))? {
+            if self.pair_clear(&ask, &runs)? && self.vias_fit(&ask, there.filter(|_| vias.is_some()), &runs)? {
                 return Ok(lead((0., line, runs, there), true));
             }
         }
@@ -683,9 +715,28 @@ impl Doc {
         }
         Ok(None)
     }
-    fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>) -> R<bool> {
+    /// From the copper of one via of a pair to that of the other: the pair's gap, or more where the holes
+    /// have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
+    /// off the other trace, which comes in beside it and turns off at 45 degrees just before its own via.
+    fn between_vias(&self, sizes: &PairSizes) -> f64 {
+        let least = |key: &str| self.least_rule(key);
+        let ring = (sizes.via - sizes.drill) / 2.;
+        let off = least("min_hole_clearance");
+        let (reach, beside) = (sizes.drill / 2. + off + sizes.width / 2., sizes.pitch() / 2.);
+        // Up to the nanometre, so that rounding does not eat into it.
+        let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
+        sizes.gap.max(least("min_hole_to_hole") - 2. * ring).max(off - ring).max(turned)
+    }
+    fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
+        if !self.keeps_off(&ask.sizes, vias.map(|at| (at, ask.sizes.via, ask.sizes.drill)), traces) {
+            return Ok(false);
+        }
         for (net, at) in ask.nets.iter().zip(vias.into_iter().flatten()) {
-            if !self.via_fits(net, at, sizes_of(ask.sizes))? {
+            let fits = match ask.span {
+                Some(span) if self.sort(span)?.is_some() => self.span_fits(net, at, span)?,
+                _ => self.via_fits(net, at, sizes_of(ask.sizes))?,
+            };
+            if !fits {
                 return Ok(false);
             }
         }
@@ -696,7 +747,7 @@ impl Doc {
     pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes, shove: bool, keep_loops: bool) -> R<Batch> {
         let (mut paths, mut put) = (vec![], vec![]);
         for half in halves {
-            let (net, path, nodes) = self.route(&half.legs, &half.vias, &[], sizes.width, sizes.via, sizes.drill, !shove)?;
+            let (net, path, nodes) = self.route(&half.legs, &half.vias, &half.spans, sizes.width, sizes.via, sizes.drill, !shove)?;
             paths.push((net, path));
             put.extend(nodes);
         }
@@ -707,7 +758,7 @@ impl Doc {
             Batch { made: (0..put.len()).collect(), put, ..Batch::default() }
         };
         for (half, (net, _)) in halves.iter().zip(paths) {
-            self.split_at_joints(&net, &half.legs, &half.vias, &[], &mut batch)?;
+            self.split_at_joints(&net, &half.legs, &half.vias, &half.spans, &mut batch)?;
             if !keep_loops {
                 self.drop_loops(&net, &mut batch)?;
             }
@@ -737,7 +788,7 @@ impl Document {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
     ) -> Result<PairLead, String> {
         let _turn = agents::person();
         self.engine.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)

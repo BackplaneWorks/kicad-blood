@@ -1,0 +1,137 @@
+use super::*;
+use crate::editors::sexpr::parse;
+
+const LIB: &str = r#"(symbol "A:R" (in_bom no) (on_board yes) (property "Reference" "RX" (at 2 1 90)) (property "Value" "R" (at 0 -1 0))
+    (property "Footprint" "S:0603" (at 0 0 0) (hide yes) (effects (font (size 1 1)))) (property "Datasheet" "" (at 0 0 0))
+    (property "Maker" "M" (at 3 1 0)) (property "ki_keywords" "k" (at 0 0 0))
+    (symbol "R_1_1" (circle (center 0 0)) (pin a b (name "P") (number "1") (alternate "ALT" a b)) (pin a b (name "N") (number "2"))))"#;
+
+fn placed(uuid: &str, reference: &str, extra: &str) -> String {
+    format!(r#"(symbol {extra} (lib_id "A:R") (at 10 20 90) (unit 1) (body_style 1) (in_bom yes) (on_board yes) (pin_map_override (mode a)) (fields_autoplaced yes) (uuid "{uuid}")
+        (property "Reference" "{reference}" (at 11 20 0)) (property "Value" "10k" (at 10 21 0)) (property "Footprint" "" (at 10 20 0) (effects (font (size 1.27 1.27))))
+        (property "Datasheet" "mine.pdf" (at 10 20 0)) (property "Note" "n" (at 10 20 0))
+        (pin "1" (uuid "p1") (alternate "ALT")) (pin "2" (uuid "p2") (alternate "GONE"))
+        (instances (project "p" (path "/a" (reference "{reference}") (unit 1)) (path "/b" (reference "R9") (unit 1)))))"#)
+}
+fn sheet(def: &str, parts: &[String]) -> Sexpr {
+    parse(&format!("(kicad_sch (lib_symbols {def}) {})", parts.join(" "))).unwrap()
+}
+fn library() -> BTreeMap<String, R<Sexpr>> {
+    [("A:R".to_owned(), Ok(parse(LIB).unwrap()))].into()
+}
+fn all_fields() -> BTreeSet<String> {
+    ["Footprint", "Datasheet", "Description", "Maker", "Note"].map(String::from).into()
+}
+fn run(tree: &Sexpr, how: &Renewal, meant: &dyn Fn(&Sexpr) -> bool) -> Renewed {
+    let mut numbers = Numbers { taken: ["R1", "R9", "RX1"].map(String::from).into(), ..Default::default() };
+    renew(tree, meant, None, &library(), how, &mut numbers, "p")
+}
+fn fields(n: &Sexpr) -> Vec<String> {
+    n.all("property").map(|p| format!("{}={}", name_of(p), text_of(p))).collect()
+}
+
+/// KiCad's own start for an update: an empty text here is filled, an empty one there changes nothing.
+#[test]
+fn texts_come_where_the_library_has_some() {
+    let tree = sheet(LIB, &[placed("u", "R1", "")]);
+    let how = Renewal { fields: all_fields(), text: true, ..Default::default() };
+    let done = run(&tree, &how, &|_| true);
+    let [new] = &done.items[..] else { panic!("{:?}", done.items) };
+    assert_eq!(fields(new), ["Reference=R1", "Value=10k", "Footprint=S:0603", "Datasheet=mine.pdf", "Note=n", "Maker=M"]);
+    // The new field lies where the library has it, turned with the symbol.
+    assert_eq!(new.all("property").last().unwrap().xy("at"), Some([9., 17.]));
+    // A pin's other function goes when the library has none like it, the maps stay.
+    let pins: Vec<_> = new.all("pin").map(|p| p.get("alternate").is_some()).collect();
+    assert_eq!((pins, new.get("pin_map_override").is_some(), new.flag("in_bom")), (vec![true, false], true, true));
+    assert!(new.get("fields_autoplaced").is_some());
+    assert_eq!(done.parts, [("R1, R9".to_owned(), ["fields", "pin functions"].into())]);
+    // Once more there is nothing to do.
+    let tree = sheet(LIB, &[new.compact()]);
+    assert_eq!(run(&tree, &how, &|_| true), Renewed::default());
+    // Fields that are not ticked stay.
+    let none = run(&sheet(LIB, &[placed("u", "R1", "")]), &Renewal { text: true, ..Default::default() }, &|_| true);
+    assert_eq!(fields(&none.items[0])[2], "Footprint=");
+}
+
+#[test]
+fn everything_can_be_as_in_the_library() {
+    let tree = sheet(LIB, &[placed("u", "R1", ""), placed("v", "R1", "")]);
+    let mut names = all_fields();
+    names.extend(["Reference".into(), "Value".into()]);
+    let how = Renewal { fields: names, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: false };
+    let done = run(&tree, &how, &|_| true);
+    let new = &done.items[0];
+    // RX1 is taken, both copies of the sheet have their own number, and two units stay one part.
+    assert_eq!(numbers_of(new, "p"), ["RX2", "RX9"]);
+    assert_eq!(numbers_of(&done.items[1], "p"), ["RX2", "RX9"]);
+    assert_eq!(fields(new), ["Reference=RX2", "Value=R", "Footprint=S:0603", "Datasheet=", "Maker=M"]);
+    let footprint = new.all("property").nth(2).unwrap();
+    assert!(hidden(footprint) && footprint.compact().contains("(size 1 1)"), "{}", footprint.compact());
+    assert_eq!(new.all("property").next().unwrap().get("at").unwrap().compact(), "(at 9 18 90)");
+    assert!(!new.flag("in_bom") && new.get("pin_map_override").is_none() && new.get("fields_autoplaced").is_none());
+    assert!(new.all("pin").all(|p| p.get("alternate").is_none()));
+}
+
+#[test]
+fn others_keep_the_drawing_they_have() {
+    let old = LIB.replace("(circle (center 0 0))", "(circle (center 5 5))");
+    let two = [placed("u", "R1", ""), placed("v", "R2", "")];
+    let tree = sheet(&old, &two);
+    let how = Renewal { fields: all_fields(), text: true, ..Default::default() };
+    let one = run(&tree, &how, &|s| word(s, "uuid") == "u");
+    let [new, def] = &one.items[..] else { panic!("{:?}", one.items) };
+    assert_eq!((word(new, "lib_name").as_str(), def.arg(0).as_str(), def.get("symbol").unwrap().arg(0).as_str()), ("R_1", "R_1", "R_1_1_1"));
+    assert!(one.parts[0].1.contains("drawing"));
+    // All of them at once take the name itself, also one that had a drawing of its own.
+    let both = run(&sheet(&old, &[two[0].clone(), placed("v", "R2", r#"(lib_name "R_7")"#)]), &how, &|_| true);
+    assert_eq!(both.items.iter().map(|n| (n.arg(0), n.get("lib_name").is_some())).filter(|n| n.0 == "A:R" || n.1).collect::<Vec<_>>(), [("A:R".to_owned(), false)]);
+    assert_eq!(both.items.len(), 3);
+}
+
+#[test]
+fn what_cannot_be_renewed_says_why() {
+    let tree = sheet(LIB, &[placed("u", "R1", "").replace("(unit 1) (body", "(unit 2) (body"), placed("v", "R2", "").replace("A:R", "A:X")]);
+    let done = run(&tree, &Renewal::default(), &|_| true);
+    assert_eq!(done.left.keys().collect::<Vec<_>>(), ["A:R has too few units", "A:X is in no library"]);
+    assert!(done.items.is_empty());
+    let power = [("P:G".to_owned(), Ok(parse(r#"(symbol "P:G" (power) (symbol "G_1_1"))"#).unwrap()))].into();
+    let done = renew(&tree, &|s| word(s, "uuid") == "u", Some("P:G"), &power, &Renewal::default(), &mut Numbers::default(), "p");
+    assert!(done.left.keys().next().unwrap().contains("power"));
+}
+
+/// The sheets in KICAD_TEST_SHEETS (with commas), as an update starts and with everything ticked. The results
+/// are saved beside each sheet, as `NAME.start` and `NAME.all`, for KiCad to read.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEETS, KiCad's libraries and the real Blood library"]
+fn real_sheets_are_renewed_and_put_back() {
+    for file in std::env::var("KICAD_TEST_SHEETS").unwrap().split(',') {
+        let path = Path::new(file);
+        let mut doc = crate::engine::Document::open(path).unwrap();
+        let was = doc.text().unwrap();
+        let tree = parse(&was).unwrap();
+        let project = path.parent().unwrap().read_dir().unwrap().filter_map(|f| f.ok()?.path().file_name()?.to_str()?.strip_suffix(".kicad_pro").map(str::to_owned)).next().unwrap_or_default();
+        let ids: BTreeSet<String> = tree.all("symbol").map(|s| word(s, "lib_id")).collect();
+        let library = placement::library_symbols(path.parent().unwrap(), ids.iter().map(String::as_str));
+        let all: BTreeSet<String> = tree.all("symbol").flat_map(|s| s.all("property")).chain(library.values().flatten().flat_map(given)).map(name_of).collect();
+        let usual: BTreeSet<String> = all.iter().filter(|n| !matches!(n.as_str(), "Reference" | "Value")).cloned().collect();
+        let start = Renewal { fields: usual, text: true, ..Default::default() };
+        let most = Renewal { fields: all, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: true };
+        for (name, how) in [("start", start), ("all", most)] {
+            let taken = tree.all("symbol").flat_map(|s| numbers_of(s, &project)).collect::<BTreeSet<_>>();
+            let done = renew(&tree, &|_| true, None, &library, &how, &mut Numbers { taken, ..Default::default() }, &project);
+            println!("{name} {}: {} items, {:?}, left {:?}", path.display(), done.items.len(), done.parts.iter().flat_map(|p| &p.1).fold(BTreeMap::new(), |mut n, w| { *n.entry(w).or_insert(0) += 1; n }), done.left);
+            if done.items.is_empty() {
+                continue;
+            }
+            doc.rewrite("Update symbols", &done.items).unwrap();
+            let now = doc.text().unwrap();
+            fs::write(path.with_extension(name), &now).unwrap();
+            // Nothing is left to do.
+            let tree = parse(&now).unwrap();
+            let again = renew(&tree, &|_| true, None, &library, &how, &mut Numbers::default(), &project);
+            assert!(again.items.is_empty(), "{:?}", again.parts);
+            doc.undo().unwrap();
+            assert!(doc.text().unwrap() == was);
+        }
+    }
+}

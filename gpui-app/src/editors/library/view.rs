@@ -1085,7 +1085,7 @@ impl LibraryEditor {
                 let next = (k.key == "tab").then(|| {
                     let fields = self.fields_at(&target);
                     let from = fields.iter().position(|f| f.label == label).map_or(0, |i| i + 1);
-                    let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Optional);
+                    let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Optional | FieldKind::Color);
                     let i = from + fields[from.min(fields.len())..].iter().position(|f| typed(&f))?;
                     let target = match target {
                         Target::Array(_) => Target::Array(i),

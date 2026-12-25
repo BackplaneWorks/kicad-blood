@@ -53,6 +53,14 @@ pub(crate) fn reference_unit(symbol: &Sexpr, project: &str, here: Option<&str>) 
     Some((path.items().get(at[3])?.arg(0), unit))
 }
 
+/// Show another unit in this copy, where `reference_unit` reads it.
+pub(super) fn set_unit(symbol: &mut Sexpr, project: &str, here: Option<&str>, unit: &Sexpr) -> Result<(), String> {
+    let Some(at) = place(symbol, project, here)? else { return Ok(()) };
+    let path = at[..3].iter().try_fold(symbol, |n, &i| n.items_mut().get_mut(i)).ok_or("The symbol's instances changed")?;
+    path.set(unit.clone());
+    Ok(())
+}
+
 /// Give the symbol another reference in this copy only, and in the property that repeats it.
 pub(super) fn rename(symbol: &mut Sexpr, project: &str, here: Option<&str>, value: &str) -> Result<(), String> {
     let at = place(symbol, project, here)?;
@@ -138,8 +146,12 @@ mod tests {
         rename(&mut bare, "new", Some("/r"), "R2").unwrap();
         assert_eq!(bare.compact(), r#"(symbol (property "Reference" "R2"))"#);
     }
-}
 
-#[cfg(test)]
-#[path = "instances_tests.rs"]
-mod live;
+    #[test]
+    fn the_unit_is_set_where_it_is_read() {
+        let mut n = symbol(&[("other", &[("/r/a", "U1")])]);
+        set_unit(&mut n, "mine", None, &parse("(unit 3)").unwrap()).unwrap();
+        assert_eq!(reference_unit(&n, "mine", None), Some(("U1".into(), Some(3))));
+        assert_eq!(n.compact().matches("(unit 3)").count(), 1);
+    }
+}

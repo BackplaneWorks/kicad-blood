@@ -360,7 +360,7 @@ trait Session {
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<PairStart, String>;
     #[allow(clippy::too_many_arguments)]
     fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&crate::editors::tools::Span>,
     ) -> Result<PairLead, String>;
     fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> Result<String, String>;
     fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
@@ -374,6 +374,8 @@ trait Session {
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
+    fn swappable(&mut self) -> Result<Vec<Swappable>, String>;
+    fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
     fn all_nets(&mut self) -> Result<Vec<String>, String>;
@@ -436,7 +438,7 @@ trait Session {
         replacements: &[Value],
     ) -> Result<(), String>;
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
-    fn plan_footprints(&mut self, ids: &[u64]) -> Result<FootprintPlan, String>;
+    fn footprint_shelf(&mut self, ids: &[u64], to: Option<&str>) -> Result<Shelf, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
@@ -569,6 +571,16 @@ impl Document {
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
         let _turn = agents::person();
         self.engine.all_nets()
+    }
+    /// The pins of all symbols on the sheet, with the label that each has to itself.
+    pub fn swappable(&mut self) -> Result<Vec<Swappable>, String> {
+        let _turn = agents::person();
+        self.engine.swappable()
+    }
+    /// The labels that change places when these units of a part exchange theirs.
+    pub fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String> {
+        let _turn = agents::person();
+        self.engine.unit_labels(ids)
     }
     /// The nets in a bus as its sheet names them, and the point of it nearest to `near`.
     pub fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String> {
@@ -1236,15 +1248,18 @@ pub mod agents;
 mod annotate;
 pub mod steps;
 mod blood;
-pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
+pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
+pub use blood::pin_swaps::Swappable;
+pub(crate) use blood::renew;
 pub use blood::bulk::{Class, Line, NetSizes};
-pub(crate) use blood::look::{picked, symbol_hatch};
+pub(crate) use blood::look::{dashes, picked, symbol_hatch};
+pub(crate) use blood::sheet_settings::{color as read_color, color_name};
 pub(crate) use blood::cleanup;
 pub use blood::{outset, pads, statistics, teardrops, via_stacks};
 pub(crate) use blood::look::pattern as net_pattern;
@@ -1270,7 +1285,7 @@ pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::Pulled;
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 /// Where KiCad keeps its settings.
 pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {

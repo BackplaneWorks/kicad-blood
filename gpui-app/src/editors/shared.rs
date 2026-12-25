@@ -49,9 +49,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
-        | Edit::ChangeSymbol { ids, .. }
-        | Edit::ChangeFootprint { ids, .. }
-        | Edit::UpdateFootprints { ids }
+        | Edit::RenewFootprints { ids, .. }
         | Edit::Unfill { ids }
         | Edit::MergeZones { ids }
         | Edit::Mend { ids, .. }
@@ -67,7 +65,8 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::PutTogether { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
-        Edit::Pad { id, .. } | Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } | Edit::BreakTrack { id, .. } => (vec![*id], vec![]),
+        Edit::SwapLabels { rows } => (rows.concat(), vec![]),
+        Edit::SwapPins { id, .. } | Edit::Pad { id, .. } | Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } | Edit::BreakTrack { id, .. } => (vec![*id], vec![]),
         Edit::Arrange { moves, copies, .. } => (moves.iter().chain(copies).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::Teardrops { sites, .. } => (sites.iter().map(|s| s.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
@@ -109,7 +108,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
                 Graphic::Poly(points) => points.clone(),
             },
         ),
-        Edit::Annotate | Edit::FillZones | Edit::SwapLayers { .. } | Edit::UpdateSymbols { .. } | Edit::UpdateFromSchematic { .. } => (vec![], vec![]),
+        Edit::Annotate | Edit::FillZones | Edit::SwapLayers { .. } | Edit::UpdateFromSchematic { .. } => (vec![], vec![]),
     }
 }
 

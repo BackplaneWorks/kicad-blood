@@ -596,9 +596,8 @@ impl Doc {
             }
             sheet = Some(&part.sheet);
             let at = [grid(x - b[0]), grid(y - b[1])];
-            if let Some(t) = fp.get_mut("transform") {
-                t.set(list("translate", at.map(num)));
-            }
+            // It was made at the origin. Its dimensions, pictures and barcodes are in board coordinates.
+            board_edits::shift(&mut fp, at);
             x = at[0] + b[2] + GAP;
             tall = tall.max(at[1] + b[3] - y);
             out.batch.made.push(out.batch.put.len());

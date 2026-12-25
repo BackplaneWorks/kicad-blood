@@ -1,5 +1,5 @@
 /// `sch export bom`: the parts of a schematic as KiCad's symbol fields table has them, with its columns, groups,
-/// sorting, filters and presets.
+/// sorting, filters and presets. `board_table.blood` has the parts of a board in the same way.
 namespace kicad_cli.bom_table
 
 /// What the table cannot work out as KiCad does.
@@ -10,6 +10,8 @@ pub struct Column {
     pub label: str
     pub show: bool = false
     pub group: bool = false
+    /// A field of some part, which every part then has, if only empty.
+    added: bool = false
 }
 
 /// The parts, the columns and the order of a table.
@@ -56,29 +58,23 @@ struct Item {
     /// With the unit letter.
     full: str
     attributes: [bool; 5]
-    /// What the column for parts left off the board says. In a variant it may differ from the flag.
-    off_board: bool
+    /// The same as the columns say them. Rule areas and, for the board, variants do not count there.
+    cells: [bool; 5]
     /// Fields that the chosen variant gives another text.
     varied: Vec<(str, str)> = []
+    turn: Option<eeschema.erc.InVariant> = .None
 }
 
 pub struct Table {
     model: eeschema.erc.Model
+    asker: eeschema.erc.Asker
     settings: eeschema.erc.Settings
-    project: str
-    root: str
     items: Vec<Item>
     columns: Vec<Column> = []
     /// Fields that a symbol keeps to itself, as `symbol uuid/name`.
     secret: Set<str>
-    templates: Vec<str> = []
     /// Whether rows of the table last written had nothing to tell them apart by. They come as the parts are drawn.
     tied: bool = false
-    /// The variant's name and description, both empty for none or an unknown one.
-    variant: str = ""
-    variant_about: str = ""
-    /// What references to other parts show, by the reference as written.
-    answers: Map<str, str> = Map.new()
 }
 
 struct Row { items: Vec<u64>, number: u64 = 0 }
@@ -102,9 +98,9 @@ fn generated(name: str) -> bool {
 
 fn holds_variable(t: str) -> bool { t.contains(r"${") || t.contains("@{") }
 
-/// The variable's own name: `DNP` for `${DNP}`.
+/// The variable's own name: `DNP` for `${DNP}`, and `@{UNITx}` for `@{${UNIT}x}`.
 fn display_name(name: str) -> str {
-    if generated(name) && name.starts_with(r"${") { name[2..name.len() - 1].clone() } else { name.clone() }
+    if generated(name) { kicad_doc.text_vars.once(name, 0, 0) { key, _ => .Some(key.clone()) } } else { name.clone() }
 }
 
 fn same_field(a: str, b: str) -> bool {
@@ -157,21 +153,27 @@ fn Item.text_of(i: Item, f: eeschema.erc.Field) -> str {
 fn Item.unnumbered(i: Item) -> bool { i.number == "?" }
 
 /// Reads a schematic with all its sheets.
-pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschema.erc.LibraryHome>) -> Table needs { std.sys.Fs } fails { Unsupported } {
+pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschema.erc.LibraryHome>, world: kicad_doc.text_math.World = kicad_doc.text_math.World {}) -> Table needs { std.sys.Fs } fails { Unsupported } {
     let stem = path[0..path.len() - 10].clone()
     let base = if (try stem.rfind("/")).ok() is .Some(k) { stem[k + 1..stem.len()].clone() } else { stem.clone() }
     let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
+    settings.world = world.clone()
     for d in defined { settings.text_vars.insert(d.0.clone(), d.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "this schematic" } }
     let tops = settings.top_level_sheets.len()
     if tops == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" { settings.top_level_sheets[0].uuid = "" }
-    let root = base.clone()
-    if tops == 1 && (settings.top_level_sheets[0].filename.is_empty() || settings.top_level_sheets[0].filename == "$base.kicad_sch") { root = if settings.top_level_sheets[0].name.is_empty() { "Root" } else { settings.top_level_sheets[0].name.clone() } }
-    if kicad_cli.netlist.bare_project(project) { root = "Root" }
     let secret: Set<str> = Set.new()
     let unplaced: Set<str> = Set.new()
     for s in screens { read_marks(std.sys.Fs.read_text(s.file) ?? "", mut secret, mut unplaced) }
-    let model = eeschema.erc.Model.build(move screens, settings, base)
+    let (model, asker) = eeschema.erc.Model.build_asked(move screens, settings, base)
+    // Several units of one name: the one drawn first answers.
+    if !model.asks_units.is_empty() {
+        settings.drawn = (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, model.asks_units)).ok() ?? Map.new()
+        let again = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "this schematic" } }
+        let (m, a) = eeschema.erc.Model.build_asked(move again, settings, base)
+        model = m
+        asker = a
+    }
     kicad_cli.netlist.migrate_symbols(mut model, home, path)
     for k in 0..model.symbols.len() { settle_fields(mut model.symbols[k].fields) }
     let items: Vec<Item> = []
@@ -184,10 +186,11 @@ pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschem
         if number == "?" { suffix = "" }
         items.push(Item {
             symbol: k, prefix, number, full: "${y.with_unit}$suffix", suffix,
-            attributes: [y.dnp, !y.in_bom, !y.on_board, y.no_sim, unplaced.contains(y.id)], off_board: !y.on_board,
+            attributes: [y.dnp, !y.in_bom, !y.on_board, y.no_sim, unplaced.contains(y.id)],
+            cells: [y.own[0], y.own[1], y.own[2], y.own[3], unplaced.contains(y.id)],
         })
     }
-    let t = Table { model: move model, settings: move settings, project: base, root, items: move items, secret }
+    let t = Table { model: move model, asker: move asker, settings: move settings, items: move items, secret }
     t.add_columns(project)
     move t
 }
@@ -242,14 +245,16 @@ fn read_marks(text: str, mut secret: Set<str>, mut unplaced: Set<str>) {
     }
 }
 
-fn Table.find(t: Table, name: str) -> Option<u64> {
-    for i in 0..t.columns.len() { if same_field(t.columns[i].name, name) { return .Some(i) } }
+fn find_column(columns: [Column], name: str) -> Option<u64> {
+    for i in 0..columns.len() { if same_field(columns[i].name, name) { return .Some(i) } }
     .None
 }
 
-fn Table.add(mut t: Table, name: str, label: str) {
-    if t.find(name).is_none() { t.columns.push(Column { name: name.clone(), label: label.clone() }) }
+fn add_column(mut columns: Vec<Column>, name: str, label: str) {
+    if find_column(columns, name).is_none() { columns.push(Column { name: name.clone(), label: label.clone() }) }
 }
+
+fn Table.add(mut t: Table, name: str, label: str) { add_column(mut t.columns, name, label) }
 
 /// Every column there is before a preset picks from them.
 fn Table.add_columns(mut t: Table, project: str) {
@@ -265,22 +270,29 @@ fn Table.add_columns(mut t: Table, project: str) {
         }
     }
     names.sort_by { a, b => std.text.cmp(a, b) }
-    for n in names { t.add(n, display_name(n)) }
+    for n in names {
+        t.add(n, display_name(n))
+        if find_column(t.columns, n) is .Some(k) { t.columns[k].added = true }
+    }
     let root = std.json.Value.parse(project) catch { _ => return }
     let list = at(root, ["schematic", "drawing", "field_names"])
     for i in 0..list.len() {
         if list.at_view(i) is .Some(e) {
             let n = text_of(e, "name")
             if n.is_empty() || e.get_view("url").is_none() || e.get_view("visible").is_none() { continue }
-            t.templates.push(n.clone())
             if !own.contains(n) { t.add(n, display_name(n)) }
         }
     }
 }
 
-fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+fn inside(v: std.json.Value, path: [str]) -> std.json.Value {
     let here = v.clone()
     for p in path { here = here.get(p) ?? std.json.Value.Null }
+    here
+}
+
+fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let here = inside(v, path)
     if here.is_array() { here } else { std.json.Value.parse("[]") ?? std.json.Value.Null }
 }
 
@@ -289,142 +301,81 @@ fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) 
 fn flag_of(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
 
 /// Gives every part the flags and fields it has in a variant.
-fn Table.show_variant(mut t: Table, mut all: kicad_cli.netlist.Variants, name: str) needs { std.sys.Fs } fails { Unsupported } {
+fn Table.show_variant(mut t: Table, mut all: kicad_cli.netlist.Variants, name: str) needs { std.sys.Fs } {
     for k in 0..t.items.len() {
-        let .Some(v) = all.symbol(t.model, t.items[k].symbol, name) else { fail Unsupported { what: "a variant that takes back what a rule area may set" } }
+        let .Some(v) = all.symbol(t.model, t.items[k].symbol, name) else { continue }
         t.items[k].attributes = v.flags
-        t.items[k].off_board = v.off_board
+        t.items[k].cells = v.cells
         t.items[k].varied = v.fields.clone()
+        t.items[k].turn = if name.is_empty() { .None } else { .Some(v.turn()) }
     }
 }
 
 // Values.
 
-fn Table.sheet_field(t: Table, sheet: u64, token: str) -> Option<str> {
-    let up = t.model.sheets[sheet].parent
-    if up == eeschema.erc.NONE { return .None }
-    for s in t.model.sheet_symbols {
-        if s.sheet != up || s.id != t.model.sheets[sheet].id { continue }
-        // Old files call it something else.
-        if token == "SHEETNAME" && !s.name.is_empty() { return .Some(s.name.clone()) }
-        for f in s.fields {
-            let name = if f.name == "Sheetname" || f.name == "Sheetfile" { f.name.upper() } else { f.name.clone() }
-            if name == token { return .Some(f.text.clone()) }
-        }
-    }
-    .None
-}
-
-/// What `${token}` stands for on a part; nothing when it stays as written.
-fn Table.variable(t: Table, i: Item, token: str, depth: u64) -> Option<str> fails { Unsupported } {
+/// The part as the table has it, for whoever fills in its variables.
+fn Table.row_of(t: Table, i: Item) -> eeschema.erc.PartRow {
     let y = t.model.symbols[i.symbol]
-    if t.answers.lookup(token) is .Some(v) { return .Some(eeschema.erc.unescape(v)) }
-    if depth > 20 || token.contains(":") || token.contains("(") || token == "OP" || token.starts_with("OP.") || token.starts_with("CURRENT_") || token.starts_with("VCS") {
-        fail Unsupported { what: "the variable $token" }
+    let cells: Vec<(str, str)> = []
+    for c in t.columns {
+        if generated(c.name) || c.name == "Reference" { continue }
+        if t.raw(i, c.name) is .Some(v) { cells.push((c.name.clone(), v)) } else if c.added { cells.push((c.name.clone(), "")) }
     }
-    for f in y.fields {
-        if f.text.replace(" ", "").upper() == "$${${f.name.upper()}}" { return .Some(token.clone()) }
-        if f.name.upper() == token.upper() {
-            if f.name == "Reference" { return .Some(i.full.clone()) }
-            return .Some(t.expand(i, eeschema.erc.unescape(i.text_of(f)), depth + 1)?)
-        }
+    cells.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    eeschema.erc.PartRow {
+        symbol: i.symbol, reference: "${y.reference}${i.suffix}", with_unit: i.full.clone(), fields: y.fields.clone(), turn: i.turn.clone(), cells,
     }
-    if ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME", "SYMBOL_IS_POWER", "SYMBOL_IS_LOCAL_POWER"].to_vec().contains(token) { return .Some("") }
-    for n in t.templates { if token == n || token == n.upper() { return .Some("") } }
-    let colon = y.lib_id.find(":") ?? y.lib_id.len()
-    let print = t.expand(i, eeschema.erc.unescape(t.raw(i, "Footprint") ?? ""), depth + 1)?
-    let half = print.find(":") ?? print.len()
-    match token {
-        "FOOTPRINT_LIBRARY" => return .Some(print[0..half].clone()),
-        "FOOTPRINT_NAME" => return .Some(if half < print.len() { print.split(":")[1].clone() } else { "" }),
-        "UNIT" => return .Some(if y.units.len() > 1 { y.with_unit[y.reference.len()..y.with_unit.len()].clone() } else { t.settings.unit_text(y.unit) }),
-        "SHORT_REFERENCE" => return .Some("${y.reference}${i.suffix}"),
-        "SYMBOL_LIBRARY" => return .Some(if colon < y.lib_id.len() { y.lib_id[0..colon].clone() } else { "" }),
-        "SYMBOL_NAME" => return .Some(if colon < y.lib_id.len() { y.lib_id[colon + 1..y.lib_id.len()].clone() } else { y.lib_id.clone() }),
-        "SYMBOL_DESCRIPTION" | "SYMBOL_KEYWORDS" => fail Unsupported { what: "the variable $token" },
-        _ => {}
-    }
-    for k in 0..4 { if ATTRIBUTES[k] == "$${$token}" { return .Some(if i.attributes[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" }) } }
-    // The sheet the part is on, then the ones above it.
-    let here = y.sheet
-    let blocks = t.model.sheets.len()
-    while here != eeschema.erc.NONE {
-        if t.sheet_field(here, token) is .Some(v) { return .Some(t.expand(i, eeschema.erc.unescape(v), depth + 1)?) }
-        let s = t.model.sheets[here]
-        let b = s.title_block
-        let said = match token {
-            "TITLE" => b.title.clone(),
-            "ISSUE_DATE" => b.date.clone(),
-            "REVISION" => b.rev.clone(),
-            "COMPANY" => b.company.clone(),
-            "#" => s.page.clone(),
-            "##" => "$blocks",
-            "SHEETPATH" => s.human_path.clone(),
-            _ => "\u{1}",
-        }
-        if token.len() == 8 && token.starts_with("COMMENT") && digit(token.byte(7)) && token.byte(7) != '0' {
-            said = ""
-            for c in b.comments { if "COMMENT${c.0}" == token { said = c.1.clone() } }
-        }
-        if said != "\u{1}" { return .Some(t.expand(i, said, depth + 1)?) }
-        here = s.parent
-    }
-    let file = t.model.sheets[0].file.clone()
-    match token {
-        "SHEETNAME" => return .Some(t.root.clone()),
-        "PROJECTNAME" => return .Some(t.project.clone()),
-        "FILENAME" => return .Some(if (try file.rfind("/")).ok() is .Some(k) { file[k + 1..file.len()].clone() } else { file }),
-        "VARIANT" | "VARIANTNAME" => return .Some(t.variant.clone()),
-        "VARIANT_DESC" => return .Some(t.variant_about.clone()),
-        "FILEPATH" => fail Unsupported { what: "the variable $token" },
-        _ => {}
-    }
-    if t.settings.text_vars.lookup(token) is .Some(v) { return .Some(t.expand(i, v, depth + 1)?) }
-    .None
 }
 
-/// Fills in the variables of a text.
-fn Table.expand(t: Table, i: Item, text: str, depth: u64) -> str fails { Unsupported } {
-    if !holds_variable(text) { return text.clone() }
-    if text.contains("@{") || text.contains("\\$") { fail Unsupported { what: "a sum or an escaped variable in a field" } }
-    let out = ""
-    let from: u64 = 0
-    while (try std.text.find_from(text, r"${", from)).ok() is .Some(k) {
-        out.push(text[from..k])
-        let end = k + 2
-        let nest: u64 = 1
-        while end < text.len() {
-            if text.byte(end) == '{' { nest += 1 }
-            if text.byte(end) == '}' { nest -= 1 }
-            if nest == 0 { break }
-            end += 1
-        }
-        if nest != 0 { fail Unsupported { what: "a variable without an end" } }
-        let token = t.expand(i, text[k + 2..end].clone(), depth + 1)?
-        if t.variable(i, token, depth)? is .Some(v) { out.push(v) } else { out.push("$${$token}") }
-        from = end + 1
-    }
-    out.push(text[from..text.len()])
-    out
-}
-
-/// A part's field as it is in the file.
+/// A part's field as it is in the file, with the names of parts in place of their ids. A footprint is read without its
+/// escapes, unless the variant gives it.
 fn Table.raw(t: Table, i: Item, name: str) -> Option<str> {
     let y = t.model.symbols[i.symbol]
     for f in y.fields {
         if f.name != name { continue }
         if t.secret.contains("${y.id}/$name") { return .None }
-        return .Some(i.text_of(f))
+        let text = i.text_of(f)
+        if name == "Footprint" && !i.varied.any({ v => v.0 == name }) { text = eeschema.erc.unescape(text) }
+        return .Some(t.asker.with_names(text))
     }
     .None
 }
 
 /// What a part shows in a column.
-fn Table.shown(t: Table, i: Item, name: str) -> str fails { Unsupported } {
-    if attribute(name) is .Some(k) { return if (if k == 2 { i.off_board } else { i.attributes[k] }) { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
+fn Table.shown(t: Table, i: Item, name: str) -> str { let asked: Vec<kicad_doc.text_math.Asked> = []; t.cell(i, name, true, mut asked) }
+
+/// What parts are grouped and filtered by: KiCad's marks for what a backslash protects are still there.
+fn Table.marked(t: Table, i: Item, name: str) -> str { let asked: Vec<kicad_doc.text_math.Asked> = []; t.cell(i, name, false, mut asked) }
+
+fn Table.cell(t: Table, i: Item, name: str, shown: bool, mut asked: Vec<kicad_doc.text_math.Asked>) -> str {
+    if attribute(name) is .Some(k) { return if i.cells[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
     let text = t.raw(i, name) ?? ""
-    if generated(name) { text = name.clone() }
-    t.expand(i, text, 0)?
+    if generated(name) {
+        for f in t.model.symbols[i.symbol].fields { if f.name == name { return if text.is_empty() { "" } else { t.asker.field(t.row_of(i), t.model, f) } } }
+        return t.asker.cell(t.row_of(i), t.model, name, true, shown, mut asked)
+    }
+    if !holds_variable(text) { return text }
+    t.asker.cell(t.row_of(i), t.model, text, false, shown, mut asked)
+}
+
+/// Asks version control what the cells of a table want to know. An answer can lead to another question.
+fn Table.learn(mut t: Table, p: Preset, path: str) needs { std.sys.Fs } {
+    let had = t.columns.clone()
+    let _ = apply_preset(mut t.columns, p)
+    let here = path.clone()
+    if !kicad_cli.paths.absolute(here) { if (try std.sys.Fs.resolve(".")).ok() is .Some(dir) { here = kicad_cli.paths.join(dir, here) } }
+    let known: Set<str> = Set.new()
+    for _ in 0..12 {
+        let asked: Vec<kicad_doc.text_math.Asked> = []
+        for i in t.items { if !t.left_out(i, p) { for c in t.columns { let _ = t.cell(i, c.name, true, mut asked) } } }
+        let news = false
+        for q in asked {
+            if !known.insert(q.key()) { continue }
+            if (try kicad_plot.vcs_answer(q.name, q.args, here)).ok() is .Some(v) { t.asker.learn(q.key(), v); news = true }
+        }
+        if !news { break }
+    }
+    t.columns = had
 }
 
 fn unique(t: Table, items: [u64]) -> Vec<u64> {
@@ -446,19 +397,23 @@ fn prefix_of(r: str) -> str {
 
 /// References as in `C1-C7,C9`.
 fn Table.references(t: Table, items: [u64], delimiter: str, range: str) -> str {
+    let names: Vec<(str, str)> = []
+    for i in items { names.push(("${t.items[i].prefix}${t.items[i].number}", t.items[i].suffix.clone())) }
+    reference_ranges(names, delimiter, range)
+}
+
+/// The references, each with its suffix, with neighbours drawn together.
+fn reference_ranges(names: [(str, str)], delimiter: str, range: str) -> str {
     let suffixes: Vec<str> = []
-    for i in items { if !suffixes.contains(t.items[i].suffix) { suffixes.push(t.items[i].suffix.clone()) } }
+    for x in names { if !suffixes.contains(x.1) { suffixes.push(x.1.clone()) } }
     let out = ""
-    let first = true
     for s in suffixes {
         let list: Vec<(str, str, u64)> = []
-        for i in items {
-            let x = t.items[i]
-            if x.suffix != s { continue }
-            let whole = "${x.prefix}${x.number}"
-            let head = prefix_of(whole)
-            let n = std.text.parse_u64(whole[head.len()..whole.len()]) catch { _ => eeschema.erc.NONE }
-            list.push((whole, head, n))
+        for x in names {
+            if x.1 != s { continue }
+            let head = prefix_of(x.0)
+            let n = std.text.parse_u64(x.0[head.len()..x.0.len()]) catch { _ => eeschema.erc.NONE }
+            list.push((x.0.clone(), head, n))
         }
         let i: u64 = 0
         while i < list.len() {
@@ -467,8 +422,7 @@ fn Table.references(t: Table, items: [u64], delimiter: str, range: str) -> str {
                 run += 1
                 if run == 2 && range.is_empty() { break }
             }
-            if !first { out.push(delimiter) }
-            first = false
+            if !out.is_empty() { out.push(delimiter) }
             out.push("${list[i].0}$s")
             if run > 1 {
                 out.push(if run == 2 { delimiter } else { range })
@@ -481,13 +435,13 @@ fn Table.references(t: Table, items: [u64], delimiter: str, range: str) -> str {
 }
 
 /// A row's text in a column, as it is written out.
-fn Table.exported(t: Table, r: Row, c: Column, style: Style) -> str fails { Unsupported } {
+fn Table.exported(t: Table, r: Row, c: Column, style: Style) -> str {
     if c.name == "Reference" { return t.references(unique(t, r.items), style.reference, style.range) }
     if c.name == QUANTITY { return "${unique(t, r.items).len()}" }
     if c.name == ITEM_NUMBER { return "${r.number}" }
     let all: Vec<str> = []
     for i in r.items {
-        let v = t.shown(t.items[i], c.name)?
+        let v = t.shown(t.items[i], c.name)
         if !v.is_empty() && !all.contains(v) { all.push(v) }
     }
     all.sort_by { a, b => std.text.cmp(a, b) }
@@ -495,11 +449,11 @@ fn Table.exported(t: Table, r: Row, c: Column, style: Style) -> str fails { Unsu
 }
 
 /// A row's text in a column, as rows are sorted by it.
-fn Table.sorted_by(t: Table, r: Row, c: Column) -> str fails { Unsupported } {
+fn Table.sorted_by(t: Table, r: Row, c: Column) -> str {
     if c.name == QUANTITY { return "${unique(t, r.items).len()}" }
     if c.name == ITEM_NUMBER { return "" }
-    let v = t.shown(t.items[r.items[0]], c.name)?
-    for i in r.items { if t.shown(t.items[i], c.name)? != v { return MIXED } }
+    let v = t.shown(t.items[r.items[0]], c.name)
+    for i in r.items { if t.shown(t.items[i], c.name) != v { return MIXED } }
     v.trim().clone()
 }
 
@@ -665,70 +619,79 @@ fn Matcher.finds(m: Matcher, candidate: str) -> bool {
     false
 }
 
-fn Table.passes(t: Table, i: Item, p: Preset, m: Matcher) -> bool fails { Unsupported } {
+fn Table.passes(t: Table, i: Item, p: Preset, m: Matcher) -> bool {
     if p.filter.is_empty() { return true }
     if p.scope == "reference" { return m.finds(i.full) }
     for c in t.columns {
         if p.scope == "visible" && !c.show { continue }
-        if m.finds(t.shown(i, c.name)?) { return true }
+        if m.finds(t.marked(i, c.name)) { return true }
     }
     false
 }
 
 /// Shows, orders and groups the columns of a preset, and gives the one to sort by.
-fn Table.apply(mut t: Table, p: Preset) -> u64 {
-    for i in 0..t.columns.len() { t.columns[i].show = false; t.columns[i].group = false }
+fn apply_preset(mut columns: Vec<Column>, p: Preset) -> u64 {
+    for i in 0..columns.len() { columns[i].show = false; columns[i].group = false }
     let seen: Vec<str> = []
     for f in p.fields {
         if f.name.is_empty() || seen.contains(f.name) { continue }
         seen.push(f.name.clone())
-        let k = t.find(f.name) ?? t.columns.len()
-        if k == t.columns.len() { t.add(f.name, f.label) }
-        t.columns[k].label = f.label.clone()
-        t.columns[k].show = f.show
-        t.columns[k].group = f.group && t.columns[k].name != QUANTITY && t.columns[k].name != ITEM_NUMBER
+        let k = find_column(columns, f.name) ?? columns.len()
+        if k == columns.len() { add_column(mut columns, f.name, f.label) }
+        columns[k].label = f.label.clone()
+        columns[k].show = f.show
+        columns[k].group = f.group && columns[k].name != QUANTITY && columns[k].name != ITEM_NUMBER
     }
     let placed: u64 = 0
     for name in seen {
-        for k in 0..t.columns.len() {
-            if t.columns[k].name != name { continue }
-            let c = t.columns[k].clone()
-            t.columns[k] = t.columns[placed].clone()
-            t.columns[placed] = c
+        for k in 0..columns.len() {
+            if columns[k].name != name { continue }
+            let c = columns[k].clone()
+            columns[k] = columns[placed].clone()
+            columns[placed] = c
             placed += 1
             break
         }
     }
-    t.find(p.sort_field) ?? t.find("Reference") ?? 0
+    find_column(columns, p.sort_field) ?? find_column(columns, "Reference") ?? 0
 }
 
 /// What two parts must have in common to share a row.
-fn Table.group_key(t: Table, i: Item) -> str fails { Unsupported } {
+fn Table.group_key(t: Table, i: Item) -> str {
     let out = ""
     for c in t.columns {
         if !c.group { continue }
-        out.push(if c.name == "Reference" { prefix_of("${i.prefix}${i.number}") } else { t.shown(i, c.name)? })
+        out.push(if c.name == "Reference" { prefix_of("${i.prefix}${i.number}") } else { t.marked(i, c.name) })
         out.push("\u{1}")
     }
     out
 }
+
+/// What is left out before anyone looks at its texts.
+fn Table.left_out(t: Table, i: Item, p: Preset) -> bool { p.exclude_dnp && i.attributes[0] || !p.include_excluded && i.attributes[1] }
 
 fn Table.rows(mut t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupported } {
     let m = matcher(p.filter)?
     let rows: Vec<Row> = []
     let packages: Map<str, u64> = Map.new()
     let groups: Map<str, u64> = Map.new()
+    let keys: Map<str, str> = Map.new()
+    let mixed = false
     let grouped = false
     for c in t.columns { if c.group && p.group { grouped = true } }
     for k in 0..t.items.len() {
         let i = t.items[k]
-        if !t.passes(i, p, m)? || p.exclude_dnp && i.attributes[0] || !p.include_excluded && i.attributes[1] { continue }
-        let key = if grouped { t.group_key(i)? } else { "" }
+        if t.left_out(i, p) || !t.passes(i, p, m) { continue }
+        let key = if grouped { t.group_key(i) } else { "" }
         // A row is known by its first part.
         let place = rows.len()
         let single = !p.group && t.model.symbols[i.symbol].units.len() <= 1
         if !single && !i.unnumbered() { place = std.num.min(place, packages.lookup(i.package()) ?? place) }
         if grouped { place = std.num.min(place, groups.lookup(key) ?? place) }
+        // Parts of one name that belong to different groups: which row they share hangs on who comes first.
+        if grouped && !single && !i.unnumbered() {
+            if keys.lookup(i.package()) is .Some(other) { if other != key { mixed = true } } else { keys.insert(i.package(), key.clone()) }
+        }
         if place < rows.len() { rows[place].items.push(k); continue }
         rows.push(Row { items: [k] })
         if !packages.contains(i.package()) { packages.insert(i.package(), place) }
@@ -745,9 +708,9 @@ fn Table.rows(mut t: Table, p: Preset, sort: u64) -> Vec<Row> fails { Unsupporte
     }
     let texts: Vec<str> = []
     let by_part = t.columns[sort].name == "Reference"
-    for r in rows { texts.push(if by_part { "" } else { t.sorted_by(r, t.columns[sort])? }) }
+    for r in rows { texts.push(if by_part { "" } else { t.sorted_by(r, t.columns[sort]) }) }
     let order = kicad_cli.library_sort.sorted(rows.len(), mut tied, |a, b| t.row_cmp(rows, texts, a, b, p.ascending))
-    t.tied = tied
+    t.tied = tied || mixed
     let out: Vec<Row> = []
     for i in order { out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 }) }
     out
@@ -776,26 +739,38 @@ fn Table.follow(mut t: Table, drawn: Map<str, Vec<str>>) {
 
 /// The table as text.
 pub fn Table.write(mut t: Table, p: Preset, style: Style) -> str fails { Unsupported } {
-    let sort = t.apply(p)
-    let shown: Vec<Column> = []
-    for c in t.columns { if c.show { shown.push(c.clone()) } }
+    let sort = apply_preset(mut t.columns, p)
+    let shown = shown_columns(t.columns)
     if shown.is_empty() { return "" }
-    let rows = t.rows(p, sort)?
-    let out = std.bytes.Bytes.new()
-    if style.mark { out.push_str("\u{feff}") }
-    for r in 0..rows.len() + 1 {
-        for k in 0..shown.len() {
-            let v = if r == 0 { shown[k].label.clone() } else { t.exported(rows[r - 1], shown[k], style)? }
-            if !style.keep_breaks { v = v.replace("\r", "").replace("\n", "") }
-            if !style.keep_tabs { v = v.replace("\t", "") }
-            if !style.quote.is_empty() { v = v.replace(style.quote, "${style.quote}${style.quote}") }
-            out.push_str(style.quote)
-            out.push_str(v)
-            out.push_str(style.quote)
-            out.push_str(if k + 1 == shown.len() { "\n" } else { style.field })
-        }
+    let out = heading(shown, style)
+    for r in t.rows(p, sort)? {
+        for k in 0..shown.len() { put_cell(mut out, t.exported(r, shown[k], style), style, k + 1 == shown.len()) }
     }
     out.to_str() ?? ""
+}
+
+fn shown_columns(columns: [Column]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for c in columns { if c.show { out.push(c.clone()) } }
+    out
+}
+
+fn heading(shown: [Column], style: Style) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if style.mark { out.push_str("\u{feff}") }
+    for k in 0..shown.len() { put_cell(mut out, shown[k].label, style, k + 1 == shown.len()) }
+    out
+}
+
+fn put_cell(mut out: std.bytes.Bytes, text: str, style: Style, last: bool) {
+    let v = text.clone()
+    if !style.keep_breaks { v = v.replace("\r", "").replace("\n", "") }
+    if !style.keep_tabs { v = v.replace("\t", "") }
+    if !style.quote.is_empty() { v = v.replace(style.quote, "${style.quote}${style.quote}") }
+    out.push_str(style.quote)
+    out.push_str(v)
+    out.push_str(style.quote)
+    out.push_str(if last { "\n" } else { style.field })
 }
 
 // Presets.
@@ -839,9 +814,9 @@ fn built_in(name: str) -> Option<Preset> {
 }
 
 /// A preset by name: the project's own, or one that KiCad comes with.
-pub fn preset(project: str, name: str) -> Option<Preset> {
+pub fn preset(project: str, name: str, place: [str]) -> Option<Preset> {
     let root = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
-    let list = at(root, ["schematic", "bom_presets"])
+    let list = at(inside(root, place), ["bom_presets"])
     for i in 0..list.len() {
         let .Some(e) = list.at_view(i) else { continue }
         if text_of(e, "name") != name { continue }
@@ -862,9 +837,9 @@ pub fn preset(project: str, name: str) -> Option<Preset> {
     built_in(name)
 }
 
-pub fn style(project: str, name: str) -> Option<Style> {
+pub fn style(project: str, name: str, place: [str]) -> Option<Style> {
     let root = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
-    let list = at(root, ["schematic", "bom_fmt_presets"])
+    let list = at(inside(root, place), ["bom_fmt_presets"])
     for i in 0..list.len() {
         let .Some(e) = list.at_view(i) else { continue }
         if text_of(e, "name") != name { continue }
@@ -883,20 +858,20 @@ pub fn style(project: str, name: str) -> Option<Style> {
 }
 
 /// `QUANTITY` is taken for `${QUANTITY}` where there is such a column.
-fn Table.column_name(t: Table, name: str) -> str {
+fn column_name(columns: [Column], name: str) -> str {
     let whole = "$${$name}"
-    if name.is_empty() || generated(name) || !generated(whole) || t.find(whole).is_none() { name.clone() } else { whole }
+    if name.is_empty() || generated(name) || !generated(whole) || find_column(columns, whole).is_none() { name.clone() } else { whole }
 }
 
 /// The columns of the command line's lists of fields, labels and groups.
-pub fn Table.chosen(t: Table, fields: [str], labels: [str], groups: [str]) -> Vec<Column> {
+fn chosen(columns: [Column], fields: [str], labels: [str], groups: [str]) -> Vec<Column> {
     let out: Vec<Column> = []
     let listed: Vec<str> = []
-    for f in fields { listed.push(t.column_name(f)) }
+    for f in fields { listed.push(column_name(columns, f)) }
     let i: u64 = 0
     for f in listed {
         if f == "*" {
-            for c in t.columns {
+            for c in columns {
                 let there = listed.contains(c.name)
                 for o in out { if o.name == c.name { there = true } }
                 if !there { out.push(Column { name: c.name.clone(), label: c.name.clone(), show: true }) }
@@ -906,12 +881,12 @@ pub fn Table.chosen(t: Table, fields: [str], labels: [str], groups: [str]) -> Ve
         i += 1
         if f.is_empty() { continue }
         let hidden = f.starts_with("__")
-        let name = if hidden { t.column_name(f[2..f.len()].clone()) } else { f.clone() }
+        let name = if hidden { column_name(columns, f[2..f.len()].clone()) } else { f.clone() }
         let label = if i <= labels.len() && !labels[i - 1].is_empty() { labels[i - 1].clone() } else { display_name(name) }
         out.push(Column { name, label, show: !hidden })
     }
     for g in groups {
-        let name = t.column_name(if g.starts_with("__") { g[2..g.len()].clone() } else { g.clone() })
+        let name = column_name(columns, if g.starts_with("__") { g[2..g.len()].clone() } else { g.clone() })
         if name.is_empty() { continue }
         let there = false
         for k in 0..out.len() { if !there && out[k].name == name { out[k].group = true; there = true } }
@@ -947,7 +922,7 @@ struct Request {
 }
 
 // Nothing for an option we leave to KiCad.
-fn read_request(args: [str]) -> Option<Request> needs { std.sys.Stdio } {
+fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Stdio } {
     let r = Request {}
     let i: u64 = 3
     while i < args.len() {
@@ -1007,13 +982,36 @@ fn read_request(args: [str]) -> Option<Request> needs { std.sys.Stdio } {
             _ => return .None
         }
     }
-    if r.input.is_empty() || !r.input.ends_with(".kicad_sch") || r.out.replace(VARIANT, "").contains(r"${") { return .None }
+    if r.input.is_empty() || !r.input.ends_with(ending) || r.out.replace(VARIANT, "").contains(r"${") { return .None }
     .Some(move r)
+}
+
+/// The table and the way of writing it that the command asks for; nothing, with the reason said, when there is no such preset.
+fn Request.wanted(r: Request, columns: [Column], project: str, place: [str]) -> Option<(Preset, Style)> needs { std.sys.Stdio } {
+    let p = r.table.clone()
+    if r.preset.is_empty() {
+        let labels: Vec<str> = []
+        if r.labels is .Some(l) { labels = l.clone() } else if !r.own_fields { labels = ["Refs", "Value", "Footprint", "Qty", "DNP"] }
+        p.fields = chosen(columns, r.fields, labels, r.groups)
+        p.sort_field = column_name(columns, p.sort_field)
+    } else {
+        let .Some(found) = preset(project, r.preset, place) else {
+            std.sys.Stdio.eprintln("BOM preset '${r.preset}' not found")
+            return .None
+        }
+        p = found
+    }
+    if r.style.is_empty() { return .Some((p, r.text.clone())) }
+    let .Some(s) = style(project, r.style, place) else {
+        std.sys.Stdio.eprintln("BOM format preset '${r.style}' not found")
+        return .None
+    }
+    .Some((p, s))
 }
 
 /// Runs the command. What we leave to KiCad comes back as the bridge's code, with the reason said.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
+    let .Some(r) = read_request(args, ".kicad_sch") else { return kicad_cli.plot.BRIDGE }
     let each = r.out.contains(VARIANT)
     if r.variants.len() > 1 && !r.out.is_empty() && !each {
         std.sys.Stdio.eprintln(r"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant.")
@@ -1031,42 +1029,31 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
     let texts: Vec<str> = []
     try {
-        let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()))?
+        let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()), kicad_cli.drc.world_here())?
         for w in t.warnings() { std.sys.Stdio.eprintln(w) }
-        let p = Preset {}
-        if r.preset.is_empty() {
-            p = r.table.clone()
-            let labels: Vec<str> = []
-            if r.labels is .Some(l) { labels = l } else if !r.own_fields { labels = ["Refs", "Value", "Footprint", "Qty", "DNP"] }
-            p.fields = t.chosen(r.fields, labels, r.groups)
-            p.sort_field = t.column_name(p.sort_field)
-        } else {
-            let .Some(found) = preset(project, r.preset) else {
-                std.sys.Stdio.eprintln("BOM preset '${r.preset}' not found")
-                return 2
-            }
-            p = found
-        }
-        let s = r.text.clone()
-        if !r.style.is_empty() {
-            let .Some(found) = style(project, r.style) else {
-                std.sys.Stdio.eprintln("BOM format preset '${r.style}' not found")
-                return 2
-            }
-            s = found
-        }
+        let .Some((p, s)) = r.wanted(t.columns, project, ["schematic"]) else { return 2 }
         let asked = kicad_cli.netlist.questions_of(t.model, Map.new())
         let all = if r.variants.is_empty() && asked.asked.is_empty() { kicad_cli.netlist.no_variants() } else { kicad_cli.netlist.variants_of(t.model, project, path, .Some(kicad_cli.erc.packaged_home())) }
-        // References ask the design itself, or the variant they name, whichever one the table is for.
-        let first = if all.about(names[0]) is .Some(d) { (names[0].clone(), d) } else { ("", "") }
-        t.answers = (kicad_cli.netlist.answers_for(path, mut all, t.model, asked, first, true, kicad_cli.netlist.today(), r.defined) catch { _ => .None }) ?? Map.new()
+        let told: Set<str> = Set.new()
+        for q in asked.asked {
+            // References ask the design itself, or the variant they name, whichever one the table is for.
+            let name = kicad_cli.netlist.variant_asked(q)
+            if all.about(name).is_none() || !told.insert(name.clone()) { continue }
+            for k in 0..t.model.symbols.len() {
+                if all.symbol(t.model, k, name) is .Some(v) { t.asker.vary(t.model, k, name, v.turn()) }
+            }
+        }
         let drawn: Option<Map<str, Vec<str>>> = .None
         for name in names {
             if !r.variants.is_empty() {
                 // Texts of sheets name the first variant in every file.
-                if all.about(names[0]) is .Some(d) { t.variant = names[0].clone(); t.variant_about = d }
-                t.show_variant(mut all, name)?
+                if all.about(names[0]) is .Some(d) {
+                    for v in ["VARIANT", "VARIANTNAME"] { t.asker.define(v, names[0]) }
+                    t.asker.define("VARIANT_DESC", d)
+                }
+                t.show_variant(mut all, name)
             }
+            t.learn(p, path)
             let columns = t.columns.clone()
             let text = t.write(p, s)?
             if t.tied && drawn.is_none() {
@@ -1085,9 +1072,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
-    let name = "${kicad_plot.base_name(path[0..path.len() - 10])}.csv"
+    publish_all(r.out, "${kicad_plot.base_name(path[0..path.len() - 10])}.csv", names, texts)
+}
+
+/// Writes each variant's table to its own file.
+fn publish_all(out: str, name: str, names: [str], texts: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for k in 0..names.len() {
-        let dest = kicad_cli.paths.portable(if r.out.is_empty() { name.clone() } else { r.out.replace(VARIANT, names[k]) })
+        let dest = kicad_cli.paths.portable(if out.is_empty() { name.clone() } else { out.replace(VARIANT, names[k]) })
         if dest.ends_with("/") { dest = "$dest$name" }
         else if (try std.sys.Fs.stat(dest)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir { dest = "$dest/$name" }
         let dir = std.path.parent(dest) catch { _ => "" }

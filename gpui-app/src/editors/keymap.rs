@@ -51,6 +51,9 @@ pub enum Command {
     /// A net out of the bus selected, with its label.
     Unfold,
     SwapPlaces,
+    SwapPins,
+    SwapPinLabels,
+    SwapUnitLabels,
     ChangeText(super::tools::Becomes),
     Junction,
     NoConnect,

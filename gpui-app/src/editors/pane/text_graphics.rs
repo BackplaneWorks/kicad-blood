@@ -485,6 +485,8 @@ impl Form {
     pub(super) fn settle(&mut self) {
         match self.kind {
             Kind::Ink => self.ink.outcome = Some(self.ink_outcome()),
+            Kind::Renew | Kind::Exchange => self.ink.outcome = Some(self.symbols_outcome()),
+            Kind::RenewParts | Kind::ExchangeParts => self.ink.outcome = Some(self.parts_outcome()),
             Kind::Import => self.settle_import(),
             Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
             Kind::Neaten => self.ink.outcome = Some(self.neat_outcome()),

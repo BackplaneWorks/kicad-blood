@@ -159,6 +159,39 @@ fn push_versioned_subdirs(out: &mut Vec<PathBuf>, root: &Path, rel: &str) {
     }
 }
 
+/// The KiCads that Backplane installed, wherever its home is: the newest first across all of its folders, as
+/// Backplane itself picks them, and those without a `kicad-cli`, which are not whole, at the end.
+pub(crate) fn managed_runtimes(platform: HostPlatform, env_get: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let var = |k: &str| env_get(k).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let home = var("HOME").or_else(|| var("USERPROFILE"));
+    let mut roots: Vec<PathBuf> = vec![];
+    // Its usual home only counts when no other is named.
+    roots.extend(var("BACKPLANE_HOME").or_else(|| Some(home.as_ref()?.join(".backplane-gpui-fresh/home"))).map(|h| h.join("kicad")));
+    match platform {
+        HostPlatform::Linux => roots.extend(var("XDG_DATA_HOME").or_else(|| Some(home?.join(".local/share"))).map(|d| d.join("backplane/kicad"))),
+        HostPlatform::MacOs => roots.extend(home.map(|h| h.join("Library/Application Support/Backplane/kicad"))),
+        HostPlatform::Windows => roots.extend(var("LOCALAPPDATA").map(|d| d.join("Backplane/kicad"))),
+    }
+    let mut found: Vec<PathBuf> = vec![];
+    for dir in roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flat_map(|d| d.flatten()).map(|e| e.path()).filter(|p| p.is_dir() && !hidden(p)) {
+        push_unique_dir(&mut found, dir);
+    }
+    found.sort_by_cached_key(|p| (runtime_cli(p).is_some(), version_sort_key(p)));
+    found.reverse();
+    found
+}
+/// One that is still being unpacked has a dot before its name.
+fn hidden(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+}
+fn runtime_cli(runtime: &Path) -> Option<PathBuf> {
+    ["kicad-cli", "kicad-cli.exe"].map(|n| runtime.join("bin").join(n)).into_iter().find(|p| p.is_file())
+}
+/// The `kicad-cli` of the newest KiCad that Backplane installed.
+pub(crate) fn managed_cli() -> Option<PathBuf> {
+    managed_runtimes(HostPlatform::current(), &|k| std::env::var(k).ok()).iter().find_map(|r| runtime_cli(r))
+}
+
 /// Collect `root/<ver>/<file>` files sorted newest version first.
 fn collect_versioned_files(root: &Path, file: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -307,7 +340,13 @@ pub(crate) fn library_folders_for(
         }
     }
 
-    // 4. User home & Backplane runtime directories.
+    // 4. Backplane's own runtimes, then what is in the person's home.
+    for runtime in managed_runtimes(platform, env_get) {
+        let dir = runtime.join(&share_rel);
+        if dir.is_dir() {
+            push_unique_dir(&mut dirs, dir);
+        }
+    }
     let home = env_get("HOME")
         .or_else(|| env_get("USERPROFILE"))
         .filter(|s| !s.trim().is_empty())
@@ -318,25 +357,9 @@ pub(crate) fn library_folders_for(
             home_path.join(format!("Documents/KiCad/kicad-{name}")),
         );
         push_versioned_subdirs(&mut dirs, &home_path.join("Documents/KiCad"), &name);
-        push_versioned_subdirs(
-            &mut dirs,
-            &home_path.join(".backplane-gpui-fresh/home/kicad"),
-            &share_rel,
-        );
         match platform {
-            HostPlatform::Linux => {
-                push_versioned_subdirs(
-                    &mut dirs,
-                    &home_path.join(".local/share/backplane/kicad"),
-                    &share_rel,
-                );
-            }
+            HostPlatform::Linux => {}
             HostPlatform::MacOs => {
-                push_versioned_subdirs(
-                    &mut dirs,
-                    &home_path.join("Library/Application Support/Backplane/kicad"),
-                    &share_rel,
-                );
                 push_unique_dir(
                     &mut dirs,
                     home_path.join(format!("Library/Application Support/kicad/{name}")),
@@ -388,7 +411,6 @@ pub(crate) fn library_folders_for(
             }
             if let Some(local) = env_get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
                 let local_path = PathBuf::from(local);
-                push_versioned_subdirs(&mut dirs, &local_path.join("Backplane/kicad"), &share_rel);
                 push_unique_dir(&mut roots, local_path.join("Programs/KiCad"));
             }
             push_unique_dir(&mut roots, PathBuf::from("C:/Program Files/KiCad"));
@@ -439,7 +461,45 @@ fn resolve_sym_table_uri(
     }
 }
 
-/// Discover project-local and installed global KiCad `.kicad_sym` libraries.
+/// A library kept as a folder with a file for each symbol, as KiCad's own are now.
+fn is_unpacked(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "kicad_symdir") && path.is_dir()
+}
+fn is_library(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "kicad_sym") || is_unpacked(path)
+}
+/// The files of an unpacked library, in order.
+fn unpacked_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "kicad_sym")).collect();
+    files.sort();
+    files
+}
+/// A library to look `name` up in. Of an unpacked one only that symbol is read, and those it is derived from.
+pub(crate) fn read_library(path: &Path, name: &str) -> Result<sexpr::Sexpr, String> {
+    let read = |file: &Path| -> Result<sexpr::Sexpr, String> {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+        sexpr::parse(&text).map_err(|e| e.to_string())
+    };
+    if !path.is_dir() {
+        return read(path);
+    }
+    let one = |name: &str| -> Option<sexpr::Sexpr> {
+        let within = |file: &Path| read(file).ok()?.all("symbol").find(|s| s.arg(0) == name).cloned();
+        let named = (!name.contains(['/', '\\'])).then(|| path.join(format!("{name}.kicad_sym")));
+        // A few files are not called as their symbol is.
+        named.as_deref().and_then(within).or_else(|| unpacked_files(path).iter().find_map(|f| within(f)))
+    };
+    let mut found: Vec<sexpr::Sexpr> = vec![];
+    let mut next = Some(name.to_owned());
+    while let Some(name) = next.filter(|n| !found.iter().any(|s| s.arg(0) == *n)) {
+        let symbol = one(&name).ok_or_else(|| format!("Symbol {name} not found in {}", path.display()))?;
+        next = symbol.get("extends").map(|e| e.arg(0));
+        found.push(symbol);
+    }
+    Ok(sexpr::list("kicad_symbol_lib", found))
+}
+
+/// Discover project-local and installed global KiCad libraries, each a `.kicad_sym` file or a `.kicad_symdir` folder.
 pub fn discover_libraries(project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -468,7 +528,7 @@ fn discover_libraries_for(
         path: PathBuf,
         is_project: bool,
     ) {
-        if path.is_file() && seen_paths.insert(path.clone()) {
+        if (path.is_file() || is_unpacked(&path)) && seen_paths.insert(path.clone()) {
             out.push(SymbolLibrarySource {
                 nickname,
                 path,
@@ -500,12 +560,12 @@ fn discover_libraries_for(
                 }
             }
         }
-        // 2. Direct .kicad_sym files in project directory
+        // 2. Libraries right in the project directory
         if let Ok(rd) = std::fs::read_dir(dir) {
             let mut locals: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "kicad_sym"))
+                .filter(|p| is_library(p))
                 .collect();
             locals.sort();
             for p in locals {
@@ -536,7 +596,7 @@ fn discover_libraries_for(
                 continue;
             };
             if let Some(full) = resolve_sym_table_uri(&raw_uri, None, primary_stock_dir, env_get) {
-                if full.is_file() && seen_nicks.insert(name.clone()) {
+                if (full.is_file() || is_unpacked(&full)) && seen_nicks.insert(name.clone()) {
                     push_lib(&mut out, &mut seen_paths, name, full, false);
                 }
             }
@@ -551,7 +611,7 @@ fn discover_libraries_for(
         let mut files: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "kicad_sym"))
+            .filter(|p| is_library(p))
             .collect();
         files.sort();
         for p in files {
@@ -588,6 +648,11 @@ pub fn scan(libraries: &[SymbolLibrarySource]) -> Vec<SymbolSummary> {
 /// Fast single-pass scanner over a `.kicad_sym` file to index all top-level symbols
 /// without constructing a full S-expression AST for thousands of graphic strokes.
 pub fn scan_library_file(nickname: &str, path: &Path) -> Vec<SymbolSummary> {
+    if path.is_dir() {
+        // All in one, as symbols take pins and units from others in the library.
+        let text: String = unpacked_files(path).iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+        return scan_library_str(nickname, path, &text);
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -728,12 +793,18 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
         let mut from = i;
         for _ in 0..8 {
             let Some(&base) = names.get(&out[from].extends).filter(|_| !out[from].extends.is_empty()) else { break };
+            if base == i {
+                break;
+            }
             from = base;
-        }
-        if from != i {
             let base = out[from].clone();
             let s = &mut out[i];
             (s.pin_count, s.unit_count, s.is_power) = (base.pin_count, base.unit_count, s.is_power || base.is_power);
+            for (own, its) in [(&mut s.reference, base.reference), (&mut s.value, base.value), (&mut s.footprint, base.footprint), (&mut s.datasheet, base.datasheet), (&mut s.description, base.description), (&mut s.keywords, base.keywords)] {
+                if own.is_empty() {
+                    *own = its;
+                }
+            }
             if s.filters.is_empty() {
                 s.filters = base.filters;
             }
@@ -754,25 +825,25 @@ fn read_quoted(text: &str, mut i: usize) -> Option<(String, usize)> {
         return None;
     }
     i += 1;
-    let mut out = String::new();
+    let mut out = Vec::new();
     while i < bytes.len() && bytes[i] != b'"' {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
             out.push(match bytes[i] {
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                other => other as char,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                other => other,
             });
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
         }
         i += 1;
     }
     if i < bytes.len() {
         i += 1;
     }
-    Some((out, i))
+    Some((String::from_utf8_lossy(&out).into_owned(), i))
 }
 
 /// Extract vector geometry for one symbol from a `.kicad_sym` file (resolving `extends` if present).
@@ -781,17 +852,10 @@ pub fn extract_preview_geometry(
     symbol_name: &str,
     unit: u32,
 ) -> Result<SymbolPreviewGeometry, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    extract_preview_geometry_from_str(&text, symbol_name, unit)
+    preview_geometry(&read_library(path, symbol_name)?, symbol_name, unit)
 }
 
-pub fn extract_preview_geometry_from_str(
-    text: &str,
-    symbol_name: &str,
-    unit: u32,
-) -> Result<SymbolPreviewGeometry, String> {
-    let root = sexpr::parse(text).map_err(|e| e.to_string())?;
+fn preview_geometry(root: &sexpr::Sexpr, symbol_name: &str, unit: u32) -> Result<SymbolPreviewGeometry, String> {
     let mut sym = root
         .all("symbol")
         .find(|s| s.arg(0) == symbol_name)
@@ -1624,7 +1688,7 @@ mod tests {
 
     #[test]
     fn preview_geometry_resolves_extends_and_extracts_shapes() {
-        let geom = extract_preview_geometry_from_str(SAMPLE_SYM_LIB, "R_Small", 1).unwrap();
+        let geom = preview_geometry(&sexpr::parse(SAMPLE_SYM_LIB).unwrap(), "R_Small", 1).unwrap();
         assert_eq!(geom.rects.len(), 1);
         assert_eq!(geom.pins.len(), 2);
         assert!(geom.bounds[0] < geom.bounds[2]);
@@ -1789,5 +1853,61 @@ mod tests {
             win_fp[0],
             PathBuf::from("D:/Tools/KiCad/share/kicad/footprints")
         );
+    }
+
+    #[test]
+    fn the_newest_whole_runtime_of_backplane_is_taken_wherever_it_is() {
+        let root = std::env::temp_dir().join(format!("kb-managed-{}", std::process::id()));
+        let install = |at: &str, whole: bool| {
+            let dir = root.join(at);
+            std::fs::create_dir_all(dir.join("share/kicad/symbols")).unwrap();
+            if whole {
+                std::fs::create_dir_all(dir.join("bin")).unwrap();
+                std::fs::write(dir.join("bin/kicad-cli"), "").unwrap();
+            }
+            dir
+        };
+        let old = install("custom/kicad/10.99.0-bp.9", true);
+        let new = install("local/Backplane/kicad/10.99.0-bp.17.4", true);
+        let partial = install("custom/kicad/10.99.0-bp.18", false);
+        install("custom/kicad/.10.99.0-bp.19", true);
+        install("me/.backplane-gpui-fresh/home/kicad/10.99.0-bp.20", true);
+        let env = |k: &str| match k {
+            "BACKPLANE_HOME" => Some(root.join("custom").to_string_lossy().into_owned()),
+            "LOCALAPPDATA" => Some(root.join("local").to_string_lossy().into_owned()),
+            "HOME" => Some(root.join("me").to_string_lossy().into_owned()),
+            _ => None,
+        };
+        assert_eq!(managed_runtimes(HostPlatform::Windows, &env), [new.clone(), old.clone(), partial.clone()]);
+        assert_eq!(managed_runtimes(HostPlatform::Linux, &env), [old, partial]);
+        assert_eq!(library_folders_for("SYMBOL", HostPlatform::Windows, &env, None)[0], new.join("share/kicad/symbols"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// As the libraries that come with KiCad 10.99 are.
+    #[test]
+    fn a_library_can_be_a_folder_of_symbols() {
+        let root = std::env::temp_dir().join(format!("kb-symdir-{}", std::process::id()));
+        let lib = root.join("symbols/Port.kicad_symdir");
+        std::fs::create_dir_all(&lib).unwrap();
+        let file = |name: &str, body: &str| std::fs::write(lib.join(name), format!("(kicad_symbol_lib (version 20251024) {body})\n")).unwrap();
+        file("Base.kicad_sym", r#"(symbol "Base" (property "Reference" "U") (property "Footprint" "P:SO-8") (property "Description" "±12 V, 120 Ω") (symbol "Base_1_1" (pin input line (at 0 0 0) (length 2.54) (name "A") (number "1"))))"#);
+        file("Mid.kicad_sym", r#"(symbol "Mid" (extends "Base") (property "Value" "Mid") (property "Footprint" "") (property "Description" "Middle"))"#);
+        // Named otherwise than its symbol, as one of KiCad's is.
+        file("top.kicad_sym", r#"(symbol "TOP" (extends "Mid") (property "Value" "TOP"))"#);
+        file("Loop.kicad_sym", r#"(symbol "Loop" (extends "Loop"))"#);
+        let dir = root.join("symbols").to_string_lossy().into_owned();
+        let libs = discover_libraries_for(None, HostPlatform::Linux, &|k| (k == "KICAD10_SYMBOL_DIR").then(|| dir.clone()), None);
+        assert_eq!(libs.iter().find(|l| l.nickname == "Port").map(|l| &l.path), Some(&lib));
+        let all = scan_library_file("Port", &lib);
+        assert_eq!(all.len(), 4);
+        let top = all.iter().find(|s| s.lib_id == "Port:TOP").unwrap();
+        assert_eq!((top.pin_count, &top.source_file), (1, &lib));
+        assert_eq!((top.footprint.as_str(), top.description.as_str()), ("P:SO-8", "Middle"), "what is left empty is as in the base");
+        assert_eq!(all.iter().find(|s| s.name == "Base").unwrap().description, "±12 V, 120 Ω");
+        assert_eq!(extract_preview_geometry(&lib, "TOP", 1).unwrap().pins.len(), 1);
+        assert_eq!(read_library(&lib, "TOP").unwrap().all("symbol").map(|s| s.arg(0)).collect::<Vec<_>>(), ["TOP", "Mid", "Base"]);
+        assert!(read_library(&lib, "Loop").is_ok() && read_library(&lib, "None").is_err() && read_library(&lib, "../symbols/x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

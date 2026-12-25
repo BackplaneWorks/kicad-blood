@@ -442,6 +442,13 @@ pub(crate) fn symbol_hatch(kind: &str, shape: &Shape, color: u32) -> Vec<(Shape,
     hatch::Pattern::read(kind).map_or_else(Vec::new, |p| p.lines(shape, color))
 }
 
+/// The shape in the marks of the item's own line style, or nothing when its line is solid.
+pub(crate) fn dashes(shape: &Shape, n: &Sexpr) -> Option<Vec<Shape>> {
+    let style = Look::read(n).style.filter(|s| *s > 0)?;
+    outline(shape)?;
+    Some(dashed(shape.clone(), style, 12., 3.))
+}
+
 impl Doc {
     /// Hatch colours follow the fill, falling back to the outline.
     pub(super) fn hatching(&self, item: Raw, body: Option<Look>, layer: u32) -> Option<impl FnOnce(Shape) -> Vec<(Shape, u32)> + use<>> {

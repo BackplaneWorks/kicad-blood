@@ -255,7 +255,7 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: Option<&super::tools::Span>) -> PairLead {
         let reach = self.tolerance.min(0.25);
         match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
             Ok(lead) => lead,
@@ -761,12 +761,14 @@ enum Ask {
     ClassName { pattern: String },
     /// One of the nets in the bus at `at`.
     Unfold { at: XY, nets: Vec<String> },
+    /// The pin whose place, or whose label, `from` gets, out of all these.
+    SwapPin { from: crate::engine::Swappable, with: Vec<(String, crate::engine::Swappable)>, labels: bool },
     Text,
     /// The file of a picture, when there is no file chooser to ask.
     Picture,
     Part,
     /// Another footprint for these parts, which go by `names`.
-    Footprint { ids: Vec<u64>, names: String },
+    Footprint { names: String },
     SaveAs,
     /// The page of this copy of a sheet.
     SheetPage { instance: String, name: String },
@@ -1042,10 +1044,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Paste { .. } => "paste",
         Edit::PlaceSymbol { .. } => "place_symbol",
         Edit::PlaceUnit { .. } => "place_unit",
-        Edit::ChangeSymbol { .. } => "change_symbol",
-        Edit::UpdateSymbols { .. } => "update_symbols",
-        Edit::ChangeFootprint { .. } => "change_footprint",
-        Edit::UpdateFootprints { .. } => "update_footprints",
+        Edit::RenewFootprints { to: Some(_), .. } => "change_footprint",
+        Edit::RenewFootprints { .. } => "update_footprints",
         Edit::PlaceFootprint { .. } => "place_footprint",
         Edit::Wire { .. } => "wire",
         Edit::Junction { .. } => "junction",
@@ -1055,6 +1055,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Unfold { .. } => "unfold_bus",
         Edit::ChangeText { .. } => "change_text",
         Edit::SwapPlaces { .. } => "swap",
+        Edit::SwapPins { .. } => "swap_pins",
+        Edit::SwapLabels { .. } => "swap_labels",
         Edit::Sheet { .. } => "sheet",
         Edit::SheetPin { .. } => "sheet_pin",
         Edit::SheetPins { .. } => "sheet_pins",
@@ -2433,6 +2435,7 @@ impl KicadBloodPane {
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
+            Ask::SwapPin { with, .. } => with.iter().map(|w| w.0.clone()).collect(),
             Ask::ClassName { .. } => self.class_names().into_iter().chain(["Default".to_owned()]).collect(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
             Ask::PlanSplit { id } => self.plan_nets(id),
@@ -2517,6 +2520,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::Unfold { nets, .. } if !nets.contains(&value) => return self.say(Err(format!("{value} is not in this bus"))),
+            Ask::SwapPin { from, with, labels } => {
+                let result = self.swap_with(from, with, labels, &value);
+                return self.say(result);
+            }
             Ask::Unfold { at, .. } => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.selection.clear();
@@ -2533,8 +2540,8 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::Part => place(value),
-            Ask::Footprint { ids, .. } => {
-                let result = self.change_footprints(ids, value);
+            Ask::Footprint { .. } => {
+                let result = self.open_parts(Some(value));
                 return self.say(result);
             }
             Ask::Option(option) => return self.set_option(&option, &value),
@@ -2811,7 +2818,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. } | Ask::ClassName { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. } | Ask::Unfold { .. } | Ask::SwapPin { .. } | Ask::ClassName { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2968,6 +2975,9 @@ impl KicadBloodPane {
             }
             Unfold => self.ask_unfold()?,
             SwapPlaces => self.swap_places()?,
+            SwapPins => self.ask_swap(false)?,
+            SwapPinLabels => self.ask_swap(true)?,
+            SwapUnitLabels => self.swap_unit_labels()?,
             ChangeText(to) => self.change_texts(to)?,
             Text => {
                 self.board_sizes()?;
@@ -3005,9 +3015,9 @@ impl KicadBloodPane {
             FindNext => self.find_next(cx)?,
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
-            UpdateSymbols => self.update_symbols()?,
+            UpdateSymbols => self.open_symbols(None)?,
             ChangeFootprint => self.open_change_footprint()?,
-            UpdateFootprints => self.update_footprints()?,
+            UpdateFootprints => self.open_parts(None)?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -4324,6 +4334,9 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.bus_entry" => Command::BusEntry,
         "tool.unfold_bus" => Command::Unfold,
         "edit.swap" => Command::SwapPlaces,
+        "edit.swap_pins" => Command::SwapPins,
+        "edit.swap_pin_labels" => Command::SwapPinLabels,
+        "edit.swap_unit_labels" => Command::SwapUnitLabels,
         "edit.to_label" => Command::ChangeText(Becomes::Label(LabelKind::Local)),
         "edit.to_global_label" => Command::ChangeText(Becomes::Label(LabelKind::Global)),
         "edit.to_hier_label" => Command::ChangeText(Becomes::Label(LabelKind::Hier)),
@@ -4567,11 +4580,13 @@ impl Render for KicadBloodPane {
                 Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
                 Ask::ClassName { pattern } => format!("Net class for {pattern}"),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
+                Ask::SwapPin { from, labels: true, .. } => format!("Swap the label of {} pin {} with that of", from.reference, from.number),
+                Ask::SwapPin { from, .. } => format!("Swap pin {} of {} with", from.number, from.reference),
                 Ask::Text => "Text".to_string(),
                 Ask::Picture => "Picture file".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
-                Ask::Footprint { names, .. } => format!("Another footprint for {names}"),
+                Ask::Footprint { names } => format!("Another footprint for {names}"),
                 Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),

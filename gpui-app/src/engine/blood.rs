@@ -127,7 +127,7 @@ pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
 #[path = "sheet_settings.rs"]
-mod sheet_settings;
+pub(crate) mod sheet_settings;
 #[path = "autoplace.rs"]
 mod autoplace;
 use joints::Doing;
@@ -139,11 +139,15 @@ pub(crate) mod text_vars;
 mod old_footprint;
 #[path = "change_footprint.rs"]
 mod change_footprint;
-pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
+pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges, Placed, Shelf, Taking};
 #[path = "update_pcb.rs"]
 mod update_pcb;
 #[path = "back_annotate.rs"]
 mod back_annotate;
+#[path = "renew.rs"]
+pub(crate) mod renew;
+#[path = "pin_swaps.rs"]
+pub(crate) mod pin_swaps;
 #[path = "back_nets.rs"]
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
@@ -1117,7 +1121,7 @@ impl Doc {
     fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
         sexpr::parse(&self.source(t)?).map_err(|e| format!("Item parse: {e:?}"))
     }
-    fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
+    pub(super) fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
         let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
         let a = api();
         if let Edit::Rotate { center, degrees, .. } = edit
@@ -1179,6 +1183,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "Autoplace fields",
         Edit::ChangeText { .. } => "Change to",
         Edit::SwapPlaces { .. } => "Swap",
+        Edit::SwapLabels { .. } => "Swap labels",
         Edit::Unfold { .. } => "Unfold from bus",
         Edit::Sheet { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
@@ -1304,7 +1309,7 @@ impl Session for Doc {
         self.pair_start(path, at, layer, reach)
     }
     fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&crate::editors::tools::Span>,
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }
@@ -1334,6 +1339,12 @@ impl Session for Doc {
     }
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
+    }
+    fn swappable(&mut self) -> R<Vec<pin_swaps::Swappable>> {
+        Doc::swappable(self)
+    }
+    fn unit_labels(&mut self, ids: &[u64]) -> R<Vec<Vec<u64>>> {
+        Doc::unit_labels(self, ids)
     }
     fn bus_nets(&mut self, id: u64, near: XY) -> R<(XY, Vec<String>)> {
         Doc::bus_nets(self, id, near)
@@ -1726,8 +1737,8 @@ impl Session for Doc {
     fn plan_update(&mut self, parts: &sexpr::Sexpr, sheets: update_pcb::Sheets, options: UpdateOptions) -> R<BoardUpdate> {
         self.plan_board_update(parts, sheets, options)
     }
-    fn plan_footprints(&mut self, ids: &[u64]) -> R<FootprintPlan> {
-        Doc::plan_footprints(self, ids)
+    fn footprint_shelf(&mut self, ids: &[u64], to: Option<&str>) -> R<Shelf> {
+        self.shelf(ids, to)
     }
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> R<Vec<u64>> {
         if update.revision != self.rev {
@@ -2034,20 +2045,11 @@ impl Session for Doc {
         if let Edit::Arrange { moves, copies, renumber } = edit {
             return self.arrange(actor, moves, copies, *renumber);
         }
-        if let Edit::ChangeSymbol { ids, lib_id } = edit {
-            return self.change_symbols(actor, ids, lib_id);
-        }
         if let Edit::Paste { text, from, to, numbers } = edit {
             return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
         }
-        if let Edit::UpdateSymbols { lib_ids } = edit {
-            return self.update_symbols(actor, lib_ids);
-        }
-        if let Edit::ChangeFootprint { ids, lib_id } = edit {
-            return self.change_footprints(actor, ids, lib_id);
-        }
-        if let Edit::UpdateFootprints { ids } = edit {
-            return self.update_footprints(actor, ids);
+        if let Edit::RenewFootprints { ids, to, how } = edit {
+            return self.renew_footprints(actor, ids, to.as_deref(), how);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;
@@ -2069,8 +2071,14 @@ impl Session for Doc {
         {
             return self.apply(actor, &moved);
         }
+        if let Edit::SwapPins { id, pins: [a, b] } = edit {
+            let items = self.swap_two_pins(*id, [a, b])?;
+            self.put_items(actor, "Swap pins", items)?;
+            return Ok(vec![*id]);
+        }
         if let Some(mut batch) = self.rewrite(edit)? {
-            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
+            let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
+            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;

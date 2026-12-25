@@ -1,0 +1,73 @@
+namespace kicad_import
+
+// The distances EasyEDA's professional edition keeps between things, a triangle of numbers in mils.
+
+const KEPT_APART: [str; 13] = ["Track", "SMD Pad", "TH Pad", "SMD Test Point", "TH Test Point", "Via", "Fill Region / Teardrop", "Copper / Plane Zone", "Slot Region", "Line", "Text / Image", "Board Outline", "Hole"]
+
+/// What KiCad's rules can tell apart; the rest stays a remark.
+fn told_apart(k: u64, side: str) -> str {
+    match k {
+        0 => "$side.Type == 'Track'", 1 => "$side.Type == 'Pad' && $side.Pad_Type == 'SMD'", 2 => "$side.Type == 'Pad' && $side.Pad_Type == 'Through-hole'", 5 => "$side.Type == 'Via'", _ => "",
+    }
+}
+
+/// The table by rows; a place without a number is not one.
+struct Spacing { rows: Vec<Vec<Option<f64>>>, given: bool = false }
+
+/// Older files leave some rows out.
+fn spacing_of(v: std.json.Value) -> Spacing fails { Broken } {
+    let out = Spacing { rows: [] }
+    let .List { items } = v else { return out }
+    out.given = true
+    let places: Vec<u64> = match items.len() { 8 => [0, 1, 2, 3, 4, 5, 6, 11], 10 => [0, 1, 2, 3, 4, 5, 6, 7, 11, 12], _ => [] }
+    for _ in 0..(if places.is_empty() { items.len() } else { 13 }) { out.rows.push([]) }
+    for i in 0..items.len() {
+        let .List { items: row } = items[i] else { continue }
+        for j in 0..row.len() {
+            let v: Option<f64> = match row[j] { .Number { .. } => .Some(row[j].as_f64() ?? fail broken("")), _ => .None }
+            if places.is_empty() { out.rows[i].push(v); continue }
+            if j >= places.len() { break }
+            while out.rows[places[i]].len() <= places[j] { out.rows[places[i]].push(.None) }
+            out.rows[places[i]][places[j]] = v
+        }
+    }
+    out
+}
+
+fn Spacing.first(s: Spacing, row: u64) -> f64 { if row < s.rows.len() && !s.rows[row].is_empty() { s.rows[row][0] ?? 0.0 } else { 0.0 } }
+
+fn mils_in_mm(v: f64) -> str { real_text(in_mm(pro_size(v).to_f64())) }
+
+/// The rules as a file of KiCad's.
+fn Spacing.text(s: Spacing) -> str {
+    if s.rows.is_empty() { return "" }
+    let out = "(version 1)\n\n# EasyEDA Pro safeSpacing values.  Values are mils even when the\n# source rule context reports unit \"mm\".  Entries without a\n# generated rule are source categories that KiCad's imported item\n# model cannot distinguish; they remain here for lossless reference.\n"
+    for i in 0..std.num.min(s.rows.len(), KEPT_APART.len()) {
+        for j in 0..std.num.min(s.rows[i].len(), i + 1) {
+            let .Some(v) = s.rows[i][j] else { continue }
+            let long = mils_in_mm(v)
+            out.push("# ${KEPT_APART[i]} ↔ ${KEPT_APART[j]}: ${real_text(v)} mil ($long mm)\n")
+            let (a, b) = (told_apart(i, "A"), told_apart(j, "B"))
+            if v <= 0.0 || a.is_empty() || b.is_empty() || i + j == 0 { continue }
+            out.push("\n(rule \"EasyEDA safe spacing: ${KEPT_APART[i]} ↔ ${KEPT_APART[j]}\"\n  (condition \"($a) && ($b)\")\n  (constraint clearance (min ${long}mm)))\n")
+        }
+    }
+    if s.rows.len() > 11 {
+        for k in [0u64, 1, 2, 5] {
+            if k >= s.rows[11].len() { continue }
+            let .Some(v) = s.rows[11][k] else { continue }
+            if v <= 0.0 { continue }
+            out.push("\n(rule \"EasyEDA safe spacing: ${KEPT_APART[k]} ↔ Board Outline\"\n  (condition \"(${told_apart(k, "A")})\")\n  (constraint edge_clearance (min ${mils_in_mm(v)}mm)))\n")
+        }
+    }
+    out
+}
+
+test "older tables of distances find their rows" {
+    let v = std.json.Value.parse("[[6],[6,6],[7,7,7],[],[],[],[],[11,null,12]]") catch { _ => std.json.Value.Null }
+    let s = spacing_of(v)?
+    assert s.rows.len() == 13 && s.rows[11].len() == 3 && s.first(11) == 11.0 && s.first(7) == 0.0 && s.first(12) == 0.0
+    let t = s.text()
+    assert t.contains("# TH Pad ↔ SMD Pad: 7 mil (0.178 mm)\n") && t.contains("TH Pad ↔ Board Outline\"") && !t.contains("SMD Pad ↔ Board Outline\"")
+    assert Spacing { rows: [] }.text() == ""
+}

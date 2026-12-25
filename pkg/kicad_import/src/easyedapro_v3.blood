@@ -1,0 +1,383 @@
+namespace kicad_import
+
+// Reads the third version of EasyEDA's professional edition, where every line has two JSON objects: which thing it is, and what it is like.
+
+struct Item3 { kind: str, id: str, ticket: i64, body: std.json.Value }
+
+/// A document of the archive: a board, a part, a device.
+struct Paper { kind: str, id: str, rows: Vec<Item3> }
+
+/// What KiCad makes a text of.
+fn worded(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { .. } => match v.as_i64() { .Some(n) => .Some("$n"), _ => match v.as_f64() { .Some(x) => .Some(six_digits(x)), _ => .None } },
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        _ => .None,
+    }
+}
+fn word3(v: std.json.Value, name: str, other: str = "") -> str { if v.get_view(name) is .Some(w) { worded(w) ?? other.clone() } else { other.clone() } }
+
+fn real3(v: std.json.Value, name: str, other: f64 = 0.0) -> f64 {
+    match v.get_view(name) {
+        .Some(.Str { value }) => (try easy_number(value)).ok() ?? other,
+        .Some(.Number { .. }) => (v.get_view(name) ?? return other).as_f64() ?? other,
+        _ => other,
+    }
+}
+fn int3(v: std.json.Value, name: str, other: i64 = 0) -> i64 {
+    match v.get_view(name) {
+        .Some(.Bool { value }) => if value { 1 } else { 0 },
+        .Some(_) => nearest(real3(v, name, other.to_f64())),
+        _ => other,
+    }
+}
+fn flag3(v: std.json.Value, name: str, other: bool = false) -> bool {
+    match v.get_view(name) {
+        .Some(.Bool { value }) => value,
+        .Some(.Number { .. }) => real3(v, name) != 0.0,
+        .Some(.Str { value }) => { let w = lower(value); if w == "true" { true } else if w == "false" { false } else { match (try easy_number(value)).ok() { .Some(n) => n != 0.0, _ => other } } }
+        _ => other,
+    }
+}
+fn ways3(v: std.json.Value, alone: bool = false) -> Vec<Way> fails { Broken } { if v.get_view("path") is .Some(w) { ways_of(w, alone)? } else { [] } }
+fn way3(v: std.json.Value) -> Way fails { Broken } { if v.get_view("path") is .Some(w) { way_of(w)? } else { Way { words: [], values: [] } } }
+fn layer3(v: std.json.Value, other: i64 = 1) -> i64 { pro_layer(int3(v, "layerId", other)) }
+
+/// Ids of several parts are lists themselves.
+fn id_parts(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !id.starts_with("[") { return out }
+    let v = std.json.Value.parse(id) catch { _ => return out }
+    if v is .List { items } { for i in 0..items.len() { out.push(worded(items[i]) ?? "") } }
+    out
+}
+
+fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails { Broken } {
+    let places: Map<str, u64> = Map.new()
+    let (skip, begun) = (true, false)
+    let at_line: u64 = 0
+    for l in (if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }).split("\n") {
+        at_line += 1
+        let cut = (try l.find("||")).ok() ?? continue
+        let end = if l.ends_with("|") { l.len() - 1 } else { l.len() }
+        if end < cut + 2 { continue }
+        let head = std.json.Value.parse(l[0..cut]) catch { _ => fail broken("") }
+        let kind = word3(head, "type")
+        // What belongs to a document that is not needed is not taken apart.
+        if kind != "DOCHEAD" && skip { if !begun { fail broken("Expected DOCHEAD in '$name' at line $at_line") }; continue }
+        begun = true
+        let body = if end == cut + 2 { std.json.Value.Null } else { std.json.Value.parse(l[cut + 2..end]) catch { _ => fail broken("") } }
+        if kind == "DOCHEAD" {
+            let (what, id) = (word3(body, "docType"), word3(body, "uuid"))
+            if what.is_empty() || id.is_empty() { fail broken("") }
+            skip = !wanted.any({ w => w == what })
+            places = Map.new()
+            if !skip { out.push(Paper { kind: what, id, rows: [] }) }
+            continue
+        }
+        let at = out.len() - 1
+        let one = Item3 { kind, id: word3(head, "id"), ticket: int3(head, "ticket"), body }
+        if !one.id.is_empty() { if places.lookup(one.id) is .Some(k) {
+            if one.ticket >= out[at].rows[k].ticket { out[at].rows[k] = one }
+            continue
+        } }
+        if !one.id.is_empty() { places.insert(one.id.clone(), out[at].rows.len()) }
+        out[at].rows.push(one)
+    }
+}
+
+fn Paper.meta(p: Paper) -> std.json.Value { for r in p.rows { if r.kind == "META" && r.body is .Object { .. } { return r.body.clone() } }; std.json.Value.Null }
+
+fn kinds3(v: std.json.Value) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    if v.get_view("prohibitType") is .Some(.List { items }) {
+        for i in 0..items.len() { match items[i].as_str() ?? "" { "COMPONENT" => { out.insert(2) }, "TRACK" => { out.insert(5) }, "COPPER" => { out.insert(6) }, "VIA" => { out.insert(7) }, "FILL" | "PLANE" => { out.insert(8) }, _ => {} } }
+    }
+    out
+}
+
+fn origin3(s: str) -> i64 {
+    match s {
+        "LEFT_TOP" => 1, "LEFT_CENTER" | "LEFT_MIDDLE" => 2, "CENTER_TOP" => 4, "CENTER_MIDDLE" | "CENTER_CENTER" => 5, "CENTER_BOTTOM" => 6
+        "RIGHT_TOP" => 7, "RIGHT_CENTER" | "RIGHT_MIDDLE" => 8, "RIGHT_BOTTOM" => 9, _ => 3,
+    }
+}
+
+fn spot3(v: std.json.Value) -> Spot fails { Broken } {
+    let s = Spot { layer: layer3(v), name: word3(v, "num"), x: real3(v, "centerX"), y: real3(v, "centerY"), angle: real3(v, "padAngle"), hole: real(0.0, 0.0), shape: "RECT", wide: 1.0, high: 1.0 }
+    if v.get_view("hole") is .Some(h) { if h is .Object { .. } {
+        let kind = word3(h, "holeType", "ROUND")
+        s.slot = kind == "RECT" || kind == "SLOT"
+        s.hole = real(real3(h, "width"), real3(h, "height"))
+        s.hole_turn = real3(v, "relativeAngle")
+    } }
+    if v.get_view("defaultPad") is .Some(d) { if d is .Object { .. } {
+        s.shape = word3(d, "padType", "RECT")
+        s.wide = 0.0
+        s.high = 0.0
+        if ["RECT", "ELLIPSE", "OVAL"].any({ k => k == s.shape }) { s.wide = real3(d, "width", 1.0); s.high = real3(d, "height", 1.0) }
+        if s.shape == "RECT" { s.ratio = std.num.min(100.0, std.num.max(0.0, real3(d, "radius"))) / 200.0 }
+        if s.shape == "ELLIPSE" && s.wide != s.high { s.shape = "OVAL" }
+        if s.shape == "POLY" || s.shape == "POLYGON" { s.parts = way3(d)?.shapes(true)? }
+    } }
+    if v.get_view("plated") is .Some(p) { let .Bool { value } = p else { fail broken("") }; s.plated = value }
+    s
+}
+
+fn label3(v: std.json.Value, text: str) -> Label {
+    Label {
+        layer: layer3(v, 3), text: text.clone(), x: real3(v, "x"), y: real3(v, "y"), placed: match v.get_view("x") { .None | .Some(.Null) => false, _ => true }, face: word3(v, "fontFamily", "default")
+        high: real3(v, "fontSize", 45.0), pen: real3(v, "strokeWidth", 6.0), origin: origin3(word3(v, "origin", "LEFT_BOTTOM")), angle: real3(v, "angle"), knock: flag3(v, "reverse"), mirror: flag3(v, "mirror")
+    }
+}
+
+fn picture3(v: std.json.Value) -> Picture fails { Broken } {
+    Picture { layer: layer3(v), x: real3(v, "startX"), y: real3(v, "startY"), wide: real3(v, "width"), high: real3(v, "height"), angle: real3(v, "angle"), mirror: flag3(v, "mirror"), ways: ways3(v)? }
+}
+
+fn read_part3(paper: Paper, lib: str, name: str) -> Foot fails { Broken } {
+    let f = part_foot(lib, name)
+    let zero = pt(0, 0)
+    for r in paper.rows {
+        let v = r.body.clone()
+        match r.kind {
+            "CANVAS" => { zero = pro_at(real3(v, "originX"), real3(v, "originY")) }
+            "POLY" => f.lines(layer3(v), real3(v, "width"), way3(v)?)?,
+            "PAD" => f.pads.push(spot3(v)?.pad()),
+            "FILL" => {
+                let rings: Vec<Ring> = []
+                for w in ways3(v, true)? { rings.push(w.closed()?) }
+                f.areas(layer3(v), nested(rings))
+            }
+            "ATTR" => { if word3(v, "key") == "Designator" { f.reference.text = word3(v, "value") } }
+            "REGION" => f.region(layer3(v), kinds3(v), ways3(v)?)?,
+            "IMAGE" => f.picture(picture3(v)?, true)?,
+            "OBJ" => { if word3(v, "path").starts_with("blob:") { fail broken("") } }
+            "STRING" => {
+                let w = free_text(label3(v, word3(v, "text")))
+                // KiCad measures letters for the part's outline; that is left to it.
+                if YARD_LAYERS.any({ k => k == w.layer }) { fail broken("") }
+                w.free = true
+                f.texts.push(w)
+            }
+            _ => {},
+        }
+    }
+    f.complete(zero)
+    f
+}
+
+/// Fills in the names in curly brackets of a text that starts with `={`.
+fn with_values(text: str, all: Map<str, str>) -> str {
+    let now = text.clone()
+    for _ in 0..64 {
+        if !now.starts_with("={") { return now }
+        let out = ""
+        let count: u64 = 0
+        let left = now[1..now.len()].clone()
+        loop {
+            let at = (try left.find("{")).ok() ?? { out.push(left); break }
+            out.push(left[0..at])
+            left = left[at + 1..left.len()].clone()
+            let end = (try left.find("}")).ok() ?? return now
+            let name = left[0..end].clone()
+            out.push(all.lookup(name) ?? "{$name!}")
+            count += 1
+            left = left[end + 1..left.len()].clone()
+        }
+        now = out
+        if count == 0 { return now }
+    }
+    now
+}
+
+fn tidy(s: str) -> str { s.replace("℃", "°C") }
+
+const DEVICE_WORDS: [str; 10] = ["Datasheet", "Manufacturer Part", "Manufacturer", "BOM_Manufacturer Part", "BOM_Manufacturer", "Supplier Part", "Supplier", "BOM_Supplier Part", "BOM_Supplier", "LCSC Part Name"]
+
+/// The value, the description and the other fields of a part, from its device.
+fn Foot.describe(mut f: Foot, all: Map<str, str>, about: str) {
+    let value = all.lookup("Value") ?? ""
+    if value.is_empty() { value = all.lookup("Name") ?? "" }
+    value = tidy(with_values(value, all))
+    if !value.is_empty() { f.value.text = value }
+    let told = if about.is_empty() { all.lookup("Description") ?? "" } else { about.clone() }
+    if !told.is_empty() { f.more[1].1.text = tidy(with_values(told, all)) }
+    for k in DEVICE_WORDS {
+        let raw = all.lookup(k) ?? ""
+        if raw.is_empty() { continue }
+        let text = tidy(with_values(raw, all))
+        if k == "Datasheet" { f.more[0].1.text = text; continue }
+        let w = plain_words(text, F_SILK, pt(0, 0), FIELD_SIZE, 0)
+        w.hidden = true
+        f.more.push((k.clone(), w))
+    }
+}
+
+fn Pro.read_item(mut p: Pro, mut all: Foot, r: Item3) fails { Broken } {
+    let v = r.body.clone()
+    let from = real(real3(v, "startX"), real3(v, "startY"))
+    let to = real(real3(v, "endX"), real3(v, "endY"))
+    let net = p.net(word3(v, "netName"))
+    match r.kind {
+        "LAYER" => {
+            let n = int3(v, "layerId", -1)
+            let id = id_parts(r.id)
+            if n < 0 && id.len() > 1 { if (try easy_number(id[1])).ok() is .Some(k) { n = k.to_i64() } }
+            if n < 0 || !flag3(v, "use", true) { return }
+            let name = word3(v, "layerName")
+            if name.is_empty() { p.board.enabled.put(pro_layer(n)) } else { p.use_layer(n, name) }
+        }
+        "NET" => { let id = id_parts(r.id); if id.len() > 1 { let _ = p.add_net(id[1]) } }
+        "RULE" => { if safe_table(r)? is .Some(t) { p.set_spacing(t) } }
+        "VIA" => p.via(net, real3(v, "centerX"), real3(v, "centerY"), real3(v, "holeDiameter"), real3(v, "viaDiameter")),
+        "LINE" => p.straight(net, layer3(v), from, to, real3(v, "width")),
+        "ARC" => p.bow(net, layer3(v), from, to, real3(v, "angle"), real3(v, "width"))?,
+        "POLY" => all.lines(layer3(v), real3(v, "width"), way3(v)?)?,
+        "FILL" => { let ways = ways3(v, true)?; if !ways.is_empty() { p.fill(net, layer3(v), ways)? } }
+        "POUR" => { let clear = p.zone_room(); p.pour(r.id, net, layer3(v), int3(v, "order"), clear, ways3(v)?)? }
+        "TEARDROP" => p.tear(net, layer3(v), way3(v)?)?,
+        "POURED" => {
+            let id = id_parts(r.id)
+            if v.get_view("pourFill") is .Some(.List { items }) { for i in 0..items.len() { p.add_poured(if id.len() > 1 { id[1].clone() } else { "" }, Poured { area: flag3(items[i], "fill"), ways: ways3(items[i])? }) } }
+        }
+        "REGION" => p.region(layer3(v), kinds3(v), ways3(v)?)?,
+        "STRING" => all.texts.push(free_text(label3(v, word3(v, "text")))),
+        "PAD" => p.lone(r.id, net, spot3(v)?)?,
+        "IMAGE" => all.picture(picture3(v)?, true)?,
+        "OBJ" => { if word3(v, "path").starts_with("blob:") { fail broken("") } }
+        _ => {},
+    }
+}
+
+/// The table of distances of a rule that holds when no other does.
+fn safe_table(r: Item3) -> Option<Spacing> fails { Broken } {
+    if r.kind != "RULE" || word3(r.body, "ruleState") != "DEFAULT" { return .None }
+    let id = id_parts(r.id)
+    if id.len() < 3 || id[1] != "SAFE" { return .None }
+    let context = r.body.get_view("ruleContext") ?? return .None
+    if context.get_view("safeSpacing") is .Some(.List { items }) {
+        if items.len() == 0 { return .None }
+        if items[0].get_view("content") is .Some(t) { return .Some(spacing_of(t)?) }
+        return .Some(Spacing { rows: [], given: true })
+    }
+    .None
+}
+
+/// A board of the professional edition's third version. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro3(name: str, data: [u8]) -> Board fails { Broken } {
+    let papers: Vec<Paper> = []
+    for m in zip_members(data)? {
+        if !lower(m.name).ends_with(".epru") { continue }
+        let raw = m.open(data)?
+        read_papers(m.name, std.text.from_utf8_slice(raw[0..raw.len()]) ?? fail broken(""), mut papers, ["PCB", "FOOTPRINT", "DEVICE"])?
+    }
+    // Of two documents with one name the later counts.
+    let places: Map<str, u64> = Map.new()
+    let (boards, prints): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..papers.len() {
+        let key = "${papers[i].kind} ${papers[i].id}"
+        if !places.contains(key) { if papers[i].kind == "PCB" { boards.push(papers[i].id.clone()) } else if papers[i].kind == "FOOTPRINT" { prints.push(papers[i].id.clone()) } }
+        places.insert(move key, i)
+    }
+    boards.sort()
+    prints.sort()
+    if boards.is_empty() { fail broken(NO_BOARD) }
+    let lib = pro_library(name)
+    let taken: Set<str> = Set.new()
+    let names: Map<str, str> = Map.new()
+    for id in prints {
+        let title = word3(papers[places.lookup("FOOTPRINT $id") ?? 0].meta(), "title", id)
+        if title.is_empty() { title = id.clone() }
+        let one = title.clone()
+        let n: u64 = 2
+        while taken.contains(one) { one = "${title}_$n"; n += 1 }
+        taken.insert(one.clone())
+        names.insert(id.clone(), easy_name(one))
+    }
+    let p = Pro.new(false)
+    let all = blank_foot("", pt(0, 0), F_FAB)
+    let sheet = places.lookup("PCB ${boards[0]}") ?? fail broken("")
+    for r in papers[sheet].rows { if safe_table(r)? is .Some(t) { p.spacing = t; break } }
+    let parts: Map<str, u64> = Map.new()
+    let ids: Vec<str> = []
+    let labels: Map<str, Vec<u64>> = Map.new()
+    let links: Map<str, Vec<(str, str)>> = Map.new()
+    for i in 0..papers[sheet].rows.len() {
+        let r = papers[sheet].rows[i].clone()
+        if r.body is .Null { continue }
+        match r.kind {
+            "COMPONENT" => { ids.push(r.id.clone()); parts.insert(r.id.clone(), i) }
+            "ATTR" => { let home = word3(r.body, "parentId"); let mine = labels.lookup(home) ?? []; mine.push(i); labels.insert(home, mine) }
+            "PAD_NET" => { let id = id_parts(r.id); if id.len() > 1 { let mine = links.lookup(id[1]) ?? []; mine.push((if id.len() > 2 { id[2].clone() } else { "" }, word3(r.body, "padNet"))); links.insert(id[1].clone(), mine) } }
+            _ => p.read_item(mut all, r)?,
+        }
+    }
+    p.settle_layers()?
+    ids.sort()
+    let made: Map<str, Foot> = Map.new()
+    for id in ids {
+        let (device, print) = ("", "")
+        let mine = labels.lookup(id) ?? []
+        for i in mine {
+            let v = papers[sheet].rows[i].body.clone()
+            match word3(v, "key") { "Device" => { device = word3(v, "value") }, "Footprint" => { print = word3(v, "value") }, _ => {} }
+        }
+        let words: Map<str, str> = Map.new()
+        let about = ""
+        if places.lookup("DEVICE $device") is .Some(at) {
+            let meta = papers[at].meta()
+            about = word3(meta, "description")
+            if meta.get_view("attributes") is .Some(.Object { keys, values }) { for k in 0..keys.len() { words.insert(keys[k].clone(), worded(values[k]) ?? "") } }
+        }
+        if print.is_empty() { print = words.lookup("Footprint") ?? "" }
+        let at = places.lookup("FOOTPRINT $print") ?? continue
+        if !made.contains(print) { made.insert(print.clone(), read_part3(papers[at], lib, names.lookup(print) ?? "")?) }
+        let f = made.lookup(print) ?? continue
+        let body = words.lookup("3D Model") ?? ""
+        f.body(body, cut_end(words.lookup("3D Model Title") ?? body), words.lookup("3D Model Transform") ?? "")?
+        f.describe(words, about)
+        let v = papers[sheet].rows[parts.lookup(id) ?? 0].body.clone()
+        f.stand(layer3(v), real3(v, "x"), real3(v, "y"), real3(v, "angle"), p.board.copper)?
+        for i in mine {
+            let v = papers[sheet].rows[i].body.clone()
+            if word3(v, "key") != "Designator" { continue }
+            let (key, value) = (flag3(v, "keyVisible"), flag3(v, "valueVisible"))
+            let l = label3(v, if key && value { "Designator:${word3(v, "value")}" } else if key { "Designator" } else { word3(v, "value") })
+            l.shown = key || value
+            f.designate(l, true)
+        }
+        for n in links.lookup(id) ?? [] { let net = p.net(n.1); f.connect(n.0, net) }
+        p.board.foots.push(f)
+    }
+    for id in made.keys() { if made.lookup(id) is .Some(f) { p.board.known.push(f) } }
+    p.finish(all)?
+}
+
+test "values of a device stand in for their names" {
+    let all: Map<str, str> = Map.new()
+    all.insert("Name", "={Value} {Case}")
+    all.insert("Value", "10k")
+    assert with_values("={Value}/{Case}", all) == "10k/{Case!}"
+    assert with_values("plain {Value}", all) == "plain {Value}"
+    assert with_values("={Value", all) == "={Value"
+}
+
+test "of several rows with one name the newest counts, and rows of other documents stay out" {
+    let head = r#"{"type":"DOCHEAD"}||{"docType":"KIND","uuid":"u1"}|"#
+    let line = r#"{"type":"LINE","id":"l1","ticket":TICKET}||BODY|"#
+    let text = "${head.replace("KIND", "PCB")}\n${line.replace("TICKET", "2").replace("BODY", "{\"width\":\"7.5\"}")}\n${line.replace("TICKET", "1").replace("BODY", "{\"width\":1}")}\n${head.replace("KIND", "OTHER")}\n${line.replace("TICKET", "3").replace("BODY", "")}"
+    let out: Vec<Paper> = []
+    read_papers("x.epru", text, mut out, ["PCB"])?
+    assert out.len() == 1 && out[0].rows.len() == 1 && real3(out[0].rows[0].body, "width") == 7.5
+    let early = (try read_papers("x.epru", line.replace("TICKET", "1").replace("BODY", "{}"), mut out, ["PCB"])).is_err()
+    assert early
+}
+
+test "a pad says its shape and hole in words" {
+    let s = spot3(std.json.Value.parse(r#"{"num":"3","layerId":2,"centerX":10,"hole":{"holeType":"RECT","width":20,"height":30},"defaultPad":{"padType":"RECT","width":40,"height":60,"radius":400}}"#)?)?
+    assert s.slot && s.hole.y == 30.0 && s.ratio == 0.5 && s.layer == B_CU && s.name == "3"
+    let bare = spot3(std.json.Value.parse("{}")?)?
+    assert bare.wide == 1.0 && bare.shape == "RECT" && bare.plated
+}

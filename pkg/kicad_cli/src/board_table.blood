@@ -1,0 +1,312 @@
+/// `pcb export bom`: the parts of a board as KiCad's footprint fields table has them.
+namespace kicad_cli.bom_table
+
+/// A footprint: its fields as the file has them, and as they read with their variables filled in.
+struct Part {
+    id: str = ""
+    reference: str = ""
+    print: str = ""
+    fields: Vec<(str, str)> = []
+    said: Vec<(str, str)> = []
+    attributes: [bool; 5] = [false, false, false, false, false]
+}
+
+/// Before the name of a property that is only there to have a variable filled in.
+const ASKED: str = "\u{5}"
+
+struct BoardParts {
+    parts: Vec<Part>
+    /// Where the fields of each part are kept: KiCad keeps one set for all that have the same id, that of the last.
+    kept: Vec<u64> = []
+    columns: Vec<Column> = []
+}
+
+fn own_field(fields: [(str, str)], name: str) -> Option<str> {
+    for f in fields { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+fn put_field(mut fields: Vec<(str, str)>, name: str, text: str) {
+    for k in 0..fields.len() { if fields[k].0 == name { fields[k] = (name.clone(), text.clone()); return } }
+    fields.push((name.clone(), text.clone()))
+}
+
+fn hidden_text(src: str, nodes: [kicad_sexpr.Node], at: u64) -> bool {
+    let spots: Vec<u64> = [at]
+    if kicad_cli.model.find_child(src, nodes, at, "effects") is .Some(e) { spots.push(e) }
+    for s in spots {
+        if kicad_cli.model.child_arg(src, nodes, s, "hide", 0) == "yes" { return true }
+        let k = s + 2
+        while k < nodes[s].after {
+            if !nodes[k].list && src[nodes[k].start..nodes[k].end] == "hide" { return true }
+            k = nodes[k].after
+        }
+    }
+    false
+}
+
+/// The parts of a board in the order of its file, with their fields as they are written.
+fn parts_of(src: str, nodes: [kicad_sexpr.Node]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let version = std.text.parse_u64(kicad_cli.model.child_arg(src, nodes, 0, "version", 0)) catch { _ => 0 }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let head = if nodes[i].list { kicad_cli.model.list_head(src, nodes, i) } else { "" }
+        if head == "footprint" || head == "module" { out.push(part_at(src, nodes, i, version)) }
+        i = nodes[i].after
+    }
+    out
+}
+
+fn part_at(src: str, nodes: [kicad_sexpr.Node], at: u64, version: u64) -> Part {
+    let p = Part { print: kicad_cli.model.nth_arg(src, nodes, at, 0), fields: [("Reference", ""), ("Value", ""), ("Datasheet", ""), ("Description", "")] }
+    let k = at + 2
+    while k < nodes[at].after {
+        let head = if nodes[k].list { kicad_cli.model.list_head(src, nodes, k) } else { "" }
+        if head == "property" || head == "fp_text" {
+            let name = kicad_cli.model.nth_arg(src, nodes, k, 0)
+            let text = kicad_cli.model.nth_arg(src, nodes, k, 1)
+            if head == "fp_text" {
+                name = match name {
+                    "reference" => "Reference", "value" => "Value",
+                    // KiCad has no hidden texts any more: this is a field named by how many there are.
+                    _ => if hidden_text(src, nodes, k) { "Field${p.fields.len()}" } else { "" },
+                }
+            } else if version < 20230620 {
+                if name == "ki_description" { name = "Description" }
+                if ["ki_keywords", "ki_locked", "Sheetfile", "Sheet file", "Sheetname", "Sheet name"].to_vec().contains(name) { name = "" }
+            }
+            if !name.is_empty() && name != "ki_fp_filters" && name != "Footprint" { put_field(mut p.fields, name, text) }
+        } else if head == "attr" {
+            let w = k + 2
+            while w < nodes[k].after {
+                match src[nodes[w].start..nodes[w].end] {
+                    "dnp" => p.attributes[0] = true,
+                    "exclude_from_bom" => p.attributes[1] = true,
+                    "exclude_from_sim" => p.attributes[3] = true,
+                    "exclude_from_pos_files" => p.attributes[4] = true,
+                    // Before 2020.
+                    "virtual" => { p.attributes[1] = true; p.attributes[4] = true }
+                    _ => {}
+                }
+                w = nodes[w].after
+            }
+        }
+        k = nodes[k].after
+    }
+    p.id = kicad_cli.model.child_arg(src, nodes, at, "uuid", 0)
+    if p.id.is_empty() { p.id = kicad_cli.model.child_arg(src, nodes, at, "tstamp", 0) }
+    p.reference = own_field(p.fields, "Reference") ?? ""
+    move p
+}
+
+/// The board with a property more in every part for each variable that is a column of its own.
+fn asking(src: str, nodes: [kicad_sexpr.Node], names: [str]) -> str {
+    if names.is_empty() { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 4096)
+    let done: u64 = 0
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let head = if nodes[i].list { kicad_cli.model.list_head(src, nodes, i) } else { "" }
+        if head == "footprint" || head == "module" {
+            let end = nodes[i].end - 1
+            out.push_str(src[done..end])
+            let layer = kicad_sexpr.quote(kicad_cli.model.child_arg(src, nodes, i, "layer", 0))
+            for n in names { out.push_str("(property ${kicad_sexpr.quote("$ASKED$n")} ${kicad_sexpr.quote(n)} (layer $layer))") }
+            done = end
+        }
+        i = nodes[i].after
+    }
+    out.push_str(src[done..src.len()])
+    out.to_str() ?? src.clone()
+}
+
+/// Every column there is before a preset picks from them.
+fn board_columns(parts: [Part]) -> Vec<Column> {
+    let columns: Vec<Column> = []
+    for m in MANDATORY { add_column(mut columns, m, m) }
+    for v in [QUANTITY, ITEM_NUMBER, ATTRIBUTES[0], ATTRIBUTES[1], ATTRIBUTES[2], ATTRIBUTES[3]] { add_column(mut columns, v, display_name(v)) }
+    let own: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for p in parts { for f in p.fields { if !MANDATORY.to_vec().contains(f.0) && own.insert(f.0.clone()) { names.push(f.0.clone()) } } }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for n in names { add_column(mut columns, n, display_name(n)) }
+    columns
+}
+
+/// What a part shows in a column.
+fn BoardParts.shown(b: BoardParts, i: u64, name: str) -> str {
+    let p = b.parts[b.kept[i]]
+    if attribute(name) is .Some(k) { return if k != 2 && p.attributes[k] { ATTRIBUTE_TEXTS[k].clone() } else { "" } }
+    if name == "Footprint" { return p.print.clone() }
+    if generated(name) { return own_field(b.parts[i].said, name) ?? own_field(b.parts[i].said, "$ASKED$name") ?? name.clone() }
+    let raw = own_field(p.fields, name) ?? ""
+    if holds_variable(raw) { own_field(p.said, name) ?? raw } else { raw }
+}
+
+fn places_kept(parts: [Part]) -> Vec<u64> {
+    let last: Map<str, u64> = Map.new()
+    for i in 0..parts.len() { if !parts[i].id.is_empty() { last.insert(parts[i].id.clone(), i) } }
+    let out: Vec<u64> = []
+    for i in 0..parts.len() { out.push(last.lookup(parts[i].id) ?? i) }
+    out
+}
+
+fn BoardParts.exported(b: BoardParts, r: Row, c: Column, style: Style) -> str {
+    if c.name == "Reference" {
+        let names: Vec<(str, str)> = []
+        for i in r.items { names.push((b.parts[i].reference.clone(), "")) }
+        return reference_ranges(names, style.reference, style.range)
+    }
+    if c.name == QUANTITY { return "${r.items.len()}" }
+    if c.name == ITEM_NUMBER { return "${r.number}" }
+    let all: Vec<str> = []
+    for i in r.items {
+        let v = b.shown(i, c.name)
+        if !v.is_empty() && !all.contains(v) { all.push(v) }
+    }
+    all.sort_by { x, y => std.text.cmp(x, y) }
+    std.text.join(all, ",")
+}
+
+fn BoardParts.sorted_by(b: BoardParts, r: Row, c: Column) -> str {
+    if c.name == "Reference" || c.name == ITEM_NUMBER { return "" }
+    if c.name == QUANTITY { return "${r.items.len()}" }
+    let v = b.shown(r.items[0], c.name)
+    for i in r.items { if b.shown(i, c.name) != v { return MIXED } }
+    v.trim().clone()
+}
+
+fn BoardParts.passes(b: BoardParts, i: u64, wanted: Preset, m: Matcher) -> bool {
+    if wanted.filter.is_empty() { return true }
+    if wanted.scope == "reference" { return m.finds(b.parts[i].reference) }
+    for c in b.columns { if (wanted.scope != "visible" || c.show) && m.finds(b.shown(i, c.name)) { return true } }
+    false
+}
+
+fn BoardParts.group_key(b: BoardParts, i: u64) -> str {
+    let out = ""
+    for c in b.columns { if c.group { out.push(if c.name == "Reference" { prefix_of(b.parts[i].reference) } else { b.shown(i, c.name) }); out.push("\u{1}") } }
+    out
+}
+
+fn BoardParts.item_cmp(b: BoardParts, x: u64, y: u64) -> Ordering { natural(b.parts[x].reference, b.parts[y].reference) }
+
+fn BoardParts.row_cmp(b: BoardParts, rows: [Row], texts: [str], x: u64, y: u64, ascending: bool) -> Ordering {
+    let o = if texts[x] == texts[y] { b.item_cmp(rows[x].items[0], rows[y].items[0]) } else { value_cmp(texts[x], texts[y]) }
+    if ascending || o == Ordering.Equal { return o }
+    if o == Ordering.Less { .Greater } else { .Less }
+}
+
+fn BoardParts.rows(b: BoardParts, wanted: Preset, sort: u64) -> Vec<Row> fails { Unsupported } {
+    let m = matcher(wanted.filter)?
+    let grouped = false
+    for c in b.columns { if c.group && wanted.group { grouped = true } }
+    let rows: Vec<Row> = []
+    let groups: Map<str, u64> = Map.new()
+    for k in 0..b.parts.len() {
+        let p = b.parts[k]
+        if !b.passes(k, wanted, m) || wanted.exclude_dnp && p.attributes[0] || !wanted.include_excluded && p.attributes[1] { continue }
+        if grouped {
+            let key = b.group_key(k)
+            if groups.lookup(key) is .Some(at) { rows[at].items.push(k); continue }
+            groups.insert(key, rows.len())
+        }
+        rows.push(Row { items: [k] })
+    }
+    let tied = false
+    for r in 0..rows.len() {
+        if rows[r].items.len() < 2 { continue }
+        let had = rows[r].items.clone()
+        let items: Vec<u64> = []
+        for k in kicad_cli.library_sort.sorted(had.len(), mut tied, |x, y| b.item_cmp(had[x], had[y])) { items.push(had[k]) }
+        rows[r].items = move items
+    }
+    let texts: Vec<str> = []
+    for r in rows { texts.push(b.sorted_by(r, b.columns[sort])) }
+    let out: Vec<Row> = []
+    for i in kicad_cli.library_sort.sorted(rows.len(), mut tied, |x, y| b.row_cmp(rows, texts, x, y, wanted.ascending)) {
+        out.push(Row { items: rows[i].items.clone(), number: out.len() + 1 })
+    }
+    out
+}
+
+/// The table of the board `src` in one of its variants. `path` tells where its project is.
+fn board_text(src: str, path: str, r: Request, wanted: Preset, style: Style, variant: str, first: (str, str)) -> str needs { std.sys.Fs, std.sys.Clock } fails { Unsupported } {
+    let .Some(v) = kicad_cli.board_variant.applied(src, variant) else { fail Unsupported { what: "variables in a variant's fields" } }
+    let nodes = kicad_sexpr.parse(v.text) catch { _ => fail Unsupported { what: "this board" } }
+    let b = BoardParts { parts: parts_of(v.text, nodes) }
+    b.kept = places_kept(b.parts)
+    // Of the board itself: a variant has no fields of its own.
+    b.columns = board_columns(b.parts)
+    let sort = apply_preset(mut b.columns, wanted)
+    let asked: Vec<str> = []
+    let filling = false
+    for c in b.columns {
+        if generated(c.name) && attribute(c.name).is_none() && c.name != QUANTITY && c.name != ITEM_NUMBER {
+            if c.name.contains("PROPERTY.") { fail Unsupported { what: "the variable ${c.name}" } }
+            asked.push(c.name.clone())
+        }
+    }
+    for p in b.parts { for f in p.fields { if holds_variable(f.1) { filling = true; if f.1.contains("PROPERTY.") { fail Unsupported { what: "a property in a field" } } } } }
+    if filling || !asked.is_empty() {
+        let text = asking(v.text, nodes, asked)
+        let full = kicad_cli.board_vars.filled_with(text, path, r.defined, first) ?? text
+        let read = parts_of(full, kicad_sexpr.parse(full) catch { _ => fail Unsupported { what: "this board" } })
+        for k in 0..std.num.min(read.len(), b.parts.len()) {
+            let value = own_field(read[k].fields, "Value") ?? ""
+            for f in read[k].fields {
+                // These two may be left in old texts.
+                b.parts[k].said.push((f.0.clone(), f.1.replace(r"${REFERENCE}", read[k].reference).replace(r"${VALUE}", value)))
+            }
+        }
+    }
+    let shown = shown_columns(b.columns)
+    if shown.is_empty() { return "" }
+    let out = heading(shown, style)
+    for row in b.rows(wanted, sort)? {
+        for k in 0..shown.len() { put_cell(mut out, b.exported(row, shown[k], style), style, k + 1 == shown.len()) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Runs the command. What we leave to KiCad comes back as the bridge's code, with the reason said.
+pub fn run_board(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let .Some(r) = read_request(args, ".kicad_pcb") else { return kicad_cli.plot.BRIDGE }
+    let each = r.out.contains(VARIANT)
+    if r.variants.len() > 1 && !r.out.is_empty() && !each {
+        std.sys.Stdio.eprintln(r"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant.")
+        return 1
+    }
+    let names: Vec<str> = r.variants.clone()
+    if names.is_empty() { names.push("") }
+    if !each { names.truncate(1) }
+    let path = kicad_cli.paths.portable(r.input)
+    if (try std.sys.Fs.stat(path)).ok().is_none() {
+        std.sys.Stdio.eprintln("Input file does not exist or is not accessible")
+        return 3
+    }
+    let given = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.BRIDGE }
+    let src = given
+    let nodes = kicad_plot.board_nodes(mut src) catch { _ => return kicad_cli.plot.BRIDGE }
+    if nodes.is_empty() || !nodes[0].list || kicad_cli.model.list_head(src, nodes, 0) != "kicad_pcb" { return kicad_cli.plot.BRIDGE }
+    let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let parts = parts_of(src, nodes)
+    for p in parts {
+        if p.reference.is_empty() || p.reference.ends_with("?") {
+            std.sys.Stdio.eprintln("Warning: board has unannotated footprints, please use the PCB editor to annotate them")
+            break
+        }
+    }
+    let .Some((wanted, style)) = r.wanted(board_columns(parts), project, ["board", "design_settings"]) else { return 2 }
+    // Texts name the first variant in every file.
+    let first = if kicad_cli.board_variant.applied(src, names[0]) is .Some(v) { (v.name.clone(), v.about.clone()) } else { ("", "") }
+    let texts: Vec<str> = []
+    try {
+        for name in names { texts.push(board_text(src, path, r, wanted, style, name, first)?) }
+    } catch { Unsupported { what } => {
+        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not written natively: $what") }
+        return kicad_cli.plot.BRIDGE
+    } }
+    publish_all(r.out, "${kicad_plot.base_name(path[0..path.len() - 10])}.csv", names, texts)
+}

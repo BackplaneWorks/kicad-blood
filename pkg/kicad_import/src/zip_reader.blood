@@ -1,0 +1,69 @@
+namespace kicad_import
+
+// Reads ZIP archives, for the design tools that pack their files in one.
+
+const ZIP_LIMIT: u64 = 1073741824
+
+pub fn is_zip(d: [u8]) -> bool { d.len() > 21 && d[0] == 'P' && d[1] == 'K' && (d[2] == 3 || d[2] == 5) }
+
+fn small_number(d: [u8], at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { if at + i < d.len() { out |= d[at + i].to_u64() << (8 * i) } }
+    out
+}
+
+/// A file of an archive, still packed.
+pub struct Member { name: str, method: u64, at: u64, size: u64, whole: u64 }
+
+/// The files in the order of the archive's list.
+pub fn zip_members(d: [u8]) -> Vec<Member> fails { Broken } {
+    if d.len() < 22 { fail broken("") }
+    let end = d.len() - 22
+    while small_number(d, end, 4) != 0x06054b50 { if end == 0 || d.len() - end > 65600 { fail broken("") }; end -= 1 }
+    let count = small_number(d, end + 10, 2)
+    let at = small_number(d, end + 16, 4)
+    // Archives over 4 GB are left alone.
+    if count == 0xffff || at == 0xffffffff { fail broken("") }
+    let out: Vec<Member> = []
+    for i in 0..count {
+        if small_number(d, at, 4) != 0x02014b50 { fail broken("") }
+        let (flags, method, size, whole) = (small_number(d, at + 8, 2), small_number(d, at + 10, 2), small_number(d, at + 20, 4), small_number(d, at + 24, 4))
+        let (name, extra, note, head) = (small_number(d, at + 28, 2), small_number(d, at + 30, 2), small_number(d, at + 32, 2), small_number(d, at + 42, 4))
+        if at + 46 + name > d.len() || flags & 1 == 1 { fail broken("") }
+        let from = head + 30 + small_number(d, head + 26, 2) + small_number(d, head + 28, 2)
+        if from + size > d.len() { fail broken("") }
+        // Names that are no UTF-8 cannot be told from what KiCad makes of them.
+        let words = std.text.from_utf8_slice(d[at + 46..at + 46 + name]) ?? fail broken("")
+        out.push(Member { name: words, method, at: from, size, whole })
+        at += 46 + name + extra + note
+    }
+    out
+}
+
+pub fn Member.open(m: Member, d: [u8]) -> Vec<u8> fails { Broken } {
+    if m.method == 0 { return d[m.at..m.at + m.size].to_vec() }
+    if m.method != 8 || m.whole > ZIP_LIMIT { fail broken("") }
+    let out: Vec<u8> = Vec.with_capacity(m.whole)
+    let _ = std.compress.deflate.inflate_into(d[m.at..m.at + m.size], std.compress.deflate.Options { max_out: m.whole }, mut out) catch { _ => fail broken("") }
+    if out.len() != m.whole { fail broken("") }
+    out
+}
+
+test "a file in an archive, packed by nothing" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("PK\u{3}\u{4}")
+    for _ in 0..22u64 { d.push_byte(0) }
+    d.push_byte(1); d.push_byte(0); d.push_byte(0); d.push_byte(0)
+    d.push_str("ahello")
+    let list = d.len().to_u8()
+    d.push_str("PK\u{1}\u{2}")
+    for _ in 0..16u64 { d.push_byte(0) }
+    for v in [5u8, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { d.push_byte(v) }
+    d.push_str("aPK\u{5}\u{6}")
+    for v in [0u8, 0, 0, 0, 1, 0, 1, 0, 47, 0, 0, 0, list, 0, 0, 0, 0, 0] { d.push_byte(v) }
+    let raw = d.view_of()
+    assert is_zip(raw)
+    let all = zip_members(raw)?
+    assert all.len() == 1 && all[0].name == "a"
+    assert std.text.from_utf8_slice(all[0].open(raw)?)? == "hello"
+}

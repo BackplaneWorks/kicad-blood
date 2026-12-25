@@ -22,6 +22,10 @@ mod cleanup;
 mod cleanup_drawings;
 #[path = "options.rs"]
 mod options;
+#[path = "renew.rs"]
+mod renew;
+#[path = "renew_parts.rs"]
+mod renew_parts;
 #[path = "outset.rs"]
 mod outset;
 #[path = "via_stacks.rs"]
@@ -60,6 +64,14 @@ pub(super) enum Kind {
     Ink,
     /// A drawing from a file.
     Import,
+    /// Update Symbols from Library.
+    Renew,
+    /// Change Symbols.
+    Exchange,
+    /// Update Footprints from Library.
+    RenewParts,
+    /// Change Footprints.
+    ExchangeParts,
 }
 impl Kind {
     fn title(self) -> (&'static str, Icon, &'static str) {
@@ -80,6 +92,10 @@ impl Kind {
             Self::Array | Self::Ring => ("Create Array", Icon::Array, "Create"),
             Self::Ink => ("Edit Text & Graphics", Icon::Text, "Apply"),
             Self::Import => ("Import Graphics", Icon::Import, "Import"),
+            Self::Renew => ("Update Symbols from Library", Icon::Replace, "Update"),
+            Self::Exchange => ("Change Symbols", Icon::Replace, "Change"),
+            Self::RenewParts => ("Update Footprints from Library", Icon::Replace, "Update"),
+            Self::ExchangeParts => ("Change Footprints", Icon::Replace, "Change"),
         }
     }
     /// It works on what is selected.
@@ -166,6 +182,8 @@ pub(super) struct Form {
     brought: import_drawing::Brought,
     outset: outset::Outsets,
     stacks: via_stacks::Stacks,
+    symbols: renew::Symbols,
+    parts: renew_parts::Parts,
 }
 
 const KEEP: &str = "leave as it is";
@@ -212,6 +230,8 @@ impl Form {
             brought: Default::default(),
             outset: Default::default(),
             stacks: Default::default(),
+            symbols: Default::default(),
+            parts: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -456,7 +476,7 @@ impl Form {
             Kind::Neaten => self.neat_edit(),
             Kind::Outset => self.outset_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options => Err("These change no document".into()),
+            Kind::Options | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -590,6 +610,8 @@ impl KicadBloodPane {
     pub(super) fn open_bulk(&mut self, kind: Kind) -> Result<(), String> {
         match kind {
             Kind::Ink => return self.open_ink(),
+            Kind::Renew | Kind::Exchange => return self.open_symbols(None),
+            Kind::RenewParts | Kind::ExchangeParts => return self.open_parts(None),
             Kind::Import => return self.open_import(),
             Kind::Pad => return self.open_pad(),
             Kind::Own if self.mode() == EditorMode::Pcb && !self.sheet()?.tools.busy() && self.open_stack_at()? => return Ok(()),
@@ -723,6 +745,12 @@ impl KicadBloodPane {
             self.message = Some(what.replace("will change", "changed"));
             return Ok(());
         }
+        if matches!(form.kind, Kind::Renew | Kind::Exchange) {
+            return self.apply_symbols();
+        }
+        if matches!(form.kind, Kind::RenewParts | Kind::ExchangeParts) {
+            return self.apply_parts();
+        }
         if form.kind == Kind::Import {
             return self.apply_import();
         }
@@ -767,7 +795,7 @@ impl KicadBloodPane {
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),
             Kind::Relative => what.replacen("goes", "went", 1),
-            Kind::Ink | Kind::Import => what,
+            Kind::Ink | Kind::Import | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => what,
             Kind::Array | Kind::Ring => what.replacen("Adds", "Added", 1).replacen("Puts", "Put", 1),
         });
         Ok(())
