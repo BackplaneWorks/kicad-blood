@@ -1005,6 +1005,8 @@ pub struct KicadBloodPane {
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
+    /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
+    ime_marked_utf16: usize,
     watching_plan: bool,
     /// What the mouse is doing to the routing plan.
     plan_hand: Option<plan::Hand>,
@@ -1313,6 +1315,7 @@ impl KicadBloodPane {
             parked_libraries: vec![],
             project,
             refocus: false,
+            ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
             plan_at: [0.; 2],
@@ -2976,6 +2979,23 @@ impl KicadBloodPane {
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn ime_marked_range(&self) -> Option<std::ops::Range<usize>> {
+        (self.accepts_text_input() && self.ime_marked_utf16 > 0)
+            .then_some(0..self.ime_marked_utf16)
+    }
+
+    fn set_ime_marked(&mut self, text: &str) {
+        self.ime_marked_utf16 = if self.accepts_text_input() {
+            text.encode_utf16().count()
+        } else {
+            0
+        };
+    }
+
+    fn clear_ime_marked(&mut self) {
+        self.ime_marked_utf16 = 0;
     }
 
     fn accepts_text_input(&self) -> bool {
@@ -5156,10 +5176,15 @@ impl EntityInputHandler for KicadBloodPane {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
-        None
+        self.ime_marked_range()
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.clear_ime_marked();
+            cx.notify();
+        }
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -5168,17 +5193,20 @@ impl EntityInputHandler for KicadBloodPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_ime_marked();
         self.insert_text(text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<std::ops::Range<usize>>,
-        _: &str,
+        new_text: &str,
         _: Option<std::ops::Range<usize>>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.set_ime_marked(new_text);
+        cx.notify();
     }
 
     fn bounds_for_range(
@@ -6462,6 +6490,9 @@ mod tests {
         assert_eq!(filter_ime_text("R\r\n10\tμΩ\x1b\x08"), "R10μΩ");
         assert_eq!(filter_ime_text("\r\n\x08"), "");
         assert_eq!(filter_ime_text("STM32F4"), "STM32F4");
+        // Verify UTF-16 code unit counts for BMP CJK and non-BMP surrogate pairs.
+        assert_eq!("抵抗".encode_utf16().count(), 2);
+        assert_eq!("𐐷".encode_utf16().count(), 2);
     }
 
     #[test]

@@ -335,7 +335,7 @@ impl WindowsWindowInner {
             return None;
         }
         let mut lock = self.state.borrow_mut();
-        let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
+        let input = handle_key_event(handle, wparam, lparam, &mut lock, true, |keystroke| {
             PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held: lparam.0 & (0x1 << 30) > 0,
@@ -361,7 +361,7 @@ impl WindowsWindowInner {
 
     fn handle_syskeyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
-        let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
+        let input = handle_key_event(handle, wparam, lparam, &mut lock, false, |keystroke| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         })?;
         let mut func = lock.callbacks.input.take()?;
@@ -383,7 +383,7 @@ impl WindowsWindowInner {
             return None;
         }
         let mut lock = self.state.borrow_mut();
-        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
+        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, true, |keystroke| {
             PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held: lparam.0 & (0x1 << 30) > 0,
@@ -423,7 +423,7 @@ impl WindowsWindowInner {
             return None;
         }
         let mut lock = self.state.borrow_mut();
-        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
+        let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, false, |keystroke| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {
             return Some(1);
@@ -1375,6 +1375,7 @@ fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
     state: &mut WindowsWindowState,
+    is_key_down: bool,
     f: F,
 ) -> Option<PlatformInput>
 where
@@ -1398,7 +1399,9 @@ where
             }))
         }
         VK_PACKET => {
-            translate_message(handle, wparam, lparam);
+            if is_key_down {
+                translate_message(handle, wparam, lparam);
+            }
             None
         }
         VK_CAPITAL => {
