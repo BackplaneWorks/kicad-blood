@@ -576,6 +576,8 @@ pub struct Start {
 pub struct Pushed {
     pub layer: String,
     pub from: XY,
+    /// A point between them on a curved one.
+    pub mid: Option<XY>,
     pub to: XY,
     pub width: f64,
 }
@@ -1977,7 +1979,12 @@ impl Tools {
             points.windows(2).map(|p| item(color, Shape::Line(p[0], p[1], width))).collect()
         };
         let giving_way = |p: &Pushed| {
-            let shape = if p.from == p.to { Shape::Circle(p.from, p.width / 2., 0.) } else { Shape::Line(p.from, p.to, p.width) };
+            // In one stroke: the round ends of short ones would show through one another.
+            let shape = match p.mid {
+                Some(mid) => super::library::arc_through(p.from, mid, p.to, p.width),
+                None if p.from == p.to => Shape::Circle(p.from, p.width / 2., 0.),
+                None => Shape::Line(p.from, p.to, p.width),
+            };
             item((color(&p.layer) & !0xff) | 0xb0, shape)
         };
         let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
