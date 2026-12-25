@@ -166,6 +166,8 @@ pub struct GerbLayer {
     pub meta: Vec<GerbMeta>,
     /// Pre-composited dark/clear polygons when the layer contains `%LPC` clear polarity.
     pub resolved_lpc: Option<Vec<Arc<[XY]>>>,
+    /// Lazily cached union of all-dark primitives for uniform single-layer X-Ray opacity.
+    pub resolved_xray: std::sync::OnceLock<Vec<Arc<[XY]>>>,
     pub bounds: Option<Rect>,
 }
 
@@ -658,6 +660,15 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
             }
             _ => {}
         }
+    }
+    if out.iter().any(|p| p.is_clear()) {
+        return compose_lpc_polygons(&out, None)
+            .into_iter()
+            .map(|pts| GerbPrimitive::Polygon {
+                pts: pts.to_vec(),
+                clear: false,
+            })
+            .collect();
     }
     out
 }
@@ -1188,6 +1199,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         primitives: prims,
         meta: metas,
         resolved_lpc,
+        resolved_xray: std::sync::OnceLock::new(),
         bounds,
     })
 }
@@ -1527,6 +1539,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         primitives: prims,
         meta: metas,
         resolved_lpc: None,
+        resolved_xray: std::sync::OnceLock::new(),
         bounds,
     })
 }
@@ -1654,7 +1667,19 @@ pub fn build_scene_highlighted(
             continue;
         }
         let z = layer_idx as i32;
-        if let Some(resolved) = &layer.resolved_lpc {
+        let resolved = if let Some(r) = &layer.resolved_lpc {
+            Some(r.as_slice())
+        } else if xray {
+            Some(
+                layer
+                    .resolved_xray
+                    .get_or_init(|| compose_lpc_polygons(&layer.primitives, None))
+                    .as_slice(),
+            )
+        } else {
+            None
+        };
+        if let Some(resolved) = resolved {
             if !filtering {
                 let fg = (layer.color_rgb << 8) | base_alpha;
                 for pts in resolved {
@@ -1671,15 +1696,17 @@ pub fn build_scene_highlighted(
             let mask: Vec<bool> = (0..layer.primitives.len())
                 .map(|p_idx| layer.meta.get(p_idx).is_some_and(|m| highlight.matches(m)))
                 .collect();
-            let dimmed_color = (layer.color_rgb << 8) | 0x28;
-            for pts in resolved {
-                items.push(Item {
-                    id: next_id,
-                    layer: z,
-                    color: dimmed_color,
-                    shape: Shape::Polygon(pts.clone(), 0.0),
-                });
-                next_id += 1;
+            if !mask.iter().all(|&m| m) {
+                let dimmed_color = (layer.color_rgb << 8) | 0x28;
+                for pts in resolved {
+                    items.push(Item {
+                        id: next_id,
+                        layer: z,
+                        color: dimmed_color,
+                        shape: Shape::Polygon(pts.clone(), 0.0),
+                    });
+                    next_id += 1;
+                }
             }
             for pts in compose_lpc_polygons(&layer.primitives, Some(&mask)) {
                 items.push(Item {
@@ -2434,6 +2461,7 @@ M30
                 bounds: Some(want),
                 meta: vec![],
                 resolved_lpc: None,
+                resolved_xray: std::sync::OnceLock::new(),
                 primitives: vec![prim],
             };
             let got = build_scene(&[layer], true, 0).bounds();
@@ -2777,5 +2805,45 @@ M02*
             }
             other => panic!("expected pierced ring polygon, got {other:?}"),
         }
+
+        // Mixed-exposure macro equivalent (%AMRING) resolves locally too: track stays visible
+        // through the hole, and under %LPC on an empty layer no dark center is synthesized.
+        let macro_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%AMRING*1,1,1.000,0,0*1,0,0.500,0,0*%\n%ADD10C,0.100*%\n%ADD11RING*%\nG01*\nD10*\nX-1000000Y0D02*\nX1000000Y0D01*\nD11*\nX0Y0D03*\nM02*\n";
+        let mlayer = parse_gerber(PathBuf::from("macro_ring_over_track.gbr"), macro_gbr).unwrap();
+        assert_eq!(mlayer.primitives.len(), 2);
+        assert!(mlayer.resolved_lpc.is_none(), "locally resolved macro should not emit file-scope clear");
+        match &mlayer.primitives[1] {
+            GerbPrimitive::Polygon { pts, clear } => {
+                assert!(!clear);
+                assert!(point_in_poly([0.35, 0.0], pts));
+                assert!(!point_in_poly([0.0, 0.0], pts), "macro ring hole must not erase earlier track");
+            }
+            other => panic!("expected pierced macro ring polygon, got {other:?}"),
+        }
+        let lpc_empty_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%AMRING*1,1,1.000,0,0*1,0,0.500,0,0*%\n%ADD11RING*%\n%LPC*%\nD11*\nX0Y0D03*\nM02*\n";
+        let lpc_empty = parse_gerber(PathBuf::from("macro_lpc_empty.gbr"), lpc_empty_gbr).unwrap();
+        assert!(
+            lpc_empty.resolved_lpc.as_deref().unwrap_or(&[]).is_empty(),
+            "LPC macro flash on empty layer must not synthesize a dark center"
+        );
+    }
+
+    #[test]
+    fn xray_unions_all_dark_layer_once_without_self_overlap() {
+        // Two overlapping dark circles on one all-dark layer.
+        let gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,2.0*%\nD10*\nX0Y0D03*\nX1000000Y0D03*\nM02*\n";
+        let layer = parse_gerber(PathBuf::from("overlap.gbr"), gbr).unwrap();
+        assert!(layer.resolved_lpc.is_none());
+        assert!(layer.resolved_xray.get().is_none());
+
+        // Normal (non-X-Ray) build leaves resolved_xray untouched and keeps both raw primitives.
+        let normal = build_scene(std::slice::from_ref(&layer), false, 0x10161e);
+        assert_eq!(normal.items().len(), 2);
+        assert!(layer.resolved_xray.get().is_none());
+
+        // X-Ray build unions both overlapping circles into a single non-overlapping polygon and caches it.
+        let xray_scene = build_scene(std::slice::from_ref(&layer), true, 0x10161e);
+        assert_eq!(xray_scene.items().len(), 1);
+        assert!(layer.resolved_xray.get().is_some());
     }
 }
