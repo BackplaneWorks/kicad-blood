@@ -16,6 +16,7 @@ pub mod schematic_review;
 pub mod sexpr;
 pub mod shared;
 pub mod symbol_browser;
+pub mod pin_table;
 pub mod symbol_editor;
 pub mod tools;
 pub mod tune;

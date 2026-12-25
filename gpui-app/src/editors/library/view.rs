@@ -15,6 +15,8 @@ use std::rc::Rc;
 
 #[path = "import.rs"]
 mod import;
+#[path = "table.rs"]
+mod table;
 
 const MIXED: &str = "(mixed)";
 const BODY_GRIDS: &[f64] = &[1.27, 0.635, 0.254, 2.54];
@@ -31,6 +33,8 @@ enum Drag {
 enum Target {
     /// These items, or the whole symbol or footprint when empty.
     Items(BTreeSet<u64>),
+    /// The pins of one row of the table, in the order of its numbers.
+    Row(Vec<u64>),
     Array(usize),
     Import(usize),
     Search,
@@ -89,6 +93,7 @@ pub struct LibraryEditor {
     array: Option<Vec<Field>>,
     import: Option<import::Import>,
     panel: Option<Panel>,
+    table: table::Table,
     search: String,
     message: Option<String>,
     /// Save was refused because the file changed on disk; saving again overwrites it.
@@ -100,15 +105,6 @@ impl EventEmitter<LibraryEvent> for LibraryEditor {}
 impl Focusable for LibraryEditor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-/// Copies of an item get identities of their own.
-fn renew(n: &mut Sexpr) {
-    for key in ["uuid", "tstamp"] {
-        if let Some(u) = n.get_mut(key) {
-            u.items_mut()[1] = uuid();
-        }
     }
 }
 
@@ -150,6 +146,7 @@ impl LibraryEditor {
             array: None,
             import: None,
             panel: None,
+            table: Default::default(),
             search: String::new(),
             message: None,
             conflict: false,
@@ -956,6 +953,7 @@ impl LibraryEditor {
     fn fields_at(&self, target: &Target) -> Vec<Field> {
         match target {
             Target::Items(ids) => self.fields_of(ids),
+            Target::Row(pins) => self.row_fields(pins),
             Target::Array(_) => self.array.clone().unwrap_or_default(),
             Target::Import(_) => self.import.as_ref().map(|i| i.rows().to_vec()).unwrap_or_default(),
             Target::Search => vec![Field { label: "Search".into(), path: vec![], index: 0, kind: FieldKind::Text, value: self.search.clone() }],
@@ -977,6 +975,7 @@ impl LibraryEditor {
         }
         match e.target {
             Target::Items(ids) => self.set(&ids, &e.field, &value, cx),
+            Target::Row(pins) => self.set_row(pins, &e.field, &value, cx),
             Target::Array(i) => match (value.trim().parse::<f64>(), &mut self.array) {
                 (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => rows[i].value = value.trim().into(),
                 _ => self.message = Some(format!("{} must be a number up to 1000", e.field.label)),
@@ -1010,13 +1009,17 @@ impl LibraryEditor {
             });
             return cx.notify();
         }
-        let Target::Items(ids) = &target else {
-            self.begin(target, &f.label);
-            return cx.notify();
+        let ids = match &target {
+            Target::Items(ids) => ids.clone(),
+            Target::Row(pins) => pins.iter().copied().collect(),
+            _ => {
+                self.begin(target, &f.label);
+                return cx.notify();
+            }
         };
         let options: Vec<&'static str> = match &f.kind {
             FieldKind::Flag | FieldKind::Word(..) => {
-                return self.set(ids, f, if f.value == "yes" { "no" } else { "yes" }, cx);
+                return self.set(&ids, f, if f.value == "yes" { "no" } else { "yes" }, cx);
             }
             FieldKind::Choice(o) => o.to_vec(),
             FieldKind::Named(o) => o.iter().map(|o| o.1).collect(),
@@ -1026,7 +1029,7 @@ impl LibraryEditor {
             }
         };
         let layers = f.path == ["layer"];
-        let (ids, field) = (ids.clone(), f.clone());
+        let field = f.clone();
         self.menu = Some(Menu {
             at,
             current: options.iter().position(|o| *o == f.value),
@@ -1523,91 +1526,6 @@ impl LibraryEditor {
             })
     }
 
-    fn render_table(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = &self.theme;
-        let Some(cell) = self.cell() else { return div().into_any_element() };
-        let mut rows = self.kind.rows(cell);
-        rows.sort_by_cached_key(|(id, unit)| (natural(&node(cell, *id).and_then(number).unwrap_or_default()), *unit));
-        let columns = self.kind.columns();
-        let units = self.units() > 1;
-        let head = columns.iter().map(|(l, w)| div().w(px(*w)).flex_none().child(*l));
-        let what = if self.doc.symbols { "pins" } else { "pads" };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(24.))
-                    .px_2()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .bg(t.raise())
-                    .text_color(t.dim())
-                    .children(head)
-                    .when(units, |d| d.child(div().w(px(40.)).child("Unit")))
-                    .child(div().flex_1())
-                    .child(format!("{} {what}", rows.len())),
-            )
-            .child(
-                uniform_list(
-                    "table",
-                    rows.len(),
-                    cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
-                        let t = this.theme;
-                        range
-                            .map(|i| {
-                                let (id, unit) = rows[i];
-                                let target = Target::Items([id].into());
-                                let fields = this.fields_at(&target);
-                                let mut line = div()
-                                    .id(i)
-                                    .h(px(24.))
-                                    .w_full()
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .when(this.selected.contains(&id), |d| d.bg(t.active()))
-                                    .hover(|s| s.bg(t.hover()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.focus.focus(window);
-                                        this.commit_field(cx);
-                                        this.go_to(id, cx);
-                                    }));
-                                for (c, (label, width)) in columns.iter().enumerate() {
-                                    let slot = div().id(c).w(px(*width)).flex_none().flex();
-                                    line = line.child(match fields.iter().find(|f| f.label == *label).cloned() {
-                                        None => slot,
-                                        Some(f) => {
-                                            let target = target.clone();
-                                            slot.child(this.render_value(&target, &f)).on_click(cx.listener(
-                                                move |this, e: &gpui::ClickEvent, window, cx| {
-                                                    // The first click selects the row, the next one edits.
-                                                    if this.selected.contains(&id) {
-                                                        this.activate(target.clone(), &f, e.position(), window, cx);
-                                                        cx.stop_propagation();
-                                                    }
-                                                },
-                                            ))
-                                        }
-                                    });
-                                }
-                                line.when(units, |d| {
-                                    d.child(div().w(px(40.)).child(if unit == 0 { "all".to_string() } else { unit.to_string() }))
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1(),
-            )
-            .into_any_element()
-    }
-
     fn render_checks(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let found = self.cell().map(|c| self.kind.check(c)).unwrap_or_default();
@@ -1854,7 +1772,10 @@ impl Render for LibraryEditor {
         let fields = self.render_fields(cx).into_any_element();
         let bar = self.render_bar(cx).into_any_element();
         let panel = self.panel.map(|p| match p {
-            Panel::Table => self.render_table(cx),
+            Panel::Table => {
+                self.lay_table();
+                self.render_table(cx)
+            }
             Panel::Checks => self.render_checks(cx),
         });
         let menu = self.menu.as_ref().map(|m| self.render_menu(m, cx).into_any_element());

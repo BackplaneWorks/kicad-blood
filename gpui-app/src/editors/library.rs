@@ -234,6 +234,11 @@ pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String>
             if v < 0. && matches!(f.path.last(), Some(&("length" | "radius" | "width"))) {
                 return Err(format!("{} cannot be negative", f.label));
             }
+            // A pin's texts have one size, which the file gives as height and width.
+            if f.path.ends_with(&["font", "size"]) && node.key() == "pin" {
+                let size = f.path.iter().try_fold(&mut *node, |n, k| n.get_mut(k)).ok_or_else(missing)?;
+                *size = list("size", [num(v), num(v)]);
+            }
             num(v)
         }
         FieldKind::Choice(options) if options.contains(&value) => atom(value),
@@ -296,6 +301,15 @@ pub fn set_number(n: &mut Sexpr, value: &str) {
     let holder = if n.key() == "pin" { n.get_mut("number") } else { Some(n) };
     if let Some(slot) = holder.and_then(|h| h.items_mut().get_mut(1)) {
         *slot = quote(value);
+    }
+}
+
+/// Copies of an item get identities of their own.
+pub fn renew(n: &mut Sexpr) {
+    for key in ["uuid", "tstamp"] {
+        if let Some(u) = n.get_mut(key) {
+            u.items_mut()[1] = uuid();
+        }
     }
 }
 
