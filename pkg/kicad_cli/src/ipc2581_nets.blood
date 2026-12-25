@@ -1,0 +1,167 @@
+/// The two lists of nets an IPC-2581 file may hold: which pins each joins, and where a probe can reach it.
+namespace kicad_cli.ipc2581
+
+/// The place of every net in the board's own order.
+priv fn net_codes(board: kicad_cli.model.BoardModel) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..board.nets.len() {
+        let net = board.nets[i]
+        if net.id > 0 && !net.name.is_empty() && out.lookup(net.name) is .None { out.insert(net.name.clone(), i) }
+    }
+    out
+}
+
+priv fn push_logical_nets(mut out: std.bytes.Bytes, mut d: Dicts, mut nets: Nets, board: kicad_cli.model.BoardModel, pins: [Vec<str>]) {
+    let codes = net_codes(board)
+    let rows: Vec<Vec<(u64, u64)>> = []
+    for _ in board.nets { rows.push([]) }
+    for f in 0..board.footprints.len() {
+        for p in 0..board.footprints[f].pads.len() {
+            if codes.lookup(board.footprints[f].pads[p].net) is .Some(at) { rows[at].push((f, p)) }
+        }
+    }
+    for at in 0..rows.len() {
+        if rows[at].is_empty() { continue }
+        out.push_str("        <LogicalNet name=\""); push_net(mut out, mut nets.aliases, mut d, nets.anonymous, board.nets[at].name); out.push_str("\">")
+        for x in rows[at] {
+            out.push_str("<PinRef")
+            if d.pin_refs { out.push_str(" componentRef=\""); push_xml_esc(mut out, board.footprints[x.0].refdes); out.push_str("\"") }
+            out.push_str(" pin=\""); push_xml_esc(mut out, pins[x.0][x.1]); out.push_str("\"/>")
+        }
+        out.push_str("</LogicalNet>\n")
+    }
+}
+
+/// How much of a point on the outer layers the masks leave open.
+priv fn exposure(front: bool, back: bool, front_mask: bool, back_mask: bool) -> str {
+    let front_open = !front || front_mask
+    let back_open = !back || back_mask
+    if front_open && back_open { "EXPOSED" } else if back_open { "COVERED_PRIMARY" } else if front_open { "COVERED_SECONDARY" } else { "COVERED" }
+}
+
+priv fn push_point(mut out: std.bytes.Bytes, d: Dicts, x: i64, y: i64, front: bool, back: bool, end: bool, open: str, via: bool, prec: Dimensions) {
+    out.push_str("<PhyNetPoint x=\""); push_length(mut out, x, prec); out.push_str("\" y=\""); push_length(mut out, -y, prec)
+    out.push_str("\" layerRef=\""); push_xml_esc(mut out, label_of(d, if front { "F.Cu" } else { "B.Cu" }))
+    if front && back { out.push_str("\" secondaryLayerRef=\""); push_xml_esc(mut out, label_of(d, "B.Cu")) }
+    out.push_str("\" netNode=\"${if end { "END" } else { "MIDDLE" }}\" exposure=\"$open\"${if via { " via=\"true\"" } else { "" }}>")
+}
+
+priv fn push_physical_nets(mut out: std.bytes.Bytes, mut d: Dicts, mut nets: Nets, board: kicad_cli.model.BoardModel, open: [Vec<bool>], prec: Dimensions) {
+    let codes = net_codes(board)
+    // Of each net its pads, then its vias, which stand as part nought.
+    let rows: Vec<Vec<(u64, u64)>> = []
+    for _ in board.nets { rows.push([]) }
+    let any = false
+    for f in 0..board.footprints.len() {
+        for p in 0..board.footprints[f].pads.len() {
+            let pad = board.footprints[f].pads[p]
+            let .Some(at) = codes.lookup(pad.net) else { continue }
+            if pad_on_layer(pad, "F.Cu") || pad_on_layer(pad, "B.Cu") { rows[at].push((f + 1, p)); any = true }
+        }
+    }
+    let spots: Map<(i64, i64), u64> = Map.new()
+    let ends: Vec<Vec<u64>> = []
+    for i in 0..board.vias.len() {
+        let via = board.vias[i]
+        let .Some(at) = codes.lookup(via.net) else { continue }
+        let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
+        if first > 1 && last < board.copper_layers { continue }
+        rows[at].push((0, i)); any = true
+        if spots.lookup((via.x, via.y)) is .None { spots.insert((via.x, via.y), ends.len()); ends.push([]) }
+    }
+    if !any { return }
+    // The tracks that end where a via stands, straight ones and arcs after them.
+    let straight = board.segments.len()
+    for i in 0..straight + board.arcs.len() {
+        let (x1, y1, x2, y2) = if i < straight { (board.segments[i].x1, board.segments[i].y1, board.segments[i].x2, board.segments[i].y2) }
+            else { (board.arcs[i - straight].x1, board.arcs[i - straight].y1, board.arcs[i - straight].x2, board.arcs[i - straight].y2) }
+        for spot in [(x1, y1), (x2, y2)] {
+            if spots.lookup(spot) is .Some(k) { if ends[k].is_empty() || ends[k][ends[k].len() - 1] != i { ends[k].push(i) } }
+        }
+    }
+    out.push_str("        <PhyNetGroup name=\"NETS\">\n")
+    for at in 0..rows.len() {
+        if rows[at].is_empty() { continue }
+        let name = board.nets[at].name
+        out.push_str("          <PhyNet name=\"")
+        push_xml_esc(mut out, if nets.anonymous { "${nets.aliases.lookup(name) ?? "NET_0"}_PHY" } else { fresh_name(mut d, "${name}_PHY") })
+        out.push_str("\">")
+        for x in rows[at] {
+            if x.0 > 0 {
+                let pad = board.footprints[x.0 - 1].pads[x.1]
+                let front = pad_on_layer(pad, "F.Cu"); let back = pad_on_layer(pad, "B.Cu")
+                push_point(mut out, d, pad.x, pad.y, front, back, true, exposure(front, back, pad_on_layer(pad, "F.Mask"), pad_on_layer(pad, "B.Mask")), false, prec)
+                let (own, id) = pad_prim_for_layer(mut d, pad, if front { "F.Cu" } else { "B.Cu" }, pad.angle_mdeg, prec)
+                out.push_str("<${if own { "User" } else { "Standard" }}PrimitiveRef id=\"$id\"/></PhyNetPoint>")
+                continue
+            }
+            let via = board.vias[x.1]
+            let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
+            let front = first <= 1; let back = last >= board.copper_layers
+            let joined: u64 = 0
+            if spots.lookup((via.x, via.y)) is .Some(k) {
+                for i in ends[k] {
+                    let (net, lay) = if i < straight { (board.segments[i].net.clone(), board.segments[i].layer.clone()) } else { (board.arcs[i - straight].net.clone(), board.arcs[i - straight].layer.clone()) }
+                    let level = kicad_cli.model.physical_layer(lay, board.copper_layers)
+                    if net == via.net && level >= first && level <= last { joined += 1 }
+                }
+            }
+            push_point(mut out, d, via.x, via.y, front, back, joined < 2, exposure(front, back, open[x.1][0], open[x.1][1]), true, prec)
+            let size = kicad_cli.model.via_size_on(via, if front { "F.Cu" } else { "B.Cu" })
+            let id = intern_pad_std_prim(mut d, via_pad_key(d, size, via.drill_nm), "circle", size, size, 0, prec)
+            out.push_str("<StandardPrimitiveRef id=\"$id\"/></PhyNetPoint>")
+        }
+        out.push_str("</PhyNet>\n")
+    }
+    out.push_str("        </PhyNetGroup>\n")
+}
+
+/// A slot as revision B has it: the outline of its hole.
+priv fn slot_outline(mut d: Dicts, pad: kicad_cli.model.Pad, prec: Dimensions) -> str {
+    let pen = std.num.min(pad.drill_nm / 2, pad.drill_y_nm / 2)
+    let reach = kicad_plot.spin_about(kicad_plot.P { x: pad.drill_nm / 2 - pen, y: pad.drill_y_nm / 2 - pen }, kicad_plot.P { x: 0, y: 0 }, pad.angle_mdeg.to_f64() / 1000.0)
+    let hole = kicad_plot.PolySet.new()
+    hole.oval(kicad_plot.P { x: pad.x - reach.x, y: pad.y - reach.y }, kicad_plot.P { x: pad.x + reach.x, y: pad.y + reach.y }, pen * 2, 5000, 0)
+    let ring: Vec<kicad_cli.model.Pt> = []
+    for poly in hole.polys { for p in poly[0] { ring.push(kicad_cli.model.Pt { x: p.x, y: p.y }) } }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<Outline>"); push_polygon_xml(mut b, ring, prec, true)
+    b.push_str("<LineDescRef id=\"${intern_line_desc(mut d, 0, prec)}\"/></Outline>")
+    b.to_str() ?? ""
+}
+
+test "ipc2581 net points say what the masks leave open" {
+    assert exposure(true, false, true, false) == "EXPOSED"
+    assert exposure(true, true, false, true) == "COVERED_PRIMARY"
+    assert exposure(true, true, true, false) == "COVERED_SECONDARY"
+    assert exposure(true, true, false, false) == "COVERED"
+}
+
+priv fn one_file(pcb: str, mode: str, asked: str, rev_b: bool) -> str {
+    let board = kicad_cli.model.parse_board(pcb, "t")
+    board.nets = [kicad_cli.model.NetDef { id: 1, name: "A" }]
+    let sections = match contents(mode, asked, rev_b) { .Ok(letters) => letters, .Err(_) => "" }
+    export_ipc2581_with_config(board, Ipc2581Config { mode: mode.upper(), sections, rev_b, columns: BomColumns { mpn: "MPN", maker: "Maker" } })
+}
+
+test "ipc2581 holds what its data set and revision allow" {
+    let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (13 "F.Paste" user) (5 "F.SilkS" user) (7 "B.SilkS" user) (25 "Edge.Cuts" user))
+        (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1)) (layer "Edge.Cuts"))
+        (footprint "Lib:J" (layer "F.Cu") (at 5 5) (property "Reference" "J?") (property "Value" "V") (property "MPN" "M-1") (property "Maker" "Acme")
+            (fp_line (start 0 0) (end 1 0) (stroke (width 0.1)) (layer "B.SilkS"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (net "A"))
+            (pad "2" thru_hole oval (at 3 0) (size 2 1.2) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask") (net "A")))
+        (segment (start 5 5) (end 10 5) (width 0.2) (layer "F.Cu") (net "A"))
+        (segment (start 10 5) (end 12 5) (width 0.2) (layer "B.Cu") (net "A"))
+        (via (at 10 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A")))"#
+    let fab = one_file(pcb, "fabrication", "", false)
+    assert fab.contains("mode=\"FABRICATION\" sectionKey=\"KSUMLRDOEFY\"") && !fab.contains("<Component ") && !fab.contains("<Bom ") && !fab.contains("componentRef")
+    assert fab.contains("<PhyNet name=\"A_PHY\">") && fab.contains("netNode=\"MIDDLE\" exposure=\"COVERED\" via=\"true\"") && !fab.contains("<LogicalNet")
+    let bom = one_file(pcb, "bom", "", false)
+    assert bom.contains("sectionKey=\"B\"") && !bom.contains("<CadData>") && !bom.contains("<StepRef") && bom.contains("<RefDes name=\"J?\" populate=\"true\"/>")
+    assert bom.contains("<Enterprise id=\"VENDOR_0\" name=\"Acme\" code=\"NONE\"/>") && bom.contains("<AvlMpn name=\"M-1\"/>")
+    let b = one_file(pcb, "userdef", "KBCASUMPLRDOIEFG", true)
+    assert b.contains("revision=\"B\"") && b.contains("mode=\"USERDEF\" level=\"1\"") && b.contains("refDes=\"J_\"") && b.contains("<LogicalNet name=\"A\">")
+    assert !b.contains("geometryUsage") && b.contains("<SlotCavity") && !b.contains("OtherSideView") && !b.contains("stackupStatus")
+}
