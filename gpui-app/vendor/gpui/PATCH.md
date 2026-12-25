@@ -93,3 +93,4 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - `src/platform/mac/kept_vertices.rs`, `metal_renderer.rs`, `shaders.metal`: the same for Metal, whose paths share their vertices as on Linux
   (`src/scene.rs`). Upstream wrote 104 bytes a path vertex into the frame's instance buffer and presents nothing once that passes 256 MB, which
   is 2.58 million vertices: less than a large board. Vertices (16 bytes) are now in buffers of their own, kept or made for the frame.
+- `src/platform/mac/metal_renderer.rs`: `InstanceBufferPool` keeps three spare buffers at most, where it kept every one it had made.

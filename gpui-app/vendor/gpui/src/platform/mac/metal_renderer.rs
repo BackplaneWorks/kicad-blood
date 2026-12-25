@@ -90,7 +90,8 @@ impl InstanceBufferPool {
     }
 
     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
+        // Backplane (PATCH.md): no more spare ones than a window has drawables, or a burst of frames holds on to them all.
+        if buffer.size == self.buffer_size && self.buffers.len() < 3 {
             self.buffers.push(buffer.metal_buffer)
         }
     }
