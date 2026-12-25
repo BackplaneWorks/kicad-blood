@@ -49,6 +49,52 @@ fn parts(path: &usvg::Path, t: Transform) -> Parts {
     out
 }
 
+/// usvg draws an ellipse as four quarters, each split into equal cubic arcs.
+/// Opposite endpoints give two conjugate radii even after a skew or reflection.
+/// Verify the handles too, since many other closed paths have the same anchors.
+fn ellipse(bits: &[Bit]) -> Option<Shape> {
+    let ring = match bits {
+        [curves @ .., Bit::Line(..)] => curves,
+        _ => bits,
+    };
+    let n = ring.len();
+    if n < 4 || n % 4 != 0 {
+        return None;
+    }
+    let at = |i: usize| ring[i].ends()[0];
+    let center = mix(at(0), at(n / 2), 0.5);
+    let radius = |i| [at(i)[0] - center[0], at(i)[1] - center[1]];
+    let (u, v) = (radius(0), radius(n / 4));
+    // The eigenvalues of [u v] [u v]ᵀ are the squared principal radii.
+    let xx = u[0] * u[0] + v[0] * v[0];
+    let yy = u[1] * u[1] + v[1] * v[1];
+    let twice_xy = 2. * (u[0] * u[1] + v[0] * v[1]);
+    let long = ((xx + yy + (xx - yy).hypot(twice_xy)) * 0.5).sqrt();
+    let short = (u[0] * v[1] - u[1] * v[0]).abs() / long;
+    if !short.is_finite() || short < 1e-6 {
+        return None;
+    }
+    let step = std::f64::consts::TAU / n as f64;
+    let arm = 4. / 3. * (step / 4.).tan();
+    let sample = |i: usize, h: f64| {
+        let (s, c) = (i as f64 * step).sin_cos();
+        [0, 1].map(|k| center[k] + (c - h * s) * u[k] + (s + h * c) * v[k])
+    };
+    let tolerance = (long * 1e-5 + 1e-6).min(short * 0.001);
+    for (i, b) in ring.iter().enumerate() {
+        let Bit::Curve(points) = b else { return None };
+        let expected = [sample(i, 0.), sample(i, arm), sample(i + 1, -arm), sample(i + 1, 0.)];
+        if points.iter().zip(expected).any(|(&p, q)| far(p, q) > tolerance) {
+            return None;
+        }
+    }
+    if long - short <= tolerance {
+        return Some(Shape::Circle(center, (long + short) / 2.));
+    }
+    let turn = (0.5 * twice_xy.atan2(xx - yy).to_degrees()).rem_euclid(180.);
+    Some(Shape::Ellipse(Oval { center, long, short, turn, part: None }))
+}
+
 /// A circle that was written as four or more curves.
 fn circle(ring: &[Bit]) -> Option<(XY, f64)> {
     let mut points = vec![];
@@ -150,6 +196,9 @@ fn draw(path: &usvg::Path, t: Transform, out: &mut Drawing) {
     };
     let parts = parts(path, t);
     if let Some(fill) = fill {
+        if let [(ring, true)] = &parts[..] && let Some(shape) = ellipse(ring) {
+            return put(shape, true, width);
+        }
         if let [(ring, _)] = &parts[..] && let Some((c, r)) = circle(ring) {
             return put(Shape::Circle(c, r), true, width);
         }
@@ -165,6 +214,10 @@ fn draw(path: &usvg::Path, t: Transform, out: &mut Drawing) {
         return;
     }
     for (bits, closed) in parts {
+        if closed && let Some(shape) = ellipse(&bits) {
+            put(shape, false, width);
+            continue;
+        }
         match circle(&bits).filter(|_| closed) {
             Some((c, r)) => put(Shape::Circle(c, r), false, width),
             None if closed => put(Shape::Outline(bits), false, width),

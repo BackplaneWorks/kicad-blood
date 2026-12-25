@@ -1,6 +1,7 @@
 //! Drawings of other programs, read from DXF and SVG and written as a board's or a sheet's own
 //! items, in the text of a clipboard: placing them is a paste.
 use crate::canvas::XY;
+use crate::editors::corners::Oval;
 use crate::editors::library::uuid;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use i_overlay::{core::fill_rule::FillRule, float::simplify::SimplifyShape};
@@ -38,6 +39,7 @@ pub(crate) struct Words {
 pub(crate) enum Shape {
     Bit(Bit),
     Circle(XY, f64),
+    Ellipse(Oval),
     /// Closed outlines and what is inside them, by the even-odd or the winding rule.
     Area(Vec<Vec<Bit>>, bool),
     /// One closed stroke. Preserve its traversal even where it crosses itself.
@@ -234,6 +236,13 @@ impl Drawing {
                     add([c[0] - r, c[1] - r]);
                     add([c[0] + r, c[1] + r]);
                 }
+                Shape::Ellipse(o) => {
+                    let (s, c) = o.turn.to_radians().sin_cos();
+                    let dx = (o.long * c).hypot(o.short * s);
+                    let dy = (o.long * s).hypot(o.short * c);
+                    add([o.center[0] - dx, o.center[1] - dy]);
+                    add([o.center[0] + dx, o.center[1] + dy]);
+                }
                 Shape::Outline(bits) => bits.iter().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Area(rings, _) => rings.iter().flatten().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Text(w) => add(w.at),
@@ -255,6 +264,11 @@ impl Drawing {
             match &mut p.shape {
                 Shape::Bit(b) => *b = b.map(scaled),
                 Shape::Circle(c, r) => (*c, *r) = (scaled(*c), *r * how.scale),
+                Shape::Ellipse(o) => {
+                    o.center = scaled(o.center);
+                    o.long *= how.scale;
+                    o.short *= how.scale;
+                }
                 Shape::Text(w) => (w.at, w.height, w.width) = (scaled(w.at), w.height * how.scale, w.width * how.scale),
                 Shape::Outline(bits) => bits.iter_mut().for_each(|b| *b = b.map(scaled)),
                 Shape::Area(rings, _) => rings.iter_mut().flatten().for_each(|b| *b = b.map(scaled)),
@@ -425,6 +439,7 @@ fn write(p: &Piece, layer: &str, how: &Manner, out: &mut Vec<Sexpr>) {
             Bit::Arc(a, m, c) if through(a, m, c).is_none_or(|(_, r)| r > 1000.) => curves(a, m, c).iter().for_each(bit),
             b => bit(&b),
         },
+        Shape::Ellipse(o) => put("gr_ellipse", "ellipse", super::ellipses::nodes(o), true, p.filled),
         Shape::Circle(c, r) if how.board => put("gr_circle", "", vec![xy("center", *c), xy("end", [c[0] + r, c[1]])], true, p.filled),
         Shape::Circle(c, r) => put("", "circle", vec![xy("center", *c), list("radius", [num(*r)])], true, p.filled),
         Shape::Outline(bits) => {

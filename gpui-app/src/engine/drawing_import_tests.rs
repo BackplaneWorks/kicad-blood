@@ -231,3 +231,72 @@ fn single_anchor_loop_and_crossing_stroke_keep_their_contours() {
     assert!(m.items[0].get("pts").unwrap().all("xy").count() > 8);
     assert_eq!(m.items[1].get("pts").unwrap().all("xy").count(), 4);
 }
+
+#[test]
+fn svg_ellipses_use_native_axes_after_transform_and_import_scale() {
+    let d = svg::read(br##"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="30mm" viewBox="0 0 40 30">
+        <ellipse cx="10" cy="12" rx="5" ry="2" transform="rotate(30 10 12)" fill="#112233" stroke="#334455" stroke-width="0.25"/>
+        <ellipse cx="20" cy="10" rx="1" ry="4" fill="none" stroke="black"/>
+    </svg>"##).unwrap();
+    for board in [true, false] {
+        let m = d.items(&Manner { board, scale: 2., origin: [1., 2.], width: 0.1, layer: &|_| Some("F.SilkS".into()), gap: 0., group: None }).unwrap();
+        assert_eq!(m.items.len(), 2);
+        for (i, node) in m.items.iter().enumerate() {
+            assert_eq!(node.key(), if board { "gr_ellipse" } else { "ellipse" });
+            let o = crate::engine::ellipses::read(node).unwrap();
+            assert!(far(o.center, [[18., 20.], [38., 16.]][i]) < 1e-4);
+            assert!(far([o.long, o.short], [[10., 4.], [8., 2.]][i]) < 1e-4);
+            assert!((o.turn - [30., 90.][i]).abs() < 1e-4, "{o:?}");
+            if board {
+                assert_eq!(node.get("fill").unwrap().arg(0), ["yes", "no"][i]);
+            } else {
+                assert_eq!(node.at(&["fill", "type"]).unwrap().arg(0), ["color", "none"][i]);
+            }
+        }
+        assert!((m.items[0].at(&["stroke", "width"]).unwrap().num(0).unwrap() - 0.5).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn reflected_sheared_svg_ellipse_has_exact_extents_and_area() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">
+        <ellipse rx="5" ry="2" transform="matrix(-1 0 1 1 10 10)" fill="none" stroke="black"/>
+    </svg>"#).unwrap();
+    let Shape::Ellipse(o) = d.pieces[0].shape else { panic!("expected ellipse") };
+    assert!((o.long * o.short - 10.).abs() < 1e-4);
+    let dx = 29_f64.sqrt();
+    let bounds = d.area(|_| true).unwrap();
+    for (actual, expected) in bounds.into_iter().zip([10. - dx, 8., 10. + dx, 12.]) {
+        assert!((actual - expected).abs() < 1e-4, "{bounds:?}");
+    }
+}
+
+#[test]
+fn four_curves_with_ellipse_anchors_but_wrong_handles_stay_an_outline() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <path fill="none" stroke="black" d="M15 10C15 12 15 12 10 12C5 12 5 12 5 10C5 8 5 8 10 8C15 8 15 8 15 10Z"/>
+    </svg>"#).unwrap();
+    assert!(matches!(d.pieces[0].shape, Shape::Outline(_)));
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn native_svg_ellipse_reaches_board_and_sheet_clipboard_preview() {
+    use crate::editors::sexpr::{atom, list, quote};
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+        <ellipse cx="30" cy="20" rx="20" ry="8" fill="none" stroke="black" transform="rotate(25 30 20)"/>
+    </svg>"#).unwrap();
+    for board in [true, false] {
+        let items = made(&d, board, 0.).items;
+        assert_eq!(items.len(), 1);
+        assert!(crate::engine::ellipses::read(&items[0]).is_some());
+        let text = if board {
+            let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+            list("kicad_pcb", [layers].into_iter().chain(items)).to_file()
+        } else {
+            items[0].to_file()
+        };
+        let preview = crate::engine::glimpse(&text, board).unwrap();
+        assert!(!preview.shapes.is_empty(), "board={board}");
+    }
+}
