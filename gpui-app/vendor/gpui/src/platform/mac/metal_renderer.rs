@@ -380,7 +380,7 @@ impl MetalRenderer {
             );
             return;
         };
-        self.kept_vertices.prepare(&self.device, &scene.paths);
+        self.kept_vertices.prepare(&self.device, &scene.paths, &scene.ahead);
 
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
