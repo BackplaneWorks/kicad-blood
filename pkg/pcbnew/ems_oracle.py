@@ -146,7 +146,11 @@ def side_file(r, text):
     for _ in range(r.random() < .3):
         at = r.choice([v, v["solver"]] + [q for q in v.get("ports", []) if isinstance(q, dict)])
         at[r.choice(list(at))] = r.choice([None, "x", [], {}, True, 1.5])
-    return json.dumps(v)
+    s = json.dumps(v, indent=r.choice([None, 4]), ensure_ascii=False)
+    if r.random() < .3:
+        i = r.randrange(len(s))
+        s = s[:i] + r.choice(["", "", ",", "}", "\\x", "tru", "\n", "1e999"]) + s[i + r.randint(0, 2):]
+    return s
 
 
 def close(a, b):
