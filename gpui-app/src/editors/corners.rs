@@ -373,18 +373,28 @@ impl Figure {
             Self::Poly(all) => all.iter().enumerate().flat_map(|(c, v)| ring(c, v)).collect(),
         }
     }
-    /// The grip nearest to `at` within `reach`. A corner comes before the side beside it.
+    /// The grip nearest to `at` within `reach`. A corner comes before a side beside it,
+    /// while point grips (centre, radius, table dividers) compete with both by distance.
     pub fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
-        let nearest = |want_corner: bool| {
-            self.grips()
-                .into_iter()
-                .filter(|g| matches!(g.0, Grip::Corner(..)) == want_corner)
-                .map(|g| (dist(g.1, at), g.0))
-                .filter(|g| g.0 <= reach)
+        let grips = self.grips();
+        let best = |pred: fn(&Grip) -> bool| {
+            grips
+                .iter()
+                .filter(|(g, _)| pred(g))
+                .map(|&(g, p)| (dist(p, at), g))
+                .filter(|&(d, _)| d <= reach)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|g| g.1)
         };
-        nearest(true).or_else(|| nearest(false))
+        let corner = best(|g| matches!(g, Grip::Corner(..)));
+        let point = best(|g| matches!(g, Grip::Point(..)));
+        let side = best(|g| matches!(g, Grip::Side(..)));
+        let base = corner.or(side);
+        match (point, base) {
+            (Some(p), Some(b)) => Some(if p.0 < b.0 { p.1 } else { b.1 }),
+            (Some(p), None) => Some(p.1),
+            (None, Some(b)) => Some(b.1),
+            (None, None) => None,
+        }
     }
 
     /// What it becomes with that grip at `to`.
@@ -728,6 +738,7 @@ mod tests {
         for sq in [Figure::RoundedRect([0., 0.], [10., 10.], 0.), Figure::RoundedRect([0., 0.], [10., 10.], 5.)] {
             let rad_pos = sq.grips()[9].1;
             assert_eq!(sq.grip_at(rad_pos, 0.25), Some(Grip::Point(1)));
+            assert_eq!(sq.grip_at(rad_pos, 0.5), Some(Grip::Point(1)));
             assert_eq!(sq.grip_at([10., 0.], 0.5), Some(Grip::Corner(0, 1)));
             assert_eq!(sq.grip_at([5., 0.], 0.5), Some(Grip::Side(0, 0)));
             assert_eq!(sq.moved(Grip::Point(1), rad_pos), sq);
