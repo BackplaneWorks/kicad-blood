@@ -2016,35 +2016,23 @@ pub fn is_bode_plot(waveforms: &[SpiceWaveform]) -> bool {
     has_complex
 }
 
+/// First sample at or beyond the target in sweep order, or x.len() past the end.
+fn sweep_index(x: &[f64], target: f64) -> usize {
+    if x.last() < x.first() {
+        x.partition_point(|&v| v > target)
+    } else {
+        x.partition_point(|&v| v < target)
+    }
+}
+
 /// Linearly interpolate `y` at `target_x` over a monotonic (ascending or descending) waveform axis.
 pub fn sample_waveform_at(x: &[f64], y: &[f64], target_x: f64) -> Option<f64> {
     if x.is_empty() || x.len() != y.len() || !target_x.is_finite() {
         return None;
     }
-    if x.len() == 1 {
-        return Some(y[0]);
-    }
-    let last = x.len() - 1;
-    let descending = x[last] < x[0];
-    let idx = if descending {
-        if target_x >= x[0] {
-            return Some(y[0]);
-        }
-        if target_x <= x[last] {
-            return Some(y[last]);
-        }
-        x.partition_point(|&v| v > target_x)
-    } else {
-        if target_x <= x[0] {
-            return Some(y[0]);
-        }
-        if target_x >= x[last] {
-            return Some(y[last]);
-        }
-        x.partition_point(|&v| v < target_x)
-    };
-    if idx == 0 {
-        return Some(y[0]);
+    let idx = sweep_index(x, target_x);
+    if idx == 0 || idx == x.len() || x[idx] == target_x {
+        return Some(y[idx.min(x.len() - 1)]);
     }
     let (x0, x1) = (x[idx - 1], x[idx]);
     let (y0, y1) = (y[idx - 1], y[idx]);
@@ -2062,16 +2050,9 @@ fn sample_bode_db_at(x: &[f64], mag: &[f64], target_x: f64) -> Option<f64> {
     if x.is_empty() || x.len() != mag.len() || !target_x.is_finite() || target_x <= 0.0 {
         return None;
     }
-    if x.len() == 1 || target_x <= x[0] {
-        return Some(SpiceWaveform::mag_db(mag[0]));
-    }
-    let last = x.len() - 1;
-    if target_x >= x[last] {
-        return Some(SpiceWaveform::mag_db(mag[last]));
-    }
-    let idx = x.partition_point(|&v| v < target_x);
-    if idx == 0 {
-        return Some(SpiceWaveform::mag_db(mag[0]));
+    let idx = sweep_index(x, target_x);
+    if idx == 0 || idx == x.len() || x[idx] == target_x {
+        return Some(SpiceWaveform::mag_db(mag[idx.min(x.len() - 1)]));
     }
     let (x0, x1) = (x[idx - 1], x[idx]);
     let (db0, db1) = (SpiceWaveform::mag_db(mag[idx - 1]), SpiceWaveform::mag_db(mag[idx]));
@@ -2093,16 +2074,9 @@ fn sample_bode_phase_at(x: &[f64], phase_deg: &[f64], target_x: f64) -> Option<f
     if x.is_empty() || x.len() != phase_deg.len() || !target_x.is_finite() || target_x <= 0.0 {
         return None;
     }
-    if x.len() == 1 || target_x <= x[0] {
-        return Some(phase_deg[0]);
-    }
-    let last = x.len() - 1;
-    if target_x >= x[last] {
-        return Some(phase_deg[last]);
-    }
-    let idx = x.partition_point(|&v| v < target_x);
-    if idx == 0 {
-        return Some(phase_deg[0]);
+    let idx = sweep_index(x, target_x);
+    if idx == 0 || idx == x.len() || x[idx] == target_x {
+        return Some(phase_deg[idx.min(x.len() - 1)]);
     }
     let (x0, x1) = (x[idx - 1], x[idx]);
     let (p0, p1) = (phase_deg[idx - 1], phase_deg[idx]);
@@ -2205,6 +2179,8 @@ fn csv_escape(s: &str) -> String {
 }
 
 /// Format visible SPICE waveforms (or `.op` node operating points) as RFC 4180 CSV.
+/// Merge differing grids in the first nonconstant trace's direction. Interpolate
+/// only inside each trace's measured range, leaving other cells empty.
 pub fn format_spice_csv(result: &SpiceRunResult) -> Result<String, String> {
     let visible: Vec<&SpiceWaveform> = result
         .waveforms
@@ -2230,16 +2206,13 @@ pub fn format_spice_csv(result: &SpiceRunResult) -> Result<String, String> {
                 .filter(|x| x.is_finite())
                 .collect();
             all_x.sort_by(|a, b| a.total_cmp(b));
-            let mut dedup: Vec<f64> = Vec::with_capacity(all_x.len());
-            for x in all_x {
-                if dedup
-                    .last()
-                    .is_none_or(|&prev| (x - prev).abs() > 1e-15 * prev.abs().max(1.0))
-                {
-                    dedup.push(x);
-                }
+            all_x.dedup();
+            if let Some(w) = visible.iter().find(|w| w.x.first() != w.x.last())
+                && w.x.last() < w.x.first()
+            {
+                all_x.reverse();
             }
-            dedup
+            all_x
         };
 
         let mut out = String::new();
@@ -2260,6 +2233,12 @@ pub fn format_spice_csv(result: &SpiceRunResult) -> Result<String, String> {
         for (row_idx, &xv) in grid.iter().enumerate() {
             out.push_str(&format!("{xv:.12e}"));
             for wf in &visible {
+                let first = wf.x[0];
+                let last = wf.x[wf.x.len() - 1];
+                if !shared_grid && !(first.min(last)..=first.max(last)).contains(&xv) {
+                    out.push_str(if bode && wf.is_complex() { ",," } else { "," });
+                    continue;
+                }
                 if bode && wf.is_complex() {
                     let db = if shared_grid {
                         Some(SpiceWaveform::mag_db(wf.y[row_idx]))
@@ -4508,6 +4487,38 @@ C1 out 0 159.15494n
 
         // 4. Empty result errors cleanly.
         assert!(format_spice_csv(&SpiceRunResult::default()).is_err());
+    }
+
+    #[test]
+    fn spice_csv_merged_grids_leave_gaps_and_follow_sweep_direction() {
+        let trace = |name: &str, x, y, phase_deg| SpiceWaveform {
+            name: name.into(), x_label: "x".into(), x, y, phase_deg, visible: true, color: 0,
+        };
+        let mut run = SpiceRunResult {
+            waveforms: vec![
+                trace("a", vec![3., 1.], vec![6., 2.], vec![]),
+                trace("b", vec![2., 0.], vec![2., 0.], vec![]),
+            ],
+            ..Default::default()
+        };
+        let csv = format_spice_csv(&run).unwrap();
+        assert_eq!(csv.lines().collect::<Vec<_>>(), [
+            "x,a,b",
+            "3.000000000000e0,6.000000000000e0,",
+            "2.000000000000e0,4.000000000000e0,2.000000000000e0",
+            "1.000000000000e0,2.000000000000e0,1.000000000000e0",
+            "0.000000000000e0,,0.000000000000e0",
+        ]);
+        run.waveforms = vec![
+            trace("a", vec![100., 1.], vec![10., 1.], vec![90., 0.]),
+            trace("b", vec![10.], vec![1.], vec![30.]),
+        ];
+        let csv = format_spice_csv(&run).unwrap();
+        assert_eq!(csv.lines().skip(1).collect::<Vec<_>>(), [
+            "1.000000000000e2,20.000000,90.0000,,",
+            "1.000000000000e1,10.000000,45.0000,0.000000,30.0000",
+            "1.000000000000e0,0.000000,0.0000,,",
+        ]);
     }
 
     #[test]
