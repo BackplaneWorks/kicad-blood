@@ -158,22 +158,32 @@ priv fn enum_to_shape(v: u64) -> str {
     }
 }
 
+// A label's direction is the side of the anchor occupied by its text.
+// Sheet pins face into the sheet instead.
 priv fn angle_to_spin(deg: i64) -> u64 {
-    let a = deg % 360
-    if a < 0 { a += 360 }
-    if a == 90 { return 2 }
-    if a == 180 { return 3 }
-    if a == 270 { return 4 }
-    1
+    match (deg % 360 + 360) % 360 { 90 => 2, 180 => 1, 270 => 4, _ => 3 }
 }
 
 priv fn spin_to_angle(spin: u64) -> i64 {
-    match spin {
-        2 => 90,
-        3 => 180,
-        4 => 270,
-        _ => 0,
+    match spin { 2 => 90, 3 => 0, 4 => 270, _ => 180 }
+}
+
+priv fn sch_alignment(effects: kicad_sexpr.Tree) -> (u64, u64) {
+    let h = 2u64
+    let v = 2u64
+    if effects.find("justify") is .Some(j) {
+        for token in j.parts() {
+            match token.raw() {
+                "left" => { h = 1 }, "right" => { h = 3 },
+                "top" => { v = 1 }, "bottom" => { v = 3 }, _ => {},
+            }
+        }
     }
+    (h, v)
+}
+
+priv fn label_alignment(kind: u64, spin: u64) -> (u64, u64) {
+    (if spin == 2 || spin == 3 { 1 } else { 3 }, if kind == KOT_SCH_LABEL { 3 } else { 2 })
 }
 
 priv fn read_at_node(src: str, nodes: [kicad_sexpr.Node], node: u64) -> (i64, i64, i64) {
@@ -424,12 +434,20 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
             }
             j = nodes[j].after
         }
+        let style = field_font(item_text, nodes, 0)
+        let item = kicad_sexpr.build(item_text, nodes, 0)
+        let spin = angle_to_spin(ang)
+        let (ha, va) = if kind == KOT_SCH_TEXT { sch_alignment(item.find("effects") ?? kicad_sexpr.atoms("effects", [])) } else { label_alignment(kind, spin) }
+        put_uint(mut style, 2, ha)
+        put_uint(mut style, 3, va)
         if kind == KOT_SCH_TEXT {
-            put_sch_text(mut o, 2, txt, x, y, ang.to_f64(), [])
+            let degrees = std.num.parse_f64(item.value("at", 2)) ?? 0.0
+            put_sch_text(mut o, 2, txt, x, y, degrees, style.view_of())
         } else {
             put_pos(mut o, 2, Pos { x, y })
-            put_sch_text(mut o, 3, txt, x, y, ang.to_f64(), [])
-            put_uint(mut o, 4, angle_to_spin(ang))
+            // Left and bottom labels reverse justification, keeping text readable.
+            put_sch_text(mut o, 3, txt, x, y, if spin == 2 || spin == 4 { 90.0 } else { 0.0 }, style.view_of())
+            put_uint(mut o, 4, spin)
             if kind != KOT_SCH_LABEL && shape > 0 { put_uint(mut o, 5, shape) }
         }
         return .Some((sch_type_name(kind), move o))
@@ -599,15 +617,6 @@ priv fn replace_child_at(src: str, x: i64, y: i64, has_angle: bool, deg: i64) ->
         j = nodes[j].after
     }
     src.clone()
-}
-
-priv fn replace_first_string(src: str, new_text: str) -> str {
-    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
-    if nodes.len() < 3 { return src.clone() }
-    let out = src[0..nodes[2].start].clone()
-    out.push(sch_quote(new_text))
-    out.push(src[nodes[2].end..src.len()])
-    out
 }
 
 priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
@@ -794,6 +803,66 @@ priv fn apply_field(src: str, name: str, fb: [u8]) -> Result<str, str> {
 
 priv fn field_text_value(fb: [u8]) -> str { text(part(fb, 3), 5) }
 
+// Both creation and partial updates use the same file representation.
+// Only spin controls a label's orientation. Free text has its own angle.
+priv fn sch_letter_edit(src: str, kind: u64, b: [u8]) -> Result<str, str> {
+    let free = kind == KOT_SCH_TEXT
+    let t = part(b, if free { 2 } else { 3 })
+    let a = part(t, 3)
+    let pos = if free { part(t, 2) } else { part(b, 2) }
+    let item = kicad_sexpr.tree(src) catch { _ => return .Err("invalid schematic text") }
+    let before = item.pretty()
+    let .Some(at) = item.find("at") else { return .Err("missing schematic text position") }
+    let x = if !pos.is_empty() { sch_mm(int(pos, 1)) } else { at.arg(0) }
+    let y = if !pos.is_empty() { sch_mm(int(pos, 2)) } else { at.arg(1) }
+    let angle = at.arg(2)
+    if angle.is_empty() { angle = "0" }
+    if free && has(a, 4) {
+        let degrees = double(part(a, 4), 1)
+        if !std.f64.is_finite(degrees) { return .Err("invalid schematic text angle") }
+        angle = sch_deg(pcbnew.geom.round((degrees % 360.0) * 1000000.0))
+    }
+    if !free && uint(b, 4) > 4 { return .Err("invalid label spin style") }
+    if !free && has(b, 4) { angle = "${spin_to_angle(uint(b, 4))}" }
+    if item.parts().len() < 2 { return .Err("missing schematic text") }
+    if has(t, 5) && item.arg(0) != text(t, 5) {
+        let parts = item.items()
+        parts[1] = kicad_sexpr.quoted(text(t, 5))
+        item = .List(move parts)
+    }
+    item = item.with("at", kicad_sexpr.atoms("at", [x, y, angle.clone()]))
+    let effects = item.find("effects") ?? kicad_sexpr.atoms("effects", [])
+    let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
+    if has(a, 14) {
+        let size = part(a, 14)
+        let w = int(size, 1)
+        let h = int(size, 2)
+        if w <= 0 || h <= 0 { return .Err("invalid schematic text size") }
+        font = net_set(font, "size", kicad_sexpr.atoms("size", [sch_mm(h), sch_mm(w)]))
+    }
+    for n in 7..9 {
+        let key = if n == 7 { "italic" } else { "bold" }
+        if has(a, n) || (has(a, 14) && font.value(key, 0) == "yes") {
+            font = net_set(font, key, kicad_sexpr.atoms(key, [if uint(a, n) != 0 { "yes" } else { "no" }]))
+        }
+    }
+    effects = net_set(effects, "font", move font)
+    if !free || has(a, 2) || has(a, 3) {
+        let (ha, va) = if free { sch_alignment(effects) } else { label_alignment(kind, angle_to_spin(kicad_scene.nano(angle) / 1000000)) }
+        if free && uint(a, 2) != 0 { ha = uint(a, 2) }
+        if free && uint(a, 3) != 0 { va = uint(a, 3) }
+        if ha > 3 || va > 3 { return .Err("invalid schematic text alignment") }
+        let words: Vec<str> = []
+        if ha != 2 { words.push(if ha == 1 { "left" } else { "right" }) }
+        if va != 2 { words.push(if va == 1 { "top" } else { "bottom" }) }
+        if words.is_empty() { effects = effects.without(["justify"]) }
+        else { effects = net_set(effects, "justify", kicad_sexpr.atoms("justify", words)) }
+    }
+    item = net_set(item, "effects", move effects)
+    if item.pretty() == before { return .Ok(src.clone()) }
+    .Ok(item.without(["render_cache"]).pretty().trim().clone())
+}
+
 /// Losslessly apply a `kiapi.schematic.types.*` protobuf message onto an existing schematic item S-expr.
 /// `sheet_id` is the use of the sheet whose reference and unit a symbol message sets, as in `sch_to_proto`.
 pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id: str, project: str) -> Result<str, str> {
@@ -833,16 +902,7 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
     }
 
     if kind == KOT_SCH_LABEL || kind == KOT_SCH_GLOBAL_LABEL || kind == KOT_SCH_HIER_LABEL || kind == KOT_SCH_TEXT {
-        let tb = if kind == KOT_SCH_TEXT { part(proto_bytes, 2) } else { part(proto_bytes, 3) }
-        if tb.len() > 0 && has(tb, 5) {
-            out = replace_first_string(out, text(tb, 5))
-        }
-        let pb = if kind == KOT_SCH_TEXT { part(tb, 2) } else { part(proto_bytes, 2) }
-        if pb.len() > 0 {
-            let ang: i64 = if kind == KOT_SCH_TEXT { 0 } else if has(proto_bytes, 4) { spin_to_angle(uint(proto_bytes, 4)) } else { 0 }
-            out = replace_child_at(out, int(pb, 1), int(pb, 2), true, ang)
-        }
-        return .Ok(out)
+        return sch_letter_edit(existing_text, kind, proto_bytes)
     }
 
     if kind == KOT_SCH_SHEET {
@@ -894,7 +954,11 @@ priv fn put_sheet_pin(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.No
     put_pos(mut pin, 2, Pos { x, y })
     let style = field_font(src, nodes, j)
     put_sch_text(mut pin, 3, use_value(src, nodes, j), x, y, 0.0, style.view_of())
-    put_uint(mut pin, 4, angle_to_spin(if angle == 90 || angle == 270 { 360 - angle } else { angle }))
+    // A pin's angle is its sheet edge. Its justification sets the spin.
+    let effects = kicad_sexpr.build(src, nodes, j).find("effects") ?? kicad_sexpr.atoms("effects", [])
+    let right = sch_alignment(effects).0 == 3
+    let vertical = angle == 90 || angle == 270
+    put_uint(mut pin, 4, if vertical { if right { 4 } else { 2 } } else if right { 1 } else { 3 })
     put_uint(mut pin, 5, shape_to_enum(atom(src, nodes, j + 3)))
     put_uint(mut pin, 6, match angle { 180 => 1, 0 => 2, 90 => 3, _ => 4 })
     put_message(mut out, 10, pin)
@@ -959,7 +1023,8 @@ priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Ve
         if pin_id.is_empty() { pin_id = endpoint_uuid("sheet-pin/$id/$name") }
         if !kicad_doc.valid_uuid(pin_id) { return .Err("invalid uuid for sheet pin $name") }
         let font = sheet_font(t, name)?
-        out.push(" (pin ${sch_quote(name)} ${enum_to_shape(shape)} (at ${sch_mm(int(pos, 1))} ${sch_mm(int(pos, 2))} $angle) (uuid ${sch_quote(pin_id)}) (effects $font))")
+        let just = if angle == 0 || angle == 90 { "right" } else { "left" }
+        out.push(" (pin ${sch_quote(name)} ${enum_to_shape(shape)} (at ${sch_mm(int(pos, 1))} ${sch_mm(int(pos, 2))} $angle) (uuid ${sch_quote(pin_id)}) (effects $font (justify $just)))")
     }
     let page = text(b, 16)
     let here = use_path(sheet_id)
@@ -1005,18 +1070,12 @@ pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str, sheet_id: str,
         return .Ok("($tag (pts (xy ${sch_mm(int(p0, 1))} ${sch_mm(int(p0, 2))}) (xy ${sch_mm(int(p1, 1))} ${sch_mm(int(p1, 2))})) (stroke (width 0) (type default)) (uuid \"$new_id\"))")
     }
     if kind == KOT_SCH_LABEL || kind == KOT_SCH_GLOBAL_LABEL || kind == KOT_SCH_HIER_LABEL {
-        let pb = part(proto_bytes, 2)
-        let txt = text(part(proto_bytes, 3), 5)
-        let ang = spin_to_angle(uint(proto_bytes, 4))
         let tag = if kind == KOT_SCH_LABEL { "label" } else if kind == KOT_SCH_GLOBAL_LABEL { "global_label" } else { "hierarchical_label" }
         let sh = if kind == KOT_SCH_LABEL { "" } else { " (shape ${enum_to_shape(uint(proto_bytes, 5))})" }
-        return .Ok("($tag ${sch_quote(txt)}$sh (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} $ang) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))")
+        return sch_letter_edit("($tag \"\"$sh (at 0 0 180) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))", kind, proto_bytes)
     }
     if kind == KOT_SCH_TEXT {
-        let tb = part(proto_bytes, 2)
-        let pb = part(tb, 2)
-        let txt = text(tb, 5)
-        return .Ok("(text ${sch_quote(txt)} (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} 0) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))")
+        return sch_letter_edit("(text \"\" (at 0 0 0) (effects (font (size 1.27 1.27))) (uuid \"$new_id\"))", kind, proto_bytes)
     }
     if kind == KOT_SCH_SYMBOL {
         let pb = part(proto_bytes, 3)
