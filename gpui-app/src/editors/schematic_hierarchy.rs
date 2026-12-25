@@ -283,12 +283,25 @@ impl HierarchyTree {
     fn read_tops(root_sch: &Path, root: Rc<Sexpr>, tops: &[serde_json::Value],
         read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
         let dir = root_sch.parent().unwrap_or(Path::new("."));
-        let file_of = |entry: &serde_json::Value| entry["filename"].as_str().filter(|s| !s.is_empty()).map(|s| dir.join(s));
-        let main = tops.iter().find(|entry| file_of(entry).as_deref() == Some(root_sch)).unwrap_or(&serde_json::Value::Null);
+        // Keep the open file's spelling (and its unsaved contents) when a top
+        // sheet entry reaches it through a symlink or a relative directory alias.
+        let primary = root_sch.canonicalize().ok();
+        let mut main = &serde_json::Value::Null;
+        let mut extra = Vec::new();
+        for entry in tops {
+            let Some(name) = entry["filename"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let file = dir.join(name);
+            if file == root_sch {
+                main = entry;
+            } else if primary.as_ref().is_some_and(|p| file.canonicalize().as_ref().ok() == Some(p)) {
+                if main.is_null() { main = entry; }
+            } else {
+                extra.push((file, entry));
+            }
+        }
         let files = HashMap::from([(root_sch.to_path_buf(), Some(root))]);
         let mut walk = Walk { read, files, root_uuid: String::new(), old: HashMap::new(), out: vec![] };
         let mut seen = BTreeSet::new();
-        let extra = tops.iter().filter_map(|entry| Some((file_of(entry)?, entry))).filter(|(file, _)| file != root_sch);
         for (file, entry) in std::iter::once((root_sch.to_owned(), main)).chain(extra) {
             let root = walk.file(&file);
             // A top-level instance UUID can differ from the screen UUID stored in its file.
@@ -1112,8 +1125,10 @@ mod tests {
         let first = dir.path().join("first");
         let second = dir.path().join("second");
         std::fs::File::create(&second).unwrap();
+        std::fs::File::create(&first).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
         let tops = [
-            serde_json::json!({"filename":"first", "uuid":"a", "name":"One"}),
+            serde_json::json!({"filename":"sub/../first", "uuid":"a", "name":"One"}),
             serde_json::json!({"filename":"second", "uuid":"b", "name":"Two"}),
         ];
         let screen = sexpr::parse("(kicad_sch (uuid screen) (sheet_instances (path \"/\" (page 1))))").unwrap();
@@ -1122,6 +1137,8 @@ mod tests {
             Ok(screen.clone())
         }).unwrap();
         assert_eq!(tree.count(), 2);
+        assert_eq!(tree.nodes[0].file, first);
+        assert_eq!(tree.kicad_instance_path(&tree.nodes[0]), "/a");
         assert_eq!(tree.nodes[1].page, "2");
         assert_eq!(tree.nodes[1].name, "Two");
         assert_eq!(tree.kicad_instance_path(&tree.nodes[1]), "/b");
