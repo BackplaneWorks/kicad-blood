@@ -374,35 +374,149 @@ impl Check {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum HostOs {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl HostOs {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+fn parse_kicad10_version(p: &Path) -> Option<(u32, u32)> {
+    let (major, minor) = p.file_name()?.to_str()?.split_once('.')?;
+    let version = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+    (version.0 == 10 && p.join("sym-lib-table").is_file()).then_some(version)
+}
+
+fn parse_version_dir(p: &Path) -> Option<Vec<u32>> {
+    let name = p.file_name()?.to_str()?;
+    let parts: Option<Vec<u32>> = name.split('.').map(|s| s.parse::<u32>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
+
+fn push_versioned_share_kicad(out: &mut Vec<PathBuf>, root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<(Vec<u32>, PathBuf)> = entries
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let ver = parse_version_dir(&path)?;
+            Some((ver, path.join("share").join("kicad")))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    out.extend(dirs.into_iter().map(|(_, p)| p));
+}
+
 /// KiCad's settings and data folders, which hold the library tables.
 pub(super) fn home() -> Option<(PathBuf, PathBuf)> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let settings = var("KICAD_CONFIG_HOME").or_else(|| {
-        let base = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?;
-        Some(base.join("kicad"))
-    })?;
-    let version = |p: &PathBuf| {
-        let (major, minor) = p.file_name()?.to_str()?.split_once('.')?;
-        let version = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
-        (version.0 == 10 && p.join("sym-lib-table").is_file()).then_some(version)
-    };
-    let settings = fs::read_dir(settings)
-        .ok()?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| version(p).is_some())
-        .max_by_key(version)?;
-    let data = [
-        var("KICAD10_SYMBOL_DIR").and_then(|p| Some(p.parent()?.to_owned())),
-        ["KICAD_CLI", "BACKPLANE_KICAD_CLI"]
-            .into_iter()
-            .find_map(var)
-            .and_then(|p| Some(p.parent()?.parent()?.join("share/kicad"))),
-        Some("/usr/share/kicad".into()),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| p.join("symbols").is_dir() && p.join("footprints").is_dir())?;
+    home_for(HostOs::current(), &|name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+    let mut settings_roots: Vec<PathBuf> = Vec::new();
+    if let Some(cfg) = var("KICAD_CONFIG_HOME") {
+        settings_roots.push(cfg);
+    } else {
+        match os {
+            HostOs::MacOs => {
+                if let Some(h) = var("HOME") {
+                    settings_roots.push(h.join("Library/Preferences/kicad"));
+                }
+                if let Some(base) = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))) {
+                    settings_roots.push(base.join("kicad"));
+                }
+            }
+            HostOs::Windows => {
+                if let Some(appdata) = var("APPDATA") {
+                    settings_roots.push(appdata.join("kicad"));
+                }
+                if let Some(profile) = var("USERPROFILE") {
+                    settings_roots.push(profile.join("AppData/Roaming/kicad"));
+                }
+            }
+            HostOs::Linux => {
+                if let Some(base) = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))) {
+                    settings_roots.push(base.join("kicad"));
+                }
+            }
+        }
+    }
+    let settings = settings_roots
+        .into_iter()
+        .filter_map(|root| {
+            fs::read_dir(root)
+                .ok()?
+                .filter_map(|e| Some(e.ok()?.path()))
+                .filter(|p| parse_kicad10_version(p).is_some())
+                .max_by_key(|p| parse_kicad10_version(p))
+        })
+        .next()?;
+
+    let mut data_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = var("KICAD10_SYMBOL_DIR").and_then(|p| p.parent().map(Path::to_path_buf)) {
+        data_candidates.push(p);
+    }
+    for key in ["KICAD_CLI", "BACKPLANE_KICAD_CLI"] {
+        if let Some(root) = var(key).and_then(|p| p.parent()?.parent().map(Path::to_path_buf)) {
+            data_candidates.push(root.join("share/kicad"));
+            data_candidates.push(root.join("SharedSupport"));
+        }
+    }
+    for key in ["BACKPLANE_KICAD_DIR", "KICAD_DATA_DIR"] {
+        if let Some(base) = var(key) {
+            data_candidates.push(base.clone());
+            data_candidates.push(base.join("share/kicad"));
+        }
+    }
+    match os {
+        HostOs::Linux => {
+            data_candidates.push(PathBuf::from("/usr/share/kicad"));
+            data_candidates.push(PathBuf::from("/usr/local/share/kicad"));
+        }
+        HostOs::MacOs => {
+            data_candidates.push(PathBuf::from("/Applications/KiCad/KiCad.app/Contents/SharedSupport"));
+            if let Some(h) = var("HOME") {
+                data_candidates.push(h.join("Applications/KiCad/KiCad.app/Contents/SharedSupport"));
+            }
+        }
+        HostOs::Windows => {
+            for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(pf) = var(key) {
+                    push_versioned_share_kicad(&mut data_candidates, &pf.join("KiCad"));
+                }
+            }
+        }
+    }
+    let data = data_candidates
+        .into_iter()
+        .find(|p| p.join("symbols").is_dir() && p.join("footprints").is_dir())?;
     Some((settings, data))
+}
+
+fn kiprjmod_dir(dir: &Path) -> String {
+    let clean = super::agents::strip_verbatim_prefix(dir.to_path_buf());
+    clean
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"")
 }
 
 /// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
@@ -450,7 +564,9 @@ fn run(check: Check) -> Result<Report, String> {
         path,
         revision,
     } = check;
-    let live = path.canonicalize().map_err(|e| e.to_string())?;
+    let live = super::agents::strip_verbatim_prefix(
+        path.canonicalize().map_err(|e| e.to_string())?,
+    );
     let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
         root_sheet(&live, &text)?
     } else {
@@ -506,13 +622,10 @@ fn run(check: Check) -> Result<Report, String> {
         let from = base.join(table);
         if from.try_exists().map_err(|e| e.to_string())? {
             let table_text = fs::read_to_string(from).map_err(|e| e.to_string())?;
-            let parent = path.canonicalize().map_err(|e| e.to_string())?;
-            let root = parent
-                .parent()
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace('"', "\\\"");
+            let parent = super::agents::strip_verbatim_prefix(
+                path.canonicalize().map_err(|e| e.to_string())?,
+            );
+            let root = kiprjmod_dir(parent.parent().ok_or("Missing project directory")?);
             fs::write(dir.join(table), table_text.replace("${KIPRJMOD}", &root))
                 .map_err(|e| e.to_string())?;
         }
@@ -525,8 +638,17 @@ fn run(check: Check) -> Result<Report, String> {
         }
     }
     let report = dir.join("report.json");
-    let cli = std::env::var_os("KICAD_CLI").unwrap_or_else(|| "kicad-cli".into());
-    let output = Command::new(cli)
+    let cli = std::env::var_os("KICAD_CLI")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("BACKPLANE_KICAD_CLI").filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "kicad-cli".into());
+    let mut cmd = Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd
         .args(args)
         .args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
         .arg(&report)
@@ -787,4 +909,65 @@ fn project_exclusions_match_kicad10_structured_and_legacy_entries() {
         "items": []
     });
     assert!(excl.is_excluded(&explicit_flag, false));
+}
+
+#[test]
+fn kiprjmod_dir_strips_windows_verbatim_prefixes() {
+    assert_eq!(kiprjmod_dir(Path::new(r"\\?\C:\bp\proj")), "C:/bp/proj");
+    assert_eq!(
+        kiprjmod_dir(Path::new(r"\\?\UNC\server\share\proj")),
+        "//server/share/proj"
+    );
+    assert_eq!(kiprjmod_dir(Path::new("/home/user/proj")), "/home/user/proj");
+}
+
+#[test]
+fn home_for_discovers_macos_and_windows_kicad_folders() {
+    let dir = std::env::temp_dir().join(format!("kicad-blood-home-test-{}", uuid().text()));
+    let _scratch = Scratch(dir.clone());
+
+    // macOS: ~/Library/Preferences/kicad/10.99 + KiCad.app/Contents/SharedSupport
+    let mac_home = dir.join("mac_home");
+    let mac_cfg = mac_home.join("Library/Preferences/kicad/10.99");
+    let mac_cli = dir.join("KiCad.app/Contents/MacOS/kicad-cli");
+    let mac_data = dir.join("KiCad.app/Contents/SharedSupport");
+    fs::create_dir_all(&mac_cfg).unwrap();
+    fs::write(mac_cfg.join("sym-lib-table"), "(sym_lib_table)").unwrap();
+    fs::create_dir_all(mac_cli.parent().unwrap()).unwrap();
+    fs::create_dir_all(mac_data.join("symbols")).unwrap();
+    fs::create_dir_all(mac_data.join("footprints")).unwrap();
+
+    let (cfg, data) = home_for(HostOs::MacOs, &|k| match k {
+        "HOME" => Some(mac_home.clone()),
+        "KICAD_CLI" => Some(mac_cli.clone()),
+        _ => None,
+    })
+    .expect("macOS home_for should resolve Library/Preferences and SharedSupport");
+    assert_eq!(cfg, mac_cfg);
+    assert_eq!(data, mac_data);
+
+    // Windows: %APPDATA%/kicad/10.99 + %ProgramFiles%/KiCad/10.99/share/kicad (preferred over 10.0)
+    let win_appdata = dir.join("win_appdata");
+    let win_cfg_old = win_appdata.join("kicad/10.0");
+    let win_cfg_new = win_appdata.join("kicad/10.99");
+    let win_pf = dir.join("win_pf");
+    let win_data_old = win_pf.join("KiCad/10.0/share/kicad");
+    let win_data_new = win_pf.join("KiCad/10.99/share/kicad");
+    for c in [&win_cfg_old, &win_cfg_new] {
+        fs::create_dir_all(c).unwrap();
+        fs::write(c.join("sym-lib-table"), "(sym_lib_table)").unwrap();
+    }
+    for d in [&win_data_old, &win_data_new] {
+        fs::create_dir_all(d.join("symbols")).unwrap();
+        fs::create_dir_all(d.join("footprints")).unwrap();
+    }
+
+    let (cfg, data) = home_for(HostOs::Windows, &|k| match k {
+        "APPDATA" => Some(win_appdata.clone()),
+        "ProgramFiles" => Some(win_pf.clone()),
+        _ => None,
+    })
+    .expect("Windows home_for should resolve APPDATA and highest ProgramFiles KiCad");
+    assert_eq!(cfg, win_cfg_new);
+    assert_eq!(data, win_data_new);
 }
