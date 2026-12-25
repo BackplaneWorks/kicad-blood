@@ -172,7 +172,13 @@ impl WksDocument {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
             }
-            std::fs::write(&self.path, out.as_bytes())
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.path)
+                .map_err(|e| format!("Cannot create {}: {e}", self.path.display()))?;
+            file.write_all(out.as_bytes())
                 .map_err(|e| format!("Cannot write {}: {e}", self.path.display()))?;
         }
         self.disk_bytes = Some(out.into_bytes());
@@ -450,7 +456,7 @@ pub struct WksEditorView {
     theme: Theme,
     focus: FocusHandle,
     selected: Option<usize>, // root_idx
-    editing: Option<(PropField, String)>,
+    editing: Option<(PropField, String, String)>, // (field, original, current)
     dragging: Option<[f64; 2]>,
     message: Option<String>,
 }
@@ -519,6 +525,10 @@ impl WksEditorView {
 
     pub fn is_unsaved(&self) -> bool {
         self.doc.is_unsaved()
+            || self
+                .editing
+                .as_ref()
+                .is_some_and(|(_, orig, cur)| orig != cur)
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -547,9 +557,12 @@ impl WksEditorView {
     }
 
     fn commit_edit(&mut self) {
-        let Some((field, raw)) = self.editing.take() else {
+        let Some((field, orig, raw)) = self.editing.take() else {
             return;
         };
+        if orig == raw {
+            return;
+        }
         let Some(idx) = self.selected else {
             return;
         };
@@ -592,10 +605,15 @@ impl WksEditorView {
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         let ctrl = m.secondary();
-        if let Some((_, text)) = &mut self.editing {
+        if let Some((_, _, text)) = &mut self.editing {
             match e.keystroke.key.as_str() {
                 "escape" => self.editing = None,
                 "enter" => self.commit_edit(),
+                "s" if ctrl => {
+                    if let Err(err) = self.save(cx) {
+                        self.message = Some(err);
+                    }
+                }
                 "backspace" => {
                     text.pop();
                 }
@@ -738,9 +756,9 @@ impl Render for WksEditorView {
                         label: &'static str,
                         val: String,
                         cx: &mut Context<Self>| {
-            let active = editing.as_ref().is_some_and(|(f, _)| *f == field);
+            let active = editing.as_ref().is_some_and(|(f, _, _)| *f == field);
             let shown = if active {
-                format!("{}|", editing.as_ref().map(|(_, s)| s.as_str()).unwrap_or(""))
+                format!("{}|", editing.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or(""))
             } else {
                 val.clone()
             };
@@ -766,7 +784,7 @@ impl Render for WksEditorView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus.focus(window);
                             this.commit_edit();
-                            this.editing = Some((field, val.clone()));
+                            this.editing = Some((field, val.clone(), val.clone()));
                             cx.notify();
                         })),
                 )
@@ -1106,6 +1124,14 @@ mod tests {
         assert_eq!(node.get("incry").and_then(|n| n.num(0)), Some(2.0));
         assert_eq!(rep2.items()[1].end_corner, None);
         assert_eq!(rep2.items()[1].pos_x, Some(3.0));
+
+        // new_blank first save must not clobber a file created in the meantime.
+        let sentinel_file = dir.join("sentinel.kicad_wks");
+        let mut blank = WksDocument::new_blank(sentinel_file.clone());
+        std::fs::write(&sentinel_file, "SENTINEL").unwrap();
+        assert!(blank.save().is_err());
+        assert!(blank.is_unsaved());
+        assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "SENTINEL");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
