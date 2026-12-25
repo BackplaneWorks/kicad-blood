@@ -76,6 +76,15 @@ shapes=("$ROOT"/test/parity/sch_shapes/*/*.kicad_sch)
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${shapes[@]}"
 python3 "$ROOT/test/parity/sch_dxf_diff.py" "$bin" "${shapes[@]}"
 python3 "$ROOT/test/parity/png_diff.py" "$bin" sch sch-mono "$ROOT"/test/parity/sch_shapes/{images/images,texts/texts,pins/pins,flags/flags,photos/photos}
+# Arrows, dots and squares at the ends of lines on a board, and the variables of its texts and parts.
+boards=("$ROOT"/test/parity/pcb_shapes/*/*.kicad_pcb)
+python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-svg-clear pcb-svg-fit pcb-pdf pcb-pdf-pages pcb-pdf-top pcb-pdf-menus "${boards[@]}"
+python3 "$ROOT/test/parity/gerber_bytes.py" "$bin" "${boards[@]}"
+python3 "$ROOT/test/parity/board_dxf_diff.py" "$bin" "${boards[@]}"
+python3 "$ROOT/test/parity/png_diff.py" "$bin" pcb "${boards[@]%.kicad_pcb}"
+if [ -d "$ref" ]; then
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-menus "$ref"/qa/data/pcbnew/{issue24442,issue4257,odbpp/variant_field_textvar}.kicad_pcb
+fi
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

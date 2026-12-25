@@ -228,7 +228,7 @@ PHOTOS = [
 ]
 
 SHEETS = {
-    "photos": [
+    "photos": lambda: [
         *[image(33.02 + 27.94 * (i % 8), 33.02 + 33.02 * (i // 8), photo(*how), 0, None, 1.0) for i, how in enumerate(PHOTOS)],
         *[image(33.02 + 33.02 * i, 109.22, photo(*PHOTOS[n]), angle, dense, 1.0) for i, (n, angle, dense) in enumerate([(2, 90, None), (3, 30, None), (8, 0, 0.5), (6, 270, 0.25)])],
     ],
@@ -314,7 +314,13 @@ SHEETS = {
 
 def draw(cli, name):
     path = HERE / name / (name + ".kicad_sch")
-    if "(uuid" in path.read_text().split("(lib_symbols", 1)[-1]:
+    fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])])
+
+
+def fill(cli, path, kind, items):
+    """Puts ITEMS on an empty document: a schematic is of KIND 1, a board of 3."""
+    name = path.stem
+    if kind == 1 and "(uuid" in path.read_text().split("(lib_symbols", 1)[-1]:
         raise SystemExit("%s: there is something on this sheet already" % name)
     with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as tmp:
         sock = os.path.join(tmp, "s")
@@ -332,13 +338,11 @@ def draw(cli, name):
                 if r[0] != "AS_OK":
                     raise SystemExit("%s %s: %s" % (name, command, r[:2]))
                 return r[3]
-            doc = one(ask("OpenDocument", varint(8) + varint(1) + ld(2, str(path))), 1)
+            doc = one(ask("OpenDocument", varint(8) + varint(kind) + ld(2, str(path))), 1)
             head = ld(1, ld(1, doc))
-            items = b"".join(ld(2, ld(1, "type.googleapis.com/" + kind) + ld(2, encode(kind, t)))
-                             for kind, t in (i if isinstance(i, tuple) else (SHAPE, i) for i in SHEETS[name]))
-            made = ask("CreateItems", head + items)
+            made = ask("CreateItems", head + b"".join(ld(2, ld(1, "type.googleapis.com/" + k) + ld(2, encode(k, t))) for k, t in items))
             ask("SaveDocument", ld(1, doc))
-            print(name, len(SHEETS[name]), "shapes,", len(made), "bytes of answer")
+            print(name, len(items), "shapes,", len(made), "bytes of answer")
         finally:
             proc.terminate()
             proc.wait(timeout=10)
