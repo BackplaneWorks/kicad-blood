@@ -2,7 +2,7 @@
 //! agents, but what it draws here is the person's own edit.
 use super::*;
 use crate::engine::agents;
-use crate::plan::{Checked, Found, Run};
+use crate::plan::{Checked, Found, Run, Status};
 use crate::ui::plan_panel::Running;
 use std::collections::BTreeMap;
 
@@ -77,15 +77,25 @@ fn found(b: &[u8]) -> Result<HashMap<String, Found>, String> {
     };
     Ok(report.iter().map(|(id, v)| (id.clone(), one(v))).collect())
 }
-fn verdict(found: &HashMap<String, Found>) -> String {
-    let (all, bad) = (found.len(), found.values().filter(|f| !f.ok).count());
-    let groups = if all == 1 { "1 group".into() } else { format!("{all} groups") };
-    match bad {
-        _ if all == 0 => "The plan has no groups to check".into(),
-        0 => format!("Checked {groups}. The board is as planned"),
-        1 => format!("Checked {groups}. 1 is not as planned yet"),
-        _ => format!("Checked {groups}. {bad} are not as planned yet"),
+/// `planes` are those that were poured, `lost` those of them that could not be confirmed.
+fn verdict(found: &HashMap<String, Found>, planes: usize, lost: usize) -> String {
+    let count = |groups: usize, planes: usize| {
+        let some = |n: usize, one: &str| (n > 0).then(|| format!("{n} {one}{}", if n == 1 { "" } else { "s" }));
+        [some(groups, "group"), some(planes, "plane")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
+    };
+    let bad = found.values().filter(|f| !f.ok).count();
+    let all = count(found.len(), planes);
+    match bad + lost {
+        _ if all.is_empty() => "The plan has nothing to check yet".into(),
+        0 => format!("Checked {all}. The board is as planned"),
+        1 => format!("Checked {all}. {} is not as planned yet", count(bad, lost)),
+        _ => format!("Checked {all}. {} are not as planned yet", count(bad, lost)),
     }
+}
+/// Why the check left poured planes unconfirmed. It confirms a plane whose zone is there and whose net has no errors.
+fn unconfirmed(plan: &crate::plan::Plan, present: &HashSet<String>) -> HashMap<String, &'static str> {
+    let why = |id: &String| if present.contains(id) { "Rule errors on its net" } else { "Its zone is not on the board" };
+    plan.planes.iter().filter(|p| p.status == Status::Routed).map(|p| (p.id.clone(), why(&p.id))).collect()
 }
 
 // VerifyPlan compares nanometres. The plan or the raw board polygon can
@@ -288,16 +298,21 @@ impl KicadBloodPane {
                 this.ui.plan.run = None;
                 // The plan has its new states now.
                 this.show_plan();
-                let Some(sheet) = this.sheets.get(&EditorMode::Pcb).filter(|s| s.doc.path() == path) else { return cx.notify() };
+                let Some(sheet) = this.sheets.get_mut(&EditorMode::Pcb).filter(|s| s.doc.path() == path) else { return cx.notify() };
                 this.message = Some(match report {
                     Err(e) => e,
                     Ok(_) if sheet.doc.revision() != revision => "The board changed while it was being checked. Check again".into(),
                     Ok(_) if this.ui.plan.view.as_ref().is_none_or(|v| v.plan.groups != groups) => "The plan changed while it was being checked. Check again".into(),
-                    Ok(found) => {
-                        let say = verdict(&found);
-                        this.ui.plan.checked = Some(Arc::new(Checked { board: path, revision, groups, found }));
-                        say
-                    }
+                    Ok(found) => match this.ui.plan.view.as_ref().map(|v| Ok((v, poured_planes(&mut sheet.doc, &v.plan)?))).transpose() {
+                        Err(e) => e,
+                        Ok(now) => {
+                            let planes = now.as_ref().map(|(v, present)| unconfirmed(&v.plan, present)).unwrap_or_default();
+                            let poured = now.map_or(0, |(v, _)| v.plan.planes.iter().filter(|p| p.status.done()).count());
+                            let say = verdict(&found, poured, planes.len());
+                            this.ui.plan.checked = Some(Arc::new(Checked { board: path, revision, groups, found, planes }));
+                            say
+                        }
+                    },
                 });
                 this.sync();
                 cx.notify();
@@ -395,7 +410,10 @@ mod tests {
         let found = found(&agents::field(2, report)).unwrap();
         assert_eq!(found["g-1"], Found { ok: true, open: 0, errors: 0, low: 11., high: 12.5 });
         assert_eq!((found["g-2"].open, found["g-2"].errors), (1, 2));
-        assert_eq!(verdict(&found), "Checked 2 groups. 1 is not as planned yet");
+        assert_eq!(verdict(&found, 0, 0), "Checked 2 groups. 1 group is not as planned yet");
+        assert_eq!(verdict(&found, 3, 2), "Checked 2 groups and 3 planes. 1 group and 2 planes are not as planned yet");
+        assert_eq!(verdict(&Default::default(), 1, 0), "Checked 1 plane. The board is as planned");
+        assert_eq!(verdict(&Default::default(), 0, 0), "The plan has nothing to check yet");
         assert!(super::found(b"").is_err());
     }
 }

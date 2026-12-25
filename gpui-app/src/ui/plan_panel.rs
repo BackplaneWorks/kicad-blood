@@ -97,7 +97,11 @@ fn rows(view: &View, checked: Option<&Checked>, hide_done: bool) -> Vec<Row> {
         })
         .collect();
     out.extend(plan.planes.iter().map(|p| {
-        let (problems, why) = trouble(&[&p.id]);
+        let (mut problems, mut why) = trouble(&[&p.id]);
+        if let Some(lost) = checked.and_then(|c| c.planes.get(&p.id)).filter(|_| p.status == Status::Routed) {
+            problems += 1;
+            why = if why.is_empty() { lost.to_string() } else { format!("{lost}; {why}") };
+        }
         Row {
             id: p.id.clone(),
             order: String::new(),
@@ -346,5 +350,13 @@ mod tests {
         let all = rows(&view, Some(&checked), false);
         assert_eq!((all[0].length.0.as_str(), all[0].skew.0.as_str(), all[0].problems), ("10.0 to 10.5", "0.50", 5));
         assert!(all[0].why.starts_with("1 net not routed; 2 rule errors; DDR crosses"));
+        // A plane that was undone still counts as routed in the plan.
+        let mut view = view;
+        let id = view.plan.planes[0].id.clone();
+        let checked = Checked { planes: [(id, "Its zone is not on the board")].into(), ..Checked::default() };
+        assert_eq!(rows(&view, Some(&checked), false)[2].problems, 0, "it is only approved");
+        view.plan.planes[0].status = Status::Routed;
+        let all = rows(&view, Some(&checked), false);
+        assert_eq!((all[2].problems, all[2].why.as_str()), (1, "Its zone is not on the board"));
     }
 }

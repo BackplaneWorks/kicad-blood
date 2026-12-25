@@ -464,6 +464,8 @@ pub struct Checked {
     pub revision: u64,
     pub groups: Vec<Group>,
     pub found: HashMap<String, Found>,
+    /// Why a plane that was poured could not be confirmed.
+    pub planes: HashMap<String, &'static str>,
 }
 impl Plan {
     /// Of these the ones to route, or all that is approved when none is picked. The first are
