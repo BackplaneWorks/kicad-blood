@@ -1810,35 +1810,54 @@ pub fn collect_highlight_targets(
         }
     }
     let has_attrs = !nets.is_empty() || !comps.is_empty() || !dcodes.is_empty();
-    let terms: Vec<String> = query
+    let trimmed = query.trim();
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    let terms: Vec<String> = trimmed
         .split_whitespace()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    let matches_query = |label: &str| {
+    let rank_match = |raw: &str, label: &str| -> Option<u8> {
         if terms.is_empty() {
-            return true;
+            return Some(3);
         }
-        let lower = label.to_ascii_lowercase();
-        terms.iter().all(|t| lower.contains(t.as_str()))
+        let lower_label = label.to_ascii_lowercase();
+        if !terms.iter().all(|t| lower_label.contains(t.as_str())) {
+            return None;
+        }
+        if raw == trimmed || label == trimmed {
+            Some(0)
+        } else if raw.eq_ignore_ascii_case(trimmed) || lower_label == trimmed_lower {
+            Some(1)
+        } else if raw.to_ascii_lowercase().starts_with(&trimmed_lower)
+            || lower_label.starts_with(&trimmed_lower)
+        {
+            Some(2)
+        } else {
+            Some(3)
+        }
     };
-    let all = nets
+    let mut ranked: Vec<(u8, String, GerbHighlight)> = nets
         .into_iter()
-        .map(|n| (format!("Net:{n}"), GerbHighlight::Net(n)))
-        .chain(
-            comps
-                .into_iter()
-                .map(|c| (format!("Comp:{c}"), GerbHighlight::Component(c))),
-        )
-        .chain(dcodes.into_iter().map(|d| (format!("D{d}"), GerbHighlight::Dcode(d))))
-        .filter(|(label, _)| matches_query(label));
-    let mut out = Vec::new();
-    let mut total = 0usize;
-    for item in all {
-        total += 1;
-        if out.len() < limit {
-            out.push(item);
-        }
-    }
+        .filter_map(|n| {
+            let label = format!("Net:{n}");
+            rank_match(&n, &label).map(|r| (r, label, GerbHighlight::Net(n)))
+        })
+        .chain(comps.into_iter().filter_map(|c| {
+            let label = format!("Comp:{c}");
+            rank_match(&c, &label).map(|r| (r, label, GerbHighlight::Component(c)))
+        }))
+        .chain(dcodes.into_iter().filter_map(|d| {
+            let label = format!("D{d}");
+            rank_match(&label, &label).map(|r| (r, label, GerbHighlight::Dcode(d)))
+        }))
+        .collect();
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+    let total = ranked.len();
+    let out = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, label, target)| (label, target))
+        .collect();
     (out, total, has_attrs)
 }
 
@@ -3056,5 +3075,15 @@ M02*
         let (u33, u33_total, _) = collect_highlight_targets(std::slice::from_ref(&layer), "u33", 120);
         assert_eq!(u33_total, 1);
         assert_eq!(u33, vec![("Comp:U33".to_owned(), GerbHighlight::Component("U33".into()))]);
+
+        // Exact raw-name / D-code matches outrank earlier-sorted hierarchical nets across categories.
+        let cross_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD42C,0.5*%\n%TO.N,/CH001/D42*%\nD42*\nX0Y0D03*\n%TO.N,/CH002/D42*%\nX1000000Y0D03*\n%TO.N,/CH001/GND*%\nX2000000Y0D03*\n%TO.N,GND*%\nX3000000Y0D03*\nM02*\n";
+        let cross = parse_gerber(PathBuf::from("cross.gtl"), cross_gbr).unwrap();
+        let (top_d42, d42_all, _) = collect_highlight_targets(std::slice::from_ref(&cross), "D42", 1);
+        assert_eq!(d42_all, 3);
+        assert_eq!(top_d42, vec![("D42".to_owned(), GerbHighlight::Dcode(42))]);
+        let (top_gnd, gnd_all, _) = collect_highlight_targets(std::slice::from_ref(&cross), "gnd", 1);
+        assert_eq!(gnd_all, 2);
+        assert_eq!(top_gnd, vec![("Net:GND".to_owned(), GerbHighlight::Net("GND".into()))]);
     }
 }
