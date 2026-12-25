@@ -1,0 +1,240 @@
+/// Native execution for KiCad `special_archive` jobset jobs (`PROJECT_ARCHIVER::Archive`).
+namespace kicad_cli.job_special_archive
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// Matches KiCad `FILEEXT::GerberFileExtensionsRegex`:
+/// `"(gbr|gko|pho|(g[tb][alops])|(gm?\\d\\d*)|(gp[tb]))"` (substring match on lowercase ext).
+pub fn is_gerber_ext(ext: str) -> bool {
+    if ext.contains("gbr") || ext.contains("gko") || ext.contains("pho") || ext.contains("gpt") || ext.contains("gpb") {
+        return true
+    }
+    let n = ext.len()
+    let i: u64 = 0
+    while i < n {
+        if ext.byte(i) == 103 { // 'g'
+            if i + 2 < n {
+                let c1 = ext.byte(i + 1)
+                let c2 = ext.byte(i + 2)
+                if (c1 == 116 || c1 == 98) && (c2 == 97 || c2 == 108 || c2 == 111 || c2 == 112 || c2 == 115) {
+                    return true
+                }
+            }
+            let j = i + 1
+            if j < n && ext.byte(j) == 109 { j += 1 } // optional 'm'
+            if j < n && is_digit(ext.byte(j)) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Split filename into `(base_lower, ext_lower)` matching `wxFileName::GetName()` / `GetExt()`.
+priv fn split_ext(name: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == 46 { dot = .Some(i) }
+    }
+    match dot {
+        .Some(k) => {
+            if k == 0 { (name.lower(), "") }
+            else { (name[0..k].lower(), name[k + 1..name.len()].lower()) }
+        }
+        .None => (name.lower(), ""),
+    }
+}
+
+/// Whether a filename should be archived by `PROJECT_ARCHIVER::Archive`.
+pub fn should_archive(name: str, include_extra: bool) -> bool {
+    let (base, ext) = split_ext(name)
+    if !ext.is_empty() {
+        let core = match ext {
+            "kicad_pro" | "kicad_prl" | "kicad_sch" | "kicad_sym" | "kicad_pcb" | "kicad_mod"
+            | "kicad_dru" | "kicad_wks" | "kicad_jobset" | "json" | "wbk" => true,
+            _ => false,
+        }
+        if core { return true }
+        if !include_extra { return false }
+        let extra = match ext {
+            "pro" | "sch" | "lib" | "dcm" | "cmp" | "brd" | "mod"
+            | "stp" | "step" | "wrl" | "gbrjob" | "pos" | "drl" | "nc" | "xnc"
+            | "d356" | "rpt" | "net" | "py" | "pdf" | "txt"
+            | "cir" | "sub" | "model" | "ibs" | "pkg" | "cad" | "hyp" => true,
+            _ => false,
+        }
+        return extra || is_gerber_ext(ext)
+    }
+    if !base.is_empty() {
+        return match base {
+            "fp-lib-table" | "sym-lib-table" | "design-block-lib-table" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn collect_files(root: str, prefix: str, include_extra: bool, skip_norm: str, mut out: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() { root.clone() } else { kicad_cli.paths.join(root, prefix) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let names: Vec<str> = []
+    let kinds: Map<str, std.sys.FileKind> = Map.new()
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." || entry.name.starts_with(".") { continue }
+        names.push(entry.name.clone())
+        kinds.insert(entry.name.clone(), entry.kind)
+    }
+    names.sort()
+    for name in names {
+        let rel = if prefix.is_empty() { name.clone() } else { kicad_cli.paths.join(prefix, name) }
+        let full = kicad_cli.paths.join(root, rel)
+        if !skip_norm.is_empty() && kicad_cli.paths.normalize(full) == skip_norm { continue }
+        let kind = kinds.lookup(name) ?? .Other
+        if kind == .Dir {
+            if !collect_files(root, rel, include_extra, skip_norm, mut out) { return false }
+        } else if kind == .File {
+            if should_archive(name, include_extra) { out.push(rel) }
+        }
+    }
+    true
+}
+
+struct Zip {
+    data: std.bytes.Bytes
+    directory: std.bytes.Bytes
+    count: u64 = 0
+}
+
+priv fn zip_header(mut b: std.bytes.Bytes, name: str, crc: u32, size: u32, packed: u32, method: u16) {
+    b.push_u16_le(20)
+    b.push_u16_le(2048)
+    b.push_u16_le(method)
+    b.push_u16_le(0)
+    b.push_u16_le(33)
+    b.push_u32_le(crc)
+    b.push_u32_le(packed)
+    b.push_u32_le(size)
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0)
+}
+
+priv fn zip_add(mut z: Zip, name: str, content: [u8]) -> bool {
+    let packed_zlib = std.compress.deflate.deflate_zlib(content)
+    let use_deflate = packed_zlib.len() >= 6 && packed_zlib.len() - 6 < content.len()
+    let payload: [u8] = if use_deflate { packed_zlib[2..packed_zlib.len() - 4] } else { content }
+    let method: u16 = if use_deflate { 8 } else { 0 }
+    if content.len() >= 4294967295 || z.count >= 65534 || name.len() > 65535
+        || z.data.len() + z.directory.len() + payload.len() + name.len() * 2 + 98 >= 4294967295 {
+        return false
+    }
+    let crc = std.hash.crc32(content)
+    let offset = z.data.len().to_u32()
+    let size = content.len().to_u32()
+    z.data.push_u32_le(0x04034b50)
+    zip_header(mut z.data, name, crc, size, payload.len().to_u32(), method)
+    z.data.push_str(name)
+    z.data.push_bytes(payload)
+    z.directory.push_u32_le(0x02014b50)
+    z.directory.push_u16_le(20)
+    zip_header(mut z.directory, name, crc, size, payload.len().to_u32(), method)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u32_le(0)
+    z.directory.push_u32_le(offset)
+    z.directory.push_str(name)
+    z.count += 1
+    true
+}
+
+priv fn write_zip(mut z: Zip, dest: str) -> bool needs { std.sys.Fs } {
+    if !kicad_cli.paths.ensure_parent(dest) { return false }
+    let offset = z.data.len().to_u32()
+    z.data.push_bytes(z.directory.view_of())
+    z.data.push_u32_le(0x06054b50)
+    z.data.push_u32_le(0)
+    z.data.push_u16_le(z.count.to_u16())
+    z.data.push_u16_le(z.count.to_u16())
+    z.data.push_u32_le(z.directory.len().to_u32())
+    z.data.push_u32_le(offset)
+    z.data.push_u16_le(0)
+    kicad_cli.paths.put_bytes(dest, z.data.view_of()) catch { _ => return false }
+    true
+}
+
+/// Execute a planned `special_archive` job (`--project-dir <dir> -o <zip_path> [--no-extra-files]`).
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs } {
+    let proj_dir = ""
+    let dest = ""
+    let include_extra = true
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--project-dir" && i + 1 < args.len() {
+            proj_dir = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "-o" && i + 1 < args.len() {
+            dest = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--no-extra-files" {
+            include_extra = false
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if proj_dir.is_empty() || dest.is_empty() { return 1 }
+    let rels: Vec<str> = []
+    let skip_norm = kicad_cli.paths.normalize(dest)
+    if !collect_files(proj_dir, "", include_extra, skip_norm, mut rels) { return 1 }
+    let z = Zip { data: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new() }
+    for rel in rels {
+        let full = kicad_cli.paths.join(proj_dir, rel)
+        let data = std.sys.Fs.read(full) catch { _ => continue }
+        if !zip_add(mut z, rel, data.view_of()) { return 1 }
+    }
+    if !write_zip(mut z, dest) { return 1 }
+    0
+}
+
+test "special_archive filters core, extra, gerber, table and hidden files" {
+    assert should_archive("board.kicad_pcb", false)
+    assert should_archive("proj.kicad_pro", false)
+    assert should_archive("fp-lib-table", false)
+    assert should_archive("sym-lib-table", false)
+    assert should_archive("design-block-lib-table", false)
+    assert !should_archive("notes.txt", false)
+    assert !should_archive("top.gtl", false)
+    assert !should_archive("board.gbr", false)
+    assert !should_archive("image.png", true)
+    assert !should_archive("backup.zip", true)
+    assert should_archive("notes.txt", true)
+    assert should_archive("top.gtl", true)
+    assert should_archive("inner.g2", true)
+    assert should_archive("mech.gm12", true)
+    assert should_archive("board.gbr", true)
+    assert should_archive("model.step", true)
+    assert should_archive("sim.model", true)
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/proj/.git")?
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.Fs.write("/proj/demo.kicad_pro", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str("(kicad_pcb)"))?
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str("(fp_lib_table)"))?
+        std.sys.Fs.write("/proj/notes.txt", std.bytes.of_str("extra note"))?
+        std.sys.Fs.write("/proj/sub/top.gtl", std.bytes.of_str("G04 gerber*"))?
+        std.sys.Fs.write("/proj/ignored.png", std.bytes.of_str("png"))?
+        std.sys.Fs.write("/proj/.git/config.json", std.bytes.of_str("hidden"))?
+        std.sys.Fs.write("/proj/.hidden.kicad_pro", std.bytes.of_str("hidden"))?
+        let rc1 = run(["special_archive", "--project-dir", "/proj", "-o", "/out/all.zip"])
+        assert rc1 == 0
+        let z1 = std.sys.Fs.read("/out/all.zip")?
+        let s1 = std.text.from_utf8_lossy(z1.view_of())
+        assert s1.contains("demo.kicad_pro") && s1.contains("fp-lib-table") && s1.contains("notes.txt") && s1.contains("sub/top.gtl")
+        assert !s1.contains("ignored.png") && !s1.contains("config.json") && !s1.contains(".hidden")
+        let rc2 = run(["special_archive", "--project-dir", "/proj", "-o", "/out/core.zip", "--no-extra-files"])
+        assert rc2 == 0
+        let z2 = std.sys.Fs.read("/out/core.zip")?
+        let s2 = std.text.from_utf8_lossy(z2.view_of())
+        assert s2.contains("demo.kicad_pro") && s2.contains("fp-lib-table")
+        assert !s2.contains("notes.txt") && !s2.contains("sub/top.gtl")
+    }
+}

@@ -1089,7 +1089,8 @@ impl Doc {
 
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
-        let mut found = read(16, |p, n, r| unsafe {
+        // Over the pours of a large board a hit test takes milliseconds, and one with too little room is made twice.
+        let mut found = read(1024, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
         })?;
         if self.kind == KB_DOC_BOARD {

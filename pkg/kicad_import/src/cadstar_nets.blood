@@ -1,0 +1,385 @@
+namespace kicad_import
+
+// The copper of a CADSTAR board: its nets with their vias and tracks, its poured areas and loose copper.
+
+/// The number of a net, 0 for none. Nets get their names when they are first met.
+fn CadBoard.net(mut o: CadBoard, id: str) -> u64 fails { Broken } {
+    if id.is_empty() { return 0 }
+    if o.nets.lookup(id) is .Some(n) { return n }
+    let k = o.net_node.lookup(id) ?? fail broken("")
+    let name = o.c.said(k, "SIGNAME")
+    if name.is_empty() {
+        let pins = o.c.by_id([k], "PIN")
+        if pins.is_empty() { name = "csNet-${o.c.number(k, "SIGNUM", 0)}" } else {
+            let foot = o.placed.lookup(o.c.s(pins[0].1, 1)) ?? fail broken("")
+            name = "Net-(${o.b.foots[foot].reference.text}-Pad${o.c.n(pins[0].1, 2)})"
+        }
+    }
+    let (class, room, route) = (o.c.said(k, "NETCLASSREF"), o.c.said(k, "SPACINGCLASS"), o.c.said(k, "NETCODE"))
+    if !class.is_empty() && class != "NONE" { o.once(0, "The CADSTAR design contains nets with a 'Net Class' assigned. KiCad does not have an equivalent to CADSTAR's Net Class so these elements were not imported. Note: KiCad's version of 'Net Class' is closer to CADSTAR's 'Net Route Code' (which has been imported for all nets).") }
+    if !room.is_empty() && room != "NONE" { o.once(1, "The CADSTAR design contains nets with a 'Spacing Class' assigned. KiCad does not have an equivalent to CADSTAR's Spacing Class so these elements were not imported. Please review the design rules as copper pours may be affected by this.") }
+    if o.route_width(route) is .Some(_) {
+        if !class.is_empty() && !o.has_code("NETCLASS", class) { fail broken("") }
+        if !room.is_empty() && !o.has_code("SPCCLASSNAME", room) { fail broken("") }
+    }
+    let n = 0u64
+    for i in 1..o.b.nets.len() { if o.b.nets[i] == name { n = i; break } }
+    if n == 0 { n = o.b.nets.len(); o.b.nets.push(name) }
+    o.nets.insert(id.clone(), n)
+    n
+}
+
+fn CadBoard.has_code(o: CadBoard, kind: str, id: str) -> bool {
+    for a in o.c.all(0, "ASSIGNMENTS") { for d in o.c.all(a, "CODEDEFS") { for i in o.c.all(d, kind) { if o.c.s(i, 0) == id { return true } } } }
+    false
+}
+
+/// The width of a kind of track in the file's units, when it has one that can be used.
+fn CadBoard.route_width(o: CadBoard, id: str) -> Option<i64> {
+    let k = o.routes.lookup(id) ?? return .None
+    let v = o.c.number(k, "SROUTEWIDTH", o.c.n(k, 2))
+    if v > 0 { .Some(v) } else { .None }
+}
+
+/// A corner of a track with its width, .None when it is that of the connection.
+@derive(Copy)
+struct CadStep { width: Option<i64>, to: CadCorner }
+
+/// The way of a connection: its layer, where it starts and its corners.
+struct CadRoute { layer: str, start: kicad_plot.P, steps: Vec<CadStep>, one: str, two: str, code: str }
+
+fn CadBoard.route(mut o: CadBoard, k: u64) -> Option<CadRoute> fails { Broken } {
+    let node: Option<u64> = .None
+    for i in o.c.nodes[k].kids {
+        let name = o.c.nodes[i].name.clone()
+        if name == "UNROUTE" && node.is_none() { return .None }
+        if name == "ROUTE" && node.is_none() { node = .Some(i) }
+    }
+    let k0 = node ?? return .Some(CadRoute { layer: "", start: pt(-1, -1), steps: [], one: o.c.s(k, 0), two: o.c.s(k, 1), code: o.c.s(k, 2) })
+    let r = CadRoute { layer: o.c.s(k0, 0), start: pt(-1, -1), steps: [], one: o.c.s(k, 0), two: o.c.s(k, 1), code: o.c.s(k, 2) }
+    let started = false
+    let width: Option<i64> = .None
+    let open = false
+    for i in o.c.nodes[k0].kids {
+        let name = o.c.nodes[i].name.clone()
+        if !started && name == "PT" { started = true; r.start = o.c.place(i); continue }
+        if is_corner(name) { r.steps.push(CadStep { width, to: o.c.corner(i)? }); width = .None; open = true; continue }
+        if name == "ROUTEWIDTH" { if width.is_some() { fail broken("") }; width = .Some(o.c.n(i, 0)); open = false; continue }
+        // What is said before the corner goes with it too, but no board has that.
+        if name == "FIX" || name == "TDROPATSTART" || name == "TDROPATEND" { if !open { fail broken("") } }
+        if name == "TDROPATSTART" || name == "TDROPATEND" { o.drops = true }
+    }
+    if width.is_some() || !started { fail broken("") }
+    .Some(r)
+}
+
+fn CadBoard.via(mut o: CadBoard, k: u64, net: str) -> i64 fails { Broken } {
+    let (code, pair) = (o.vias.lookup(o.c.s(k, 1)) ?? fail broken(""), o.pairs.lookup(o.c.s(k, 2)) ?? fail broken(""))
+    let base = CadLook {}
+    for i in o.c.nodes[code].kids { if o.c.pad_look(i) is .Some(l) { base = l } }
+    let size = cad_size(base.size, 500000)
+    if base.kind != 2 { o.b.tell(2, "The CADSTAR via code '${o.c.s(code, 1)}' has different shape from a circle defined. KiCad only supports circular vias so this via type has been changed to be a via with circular shape of ${said_length(size)?} diameter.") }
+    let own: Map<i64, i64> = Map.new()
+    let mode = 0u64
+    for x in o.c.other_looks(code, "VIAREASSIGN")? {
+        let to = o.to.lookup(x.0) ?? -1
+        if !is_copper(to) || x.1.size <= 0 { continue }
+        mode = 2
+        if to == F_CU { size = x.1.size * 10 } else { own.insert(to, x.1.size * 10) }
+    }
+    let sizes: Vec<(i64, i64)> = []
+    if mode == 2 { for l in copper_of(o.b.copper) { sizes.push((l, if l == F_CU { size } else { own.lookup(l) ?? size })) } }
+    let most: i64 = -1
+    for t in o.tech { most = o.c.number(t, "MAXPHYSLAYER", most) }
+    let (from, to) = (o.c.n(pair, 2), o.c.n(pair, 3))
+    let (a, b) = (from == 1 || from == most, to == 1 || to == most)
+    let v = Via { at: o.at_node(o.c.last(k, "PT") ?? fail broken("")), size, drill: cad_size(o.c.number(code, "DRILL", -1), 300000), from: F_CU, to: B_CU, kind: 0, net: o.net(net)?, locked: o.c.has(k, "FIX"), tent_front: false, tent_back: false, mode, sizes, usual_tents: true }
+    if !(a && b) {
+        v.kind = if !a && !b { 2 } else { 1 }
+        let (p, q) = (o.nth_layer(from)?, o.nth_layer(to)?)
+        if q == F_CU || (p != F_CU && (p == B_CU || (q != B_CU && q < p))) { let t = p; p = q; q = t }
+        v.from = p
+        v.to = q
+    }
+    o.b.vias.push(v)
+    size
+}
+
+/// The copper layer of a number, counted from 1.
+fn CadBoard.nth_layer(o: CadBoard, n: i64) -> i64 fails { Broken } {
+    if n == o.b.copper || n == 32 { return B_CU }
+    if n < 1 || n > 31 { fail broken("") }
+    if n == 1 { F_CU } else { 2 * n }
+}
+
+fn CadBoard.read_nets(mut o: CadBoard) fails { Broken } {
+    let all: Vec<(str, u64)> = o.net_list.clone()
+    // What the default kind of net has.
+    let usual: i64 = 20000
+    for x in all {
+        let (id, k) = (x.0.clone(), x.1)
+        let said = o.c.said(k, "SIGNAME")
+        if said.is_empty() { said = "$$${o.c.number(k, "SIGNUM", 0)}" }
+        let sizes: Map<str, i64> = Map.new()
+        for v in o.c.by_id([k], "VIA") { let size = o.via(v.1, id)?; if !sizes.contains(v.0) { sizes.insert(v.0.clone(), size) } }
+        for p in o.c.by_id([k], "PIN") {
+            let (comp, pad) = (o.c.s(p.1, 1), o.c.n(p.1, 2))
+            let .Some(foot) = o.placed.lookup(comp) else { o.b.tell(1, "The net '$said' references component ID '$comp' which does not exist. This has been ignored."); continue }
+            if pad <= 0 || pad > o.b.foots[foot].pads.len().to_i64() { o.b.tell(1, "The net '$said' references non-existent pad index '$pad' in component '${o.b.foots[foot].reference.text}'. This has been ignored."); continue }
+            let n = o.net(id)?
+            let i = (pad - 1).to_u64()
+            o.b.foots[foot].pads[i].net = n
+            if o.kind_of.lookup(o.c.s(o.comp(comp)?, 3)) is .Some(kind) { for e in o.library[kind].extra.clone() { if e.0 == pad { o.b.foots[foot].pads[e.1 - 1].net = n } } }
+            if !sizes.contains(p.0) { let s = o.b.foots[foot].pads[i].lands[0].size; sizes.insert(p.0.clone(), std.num.min(s.x, s.y)) }
+        }
+        let joints: Set<str> = Set.new()
+        for j in o.c.by_id([k], "JPT") { joints.insert(j.0.clone()) }
+        let routes: Vec<Option<CadRoute>> = []
+        for c in o.c.all(k, "CONN") { let r = o.route(c)?; routes.push(r) }
+        for i in 0..routes.len() {
+            let .Some(r) = routes[i].clone() else { continue }
+            let size: Vec<i64> = []
+            for end in [r.one.clone(), r.two.clone()] { size.push((sizes.lookup(end) ?? if joints.contains(end) { o.joint(routes, r, end, usual) } else { 2147483647 }) / 10) }
+            let width = o.route_width(r.code) ?? usual
+            o.lay(r, o.net(id)?, width, size[0], size[1])?
+        }
+    }
+}
+
+fn CadBoard.comp(o: CadBoard, id: str) -> u64 fails { Broken } {
+    for l in o.layout { for i in o.c.all(l, "COMP") { if o.c.s(i, 0) == id { return i } } }
+    fail broken("")
+}
+
+/// How wide the tracks at a joint are: the widest of the others, or the only one there.
+fn CadBoard.joint(o: CadBoard, all: [Option<CadRoute>], me: CadRoute, id: str, usual: i64) -> i64 {
+    let most: i64 = 0
+    for r in all {
+        let q = r ?? continue
+        if q.steps.is_empty() || (q.one == me.one && q.two == me.two) { continue }
+        let step = if q.one == id { q.steps[0] } else if q.two == id { q.steps[q.steps.len() - 1] } else { continue }
+        most = std.num.max(most, (step.width ?? (o.route_width(q.code) ?? usual)) * 10)
+    }
+    if most == 0 && !me.steps.is_empty() { most = (me.steps[if me.two == id { me.steps.len() - 1 } else { 0 }].width ?? (o.route_width(me.code) ?? usual)) * 10 }
+    if most == 0 { 200000 } else { most }
+}
+
+/// Lays the tracks of a connection, whose ends are as wide as `one` and `two`.
+fn CadBoard.lay(mut o: CadBoard, r: CadRoute, net: u64, width: i64, one: i64, two: i64) fails { Broken } {
+    if r.steps.is_empty() { return }
+    let steps: Vec<(CadStep, i64)> = []
+    for s in r.steps { steps.push((s, s.width ?? width)) }
+    let n = steps.len()
+    let (first, last) = (steps[0], steps[n - 1])
+    let way: Vec<(CadStep, i64)> = []
+    if one < first.1 { let s = first.0; s.to.end = r.start; way.push((s, one)) }
+    for s in steps { way.push(s) }
+    if two < last.1 { way.push((last.0, two)) }
+    let layer = o.layer(r.layer)?
+    let from = r.start
+    let all: Vec<(CadEdge, i64)> = []
+    for s in way { all.push((o.edge(from, s.0.to, cad_still()), cad_size(s.1, 200000))); from = s.0.to.end }
+    if o.drops { o.once(2, "The CADSTAR design contains teardrops. This importer does not yet support them, so the teardrops in the design have been ignored.") }
+    o.track_along(all, layer, net)
+}
+
+fn CadBoard.add_track(mut o: CadBoard, move t: Track) { if !alike(t.a, t.b) || (t.round && !alike(t.a, t.m)) { o.b.tracks.push(t) } }
+
+/// Moves the end of a track back towards the other one.
+fn drawn_back(p: kicad_plot.P, to: kicad_plot.P, by: i64) -> kicad_plot.P {
+    let v = minus(p, to)
+    let long = nearest(length(v)) - by
+    if long > 0 { plus(resized(v, long), to) } else { to }
+}
+
+/// Tracks along edges, each with its width. KiCad forgets which are locked. Where the width changes, the wider one starts later, as CADSTAR draws them.
+fn CadBoard.track_along(mut o: CadBoard, all: [(CadEdge, i64)], layer: i64, net: u64) {
+    let before: Option<Track> = .None
+    for x in all {
+        let e = x.0.clone()
+        let t = Track { a: e.a, m: e.mid(), b: e.b, center: e.c, round: e.round, width: x.1, layer, net }
+        if e.back { t.a = e.b; t.b = e.a }
+        if before is .Some(p) {
+            let q = p.clone()
+            let more = t.width / 2 - q.width / 2
+            if more > 0 { t.a = drawn_back(t.a, t.b, more) } else if more < 0 { q.b = drawn_back(q.b, q.a, -more) }
+            if !alike(t.a, q.b) { o.add_track(Track { a: q.b, m: q.b, b: t.a, center: q.b, round: false, width: std.num.min(t.width, q.width), layer, net }) }
+            o.add_track(q)
+        }
+        before = .Some(t)
+    }
+    if before is .Some(p) { o.add_track(p.clone()) }
+}
+
+/// The areas CADSTAR pours copper in, and its planes.
+fn CadBoard.read_pours(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "TEMPLATE") {
+        let k = x.1
+        let name = o.c.s(k, 2)
+        let z = o.zone_of(o.c.shape_in(k) ?? fail broken(""), 0)?
+        z.name = name.clone()
+        z.layers = layers_of([o.layer(o.c.s(k, 4))?])
+        z.priority = 1
+        let net = o.c.s(k, 3)
+        if !net.is_empty() && net != "NONE" { z.net = o.net(net)? }
+        let p = o.c.first(k, "POURING") ?? fail broken("")
+        let old = "enabled. This setting has no KiCad equivalent, so it has been ignored."
+        if o.c.has(p, "IGNORETRN") { o.b.tell(1, "The CADSTAR template '$name' has the setting 'Allow in No Routing Areas' $old") }
+        if o.c.has(p, "BOXPINS") { o.b.tell(1, "The CADSTAR template '$name' has the setting 'Box Isolated Pins' $old") }
+        if o.c.has(p, "REGENERATE") { o.b.tell(1, "The CADSTAR template '$name' has the setting 'Automatic Repour' $old") }
+        if o.c.n(p, 3) != 0 { o.b.tell(1, "The CADSTAR template '$name' has a non-zero value defined for the 'Sliver Width' setting. There is no KiCad equivalent for this, so this setting was ignored.") }
+        let least = o.c.n(p, 8)
+        if o.c.n(p, 7) != least { o.b.tell(1, "The CADSTAR template '$name' has different settings for 'Retain Poured Copper - Disjoint' and 'Retain Poured Copper - Isolated'. KiCad does not distinguish between these two settings. The setting for disjoint copper has been applied as the minimum island area of the KiCad Zone.") }
+        if least != -1 { z.islands = 2; z.least = least * 10 * least * 10 / 1000000 }
+        z.clear = cad_size(o.c.n(p, 4), 500) + o.space
+        z.thin = cad_size(o.c.n(o.coppers.lookup(o.c.s(p, 0)) ?? fail broken(""), 2), 250000)
+        z.hatched = false
+        let lines: Option<u64> = .None
+        for i in o.c.nodes[p].kids { if o.c.nodes[i].name == "HATCHCODEREF" { lines = .Some(i) } else if o.c.nodes[i].name == "FILLED" { lines = .None } }
+        if lines is .Some(h) { o.hatch_zone(mut z, o.c.s(h, 0))? }
+        let warm = !o.c.has(p, "NOPINRELIEF")
+        if warm != !o.c.has(p, "NOVIARELIEF") || o.c.n(p, 5) != o.c.n(p, 6) { o.b.tell(1, "The CADSTAR template '$name' has different settings for thermal relief in pads and vias. KiCad only supports one single setting for both. The setting for pads has been applied.") }
+        let spoke = cad_size(o.c.n(o.coppers.lookup(o.c.s(p, 1)) ?? fail broken(""), 2), 500000)
+        let gap = cad_size(o.c.n(p, 2), 500000)
+        z.join = 1
+        if warm && gap > 0 {
+            if spoke < z.thin {
+                o.b.tell(1, "The CADSTAR template '$name' has thermal reliefs in the original design but the spoke width (${said_length(spoke * 10)?}) is thinner than the minimum thickness of the zone (${said_length(z.thin * 10)?}). KiCad requires the minimum thickness of the zone to be preserved.  Therefore the minimum thickness has been applied as the new spoke width and will be applied next time the zones are filled.")
+                spoke = z.thin
+            }
+            z.gap = gap
+            z.spoke = spoke
+            z.join = 0
+        }
+        o.areas.push((x.0.clone(), o.b.zones.len()))
+        o.b.zones.push(z)
+    }
+    for plane in o.planes.clone() {
+        let name = o.layer_name(plane)
+        let net = ""
+        for n in o.net_list { if o.c.said(n.1, "SIGNAME") == name { net = n.0.clone(); break } }
+        for x in o.c.by_id(o.layout, "BOARD") {
+            let z = o.zone_of(o.c.shape_in(x.1) ?? fail broken(""), 50000)?
+            z.name = name.clone()
+            z.layers = layers_of([o.layer(plane)?])
+            z.hatched = false
+            z.join = 1
+            z.net = o.net(net)?
+            o.b.zones.push(z)
+        }
+    }
+}
+
+fn CadBoard.read_coppers(mut o: CadBoard) fails { Broken } {
+    let held: Map<str, u64> = Map.new()
+    for a in o.areas { held.insert(a.0.clone(), a.1) }
+    for x in o.c.by_id(o.layout, "COPPER") {
+        let k = x.1
+        let width = cad_size(o.c.n(o.coppers.lookup(o.c.s(k, 1)) ?? fail broken(""), 2), 200000)
+        let shape = o.c.shape_in(k) ?? fail broken("")
+        let kind = o.c.nodes[shape].name.clone()
+        let layer = o.layer(o.c.s(k, 2))?
+        let poured = o.c.said(k, "POURED")
+        if !poured.is_empty() {
+            let i = held.lookup(poured) ?? fail broken("")
+            let fill = kicad_plot.PolySet.new()
+            if kind == "OPENSHAPE" {
+                for e in o.edges(o.c.corners(shape)?, cad_still()) {
+                    let one = kicad_plot.PolySet.new()
+                    if e.round { one.arc(e.a, e.mid(), e.b, width, FINE, true) } else { one.oval(e.a, e.b, width, FINE, 0) }
+                    fill = fill.with(kicad_plot.Joining.Union, one)
+                }
+            } else { fill = o.shape_area(shape, -1, cad_still())?.grown(width / 2, kicad_plot.Corners.Round, FINE) }
+            let z = o.b.zones[i].clone()
+            if z.fill_at(layer) is .Some(n) { fill = fill.with(kicad_plot.Joining.Union, z.fills[n].1).fractured(); o.b.zones[i].fills[n].1 = fill } else { o.b.zones[i].fills.push((layer, fill.fractured())) }
+            o.b.zones[i].filled = true
+            continue
+        }
+        o.once(1, "The CADSTAR design contains COPPER elements, which have no direct KiCad equivalent. These have been imported as a KiCad Zone if solid or hatch filled, or as a KiCad Track if the shape was an unfilled outline (open or closed).")
+        let net = if o.c.first(k, "NETREF") is .Some(n) { o.net(o.c.s(n, 0))? } else { 0 }
+        if kind == "OPENSHAPE" || kind == "OUTLINE" {
+            let parts: Vec<u64> = [shape]
+            for h in o.c.holes(shape) { parts.push(h) }
+            for part in parts {
+                let all: Vec<(CadEdge, i64)> = []
+                for e in o.edges(o.c.corners(part)?, cad_still()) { all.push((e, width)) }
+                o.track_along(all, layer, net)
+            }
+            continue
+        }
+        let z = o.zone_of(shape, width)?
+        z.name = x.0.clone()
+        z.layers = layers_of([layer])
+        z.edge = false
+        z.all_lines = false
+        if kind == "HATCHED" { o.hatch_zone(mut z, o.c.s(shape, 0))? }
+        z.islands = 1
+        z.join = 1
+        z.net = net
+        z.priority = o.areas.len().to_i64() + 1
+        z.fills.push((layer, area_of(z.rings).fractured()))
+        o.b.zones.push(z)
+    }
+}
+
+/// How far two zones keep from each other.
+fn CadBoard.between(o: CadBoard, a: Zone, b: Zone) -> i64 fails { Broken } {
+    let k = o.spaces.lookup("C_C") ?? fail broken("")
+    std.num.max(a.clear, b.clear) + cad_size(o.c.n(k, 1), 200000) - o.space
+}
+
+/// How much of the fill of `low` would go if `high` were filled first.
+fn CadBoard.wrong(o: CadBoard, low: Zone, high: Zone, layer: i64) -> f64 fails { Broken } {
+    let cut = area_of(high.rings).grown(o.between(low, high)?, kicad_plot.Corners.Round, FINE)
+    let rest = area_of(low.rings).with(kicad_plot.Joining.Subtract, cut)
+    surface(low.filling(layer).with(kicad_plot.Joining.Subtract, rest))
+}
+
+fn Zone.filling(z: Zone, layer: i64) -> kicad_plot.PolySet { if z.fill_at(layer) is .Some(n) { z.fills[n].1.clone() } else { kicad_plot.PolySet.new() } }
+
+/// Finds which of the poured zones on a layer were filled first.
+fn CadBoard.rank_pours(mut o: CadBoard, layer: i64) fails { Broken } {
+    let n = o.areas.len()
+    let wins: Set<(u64, u64)> = Set.new()
+    let met: Set<u64> = Set.new()
+    for i in 0..n {
+        let a = o.b.zones[o.areas[i].1].clone()
+        if !a.layers.has(layer) { continue }
+        for j in i + 1..n {
+            let b = o.b.zones[o.areas[j].1].clone()
+            if !b.layers.has(layer) { continue }
+            let room = o.between(a, b)?
+            let one = area_of(a.rings).grown(room, kicad_plot.Corners.Round, FINE)
+            let two = area_of(b.rings).grown(room, kicad_plot.Corners.Round, FINE)
+            if surface(one.with(kicad_plot.Joining.Intersect, two)) == 0.0 { continue }
+            let (p, q) = (surface(a.filling(layer)), surface(b.filling(layer)))
+            let first = if p > 0.0 && q > 0.0 { o.wrong(a, b, layer)? > o.wrong(b, a, layer)? } else if p > 0.0 { true } else if q > 0.0 { false } else { surface(area_of(a.rings)) <= surface(area_of(b.rings)) }
+            wins.insert(if first { (i, j) } else { (j, i) })
+            met.insert(i)
+            met.insert(j)
+        }
+    }
+    if met.is_empty() { return }
+    let order: Vec<u64> = []
+    for i in 0..n { if met.contains(i) { order.push(i) } }
+    // The sorting of KiCad's compiler goes this way for as many as these.
+    if order.len() > 16 { fail broken("") }
+    for i in 1..order.len() {
+        let v = order[i]
+        let j = i
+        if wins.contains((order[0], v)) { while j > 0 { order[j] = order[j - 1]; j -= 1 } } else { while wins.contains((order[j - 1], v)) { order[j] = order[j - 1]; j -= 1 } }
+        order[j] = v
+    }
+    for i in 1..order.len() {
+        let (last, now) = (order[i - 1], order[i])
+        let rank = o.b.zones[o.areas[last].1].priority + (if wins.contains((now, last)) { 1 } else { 0 })
+        o.b.zones[o.areas[now].1].priority = rank
+    }
+    for w in wins.items_view() {
+        if o.b.zones[o.areas[w.1].1].priority > o.b.zones[o.areas[w.0].1].priority {
+            let name = o.b.names.lookup(layer) ?? layer_text(layer)
+            o.b.tell(2, "Unable to determine zone fill priorities for layer '$name'. A best attempt has been made but it is possible that DRC errors exist and that manual editing of the zone priorities is required.")
+            return
+        }
+    }
+}

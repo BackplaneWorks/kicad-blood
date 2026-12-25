@@ -1,0 +1,288 @@
+namespace kicad_import
+
+// Reads CADSTAR's archives: lists in round brackets whose first word is their name.
+// What KiCad would not read fails without words, and is left to KiCad.
+
+/// `words` are all that stands in a list, the names of the lists in it too.
+pub struct CadNode { name: str, words: Vec<str>, kids: Vec<u64> }
+
+pub struct Cadstar { nodes: Vec<CadNode> }
+
+/// Whether a file is one of CADSTAR's boards, by its first words.
+pub fn is_cadstar(d: [u8]) -> bool {
+    let word = "(CADSTARPCB"
+    let at: u64 = 0
+    while at < d.len() && (d[at] == ' ' || d[at] == '\n' || d[at] == '\r' || d[at] == '\t') { at += 1 }
+    if at + word.len() > d.len() { return false }
+    for i in 0..word.len() { if d[at + i] != word.byte(i) { return false } }
+    true
+}
+
+const HIGH_1252: [u64; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+]
+
+/// Text of Windows' Western letters.
+fn strict_western(d: [u8]) -> str fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        if b < 0x80 { if b == 0 { fail broken("") }; out.push_byte(b); continue }
+        let code = if b < 0xa0 { HIGH_1252[(b - 0x80).to_u64()] } else { b.to_u64() }
+        if code == 0 { fail broken("") }
+        if code < 0x800 { out.push_byte((0xc0 | code >> 6).to_u8()) }
+        else { out.push_byte((0xe0 | code >> 12).to_u8()); out.push_byte((0x80 | code >> 6 & 63).to_u8()) }
+        out.push_byte((0x80 | code & 63).to_u8())
+    }
+    out.into_str_lossy()
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    -1
+}
+
+/// The text in quotes that starts at `at`, and where it ends.
+fn quoted_word(d: [u8], at: u64) -> (str, u64) fails { Broken } {
+    let out: Vec<u8> = []
+    let i = at + 1
+    while i < d.len() && d[i] != '\n' {
+        if d[i] == '"' { return (strict_western(out)?, i + 1) }
+        if d[i] != '\\' { out.push(d[i]); i += 1; continue }
+        i += 1
+        if i >= d.len() { break }
+        let c = d[i]
+        let plain: u8 = match c { '"' => '"', '\\' => '\\', 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => 0 }
+        if plain != 0 { out.push(plain); i += 1; continue }
+        let base: i64 = if c == 'x' { 16 } else { 8 }
+        let most: u64 = if c == 'x' { 2 } else { 3 }
+        if c == 'x' { i += 1 }
+        let (v, n): (i64, u64) = (0, 0)
+        while n < most && i < d.len() {
+            let k = hex_value(d[i])
+            if k < 0 || k >= base { break }
+            v = v * base + k; n += 1; i += 1
+        }
+        out.push(if n > 0 { (v & 255).to_u8() } else if c == 'x' { 'x' } else { '\\' })
+    }
+    fail broken("")
+}
+
+/// The lists of a file.
+fn read_lists(d: [u8]) -> Cadstar fails { Broken } {
+    let c = Cadstar { nodes: [] }
+    let open: Vec<u64> = []
+    let (at, fresh, done, named) = (0u64, true, false, true)
+    while at < d.len() {
+        let b = d[at]
+        if b == '\n' { fresh = true; at += 1; continue }
+        if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
+        if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
+        fresh = false
+        if b == '(' {
+            // Another list at the end, or a list without a name.
+            if done || !named { fail broken("") }
+            named = false
+            at += 1
+            continue
+        }
+        if b == ')' {
+            if open.is_empty() || !named { fail broken("") }
+            open.truncate(open.len() - 1)
+            if open.is_empty() { done = true }
+            at += 1
+            continue
+        }
+        let word = ""
+        if b == '"' {
+            let (w, next) = quoted_word(d, at)?
+            word = w; at = next
+        } else {
+            let from = at
+            while at < d.len() && d[at] != ' ' && d[at] != '\n' && d[at] != '\r' && d[at] != '\t' && d[at] != 0 && d[at] != '(' && d[at] != ')' { at += 1 }
+            word = strict_western(d[from..at])?
+        }
+        if done { fail broken("") }
+        if !named {
+            let k = c.nodes.len()
+            if !open.is_empty() {
+                let up = open[open.len() - 1]
+                c.nodes[up].words.push(word.clone())
+                c.nodes[up].kids.push(k)
+            }
+            c.nodes.push(CadNode { name: word, words: [], kids: [] })
+            open.push(k)
+            named = true
+            if open.len() > 200 { fail broken("") }
+            continue
+        }
+        if open.is_empty() { fail broken("") }
+        c.nodes[open[open.len() - 1]].words.push(word)
+    }
+    if !done || !named || c.nodes[0].name != "CADSTARPCB" { fail broken("") }
+    c
+}
+
+/// A whole number, as strict as KiCad is.
+fn cad_long(s: str) -> Option<i64> {
+    let (at, less) = (0u64, false)
+    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { less = s.byte(0) == '-'; at = 1 }
+    if at == s.len() || s.len() > 12 { return .None }
+    let v: i64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_i64()
+        at += 1
+    }
+    .Some(if less { -v } else { v })
+}
+
+/// What the words of each list are: `s` a text and `l` a number that must be there, `-` one that is not read,
+/// `n` a number or NONE, `*` numbers all of them.
+const CAD_WORDS: [(str, str); 188] = [
+    ("FORMAT", "sll"), ("JOBFILE", "s"), ("JOBTITLE", "s"), ("GENERATOR", "s"), ("TIMESTAMP", "llllll"),
+    ("VMASTER", "sss"), ("VARIANT", "ssss"), ("LINECODE", "ssl"), ("STYLE", "s"), ("HATCH", "l-l"), ("HATCHCODE", "ss"), ("FONT", "sll"), ("TEXTCODE", "sslll"),
+    ("ROUTEREASSIGN", "s"), ("NECKWIDTH", "l"), ("SROUTEWIDTH", "l"), ("MINWIDTH", "l"), ("MAXWIDTH", "l"), ("ROUTECODE", "ss"), ("E", "ll"), ("PT", "ll"), ("HATCHED", "s"),
+    ("UNITS", "s"), ("ANGUNITS", "s"), ("STEPGRID", "sll"), ("FRACTIONALGRID", "sll"), ("UNITSPRECISION", "l"), ("INTERLINEGAP", "l"), ("BARLINEGAP", "l"), ("ANGULARPRECISION", "l"), ("PINNOOFFSET", "l"), ("PINNOANGLE", "l"),
+    ("ALIGN", "s"), ("JUSTIFICATION", "s"), ("READABILITY", "s"), ("ATTRLOC", "ss"), ("ORIENT", "l"), ("COLUMNORDER", "ll"), ("COLUMNWIDTH", "ll"), ("ATTRNAME", "ss"), ("ATTROWNER", "s"), ("ATTRUSAGE", "s"),
+    ("ATTR", "ss"), ("TEXTLOC", "ss"), ("ATTRREF", "s"), ("NETCLASS", "ss"), ("SPCCLASSNAME", "ss"), ("SWAPRULE", "s"), ("REUSEBLOCK", "sss"), ("REUSEBLOCKREF", "ss"), ("GROUP", "ss"), ("GROUPREF", "s"),
+    ("FIGURE", "sss"), ("TEXT", "ssss"), ("SYMDEF", "sss"), ("VERSION", "l"), ("GATEDEFINITION", "sssl"), ("PINTYPE", "s"), ("PARTDEFINITIONPIN", "l"), ("PINNAME", "s"), ("PINLABEL", "s"), ("PINSIGNAL", "s"), ("PINTERM", "sl"),
+    ("PINLOAD", "l"), ("PINPOSITION", "l"), ("PINIDENTIFIER", "s"), ("PARTPIN", "l"), ("PINEQUIVALENCE", "*"), ("SWAPGATE", "*"), ("SWAPGROUP", "s"), ("PARTDEFINITION", "s"), ("MAXPIN", "l"), ("PART", "ss"),
+    ("JPT", "ss"), ("CONN", "sss"), ("NET", "s"), ("NETCODE", "s"), ("SIGNAME", "s"), ("SIGNUM", "l"), ("NETCLASSREF", "s"), ("SPACINGCLASS", "s"), ("DOCSYMBOL", "sss"), ("SCALE", "ll"),
+    ("DFLTSETTINGS", "s"), ("ATTRCOL", "ss"), ("PARTNAMECOL", "s"), ("SWAPPAIR", "ss"), ("RULESET", "ss"), ("ROUCODEREF", "s"), ("VIACODEREF", "s"), ("MATERIAL", "sss"), ("LAYER", "ss"), ("LAYERHEIGHT", "l"), ("MAKE", "sl"),
+    ("EMBEDS", "s"), ("BIAS", "s"), ("POWER", "l"), ("ELEC", "l"), ("NONELEC", "l"), ("DESCRIPTION", "s"), ("LASUBTYP", "s"), ("COPREASSIGN", "sl"), ("COPPERCODE", "ssl"), ("SPACEREASSIGN", "sl"), ("SPACINGCODE", "sl"),
+    ("ANNULUS", "ll"), ("BULLET", "lll"), ("FINGER", "lll"), ("RECTANGLE", "lll"), ("ROUNDED", "llll"), ("DIAMOND", "l"), ("OCTAGON", "l"), ("SQUARE", "l"), ("ROUND", "l"), ("PADREASSIGN", "s"), ("VIAREASSIGN", "s"),
+    ("PADCODE", "ss"), ("VIACODE", "ss"), ("CLEARANCE", "l"), ("RELIEFWIDTH", "l"), ("DRILL", "l"), ("OVERSIZE", "l"), ("DRILLLENGTH", "l"), ("DRILLORIENTATION", "l"), ("DRILLXOFFSET", "l"), ("DRILLYOFFSET", "l"),
+    ("LAYERPAIR", "ssll"), ("SPCCLASSSPACE", "sssl"), ("MINROUTEWIDTH", "l"), ("MINNECKED", "l"), ("MINUNNECKED", "l"), ("MINMITER", "l"), ("MAXMITER", "l"), ("MAXPHYSLAYER", "l"), ("TRACKGRID", "l"), ("VIAGRID", "l"),
+    ("COMPCOPPER", "ss"), ("ASSOCPIN", "*"), ("COMPAREA", "ss-s"), ("PAD", "l-ss"), ("PADIDENTIFIER", "s"), ("DIMARROW", "---l"), ("ARROWSTYLE", "s"), ("ARROWANGLEA", "l"), ("ARROWANGLEB", "l"), ("DIMTEXT", "-ll"), ("TXTSTYLE", "s"),
+    ("EXTLINE", "s--ll"), ("LINEARLINE", "s"), ("ANGULARLINE", "s"), ("LEADERLINE", "s----ll"), ("DIMLINETYPE", "s"), ("LEADERANG", "l"), ("LINEARDIM", "-ssl"), ("LEADERDIM", "-ssl"), ("ANGLEDIM", "-ssl"), ("DIMREF", "s"), ("SYMHEIGHT", "l"),
+    ("BOARD", "ss"), ("AREA", "sss-s"), ("AREAHEIGHT", "l"), ("PINATTR", "l"), ("TESTLAND", "s"), ("PADEXCEPTION", "l"), ("PADCODEREF", "s"), ("SIDE", "s"), ("COMP", "ssss"), ("VCOMPMASTER", "ss"), ("COMPPINLABEL", "ls"),
+    ("TRUNK", "ss"), ("PIN", "ssl"), ("TRUNKREF", "s"), ("VIA", "sss"), ("COPTERM", "ssl"), ("ROUTEWIDTH", "l"), ("TDROPATSTART", "l"), ("TDROPATEND", "l"), ("ROUTE", "s"), ("UNROUTE", "s"),
+    ("POURING", "sslllllnn"), ("HATCHCODEREF", "s"), ("TEMPLATE", "sssss"), ("TERM", "l"), ("NETREF", "s"), ("COPPER", "sss"), ("POURED", "s"), ("DRILLTABLE", "ss"), ("NETSYNCH", "s"),
+]
+
+/// The lists that must be in others, and how many times.
+const CAD_KIDS: [(str, str, u64); 31] = [
+    ("CADSTARPCB", "HEADER", 1), ("LINECODE", "STYLE", 1), ("HATCH", "ORIENT", 1), ("ACWARC", "PT", 2), ("CWARC", "PT", 2), ("ACWSEMI", "PT", 1), ("CWSEMI", "PT", 1), ("DESIGNAREA", "PT", 2), ("DESIGNORIGIN", "PT", 1), ("DESIGNREF", "PT", 1), ("DESIGNLIMIT", "PT", 1),
+    ("ATTRLOC", "PT", 1), ("TEXTLOC", "PT", 1), ("TEXT", "PT", 1), ("DOCSYMBOL", "PT", 1), ("COMP", "PT", 1), ("PAD", "PT", 1), ("VIA", "PT", 1), ("JPT", "PT", 1), ("RELPERMIT", "E", 1), ("LOSSTANGENT", "E", 1), ("RESISTIVITY", "E", 1),
+    ("DIMARROW", "ARROWSTYLE", 1), ("DIMARROW", "ARROWANGLEA", 1), ("DIMARROW", "ARROWANGLEB", 1), ("EXTLINE", "PT", 2), ("LINEARLINE", "PT", 2), ("LEADERLINE", "PT", 2), ("ANGULARLINE", "PT", 3), ("RESOLUTION", "METRIC", 1), ("ROUTE", "PT", 1),
+]
+
+/// The largest number that is still a place on a board.
+const CAD_MOST: i64 = 210000000
+
+/// Whether KiCad would read all lists of a file.
+fn Cadstar.check(c: Cadstar) fails { Broken } {
+    let forms: Map<str, str> = Map.new()
+    for f in CAD_WORDS { forms.insert(f.0.clone(), f.1.clone()) }
+    let musts: Map<str, Vec<(str, u64)>> = Map.new()
+    for f in CAD_KIDS {
+        let all = (musts.lookup(f.0) ?? []).clone()
+        all.push((f.1.clone(), f.2))
+        musts.insert(f.0.clone(), all)
+    }
+    let todo: Vec<u64> = [0]
+    while !todo.is_empty() {
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let name = c.nodes[k].name.clone()
+        if name == "DEFAULTS" || name == "DISPLAY" { continue }
+        for i in c.nodes[k].kids { todo.push(i) }
+        if forms.lookup(name) is .Some(form) { c.check_words(k, form)? }
+        if musts.lookup(name) is .Some(kids) { for m in kids { if c.all(k, m.0).len() < m.1 { fail broken("") } } }
+        if name == "MATERIAL" || name == "LAYERDEFS" || name == "ASSIGNMENTS" { if c.nodes[k].kids.is_empty() { fail broken("") } }
+        if name == "FIGURE" || name == "BOARD" || name == "AREA" || name == "COMPAREA" || name == "COMPCOPPER" || name == "TEMPLATE" || name == "COPPER" { if c.shape_in(k).is_none() { fail broken("") } }
+        if name == "SYMDEF" && !c.has(k, "STUB") && !c.has(k, "PT") { fail broken("") }
+        if name == "PADREASSIGN" || name == "VIAREASSIGN" { if c.nodes[k].kids.is_empty() { fail broken("") } }
+    }
+}
+
+fn Cadstar.check_words(c: Cadstar, k: u64, form: str) fails { Broken } {
+    let n = c.nodes[k].words.len()
+    if form == "*" { for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken("") } }; return }
+    if n < form.len() { fail broken("") }
+    for i in 0..form.len() {
+        let kind = form.byte(i)
+        if kind == 's' || kind == '-' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
+        let v = cad_long(c.nodes[k].words[i]) ?? fail broken("")
+        // KiCad takes -1 for a number that is not there.
+        if v > CAD_MOST || v < -CAD_MOST || (v == -1 && c.nodes[k].name == "PT") { fail broken("") }
+    }
+}
+
+fn Cadstar.s(c: Cadstar, k: u64, i: u64) -> str { if i < c.nodes[k].words.len() { c.nodes[k].words[i].clone() } else { "" } }
+
+/// A number, -1 for one that is not there.
+fn Cadstar.n(c: Cadstar, k: u64, i: u64) -> i64 { if i < c.nodes[k].words.len() { cad_long(c.nodes[k].words[i]) ?? -1 } else { -1 } }
+
+/// The lists of this name in a list.
+fn Cadstar.all(c: Cadstar, k: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in c.nodes[k].kids { if c.nodes[i].name == name { out.push(i) } }
+    out
+}
+fn Cadstar.first(c: Cadstar, k: u64, name: str) -> Option<u64> {
+    for i in c.nodes[k].kids { if c.nodes[i].name == name { return .Some(i) } }
+    .None
+}
+fn Cadstar.last(c: Cadstar, k: u64, name: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in c.nodes[k].kids { if c.nodes[i].name == name { out = .Some(i) } }
+    out
+}
+fn Cadstar.has(c: Cadstar, k: u64, name: str) -> bool { c.first(k, name).is_some() }
+/// The first word of the last list of this name.
+fn Cadstar.said(c: Cadstar, k: u64, name: str) -> str { if c.last(k, name) is .Some(i) { c.s(i, 0) } else { "" } }
+/// The first number of the last list of this name.
+fn Cadstar.number(c: Cadstar, k: u64, name: str, usual: i64) -> i64 { if c.last(k, name) is .Some(i) { c.n(i, 0) } else { usual } }
+fn Cadstar.place(c: Cadstar, k: u64) -> kicad_plot.P { pt(c.n(k, 0), c.n(k, 1)) }
+
+fn Cadstar.shape_in(c: Cadstar, k: u64) -> Option<u64> {
+    for i in c.nodes[k].kids { let n = c.nodes[i].name.clone(); if n == "OPENSHAPE" || n == "OUTLINE" || n == "SOLID" || n == "HATCHED" { return .Some(i) } }
+    .None
+}
+
+/// The lists of this name in one of the file's great parts, by what they are called: the first of each, in the order of the names.
+fn Cadstar.by_id(c: Cadstar, parts: [u64], name: str) -> Vec<(str, u64)> {
+    let met: Set<str> = Set.new()
+    let out: Vec<(str, u64)> = []
+    for p in parts { for i in c.nodes[p].kids { if c.nodes[i].name == name { let id = c.s(i, 0); if met.insert(id.clone()) { out.push((id, i)) } } } }
+    out.sort()
+    out
+}
+
+fn Cadstar.table(c: Cadstar, parts: [u64], name: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for x in c.by_id(parts, name) { out.insert(x.0.clone(), x.1) }
+    out
+}
+
+/// A board's file as lists that KiCad would read as well.
+pub fn read_cadstar_lists(d: [u8]) -> Cadstar fails { Broken } {
+    let c = read_lists(d)?
+    let head = c.first(0, "HEADER") ?? fail broken("")
+    let kind = if c.last(head, "FORMAT") is .Some(f) { c.s(f, 0) } else { fail broken("") }
+    if kind == "LIBRARY" { fail broken("The selected file is a CADSTAR library file (as opposed to a layout file). You can import this library by adding it to the library table.") }
+    if kind != "LAYOUT" { fail broken("The selected file is an unknown CADSTAR format so cannot be imported into KiCad.") }
+    c.check()?
+    c
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+test "CADSTAR's lists, with quotes and comments" {
+    let c = read_lists(bytes_of("# a board\n(CADSTARPCB (PT 5 -7)\n  # more\n  (TEXT \"a\\\"b\\x41\\101\" x)\n)\n"))?
+    assert c.nodes.len() == 3 && c.nodes[0].kids.len() == 2 && c.nodes[0].words.len() == 2 && c.nodes[0].words[1] == "TEXT"
+    assert c.n(1, 1) == -7 && c.s(2, 0) == "a\"bAA" && c.s(2, 1) == "x"
+    assert is_cadstar(bytes_of("\n (CADSTARPCB")) && !is_cadstar(bytes_of("(CADSTARSCM"))
+    assert (try read_lists(bytes_of("(CADSTARPCB (PT 5 -7)"))).ok().is_none() && (try read_lists(bytes_of("(CADSTARPCB))"))).ok().is_none()
+    assert strict_western([0x80, 0xe9])? == "€é"
+    assert cad_long("12x").is_none() && cad_long("+12") == .Some(12) && cad_long("-").is_none()
+}

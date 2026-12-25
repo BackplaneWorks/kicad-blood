@@ -37,7 +37,7 @@ pub fn is_gerber_file(path: &Path) -> bool {
         return false;
     };
     let e = ext.to_ascii_lowercase();
-    matches!(
+    if matches!(
         e.as_str(),
         "gbr"
             | "gbrjob"
@@ -50,18 +50,17 @@ pub fn is_gerber_file(path: &Path) -> bool {
             | "gtp"
             | "gbp"
             | "gko"
-            | "gm1"
-            | "gm2"
-            | "gm3"
             | "drl"
             | "xln"
-            | "g1"
-            | "g2"
-            | "g3"
-            | "g4"
-            | "g5"
-            | "g6"
-    )
+    ) {
+        return true;
+    }
+    if let Some(rest) = e.strip_prefix("gm").or_else(|| e.strip_prefix('g')) {
+        return !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && rest.parse::<u32>().is_ok_and(|n| n >= 1);
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2312,6 +2311,10 @@ M30
         assert_eq!(drill_only.items().len(), 3);
         assert!(is_gerber_file(&job_path));
         assert!(is_gerber_file(Path::new("board.gtl")));
+        assert!(is_gerber_file(Path::new("board.g7")));
+        assert!(is_gerber_file(Path::new("board.G8")));
+        assert!(is_gerber_file(Path::new("board.gm12")));
+        assert!(!is_gerber_file(Path::new("board.gif")));
         assert!(!is_gerber_file(Path::new("board.kicad_pcb")));
 
         std::fs::remove_dir_all(&dir).unwrap();

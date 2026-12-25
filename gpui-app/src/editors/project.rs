@@ -115,33 +115,42 @@ impl Project {
             .extension()
             .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
         let is_gerb = super::gerbview::is_gerber_file(path);
-        let file = if path.extension().is_some_and(|e| e == "kicad_pro") {
-            path.to_path_buf()
+        let (file, dir) = if path.extension().is_some_and(|e| e == "kicad_pro") {
+            let d = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            (path.to_path_buf(), d)
         } else {
             let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
             let twin = dir.join(format!("{}.kicad_pro", stem(path)));
             let mut found = if twin.is_file() { vec![twin] } else { sorted(dir, "kicad_pro") };
             match found.len() {
-                1 => found.remove(0),
+                1 => {
+                    let f = found.remove(0);
+                    let d = f.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    (f, d)
+                }
                 0 => {
                     if (is_mb || is_gerb) && path.is_file() {
-                        path.to_path_buf()
+                        (path.to_path_buf(), dir.to_path_buf())
                     } else {
                         let mb: Vec<_> = sorted(dir, "kicad_mbsch")
                             .into_iter()
                             .chain(sorted(dir, "kicad_mbasm"))
                             .collect();
                         if mb.len() == 1 {
-                            mb[0].clone()
+                            (mb[0].clone(), dir.to_path_buf())
                         } else if mb.len() > 1 {
-                            mb.iter()
+                            let f = mb
+                                .iter()
                                 .find(|p| p.extension().is_some_and(|e| e == "kicad_mbsch"))
                                 .cloned()
-                                .unwrap_or_else(|| mb[0].clone())
+                                .unwrap_or_else(|| mb[0].clone());
+                            (f, dir.to_path_buf())
                         } else {
-                            let gerbs = sorted_gerbers(dir);
-                            if let Some(first) = gerbs.into_iter().next() {
-                                first
+                            let has_gerbs = !sorted_gerbers(dir).is_empty()
+                                || !sorted_gerbers(&dir.join("mfg/gerbers")).is_empty()
+                                || !sorted_gerbers(&dir.join("gerbers")).is_empty();
+                            if has_gerbs {
+                                (dir.to_path_buf(), dir.to_path_buf())
                             } else {
                                 return Err(format!("{} holds no KiCad project", dir.display()));
                             }
@@ -151,14 +160,13 @@ impl Project {
                 n => return Err(format!("{} holds {n} projects, open one of them", dir.display())),
             }
         };
-        if !file.is_file() {
+        if !file.exists() {
             return Err(format!("{} does not exist", file.display()));
         }
-        let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         let standalone_mb = file
             .extension()
             .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
-        let standalone_gerb = super::gerbview::is_gerber_file(&file);
+        let standalone_gerb = file.is_dir() || super::gerbview::is_gerber_file(&file);
         let standalone = standalone_mb || standalone_gerb;
         let mut entries = Vec::new();
         let section = |entries: &mut Vec<Entry>, label: &str| {
@@ -1015,7 +1023,27 @@ mod tests {
             sp.entries.iter().filter(|e| e.kind == FileKind::Gerber).count(),
             2
         );
+
+        // Standalone directory with Gerbers only in mfg/gerbers/ and gerbers/ keeps root dir for F5 reload.
+        let sub = dir("gerbers-sub");
+        std::fs::create_dir_all(sub.join("mfg/gerbers")).unwrap();
+        std::fs::create_dir_all(sub.join("gerbers")).unwrap();
+        std::fs::write(sub.join("mfg/gerbers/top.gbr"), "M02*\n").unwrap();
+        std::fs::write(sub.join("gerbers/holes.drl"), "M30\n").unwrap();
+        let sub_p = Project::load(&sub).unwrap();
+        assert_eq!(sub_p.file, sub);
+        let sub_gerbs: Vec<_> = sub_p
+            .entries
+            .iter()
+            .filter(|e| e.kind == FileKind::Gerber)
+            .map(|e| e.note.as_str())
+            .collect();
+        assert_eq!(sub_gerbs, ["mfg/gerbers/top.gbr", "gerbers/holes.drl"]);
+        let reloaded = Project::load(&sub_p.file).unwrap();
+        assert_eq!(reloaded.entries.len(), sub_p.entries.len());
+
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&s).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
     }
 }

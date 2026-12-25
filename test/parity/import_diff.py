@@ -114,8 +114,9 @@ def main():
     libs = []
     for f in (ours, theirs):
         folder = os.path.dirname(f) or "."
-        base = os.path.basename(f)[: -len(".kicad_pcb")]
-        lib = os.path.join(folder, base + "-import-fps.pretty")
+        # Named after the file that was imported, not after the board made of it.
+        found = [x for x in sorted(os.listdir(folder)) if x.endswith("-import-fps.pretty")]
+        lib = os.path.join(folder, found[0] if found else "none")
         table = os.path.join(folder, "fp-lib-table")
         libs.append((lib, sorted(os.listdir(lib)) if os.path.isdir(lib) else [], open(table).read() if os.path.isfile(table) else ""))
     if libs[0][2].split() != libs[1][2].split():
