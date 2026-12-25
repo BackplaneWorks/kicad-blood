@@ -5,7 +5,7 @@ type Properties = Vec<(String, String, bool)>;
 pub(super) const DIFFERENT: &str = "(different)";
 
 /// The fields all have, with their value where it is the same.
-pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>, sheet: bool) -> Result<Properties, String> {
+pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>) -> Result<Properties, String> {
     let mut out: Option<Properties> = None;
     for fields in all {
         let fields = fields?;
@@ -19,8 +19,7 @@ pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>, shee
             if f.1 != *value {
                 f.1 = DIFFERENT.into();
             }
-            // Two parts cannot share a number, and items of a sheet are moved with the mouse.
-            f.2 &= *free && f.0 != "Reference" && !(sheet && matches!(f.0.as_str(), "X" | "Y" | "Angle"));
+            f.2 &= *free;
             true
         });
     }
@@ -28,9 +27,8 @@ pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>, shee
 }
 
 pub(super) fn fields(sheet: &mut Sheet) -> Result<Properties, String> {
-    let of_sheet = sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch");
     let Sheet { doc, tools, .. } = sheet;
-    common(tools.selection.iter().map(|&id| doc.properties(id)), of_sheet)
+    common(tools.selection.iter().map(|&id| doc.properties(id)))
 }
 
 /// What to say when copper was given the net `wanted`, and these are the nets it has now.
@@ -94,13 +92,13 @@ mod tests {
         let f = |k: &str, v: &str, e| (k.to_string(), v.to_string(), e);
         let a = vec![f("Kind", "symbol", false), f("X", "1", true), f("Reference", "R1", true), f("Value", "1k", true), f("Unit", "A", true)];
         let b = vec![f("Kind", "symbol", false), f("X", "2", true), f("Reference", "R2", true), f("Value", "1k", true)];
-        assert_eq!(common([Ok(a.clone()), Ok(b)].into_iter(), true).unwrap(), [
+        assert_eq!(common([Ok(a.clone()), Ok(b)].into_iter()).unwrap(), [
             f("Kind", "symbol", false),
-            f("X", DIFFERENT, false),
-            f("Reference", DIFFERENT, false),
+            f("X", DIFFERENT, true),
+            f("Reference", DIFFERENT, true),
             f("Value", "1k", true),
         ]);
-        assert_eq!(common([Ok(a.clone())].into_iter(), true).unwrap(), a);
-        assert!(common([].into_iter(), true).is_err());
+        assert_eq!(common([Ok(a.clone())].into_iter()).unwrap(), a);
+        assert!(common([].into_iter()).is_err());
     }
 }

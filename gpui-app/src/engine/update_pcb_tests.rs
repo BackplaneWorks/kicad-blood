@@ -167,3 +167,41 @@ fn a_board_follows_its_schematic() {
     doc.save().unwrap();
     println!("edits: saved");
 }
+
+/// What a new part has in board coordinates comes along to its place beside the board.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_part_takes_its_dimensions_along() {
+    let folder = std::env::temp_dir().join(format!("new-part-{}", std::process::id()));
+    fs::create_dir_all(folder.join("T.pretty")).unwrap();
+    fs::write(folder.join("fp-lib-table"), r#"(fp_lib_table (version 7) (lib (name "T")(type "KiCad")(uri "${KIPRJMOD}/T.pretty")(options "")(descr "")))"#).unwrap();
+    let effects = "(effects (font (size 1 1) (thickness 0.15)))";
+    fs::write(folder.join("T.pretty/P.kicad_mod"), format!(r#"(footprint "P" (version 20260206) (generator "pcbnew") (generator_version "10.99") (layer "F.Cu") (attr smd)
+        (property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") {effects}) (property "Value" "P" (at 0 2 0) (layer "F.Fab") {effects})
+        (pad "1" smd rect (at 1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
+        (dimension (type orthogonal) (layer "F.Fab") (pts (xy 0 0) (xy 1 0)) (height 3) (orientation 0) (format (prefix "") (suffix "") (units 3) (units_format 0) (precision 4))
+            (style (thickness 0.1) (arrow_length 1) (text_position_mode 0) (arrow_direction outward) (extension_height 0.5) (extension_offset 0.5) keep_text_aligned)
+            (gr_text "1" (at 0.5 2 0) (layer "F.Fab") {effects})))"#)).unwrap();
+    let at = folder.join("x.kicad_pcb");
+    fs::write(&at, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#).unwrap();
+    let mut doc = Document::open(&at).unwrap();
+    let netlist = parse(r#"(export (components (comp (ref "R1") (value "1k") (footprint "T:P") (sheetpath (names "/") (tstamps "/")) (tstamps "u"))) (nets))"#).unwrap();
+    let plan = {
+        let _turn = doc.turn().unwrap();
+        doc.engine.plan_update(&netlist, Sheets::new(), UpdateOptions::default()).unwrap()
+    };
+    doc.update_board(plan).unwrap();
+    let board = parse(&doc.text().unwrap()).unwrap();
+    let fp = board.get("footprint").unwrap();
+    let to = fp.at(&["transform", "translate"]).unwrap();
+    let to = [to.num(0).unwrap(), to.num(1).unwrap()];
+    let d = fp.get("dimension").unwrap();
+    let points: Vec<_> = d.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap() - to[0], p.num(1).unwrap() - to[1]]).collect();
+    assert!(to[0] > 1. && points == [[0., 0.], [1., 0.]], "{to:?} {}", d.compact());
+    assert_eq!(d.get("gr_text").unwrap().xy("at"), Some([to[0] + 0.5, to[1] + 2.]));
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        doc.save().unwrap();
+        fs::copy(&at, Path::new(&out).join("new-part.kicad_pcb")).unwrap();
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}

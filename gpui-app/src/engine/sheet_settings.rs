@@ -338,8 +338,12 @@ impl Doc {
     }
     /// The items written with their changes made. A sheet's pin is written with its sheet.
     pub(super) fn set_on_sheet(&mut self, changes: &[(u64, String, String)]) -> R<Vec<Sexpr>> {
-        let (mut out, mut place): (Vec<Sexpr>, HashMap<u64, usize>) = Default::default();
+        let (mut out, mut place) = self.set_places(changes)?;
         for (id, key, value) in changes {
+            // Done above.
+            if self.put_at(*id, key, value)?.is_some() {
+                continue;
+            }
             let t = self.get(*id)?;
             let pin = t.kind == KB_ITEM_SHEET_PIN;
             let owner = if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
@@ -365,6 +369,46 @@ impl Doc {
         }
         Ok(out)
     }
+    /// The items that get another place or angle, as they are there, and where each is in the list.
+    fn set_places(&mut self, changes: &[(u64, String, String)]) -> R<(Vec<Sexpr>, HashMap<u64, usize>)> {
+        let mut edits = vec![];
+        for (id, key, value) in changes {
+            if let Some(edit) = self.put_at(*id, key, value)? {
+                edits.push((*id, edit));
+            }
+        }
+        // The angle first, as it turns the item where it is now.
+        edits.sort_by_key(|(_, e)| !matches!(e, Edit::Rotate { .. }));
+        let (mut out, mut place): (Vec<Sexpr>, HashMap<u64, usize>) = Default::default();
+        if edits.is_empty() {
+            return Ok((out, place));
+        }
+        // The engine does it in a transaction that is not kept, and what is there then is taken over.
+        let (a, name) = (api(), "Set place");
+        let mut tx = 0;
+        status("begin", unsafe { a.kb_tx_begin(self.h, name.as_ptr(), name.len(), name.as_ptr(), name.len(), &mut tx) })?;
+        let mut symbols = None;
+        // The engine refuses a turn of nothing.
+        let still = |e: &Edit| matches!(e, Edit::Rotate { degrees, .. } if *degrees == 0.) || matches!(e, Edit::Move { delta, .. } if *delta == [0.; 2]);
+        let done = edits.iter().filter(|(_, e)| !still(e)).try_for_each(|(id, edit)| {
+            let t = self.get(*id)?;
+            self.stage(tx, t, edit)?;
+            if matches!(edit, Edit::Rotate { .. }) { self.settle(tx, t, &mut symbols) } else { Ok(()) }
+        });
+        let read = done.and_then(|()| {
+            for (id, _) in &edits {
+                if !place.contains_key(id) {
+                    let t = self.get(*id)?;
+                    let raw = read(4096, |p, n, r| unsafe { a.kb_item_sexpr(self.h, tx, t.uuid_hi, t.uuid_lo, p, n, r) })?;
+                    place.insert(*id, out.len());
+                    out.push(sexpr::parse(&decode_snapshot(raw)?).map_err(|e| e.to_string())?);
+                }
+            }
+            Ok(())
+        });
+        status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+        read.map(|()| (out, place))
+    }
     fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         let (project, here) = self.copy();
         if n.key() == "rule_area" && let Some(line) = n.get_mut("polyline")
@@ -389,8 +433,14 @@ impl Doc {
             let unit = n.get("unit").cloned().ok_or("Missing unit")?;
             let own = n.items_mut().iter_mut().filter(|c| c.key() == "instances").flat_map(|i| i.items_mut());
             let paths = own.filter(|p| p.key() == "project" && p.arg(0) == project).flat_map(|p| p.items_mut());
+            let mut found = false;
             for path in paths.filter(|p| p.key() == "path" && here.is_none_or(|h| p.arg(0).trim_end_matches('/') == h.trim_end_matches('/'))) {
                 path.set(unit.clone());
+                found = true;
+            }
+            // The entry is of another project when the sheet is open by itself.
+            if !found {
+                instances::set_unit(n, project, here, &unit)?;
             }
         }
         Ok(())

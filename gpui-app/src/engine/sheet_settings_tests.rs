@@ -146,3 +146,64 @@ fn settings_of_several_items() {
         assert!(doc.text().unwrap() == was, "{kind} {key}");
     }
 }
+
+/// Place, angle and fields of several items in one step end up as when each is set by itself.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEET, a scratch copy, and the real Blood library"]
+fn several_items_are_placed_at_once() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let mut doc = crate::engine::Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    let items: Vec<(u64, String)> = doc.scene().unwrap().items().iter().map(|i| i.id).collect::<std::collections::BTreeSet<_>>().into_iter()
+        .filter_map(|id| Some((id, doc.uuid(id).ok()?))).collect();
+    let (mut some, mut seen): (Vec<(String, String)>, HashMap<String, usize>) = Default::default();
+    for (id, uuid) in items {
+        let kind = doc.kind(id).unwrap().0;
+        let fields = doc.properties(id).unwrap();
+        let free = |k: &str| fields.iter().any(|f| f.0 == k && f.2);
+        if free("X") && free("Angle") && !some.iter().any(|s| s.0 == uuid) && *seen.entry(kind.clone()).and_modify(|n| *n += 1).or_insert(1) <= 6 {
+            some.push((uuid, kind));
+        }
+    }
+    println!("items: {seen:?}, {} used", some.len());
+    assert!(some.iter().any(|s| s.1 == "symbol"));
+    let tree = |doc: &mut crate::engine::Document| sexpr::parse(&doc.text().unwrap()).unwrap();
+    let find = |doc: &Sexpr, uuid: &str| doc.items().iter().find(|n| n.get("uuid").is_some_and(|u| u.arg(0) == uuid)).unwrap().compact();
+    for turn in ["0", "90", "180", "270"] {
+        let given = |kind: &str| [("X", "50.8"), ("Y", "76.2"), ("Angle", turn)].into_iter().chain((kind == "symbol").then_some(("Reference", "Z?"))).collect::<Vec<_>>();
+        let mut changes = vec![];
+        for (uuid, kind) in &some {
+            let id = doc.find(uuid).unwrap();
+            changes.extend(given(kind).into_iter().map(|(k, v)| (id, k.to_string(), v.to_string())));
+        }
+        doc.apply(&Edit::SetProperties { changes }).unwrap();
+        let once = tree(&mut doc);
+        for (uuid, kind) in &some {
+            let id = doc.find(uuid).unwrap();
+            let now = doc.properties(id).unwrap();
+            for (k, v) in given(kind) {
+                // A text lies one way or the other, and is aligned for the rest.
+                let v = match (kind.as_str(), k, v) { ("text", "Angle", "180") => "0", ("text", "Angle", "270") => "90", _ => v };
+                assert_eq!(now.iter().find(|f| f.0 == k).unwrap().1, v, "{kind} {uuid} {k}");
+            }
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "one step to undo");
+        for (uuid, kind) in &some {
+            for (k, v) in [("Angle", turn), ("X", "50.8"), ("Y", "76.2")].into_iter().chain((kind == "symbol").then_some(("Reference", "Z?"))) {
+                let id = doc.find(uuid).unwrap();
+                if doc.properties(id).unwrap().iter().all(|f| f.0 != k || f.1 != v) {
+                    doc.apply(&Edit::SetProperty { id, key: k.into(), value: v.into() }).unwrap();
+                }
+            }
+        }
+        let apart = tree(&mut doc);
+        for (uuid, kind) in &some {
+            assert_eq!(find(&once, uuid), find(&apart, uuid), "{kind} {turn}");
+        }
+        while doc.text().unwrap() != was {
+            doc.undo().unwrap();
+        }
+        assert!(doc.text().unwrap() == was);
+    }
+}

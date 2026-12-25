@@ -1117,7 +1117,7 @@ impl Doc {
     fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
         sexpr::parse(&self.source(t)?).map_err(|e| format!("Item parse: {e:?}"))
     }
-    fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
+    pub(super) fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
         let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
         let a = api();
         if let Edit::Rotate { center, degrees, .. } = edit
@@ -2070,7 +2070,8 @@ impl Session for Doc {
             return self.apply(actor, &moved);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
-            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
+            let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
+            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
