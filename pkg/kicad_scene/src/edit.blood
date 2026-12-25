@@ -69,8 +69,8 @@ pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexp
                 shift(src, nodes, t, dx, dy, mut patches)
             } else if h == "barcode" || h == "image" {
                 if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { shift(src, nodes, a, dx, dy, mut patches) }
-            } else if h == "zone" && legacy { sweep(src, nodes, j, dx, dy, mut patches) }
-            if nodes[j].list && h != "zone" {
+            } else if h == "dimension" || (h == "zone" && legacy) { sweep(src, nodes, j, dx, dy, mut patches) }
+            if nodes[j].list && h != "zone" && h != "dimension" {
                 if kicad_sexpr.child(src, nodes, j, "render_cache") is .Some(c) {
                     sweep(src, nodes, c, dx, dy, mut patches)
                 }
@@ -151,8 +151,12 @@ pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: b
                         continue
                     }
                 }
+            } else if h == "dimension" {
+                let n = nodes[j]
+                let text = turn_child_dimension(src[n.start..n.end], f, udeg)?
+                patches.push(Patch { start: n.start, end: n.end, text })
             } else if h == "zone" && legacy { whirl(src, nodes, j, f, udeg, mut patches) }
-            if nodes[j].list && h != "zone" {
+            if nodes[j].list && h != "zone" && h != "dimension" {
                 if kicad_sexpr.child(src, nodes, j, "render_cache") is .Some(c) {
                     rotate_cache(src, nodes, j, c, f, udeg, mut patches)
                 }
@@ -381,4 +385,73 @@ priv fn rotate_cache(src: str, ns: [kicad_sexpr.Node], owner: u64, c: u64, f: Fr
         put(mut out, ns[j+2], q.x)
         put(mut out, ns[j+3], q.y)
     }
+}
+
+/// Footprint dimensions keep their orientation and signed height even when
+/// turned past a quarter turn. Settle automatic text against the new points.
+priv fn turn_child_dimension(src: str, f: Frame, udeg: i64) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(src)?
+    let edits: Vec<Patch> = []
+    for name in ["pts", "gr_text"] {
+        if kicad_sexpr.child(src, ns, 0, name) is .Some(k) {
+            whirl(src, ns, k, f, udeg, mut edits)
+        }
+    }
+    let raw = splice(src, mut edits)
+    let n = kicad_sexpr.parse(raw)?
+    let .Some(g) = kicad_sexpr.child(raw, n, 0, "gr_text") else { return raw }
+    let .Some(a) = kicad_sexpr.child(raw, n, g, "at") else { return raw }
+    let t = kicad_sexpr.build(raw, n, 0)
+    let height: i64 = 1000000
+    let pen: i64 = 150000
+    if kicad_sexpr.child(raw, n, g, "effects") is .Some(e) {
+        if kicad_sexpr.child(raw, n, e, "font") is .Some(k) {
+            let font = kicad_sexpr.build(raw, n, k)
+            if !font.value("size", 1).is_empty() { height = nano(font.value("size", 1)) }
+            if !font.value("thickness", 0).is_empty() { pen = nano(font.value("thickness", 0)) }
+        }
+    }
+    let old = pcbnew.geom.pt(cache_number(raw,n,a,2), cache_number(raw,n,a,3))
+    let deg = cache_number(raw,n,a,4)
+    let (pos, turn) = pcbnew.dimension.settled(t, height, pen, old, deg.to_f64()/1000000.0)
+    let next = round(turn*1000000.0)
+    if old.x == pos.x && old.y == pos.y && deg == next { return raw }
+    let fix: Vec<Patch> = []
+    fix.push(Patch { start: n[a].start, end: n[a].end, text: "(at ${millimetres(pos.x)} ${millimetres(pos.y)} ${millimetres(next)})" })
+    if kicad_sexpr.child(raw,n,g,"render_cache") is .Some(c) {
+        fix.push(Patch { start: n[c].start, end: n[c].end, text: "" })
+    }
+    splice(raw, mut fix)
+}
+
+/// Apply a library placement only to graphics stored in board coordinates.
+/// Pads and properties already have their board angles from schematic sync.
+pub fn place_absolute_children(src: str, dx: i64, dy: i64, udeg: i64) -> str fails { kicad_sexpr.Bad, Refused } {
+    let ns = kicad_sexpr.parse(src)?
+    let edits: Vec<Patch> = []
+    let j: u64 = 2
+    while j < ns.len() {
+        let h = head(src, ns, j)
+        let n = ns[j]
+        if h == "dimension" || h == "barcode" || h == "image" {
+            let raw = src[n.start..n.end]
+            let r = if h == "dimension" { turn_child_dimension(raw, frame(0,0,udeg), udeg)? }
+                else if udeg == 0 { raw.clone() } else { rotated(raw,udeg,0,0,false,false)? }
+            edits.push(Patch { start: n.start, end: n.end, text: moved(r,dx,dy,false)? })
+        }
+        j = n.after
+    }
+    splice(src, mut edits)
+}
+
+test "footprint child dimensions preserve axes and settle text about an offset pivot" {
+    let fp = "(footprint X (at 150 50 30) (dimension (type leader) (pts (xy -3 1) (xy 4 2)) (gr_text L (at 156.196152 48.732051 30))) (dimension (type orthogonal) (pts (xy 150 50) (xy 160 50)) (height 3) (orientation 0) (style (text_position_mode 1) (keep_text_aligned yes)) (gr_text A (at 155 53 0))))"
+    let shifted = moved(fp,10000000,5000000,false)?
+    assert shifted.contains("(xy 7 6) (xy 14 7)")
+    assert shifted.contains("(at 166.196152 53.732051 30)")
+    let r = rotated(fp,60000000,150000000,50000000,false,false)?
+    assert r.contains("(xy 31.064755 158.001887) (xy 35.430781 152.439709)")
+    assert r.contains("(at 152 44 90)")
+    assert r.contains("(height 3) (orientation 0)")
+    assert r.contains("(at 152.5 53 0)")
 }
