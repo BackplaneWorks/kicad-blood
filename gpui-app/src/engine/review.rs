@@ -70,7 +70,7 @@ pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(Path
     let file = super::agents::canonical_path(&file)
         .unwrap_or_else(|_| super::agents::strip_verbatim_prefix(file));
     let root = super::agents::strip_verbatim_prefix(
-        super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone()),
+        super::checks::root_from_tree(&file, &tree, doc.shown_copy()).unwrap_or_else(|_| file.clone()),
     );
     let input = serde_json::json!({"path":file, "root":root});
     let netlist = doc.zone_read("SchExportNetlist", &input)

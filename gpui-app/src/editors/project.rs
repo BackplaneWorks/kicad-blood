@@ -21,6 +21,7 @@ pub enum FileKind {
     MultiBoardSchematic,
     MultiBoardAssembly,
     Gerber,
+    DrawingSheet,
     SymbolLibrary,
     Footprint,
     /// A folder of footprints or of unpacked symbols; it opens in the tree, not in an editor.
@@ -38,6 +39,7 @@ impl FileKind {
             Self::MultiBoardSchematic => Some(Icon::Hierarchy),
             Self::MultiBoardAssembly => Some(Icon::View3d),
             Self::Gerber => Some(Icon::Plot),
+            Self::DrawingSheet => Some(Icon::Sheet),
             Self::SymbolLibrary => Some(Icon::SymbolEditor),
             Self::Footprint => Some(Icon::FootprintEditor),
             Self::Library => Some(Icon::Folder),
@@ -114,6 +116,7 @@ impl Project {
         let is_mb = path
             .extension()
             .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
+        let is_wks = path.extension().is_some_and(|e| e == "kicad_wks");
         let is_gerb = super::gerbview::is_gerber_file(path);
         let (file, dir) = if path.extension().is_some_and(|e| e == "kicad_pro") {
             let d = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -129,7 +132,7 @@ impl Project {
                     (f, d)
                 }
                 0 => {
-                    if (is_mb || is_gerb) && path.is_file() {
+                    if (is_mb || is_wks || is_gerb) && path.is_file() {
                         (path.to_path_buf(), dir.to_path_buf())
                     } else {
                         let mb: Vec<_> = sorted(dir, "kicad_mbsch")
@@ -257,6 +260,14 @@ impl Project {
         if !loose.is_empty() {
             section(&mut entries, "Not in this schematic");
             entries.extend(loose.into_iter().map(|p| entry(FileKind::Schematic, stem(&p), file_name(&p), p, 1)));
+        }
+
+        let wks_files = sorted(&dir, "kicad_wks");
+        if !wks_files.is_empty() {
+            section(&mut entries, "Drawing sheets");
+            for p in wks_files {
+                entries.push(entry(FileKind::DrawingSheet, stem(&p), file_name(&p), p, 1));
+            }
         }
 
         let mut gerbers: Vec<(PathBuf, String)> = Vec::new();
@@ -1163,5 +1174,17 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&s).unwrap();
         std::fs::remove_dir_all(&sub).unwrap();
+    }
+
+    #[test]
+    fn project_manager_discovers_drawing_sheets() {
+        let d = dir("wks");
+        std::fs::create_dir_all(&d).unwrap();
+        let wks = d.join("frame.kicad_wks");
+        std::fs::write(&wks, "(kicad_wks (version 20220228))\n").unwrap();
+        let p = Project::load(&wks).unwrap();
+        assert_eq!(p.name(), "frame");
+        assert!(p.entries.iter().any(|e| e.kind == FileKind::DrawingSheet && e.label == "frame"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
