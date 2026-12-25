@@ -105,6 +105,12 @@ impl KicadBloodPane {
     fn idle_here(&mut self, cx: &App) -> bool {
         if self.ipc.has_clients() || !self.transactions.is_empty() || self.loading.is_some() || self.reading
             || self.filling || self.ui.plan.run.is_some() || self.plan_hand.is_some()
+            // These editors keep drafts outside the document until Enter or Apply.
+            || self.prompt.as_ref().is_some_and(|p| p.typed || p.at.is_some())
+            || self.fields.is_some() || self.assign.is_some() || self.variables.is_some()
+            || self.page_settings.is_some() || self.bulk.is_some() || self.board_setup.is_open
+            || self.sync_pins.is_some() || self.back_annotation.is_some()
+            || self.update_pcb_dialog.is_open || self.annotate_dialog.is_open
             || self.open_libraries().any(|lib| lib.read(cx).dirty())
         {
             return false;
@@ -892,6 +898,19 @@ mod tests {
                             assert!(!idle(cx));
                             done.send(()).unwrap();
                         });
+                        child.update(cx, |p, _| {
+                            p.ask(Ask::Property { id: 1, fields: vec![("Value".into(), "old".into())], index: 0 }, "old");
+                            let draft = p.prompt.as_mut().unwrap();
+                            draft.value = "new".into();
+                            draft.typed = true;
+                        });
+                        assert!(!idle(cx));
+                        child.update(cx, |p, _| {
+                            assert_eq!(p.prompt.take().unwrap().value, "new");
+                            p.board_setup.is_open = true;
+                        });
+                        assert!(!idle(cx));
+                        child.update(cx, |p, _| p.board_setup.is_open = false);
                         let client = child.read(cx).client();
                         assert!(!idle(cx));
                         drop(client);
