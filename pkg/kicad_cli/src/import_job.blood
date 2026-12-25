@@ -151,6 +151,13 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
+    // P-CAD's boards are known by what they hold, whatever their name; those of the usual names are looked at below.
+    let usual: [str; 6] = [".pcb", ".asc", ".pcbdoc", ".lay6", ".lay", ".kicad_pcb"]
+    if a.format == "pcad" || (a.format == "auto" && !usual.any({ e => lower(a.file).ends_with(e) }) && !kicad_import.is_easy_name(a.file)) {
+        let data = std.sys.Fs.read(path) catch { _ => return 254 }
+        if kicad_import.is_pcad(data) { return run_plain(a, move data, map, Plain.Pcad) }
+        if a.format == "pcad" { return 254 }
+    }
     if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(a, path, map) }
     if a.format == "auto" && (lower(a.file).ends_with(".lay6") || lower(a.file).ends_with(".lay")) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
@@ -212,6 +219,7 @@ fn pads_board(binary: bool, data: Vec<u8>, map: Vec<(str, str)>, asked: bool) ->
 fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     // KiCad goes by what a file holds, also when it is asked for PADS.
+    if a.format == "auto" && kicad_import.is_pcad(data) { return run_plain(a, move data, map, Plain.Pcad) }
     if a.format == "auto" && lower(a.file).ends_with(".pcb") {
         let geda = kicad_import.is_geda(data)
         if geda || kicad_import.is_autotrax(data) { return run_plain(a, move data, map, if geda { Plain.Geda } else { Plain.Trax }) }
@@ -239,15 +247,17 @@ fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
 }
 
 @derive(Copy, Eq)
-enum Plain { Geda, Trax, Sprint }
+enum Plain { Geda, Trax, Sprint, Pcad }
 
 /// A board of a program without layer maps. 254 for what only KiCad reads.
 fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    let kind = match of { .Geda => "gEDA / Lepton EDA", .Trax => "Protel Autotrax", .Sprint => "Sprint Layout" }
+    let kind = match of { .Geda => "gEDA / Lepton EDA", .Trax => "Protel Autotrax", .Sprint => "Sprint Layout", .Pcad => "P-Cad" }
     let start = "Importing '${a.file}' using $kind format...\n"
-    let b = plain_board(move data, a.file, of) catch { kicad_import.Broken { what } => {
+    let told: Vec<kicad_import.Note> = []
+    let b = plain_board(move data, a.file, of, mut told) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
+        for n in told { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else if n.weight == 1 { say("${n.text}\n") } }
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3
     } }
@@ -256,8 +266,8 @@ fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u
     finish(a, move b, [], kind, start, mut pens, false)
 }
 
-fn plain_board(move data: Vec<u8>, name: str, of: Plain) -> kicad_import.Board fails { kicad_import.Broken } {
-    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)? }
+fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board fails { kicad_import.Broken } {
+    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)? }
 }
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
