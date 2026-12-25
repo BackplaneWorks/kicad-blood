@@ -265,6 +265,94 @@ pub(super) fn drawn(s: Side, layer: &str, width: f64, net: Option<Sexpr>, track:
     list(match (track, s.mid.is_some()) { (true, false) => "segment", (true, true) => "arc", (_, false) => "gr_line", _ => "gr_arc" }, body)
 }
 
+/// Areas from what is drawn, as polygons or zones on `layer`, and which of `items` are in them.
+/// `solid` says what letters, codes, pads and lines with their widths cover.
+pub fn filled(items: &[&Sexpr], to: &Form, layer: &str, around: Option<f64>, solid: &dyn Fn(usize) -> R<Vec<Area>>) -> R<(Vec<Sexpr>, Vec<usize>)> {
+    let (mut out, mut gone) = (vec![], vec![]);
+    let poly = matches!(to, Form::Polygon { .. });
+    // A drawing has one outline, so that a hole has to be cut open.
+    let put = |a: Area| if poly { vec![straight(&joined(a))] } else { a.into_iter().map(|c| straight(&solid::whole(&c))).collect::<Vec<Ring>>() };
+    let mut found: Vec<Vec<Ring>> = vec![];
+    if let Some(gap) = around {
+        found.extend(solid::hull(items, solid, gap)?.into_iter().map(put));
+        gone.extend(0..items.len());
+    } else {
+        let (mut lines, mut whose) = (vec![], vec![]);
+        for (i, &n) in items.iter().enumerate() {
+            if solid::is_text(n) || matches!(n.key(), "barcode" | "pad") {
+                let areas = solid(i)?;
+                if !areas.is_empty() {
+                    gone.push(i);
+                }
+                found.extend(areas.into_iter().map(put));
+                continue;
+            }
+            match made_of(n)? {
+                Some(Made::Closed(all)) if poly && all.iter().any(|a| a.len() > 1) => {
+                    found.extend(covered(n)?.into_iter().map(put));
+                    gone.push(i);
+                }
+                Some(Made::Closed(all)) => {
+                    found.extend(all);
+                    gone.push(i);
+                }
+                Some(Made::Open(sides)) => {
+                    lines.push(sides);
+                    whose.push(i);
+                }
+                None => {}
+            }
+        }
+        for (ring, used) in closed(&lines) {
+            found.push(vec![ring]);
+            gone.extend(used.into_iter().map(|i: usize| whose[i]));
+        }
+    }
+    if found.is_empty() {
+        return Err(if around.is_some() { "Nothing would be left" } else { "The lines must form a closed shape" }.into());
+    }
+    if let Form::Zone { spec } = to {
+        for area in &found {
+            // Its settings first, then the outlines with their arcs.
+            let mut n = board_edits::zone(layer, &[[0., 0.], [1., 0.], [1., 1.]], spec)?;
+            n.items_mut().retain(|c| c.key() != "polygon");
+            n.items_mut().extend(area.iter().map(|r| list("polygon", [pts(r)])));
+            out.push(n);
+        }
+    } else {
+        // The line of the one furthest to the left, when it is to have one.
+        let first = items.iter().filter_map(|n| {
+            let w = n.get("stroke").and_then(|s| s.get("width")).or(n.get("width")).and_then(|w| w.num(0))?;
+            Some((n.xy("start").or(n.xy("center")).or_else(|| made_first(n))?, w))
+        });
+        let wide = first.min_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.0[1].total_cmp(&b.0[1]))).map_or(LINE, |f| f.1);
+        let &Form::Polygon { line, width } = to else { return Err("That is no polygon".into()) };
+        let wide = width.unwrap_or(wide);
+        for r in found.iter().flatten() {
+            out.push(list("gr_poly", [
+                pts(r),
+                list("stroke", [list("width", [num(if line { wide } else { 0. })]), list("type", [atom("solid")])]),
+                list("fill", [atom(if line { "no" } else { "yes" })]),
+                list("layer", [quote(layer)]),
+                placement::fresh(),
+            ]));
+        }
+    }
+    Ok((out, gone))
+}
+/// The sides of outlines, zones and ellipses as lines; for tracks also those of lines and arcs.
+fn lined(n: &Sexpr, track: bool) -> R<Option<Vec<Side>>> {
+    Ok(match made_of(n)? {
+        Some(Made::Closed(all)) => Some(all.into_iter().flatten().flatten().collect()),
+        Some(Made::Open(sides)) if n.key() == "gr_ellipse_arc" || track && matches!(n.key(), "gr_line" | "gr_arc" | "gr_curve") => Some(sides),
+        _ => None,
+    })
+}
+/// An outline, zone or ellipse as lines on `layer`. None where there is nothing to take apart.
+pub fn lines(n: &Sexpr, layer: &str) -> R<Option<Vec<Sexpr>>> {
+    Ok(lined(n, false)?.map(|v| v.into_iter().map(|s| drawn(s, layer, width(n).unwrap_or(LINE), None, false)).collect()))
+}
+
 impl Doc {
     /// Its net by name, as a zone, track or drawing on copper has one.
     fn net_node(&self, id: u64) -> R<Option<Sexpr>> {
@@ -324,11 +412,7 @@ impl Doc {
                     return Err("Choose a copper layer for the tracks".into());
                 }
                 for (id, n) in &items {
-                    let sides: Vec<Side> = match made_of(n)? {
-                        Some(Made::Closed(all)) => all.into_iter().flatten().flatten().collect(),
-                        Some(Made::Open(sides)) if n.key() == "gr_ellipse_arc" || track && matches!(n.key(), "gr_line" | "gr_arc" | "gr_curve") => sides,
-                        _ => continue,
-                    };
+                    let Some(sides) = lined(n, track)? else { continue };
                     let net = self.net_node(*id)?;
                     let wide = width(n).unwrap_or(if track { TRACK } else { LINE });
                     batch.put.extend(sides.into_iter().map(|s| drawn(s, layer, wide, net.clone(), track)));
@@ -339,79 +423,16 @@ impl Doc {
                 }
             }
             Form::Polygon { .. } | Form::Zone { .. } => {
-                let poly = matches!(to, Form::Polygon { .. });
-                // A drawing has one outline, so that a hole has to be cut open.
-                let put = |a: Area| if poly { vec![straight(&joined(a))] } else { a.into_iter().map(|c| straight(&solid::whole(&c))).collect::<Vec<Ring>>() };
-                let mut found: Vec<Vec<Ring>> = vec![];
-                if let Some(gap) = around {
-                    found.extend(self.hull(&items, gap)?.into_iter().map(put));
-                    gone.extend(items.iter().map(|i| i.0));
-                } else {
-                    let (mut lines, mut whose) = (vec![], vec![]);
-                    for (id, n) in &items {
-                        if solid::is_text(n) || n.key() == "barcode" {
-                            let areas = self.solid(*id)?;
-                            if !areas.is_empty() {
-                                gone.push(*id);
-                            }
-                            found.extend(areas.into_iter().map(put));
-                            continue;
-                        }
-                        match made_of(n)? {
-                            Some(Made::Closed(all)) if poly && all.iter().any(|a| a.len() > 1) => {
-                                found.extend(covered(n)?.into_iter().map(put));
-                                gone.push(*id);
-                            }
-                            Some(Made::Closed(all)) => {
-                                found.extend(all);
-                                gone.push(*id);
-                            }
-                            Some(Made::Open(sides)) => {
-                                lines.push(sides);
-                                whose.push(*id);
-                            }
-                            None => {}
-                        }
-                    }
-                    for (ring, used) in closed(&lines) {
-                        found.push(vec![ring]);
-                        gone.extend(used.into_iter().map(|i| whose[i]));
-                    }
-                }
-                if found.is_empty() {
-                    return Err(if around.is_some() { "Nothing would be left" } else { "The lines must form a closed shape" }.into());
+                if matches!(to, Form::Zone { spec } if spec.keepout.is_none()) && !copper(layer) {
+                    return Err("Choose a copper layer for the zone".into());
                 }
                 if let Form::Zone { spec } = to {
-                    if spec.keepout.is_none() && !copper(layer) {
-                        return Err("Choose a copper layer for the zone".into());
-                    }
                     spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
-                    for area in &found {
-                        // Its settings first, then the outlines with their arcs.
-                        let mut n = board_edits::zone(layer, &[[0., 0.], [1., 0.], [1., 1.]], spec)?;
-                        n.items_mut().retain(|c| c.key() != "polygon");
-                        n.items_mut().extend(area.iter().map(|r| list("polygon", [pts(r)])));
-                        batch.put.push(n);
-                    }
-                } else {
-                    // The line of the one furthest to the left, when it is to have one.
-                    let first = items.iter().filter_map(|(_, n)| {
-                        let w = n.get("stroke").and_then(|s| s.get("width")).or(n.get("width")).and_then(|w| w.num(0))?;
-                        Some((n.xy("start").or(n.xy("center")).or_else(|| made_first(n))?, w))
-                    });
-                    let wide = first.min_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.0[1].total_cmp(&b.0[1]))).map_or(LINE, |f| f.1);
-                    let &Form::Polygon { line, width } = to else { return Err("That is no polygon".into()) };
-                    let wide = width.unwrap_or(wide);
-                    for r in found.iter().flatten() {
-                        batch.put.push(list("gr_poly", [
-                            pts(r),
-                            list("stroke", [list("width", [num(if line { wide } else { 0. })]), list("type", [atom("solid")])]),
-                            list("fill", [atom(if line { "no" } else { "yes" })]),
-                            list("layer", [quote(layer)]),
-                            placement::fresh(),
-                        ]));
-                    }
                 }
+                let nodes: Vec<&Sexpr> = items.iter().map(|i| &i.1).collect();
+                let (made, used) = filled(&nodes, to, layer, around, &|i| self.solid(items[i].0))?;
+                batch.put = made;
+                gone.extend(used.into_iter().map(|i| items[i].0));
             }
         }
         if !keep {
@@ -427,7 +448,7 @@ impl Doc {
     }
 }
 #[path = "convert_solid.rs"]
-mod solid;
+pub(crate) mod solid;
 
 /// Where an outline begins, in mm.
 fn made_first(n: &Sexpr) -> Option<XY> {

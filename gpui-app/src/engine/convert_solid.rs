@@ -4,6 +4,7 @@ use super::super::statistics::{Contour, corner, covers_within, eighths, ended, j
 use super::super::zone_shapes::{Area, combine, covered, place};
 use super::super::*;
 use super::{Made, made_of, mm_of, nm, width};
+use crate::canvas::Shape;
 use crate::editors::{corners::Oval, sexpr::Sexpr};
 use i_overlay::core::overlay_rule::OverlayRule;
 
@@ -88,38 +89,41 @@ fn code_boxes(n: &Sexpr, mut areas: Vec<Area>) -> Vec<Area> {
     out
 }
 
+/// All of these shapes as areas with their holes, those said to be cut out taken away.
+pub(crate) fn covered_by<'a>(shapes: impl Iterator<Item = (&'a Shape, bool)>) -> Vec<Area> {
+    let (mut on, mut cut) = (vec![], vec![]);
+    for (shape, out) in shapes {
+        if out { &mut cut } else { &mut on }.extend(covers_within(shape, 0., ERROR));
+    }
+    let on = joined(on);
+    if cut.is_empty() { on } else { combine(&on, &joined(cut), OverlayRule::Difference) }
+}
+/// What lies around all of these, with this gap in mm.
+pub(super) fn hull(items: &[&Sexpr], solid: &dyn Fn(usize) -> R<Vec<Area>>, gap: f64) -> R<Vec<Area>> {
+    if !gap.is_finite() || gap.abs() > 1000. {
+        return Err("The gap is at most 1000 mm".into());
+    }
+    let mut all: Vec<Area> = vec![];
+    for (i, n) in items.iter().enumerate() {
+        all.extend(match n.key() {
+            "zone" => covered(n)?,
+            // The scene has a curve in fewer pieces.
+            "gr_curve" => {
+                let (Some(Made::Open(sides)), Some(w)) = (made_of(n)?, width(n)) else { continue };
+                joined(sides.iter().map(|s| ended(mm_of(s.a), mm_of(s.b), w / 2., sides_of(w / 2.), true)).collect())
+            }
+            "barcode" => code_boxes(n, solid(i)?),
+            k if k.starts_with("gr_") || matches!(k, "segment" | "arc" | "via" | "pad") || is_text(n) => solid(i)?,
+            _ => vec![],
+        });
+    }
+    Ok(grown(combine(&all, &[], OverlayRule::Subject), gap))
+}
+
 impl Doc {
     /// All that is drawn of one item as areas with their holes, with the width of its lines.
     pub(super) fn solid(&self, id: u64) -> R<Vec<Area>> {
         let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
-        let (mut on, mut cut) = (vec![], vec![]);
-        for item in scene.items().iter().filter(|i| i.id == id) {
-            let to = if item.color == CUT { &mut cut } else { &mut on };
-            to.extend(covers_within(&item.shape, 0., ERROR));
-        }
-        let on = joined(on);
-        Ok(if cut.is_empty() { on } else { combine(&on, &joined(cut), OverlayRule::Difference) })
-    }
-    /// What lies around all of these, with this gap in mm.
-    pub(super) fn hull(&self, items: &[(u64, Sexpr)], gap: f64) -> R<Vec<Area>> {
-        if !gap.is_finite() || gap.abs() > 1000. {
-            return Err("The gap is at most 1000 mm".into());
-        }
-        let mut all: Vec<Area> = vec![];
-        for (id, n) in items {
-            all.extend(match n.key() {
-                "zone" => covered(n)?,
-                // The scene has a curve in fewer pieces.
-                "gr_curve" => {
-                    let (Some(Made::Open(sides)), Some(w)) = (made_of(n)?, width(n)) else { continue };
-                    let round = sides_of(w / 2.);
-                    joined(sides.iter().map(|s| ended(mm_of(s.a), mm_of(s.b), w / 2., round, true)).collect())
-                }
-                "barcode" => code_boxes(n, self.solid(*id)?),
-                k if k.starts_with("gr_") || matches!(k, "segment" | "arc" | "via") || is_text(n) => self.solid(*id)?,
-                _ => vec![],
-            });
-        }
-        Ok(grown(combine(&all, &[], OverlayRule::Subject), gap))
+        Ok(covered_by(scene.items().iter().filter(|i| i.id == id).map(|i| (&i.shape, i.color == CUT))))
     }
 }
