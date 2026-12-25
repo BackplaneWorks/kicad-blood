@@ -302,4 +302,28 @@ fn pads_of_scaled_footprints_round_trip_like_kicad() {
     now.write(&was, &mut round, &flat, &copper(&TWO));
     let out = round.compact();
     assert!(out.contains("(size 2 2)") && out.contains("(drill 1)"), "{out}");
+
+    // Switching circle <-> non-circle without changing displayed size rewrites lib size on non-uniform scale.
+    let asym = Place { at: [0., 0.], turn: 0., scale: [2., 1.] };
+    let mut flip_shape = sexpr::parse(r#"(pad "4" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") (padstack (mode custom) (layer "B.Cu" (shape circle) (size 2 2))))"#).unwrap();
+    let was = Look::read(&flip_shape, &asym, &copper(&TWO));
+    assert_eq!(was.size, [3., 3.]);
+    assert_eq!(was.layers[0].1.size, [3., 3.]);
+    let mut to_rect = was.clone();
+    to_rect.shape = 2; // rect, keeping displayed size (3, 3)
+    to_rect.layers[0].1.shape = 2;
+    to_rect.write(&was, &mut flip_shape, &asym, &copper(&TWO));
+    let out = flip_shape.compact();
+    assert!(out.contains("(size 1.5 3)"), "{out}");
+    assert!(out.contains(r#"(layer "B.Cu" (shape rect) (size 1.5 3)"#), "{out}");
+    let reopened = Look::read(&flip_shape, &asym, &copper(&TWO));
+    assert_eq!(reopened.size, [3., 3.]);
+    assert_eq!(reopened.layers[0].1.size, [3., 3.]);
+    let mut back_to_circle = reopened.clone();
+    back_to_circle.shape = CIRCLE;
+    back_to_circle.layers[0].1.shape = CIRCLE;
+    back_to_circle.write(&reopened, &mut flip_shape, &asym, &copper(&TWO));
+    let out = flip_shape.compact();
+    assert!(out.contains("(size 2 2)"), "{out}");
+    assert!(out.contains(r#"(layer "B.Cu" (shape circle) (size 2 2)"#), "{out}");
 }

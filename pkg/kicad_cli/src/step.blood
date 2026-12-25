@@ -223,8 +223,37 @@ priv fn abs_i64(v: i64) -> i64 {
     if v < 0 { -v } else { v }
 }
 
+priv fn chain_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
+    // BOARD::GetOutlinesChainingEpsilon defaults to 0.01 mm. KiCad
+    // compares Euclidean distance, including at diagonal joins.
+    let dx = abs_i64(x1 - x2)
+    let dy = abs_i64(y1 - y2)
+    dx <= 10000 && dy <= 10000 && dx * dx + dy * dy <= 100000000
+}
+
+// Validate source endpoints before tessellation. Sampled arcs can end
+// one short chord away from the actual endpoint.
+priv fn ends_join(mut ends: Vec<Pt2>) -> bool {
+    ends.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+    let left: u64 = 0
+    for i in 0..ends.len() {
+        let a = ends[i]
+        let found = false
+        while a.x - ends[left].x > 10000 { left += 1 }
+        for j in left..ends.len() {
+            if ends[j].x - a.x > 10000 { break }
+            if i != j && chain_near(a.x, a.y, ends[j].x, ends[j].y) {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
 priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
-    // 25 um tolerance matching KiCad BoardOutline chaining
+    // 25 um tolerance for coalescing and reconnecting tessellated segments
     abs_i64(x1 - x2) <= 25000 && abs_i64(y1 - y2) <= 25000
 }
 
@@ -369,10 +398,13 @@ priv fn contours_intersect(loops: [Vec<Pt2>]) -> bool {
 pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt2>> {
     // Work in STEP Y-up coordinates: (x, -y)
     let segs: Vec<Seg2> = []
+    let ends: Vec<Pt2> = []
     let i: u64 = 0
     while i < board.gr_lines.len() {
         let g = board.gr_lines[i]
         if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
+            ends.push(Pt2 { x: g.x1, y: g.y1 })
+            ends.push(Pt2 { x: g.x2, y: g.y2 })
             segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
         }
         i = i + 1
@@ -381,6 +413,8 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
     while i < board.gr_arcs.len() {
         let a = board.gr_arcs[i]
         if a.layer == "Edge.Cuts" {
+            ends.push(Pt2 { x: a.x1, y: a.y1 })
+            ends.push(Pt2 { x: a.x2, y: a.y2 })
             sample_arc_segs(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, arc_steps)
         }
         i = i + 1
@@ -418,6 +452,10 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
     }
     for g in board.gr_curves {
         if g.layer == "Edge.Cuts" {
+            if g.pts.len() == 4 {
+                ends.push(Pt2 { x: g.pts[0].x, y: g.pts[0].y })
+                ends.push(Pt2 { x: g.pts[3].x, y: g.pts[3].y })
+            }
             sample_curve_segs(mut segs, g.pts, arc_steps)
         }
     }
@@ -438,11 +476,15 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
     for fp in board.footprints {
         for g in fp.lines {
             if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
+                ends.push(Pt2 { x: g.x1, y: g.y1 })
+                ends.push(Pt2 { x: g.x2, y: g.y2 })
                 segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
             }
         }
         for a in fp.arcs {
             if a.layer == "Edge.Cuts" {
+                ends.push(Pt2 { x: a.x1, y: a.y1 })
+                ends.push(Pt2 { x: a.x2, y: a.y2 })
                 sample_arc_segs(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, arc_steps)
             }
         }
@@ -475,6 +517,10 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
         }
         for g in fp.curves {
             if g.layer == "Edge.Cuts" {
+                if g.pts.len() == 4 {
+                    ends.push(Pt2 { x: g.pts[0].x, y: g.pts[0].y })
+                    ends.push(Pt2 { x: g.pts[3].x, y: g.pts[3].y })
+                }
                 sample_curve_segs(mut segs, g.pts, arc_steps)
             }
         }
@@ -492,6 +538,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
             add_loop(mut segs, pts)
         }
     }
+    if !ends_join(mut ends) { return [] }
     let loops: Vec<Vec<Pt2>> = []
     let largest: u64 = 0
     let size = 0.0
@@ -1271,4 +1318,17 @@ test "STEP crossing cutouts infer a rectangle but disjoint cutouts remain" {
     assert profiles(self_cross, 16).is_empty()
     let good = kicad_cli.model.checked_board("(kicad_pcb $outer $hole $clear)", "clear")?
     assert profiles(good, 32).len() == 3
+}
+
+test "STEP joins Edge.Cuts within 10 micrometres radially" {
+    assert chain_near(0, 0, 6000, 8000)
+    assert !chain_near(0, 0, 8000, 8000)
+    let edges = r#"(gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+        (gr_line (start 20 0) (end 20 20) (layer "Edge.Cuts"))
+        (gr_line (start 20 20) (end 0 20) (layer "Edge.Cuts"))"#
+    for gap in ["0.009", "0.012666"] {
+        let side = r#"(gr_line (start 0 20) (end 0 GAP) (layer "Edge.Cuts"))"#.replace("GAP", gap)
+        let b = kicad_cli.model.checked_board("(kicad_pcb $edges $side)", "gap")?
+        assert profiles(b, 16).is_empty() == (gap == "0.012666")
+    }
 }
