@@ -126,6 +126,28 @@ def variants(board):
     return out
 
 
+STEP_MODEL = r'\(model "\$\{KICAD[^"]*\.(step|stp)"'
+
+
+def without_tools(cli, board):
+    """What is said when the 3D models or the program that reads them are missing: heights are left out, so never nothing."""
+    bad = []
+    cases = [("no models", {"KICAD10_3DMODEL_DIR": "/missing/3dmodels"}, "KICAD10_3DMODEL_DIR"),
+             ("no helper", {"BACKPLANE_STEP2GLB": "/missing/step2glb"}, "BACKPLANE_STEP2GLB"), ("all there", {}, "")]
+    # IDF reads only the very file named, and KiCad ships no VRML.
+    steps = re.search(STEP_MODEL, board.read_text(errors="replace"))
+    for fmt, flags in (("odb", NONE), ("idf", [])):
+        for name, other, word in cases:
+            if fmt == "idf" and not steps: word = ""
+            with tempfile.TemporaryDirectory(prefix="odb-options-", dir=os.environ.get("BP_TMP")) as t:
+                env = {**os.environ, "BLOOD_KICAD_UNVERIFIED": "1", "BLOOD_KICAD_NO_BRIDGE": "1", **other}
+                r = subprocess.run([cli, "pcb", "export", fmt, *flags, "-o", t + "/out", str(board)], env=env, capture_output=True, text=True)
+            told = [l for l in r.stderr.splitlines() if l.startswith("warning: ") and "3D model" in l]
+            if r.returncode or len(told) != bool(word) or word not in "".join(told): bad.append(f"{fmt}, {name}: status {r.returncode}, {r.stderr!r}")
+    print(f"FAIL {board.stem}, missing tools", *("    " + b for b in bad), sep="\n") if bad else print(f"ok {board.stem}: missing models and helper are told of")
+    return not bad
+
+
 def main():
     cli, boards = os.path.abspath(sys.argv[1]), [Path(a).resolve() for a in sys.argv[2:]] or BOARDS
     jobs = []
@@ -145,7 +167,9 @@ def main():
             tally[word] += 1
             if notes: print(f"{word} {board}, {name}", *("    " + n for n in notes), sep="\n", flush=True)
     print(f"{len(jobs)} cases: {tally['ok']} the same, {tally['said']} with other messages only, {tally['near']} the same content in other bytes, {tally['FAIL']} different, {tally['ZONES']} with zones refilled another way")
-    sys.exit(bool(tally["FAIL"] or tally["ZONES"]))
+    named = [next((b for b in boards if re.search(p, b.read_text(errors="replace"))), None) for p in (r'\(model "\$\{KICAD[^"]*\.wrl"', STEP_MODEL)]
+    told = all([without_tools(cli, b) for b in dict.fromkeys(named) if b])
+    sys.exit(bool(not told or tally["FAIL"] or tally["ZONES"]))
 
 
 if __name__ == "__main__": main()

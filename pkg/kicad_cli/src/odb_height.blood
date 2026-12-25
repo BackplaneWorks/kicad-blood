@@ -46,7 +46,7 @@ priv fn millimetres(v: f32, mm: f32) -> f64 {
     (v * mm).to_f64()
 }
 
-enum MeshStatus { Unstarted, Failed, Ready, RetryLegacy }
+enum MeshStatus { Unstarted, NoHelper, Failed, Ready, RetryLegacy }
 struct HeightJob { indices: Vec<u64> = [], bytes: u64 }
 
 // One frame owns each running process. Start the rest of a bounded batch
@@ -73,7 +73,7 @@ fn mesh_batch(program: str, paths: [str], prefix: str, i: u64, mut states: [Mesh
                 else { MeshStatus.Failed }
             std.sys.IoChild.abort(move child)
         }
-        .Err(_) => {}
+        .Err(_) => { states[i] = .NoHelper }
     }
 }
 
@@ -142,7 +142,24 @@ priv fn replacement(index: ProjectSteps, missing: str, companion: str) -> str {
     index.by_name.lookup(stem) ?? ""
 }
 
-pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+/// Whether a model is one of those KiCad ships, named by the variable of their folder.
+priv fn from_stock(name: str) -> bool {
+    let at = kicad_cli.paths.portable(name)
+    for lead in [r#"${"#, "$(", ":"] { if at.starts_with(lead) { at = at[lead.len()..at.len()].clone() } }
+    at.starts_with("KISYS3DMOD") || (at.starts_with("KICAD") && at.contains("3DMODEL_DIR"))
+}
+
+/// What to say about models that KiCad could have read and this program could not.
+priv fn unread_models(homeless: u64, unmeshed: u64, broken: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if homeless > 0 { out.push("warning: KiCad's 3D model folder was not found, so $homeless 3D models were not read and part heights may be missing. Set KICAD10_3DMODEL_DIR to that folder.") }
+    if unmeshed > 0 { out.push("warning: backplane-step2glb could not be started, so $unmeshed 3D models were not read and part heights may be missing. Set BACKPLANE_STEP2GLB or install it beside this program.") }
+    for name in broken { out.push("warning: the 3D model $name could not be read, so part heights may be missing.") }
+    out
+}
+
+/// The heights of the parts by footprint, and in `told` why some of them may be missing.
+pub fn odb_heights(src: str, dir: str, mut told: Vec<str>, idf: bool = false) -> Map<str,i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let (env, libraries, outside) = model_places(src, dir)
     // A migrated library may supply STEP in place of an old VRML asset.
     // Keep an explicitly configured old library authoritative.
@@ -160,6 +177,9 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
     // Mesh each file once, even when placements project onto different axes.
     let local_steps: Option<ProjectSteps> = .None
     let jobs: Vec<HeightJob> = []
+    let no_folder = stock.is_empty() || !(try std.sys.Fs.stat(stock)).is_ok()
+    let (homeless, unmeshed): (u64, u64) = (0, 0)
+    let broken: Vec<str> = []
     let index: Map<str,u64> = Map.new()
     for i in 0..asm.placements.len() {
         if !asm.placements[i].file_exists {
@@ -179,7 +199,12 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
                     if (try std.sys.Fs.stat(local)).is_ok() { path = local }
                 }
             }
-            if path.is_empty() { continue }
+            if path.is_empty() {
+                // KiCad ships STEP files alone, and IDF looks for nothing else than the file named.
+                let name = asm.placements[i].raw_path.lower()
+                if no_folder && from_stock(asm.placements[i].raw_path) && (!idf || name.ends_with(".step") || name.ends_with(".stp")) { homeless += 1 }
+                continue
+            }
             asm.placements[i].resolved_path = move path
         }
         let p = asm.placements[i]
@@ -242,8 +267,11 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
             let prims: Vec<GlbPrim> = []
             if states[j] is .Ready {
                 if (try std.sys.Fs.read("$folder/$base-$j.glb")).ok() is .Some(bytes) { prims = step_prims(bytes.view_of()) }
-            } else if states[j] is .Unstarted && (suffix.ends_with(".step") || suffix.ends_with(".stp")) {
+            } else if (states[j] is .Unstarted || states[j] is .NoHelper) && (suffix.ends_with(".step") || suffix.ends_with(".stp")) {
                 prims = mesh_step(program,path,src[start..end])
+                if prims.is_empty() { if states[j] is .NoHelper { unmeshed += indices.len() } else { broken.push(kicad_cli.paths.leaf(path)) } }
+            } else if states[j] is .Failed {
+                broken.push(kicad_cli.paths.leaf(path))
             } else if suffix.ends_with(".wrl") || suffix.ends_with(".vrml") {
                 let text = if first.embedded {
                     let data = unpack_step(src[start..end])
@@ -276,6 +304,7 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
         base += paths.len()
     }
     if ready { std.sys.Fs.remove_tree(folder) ?? () }
+    for line in unread_models(homeless, unmeshed, broken) { told.push(line.clone()) }
     heights
 }
 
@@ -288,6 +317,14 @@ test "ODB projected height follows model rotation, scaling and board side" {
         let height = projected_height([box.clone()],matrix.view_of(),sign)
         assert std.f64.round(height*1000000.0).to_i64() == 6000000
     }
+}
+
+test "models that were not read are told of, by what is missing" {
+    assert unread_models(0, 0, []).is_empty()
+    let all = unread_models(2, 3, ["a.step"])
+    assert all.len() == 3 && all[0].contains("KICAD10_3DMODEL_DIR") && all[1].contains("BACKPLANE_STEP2GLB") && all[2].contains("a.step")
+    for name in [r#"${KICAD8_3DMODEL_DIR}/R.step"#, "$(KISYS3DMOD)/R.wrl", ":KICAD10_3DMODEL_DIR:R.step", "KICAD9_3DMODEL_DIR:R.step"] { assert from_stock(name) }
+    for name in [r#"${KIPRJMOD}/R.step"#, "/home/KICAD/R.step", "kicad-embed://R.step"] { assert !from_stock(name) }
 }
 
 test "ODB missing VRML prefers the project STEP with matching parent and normalized stem" {
