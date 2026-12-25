@@ -282,10 +282,6 @@ pub enum Edit {
     DropPins { id: u64, names: Vec<String> },
     /// Pins for these labels and shapes, lined up on a sheet's sides.
     SheetPins { id: u64, labels: Vec<(String, String)> },
-    /// Another library symbol for placed parts. Number, value and own fields stay.
-    ChangeSymbol { ids: Vec<u64>, lib_id: String },
-    /// These library symbols as their library has them now, wherever they are on the sheet.
-    UpdateSymbols { lib_ids: Vec<String> },
     /// Another footprint for these parts, on the nets their pads have.
     ChangeFootprint { ids: Vec<u64>, lib_id: String },
     /// Pads, drawing and models of these parts, or of all, as in their libraries now.

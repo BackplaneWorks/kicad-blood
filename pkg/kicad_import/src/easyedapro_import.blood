@@ -1,0 +1,396 @@
+namespace kicad_import
+
+// Reads a board of EasyEDA's professional edition: a ZIP archive of files with a JSON list on each line.
+
+fn cells(r: std.json.Value) -> u64 { match r { .List { items } => items.len(), _ => 0 } }
+
+fn cell(r: std.json.Value, i: u64) -> std.json.Value fails { Broken } {
+    let .List { items } = r else { fail broken("") }
+    if i >= items.len() { fail broken("") }
+    items[i].clone()
+}
+fn cell_real(r: std.json.Value, i: u64) -> f64 fails { Broken } {
+    let .List { items } = r else { fail broken("") }
+    if i >= items.len() { fail broken("") }
+    items[i].as_f64() ?? fail broken("")
+}
+fn cell_int(r: std.json.Value, i: u64) -> i64 fails { Broken } {
+    let .List { items } = r else { fail broken("") }
+    if i >= items.len() { fail broken("") }
+    match items[i] { .Bool { value } => if value { 1 } else { 0 }, .Number { .. } => cell_real(r, i)?.to_i64(), _ => fail broken("") }
+}
+fn cell_text(r: std.json.Value, i: u64) -> str fails { Broken } {
+    let .List { items } = r else { fail broken("") }
+    if i >= items.len() { fail broken("") }
+    match items[i] { .Str { value } => value.clone(), _ => fail broken("") }
+}
+/// Zero for what is no number.
+fn cell_some(r: std.json.Value, i: u64) -> f64 { cell_real(r, i) catch { _ => 0.0 } }
+fn cell_flag(r: std.json.Value, i: u64) -> bool { cell_some(r, i) != 0.0 || (cell_int(r, i) catch { _ => 0 }) != 0 }
+fn cell_point(r: std.json.Value, i: u64) -> kicad_plot.PF fails { Broken } { real(cell_real(r, i)?, cell_real(r, i + 1)?) }
+fn cell_ways(r: std.json.Value, i: u64, alone: bool = false) -> Vec<Way> fails { Broken } { ways_of(cell(r, i)?, alone)? }
+
+/// The rows of a file, apart where a line is empty. What is no JSON is passed over.
+fn json_blocks(data: [u8]) -> Vec<Vec<std.json.Value>> fails { Broken } {
+    let text = std.text.from_utf8_slice(data) ?? fail broken("")
+    if text.contains("\r") { text = text.replace("\r\n", "\n").replace("\r", "\n") }
+    let out: Vec<Vec<std.json.Value>> = [[]]
+    for l in text.split("\n") {
+        if l.is_empty() { out.push([]); continue }
+        if (try std.json.Value.parse(l)).ok() is .Some(v) { out[out.len() - 1].push(v) }
+    }
+    out
+}
+
+/// The name of an archive's file without its folder and endings.
+fn bare_stem(name: str) -> str {
+    let out = name.clone()
+    for sign in ["/", "\\"] { let parts = out.split(sign); out = parts[parts.len() - 1].clone() }
+    out.split(".")[0].clone()
+}
+
+/// The project a file belongs to: its lists of boards, footprints and devices.
+struct Project { whole: std.json.Value, bodies: Map<str, str> }
+
+fn sorted_keys(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; if v is .Object { keys, .. } { for k in 0..keys.len() { out.push(keys[k].clone()) } }; out.sort(); out }
+
+/// What KiCad's JSON reader says of a missing word. The file is named where it is known.
+fn lost_key(id: str) -> Broken { broken("[json.exception.out_of_range.403] key '$id' not found") }
+
+fn Project.item(p: Project, kind: str, id: str) -> std.json.Value fails { Broken } {
+    let all = p.whole.get_view(kind) ?? fail broken("")
+    (all.get_view(id) ?? fail lost_key(id)).to_owned()
+}
+
+fn read_project(data: [u8]) -> Project fails { Broken } {
+    let text = std.text.from_utf8_slice(data) ?? fail broken("")
+    let p = Project { whole: std.json.Value.parse(text) catch { _ => fail broken("") }, bodies: Map.new() }
+    // Of the devices with one footprint the first has its body.
+    if p.whole.get_view("devices") is .Some(all) {
+        for id in sorted_keys(all) {
+            if (all.get_view(id) ?? fail broken("")).get_view("attributes") is .Some(a) { if a.get_view("Footprint") is .Some(.Str { value }) { if !p.bodies.contains(value) { p.bodies.insert(value.clone(), id.clone()) } } }
+        }
+    }
+    p
+}
+
+/// A word of a device. `strict` where KiCad takes nothing but a text.
+fn attribute(a: std.json.Value, name: str, strict: bool) -> Option<str> fails { Broken } {
+    match a.get_view(name) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        .Some(.Number { .. }) => { if strict { fail broken("") }; .Some(six_digits((a.get_view(name) ?? fail broken("")).as_f64() ?? fail broken(""))) }
+        .None => .None,
+        _ => { if strict { fail broken("") }; .None }
+    }
+}
+
+fn row_kinds(r: std.json.Value, i: u64) -> Set<i64> fails { Broken } {
+    let out: Set<i64> = Set.new()
+    let all = cell(r, i)?
+    for k in 0..cells(all) { out.insert(cell_int(all, k)?) }
+    out
+}
+
+fn row_spot(r: std.json.Value) -> Spot fails { Broken } {
+    let at = cell_point(r, 6)?
+    let s = Spot { layer: pro_layer(cell_int(r, 4)?), name: cell_text(r, 5)?, x: at.x, y: at.y, angle: cell_real(r, 8)?, hole: real(0.0, 0.0), shape: "" }
+    let hole = cell(r, 9)?
+    if cells(hole) > 0 {
+        let kind = cell_text(hole, 0)?
+        if kind == "ROUND" || kind == "SLOT" {
+            s.hole = cell_point(hole, 1)?
+            s.slot = kind == "SLOT"
+            if s.hole.x > 0.0 || s.hole.y > 0.0 { if cell(r, 14)?.as_f64() is .Some(v) { s.hole_turn = v } }
+        }
+    }
+    let form = cell(r, 10)?
+    s.shape = cell_text(form, 0)?
+    if ["RECT", "ELLIPSE", "OVAL"].any({ k => k == s.shape }) {
+        let size = cell_point(form, 1)?
+        s.wide = size.x
+        s.high = size.y
+        if s.shape == "RECT" && cells(form) > 3 { s.ratio = cell_real(form, 3)? / 100.0 }
+    } else if s.shape == "POLY" || s.shape == "POLYGON" {
+        let ring = way_of(cell(form, 1)?)?.contour()?
+        if ring.count() > 2 { ring.close(); s.parts.push(filled_ring(-1, ring)) }
+    }
+    if cells(r) > 15 { if cell(r, 15)?.as_f64() is .Some(v) { s.plated = v.to_i64() != 0 } }
+    s
+}
+
+/// The label of a part and the word it stands for.
+fn row_label(r: std.json.Value) -> (str, str, Label) fails { Broken } {
+    if cells(r) < 19 { fail broken("") }
+    let key = cell_text(r, 7)?
+    let value = match cell(r, 8)? { .Str { value } => value.clone(), .Number { .. } => match cell(r, 8)?.as_i64() { .Some(n) => "$n", _ => "" }, _ => "" }
+    let (names, values) = (cell_flag(r, 9), cell_flag(r, 10))
+    let placed = cell(r, 5)?.as_f64().is_some() && cell(r, 6)?.as_f64().is_some()
+    let l = Label {
+        layer: pro_layer(cell_int(r, 4)?), text: if names && values { "$key:$value" } else if names { key.clone() } else { value.clone() }
+        x: if placed { cell_real(r, 5)? } else { 0.0 }, y: if placed { cell_real(r, 6)? } else { 0.0 }, face: match cell(r, 11)? { .Str { value } => value.clone(), _ => "" }
+        high: cell_some(r, 12), pen: cell_some(r, 13), origin: cell_some(r, 16).to_i64(), angle: cell_some(r, 17), knock: cell_some(r, 18).to_i64() != 0, shown: names || values
+    }
+    (key, value, l)
+}
+
+/// A part as the library of the file has it.
+fn read_part(p: Project, lib: str, id: str, title: str, rows: [std.json.Value]) -> Foot fails { Broken } {
+    let f = part_foot(lib, easy_name(title))
+    let zero = pt(0, 0)
+    for r in rows {
+        if cells(r) == 0 { continue }
+        match cell_text(r, 0)? {
+            "CANVAS" => { if cells(r) > 2 { if cell(r, 1)?.as_f64() is .Some(x) { if cell(r, 2)?.as_f64() is .Some(y) { zero = pro_at(x, y) } } } }
+            "POLY" => f.lines(pro_layer(cell_int(r, 4)?), cell_real(r, 5)?, way_of(cell(r, 6)?)?)?,
+            "PAD" => f.pads.push(row_spot(r)?.pad()),
+            "FILL" => {
+                let rings: Vec<Ring> = []
+                for w in cell_ways(r, 7, true)? { rings.push(w.closed()?) }
+                f.areas(pro_layer(cell_int(r, 4)?), nested(rings))
+            }
+            "ATTR" => { let l = row_label(r)?; if l.0 == "Designator" { f.reference.text = l.1.clone() } }
+            "REGION" => f.region(pro_layer(cell_int(r, 3)?), row_kinds(r, 5)?, cell_ways(r, 6)?)?,
+            _ => {},
+        }
+    }
+    if p.bodies.lookup(id) is .Some(device) {
+        let a = p.item("devices", device)?.get_view("attributes") ?? fail broken("")
+        let body = attribute(a, "3D Model", false)? ?? ""
+        f.body(body, attribute(a, "3D Model Title", false)? ?? body, attribute(a, "3D Model Transform", false)? ?? "")?
+    }
+    f.complete(zero)
+    f
+}
+
+/// The archive while its board is read.
+struct Files { data: Vec<u8>, places: Map<str, u64>, members: Vec<Member>, project: Project, lib: str, made: Map<str, Foot> }
+
+/// The part with that number, read when it is first asked for.
+fn Files.part(mut a: Files, id: str) -> Option<Foot> fails { Broken } {
+    if a.made.lookup(id) is .Some(f) { return .Some(f) }
+    let at = a.places.lookup(id) ?? return .None
+    let title = match a.project.item("footprints", id)?.get_view("title") { .Some(.Str { value }) => value.clone(), _ => fail broken("") }
+    let rows: Vec<std.json.Value> = []
+    for block in json_blocks(a.members[at].open(a.data)?)? { for r in block { rows.push(r.clone()) } }
+    let f = read_part(a.project, a.lib, id, title, rows)?
+    a.made.insert(id.clone(), f.clone())
+    .Some(f)
+}
+
+/// How far a zone that has its own rule stays away from other things.
+struct Profiles { tables: Map<str, i64>, of_pour: Map<str, str> }
+
+fn read_profiles(rows: [std.json.Value]) -> Profiles fails { Broken } {
+    let out = Profiles { tables: Map.new(), of_pour: Map.new() }
+    for r in rows {
+        if cells(r) < 4 { continue }
+        let kind = match cell(r, 0)? { .Str { value } => value.clone(), _ => continue }
+        if kind == "RULE" && cells(r) > 4 {
+            if cell_text(r, 1)? != "1" || cell_int(r, 3)? == 2 { continue }
+            let table = cell(r, 4)?
+            if cells(table) > 1 && is_row(cell(table, 1)?) { out.tables.insert(cell_text(r, 2)?, pro_size(spacing_of(cell(table, 1)?)?.first(7))) }
+        } else if kind == "RULE_SELECTOR" {
+            let what = cell(r, 1)?
+            if cells(what) < 2 { continue }
+            if cell(what, 0)? is .Str { value: k } { if k == "POUR" { if cell(what, 1)? is .Str { value: id } { if cell(r, 3)?.get_view("1") is .Some(.Str { value: name }) { out.of_pour.insert(id.clone(), name.clone()) } } } }
+        }
+    }
+    out
+}
+
+fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fails { Broken } {
+    match cell_text(r, 0)? {
+        "LAYER" => { let name = cell_text(r, 3)?; if cell_int(r, 4)? != 0 { p.use_layer(cell_int(r, 1)?, name) } }
+        "NET" => { let _ = p.add_net(cell_text(r, 1)?) }
+        "RULE" => {
+            if cell_int(r, 3)? != 0 && cell_text(r, 1)? == "1" {
+                let table = cell(cell(r, 4)?, 1)?
+                if is_row(table) { p.spacing = spacing_of(table)? }
+                p.set_spacing(p.spacing)
+            }
+        }
+        "POURED" => { if cell(r, 2)? is .Str { value: id } {
+            let _ = cell_int(r, 3)?
+            let .Bool { value: area } = cell(r, 4)? else { fail broken("") }
+            p.add_poured(id, Poured { area, ways: cell_ways(r, 5)? })
+        } }
+        "VIA" => { let net = p.net(cell_text(r, 3)?); p.via(net, cell_real(r, 5)?, cell_real(r, 6)?, cell_real(r, 7)?, cell_real(r, 8)?) }
+        "LINE" => { let net = p.net(cell_text(r, 3)?); p.straight(net, pro_layer(cell_int(r, 4)?), cell_point(r, 5)?, cell_point(r, 7)?, cell_real(r, 9)?) }
+        "ARC" => { let net = p.net(cell_text(r, 3)?); p.bow(net, pro_layer(cell_int(r, 4)?), cell_point(r, 5)?, cell_point(r, 7)?, cell_real(r, 9)?, cell_real(r, 10)?)? }
+        "FILL" => { let net = p.net(cell_text(r, 3)?); p.fill(net, pro_layer(cell_int(r, 4)?), cell_ways(r, 7, true)?)? }
+        "POLY" => all.lines(pro_layer(cell_int(r, 4)?), cell_real(r, 5)?, way_of(cell(r, 6)?)?)?,
+        "POUR" => {
+            let (id, net) = (cell_text(r, 1)?, p.net(cell_text(r, 3)?))
+            let clear = p.zone_room()
+            if own.of_pour.lookup(id) is .Some(name) { if own.tables.lookup(name) is .Some(v) { if v > 0 { clear = v } } }
+            p.pour(id, net, pro_layer(cell_int(r, 4)?), cell_int(r, 7)?, clear, cell_ways(r, 8)?)?
+        }
+        "TEARDROP" => { let net = p.net(cell_text(r, 2)?); p.tear(net, pro_layer(cell_int(r, 3)?), way_of(cell(r, 4)?)?)? }
+        "REGION" => p.region(pro_layer(cell_int(r, 3)?), row_kinds(r, 5)?, cell_ways(r, 6)?)?,
+        "PAD" => { let net = p.net(cell_text(r, 3)?); p.lone(cell_text(r, 1)?, net, row_spot(r)?)? }
+        "IMAGE" => {
+            let (at, size) = (cell_point(r, 4)?, cell_point(r, 6)?)
+            all.picture(Picture { layer: pro_layer(cell_int(r, 3)?), x: at.x, y: at.y, wide: size.x, high: size.y, angle: cell_real(r, 8)?, mirror: cell_int(r, 9)? != 0, ways: cell_ways(r, 10)? }, false)?
+        }
+        // Pictures made of dots are left to KiCad.
+        "OBJ" => { if cell(r, 3)?.as_f64().is_some() && cell_text(r, 11)?.starts_with("blob:") { fail broken("") } }
+        "STRING" => {
+            let at = cell_point(r, 4)?
+            all.texts.push(free_text(Label { layer: pro_layer(cell_int(r, 3)?), text: cell_text(r, 6)?, x: at.x, y: at.y, face: cell_text(r, 7)?, high: cell_real(r, 8)?, pen: cell_real(r, 9)?, origin: cell_int(r, 12)?, angle: cell_real(r, 13)?, knock: cell_int(r, 14)? != 0, mirror: cell_int(r, 16)? != 0 }))
+        }
+        _ => {},
+    }
+}
+
+fn Pro.add_poured(mut p: Pro, id: str, move one: Poured) {
+    let all = p.poured.lookup(id) ?? []
+    all.push(one)
+    p.poured.insert(id.clone(), all)
+}
+
+/// The rows of one part on the board.
+fn Pro.read_placed(mut p: Pro, mut a: Files, rows: [std.json.Value]) fails { Broken } {
+    let (device, print) = ("", "")
+    let own = std.json.Value.Null
+    for r in rows {
+        match cell_text(r, 0)? {
+            "COMPONENT" => {
+                own = cell(r, 7)?
+                let .Object { values, .. } = own else { fail broken("") }
+                for i in 0..values.len() { if values[i].as_str() is .None { fail broken("") } }
+            }
+            "ATTR" => {
+                let l = row_label(r)?
+                if l.0 == "Device" { device = l.1.clone() } else if l.0 == "Footprint" { print = l.1.clone() }
+            }
+            _ => {},
+        }
+    }
+    if device.is_empty() { return }
+    let words = a.project.item("devices", device)?.get_view("attributes") ?? fail broken("")
+    if print.is_empty() { print = attribute(words, "Footprint", true)? ?? fail lost_key("Footprint") }
+    let f = a.part(print)? ?? return
+    let body = attribute(own, "3D Model", true)? ?? attribute(words, "3D Model", true)? ?? ""
+    let title = cut_end(attribute(own, "3D Model Title", true)? ?? attribute(words, "3D Model Title", true)? ?? body)
+    f.body(body, title, attribute(own, "3D Model Transform", true)? ?? attribute(words, "3D Model Transform", true)? ?? "")?
+    for r in rows {
+        match cell_text(r, 0)? {
+            "COMPONENT" => { let at = cell_point(r, 4)?; f.stand(pro_layer(cell_int(r, 3)?), at.x, at.y, cell_real(r, 6)?, p.board.copper)? }
+            "ATTR" => { let l = row_label(r)?; if l.0 == "Designator" { f.designate(l.2, false) } }
+            "PAD_NET" => { let net = p.net(cell_text(r, 3)?); f.connect(cell_text(r, 2)?, net) }
+            _ => {},
+        }
+    }
+    p.board.foots.push(f)
+}
+
+fn head_text(v: std.json.Value, name: str) -> str fails { Broken } { match v.get_view(name) { .Some(.Str { value }) => value.clone(), _ => fail broken("") } }
+
+/// Whether an archive holds a project of the professional edition: 0 no, 2 its second version, 3 its third.
+pub fn pro_version(name: str, data: [u8]) -> u64 {
+    let low = lower(name)
+    if low.ends_with(".epro") { return 2 }
+    if !low.ends_with(".zip") && !low.ends_with(".epro2") || !is_zip(data) { return 0 }
+    let members = zip_members(data) catch { _ => return 0 }
+    if low.ends_with(".zip") { for m in members { if m.name == "project.json" { return 2 } } }
+    let (index, text) = (false, false)
+    for m in members { let own = lower(m.name); if own == "project2.json" || own.ends_with("/project2.json") || own.ends_with("\\project2.json") { index = true }; if own.ends_with(".epru") { text = true } }
+    if index && text { 3 } else { 0 }
+}
+
+const NO_BOARD: str = "No PCB was found in the project to import."
+
+/// A board of the professional edition's second version. A failure without words is something only KiCad reads.
+pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
+    let no_project = "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json."
+    if !is_zip(data) { fail broken("") }
+    let members = zip_members(data)?
+    let index: Option<Member> = .None
+    for m in members { if index is .None && ["project.json", "device.json", "footprint.json", "symbol.json"].any({ k => k == m.name }) { index = .Some(m.clone()) } }
+    // Of an archive with nothing in it KiCad says more.
+    let .Some(first) = index else { fail broken(if members.is_empty() { "" } else { no_project }) }
+    if first.name != "project.json" { fail broken("") }
+    let project = read_project(first.open(data)?)?
+    let boards = sorted_keys(project.whole.get_view("pcbs") ?? fail broken(""))
+    if boards.is_empty() { fail broken(NO_BOARD) }
+    let a = Files { data: data.to_vec(), places: Map.new(), members, project, lib: pro_library(name), made: Map.new() }
+    let sheet: Option<u64> = .None
+    for i in 0..a.members.len() {
+        let id = bare_stem(a.members[i].name)
+        if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) { a.places.insert(id.clone(), i) }
+        if a.members[i].name.ends_with(".epcb") && id == boards[0] && sheet.is_none() { sheet = .Some(i) }
+    }
+    // Without the board's file KiCad makes an empty board.
+    let .Some(at) = sheet else { let none = Pro.new(true); none.board.name_layers(); return none.board.clone() }
+    let blocks = json_blocks(a.members[at].open(a.data)?)?
+    let rows = 0u64
+    for i in 0..(if blocks.len() > 1 { blocks.len() } else { 0 }) {
+        let kind = ""
+        let head = std.json.Value.Null
+        for r in blocks[i] {
+            if cells(r) < 2 { continue }
+            if cell(r, 0)? is .Str { value } {
+                if value == "DOCTYPE" { if cell(r, 1)? is .Str { value: k } { kind = k.clone() } }
+                if value == "HEAD" { if cell(r, 1)? is .Object { .. } { head = cell(r, 1)? } }
+            }
+        }
+        if kind == "PCB" { rows = i }
+        if kind == "FOOTPRINT" {
+            let id = head_text(head, "uuid")?
+            let title = head_text(head, "title")?
+            if !a.places.contains(id) && !a.made.contains(id) { a.made.insert(id.clone(), read_part(a.project, a.lib, id, title, blocks[i])?) }
+        }
+    }
+    let p = Pro.new(true)
+    let own = read_profiles(blocks[rows])?
+    let all = blank_foot("", pt(0, 0), F_FAB)
+    let placed: Map<str, Vec<u64>> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..blocks[rows].len() {
+        if cells(blocks[rows][i]) == 0 { continue }
+        let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
+        if at == 0 { p.read_row(mut all, blocks[rows][i], own)?; continue }
+        let id = cell_text(blocks[rows][i], at)?
+        let mine = placed.lookup(id) ?? { names.push(id.clone()); [] }
+        mine.push(i)
+        placed.insert(id, mine)
+    }
+    p.settle_layers()?
+    names.sort()
+    for id in names {
+        let mine: Vec<std.json.Value> = []
+        for i in placed.lookup(id) ?? [] { mine.push(blocks[rows][i].clone()) }
+        p.read_placed(mut a, mine) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '${a.members[at].name}': $what" }) }
+    }
+    // Of the project's footprints with one name the library takes the first, whether a part uses it or not.
+    let wanted: Set<str> = Set.new()
+    for f in p.board.foots { if !f.lib.is_empty() { wanted.insert(f.name.clone()) } }
+    let ids = a.made.keys()
+    for id in a.places.keys() { if !a.made.contains(id) { ids.push(id.clone()) } }
+    ids.sort()
+    for id in ids {
+        if !a.made.contains(id) {
+            let title = head_text((a.project.whole.get_view("footprints") ?? fail broken("")).get_view(id) ?? fail broken(""), "title")?
+            if !wanted.contains(easy_name(title)) { continue }
+        }
+        if a.part(id)? is .Some(f) { if wanted.contains(f.name) { wanted.remove(f.name); p.board.known.push(f) } }
+    }
+    p.finish(all)?
+}
+
+test "a label shows its name, its value or both" {
+    let row = r#"["ATTR","a1",0,"c1",4,5,"POS","Designator",12,1,VIS,"default",45,6,0,0,3,90,1,0,0,0]"#
+    let both = row_label(std.json.Value.parse(row.replace("\"POS\"", "6").replace("VIS", "true"))?)?
+    assert both.0 == "Designator"
+    assert both.1 == "12"
+    assert both.2.text == "Designator:12"
+    assert both.2.placed && both.2.knock && both.2.layer == B_SILK
+    let name = row_label(std.json.Value.parse(row.replace("\"POS\"", "null").replace("VIS", "0"))?)?
+    assert name.2.text == "Designator" && name.2.x == 0.0 && name.2.y == 0.0
+}
+
+test "empty lines part the blocks of a file, and what is no JSON is passed over" {
+    let all = json_blocks(std.bytes.of_str("[\"DOCTYPE\",\"FOOTPRINT\"]\nnonsense\n\r\n[\"DOCTYPE\",\"PCB\"]\n[1]"))?
+    assert all.len() == 2 && all[0].len() == 1 && all[1].len() == 2
+    assert bare_stem("a/b\\c.d.epcb") == "c"
+}
