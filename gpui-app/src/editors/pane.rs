@@ -2627,7 +2627,7 @@ impl KicadBloodPane {
                 return viewer3d::Viewer3dView::new(board).capture_png(&out, 1920, 1200).map(|_| ());
             }
             let cli = find_blood_cli()
-                .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+                .ok_or("No blood-kicad-cli beside the editor or installed (or set KICAD_BLOOD_CLI)")?;
             let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
             let before = export_snapshot(&out, is_dir_output, format);
             let mut cmd = std::process::Command::new(&cli);
@@ -6177,6 +6177,7 @@ fn find_blood_cli() -> Option<PathBuf> {
         &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
         exe.as_deref(),
     )
+    .or_else(|| kicad_blood_sys::program("blood-kicad-cli"))
 }
 
 fn find_blood_cli_for(

@@ -259,16 +259,13 @@ pub(crate) fn global_lib_tables(
 
 /// KiCad's own libraries, shared by symbol and footprint discovery.
 /// Starts with explicit env overrides and the KiCad that runs the checks (`KICAD_CLI` / `BACKPLANE_KICAD_CLI`),
-/// then bundled runtimes beside `current_exe()`, user/Backplane homes, and OS-standard installs.
+/// then the runtimes of `kicad_blood_sys::runtime_dirs()`, user/Backplane homes, and OS-standard installs.
 pub(crate) fn library_folders(kind: &str) -> Vec<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
     library_folders_for(
         kind,
         HostPlatform::current(),
         &|k| std::env::var(k).ok(),
-        exe_dir.as_deref(),
+        &kicad_blood_sys::runtime_dirs(),
     )
 }
 
@@ -276,7 +273,7 @@ pub(crate) fn library_folders_for(
     kind: &str,
     platform: HostPlatform,
     env_get: &dyn Fn(&str) -> Option<String>,
-    exe_dir: Option<&Path>,
+    runtimes: &[PathBuf],
 ) -> Vec<PathBuf> {
     let name = format!("{}s", kind.to_ascii_lowercase());
     let share_rel = format!("share/kicad/{name}");
@@ -314,8 +311,8 @@ pub(crate) fn library_folders_for(
         }
     }
 
-    // 3. Bundled KiCad runtime beside the current executable (desktop packages & macOS .app).
-    if let Some(exe) = exe_dir {
+    // 3. Bundled KiCad runtime beside the current executable (desktop packages & macOS .app), or the installed one.
+    for exe in runtimes {
         let mut bases = vec![exe.to_path_buf()];
         if let Some(parent) = exe.parent() {
             bases.push(parent.to_path_buf());
@@ -501,14 +498,11 @@ pub(crate) fn read_library(path: &Path, name: &str) -> Result<sexpr::Sexpr, Stri
 
 /// Discover project-local and installed global KiCad libraries, each a `.kicad_sym` file or a `.kicad_symdir` folder.
 pub fn discover_libraries(project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
     discover_libraries_for(
         project_dir,
         HostPlatform::current(),
         &|k| std::env::var(k).ok(),
-        exe_dir.as_deref(),
+        &kicad_blood_sys::runtime_dirs(),
     )
 }
 
@@ -516,7 +510,7 @@ fn discover_libraries_for(
     project_dir: Option<&Path>,
     platform: HostPlatform,
     env_get: &dyn Fn(&str) -> Option<String>,
-    exe_dir: Option<&Path>,
+    runtimes: &[PathBuf],
 ) -> Vec<SymbolLibrarySource> {
     let mut out = Vec::new();
     let mut seen_paths = BTreeSet::new();
@@ -537,7 +531,7 @@ fn discover_libraries_for(
         }
     }
 
-    let search_dirs = library_folders_for("SYMBOL", platform, env_get, exe_dir);
+    let search_dirs = library_folders_for("SYMBOL", platform, env_get, runtimes);
     let primary_stock_dir = search_dirs.iter().find(|d| d.is_dir()).map(PathBuf::as_path);
 
     if let Some(dir) = project_dir {
@@ -1762,7 +1756,7 @@ mod tests {
             }
         };
 
-        let libs = discover_libraries_for(None, HostPlatform::Windows, &env, None);
+        let libs = discover_libraries_for(None, HostPlatform::Windows, &env, &[]);
         let by_nick: std::collections::BTreeMap<String, PathBuf> =
             libs.into_iter().map(|l| (l.nickname, l.path)).collect();
         // Numeric version sort picks 10.99 over 9.0.
@@ -1816,7 +1810,7 @@ mod tests {
             }
         };
 
-        let libs = discover_libraries_for(None, HostPlatform::MacOs, &env, Some(&exe_dir));
+        let libs = discover_libraries_for(None, HostPlatform::MacOs, &env, std::slice::from_ref(&exe_dir));
         let nicks: BTreeSet<String> = libs.into_iter().map(|l| l.nickname).collect();
         assert!(nicks.contains("Bundled"), "missing bundled macOS app symbols");
         assert!(nicks.contains("MacStock"), "missing ~/Applications KiCad symbols");
@@ -1830,8 +1824,8 @@ mod tests {
             "KICAD_CLI" => Some("/opt/KiCad.app/Contents/MacOS/kicad-cli".into()),
             _ => None,
         };
-        let mac_fp = library_folders_for("FOOTPRINT", HostPlatform::MacOs, &mac_env, None);
-        let mac_sym = library_folders_for("SYMBOL", HostPlatform::MacOs, &mac_env, None);
+        let mac_fp = library_folders_for("FOOTPRINT", HostPlatform::MacOs, &mac_env, &[]);
+        let mac_sym = library_folders_for("SYMBOL", HostPlatform::MacOs, &mac_env, &[]);
         assert!(
             mac_fp[..2].contains(&PathBuf::from(
                 "/opt/KiCad.app/Contents/SharedSupport/footprints"
@@ -1848,7 +1842,7 @@ mod tests {
             "ProgramFiles" => Some("C:/Program Files".into()),
             _ => None,
         };
-        let win_fp = library_folders_for("FOOTPRINT", HostPlatform::Windows, &win_env, None);
+        let win_fp = library_folders_for("FOOTPRINT", HostPlatform::Windows, &win_env, &[]);
         assert_eq!(
             win_fp[0],
             PathBuf::from("D:/Tools/KiCad/share/kicad/footprints")
@@ -1880,7 +1874,7 @@ mod tests {
         };
         assert_eq!(managed_runtimes(HostPlatform::Windows, &env), [new.clone(), old.clone(), partial.clone()]);
         assert_eq!(managed_runtimes(HostPlatform::Linux, &env), [old, partial]);
-        assert_eq!(library_folders_for("SYMBOL", HostPlatform::Windows, &env, None)[0], new.join("share/kicad/symbols"));
+        assert_eq!(library_folders_for("SYMBOL", HostPlatform::Windows, &env, &[])[0], new.join("share/kicad/symbols"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1897,7 +1891,7 @@ mod tests {
         file("top.kicad_sym", r#"(symbol "TOP" (extends "Mid") (property "Value" "TOP"))"#);
         file("Loop.kicad_sym", r#"(symbol "Loop" (extends "Loop"))"#);
         let dir = root.join("symbols").to_string_lossy().into_owned();
-        let libs = discover_libraries_for(None, HostPlatform::Linux, &|k| (k == "KICAD10_SYMBOL_DIR").then(|| dir.clone()), None);
+        let libs = discover_libraries_for(None, HostPlatform::Linux, &|k| (k == "KICAD10_SYMBOL_DIR").then(|| dir.clone()), &[]);
         assert_eq!(libs.iter().find(|l| l.nickname == "Port").map(|l| &l.path), Some(&lib));
         let all = scan_library_file("Port", &lib);
         assert_eq!(all.len(), 4);

@@ -2065,7 +2065,7 @@ pub fn parse_collision_output_for_mates(
     report
 }
 
-/// Locates `blood-kicad-cli` from `KICAD_BLOOD_CLI` or beside the running executable.
+/// Locates `blood-kicad-cli` from `KICAD_BLOOD_CLI`, beside the running executable or in the installed runtime.
 pub fn find_blood_cli() -> Option<PathBuf> {
     let suffix = std::env::consts::EXE_SUFFIX;
     if let Some(env_path) = std::env::var_os("KICAD_BLOOD_CLI").filter(|v| !v.is_empty()) {
@@ -2088,7 +2088,7 @@ pub fn find_blood_cli() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    None
+    kicad_blood_sys::program("blood-kicad-cli")
 }
 
 fn spawn_cli(cli: &Path, args: &[&str]) -> Result<std::process::Output, String> {

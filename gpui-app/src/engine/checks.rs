@@ -492,6 +492,10 @@ fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBu
         HostOs::MacOs => HostPlatform::MacOs,
         HostOs::Windows => HostPlatform::Windows,
     };
+    for dir in kicad_blood_sys::runtime_dirs() {
+        data_candidates.push(dir.join("share/kicad"));
+        data_candidates.push(dir.join("../share/kicad"));
+    }
     let own = managed_runtimes(platform, &|k| Some(var(k)?.to_string_lossy().into_owned()));
     data_candidates.extend(own.into_iter().map(|r| r.join("share/kicad")));
     match os {

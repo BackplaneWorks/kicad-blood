@@ -785,10 +785,21 @@ fn no_console(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Where a package keeps ngspice, seen from the folder of its programs.
+const NGSPICE_BESIDE: [&str; 6] = [
+    "",
+    "ngspice",
+    "ngspice/bin",
+    "../Resources/ngspice/bin",
+    "../lib/ngspice/bin",
+    "../libexec",
+];
+
 /// Locate the `ngspice` executable matching `pkg/eeschema/src/sim_run.blood:78-107`:
 /// 1. `KICAD_NGSPICE` env var (exact path; fails cleanly if set to a missing file)
 /// 2. App-relative bundled locations (`<exe_dir>`, `ngspice`, `ngspice/bin`,
-///    `../Resources/ngspice/bin`, `../lib/ngspice/bin`, `../libexec`)
+///    `../Resources/ngspice/bin`, `../lib/ngspice/bin`, `../libexec`), then the same of the
+///    installed runtime
 /// 3. `PATH` and standard platform install directories (`ngspice_con.exe` before `ngspice.exe`
 ///    on Windows).
 pub fn find_ngspice() -> Result<PathBuf, String> {
@@ -796,6 +807,12 @@ pub fn find_ngspice() -> Result<PathBuf, String> {
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).filter(|d| !d.as_os_str().is_empty()).collect())
         .unwrap_or_default();
+    // What an installed runtime brings comes before the person's PATH.
+    let path_dirs: Vec<PathBuf> = kicad_blood_sys::runtime_dirs()
+        .iter()
+        .flat_map(|dir| NGSPICE_BESIDE.map(|rel| dir.join(rel)))
+        .chain(path_dirs)
+        .collect();
     let env_override = std::env::var_os("KICAD_NGSPICE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -839,14 +856,7 @@ fn find_ngspice_with(
 
     let mut folders: Vec<PathBuf> = Vec::new();
     if let Some(here) = current_exe.and_then(Path::parent) {
-        for rel in [
-            "",
-            "ngspice",
-            "ngspice/bin",
-            "../Resources/ngspice/bin",
-            "../lib/ngspice/bin",
-            "../libexec",
-        ] {
+        for rel in NGSPICE_BESIDE {
             folders.push(if rel.is_empty() {
                 here.to_path_buf()
             } else {
@@ -1343,6 +1353,9 @@ pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
                 return Ok(cand);
             }
         }
+    }
+    if let Some(cli) = kicad_blood_sys::program("blood-kicad-cli") {
+        return Ok(cli);
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {

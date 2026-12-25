@@ -115,6 +115,7 @@ fn blood_exporter(renderer: &Path) -> Result<PathBuf> {
         &env::current_exe()?,
         renderer,
     );
+    dirs.extend(kicad_blood_sys::runtime_dirs());
     if let Some(path) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
     }
