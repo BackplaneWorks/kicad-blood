@@ -1,0 +1,710 @@
+namespace kicad_cli.step
+
+// A part drawn at another size than its model file has. KiCad scales the shapes themselves, in the axes of the model
+// (`rescaleShapes`), and the places of the parts of an assembly with them, but not their turns.
+// Planes, lines and splines stay what they are. Round shapes that do not stay round become ellipses, extrusions of
+// ellipses, or rational splines, which are exact as well.
+
+pub struct NotScaled { why: str }
+
+/// A place with its axes, as `AXIS2_PLACEMENT_3D` has it.
+@derive(Copy)
+struct Frame { at: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3] }
+
+struct Spline { degree: u64, points: Vec<[f64; 3]>, weights: Vec<f64>, mults: Vec<u64>, knots: Vec<f64> }
+
+/// Where the edges of a face lie, and whether an edge bounds it twice.
+struct Rim { points: Vec<[f64; 3]>, seam: Vec<[f64; 3]>, loops: u64 }
+
+struct Scaler {
+    r: Records
+    m: [f64; 3]
+    /// Every length changes alike.
+    even: bool
+    mirrored: bool
+    /// Radians in the file's unit of angles.
+    angle: f64
+    next: u64
+    extra: std.bytes.Bytes
+    /// New text of records, empty for those that go.
+    changed: Map<u64, str>
+    made: Map<u64, (u64, bool)>
+}
+
+const TURN: f64 = 6.283185307179586
+
+priv fn plus(a: [f64; 3], b: [f64; 3], k: f64 = 1.0) -> [f64; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+priv fn times(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn long(a: [f64; 3]) -> f64 { std.f64.sqrt(dot3(a, a)) }
+priv fn unit3(a: [f64; 3]) -> [f64; 3] { let l = long(a); if l == 0.0 { a } else { times(a, 1.0 / l) } }
+
+/// `src` with every shape stretched by `m` along the axes of the file.
+pub fn scaled_step(src: str, m: [f64; 3]) -> str fails { NotScaled } {
+    let (a, b, c) = (std.f64.abs(m[0]), std.f64.abs(m[1]), std.f64.abs(m[2]))
+    let r = records(src)
+    let last = r.last
+    let upper = src.upper()
+    let s = Scaler { r, m, even: near(a, b) && near(b, c), mirrored: m[0] * m[1] * m[2] < 0.0,
+        angle: if upper.contains("CONVERSION_BASED_UNIT('DEGREE") { TURN / 360.0 } else { 1.0 },
+        next: last + 1, extra: std.bytes.Bytes.new(), changed: Map.new(), made: Map.new() }
+    for k in 0..s.r.list.len() { rewrite(mut s, k)? }
+    let out = std.bytes.Bytes.with_capacity(src.len() + s.extra.len())
+    let at: u64 = 0
+    for rec in s.r.list {
+        let .Some(text) = s.changed.lookup(rec.id) else { continue }
+        out.push_str(src[at..rec.from])
+        out.push_str(text)
+        at = rec.to
+    }
+    out.push_str(src[at..s.r.end])
+    out.push_bytes(s.extra.view_of())
+    out.push_str(src[s.r.end..src.len()])
+    out.to_str() ?? fail NotScaled { why: "not text" }
+}
+
+/// `p` turned as from one place to the other.
+priv fn turned_with(f: Frame, t: Frame, p: [f64; 3]) -> [f64; 3] { plus(plus(times(t.x, dot3(p, f.x)), t.y, dot3(p, f.y)), t.z, dot3(p, f.z)) }
+
+/// Where a point lies on an ellipse with half axes `p` and `q`.
+priv fn angle_on(f: Frame, p: f64, q: f64, at: [f64; 3]) -> f64 {
+    let d = plus(at, f.at, -1.0)
+    std.f64.atan2(dot3(d, f.y) / q, dot3(d, f.x) / p)
+}
+
+priv fn nearest_to(all: [[f64; 3]], at: [f64; 3]) -> u64 {
+    let (best, least) = (0u64, std.f64.INFINITY)
+    for i in 0..all.len() {
+        let d = long(plus(all[i], at, -1.0))
+        if d < least { best = i; least = d }
+    }
+    best
+}
+
+priv fn arsinh(u: f64) -> f64 { std.f64.ln(u + std.f64.sqrt(u * u + 1.0)) }
+
+/// The angle of a point round the axis of `f`.
+priv fn round_axis(f: Frame, p: [f64; 3]) -> f64 { angle_on(f, 1.0, 1.0, p) }
+
+/// How far a point is from the axis of `f`, and how high along it.
+priv fn from_axis(f: Frame, p: [f64; 3]) -> (f64, f64) {
+    let d = plus(p, f.at, -1.0)
+    let h = dot3(d, f.z)
+    (long(plus(d, f.z, -h)), h)
+}
+
+/// The point at angle 0 with that distance and height.
+priv fn in_profile(f: Frame, d: f64, h: f64) -> [f64; 3] { plus(plus(f.at, f.x, d), f.z, h) }
+
+/// The angle of a point round the ring of a torus.
+priv fn angle_in(f: Frame, wide: f64, p: [f64; 3]) -> f64 {
+    let (d, h) = from_axis(f, p)
+    std.f64.atan2(h, d - wide)
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 1e-12 * std.num.max(std.f64.abs(a), std.f64.abs(b)) }
+
+priv fn rewrite(mut s: Scaler, k: u64) fails { NotScaled } {
+    let id = s.r.list[k].id
+    let kind = s.r.list[k].kind.clone()
+    if kind == "CARTESIAN_POINT" {
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        // Points with two numbers lie in the plane of a surface's parameters.
+        if a.len() == 2 && v[a[1]].after == a[1] + 4 {
+            let p = s.mapped([v[a[1] + 1].num, v[a[1] + 2].num, v[a[1] + 3].num])
+            s.changed.insert(id, "#$id=CARTESIAN_POINT('',${reals(p[0..3])});")
+        }
+    } else if kind == "LINE" {
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        if a.len() == 3 && s.r.point(v[a[1]].id) is .Some(_) {
+            let d = s.r.vector(v[a[2]].id) ?? return
+            let to = s.vector(s.mapped(d))
+            s.changed.insert(id, "#$id=LINE('',#${v[a[1]].id},#$to);")
+        }
+    } else if kind == "CIRCLE" || kind == "ELLIPSE" {
+        let (f, p, q) = s.r.conic(id) ?? return
+        let body = s.ellipse(s.mapped(f.at), s.mapped(times(f.x, p)), s.mapped(times(f.y, q)))
+        s.changed.insert(id, "#$id=$body;")
+    } else if kind == "HYPERBOLA" || kind == "PARABOLA" {
+        if !s.even { return }
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        let f = s.r.frame(v[a[1]].id) ?? return
+        let to = s.placement(s.mapped(f.at), times(s.mapped(f.z), if s.mirrored { -1.0 } else { 1.0 }), s.mapped(f.x))
+        let sizes = ""
+        for i in 2..a.len() { sizes.push(",${real21(v[a[i]].num * long(s.mapped([1.0, 0.0, 0.0])))}") }
+        s.changed.insert(id, "#$id=$kind('',#$to$sizes);")
+    } else if kind == "SURFACE_CURVE" || kind == "SEAM_CURVE" || kind == "INTERSECTION_CURVE" || kind == "PCURVE" || kind == "DEFINITIONAL_REPRESENTATION" {
+        s.changed.insert(id, "")
+    } else if kind == "EDGE_CURVE" {
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        if a.len() != 5 { return }
+        let curve = s.r.curve_in_space(v[a[3]].id)
+        let is_open = s.r.kind_of(curve)
+        if is_open == "HYPERBOLA" || is_open == "PARABOLA" {
+            let from = s.r.vertex(v[a[1]].id) ?? return
+            let to = s.r.vertex(v[a[2]].id) ?? return
+            let forward = s.r.text[v[a[4]].from..v[a[4]].to] == ".T."
+            let arc = s.r.open_arc(curve, if forward { from } else { to }, if forward { to } else { from }) ?? return
+            curve = s.spline(arc)
+        }
+        s.changed.insert(id, "#$id=EDGE_CURVE('',#${v[a[1]].id},#${v[a[2]].id},#$curve,${s.r.text[v[a[4]].from..v[a[4]].to]});")
+    } else if kind == "FACE_BOUND" || kind == "FACE_OUTER_BOUND" {
+        if !s.mirrored { return }
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        if a.len() != 3 { return }
+        s.changed.insert(id, "#$id=$kind('',#${v[a[1]].id},${turned_word(s.r.text[v[a[2]].from..v[a[2]].to])});")
+    } else if kind == "ADVANCED_FACE" || kind == "FACE_SURFACE" {
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        if a.len() != 4 { return }
+        let (surface, flip) = s.surface(v[a[2]].id, v[a[1]..v[a[1]].after])?
+        let sense = s.r.text[v[a[3]].from..v[a[3]].to].clone()
+        s.changed.insert(id, "#$id=$kind(${s.r.text[v[a[0]].from..v[a[0]].to]},${s.r.text[v[a[1]].from..v[a[1]].to]},#$surface,${if flip { turned_word(sense) } else { sense }});")
+    } else if kind == "ITEM_DEFINED_TRANSFORMATION" {
+        // A part is moved to `to` as it lies at `from`. The turn between them stays, the way does not.
+        if s.m[0] == s.m[1] && s.m[1] == s.m[2] { return }
+        let v = s.r.values_of(k)
+        let a = s.r.args(v, kind)
+        if a.len() != 4 { return }
+        let f = s.r.frame(v[a[2]].id) ?? return
+        let t = s.r.frame(v[a[3]].id) ?? return
+        if f.at[0] == 0.0 && f.at[1] == 0.0 && f.at[2] == 0.0 { return }
+        let at = plus(s.mapped(plus(t.at, turned_with(f, t, f.at), -1.0)), turned_with(f, t, s.mapped(f.at)))
+        let to = s.placement(at, t.z, t.x)
+        s.changed.insert(id, "#$id=ITEM_DEFINED_TRANSFORMATION('','',#${v[a[2]].id},#$to);")
+    } else if kind.starts_with("OFFSET_") || kind.starts_with("BEZIER_") || kind.starts_with("QUASI_UNIFORM") || kind.starts_with("UNIFORM_") {
+        fail NotScaled { why: "a $kind" }
+    }
+}
+
+priv fn turned_word(s: str) -> str { if s == ".T." { ".F." } else { ".T." } }
+
+priv fn reals(v: [f64]) -> str {
+    let out = "("
+    for i in 0..v.len() { if i > 0 { out.push(",") }; out.push(real21(v[i])) }
+    out.push(")")
+    out
+}
+
+/// Part 21 wants a point in every number.
+priv fn real21(v: f64) -> str {
+    let s = "$v"
+    let e = s.find("e") ?? s.len()
+    let whole = if s[0..e].contains(".") { s[0..e].clone() } else { "${s[0..e]}." }
+    if e == s.len() { whole } else { "${whole}E${s[e + 1..s.len()]}" }
+}
+
+fn Scaler.mapped(s: Scaler, p: [f64; 3]) -> [f64; 3] { [p[0] * s.m[0], p[1] * s.m[1], p[2] * s.m[2]] }
+
+/// The way a plane faces after its points were moved, on the side it faced before.
+fn Scaler.facing(s: Scaler, n: [f64; 3]) -> [f64; 3] { unit3([n[0] / s.m[0], n[1] / s.m[1], n[2] / s.m[2]]) }
+
+fn Scaler.add(mut s: Scaler, body: str) -> u64 {
+    let id = s.next
+    s.next += 1
+    s.extra.push_str("#$id=$body;\n")
+    id
+}
+
+fn Scaler.point(mut s: Scaler, p: [f64; 3]) -> u64 { s.add("CARTESIAN_POINT('',${reals(p[0..3])})") }
+
+fn Scaler.vector(mut s: Scaler, d: [f64; 3]) -> u64 {
+    let u = unit3(d)
+    let to = s.add("DIRECTION('',${reals(u[0..3])})")
+    s.add("VECTOR('',#$to,${real21(long(d))})")
+}
+
+fn Scaler.placement(mut s: Scaler, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u64 {
+    let (a, b) = (unit3(z), unit3(x))
+    let p = s.point(at)
+    let up = s.add("DIRECTION('',${reals(a[0..3])})")
+    let along = s.add("DIRECTION('',${reals(b[0..3])})")
+    s.add("AXIS2_PLACEMENT_3D('',#$p,#$up,#$along)")
+}
+
+/// The curve `at + a cos t + b sin t`, which runs the way it did.
+fn Scaler.ellipse(mut s: Scaler, at: [f64; 3], a: [f64; 3], b: [f64; 3]) -> str {
+    let (la, lb, skew) = (long(a), long(b), dot3(a, b))
+    if near(la, lb) && std.f64.abs(skew) <= 1e-12 * la * lb {
+        let f = s.placement(at, cross3(a, b), a)
+        return "CIRCLE('',#$f,${real21(la)})"
+    }
+    let t = 0.5 * std.f64.atan2(2.0 * skew, la * la - lb * lb)
+    let (p, q) = (plus(times(a, std.f64.cos(t)), b, std.f64.sin(t)), plus(times(b, std.f64.cos(t)), a, -std.f64.sin(t)))
+    if long(p) < long(q) { let was = p; p = q; q = times(was, -1.0) }
+    let f = s.placement(at, cross3(p, q), p)
+    "ELLIPSE('',#$f,${real21(long(p))},${real21(long(q))})"
+}
+
+fn Records.arguments(r: Records, id: u64, kind: str) -> Option<(Vec<Part>, Vec<u64>)> {
+    let v = r.values_of(r.at.lookup(id) ?? return .None)
+    let a = r.args(v, kind)
+    if a.is_empty() { .None } else { Option.Some((v, a)) }
+}
+
+/// Three numbers of a point or a direction.
+fn Records.triple_of(r: Records, id: u64, kind: str) -> Option<[f64; 3]> {
+    let (v, a) = r.arguments(id, kind) ?? return .None
+    if a.len() != 2 || v[a[1]].after != a[1] + 4 { return .None }
+    Option.Some([v[a[1] + 1].num, v[a[1] + 2].num, v[a[1] + 3].num])
+}
+fn Records.point(r: Records, id: u64) -> Option<[f64; 3]> { r.triple_of(id, "CARTESIAN_POINT") }
+
+fn Records.vertex(r: Records, id: u64) -> Option<[f64; 3]> {
+    let (v, a) = r.arguments(id, "VERTEX_POINT") ?? return .None
+    r.point(v[a[a.len() - 1]].id)
+}
+
+fn Records.vector(r: Records, id: u64) -> Option<[f64; 3]> {
+    let (v, a) = r.arguments(id, "VECTOR") ?? return .None
+    if a.len() != 3 { return .None }
+    let d = r.triple_of(v[a[1]].id, "DIRECTION") ?? return .None
+    Option.Some(times(unit3(d), v[a[2]].num))
+}
+
+/// A placement or an axis. What the file leaves out is chosen as OpenCASCADE does.
+fn Records.frame(r: Records, id: u64) -> Option<Frame> {
+    let single = r.kind_of(id) == "AXIS1_PLACEMENT"
+    let (v, a) = r.arguments(id, if single { "AXIS1_PLACEMENT" } else { "AXIS2_PLACEMENT_3D" }) ?? return .None
+    if a.len() < 3 { return .None }
+    let at = r.point(v[a[1]].id) ?? return .None
+    let z = unit3(r.triple_of(v[a[2]].id, "DIRECTION") ?? [0.0, 0.0, 1.0])
+    let side: [f64; 3] = [0.0, 0.0, 0.0]
+    if !single && a.len() > 3 { side = r.triple_of(v[a[3]].id, "DIRECTION") ?? [0.0, 0.0, 0.0] }
+    let x = plus(side, z, -dot3(side, z))
+    if long(x) < 1e-12 {
+        let (p, q, w) = (std.f64.abs(z[0]), std.f64.abs(z[1]), std.f64.abs(z[2]))
+        x = if q <= p && q <= w { if p > w { [-z[2], 0.0, z[0]] } else { [z[2], 0.0, -z[0]] } }
+            else if p <= q && p <= w { if q > w { [0.0, -z[2], z[1]] } else { [0.0, z[2], -z[1]] } }
+            else if p > q { [-z[1], z[0], 0.0] } else { [z[1], -z[0], 0.0] }
+    }
+    x = unit3(x)
+    Option.Some(Frame { at, x, y: cross3(z, x), z })
+}
+
+/// A circle or an ellipse with its half axes.
+fn Records.conic(r: Records, id: u64) -> Option<(Frame, f64, f64)> {
+    let kind = r.kind_of(id)
+    if kind != "CIRCLE" && kind != "ELLIPSE" { return .None }
+    let (v, a) = r.arguments(id, kind) ?? return .None
+    let f = r.frame(v[a[1]].id) ?? return .None
+    Option.Some((f, v[a[2]].num, v[a[a.len() - 1]].num))
+}
+
+/// The curve itself where a file adds its pictures on the surfaces.
+fn Records.curve_in_space(r: Records, id: u64) -> u64 {
+    let kind = r.kind_of(id)
+    if kind != "SURFACE_CURVE" && kind != "SEAM_CURVE" && kind != "INTERSECTION_CURVE" && kind != "TRIMMED_CURVE" { return id }
+    let (v, a) = r.arguments(id, kind) ?? return id
+    r.curve_in_space(v[a[1]].id)
+}
+
+fn Records.spline(r: Records, id: u64) -> Option<Spline> {
+    let v = r.values_of(r.at.lookup(id) ?? return .None)
+    let whole = r.args(v, "B_SPLINE_CURVE_WITH_KNOTS")
+    if whole.len() < 3 { return .None }
+    // A plain record has all in one place, after its name.
+    let curve: Vec<u64> = if whole.len() >= 8 { whole[1..3].to_vec() } else { r.args(v, "B_SPLINE_CURVE") }
+    let (mults, knots) = if whole.len() >= 8 { (whole[6], whole[7]) } else { (whole[0], whole[1]) }
+    if curve.len() < 2 { return .None }
+    let out = Spline { degree: v[curve[0]].num.to_u64(), points: [], weights: [], mults: [], knots: [] }
+    for i in curve[1] + 1..v[curve[1]].after { out.points.push(r.point(v[i].id) ?? return .None); out.weights.push(1.0) }
+    for i in mults + 1..v[mults].after { out.mults.push(v[i].num.to_u64()) }
+    for i in knots + 1..v[knots].after { out.knots.push(v[i].num) }
+    let w = r.args(v, "RATIONAL_B_SPLINE_CURVE")
+    if !w.is_empty() { for i in w[0] + 1..v[w[0]].after { if i - w[0] - 1 < out.weights.len() { out.weights[i - w[0] - 1] = v[i].num } } }
+    if out.degree == 0 || out.points.len() <= out.degree || out.knots.len() < 2 || out.mults.len() != out.knots.len() { return .None }
+    Option.Some(out)
+}
+
+fn Spline.flat_knots(c: Spline) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..c.knots.len() { for _ in 0..c.mults[i] { out.push(c.knots[i]) } }
+    out
+}
+
+fn Spline.at(c: Spline, knots: [f64], t: f64) -> [f64; 3] {
+    let d = c.degree
+    let k = d
+    while k + 1 < c.points.len() && t >= knots[k + 1] { k += 1 }
+    let h: Vec<[f64; 4]> = []
+    for i in k - d..k + 1 { let (p, w) = (c.points[i], c.weights[i]); h.push([p[0] * w, p[1] * w, p[2] * w, w]) }
+    for step in 1..d + 1 {
+        let j = d
+        while j >= step {
+            let i = k - d + j
+            let span = knots[i + d + 1 - step] - knots[i]
+            let a = if span == 0.0 { 0.0 } else { (t - knots[i]) / span }
+            for n in 0..4 { h[j][n] = h[j - 1][n] * (1.0 - a) + h[j][n] * a }
+            j -= 1
+        }
+    }
+    [h[d][0] / h[d][3], h[d][1] / h[d][3], h[d][2] / h[d][3]]
+}
+
+/// The piece of a parabola or hyperbola between two points, as a spline of one span.
+fn Records.open_arc(r: Records, id: u64, from: [f64; 3], to: [f64; 3]) -> Option<Spline> {
+    let kind = r.kind_of(id)
+    let (v, a) = r.arguments(id, kind) ?? return .None
+    let f = r.frame(v[a[1]].id) ?? return .None
+    let (middle, weight) = ([0.0f64, 0.0, 0.0], 1.0f64)
+    if kind == "PARABOLA" {
+        let focal = v[a[2]].num
+        if focal == 0.0 { return .None }
+        middle = plus(plus(f.at, f.x, dot3(plus(from, f.at, -1.0), f.y) * dot3(plus(to, f.at, -1.0), f.y) / (4.0 * focal)), f.y, (dot3(plus(from, f.at, -1.0), f.y) + dot3(plus(to, f.at, -1.0), f.y)) * 0.5)
+    } else {
+        let (p, q) = (v[a[2]].num, v[a[3]].num)
+        if q == 0.0 { return .None }
+        let (s, e) = (arsinh(dot3(plus(from, f.at, -1.0), f.y) / q), arsinh(dot3(plus(to, f.at, -1.0), f.y) / q))
+        let (m, h) = ((s + e) * 0.5, (e - s) * 0.5)
+        weight = std.f64.cosh(h)
+        let sinh = (std.f64.exp(m) - std.f64.exp(-m)) * 0.5
+        middle = plus(plus(f.at, f.x, p * std.f64.cosh(m) / weight), f.y, q * sinh / weight)
+    }
+    Option.Some(Spline { degree: 2, points: [from, middle, to], weights: [1.0, weight, 1.0], mults: [3, 3], knots: [0.0, 1.0] })
+}
+
+priv fn numbers(v: [u64]) -> str {
+    let out = "("
+    for i in 0..v.len() { if i > 0 { out.push(",") }; out.push("${v[i]}") }
+    out.push(")")
+    out
+}
+
+/// A spline through scaled points.
+fn Scaler.spline(mut s: Scaler, c: Spline) -> u64 {
+    let ids: Vec<u64> = []
+    for p in c.points { ids.push(s.point(s.mapped(p))) }
+    s.add("( BOUNDED_CURVE() B_SPLINE_CURVE(${c.degree},(${refs(ids.view_of())}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(${numbers(c.mults.view_of())},${reals(c.knots.view_of())},.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(${reals(c.weights.view_of())}) REPRESENTATION_ITEM('') )")
+}
+
+/// Points along an edge, close enough together to tell where it goes round.
+fn Records.along(r: Records, edge: u64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    let (v, a) = r.arguments(edge, "EDGE_CURVE") ?? return out
+    if a.len() != 5 { return out }
+    let from = r.vertex(v[a[1]].id) ?? return out
+    let to = r.vertex(v[a[2]].id) ?? return out
+    let forward = r.text[v[a[4]].from..v[a[4]].to] == ".T."
+    if !forward { let was = from; from = to; to = was }
+    let closed = v[a[1]].id == v[a[2]].id
+    let curve = r.curve_in_space(v[a[3]].id)
+    out.push(from)
+    if r.conic(curve) is .Some((f, p, q)) {
+        let (s, e) = (angle_on(f, p, q, from), angle_on(f, p, q, to))
+        if closed || e <= s + 1e-12 { e += TURN }
+        let n = std.f64.ceil((e - s) / 0.05).to_u64() + 1
+        for i in 1..n {
+            let t = s + (e - s) * i.to_f64() / n.to_f64()
+            out.push(plus(plus(f.at, f.x, p * std.f64.cos(t)), f.y, q * std.f64.sin(t)))
+        }
+    } else if r.spline(curve) is .Some(c) {
+        let knots = c.flat_knots()
+        if knots.len() < c.points.len() + c.degree + 1 { out.push(to); return out }
+        let (s, e) = (knots[c.degree], knots[c.points.len()])
+        let all: Vec<[f64; 3]> = []
+        for i in 0..129u64 { all.push(c.at(knots.view_of(), s + (e - s) * i.to_f64() / 128.0)) }
+        let (i, j) = (nearest_to(all.view_of(), from), nearest_to(all.view_of(), to))
+        if closed || i >= j { i = 0; j = 128 }
+        for k in i..j + 1 { out.push(all[k]) }
+    } else if r.open_arc(curve, from, to) is .Some(c) {
+        let knots = c.flat_knots()
+        for i in 1..32u64 { out.push(c.at(knots.view_of(), i.to_f64() / 32.0)) }
+    } else {
+        for i in 1..16u64 { out.push(plus(times(from, 1.0 - i.to_f64() / 16.0), to, i.to_f64() / 16.0)) }
+    }
+    out.push(to)
+    out
+}
+
+fn Records.rim(r: Records, bounds: [Part]) -> Rim {
+    let rim = Rim { points: [], seam: [], loops: 0 }
+    let seen: Set<u64> = Set.new()
+    for b in bounds {
+        if b.kind != '#' { continue }
+        rim.loops += 1
+        let (v, a) = r.arguments(b.id, r.kind_of(b.id)) ?? continue
+        let around = v[a[1]].id
+        if r.arguments(around, "VERTEX_LOOP") is .Some((w, c)) { if r.vertex(w[c[1]].id) is .Some(p) { rim.points.push(p) }; continue }
+        let (w, c) = r.arguments(around, "EDGE_LOOP") ?? continue
+        for i in c[1] + 1..w[c[1]].after {
+            let (o, d) = r.arguments(w[i].id, "ORIENTED_EDGE") ?? continue
+            let edge = o[d[3]].id
+            let line = r.along(edge)
+            if seen.contains(edge) { rim.seam = line.clone() }
+            seen.insert(edge)
+            for p in line { rim.points.push(p) }
+        }
+    }
+    rim
+}
+
+/// The part of a round a face uses. `whole` is all of it. Otherwise it is from `start` over `span`, or only cut at `start`
+/// and a whole turn long when the edges leave open which side of them the face is.
+@derive(Copy)
+struct Arc { start: f64, span: f64, whole: bool }
+
+/// A round is cut at the edge that bounds the face twice, or where the face is not.
+priv fn cut_at(angles: Vec<f64>, seam: Option<f64>) -> Arc {
+    if seam is .Some(a) { return Arc { start: a, span: TURN, whole: true } }
+    let sorted = angles.clone()
+    sorted.sort()
+    if sorted.is_empty() { return Arc { start: 0.0, span: TURN, whole: true } }
+    let (at, wide, second) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..sorted.len() {
+        let next = if i + 1 < sorted.len() { sorted[i + 1] } else { sorted[0] + TURN }
+        let gap = next - sorted[i]
+        if gap > wide { second = wide; wide = gap; at = sorted[i] } else if gap > second { second = gap }
+    }
+    if wide < 0.12 { return Arc { start: 0.0, span: TURN, whole: true } }
+    if second > 0.12 { return Arc { start: at + wide * 0.5, span: TURN, whole: false } }
+    let more = std.num.min(wide * 0.25, (TURN - wide) * 0.02)
+    Arc { start: at + wide - more, span: TURN - wide + more * 2.0, whole: false }
+}
+
+/// The surface a scaled face lies on, and whether it faces the other way now.
+fn Scaler.surface(mut s: Scaler, id: u64, bounds: [Part]) -> (u64, bool) fails { NotScaled } {
+    if s.made.lookup(id) is .Some(done) { return done }
+    let kind = s.r.kind_of(id)
+    let (v, a) = s.r.arguments(id, kind) ?? return (id, s.mirrored)
+    if kind == "PLANE" {
+        let f = s.r.frame(v[a[1]].id) ?? fail NotScaled { why: "a $kind" }
+        let to = s.placement(s.mapped(f.at), s.facing(f.z), s.mapped(f.x))
+        return s.keep(id, "PLANE('',#$to)", false)
+    }
+    if kind == "SURFACE_OF_LINEAR_EXTRUSION" {
+        let d = s.r.vector(v[a[2]].id) ?? fail NotScaled { why: "a $kind" }
+        let to = s.vector(s.mapped(d))
+        return s.keep(id, "SURFACE_OF_LINEAR_EXTRUSION('',#${s.r.curve_in_space(v[a[1]].id)},#$to)", s.mirrored)
+    }
+    if kind == "SURFACE_OF_REVOLUTION" && s.even {
+        let f = s.r.frame(v[a[2]].id) ?? fail NotScaled { why: "a $kind" }
+        let p = s.point(s.mapped(f.at))
+        let z = times(unit3(s.mapped(f.z)), if s.mirrored { -1.0 } else { 1.0 })
+        let d = s.add("DIRECTION('',${reals(z[0..3])})")
+        let axis = s.add("AXIS1_PLACEMENT('',#$p,#$d)")
+        return s.keep(id, "SURFACE_OF_REVOLUTION('',#${s.r.curve_in_space(v[a[1]].id)},#$axis)", s.mirrored)
+    }
+    let round = kind == "CYLINDRICAL_SURFACE" || kind == "CONICAL_SURFACE" || kind == "SPHERICAL_SURFACE" || kind == "TOROIDAL_SURFACE"
+    if !round && kind != "SURFACE_OF_REVOLUTION" {
+        if kind == "B_SPLINE_SURFACE_WITH_KNOTS" || kind.is_empty() { return (id, s.mirrored) }
+        fail NotScaled { why: "a $kind" }
+    }
+    let f = s.r.frame(v[a[if round { 1 } else { 2 }]].id) ?? fail NotScaled { why: "a $kind" }
+    if round {
+        // What stays round.
+        let (x, y, z) = (s.mapped(f.x), s.mapped(f.y), s.mapped(f.z))
+        let (across, up) = (long(x), long(z))
+        let still = near(across, long(y)) && std.f64.abs(dot3(x, y)) < 1e-12 * across * across && std.f64.abs(dot3(x, z)) < 1e-12 * across * up && std.f64.abs(dot3(y, z)) < 1e-12 * across * up
+        let size = v[a[2]].num
+        if s.even || still && (kind == "CYLINDRICAL_SURFACE" || kind == "CONICAL_SURFACE") {
+            let to = s.placement(s.mapped(f.at), z, x)
+            let rest = if kind == "CONICAL_SURFACE" {
+                let lean = v[a[3]].num * s.angle
+                ",${real21(std.f64.atan2(std.f64.sin(lean) * across, std.f64.cos(lean) * up) / s.angle)}"
+            } else if kind == "TOROIDAL_SURFACE" { ",${real21(v[a[3]].num * across)}" } else { "" }
+            return s.keep(id, "$kind('',#$to,${real21(size * across)}$rest)", false)
+        }
+        if kind == "CYLINDRICAL_SURFACE" {
+            let body = s.ellipse(s.mapped(f.at), times(x, size), times(y, size))
+            let curve = s.add(body)
+            let to = s.vector(z)
+            return s.keep(id, "SURFACE_OF_LINEAR_EXTRUSION('',#$curve,#$to)", s.mirrored)
+        }
+    }
+    // The rest is a curve that goes round an axis.
+    let rim = s.r.rim(bounds)
+    let size: f64 = 1e-300
+    for p in rim.points { size = std.num.max(size, from_axis(f, p).0) }
+    let angles: Vec<f64> = []
+    for p in rim.points { if from_axis(f, p).0 > size * 1e-6 { angles.push(round_axis(f, p)) } }
+    // An edge along the axis' plane is where the surface closes round the axis. Another one closes its profile.
+    let (seam, level): (Option<f64>, Option<[f64; 3]>) = (.None, .None)
+    if !rim.seam.is_empty() {
+        let own: Vec<f64> = []
+        for p in rim.seam { if from_axis(f, p).0 > size * 1e-6 { own.push(round_axis(f, p)) } }
+        let spread = 0.0
+        for q in own { spread = std.num.max(spread, std.f64.abs(q - own[0])) }
+        if !own.is_empty() && (spread < 1e-3 || std.f64.abs(spread - TURN) < 1e-3) { seam = .Some(own[0]) } else { level = .Some(rim.seam[0]) }
+    }
+    let around = cut_at(angles, seam)
+    // In the half plane at angle 0: distance from the axis and height.
+    let (profile, first): (Spline, f64) = if kind == "CONICAL_SURFACE" {
+        let lean = v[a[3]].num * s.angle
+        let slope = std.f64.sin(lean) / std.f64.cos(lean)
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for p in rim.points { let h = from_axis(f, p).1; low = std.num.min(low, h); high = std.num.max(high, h) }
+        let tip = -v[a[2]].num / slope
+        if rim.loops == 1 && around.whole && seam is .None { low = std.num.min(low, tip); high = std.num.max(high, tip) }
+        let more = (high - low) * 0.01
+        low = if slope > 0.0 { std.num.max(low - more, tip) } else { low - more }
+        high = if slope < 0.0 { std.num.min(high + more, tip) } else { high + more }
+        (Spline { degree: 1, points: [in_profile(f, v[a[2]].num + low * slope, low), in_profile(f, v[a[2]].num + high * slope, high)], weights: [1.0, 1.0], mults: [2, 2], knots: [0.0, 1.0] }, 0.0)
+    } else if kind == "SPHERICAL_SURFACE" {
+        (round_piece(f.at, times(f.x, v[a[2]].num), times(f.z, v[a[2]].num), -TURN * 0.25, TURN * 0.5), 0.0)
+    } else if kind == "TOROIDAL_SURFACE" {
+        let (wide, thin) = (v[a[2]].num, v[a[3]].num)
+        let own: Vec<f64> = []
+        for p in rim.points { own.push(angle_in(f, wide, p)) }
+        let shut: Option<f64> = if level is .Some(p) { .Some(angle_in(f, wide, p)) } else { .None }
+        let used = cut_at(own, shut)
+        (round_piece(in_profile(f, wide, 0.0), times(f.x, thin), times(f.z, thin), used.start, used.span), 0.0)
+    } else {
+        s.r.profile(s.r.curve_in_space(v[a[1]].id), f, rim, level) ?? fail NotScaled { why: "a $kind" }
+    }
+    (s.revolved(profile, f, around.start - first), s.mirrored)
+}
+
+fn Scaler.keep(mut s: Scaler, id: u64, body: str, flip: bool) -> (u64, bool) {
+    let made = (s.add(body), flip)
+    s.made.insert(id, made)
+    made
+}
+
+/// The ellipse `at + a cos t + b sin t` from `t = from` over `span`, in pieces of a quarter or less.
+priv fn round_piece(at: [f64; 3], a: [f64; 3], b: [f64; 3], from: f64, span: f64) -> Spline {
+    let pieces = std.num.max(std.f64.ceil(span / (TURN * 0.25) - 1e-9).to_u64(), 1)
+    let half = span / (pieces * 2).to_f64()
+    let out = Spline { degree: 2, points: [], weights: [], mults: [3], knots: [0.0] }
+    for i in 0..pieces * 2 + 1 {
+        let t = from + i.to_f64() * half
+        let odd = i % 2 == 1
+        // A corner of the hull lies on both tangents.
+        let weight = if odd { std.f64.cos(half) } else { 1.0 }
+        out.points.push(plus(plus(at, a, std.f64.cos(t) / weight), b, std.f64.sin(t) / weight))
+        out.weights.push(weight)
+        if i > 0 && !odd { out.knots.push((i / 2).to_f64()); out.mults.push(if i == pieces * 2 { 3 } else { 2 }) }
+    }
+    out
+}
+
+/// The curve that makes a surface of revolution, and the angle it lies at.
+fn Records.profile(r: Records, id: u64, f: Frame, rim: Rim, level: Option<[f64; 3]>) -> Option<(Spline, f64)> {
+    let made: Spline = if r.kind_of(id) == "LINE" {
+        let (v, a) = r.arguments(id, "LINE") ?? return .None
+        let p = r.point(v[a[1]].id) ?? return .None
+        let d = unit3(r.vector(v[a[2]].id) ?? return .None)
+        let rise = dot3(d, f.z)
+        let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+        let out = unit3(plus(plus(p, f.at, -1.0), f.z, -from_axis(f, p).1))
+        for q in rim.points {
+            let (wide, h) = from_axis(f, q)
+            let t = if std.f64.abs(rise) > 1e-9 { (h - from_axis(f, p).1) / rise } else { (wide - from_axis(f, p).0) / (dot3(d, out) + 1e-300) }
+            low = std.num.min(low, t)
+            high = std.num.max(high, t)
+        }
+        if low >= high { return .None }
+        Spline { degree: 1, points: [plus(p, d, low), plus(p, d, high)], weights: [1.0, 1.0], mults: [2, 2], knots: [0.0, 1.0] }
+    } else if r.conic(id) is .Some((c, p, q)) {
+        // The rim turned into the plane of the profile tells where the profile is not used.
+        let (mid, up) = from_axis(f, c.at)
+        let side = unit3(plus(cross3(c.z, f.z), f.z, 0.0))
+        let outward = plus(plus(c.at, f.at, -1.0), f.z, -up)
+        let out = if long(outward) > 1e-9 * p { unit3(outward) } else { side }
+        // The part used may lie beyond the axis, seen from the middle of the circle.
+        let miss: [f64; 2] = [0.0, 0.0]
+        for w in rim.points {
+            for k in 0..2u64 {
+                let d = plus(plus(times(out, (if k == 0 { 1.0 } else { -1.0 }) * from_axis(f, w).0 - mid), f.z, from_axis(f, w).1 - up), out, 0.0)
+                miss[k] += std.f64.abs(std.f64.hypot(dot3(d, c.x) / p, dot3(d, c.y) / q) - 1.0)
+            }
+        }
+        let side_of: f64 = if miss[0] <= miss[1] { 1.0 } else { -1.0 }
+        let own: Vec<f64> = []
+        for w in rim.points { own.push(angle_on(c, p, q, plus(plus(c.at, out, side_of * from_axis(f, w).0 - mid), f.z, from_axis(f, w).1 - up))) }
+        let shut: Option<f64> = if level is .Some(w) { .Some(angle_on(c, p, q, plus(plus(c.at, out, side_of * from_axis(f, w).0 - mid), f.z, from_axis(f, w).1 - up))) } else { .None }
+        let used = cut_at(own, shut)
+        round_piece(c.at, times(c.x, p), times(c.y, q), used.start, used.span)
+    } else { r.spline(id) ?? return .None }
+    let (far, at) = (0.0f64, 0.0f64)
+    for p in made.points { if from_axis(f, p).0 > far { far = from_axis(f, p).0; at = round_axis(f, p) } }
+    Option.Some((made, at))
+}
+
+/// The surface of a profile that goes once round the axis, from the angle `start` on, through scaled points.
+fn Scaler.revolved(mut s: Scaler, c: Spline, f: Frame, start: f64) -> u64 {
+    let ring = round_piece([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], start, TURN)
+    let (rows, weights) = ("", "")
+    for i in 0..ring.points.len() {
+        let (across, along) = (ring.points[i][0], ring.points[i][1])
+        let (ids, own): (Vec<u64>, Vec<f64>) = ([], [])
+        for k in 0..c.points.len() {
+            let d = plus(c.points[k], f.at, -1.0)
+            let foot = plus(f.at, f.z, dot3(d, f.z))
+            let out = plus(c.points[k], foot, -1.0)
+            ids.push(s.point(s.mapped(plus(plus(foot, out, across), cross3(f.z, out), along))))
+            own.push(ring.weights[i] * c.weights[k])
+        }
+        if i > 0 { rows.push(","); weights.push(",") }
+        rows.push("(${refs(ids.view_of())})")
+        weights.push(reals(own.view_of()))
+    }
+    s.add("( BOUNDED_SURFACE() B_SPLINE_SURFACE(2,${c.degree},($rows),.UNSPECIFIED.,.T.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(${numbers(ring.mults.view_of())},${numbers(c.mults.view_of())},${reals(ring.knots.view_of())},${reals(c.knots.view_of())},.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(($weights)) REPRESENTATION_ITEM('') SURFACE() )")
+}
+
+/// A cylinder's side as OpenCASCADE writes it: two circles and a seam.
+const TUBE: str = r#"ISO-10303-21;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(0.,0.,2.));
+#3=CARTESIAN_POINT('',(1.,0.,0.));
+#4=CARTESIAN_POINT('',(1.,0.,2.));
+#5=DIRECTION('',(0.,0.,1.));
+#6=DIRECTION('',(1.,0.,0.));
+#7=AXIS2_PLACEMENT_3D('',#1,#5,#6);
+#8=AXIS2_PLACEMENT_3D('',#2,#5,#6);
+#9=CIRCLE('',#7,1.);
+#10=CIRCLE('',#8,1.);
+#11=VERTEX_POINT('',#3);
+#12=VERTEX_POINT('',#4);
+#13=VECTOR('',#5,1.);
+#14=LINE('',#3,#13);
+#15=EDGE_CURVE('',#11,#11,#9,.T.);
+#16=EDGE_CURVE('',#12,#12,#10,.T.);
+#17=EDGE_CURVE('',#11,#12,#14,.T.);
+#18=ORIENTED_EDGE('',*,*,#15,.T.);
+#19=ORIENTED_EDGE('',*,*,#17,.T.);
+#20=ORIENTED_EDGE('',*,*,#16,.F.);
+#21=ORIENTED_EDGE('',*,*,#17,.F.);
+#22=EDGE_LOOP('',(#18,#19,#20,#21));
+#23=FACE_BOUND('',#22,.T.);
+#24=CYLINDRICAL_SURFACE('',#7,1.);
+#25=ADVANCED_FACE('side',(#23),#24,.T.);
+ENDSEC;
+END-ISO-10303-21;
+"#
+
+test "scaling keeps what stays round and draws the rest exactly" {
+    let even = scaled_step(TUBE, [2.0, 2.0, 2.0])?
+    assert even.contains("=CYLINDRICAL_SURFACE('',#") && even.contains(",2.0)") && !even.contains("ELLIPSE")
+    assert even.contains("#4=CARTESIAN_POINT('',(2.0,0.0,4.0));") && even.contains("#23=FACE_BOUND('',#22,.T.);")
+    // Across its axis alone it is a cylinder too.
+    let tall = scaled_step(TUBE, [2.0, 2.0, 5.0])?
+    assert !tall.contains("ELLIPSE") && tall.contains("#4=CARTESIAN_POINT('',(2.0,0.0,10.0));")
+    let flat = scaled_step(TUBE, [1.0, 3.0, 1.0])?
+    assert flat.contains("#9=ELLIPSE('',#") && flat.contains(",3.0,1.0);") && flat.contains("SURFACE_OF_LINEAR_EXTRUSION")
+    assert flat.contains("#25=ADVANCED_FACE('side',(#23),#") && flat.contains(",.T.);")
+    // In a mirror the edges run the other way round the face.
+    let other = scaled_step(TUBE, [-1.0, 1.0, 1.0])?
+    assert other.contains("#23=FACE_BOUND('',#22,.F.);") && other.contains("#4=CARTESIAN_POINT('',(-1.0,0.0,2.0));")
+}
+
+test "a patch of a surface of revolution lies on the scaled shape" {
+    let r = records(TUBE)
+    let f = r.frame(7) ?? fail NotScaled { why: "frame" }
+    let ball = round_piece(f.at, f.x, f.z, -TURN * 0.25, TURN * 0.5)
+    let knots = ball.flat_knots()
+    for i in 0..9u64 { assert std.f64.abs(long(ball.at(knots.view_of(), i.to_f64() * 0.25)) - 1.0) < 1e-12 }
+    let used = cut_at([0.1, 0.15, 0.2, 0.25], .None)
+    let from = used.start - TURN
+    assert !used.whole && from < 0.1 && from + used.span > 0.25 && used.span < 0.2
+    assert cut_at([0.0, 3.0], .None).span == TURN && cut_at([1.0], .Some(0.5)).start == 0.5
+    // The two sides of a hyperbola's piece meet its ends.
+    assert std.f64.abs(arsinh(std.f64.sinh(1.5)) - 1.5) < 1e-12
+}

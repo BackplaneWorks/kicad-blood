@@ -1,0 +1,130 @@
+namespace kicad_cli.step
+
+/// What a 3D model file holds. KiCad looks at the first lines, not at the ending, except for VRML and packed files.
+pub enum ModelText { Step(str), Iges(str), Vrml, Unknown, Unpackable(str) }
+
+/// `packed` files stand at their own size: KiCad drops the scale of the part for them.
+pub struct ModelFile { pub holds: ModelText, pub packed: bool }
+
+/// Decompressed models beyond this are refused.
+const MODEL_LIMIT: u64 = 1 << 30
+
+pub fn model_file(path: str, raw: [u8]) -> ModelFile {
+    let dot = path.rfind(".") ?? path.len()
+    let slash = path.rfind("/") ?? 0
+    let ending = if dot > slash && dot < path.len() { path[dot + 1..path.len()].lower() } else { "" }
+    if ending == "wrl" || ending == "wrz" { return ModelFile { holds: .Vrml, packed: false } }
+    if ending == "idf" || ending == "emn" { return ModelFile { holds: .Unknown, packed: false } }
+    if ending == "stpz" || ending == "gz" {
+        let plain = unpacked(raw) catch { Unpacked { why } => return ModelFile { holds: .Unpackable(why), packed: true } }
+        return ModelFile { holds: model_text(plain.view_of()), packed: true }
+    }
+    ModelFile { holds: model_text(raw), packed: false }
+}
+
+/// Some older exporters used local code pages in product labels.
+priv fn model_text(raw: [u8]) -> ModelText {
+    let at: u64 = 0
+    // The header may follow up to two lines of comment.
+    for _ in 0..3u64 {
+        let end = at
+        while end < raw.len() && raw[end] != '\n' && end - at < 81 { end += 1 }
+        let line = std.text.from_utf8_lossy(raw[at..end])
+        if line.starts_with("ISO-10303-21;") || line.contains("urn:oid:1.0.10303.") { return .Step(std.text.from_utf8_lossy(raw)) }
+        if end - at > 72 && raw[at + 72] == 'S' && (end - at == 80 || (end - at == 81 && raw[at + 80] == '\r')) { return .Iges(std.text.from_utf8_lossy(raw)) }
+        if !line.starts_with("/*") || end >= raw.len() || raw[end] != '\n' { break }
+        at = end + 1
+    }
+    .Unknown
+}
+
+/// The files to try for a part, best first: the one the board names, or those that stand in for a VRML model.
+pub fn part_files(p: pcbnew.models3d.Model3DPlacement) -> Vec<str> {
+    if p.companions.is_empty() { [p.resolved_path.clone()] } else { p.companions.clone() }
+}
+
+/// Whether the part has the size of its file whatever scale the board gives. KiCad leaves a packed file and one it takes instead as they are,
+/// and one that would be pressed flat.
+pub fn at_own_size(p: pcbnew.models3d.Model3DPlacement) -> bool {
+    let lower = p.resolved_path.lower()
+    !p.companions.is_empty() || lower.ends_with(".stpz") || lower.ends_with(".gz") || pressed_flat(p)
+}
+
+pub fn pressed_flat(p: pcbnew.models3d.Model3DPlacement) -> bool {
+    for k in p.scale { if k == 0.0 { return true } }
+    false
+}
+
+/// Adds what KiCad says about a file it finds no model in.
+pub fn why_unread(file: ModelFile, path: str, mut said: Vec<str>) {
+    if file.holds is .Unknown { said.push("Cannot identify actual file type for '$path'.") }
+    if file.holds is .Iges(_) { said.push("Cannot import $path: IGES models are not supported so far.") }
+    if file.holds is .Unpackable(why) {
+        if !why.is_empty() { said.push(why.clone()) }
+        said.push("failed to decompress '$path'.")
+    }
+}
+
+/// Whether a STEP file has its data to the end.
+pub fn whole_step(text: str) -> bool {
+    let at = text.find("DATA;") ?? return false
+    text[at..text.len()].contains("ENDSEC;") && text[at..text.len()].contains("#")
+}
+
+/// The last words of an export that has nothing to write.
+pub fn nothing_made(dest: str, format: str) -> str { "No valid PCB assembly; cannot create output file '$dest'.\n\n** Error writing $format file. **\n" }
+
+priv fn two_bytes(raw: [u8], k: u64) -> u64 { raw[k].to_u64() + raw[k + 1].to_u64() * 256 }
+
+priv struct Unpacked { why: str }
+
+/// The first member of a gzip file, or else the first file of a ZIP archive.
+priv fn unpacked(raw: [u8]) -> Vec<u8> fails { Unpacked } {
+    let options = std.compress.deflate.Options { max_out: MODEL_LIMIT }
+    let out: Vec<u8> = []
+    if raw.len() > 18 && raw[0] == 31 && raw[1] == 139 && raw[2] == 8 {
+        let flags = raw[3]
+        let at: u64 = 10
+        if flags & 4 != 0 { at += 2 + raw[10].to_u64() + raw[11].to_u64() * 256 }
+        for bit in [8u8, 16u8] {
+            if flags & bit == 0 { continue }
+            while at < raw.len() && raw[at] != 0 { at += 1 }
+            at += 1
+        }
+        if flags & 2 != 0 { at += 2 }
+        if at >= raw.len() { fail Unpacked { why: "Error: error reading zip local header" } }
+        // KiCad reads on with what a broken file still gives. That is never a whole model.
+        let _ = std.compress.deflate.inflate_into(raw[at..raw.len()], options, mut out) catch { _ => return std.bytes.of_str("ISO-10303-21;") }
+        return out
+    }
+    if raw.len() > 30 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4 {
+        let (method, name, extra) = (two_bytes(raw, 8), two_bytes(raw, 26), two_bytes(raw, 28))
+        let size = two_bytes(raw, 18) + two_bytes(raw, 20) * 65536
+        let at = 30 + name + extra
+        if at <= raw.len() && name > 0 && raw[29 + name] != '/' {
+            if method == 0 && at + size <= raw.len() { return raw[at..at + size].to_vec() }
+            if method == 8 {
+                let _ = std.compress.deflate.inflate_into(raw[at..raw.len()], options, mut out) catch { _ => fail Unpacked { why: "Error: can't read from inflate stream" } }
+                return out
+            }
+        }
+        fail Unpacked { why: "" }
+    }
+    fail Unpacked { why: if raw.len() < 30 { "Error: error reading zip local header" } else { "Error: invalid zip file" } }
+}
+
+test "a model is known by its first lines and unpacked by its ending" {
+    let step = "ISO-10303-21;\nHEADER;\n"
+    assert model_file("/a/b.xyz", std.bytes.of_str(step)).holds is .Step(_)
+    assert model_file("/a/b.step", std.bytes.of_str("/* x */\n/* y */\n$step")).holds is .Step(_)
+    assert model_file("/a/b.step", std.bytes.of_str("/* x */\n/* y */\n/* z */\n$step")).holds is .Unknown
+    assert model_file("/a/b.step", std.bytes.of_str("\n$step")).holds is .Unknown
+    assert model_file("/a/b.WRL", std.bytes.of_str(step)).holds is .Vrml
+    let iges = "${" ".repeat(72)}S      1\n"
+    assert model_file("/a/b.step", std.bytes.of_str(iges)).holds is .Iges(_)
+    let packed = model_file("/a/b.step.gz", gzip_step(step).view_of())
+    assert packed.packed
+    let .Step(text) = packed.holds else { assert false; return }
+    assert text == step
+    assert model_file("/a/b.stpz", std.bytes.of_str(step)).holds is .Unpackable(_)
+}
