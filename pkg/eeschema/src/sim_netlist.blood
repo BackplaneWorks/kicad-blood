@@ -9,7 +9,12 @@ pub struct Override { pub reference: str, pub field: str = "", pub value: str = 
 /// A pin taken off its net for one run.
 pub struct Break { pub reference: str, pub pin: str, pub new_node: str, pub node: str = "", pub applied: bool = false }
 
+/// Text and text-box IDs in the loaded screen's spatial index, shared by all its instances.
+@derive(std.Json)
+pub struct TextOrder { pub file: str, pub ids: Vec<str> }
+
 pub struct Options {
+    pub text_order: Vec<TextOrder> = []
     /// Write the analysis commands texts hold.
     pub commands: bool = true
     pub save_voltages: bool = false
@@ -292,6 +297,33 @@ fn shown(y: eeschema.erc.SymbolInfo, name: str) -> Option<str> {
     .None
 }
 
+/// Most sheets have at most one directive block. Avoid building a drawing tree just for those.
+pub fn needs_text_order(model: eeschema.erc.Model) -> bool {
+    let seen: Set<u64> = Set.new()
+    for t in model.sheet_texts {
+        if !t.no_sim && is_directive(t.shown) && !seen.insert(t.sheet) { return true }
+    }
+    false
+}
+
+/// Preserve file order if the drawing tree is unavailable or incomplete.
+fn ordered_directives(texts: [eeschema.erc.SheetText], sheet: u64, ids: [str]) -> Vec<str> {
+    let at: Map<str, u64> = Map.new()
+    let original: Vec<str> = []
+    for t in texts {
+        if t.sheet != sheet || t.no_sim || !is_directive(t.shown) { continue }
+        at.insert(t.id.clone(), original.len())
+        original.push(t.shown.clone())
+    }
+    if original.len() < 2 || at.len() != original.len() { return original }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for id in ids {
+        if at.lookup(id) is .Some(i) && seen.insert(id.clone()) { out.push(original[i].clone()) }
+    }
+    if out.len() == original.len() { out } else { original }
+}
+
 /// Reads directives, symbols and their models.
 pub fn Circuit.read(mut c: Circuit) needs { std.sys.Fs } {
     let old = Shelf.new(c.shelf.folder, c.shelf.vars)
@@ -304,7 +336,9 @@ pub fn Circuit.read(mut c: Circuit) needs { std.sys.Fs } {
     }
     for s in 0..c.model.sheets.len() {
         if !c.used(s) { continue }
-        for t in c.model.sheet_texts { if t.sheet == s && !t.no_sim && is_directive(t.shown) { c.directives.push(t.shown.clone()) } }
+        let ids: Vec<str> = []
+        for row in c.options.text_order { if row.file == c.model.sheets[s].file { ids = row.ids.clone(); break } }
+        for d in ordered_directives(c.model.sheet_texts, s, ids) { c.directives.push(d.clone()) }
     }
     let at: Map<str, Vec<u64>> = Map.new()
     for i in 0..c.model.symbols.len() { Map.push_entry(mut at, eeschema.erc.lower(c.model.symbols[i].reference), i) }
@@ -733,4 +767,17 @@ test "current sheet containment" {
     assert !sheet_contained("/", "/r", "/sub") && !sheet_contained("/sub2/", "/r/c", "/sub")
     assert sheet_contained("/sub/", "/r/a", "/r/a") && sheet_contained("/sub/child/", "/r/a/b", "/r/a/")
     assert !sheet_contained("/sub2/", "/r/a2", "/r/a")
+}
+
+test "SPICE directives use loaded text order within each instance and fall back intact" {
+    let at = eeschema.erc.Point { x: 0, y: 0 }
+    let texts = [
+        eeschema.erc.SheetText { sheet: 0, id: "a", shown: ".options method=gear", at, boxed: false, no_sim: false },
+        eeschema.erc.SheetText { sheet: 0, id: "b", shown: ".op", at, boxed: true, no_sim: false },
+        eeschema.erc.SheetText { sheet: 0, id: "c", shown: ".ac", at, boxed: false, no_sim: true },
+        eeschema.erc.SheetText { sheet: 1, id: "a", shown: ".tran 1u 1m", at, boxed: false, no_sim: false },
+    ]
+    assert ordered_directives(texts, 0, ["b", "c", "a"]) == [".op", ".options method=gear"]
+    assert ordered_directives(texts, 0, ["b", "b"]) == [".options method=gear", ".op"]
+    assert ordered_directives(texts, 1, ["b", "a"]) == [".tran 1u 1m"]
 }
