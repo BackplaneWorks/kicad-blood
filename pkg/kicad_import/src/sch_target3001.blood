@@ -1,0 +1,923 @@
+namespace kicad_import
+
+// TARGET 3001! (.T3001) schematic builder.
+// Ported from KiCad's eeschema/sch_io/target3001/target3001_sch_builder.cpp and
+// common/io/target3001/target3001_fonts.cpp.
+
+const T3001_PAGE_MARGIN_IU: i64 = 100000 // 10 mm in 100 nm units
+const T3001_GRID_IU: i64 = 12700         // 1.27 mm (50 mil)
+const T3001_BUS_SIGNAL: i64 = 65502
+const T3001_SIGNAL_GAP: i64 = 254        // 1 mil in 100 nm units
+const T3001_MAX_DIAG_STEPS: i64 = 8
+const T3001_NEAR_MISS: i64 = 1000
+const T3001_LABEL_REACH: i64 = 50800     // 200 mil in 100 nm units
+const T3001_LIB_NAME: str = "target3001"
+
+fn t3001_round(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { -((-v + 0.5).to_i64()) }
+}
+
+fn t3001_to_sch(v: i32) -> i64 { t3001_round(v.to_f64() / 100.0) }
+fn t3001_to_sch_pt(x: i32, y: i32) -> (i64, i64) { (t3001_to_sch(x), t3001_round((-y.to_i64()).to_f64() / 100.0)) }
+
+fn t3001_sheet_of(e: T3001Elem) -> i64 {
+    let s = e.base.layer.to_i64() - T3001_SCH_LAYER_BASE
+    if s < 1 || s > T3001_SCH_SHEET_COUNT { 0 } else { s }
+}
+
+fn t3001_quadrant(dir: f64) -> i64 {
+    let q = t3001_round(dir / 90.0)
+    ((q % 4) + 4) % 4
+}
+
+fn t3001_pin_orient_deg(dir: f64) -> i64 {
+    match t3001_quadrant(dir) { 1 => 90, 2 => 180, 3 => 270, _ => 0 }
+}
+
+fn t3001_pin_type(e: T3001Elem) -> str {
+    if e.pin.supply_pin != 0 { return "power_in" }
+    match e.pin.elec_type {
+        0 => if e.base.signal != 0 { "free" } else { "no_connect" },
+        1 => "input",
+        2 => "output",
+        3 => "bidirectional",
+        4 => "open_collector",
+        5 => "power_in",
+        6 => "passive",
+        7 => "tri_state",
+        _ => "unspecified",
+    }
+}
+
+fn t3001_pin_shape(p: T3001Pin) -> str {
+    if p.inverted != 0 && p.clock != 0 { return "inverted_clock" }
+    if p.inverted != 0 { return "inverted" }
+    if p.clock != 0 { return "clock" }
+    "line"
+}
+
+fn t3001_line_style(dash: u8) -> str {
+    match dash {
+        1 => "dash",
+        2 => "dash_dot",
+        3 => "dash_dot_dot",
+        4 => "dot",
+        _ => "solid",
+    }
+}
+
+fn t3001_is_hidden_text(e: T3001Elem) -> bool {
+    (e.base.flags & 1) != 0 || e.text.weight == 0
+}
+
+fn t3001_pin_name_text(e: T3001Elem) -> Option<T3001Elem> {
+    for c in e.children {
+        if c.tag == T3001_TAG_TEXT && c.text.function == 5 { return .Some(c.clone()) }
+    }
+    .None
+}
+
+fn t3001_is_unplaced_gate(e: T3001Elem) -> bool { (e.base.flags & 1) != 0 }
+
+fn t3001_clean_sym_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' || c == '/' { out.push_byte('_') } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn t3001_pad_number(e: T3001Elem) -> str {
+    if t3001_find_prop(e.base, "PADNAME") is .Some(n) { return n }
+    if e.pad.number != 0 { return "${e.pad.number}" }
+    ""
+}
+
+fn t3001_function_text(p: T3001Project, t: T3001Text) -> Option<str> {
+    match t.function {
+        13 => .Some("$${CURRENT_DATE}"),
+        14 => .Some("$${CURRENT_TIME_HH_MM_SS}"),
+        15 => .Some("100.00%"),
+        16 => .Some(bare_stem(p.file_name)),
+        100 => .Some("$${#}"),
+        103 => .Some(p.file_name.clone()),
+        105 => .Some("$${SHEETNAME}"),
+        _ => .None,
+    }
+}
+
+// --- NewStroke font metrics matching TARGET3001::FONTS ---
+
+fn t3001_din_units(cp: u32) -> i64 {
+    match cp {
+        33 | 46 | 73 | 105 => 0,
+        44 | 58 | 59 => 2,
+        108 => 3,
+        40 | 41 | 49 => 4,
+        114 => 5,
+        102 | 116 => 6,
+        45 | 47 | 76 | 107 | 122 => 9,
+        43 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 75 | 78 | 79 | 80 | 81 | 82 | 83 | 84 | 85 | 86 | 88 | 90 | 97 | 118 | 121 | 0x00B5 | 0x00E4 => 10,
+        65 | 77 => 14,
+        109 | 119 => 16,
+        95 => 19,
+        87 => 20,
+        _ => 8,
+    }
+}
+
+/// Returns `(advance_units_21, has_ink, min_x_21, max_x_21, max_y_21)` for one NewStroke glyph in 1/21 em units.
+fn t3001_glyph_metrics(cp: u32) -> (f64, bool, f64, f64, f64) {
+    let raw = kicad_scene.newstroke_glyph(if cp >= 32 && cp < 0xFFEF { cp } else { 63 })
+    if raw.len() < 2 { return (0.0, false, 0.0, 0.0, 0.0) }
+    let left = raw.byte(0).to_i64() - 82 // 'R' == 82
+    let right = raw.byte(1).to_i64() - 82
+    let adv = (right - left).to_f64() / 21.0
+    let (has, x0, x1, y1) = (false, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    let i: u64 = 2
+    while i + 1 < raw.len() {
+        let bx = raw.byte(i)
+        let by = raw.byte(i + 1)
+        i += 2
+        if bx == ' ' && by == 'R' { continue }
+        let gx = (bx.to_i64() - 82 - left).to_f64() / 21.0
+        let gy = (by.to_i64() - 82 - 10).to_f64() / 21.0
+        if !has { has = true; x0 = gx; x1 = gx; y1 = gy }
+        else {
+            if gx < x0 { x0 = gx }
+            if gx > x1 { x1 = gx }
+            if gy > y1 { y1 = gy }
+        }
+    }
+    (adv, has, x0, x1, y1)
+}
+
+fn t3001_utf8_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 0x80 { out.push(b0); i += 1 }
+        else if (b0 & 0xE0) == 0xC0 && i + 1 < s.len() {
+            out.push(((b0 & 0x1F) << 6) | (s.byte(i + 1).to_u32() & 0x3F))
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < s.len() {
+            out.push(((b0 & 0x0F) << 12) | ((s.byte(i + 1).to_u32() & 0x3F) << 6) | (s.byte(i + 2).to_u32() & 0x3F))
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < s.len() {
+            out.push(((b0 & 0x07) << 18) | ((s.byte(i + 1).to_u32() & 0x3F) << 12) | ((s.byte(i + 2).to_u32() & 0x3F) << 6) | (s.byte(i + 3).to_u32() & 0x3F))
+            i += 4
+        } else { i += 1 }
+    }
+    out
+}
+
+@derive(Copy)
+struct T3001TextStyle {
+    w_iu: i64 = 12700
+    h_iu: i64 = 12700
+    thick_iu: i64 = 0
+    angle_deg: i64 = 0
+    halign: i64 = -1 // -1 left, 0 center, 1 right
+    valign: i64 = 1  // -1 top, 0 middle, 1 bottom
+}
+
+/// Compute KiCad text size, thickness, angle, justification, and anchor (in 100 nm units) for a TARGET 3001! text.
+fn t3001_configure_text(e: T3001Elem, content: str, use_right_end: bool) -> (T3001TextStyle, i64, i64) fails { Broken } {
+    let fname = lower(e.text.font.trim())
+    if !fname.is_empty() && fname != "target" && fname != "din-iso-ansi" {
+        // Outline TrueType font metrics depend on system fonts; leave to KiCad
+        fail broken("")
+    }
+    let weight = if e.text.weight != 0 { e.text.weight.to_i64() } else { 10 }
+    let height = e.text.height.to_f64() / 100.0
+    let width = e.text.width.to_f64() / 100.0
+    let sx = width
+    let sy = height
+    let stroke_base = width
+    let cps = t3001_utf8_codepoints(content)
+
+    if fname == "din-iso-ansi" {
+        let scale = if height > width { height } else { width }
+        let pen = scale * weight.to_f64() * 0.01
+        sx = 0.68 * scale
+        sy = 0.9 * scale
+        stroke_base = scale
+        let din_c: Vec<f64> = []
+        let cur = 0.0
+        for cp in cps {
+            if cp == 32 { cur += 0.43 * scale; continue }
+            let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
+            din_c.push(cur + gw / 2.0)
+            cur += gw + 0.1 * scale + pen
+        }
+        let spans: Vec<(f64, f64)> = []
+        let xcur = 0.0
+        for cp in cps {
+            let gm = t3001_glyph_metrics(cp)
+            if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
+            xcur += gm.0
+        }
+        let h_m = t3001_glyph_metrics(72)
+        let stem = if h_m.1 { h_m.2 } else { 0.0 }
+        let (cross, norm) = (0.0f64, 0.0f64)
+        if din_c.len() > 1 && din_c.len() == spans.len() {
+            for i in 0..din_c.len() {
+                let c = (spans[i].0 + spans[i].1) / 2.0 - stem
+                cross += c * din_c[i]
+                norm += c * c
+            }
+        }
+        if cross > 0.0 && norm > 0.0 { sx = cross / norm }
+    } else {
+        let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
+        let total_adv = 0.0
+        for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
+        if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
+    }
+
+    let w_iu = std.num.max(1i64, t3001_round(sx))
+    let h_iu = std.num.max(1i64, t3001_round(sy))
+    let thick_iu = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
+
+    let q = t3001_quadrant(e.text.direction)
+    let upside_down = q >= 2
+    let from_end = upside_down != (e.text.mirrored != 0)
+    let angle_deg: i64 = if (q % 2) != 0 { 90 } else { 0 }
+    let valign: i64 = if upside_down { -1 } else { 1 }
+    let (halign, ax_raw, ay_raw) = if use_right_end && t3001_text_right_end(e.base) is .Some(re) {
+        (if from_end { -1i64 } else { 1i64 }, re.0, re.1)
+    } else {
+        (if from_end { 1i64 } else { -1i64 }, e.base.x, e.base.y)
+    }
+
+    let (ax, ay) = t3001_to_sch_pt(ax_raw, ay_raw)
+    (T3001TextStyle { w_iu, h_iu, thick_iu, angle_deg, halign, valign }, ax, ay)
+}
+
+fn t3001_baseline_shift(st: T3001TextStyle) -> (i64, i64) {
+    let h_m = t3001_glyph_metrics(72) // 'H'
+    let off_x = (st.thick_iu.to_f64() / 1.52).to_i64()
+    let off_y = st.h_iu - (st.thick_iu.to_f64() * 0.052).to_i64() - (st.h_iu.to_f64() * 1.17).to_i64()
+    let sx = if st.halign == 1 { 0i64 } else { -(t3001_round(h_m.2 * st.w_iu.to_f64()) + off_x) }
+    let sy = -(off_y - t3001_round(h_m.4 * st.h_iu.to_f64()))
+    if st.angle_deg == 90 { (sy, -sx) } else { (sx, sy) }
+}
+
+fn t3001_effects_tree(st: T3001TextStyle, hidden: bool) -> kicad_sexpr.Tree {
+    let font: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("font"),
+        kicad_sexpr.atoms("size", [sch_mm(st.h_iu), sch_mm(st.w_iu)]),
+    ]
+    if st.thick_iu > 0 { font.push(kicad_sexpr.atoms("thickness", [sch_mm(st.thick_iu)])) }
+    let eff: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font)]
+    let just: Vec<str> = []
+    if st.halign < 0 { just.push("left") } else if st.halign > 0 { just.push("right") }
+    if st.valign < 0 { just.push("top") } else if st.valign > 0 { just.push("bottom") }
+    if !just.is_empty() { eff.push(kicad_sexpr.atoms("justify", just)) }
+    if hidden { eff.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    .List(move eff)
+}
+
+fn t3001_prop_tree(name: str, val: str, x_iu: i64, y_iu: i64, st: T3001TextStyle, hidden: bool) -> kicad_sexpr.Tree {
+    .List([
+        kicad_sexpr.atom("property"),
+        kicad_sexpr.quoted(name),
+        kicad_sexpr.quoted(val),
+        kicad_sexpr.atoms("at", [sch_mm(x_iu), sch_mm(y_iu), "${st.angle_deg}"]),
+        t3001_effects_tree(st, hidden),
+    ])
+}
+
+fn t3001_stroke_tree(w_iu: i64, style: str) -> kicad_sexpr.Tree {
+    .List([
+        kicad_sexpr.atom("stroke"),
+        kicad_sexpr.atoms("width", [sch_mm(w_iu)]),
+        kicad_sexpr.atoms("type", [style.clone()]),
+    ])
+}
+
+fn t3001_fill_tree(kind: str) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", [kind.clone()])])
+}
+
+fn t3001_make_graphic(p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: bool) -> Option<kicad_sexpr.Tree> fails { Broken } {
+    let (p0x, p0y) = t3001_to_sch_pt(e.base.x, e.base.y)
+    let (dx0, dy0) = (p0x - ox, p0y - oy)
+    let y_sign: i64 = if in_sym { -1 } else { 1 }
+    match e.tag {
+        1 => { // LINE
+            let (p1x, p1y) = t3001_to_sch_pt(e.line.x2, e.line.y2)
+            let (dx1, dy1) = (p1x - ox, p1y - oy)
+            let pts = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("pts"),
+                kicad_sexpr.atoms("xy", [sch_mm(dx0), sch_mm(dy0 * y_sign)]),
+                kicad_sexpr.atoms("xy", [sch_mm(dx1), sch_mm(dy1 * y_sign)]),
+            ])
+            let st = t3001_stroke_tree(t3001_to_sch(e.line.width), t3001_line_style(e.line.dash_style))
+            if in_sym {
+                .Some(.List([kicad_sexpr.atom("polyline"), pts, st, t3001_fill_tree("none")]))
+            } else {
+                .Some(.List([kicad_sexpr.atom("polyline"), pts, st]))
+            }
+        }
+        5 => { // RECTANGLE
+            if t3001_find_prop(e.base, "JPEG_PICTURE").is_some() { fail broken("") }
+            let rad = e.rect.direction * 3.14159265358979323846 / 180.0
+            let (ca, sa) = (std.f64.cos(rad), std.f64.sin(rad))
+            let corners = [
+                (0.0f64, 0.0f64),
+                (e.rect.width.to_f64(), 0.0),
+                (e.rect.width.to_f64(), e.rect.height.to_f64()),
+                (0.0, e.rect.height.to_f64()),
+            ]
+            let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+            for (cx, cy) in corners {
+                // RotatePoint(c, -rot) in Y-up: x' = x*cos + y*sin? No, RotatePoint CCW by +dir: (x*cos - y*sin, x*sin + y*cos)
+                let rx = cx * ca - cy * sa
+                let ry = cx * sa + cy * ca
+                let (px, py) = t3001_to_sch_pt(e.base.x + t3001_round(rx).to_i32(), e.base.y + t3001_round(ry).to_i32())
+                pts.push(kicad_sexpr.atoms("xy", [sch_mm(px - ox), sch_mm((py - oy) * y_sign)]))
+            }
+            pts.push(kicad_sexpr.atoms("xy", [sch_mm(dx0), sch_mm(dy0 * y_sign)]))
+            .Some(.List([kicad_sexpr.atom("polyline"), .List(move pts), t3001_stroke_tree(0, "default"), t3001_fill_tree("outline")]))
+        }
+        4 => { // TRIANGLE
+            let (p2x, p2y) = t3001_to_sch_pt(e.tri.x2, e.tri.y2)
+            let (p3x, p3y) = t3001_to_sch_pt(e.tri.x3, e.tri.y3)
+            let pts = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("pts"),
+                kicad_sexpr.atoms("xy", [sch_mm(dx0), sch_mm(dy0 * y_sign)]),
+                kicad_sexpr.atoms("xy", [sch_mm(p2x - ox), sch_mm((p2y - oy) * y_sign)]),
+                kicad_sexpr.atoms("xy", [sch_mm(p3x - ox), sch_mm((p3y - oy) * y_sign)]),
+                kicad_sexpr.atoms("xy", [sch_mm(dx0), sch_mm(dy0 * y_sign)]),
+            ])
+            .Some(.List([kicad_sexpr.atom("polyline"), pts, t3001_stroke_tree(0, "default"), t3001_fill_tree("outline")]))
+        }
+        7 => { // DISC
+            let rad = t3001_to_sch(e.disc_radius)
+            .Some(.List([
+                kicad_sexpr.atom("circle"),
+                kicad_sexpr.atoms("center", [sch_mm(dx0), sch_mm(dy0 * y_sign)]),
+                kicad_sexpr.atoms("radius", [sch_mm(rad)]),
+                t3001_stroke_tree(0, "default"),
+                t3001_fill_tree("outline"),
+            ]))
+        }
+        6 => { // ARC
+            let (cx, cy) = t3001_to_sch_pt(e.arc.center_x, e.arc.center_y)
+            let (dcx, dcy) = (cx - ox, cy - oy)
+            let rad = t3001_to_sch(e.arc.radius)
+            let sw = (e.arc.end_angle - e.arc.start_angle) % 360.0
+            if sw <= 0.0 { sw += 360.0 }
+            let st = t3001_stroke_tree(t3001_to_sch(e.arc.width), "default")
+            if sw >= 360.0 - 1.0e-6 {
+                .Some(.List([
+                    kicad_sexpr.atom("circle"),
+                    kicad_sexpr.atoms("center", [sch_mm(dcx), sch_mm(dcy * y_sign)]),
+                    kicad_sexpr.atoms("radius", [sch_mm(rad)]),
+                    st,
+                    t3001_fill_tree("none"),
+                ]))
+            } else {
+                let to_rad = 3.14159265358979323846 / 180.0
+                let (a0, am, a1) = (e.arc.start_angle * to_rad, (e.arc.start_angle + sw / 2.0) * to_rad, (e.arc.start_angle + sw) * to_rad)
+                let (sx, sy) = (dcx + t3001_round(rad.to_f64() * std.f64.cos(a0)), dcy - t3001_round(rad.to_f64() * std.f64.sin(a0)))
+                let (mx, my) = (dcx + t3001_round(rad.to_f64() * std.f64.cos(am)), dcy - t3001_round(rad.to_f64() * std.f64.sin(am)))
+                let (ex, ey) = (dcx + t3001_round(rad.to_f64() * std.f64.cos(a1)), dcy - t3001_round(rad.to_f64() * std.f64.sin(a1)))
+                .Some(.List([
+                    kicad_sexpr.atom("arc"),
+                    kicad_sexpr.atoms("start", [sch_mm(ex), sch_mm(ey * y_sign)]),
+                    kicad_sexpr.atoms("mid", [sch_mm(mx), sch_mm(my * y_sign)]),
+                    kicad_sexpr.atoms("end", [sch_mm(sx), sch_mm(sy * y_sign)]),
+                    st,
+                    t3001_fill_tree("none"),
+                ]))
+            }
+        }
+        8 => { // TEXT
+            if t3001_is_hidden_text(e) { return .None }
+            let content = t3001_function_text(p, e.text) ?? e.text.text.clone()
+            let (st, ax, ay) = t3001_configure_text(e, content, true)?
+            let (bsx, bsy) = t3001_baseline_shift(st)
+            let (tx, ty) = (ax - ox + bsx, ay - oy + bsy)
+            .Some(.List([
+                kicad_sexpr.atom("text"),
+                kicad_sexpr.quoted(content),
+                kicad_sexpr.atoms("at", [sch_mm(tx), sch_mm(ty * y_sign), "${st.angle_deg}"]),
+                t3001_effects_tree(st, false),
+            ]))
+        }
+        _ => .None,
+    }
+}
+
+fn t3001_find_signal_name(p: T3001Project, sig_id: i64) -> str {
+    if sig_id <= 0 { return "" }
+    for e in p.signals {
+        if e.tag == T3001_TAG_SIGNAL && e.base.signal.to_i64() == sig_id { return e.sig_name.clone() }
+    }
+    ""
+}
+
+fn t3001_nearest_on_seg_iu(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> (i64, i64) {
+    let (dx, dy) = ((bx - ax).to_f64(), (by - ay).to_f64())
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 { return (ax, ay) }
+    let t = (((px - ax).to_f64() * dx) + ((py - ay).to_f64() * dy)) / len2
+    if t < 0.0 { return (ax, ay) }
+    if t > 1.0 { return (bx, by) }
+    let nx = ax + t3001_round(t * dx)
+    let ny = ay + t3001_round(t * dy)
+    // Check collinearity; if rounding left it off a slanted wire, fall back to nearer end
+    if (nx - ax) * (by - ay) - (ny - ay) * (bx - ax) != 0 {
+        let da = (px - ax) * (px - ax) + (py - ay) * (py - ay)
+        let db = (px - bx) * (px - bx) + (py - by) * (py - by)
+        return if da <= db { (ax, ay) } else { (bx, by) }
+    }
+    (nx, ny)
+}
+
+fn t3001_dist2(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let (dx, dy) = (ax - bx, ay - by)
+    dx * dx + dy * dy
+}
+
+fn t3001_spin_along(dx: i64, dy: i64) -> i64 {
+    if dx.abs() >= dy.abs() { if dx < 0 { 180 } else { 0 } }
+    else { if dy < 0 { 90 } else { 270 } }
+}
+
+fn t3001_label_tree(global: bool, name: str, x: i64, y: i64, deg: i64, st_opt: Option<T3001TextStyle>) -> kicad_sexpr.Tree {
+    let halign: i64 = if deg == 180 || deg == 270 { 1 } else { -1 }
+    let st = st_opt ?? T3001TextStyle { halign, valign: if global { 0 } else { 1 }, angle_deg: deg }
+    if global {
+        .List([
+            kicad_sexpr.atom("global_label"),
+            kicad_sexpr.quoted(name),
+            kicad_sexpr.atoms("shape", ["bidirectional"]),
+            kicad_sexpr.atoms("at", [sch_mm(x), sch_mm(y), "$deg"]),
+            t3001_effects_tree(st, false),
+        ])
+    } else {
+        .List([
+            kicad_sexpr.atom("label"),
+            kicad_sexpr.quoted(name),
+            kicad_sexpr.atoms("at", [sch_mm(x), sch_mm(y), "$deg"]),
+            t3001_effects_tree(st, false),
+        ])
+    }
+}
+
+fn t3001_shift_tree(t: kicad_sexpr.Tree, dx_iu: i64, dy_iu: i64) -> kicad_sexpr.Tree {
+    epro_shift_tree(t, dx_iu * 100, dy_iu * 100)
+}
+
+struct T3001PinEnd {
+    sheet: i64
+    x: i64
+    y: i64
+    dir: f64
+    power: bool
+}
+
+/// Read a TARGET 3001! (`.t3001`) project file into a `SchDesign`.
+pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails { Broken } {
+    let proj = t3001_parse(path, data)?
+    let design = SchDesign { looks: Map.new() }
+
+    // Discover used sheets in ascending order (layers 101..200)
+    let used_set: Set<i64> = Set.new()
+    for c in proj.components {
+        if c.tag != T3001_TAG_COMPONENT { continue }
+        for s in c.comp_symbols {
+            if !t3001_is_unplaced_gate(s) {
+                let sh = t3001_sheet_of(s)
+                if sh > 0 { used_set.insert(sh) }
+            }
+        }
+    }
+    for sig in proj.signals {
+        if sig.tag != T3001_TAG_SIGNAL { continue }
+        for e in sig.sig_conns {
+            let sh = t3001_sheet_of(e)
+            if sh > 0 { used_set.insert(sh) }
+        }
+    }
+    for e in proj.sch_items {
+        let sh = t3001_sheet_of(e)
+        if sh > 0 { used_set.insert(sh) }
+    }
+    let sheets: Vec<i64> = []
+    for sh in 1..=T3001_SCH_SHEET_COUNT {
+        if used_set.contains(sh) { sheets.push(sh) }
+    }
+    if sheets.is_empty() { return design }
+
+    let pending: Map<i64, Vec<kicad_sexpr.Tree>> = Map.new()
+    for sh in sheets { pending.insert(sh, []) }
+
+    let power_sheets: Map<i64, Set<i64>> = Map.new()
+    let pin_ends: Map<i64, Vec<T3001PinEnd>> = Map.new()
+    let power_count: i64 = 0
+    let free_sym_count: i64 = 0
+
+    // 1. Components
+    for comp in proj.components {
+        if comp.tag != T3001_TAG_COMPONENT { continue }
+        let gates: Vec<T3001Elem> = []
+        for s in comp.comp_symbols {
+            if s.tag == T3001_TAG_SYMBOL && t3001_sheet_of(s) > 0 { gates.push(s.clone()) }
+        }
+        if gates.is_empty() { continue }
+        // Stable sort by sym_ordinal
+        let gi: u64 = 1
+        while gi < gates.len() {
+            let cur = gates[gi].clone()
+            let gj = gi
+            while gj > 0 && gates[gj - 1].sym_ordinal > cur.sym_ordinal {
+                gates[gj] = gates[gj - 1].clone()
+                gj -= 1
+            }
+            gates[gj] = move cur
+            gi += 1
+        }
+
+        let has_pkg = false
+        let pad_nums: Map<u16, str> = Map.new()
+        for item in comp.comp_pkg_items {
+            if item.tag == T3001_TAG_PACKAGE { has_pkg = true }
+            if item.tag == T3001_TAG_PAD { pad_nums.insert(item.pad.number, t3001_pad_number(item)) }
+        }
+        let all_supply = true
+        let supply_sig: i64 = 0
+        for g in gates {
+            for ch in g.children {
+                if ch.tag != T3001_TAG_PIN { continue }
+                if ch.pin.supply_pin == 0 { all_supply = false }
+                else if supply_sig == 0 { supply_sig = ch.base.signal.to_i64() }
+            }
+        }
+        let is_power = !has_pkg && all_supply && supply_sig != 0
+
+        let ref_str = comp.comp_prefix.trim().clone()
+        let ref_num = if comp.comp_has_ext { comp.comp_ref_ext } else { comp.comp_ref_num }
+        if is_power {
+            power_count += 1
+            let pnum_s = if power_count < 10 { "00$power_count" } else if power_count < 100 { "0$power_count" } else { "$power_count" }
+            ref_str = "#PWR$pnum_s"
+        } else if ref_num != 0 {
+            ref_str.push("$ref_num")
+        }
+
+        let val_str = comp.comp_value.clone()
+        if is_power {
+            let sn = t3001_find_signal_name(proj, supply_sig)
+            if !sn.is_empty() { val_str = sn }
+        }
+
+        let sym_base = if comp.comp_name.is_empty() { ref_str.clone() } else { comp.comp_name.clone() }
+        let sym_name = t3001_clean_sym_name("${sym_base}_${comp.base.component}")
+        let full_id = "${T3001_LIB_NAME}:$sym_name"
+
+        // Build library symbol from all gates
+        let show_nums = false
+        let show_names = false
+        let along_votes: i64 = 0
+        let across_votes: i64 = 0
+        let unit_subs: Vec<kicad_sexpr.Tree> = []
+        for g_idx in 0..gates.len() {
+            let gate = gates[g_idx].clone()
+            let (ox, oy) = t3001_to_sch_pt(gate.base.x, gate.base.y)
+            let unit = g_idx.to_i64() + 1
+            let shapes: Vec<kicad_sexpr.Tree> = []
+            let pins: Vec<kicad_sexpr.Tree> = []
+            for ch in gate.children {
+                if ch.tag == T3001_TAG_PIN {
+                    let (px, py) = t3001_to_sch_pt(ch.base.x, ch.base.y)
+                    let (dx, dy) = (px - ox, py - oy)
+                    let nt = t3001_pin_name_text(ch)
+                    let pname = match nt { .Some(e) => e.text.text.clone(), .None => "" }
+                    let name_shown = match nt { .Some(e) => !t3001_is_hidden_text(e) && !pname.is_empty() && !is_power, .None => false }
+                    let name_sz: i64 = 12700
+                    let plen = t3001_to_sch(ch.pin.length)
+                    let pdeg = t3001_pin_orient_deg(ch.pin.direction)
+                    if name_shown {
+                        if nt is .Some(ne) {
+                            let (nst, nax, nay) = t3001_configure_text(ne, pname, true)?
+                            name_sz = nst.h_iu
+                            let (pvx, pvy) = match pdeg { 0 => (plen, 0i64), 90 => (0i64, -plen), 180 => (-plen, 0i64), _ => (0i64, plen) }
+                            let along = pvx * ((nax - ox) - dx) + pvy * ((nay - oy) - dy)
+                            let vote: i64 = if along < pvx * pvx + pvy * pvy { 1 } else { -1 }
+                            if (t3001_quadrant(ne.text.direction) % 2) == (t3001_quadrant(ch.pin.direction) % 2) { along_votes += vote }
+                            else { across_votes += vote }
+                        }
+                    }
+                    let pnum = if pad_nums.lookup(ch.pin.pin_number) is .Some(pn) { pn.clone() }
+                        else if t3001_find_prop(ch.base, "PADNAME") is .Some(pn) && !pn.is_empty() { pn }
+                        else { "${ch.pin.pin_number}" }
+                    if ch.pin.show_number != 0 { show_nums = true }
+                    if name_shown { show_names = true }
+                    let nm_out = if pname.is_empty() { "~" } else { pname }
+                    let nm_eff = if !name_shown && nm_out != "~" && show_names { 0i64 } else { name_sz }
+                    pins.push(.List([
+                        kicad_sexpr.atom("pin"),
+                        kicad_sexpr.atom(t3001_pin_type(ch)),
+                        kicad_sexpr.atom(t3001_pin_shape(ch.pin)),
+                        kicad_sexpr.atoms("at", [sch_mm(dx), sch_mm(-dy), "$pdeg"]),
+                        kicad_sexpr.atoms("length", [sch_mm(plen)]),
+                        .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(nm_out), .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [sch_mm(nm_eff), sch_mm(nm_eff)])])])]),
+                        .List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(pnum), .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])])]),
+                    ]))
+                    continue
+                }
+                if ch.tag == T3001_TAG_TEXT && (ch.text.function == 1 || ch.text.function == 2) { continue }
+                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { fail broken("") }
+                if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { shapes.push(gt) }
+            }
+            let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_${unit}_0")]
+            for s in move shapes { sub0.push(move s) }
+            for pt in move pins { sub0.push(move pt) }
+            unit_subs.push(.List(move sub0))
+            unit_subs.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_${unit}_1")]))
+        }
+
+        let lib_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(sym_name.clone())]
+        if is_power { lib_items.push(.List([kicad_sexpr.atom("power")])) }
+        if !show_nums { lib_items.push(.List([kicad_sexpr.atom("pin_numbers"), kicad_sexpr.atoms("hide", ["yes"])])) }
+        let zero_off = (if along_votes != 0 { along_votes } else { across_votes }) > 0
+        if !show_names && zero_off {
+            lib_items.push(.List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("offset", ["0"]), kicad_sexpr.atoms("hide", ["yes"])]))
+        } else if !show_names {
+            lib_items.push(.List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("hide", ["yes"])]))
+        } else if zero_off {
+            lib_items.push(.List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("offset", ["0"])]))
+        }
+        lib_items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
+        lib_items.push(kicad_sexpr.atoms("in_bom", ["yes"]))
+        lib_items.push(kicad_sexpr.atoms("on_board", ["yes"]))
+        let def_st = T3001TextStyle { halign: 0, valign: 0 }
+        lib_items.push(t3001_prop_tree("Reference", ref_str.clone(), 0, 0, def_st, false))
+        lib_items.push(t3001_prop_tree("Value", val_str.clone(), 0, 0, def_st, false))
+        lib_items.push(t3001_prop_tree("Footprint", "", 0, 0, def_st, true))
+        lib_items.push(t3001_prop_tree("Datasheet", "", 0, 0, def_st, true))
+        lib_items.push(t3001_prop_tree("Description", "", 0, 0, def_st, true))
+        for sub in move unit_subs { lib_items.push(move sub) }
+        let lib_tree = kicad_sexpr.Tree.List(move lib_items)
+        design.looks.insert(full_id.clone(), lib_tree.clone())
+        design.parts.push(SchPart { library: T3001_LIB_NAME, name: sym_name.clone(), tree: lib_tree })
+
+        // Place each placed gate
+        let fp_text = if comp.comp_package.is_empty() { "" } else { "${T3001_LIB_NAME}:${comp.comp_package}" }
+        for g_idx in 0..gates.len() {
+            let gate = gates[g_idx].clone()
+            if t3001_is_unplaced_gate(gate) { continue }
+            let sh = t3001_sheet_of(gate)
+            let (gx, gy) = t3001_to_sch_pt(gate.base.x, gate.base.y)
+            let unit = g_idx.to_i64() + 1
+
+            let (rx, ry, rst, rshown) = (gx, gy, def_st, false)
+            let (vx, vy, vst, vshown) = (gx, gy, def_st, false)
+            for ch in gate.children {
+                if ch.tag != T3001_TAG_TEXT { continue }
+                if ch.text.function == 1 {
+                    let (st, ax, ay) = t3001_configure_text(ch, ref_str, true)?
+                    let (bsx, bsy) = t3001_baseline_shift(st)
+                    rx = ax + bsx; ry = ay + bsy; rst = st; rshown = !t3001_is_hidden_text(ch)
+                } else if ch.text.function == 2 {
+                    let (st, ax, ay) = t3001_configure_text(ch, val_str, true)?
+                    let (bsx, bsy) = t3001_baseline_shift(st)
+                    vx = ax + bsx; vy = ay + bsy; vst = st; vshown = !t3001_is_hidden_text(ch)
+                }
+            }
+            if is_power && !vshown {
+                for ch in gate.children {
+                    if ch.tag != T3001_TAG_PIN { continue }
+                    if t3001_pin_name_text(ch) is .Some(nt) && !t3001_is_hidden_text(nt) {
+                        let (st, ax, ay) = t3001_configure_text(nt, val_str, true)?
+                        let (bsx, bsy) = t3001_baseline_shift(st)
+                        vx = ax + bsx; vy = ay + bsy; vst = st; vshown = true
+                        break
+                    }
+                }
+            }
+
+            let sym_items: Vec<kicad_sexpr.Tree> = [
+                kicad_sexpr.atom("symbol"),
+                kicad_sexpr.strings("lib_id", [full_id.clone()]),
+                kicad_sexpr.atoms("at", [sch_mm(gx), sch_mm(gy), "0"]),
+                kicad_sexpr.atoms("unit", ["$unit"]),
+                kicad_sexpr.atoms("body_style", ["0"]),
+                kicad_sexpr.atoms("exclude_from_sim", ["no"]),
+                kicad_sexpr.atoms("in_bom", ["yes"]),
+                kicad_sexpr.atoms("on_board", ["yes"]),
+                kicad_sexpr.atoms("dnp", ["no"]),
+                t3001_prop_tree("Reference", ref_str.clone(), rx, ry, rst, !rshown),
+                t3001_prop_tree("Value", val_str.clone(), vx, vy, vst, !vshown),
+                t3001_prop_tree("Footprint", fp_text.clone(), gx, gy, def_st, true),
+                t3001_prop_tree("Datasheet", "", gx, gy, def_st, true),
+                t3001_prop_tree("Description", "", gx, gy, def_st, true),
+            ]
+            let sh_list = pending.lookup(sh) ?? []
+            sh_list.push(.List(move sym_items))
+
+            if is_power {
+                let ps = power_sheets.lookup(supply_sig) ?? Set.new()
+                ps.insert(sh)
+                power_sheets.insert(supply_sig, move ps)
+            }
+
+            for ch in gate.children {
+                if ch.tag == T3001_TAG_PIN {
+                    let (px, py) = t3001_to_sch_pt(ch.base.x, ch.base.y)
+                    if ch.base.signal == 0 {
+                        if t3001_pin_type(ch) != "no_connect" {
+                            sh_list.push(.List([kicad_sexpr.atom("no_connect"), kicad_sexpr.atoms("at", [sch_mm(px), sch_mm(py)])]))
+                        }
+                    } else {
+                        let sig_id = ch.base.signal.to_i64()
+                        let pe = pin_ends.lookup(sig_id) ?? []
+                        pe.push(T3001PinEnd { sheet: sh, x: px, y: py, dir: ch.pin.direction, power: is_power })
+                        pin_ends.insert(sig_id, move pe)
+                    }
+                }
+            }
+            pending.insert(sh, move sh_list)
+        }
+    }
+
+    // 2. Signals (wires, buses, junctions, labels)
+    let global_signals: Set<i64> = Set.new()
+    for sig in proj.signals {
+        if sig.tag != T3001_TAG_SIGNAL { continue }
+        let sig_id = sig.base.signal.to_i64()
+        let is_bus = sig_id == T3001_BUS_SIGNAL
+        let sig_sheets: Set<i64> = Set.new()
+        for e in sig.sig_conns { let s = t3001_sheet_of(e); if s > 0 { sig_sheets.insert(s) } }
+        for pe in pin_ends.lookup(sig_id) ?? [] { sig_sheets.insert(pe.sheet) }
+        let is_global = !is_bus && !sig.sig_name.is_empty() && (power_sheets.contains(sig_id) || sig_sheets.len() > 1)
+        if is_global { global_signals.insert(sig_id) }
+
+        for e in sig.sig_conns {
+            let sh = t3001_sheet_of(e)
+            if sh == 0 { continue }
+            let sh_list = pending.lookup(sh) ?? []
+            match e.tag {
+                1 => { // LINE -> wire or bus
+                    let (ax, ay) = t3001_to_sch_pt(e.base.x, e.base.y)
+                    let (bx, by) = t3001_to_sch_pt(e.line.x2, e.line.y2)
+                    sh_list.push(.List([
+                        kicad_sexpr.atom(if is_bus { "bus" } else { "wire" }),
+                        .List([
+                            kicad_sexpr.atom("pts"),
+                            kicad_sexpr.atoms("xy", [sch_mm(ax), sch_mm(ay)]),
+                            kicad_sexpr.atoms("xy", [sch_mm(bx), sch_mm(by)]),
+                        ]),
+                        t3001_stroke_tree(0, "default"),
+                    ]))
+                }
+                7 => { // DISC -> junction
+                    let (jx, jy) = t3001_to_sch_pt(e.base.x, e.base.y)
+                    let diam = t3001_to_sch(2 * e.disc_radius)
+                    sh_list.push(.List([
+                        kicad_sexpr.atom("junction"),
+                        kicad_sexpr.atoms("at", [sch_mm(jx), sch_mm(jy)]),
+                        kicad_sexpr.atoms("diameter", [sch_mm(diam)]),
+                        kicad_sexpr.atoms("color", ["0", "0", "0", "0"]),
+                    ]))
+                }
+                8 => { // TEXT -> signal label or graphic text
+                    let is_sig_name = e.text.function == 4
+                    if t3001_is_hidden_text(e) && !is_sig_name {
+                        pending.insert(sh, move sh_list)
+                        continue
+                    }
+                    let (tx, ty) = t3001_to_sch_pt(e.base.x, e.base.y)
+                    let (has_anchor, best_x, best_y, best_d2) = (false, 0i64, 0i64, T3001_LABEL_REACH * T3001_LABEL_REACH + 1)
+                    if is_sig_name {
+                        for we in sig.sig_conns {
+                            if we.tag != T3001_TAG_LINE || t3001_sheet_of(we) != sh { continue }
+                            let (ax, ay) = t3001_to_sch_pt(we.base.x, we.base.y)
+                            let (bx, by) = t3001_to_sch_pt(we.line.x2, we.line.y2)
+                            let (nx, ny) = t3001_nearest_on_seg_iu(tx, ty, ax, ay, bx, by)
+                            let d2 = t3001_dist2(nx, ny, tx, ty)
+                            if d2 <= T3001_LABEL_REACH * T3001_LABEL_REACH && (!has_anchor || d2 < best_d2) {
+                                has_anchor = true; best_x = nx; best_y = ny; best_d2 = d2
+                            }
+                        }
+                        for pe in pin_ends.lookup(sig_id) ?? [] {
+                            if pe.sheet != sh { continue }
+                            let d2 = t3001_dist2(pe.x, pe.y, tx, ty)
+                            if d2 <= T3001_LABEL_REACH * T3001_LABEL_REACH && (!has_anchor || d2 < best_d2) {
+                                has_anchor = true; best_x = pe.x; best_y = pe.y; best_d2 = d2
+                            }
+                        }
+                    }
+                    if has_anchor {
+                        let (st, _, _) = t3001_configure_text(e, sig.sig_name, false)?
+                        sh_list.push(t3001_label_tree(is_global, sig.sig_name, best_x, best_y, st.angle_deg, .Some(st)))
+                    } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
+                        sh_list.push(gt)
+                    }
+                }
+                _ => {
+                    if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) { sh_list.push(gt) }
+                }
+            }
+            pending.insert(sh, move sh_list)
+        }
+    }
+
+    // 3. Free schematic items & free symbols
+    for e in proj.sch_items {
+        let sh = t3001_sheet_of(e)
+        if sh == 0 { continue }
+        let sh_list = pending.lookup(sh) ?? []
+        if e.tag == T3001_TAG_SYMBOL {
+            free_sym_count += 1
+            let ref_s = "#SYM$free_sym_count"
+            let sym_name = "SYM$free_sym_count"
+            let full_id = "${T3001_LIB_NAME}:$sym_name"
+            let (ox, oy) = t3001_to_sch_pt(e.base.x, e.base.y)
+            let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_1_0")]
+            for ch in e.children {
+                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { fail broken("") }
+                if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { sub0.push(gt) }
+            }
+            let def_st = T3001TextStyle { halign: 0, valign: 0 }
+            let lib_tree = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("symbol"),
+                kicad_sexpr.quoted(sym_name.clone()),
+                .List([kicad_sexpr.atom("pin_numbers"), kicad_sexpr.atoms("hide", ["yes"])]),
+                .List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("hide", ["yes"])]),
+                kicad_sexpr.atoms("exclude_from_sim", ["no"]),
+                kicad_sexpr.atoms("in_bom", ["yes"]),
+                kicad_sexpr.atoms("on_board", ["yes"]),
+                t3001_prop_tree("Reference", ref_s.clone(), 0, 0, def_st, false),
+                t3001_prop_tree("Value", "", 0, 0, def_st, false),
+                t3001_prop_tree("Footprint", "", 0, 0, def_st, true),
+                t3001_prop_tree("Datasheet", "", 0, 0, def_st, true),
+                t3001_prop_tree("Description", "", 0, 0, def_st, true),
+                .List(move sub0),
+                .List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_1_1")]),
+            ])
+            design.looks.insert(full_id.clone(), lib_tree.clone())
+            design.parts.push(SchPart { library: T3001_LIB_NAME, name: sym_name, tree: lib_tree })
+            sh_list.push(.List([
+                kicad_sexpr.atom("symbol"),
+                kicad_sexpr.strings("lib_id", [full_id]),
+                kicad_sexpr.atoms("at", [sch_mm(ox), sch_mm(oy), "0"]),
+                kicad_sexpr.atoms("unit", ["1"]),
+                kicad_sexpr.atoms("body_style", ["0"]),
+                kicad_sexpr.atoms("exclude_from_sim", ["yes"]),
+                kicad_sexpr.atoms("in_bom", ["no"]),
+                kicad_sexpr.atoms("on_board", ["no"]),
+                kicad_sexpr.atoms("dnp", ["no"]),
+                t3001_prop_tree("Reference", ref_s, ox, oy, def_st, true),
+                t3001_prop_tree("Value", "", ox, oy, def_st, true),
+                t3001_prop_tree("Footprint", "", ox, oy, def_st, true),
+                t3001_prop_tree("Datasheet", "", ox, oy, def_st, true),
+                t3001_prop_tree("Description", "", ox, oy, def_st, true),
+            ]))
+        } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
+            sh_list.push(gt)
+        }
+        pending.insert(sh, move sh_list)
+    }
+
+    // 4. Finish sheets: compute extents via SchMeasure, snap offset to 50 mil grid, User paper >= 297x210 mm
+    let meas = SchMeasure.new()
+    for si in 0..sheets.len() {
+        let sh = sheets[si]
+        let items = pending.lookup(sh) ?? []
+        let bb = SchBox {}
+        for it in items {
+            if it.is("symbol") {
+                let lid = it.value("lib_id", 0)
+                if design.looks.lookup(lid) is .Some(lk) { bb.merge(meas.item(it, lk, lid)) }
+                else { bb.merge(meas.item(it)) }
+            } else {
+                bb.merge(meas.item(it))
+            }
+        }
+        let (off_x, off_y) = if bb.set {
+            (
+                t3001_round((T3001_PAGE_MARGIN_IU - bb.x0).to_f64() / T3001_GRID_IU.to_f64()) * T3001_GRID_IU,
+                t3001_round((T3001_PAGE_MARGIN_IU - bb.y0).to_f64() / T3001_GRID_IU.to_f64()) * T3001_GRID_IU,
+            )
+        } else { (0i64, 0i64) }
+        let w_iu = if bb.set { std.num.max(2970000i64, bb.wide() + 2 * T3001_PAGE_MARGIN_IU) } else { 2970000i64 }
+        let h_iu = if bb.set { std.num.max(2100000i64, bb.tall() + 2 * T3001_PAGE_MARGIN_IU) } else { 2100000i64 }
+        let out_items: Vec<kicad_sexpr.Tree> = [
+            .List([kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User"), kicad_sexpr.atom(sch_mm(w_iu)), kicad_sexpr.atom(sch_mm(h_iu))]),
+        ]
+        for it in items {
+            out_items.push(if off_x != 0 || off_y != 0 { t3001_shift_tree(it, off_x, off_y) } else { it.clone() })
+        }
+        let fname = if si == 0 { "" } else { "${bare_stem(path)}_${sh}.kicad_sch" }
+        design.sheets.push(SchSheet { file: fname, top: true, page: "${si + 1}", items: move out_items })
+    }
+
+    design
+}
