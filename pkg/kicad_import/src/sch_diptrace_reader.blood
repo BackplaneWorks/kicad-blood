@@ -1,0 +1,922 @@
+namespace kicad_import
+
+// Binary reader/parser for DipTrace schematic (`.dch`) files.
+// Mirrors KiCad's `DIPTRACE::SCH_PARSER` binary parsing in
+// `eeschema/sch_io/diptrace/diptrace_sch_parser.cpp`.
+
+const DCH_V31_CUTOVER: i64 = 34
+const DCH_LEGACY_STR_VER: i64 = 37
+
+struct DchReader {
+    d: Vec<u8>
+    at: u64 = 0
+    version: i64 = 38
+    magic_major: i64 = 0
+    utf16: bool = true
+}
+
+fn DchReader.b(r: DchReader, off: u64) -> i64 { if off < r.d.len() { r.d[off].to_i64() } else { 0 } }
+fn DchReader.at2(r: DchReader, off: u64) -> u64 { (r.b(off) << 8 | r.b(off + 1)).to_u64() }
+fn DchReader.at3(r: DchReader, off: u64) -> i64 { (r.b(off) << 16 | r.b(off + 1) << 8 | r.b(off + 2)) - 1000000 }
+fn DchReader.at4(r: DchReader, off: u64) -> i64 {
+    wrapped_int((r.b(off) << 24 | r.b(off + 1) << 16 | r.b(off + 2) << 8 | r.b(off + 3)) - 1000000000)
+}
+
+fn DchReader.need(r: DchReader, n: u64) fails { Broken } {
+    if r.at + n > r.d.len() {
+        fail broken("Unexpected end of file at offset ${dip_hex(r.at)}: need $n bytes, have ${r.d.len() - r.at} remaining.")
+    }
+}
+
+fn DchReader.byte(mut r: DchReader) -> i64 fails { Broken } { r.need(1)?; let v = r.b(r.at); r.at += 1; v }
+fn DchReader.skip(mut r: DchReader, n: u64) fails { Broken } { r.need(n)?; r.at += n }
+fn DchReader.int3(mut r: DchReader) -> i64 fails { Broken } { r.need(3)?; let v = r.at3(r.at); r.at += 3; v }
+fn DchReader.int4(mut r: DchReader) -> i64 fails { Broken } { r.need(4)?; let v = r.at4(r.at); r.at += 4; v }
+fn DchReader.peek_int3(r: DchReader) -> i64 fails { Broken } { r.need(3)?; r.at3(r.at) }
+
+fn DchReader.decode_utf16(r: DchReader, off: u64, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < count {
+        let c = r.at2(off + 2 * i)
+        i += 1
+        if c >= 0xd800 && c <= 0xdfff {
+            let next = if i < count { r.at2(off + 2 * i) } else { 0 }
+            if c >= 0xdc00 || next < 0xdc00 || next > 0xdfff { continue }
+            i += 1
+            c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00)
+        }
+        if c == 0 { break }
+        out.push_str(letter(c))
+    }
+    out.into_str_lossy()
+}
+
+fn DchReader.decode_ascii(r: DchReader, off: u64, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        let c = r.b(off + i).to_u64()
+        if c == 0 { break }
+        out.push_str(letter(c))
+    }
+    out.into_str_lossy()
+}
+
+fn DchReader.text(mut r: DchReader) -> str fails { Broken } {
+    if !r.utf16 {
+        let n = r.int3()?
+        if n == 0 { return "" }
+        if n < 0 || n > 10000 { fail broken("Unreasonable string length $n at offset ${dip_hex(r.at - 3)}.") }
+        r.need(n.to_u64())?
+        let s = r.decode_ascii(r.at, n.to_u64())
+        r.at += n.to_u64()
+        return s
+    }
+    r.need(2)?
+    let n = r.at2(r.at)
+    r.at += 2
+    if n == 0 { return "" }
+    if n > 10000 { fail broken("Unreasonable string length $n at offset ${dip_hex(r.at - 2)}.") }
+    r.need(2 * n)?
+    let s = r.decode_utf16(r.at, n)
+    r.at += 2 * n
+    s
+}
+
+/// Confirm UTF-16 vs legacy ASCII encoding at `off` (matching `BINARY_READER::DetectStringEncoding`).
+fn DchReader.detect_encoding(mut r: DchReader, off: u64) {
+    let utf16_ok = false
+    if off + 2 <= r.d.len() {
+        let n = r.at2(off)
+        if n >= 1 && n <= 200 && off + 2 + 2 * n <= r.d.len() {
+            utf16_ok = true
+            for i in 0..n {
+                let c = r.at2(off + 2 + 2 * i)
+                if c < 0x20 || c == 0x7f || c > 0x04ff { utf16_ok = false; break }
+            }
+        }
+    }
+    let ascii_ok = false
+    if off + 3 <= r.d.len() {
+        let n = r.at3(off)
+        if n >= 1 && n <= 200 && off + 3 + n.to_u64() <= r.d.len() {
+            ascii_ok = true
+            for i in 0..n.to_u64() {
+                let c = r.b(off + 3 + i)
+                if c < 0x20 || c > 0x7e { ascii_ok = false; break }
+            }
+        }
+    }
+    if utf16_ok && !ascii_ok { r.utf16 = true }
+    else if ascii_ok && !utf16_ok { r.utf16 = false }
+}
+
+struct DchSheetDef { name: str, field_a: i64 = 0 }
+
+struct DchSheetShape {
+    kind_code: i64 = 0
+    sheet_index: i64 = 0
+    line_width: i64 = 0
+    r: u8 = 0
+    g: u8 = 0
+    b: u8 = 0
+    points: Vec<kicad_plot.P> = []
+}
+
+struct DchPin {
+    index: i64 = 0
+    type_code: i64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    length: i64 = 0
+    name: str = ""
+    number: str = ""
+    net_flag_a: i64 = 0
+    net_flag_b: i64 = 0
+}
+
+struct DchShape {
+    kind_code: i64 = 0
+    kind_flag: i64 = 0
+    line_width: i64 = 0
+    points: Vec<kicad_plot.P> = []
+}
+
+struct DchCompText {
+    kind: i64 = 0
+    font_name: str = ""
+    text: str = ""
+    font_size: i64 = 0
+    coord_x: i64 = 0
+    coord_y: i64 = 0
+}
+
+struct DchComp {
+    file_offset: u64 = 0
+    bbox_x1: i64 = 0
+    bbox_y1: i64 = 0
+    bbox_x2: i64 = 0
+    bbox_y2: i64 = 0
+    comp_name: str = ""
+    refdes: str = ""
+    value: str = ""
+    prefix: str = ""
+    name_dup: str = ""
+    part_name: str = ""
+    part_number: str = ""
+    is_multi_part: bool = false
+    part_id: str = ""
+    sheet_index: i64 = 0
+    rotation_e4: i64 = 0
+    lib_path: str = ""
+    pattern_name: str = ""
+    datasheet: str = ""
+    additional_fields: Vec<(str, str)> = []
+    pins: Vec<DchPin> = []
+    shapes: Vec<DchShape> = []
+    texts: Vec<DchCompText> = []
+}
+
+struct DchWire {
+    sheet_index: i64 = 0
+    points: Vec<kicad_plot.P> = []
+    object1: i64 = 0
+    sub_object1: i64 = 0
+    bus1: i64 = -1
+    object2: i64 = 0
+    sub_object2: i64 = 0
+    bus2: i64 = -1
+}
+
+struct DchPage {
+    found: bool = false
+    width_mm: i64 = 0
+    height_mm: i64 = 0
+    offset: kicad_plot.P = kicad_plot.P { x: 0, y: 0 }
+}
+
+struct DchFile {
+    version: i64 = 38
+    magic_major: i64 = 2
+    num_sheets: i64 = 0
+    comp_count: i64 = -1
+    comp_section_start: u64 = 0
+    bus_section_offset: u64 = 0
+    tail_offset: u64 = 0
+    wire_section_end: u64 = 0
+    sheets: Vec<DchSheetDef> = []
+    components: Vec<DchComp> = []
+    bus_count: u64 = 0
+    wires: Vec<DchWire> = []
+    sheet_shapes: Vec<DchSheetShape> = []
+    page: DchPage = DchPage {}
+    offset_to_part_id: Map<u64, i64>
+}
+
+fn dch_to_iu(v: i64) -> i64 { v / 3 }
+fn dch_to_size(v: i64) -> i64 { (if v < 0 { -v } else { v }) / 3 }
+
+fn dch_is_comp_header(r: DchReader, off: u64) -> bool {
+    if off + 16 > r.d.len() { return false }
+    for i in 0..4u64 {
+        let v = r.at4(off + i * 4)
+        if v > 50000000 || v < -50000000 { return false }
+    }
+    let p = off + 16
+    let ascii = r.version < DCH_V31_CUTOVER
+    for _ in 0..5u64 {
+        let cnt: i64 = 0
+        let ds: u64 = 0
+        if ascii {
+            if p + 3 > r.d.len() { return false }
+            cnt = r.at3(p); ds = p + 3
+        } else {
+            if p + 2 > r.d.len() { return false }
+            cnt = r.at2(p).to_i64(); ds = p + 2
+        }
+        if cnt == 0 { p = ds; continue }
+        if cnt < 0 || cnt > 64 { return false }
+        let bytes = if ascii { cnt.to_u64() } else { cnt.to_u64() * 2 }
+        if ds + bytes > r.d.len() { return false }
+        for k in 0..cnt.to_u64() {
+            let ch = if ascii { r.b(ds + k).to_u64() } else { r.at2(ds + k * 2) }
+            if ch < 0x20 && ch != 0x09 && ch != 0x0a && ch != 0x0d { return false }
+        }
+        p = ds + bytes
+    }
+    true
+}
+
+fn dch_find_bus_section(r: DchReader, start: u64) -> u64 fails { Broken } {
+    let m: [u8; 10] = [0x3b, 0x9a, 0xf1, 0x10, 0x3b, 0x9a, 0xf1, 0x10, 0x00, 0x00]
+    if start + 13 >= r.d.len() { return 0 }
+    let end = r.d.len() - 13
+    for off in start..end {
+        if r.d[off] != 0x3b { continue }
+        let ok = true
+        for j in 1..10u64 { if r.d[off + j] != m[j] { ok = false; break } }
+        if !ok { continue }
+        let cnt = r.at3(off + 10)
+        if cnt >= 0 && cnt <= 1000 { return off }
+        if cnt > 1000 && cnt <= 10000 { fail broken("DipTrace import: invalid bus count $cnt.") }
+    }
+    0
+}
+
+fn dch_find_tail_start(r: DchReader) -> u64 {
+    if r.d.len() < 3 { return r.d.len() }
+    let off = r.d.len() - 3
+    while off > 0 {
+        if r.d[off] == 0x0f && r.d[off + 1] == 0x42 && r.d[off + 2] == 0x40 {
+            if off < 3 { break }
+            off -= 3
+        } else { break }
+    }
+    let ts = off + 3
+    let tc = (r.d.len() - ts) / 3
+    if tc > 1 { ts } else { r.d.len() }
+}
+
+fn dch_is_shape_start(r: DchReader, off: u64) -> bool {
+    if r.version < DCH_V31_CUTOVER {
+        if off + 19 > r.d.len() { return false }
+        if r.at3(off + 6) != 0 || r.at3(off + 9) != 0 { return false }
+        let w = r.at4(off + 12)
+        if w < 0 || w > 200000 { return false }
+        let np = r.at3(off + 16)
+        return np >= 1 && np <= 100
+    }
+    if off + 17 > r.d.len() { return false }
+    if r.d[off + 6] != 0 || r.d[off + 7] != 0 || r.d[off + 8] != 0 || r.d[off + 9] != 0 { return false }
+    let w = r.at4(off + 10)
+    if w < 0 || w > 200000 { return false }
+    let np = r.at3(off + 14)
+    np >= 1 && np <= 100
+}
+
+fn dch_is_font_shape_start(r: DchReader, off: u64) -> bool {
+    if r.version < DCH_V31_CUTOVER || off + 29 > r.d.len() { return false }
+    if r.at3(off) != 1000000 || r.at3(off + 3) != 0 { return false }
+    let pat: [u8; 14] = [0x00, 0x06, 0x00, 0x54, 0x00, 0x61, 0x00, 0x68, 0x00, 0x6f, 0x00, 0x6d, 0x00, 0x61]
+    for i in 0..14u64 { if r.d[off + 6 + i] != pat[i] { return false } }
+    if r.d[off + 20] != 0 || r.d[off + 21] != 0 { return false }
+    let lw = r.at4(off + 22)
+    if lw < 0 || lw > 200000 { return false }
+    let np = r.at3(off + 26)
+    np >= 1 && np <= 100
+}
+
+fn dch_parse_pin(mut r: DchReader, pin_idx: i64, mut comp: DchComp) fails { Broken } {
+    let pin = DchPin { index: pin_idx }
+    if pin_idx == 0 {
+        if r.version <= 22 {
+            let _ = r.byte()?; let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?; pin.type_code = r.int3()?
+        } else if r.version < DCH_V31_CUTOVER {
+            let _ = r.int3()?; pin.type_code = r.int3()?
+        } else {
+            let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?; pin.type_code = r.int3()?
+        }
+    }
+    pin.x = r.int4()?
+    pin.y = r.int4()?
+    pin.length = r.int4()?
+    pin.name = r.text()?
+    pin.number = r.text()?
+    pin.net_flag_a = r.byte()?
+    pin.net_flag_b = r.byte()?
+    let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.int3()?
+    if r.version < DCH_V31_CUTOVER {
+        let _ = r.byte()?; let _ = r.byte()?; let _ = r.int3()?; let _ = r.byte()?; let _ = r.int3()?
+    } else {
+        if r.at + 5 <= r.d.len() && r.d[r.at] == 0 && r.d[r.at + 1] == 0 {
+            r.skip(2)?
+            let _ = r.text()?
+            let _ = r.byte()?
+        } else {
+            r.skip(5)?
+        }
+        let _ = r.int3()?
+    }
+    let _ = r.int4()?; let _ = r.int4()?
+    let _ = r.byte()?
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
+    comp.pins.push(move pin)
+}
+
+fn dch_parse_shape(mut r: DchReader, mut comp: DchComp) fails { Broken } {
+    let sh = DchShape {}
+    if r.at >= 6 {
+        sh.kind_code = r.at3(r.at - 6)
+        sh.kind_flag = r.at3(r.at - 3)
+    }
+    r.skip(3)?; let _ = r.int3()?
+    if r.version < DCH_V31_CUTOVER { let _ = r.int3()?; let _ = r.int3()? } else { r.skip(4)? }
+    sh.line_width = r.int4()?
+    let np = r.int3()?
+    if np < 1 || np > 100 { return }
+    for _ in 0..np.to_u64() {
+        let x = r.int4()?; let y = r.int4()?
+        sh.points.push(pt(x, y))
+    }
+    r.skip(2)?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.byte()?
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
+    comp.shapes.push(move sh)
+}
+
+fn dch_parse_font_shape(mut r: DchReader, mut comp: DchComp) fails { Broken } {
+    let sh = DchShape { kind_code: 1, kind_flag: 0 }
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.text()?; r.skip(2)?
+    sh.line_width = r.int4()?
+    let np = r.int3()?
+    if np < 1 || np > 100 { return }
+    for _ in 0..np.to_u64() {
+        let x = r.int4()?; let y = r.int4()?
+        sh.points.push(pt(x, y))
+    }
+    r.skip(2)?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.byte()?
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
+    comp.shapes.push(move sh)
+}
+
+fn dch_parse_comp_text(mut r: DchReader, mut comp: DchComp, limit: u64) -> bool {
+    let start = r.at
+    let lim = std.num.min(limit, r.d.len())
+    if start + 6 > lim || r.d[start] != 0 || r.d[start + 1] != 0 || r.d[start + 2] != 0 { return false }
+    let ft = r.at3(start + 3)
+    if ft < 0 || ft > 100 { return false }
+    let ok = try {
+        r.skip(3)?
+        let kind = r.int3()?
+        let fn_s = r.text()?
+        let tx_s = r.text()?
+        if fn_s.is_empty() || fn_s.len() > 128 || tx_s.len() > 512 { fail broken("") }
+        let fs = r.int4()?
+        let _ = r.int3()?
+        let cx = r.int4()?
+        let cy = r.int4()?
+        let _ = r.int4()?; let _ = r.int4()?; let _ = r.byte()?; let _ = r.byte()?
+        let _ = r.int4()?; let _ = r.int4()?; let _ = r.int3()?; let _ = r.int3()?
+        r.skip(4)?; let _ = r.int3()?
+        if r.at > lim { fail broken("") }
+        comp.texts.push(DchCompText { kind, font_name: fn_s, text: tx_s, font_size: fs, coord_x: cx, coord_y: cy })
+        true
+    } catch { _ => false }
+    if !ok { r.at = start }
+    ok
+}
+
+fn dch_valid_utf16_ascii(r: DchReader, off: u64, lim: u64) -> Option<u64> {
+    if off + 2 > lim { return .None }
+    let cnt = r.at2(off)
+    if cnt > 512 { return .None }
+    let end = off + 2 + cnt * 2
+    if end > lim { return .None }
+    for i in 0..cnt {
+        if r.d[off + 2 + i * 2] != 0 { return .None }
+        let lo = r.d[off + 2 + i * 2 + 1]
+        if lo < 0x20 || lo > 0x7e { return .None }
+    }
+    .Some(end)
+}
+
+fn dch_parse_pattern_name(mut r: DchReader, mut comp: DchComp, comp_end: u64) {
+    let start = r.at
+    let lim = std.num.min(comp_end, r.d.len())
+    let ok = try {
+        if r.peek_int3()? != 0 { return }
+        if r.version < DCH_V31_CUTOVER {
+            let _ = r.int3()?; let _ = r.int3()?; let _ = r.int4()?; let _ = r.int4()?
+            let _ = r.byte()?; let _ = r.int4()?; let _ = r.byte()?; let _ = r.int3()?
+            let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?
+            let _ = r.int3()?; let _ = r.byte()?; let _ = r.int4()?
+            comp.pattern_name = r.text()?
+        } else {
+            let _ = r.int3()?; let _ = r.int3()?; let _ = r.int4()?; let _ = r.int4()?
+            let _ = r.byte()?; let _ = r.int4()?; let _ = r.byte()?; let _ = r.int3()?
+            let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?
+            let _ = r.int3()?; let _ = r.byte()?; let _ = r.int4()?; let _ = r.int4()?
+            if dch_valid_utf16_ascii(r, r.at, lim).is_none() { let _ = r.int3()? }
+            comp.pattern_name = r.text()?
+        }
+        true
+    } catch { _ => false }
+    let _ = ok
+    let _ = start
+}
+
+fn dch_parse_one_comp(mut r: DchReader, comp_end: u64) -> DchComp fails { Broken } {
+    let comp = DchComp { file_offset: r.at }
+    let ceil = std.num.min(comp_end, r.d.len())
+    comp.bbox_x1 = r.int4()?
+    comp.bbox_y1 = r.int4()?
+    comp.bbox_x2 = r.int4()?
+    comp.bbox_y2 = r.int4()?
+    comp.comp_name = r.text()?
+    comp.refdes = r.text()?
+    comp.value = r.text()?
+    comp.prefix = r.text()?
+    comp.name_dup = r.text()?
+
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.byte()?; let _ = r.int3()?; let _ = r.int3()?
+    comp.part_name = r.text()?
+    comp.part_number = r.text()?
+    comp.is_multi_part = r.byte()? == 1
+    comp.sheet_index = r.int3()?
+    let _ = r.int3()?; let _ = r.int3()?
+    let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?; let _ = r.int4()?
+
+    if comp.is_multi_part {
+        comp.part_id = r.text()?
+    } else if r.version < DCH_V31_CUTOVER {
+        let pts = r.at
+        let pti = r.int3()?
+        if pti > 0 && pti < 256 && pts + 3 + pti.to_u64() + 3 <= r.d.len() {
+            let ok = true
+            for i in 0..pti.to_u64() { let c = r.d[pts + 3 + i]; if c < 0x20 || c > 0x7e { ok = false; break } }
+            if ok {
+                let nx = r.at3(pts + 3 + pti.to_u64())
+                if nx >= -1 && nx < 1000 { r.at = pts; let _ = r.text()? }
+            }
+        }
+    } else {
+        let _ = r.byte()?; let _ = r.byte()?
+    }
+
+    let _ = r.int3()? // fieldD
+    let field_e = r.int3()?
+    if field_e >= 1 && field_e < 1000 {
+        for _ in 0..field_e.to_u64() {
+            let fn_s = r.text()?
+            let fv_s = r.text()?
+            let _ = r.int3()?
+            if !fn_s.is_empty() { comp.additional_fields.push((fn_s, fv_s)) }
+        }
+    }
+
+    let _ = r.int3()?; let _ = r.int3()?; let _ = r.byte()?
+    comp.rotation_e4 = r.int4()?
+    comp.lib_path = r.text()?
+
+    let _ = r.int3()?; let _ = r.int3()?
+    let tail_after_b = r.at
+    let _ = r.text()?
+    let num_pins: i64 = 0
+
+    if r.version < DCH_V31_CUTOVER {
+        if r.version <= 22 { let _ = r.int3()?; let _ = r.byte()?; let _ = r.byte()?; num_pins = r.int3()? }
+        else if r.version == 23 { num_pins = r.int3()?; let _ = r.byte()?; let _ = r.int3()?; let _ = r.int3()? }
+        else { let _ = r.int3()?; let _ = r.byte()?; let _ = r.int3()?; num_pins = r.int3()? }
+    } else {
+        let try_modern = fn_try_modern_pins(mut r, ceil)
+        let (ok1, extra1, np1) = try_modern
+        if ok1 && np1 >= 0 && np1 <= 500 {
+            comp.datasheet = extra1
+            num_pins = np1
+        } else {
+            let save = r.at
+            r.at = tail_after_b
+            let (ok2, extra2, np2) = fn_try_modern_pins(mut r, ceil)
+            if ok2 && np2 >= 0 && np2 <= 500 {
+                comp.datasheet = extra2
+                num_pins = np2
+            } else {
+                r.at = save
+                comp.datasheet = extra1
+                num_pins = np1
+            }
+        }
+    }
+
+    if num_pins < 0 || num_pins > 500 {
+        r.at = ceil
+        return comp
+    }
+
+    for pi in 0..num_pins {
+        if r.version >= DCH_V31_CUTOVER && pi > 0 && r.at + 2 < ceil && r.d[r.at] == 0 && r.d[r.at + 1] == 0 {
+            let st = r.at
+            let probe1 = DchComp {}
+            let ok1 = try { dch_parse_pin(mut r, pi, mut probe1)?; r.at <= ceil } catch { _ => false }
+            r.at = st
+            if !ok1 {
+                let probe2 = DchComp {}
+                r.at = st + 2
+                let ok2 = try { dch_parse_pin(mut r, pi, mut probe2)?; r.at <= ceil } catch { _ => false }
+                r.at = if ok2 { st + 2 } else { st }
+            }
+        }
+        let ok = try { dch_parse_pin(mut r, pi, mut comp)?; true } catch { _ => false }
+        if !ok { break }
+    }
+
+    // Consume leading marking records before shapes (e.g. C4D02120E)
+    while r.at + 6 < ceil {
+        let mo = r.at
+        if r.d[mo] != 0 || r.d[mo + 1] != 0 || r.d[mo + 2] != 0 { break }
+        let mt = r.at3(mo + 3)
+        if mt < 1 || mt > 3 { break }
+        let ok = try {
+            r.skip(3)?
+            let kind = r.int3()?
+            let fn_s = r.text()?
+            if fn_s.is_empty() || fn_s.len() > 64 { fail broken("") }
+            let tx_s = r.text()?
+            let fs = r.int4()?
+            let _ = r.int3()?
+            let cx = r.int4()?
+            let cy = r.int4()?
+            r.skip(2)?; let _ = r.int4()?; let _ = r.int4()?; r.skip(1)?
+            let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
+            if r.at > ceil { fail broken("") }
+            if kind == 2 || kind == 3 {
+                comp.texts.push(DchCompText { kind, font_name: fn_s, text: tx_s, font_size: fs, coord_x: cx, coord_y: cy })
+            }
+            true
+        } catch { _ => false }
+        if !ok { r.at = mo; break }
+    }
+
+    // Shapes
+    while r.at < ceil {
+        if dch_is_font_shape_start(r, r.at) {
+            let ok = try { dch_parse_font_shape(mut r, mut comp)?; true } catch { _ => false }
+            if !ok { break }
+            continue
+        }
+        if !dch_is_shape_start(r, r.at) { break }
+        let ok = try { dch_parse_shape(mut r, mut comp)?; true } catch { _ => false }
+        if !ok { break }
+    }
+
+    // Post-shape text fields
+    while dch_parse_comp_text(mut r, mut comp, ceil) {}
+
+    // Small window backtrack recovery for value record
+    let save_t = r.at
+    let lo = if save_t > 24 { save_t - 24 } else { 0 }
+    let hi = std.num.min(save_t + 4, ceil)
+    let probe = lo
+    while probe + 6 < ceil && probe <= hi {
+        if r.d[probe] == 0 && r.d[probe + 1] == 0 && r.d[probe + 2] == 0 {
+            r.at = probe
+            let found = try {
+                r.skip(3)?
+                let kind = r.int3()?
+                if kind != 2 && kind != 3 { fail broken("") }
+                let fn_s = r.text()?
+                if fn_s.is_empty() || fn_s.len() > 64 { fail broken("") }
+                let tx_s = r.text()?
+                if tx_s.is_empty() || tx_s.len() > 256 { fail broken("") }
+                let fs = r.int4()?
+                let _ = r.int3()?
+                let cx = r.int4()?
+                let cy = r.int4()?
+                let have = false
+                for t in comp.texts { if t.kind == kind { have = true; break } }
+                if !have {
+                    comp.texts.push(DchCompText { kind, font_name: fn_s, text: tx_s, font_size: fs, coord_x: cx, coord_y: cy })
+                    true
+                } else { false }
+            } catch { _ => false }
+            if found { break }
+        }
+        probe += 1
+    }
+    r.at = save_t
+
+    dch_parse_pattern_name(mut r, mut comp, ceil)
+    r.at = ceil
+    comp
+}
+
+fn fn_try_modern_pins(mut r: DchReader, ceil: u64) -> (bool, str, i64) {
+    let extra = ""
+    let ok = try {
+        let es = r.at
+        r.need(4)?
+        let ec = (r.b(es) << 24 | r.b(es + 1) << 16 | r.b(es + 2) << 8 | r.b(es + 3)).to_u64()
+        r.at += 4
+        if ec > 0 {
+            let eb = ec * 2
+            if ec < 10000 && r.at + eb <= ceil {
+                extra = r.decode_utf16(r.at, ec)
+                r.at += eb
+            } else if ec < 10000 && r.at + eb <= r.d.len() {
+                r.at = es
+            } else {
+                r.at = es
+                extra = r.text()?
+            }
+        }
+        let ps = r.at
+        let np = r.int3()?
+        let _ = r.byte()?
+        if (np < 0 || np > 500) && ps + 6 <= r.d.len() {
+            r.at = ps + 2
+            let snp = r.int3()?
+            let _ = r.byte()?
+            if snp >= 0 && snp <= 500 { np = snp } else { r.at = ps + 4 }
+        }
+        (true, np)
+    } catch { _ => (false, -1i64) }
+    (ok.0, extra, ok.1)
+}
+
+fn dch_is_plausible_net_name(r: DchReader, pos: u64, end_lim: u64) -> bool {
+    if pos + 2 > end_lim { return false }
+    let cnt = r.at2(pos)
+    if cnt < 1 || cnt > 64 { return false }
+    let end = pos + 2 + cnt * 2
+    if end + 15 > end_lim { return false }
+    for i in 0..cnt {
+        let ch = r.at2(pos + 2 + i * 2)
+        let ok = (ch >= 0x20 && ch < 0x7f) || (ch >= 0x00a0 && ch <= 0x024f) || (ch >= 0x0400 && ch <= 0x04ff)
+        if !ok { return false }
+    }
+    let lx = r.at4(end)
+    let ly = r.at4(end + 4)
+    let pad = r.at3(end + 8)
+    let fl = r.b(end + 11)
+    lx > -2000000 && lx < 2000000 && ly > -2000000 && ly < 2000000 && (pad == 0 || pad == 1) && (fl == 0 || fl == 1)
+}
+
+fn dch_find_next_wire_net(r: DchReader, start: u64, end_lim: u64, expected_idx: i64) -> u64 {
+    if start >= end_lim { return 0 }
+    let m = start
+    while m + 3 <= end_lim {
+        if r.d[m] == 0x0f && r.d[m + 1] == 0x42 && r.d[m + 2] == 0x3f && m >= 13 {
+            if r.d[m - 13] == 0x01 {
+                let fa = r.at3(m - 9)
+                let fb = r.at3(m - 6)
+                let ni = r.at3(m - 3)
+                if ni == expected_idx && fa >= -1 && fa <= 100000 && fb >= -1 && fb <= 100000 {
+                    if dch_is_plausible_net_name(r, m + 3, end_lim) { return m + 3 }
+                }
+            }
+        }
+        m += 1
+    }
+    0
+}
+
+fn dch_parse_wires(r: DchReader, mut f: DchFile) {
+    if f.version < DCH_V31_CUTOVER { return }
+    let end_lim = if f.tail_offset > 0 { f.tail_offset } else { r.d.len() }
+    let start = f.bus_section_offset
+    if start == 0 || start >= end_lim { return }
+    let expected: i64 = 0
+    let pos = dch_find_next_wire_net(r, start, end_lim, expected)
+    let safety: u64 = 0
+    let last_end: u64 = 0
+    while pos != 0 && pos < end_lim && safety < 100000 {
+        safety += 1
+        let cnt = r.at2(pos)
+        let o = pos + 2 + cnt * 2 + 12
+        if o + 3 > end_lim { break }
+        let pin_cnt = r.at3(o); o += 3
+        if pin_cnt < 0 || pin_cnt > 4000 || o + pin_cnt.to_u64() * 6 + 3 > end_lim { break }
+        o += pin_cnt.to_u64() * 6
+        let wire_cnt = r.at3(o); o += 3
+        if wire_cnt < 0 || wire_cnt > 100000 { break }
+        let broke = false
+        for _ in 0..wire_cnt.to_u64() {
+            if o + 40 > end_lim { broke = true; break }
+            let w = DchWire {
+                object1: r.at3(o), object2: r.at3(o + 3),
+                sub_object1: r.at3(o + 6), sub_object2: r.at3(o + 9),
+                bus1: r.at3(o + 12), bus2: r.at3(o + 15),
+                sheet_index: r.at3(o + 18),
+            }
+            o += 37
+            let pcnt = r.at3(o); o += 3
+            if pcnt < 0 || pcnt > 4000 || o + pcnt.to_u64() * 11 + 8 > end_lim { broke = true; break }
+            for _ in 0..pcnt.to_u64() {
+                w.points.push(pt(dch_to_iu(r.at4(o)), dch_to_iu(r.at4(o + 4))))
+                o += 11
+            }
+            o += 8
+            if w.points.len() >= 2 { f.wires.push(move w) }
+        }
+        if broke { break }
+        last_end = o
+        expected += 1
+        pos = dch_find_next_wire_net(r, o, std.num.min(end_lim, o + 400), expected)
+    }
+    f.wire_section_end = last_end
+}
+
+fn dch_parse_sheet_shapes(mut r: DchReader, mut f: DchFile) {
+    if f.version < DCH_V31_CUTOVER { return }
+    let end_lim = if f.tail_offset > 0 { f.tail_offset } else { r.d.len() }
+    let start = if f.bus_section_offset > 0 { f.bus_section_offset } else { f.wire_section_end }
+    if start == 0 || start >= end_lim { return }
+    for off in start..end_lim - 3 {
+        let cnt = r.at3(off)
+        if cnt < 1 || cnt > 1000 { continue }
+        r.at = off + 3
+        let shapes: Vec<DchSheetShape> = []
+        let ok = true
+        for _ in 0..cnt.to_u64() {
+            let rec_ok = try {
+                let fa = r.byte()?; let fb = r.byte()?
+                let fda = r.int3()?; let kc = r.int3()?; let ord = r.int3()?
+                r.skip(3)?
+                let cr = r.byte()?.to_u8(); let cg = r.byte()?.to_u8(); let cb = r.byte()?.to_u8()
+                r.skip(3)?
+                let fdb = r.int3()?; let si = r.int3()?; let fdc = r.int3()?
+                let lw = r.int4()?
+                let _ = r.text()?; let _ = r.text()?
+                let fdd = r.int3()?; let pc = r.int3()?
+                if fa != 1 || fb != 0 || fda != 0 || fdb != 0 || fdc != -1 || fdd != 0 { fail broken("") }
+                if kc != 1 && kc != 4 { fail broken("") }
+                if ord < 0 || ord > 1000 || si < 0 || si >= f.num_sheets { fail broken("") }
+                if lw < 0 || lw > 200000 || pc < 1 || pc > 100 { fail broken("") }
+                let pts: Vec<kicad_plot.P> = []
+                for _ in 0..pc.to_u64() { let x = r.int4()?; let y = r.int4()?; pts.push(pt(x, y)) }
+                let ta = r.int3()?; let tb = r.int3()?
+                let tfa = r.byte()?; let tfb = r.byte()?
+                let ex = r.int4()?; let ey = r.int4()?
+                if ta != -1 || tb != -1 || tfa != 0 || tfb != 1 || ex != -20000 || ey != 10000 { fail broken("") }
+                shapes.push(DchSheetShape { kind_code: kc, sheet_index: si, line_width: lw, r: cr, g: cg, b: cb, points: move pts })
+                true
+            } catch { _ => false }
+            if !rec_ok { ok = false; break }
+        }
+        if ok && !shapes.is_empty() && r.at <= end_lim {
+            f.sheet_shapes = move shapes
+            return
+        }
+    }
+}
+
+fn dch_find_page(r: DchReader) -> DchPage {
+    if r.d.len() < 24 { return DchPage {} }
+    let unit: i64 = 30000
+    for o in 0..r.d.len() - 23 {
+        let w = r.at4(o); let h = r.at4(o + 4)
+        if w <= 0 || h <= 0 || w % unit != 0 || h % unit != 0 { continue }
+        let wmm = w / unit; let hmm = h / unit
+        if wmm < 50 || wmm > 2000 || hmm < 50 || hmm > 2000 { continue }
+        let m0 = r.at4(o + 8); let m1 = r.at4(o + 12); let m2 = r.at4(o + 16); let m3 = r.at4(o + 20)
+        if m0 <= 0 { continue }
+        let sane = true
+        for m in [m0, m1, m2, m3] { if m < 0 || m % unit != 0 || m / unit > 100 { sane = false } }
+        if !sane { continue }
+        return DchPage { found: true, width_mm: wmm, height_mm: hmm, offset: pt(dch_to_size(w / 2), dch_to_size(h / 2)) }
+    }
+    DchPage {}
+}
+
+fn parse_dch_file(data: [u8]) -> DchFile fails { Broken } {
+    let r = DchReader { d: data.to_vec() }
+    let f = DchFile { offset_to_part_id: Map.new() }
+
+    // Header
+    let mlen = r.byte()?
+    if mlen != 7 && mlen != 11 { fail broken("Invalid DipTrace schematic magic length: $mlen (expected 7 or 11).") }
+    r.need(mlen.to_u64())?
+    let magic = "DTSCHEM"
+    for i in 0..7u64 { if r.d[r.at + i] != magic.byte(i) { fail broken("Invalid DipTrace schematic file: bad magic header.") } }
+    if mlen == 7 {
+        r.at += 7
+        r.magic_major = 2
+        r.version = r.int3()?
+    } else {
+        let s0 = r.b(r.at + 7); let s1 = r.b(r.at + 8); let s2 = r.b(r.at + 9); let s3 = r.b(r.at + 10)
+        if !dip_digit(s0) || s1 != 46 || !dip_digit(s2) || !dip_digit(s3) {
+            fail broken("Invalid DipTrace schematic file: bad legacy version suffix.")
+        }
+        r.magic_major = s0 - 48
+        r.version = (s2 - 48) * 10 + (s3 - 48)
+        r.at += 11
+    }
+    if r.version < 1 || r.version > 200 { fail broken("Unsupported DipTrace schematic format version ${r.version}.") }
+    let _ = r.int4()?; let _ = r.int3()?; let _ = r.int3()?; let _ = r.int3()?
+    f.num_sheets = r.int3()?
+    if f.num_sheets < 0 || f.num_sheets > 100 { fail broken("Invalid DipTrace schematic sheet count: ${f.num_sheets}.") }
+    f.version = r.version
+    f.magic_major = r.magic_major
+    r.utf16 = r.version >= DCH_V31_CUTOVER
+    if f.num_sheets > 0 { r.detect_encoding(r.at) }
+
+    // Sheet definitions
+    for _ in 0..f.num_sheets.to_u64() {
+        let nm = r.text()?
+        let fa = r.int3()?
+        f.sheets.push(DchSheetDef { name: nm, field_a: fa })
+    }
+
+    // Display settings
+    for _ in 0..5u64 { let _ = r.int3()? }
+    let _ = r.byte()?; let _ = r.int4()?; let _ = r.int4()?
+    if r.version < DCH_V31_CUTOVER {
+        let _ = r.int3()?; let _ = r.int3()?
+    } else {
+        r.need(4)?
+        let ec = (r.b(r.at) << 24 | r.b(r.at + 1) << 16 | r.b(r.at + 2) << 8 | r.b(r.at + 3)).to_u64()
+        r.at += 4
+        if ec > 0 && ec < 1000 { r.skip(ec * 2)? }
+    }
+    let _ = r.byte()?; let _ = r.int4()?; let _ = r.int4()?
+
+    // Text styles
+    if r.magic_major != 1 {
+        let ns = r.int3()?
+        if ns < 0 || ns > 2000 { fail broken("Invalid text style count: $ns.") }
+        for _ in 0..ns.to_u64() {
+            let _ = r.text()?; let _ = r.int3()?; let _ = r.int4()?; let _ = r.int4()?
+            if r.version > DCH_LEGACY_STR_VER { let _ = r.int3()? }
+        }
+    }
+
+    // Pre-component settings
+    if r.magic_major != 1 && r.version <= DCH_LEGACY_STR_VER { let _ = r.int3()? }
+    f.comp_count = r.int3()?
+    if f.comp_count < 0 || f.comp_count > 100000 { fail broken("DipTrace import: invalid component count ${f.comp_count}.") }
+    let _ = r.byte()?; let _ = r.byte()?
+    for _ in 0..7u64 { let _ = r.int3()? }
+
+    f.comp_section_start = r.at
+    f.tail_offset = dch_find_tail_start(r)
+    let has_bus = false
+    if f.magic_major == 1 {
+        f.bus_section_offset = f.tail_offset
+    } else {
+        f.bus_section_offset = dch_find_bus_section(r, f.comp_section_start)?
+        has_bus = f.bus_section_offset > 0 && f.bus_section_offset < r.d.len()
+        if !has_bus { f.bus_section_offset = f.tail_offset }
+    }
+
+    // Structural boundary scan for components
+    let starts: Vec<u64> = []
+    let off = f.comp_section_start
+    let scan_end = if f.bus_section_offset > 20 { f.bus_section_offset - 20 } else { 0 }
+    let pid: i64 = 0
+    while off < scan_end {
+        if dch_is_comp_header(r, off) {
+            starts.push(off)
+            f.offset_to_part_id.insert(off, pid)
+            pid += 1
+            off += 16
+        } else {
+            off += 1
+        }
+    }
+    for ci in 0..starts.len() {
+        let cend = if ci + 1 < starts.len() { starts[ci + 1] } else { f.bus_section_offset }
+        r.at = starts[ci]
+        f.components.push(dch_parse_one_comp(mut r, cend)?)
+    }
+
+    if has_bus {
+        r.at = f.bus_section_offset
+        let _ = r.int4()?; let _ = r.int4()?; let _ = r.byte()?; let _ = r.byte()?
+        let bc = r.int3()?
+        if bc >= 0 && bc <= 1000 { f.bus_count = bc.to_u64() }
+    }
+
+    dch_parse_wires(r, mut f)
+    dch_parse_sheet_shapes(mut r, mut f)
+    f.page = dch_find_page(r)
+    f
+}

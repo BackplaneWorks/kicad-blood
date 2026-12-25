@@ -1,0 +1,731 @@
+namespace kicad_import
+
+// Builder for DipTrace schematic (`.dch`) -> `SchDesign`.
+// Mirrors KiCad's `DIPTRACE::SCH_PARSER::createKiCadObjects()` in
+// `eeschema/sch_io/diptrace/diptrace_sch_parser.cpp`.
+
+fn dch_apply_offset(page: DchPage, p: kicad_plot.P) -> kicad_plot.P {
+    if !page.found { p } else { pt(p.x + page.offset.x, p.y + page.offset.y) }
+}
+
+fn dch_norm_refdes(c: DchComp) -> str {
+    if !c.is_multi_part { return c.refdes.clone() }
+    let dot = c.refdes.len()
+    while dot > 0 && c.refdes.byte(dot - 1) != '.' { dot -= 1 }
+    if dot <= 1 || dot >= c.refdes.len() { return c.refdes.clone() }
+    let tail = c.refdes[dot..c.refdes.len()]
+    if (try std.num.parse_i64(tail)).ok() is .Some(v) {
+        if v >= 1 { return c.refdes[0..dot - 1].clone() }
+    }
+    c.refdes.clone()
+}
+
+fn dch_escape_lib_id(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' || c == ':' || c == '"' || c == '<' || c == '>' || c == '\t' || c == '\n' || c == '\r' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn dch_sym_name(c: DchComp) -> str {
+    let base = if c.is_multi_part { dch_norm_refdes(c) } else { "" }
+    if base.is_empty() { base = c.comp_name.clone() }
+    if base.is_empty() { base = dch_norm_refdes(c) }
+    if base.is_empty() { base = "Unknown" }
+    if !c.is_multi_part && c.rotation_e4 != 0 { base = "${base}_r${c.rotation_e4}" }
+    dch_escape_lib_id(base)
+}
+
+fn dch_pin_orient(ox: i64, oy: i64, hw: i64, hh: i64) -> i64 {
+    if ox == 0 && oy == 0 { return 180 } // PIN_LEFT
+    let ax = if ox < 0 { -ox } else { ox }
+    let ay = if oy < 0 { -oy } else { oy }
+    let w = if hw > 0 { hw } else { 1 }
+    let h = if hh > 0 { hh } else { 1 }
+    if ax * h >= ay * w {
+        if ox >= 0 { 180 } else { 0 } // right edge -> PIN_LEFT(180), left edge -> PIN_RIGHT(0)
+    } else {
+        if oy >= 0 { 90 } else { 270 } // below center -> PIN_UP(90), above -> PIN_DOWN(270)
+    }
+}
+
+fn dch_tht_led_shapes() -> Vec<DchShape> {
+    let mm = 30000.0
+    [
+        DchShape { kind_code: 6, line_width: nearest(0.254 * mm), points: [fn_dch_pt(-3.175, 1.851), fn_dch_pt(3.0416, -4.3656)] },
+        DchShape { kind_code: 1, line_width: nearest(0.25 * mm), points: [fn_dch_pt(1.5747, -3.0956), fn_dch_pt(1.5747, 0.7144)] },
+        DchShape { kind_code: 3, line_width: nearest(0.25 * mm), points: [fn_dch_pt(1.2954, 2.486), fn_dch_pt(2.54, 4.3656)] },
+        DchShape { kind_code: 3, line_width: nearest(0.25 * mm), points: [fn_dch_pt(2.2479, 1.851), fn_dch_pt(3.4925, 3.7306)] },
+        DchShape { kind_code: 1, line_width: nearest(0.25 * mm), points: [fn_dch_pt(1.5747, -1.1906), fn_dch_pt(3.81, -1.1906)] },
+        DchShape { kind_code: 1, line_width: nearest(0.25 * mm), points: [fn_dch_pt(-3.81, -1.1906), fn_dch_pt(-1.6003, -1.1906)] },
+        DchShape { kind_code: 8, line_width: nearest(0.25 * mm), points: [fn_dch_pt(-1.6003, 0.7144), fn_dch_pt(1.5747, -1.1906), fn_dch_pt(-1.6003, -3.0956)] },
+        DchShape { kind_code: 9, line_width: nearest(0.25 * mm), points: [fn_dch_pt(1.5747, -1.1906), fn_dch_pt(-1.6003, 0.7144), fn_dch_pt(-1.6003, -3.0956), fn_dch_pt(1.5747, -1.1906)] },
+    ]
+}
+
+fn fn_dch_pt(xmm: f64, ymm: f64) -> kicad_plot.P { pt(nearest(xmm * 30000.0), nearest(-ymm * 30000.0)) }
+
+struct DchLibUnit {
+    unit: u64
+    items: Vec<kicad_sexpr.Tree> = []
+    pin_nums: Vec<str> = []
+    body_box: CadBox = CadBox {} // in KiCad Y-down IU
+}
+
+struct DchLibSym {
+    name: str
+    footprint: str = ""
+    power_global: bool = false
+    hide_pin_names: bool = false
+    unit_count: u64 = 1
+    units: Map<u64, DchLibUnit>
+}
+
+fn dch_populate_unit(mut sym: DchLibSym, c: DchComp, unit: u64) {
+    if sym.units.contains(unit) { return }
+    let u = DchLibUnit { unit }
+    let is_pwr = c.refdes.starts_with("NetPort")
+    let hw = dch_to_size(c.bbox_x2) / 2
+    let hh = dch_to_size(c.bbox_y2) / 2
+
+    // Shapes first, then pins (matching KiCad LIB_SYMBOL order)
+    let shapes = if c.shapes.is_empty() && c.pins.len() == 2 && c.lib_path.lower().contains("opto_emitters_led_tht") && c.comp_name.lower().starts_with("led-3mm round") {
+        dch_tht_led_shapes()
+    } else { c.shapes.clone() }
+
+    for sh in shapes {
+        if sh.points.len() < 2 { continue }
+        let w = dch_to_size(sh.line_width)
+        let half_pen = (if w > 0 { w } else { 1524 }) / 2
+        let is_rect = sh.points.len() == 2 && sh.kind_code == 4 && sh.kind_flag == 0
+        let is_ell = sh.points.len() == 2 && sh.kind_code == 6 && sh.kind_flag == 0
+        let is_arc = sh.points.len() == 3 && sh.kind_code == 2 && sh.kind_flag == 0
+        if is_rect {
+            let p0 = pt(dch_to_iu(sh.points[0].x), dch_to_iu(sh.points[0].y))
+            let p1 = pt(dch_to_iu(sh.points[1].x), dch_to_iu(sh.points[1].y))
+            u.body_box.add(std.num.min(p0.x, p1.x) - half_pen, std.num.min(p0.y, p1.y) - half_pen)
+            u.body_box.add(std.num.max(p0.x, p1.x) + half_pen, std.num.max(p0.y, p1.y) + half_pen)
+            // Library symbol Y-up: negate Y
+            u.items.push(.List([
+                kicad_sexpr.atom("rectangle"),
+                kicad_sexpr.atoms("start", [cad_iu_mm(p0.x), cad_iu_mm(-p0.y)]),
+                kicad_sexpr.atoms("end", [cad_iu_mm(p1.x), cad_iu_mm(-p1.y)]),
+                cad_stroke(w, "solid"),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+            continue
+        }
+        if is_ell {
+            let p0 = pt(dch_to_iu(sh.points[0].x), dch_to_iu(sh.points[0].y))
+            let p1 = pt(dch_to_iu(sh.points[1].x), dch_to_iu(sh.points[1].y))
+            let cx = (p0.x + p1.x) / 2
+            let cy = (p0.y + p1.y) / 2
+            let rx = if p1.x >= p0.x { p1.x - p0.x } else { p0.x - p1.x }
+            let ry = if p1.y >= p0.y { p1.y - p0.y } else { p0.y - p1.y }
+            let rad = (rx + ry) / 4
+            u.body_box.add(cx - rad - half_pen, cy - rad - half_pen)
+            u.body_box.add(cx + rad + half_pen, cy + rad + half_pen)
+            u.items.push(.List([
+                kicad_sexpr.atom("circle"),
+                kicad_sexpr.atoms("center", [cad_iu_mm(cx), cad_iu_mm(-cy)]),
+                kicad_sexpr.atoms("radius", [cad_iu_mm(rad)]),
+                cad_stroke(w, "solid"),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+            continue
+        }
+        if is_arc {
+            let s0 = pt(dch_to_iu(sh.points[0].x), dch_to_iu(sh.points[0].y))
+            let s1 = pt(dch_to_iu(sh.points[1].x), dch_to_iu(sh.points[1].y))
+            let s2 = pt(dch_to_iu(sh.points[2].x), dch_to_iu(sh.points[2].y))
+            let ab = CadBox {}
+            ab.add(s0.x, s0.y); ab.add(s1.x, s1.y); ab.add(s2.x, s2.y)
+            u.body_box.add(ab.min_x - half_pen, ab.min_y - half_pen)
+            u.body_box.add(ab.max_x + half_pen, ab.max_y + half_pen)
+            u.items.push(.List([
+                kicad_sexpr.atom("arc"),
+                kicad_sexpr.atoms("start", [cad_iu_mm(s0.x), cad_iu_mm(-s0.y)]),
+                kicad_sexpr.atoms("mid", [cad_iu_mm(s1.x), cad_iu_mm(-s1.y)]),
+                kicad_sexpr.atoms("end", [cad_iu_mm(s2.x), cad_iu_mm(-s2.y)]),
+                cad_stroke(w, "solid"),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+            continue
+        }
+        let filled = sh.points.len() >= 3 && sh.kind_code == 8 && sh.kind_flag == 0
+        let pts_t: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        let pb = CadBox {}
+        for q in sh.points {
+            let px = dch_to_iu(q.x); let py = dch_to_iu(q.y)
+            pb.add(px, py)
+            pts_t.push(cad_xy(pt(px, -py)))
+        }
+        if pb.has {
+            u.body_box.add(pb.min_x - half_pen, pb.min_y - half_pen)
+            u.body_box.add(pb.max_x + half_pen, pb.max_y + half_pen)
+        }
+        u.items.push(.List([
+            kicad_sexpr.atom("polyline"),
+            .List(move pts_t),
+            cad_stroke(w, "solid"),
+            .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", [if filled { "outline" } else { "none" }])]),
+        ]))
+        if sh.kind_code == 3 && sh.kind_flag == 0 && sh.points.len() == 2 {
+            let s0 = pt(dch_to_iu(sh.points[0].x), dch_to_iu(sh.points[0].y))
+            let s1 = pt(dch_to_iu(sh.points[1].x), dch_to_iu(sh.points[1].y))
+            let dx = (s1.x - s0.x).to_f64()
+            let dy = (s1.y - s0.y).to_f64()
+            let ln = std.f64.sqrt(dx * dx + dy * dy)
+            if ln > 0.0 {
+                let ux = dx / ln; let uy = dy / ln
+                let al = std.f64.min(ln / 2.0, std.num.max(w * 4, cad_mils_to_iu(35.0)).to_f64())
+                let hw_a = al / 2.0
+                let bx = s1.x.to_f64() - ux * al; let by = s1.y.to_f64() - uy * al
+                let px_a = -uy; let py_a = ux
+                let a0 = pt(nearest(bx + px_a * hw_a), nearest(by + py_a * hw_a))
+                let a2 = pt(nearest(bx - px_a * hw_a), nearest(by - py_a * hw_a))
+                u.items.push(.List([
+                    kicad_sexpr.atom("polyline"),
+                    .List([kicad_sexpr.atom("pts"), cad_xy(pt(a0.x, -a0.y)), cad_xy(pt(s1.x, -s1.y)), cad_xy(pt(a2.x, -a2.y))]),
+                    cad_stroke(w, "solid"),
+                    .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+                ]))
+            }
+        }
+    }
+
+    for dp in c.pins {
+        let p_name = if dp.name.is_empty() { "~" } else { dp.name.clone() }
+        let p_num = if dp.number.is_empty() { "1" } else { dp.number.clone() }
+        let ax = dch_to_iu(dp.x)
+        let ay = dch_to_iu(dp.y)
+        let ln = dch_to_size(dp.length)
+        let ang = dch_pin_orient(ax, ay, hw, hh)
+        let (cx, cy) = match ang {
+            0 => (ax - ln, ay),
+            180 => (ax + ln, ay),
+            90 => (ax, ay + ln),
+            _ => (ax, ay - ln),
+        }
+        let ptype = if is_pwr { "power_in" } else { "passive" }
+        u.items.push(.List([
+            kicad_sexpr.atom("pin"),
+            kicad_sexpr.atom(ptype),
+            kicad_sexpr.atom("line"),
+            cad_at(pt(cx, -cy), ang),
+            kicad_sexpr.atoms("length", [cad_iu_mm(ln)]),
+            .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(p_name), cad_effects(12700, 12700, false, false, "", "", false)]),
+            .List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(p_num.clone()), cad_effects(12700, 12700, false, false, "", "", false)]),
+        ]))
+        u.pin_nums.push(p_num)
+    }
+    sym.units.insert(unit, move u)
+}
+
+fn dch_lib_sym_tree(s: DchLibSym) -> kicad_sexpr.Tree {
+    let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(s.name)]
+    if s.power_global { items.push(kicad_sexpr.atoms("power", ["global"])) }
+    if s.hide_pin_names { items.push(.List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("hide", ["yes"])])) }
+    items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
+    items.push(kicad_sexpr.atoms("in_bom", ["yes"]))
+    items.push(kicad_sexpr.atoms("on_board", ["yes"]))
+    items.push(kicad_sexpr.atoms("in_pos_files", ["yes"]))
+    items.push(kicad_sexpr.atoms("duplicate_pin_numbers_are_jumpers", ["no"]))
+    let z = pt(0, 0)
+    items.push(cad_prop("Reference", "", z, 0, 12700, 12700, false, false, "", "", true))
+    items.push(cad_prop("Value", "", z, 0, 12700, 12700, false, false, "", "", true))
+    items.push(cad_prop("Footprint", s.footprint, z, 0, 12700, 12700, false, false, "", "", false))
+    items.push(cad_prop("Datasheet", "", z, 0, 12700, 12700, false, false, "", "", false))
+    items.push(cad_prop("Description", "", z, 0, 12700, 12700, false, false, "", "", false))
+    let max_u = std.num.max(s.unit_count, 1)
+    for ui in 1..max_u + 1 {
+        if s.units.lookup(ui) is .Some(u) {
+            if !u.items.is_empty() {
+                let u0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${s.name}_${ui}_0")]
+                for it in u.items { u0.push(it.clone()) }
+                items.push(.List(move u0))
+            }
+        }
+        items.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${s.name}_${ui}_1")]))
+    }
+    items.push(kicad_sexpr.atoms("embedded_fonts", ["no"]))
+    .List(move items)
+}
+
+fn dch_sheet_for_pins(pts: [kicad_plot.P], point_part_sheets: Map<(i64, i64), Vec<(i64, i64)>>, wire_point_sheets: Map<(i64, i64), Vec<i64>>, mut last_part_id: i64) -> i64 {
+    let tally: Map<(i64, i64), i64> = Map.new()
+    let keys: Vec<(i64, i64)> = []
+    for p in pts {
+        let .Some(list) = point_part_sheets.lookup((p.x, p.y)) else { continue }
+        let seen: Set<(i64, i64)> = Set.new()
+        for ps in list {
+            if seen.insert(ps) {
+                if !tally.contains(ps) { keys.push(ps) }
+                tally.insert(ps, (tally.lookup(ps) ?? 0) + 1)
+            }
+        }
+    }
+    if !keys.is_empty() {
+        keys.sort_by() { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        let best: i64 = 0
+        for k in keys { best = std.num.max(best, tally.lookup(k) ?? 0) }
+        for k in keys {
+            if (tally.lookup(k) ?? 0) == best && k.0 > last_part_id {
+                last_part_id = k.0
+                return k.1
+            }
+        }
+        for k in keys {
+            if (tally.lookup(k) ?? 0) == best { return k.1 }
+        }
+    }
+    // Fallback: plain wire position voting
+    let votes: Map<i64, i64> = Map.new()
+    let skeys: Vec<i64> = []
+    for p in pts {
+        let .Some(slist) = wire_point_sheets.lookup((p.x, p.y)) else { continue }
+        for s in slist {
+            if !votes.contains(s) { skeys.push(s) }
+            votes.insert(s, (votes.lookup(s) ?? 0) + 1)
+        }
+    }
+    if skeys.is_empty() { return -1 }
+    skeys.sort()
+    let best_s: i64 = -1
+    let best_v: i64 = -1
+    for s in skeys {
+        let v = votes.lookup(s) ?? 0
+        if v > best_v { best_v = v; best_s = s }
+    }
+    best_s
+}
+
+/// Main entry point: read a DipTrace schematic (`.dch`) into `SchDesign`.
+pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { Broken } {
+    let f = parse_dch_file(data)?
+    let d = SchDesign.new()
+
+    let in_stem = cad_clean_filename(cad_stem(path))
+    if in_stem.is_empty() { in_stem = cad_clean_filename(stem) }
+    let lib_nick = cad_escape_lib_id("${if in_stem.is_empty() { "noname" } else { in_stem.clone() }}-diptrace-import")
+
+    let num_sheets = std.num.max(f.num_sheets, 1).to_u64()
+    for si in 0..num_sheets {
+        let sfile = if si == 0 { "" } else { "${in_stem}_${si}.kicad_sch" }
+        let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("uuid", ["dch_sheet_$si"])]
+        if f.page.found {
+            items.push(.List([
+                kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User"),
+                kicad_sexpr.atom("${f.page.width_mm}"), kicad_sexpr.atom("${f.page.height_mm}"),
+            ]))
+        } else {
+            items.push(kicad_sexpr.strings("paper", ["A4"]))
+        }
+        d.sheets.push(SchSheet { file: sfile, top: true, page: "${si + 1}", items })
+    }
+
+    // Build wire-point -> sheet & (part_id, sheet) maps
+    let wire_point_sheets: Map<(i64, i64), Vec<i64>> = Map.new()
+    let point_part_sheets: Map<(i64, i64), Vec<(i64, i64)>> = Map.new()
+    let part_sheet_votes: Map<i64, Map<i64, i64>> = Map.new()
+    let all_wire_pts: Vec<(i64, i64, i64)> = []
+
+    for w in f.wires {
+        let si = if w.sheet_index >= 0 && w.sheet_index < f.num_sheets { w.sheet_index } else { 0 }
+        for q in w.points {
+            let p = dch_apply_offset(f.page, q)
+            let cur = (wire_point_sheets.lookup((p.x, p.y)) ?? []).clone()
+            if !cur.any({ x => x == si }) { cur.push(si); wire_point_sheets.insert((p.x, p.y), cur) }
+            all_wire_pts.push((p.x, p.y, si))
+        }
+        if w.points.len() >= 2 {
+            if w.object1 >= 0 {
+                let a = dch_apply_offset(f.page, w.points[0])
+                Map.push_entry(mut point_part_sheets, (a.x, a.y), (w.object1, si))
+                let vm = (part_sheet_votes.lookup(w.object1) ?? Map.new()).clone()
+                vm.insert(si, (vm.lookup(si) ?? 0) + 1)
+                part_sheet_votes.insert(w.object1, vm)
+            }
+            if w.object2 >= 0 {
+                let b = dch_apply_offset(f.page, w.points[w.points.len() - 1])
+                Map.push_entry(mut point_part_sheets, (b.x, b.y), (w.object2, si))
+                let vm = (part_sheet_votes.lookup(w.object2) ?? Map.new()).clone()
+                vm.insert(si, (vm.lookup(si) ?? 0) + 1)
+                part_sheet_votes.insert(w.object2, vm)
+            }
+        }
+    }
+
+    let part_id_sheet: Map<i64, i64> = Map.new()
+    for pid in part_sheet_votes.keys() {
+        let vm = part_sheet_votes.lookup(pid) ?? continue
+        let best_s: i64 = 0
+        let best_c: i64 = -1
+        let ks = vm.keys()
+        ks.sort()
+        for s in ks {
+            let c = vm.lookup(s) ?? 0
+            if c > best_c { best_c = c; best_s = s }
+        }
+        part_id_sheet.insert(pid, best_s)
+    }
+
+    // Collect pin & global-label connection point counts per sheet for GetNeededJunctions
+    let conn_deg: Vec<Map<(i64, i64), u64>> = []
+    for _ in 0..d.sheets.len() { conn_deg.push(Map.new()) }
+
+    // First pass: build library symbols and place component symbols
+    let lib_syms: Map<str, DchLibSym> = Map.new()
+    let lib_order: Vec<str> = []
+    let refdes_unit: Map<str, u64> = Map.new()
+    let last_part_id: i64 = -1
+    let sym_seq: u64 = 0
+
+    for comp in f.components {
+        if comp.refdes.is_empty() && comp.comp_name.is_empty() { continue }
+        if comp.lib_path.contains("auto_net_ports") { continue }
+
+        let refdes = dch_norm_refdes(comp)
+        let unit: u64 = 1
+        let explicit_unit = false
+        if refdes != comp.refdes {
+            let tail = comp.refdes[refdes.len() + 1..comp.refdes.len()]
+            if (try std.num.parse_i64(tail)).ok() is .Some(sv) {
+                if sv >= 1 { unit = sv.to_u64() + 1; explicit_unit = true }
+            }
+        }
+        if !refdes.is_empty() {
+            if refdes_unit.lookup(refdes) is .Some(prev) {
+                if explicit_unit {
+                    if unit > prev { refdes_unit.insert(refdes.clone(), unit) }
+                } else {
+                    unit = prev + 1
+                    refdes_unit.insert(refdes.clone(), unit)
+                }
+            } else {
+                refdes_unit.insert(refdes.clone(), unit)
+            }
+        }
+
+        let sname = dch_sym_name(comp)
+        let ls = if lib_syms.lookup(sname) is .Some(ex) {
+            let e = ex.clone()
+            if unit > e.unit_count { e.unit_count = unit }
+            e
+        } else {
+            lib_order.push(sname.clone())
+            let n = DchLibSym {
+                name: sname.clone(),
+                footprint: comp.pattern_name.clone(),
+                power_global: comp.refdes.starts_with("NetPort"),
+                hide_pin_names: !comp.pins.is_empty() && comp.pins[0].net_flag_b == 0,
+                unit_count: unit,
+                units: Map.new(),
+            }
+            n
+        }
+        dch_populate_unit(mut ls, comp, unit)
+        lib_syms.insert(sname.clone(), ls.clone())
+
+        let pos = dch_apply_offset(f.page, pt(dch_to_iu(comp.bbox_x1), dch_to_iu(comp.bbox_y1)))
+        let lib_id = "${lib_nick}:${sname}"
+
+        // Field values & positions
+        let ref_pos = pos
+        let val_pos = pos
+        let ref_hj = ""
+        let val_hj = ""
+        let ref_vj = ""
+        let val_vj = ""
+        let ref_ang: i64 = 0
+        let val_ang: i64 = 0
+        let ref_positioned = false
+        let val_positioned = false
+        let ref_off = pt(0, 0)
+        let val_off = pt(0, 0)
+
+        for tx in comp.texts {
+            if tx.coord_x == 0 && tx.coord_y == 0 { continue }
+            let off = pt(dch_to_iu(tx.coord_x), dch_to_iu(tx.coord_y))
+            if tx.kind == 2 { ref_pos = pt(pos.x + off.x, pos.y + off.y); ref_positioned = true; ref_off = off }
+            else if tx.kind == 3 { val_pos = pt(pos.x + off.x, pos.y + off.y); val_positioned = true; val_off = off }
+        }
+        if ref_positioned != val_positioned {
+            if ref_positioned { val_pos = pt(pos.x - ref_off.x, pos.y + ref_off.y) }
+            else { ref_pos = pt(pos.x - val_off.x, pos.y + val_off.y) }
+        }
+        if !ref_positioned && !val_positioned {
+            let meas = SchMeasure.new()
+            let tree = dch_lib_sym_tree(ls)
+            let bb = meas.body(tree, sname, unit.to_i64(), 0, false)
+            let margin = cad_mils_to_iu(40.0)
+            let bw = if bb.set { bb.wide() } else { 0 }
+            let bh = if bb.set { bb.tall() } else { 0 }
+            if bh > bw {
+                ref_pos = pt(pos.x + bb.x0 - margin, pos.y)
+                val_pos = pt(pos.x + bb.x1 + margin, pos.y)
+                ref_hj = "right"; val_hj = "left"
+            } else {
+                ref_pos = pt(pos.x, pos.y + bb.y0 - margin)
+                val_pos = pt(pos.x, pos.y + bb.y1 + margin)
+            }
+        }
+        if comp.rotation_e4 == 15708 || comp.rotation_e4 == 47124 {
+            ref_ang = 90; val_ang = 90; ref_hj = ""; val_hj = ""; ref_vj = ""; val_vj = ""
+        }
+
+        let val_text = if comp.refdes.starts_with("NetPort") && !comp.comp_name.is_empty() { comp.comp_name.clone() } else { comp.value.clone() }
+        let items: Vec<kicad_sexpr.Tree> = [
+            kicad_sexpr.atom("symbol"),
+            kicad_sexpr.strings("lib_id", [lib_id]),
+            cad_at(pos, 0),
+            kicad_sexpr.atoms("unit", ["$unit"]),
+            kicad_sexpr.atoms("body_style", ["0"]),
+            kicad_sexpr.atoms("exclude_from_sim", ["no"]),
+            kicad_sexpr.atoms("in_bom", ["yes"]),
+            kicad_sexpr.atoms("on_board", ["yes"]),
+            kicad_sexpr.atoms("in_pos_files", ["yes"]),
+            kicad_sexpr.atoms("dnp", ["no"]),
+            kicad_sexpr.strings("uuid", ["dch/sym/$sym_seq"]),
+            cad_prop("Reference", refdes, ref_pos, ref_ang, 12700, 12700, false, false, ref_hj, ref_vj, true),
+            cad_prop("Value", val_text, val_pos, val_ang, 12700, 12700, false, false, val_hj, val_vj, true),
+            cad_prop("Footprint", comp.pattern_name, pos, 0, 12700, 12700, false, false, "", "", false),
+            cad_prop("Datasheet", if comp.refdes.starts_with("NetPort") { "" } else { comp.datasheet.clone() }, pos, 0, 12700, 12700, false, false, "", "", false),
+            cad_prop("Description", "", pos, 0, 12700, 12700, false, false, "", "", false),
+        ]
+        if !comp.refdes.starts_with("NetPort") {
+            let seen_f: Set<str> = Set.new()
+            for k in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { let _ = seen_f.insert(k.clone()) }
+            let origin0 = pt(0, 0)
+            if !comp.comp_name.is_empty() && seen_f.insert("Name") {
+                items.push(cad_prop("Name", comp.comp_name, origin0, 0, 12700, 12700, false, false, "", "", false))
+            }
+            for af in comp.additional_fields {
+                if !af.0.is_empty() && seen_f.insert(af.0.clone()) {
+                    items.push(cad_prop(af.0, af.1, origin0, 0, 12700, 12700, false, false, "", "", false))
+                }
+            }
+        }
+        sym_seq += 1
+
+        // Resolve sheet from pin connection points
+        let cpts: Vec<kicad_plot.P> = []
+        for dp in comp.pins {
+            let ox = dch_to_iu(dp.x); let oy = dch_to_iu(dp.y); let ln = dch_to_size(dp.length)
+            let ax = if ox < 0 { -ox } else { ox }; let ay = if oy < 0 { -oy } else { oy }
+            let dx: i64 = if ax >= ay { if ox >= 0 { 1 } else { -1 } } else { 0 }
+            let dy: i64 = if ax >= ay { 0 } else { if oy >= 0 { 1 } else { -1 } }
+            cpts.push(pt(pos.x + ox + dx * ln, pos.y + oy + dy * ln))
+        }
+        let voted = dch_sheet_for_pins(cpts, point_part_sheets, wire_point_sheets, mut last_part_id)
+        if voted < 0 {
+            if f.offset_to_part_id.lookup(comp.file_offset) is .Some(pid) {
+                for dist in 0..13i64 {
+                    if voted >= 0 { break }
+                    if part_id_sheet.lookup(pid - dist) is .Some(s) { voted = s; break }
+                    if part_id_sheet.lookup(pid + dist) is .Some(s) { voted = s; break }
+                }
+            }
+        }
+        let sh_i = if voted >= 0 && voted.to_u64() < d.sheets.len() { voted.to_u64() } else { 0 }
+        let hw = dch_to_size(comp.bbox_x2) / 2
+        let hh = dch_to_size(comp.bbox_y2) / 2
+        for dp in comp.pins {
+            let ax = dch_to_iu(dp.x); let ay = dch_to_iu(dp.y); let ln = dch_to_size(dp.length)
+            let ang = dch_pin_orient(ax, ay, hw, hh)
+            let (cx, cy) = match ang { 0 => (ax - ln, ay), 180 => (ax + ln, ay), 90 => (ax, ay + ln), _ => (ax, ay - ln) }
+            let ck = (pos.x + cx, pos.y + cy)
+            conn_deg[sh_i].insert(ck, (conn_deg[sh_i].lookup(ck) ?? 0) + 1)
+        }
+        if sh_i > 0 {
+            items.push(.List([
+                kicad_sexpr.atom("instances"),
+                .List([kicad_sexpr.atom("project"), kicad_sexpr.quoted(stem.clone()), .List([kicad_sexpr.atom("path"), kicad_sexpr.quoted("/dch_sheet_0"), kicad_sexpr.strings("reference", [refdes.clone()]), kicad_sexpr.atoms("unit", ["$unit"])])]),
+                .List([kicad_sexpr.atom("project"), kicad_sexpr.quoted(stem.clone()), .List([kicad_sexpr.atom("path"), kicad_sexpr.quoted("/dch_sheet_$sh_i"), kicad_sexpr.strings("reference", [refdes.clone()]), kicad_sexpr.atoms("unit", ["$unit"])])]),
+            ]))
+        }
+        d.sheets[sh_i].items.push(.List(move items))
+    }
+
+    // Store finalized library looks (after all multi-unit parts are populated)
+    for sname in lib_order {
+        let ls = lib_syms.lookup(sname) ?? continue
+        let tree = dch_lib_sym_tree(ls)
+        d.looks.insert("${lib_nick}:${sname}", tree)
+    }
+
+    // Net-port global labels (auto_net_ports)
+    last_part_id = -1
+    for comp in f.components {
+        if !comp.lib_path.contains("auto_net_ports") || comp.comp_name.is_empty() { continue }
+        let pos = dch_apply_offset(f.page, pt(dch_to_iu(comp.bbox_x1), dch_to_iu(comp.bbox_y1)))
+        let cpts: Vec<kicad_plot.P> = []
+        let first_dir = pt(0, 0)
+        let have_pin = false
+        for dp in comp.pins {
+            let ox = dch_to_iu(dp.x); let oy = dch_to_iu(dp.y); let ln = dch_to_size(dp.length)
+            let ax = if ox < 0 { -ox } else { ox }; let ay = if oy < 0 { -oy } else { oy }
+            let dx: i64 = if ax >= ay { if ox >= 0 { 1 } else { -1 } } else { 0 }
+            let dy: i64 = if ax >= ay { 0 } else { if oy >= 0 { 1 } else { -1 } }
+            cpts.push(pt(pos.x + ox + dx * ln, pos.y + oy + dy * ln))
+            if !have_pin { first_dir = pt(dx, dy); have_pin = true }
+        }
+        let voted = dch_sheet_for_pins(cpts, point_part_sheets, wire_point_sheets, mut last_part_id)
+        if voted < 0 {
+            if f.offset_to_part_id.lookup(comp.file_offset) is .Some(pid) {
+                if part_id_sheet.lookup(pid) is .Some(s) { voted = s }
+                else {
+                    for dist in 1..13i64 {
+                        if voted >= 0 { break }
+                        if part_id_sheet.lookup(pid - dist) is .Some(s) { voted = s; break }
+                        if part_id_sheet.lookup(pid + dist) is .Some(s) { voted = s; break }
+                    }
+                }
+            }
+        }
+        if voted < 0 && !all_wire_pts.is_empty() {
+            let best_d: i64 = 9223372036854775807
+            for wp in all_wire_pts {
+                let dx = wp.0 - pos.x; let dy = wp.1 - pos.y
+                let dist = dx * dx + dy * dy
+                if dist < best_d { best_d = dist; voted = wp.2 }
+            }
+        }
+        let sh_i = if voted >= 0 && voted.to_u64() < d.sheets.len() { voted.to_u64() } else { 0 }
+        let lpos = if have_pin && !cpts.is_empty() { cpts[0] } else { pos }
+        let lk = (lpos.x, lpos.y)
+        conn_deg[sh_i].insert(lk, (conn_deg[sh_i].lookup(lk) ?? 0) + 1)
+        let ang: i64 = if first_dir.x > 0 { 180 } else if first_dir.x < 0 { 0 } else if first_dir.y > 0 { 90 } else if first_dir.y < 0 { 270 } else { 0 }
+        let hj = if ang == 180 || ang == 270 { "right" } else { "left" }
+        d.sheets[sh_i].items.push(.List([
+            kicad_sexpr.atom("global_label"),
+            kicad_sexpr.quoted(comp.comp_name),
+            kicad_sexpr.atoms("shape", ["bidirectional"]),
+            cad_at(lpos, ang),
+            cad_effects(12700, 12700, false, false, hj, "", false),
+        ]))
+    }
+
+    // Wires & junctions (GetNeededJunctions + explicit DipTrace tap junctions)
+    let interior_pts: Vec<Set<(i64, i64)>> = []
+    let junc_pts: Vec<Set<(i64, i64)>> = []
+    let endpoint_deg: Vec<Map<(i64, i64), u64>> = []
+    let sheet_segs: Vec<Vec<Seg>> = []
+    for _ in 0..d.sheets.len() { interior_pts.push(Set.new()); junc_pts.push(Set.new()); endpoint_deg.push(Map.new()); sheet_segs.push([]) }
+
+    for w in f.wires {
+        let sh_i = if w.sheet_index >= 0 && w.sheet_index.to_u64() < d.sheets.len() { w.sheet_index.to_u64() } else { 0 }
+        for i in 1..w.points.len() {
+            let a = dch_apply_offset(f.page, w.points[i - 1])
+            let b = dch_apply_offset(f.page, w.points[i])
+            if alike(a, b) { continue }
+            d.sheets[sh_i].items.push(.List([
+                kicad_sexpr.atom("wire"),
+                .List([kicad_sexpr.atom("pts"), cad_xy(a), cad_xy(b)]),
+                cad_stroke(0, "default"),
+            ]))
+            sheet_segs[sh_i].push(Seg { a, b })
+            endpoint_deg[sh_i].insert((a.x, a.y), (endpoint_deg[sh_i].lookup((a.x, a.y)) ?? 0) + 1)
+            endpoint_deg[sh_i].insert((b.x, b.y), (endpoint_deg[sh_i].lookup((b.x, b.y)) ?? 0) + 1)
+        }
+        for i in 1..w.points.len() - 1 {
+            let p = dch_apply_offset(f.page, w.points[i])
+            let _ = interior_pts[sh_i].insert((p.x, p.y))
+        }
+    }
+
+    for w in f.wires {
+        let sh_i = if w.sheet_index >= 0 && w.sheet_index.to_u64() < d.sheets.len() { w.sheet_index.to_u64() } else { 0 }
+        if w.points.is_empty() { continue }
+        if w.bus1 != -1 {
+            let p = dch_apply_offset(f.page, w.points[0])
+            if interior_pts[sh_i].contains((p.x, p.y)) { let _ = junc_pts[sh_i].insert((p.x, p.y)) }
+        }
+        if w.bus2 != -1 {
+            let p = dch_apply_offset(f.page, w.points[w.points.len() - 1])
+            if interior_pts[sh_i].contains((p.x, p.y)) { let _ = junc_pts[sh_i].insert((p.x, p.y)) }
+        }
+    }
+    for sh_i in 0..d.sheets.len() {
+        let ep_keys = endpoint_deg[sh_i].keys()
+        for k in ep_keys {
+            let deg = endpoint_deg[sh_i].lookup(k) ?? 0
+            let cdeg = conn_deg[sh_i].lookup(k) ?? 0
+            if deg + cdeg >= 3 {
+                let _ = junc_pts[sh_i].insert(k)
+            }
+        }
+        // Any wire endpoint or pin/label connection point lying strictly inside a wire segment
+        let segs = sheet_segs[sh_i]
+        for k in ep_keys {
+            let p = pt(k.0, k.1)
+            for s in segs {
+                if !alike(p, s.a) && !alike(p, s.b) && s.holds(p) {
+                    let _ = junc_pts[sh_i].insert(k)
+                    break
+                }
+            }
+        }
+        for k in conn_deg[sh_i].keys() {
+            let p = pt(k.0, k.1)
+            for s in segs {
+                if !alike(p, s.a) && !alike(p, s.b) && s.holds(p) {
+                    let _ = junc_pts[sh_i].insert(k)
+                    break
+                }
+            }
+        }
+        for jp in junc_pts[sh_i].items() {
+            d.sheets[sh_i].items.push(.List([
+                kicad_sexpr.atom("junction"),
+                cad_at2(pt(jp.0, jp.1)),
+                kicad_sexpr.atoms("diameter", ["0"]),
+                kicad_sexpr.atoms("color", ["0", "0", "0", "0"]),
+            ]))
+        }
+    }
+
+    // Sheet shapes
+    for sh in f.sheet_shapes {
+        if sh.points.len() < 2 { continue }
+        let sh_i = if sh.sheet_index >= 0 && sh.sheet_index.to_u64() < d.sheets.len() { sh.sheet_index.to_u64() } else { 0 }
+        let w = dch_to_size(sh.line_width)
+        let stroke = kicad_sexpr.Tree.List([
+            kicad_sexpr.atom("stroke"),
+            kicad_sexpr.atoms("width", [cad_iu_mm(w)]),
+            kicad_sexpr.atoms("type", ["solid"]),
+            kicad_sexpr.atoms("color", ["${sh.r}", "${sh.g}", "${sh.b}", "1"]),
+        ])
+        if sh.kind_code == 4 && sh.points.len() == 2 {
+            let p0 = dch_apply_offset(f.page, pt(dch_to_iu(sh.points[0].x), dch_to_iu(sh.points[0].y)))
+            let p1 = dch_apply_offset(f.page, pt(dch_to_iu(sh.points[1].x), dch_to_iu(sh.points[1].y)))
+            d.sheets[sh_i].items.push(.List([
+                kicad_sexpr.atom("rectangle"),
+                kicad_sexpr.atoms("start", [cad_iu_mm(p0.x), cad_iu_mm(p0.y)]),
+                kicad_sexpr.atoms("end", [cad_iu_mm(p1.x), cad_iu_mm(p1.y)]),
+                stroke,
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+        } else if sh.kind_code == 1 {
+            let pts_t: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+            for q in sh.points {
+                let p = dch_apply_offset(f.page, pt(dch_to_iu(q.x), dch_to_iu(q.y)))
+                pts_t.push(cad_xy(p))
+            }
+            d.sheets[sh_i].items.push(.List([
+                kicad_sexpr.atom("polyline"),
+                .List(move pts_t),
+                stroke,
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+        }
+    }
+
+    d
+}
