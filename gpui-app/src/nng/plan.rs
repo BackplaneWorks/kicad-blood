@@ -267,6 +267,44 @@ mod tests {
         assert_eq!(capabilities(&req, denied.clone()), denied);
     }
 
+    // A mocked PlanResponse cannot catch a dispatch failure before get() runs.
+    #[test]
+    #[ignore = "isolated process with a real Blood engine supporting full document paths"]
+    fn get_plan_by_absolute_path_matches_project_spec() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples/multiboard_sample/carrier");
+        let board = dir.join("carrier.kicad_pcb");
+        let _doc = crate::engine::Document::open(&board).unwrap();
+        let read = |file: &Path, project: &[u8]| {
+            let spec = [
+                vec![8, 3],
+                field(4, file.to_str().unwrap().as_bytes()),
+                project.to_vec(),
+            ]
+            .concat();
+            let req = [
+                field(1, &field(2, b"agent:plan-test")),
+                request(&format!("type.googleapis.com/{GET}"), &field(1, &spec)),
+            ]
+            .concat();
+            let Answer::Reply(reply) = agents::answer(&req, Duration::ZERO).unwrap() else {
+                panic!("unexpected deferred GetPlan");
+            };
+            payload(&reply, "kiapi.backplane.plan.PlanResponse").map(<[u8]>::to_vec)
+        };
+        let project = [
+            field(1, b"carrier"),
+            field(2, dir.to_str().unwrap().as_bytes()),
+        ]
+        .concat();
+        let qualified = read(Path::new("carrier.kicad_pcb"), &field(5, &project)).unwrap();
+        assert_eq!(read(&board, &[]).unwrap(), qualified);
+        // Never fall back to a basename match in a different directory.
+        assert!(read(&dir.join("other/carrier.kicad_pcb"), &[]).is_none());
+    }
+
     #[test]
     fn plan_wire_keeps_revision_routes_project_and_reports_busy() {
         let bridge = crate::ipc::IpcBridge::in_process();

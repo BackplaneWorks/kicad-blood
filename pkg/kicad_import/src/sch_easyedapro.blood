@@ -1,0 +1,1357 @@
+namespace kicad_import
+
+// Reads an EasyEDA (JLCEDA) Pro v2 schematic (`.epro` / `.zip` with `project.json`, `.esym`, `.esch`, `.eblob`).
+// Ported from KiCad's `eeschema/sch_io/easyedapro/sch_io_easyedapro.cpp` and `sch_easyedapro_parser.cpp`.
+
+const EPRO_MIL_NM: i64 = 25400
+
+fn epro_round(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+fn epro_scale(v: f64) -> i64 { epro_round(v * 10.0) * EPRO_MIL_NM }
+
+fn epro_mm(nm: i64) -> str { kicad_sexpr.unfixed(nm, 6) }
+
+fn epro_xy(x: i64, y: i64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("xy", [epro_mm(x), epro_mm(y)]) }
+
+fn epro_at(x: i64, y: i64, deg: i64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("at", [epro_mm(x), epro_mm(y), "$deg"]) }
+
+fn epro_at_2(x: i64, y: i64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("at", [epro_mm(x), epro_mm(y)]) }
+
+fn epro_normalize_text(s: str) -> str {
+    s.replace("\u{2103}", "\u{00b0}C")
+}
+
+fn epro_unescape_html(s: str) -> str {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
+}
+
+fn epro_escape_filename(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn epro_lib_id_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' { out.push_byte('_') } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn epro_resolve_vars(input: str, attrs: Map<str, str>) -> str {
+    let cur = input.clone()
+    for _ in 0..16 {
+        if !cur.starts_with("={") { return cur }
+        let out = ""
+        let count: u64 = 0
+        let i: u64 = 1
+        while i < cur.len() {
+            let c = cur.byte(i)
+            i += 1
+            if c == '{' {
+                let start = i
+                let found = false
+                while i < cur.len() {
+                    if cur.byte(i) == '}' { found = true; i += 1; break }
+                    i += 1
+                }
+                if found {
+                    let key = cur[start..i - 1].clone()
+                    out.push(attrs.lookup(key) ?? "")
+                    count += 1
+                } else {
+                    out.push("{")
+                    out.push(cur[start..cur.len()])
+                }
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(c)
+                out.push(b.into_str_lossy())
+            }
+        }
+        cur = move out
+        if count == 0 { break }
+    }
+    cur
+}
+
+const EPRO_DEVICE_WHITELIST: [str; 11] = [
+    "Value", "Datasheet", "Manufacturer Part", "Manufacturer",
+    "BOM_Manufacturer Part", "BOM_Manufacturer", "Supplier Part", "Supplier",
+    "BOM_Supplier Part", "BOM_Supplier", "LCSC Part Name",
+]
+
+fn epro_hex_byte(s: str, at: u64) -> i64 {
+    let v: i64 = 0
+    for k in 0u64..2 {
+        let c = s.byte(at + k)
+        let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() }
+                     else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 }
+                     else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10 }
+                     else { 0 }
+        v = v * 16 + d
+    }
+    v
+}
+
+fn epro_color_tree(hex: str) -> Option<kicad_sexpr.Tree> {
+    if !hex.starts_with("#") { return .None }
+    if hex.len() == 7 {
+        let (r, g, b) = (epro_hex_byte(hex, 1), epro_hex_byte(hex, 3), epro_hex_byte(hex, 5))
+        return .Some(kicad_sexpr.atoms("color", ["$r", "$g", "$b", "1"]))
+    }
+    if hex.len() == 9 {
+        let (r, g, b, a) = (epro_hex_byte(hex, 1), epro_hex_byte(hex, 3), epro_hex_byte(hex, 5), epro_hex_byte(hex, 7))
+        let alpha = kicad_sexpr.unfixed((a.to_f64() / 255.0 * 10000.0 + 0.5).to_i64(), 4)
+        return .Some(kicad_sexpr.atoms("color", ["$r", "$g", "$b", alpha]))
+    }
+    .None
+}
+
+fn epro_stroke_tree(styles: Map<str, std.json.Value>, style_id: str) -> kicad_sexpr.Tree {
+    let width_nm: i64 = 0
+    let kind = "default"
+    let col: Option<kicad_sexpr.Tree> = .None
+    if styles.lookup(style_id) is .Some(st) {
+        if cells(st) >= 6 {
+            if (try cell_text(st, 2)).ok() is .Some(cs) { col = epro_color_tree(cs) }
+            if (try cell_int(st, 3)).ok() is .Some(ds) {
+                kind = match ds { 0 => "solid", 1 => "dash", 2 => "dot", 3 => "dash_dot", _ => "default" }
+            }
+            if (try cell_real(st, 5)).ok() is .Some(th) { width_nm = epro_scale(th) }
+        }
+    }
+    let items: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("stroke"),
+        kicad_sexpr.atoms("width", [epro_mm(width_nm)]),
+        kicad_sexpr.atoms("type", [kind]),
+    ]
+    if col is .Some(ct) { items.push(ct) }
+    .List(move items)
+}
+
+struct EproFont {
+    size_nm: i64 = 1270000
+    face: str = ""
+    color: Option<kicad_sexpr.Tree> = .None
+    halign: i64 = 0   // -1 left, 0 center, 1 right
+    valign: i64 = 0   // -1 top, 0 center, 1 bottom
+}
+
+fn epro_font_style(styles: Map<str, std.json.Value>, style_id: str, text: str, def_h: i64, def_v: i64) -> EproFont {
+    let f = EproFont { halign: def_h, valign: def_v }
+    let .Some(st) = styles.lookup(style_id) else { return f }
+    if cells(st) < 12 { return f }
+    if (try cell_text(st, 3)).ok() is .Some(cs) { f.color = epro_color_tree(cs) }
+    if (try cell_text(st, 4)).ok() is .Some(fn_name) {
+        let low = lower(fn_name)
+        if fn_name != "Arial" && low != "default" && !fn_name.is_empty() { f.face = fn_name }
+    }
+    if (try cell_real(st, 5)).ok() is .Some(sz) { f.size_nm = epro_scale(sz * 0.62) }
+    if (try cell_int(st, 10)).ok() is .Some(va) {
+        if text.contains("\n") {
+            f.valign = -1
+        } else {
+            f.valign = match va { 0 => -1, 1 => 0, 2 => 1, _ => f.valign }
+        }
+    } else {
+        f.valign = 1
+    }
+    if (try cell_int(st, 11)).ok() is .Some(ha) {
+        f.halign = match ha { 0 => -1, 1 => 0, 2 => 1, _ => f.halign }
+    } else {
+        f.halign = -1
+    }
+    f
+}
+
+fn epro_effects_tree(f: EproFont, hidden: bool) -> kicad_sexpr.Tree {
+    let font_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font")]
+    if !f.face.is_empty() { font_items.push(kicad_sexpr.strings("face", [f.face.clone()])) }
+    font_items.push(kicad_sexpr.atoms("size", [epro_mm(f.size_nm), epro_mm(f.size_nm)]))
+    if f.color is .Some(ct) { font_items.push(ct.clone()) }
+    let eff: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font_items)]
+    let just: Vec<str> = []
+    if f.halign < 0 { just.push("left") } else if f.halign > 0 { just.push("right") }
+    if f.valign < 0 { just.push("top") } else if f.valign > 0 { just.push("bottom") }
+    if !just.is_empty() { eff.push(kicad_sexpr.atoms("justify", just)) }
+    if hidden { eff.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    .List(move eff)
+}
+
+fn epro_prop_tree(name: str, val: str, x: i64, y: i64, deg: i64, show_name: bool, f: EproFont, hidden: bool) -> kicad_sexpr.Tree {
+    let items: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("property"),
+        kicad_sexpr.quoted(name),
+        kicad_sexpr.quoted(val),
+        epro_at(x, y, deg),
+    ]
+    if show_name { items.push(kicad_sexpr.atoms("show_name", ["yes"])) }
+    items.push(epro_effects_tree(f, hidden))
+    .List(move items)
+}
+
+struct EproAttr {
+    id: str = ""
+    parent: str = ""
+    key: str = ""
+    value: str = ""
+    key_vis: bool = false
+    val_vis: bool = false
+    has_pos: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    rot: i64 = 0
+    font_style: str = ""
+}
+
+fn epro_parse_attr(r: std.json.Value) -> Option<EproAttr> {
+    if cells(r) < 11 { return .None }
+    let a = EproAttr {
+        id: (try cell_text(r, 1)).ok() ?? "",
+        parent: (try cell_text(r, 2)).ok() ?? "",
+        key: (try cell_text(r, 3)).ok() ?? "",
+        value: (try cell_text(r, 4)).ok() ?? "",
+        key_vis: cell_flag(r, 5),
+        val_vis: cell_flag(r, 6),
+        rot: (try cell_int(r, 9)).ok() ?? 0,
+        font_style: (try cell_text(r, 10)).ok() ?? "",
+    }
+    if (try cell_real(r, 7)).ok() is .Some(px) {
+        if (try cell_real(r, 8)).ok() is .Some(py) {
+            a.has_pos = true
+            a.x = px
+            a.y = py
+        }
+    }
+    .Some(a)
+}
+
+struct EproPin {
+    id: str = ""
+    x: i64 = 0
+    y: i64 = 0
+    length: i64 = 0
+    rot: i64 = 0
+    number: str = ""
+    name: str = ""
+    unit: i64 = 1
+    ptype: str = "passive"
+}
+
+struct EproSymInfo {
+    sym_type: i64 = 2
+    title: str = ""
+    footprint: str = ""
+    value_default: str = ""
+    desc_default: str = ""
+    part_units: Map<str, i64>
+    pins: Vec<EproPin>
+    body_min_x: i64 = 0
+    body_min_y: i64 = 0
+    body_max_x: i64 = 0
+    body_max_y: i64 = 0
+    has_bbox: bool = false
+    tree: kicad_sexpr.Tree
+}
+
+fn epro_grow(mut has: bool, mut x0: i64, mut y0: i64, mut x1: i64, mut y1: i64, x: i64, y: i64) {
+    if !has { x0 = x; y0 = y; x1 = x; y1 = y; has = true }
+    else {
+        if x < x0 { x0 = x }; if x > x1 { x1 = x }
+        if y < y0 { y0 = y }; if y > y1 { y1 = y }
+    }
+}
+
+fn epro_string_map(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match values[i] {
+                .Str { value } => out.insert(keys[i].clone(), value.clone()),
+                .Number { .. } => {
+                    if values[i].as_i64() is .Some(n) { out.insert(keys[i].clone(), "$n") }
+                    else if values[i].as_f64() is .Some(fv) { out.insert(keys[i].clone(), "$fv") }
+                }
+                .Bool { value } => out.insert(keys[i].clone(), if value { "true" } else { "false" }),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+fn epro_parse_symbol(
+    lines: [std.json.Value],
+    title: str,
+    lib_name: str,
+    fp_title: str,
+    desc: str,
+    keywords: str,
+    dev_attrs: Map<str, str>,
+) -> EproSymInfo {
+    let line_styles: Map<str, std.json.Value> = Map.new()
+    let font_styles: Map<str, std.json.Value> = Map.new()
+    let part_units: Map<str, i64> = Map.new()
+    let total_units: i64 = 0
+    for r in lines {
+        if cells(r) < 2 { continue }
+        let kind = (try cell_text(r, 0)).ok() ?? ""
+        if kind == "LINESTYLE" { line_styles.insert((try cell_text(r, 1)).ok() ?? "", r.clone()) }
+        else if kind == "FONTSTYLE" { font_styles.insert((try cell_text(r, 1)).ok() ?? "", r.clone()) }
+        else if kind == "PART" {
+            let pname = (try cell_text(r, 1)).ok() ?? ""
+            total_units += 1
+            part_units.insert(pname, total_units)
+        }
+    }
+    if total_units == 0 { total_units = 1 }
+
+    let sym_type: i64 = 2
+    let unit_shapes: Map<i64, Vec<kicad_sexpr.Tree>> = Map.new()
+    let unit_attrs: Map<i64, Map<str, EproAttr>> = Map.new()
+    let unit_parented: Map<i64, Map<str, Vec<std.json.Value>>> = Map.new()
+    let cur_unit: i64 = 1
+    let (has_bb, bx0, by0, bx1, by1) = (false, 0i64, 0i64, 0i64, 0i64)
+
+    for r in lines {
+        if cells(r) == 0 { continue }
+        let kind = (try cell_text(r, 0)).ok() ?? ""
+        if kind == "HEAD" && cells(r) >= 2 {
+            if (try cell(r, 1)).ok() is .Some(cfg) {
+                if cfg.get_view("symbolType") is .Some(st) { sym_type = st.as_i64() ?? 2 }
+            }
+        } else if kind == "PART" {
+            let pname = (try cell_text(r, 1)).ok() ?? ""
+            cur_unit = part_units.lookup(pname) ?? 1
+        } else if kind == "RECT" && cells(r) >= 10 {
+            let (sx, sy) = (epro_scale(cell_some(r, 2)), epro_scale(cell_some(r, 3)))
+            let (ex, ey) = (epro_scale(cell_some(r, 4)), epro_scale(cell_some(r, 5)))
+            let style = (try cell_text(r, 9)).ok() ?? ""
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, sx, -sy)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, ex, -ey)
+            let sh = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("rectangle"),
+                kicad_sexpr.atoms("start", [epro_mm(sx), epro_mm(sy)]),
+                kicad_sexpr.atoms("end", [epro_mm(ex), epro_mm(ey)]),
+                epro_stroke_tree(line_styles, style),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ])
+            let list = unit_shapes.remove(cur_unit) ?? []
+            list.push(sh)
+            unit_shapes.insert(cur_unit, move list)
+        } else if kind == "CIRCLE" && cells(r) >= 6 {
+            let (cx, cy, rad) = (epro_scale(cell_some(r, 2)), epro_scale(cell_some(r, 3)), epro_scale(cell_some(r, 4)))
+            let style = (try cell_text(r, 5)).ok() ?? ""
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx - rad, -cy - rad)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx + rad, -cy + rad)
+            let sh = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("circle"),
+                kicad_sexpr.atoms("center", [epro_mm(cx), epro_mm(cy)]),
+                kicad_sexpr.atoms("radius", [epro_mm(rad)]),
+                epro_stroke_tree(line_styles, style),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ])
+            let list = unit_shapes.remove(cur_unit) ?? []
+            list.push(sh)
+            unit_shapes.insert(cur_unit, move list)
+        } else if kind == "ARC" && cells(r) >= 9 {
+            let (sx, sy) = (epro_scale(cell_some(r, 2)), epro_scale(cell_some(r, 3)))
+            let (mx, my) = (epro_scale(cell_some(r, 4)), epro_scale(cell_some(r, 5)))
+            let (ex, ey) = (epro_scale(cell_some(r, 6)), epro_scale(cell_some(r, 7)))
+            let style = (try cell_text(r, 8)).ok() ?? ""
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, sx, -sy)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, mx, -my)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, ex, -ey)
+            let sh = kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("arc"),
+                kicad_sexpr.atoms("start", [epro_mm(sx), epro_mm(sy)]),
+                kicad_sexpr.atoms("mid", [epro_mm(mx), epro_mm(my)]),
+                kicad_sexpr.atoms("end", [epro_mm(ex), epro_mm(ey)]),
+                epro_stroke_tree(line_styles, style),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ])
+            let list = unit_shapes.remove(cur_unit) ?? []
+            list.push(sh)
+            unit_shapes.insert(cur_unit, move list)
+        } else if kind == "BEZIER" && cells(r) >= 4 {
+            if (try cell(r, 2)).ok() is .Some(pts_v) {
+                let style = (try cell_text(r, 3)).ok() ?? ""
+                let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+                let i: u64 = 1
+                let n = cells(pts_v)
+                while i < n && i < 8 {
+                    let (px, py) = (epro_scale(cell_some(pts_v, i - 1)), epro_scale(cell_some(pts_v, i)))
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, -py)
+                    pts.push(epro_xy(px, py))
+                    i += 2
+                }
+                let sh = kicad_sexpr.Tree.List([
+                    kicad_sexpr.atom("bezier"),
+                    .List(move pts),
+                    epro_stroke_tree(line_styles, style),
+                    .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+                ])
+                let list = unit_shapes.remove(cur_unit) ?? []
+                list.push(sh)
+                unit_shapes.insert(cur_unit, move list)
+            }
+        } else if kind == "POLY" && cells(r) >= 5 {
+            if (try cell(r, 2)).ok() is .Some(pts_v) {
+                let style = (try cell_text(r, 4)).ok() ?? ""
+                let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+                let i: u64 = 1
+                let n = cells(pts_v)
+                while i < n {
+                    let (px, py) = (epro_scale(cell_some(pts_v, i - 1)), epro_scale(cell_some(pts_v, i)))
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, -py)
+                    pts.push(epro_xy(px, py))
+                    i += 2
+                }
+                let sh = kicad_sexpr.Tree.List([
+                    kicad_sexpr.atom("polyline"),
+                    .List(move pts),
+                    epro_stroke_tree(line_styles, style),
+                    .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+                ])
+                let list = unit_shapes.remove(cur_unit) ?? []
+                list.push(sh)
+                unit_shapes.insert(cur_unit, move list)
+            }
+        } else if kind == "TEXT" && cells(r) >= 7 {
+            if (try cell_real(r, 2)).ok() is .Some(tx) {
+                if (try cell_real(r, 3)).ok() is .Some(ty) {
+                    let deg = epro_round(cell_some(r, 4))
+                    let raw = epro_unescape_html((try cell_text(r, 5)).ok() ?? "")
+                    let style = (try cell_text(r, 6)).ok() ?? ""
+                    let f = epro_font_style(font_styles, style, raw, -1, -1)
+                    let (px, py) = (epro_scale(tx), epro_scale(ty))
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, -py)
+                    let sh = kicad_sexpr.Tree.List([
+                        kicad_sexpr.atom("text"),
+                        kicad_sexpr.quoted(raw),
+                        epro_at(px, py, deg),
+                        epro_effects_tree(f, false),
+                    ])
+                    let list = unit_shapes.remove(cur_unit) ?? []
+                    list.push(sh)
+                    unit_shapes.insert(cur_unit, move list)
+                }
+            }
+        } else if kind == "PIN" && cells(r) >= 8 {
+            let pid = (try cell_text(r, 1)).ok() ?? ""
+            let mp = unit_parented.remove(cur_unit) ?? Map.new()
+            let pl = mp.remove(pid) ?? []
+            pl.push(r.clone())
+            mp.insert(pid, move pl)
+            unit_parented.insert(cur_unit, move mp)
+        } else if kind == "ATTR" {
+            if epro_parse_attr(r) is .Some(attr) {
+                if attr.parent.is_empty() {
+                    let am = unit_attrs.remove(cur_unit) ?? Map.new()
+                    if !am.contains(attr.key) { am.insert(attr.key.clone(), attr) }
+                    unit_attrs.insert(cur_unit, move am)
+                } else {
+                    let mp = unit_parented.remove(cur_unit) ?? Map.new()
+                    let pl = mp.remove(attr.parent) ?? []
+                    pl.push(r.clone())
+                    mp.insert(attr.parent, move pl)
+                    unit_parented.insert(cur_unit, move mp)
+                }
+            }
+        }
+    }
+
+    let is_power = sym_type == 18 || sym_type == 19
+    let ref_text = ""
+    let val_text = ""
+    let val_x: i64 = 0
+    let val_y: i64 = 0
+    let val_font = EproFont {}
+    let val_hide = false
+    let ref_hide = false
+    let kw_text = ""
+    let desc_text = epro_normalize_text(desc)
+    let u1_attrs = unit_attrs.lookup(1) ?? Map.new()
+    let extra_props: Vec<(str, str)> = []
+
+    if is_power {
+        ref_text = "#PWR"
+        ref_hide = true
+        if u1_attrs.lookup("Global Net Name") is .Some(ga) {
+            val_text = ga.value.clone()
+            val_hide = !(ga.key_vis || ga.val_vis)
+            if ga.has_pos { val_x = epro_scale(ga.x); val_y = epro_scale(ga.y) }
+            val_font = epro_font_style(font_styles, ga.font_style, val_text, 0, 0)
+        }
+    } else {
+        if u1_attrs.lookup("Designator") is .Some(da) {
+            if !da.value.is_empty() {
+                ref_text = if da.value.ends_with("?") { da.value[0..da.value.len() - 1].clone() } else { da.value.clone() }
+            }
+        }
+        for key in EPRO_DEVICE_WHITELIST {
+            if dev_attrs.lookup(key) is .Some(raw_v) {
+                if raw_v.is_empty() { continue }
+                let resolved = epro_normalize_text(epro_resolve_vars(raw_v, dev_attrs))
+                if key == "Value" { val_text = resolved; val_hide = true }
+                else { extra_props.push((key.clone(), resolved)) }
+            }
+        }
+    }
+
+    let pins_out: Vec<EproPin> = []
+    let unit_pins: Map<i64, Vec<kicad_sexpr.Tree>> = Map.new()
+    for u in 1..total_units + 1 {
+        if unit_parented.lookup(u) is .Some(mp) {
+            let pids = mp.keys()
+            pids.sort()
+            let ptrees: Vec<kicad_sexpr.Tree> = []
+            for pid in pids {
+                let pl = mp.lookup(pid) ?? []
+                let has_pin = false
+                let (px, py, plen, prot) = (0i64, 0i64, 0i64, 0i64)
+                let pattrs: Map<str, EproAttr> = Map.new()
+                for line in pl {
+                    let k = (try cell_text(line, 0)).ok() ?? ""
+                    if k == "PIN" && cells(line) >= 8 {
+                        has_pin = true
+                        px = epro_scale(cell_some(line, 4))
+                        py = epro_scale(cell_some(line, 5))
+                        plen = epro_scale(cell_some(line, 6))
+                        prot = epro_round(cell_some(line, 7))
+                    } else if k == "ATTR" {
+                        if epro_parse_attr(line) is .Some(a) {
+                            if !pattrs.contains(a.key) { pattrs.insert(a.key.clone(), a) }
+                        }
+                    }
+                }
+                if !has_pin { continue }
+                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, -py)
+                let (dx, dy) = match prot { 0 => (plen, 0i64), 90 => (0i64, plen), 180 => (-plen, 0i64), 270 => (0i64, -plen), _ => (plen, 0i64) }
+                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px + dx, -(py + dy))
+
+                let pname = ""
+                let pname_sz: i64 = 1270000
+                if sym_type == 18 {
+                    pname = ""
+                } else {
+                    if pattrs.lookup("Pin Name") is .Some(a) {
+                        pname = a.value.clone()
+                        if !a.val_vis { pname_sz = EPRO_MIL_NM }
+                    } else if pattrs.lookup("NAME") is .Some(a) {
+                        pname = a.value.clone()
+                        if !a.val_vis { pname_sz = EPRO_MIL_NM }
+                    }
+                }
+                let pnum = ""
+                let pnum_sz: i64 = 1270000
+                if pattrs.lookup("Pin Number") is .Some(a) {
+                    pnum = a.value.clone()
+                    if !a.val_vis { pnum_sz = EPRO_MIL_NM }
+                } else if pattrs.lookup("NUMBER") is .Some(a) {
+                    pnum = a.value.clone()
+                    if !a.val_vis { pnum_sz = EPRO_MIL_NM }
+                }
+                let ptype = "unspecified"
+                if sym_type == 18 {
+                    ptype = "power_in"
+                } else if pattrs.lookup("Pin Type") is .Some(ta) {
+                    ptype = match ta.value { "IN" => "input", "OUT" => "output", "BI" => "bidirectional", _ => "unspecified" }
+                }
+                if pattrs.contains("NO_CONNECT") { ptype = "no_connect" }
+                if !pnum.is_empty() && pnum_sz * pnum.len().to_i64() > plen {
+                    pnum_sz = ((plen / 100) / pnum.len().to_i64()) * 100
+                }
+                pins_out.push(EproPin { id: pid.clone(), x: px, y: py, length: plen, rot: prot, number: pnum.clone(), name: pname.clone(), unit: u, ptype: ptype.clone() })
+                ptrees.push(.List([
+                    kicad_sexpr.atom("pin"),
+                    kicad_sexpr.atom(ptype),
+                    kicad_sexpr.atom("line"),
+                    epro_at(px, py, prot),
+                    kicad_sexpr.atoms("length", [epro_mm(plen)]),
+                    .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(pname), .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [epro_mm(pname_sz), epro_mm(pname_sz)])])])]),
+                    .List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(pnum), .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [epro_mm(pnum_sz), epro_mm(pnum_sz)])])])]),
+                ]))
+            }
+            unit_pins.insert(u, move ptrees)
+        }
+    }
+
+    let clean_name = epro_lib_id_escape(title)
+    let sym_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(clean_name.clone())]
+    if is_power {
+        sym_items.push(.List([kicad_sexpr.atom("power")]))
+        sym_items.push(.List([kicad_sexpr.atom("pin_numbers"), kicad_sexpr.atoms("hide", ["yes"])]))
+        sym_items.push(.List([kicad_sexpr.atom("pin_names"), kicad_sexpr.atoms("hide", ["yes"])]))
+    }
+    sym_items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
+    sym_items.push(kicad_sexpr.atoms("in_bom", ["yes"]))
+    sym_items.push(kicad_sexpr.atoms("on_board", ["yes"]))
+    sym_items.push(epro_prop_tree("Reference", ref_text, 0, 0, 0, false, EproFont {}, ref_hide))
+    sym_items.push(epro_prop_tree("Value", val_text.clone(), val_x, val_y, 0, false, val_font, val_hide))
+    let fp_field = if fp_title.is_empty() { "$lib_name:" } else { "$lib_name:$fp_title" }
+    sym_items.push(epro_prop_tree("Footprint", fp_field.clone(), 0, 0, 0, false, EproFont {}, true))
+    let ds_val = ""
+    for ep in extra_props { if ep.0 == "Datasheet" { ds_val = ep.1.clone() } }
+    sym_items.push(epro_prop_tree("Datasheet", ds_val, 0, 0, 0, false, EproFont {}, true))
+    sym_items.push(epro_prop_tree("Description", desc_text.clone(), 0, 0, 0, false, EproFont {}, true))
+    if !kw_text.is_empty() {
+        sym_items.push(epro_prop_tree("ki_keywords", kw_text, 0, 0, 0, false, EproFont {}, true))
+    }
+    for ep in extra_props {
+        if ep.0 == "Datasheet" || ep.0 == "Description" || ep.0 == "Value" { continue }
+        sym_items.push(epro_prop_tree(ep.0, ep.1, 0, 0, 0, false, EproFont {}, true))
+    }
+    for u in 1..total_units + 1 {
+        let sub: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${clean_name}_${u}_0")]
+        for sh in unit_shapes.lookup(u) ?? [] { sub.push(sh.clone()) }
+        for pt in unit_pins.lookup(u) ?? [] { sub.push(pt.clone()) }
+        sym_items.push(.List(move sub))
+        sym_items.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${clean_name}_${u}_1")]))
+    }
+
+    EproSymInfo {
+        sym_type,
+        title: title.clone(),
+        footprint: fp_field,
+        value_default: val_text,
+        desc_default: desc_text,
+        part_units,
+        pins: pins_out,
+        body_min_x: bx0,
+        body_min_y: by0,
+        body_max_x: bx1,
+        body_max_y: by1,
+        has_bbox: has_bb,
+        tree: .List(move sym_items),
+    }
+}
+
+/// Transform a symbol-local point (Y-up in `.kicad_sym`) into sheet-space (Y-down) for rotation + horizontal mirror.
+fn epro_sym_pt(sym_x: i64, sym_y: i64, rot: i64, mirror_y: bool, lx: i64, ly: i64) -> (i64, i64) {
+    // Rotate CCW in Y-up by rot degrees, then mirror horizontally (negate X) if mirror_y, then invert Y to Y-down.
+    let r = ((rot % 360) + 360) % 360
+    let (rx, ry) = match r {
+        90 => (-ly, lx),
+        180 => (-lx, -ly),
+        270 => (ly, -lx),
+        _ => (lx, ly),
+    }
+    if mirror_y { rx = -rx }
+    (sym_x + rx, sym_y - ry)
+}
+
+/// Apply KiCad's EasyEDA Pro `ApplyAttrToField` orientation & justification adjustments.
+fn epro_field_orient(rot: i64, mirror_y: bool, attr_rot: i64, f_in: EproFont) -> (i64, EproFont) {
+    let f = f_in.clone()
+    let r = ((rot % 360) + 360) % 360
+    let deg: i64 = 0
+    if !mirror_y {
+        if r == 180 { f.valign = -f.valign; f.halign = -f.halign }
+        else if r == 90 { deg = 90; f.valign = -f.valign; f.halign = -f.halign }
+        else if r == 270 { deg = 90 }
+    } else {
+        if r == 0 { f.halign = -f.halign }
+        else if r == 90 { deg = 90; f.halign = -f.halign }
+        else if r == 270 { deg = 0 }
+    }
+    if attr_rot == 90 {
+        deg = if deg == 0 { 90 } else { 0 }
+        if !mirror_y && (r == 90 || r == 270) {
+            f.valign = -f.valign
+            f.halign = -f.halign
+        }
+    }
+    (deg, f)
+}
+
+fn epro_nearest_on_seg(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> (i64, i64, f64) {
+    let (dx, dy) = ((bx - ax).to_f64(), (by - ay).to_f64())
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 {
+        let d = ((px - ax).to_f64() * (px - ax).to_f64()) + ((py - ay).to_f64() * (py - ay).to_f64())
+        return (ax, ay, d)
+    }
+    let t = (((px - ax).to_f64() * dx) + ((py - ay).to_f64() * dy)) / len2
+    if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+    let nx = ax + epro_round(t * dx)
+    let ny = ay + epro_round(t * dy)
+    let d = ((px - nx).to_f64() * (px - nx).to_f64()) + ((py - ny).to_f64() * (py - ny).to_f64())
+    (nx, ny, d)
+}
+
+fn epro_shift_tree(t: kicad_sexpr.Tree, dx: i64, dy: i64) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let items = t.items()
+    if items.is_empty() { return .List(move items) }
+    let h = items[0].text()
+    if (h == "at" || h == "xy" || h == "start" || h == "mid" || h == "end" || h == "center") && items.len() >= 3 {
+        let x = kicad_sexpr.fixed(items[1].text(), 6) ?? 0
+        let y = kicad_sexpr.fixed(items[2].text(), 6) ?? 0
+        items[1] = kicad_sexpr.atom(epro_mm(x + dx))
+        items[2] = kicad_sexpr.atom(epro_mm(y + dy))
+        return .List(move items)
+    }
+    for i in 1..items.len() {
+        if items[i] is .List(_) { items[i] = epro_shift_tree(items[i], dx, dy) }
+    }
+    .List(move items)
+}
+
+fn epro_power_pin_rename(t: kicad_sexpr.Tree, net: str) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let items = t.items()
+    if t.is("pin") {
+        for i in 1..items.len() {
+            if items[i].is("name") {
+                let np = items[i].items()
+                if np.len() >= 2 { np[1] = kicad_sexpr.quoted(net.clone()) }
+                items[i] = .List(move np)
+            }
+        }
+        return .List(move items)
+    }
+    for i in 1..items.len() {
+        if items[i] is .List(_) { items[i] = epro_power_pin_rename(items[i], net) }
+    }
+    .List(move items)
+}
+
+fn epro_parse_sheet(
+    lines: [std.json.Value],
+    project: std.json.Value,
+    symbols: Map<str, EproSymInfo>,
+    mut looks: Map<str, kicad_sexpr.Tree>,
+    lib_name: str,
+) -> Vec<kicad_sexpr.Tree> {
+    let line_styles: Map<str, std.json.Value> = Map.new()
+    let font_styles: Map<str, std.json.Value> = Map.new()
+    for r in lines {
+        if cells(r) < 2 { continue }
+        let kind = (try cell_text(r, 0)).ok() ?? ""
+        if kind == "LINESTYLE" { line_styles.insert((try cell_text(r, 1)).ok() ?? "", r.clone()) }
+        else if kind == "FONTSTYLE" { font_styles.insert((try cell_text(r, 1)).ok() ?? "", r.clone()) }
+    }
+
+    let created: Vec<kicad_sexpr.Tree> = []
+    let parented: Map<str, Vec<std.json.Value>> = Map.new()
+    let (has_bb, bx0, by0, bx1, by1) = (false, 0i64, 0i64, 0i64, 0i64)
+
+    for r in lines {
+        if cells(r) == 0 { continue }
+        let kind = (try cell_text(r, 0)).ok() ?? ""
+        if kind == "RECT" && cells(r) >= 10 {
+            let (sx, sy) = (epro_scale(cell_some(r, 2)), -epro_scale(cell_some(r, 3)))
+            let (ex, ey) = (epro_scale(cell_some(r, 4)), -epro_scale(cell_some(r, 5)))
+            let style = (try cell_text(r, 9)).ok() ?? ""
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, sx, sy)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, ex, ey)
+            created.push(.List([
+                kicad_sexpr.atom("rectangle"),
+                kicad_sexpr.atoms("start", [epro_mm(sx), epro_mm(sy)]),
+                kicad_sexpr.atoms("end", [epro_mm(ex), epro_mm(ey)]),
+                epro_stroke_tree(line_styles, style),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+        } else if kind == "CIRCLE" && cells(r) >= 6 {
+            let (cx, cy, rad) = (epro_scale(cell_some(r, 2)), -epro_scale(cell_some(r, 3)), epro_scale(cell_some(r, 4)))
+            let style = (try cell_text(r, 5)).ok() ?? ""
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx - rad, cy - rad)
+            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, cx + rad, cy + rad)
+            created.push(.List([
+                kicad_sexpr.atom("circle"),
+                kicad_sexpr.atoms("center", [epro_mm(cx), epro_mm(cy)]),
+                kicad_sexpr.atoms("radius", [epro_mm(rad)]),
+                epro_stroke_tree(line_styles, style),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", ["none"])]),
+            ]))
+        } else if kind == "POLY" && cells(r) >= 5 {
+            if (try cell(r, 2)).ok() is .Some(pts_v) {
+                let style = (try cell_text(r, 4)).ok() ?? ""
+                let stroke = epro_stroke_tree(line_styles, style)
+                let coords: Vec<(i64, i64)> = []
+                let i: u64 = 1
+                let n = cells(pts_v)
+                while i < n {
+                    let (px, py) = (epro_scale(cell_some(pts_v, i - 1)), -epro_scale(cell_some(pts_v, i)))
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, py)
+                    coords.push((px, py))
+                    i += 2
+                }
+                for k in 1..coords.len() {
+                    let (a, b) = (coords[k - 1], coords[k])
+                    created.push(.List([
+                        kicad_sexpr.atom("polyline"),
+                        .List([kicad_sexpr.atom("pts"), epro_xy(a.0, a.1), epro_xy(b.0, b.1)]),
+                        stroke.clone(),
+                    ]))
+                }
+            }
+        } else if kind == "TEXT" && cells(r) >= 7 {
+            if (try cell_real(r, 2)).ok() is .Some(tx) {
+                if (try cell_real(r, 3)).ok() is .Some(ty) {
+                    let deg = epro_round(cell_some(r, 4))
+                    let raw = epro_unescape_html((try cell_text(r, 5)).ok() ?? "")
+                    let style = (try cell_text(r, 6)).ok() ?? ""
+                    let f = epro_font_style(font_styles, style, raw, -1, -1)
+                    let (px, py) = (epro_scale(tx), -epro_scale(ty))
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, py)
+                    created.push(.List([
+                        kicad_sexpr.atom("text"),
+                        kicad_sexpr.quoted(raw),
+                        epro_at(px, py, deg),
+                        epro_effects_tree(f, false),
+                    ]))
+                }
+            }
+        } else if kind == "WIRE" || kind == "COMPONENT" {
+            let id = (try cell_text(r, 1)).ok() ?? ""
+            let list = parented.remove(id) ?? []
+            list.push(r.clone())
+            parented.insert(id, move list)
+        } else if kind == "ATTR" {
+            let pid = (try cell_text(r, 2)).ok() ?? ""
+            let list = parented.remove(pid) ?? []
+            list.push(r.clone())
+            parented.insert(pid, move list)
+        }
+    }
+
+    let pids = parented.keys()
+    pids.sort()
+    for pid in pids {
+        let pl = parented.lookup(pid) ?? []
+        let has_comp = false
+        let (comp_name, comp_x, comp_y, comp_rot, comp_mirror) = ("", 0i64, 0i64, 0i64, false)
+        let has_wire = false
+        let wire_geo = std.json.Value.Null
+        let attrs: Map<str, EproAttr> = Map.new()
+        for line in pl {
+            let k = (try cell_text(line, 0)).ok() ?? ""
+            if k == "COMPONENT" && cells(line) >= 7 {
+                has_comp = true
+                comp_name = (try cell_text(line, 2)).ok() ?? ""
+                comp_x = epro_scale(cell_some(line, 3))
+                comp_y = -epro_scale(cell_some(line, 4))
+                comp_rot = epro_round(cell_some(line, 5))
+                comp_mirror = ((try cell_int(line, 6)).ok() ?? 0) != 0
+            } else if k == "WIRE" && cells(line) >= 3 {
+                has_wire = true
+                wire_geo = (try cell(line, 2)).ok() ?? .Null
+            } else if k == "ATTR" {
+                if epro_parse_attr(line) is .Some(a) {
+                    if !attrs.contains(a.key) { attrs.insert(a.key.clone(), a) }
+                }
+            }
+        }
+
+        if has_comp {
+            let prj_attrs: Map<str, str> = Map.new()
+            if attrs.lookup("Device") is .Some(dev_attr) {
+                if project.get_view("devices") is .Some(devs) {
+                    if devs.get_view(dev_attr.value) is .Some(dev) {
+                        if dev.get_view("attributes") is .Some(a) { prj_attrs = epro_string_map(a.to_owned()) }
+                    }
+                }
+            }
+            let merged: Map<str, str> = prj_attrs.clone()
+            for ak in attrs.keys() {
+                if attrs.lookup(ak) is .Some(a) { merged.insert(ak.clone(), a.value.clone()) }
+            }
+            let sym_id = ""
+            if attrs.lookup("Symbol") is .Some(sa) { if !sa.value.is_empty() { sym_id = sa.value.clone() } }
+            if sym_id.is_empty() { sym_id = prj_attrs.lookup("Symbol") ?? "" }
+            let .Some(sinfo) = symbols.lookup(sym_id) else { continue }
+
+            // Normalize rotation (KiCad rotates CCW in 90 deg steps)
+            let rot = ((comp_rot % 360) + 360) % 360
+            let unit = sinfo.part_units.lookup(comp_name) ?? 1
+
+            // NETPORT (19) -> global_label
+            if sinfo.sym_type == 19 {
+                let net_name = ""
+                if attrs.lookup("Name") is .Some(na) { if !na.value.is_empty() { net_name = na.value.clone() } }
+                if net_name.is_empty() { net_name = prj_attrs.lookup("Name") ?? "" }
+                let shape = "passive"
+                if !sinfo.pins.is_empty() {
+                    shape = match sinfo.pins[0].ptype {
+                        "input" => "input", "output" => "output", "bidirectional" => "bidirectional", _ => "passive",
+                    }
+                }
+                // Compute spin from rotated bbox center
+                let (cx, cy) = epro_sym_pt(0, 0, rot, comp_mirror, (sinfo.body_min_x + sinfo.body_max_x) / 2, -(sinfo.body_min_y + sinfo.body_max_y) / 2)
+                let spin_deg: i64 = if cx.abs() >= cy.abs() {
+                    if cx >= 0 { 180 } else { 0 }
+                } else {
+                    if cy >= 0 { 270 } else { 90 }
+                }
+                let f = EproFont {}
+                if attrs.lookup("Name") is .Some(na) {
+                    if font_styles.lookup(na.font_style) is .Some(st) {
+                        if cells(st) >= 6 { if (try cell_real(st, 5)).ok() is .Some(sz) { f.size_nm = epro_scale(sz * 0.62) } }
+                    }
+                }
+                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, comp_x, comp_y)
+                created.push(.List([
+                    kicad_sexpr.atom("global_label"),
+                    kicad_sexpr.quoted(net_name),
+                    kicad_sexpr.atoms("shape", [shape]),
+                    epro_at(comp_x, comp_y, spin_deg),
+                    epro_effects_tree(f, false),
+                ]))
+                continue
+            }
+
+            // Expand sheet bbox by transformed symbol bbox
+            if sinfo.has_bbox {
+                for corner in [
+                    (sinfo.body_min_x, -sinfo.body_min_y), (sinfo.body_max_x, -sinfo.body_min_y),
+                    (sinfo.body_min_x, -sinfo.body_max_y), (sinfo.body_max_x, -sinfo.body_max_y),
+                ] {
+                    let tp = epro_sym_pt(comp_x, comp_y, rot, comp_mirror, corner.0, corner.1)
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, tp.0, tp.1)
+                }
+            } else {
+                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, comp_x, comp_y)
+            }
+
+            let sym_items: Vec<kicad_sexpr.Tree> = [
+                kicad_sexpr.atom("symbol"),
+                kicad_sexpr.strings("lib_id", ["$lib_name:${epro_lib_id_escape(sinfo.title)}"]),
+                epro_at(comp_x, comp_y, rot),
+            ]
+            if comp_mirror { sym_items.push(kicad_sexpr.atoms("mirror", ["y"])) }
+            sym_items.push(kicad_sexpr.atoms("unit", ["$unit"]))
+            sym_items.push(kicad_sexpr.atoms("body_style", ["0"]))
+            sym_items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
+            sym_items.push(kicad_sexpr.atoms("in_bom", ["yes"]))
+            sym_items.push(kicad_sexpr.atoms("on_board", ["yes"]))
+            sym_items.push(kicad_sexpr.atoms("dnp", ["no"]))
+
+            if sinfo.sym_type == 18 {
+                // POWER_PORT
+                sym_items.push(epro_prop_tree("Reference", "#PWR?", comp_x, comp_y, 0, false, EproFont {}, true))
+                let val = sinfo.value_default.clone()
+                let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x, comp_y, 0i64, EproFont {}, false, false)
+                if attrs.lookup("Global Net Name") is .Some(ga) {
+                    if !ga.value.is_empty() {
+                        val = epro_resolve_vars(ga.value, merged)
+                        vhide = !(ga.key_vis || ga.val_vis)
+                        vshow = ga.key_vis
+                        if ga.has_pos { vx = epro_scale(ga.x); vy = -epro_scale(ga.y) }
+                        let fo = epro_field_orient(rot, comp_mirror, ga.rot, epro_font_style(font_styles, ga.font_style, val, 0, 0))
+                        vdeg = fo.0; vf = fo.1
+                    }
+                } else if prj_attrs.lookup("Global Net Name") is .Some(pv) {
+                    if !pv.is_empty() { val = epro_resolve_vars(pv, merged) }
+                }
+                if !val.is_empty() {
+                    let base_id = "$lib_name:${epro_lib_id_escape(sinfo.title)}"
+                    let own_id = "${base_id}##$val"
+                    if !looks.contains(own_id) { looks.insert(own_id.clone(), epro_power_pin_rename(sinfo.tree, val)) }
+                    sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
+                }
+                sym_items.push(epro_prop_tree("Value", val, vx, vy, vdeg, vshow, vf, vhide))
+                sym_items.push(epro_prop_tree("Footprint", sinfo.footprint.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
+                sym_items.push(epro_prop_tree("Datasheet", "", comp_x, comp_y, 0, false, EproFont {}, true))
+                sym_items.push(epro_prop_tree("Description", sinfo.desc_default.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
+            } else {
+                // Normal component
+                let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("U?", comp_x, comp_y, 0i64, EproFont {}, false, false)
+                if attrs.lookup("Designator") is .Some(da) {
+                    ref_val = epro_resolve_vars(da.value, merged)
+                    rhide = !(da.key_vis || da.val_vis)
+                    rshow = da.key_vis
+                    if da.has_pos { rx = epro_scale(da.x); ry = -epro_scale(da.y) }
+                    let fo = epro_field_orient(rot, comp_mirror, da.rot, epro_font_style(font_styles, da.font_style, ref_val, 0, 0))
+                    rdeg = fo.0; rf = fo.1
+                }
+                sym_items.push(epro_prop_tree("Reference", ref_val, rx, ry, rdeg, rshow, rf, rhide))
+
+                let val_attr: Option<EproAttr> = match attrs.lookup("Value") {
+                    .Some(va) => {
+                        let c = va.clone()
+                        if c.value.is_empty() { c.value = (prj_attrs.lookup("Value") ?? "").clone() }
+                        .Some(move c)
+                    }
+                    .None => .None
+                }
+                let name_attr: Option<EproAttr> = match attrs.lookup("Name") {
+                    .Some(na) => {
+                        let c = na.clone()
+                        if c.value.is_empty() { c.value = (prj_attrs.lookup("Name") ?? "").clone() }
+                        .Some(move c)
+                    }
+                    .None => .None
+                }
+                let chosen: Option<EproAttr> = .None
+                if val_attr is .Some(va) { if !va.value.is_empty() && va.val_vis { chosen = .Some(va.clone()) } }
+                if chosen.is_none() { if name_attr is .Some(na) { if !na.value.is_empty() && na.val_vis { chosen = .Some(na.clone()) } } }
+                if chosen.is_none() { if val_attr is .Some(va) { if !va.value.is_empty() { chosen = .Some(va.clone()) } } }
+                if chosen.is_none() { if name_attr is .Some(na) { if !na.value.is_empty() { chosen = .Some(na.clone()) } } }
+
+                let (v_val, vx, vy, vdeg, vf, vhide, vshow) = (sinfo.value_default.clone(), comp_x, comp_y, 0i64, EproFont {}, false, false)
+                if chosen is .Some(ca) {
+                    v_val = epro_resolve_vars(ca.value, merged)
+                    vhide = !(ca.key_vis || ca.val_vis)
+                    vshow = ca.key_vis
+                    if ca.has_pos { vx = epro_scale(ca.x); vy = -epro_scale(ca.y) }
+                    let fo = epro_field_orient(rot, comp_mirror, ca.rot, epro_font_style(font_styles, ca.font_style, v_val, 0, 0))
+                    vdeg = fo.0; vf = fo.1
+                }
+                sym_items.push(epro_prop_tree("Value", v_val, vx, vy, vdeg, vshow, vf, vhide))
+                sym_items.push(epro_prop_tree("Footprint", sinfo.footprint.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
+
+                let ds_val = ""
+                if merged.lookup("Datasheet") is .Some(dv) { ds_val = epro_normalize_text(epro_resolve_vars(dv, merged)) }
+                sym_items.push(epro_prop_tree("Datasheet", ds_val, comp_x, comp_y, 0, false, EproFont {}, true))
+
+                let (d_val, dx, dy, ddeg, df, dhide, dshow) = (sinfo.desc_default.clone(), comp_x, comp_y, 0i64, EproFont {}, true, false)
+                if attrs.lookup("Description") is .Some(da) {
+                    d_val = epro_resolve_vars(da.value, merged)
+                    dhide = !(da.key_vis || da.val_vis)
+                    dshow = da.key_vis
+                    if da.has_pos { dx = epro_scale(da.x); dy = -epro_scale(da.y) }
+                    let fo = epro_field_orient(rot, comp_mirror, da.rot, epro_font_style(font_styles, da.font_style, d_val, 0, 0))
+                    ddeg = fo.0; df = fo.1
+                }
+                sym_items.push(epro_prop_tree("Description", d_val, dx, dy, ddeg, dshow, df, dhide))
+
+                let emitted: Set<str> = Set.new()
+                for k in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { emitted.insert(k.lower()) }
+                for key in EPRO_DEVICE_WHITELIST {
+                    if emitted.contains(key.lower()) { continue }
+                    if merged.lookup(key) is .Some(raw_v) {
+                        if raw_v.is_empty() { continue }
+                        emitted.insert(key.lower())
+                        sym_items.push(epro_prop_tree(key, epro_normalize_text(epro_resolve_vars(raw_v, merged)), comp_x, comp_y, 0, false, EproFont {}, true))
+                    }
+                }
+                let akeys = attrs.keys()
+                akeys.sort()
+                for ak in akeys {
+                    if ak == "Name" || ak == "Value" || ak == "Global Net Name" || ak == "Designator" || ak == "Description" || ak == "Device" || ak == "Footprint" || ak == "Symbol" || ak == "Unique ID" { continue }
+                    if emitted.contains(ak.lower()) { continue }
+                    if attrs.lookup(ak) is .Some(a) {
+                        if a.value.is_empty() { continue }
+                        emitted.insert(ak.lower())
+                        let v = epro_resolve_vars(a.value, merged)
+                        let (ax, ay) = if a.has_pos { (epro_scale(a.x), -epro_scale(a.y)) } else { (comp_x, comp_y) }
+                        let fo = epro_field_orient(rot, comp_mirror, a.rot, epro_font_style(font_styles, a.font_style, v, 0, 0))
+                        sym_items.push(epro_prop_tree(ak, v, ax, ay, fo.0, a.key_vis, fo.1, !(a.key_vis || a.val_vis)))
+                    }
+                }
+            }
+
+            // Pin NO_CONNECT markers
+            for pin in sinfo.pins {
+                if pin.unit != unit { continue }
+                let pkey = "$pid${pin.id}"
+                if parented.lookup(pkey) is .Some(plines) {
+                    for pline in plines {
+                        if (try cell_text(pline, 0)).ok() != .Some("ATTR") { continue }
+                        if epro_parse_attr(pline) is .Some(pa) {
+                            if pa.key == "NO_CONNECT" {
+                                let pos = epro_sym_pt(comp_x, comp_y, rot, comp_mirror, pin.x, pin.y)
+                                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, pos.0, pos.1)
+                                created.push(.List([kicad_sexpr.atom("no_connect"), epro_at_2(pos.0, pos.1)]))
+                            }
+                        }
+                    }
+                }
+            }
+
+            created.push(.List(move sym_items))
+        } else {
+            let segs: Vec<(i64, i64, i64, i64)> = []
+            if has_wire {
+                for ci in 0..cells(wire_geo) {
+                    if (try cell(wire_geo, ci)).ok() is .Some(chain) {
+                        let pts: Vec<(i64, i64)> = []
+                        let i: u64 = 1
+                        let n = cells(chain)
+                        while i < n {
+                            let (px, py) = (epro_scale(cell_some(chain, i - 1)), -epro_scale(cell_some(chain, i)))
+                            epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, px, py)
+                            pts.push((px, py))
+                            i += 2
+                        }
+                        for k in 1..pts.len() {
+                            let (a, b) = (pts[k - 1], pts[k])
+                            segs.push((a.0, a.1, b.0, b.1))
+                            created.push(.List([
+                                kicad_sexpr.atom("wire"),
+                                .List([kicad_sexpr.atom("pts"), epro_xy(a.0, a.1), epro_xy(b.0, b.1)]),
+                            ]))
+                        }
+                    }
+                }
+            }
+            if attrs.lookup("NET") is .Some(na) {
+                if na.val_vis && !na.value.is_empty() && na.has_pos {
+                    let (kx, ky) = (epro_scale(na.x), -epro_scale(na.y))
+                    let (nx, ny) = (kx, ky)
+                    let best = 1.0e300f64
+                    for sg in segs {
+                        let res = epro_nearest_on_seg(kx, ky, sg.0, sg.1, sg.2, sg.3)
+                        if res.2 < best { best = res.2; nx = res.0; ny = res.1 }
+                    }
+                    let deg = ((na.rot % 360) + 360) % 360
+                    let f = epro_font_style(font_styles, na.font_style, na.value, -1, 1)
+                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, nx, ny)
+                    created.push(.List([
+                        kicad_sexpr.atom("label"),
+                        kicad_sexpr.quoted(na.value),
+                        epro_at(nx, ny, deg),
+                        epro_effects_tree(f, false),
+                    ]))
+                }
+            }
+        }
+    }
+
+    epro_fixup_junctions(epro_adjust_page(created, looks, 0), looks)
+}
+
+fn epro_adjust_page(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, margin_mils: i64) -> Vec<kicad_sexpr.Tree> {
+    let meas = SchMeasure.new()
+    let bb = SchBox {}
+    for it in items {
+        if it.is("symbol") {
+            let lid = it.value("lib_id", 0)
+            if looks.lookup(lid) is .Some(lk) {
+                let raw_b = meas.body(lk, lid, 1, 1, true)
+                if raw_b.set { bb.merge(meas.placed(it, lk, lid, true)) }
+            } else {
+                bb.merge(meas.item(it))
+            }
+        } else {
+            bb.merge(meas.item(it))
+        }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    if !bb.set {
+        out.push(kicad_sexpr.strings("paper", ["A4"]))
+        for it in items { out.push(it.clone()) }
+        return out
+    }
+    let margin_iu = margin_mils * 254
+    let grid_iu: i64 = 50 * 254
+    let off_x_iu = epro_round((-bb.x0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu
+    let off_y_iu = epro_round((-bb.y0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu
+    let w_mils = epro_round((bb.wide() + 2 * margin_iu).to_f64() / 254.0)
+    let h_mils = epro_round((bb.tall() + 2 * margin_iu).to_f64() / 254.0)
+    out.push(.List([kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User"), kicad_sexpr.atom(epro_mm(w_mils * EPRO_MIL_NM)), kicad_sexpr.atom(epro_mm(h_mils * EPRO_MIL_NM))]))
+    let off_x_nm = off_x_iu * 100
+    let off_y_nm = off_y_iu * 100
+    for it in items {
+        out.push(if off_x_nm != 0 || off_y_nm != 0 { epro_shift_tree(it, off_x_nm, off_y_nm) } else { it.clone() })
+    }
+    out
+}
+
+fn epro_fixup_junctions(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
+    let lib_list: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+    for k in looks.keys() {
+        let .Some(v) = looks.lookup(k) else { continue }
+        let parts = v.items()
+        if parts.len() >= 2 { parts[1] = kicad_sexpr.quoted(k.clone()) }
+        lib_list.push(.List(move parts))
+    }
+    let sheet_list: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("kicad_sch"),
+        kicad_sexpr.atoms("version", ["20261130"]),
+        .List(move lib_list),
+    ]
+    let wire_idx: u64 = 0
+    for it in items {
+        if it.is("wire") {
+            wire_idx += 1
+            let p = it.items()
+            p.push(kicad_sexpr.strings("uuid", ["w$wire_idx"]))
+            sheet_list.push(.List(move p))
+        } else {
+            sheet_list.push(it.clone())
+        }
+    }
+    let text = kicad_sexpr.Tree.List(move sheet_list).pretty()
+    let s = eeschema.erc.Screen.parse("", text) catch { _ => return items.clone() }
+    s.repair(true)
+    let out: Vec<kicad_sexpr.Tree> = []
+    for it in items {
+        if !it.is("wire") && !it.is("junction") { out.push(it.clone()) }
+    }
+    for l in s.lines {
+        if l.bus { continue }
+        out.push(.List([
+            kicad_sexpr.atom("wire"),
+            .List([
+                kicad_sexpr.atom("pts"),
+                kicad_sexpr.atoms("xy", [epro_mm(l.a.x), epro_mm(l.a.y)]),
+                kicad_sexpr.atoms("xy", [epro_mm(l.b.x), epro_mm(l.b.y)]),
+            ]),
+            .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["default"])]),
+        ]))
+    }
+    for m in s.marks {
+        if m.kind != eeschema.erc.Kind.Junction { continue }
+        out.push(.List([
+            kicad_sexpr.atom("junction"),
+            epro_at_2(m.at.x, m.at.y),
+            kicad_sexpr.atoms("diameter", ["0"]),
+            kicad_sexpr.atoms("color", ["0", "0", "0", "0"]),
+        ]))
+    }
+    out
+}
+
+/// Reads an EasyEDA (JLCEDA) Pro v2 `.epro` / `.zip` schematic archive into a `SchDesign`.
+pub fn read_sch_easyeda_pro(name: str, data: [u8]) -> SchDesign fails { Broken } {
+    if !is_zip(data) { fail broken("") }
+    let members = zip_members(data)?
+    let index: Option<Member> = .None
+    for m in members {
+        if index.is_none() && m.name == "project.json" { index = .Some(m.clone()) }
+    }
+    let .Some(proj_m) = index else { fail broken("") }
+    let proj_text = std.text.from_utf8_slice(proj_m.open(data)?) ?? fail broken("")
+    let project = std.json.Value.parse(proj_text) catch { _ => fail broken("") }
+    let schs_v = project.get_view("schematics") ?? fail broken("")
+    let sch_keys = sorted_keys(schs_v.to_owned())
+    if sch_keys.is_empty() { fail broken("") }
+    let sch_id = sch_keys[0].clone()
+    let sch_obj = (schs_v.get_view(sch_id) ?? fail broken("")).to_owned()
+
+    let lib_name = pro_library(name)
+    let prj_syms = project.get_view("symbols") ?? fail broken("")
+    let prj_fps = project.get_view("footprints")
+    let prj_devs = project.get_view("devices")
+
+    // Load all .esym files in sorted UUID order (matching KiCad's std::map)
+    let sym_map: Map<str, EproSymInfo> = Map.new()
+    let design = SchDesign.new()
+    let sym_by_uuid: Map<str, u64> = Map.new()
+    for mi in 0..members.len() {
+        if members[mi].name.ends_with(".esym") { sym_by_uuid.insert(bare_stem(members[mi].name), mi) }
+    }
+    let sym_uuids = sym_by_uuid.keys()
+    sym_uuids.sort()
+    for sym_uuid in sym_uuids {
+        let mi = sym_by_uuid.lookup(sym_uuid) ?? continue
+        let m = members[mi].clone()
+        let .Some(sdata) = prj_syms.get_view(sym_uuid) else { continue }
+        let title = match sdata.get_view("display_title") {
+            .Some(.Str { value }) => value.clone(),
+            _ => match sdata.get_view("title") { .Some(.Str { value }) => value.clone(), _ => sym_uuid.clone() },
+        }
+        let desc = ""
+        let kw = ""
+        let fp_title = ""
+        let dev_attrs: Map<str, str> = Map.new()
+        if prj_devs is .Some(devs) {
+            for dk in sorted_keys(devs.to_owned()) {
+                if devs.get_view(dk) is .Some(dev) {
+                    if dev.get_view("attributes") is .Some(da) {
+                        if da.get_view("Symbol") is .Some(.Str { value }) {
+                            if value == sym_uuid {
+                                desc = match dev.get_view("desc") {
+                                    .Some(.Str { value }) => value.clone(),
+                                    _ => match dev.get_view("description") { .Some(.Str { value }) => value.clone(), _ => "" },
+                                }
+                                if dev.get_view("custom_tags") is .Some(.Str { value }) { kw = value.clone() }
+                                dev_attrs = epro_string_map(da.to_owned())
+                                if da.get_view("Footprint") is .Some(.Str { value }) {
+                                    if prj_fps is .Some(fps) {
+                                        if fps.get_view(value) is .Some(fpv) {
+                                            fp_title = match fpv.get_view("display_title") {
+                                                .Some(.Str { value }) => value.clone(),
+                                                _ => match fpv.get_view("title") { .Some(.Str { value }) => value.clone(), _ => "" },
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let blocks = json_blocks(m.open(data)?)?
+        let flat: Vec<std.json.Value> = []
+        for blk in blocks { for r in blk { flat.push(r.clone()) } }
+        let info = epro_parse_symbol(flat, title.clone(), lib_name.clone(), fp_title, desc, kw, dev_attrs)
+        let key = "$lib_name:${epro_lib_id_escape(title)}"
+        design.looks.insert(key, info.tree.clone())
+        design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(title), tree: info.tree.clone() })
+        sym_map.insert(sym_uuid.clone(), move info)
+    }
+
+    // Collect sheet list for chosen schematic
+    let sheet_metas: Vec<(i64, str)> = []
+    if sch_obj.get_view("sheets") is .Some(sh_arr) {
+        for i in 0..cells(sh_arr.to_owned()) {
+            if (try cell(sh_arr.to_owned(), i)).ok() is .Some(so) {
+                let sid = match so.get_view("id") { .Some(v) => v.as_i64() ?? 0, _ => 0 }
+                let sname = match so.get_view("name") { .Some(.Str { value }) => value.clone(), _ => "$sid" }
+                sheet_metas.push((sid, sname))
+            }
+        }
+    }
+
+    let multi = sheet_metas.len() > 1
+    let root_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("paper", ["A4"])]
+    let sub_sheets: Vec<SchSheet> = []
+
+    for m in members {
+        if !m.name.ends_with(".esch") { continue }
+        let norm = m.name.replace("\\", "/")
+        let parts = norm.split("/")
+        if parts.len() < 3 { continue }
+        if parts[1] != sch_id { continue }
+        let sid_str = bare_stem(parts[2])
+        let sid = (try std.text.parse_i64(sid_str)).ok() ?? -1
+        let found_name: Option<str> = .None
+        for sm in sheet_metas { if sm.0 == sid { found_name = .Some(sm.1.clone()); break } }
+        let .Some(sname) = found_name else { continue }
+        let blocks = json_blocks(m.open(data)?)?
+        let flat: Vec<std.json.Value> = []
+        for blk in blocks { for r in blk { flat.push(r.clone()) } }
+        let items = epro_parse_sheet(flat, project, sym_map, mut design.looks, lib_name.clone())
+        if multi {
+            let fname = "${sid}_${epro_escape_filename(sname)}.kicad_sch"
+            let sx: i64 = 200 * EPRO_MIL_NM
+            let sy: i64 = 200 * EPRO_MIL_NM + (150 * EPRO_MIL_NM + 200 * EPRO_MIL_NM) * (sid - 1)
+            root_items.push(.List([
+                kicad_sexpr.atom("sheet"),
+                epro_at_2(sx, sy),
+                kicad_sexpr.atoms("size", [epro_mm(500 * EPRO_MIL_NM), epro_mm(150 * EPRO_MIL_NM)]),
+                kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
+                .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["solid"])]),
+                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
+                kicad_sexpr.strings("page", ["$sid"]),
+                epro_prop_tree("Sheetname", sname, sx, sy - 711600, 0, false, EproFont { halign: -1, valign: 1 }, false),
+                epro_prop_tree("Sheetfile", fname.clone(), sx, sy + 150 * EPRO_MIL_NM + 584600, 0, false, EproFont { halign: -1, valign: -1 }, false),
+            ]))
+            sub_sheets.push(SchSheet { file: fname, items })
+        } else {
+            root_items = move items
+        }
+    }
+
+    design.sheets.push(SchSheet { file: "", top: true, items: move root_items })
+    for sub in move sub_sheets { design.sheets.push(move sub) }
+    design
+}

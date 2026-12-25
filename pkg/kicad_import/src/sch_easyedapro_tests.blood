@@ -1,0 +1,172 @@
+namespace kicad_import
+
+// Unit tests for EasyEDA (JLCEDA) Pro v2 (.epro) and v3 (.epro2) schematic importers.
+
+fn epro_test_crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xffffffff
+    for b in data {
+        c = c ^ (b.to_u32())
+        for _ in 0..8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xedb88320 } else { c = c >> 1 }
+        }
+    }
+    c ^ 0xffffffff
+}
+
+fn epro_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+fn epro_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+/// Build an uncompressed (stored) ZIP archive from `(name, content)` pairs.
+fn epro_make_zip(entries: [(str, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd: Vec<u8> = []
+    let count: u16 = 0
+    for (name, body) in entries {
+        let off = out.len().to_u32()
+        let nb = std.bytes.of_str(name)
+        let bb = std.bytes.of_str(body)
+        let crc = epro_test_crc32(bb)
+        let sz = bb.len().to_u32()
+        let nlen = nb.len().to_u16()
+        // Local file header
+        epro_push_u32(mut out, 0x04034b50)
+        epro_push_u16(mut out, 20)
+        epro_push_u16(mut out, 0)
+        epro_push_u16(mut out, 0) // store
+        epro_push_u16(mut out, 0)
+        epro_push_u16(mut out, 0)
+        epro_push_u32(mut out, crc)
+        epro_push_u32(mut out, sz)
+        epro_push_u32(mut out, sz)
+        epro_push_u16(mut out, nlen)
+        epro_push_u16(mut out, 0)
+        for b in nb { out.push(b) }
+        for b in bb { out.push(b) }
+        // Central directory header
+        epro_push_u32(mut cd, 0x02014b50)
+        epro_push_u16(mut cd, 20)
+        epro_push_u16(mut cd, 20)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u32(mut cd, crc)
+        epro_push_u32(mut cd, sz)
+        epro_push_u32(mut cd, sz)
+        epro_push_u16(mut cd, nlen)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u16(mut cd, 0)
+        epro_push_u32(mut cd, 0)
+        epro_push_u32(mut cd, off)
+        for b in nb { cd.push(b) }
+        count += 1
+    }
+    let cd_off = out.len().to_u32()
+    let cd_sz = cd.len().to_u32()
+    for b in cd { out.push(b) }
+    // End of central directory
+    epro_push_u32(mut out, 0x06054b50)
+    epro_push_u16(mut out, 0)
+    epro_push_u16(mut out, 0)
+    epro_push_u16(mut out, count)
+    epro_push_u16(mut out, count)
+    epro_push_u32(mut out, cd_sz)
+    epro_push_u32(mut out, cd_off)
+    epro_push_u16(mut out, 0)
+    out
+}
+
+test "easyedapro v2 schematic import parses symbol, component, wire, label, and power" {
+    let proj = r#"{
+        "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
+        "symbols": { "sym1": { "title": "R_0603", "type": 2 }, "pwr1": { "title": "GND", "type": 18 } },
+        "footprints": { "fp1": { "title": "R0603" } },
+        "devices": { "dev1": { "title": "R_10K", "attributes": { "Symbol": "sym1", "Footprint": "fp1", "Value": "10k" } } }
+    }"#
+    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"R_0603.1\",{}]\n[\"RECT\",\"r1\",-10,-5,10,5,0,0,0,\"st1\",0]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a2\",\"p1\",\"Pin Name\",\"1\",false,false,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a3\",\"p2\",\"Pin Number\",\"2\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a4\",\"p2\",\"Pin Name\",\"2\",false,false,null,null,0,\"\",0]\n"
+    let pwr1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":18}]\n[\"PART\",\"GND.1\",{}]\n[\"ATTR\",\"pa1\",\"\",\"Global Net Name\",\"GND\",false,true,0,-10,0,\"\",0]\n[\"PIN\",\"pp1\",1,1,0,0,10,270,null,0,0]\n[\"ATTR\",\"pa2\",\"pp1\",\"Pin Number\",\"1\",false,false,null,null,0,\"\",0]\n"
+    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"R_0603.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Device\",\"dev1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca3\",\"c1\",\"Designator\",\"R1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"ca4\",\"c1\",\"Value\",\"10k\",false,true,100,85,0,\"\",0]\n[\"COMPONENT\",\"c2\",\"GND.1\",80,80,0,0,{},0]\n[\"ATTR\",\"ca5\",\"c2\",\"Symbol\",\"pwr1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca6\",\"c2\",\"Global Net Name\",\"GND\",false,true,80,70,0,\"\",0]\n[\"WIRE\",\"w1\",[[80,100,80,80]],\"\",0]\n[\"ATTR\",\"wa1\",\"w1\",\"NET\",\"VIN\",false,true,80,90,0,\"\",0]\n"
+    let zip = epro_make_zip([
+        ("project.json", proj),
+        ("SYMBOL/sym1.esym", sym1),
+        ("SYMBOL/pwr1.esym", pwr1),
+        ("SHEET/s1/1.esch", esch),
+    ])
+    assert pro_version("demo.epro", zip) == 2
+    let d = read_sch_easyeda_pro("demo.epro", zip)?
+    assert d.sheets.len() == 1
+    assert d.parts.len() == 2
+    let syms: u64 = 0
+    let wires: u64 = 0
+    let labels: u64 = 0
+    for it in d.sheets[0].items {
+        if it.is("symbol") { syms += 1 }
+        if it.is("wire") { wires += 1 }
+        if it.is("label") { labels += 1 }
+    }
+    assert syms == 2 && wires == 1 && labels == 1
+}
+
+test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and netport" {
+    let epru = ""
+    for line in [
+        "{\"type\":\"DOCHEAD\"}||{\"docType\":\"SCH\",\"uuid\":\"sch1\"}|",
+        "{\"type\":\"META\",\"id\":\"m1\",\"ticket\":1}||{\"title\":\"MainSch\"}|",
+        "{\"type\":\"DOCHEAD\"}||{\"docType\":\"SYMBOL\",\"uuid\":\"sym1\"}|",
+        "{\"type\":\"META\",\"id\":\"m2\",\"ticket\":1}||{\"title\":\"R_0402\",\"docType\":2}|",
+        "{\"type\":\"PART\",\"id\":\"R_0402.1\",\"ticket\":2}||{\"title\":\"R_0402.1\"}|",
+        "{\"type\":\"RECT\",\"id\":\"r1\",\"ticket\":3}||{\"partId\":\"R_0402.1\",\"dotX1\":-10,\"dotY1\":-5,\"dotX2\":10,\"dotY2\":5}|",
+        "{\"type\":\"PIN\",\"id\":\"p1\",\"ticket\":4}||{\"partId\":\"R_0402.1\",\"x\":-20,\"y\":0,\"length\":10,\"rotation\":0,\"pinShape\":\"NONE\"}|",
+        "{\"type\":\"ATTR\",\"id\":\"a1\",\"ticket\":5}||{\"partId\":\"R_0402.1\",\"parentId\":\"p1\",\"key\":\"Pin Number\",\"value\":\"1\",\"keyVisible\":false,\"valueVisible\":true}|",
+        "{\"type\":\"DOCHEAD\"}||{\"docType\":\"SYMBOL\",\"uuid\":\"np1\"}|",
+        "{\"type\":\"META\",\"id\":\"m3\",\"ticket\":1}||{\"title\":\"NetPort\",\"docType\":19}|",
+        "{\"type\":\"PART\",\"id\":\"NP.1\",\"ticket\":2}||{\"title\":\"NP.1\"}|",
+        "{\"type\":\"PIN\",\"id\":\"npp1\",\"ticket\":3}||{\"partId\":\"NP.1\",\"x\":0,\"y\":0,\"length\":10,\"rotation\":0,\"pinShape\":\"NONE\"}|",
+        "{\"type\":\"DOCHEAD\"}||{\"docType\":\"SCH_PAGE\",\"uuid\":\"pg1\"}|",
+        "{\"type\":\"META\",\"id\":\"m4\",\"ticket\":1}||{\"schematic\":\"sch1\",\"title\":\"Power\",\"zIndex\":1}|",
+        "{\"type\":\"COMPONENT\",\"id\":\"c1\",\"ticket\":2}||{\"partId\":\"R_0402.1\",\"x\":100,\"y\":100,\"rotation\":0,\"isMirror\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca1\",\"ticket\":3}||{\"parentId\":\"c1\",\"key\":\"Symbol\",\"value\":\"sym1\",\"keyVisible\":false,\"valueVisible\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca2\",\"ticket\":4}||{\"parentId\":\"c1\",\"key\":\"Designator\",\"value\":\"R1\",\"keyVisible\":false,\"valueVisible\":true,\"x\":100,\"y\":90}|",
+        "{\"type\":\"COMPONENT\",\"id\":\"c2\",\"ticket\":5}||{\"partId\":\"NP.1\",\"x\":80,\"y\":100,\"rotation\":0,\"isMirror\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca3\",\"ticket\":6}||{\"parentId\":\"c2\",\"key\":\"Symbol\",\"value\":\"np1\",\"keyVisible\":false,\"valueVisible\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca4\",\"ticket\":7}||{\"parentId\":\"c2\",\"key\":\"Name\",\"value\":\"SDA\",\"keyVisible\":false,\"valueVisible\":true}|",
+        "{\"type\":\"WIRE\",\"id\":\"w1\",\"ticket\":8}||{}|",
+        "{\"type\":\"LINE\",\"id\":\"l1\",\"ticket\":9}||{\"lineGroup\":\"w1\",\"startX\":80,\"startY\":100,\"endX\":60,\"endY\":100}|",
+        "{\"type\":\"DOCHEAD\"}||{\"docType\":\"SCH_PAGE\",\"uuid\":\"pg2\"}|",
+        "{\"type\":\"META\",\"id\":\"m5\",\"ticket\":1}||{\"schematic\":\"sch1\",\"title\":\"IO\",\"zIndex\":2}|",
+        "{\"type\":\"WIRE\",\"id\":\"w2\",\"ticket\":2}||{}|",
+        "{\"type\":\"LINE\",\"id\":\"l2\",\"ticket\":3}||{\"lineGroup\":\"w2\",\"startX\":10,\"startY\":10,\"endX\":40,\"endY\":10}|",
+    ] { epru.push(line); epru.push("\n") }
+    let zip = epro_make_zip([("project2.json", "{}"), ("design.epru", epru)])
+    assert pro_version("demo.epro2", zip) == 3
+    let d = read_sch_easyeda_pro_v3("demo.epro2", zip)?
+    assert d.sheets.len() == 2
+    assert d.sheets[1].file == "2_IO.kicad_sch"
+    let (syms, glabels, wires, subsheets) = (0u64, 0u64, 0u64, 0u64)
+    for it in d.sheets[0].items {
+        if it.is("symbol") { syms += 1 }
+        if it.is("global_label") { glabels += 1 }
+        if it.is("wire") { wires += 1 }
+        if it.is("sheet") { subsheets += 1 }
+    }
+    assert syms == 1 && glabels == 1 && wires == 1 && subsheets == 1
+}
+
+test "easyedapro rejects non-zip and empty archives cleanly" {
+    let bad = (try read_sch_easyeda_pro("bad.epro", std.bytes.of_str("not a zip"))).is_err()
+    assert bad
+    let empty_zip = epro_make_zip([("readme.txt", "hello")])
+    let empty_v3 = read_sch_easyeda_pro_v3("empty.epro2", empty_zip)?
+    assert empty_v3.sheets.is_empty()
+}
