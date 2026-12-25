@@ -6,6 +6,7 @@ pub struct StepOptions {
     pub arc_segments: u64 = 32
     pub include_components: bool = false
     pub strict_outline: bool = false
+    pub infer_outline: bool = false
 }
 
 @derive(Copy)
@@ -468,6 +469,41 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
     ordered
 }
 
+priv fn fallback_bbox(board: kicad_cli.model.BoardModel) -> kicad_cli.model.BBox {
+    // 1. Try any Edge.Cuts primitives (board + footprints, even if open/malformed).
+    let bb = kicad_cli.odb.strict_edge_bbox(board)
+    if bb.valid && bb.max_x > bb.min_x && bb.max_y > bb.min_y { return bb }
+    // 2. Fall back to KiCad's BOARD::ComputeBoundingBox(false, true) across physical items + text.
+    let pbb = kicad_cli.odb.board_physical_bbox(board)
+    if pbb.valid && pbb.max_x > pbb.min_x && pbb.max_y > pbb.min_y { return pbb }
+    // 3. Completely empty board: KiCad default (-1, -1) .. (+1, +1) mm.
+    kicad_cli.model.BBox { min_x: -1_000_000, min_y: -1_000_000, max_x: 1_000_000, max_y: 1_000_000, valid: true }
+}
+
+/// Board outline profiles, falling back to KiCad's inferred bounding rectangle (or 2x2 mm box)
+/// when Edge.Cuts has no closed outline (matching `BuildBoardPolygonOutlines(aInferOutlineIfNecessary=true)`).
+pub fn inferred_profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt2>> {
+    let real = profiles(board, arc_steps)
+    if !real.is_empty() { return real }
+    let bb = fallback_bbox(board)
+    // CCW rectangle in STEP Y-up coordinates (y_step = -y_kicad).
+    let outer: Vec<Pt2> = [
+        Pt2 { x: bb.min_x, y: -bb.max_y },
+        Pt2 { x: bb.max_x, y: -bb.max_y },
+        Pt2 { x: bb.max_x, y: -bb.min_y },
+        Pt2 { x: bb.min_x, y: -bb.min_y },
+    ]
+    let ordered: Vec<Vec<Pt2>> = [move outer]
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
+            if pad.drill_y_nm <= 0 { continue }
+            ordered.push(slot(pad, std.num.max(arc_steps, 8)))
+        }
+    }
+    ordered
+}
+
 // Clockwise inner loop made from the two semicircles of a rotated slot.
 priv fn slot(p: kicad_cli.model.Pad, steps: u64) -> Vec<Pt2> {
     let pi = 3.141592653589793
@@ -771,7 +807,7 @@ priv fn board_rep(mut w: StepWriter, board: kicad_cli.model.BoardModel, opts: St
     if opts.drill_origin { w.offset_x = -board.aux_x; w.offset_y = board.aux_y }
 
     let thickness = kicad_cli.models3d_glb.body_nm(board)
-    let poly = profiles(board, opts.arc_segments)
+    let poly = if opts.infer_outline { inferred_profiles(board, opts.arc_segments) } else { profiles(board, opts.arc_segments) }
     if poly.is_empty() { return 0 }
     let board_brep = emit_prism_solid(mut w, board, poly, 0, thickness, "PCB")
 
@@ -906,6 +942,15 @@ test "an open outline cannot turn into an invented rectangular substrate" {
     assert export_step_default(board).is_empty()
     let non_strict = export_step(board, StepOptions {})
     assert non_strict.contains("ISO-10303-21;") && !non_strict.contains("MANIFOLD_SOLID_BREP")
+    // Explicit infer_outline matches KiCad's BuildBoardPolygonOutlines(aInferOutlineIfNecessary=true).
+    let inferred = export_step(board, StepOptions { infer_outline: true })
+    assert inferred.contains("MANIFOLD_SOLID_BREP")
+    let empty_src = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#
+    let empty_board = kicad_cli.model.checked_board(empty_src, "empty")?
+    let inf = inferred_profiles(empty_board, 16)
+    assert inf.len() == 1 && inf[0].len() == 4
+    assert inf[0][0].x == -1_000_000 && inf[0][0].y == -1_000_000
+    assert inf[0][2].x == 1_000_000 && inf[0][2].y == 1_000_000
 }
 
 test "footprint Edge.Cuts outlines produce a real closed board profile" {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare odd uses of `pcb export` and `sch export` to PNG, SVG, PDF and PostScript with kicad-cli's: exit code, what is
-printed, files, and the bytes of PNG files (the others have the time in them; their own checks compare what they draw).
+"""Compare odd uses of `pcb export` and `sch export` to PNG, SVG, PDF and PostScript, and `sch export` to DXF, with
+kicad-cli's: exit code, what is printed, files, the bytes of PNG files and the entities of DXF files (the others have the
+time in them; their own checks compare what they draw).
 
     plot_opts.py BLOOD_CLI [FORMAT ...] [WORD]      (only cases that have WORD)
 
@@ -8,6 +9,9 @@ The companion KiCad is switched off, so what isn't done natively shows as a diff
 """
 import concurrent.futures as cf, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from sch_dxf_diff import drawing
 
 ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
 ROOT = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, cwd=Path(__file__).parent).stdout.strip()).parent
@@ -42,12 +46,19 @@ CASES = [
 ]
 
 
-FORMATS = ["png", "svg", "pdf", "ps"]
+FORMATS = ["png", "svg", "pdf", "ps", "dxf"]
+CASES += [
+    ("sch", [], REF / "demos/complex_hierarchy/ampli_ht.kicad_sch"), ("sch", ["-t", "_builtin_classic", "-o", "o/"], S), ("sch", ["-b", "-t", "_builtin_classic", "-o", "o/"], S),
+    ("sch", ["-e", "-o", "o/"], S), ("sch", ["-o", "o/"], REF / "qa/data/cli/variants/variants.kicad_sch"),
+    ("sch", ["--variant", "Variant 1", "-o", "o/"], REF / "qa/data/cli/variants/variants.kicad_sch"),
+]
 
 
 def for_format(case, fmt):
     """The same case for another format, or None when it is about something only PNG has."""
     kind, args, file = case
+    if fmt == "dxf" and kind == "pcb":
+        return None
     if fmt == "png":
         return kind, "png", args, file
     args = list(args)
@@ -58,7 +69,7 @@ def for_format(case, fmt):
         del args[i:i + 2]
     if fmt == "pdf":
         args = [a + "x.pdf" if a.endswith("/") else a for a in args]
-    mode = {"svg": ["--mode-multi"], "pdf": ["--mode-separate"], "ps": ["--mode-multi"]}[fmt] if kind == "pcb" else []
+    mode = {"svg": ["--mode-multi"], "pdf": ["--mode-separate"], "ps": ["--mode-multi"], "dxf": []}[fmt] if kind == "pcb" else []
     if mode and "-o" in args and fmt == "pdf":
         args = [a[:-5] if a.endswith("x.pdf") else a for a in args]
     return kind, fmt, mode + args, file
@@ -85,6 +96,14 @@ def one(cli, case):
         a, b = want[3].get(n), got[3].get(n)
         if (a is None) != (b is None) or case[1] == 'png' and a != b:
             notes.append(f"{n}: {'only ours' if a is None else 'missing' if b is None else 'other bytes'}")
+        elif case[1] == "dxf":
+            with tempfile.TemporaryDirectory(prefix="pngo_") as d:
+                both = [Path(d) / "a", Path(d) / "b"]
+                for path, data in zip(both, (a, b)):
+                    path.write_bytes(data)
+                x, y = map(drawing, both)
+            if x != y:
+                notes.append(f"{n}: {(x - y).total()} entities missing, {(y - x).total()} extra: {(x - y).most_common(1)} / {(y - x).most_common(1)}")
     return notes, len(want[3])
 
 

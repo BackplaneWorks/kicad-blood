@@ -367,83 +367,14 @@ priv fn Dxf.path(mut d: Dxf, pts: [kicad_plot.P], closed: bool) {
     if closed { d.line(pts[pts.len()-1],pts[0]) }
 }
 
-// DXF_PLOTTER::PlotPoly unions the base with a round stroke on each
-// supplied edge. Round twice, once in the horizontal frame and once after
-// rotation, as TransformOvalToPolygon does for ERROR_INSIDE.
-priv fn stroke_ring(a: kicad_plot.P, b: kicad_plot.P, radius: i64) -> Vec<pcbnew.polygon.Point> {
-    let p = if a.x <= b.x { a } else { b }
-    let q = if a.x <= b.x { b } else { a }
-    let dx = (q.x-p.x).to_f64()
-    let dy = (q.y-p.y).to_f64()
-    let length = std.f64.sqrt(dx*dx + dy*dy)
-    let points: Vec<pcbnew.polygon.Point> = []
-    if length == 0.0 { return points }
-    let r = radius.to_f64()
-    let pi = 3.141592653589793
-    let count: u64 = if r <= 50.0 { 8 } else { std.f64.round(pi/std.f64.acos(1.0-50.0/r)).to_u64() }
-    let half = ((count+7)/8)*4
-    for side in 0..2 {
-        let sign = if side == 0 { 1.0 } else { -1.0 }
-        let base = if side == 0 { std.f64.round(length) } else { 0.0 }
-        for j in 0..(half+2) {
-            let t = if j == 0 { 0.0 } else if j == half+1 { pi } else { pi*(j.to_f64()-0.5)/half.to_f64() }
-            let x = base + sign*std.f64.round(r*std.f64.sin(t))
-            let y = sign*std.f64.round(r*std.f64.cos(t))
-            points.push(pcbnew.polygon.point(p.x + std.f64.round((x*dx-y*dy)/length).to_i64(),
-                                             p.y + std.f64.round((x*dy+y*dx)/length).to_i64()))
-        }
-    }
-    points
-}
-
-// Clipper2 uses nearbyint for intersections. The board polygon engine
-// rounds half units up. Recheck only crossings that could be half ties.
-priv fn even_crossing(p: pcbnew.polygon.Point, paths: [Vec<pcbnew.polygon.Point>]) -> kicad_plot.P {
-    let result = kicad_plot.P { x: p.x, y: p.y }
-    let edges: Vec<(i64,i64,i64,i64)> = []
-    for ring in paths {
-        for j in 0..ring.len() {
-            let a = ring[j]
-            if a.x == p.x && a.y == p.y { return result }
-            let b = ring[(j+1)%ring.len()]
-            if (p.x < a.x && p.x < b.x) || (p.x > a.x && p.x > b.x) { continue }
-            if (p.y < a.y && p.y < b.y) || (p.y > a.y && p.y > b.y) { continue }
-            let dx = b.x-a.x
-            let dy = b.y-a.y
-            let c = dx*(a.y-p.y)-dy*(a.x-p.x)
-            if 2*c.abs() <= dx.abs()+dy.abs() { edges.push((dx,dy,c,if a.y > b.y { a.x } else { b.x })) }
-        }
-    }
-    if edges.len() == 2 {
-        let (x,y,c,bottom) = edges[0]
-        let (u,v,k,other) = edges[1]
-        let det = x*v-y*u
-        if det != 0 {
-            // At a horizontal crossing TopX rounds the displacement
-            // from the bottom of the other edge, not its absolute X.
-            let origin = if y == 0 { other } else if v == 0 { bottom } else { 0 }
-            if (p.x-origin)%2 != 0 && 2*(c*u-k*x) == -det { result.x -= 1 }
-            if p.y%2 != 0 && 2*(c*v-k*y) == -det { result.y -= 1 }
-        }
-    }
-    result
-}
-
+// DXF_PLOTTER::PlotPoly for a filled shape with a line: the shape and a round stroke on each side in one outline.
 priv fn Dxf.filled(mut d: Dxf, pts: [kicad_plot.P], width: i64) {
-    let base: Vec<pcbnew.polygon.Point> = []
-    let strokes: Vec<Vec<pcbnew.polygon.Point>> = []
-    for i in 0..pts.len() {
-        base.push(pcbnew.polygon.point(pts[i].x,pts[i].y))
-        if i > 0 { strokes.push(stroke_ring(pts[i-1],pts[i],width/2)) }
-    }
-    let paths = pcbnew.polygon.boolean([move base],strokes,.Union)
-    for ring in paths {
-        let outline: Vec<kicad_plot.P> = []
-        for p in ring {
-            outline.push(even_crossing(p,strokes))
-        }
-        d.path(outline,true)
-    }
+    let base = kicad_plot.PolySet.new()
+    base.add(pts)
+    let strokes = kicad_plot.PolySet.new()
+    for i in 1..pts.len() { strokes.oval(pts[i-1],pts[i],width,50,0) }
+    let all = base.with(.Union,strokes).fractured()
+    if !all.polys.is_empty() { d.path(all.polys[0][0],true) }
 }
 
 priv fn Dxf.circle(mut d: Dxf, at: kicad_plot.P, diameter: i64, fill: bool) {
@@ -490,35 +421,8 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
     let d = Dxf { out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / c.per_mm }
     header(mut d.out, inks, bw)
     let styles: Vec<str> = ["CONTINUOUS","DASHED","DOTTED","DASHDOT","DIVIDE"]
-    // Separate color fills and their outlines can occur in different
-    // drawing passes. Suppress the fill in monochrome for stroked boxes.
-    let borders: Map<str,bool> = Map.new()
-    if bw {
-        for op in c.ops {
-            if !op.fill && op.pen.width > 0 && op.shape is .Rect(a,b) {
-                borders.insert("${a.x},${a.y},${b.x},${b.y}",true)
-            }
-        }
-    }
     for i in 0..c.ops.len() {
         let op = c.ops[i]
-        // SCH_SHEET draws the background immediately before the border.
-        // In monochrome KiCad skips the background pass.
-        if bw && op.fill && op.pen.width == 0 && op.shape is .Rect(a,b) {
-            if borders.get("${a.x},${a.y},${b.x},${b.y}") ?? false { continue }
-        }
-        if bw && i+1 < c.ops.len() && op.shape is .Rect(a,b) {
-            if c.ops[i+1].shape is .Rect(u,v) {
-                if a.x == u.x && a.y == u.y && b.x == v.x && b.y == v.y { continue }
-            }
-        }
-        // SCH_SHAPE omits device background fills in monochrome. The DXF
-        // circle writer handles only NO_FILL and FILLED_SHAPE, never a
-        // separate background pass. The schematic theme uses #ffffc2.
-        let color = op.pen.color
-        if op.fill && op.pen.width == 0 && color.r == 1.0 && color.g == 1.0 && color.b == 194.0 / 255.0 {
-            if bw || op.shape is .Circle(_,_) { continue }
-        }
         if !bw { d.layer = inks[nearest(inks,op.pen.color)].name.clone() }
         if op.pen.dash >= styles.len() { return .None }
         d.style = styles[op.pen.dash].clone()
@@ -549,8 +453,16 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
                 }
             }
             .Text(t) => {
-                for seg in font.strokes(t,op.pen.width) { d.line(seg.a,seg.b) }
+                if t.face == 0 {
+                    for seg in font.strokes(t,op.pen.width) { d.line(seg.a,seg.b) }
+                } else {
+                    for (pts,ring) in font.rings(t) { d.path(pts,ring) }
+                }
             }
+            .Bezier(_,_,_,_) => {
+                for bend in c.bends { if bend.0 == i { d.path(bend.1,op.fill) } }
+            }
+            .Flash(_,_) | .Curved(_) | .Pick | .Rest | .Polarity(_) | .Said(_,_) | .Hush => {}
             _ => return .None
         }
     }
@@ -558,52 +470,32 @@ priv fn draw_dxf(c: kicad_plot.Canvas, mut font: kicad_plot.Font, inks: [Ink], b
     .Some(d.out)
 }
 
-pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let rest: Vec<str> = []
-    let bw = false
-    let selection = ""
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        if a == "-b" || a == "--black-and-white" { bw = true }
-        else if a == "--pages" && i < args.len() { selection = args[i].clone(); i += 1 }
-        else if a == "-n" || a == "--no-background-color" { return BRIDGE }
-        else { rest.push(a.clone()) }
-    }
-    let .Some(r) = read_request(rest,false) else { return BRIDGE }
-    let options = kicad_plot.SchematicOptions { default_hop: schematic_hop(), background: false, zero_pen: true, frame: r.frame, version: BUILD }
-    let pages = kicad_plot.plot_schematic(r.input,options) catch {
+pub fn schematic_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let .Some(r) = read_request(args, false) else { return BRIDGE }
+    if no_schematic(r.input) is .Some(code) { return code }
+    let bw = r.mono
+    let options = schematic_options(r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+    options.background = false
+    options.zero_pen = true
+    let font = kicad_plot.Font.new()
+    let pages = kicad_plot.plot_schematic_in(r.input, options, mut font) catch {
         kicad_plot.Unsupported { what } => return give_up(what)
     }
-    let dir = if r.out.is_empty() { "." } else { r.out.clone() }
+    if pages.is_empty() { return no_sheets() }
+    let dir = whole_path(r.out)
+    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
     let inks = palette()
-    let font = kicad_plot.Font.new()
-    let files: Vec<str> = []
-    let indices: Vec<u64> = []
-    for j in 0..pages.len() {
-        let page = pages[j]
-        let selected = selection.is_empty()
-        for part in selection.split(",") { if part.trim() == page.number { selected = true } }
-        if !selected { continue }
+    let done: Vec<(str, std.bytes.Bytes)> = []
+    for page in pages {
         for op in page.canvas.ops {
             if op.pen.dash > kicad_plot.DASHDOTDOT { return give_up("DXF dash style") }
-            match op.shape {
-                .Bezier(_,_,_,_) => return give_up("DXF Bezier"),
-                _ => {}
-            }
         }
-        let tail = sheet_tail(page.below)
-        files.push(std.path.join(dir,"${page.root}$tail.dxf"))
-        indices.push(j)
+        let .Some(dxf) = draw_dxf(page.canvas, mut font, inks, bw) else { return give_up("a shape in DXF") }
+        done.push((kicad_cli.paths.join(dir, "${page.root}${sheet_tail(page.below)}.dxf"), dxf))
     }
-    if files.len() == 0 { return BRIDGE }
-    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
-    for j in 0..files.len() {
-        let .Some(dxf) = draw_dxf(pages[indices[j]].canvas,mut font,inks,bw) else { return BRIDGE }
-        if !save(files[j],dxf) { return 1 }
-        let _ = try std.sys.Stdio.write_out("Plotted to '${files[j]}'.\n")
-    }
+    if !font.trouble.is_empty() { return give_up(font.trouble) }
+    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
 }
@@ -628,14 +520,29 @@ test "schematic DXF uses millimetres, legacy colors and owned semicircles" {
     assert(text.contains("50\n-100.00000000\n51\n-10.00000000\n"))
 }
 
-test "schematic DXF rounds exact polygon half ties to even and preserves endpoints" {
-    // The two diagonals cross at (2.5, 3.5).
-    let lines: Vec<Vec<pcbnew.polygon.Point>> = [
-        [pcbnew.polygon.point(0,1), pcbnew.polygon.point(5,6), pcbnew.polygon.point(5,1)],
-        [pcbnew.polygon.point(0,6), pcbnew.polygon.point(5,1), pcbnew.polygon.point(0,1)]
-    ]
-    let q = even_crossing(pcbnew.polygon.point(3,4),lines)
-    assert(q.x == 2 && q.y == 4)
-    let a = even_crossing(pcbnew.polygon.point(5,1),lines)
-    assert(a.x == 5 && a.y == 1)
+priv fn lines_of(pts: Vec<kicad_plot.P>) -> u64 {
+    let c = kicad_plot.Canvas.new(10000.0)
+    c.poly(pts.clone(),true,2000)
+    let font = kicad_plot.Font.new()
+    let .Some(bytes) = draw_dxf(c,mut font,palette(),false) else { return 0 }
+    bytes.into_str_lossy().split("\nLINE\n").len() - 1
+}
+
+test "a filled shape in a schematic DXF has the round pen also where two points are equal" {
+    let a = kicad_plot.P { x: 0, y: 0 }
+    let b = kicad_plot.P { x: 100000, y: 30000 }
+    let e = kicad_plot.P { x: 70000, y: 100000 }
+    let once = lines_of([a,b,e,a])
+    assert once > 12
+    // The dot adds corners of its own to those of the strokes.
+    assert lines_of([a,b,b,e,a]) > once
+    assert lines_of([a,b]) > 4
+}
+
+test "sch export dxf refuses what is no schematic" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("/a.kicad_sch", std.bytes.of_str("hello"))?
+        assert schematic_dxf(["sch","export","dxf","/a.kicad_sch"]) == 3
+        assert schematic_dxf(["sch","export","dxf","/b.kicad_sch"]) == 3
+    }
 }
