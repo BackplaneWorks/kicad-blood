@@ -439,6 +439,50 @@ fn meet(a: &[XY], b: &[XY]) -> Option<XY> {
     })
 }
 
+/// What the person starts with the plan and the board, or ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    Route,
+    Check,
+    Stop,
+}
+/// What the board's own connections and rules say about the nets of a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Found {
+    pub ok: bool,
+    /// Nets with a connection missing.
+    pub open: i64,
+    pub errors: i64,
+    /// The shortest and the longest net, in mm.
+    pub low: f64,
+    pub high: f64,
+}
+/// A plan compared with the board, as both were then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checked {
+    pub board: PathBuf,
+    pub revision: u64,
+    pub groups: Vec<Group>,
+    pub found: HashMap<String, Found>,
+}
+impl Plan {
+    /// Of these the ones to route, or all that is approved when none is picked. The first are
+    /// those that were routed before or failed, and need a new start.
+    pub fn to_route(&self, picked: &BTreeSet<String>) -> Result<(BTreeSet<String>, Vec<String>), String> {
+        let corridors = self.corridors.iter().map(|c| (&c.id, c.status, true));
+        let items: Vec<_> = corridors.chain(self.planes.iter().map(|p| (&p.id, p.status, false))).filter(|i| picked.is_empty() || picked.contains(i.0)).collect();
+        let ready = |s: Status| matches!(s, Status::Approved | Status::Routing);
+        // A plane that is there already would be poured twice.
+        let again = |s: Status, corridor: bool| !picked.is_empty() && (s == Status::Failed || corridor && s.done());
+        let anew: BTreeSet<String> = items.iter().filter(|i| again(i.1, i.2)).map(|i| i.0.clone()).collect();
+        let ids: Vec<String> = items.iter().filter(|i| ready(i.1) || again(i.1, i.2)).map(|i| i.0.clone()).collect();
+        if ids.is_empty() {
+            return Err(if picked.is_empty() { "Nothing in the plan is approved yet. Approve what is to be routed" } else { "Approve what you picked first. Only that is routed" }.into());
+        }
+        Ok((anew, ids))
+    }
+}
+
 /// What the person decides about a plan.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
@@ -448,6 +492,8 @@ pub enum Decision {
     Lock(BTreeSet<String>),
     ApproveLayer(String),
     RejectLayer(String),
+    /// These were routed or failed, and are to be routed once more.
+    Again(BTreeSet<String>),
     /// Nothing that is not routed yet stays approved, and the agent plans anew.
     Replan,
     Shape(Change),
@@ -503,6 +549,10 @@ impl Plan {
                     constrain(&mut raw, "rejected", layer, &format!("the person rejected the plan for {layer}: re-plan it"));
                 }
                 (if yes { "approve_layer" } else { "reject_layer" }, vec![layer.clone()])
+            }
+            Decision::Again(ids) => {
+                each(&mut raw, ids, |v, _| v["status"] = json!("approved"));
+                ("approve", ids.iter().cloned().collect())
             }
             Decision::Replan => {
                 for key in ["corridors", "planes", "layers"] {
@@ -770,6 +820,19 @@ pub(crate) mod tests {
 
     pub(crate) fn ids(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_what_is_approved_is_routed() {
+        let plan = Plan::parse(SAMPLE).unwrap();
+        let ids = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        // c-1 is proposed, c-2 routed and the plane approved.
+        assert_eq!(plan.to_route(&ids(&[])).unwrap(), (ids(&[]), vec!["p-1".to_string()]));
+        assert!(plan.to_route(&ids(&["c-1"])).unwrap_err().starts_with("Approve what you picked"));
+        let (anew, now) = plan.to_route(&ids(&["c-1", "c-2"])).unwrap();
+        assert_eq!((&anew, now), (&ids(&["c-2"]), vec!["c-2".to_string()]));
+        let plan = plan.decide(&Decision::Again(anew)).unwrap();
+        assert_eq!((plan.corridors[0].status, plan.corridors[1].status), (Status::Proposed, Status::Approved));
     }
 
     #[test]

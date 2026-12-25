@@ -265,6 +265,52 @@ pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
     answer_from(request, waited, || None)
 }
 
+/// What the person asks for with a button here and the server does, such as routing the plan. The
+/// edits are the person's own. Gives the answer's message. Blocks as `answer` does.
+pub(crate) fn person_call(kind: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let a = library()?;
+    let start = Instant::now();
+    loop {
+        let seen = bell();
+        let turn = take(false);
+        let answer = if prepare(a, false)? {
+            let (server, person) = {
+                let desk = lock(&DESK);
+                (desk.server, desk.person.clone())
+            };
+            dispatch(a, server, &call(&person, kind, body), start.elapsed())?.map(|answer| (answer, person))
+        } else {
+            None
+        };
+        drop(turn);
+        match answer {
+            Some((Answer::Reply(bytes), person)) => {
+                ring();
+                return message(&bytes).map_err(|e| e.replace(&person, "the person"));
+            }
+            Some((Answer::Later(limit), _)) => wait(seen, limit),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+fn message(reply: &[u8]) -> Result<Vec<u8>, String> {
+    match part(reply, 3) {
+        Some(any) => Ok(part(any, 2).unwrap_or_default().to_vec()),
+        None => {
+            let why = part(reply, 2).and_then(|status| texts(status, 2).pop());
+            Err(why.unwrap_or_else(|| "The engine gave no answer".into()))
+        }
+    }
+}
+/// Names an open board, as KiCad's API does.
+pub(crate) fn board_spec(path: &Path) -> Vec<u8> {
+    let path = canonical_path(path).unwrap_or_else(|_| strip_verbatim_prefix(path.to_owned()));
+    let of = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let dir = of(path.parent().map(Path::as_os_str));
+    // DOCTYPE_PCB, the file and its project's folder.
+    [vec![8, 3], field(4, of(path.file_name()).as_bytes()), field(5, &field(2, dir.as_bytes()))].concat()
+}
+
 // The authenticated hub also multiplexes agents. Only the exact person
 // alias on its registered connection gets the private desk identity.
 fn person_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
@@ -594,6 +640,55 @@ pub(crate) fn field(number: u64, data: &[u8]) -> Vec<u8> {
 fn call(client: &str, kind: &str, body: &[u8]) -> Vec<u8> {
     let any = [field(1, format!("type.googleapis.com/{kind}").as_bytes()), field(2, body)].concat();
     [field(1, &field(2, client.as_bytes())), field(2, &any)].concat()
+}
+/// The last number with this field number, 0 when there is none.
+pub(crate) fn number(b: &[u8], number: u64) -> u64 {
+    let mut found = 0;
+    each(b, |n, value, _| if n == number { found = value });
+    found
+}
+/// All texts with this field number.
+pub(crate) fn texts(b: &[u8], number: u64) -> Vec<String> {
+    let mut found = vec![];
+    each(b, |n, _, data| if n == number { found.extend(data.map(|d| String::from_utf8_lossy(d).into_owned())) });
+    found
+}
+/// Every field until the first that cannot be read: its number, then its value or its bytes.
+fn each<'a>(mut b: &'a [u8], mut see: impl FnMut(u64, u64, Option<&'a [u8]>)) {
+    fn int(b: &mut &[u8]) -> Option<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let (&c, rest) = b.split_first()?;
+            *b = rest;
+            n |= u64::from(c & 127) << shift;
+            if c < 128 {
+                return Some(n);
+            }
+        }
+        None
+    }
+    while !b.is_empty() {
+        let Some(key) = int(&mut b) else { return };
+        let len = match key & 7 {
+            0 => {
+                let Some(value) = int(&mut b) else { return };
+                see(key >> 3, value, None);
+                continue;
+            }
+            1 => 8,
+            2 => match int(&mut b).and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => n,
+                None => return,
+            },
+            5 => 4,
+            _ => return,
+        };
+        let Some((data, rest)) = b.split_at_checked(len) else { return };
+        b = rest;
+        if key & 7 == 2 {
+            see(key >> 3, 0, Some(data));
+        }
+    }
 }
 /// The last length-delimited field with this number.
 pub(crate) fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {

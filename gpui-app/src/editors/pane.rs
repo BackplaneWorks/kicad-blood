@@ -3737,7 +3737,7 @@ impl KicadBloodPane {
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
             UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) | UiAction::DrawPlan { .. } | UiAction::AddPlanNote
-            | UiAction::SplitPlanGroup | UiAction::StepPlan { .. } => self.plan_action(action, cx),
+            | UiAction::SplitPlanGroup | UiAction::StepPlan { .. } | UiAction::RunPlan(_) => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();

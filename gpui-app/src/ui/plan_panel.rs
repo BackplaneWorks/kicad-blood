@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb, uniform_list};
 
-use crate::plan::{Change, Decision, Status, View, pick, problems_of};
+use crate::plan::{Change, Checked, Decision, Run, Status, View, pick, problems_of};
 use crate::theme::Theme;
 use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
@@ -19,6 +19,16 @@ pub struct PlanPanelState {
     pub view: Option<Arc<View>>,
     /// Why the board's plan cannot be shown.
     pub error: Option<String>,
+    pub run: Option<Running>,
+    pub checked: Option<Arc<Checked>>,
+}
+/// The plan is being routed or compared with the board.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pub what: Run,
+    /// The person wants it to end. The step under way is finished first.
+    pub stop: bool,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,16 +49,18 @@ struct Row {
     why: String,
 }
 
-fn rows(view: &View, hide_done: bool) -> Vec<Row> {
+fn rows(view: &View, checked: Option<&Checked>, hide_done: bool) -> Vec<Row> {
     let plan = &view.plan;
+    let found = |group: &str| checked.and_then(|c| c.found.get(group)).copied();
     let state = |s: Status, edited: bool| if s == Status::Proposed && edited { "edited" } else { s.name() };
     let trouble = |ids: &[&str]| {
         let all: Vec<_> = problems_of(&view.problems, ids).map(|p| p.text.clone()).collect();
         (all.len(), all.join("; "))
     };
     let measure = |c: &crate::plan::Corridor| {
-        let (group, &(low, high)) = (plan.group(&c.group)?, view.lengths.get(&c.group)?);
-        Some((group, low, high))
+        let measured = found(&c.group).filter(|f| f.high > 0.).map(|f| (f.low, f.high));
+        let (low, high) = measured.or_else(|| view.lengths.get(&c.group).copied())?;
+        Some((plan.group(&c.group)?, low, high))
     };
     let mut corridors: Vec<_> = plan.corridors.iter().collect();
     corridors.sort_by_key(|c| c.order);
@@ -56,7 +68,14 @@ fn rows(view: &View, hide_done: bool) -> Vec<Row> {
         .into_iter()
         .map(|c| {
             let nets = plan.group(&c.group).map_or(0, |g| g.nets.len());
-            let (problems, why) = trouble(&[&c.id, &c.group]);
+            let (mut problems, mut why) = trouble(&[&c.id, &c.group]);
+            if let Some(f) = found(&c.group) {
+                let said = [(f.open, "net not routed", "nets not routed"), (f.errors, "rule error", "rule errors")];
+                let mut all: Vec<_> = said.iter().filter(|s| s.0 > 0).map(|&(n, one, more)| format!("{n} {}", if n == 1 { one } else { more })).collect();
+                problems += all.len();
+                all.extend((!why.is_empty()).then_some(why));
+                why = all.join("; ");
+            }
             Row {
                 id: c.id.clone(),
                 order: if c.order > 0 { c.order.to_string() } else { String::new() },
@@ -188,6 +207,19 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
         .child(button("plan-plane", "Draw plane".into(), "Draw a plane region on the active layer (Ctrl+Shift+N)", false, Some(UiAction::DrawPlan { plane: true })))
         .child(button("plan-note", "Note".into(), "Write a note for the agent (N in plan view)", false, Some(UiAction::AddPlanNote)))
         .when(view.is_some(), |d| {
+            // Stop has a place of its own: a second click on Route is not one on it.
+            let start = |run| state.run.is_none().then_some(UiAction::RunPlan(run));
+            d.child(div().w(px(8.)))
+                .child(button("plan-route", "Route".into(), "Route what is approved, or only the picked items. Undo on the board takes a step back", false, start(Run::Route)))
+                .child(button("plan-check", "Check".into(), "Compare the plan with the board: connections, design rules, length and skew", false, start(Run::Check)))
+                .when_some(state.run.clone(), |d, run| {
+                    d.when(run.what == Run::Route, |d| {
+                        d.child(button("plan-stop", "Stop".into(), "End after the step under way. Route goes on from there", !run.stop, (!run.stop).then_some(UiAction::RunPlan(Run::Stop))))
+                    })
+                    .child(div().text_size(px(11.)).text_color(t.dim()).whitespace_nowrap().child(SharedString::from(run.text)))
+                })
+        })
+        .when(view.is_some(), |d| {
             d.child(div().w(px(8.)))
                 .child(button("plan-earlier", "Earlier".into(), "Route the picked corridors earlier ([ in plan view)", false, shape(some, &|ids| Change::Order { ids, later: false })))
                 .child(button("plan-later", "Later".into(), "Route the picked corridors later (] in plan view)", false, shape(some, &|ids| Change::Order { ids, later: true })))
@@ -218,10 +250,10 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
         .child(cell(64.).child("Layer"))
         .child(cell(90.).child("State"))
         .child(cell(60.).child("Routed"))
-        .child(cell(104.).id("plan-length").child("Length, mm").tooltip(tooltip("Estimated: along the corridor, then straight to the nearest pads. Red is longer than the group may be", None, t)))
+        .child(cell(104.).id("plan-length").child("Length, mm").tooltip(tooltip("Of the tracks once the plan was checked. Before, an estimate: along the corridor, then straight to the nearest pads. Red is longer than the group may be", None, t)))
         .child(cell(64.).id("plan-skew").child("Skew, mm").tooltip(tooltip("Between the shortest and the longest net. Red is more than the group may have", None, t)))
         .child(div().flex_1().child("Problems"));
-    let shown = Arc::new(view.as_ref().map(|v| rows(v, state.hide_done)).unwrap_or_default());
+    let shown = Arc::new(view.as_ref().map(|v| rows(v, state.checked.as_deref(), state.hide_done)).unwrap_or_default());
     let empty = match (&state.error, &view) {
         (Some(e), _) => Some(e.clone()),
         (None, None) => Some("This board has no routing plan yet. Draw a corridor or a plane, or let an agent propose one".into()),
@@ -303,10 +335,16 @@ mod tests {
         let problems = plan.problems(&Default::default(), 0.1);
         let lengths = [("g-1".to_string(), (20.5, 24.))].into();
         let view = View { plan, problems, lengths, layer: "F.Cu".into(), ..View::default() };
-        let all = rows(&view, false);
+        let all = rows(&view, None, false);
         let seen: Vec<_> = all.iter().map(|r| (r.name.as_str(), r.state, r.progress.as_str(), r.problems)).collect();
         assert_eq!(seen, [("DDR (2)", "proposed", "", 3), ("c-2", "routed", "3/4", 1), ("+1V8 plane", "approved", "", 0)]);
         assert_eq!((&all[0].length, &all[0].skew), (&("20.5 to 24.0".into(), false), &("3.50".into(), true)));
         assert!(all[0].why.starts_with("DDR crosses c-2 on F.Cu; "));
+        // What was measured on the board goes before what was estimated.
+        let found = crate::plan::Found { open: 1, errors: 2, low: 10., high: 10.5, ok: false };
+        let checked = Checked { found: [("g-1".to_string(), found)].into(), ..Checked::default() };
+        let all = rows(&view, Some(&checked), false);
+        assert_eq!((all[0].length.0.as_str(), all[0].skew.0.as_str(), all[0].problems), ("10.0 to 10.5", "0.50", 5));
+        assert!(all[0].why.starts_with("1 net not routed; 2 rule errors; DDR crosses"));
     }
 }

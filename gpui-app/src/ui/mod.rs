@@ -141,6 +141,8 @@ pub enum UiAction {
     SplitPlanGroup,
     /// Takes back the person's last change of the plan, or makes it again.
     StepPlan { again: bool },
+    /// Routes what is approved, compares the plan with the board, or ends either.
+    RunPlan(crate::plan::Run),
 
     // Properties Inspector
     SetProperty {

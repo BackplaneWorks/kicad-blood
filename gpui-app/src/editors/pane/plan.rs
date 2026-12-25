@@ -1,5 +1,8 @@
 //! The routing plan in the PCB editor: shown while its panel is open, and steered in plan view.
 //! Decisions come from the person's clicks and keys alone.
+#[path = "plan/run.rs"]
+mod run;
+
 use super::*;
 use crate::canvas::plan::{fit_beside, note_at, overview_at};
 use crate::plan::{Board, Change, Decision, Draft, For, PlanFile, View, matching};
@@ -120,6 +123,9 @@ impl KicadBloodPane {
                     }
                     made
                 });
+                // What was measured is no longer so once the board or the groups are others.
+                let revision = sheet.doc.revision();
+                self.ui.plan.checked.take_if(|c| c.revision != revision || c.board != sheet.doc.path() || view.as_ref().is_none_or(|v| v.plan.groups != c.groups));
                 self.ui.plan.alone &= view.is_some();
                 (self.ui.plan.view, self.ui.plan.error) = (view, sheet.plan.error.clone());
             }
@@ -208,6 +214,7 @@ impl KicadBloodPane {
                 }
             }
             UiAction::StepPlan { again } => self.step_plan(again),
+            UiAction::RunPlan(run) => self.run_plan(run, cx),
             _ => {}
         }
         self.watch_plan(cx);
@@ -229,6 +236,7 @@ impl KicadBloodPane {
             Decision::ApproveLayer(layer) => format!("Approved what is planned on {layer}"),
             Decision::RejectLayer(layer) => format!("Rejected what is planned on {layer}"),
             Decision::Shape(change) => shaped(change),
+            Decision::Again(ids) => format!("{} to be routed again", counted(ids.len())),
             Decision::Replan => "Asked for a new plan. Nothing unrouted is approved any more".into(),
         };
         // What was drawn is picked, so that it can be moved right away.
