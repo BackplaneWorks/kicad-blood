@@ -1,7 +1,7 @@
 //! Dragging a track or a via with everything on it: the run of tracks from one joint to the next
 //! is bent anew at 45 degrees, as KiCad's `PNS::DRAGGER` does it, and what is in the way is pushed
 //! aside or stops it, by how tracks are drawn.
-use super::arc_drag::{Bend, Bent};
+use super::arc_drag::{Bend, Bent, Stretch, stretches};
 use super::board_edits::Batch;
 use super::drag_shapes::{self, nm, plain};
 use super::exposed;
@@ -939,7 +939,9 @@ impl Doc {
             let (Some(&first), Some(&last)) = (hit.first(), hit.last()) else { continue };
             let end = line.len() - 1;
             let mut done = None;
-            for wide in 0..=2 {
+            // The short runs of a curve are left farther out, to where there is room to turn off.
+            let curved = matches!(held.grip, Grip::Arc { .. });
+            for wide in if curved { vec![0, 1, 2, 4, 8, 16, end] } else { vec![0, 1, 2] } {
                 let (s, e) = (first.saturating_sub(wide), (last + 1 + wide).min(end));
                 let straight = self.legs(&[line[s], line[e]], run.width, mask)?;
                 if let Some(way) = self.walk(&run.net, &straight, 0., None)?.filter(|w| w.last().is_some_and(|l| away(*l, line[e]) < 2e-6)) {
@@ -1043,7 +1045,7 @@ impl Doc {
             }
         }
         // Round what is in the way, or does not give way.
-        if !out.clear && !matches!(held.grip, Grip::Arc { .. }) && let Some(round) = self.around(held, &lines, out.to)? {
+        if !out.clear && let Some(round) = self.around(held, &lines, out.to)? {
             (out.clear, out.round, lines) = (true, true, round);
         }
         // A via goes to the nearest place that has room for it and its tracks.
@@ -1054,6 +1056,47 @@ impl Doc {
         }
         out.runs = held.runs.iter().zip(lines).map(|(r, l)| (r.layer.clone(), r.width, l)).collect();
         Ok(out)
+    }
+
+    /// Write a curved track that goes round something: what is left of the curve, and straight tracks.
+    fn lead_round(&mut self, id: u64, on: &[Option<u64>; 2], line: &[Stretch], batch: &mut Batch) -> R<()> {
+        let raw = self.get(id)?;
+        let arc = self.expression(raw)?;
+        let long = |s: &Stretch| if let Stretch::Arc([a, _, b]) = s { away(*a, *b) } else { -1. };
+        // The longest curve is still the one that was there, and so are the tracks at both ends.
+        let main = (0..line.len()).max_by(|a, b| long(&line[*a]).total_cmp(&long(&line[*b]))).filter(|k| long(&line[*k]) >= 0.);
+        let mut ends = on.map(|t| t.map(|t| Ok::<_, String>((t, self.get(t)?))).transpose());
+        for (k, one) in line.iter().enumerate() {
+            let old = [(0, 0), (1, line.len() - 1)].into_iter().filter(|e| e.1 == k).find_map(|e| ends[e.0].as_mut().ok()?.take());
+            let mut n = match (one, old) {
+                (Stretch::Straight(_), Some((_, raw))) => self.expression(raw)?,
+                (Stretch::Arc(_), old) => {
+                    batch.gone.extend(old.map(|o| o.1));
+                    arc.clone()
+                }
+                (Stretch::Straight(_), None) => straight(arc.clone()),
+            };
+            let kept = matches!((one, old), (Stretch::Straight(_), Some(_))) || main == Some(k);
+            if !kept {
+                super::placement::renew(&mut n);
+                batch.born.extend(board_edits::identity(&n).map(|u| (u.arg(0), id)));
+            }
+            let points: &[(&str, XY)] = match one {
+                Stretch::Straight([a, b]) => &[("start", *a), ("end", *b)],
+                Stretch::Arc([a, m, b]) => &[("start", *a), ("mid", *m), ("end", *b)],
+            };
+            for (key, p) in points {
+                n.set(place(key, *p));
+            }
+            batch.put.push(n);
+        }
+        for end in ends {
+            batch.gone.extend(end?.map(|e| e.1));
+        }
+        if main.is_none() {
+            batch.gone.push(raw);
+        }
+        Ok(())
     }
 
     /// Write a curved track with another radius, and what it runs on into.
@@ -1201,7 +1244,11 @@ impl Doc {
         }
         let mut own_part = Batch::default();
         if let Grip::Arc { bend, id, on } = &held.grip {
-            self.bend_track(bend, *id, on, bend.through(lead.to), &mut own_part)?;
+            match (bend.through(lead.to), lead.round) {
+                (Bent::Arc(arc), true) => self.lead_round(*id, on, &stretches(&lead.runs[0].2, arc), &mut own_part)?,
+                (Bent::Corner(p), true) => self.lead_round(*id, on, &stretches(&lead.runs[0].2, [p; 3]), &mut own_part)?,
+                (bent, false) => self.bend_track(bend, *id, on, bent, &mut own_part)?,
+            }
         }
         self.write_runs(&held, &lead, ids, &mut own_part)?;
         let Batch { mut put, gone, born, .. } = own_part;

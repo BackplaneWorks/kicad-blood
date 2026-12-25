@@ -123,6 +123,52 @@ impl Bend {
     }
 }
 
+/// A stretch of a line that partly runs along an arc.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Stretch {
+    Straight([XY; 2]),
+    Arc([XY; 3]),
+}
+/// What of a line lies on this arc, whose short runs it has, as arcs again; the rest as it is.
+pub(super) fn stretches(line: &[XY], arc: [XY; 3]) -> Vec<Stretch> {
+    let on = curve(arc);
+    let same = |p: XY, q: XY| sub(p, q)[0].hypot(sub(p, q)[1]) < 1.5e-6;
+    let place = |p: XY| on.iter().position(|q| same(*q, p));
+    let mut out = vec![];
+    let mut i = 0;
+    while i + 1 < line.len() {
+        // As far as it goes from one of its points to the next.
+        let first = place(line[i]);
+        let mut far = i;
+        while let (Some(k), Some(n)) = (first, line.get(far + 1).and_then(|p| place(*p))) {
+            if n != k + far + 1 - i {
+                break;
+            }
+            far += 1;
+        }
+        if let (Some(k), true) = (first, far > i) {
+            let n = k + far - i;
+            // The middle is one of its points, or halfway between two that are on it.
+            let mid = if (k, n) == (0, on.len() - 1) { arc[1] } else { halfway(arc, on[k], on[n]) };
+            out.push(Stretch::Arc([line[i], mid, line[far]]));
+            i = far;
+        } else {
+            out.push(Stretch::Straight([line[i], line[i + 1]]));
+            i += 1;
+        }
+    }
+    out
+}
+/// The point of an arc of less than half a circle that is halfway between two on it.
+fn halfway([a, m, b]: [XY; 3], p: XY, q: XY) -> XY {
+    let (u, v) = (sub(m, a), sub(b, a));
+    let det = 2. * cross(u, v);
+    let c = [a[0] + (v[1] * dot(u, u) - u[1] * dot(v, v)) / det, a[1] + (u[0] * dot(v, v) - v[0] * dot(u, u)) / det];
+    let r = sub(a, c)[0].hypot(sub(a, c)[1]);
+    let way = [0, 1].map(|k| sub(p, c)[k] + sub(q, c)[k]);
+    unit(way).map_or(m, |w| drag_shapes::nm(at(c, w, r)))
+}
+
 /// An arc as short straight runs, no more than 2 µm off it.
 pub(super) fn curve([a, m, b]: [XY; 3]) -> Vec<XY> {
     let (u, v) = (sub(m, a), sub(b, a));
@@ -148,6 +194,24 @@ pub(super) fn curve([a, m, b]: [XY; 3]) -> Vec<XY> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_left_of_an_arc_is_an_arc() {
+        let k = 2. - 2f64.sqrt();
+        let arc = [[2., 0.], [k, k], [0., 2.]];
+        let on = curve(arc);
+        let whole: Vec<XY> = [[5., 0.]].into_iter().chain(on.iter().copied()).chain([[0., 5.]]).collect();
+        assert_eq!(stretches(&whole, arc), [Stretch::Straight([[5., 0.], [2., 0.]]), Stretch::Arc(arc), Stretch::Straight([[0., 2.], [0., 5.]])]);
+        // It leaves the arc after three runs, and comes back for the last two.
+        let n = on.len();
+        let line: Vec<XY> = on[..4].iter().copied().chain([[1.5, 1.5]]).chain(on[n - 3..].iter().copied()).collect();
+        let all = stretches(&line, arc);
+        let [Stretch::Arc(a), Stretch::Straight(_), Stretch::Straight(_), Stretch::Arc(b)] = all[..] else { panic!("{all:?}") };
+        assert!(a[0] == on[0] && a[2] == on[3] && b[0] == on[n - 3] && b[2] == on[n - 1]);
+        for p in [a[1], b[1]] {
+            assert!((sub(p, [2., 2.])[0].hypot(sub(p, [2., 2.])[1]) - 2.).abs() < 2e-6, "{p:?} is off the arc");
+        }
+    }
 
     /// A quarter of a circle of radius 2 that rounds off the corner at 0, 0.
     fn quarter(next: [Option<XY>; 2]) -> Bend {
