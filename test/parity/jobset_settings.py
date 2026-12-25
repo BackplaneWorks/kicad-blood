@@ -76,10 +76,15 @@ for kind in ("svg", "pdf", "dxf", "ps"):
     CASES["sch_export_plot_" + kind] = ({"format": "post" if kind == "ps" else kind}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}, {"format": "pdf"}, {"format": "pdf", "plot_all": False, "sheet_path": AMPLI}] + SCH_PLOT
         + ([{"pdf_property_popups": False}, {"pdf_hierarchical_links": False}, {"pdf_metadata": False}] if kind == "pdf" else []))
 
+CASES["pcb_export_bom"] = (CASES["sch_export_bom"][0], list(CASES["sch_export_bom"][1]))
+CASES["pcb_export_png"] = ({**L, "dpi": 100}, [{}, {"gen_mode": "single"}, {"gen_mode": "single", "output_filename": "one.png"}, {"dpi": 150}, {"antialias": False}, {"use_background_color": False},
+    {"scale": 2.0}, {"scale": 0.0}, {"color_theme": "_builtin_classic"}]
+    + [{"use_drill_origin": True, **c} for c in ({"mirror": True}, {"plot_drawing_sheet": False}, {"plot_drawing_sheet": False, "mirror": True})] + PLOT)
+
 # A value KiCad does not know is the first of its words, which is seldom the usual one.
 for kind, keys in {"pcb_export_stats": "output_format units", "pcb_export_pos": "side units format", "pcb_export_dxf": "units gen_mode drill_shape", "pcb_export_pdf": "pdf_gen_mode drill_shape",
         "pcb_export_svg": "gen_mode drill_shape", "pcb_export_ps": "gen_mode drill_shape", "pcb_export_stackup": "output_format units", "pcb_drc": "units format", "sch_erc": "units format",
-        "pcb_export_drill": "format drill_origin units zero_format map_format", "sch_export_netlist": "format", "sch_export_bom": "filter_scope", "sch_export_plot_svg": "page_size format", "sch_export_plot_pdf": "page_size format"}.items():
+        "pcb_export_drill": "format drill_origin units zero_format map_format", "sch_export_netlist": "format", "sch_export_bom": "filter_scope", "pcb_export_bom": "filter_scope", "pcb_export_png": "gen_mode drill_shape", "sch_export_plot_svg": "page_size format", "sch_export_plot_pdf": "page_size format"}.items():
     for key in keys.split(): CASES[kind][1].extend({key: v, **({"generate_map": True} if key == "map_format" else {})} for v in ("no such word", 2))
 
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.

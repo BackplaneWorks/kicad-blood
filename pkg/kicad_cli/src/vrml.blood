@@ -120,17 +120,48 @@ priv fn vrml_model_stem(cache_key: str, fallback: str) -> str {
     if clean.is_empty() { "model".clone() } else { clean }
 }
 
-priv fn relative_url(out_path: str, file_path: str, models_relative: bool) -> str {
-    if !models_relative { return file_path.clone() }
-    let out_dir = kicad_cli.paths.parent(out_path)
-    if !out_dir.is_empty() {
-        let prefix = if out_dir.ends_with("/") { out_dir.clone() } else { "$out_dir/" }
-        if file_path.starts_with(prefix) {
-            return file_path[prefix.len()..file_path.len()].clone()
-        }
-    }
-    file_path.clone()
+/// The folder for the models as KiCad finds it: from the folder of the file that is written.
+priv fn models_folder(dir: str, out_path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = if std.path.is_abs_in(std.path.host_flavor(), dir) { dir.clone() } else { kicad_cli.paths.join(kicad_cli.paths.parent(out_path), dir) }
+    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+    kicad_cli.paths.portable(std.path.resolve(full) catch { _ => full })
 }
+
+/// What the file says of a model: its path, or the last folder and its name whatever folder that is.
+priv fn model_url(folder: str, name: str, models_relative: bool) -> str {
+    if models_relative { "${kicad_cli.paths.leaf(folder)}/$name" } else { kicad_cli.paths.join(folder, name) }
+}
+
+/// The turn (axis and angle) and the scales of a placed model, from its glTF matrix, in the axes of VRML.
+priv fn turn_and_scale(m: [f64]) -> ([f64; 4], [f64; 3]) {
+    let at: [u64; 3] = [0, 2, 1]
+    let sign: [f64; 3] = [1.0, -1.0, 1.0]
+    let t: Vec<f64> = []
+    for row in 0..3 { for col in 0..3 { t.push(sign[row] * sign[col] * m[at[col] * 4 + at[row]]) } }
+    let size: [f64; 3] = [1.0, 1.0, 1.0]
+    for col in 0..3 { size[col] = std.f64.sqrt(t[col] * t[col] + t[3 + col] * t[3 + col] + t[6 + col] * t[6 + col]) }
+    let det = t[0] * (t[4] * t[8] - t[5] * t[7]) - t[1] * (t[3] * t[8] - t[5] * t[6]) + t[2] * (t[3] * t[7] - t[4] * t[6])
+    if det < 0.0 { size[0] = -size[0] }
+    for col in 0..3 { if size[col] != 0.0 { for row in 0..3 { t[row * 3 + col] = t[row * 3 + col] / size[col] } } }
+    // By way of a quaternion, from its largest part.
+    let q: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let (a, b, c, trace) = (t[0], t[4], t[8], t[0] + t[4] + t[8])
+    if trace > a && trace > b && trace > c {
+        q = [t[7] - t[5], t[2] - t[6], t[3] - t[1], 1.0 + trace]
+    } else if a >= b && a >= c {
+        q = [1.0 + a - b - c, t[1] + t[3], t[2] + t[6], t[7] - t[5]]
+    } else if b >= c {
+        q = [t[1] + t[3], 1.0 - a + b - c, t[5] + t[7], t[2] - t[6]]
+    } else {
+        q = [t[2] + t[6], t[5] + t[7], 1.0 - a - b + c, t[3] - t[1]]
+    }
+    let axis = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+    if axis < 0.000000001 { return ([0.0, 0.0, 1.0, 0.0], size) }
+    ([q[0] / axis, q[1] / axis, q[2] / axis, 2.0 * std.f64.atan2(axis, q[3])], size)
+}
+
+/// A model file is in tenths of an inch, whatever the unit of the board.
+priv const MODEL_UNIT: f64 = 2.54
 
 priv fn pack_vrml_with_models(
     meshes: [Vec<GlbPrim>],
@@ -152,6 +183,12 @@ priv fn pack_vrml_with_models(
             let ty = if m.len() >= 16 { fmt_vrml_f(-m[14] * 1000.0 * unit_scale) } else { "0" }
             let tz = if m.len() >= 16 { fmt_vrml_f((m[13] * 1000.0 + z_shift_mm) * unit_scale) } else { "0" }
             out.push_str("  Transform {\n")
+            if m.len() >= 16 {
+                let (turn, size) = turn_and_scale(m)
+                if std.f64.abs(turn[3]) > 0.0001745 { out.push_str("    rotation ${turn[0]} ${turn[1]} ${turn[2]} ${turn[3]}\n") }
+                let k = MODEL_UNIT * unit_scale
+                out.push_str("    scale ${size[0] * k} ${size[1] * k} ${size[2] * k}\n")
+            }
             out.push_str("    translation $tx $ty $tz\n")
             out.push_str("    children [\n")
             out.push_str("      Inline {\n")
@@ -192,7 +229,6 @@ pub fn export_vrml_assembly(
     unit_scale: f64,
     z_shift_mm: f64 = 0.0,
     models_dir: str = "",
-    out_path: str = "",
     models_relative: bool = false
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = ox_nm.to_f64() / 1_000_000.0
@@ -227,6 +263,8 @@ pub fn export_vrml_assembly(
         let p = asm.placements[i]
         if !selected(selection, p) { continue }
         if !p.file_exists && p.step_path.is_empty() { continue }
+        // With a folder KiCad takes the file the board names, and no STEP model in place of one that is not there.
+        if !models_dir.is_empty() && !p.file_exists { continue }
         let cache_key = if !p.step_path.is_empty() { p.step_path.clone() } else if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
         if mesh_cache.lookup(cache_key) is .Some(existing) {
@@ -298,7 +336,6 @@ pub fn export_vrml_assembly(
     }
     if ready { std.sys.Fs.remove_tree(dir) ?? () }
     if !models_dir.is_empty() {
-        std.sys.Fs.make_dir_all(models_dir) catch { _ => {} }
         let mesh_urls: Vec<str> = []
         let used_names: Set<str> = Set.new()
         let ident: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
@@ -317,10 +354,10 @@ pub fn export_vrml_assembly(
             }
             let _ = used_names.insert(fname.clone())
             let full = kicad_cli.paths.join(models_dir, fname)
-            let sub = pack_vrml([meshes[mid].clone()], [(base_name, 0, ident.clone())], unit_scale, 0.0)
+            let sub = pack_vrml([meshes[mid].clone()], [(base_name, 0, ident.clone())], 1.0 / MODEL_UNIT, 0.0)
             let sub_str = std.bytes.to_str(sub.view_of()) ?? ""
             let _ = kicad_cli.paths.write_export(full, sub_str)
-            mesh_urls.push(relative_url(out_path, full, models_relative))
+            mesh_urls.push(model_url(models_dir, fname, models_relative))
         }
         return pack_vrml_with_models(meshes.view_of(), mesh_urls.view_of(), nodes.view_of(), unit_scale, z_shift_mm)
     }
@@ -474,7 +511,16 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         }
         let board_prim = kicad_cli.mesh3d.board_body_prim_opts(board, vox_nm, voy_nm, false)
         let z_shift_mm = -(board.thickness_nm.to_f64() / 2_000_000.0)
-        let wrl = export_vrml_assembly(board_prim, src, board_dir, vox_nm, voy_nm, no_dnp, selection, unit_scale, z_shift_mm, models_dir, dest, models_relative)
+        let folder = if models_dir.is_empty() { "" } else { models_folder(models_dir, dest) }
+        let beside = kicad_cli.paths.parent(dest)
+        if !beside.is_empty() { std.sys.Fs.make_dir_all(beside) ?? () }
+        // KiCad makes the last folder of the path alone.
+        if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) && (try std.sys.Fs.create_dir(folder)).is_err() {
+            std.sys.Stdio.eprintln("Error: Directory '$folder/' couldn't be created")
+            std.sys.Stdio.eprintln("Error exporting VRML")
+            return 2
+        }
+        let wrl = export_vrml_assembly(board_prim, src, board_dir, vox_nm, voy_nm, no_dnp, selection, unit_scale, z_shift_mm, folder, models_relative)
         let wrl_str = std.bytes.to_str(wrl.view_of()) ?? ""
         if !kicad_cli.paths.write_export(dest, wrl_str) {
             std.sys.Stdio.eprintln("Failed to write VRML file '${dest}'")
@@ -502,4 +548,13 @@ test "vrml unit scale, origin parser, and minimal mesh" {
     assert text.contains("IndexedFaceSet")
     assert text.contains("diffuseColor")
     assert text.contains("coordIndex")
+}
+
+test "a model beside a VRML file keeps its turn and size, and its link the last folder" {
+    assert model_url("/a/b", "x.wrl", true) == "b/x.wrl" && model_url("/a/b", "x.wrl", false) == "/a/b/x.wrl"
+    // A quarter turn about the board's normal, twice as large: glTF's y is up.
+    let m: Vec<f64> = [0.0, 0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let (turn, size) = turn_and_scale(m.view_of())
+    for k in 0..3 { assert std.f64.abs(size[k] - 2.0) < 0.000001 }
+    assert std.f64.abs(turn[0]) < 0.000001 && std.f64.abs(turn[1]) < 0.000001 && std.f64.abs(turn[2] * turn[3] - 1.5707963) < 0.00001
 }
