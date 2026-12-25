@@ -502,6 +502,7 @@ pub struct ProjectManager {
     changed: Option<FolderStamp>,
     focus: FocusHandle,
     theme: Theme,
+    ime_marked_utf16: usize,
 }
 
 impl EventEmitter<Open> for ProjectManager {}
@@ -543,6 +544,7 @@ impl ProjectManager {
             changed: None,
             focus: cx.focus_handle(),
             theme: Theme::default(),
+            ime_marked_utf16: 0,
         }
     }
 
@@ -944,6 +946,92 @@ mod path_tests {
     }
 }
 
+impl gpui::EntityInputHandler for ProjectManager {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        self.naming
+            .as_ref()
+            .map(|_| gpui::UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (self.naming.is_some() && self.ime_marked_utf16 > 0).then_some(0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = 0;
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty()
+            && let Some((_, buf)) = &mut self.naming
+        {
+            buf.push_str(&clean);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = if self.naming.is_some() {
+            new_text.encode_utf16().count()
+        } else {
+            0
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for ProjectManager {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -1032,14 +1120,30 @@ impl Render for ProjectManager {
             }),
         )
         .flex_1();
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .size_full();
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.bg())
             .text_color(t.text())
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()

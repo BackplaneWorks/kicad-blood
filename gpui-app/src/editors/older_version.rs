@@ -214,6 +214,7 @@ pub struct OlderVersion {
     save: SaveAll,
     theme: Theme,
     focus: FocusHandle,
+    ime_marked_utf16: usize,
 }
 impl EventEmitter<Close> for OlderVersion {}
 impl Focusable for OlderVersion {
@@ -270,7 +271,7 @@ impl OlderVersion {
         let mut this = Self {
             variants: variants(what, &path), variant: TextBox::default(), editing_variant: false,
             what, path, target: 0, drop: false, picked_folder: None, folder: TextBox::line(documents().to_string_lossy().into_owned()), step: Step::Choose, turn: 0, busy: false, message: None,
-            left: vec![], unsaved, save, theme, focus: cx.focus_handle(),
+            left: vec![], unsaved, save, theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
         };
         let (f, folder) = (this.unsaved.clone(), this.reads());
         // The one that opens this may still be busy with itself.
@@ -518,6 +519,100 @@ impl OlderVersion {
     }
 }
 
+impl gpui::EntityInputHandler for OlderVersion {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        (matches!(self.step, Step::Choose) && !self.busy)
+            .then_some(gpui::UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (matches!(self.step, Step::Choose) && !self.busy && self.ime_marked_utf16 > 0)
+            .then_some(0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = 0;
+        if !matches!(self.step, Step::Choose) || self.busy {
+            return;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        let field = if self.editing_variant { &mut self.variant } else { &mut self.folder };
+        field.insert(&clean);
+        if !self.editing_variant
+            && self.picked_folder.as_ref().is_some_and(|p| p.to_string_lossy() != field.text)
+        {
+            self.picked_folder = None;
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = if matches!(self.step, Step::Choose) && !self.busy {
+            new_text.encode_utf16().count()
+        } else {
+            0
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for OlderVersion {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -538,8 +633,23 @@ impl Render for OlderVersion {
             .child(div().flex_1().text_color(t.dim()).child(if self.busy { "Working…" } else { "" }))
             .when(looking, |d| d.child(self.button("older-back", Icon::ChevronLeft, "Back", false, true).on_click(cx.listener(|this, _, _, cx| this.back(cx)))))
             .child(self.button("older-go", next.1, next.0, true, able && !self.busy).on_click(cx.listener(|this, _, _, cx| this.go(cx))));
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .size_full();
         div().absolute().inset_0().p(px(24.)).flex().items_center().justify_center().occlude().bg(t.overlay_backdrop())
             .track_focus(&self.focus)
+            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| { this.focus.focus(window); cx.stop_propagation() }))
             .child(

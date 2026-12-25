@@ -129,6 +129,7 @@ pub struct LibraryEditor {
     message: Option<String>,
     /// What the file held when Save was refused because somebody else changed it; saving again overwrites that.
     conflict: Option<u64>,
+    ime_marked_utf16: usize,
 }
 
 impl EventEmitter<LibraryEvent> for LibraryEditor {}
@@ -184,6 +185,7 @@ impl LibraryEditor {
             search: String::new(),
             message: None,
             conflict: None,
+            ime_marked_utf16: 0,
         };
         this.show(current, cx);
         this
@@ -1267,6 +1269,30 @@ impl LibraryEditor {
         cx.notify();
     }
 
+    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(ed) = self.editing.as_mut() else {
+            return false;
+        };
+        if ed.all {
+            ed.text.clear();
+            ed.caret = 0;
+            ed.all = false;
+        }
+        let added: Vec<char> = clean.chars().collect();
+        let n = added.len();
+        ed.text.splice(ed.caret..ed.caret, added);
+        ed.caret += n;
+        if let Some(Editing { target: Target::Search, text, .. }) = &self.editing {
+            self.search = text.iter().collect();
+        }
+        cx.notify();
+        true
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             // Tabs and panes change also while something is typed. It is still there afterwards.
@@ -1937,6 +1963,86 @@ impl LibraryEditor {
     }
 }
 
+impl gpui::EntityInputHandler for LibraryEditor {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        self.editing
+            .as_ref()
+            .map(|_| gpui::UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (self.editing.is_some() && self.ime_marked_utf16 > 0).then_some(0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = 0;
+        self.insert_text(text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = if self.editing.is_some() {
+            new_text.encode_utf16().count()
+        } else {
+            0
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for LibraryEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parts = self.doc.symbols.then(|| self.render_parts(cx).into_any_element());
@@ -2021,14 +2127,30 @@ impl Render for LibraryEditor {
         let centre = div().flex_1().min_w_0().h_full().flex().flex_col().child(middle).when_some(panel, |d, p| {
             d.child(div().h(px(220.)).flex_none().overflow_hidden().bg(t.panel()).border_t_1().border_color(t.line()).child(p))
         });
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .size_full();
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.bg())
             .text_color(t.text())
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .child(bar)
             .child(div().flex().flex_1().min_h_0().children(parts).child(rail).child(centre).child(fields))
