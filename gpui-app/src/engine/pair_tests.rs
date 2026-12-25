@@ -134,7 +134,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             let mut leg = PairLeg::new(layer.clone(), s.at);
             for c in corners {
                 let began = Instant::now();
-                let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way_on, 0.01, false).unwrap();
+                let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way_on, 0.01, None).unwrap();
                 slow.push(began.elapsed().as_secs_f64() * 1e3);
                 clicks += 1;
                 if let Some(at) = lead.gathered {
@@ -146,12 +146,13 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
                 }
             }
             // Onto the pads, or onto new vias where the old ones were.
+            let through = Span { ends: ["F.Cu", "B.Cu"].map(String::from), micro: false, size: z.via, drill: z.drill, stack: None };
             let mut lead;
             let mut vias = false;
             loop {
                 let to = if vias { middle(ends) } else { ends[0] };
                 let began = Instant::now();
-                lead = doc.pair_lead(&s.nets, &leg, z, to, to, true, way_on, 0.02, vias).unwrap();
+                lead = doc.pair_lead(&s.nets, &leg, z, to, to, true, way_on, 0.02, vias.then_some(&through)).unwrap();
                 slow.push(began.elapsed().as_secs_f64() * 1e3);
                 if vias || lead.clear && lead.end.is_some() {
                     break;
@@ -168,7 +169,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             }
             let onto_vias = lead.end.is_some_and(|e| far(e[0], ends[0]) > 1e-3);
             let vias = [0, 1].map(|i| if onto_vias { vec![lead.end.unwrap()[i]] } else { vec![] });
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone() });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone(), spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
             done += 1;
             pushing += usize::from(!lead.pushed.is_empty());
@@ -207,7 +208,7 @@ fn one_pair_is_drawn_through_these_places() {
     while k < clicks.len() {
         let c = clicks[k];
         let began = Instant::now();
-        let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way, 0.1, false).unwrap();
+        let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, way, 0.1, None).unwrap();
         println!(
             "fill: {c:?}: {}{}{} {:.0} ms, {:.2} and {:.2} mm", if lead.clear { "clear" } else { "BLOCKED" },
             if lead.gathered.is_some() { ", each alone so far" } else { "" }, if lead.end.is_some() { ", onto pads" } else { "" },
@@ -218,7 +219,7 @@ fn one_pair_is_drawn_through_these_places() {
             break;
         }
         if lead.end.is_some() {
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![] });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![], spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way == Way::Shove }).unwrap();
             let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
             std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
@@ -231,4 +232,121 @@ fn one_pair_is_drawn_through_these_places() {
         }
         k += 1;
     }
+}
+
+/// A pair on four layers goes down one layer through micro vias, whatever is on the layers below.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn a_pair_goes_through_micro_vias() {
+    let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    let track = |net: &str, layer: &str, a: XY, b: XY, width: f64, n: u32| format!("(segment (start {} {}) (end {} {}) (width {width}) (layer \"{layer}\") (net \"{net}\") (uuid \"40000000-0000-4000-8000-{n:012}\"))\n", a[0], a[1], b[0], b[1]);
+    let open = |name: &str, more: &str| {
+        let path = folder.join(format!("{name}.kicad_pcb"));
+        let own = track("D+", "F.Cu", [5., 10.], [8., 10.], 0.2, 1) + &track("D-", "F.Cu", [5., 10.45], [8., 10.45], 0.2, 2);
+        std::fs::write(&path, format!("(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0))\n(gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"40000000-0000-4000-8000-000000000099\"))\n{own}{more})")).unwrap();
+        std::fs::write(path.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":0.25,"min_hole_to_hole":0.25,"min_microvia_diameter":0.2,"min_microvia_drill":0.1}}},"net_settings":{"classes":[{"name":"Default","clearance":0.1,"track_width":0.2,"diff_pair_width":0.2,"diff_pair_gap":0.1,"via_diameter":0.6,"via_drill":0.3,"microvia_diameter":0.3,"microvia_drill":0.1}]},"meta":{"version":3}}"#).unwrap();
+        Document::open(&path).unwrap()
+    };
+    let micro = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1, stack: None };
+    let blind = Span { ends: ["F.Cu".into(), "In2.Cu".into()], micro: false, size: 0.6, drill: 0.3, stack: None };
+    let whole = Span { ends: ["F.Cu".into(), "B.Cu".into()], ..blind.clone() };
+    let to = [16., 10.2];
+    let ask = |doc: &mut Document, span: &Span, way: Way| {
+        let s = doc.pair_start([8., 10.], "F.Cu", 0.05).unwrap();
+        assert_eq!((s.nets.clone(), s.gap, s.micro), (["D+".to_owned(), "D-".to_owned()], Some(0.1), Some((0.3, 0.1))));
+        doc.pair_lead(&s.nets, &PairLeg::new(s.layer.clone(), s.at), sizes(&s), to, to, true, way, 0.05, Some(span)).unwrap()
+    };
+    let apart = |lead: &PairLead| lead.end.map(|[a, b]| far(a, b)).unwrap();
+    let mut doc = open("pair-plain", "");
+    let lead = ask(&mut doc, &micro, Way::Walk);
+    assert!(lead.clear);
+    // The hole of one keeps 0.25 from the via and the trace of the other, which is more than the pair's gap.
+    assert!((apart(&lead) - 0.4796).abs() < 1e-3, "{}", apart(&lead));
+    let hole = |v: XY, run: &[XY]| run.windows(2).map(|w| {
+        let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let k = (((v[0] - w[0][0]) * d[0] + (v[1] - w[0][1]) * d[1]) / (d[0] * d[0] + d[1] * d[1])).clamp(0., 1.);
+        far(v, plus(w[0], d, k)) - 0.15
+    }).fold(f64::MAX, f64::min);
+    let ends = lead.end.unwrap();
+    assert!((0..2).all(|i| hole(ends[i], &lead.traces[1 - i]) >= 0.25), "{}", hole(ends[0], &lead.traces[1]));
+    assert!((apart(&ask(&mut doc, &whole, Way::Walk)) - 0.7).abs() < 1e-5);
+    let [p, n] = lead.end.unwrap();
+
+    // On the back: its own net across one via and another net under the other.
+    let below = track("D+", "B.Cu", [p[0] - 2., p[1]], [p[0] + 2., p[1]], 0.2, 3) + &track("X", "B.Cu", [n[0] - 2., n[1] + 0.05], [n[0] + 2., n[1] + 0.05], 0.2, 4);
+    let mut doc = open("pair-micro", &below);
+    let blank = doc.text().unwrap();
+    let lead = ask(&mut doc, &micro, Way::Walk);
+    assert!(lead.clear && lead.end == Some([p, n]) && lead.pushed.is_empty());
+    let edit = |lead: &PairLead, span: Option<&Span>, shove| Edit::RoutePair {
+        halves: [0, 1].map(|i| Half { legs: vec![Leg { layer: "F.Cu".into(), points: lead.traces[i].clone() }], vias: vec![lead.end.unwrap()[i]], spans: span.map(|s| Some(s.clone())).into_iter().collect() }),
+        width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove,
+    };
+    for shove in [false, true] {
+        doc.apply(&edit(&lead, Some(&micro), shove)).unwrap();
+        let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let vias: Vec<_> = after.all("via").collect();
+        assert!(vias.len() == 2 && vias.iter().all(|v| v.flag("micro") && v.get("layers").unwrap().arg(1) == "In1.Cu" && v.get("size").unwrap().num(0) == Some(0.3)));
+        assert_eq!(after.all("segment").filter(|s| s.get("layer").unwrap().arg(0) == "B.Cu").count(), 2, "nothing is split or moved on the back");
+        if shove { break; }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == blank);
+    }
+    doc.save().unwrap();
+    // The same place through vias that reach the back is not free.
+    let mut doc = open("pair-whole", &below);
+    assert!(ask(&mut doc, &whole, Way::Walk).end != Some([p, n]));
+
+    // On a layer that they reach, both refuse, or push it aside.
+    let across = |layer: &str, width: f64| track("X", layer, [n[0] - 1., n[1] + 0.2], [n[0] + 1., n[1] + 0.2], width, 5);
+    let mut doc = open("pair-refused", &across("In1.Cu", 3.));
+    assert!(!ask(&mut doc, &micro, Way::Walk).clear);
+    let mut doc = open("pair-pushed", &across("In2.Cu", 0.2));
+    assert!(ask(&mut doc, &micro, Way::Shove).pushed.is_empty());
+    let lead = ask(&mut doc, &blind, Way::Shove);
+    assert!(lead.clear);
+    doc.apply(&edit(&lead, Some(&blind), true)).unwrap();
+    let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert!(after.all("via").count() == 2 && after.all("via").all(|v| v.flag("blind") && v.get("layers").unwrap().arg(1) == "In2.Cu"));
+    doc.save().unwrap();
+}
+
+/// Whichever way a pair leaves its new vias, each trace keeps off the via of the other, before they are on the board.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn a_pair_turns_away_from_its_vias() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("pair-turns.kicad_pcb");
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+(gr_rect (start 0 0) (end 60 60) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "40000000-0000-4000-8000-000000000099"))
+(segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
+(segment (start 5 30.45) (end 8 30.45) (width 0.2) (layer "F.Cu") (net "D-") (uuid "40000000-0000-4000-8000-000000000002")))"#).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let z = PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 };
+    let whole = Span { ends: ["F.Cu".into(), "B.Cu".into()], micro: false, size: 0.6, drill: 0.3, stack: None };
+    let s = doc.pair_start([8., 30.], "F.Cu", 0.05).unwrap();
+    let mut seen = 0;
+    // Onto the vias straight and askew, then on in sixteen directions.
+    for to in [[25., 30.2], [25., 36.], [25., 24.]] {
+        let first = doc.pair_lead(&s.nets, &PairLeg::new(s.layer.clone(), s.at), z, to, to, true, Way::Walk, 0.05, Some(&whole)).unwrap();
+        assert!(first.clear, "{to:?}");
+        let at = first.end.unwrap();
+        for way in [Way::Walk, Way::Shove] {
+            for i in 0..16 {
+                let angle = f64::from(i) * std::f64::consts::PI / 8.;
+                let on = [to[0] + 6. * angle.cos(), to[1] + 6. * angle.sin()];
+                let leg = PairLeg { vias: Some((at, 0.6, 0.3)), ..PairLeg::new("B.Cu".into(), at) };
+                let lead = doc.pair_lead(&s.nets, &leg, z, on, on, true, way, 0.05, None).unwrap();
+                if !lead.clear {
+                    continue;
+                }
+                seen += 1;
+                for k in 0..2 {
+                    let off = apart(&[at[k], at[k]], &lead.traces[1 - k]);
+                    assert!(off >= 0.5 - 1e-5, "{to:?} {angle}: {off} from the other via");
+                }
+            }
+        }
+    }
+    println!("result: {seen} of 96 ways on");
+    assert!(seen > 80, "{seen}");
 }

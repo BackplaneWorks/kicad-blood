@@ -104,7 +104,7 @@ fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
 
 /// `PCB_TEXT::KeepUpright`, which `FOOTPRINT::Rotate` ends with: a text that would stand on its
 /// head is turned half round and aligned the other way, so that it stays where it is.
-fn settle_texts(fp: &mut Sexpr) {
+pub(super) fn settle_texts(fp: &mut Sexpr) {
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
         let angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
         if c.flag("unlocked") || angle < 180. {
@@ -1486,7 +1486,7 @@ fn settle_text(n: &mut Sexpr) {
     }
 }
 /// Pads and texts store their angle on the board, so they turn with the footprint.
-fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
+pub(super) fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
     let by = angle - was;
     let origin = anchor(fp);

@@ -255,7 +255,7 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: Option<&super::tools::Span>) -> PairLead {
         let reach = self.tolerance.min(0.25);
         match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
             Ok(lead) => lead,
@@ -768,7 +768,7 @@ enum Ask {
     Picture,
     Part,
     /// Another footprint for these parts, which go by `names`.
-    Footprint { ids: Vec<u64>, names: String },
+    Footprint { names: String },
     SaveAs,
     /// The page of this copy of a sheet.
     SheetPage { instance: String, name: String },
@@ -1044,8 +1044,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Paste { .. } => "paste",
         Edit::PlaceSymbol { .. } => "place_symbol",
         Edit::PlaceUnit { .. } => "place_unit",
-        Edit::ChangeFootprint { .. } => "change_footprint",
-        Edit::UpdateFootprints { .. } => "update_footprints",
+        Edit::RenewFootprints { to: Some(_), .. } => "change_footprint",
+        Edit::RenewFootprints { .. } => "update_footprints",
         Edit::PlaceFootprint { .. } => "place_footprint",
         Edit::Wire { .. } => "wire",
         Edit::Junction { .. } => "junction",
@@ -2540,8 +2540,8 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::Part => place(value),
-            Ask::Footprint { ids, .. } => {
-                let result = self.change_footprints(ids, value);
+            Ask::Footprint { .. } => {
+                let result = self.open_parts(Some(value));
                 return self.say(result);
             }
             Ask::Option(option) => return self.set_option(&option, &value),
@@ -3017,7 +3017,7 @@ impl KicadBloodPane {
             ChangeSymbol => self.open_change_symbol(cx)?,
             UpdateSymbols => self.open_symbols(None)?,
             ChangeFootprint => self.open_change_footprint()?,
-            UpdateFootprints => self.update_footprints()?,
+            UpdateFootprints => self.open_parts(None)?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -4586,7 +4586,7 @@ impl Render for KicadBloodPane {
                 Ask::Picture => "Picture file".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
-                Ask::Footprint { names, .. } => format!("Another footprint for {names}"),
+                Ask::Footprint { names } => format!("Another footprint for {names}"),
                 Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),

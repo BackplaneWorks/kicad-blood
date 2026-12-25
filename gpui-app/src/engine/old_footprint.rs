@@ -123,7 +123,7 @@ pub(super) fn modern(old: &Sexpr) -> Sexpr {
     // Plain fields had no place of their own.
     for p in out.iter_mut().filter(|c| c.key() == "property" && c.get("at").is_none()) {
         p.items_mut().extend([list("at", [num(0.), num(0.), num(0.)]), list("layer", [quote("F.Fab")]), list("hide", [atom("yes")])]);
-        let font = list("font", [list("size", [num(1.27), num(1.27)]), list("thickness", [num(0.15)])]);
+        let font = list("font", [list("size", [num(1.27), num(1.27)])]);
         p.items_mut().push(list("effects", [font]));
     }
     let mut out = Sexpr::List(out);
