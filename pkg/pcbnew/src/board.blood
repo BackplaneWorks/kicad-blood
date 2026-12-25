@@ -245,6 +245,8 @@ pub struct Text {
     pub family: str = ""
     pub bold: bool = false
     resolved_text: Option<str> = .None
+    /// Set by a variant: variables in it are not filled in.
+    pub literal: bool = false
     pub name: str = ""
     /// Layout; `style.thick` is the stored thickness, `thick` the drawn one.
     pub style: pcbnew.stroke.Style
@@ -329,6 +331,12 @@ pub struct Footprint {
     pub variant_bom: Option<bool> = .None
     pub variant_sim: Option<bool> = .None
     pub variant_pos: Option<bool> = .None
+    /// Field texts the chosen variant sets, as written: their variables stay closed.
+    pub overrides: Vec<(str, str)> = []
+    /// Those of them that are no fields of the footprint itself, so `${NAME}` does not find them.
+    pub added: Vec<str> = []
+    /// What only `${PROPERTY.NAME}` asks for, by its small-letter name; empty when no text on the board does.
+    pub facts: Vec<(str, str)> = []
     pub clearance: Option<i64> = .None
     pub mask_margin: Option<i64> = .None
     pub zone_connect: i64 = -1
@@ -585,7 +593,7 @@ pub fn copper_mask(count: u64) -> u64 {
 
 // ---- reading ----
 
-struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str>, layer_aliases: Map<str, u64> = Map.new() }
+struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str>, layer_aliases: Map<str, u64> = Map.new(), asks: bool = false }
 
 priv fn doc_layer_id(d: Doc, name: str) -> u64 {
     let id = layer_id(name)
@@ -2949,6 +2957,8 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
         }
     }
     fp.own_stackup = kid(d, i, "stackup") != NONE
+    // A variable of the project that asks in place of the board gets no answer from here.
+    if d.asks { fp.facts = facts_of(d, i) }
     b.fps.push(move fp)
     let own = b.items.len()
     b.items.push(move it)
@@ -3029,10 +3039,17 @@ priv fn apply_variant(mut b: Board, d: Doc, v: u64, fp: u64) {
             let name = string(d,j,"name")
             let value = string(d,j,"value")
             if !name.is_empty() {
+                let known = name is "Reference" | "Value" | "Datasheet" | "Description" || b.fps[fp].fields.contains(name)
+                if !known { b.fps[fp].added.push(name.clone()) }
+                let set: Vec<(str, str)> = []
+                for o in b.fps[fp].overrides { if o.0 != name { set.push((o.0.clone(), o.1.clone())) } }
+                set.push((name.clone(), value.clone()))
+                b.fps[fp].overrides = move set
                 if name == "Value" { b.fps[fp].value = value.clone() }
                 for id in b.fps[fp].first..b.fps[fp].first+b.fps[fp].count {
                     if b.items[id].kind != .Field { continue }
                     let k = b.items[id].sub
+                    if b.texts[k].name == name { b.texts[k].literal = true }
                     if b.texts[k].name == name && b.texts[k].text != value {
                         b.texts[k].text = value.clone()
                         b.texts[k].cache = pcbnew.geom.Span {}
@@ -3087,14 +3104,15 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
-    let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new() }
+    let asks = src.contains(r"${PROPERTY.")
+    let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new(), asks }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
         nets: [Net { name: "" }], net_ids: Map.new(), groups: [], sheet_vars: Map.new(), vars: Map.new(), names: [], stack: [], copper_z: []
         setup: Setup { severities: Map.new(), exclusions: [] }
     }
-    if !variant.is_empty() {
+    if !variant.is_empty() && variant.lower() != "< default >" {
         let v = named_variant(d,kid(d,0,"variants"),variant)
         if v == NONE { fail Bad { why: "The board has no variant named '$variant'." } }
         b.variant = string(d,v,"name")

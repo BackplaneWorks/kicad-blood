@@ -4,10 +4,12 @@
   make.py KICAD_CLI [NAME ...]     the sheets have to be there, and to be empty
 """
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +22,7 @@ SYMBOL = "kiapi.schematic.types.SchematicSymbolInstance"
 TEXT = "kiapi.schematic.types.SchematicText"
 BOX = "kiapi.schematic.types.SchematicTextBox"
 TABLE = "kiapi.schematic.types.SchematicTable"
+IMAGE = "kiapi.schematic.types.SchematicImage"
 PIN = "kiapi.schematic.types.SchematicPin"
 
 
@@ -118,6 +121,29 @@ def pin(number, name, x, y, way, show="ALL", icon=False, long=5.08, tall=1.27):
         name, number, spot("position", x, y), size("length", long), way, tall * 1e6, show, "true" if icon else "false")
 
 
+
+def picture(kind, w, h, dots=11811):
+    """A PNG file of its own: red to the right, green downwards, with a blue corner. KIND is "rgb", "rgba" or "list"."""
+    chunk = lambda name, data: struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    rows = b""
+    for j in range(h):
+        rows += b"\0"
+        for i in range(w):
+            corner = i < w // 3 and j < h // 3
+            if kind == "list":
+                rows += bytes([0 if corner else 1 + (i + j) % 3])
+            else:
+                rows += bytes([255 * i // w, 255 * j // h, 255 if corner else 40]) + (bytes([255 - 200 * i // w]) if kind == "rgba" else b"")
+    lists = chunk(b"PLTE", bytes([0, 0, 255, 255, 200, 0, 0, 128, 0, 200, 0, 0])) if kind == "list" else b""
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, {"rgb": 2, "rgba": 6, "list": 3}[kind], 0, 0, 0)) + lists
+            + chunk(b"pHYs", struct.pack(">IIB", dots, dots, 1)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def image(x, y, data, angle=0, dense=None, scale=2.0):
+    return IMAGE, '%s image_scale { value: %s } image_data: "%s" orientation { value_degrees: %s } %s' % (
+        spot("position", x, y), scale, "".join("\\%03o" % b for b in data), angle, "opacity: %s" % dense if dense is not None else "")
+
+
 RED, GREEN, BLUE = (1, 0, 0, 1), (0, 1, 0, 0.5), (0, 0, 1, 1)
 
 def symbol(ref, x, y, way, mirror, items, dnp=False):
@@ -169,7 +195,17 @@ STACKED = [
     pin("[32]", "M", 5.08, -17.78, "DOWN", "ICON_ONLY", True),
 ]
 
+PICTURES = [picture("rgb", 60, 37), picture("rgba", 45, 60), picture("list", 40, 31)]
+
 SHEETS = {
+    "images": [
+        *[image(33.02 + 27.94 * i, 33.02 + 33.02 * j, data, angle, dense)
+          for j, data in enumerate(PICTURES)
+          for i, (angle, dense) in enumerate([(0, 0.5), (90, None), (180, None), (270, 0.25), (30, None), (-45, 0.75), (201.5, None), (0, 0)])],
+        image(45.72, 139.7, PICTURES[0], 60, None, 3.7),
+        shape(rect(76.2, 127, 25.4, 25.4), 0.254, fill="FILLED_WITH_COLOR", paint=GREEN),
+        image(88.9, 139.7, PICTURES[2], 0, None),
+    ],
     "texts": [
         text(TWO, 25.4, 20.32, gap=1.5),
         text(TWO, 63.5, 27.94, gap=0.75, h="RIGHT", v="BOTTOM", link="https://example.com"),

@@ -17,6 +17,7 @@ priv struct DispatchReq {
     pcb: str
     netlist: str
     severities: Map<str, str> = Map.new()
+    variant: str = ""
 }
 
 @derive(std.Json)
@@ -149,8 +150,8 @@ priv fn explicit_net(name: str) -> bool {
 }
 
 /// Parse KiCad S-expression `.net` (version E) netlist into schematic components
-/// and their pin->net maps.
-priv fn parse_netlist(src: str) -> Vec<SchComp> {
+/// and their pin->net maps, as `variant` has them.
+priv fn parse_netlist(src: str, variant: str) -> Vec<SchComp> {
     let comps: Vec<SchComp> = []
     let comp_idx: Map<str, u64> = Map.new()
     let nodes = kicad_sexpr.parse(src) catch { _ => return comps }
@@ -169,11 +170,19 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                             dnp: false, exclude_from_bom: false, exclude_from_sim: false, exclude_from_board: false,
                             fp_filters: [], fields: [], pins: Map.new(), nets: [], stacked: false,
                         }
+                        let varied: Option<u64> = .None
                         let k = c + 2
                         while k < nodes[c].after {
                             if nodes[k].list {
                                 let kh = node_head(src, nodes, k)
-                                if kh == "ref" && k + 2 < nodes[k].after {
+                                if kh == "variants" {
+                                    // The last of a name counts.
+                                    let v = k + 2
+                                    while !variant.is_empty() && v < nodes[k].after {
+                                        if node_head(src, nodes, v) == "variant" && word_of(src, nodes, v, "name").lower() == variant.lower() { varied = .Some(v) }
+                                        v = nodes[v].after
+                                    }
+                                } else if kh == "ref" && k + 2 < nodes[k].after {
                                     sc.ref_des = node_atom(src, nodes, k + 2)
                                 } else if kh == "value" && k + 2 < nodes[k].after {
                                     sc.value = node_atom(src, nodes, k + 2)
@@ -223,6 +232,7 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                             }
                             k = nodes[k].after
                         }
+                        if varied is .Some(v) { vary(mut sc, src, nodes, v) }
                         if !sc.ref_des.is_empty() && !sc.exclude_from_board {
                             let idx = comps.len()
                             if !comp_idx.contains(sc.ref_des) {
@@ -286,6 +296,46 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
         j = nodes[j].after
     }
     comps
+}
+
+priv fn word_of(src: str, nodes: [kicad_sexpr.Node], list: u64, name: str) -> str {
+    let k = list + 2
+    while k < nodes[list].after {
+        if node_head(src, nodes, k) == name && k + 2 < nodes[k].after { return node_atom(src, nodes, k + 2) }
+        k = nodes[k].after
+    }
+    ""
+}
+
+/// A component as the variant at `v` of its netlist entry has it.
+priv fn vary(mut sc: SchComp, src: str, nodes: [kicad_sexpr.Node], v: u64) {
+    let k = v + 2
+    while k < nodes[v].after {
+        let head = node_head(src, nodes, k)
+        if head == "property" {
+            let name = word_of(src, nodes, k, "name").lower()
+            let on = !(word_of(src, nodes, k, "value").lower() is "0" | "false")
+            if name == "dnp" { sc.dnp = on }
+            else if name == "exclude_from_bom" { sc.exclude_from_bom = on }
+            else if name == "exclude_from_sim" { sc.exclude_from_sim = on }
+        } else if head == "fields" {
+            let f = k + 2
+            while f < nodes[k].after {
+                let name = word_of(src, nodes, f, "name")
+                let value = word_of(src, nodes, f, "value")
+                let p = f + 2
+                while p < nodes[f].after {
+                    if !nodes[p].list { value = node_atom(src, nodes, p) }
+                    p = nodes[p].after
+                }
+                if name == "Value" { sc.value = value.clone() }
+                else if name == "Footprint" && !value.is_empty() { sc.fpid = fixed_id(value) }
+                if !name.is_empty() { set_comp_field(mut sc, name, value) }
+                f = nodes[f].after
+            }
+        }
+        k = nodes[k].after
+    }
 }
 
 /// Parse footprints, attributes, properties, and pads from a `.kicad_pcb` S-expression.
@@ -496,7 +546,7 @@ priv fn numbered(s: str) -> (str, i64) {
     (s[0..from].clone(), std.num.parse_i64(s[from..s.len()]) ?? -1)
 }
 
-/// Puts what is read on the board in place of what its file says, for the texts parity compares.
+/// Puts what is read on the board, in the variant it was opened with, in place of what its file says.
 priv fn read_out(mut fps: Vec<PcbFp>, b: pcbnew.board.Board) {
     let at: Map<u64, u64> = Map.new()
     for f in 0..b.fps.len() { at.insert(b.items[b.fps[f].item].node, f) }
@@ -509,6 +559,13 @@ priv fn read_out(mut fps: Vec<PcbFp>, b: pcbnew.board.Board) {
             let text = fps[i].fields.lookup(n) ?? ""
             fps[i].fields.insert(n.clone(), pcbnew.board.field_shown(b, f, n, text))
         }
+        if b.variant.is_empty() { continue }
+        let own = b.fps[f]
+        fps[i].dnp = own.dnp
+        fps[i].exclude_from_bom = own.variant_bom ?? own.no_bom
+        fps[i].exclude_from_sim = own.variant_sim ?? own.no_sim
+        // KiCad compares these as written, escapes and all.
+        for o in own.overrides { fps[i].fields.insert(o.0.clone(), o.1.clone()) }
     }
 }
 
@@ -522,14 +579,22 @@ priv fn rule_severity(sevs: Map<str, str>, code: str, default_sev: str) -> str {
 /// Run KiCad's schematic-to-PCB parity checks (`DRC_TEST_PROVIDER_SCHEMATIC_PARITY`)
 /// comparing a `.kicad_pcb` board against a KiCad `.net` S-expression netlist.
 pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec<Finding> {
-    let fps = parse_pcb_footprints(pcb_text)
-    if pcb_text.contains("{") {
-        if (try pcbnew.board.parse(pcb_text)).ok() is .Some(b) { read_out(mut fps, b) }
-    }
-    compare(fps, netlist_text, severities)
+    check_variant(pcb_text, netlist_text, severities, "") catch { _ => [] }
 }
 
-/// For a disposable reporting board parsed from pcb_text. KiCad assigns IDs
+/// The same for one variant of the design. It fails when the board has none of that name.
+pub fn check_variant(pcb_text: str, netlist_text: str, severities: Map<str, str>, variant: str) -> Vec<Finding> fails { pcbnew.board.Bad } {
+    let fps = parse_pcb_footprints(pcb_text)
+    if variant.is_empty() {
+        if pcb_text.contains("{") { if (try pcbnew.board.parse(pcb_text)).ok() is .Some(b) { read_out(mut fps, b) } }
+        return compare(fps, netlist_text, severities, "")
+    }
+    let b = pcbnew.board.parse_variant(pcb_text, variant)?
+    read_out(mut fps, b)
+    compare(fps, netlist_text, severities, b.variant)
+}
+
+/// For a disposable reporting board parsed from pcb_text, in the variant it was opened with. KiCad assigns IDs
 /// to anonymous participants at load. Use the source node to identify even
 /// coincident pads and duplicate footprints without changing the saved file.
 /// Call before building the report's by-UUID index.
@@ -544,7 +609,7 @@ pub fn check_report(mut b: pcbnew.board.Board, pcb_text: str, netlist_text: str)
             if pad.uuid.is_empty() { missing.insert(pad.node, (f,p)) }
         }
     }
-    if missing.is_empty() { return compare(fps,netlist_text,b.setup.severities) }
+    if missing.is_empty() { return compare(fps,netlist_text,b.setup.severities,b.variant) }
     let used: Set<str> = Set.new()
     for it in b.items {
         if !it.uuid.is_empty() { let _ = used.insert(it.uuid.lower()) }
@@ -568,15 +633,15 @@ pub fn check_report(mut b: pcbnew.board.Board, pcb_text: str, netlist_text: str)
         if which.1 == pcbnew.board.NONE { fps[which.0].uuid = b.items[i].uuid.clone() }
         else { fps[which.0].pads[which.1].uuid = b.items[i].uuid.clone() }
     }
-    compare(fps, netlist_text, b.setup.severities)
+    compare(fps, netlist_text, b.setup.severities, b.variant)
 }
 
 /// DRC_ENGINE's error limit: no more than this many of one kind.
 const MOST: u64 = 199
 
-priv fn compare(fps: Vec<PcbFp>, netlist_text: str, severities: Map<str, str>) -> Vec<Finding> {
+priv fn compare(fps: Vec<PcbFp>, netlist_text: str, severities: Map<str, str>, variant: str) -> Vec<Finding> {
     let findings: Vec<Finding> = []
-    let comps = parse_netlist(netlist_text)
+    let comps = parse_netlist(netlist_text, variant)
 
     // 1. Duplicate footprints on board (case-insensitive reference, skipping board_only)
     let seen_refs: Map<str, u64> = Map.new()
@@ -840,7 +905,7 @@ priv fn compare(fps: Vec<PcbFp>, netlist_text: str, severities: Map<str, str>) -
 pub fn dispatch(op: str, payload: str) -> Option<str> {
     if op == "pcb.schematic_parity" {
         let req = std.json.decode<DispatchReq>(payload) catch { _ => return .Some("{\"error\":\"invalid request\"}") }
-        let findings = check(req.pcb, req.netlist, req.severities)
+        let findings = check_variant(req.pcb, req.netlist, req.severities, req.variant) catch { pcbnew.board.Bad { why } => return .Some("{\"error\":${std.json.encode(why)}}") }
         return .Some(std.json.encode(DispatchResp { schematic_parity: move findings }))
     }
     .None

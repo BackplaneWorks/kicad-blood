@@ -189,6 +189,91 @@ pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     out
 }
 
+/// REFERENCE_IMAGE::PlotImage: a picture turned counterclockwise.
+fn pixels_turned(k: Pixels, angle: f64) -> Pixels {
+    let a = angle - std.f64.floor(angle / 360.0) * 360.0
+    if a == 0.0 { return k.clone() }
+    let quarter = a / 90.0
+    if quarter != std.f64.floor(quarter) { return spun(k, a) }
+    let n = quarter.to_u64()
+    let (w, h) = if n == 2 { (k.w, k.h) } else { (k.h, k.w) }
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    for y in 0..h {
+        for x in 0..w {
+            let (i, j) = if n == 1 { (k.w - 1 - y, x) } else if n == 2 { (k.w - 1 - x, k.h - 1 - y) } else { (y, k.h - 1 - x) }
+            let from = j * k.w + i
+            for c in 0..3 { out.rgb.push(k.rgb[from * 3 + c]) }
+            if !k.alpha.is_empty() { out.alpha.push(k.alpha[from]) }
+        }
+    }
+    out
+}
+
+priv fn least(v: [f64]) -> f64 { std.f64.floor(std.f64.min(std.f64.min(v[0], v[1]), std.f64.min(v[2], v[3]))) }
+priv fn most(v: [f64]) -> f64 { std.f64.ceil(std.f64.max(std.f64.max(v[0], v[1]), std.f64.max(v[2], v[3]))) }
+
+/// wxImage::Rotate about the middle, weighing the four pixels around each point by how near they are.
+fn spun(k: Pixels, degrees: f64) -> Pixels {
+    let angle = -(degrees * RADIANS)
+    // The last bit of these shows in the pixels.
+    let (co, si) = (exact_cos(angle), exact_sin(angle))
+    let (w, h) = (k.w.to_f64(), k.h.to_f64())
+    let (ox, oy) = ((k.w / 2).to_f64(), (k.h / 2).to_f64())
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for p in [(0.0f64, 0.0f64), (0.0, h), (w, 0.0), (w, h)] {
+        xs.push(ox + (p.0 - ox) * co - (p.1 - oy) * si)
+        ys.push(oy + (p.1 - oy) * co + (p.0 - ox) * si)
+    }
+    let (x0, y0) = (least(xs), least(ys))
+    let wide = (most(xs) - x0).to_u64() + 1
+    let tall = (most(ys) - y0).to_u64() + 1
+    let out = Pixels { w: wide, h: tall, rgb: Vec.with_capacity(wide * tall * 3), alpha: Vec.with_capacity(wide * tall) }
+    for j in 0..tall {
+        for i in 0..wide {
+            let (x, y) = (i.to_f64() + x0, j.to_f64() + y0)
+            let sx = ox + (x - ox) * co + (y - oy) * si
+            let sy = oy + (y - oy) * co - (x - ox) * si
+            if !(-0.25 < sx && sx < w - 0.75 && -0.25 < sy && sy < h - 0.75) {
+                for _ in 0..3 { out.rgb.push(0) }
+                out.alpha.push(0)
+                continue
+            }
+            let x1 = if 0.0 < sx && sx < w - 1.0 { std.f64.floor(sx) } else { std.f64.round(sx) }
+            let x2 = if 0.0 < sx && sx < w - 1.0 { std.f64.ceil(sx) } else { x1 }
+            let y1 = if 0.0 < sy && sy < h - 1.0 { std.f64.floor(sy) } else { std.f64.round(sy) }
+            let y2 = if 0.0 < sy && sy < h - 1.0 { std.f64.ceil(sy) } else { y1 }
+            let near_by = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+            let at: [u64; 4] = [0, 0, 0, 0]
+            let weight: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let sole: Option<u64> = .None
+            for n in 0..4 {
+                let (px, py) = near_by[n]
+                at[n] = std.f64.max(py, 0.0).to_u64() * k.w + std.f64.max(px, 0.0).to_u64()
+                let far = (sx - px) * (sx - px) + (sy - py) * (sy - py)
+                if far < 0.0000000001 && sole.is_none() { sole = .Some(at[n]) }
+                weight[n] = 1.0 / far
+            }
+            if sole is .Some(one) {
+                for c in 0..3 { out.rgb.push(k.rgb[one * 3 + c]) }
+                out.alpha.push(if k.alpha.is_empty() { 255 } else { k.alpha[one] })
+                continue
+            }
+            let sum = weight[0] + weight[1] + weight[2] + weight[3]
+            for c in 0..4 {
+                let v = 0.0
+                for n in 0..4 {
+                    let one: u8 = if c < 3 { k.rgb[at[n] * 3 + c] } else if k.alpha.is_empty() { 255 } else { k.alpha[at[n]] }
+                    v += weight[n] * one.to_f64()
+                }
+                let got = (v / sum).to_u64().to_u8()
+                if c < 3 { out.rgb.push(got) } else { out.alpha.push(got) }
+            }
+        }
+    }
+    out
+}
+
 /// Whether a file is laid out as KiCad saves pictures, so that saving it again would give the same bytes.
 fn saved_already(d: [u8]) -> bool {
     if d.len() < 60 || be32(d, 12) != 0x49484452 || d[24] != 8 || d[25] != 2 && d[25] != 6 || d[28] != 0 || be32(d, 37) != 0x73424954 { return false }
@@ -222,12 +307,18 @@ fn row_weight(row: [u8], most: u64) -> u64 {
 fn saved_png(d: Vec<u8>, grey: bool) -> Vec<u8> {
     if !grey && saved_already(d) { return d.clone() }
     let k = read_png(d) catch { _ => return d.clone() }
+    pixels_png(k, grey, d)
+}
+
+/// Pixels as KiCad saves them; `d` is the file they were read from, or nothing.
+fn pixels_png(k: Pixels, grey: bool, d: [u8]) -> Vec<u8> {
+    let k = k.clone()
     if grey { for i in 0..k.w * k.h {
         // wxImage.ConvertToGreyscale
         let v = std.f64.round(k.rgb[i * 3].to_f64() * 0.299 + k.rgb[i * 3 + 1].to_f64() * 0.587 + k.rgb[i * 3 + 2].to_f64() * 0.114).to_i64().to_u8()
         for c in 0..3 { k.rgb[i * 3 + c] = v }
     } }
-    if d[25] == 3 {
+    if d.len() > 25 && d[25] == 3 {
         if listed_png(k, d) is .Some(out) { return out }
     }
     let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }

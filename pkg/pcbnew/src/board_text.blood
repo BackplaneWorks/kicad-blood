@@ -77,11 +77,13 @@ priv fn closing(s: str, from: u64) -> u64 {
 
 /// Text with escapes, `${...}` variables and `@{...}` expressions replaced; unknown variables stay as written.
 pub fn shown(b: Board, i: u64) -> str {
+    if b.texts[b.items[i].sub].literal { return unescaped(b.texts[b.items[i].sub].text) }
     expand_at(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
 }
 
 /// The same with a backslash still before what was written with one, `\\${...}`, as DRC reads it.
 pub fn shown_kept(b: Board, i: u64) -> str {
+    if b.texts[b.items[i].sub].literal { return unescaped(b.texts[b.items[i].sub].text) }
     inner(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
 }
 
@@ -122,8 +124,15 @@ pub fn name_file(mut b: Board, path: str) {
     }
 }
 
+// What the chosen variant makes of a field.
+priv fn overridden(f: Footprint, name: str) -> Option<str> {
+    for o in f.overrides { if o.0 == name { return .Some(unescaped(o.1)) } }
+    .None
+}
+
 /// What a field of footprint `fp` reads when it holds `text`, named like the field it is for.
 pub fn field_shown(b: Board, fp: u64, name: str, text: str) -> str {
+    if overridden(b.fps[fp], name) is .Some(v) { return v }
     expand_at(b, Place { fp, layers: field_layers(b, fp, name) }, text, 0)
 }
 
@@ -387,6 +396,10 @@ priv fn field_layers(b: Board, fp: u64, name: str) -> u64 {
 /// A variable of a footprint.
 priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
     let f = b.fps[fp]
+    if !f.overrides.is_empty() && !f.added.contains(key) {
+        let named = if key == "REFERENCE" { "Reference" } else if key == "VALUE" { "Value" } else { key.clone() }
+        if overridden(f, named) is .Some(v) { return .Some(v) }
+    }
     if key == "REFERENCE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Reference") }, f.reference, level + 1)) }
     if key == "VALUE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Value") }, f.value, level + 1)) }
     if key == "LAYER" { return .Some(layer_text(b, bit(if f.back { 2 } else { 0 }))) }
@@ -420,10 +433,107 @@ priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
     if key == "EXCLUDE_FROM_BOARD" { return .Some("") }
     if key == "EXCLUDE_FROM_SIM" { return .Some(if f.variant_sim ?? f.no_sim { "Excluded from simulation" } else { "" }) }
     if key == "DNP" { return .Some(if f.dnp { "DNP" } else { "" }) }
+    if key.starts_with("PROPERTY.") { return property_text(b, fp, key[9..key.len()].lower().replace("_", " ")) }
+    if f.added.contains(key) { return .None }
     if f.fields.get_view(key) is .Some(v) { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, key) }, v.to_owned(), level + 1)) }
     // Every footprint has these two, written or not.
     if key == "Datasheet" || key == "Description" { return .Some("") }
     .None
+}
+
+/// The things about a footprint that no other field of it tells.
+priv fn facts_of(d: Doc, i: u64) -> Vec<(str, str)> {
+    let flags: Vec<str> = []
+    let at = kid(d, i, "attr")
+    if at != NONE {
+        let j = at + 2
+        while j < d.n[at].after { flags.push(raw(d, j).to_owned()); j = d.n[j].after }
+    }
+    let paste = maybe_length(d, i, "solder_paste_margin")
+    let ratio = kid_arg(d, i, "solder_paste_margin_ratio")
+    if ratio == NONE { ratio = kid_arg(d, i, "solder_paste_ratio") }
+    let out: Vec<(str, str)> = [
+        ("library description", string(d, i, "descr")), ("keywords", string(d, i, "tags")), ("height", measured(length(d, i, "height"))),
+        ("not in schematic", yes(flags.contains("board_only"))), ("do not populate", yes(flags.contains("dnp")))
+        ("solderpaste margin override", if paste is .Some(v) { measured(v) } else { "" })
+        ("solderpaste margin ratio override", if ratio == NONE { "" } else { shortest(num_at(d, ratio)) })
+    ]
+    out
+}
+
+/// A length as KiCad's dialogs have it, `1.5 mm`.
+priv fn measured(v: i64) -> str { "${trimmed(pcbnew.dimension.exactly(v.to_f64() / 1000000.0, 10))} mm" }
+
+priv fn yes(on: bool) -> str { if on { "true" } else { "false" } }
+
+priv fn trimmed(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while s.byte(n - 1) == '0' { n -= 1 }
+    if s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// A number with six digits, C's `%g`.
+priv fn shortest(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let size = v.abs()
+    let e: i64 = 0
+    while size >= 10.0 && e < 400 { size = size / 10.0; e += 1 }
+    while size < 1.0 && e > -400 { size = size * 10.0; e -= 1 }
+    // Rounding can make it a digit longer.
+    if pcbnew.dimension.exactly(size, 5).starts_with("10.") { size = size / 10.0; e += 1 }
+    if e >= -4 && e < 6 { return trimmed(pcbnew.dimension.exactly(v, (5 - e).to_u64())) }
+    let far = e.abs()
+    "${if v < 0.0 { "-" } else { "" }}${trimmed(pcbnew.dimension.exactly(size, 5))}e${if e < 0 { "-" } else { "+" }}${if far < 10 { "0" } else { "" }}$far"
+}
+
+/// `${PROPERTY.NAME}`: what the properties panel shows for the footprint, lengths in mm. Nothing for a property that is
+/// not set, that the panel hides, or that no footprint has.
+priv fn property_text(b: Board, fp: u64, name: str) -> Option<str> {
+    let f = b.fps[fp]
+    let it = b.items[f.item]
+    match name {
+        "layer" => return .Some(if f.back { "B.Cu" } else { "F.Cu" })
+        "position x" => return .Some(measured(it.at.x))
+        "position y" => return .Some(measured(it.at.y))
+        "locked" => return .Some(yes(it.locked))
+        "orientation" => {
+            let deg = it.deg
+            while deg <= -180.0 { deg += 360.0 }
+            while deg > 180.0 { deg -= 360.0 }
+            let said = pcbnew.dimension.exactly(deg, 1)
+            return .Some(if deg < 0.0 && said == "0.0" { "-0.0°" } else { "$said°" })
+        }
+        "scale x" => return .Some(shortest(f.sx))
+        "scale y" => return .Some(shortest(f.sy))
+        "reference" => return .Some(f.reference.clone())
+        "library link" => return .Some(f.lib_id.clone())
+        "component class" => {
+            let all = f.classes.clone()
+            all.sort()
+            return .Some(std.text.join(all, ","))
+        }
+        "footprint type" => return .Some(if f.attr == "smd" { "SMD" } else if f.attr == "through_hole" { "Through hole" } else { "Unspecified" })
+        // These stay those of the design itself, whatever its variants say.
+        "exclude from position files" => return .Some(yes(f.no_pos))
+        "exclude from bill of materials" => return .Some(yes(f.no_bom))
+        "exclude from simulation" => return .Some(yes(f.no_sim))
+        "exempt from courtyard requirement" => return .Some(yes(f.allow_missing_courtyard))
+        "clearance override" => return if f.clearance is .Some(v) { .Some(measured(v)) } else { .None }
+        "zone connection style" => return .Some(match f.zone_connect {
+            0 => "None", 1 => "Thermal reliefs", 2 => "Solid", 3 => "Thermal reliefs for PTH", _ => "Inherited"
+        })
+        "region" | "regional stack" | "allowed copper" => return pcbnew.rules.region_text(b, f.item, name)
+        _ => {}
+    }
+    for x in f.facts { if x.0 == name { return if x.1.is_empty() && name.starts_with("solderpaste") { .None } else { .Some(x.1.clone()) } } }
+    if name == "value" { return .Some(f.value.clone()) }
+    let names: Vec<str> = []
+    for k in f.fields.keys_view() { if k.lower() == name && k != "Reference" && k != "Value" && !f.added.contains(k) { names.push(k.clone()) } }
+    names.sort()
+    if !names.is_empty() { return f.fields.lookup(names[0]) }
+    if name == "datasheet" || name == "description" { .Some("") } else { .None }
 }
 
 /// Splits `U1:VALUE` into a footprint number, `NONE` when there is no such part, and where the field name starts.
