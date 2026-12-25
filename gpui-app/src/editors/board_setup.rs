@@ -20,15 +20,16 @@ pub enum Tab {
     Limits,
     Classes,
     Sizes,
+    Stacks,
     Dimensions,
     Teardrops,
     Severity,
     Rules,
 }
 impl Tab {
-    pub const ALL: [Self; 9] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Dimensions, Self::Teardrops, Self::Severity, Self::Rules];
+    pub const ALL: [Self; 10] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Stacks, Self::Dimensions, Self::Teardrops, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Dimensions", "Teardrops", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 
@@ -43,6 +44,8 @@ pub enum Table {
     Track,
     Via,
     Pair,
+    /// Presets of microvia stacks.
+    Stack,
     Drc,
     Erc,
     /// The layers themselves, with their names.
@@ -139,6 +142,18 @@ const PATTERN: &[Column] = &[col("pattern", "Nets named", Text), col("netclass",
 const TRACK: &[Column] = &[col("", "Track width", Size)];
 const VIA: &[Column] = &[col("diameter", "Via size", Size), col("drill", "Via hole", Size)];
 const PAIR: &[Column] = &[col("width", "Width", Size), col("gap", "Gap", Size), col("via_gap", "Via gap", Length)];
+const STACK: &[Column] = &[
+    col("name", "Name", Text),
+    col("start_layer", "From layer", Text),
+    col("end_layer", "To layer", Text),
+    col("staggered", "Staggered", YES),
+    col("pitch", "Distance", Length),
+    col("use_netclass", "Class sizes", YES),
+    col("via_size", "Via size", Length),
+    col("via_drill", "Via hole", Length),
+    col("filled", "Filled", YES),
+    col("capped", "Capped", YES),
+];
 /// One row each, under `rules` unless the key starts with a slash.
 const DIMENSION: &[Column] = &[
     col("dimension_units", "Units", Choice(&dimensions::UNITS)),
@@ -208,6 +223,7 @@ impl Table {
             Self::Track => TRACK,
             Self::Via => VIA,
             Self::Pair => PAIR,
+            Self::Stack => STACK,
             Self::Name => NAME,
             Self::Drop => DROP,
             Self::Drc | Self::Erc => &[],
@@ -223,6 +239,7 @@ impl Table {
             Self::Track => "/board/design_settings/track_widths",
             Self::Via => "/board/design_settings/via_dimensions",
             Self::Pair => "/board/design_settings/diff_pair_dimensions",
+            Self::Stack => super::via_stacks::PRESETS,
             Self::Drc => "/board/design_settings/rule_severities",
             Self::Erc => "/erc/rule_severities",
             Self::Dimension => "/board/design_settings/defaults",
@@ -544,6 +561,7 @@ impl BoardSetup {
             *slot = new;
             return Ok(());
         }
+        let value = if table == Table::Stack { Some(self.stack_value(row, STACK[column].key, value.unwrap_or_default())?) } else { value };
         let new = value.map(|v| match kind_of(cell) {
             Choice(&["no", "yes"]) => json!(v == "yes"),
             Choice(_) | Text => json!(v),
@@ -572,6 +590,23 @@ impl BoardSetup {
             }
         }
         Ok(())
+    }
+    /// A preset of microvia stacks has a name of its own and joins two copper layers.
+    fn stack_value(&self, row: usize, key: &str, value: String) -> Result<String, String> {
+        let of = |r: usize, k: &str| self.entries(Table::Stack).get(r).and_then(|e| e[k].as_str()).unwrap_or_default().to_owned();
+        match key {
+            "name" if (0..self.rows(Table::Stack)).any(|r| r != row && of(r, "name").eq_ignore_ascii_case(&value)) => Err(format!("There already is a stack \"{value}\"")),
+            "start_layer" | "end_layer" => {
+                let layer = self.copper_names().into_iter().find(|l| l.eq_ignore_ascii_case(&value)).ok_or_else(|| format!("{value} is not a copper layer of this board"))?;
+                let other = of(row, if key == "start_layer" { "end_layer" } else { "start_layer" });
+                if layer == other { Err("A stack joins two different layers".into()) } else { Ok(layer) }
+            }
+            "pitch" if value.parse::<f64>().is_ok_and(|v| v > super::via_stacks::FARTHEST) => Err(format!("This is up to {} mm", super::via_stacks::FARTHEST)),
+            _ => Ok(value),
+        }
+    }
+    fn copper_names(&self) -> Vec<String> {
+        self.part("layers").items()[1..].iter().map(|l| l.arg(0)).filter(|l| l.ends_with(".Cu")).collect()
     }
     fn set_teardrop(&mut self, target: usize, key: &str, value: &str) -> Result<(), String> {
         let mut style = teardrops::Style::of_project(&self.project, target);
@@ -688,6 +723,11 @@ impl BoardSetup {
             Table::Pattern => json!({ "netclass": "Default", "pattern": "" }),
             Table::Track => json!(0.2),
             Table::Via => json!({ "diameter": 0.6, "drill": 0.3 }),
+            Table::Stack => {
+                let taken = |n: &String| self.entries(table).iter().any(|e| e["name"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(n)));
+                let name = (1..).map(|n| format!("Stack {n}")).find(|n| !taken(n)).expect("endless");
+                json!({ "capped": false, "end_layer": if self.copper_names().iter().any(|l| l == "In1.Cu") { "In1.Cu" } else { "B.Cu" }, "filled": true, "name": name, "pitch": 0.0, "staggered": false, "start_layer": "F.Cu", "use_netclass": false, "via_drill": 0.1, "via_size": 0.3 })
+            }
             Table::Pair => json!({ "gap": 0.2, "via_gap": 0.25, "width": 0.2 }),
             _ => return,
         };

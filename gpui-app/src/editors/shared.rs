@@ -56,6 +56,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::MergeZones { ids }
         | Edit::Mend { ids, .. }
         | Edit::Outset { ids, .. }
+        | Edit::StackFrom { ids }
         | Edit::TidyDrawings { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
@@ -95,6 +96,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
             let all = halves.iter().flat_map(|h| h.legs.iter().flat_map(|l| l.points.iter().copied()).chain(h.vias.iter().copied()));
             (vec![], all.collect())
         }
+        Edit::Stack { stack, ids, .. } => (ids.clone(), stack.hops.clone()),
         Edit::Dimension { shape, .. } => (vec![], shape.grips()),
         Edit::Graphic { shape, .. } => (
             vec![],

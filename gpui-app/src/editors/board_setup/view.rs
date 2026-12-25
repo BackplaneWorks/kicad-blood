@@ -456,6 +456,15 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
                 Tab::Limits => div().child(pen.hint("The least this board allows, whatever the net classes say.")).child(pen.list(s, Table::Limit, 300.)),
                 Tab::Classes => pen.classes(s),
                 Tab::Sizes => pen.sizes(s),
+                Tab::Stacks => {
+                    let rows: Vec<usize> = (0..s.rows(Table::Stack)).collect();
+                    let widths = [None, Some(86.), Some(86.), Some(82.), Some(84.), Some(86.), Some(80.), Some(80.), Some(64.), Some(68.)];
+                    div()
+                        .child(pen.hint("Place Microvia Stack and Ctrl+Shift+V while routing take one of these: a micro via for each step from layer to layer. Staggered, each lies its distance beside the last."))
+                        .child(pen.grid(s, Table::Stack, &rows, &widths, |r| vec![pen.gone(Table::Stack, r)]))
+                        .child(div().pt_1().flex().child(pen.button("add-stack", "Add a stack", Some(Icon::Plus), Action::Add(Table::Stack))))
+                        .child(pen.hint("A size of 0 is that of the next via. The vias of a stack that is not staggered are always filled."))
+                }
                 Tab::Dimensions => div()
                     .child(pen.hint("Defaults for new dimensions. Use Edit Text & Graphics Properties to update existing dimensions."))
                     .child(pen.list(s, Table::Dimension, 210.))

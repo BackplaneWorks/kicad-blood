@@ -6,6 +6,8 @@ use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, 
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::tune::{TuneSpec, Tuned};
+use crate::editors::via_stacks::Stack;
+use crate::engine::via_stacks::Footing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -37,6 +39,9 @@ pub struct Span {
     pub micro: bool,
     pub size: f64,
     pub drill: f64,
+    /// A microvia stack takes its place.
+    #[serde(default)]
+    pub stack: Option<Box<Stack>>,
 }
 
 /// One trace of a pair: its runs and the vias between them.
@@ -361,6 +366,17 @@ pub enum Edit {
     Mend { ids: Vec<u64>, how: Mend },
     /// New drawings around `ids`, as they go into the file, and which of these go.
     Outset { ids: Vec<u64>, made: Vec<String>, gone: Vec<u64> },
+    /// A microvia stack on `net`, or one instead of the stack with the UUID `was`, whose items are `ids`.
+    Stack {
+        stack: Stack,
+        net: String,
+        #[serde(default)]
+        was: Option<String>,
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
+    /// These micro vias and the tracks between them become a stack.
+    StackFrom { ids: Vec<u64> },
     /// Zones that touch, as one in the place of the first. Boards only.
     MergeZones { ids: Vec<u64> },
     /// A zone without what is inside these points. It may fall in pieces. Boards only.
@@ -521,6 +537,8 @@ pub enum Mode {
     /// Making a net longer.
     Tune,
     Via,
+    /// A microvia stack.
+    Stack(Box<Stack>),
     Zone,
     /// The outline of a cutout in a zone, or of another zone with its settings.
     ZoneFrom { id: u64, cut: bool },
@@ -628,6 +646,18 @@ pub trait Picker {
     fn via_fits(&mut self, _tools: &Tools, _at: XY, _span: Option<&Span>) -> bool {
         true
     }
+    /// What a microvia stack put down here starts on.
+    fn stack_footing(&mut self, _stack: &Stack, _raw: XY, at: XY) -> Option<Footing> {
+        Some(Footing { at, net: String::new(), steps: 1, micro: None })
+    }
+    /// Whether the first `steps` vias of a stack have room.
+    fn stack_fits(&mut self, _net: &str, _stack: &Stack, _steps: usize) -> bool {
+        true
+    }
+    /// These with what is only selected together with them.
+    fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        ids
+    }
     /// Tell the person why nothing happened.
     fn refuse(&mut self, _why: &str) {}
     /// How far from a point still counts as on it.
@@ -642,6 +672,7 @@ pub trait Picker {
 }
 
 const PAIR_BLOCKED: &str = "The pair cannot get here within the rules";
+const NO_ROOM: &str = "There is no room for this stack here";
 const BLOCKED: &str = "The track cannot get here within the rules";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -667,7 +698,7 @@ impl Default for RouteRules {
 enum Phase {
     Idle,
     /// Button down, not yet moved past the drag threshold.
-    Pressed { at: XY, hit: Option<u64>, mods: Mods },
+    Pressed { at: XY, hit: Option<u64>, with: Vec<u64>, mods: Mods },
     Marquee { from: XY, to: XY, mods: Mods },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
@@ -680,6 +711,9 @@ enum Phase {
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY>, spans: Vec<Option<Span>> },
+    /// The vias of a staggered stack so far, of `steps`; the next one is towards the cursor. `routed`:
+    /// it began at the end of a track, which goes on from its last via.
+    Stepping { net: String, stack: Box<Stack>, steps: usize, next: XY, clear: bool, routed: bool },
     /// The last leg is being drawn; `drawn` has the traces of the ones before, `vias` what is between.
     Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
 }
@@ -737,6 +771,8 @@ pub struct Tools {
     /// Straight run first, then the bend (`/` swaps).
     straight_first: bool,
     cursor: XY,
+    /// A staggered stack goes on in any direction, not only in one of eight.
+    pub any_way: bool,
     /// The mouse has been here, so `cursor` is real.
     seen: bool,
     /// What is still to be carried, one after another, and where each is now.
@@ -789,6 +825,7 @@ impl Default for Tools {
             ghost: vec![],
             straight_first: true,
             cursor: [0.; 2],
+            any_way: false,
             seen: false,
             each: None,
             chosen_in: vec![],
@@ -991,6 +1028,7 @@ impl Tools {
         self.each = None;
         (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.busy() {
+            self.leave_steps();
             self.phase = Phase::Idle;
         } else if self.mode != Mode::Select {
             self.mode = Mode::Select;
@@ -999,6 +1037,12 @@ impl Tools {
         }
     }
 
+    /// A stack at the end of a track is given up: back to drawing tracks.
+    fn leave_steps(&mut self) {
+        if matches!(self.phase, Phase::Stepping { routed: true, .. }) {
+            self.mode = Mode::Route;
+        }
+    }
     fn ids(&self) -> Vec<u64> {
         self.selection.iter().copied().collect()
     }
@@ -1015,7 +1059,8 @@ impl Tools {
     /// Take what is under the cursor when nothing is selected, as KiCad's hotkeys do.
     fn ensure_selection(&mut self, doc: &mut dyn Picker) -> bool {
         if self.selection.is_empty() {
-            self.selection.extend(doc.hit(self.cursor));
+            let hit: Vec<u64> = doc.hit(self.cursor).into_iter().collect();
+            self.selection.extend(doc.whole(hit));
         }
         !self.selection.is_empty()
     }
@@ -1161,6 +1206,13 @@ impl Tools {
                     None => self.phase = Phase::Idle,
                 }
             }
+            Phase::Stepping { stack, .. } => {
+                stack.hops.pop();
+                if stack.hops.is_empty() {
+                    self.leave_steps();
+                    self.phase = Phase::Idle;
+                }
+            }
             Phase::Routing { legs, vias, spans } => {
                 let leg = legs.last_mut().expect("a route has a leg");
                 leg.points.pop();
@@ -1227,6 +1279,7 @@ impl Tools {
         match &self.phase {
             Phase::Routing { .. } => vec![&self.net],
             Phase::Pairing { nets, .. } => nets.iter().map(String::as_str).collect(),
+            Phase::Stepping { net, .. } if !net.is_empty() => vec![net],
             _ => vec![],
         }
     }
@@ -1250,7 +1303,7 @@ impl Tools {
     }
     /// The tool looks at what is under the cursor at every move.
     pub fn guided(&self) -> bool {
-        self.routing() || self.mode == Mode::Tune
+        self.routing() || self.mode == Mode::Tune || matches!(self.phase, Phase::Stepping { .. })
     }
     pub fn tuned(&self) -> Option<&Tuned> {
         self.tuned.as_ref().filter(|_| self.mode == Mode::Tune)
@@ -1352,6 +1405,13 @@ impl Tools {
         if matches!(self.phase, Phase::Pairing { .. }) {
             return self.guide_pair(raw, false, doc);
         }
+        if let Phase::Stepping { net, stack, next, clear, .. } = &mut self.phase {
+            *next = stack.onward(raw, self.any_way);
+            let mut then = stack.clone();
+            then.hops.push(*next);
+            *clear = doc.stack_fits(net, &then, then.hops.len());
+            return;
+        }
         let from = match &self.phase {
             Phase::Routing { legs, .. } => legs.last().and_then(|l| l.points.last()).copied(),
             _ => None,
@@ -1431,6 +1491,110 @@ impl Tools {
         self.layer = next;
         self.guide(raw, doc);
     }
+    /// `Ctrl+Shift+V`: this stack at the end of the track being drawn, which goes on at its other end.
+    pub fn stack_through(&mut self, stack: Stack, raw: XY, doc: &mut dyn Picker) -> Vec<Edit> {
+        let now = self.leg_layer().to_owned();
+        if !matches!(self.phase, Phase::Routing { .. }) {
+            doc.refuse("Draw a single track first. The stack comes at its end");
+            return vec![];
+        }
+        let stack = if stack.ends[1] == now { stack.turned() } else { stack };
+        if stack.ends[0] != now {
+            doc.refuse(&format!("The track is on {now}. This stack joins {} and {}", stack.ends[0], stack.ends[1]));
+            return vec![];
+        }
+        let stack = self.sized(stack, Some(self.rules.micro));
+        if let Err(why) = stack.check() {
+            doc.refuse(&why);
+            return vec![];
+        }
+        if !stack.staggered {
+            // The size that the class gives, for the drawing and the room it needs.
+            let mut span = stack.span();
+            if stack.by_class {
+                (span.size, span.drill) = self.rules.micro;
+            }
+            self.change_layer(stack.ends[1].clone(), Some(span), false, raw, doc);
+            return vec![];
+        }
+        self.guide(raw, doc);
+        let lead = self.lead.take().unwrap_or_default();
+        if !lead.clear {
+            doc.refuse("The track cannot get here");
+            return vec![];
+        }
+        let Phase::Routing { legs, .. } = &self.phase else { return vec![] };
+        let at = lead.points.last().or_else(|| legs.last()?.points.last()).copied().unwrap_or(self.cursor);
+        let stack = Stack { hops: vec![at], ..stack };
+        let Some(footing) = doc.stack_footing(&stack, at, at) else { return vec![] };
+        if !doc.stack_fits(&self.net, &stack, 1) {
+            doc.refuse(NO_ROOM);
+            self.lead = Some(lead);
+            return vec![];
+        }
+        if let Phase::Routing { legs, .. } = &mut self.phase {
+            legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+        }
+        let net = self.net.clone();
+        let made = self.finish();
+        self.mode = Mode::Stack(Box::new(Stack { hops: vec![], ..stack.clone() }));
+        self.phase = Phase::Stepping { net, next: stack.onward(raw, false), stack: Box::new(stack), steps: footing.steps, clear: true, routed: true };
+        self.guide(raw, doc);
+        made
+    }
+    fn sized(&self, stack: Stack, micro: Option<(f64, f64)>) -> Stack {
+        let (size, drill) = match micro {
+            Some(class) if stack.by_class => class,
+            _ => (self.rules.via_size, self.rules.via_drill),
+        };
+        stack.sized(size, drill)
+    }
+    fn stack_down(&mut self, stack: Stack, raw: XY, at: XY, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
+        if let Phase::Stepping { net, stack, steps, routed, .. } = &mut self.phase {
+            stack.hops.push(stack.onward(raw, mods.ctrl));
+            if !doc.stack_fits(net, stack, stack.hops.len()) {
+                stack.hops.pop();
+                doc.refuse(NO_ROOM);
+                return vec![];
+            }
+            if stack.hops.len() < *steps {
+                self.guide(raw, doc);
+                return vec![];
+            }
+            let (net, stack, routed) = (std::mem::take(net), (**stack).clone(), *routed);
+            self.phase = Phase::Idle;
+            if routed {
+                // The track goes on from the last via.
+                self.mode = Mode::Route;
+                self.layer = stack.ends[1].clone();
+                let leg = Leg { layer: self.layer.clone(), points: stack.hops.last().copied().into_iter().collect() };
+                self.net = net.clone();
+                self.phase = Phase::Routing { legs: vec![leg], vias: vec![], spans: vec![] };
+            }
+            return vec![Edit::Stack { stack, net, was: None, ids: vec![] }];
+        }
+        let Some(footing) = doc.stack_footing(&stack, raw, at) else { return vec![] };
+        let stack = Stack { hops: vec![footing.at], ..self.sized(stack, footing.micro) };
+        if let Err(why) = stack.check() {
+            doc.refuse(&why);
+            return vec![];
+        }
+        if !doc.stack_fits(&footing.net, &stack, if stack.staggered { 1 } else { footing.steps }) {
+            doc.refuse(NO_ROOM);
+            return vec![];
+        }
+        if !stack.staggered || footing.steps == 1 {
+            return vec![Edit::Stack { stack, net: footing.net, was: None, ids: vec![] }];
+        }
+        self.phase = Phase::Stepping { net: footing.net, next: footing.at, stack: Box::new(stack), steps: footing.steps, clear: true, routed: false };
+        self.guide(raw, doc);
+        vec![]
+    }
+    /// How many vias of a staggered stack are down, and of how many.
+    pub fn stepping(&self) -> Option<(usize, usize)> {
+        let Phase::Stepping { stack, steps, .. } = &self.phase else { return None };
+        Some((stack.hops.len(), *steps))
+    }
     /// Where the cursor is on the grid.
     pub fn spot(&self) -> XY {
         self.cursor
@@ -1448,14 +1612,14 @@ impl Tools {
     pub fn moved(&mut self, at: XY, threshold: f64) {
         self.point(at);
         match &mut self.phase {
-            Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
-                let (from, hit, mods) = (*from, *hit, *mods);
+            Phase::Pressed { at: from, hit, with, mods } if dist(*from, at) > threshold => {
+                let (from, hit, with, mods) = (*from, *hit, std::mem::take(with), *mods);
                 (self.pulled, self.held, self.dragged) = (None, None, None);
                 self.free = false;
                 self.phase = match hit {
                     Some(id) => {
                         if !self.selection.contains(&id) {
-                            self.select([id], mods);
+                            self.select(with, mods);
                         }
                         Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
                     }
@@ -1517,7 +1681,10 @@ impl Tools {
                         self.grip = Some(grip);
                         Phase::Shape { grip, from: raw, to: None }
                     }
-                    None => Phase::Pressed { at, hit: doc.hit(raw), mods },
+                    None => {
+                        let hit = doc.hit(raw);
+                        Phase::Pressed { at, hit, with: doc.whole(hit.into_iter().collect()), mods }
+                    }
                 };
                 vec![]
             }
@@ -1709,6 +1876,7 @@ impl Tools {
                 };
                 vec![]
             }
+            Mode::Stack(stack) => self.stack_down(*stack, raw, at, mods, doc),
             Mode::Via if !doc.via_fits(self, at, None) && self.way != Way::Free => {
                 doc.refuse("A via does not fit here");
                 vec![]
@@ -1758,15 +1926,16 @@ impl Tools {
     pub fn up(&mut self, at: XY, doc: &mut dyn Picker) -> Vec<Edit> {
         self.cursor = at;
         match self.phase.clone() {
-            Phase::Pressed { hit, mods, .. } => {
+            Phase::Pressed { with, mods, .. } => {
                 self.phase = Phase::Idle;
-                self.select(hit, mods);
+                self.select(with, mods);
                 vec![]
             }
             Phase::Marquee { from, to, mods } => {
                 self.phase = Phase::Idle;
                 // Left to right takes what is inside, right to left what it touches.
                 let found = doc.within(normal(from, to), to[0] < from[0]);
+                let found = doc.whole(found);
                 self.select(found, mods);
                 vec![]
             }
@@ -1991,6 +2160,7 @@ impl Tools {
         let run = |points: &[XY], width: f64, color: u32| -> Vec<Item> {
             points.windows(2).map(|p| item(color, Shape::Line(p[0], p[1], width))).collect()
         };
+        let dot = |at: XY, size: f64, drill: f64, ring: u32| [item(ring, Shape::Circle(at, size / 2., 0.)), item(0x10161eff, Shape::Circle(at, drill / 2., 0.))];
         let giving_way = |p: &Pushed| {
             // In one stroke: the round ends of short ones would show through one another.
             let shape = match p.mid {
@@ -2020,6 +2190,11 @@ impl Tools {
                 let mut out = run(&path, 0.1524, color("Wires"));
                 out.extend(self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, label), color: (i.color & !0xff) | 0xb0, ..*i }));
                 out
+            }
+            Phase::Idle if self.seen && matches!(self.mode, Mode::Stack(_)) => {
+                let Mode::Stack(stack) = &self.mode else { return vec![] };
+                let s = self.sized((**stack).clone(), Some(self.rules.micro));
+                dot(self.cursor, s.size, s.drill, 0xe3b72eb0).to_vec()
             }
             Phase::Idle if self.seen && !self.ghost.is_empty() && self.placing(self.cursor).is_some() => {
                 self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, self.cursor), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
@@ -2134,6 +2309,17 @@ impl Tools {
                         out.push(item(color(&s.ends[1]), Shape::Circle(at, drill / 2. + ring / 2., ring)));
                     }
                     out.push(item(0x10161eff, Shape::Circle(at, drill / 2., 0.)));
+                }
+                out
+            }
+            Phase::Stepping { stack, steps, next, clear, .. } => {
+                let mut out = Vec::new();
+                let mut all = stack.hops.clone();
+                all.push(*next);
+                out.extend(run(&all[..stack.hops.len()], self.rules.width, HINT));
+                out.extend(run(&all[stack.hops.len() - 1..], self.rules.width, if *clear { HINT } else { 0xffe14dff }));
+                for (i, &at) in all.iter().enumerate().take(*steps) {
+                    out.extend(dot(at, stack.size, stack.drill, if i < stack.hops.len() || *clear { 0xe3b72eff } else { 0xffe14dff }));
                 }
                 out
             }
@@ -2609,7 +2795,7 @@ mod tests {
         t.set_mode(Mode::Route);
         click(&mut t, [0., 0.], 1, NONE);
         t.moved([10., 4.], 0.1);
-        let span = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1 };
+        let span = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1, stack: None };
         t.go_through("In1.Cu".into(), Some(span.clone()), [10., 4.], &mut Fake);
         assert_eq!(t.leg_layer(), "In1.Cu");
         t.moved([10., 9.], 0.1);
@@ -2620,6 +2806,52 @@ mod tests {
         let made = click(&mut t, [20., 4.], 1, NONE);
         let [Edit::Route { vias, spans, .. }] = &made[..] else { panic!("{made:?}") };
         assert_eq!((vias.len(), &spans[..]), (1, &[Some(span)][..]));
+    }
+    /// Every stack has three vias, and room but at x = 13.
+    struct Steps;
+    impl Picker for Steps {
+        fn hit(&mut self, _: XY) -> Option<u64> { None }
+        fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+        fn connects(&mut self, _: XY) -> bool { false }
+        fn stack_footing(&mut self, _: &Stack, _: XY, at: XY) -> Option<Footing> {
+            Some(Footing { at, net: "A".into(), steps: 3, micro: Some((0.3, 0.1)) })
+        }
+        fn stack_fits(&mut self, _: &str, stack: &Stack, _: usize) -> bool {
+            stack.hops.iter().all(|h| h[0] != 13.)
+        }
+    }
+    #[test]
+    fn stacks_are_stepped_down_and_a_track_goes_on_from_them() {
+        let aside = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], staggered: true, by_class: true, pitch: 1., preset: "Aside".into(), ..Stack::default() };
+        let mut t = Tools::default();
+        t.set_mode(Mode::Stack(Box::new(aside.clone())));
+        let go = |t: &mut Tools, at: XY, mods| { t.moved(at, 0.1); t.guide(at, &mut Steps); t.down(at, at, 1, mods, &mut Steps) };
+        assert!(go(&mut t, [10., 5.], NONE).is_empty() && go(&mut t, [15., 5.2], NONE).is_empty());
+        assert_eq!(t.stepping(), Some((2, 3)));
+        t.step_back();
+        assert!(go(&mut t, [10., 1.], NONE).is_empty());
+        let made = go(&mut t, [13., 0.], Mods { ctrl: true, ..NONE });
+        let [Edit::Stack { stack, net, was: None, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!((net.as_str(), stack.size, &stack.hops[..]), ("A", 0.3, &[[10., 5.], [10., 4.], [10.6, 3.2]][..]));
+        // The tool stays in hand for the next.
+        assert!(matches!(t.mode(), Mode::Stack(_)) && !t.busy());
+
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        t.down([0., 0.], [0., 0.], 1, NONE, &mut Steps);
+        t.net = "A".into();
+        t.moved([10., 0.], 0.1);
+        assert!(t.stack_through(Stack { ends: ["In1.Cu".into(), "In2.Cu".into()], ..aside.clone() }, [10., 0.], &mut Steps).is_empty() && t.routing());
+        let made = t.stack_through(aside.clone(), [10., 0.], &mut Steps);
+        assert!(matches!(&made[..], [Edit::Route { legs, .. }] if legs.len() == 1 && legs[0].points == [[0., 0.], [10., 0.]]));
+        assert!(go(&mut t, [12., 0.], NONE).is_empty());
+        let made = go(&mut t, [11., 3.], NONE);
+        assert!(matches!(&made[..], [Edit::Stack { stack, .. }] if stack.hops == [[10., 0.], [11., 0.], [11., 1.]]));
+        assert_eq!((t.leg_layer(), t.routing(), t.net.as_str()), ("In3.Cu", true, "A"));
+        t.moved([11., 9.], 0.1);
+        assert!(t.stack_through(aside, [11., 9.], &mut Steps).len() == 1, "and back up through one");
+        t.cancel();
+        assert!(*t.mode() == Mode::Route && !t.busy());
     }
     #[test]
     fn route_changes_layer_at_a_via() {

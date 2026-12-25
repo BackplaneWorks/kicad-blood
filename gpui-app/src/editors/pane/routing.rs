@@ -423,7 +423,7 @@ impl KicadBloodPane {
         let (size, drill) = if sort == Sort::Micro { r.micro } else { (r.via_size, r.via_drill) };
         let whole = |a: &str, b: &str| copper.first().is_some_and(|f| f == a) && copper.last().is_some_and(|l| l == b);
         let span = (sort != Sort::Through && !whole(&now, &next) && !whole(&next, &now))
-            .then(|| Span { ends: [now, next.clone()], micro: sort == Sort::Micro, size, drill });
+            .then(|| Span { ends: [now, next.clone()], micro: sort == Sort::Micro, size, drill, stack: None });
         let (tools, mut pick) = sheet.picking(filter);
         tools.go_through(next, span, raw, &mut pick);
         pick.error.take().map_or(Ok(()), Err)

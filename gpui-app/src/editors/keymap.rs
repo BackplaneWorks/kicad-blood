@@ -127,6 +127,10 @@ pub enum Command {
     BlindVia,
     MicroVia,
     ViaTo(super::pane::ViaSort),
+    /// Microvia stacks: at the end of a track, placed, and out of what is selected.
+    StackHere,
+    StackPlace,
+    StackFrom,
     MoveExactly,
     PositionRelative,
     CreateArray,
@@ -188,6 +192,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
         (false, true, true, "v") if kind == Pcb => BlindVia,
+        (true, true, false, "v") if kind == Pcb => StackHere,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
         (false, true, true, ",") | (false, _, true, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Blind),
         (true, true, false, "x") if kind == Pcb => Via,

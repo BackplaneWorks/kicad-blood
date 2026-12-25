@@ -1,0 +1,395 @@
+//! Microvia stacks on a board: making one, taking one apart from its text, finding room for one,
+//! and keeping what is generated in step with its vias. The stack itself is in `editors/via_stacks.rs`.
+use super::board_edits::identity;
+use super::routing::place;
+use super::*;
+use crate::editors::sexpr::{self, Sexpr, atom, num, quote};
+use crate::editors::library::uuid;
+use crate::editors::tools::Span;
+use crate::editors::via_stacks::{Stack, TYPE};
+use std::cell::RefCell;
+
+type Key = (u64, u64);
+
+/// The stacks of the board. The engine does not list what is generated, but gives it by its UUID:
+/// those in the file are looked for beside opening it, and what is made here is added.
+#[derive(Default)]
+pub(super) struct Stacks {
+    reading: RefCell<Option<std::thread::JoinHandle<Vec<Key>>>>,
+    known: RefCell<BTreeSet<Key>>,
+    /// Which stack a via or track belongs to, as of a revision.
+    now: RefCell<Option<(u64, HashMap<Key, Key>)>>,
+}
+impl Stacks {
+    pub(super) fn of_file(path: &Path) -> Self {
+        let path = path.to_owned();
+        let scan = move || {
+            let Ok(bytes) = fs::read(path) else { return vec![] };
+            let text = String::from_utf8_lossy(&bytes);
+            let all = if text.contains(TYPE) { router_drag::made_items(&text) } else { vec![] };
+            all.iter().filter(|n| Stack::read(n).is_some()).filter_map(key_of).collect()
+        };
+        Self { reading: RefCell::new(std::thread::Builder::new().name("stacks".into()).spawn(scan).ok()), ..Self::default() }
+    }
+    /// Something generated was written.
+    pub(super) fn wrote(&self, n: &Sexpr) {
+        if n.key() == "generated" && let Some(key) = key_of(n) {
+            self.known.borrow_mut().insert(key);
+        }
+    }
+}
+
+fn key_of(n: &Sexpr) -> Option<Key> {
+    identity(n).and_then(|u| uuid_words(&u.arg(0)))
+}
+fn members(n: &Sexpr) -> Vec<Key> {
+    n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)).collect()
+}
+fn yes(n: &Sexpr, key: &str) -> bool {
+    n.get(key).is_some_and(|v| v.arg(0) == "yes")
+}
+
+/// A stack of the board with what the app needs to change it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub uuid: String,
+    pub stack: Stack,
+    pub net: String,
+    pub locked: bool,
+}
+/// Where a stack starts: on what net, its place, and the sizes the net's class gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footing {
+    pub at: XY,
+    pub net: String,
+    /// How many vias it has.
+    pub steps: usize,
+    pub micro: Option<(f64, f64)>,
+}
+
+impl Doc {
+    /// The stack that each via and track belongs to.
+    fn stacks(&self) -> R<std::cell::Ref<'_, HashMap<Key, Key>>> {
+        if let Some(reading) = self.stacks.reading.borrow_mut().take() {
+            self.stacks.known.borrow_mut().extend(reading.join().unwrap_or_default());
+        }
+        let fresh = self.stacks.now.borrow().as_ref().is_some_and(|n| n.0 == self.rev);
+        if !fresh {
+            let mut all = HashMap::new();
+            for &owner in self.stacks.known.borrow().iter() {
+                // One that was deleted may come back with undo.
+                let Some(n) = self.stack_node(owner) else { continue };
+                all.extend(members(&n).into_iter().map(|m| (m, owner)));
+            }
+            *self.stacks.now.borrow_mut() = Some((self.rev, all));
+        }
+        Ok(std::cell::Ref::map(self.stacks.now.borrow(), |n| &n.as_ref().expect("just made").1))
+    }
+    fn stack_node(&self, (uuid_hi, uuid_lo): Key) -> Option<Sexpr> {
+        self.expression(Raw { uuid_hi, uuid_lo, ..Raw::default() }).ok().filter(|n| Stack::read(n).is_some())
+    }
+    fn key(&self, id: u64) -> Option<Key> {
+        self.get(id).ok().map(|t| (t.uuid_hi, t.uuid_lo))
+    }
+    /// These with the rest of every stack that one of them belongs to.
+    pub(super) fn whole_stacks(&self, ids: &[u64]) -> R<Vec<u64>> {
+        if self.kind != KB_DOC_BOARD {
+            return Ok(ids.to_vec());
+        }
+        let stacks = self.stacks()?;
+        let owners: BTreeSet<Key> = if stacks.is_empty() { BTreeSet::new() } else { ids.iter().filter_map(|id| stacks.get(&self.key(*id)?).copied()).collect() };
+        let mut out = ids.to_vec();
+        for owner in owners {
+            let all = self.stack_node(owner).map(|n| members(&n)).unwrap_or_default();
+            out.extend(all.iter().filter_map(|k| self.stable.get(k)).filter(|id| self.index.contains_key(id) && !ids.contains(id)));
+        }
+        Ok(out)
+    }
+    /// The stacks that all of their vias and tracks move with, or, when `any`, that lose some.
+    fn stacks_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
+        let stacks = self.stacks()?;
+        if stacks.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut count: BTreeMap<Key, usize> = BTreeMap::new();
+        for owner in ids.iter().filter_map(|id| stacks.get(&self.key(*id)?)) {
+            *count.entry(*owner).or_default() += 1;
+        }
+        let whole = |(owner, n): (Key, usize)| Some((owner, self.stack_node(owner)?)).filter(|(_, s)| any || members(s).len() == n);
+        Ok(count.into_iter().filter_map(whole).collect())
+    }
+    /// The generated items of stacks that move as `to` does, to be written with their vias.
+    pub(super) fn stacks_moved(&self, ids: &[u64], to: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_of(ids, false)?;
+        all.iter_mut().for_each(|(_, n)| board_edits::move_to(n, to));
+        Ok(all.into_iter().map(|s| s.1).collect())
+    }
+    /// The same turned over with the board at `x`.
+    pub(super) fn stacks_flipped(&self, ids: &[u64], x: f64, copper: usize) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_moved(ids, &|p| [2. * x - p[0], p[1]])?;
+        for n in &mut all {
+            board_edits::flip_layers(n, copper);
+            for key in ["start_layer", "end_layer"] {
+                if let Some(l) = n.get_mut(key) {
+                    *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
+                }
+            }
+        }
+        Ok(all)
+    }
+    /// Stacks go with the first of their vias. What is left of one is plain copper.
+    pub(super) fn stacks_deleted(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        let gone: Vec<Key> = self.stacks_of(ids, true)?.into_iter().map(|s| s.0).collect();
+        Ok(gone.into_iter().map(|k| self.known(k)).collect())
+    }
+    /// Copies of stacks for copies of their vias: `new` gives the UUID of each copy by that of the original.
+    pub(super) fn stacks_copied(&self, ids: &[u64], new: &HashMap<Key, String>, to: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_moved(ids, to)?;
+        for n in &mut all {
+            let own: Vec<Sexpr> = members(n).iter().filter_map(|m| new.get(m)).map(|u| quote(u)).collect();
+            n.set(sexpr::list("members", own));
+            super::placement::renew(n);
+        }
+        Ok(all)
+    }
+
+    pub(super) fn in_made_stack(&self, t: Raw) -> R<bool> {
+        Ok(self.stacks()?.contains_key(&(t.uuid_hi, t.uuid_lo)))
+    }
+    /// When these are one stack and nothing else, its via nearest to `at`, which the others follow.
+    pub(super) fn stack_grip(&self, ids: &[u64], at: XY) -> R<Option<u64>> {
+        if self.stacks_of(ids, false)?.len() != 1 || self.whole_stacks(&ids[..1])?.len() != ids.len() {
+            return Ok(None);
+        }
+        let far = |id: &u64| self.get(*id).ok().filter(|t| t.kind == KB_ITEM_VIA).map(|t| ((mm(t.at_x) - at[0]).hypot(mm(t.at_y) - at[1]), *id));
+        Ok(ids.iter().filter_map(far).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1))
+    }
+    /// The stack that these belong to.
+    pub(super) fn stack_at(&self, ids: &[u64]) -> R<Option<Placed>> {
+        let Some((_, n)) = self.stacks_of(ids, true)?.into_iter().next() else { return Ok(None) };
+        let of = members(&n);
+        let via = self.items.iter().find(|t| t.kind == KB_ITEM_VIA && of.contains(&(t.uuid_hi, t.uuid_lo)));
+        let net = via.map(|t| self.text_at(t.net_off, t.net_len)).transpose()?.unwrap_or_default().to_owned();
+        Ok(Some(Placed { uuid: identity(&n).map(|u| u.arg(0)).unwrap_or_default(), stack: Stack::read(&n).ok_or("Unreadable stack")?, net, locked: yes(&n, "locked") }))
+    }
+
+    /// From its first layer to its last.
+    fn stack_layers(&self, stack: &Stack) -> R<Vec<String>> {
+        let span = Span { ends: stack.ends.clone(), micro: true, size: 0., drill: 0., stack: None };
+        let mut all: Vec<String> = self.spanned(&span)?.iter().map(|l| l.1.to_owned()).collect();
+        if all[0] != stack.ends[0] {
+            all.reverse();
+        }
+        Ok(all)
+    }
+    fn board_file(&self) -> PathBuf {
+        self.folder.join(format!("{}.kicad_pcb", self.project))
+    }
+    /// What a stack put down at `at` starts on: the pad, track, via or fill there, on the layers it joins.
+    pub(super) fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> R<Footing> {
+        let layers = self.stack_layers(stack)?;
+        let mut found = None;
+        for layer in &layers {
+            found = self.joint(at, Some(grid), Some(layer), reach, None)?;
+            if found.is_some() {
+                break;
+            }
+        }
+        let (net, at) = match found {
+            Some((net, at, _)) => (net, at),
+            None => (self.poured(grid, &layers)?.unwrap_or_default(), grid),
+        };
+        let path = self.board_file();
+        self.load_rules(&path, &net)?;
+        let micro = self.net_sizes(&path, std::iter::once(net.clone()).collect())?.remove(&net).and_then(|s| s.micro);
+        Ok(Footing { at, net, steps: layers.len() - 1, micro })
+    }
+    /// The net of the fill here, on the first of these layers that has one.
+    fn poured(&self, at: XY, layers: &[String]) -> R<Option<String>> {
+        for name in layers {
+            let id = self.layers.iter().find(|l| l.name == *name).map(|l| l.id).ok_or("Unknown layer")?;
+            let hits = read(16, |p, n, want| unsafe { api().kb_hit_test(self.h, units(at[0]).unwrap_or(0), units(at[1]).unwrap_or(0), 0, &id, 1, p, n, want) })?;
+            for i in hits {
+                let t = self.items[i as usize];
+                if t.kind == KB_ITEM_ZONE && t.net_len > 0 {
+                    return Ok(Some(self.text_at(t.net_off, t.net_len)?.to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The width of the tracks between staggered vias: the net's, and no less than the board allows.
+    fn stack_track(&mut self, net: &str) -> R<f64> {
+        let path = self.board_file();
+        let own = self.net_sizes(&path, std::iter::once(net.to_owned()).collect())?.remove(net).and_then(|s| s.width);
+        let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
+        let least = project.pointer("/board/design_settings/rules/min_track_width").and_then(Value::as_f64).unwrap_or(0.);
+        Ok(own.unwrap_or(0.2).max(least))
+    }
+    fn stack_size(&mut self, stack: &Stack, net: &str) -> R<[f64; 2]> {
+        if !stack.by_class {
+            return Ok([stack.size, stack.drill]);
+        }
+        let path = self.board_file();
+        let class = self.net_sizes(&path, std::iter::once(net.to_owned()).collect())?.remove(net).and_then(|s| s.micro);
+        class.map(|(size, drill)| [size, drill]).ok_or_else(|| "The net's class has no size for micro vias".into())
+    }
+    /// Whether its vias up to the one at `steps` have room, with the tracks between them.
+    pub(super) fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> R<bool> {
+        let layers = self.stack_layers(stack)?;
+        let [size, drill] = self.stack_size(stack, net)?;
+        let steps = steps.min(layers.len() - 1);
+        if !stack.staggered {
+            return self.span_fits(net, stack.hop(0), &Span { ends: stack.ends.clone(), micro: true, size, drill, stack: None });
+        }
+        for i in 0..steps {
+            let span = Span { ends: [layers[i].clone(), layers[i + 1].clone()], micro: true, size, drill, stack: None };
+            if !self.span_fits(net, stack.hop(i), &span)? {
+                return Ok(false);
+            }
+        }
+        let width = self.stack_track(net)?;
+        for i in 1..steps {
+            let run = self.legs(&[stack.hop(i - 1), stack.hop(i)], width, self.mask(&layers[i])?)?;
+            if !self.clear(net, &run, 0.)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Its vias, the tracks between them, and last the item that holds them together. `was`: the stack
+    /// that it takes the place of, whose items it goes on with where the steps are the same.
+    pub(super) fn stack_nodes(&mut self, stack: &Stack, net: &str, was: Option<&str>, locked: bool) -> R<(Vec<Sexpr>, Vec<Raw>)> {
+        self.named_nets()?;
+        let layers = self.stack_layers(stack)?;
+        let steps = layers.len() - 1;
+        let [size, drill] = self.stack_size(stack, net)?;
+        let mut whole = Stack { hops: if stack.staggered { (0..steps).map(|i| stack.hop(i)).collect() } else { vec![stack.hop(0)] }, ..stack.clone() };
+        if stack.by_class {
+            (whole.size, whole.drill) = (size, drill);
+        }
+        whole.check()?;
+        let old: Vec<(Raw, Sexpr)> = match was {
+            Some(uuid) => {
+                let owner = uuid_words(uuid).and_then(|k| self.stack_node(k)).ok_or("The stack is gone")?;
+                members(&owner).iter().filter_map(|k| self.stable.get(k)).map(|id| self.get(*id).and_then(|t| Ok((t, self.expression(t)?)))).collect::<R<_>>()?
+            }
+            None => vec![],
+        };
+        let step = |n: &Sexpr| match n.key() {
+            "via" => n.get("layers").map(|l| (true, [l.arg(0), l.arg(1)])),
+            _ => n.get("layer").map(|l| (false, [l.arg(0), String::new()])),
+        };
+        let reused = |new: &(bool, [String; 2])| old.iter().find(|(_, n)| step(n).as_ref() == Some(new)).and_then(|(_, n)| identity(n)).map(|u| u.arg(0));
+        let id = |new: Option<String>| sexpr::list("uuid", [quote(&new.unwrap_or_else(|| uuid().text()))]);
+        let said = |key: &str, on: bool| sexpr::list(key, [atom(if on { "yes" } else { "no" })]);
+        let mut out = vec![];
+        for i in 0..steps {
+            let mut ends = [layers[i].clone(), layers[i + 1].clone()];
+            ends.sort_by_key(|l| board_edits::depth(l));
+            // Only a via that reaches the outside has a face to cap, and a cap needs a fill under it.
+            let capped = stack.capped && ends.iter().any(|l| matches!(l.as_str(), "F.Cu" | "B.Cu"));
+            let filled = !stack.staggered || stack.filled || capped;
+            let same = reused(&(true, ends.clone()));
+            let mut n = vec![atom("micro"), place("at", whole.hop(i)), sexpr::list("size", [num(size)]), sexpr::list("drill", [num(drill)]), sexpr::list("layers", ends.iter().map(|l| quote(l)))];
+            n.extend(locked.then(|| said("locked", true)));
+            n.extend([said("capping", capped), said("filling", filled), sexpr::list("net", [quote(net)]), id(same)]);
+            out.push(sexpr::list("via", n));
+        }
+        if stack.staggered && steps > 1 {
+            let width = self.stack_track(net)?;
+            for i in 1..steps {
+                let (a, b) = (whole.hop(i - 1), whole.hop(i));
+                if a == b {
+                    continue;
+                }
+                let same = reused(&(false, [layers[i].clone(), String::new()]));
+                let mut n = vec![place("start", a), place("end", b), sexpr::list("width", [num(width)])];
+                n.extend(locked.then(|| said("locked", true)));
+                n.extend([sexpr::list("layer", [quote(&layers[i])]), sexpr::list("net", [quote(net)]), id(same)]);
+                out.push(sexpr::list("segment", n));
+            }
+        }
+        let names: Vec<String> = out.iter().filter_map(identity).map(|u| u.arg(0)).collect();
+        let gone = old.into_iter().filter(|(_, n)| identity(n).is_some_and(|u| !names.contains(&u.arg(0)))).map(|o| o.0).collect();
+        if stack.by_class {
+            // The file keeps the size that is not in use.
+            (whole.size, whole.drill) = (stack.size, stack.drill);
+        }
+        out.push(whole.node(&was.map_or_else(|| uuid().text(), str::to_owned), &names, locked));
+        Ok((out, gone))
+    }
+    pub(super) fn put_stack(&mut self, stack: &Stack, net: &str, was: Option<&str>) -> R<Batch> {
+        let locked = was.and_then(uuid_words).and_then(|k| self.stack_node(k)).is_some_and(|n| yes(&n, "locked"));
+        let path = self.board_file();
+        self.load_rules(&path, net)?;
+        if was.is_none() && !self.stack_fits(net, stack, usize::MAX)? {
+            return Err("There is no room for this stack here".into());
+        }
+        let (put, gone) = self.stack_nodes(stack, net, was, locked)?;
+        Ok(Batch { made: (0..put.len() - 1).collect(), put, gone, ..Batch::default() })
+    }
+
+    /// One out of micro vias that are there already, as KiCad does it. Tracks that do not join two of
+    /// them on a layer between stay as they are.
+    pub(super) fn stack_from(&self, ids: &[u64]) -> R<Batch> {
+        const NONE: &str = "A microvia stack needs two or more micro vias on the same net, each one layer deep, with no gap between them";
+        let order: Vec<String> = {
+            let ends = ["F.Cu", "B.Cu"].map(String::from);
+            self.spanned(&Span { ends, micro: false, size: 0., drill: 0., stack: None })?.iter().map(|l| l.1.to_owned()).collect()
+        };
+        let made = self.stacks()?;
+        let (mut hops, mut tracks) = (BTreeMap::new(), vec![]);
+        for &id in ids {
+            let n = self.expression(self.get(id)?)?;
+            match n.key() {
+                "via" if n.flag("micro") && !made.contains_key(&self.key(id).ok_or(NONE)?) => {
+                    let of = |i| n.get("layers").and_then(|l| order.iter().position(|o| *o == l.arg(i)));
+                    let (a, b) = of(0).zip(of(1)).ok_or(NONE)?;
+                    if a.abs_diff(b) != 1 || hops.insert(a.min(b), n).is_some() {
+                        return Err(NONE.into());
+                    }
+                }
+                "segment" => tracks.push(n),
+                _ => return Err(NONE.into()),
+            }
+        }
+        let (Some((&first, top)), Some((&last, _))) = (hops.first_key_value(), hops.last_key_value()) else { return Err(NONE.into()) };
+        let of = |n: &Sexpr, k: &str| n.get(k).map(|v| v.arg(0)).unwrap_or_default();
+        let sizes = |n: &Sexpr| [n.get("size"), n.get("drill")].map(|v| v.and_then(|v| v.num(0)).unwrap_or(0.));
+        if hops.len() < 2 || hops.len() != last - first + 1 || hops.values().any(|v| of(v, "net") != of(top, "net")) {
+            return Err(NONE.into());
+        }
+        if hops.values().any(|v| sizes(v) != sizes(top)) {
+            return Err("These micro vias have different sizes or holes. A microvia stack uses one size for all".into());
+        }
+        let at: Vec<XY> = hops.values().filter_map(|v| v.xy("at")).collect();
+        let upright = at.iter().all(|p| *p == at[0]);
+        let outside = |v: &&Sexpr| v.get("layers").is_some_and(|l| [0, 1].iter().any(|i| matches!(l.arg(*i).as_str(), "F.Cu" | "B.Cu")));
+        let [size, drill] = sizes(top);
+        let stack = Stack {
+            ends: [order[first].clone(), order[last + 1].clone()],
+            staggered: !upright,
+            size,
+            drill,
+            filled: upright || yes(top, "filling"),
+            capped: hops.values().filter(outside).any(|v| yes(v, "capping")),
+            pitch: if upright { 0. } else { (((at[1][0] - at[0][0]).hypot(at[1][1] - at[0][1])) * 1e6).round() / 1e6 },
+            hops: if upright { at[..1].to_vec() } else { at.clone() },
+            ..Stack::default()
+        };
+        let joins = |t: &&Sexpr| {
+            let (Some(a), Some(b)) = (t.xy("start"), t.xy("end")) else { return false };
+            a != b && at.contains(&a) && at.contains(&b) && order[first + 1..=last].contains(&of(t, "layer")) && of(t, "net") == of(top, "net")
+        };
+        let names: Vec<String> = hops.values().chain(tracks.iter().filter(joins)).filter_map(identity).map(|u| u.arg(0)).collect();
+        // Its items stay as they are, in hand.
+        Ok(Batch { put: vec![stack.node(&uuid().text(), &names, false)], ..Batch::default() })
+    }
+}
+
+#[cfg(test)]
+#[path = "via_stacks_tests.rs"]
+mod tests;

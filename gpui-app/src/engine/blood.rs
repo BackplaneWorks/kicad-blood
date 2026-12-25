@@ -83,6 +83,8 @@ mod sheet_figures;
 mod convert;
 #[path = "mend.rs"]
 mod mend;
+#[path = "via_stacks.rs"]
+pub mod via_stacks;
 #[path = "outset.rs"]
 pub mod outset;
 #[path = "corner_cuts.rs"]
@@ -300,6 +302,7 @@ struct Doc {
     drills: drills::Drills,
     rules: routing::Rules,
     fans: pair::Fans,
+    stacks: via_stacks::Stacks,
     measured: tune::Measured,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
@@ -425,6 +428,9 @@ fn open_doc(path: &Path) -> R<Doc> {
         .to_string_lossy()
         .into_owned();
     doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
+    if routable {
+        doc.stacks = via_stacks::Stacks::of_file(path);
+    }
     doc.fonts.none = routable && !board_text::has_outlines(path);
     doc.refresh()?;
     doc.fonts.none = false;
@@ -1037,6 +1043,7 @@ fn arc(a: XY, b: XY, c: XY, w: f64) -> Shape {
 }
 
 use crate::editors::sexpr;
+use crate::editors::via_stacks::Stack;
 
 fn kind_name(t: Raw) -> &'static str {
     match t.kind {
@@ -1196,6 +1203,9 @@ fn op_label(edit: &Edit) -> &'static str {
             Mend::Heal { .. } => "Heal shapes",
         },
         Edit::Outset { .. } => "Outset",
+        Edit::Stack { was: None, .. } => "Place microvia stack",
+        Edit::Stack { .. } => "Edit microvia stack",
+        Edit::StackFrom { .. } => "Create microvia stack",
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
@@ -1764,6 +1774,18 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn whole_stacks(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::whole_stacks(self, ids)
+    }
+    fn stack_at(&mut self, ids: &[u64]) -> R<Option<via_stacks::Placed>> {
+        Doc::stack_at(self, ids)
+    }
+    fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> R<via_stacks::Footing> {
+        Doc::stack_footing(self, stack, at, grid, reach)
+    }
+    fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> R<bool> {
+        Doc::stack_fits(self, net, stack, steps)
+    }
     fn outset_sources(&mut self, id: u64) -> R<Vec<(String, outset::Source)>> {
         Doc::outset_sources(self, id)
     }
@@ -2028,7 +2050,9 @@ impl Session for Doc {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
             Edit::Delete { ids } if self.kind == KB_DOC_BOARD => {
-                deletion = self.groups.deletion(ids);
+                let mut all = self.groups.deletion(ids);
+                all.extend(self.stacks_deleted(ids)?);
+                deletion = all;
                 ("Delete", &deletion)
             }
             Edit::Delete { ids } => ("Delete", ids),
@@ -2078,7 +2102,14 @@ impl Session for Doc {
                 return Err(e);
             }
         }
-        if let Err(e) = self.stage_drops(tx) {
+        // What holds a microvia stack together says where its vias are.
+        let held = match edit {
+            Edit::Move { delta, .. } => self.stacks_moved(ids, &|p| [p[0] + delta[0], p[1] + delta[1]]),
+            Edit::Rotate { center, degrees, .. } => self.stacks_moved(ids, &board_edits::rotate_ccw(*center, *degrees)),
+            _ => Ok(vec![]),
+        };
+        let held = held.and_then(|all| all.iter().try_for_each(|n| self.stage_node(tx, n)));
+        if let Err(e) = held.and_then(|()| self.stage_drops(tx)) {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);
         }

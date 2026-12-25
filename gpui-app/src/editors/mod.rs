@@ -20,3 +20,4 @@ pub mod pin_table;
 pub mod symbol_editor;
 pub mod tools;
 pub mod tune;
+pub mod via_stacks;

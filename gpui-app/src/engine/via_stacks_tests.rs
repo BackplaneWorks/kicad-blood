@@ -1,0 +1,151 @@
+//! Microvia stacks on a small board of six copper layers, which KiCad then reads.
+use super::*;
+use crate::editors::tools::{Edit, Leg};
+use crate::engine::Document;
+
+const BOARD: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+	(general (thickness 1.6)) (paper "A4")
+	(layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (8 "In3.Cu" signal) (10 "In4.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+	(setup (pad_to_mask_clearance 0))
+	(gr_rect (start 0 0) (end 60 40) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "30000000-0000-4000-8000-000000000001"))
+	(segment (start 5 10) (end 10 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "30000000-0000-4000-8000-000000000002"))
+	(segment (start 20 2) (end 20 38) (width 0.2) (layer "In2.Cu") (net "B") (uuid "30000000-0000-4000-8000-000000000003"))
+	(via micro (at 30 10) (size 0.3) (drill 0.1) (layers "F.Cu" "In1.Cu") (capping yes) (filling yes) (net "C") (uuid "30000000-0000-4000-8000-000000000004"))
+	(via micro (at 30.6 10) (size 0.3) (drill 0.1) (layers "In1.Cu" "In2.Cu") (net "C") (uuid "30000000-0000-4000-8000-000000000005"))
+	(segment (start 30 10) (end 30.6 10) (width 0.2) (layer "In1.Cu") (net "C") (uuid "30000000-0000-4000-8000-000000000006"))
+	(segment (start 30 10) (end 26 10) (width 0.2) (layer "F.Cu") (net "C") (uuid "30000000-0000-4000-8000-000000000007"))
+	(zone (net "GND") (layer "In3.Cu") (uuid "30000000-0000-4000-8000-000000000008") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+		(polygon (pts (xy 40 5) (xy 55 5) (xy 55 35) (xy 40 35))) (filled_polygon (layer "In3.Cu") (pts (xy 40.1 5.1) (xy 54.9 5.1) (xy 54.9 34.9) (xy 40.1 34.9))))
+)"#;
+
+fn id(doc: &mut Document, last: u32) -> u64 {
+    doc.find(&format!("30000000-0000-4000-8000-{last:012}")).unwrap()
+}
+fn generated(doc: &mut Document) -> Vec<Sexpr> {
+    sexpr::parse(&doc.text().unwrap()).unwrap().all("generated").cloned().collect()
+}
+fn close(a: XY, b: XY) -> bool {
+    (a[0] - b[0]).abs() < 2e-6 && (a[1] - b[1]).abs() < 2e-6
+}
+
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn stacks_are_made_moved_changed_and_deleted() {
+    let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    let path = folder.join("stacks.kicad_pcb");
+    std::fs::write(&path, BOARD).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let blank = doc.text().unwrap();
+    let upright = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], size: 0.3, drill: 0.1, capped: true, preset: "Three".into(), ..Stack::default() };
+
+    // It starts where the track ends, on its net.
+    let start = doc.stack_footing(&upright, [10.02, 10.03], [10., 10.], 0.1).unwrap();
+    assert_eq!((start.net.as_str(), start.at, start.steps), ("A", [10., 10.], 3));
+    let first = Stack { hops: vec![start.at], ..upright.clone() };
+    assert!(doc.stack_fits("A", &first, 3).unwrap());
+    let made = doc.apply(&Edit::Stack { stack: first.clone(), net: "A".into(), was: None, ids: vec![] }).unwrap();
+    assert_eq!(made.len(), 3);
+    let text = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let own: Vec<_> = text.all("via").filter(|v| v.get("net").unwrap().arg(0) == "A").map(|v| ["capping", "filling"].map(|k| v.get(k).unwrap().arg(0))).collect();
+    assert_eq!(own.iter().filter(|v| v[0] == "yes").count(), 1, "only the via at the front has a cap");
+    assert!(own.iter().all(|v| v[1] == "yes"));
+    assert_eq!(doc.whole_stacks(&made[..1]).unwrap().len(), 3);
+    let placed = doc.stack_at(&made[1..2]).unwrap().unwrap();
+    assert_eq!((&placed.stack, placed.net.as_str()), (&first, "A"));
+
+    // Not over a track of another net on a layer that it reaches, though it passes on others.
+    let over = Stack { hops: vec![[20., 20.]], ..upright.clone() };
+    assert!(!doc.stack_fits("A", &over, 3).unwrap());
+    let before = doc.text().unwrap();
+    assert!(doc.apply(&Edit::Stack { stack: over.clone(), net: "A".into(), was: None, ids: vec![] }).is_err());
+    assert!(doc.text().unwrap() == before);
+    assert!(doc.stack_fits("A", &Stack { ends: ["In3.Cu".into(), "B.Cu".into()], ..over }, 9).unwrap());
+
+    // Moved, turned and turned over, its item goes along.
+    doc.apply(&Edit::Move { ids: made.clone(), delta: [1., 2.] }).unwrap();
+    assert_eq!(doc.stack_at(&made).unwrap().unwrap().stack.hops, [[11., 12.]]);
+    doc.apply(&Edit::Rotate { ids: made.clone(), center: [10., 12.], degrees: 90. }).unwrap();
+    assert!(close(doc.stack_at(&made).unwrap().unwrap().stack.hops[0], [10., 11.]));
+    doc.apply(&Edit::Flip { ids: made.clone(), center: [15., 11.], mirror: Default::default() }).unwrap();
+    let over = doc.stack_at(&made).unwrap().unwrap().stack;
+    assert!(close(over.hops[0], [20., 11.]));
+    assert_eq!(over.ends, ["B.Cu", "In2.Cu"]);
+    for _ in 0..4 {
+        doc.undo().unwrap();
+    }
+    assert!(doc.text().unwrap() == blank);
+    assert!(doc.stack_at(&made).is_err() || doc.stack_at(&made).unwrap().is_none());
+    doc.redo().unwrap();
+    assert!(doc.text().unwrap() == before);
+
+    // On a fill it takes that net. A staggered one has a track on each layer between.
+    let aside = Stack { ends: ["F.Cu".into(), "In4.Cu".into()], staggered: true, filled: false, capped: false, pitch: 0.5, preset: "Aside".into(), ..upright.clone() };
+    let start = doc.stack_footing(&aside, [45., 20.], [45., 20.], 0.1).unwrap();
+    assert_eq!((start.net.as_str(), start.at, start.steps), ("GND", [45., 20.], 4));
+    let aside = Stack { hops: vec![[45., 20.], [45.5, 20.], [45.5, 20.5]], ..aside };
+    let steps = doc.apply(&Edit::Stack { stack: aside.clone(), net: "GND".into(), was: None, ids: vec![] }).unwrap();
+    assert_eq!(steps.len(), 7);
+    let placed = doc.stack_at(&steps[..1]).unwrap().unwrap();
+    assert_eq!(placed.stack.hops, [[45., 20.], [45.5, 20.], [45.5, 20.5], [45.5, 21.]]);
+    assert_eq!(doc.whole_stacks(&steps[5..6]).unwrap().len(), 7);
+    // A copy is a stack of its own.
+    let copies = doc.apply(&Edit::Duplicate { ids: steps.clone(), delta: [0., 5.], numbers: None }).unwrap();
+    let copy = doc.stack_at(&copies).unwrap().unwrap();
+    assert_eq!((copies.len(), copy.stack.hops[0]), (7, [45., 25.]));
+    assert_ne!(copy.uuid, placed.uuid);
+    // Changed, the vias that stay keep their UUIDs.
+    let names = |ids: &[u64]| -> BTreeSet<String> { ids.iter().map(|i| doc.uuid(*i).unwrap()).collect() };
+    let was = names(&copies);
+    let less = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], hops: copy.stack.hops[..3].to_vec(), filled: true, ..copy.stack.clone() };
+    let after = doc.apply(&Edit::Stack { stack: less, net: "GND".into(), was: Some(copy.uuid.clone()), ids: copies.clone() }).unwrap();
+    let names = |ids: &[u64]| -> BTreeSet<String> { ids.iter().map(|i| doc.uuid(*i).unwrap()).collect() };
+    let now = names(&after);
+    assert!(now.len() == 5 && now.is_subset(&was));
+    assert_eq!(generated(&mut doc).len(), 3);
+    std::fs::write(folder.join("made.kicad_pcb"), doc.text().unwrap()).unwrap();
+    // Deleting one via dissolves the stack.
+    let left = doc.text().unwrap();
+    doc.apply(&Edit::Delete { ids: after[..1].to_vec() }).unwrap();
+    assert_eq!(generated(&mut doc).len(), 2);
+    assert!(doc.stack_at(&after[1..]).unwrap().is_none());
+    doc.undo().unwrap();
+    // The engine puts what comes back behind the rest.
+    let sorted = |text: &str| -> Vec<String> { let mut all: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect(); all.sort(); all };
+    assert_eq!(sorted(&doc.text().unwrap()), sorted(&left));
+    assert!(doc.stack_at(&after).unwrap().is_some());
+
+    // Read again from the file.
+    let again = folder.join("made.kicad_pcb");
+    let mut doc = Document::open(&again).unwrap();
+    let all: Vec<_> = generated(&mut doc).iter().map(|n| doc.find(&n.get("members").unwrap().arg(0)).unwrap()).collect();
+    assert_eq!(all.iter().map(|i| doc.whole_stacks(&[*i]).unwrap().len()).sum::<usize>(), 15);
+}
+
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn a_stack_out_of_micro_vias_and_one_in_a_route() {
+    let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    let path = folder.join("from.kicad_pcb");
+    std::fs::write(&path, BOARD).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let ids = [4, 5, 6, 7].map(|i| id(&mut doc, i));
+    assert!(doc.apply(&Edit::StackFrom { ids: ids[..1].to_vec() }).is_err());
+    doc.apply(&Edit::StackFrom { ids: ids.to_vec() }).unwrap();
+    // The track that leads there is not part of it.
+    assert_eq!(doc.whole_stacks(&ids[..1]).unwrap().len(), 3);
+    let made = doc.stack_at(&ids[..1]).unwrap().unwrap().stack;
+    assert_eq!((made.staggered, made.capped, made.filled, made.pitch), (true, true, true, 0.6));
+    assert_eq!((made.ends, made.hops), (["F.Cu".into(), "In2.Cu".into()], vec![[30., 10.], [30.6, 10.]]));
+    assert!(doc.apply(&Edit::StackFrom { ids: ids.to_vec() }).is_err(), "it is one already");
+
+    let before = doc.text().unwrap();
+    let span = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], size: 0.3, drill: 0.1, ..Stack::default() }.span();
+    let leg = |layer: &str, points: &[XY]| Leg { layer: layer.into(), points: points.to_vec() };
+    let legs = vec![leg("F.Cu", &[[10., 10.], [14., 10.]]), leg("In3.Cu", &[[14., 10.], [18., 10.]])];
+    doc.apply(&Edit::Route { legs, vias: vec![[14., 10.]], spans: vec![Some(span)], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: false }).unwrap();
+    let n = generated(&mut doc);
+    assert_eq!((n.len(), Stack::read(&n[1]).unwrap().hops), (2, vec![[14., 10.]]));
+    std::fs::write(folder.join("routed.kicad_pcb"), doc.text().unwrap()).unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+}

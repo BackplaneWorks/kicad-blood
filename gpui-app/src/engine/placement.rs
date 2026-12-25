@@ -198,7 +198,13 @@ impl Doc {
             })
             .collect::<R<Vec<_>>>()?;
         for (at, span) in partial {
-            nodes.push(self.span_node(&net, at, span)?);
+            match &span.stack {
+                Some(stack) => {
+                    let stack = crate::editors::via_stacks::Stack { hops: vec![at], ends: span.ends.clone(), ..(**stack).clone() };
+                    nodes.extend(self.stack_nodes(&stack, &net, None, false)?.0);
+                }
+                None => nodes.push(self.span_node(&net, at, span)?),
+            }
         }
         Ok((net, path, nodes))
     }

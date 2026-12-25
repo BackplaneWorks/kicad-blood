@@ -15,7 +15,7 @@ fn vias_of_every_sort_on_a_real_board() {
     let copper: Vec<String> = copper.into_iter().map(|l| l.name).collect();
     let n = copper.len();
     assert!(n > 3, "inner layers");
-    let span = |a: usize, b: usize, micro| Span { ends: [copper[a].clone(), copper[b].clone()], micro, size: if micro { 0.3 } else { 0.6 }, drill: if micro { 0.12 } else { 0.3 } };
+    let span = |a: usize, b: usize, micro| Span { ends: [copper[a].clone(), copper[b].clone()], micro, size: if micro { 0.3 } else { 0.6 }, drill: if micro { 0.12 } else { 0.3 }, stack: None };
     let sorts = [span(0, 1, true), span(1, 0, false), span(1, 2, false), span(n - 1, n - 2, true), span(n - 1, 1, false)];
     let whole_time = std::time::Instant::now();
     let whole = crate::editors::sexpr::parse(&before).unwrap();
@@ -98,7 +98,7 @@ fn only_the_layers_of_a_via_count() {
     let other = doc.route_start([32.54, 30.], "F.Cu", 0.01).unwrap();
     assert_ne!(start.net, other.net);
     let mut fits = |from: &str, to: &str, micro| {
-        let span = Span { ends: [from.into(), to.into()], micro, size: if micro { 0.28 } else { 0.6 }, drill: if micro { 0.12 } else { 0.3 } };
+        let span = Span { ends: [from.into(), to.into()], micro, size: if micro { 0.28 } else { 0.6 }, drill: if micro { 0.12 } else { 0.3 }, stack: None };
         doc.via_fits(&other.net, b, sizes, Some(&span)).unwrap()
     };
     let got = [fits("F.Cu", "In1.Cu", true), fits("F.Cu", "In3.Cu", false), fits("B.Cu", "In4.Cu", true), fits("In3.Cu", "In4.Cu", false), fits("B.Cu", "In1.Cu", false)];
@@ -154,9 +154,9 @@ fn routing_toggle_respects_the_local_stack() {
     doc.engine.zone_read("route.set_structure", &structure).unwrap();
     doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at, None).unwrap();
     doc.check_layer_change("In2.Cu", "In1.Cu", Some(&inner), None, at, None).unwrap();
-    let micro = Span { ends: inner.clone(), micro: true, size: 0.3, drill: 0.12 };
+    let micro = Span { ends: inner.clone(), micro: true, size: 0.3, drill: 0.12, stack: None };
     doc.check_layer_change("In1.Cu", "In2.Cu", None, Some(&micro), at, None).unwrap();
-    let blind = Span { ends: ["In1.Cu".into(), "F.Cu".into()], micro: false, size: 0.6, drill: 0.3 };
+    let blind = Span { ends: ["In1.Cu".into(), "F.Cu".into()], micro: false, size: 0.6, drill: 0.3, stack: None };
     assert!(doc.check_layer_change("In1.Cu", "F.Cu", None, Some(&blind), at, None).unwrap_err().contains("rigid-flex"));
     let reason = doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at, None).unwrap_err();
     assert!(reason.contains("rigid-flex"), "{reason}");

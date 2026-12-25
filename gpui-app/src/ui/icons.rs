@@ -211,6 +211,7 @@ icons! {
     UpdatePcb = "update-pcb",
     UpdateSchematic = "update-schematic",
     Via = "via",
+    ViaStack = "via-stack",
     View3d = "view-3d",
     ViewBack = "view-back",
     ViewBottom = "view-bottom",
