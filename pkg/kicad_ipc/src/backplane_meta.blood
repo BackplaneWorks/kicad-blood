@@ -749,6 +749,59 @@ priv fn asm_box_clearance(a: AsmBox, b: AsmBox) -> f64 {
     std.f64.hypot(dx, dy)
 }
 
+priv fn asm_resolve_for_collisions(parsed: std.json.Value) -> std.json.Value fails { Failed } {
+    if !parsed.is_object() { return parsed.clone() }
+    let .Some(mates) = parsed.get_view("mates") else { return parsed.clone() }
+    if !mates.is_array() || mates.len() == 0 { return parsed.clone() }
+    let .Some(parts) = parsed.get_view("instances") else { return parsed.clone() }
+    if !parts.is_array() || parts.len() == 0 { return parsed.clone() }
+    for i in 0..parts.len() {
+        let .Some(el) = parts.at_view(i) else { return parsed.clone() }
+        if js(el, "source").is_empty() && js(el, "board_path").is_empty() && js(el, "board").is_empty() && js(el, "path").is_empty() {
+            return parsed.clone()
+        }
+    }
+    apply_mates(parsed)?
+}
+
+priv fn asm_instance_box(el: std.json.Value, id: str) -> Option<AsmBox> fails { Failed } {
+    if el.get_view("bounds").is_some() {
+        let wb = pcbnew.assembly.manifest_box(el) catch {
+            pcbnew.assembly.BoundsError { why } => fail Failed { why }
+        }
+        if wb is .Some(b) {
+            return .Some(AsmBox {
+                id: id.clone(),
+                min_x: b.min.x,
+                min_y: b.min.y,
+                max_x: b.max.x,
+                max_y: b.max.y,
+                has_z: true,
+                min_z: b.min.z,
+                max_z: b.max.z,
+            })
+        }
+        return .None
+    }
+    if el.get_view("bbox") is .Some(bb) {
+        let ox = jf(el, "x_mm", 0.0)
+        let oy = jf(el, "y_mm", 0.0)
+        let oz = jf(el, "z_mm", 0.0)
+        let has_z = bb.get_view("min_z").is_some() || bb.get_view("max_z").is_some()
+        return .Some(AsmBox {
+            id: id.clone(),
+            min_x: ox + jf(bb, "min_x", 0.0),
+            min_y: oy + jf(bb, "min_y", 0.0),
+            max_x: ox + jf(bb, "max_x", 0.0),
+            max_y: oy + jf(bb, "max_y", 0.0),
+            has_z,
+            min_z: oz + jf(bb, "min_z", 0.0),
+            max_z: oz + jf(bb, "max_z", 0.0),
+        })
+    }
+    .None
+}
+
 priv fn asm_mate_clearances(parsed: std.json.Value, boxes: [AsmBox]) -> Map<(u64, u64), f64> {
     let limits: Map<(u64, u64), f64> = Map.new()
     if !parsed.is_object() { return limits }
@@ -1015,33 +1068,24 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
             let boxes: Vec<AsmBox> = []
             let parsed = std.json.Value.parse(m) catch { std.json.Bad { .. } => std.json.Value.Null }
-            if parsed.is_object() {
-                if parsed.get_view("instances") is .Some(arr) {
+            let resolved = asm_resolve_for_collisions(parsed) catch { Failed { why } => return assembly_failure(why) }
+            if resolved.is_object() {
+                if resolved.get_view("instances") is .Some(arr) {
                     if arr.is_array() {
                         for i in 0..arr.len() {
                             let .Some(el) = arr.at_view(i) else { continue }
                             let id = js(el, "id")
                             if id.is_empty() { id = "inst-$i" }
-                            let ox = jf(el, "x_mm", 0.0)
-                            let oy = jf(el, "y_mm", 0.0)
-                            let oz = jf(el, "z_mm", 0.0)
-                            if el.get_view("bbox") is .Some(bb) {
-                                let has_z = bb.get_view("min_z").is_some() || bb.get_view("max_z").is_some()
-                                boxes.push(AsmBox {
-                                    id,
-                                    min_x: ox + jf(bb, "min_x", 0.0),
-                                    min_y: oy + jf(bb, "min_y", 0.0),
-                                    max_x: ox + jf(bb, "max_x", 0.0),
-                                    max_y: oy + jf(bb, "max_y", 0.0),
-                                    has_z,
-                                    min_z: oz + jf(bb, "min_z", 0.0),
-                                    max_z: oz + jf(bb, "max_z", 0.0),
-                                })
+                            let inst_box = asm_instance_box(el, id.clone()) catch { Failed { why } => return assembly_failure(why) }
+                            if inst_box is .Some(b) {
+                                boxes.push(b)
                             } else {
                                 let bp = js(el, "board_path")
                                 if bp.is_empty() { bp = js(el, "board") }
                                 if !bp.is_empty() {
                                     if board_edge_box_mm(bp) is .Some(eb) {
+                                        let ox = jf(el, "x_mm", 0.0)
+                                        let oy = jf(el, "y_mm", 0.0)
                                         boxes.push(AsmBox { id, min_x: ox + eb.0, min_y: oy + eb.1, max_x: ox + eb.2, max_y: oy + eb.3 })
                                     }
                                 }
@@ -1050,7 +1094,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                     }
                 }
             }
-            let limits = asm_mate_clearances(parsed, boxes.view_of())
+            let limits = asm_mate_clearances(resolved, boxes.view_of())
             let cols: Vec<AsmCollision> = []
             let jout = "["
             let first = true
@@ -1556,4 +1600,26 @@ test "CheckAssemblyCollisions mate.clearance_mm across nested descendant IDs and
     let c02 = asm_box_clearance(boxes[0], boxes[2])
     assert c01 == 3.0 && c01 <= (limits.lookup((0, 1)) ?? 0.0) + 1e-6
     assert c02 == 20.0 && c02 > (limits.lookup((0, 2)) ?? 0.0) + 1e-6
+}
+
+test "CheckAssemblyCollisions native manifest bounds and rotated transform via manifest_box" {
+    // Two boards separated in unrotated local X, but board B rotated 90 deg around Z overlaps A.
+    let manifest = r#"{"schema":1,"instances":[
+        {"id":"a","source":"a.kicad_pcb","bounds":{"minimum":[0,0,0],"maximum":[10,20,2]},"transform":{"translation":[0,0,0],"rotation":[0,0,0]}},
+        {"id":"b","source":"b.kicad_pcb","bounds":{"minimum":[0,0,0],"maximum":[20,4,2]},"transform":{"translation":[12,5,0],"rotation":[0,0,90]}}
+    ],"mates":[
+        {"id":"m1","type":"point","first_instance":"a","second_instance":"b","first":[10,5,0],"second":[0,0,0],"clearance_mm":2.0}
+    ]}"#
+    let parsed = std.json.Value.parse(manifest)?
+    let resolved = asm_resolve_for_collisions(parsed)?
+    let .Some(arr) = resolved.get_view("instances") else { assert false }
+    let .Some(e0) = arr.at_view(0) else { assert false }
+    let .Some(e1) = arr.at_view(1) else { assert false }
+    let .Some(b0) = asm_instance_box(e0, "a")? else { assert false }
+    let .Some(b1) = asm_instance_box(e1, "b")? else { assert false }
+    // After mate puts b at [10,5,0] with rot [0,0,90], local [0..20, 0..4] rotates to [-4..0, 0..20] -> world [6..10, 5..25], overlapping a [0..10, 0..20] by 4 mm!
+    assert std.f64.abs(b1.min_x - 6.0) < 1e-6 && std.f64.abs(b1.max_x - 10.0) < 1e-6
+    assert std.f64.abs(b1.min_y - 5.0) < 1e-6 && std.f64.abs(b1.max_y - 25.0) < 1e-6
+    let clr = asm_box_clearance(b0, b1)
+    assert clr < 0.0
 }
