@@ -1,0 +1,628 @@
+namespace kicad_import
+
+// Boards of Sprint Layout. This follows KiCad's importer (pcbnew/pcb_io/sprint_layout/sprint_layout_parser.cpp).
+
+const SPRINT_ERROR: i64 = 20000
+
+/// The room something takes.
+@derive(Copy)
+struct Extent { any: bool, taken: u64 = 0, low: kicad_plot.P, high: kicad_plot.P }
+
+const NO_EXTENT: Extent = Extent { any: false, low: kicad_plot.P { x: 0, y: 0 }, high: kicad_plot.P { x: 0, y: 0 } }
+
+fn Extent.take(mut e: Extent, p: kicad_plot.P) {
+    e.taken += 1
+    if !e.any { e.any = true; e.low = p; e.high = p; return }
+    e.low = pt(std.num.min(e.low.x, p.x), std.num.min(e.low.y, p.y))
+    e.high = pt(std.num.max(e.high.x, p.x), std.num.max(e.high.y, p.y))
+}
+fn Extent.hold(mut e: Extent, s: kicad_plot.PolySet) { for poly in s.polys { for ring in poly { for p in ring { e.take(p) } } } }
+fn Extent.middle(e: Extent) -> kicad_plot.P { pt(e.low.x + (e.high.x - e.low.x) / 2, e.low.y + (e.high.y - e.low.y) / 2) }
+
+/// What can be in a group, by its kind and number: 0 a part, 3 a drawing, 4 a text, 5 a zone, 6 a group; 7 and 8 are for what is within a part.
+@derive(Copy)
+struct Held { kind: u64, index: u64 }
+
+/// `rooms` are what the parts take up before they are moved. `edges` are the runs of the board's outline.
+struct SprintBoard {
+    b: Board, version: u64, planes: [bool; 7], net: u64 = 0, font: kicad_plot.Font, rooms: Vec<Extent> = [], owners: Map<u64, u64>
+    edges: Vec<Vec<kicad_plot.P>> = [], sets: Map<u64, Vec<Held>>, met: Set<(u64, u64, u64)>, inner: u64 = 0
+}
+
+fn SprintBoard.size(o: SprintBoard, v: f64) -> i64 {
+    let nm = v * (if o.version >= 6 { 100.0 } else { 10000.0 })
+    nearest(std.f64.max(-500000000.0, std.f64.min(nm, 500000000.0)))
+}
+fn SprintBoard.spot(o: SprintBoard, x: f64, y: f64) -> kicad_plot.P { pt(o.size(x), o.size(-y)) }
+fn SprintBoard.spots(o: SprintBoard, t: SprintThing) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for p in t.points { out.push(o.spot(p.0, p.1)) }
+    out
+}
+
+fn SprintBoard.layer(o: SprintBoard, k: u64) -> i64 {
+    match k {
+        1 => if o.version >= 3 { F_CU } else { B_CU }, 2 => F_SILK, 3 => if o.version >= 3 { B_CU } else { F_CU }, 4 => B_SILK
+        5 => if o.version >= 4 { IN1_CU } else { B_CU }, 6 => if o.version >= 4 { 6 } else { F_SILK }, 7 => EDGE, _ => F_CU,
+    }
+}
+
+fn SprintBoard.has_plane(o: SprintBoard, layer: i64) -> bool {
+    if o.version < 5 { return (layer == F_CU && o.planes[0]) || (layer == B_CU && o.planes[1]) }
+    match layer { 0 => o.planes[0], 2 => o.planes[2], 4 => o.planes[4], 6 => o.planes[5], _ => false }
+}
+
+fn SprintBoard.net_of(o: SprintBoard, t: SprintThing, layer: i64) -> u64 {
+    if o.has_plane(layer) && (t.clear == 0 || (o.version >= 5 && t.across && (t.kind == S_PIN || t.kind == S_LAND))) { o.net } else { 0 }
+}
+
+fn SprintBoard.join(mut o: SprintBoard, t: SprintThing, h: Held) {
+    for g in t.groups {
+        if o.met.contains((g, h.kind, h.index)) { continue }
+        o.met.insert((g, h.kind, h.index))
+        let all = o.sets.lookup(g) ?? []
+        all.push(h)
+        o.sets.insert(g, all)
+    }
+}
+
+/// Something new within a part.
+fn SprintBoard.within(mut o: SprintBoard) -> Held { o.inner += 1; Held { kind: 7, index: o.inner } }
+
+fn sprint_foot(name: str, angle: f64) -> Foot {
+    let f = trax_foot(name, "", pt(0, 0))
+    f.own_frame = true
+    f.angle = angle
+    f.reference.angle = turned(angle)
+    f.value.angle = turned(angle)
+    for k in ["Datasheet", "Description"] { let w = hold_words("", F_FAB, pt(0, 0)); w.hidden = true; w.angle = turned(angle); f.more.push((k.clone(), w)) }
+    f
+}
+
+/// The part a thing belongs to, which its first thing makes; what names a part comes before all else.
+fn SprintBoard.owner(mut o: SprintBoard, t: SprintThing) -> Option<u64> fails { Broken } {
+    if t.owner == 0 { return .None }
+    if o.owners.lookup(t.owner) is .Some(i) { return .Some(i) }
+    let named = t.kind == S_TEXT && t.said
+    let f = sprint_foot(if named { t.text.clone() } else { "U${t.owner}" }, 0.0)
+    if t.kind == S_TEXT { if t.part is .Some(p) {
+        if !(p.angle > -100000.0 && p.angle < 100000.0) { fail broken("") }
+        let note = if p.noted { p.note.clone() } else if t.marked { t.mark.clone() } else { "" }
+        f = sprint_foot(f.reference.text, to_half(p.angle))
+        if p.noted { f.more[1].1.text = p.note.clone() }
+        f.value.text = note
+        f.about = p.package.clone()
+    } }
+    if !named { f.reference.hidden = true; f.value.hidden = true }
+    let layer = o.layer(t.layer)
+    f.back = layer == B_CU || layer == B_SILK
+    let i = o.b.foots.len()
+    o.owners.insert(t.owner, i)
+    o.b.foots.push(f)
+    o.rooms.push(NO_EXTENT)
+    .Some(i)
+}
+
+/// A pad's turn, which only its corners tell.
+fn SprintBoard.pad_angle(o: SprintBoard, t: SprintThing) -> f64 {
+    let p = o.spots(t)
+    let v = match p.len() { 2 | 4 => minus(p[1], p[0]), 8 => minus(p[2], p[1]), _ => return 0.0 }
+    let a = to_half(bearing_of(v))
+    if p.len() == 2 && t.kind == S_PIN && t.shape == 7 { a -= 90.0 }
+    nearest(a * 100.0).to_f64() / 100.0
+}
+
+fn SprintBoard.pad(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
+    let layer = o.layer(t.layer)
+    let at = o.spot(t.x, t.y)
+    let angle = o.pad_angle(t)
+    if t.kind == S_LAND && !t.points.is_empty() {
+        let (x, y): (f64, f64) = (0.0, 0.0)
+        for p in t.points { x += p.0; y += p.1 }
+        let n = t.points.len().to_f64()
+        at = o.spot(to_small(x / n), to_small(y / n))
+    }
+    let alone = owner is .None
+    let i = owner ?? o.b.foots.len()
+    if alone {
+        // A pad on its own has a part of its own.
+        let f = sprint_foot("PAD$i", 0.0)
+        f.reference.hidden = true
+        o.b.foots.push(f)
+        o.rooms.push(NO_EXTENT)
+    }
+    let land = Land { layer: F_CU, look: Look.Circle, size: pt(0, 0), offset: pt(0, 0), chamfer: 0.25 }
+    let turn = o.b.foots[i].angle
+    // KiCad sets the pad down and then turns it around where it should be, which rounds its place twice.
+    let seat = o.b.foots[i].outside(o.b.foots[i].seen_from(at))
+    seat = o.b.foots[i].seen_from(kicad_plot.spin_about(seat, at, -angle))
+    let p = Pad {
+        name: "${o.b.foots[i].pads.len() + 1}", net: 0, at: seat, angle: turned(turned(turn) - angle), mount: Mount.Smd, drill: pt(0, 0), slot: false
+        layers: layers_of([layer]), mode: 0, lands: []
+    }
+    if t.kind == S_PIN {
+        let (wide, drill) = (o.size(t.outer * 2.0), o.size(t.inner * 2.0))
+        p.drill = pt(drill, drill)
+        land.size = pt(wide, wide)
+        if t.plated || (o.version <= 3 && t.layer == 5) { p.mount = Mount.Plated; p.layers = ALL_COPPER.either(layers_of([F_MASK, B_MASK])) }
+        else {
+            if drill > 0 { p.mount = Mount.Bare }
+            if layer == F_CU { p.layers.put(F_MASK) } else if layer == B_CU { p.layers.put(B_MASK) }
+        }
+        match t.shape { 4 | 5 | 6 => { land.size.x *= 2 }, 7 | 8 | 9 => { land.size.y *= 2 }, _ => {} }
+        land.look = match t.shape { 2 | 5 | 8 => Look.Cut, 3 | 6 | 9 => Look.Box, 4 | 7 => Look.Oval, _ => Look.Circle }
+    } else {
+        land.look = Look.Box
+        land.size = pt(o.size(t.outer), o.size(t.inner))
+        if land.size.y <= 0 { land.size.y = land.size.x }
+        if layer == F_CU { p.layers.put(F_MASK); p.layers.put(F_PASTE) } else if layer == B_CU { p.layers.put(B_MASK); p.layers.put(B_PASTE) }
+    }
+    if alone && p.mount != Mount.Plated && (layer == B_CU || layer == B_SILK) { o.b.foots[i].back = true }
+    if !t.open { p.tent_front = .Some(false); p.tent_back = .Some(false) }
+    if t.clear > 0 { let gap = o.size(to_small(t.clear.to_f64())); p.clear = .Some(gap); land.gap = .Some(gap) }
+    if o.version >= 5 && t.across {
+        land.bridge = .Some(wrap_number((t.turn * 5000) % 4294967296))
+        // Each byte has the spokes of a layer; every other bit is one that stands straight.
+        if t.start == 0 { land.join = .Some(0); land.spoke = .Some(45.0) } else { land.join = .Some(1); land.spoke = .Some(if t.start & 0x55555555 != 0 { 90.0 } else { 45.0 }) }
+    } else { land.full = true; land.spoke = .Some(90.0) }
+    land.size = pt(std.num.max(land.size.x, 0), std.num.max(land.size.y, 0))
+    let on = layer
+    if t.kind == S_PIN && t.plated && !o.has_plane(layer) {
+        on = if o.planes[0] { F_CU } else if o.planes[2] { B_CU } else if o.planes[4] { IN1_CU } else if o.planes[5] { 6 } else { layer }
+    }
+    p.net = o.net_of(t, on)
+    p.lands.push(land)
+    o.rooms[i].hold(o.b.foots[i].pad_area(p))
+    o.b.foots[i].pads.push(p.clone())
+    if !alone { let h = o.within(); o.join(t, h); return }
+    o.b.foots[i].place_all(p.at)
+    o.join(t, Held { kind: 0, index: i })
+}
+
+/// Puts all fields of a part in one place.
+fn Foot.place_all(mut f: Foot, at: kicad_plot.P) {
+    f.reference.at = at
+    f.value.at = at
+    for k in 0..f.more.len() { f.more[k].1.at = at }
+}
+
+/// What a pad covers with its hole, on the board.
+fn Foot.pad_area(f: Foot, p: Pad) -> kicad_plot.PolySet {
+    let out = kicad_plot.PolySet.new()
+    let at = f.outside(p.at)
+    let l = p.lands[0].clone()
+    let short = std.num.min(l.size.x, l.size.y)
+    match l.look {
+        .Box => out.slab(at, l.size, p.angle, 0, 0, 0, SPRINT_ERROR),
+        .Cut => { let all: [bool; 4] = [true, true, true, true]; out.soft(at, l.size, p.angle, 0, l.chamfer, all, 0, SPRINT_ERROR, true) }
+        .Oval => {
+            let half = short / 2
+            let off = kicad_plot.spin_about(pt(l.size.x / 2 - half, l.size.y / 2 - half), pt(0, 0), p.angle)
+            if alike(off, pt(0, 0)) { out.circle(at, l.size.x / 2, SPRINT_ERROR, 16, true) } else { out.oval(minus(at, off), plus(at, off), 2 * half, SPRINT_ERROR, 16, true) }
+        }
+        _ => out.circle(at, l.size.x / 2, SPRINT_ERROR, 16, true),
+    }
+    if p.drill.x != 0 { out.oval(at, at, p.drill.x, SPRINT_ERROR, 0, true) }
+    out
+}
+
+/// Puts a drawing on the board or in the part that has it, whose coordinates it gets.
+fn SprintBoard.draw(mut o: SprintBoard, t: SprintThing, move d: Drawn, owner: Option<u64>) {
+    d.pen = 1
+    let i = owner ?? {
+        o.join(t, Held { kind: 3, index: o.b.drawn.len() })
+        o.b.drawn.push(d)
+        return
+    }
+    // What has no width or no three corners takes up nothing.
+    if if d.form == Form.Poly { d.rings[0].nodes.len() > 2 } else { d.width > 0 } { o.rooms[i].hold(d.area(SPRINT_ERROR, true)) }
+    d.reframe(o.b.foots[i], false)
+    o.b.foots[i].drawn.push(d)
+    let h = o.within()
+    o.join(t, h)
+}
+
+/// Turns the board's coordinates into the footprint's own, or `out` of them.
+fn Drawn.reframe(mut d: Drawn, f: Foot, out: bool) {
+    d.a = f.across(d.a, out); d.m = f.across(d.m, out); d.b = f.across(d.b, out)
+    for r in 0..d.rings.len() { for k in 0..d.rings[r].nodes.len() { let p = f.across(d.rings[r].nodes[k].p, out); d.rings[r].nodes[k] = Node { p, m: p, e: p, round: false } } }
+}
+fn Foot.across(f: Foot, p: kicad_plot.P, out: bool) -> kicad_plot.P { if out { f.outside(p) } else { f.seen_from(p) } }
+
+fn SprintBoard.path(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
+    if t.points.len() < 2 { return }
+    let layer = o.layer(t.layer)
+    let all = o.spots(t)
+    if layer == EDGE { o.edges.push(all); return }
+    let width = o.size(to_small(t.width.to_f64()))
+    if width <= 0 { width = 250000 }
+    for k in 1..all.len() { let d = line(all[k - 1], all[k], width, layer); d.net = o.net_of(t, layer); o.draw(t, d, owner) }
+}
+
+fn SprintBoard.stroke(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
+    let (a, b, layer) = (o.spot(t.x, t.y), o.spot(t.outer, t.inner), o.layer(t.layer))
+    if layer == EDGE { o.edges.push([a, b]); return }
+    if t.width == 0 && alike(a, b) { return }
+    o.draw(t, line(a, b, o.size(to_small(t.width.to_f64())), layer), owner)
+}
+
+fn SprintBoard.area(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) {
+    if t.points.len() < 2 { return }
+    let layer = o.layer(t.layer)
+    let all = o.spots(t)
+    if layer == EDGE { all.push(all[0]); o.edges.push(all); return }
+    if all.len() < 3 { return }
+    let width = o.size(to_small(t.width.to_f64()))
+    if width < 0 { width = 250000 }
+    let ring = closed_ring(all)
+    if t.keepout && is_copper(layer) {
+        let z = Zone { layers: layers_of([layer]), rings: [ring], rule: true, no_pour: true, clear: 0 }
+        if owner is .Some(i) { o.b.foots[i].zones.push(z); let h = o.within(); o.join(t, h); return }
+        o.join(t, Held { kind: 5, index: o.b.zones.len() })
+        o.b.zones.push(z)
+        return
+    }
+    let d = Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width, filled: true, rings: [ring], net: o.net_of(t, layer) }
+    o.draw(t, d, owner)
+}
+
+/// A ring without the corners that are the same as the one before.
+fn closed_ring(all: [kicad_plot.P]) -> Ring {
+    let r = Ring.new()
+    for p in all { r.point(p) }
+    let n = r.nodes.len()
+    if n > 1 && alike(r.nodes[0].p, r.nodes[n - 1].p) { r.nodes.truncate(n - 1) }
+    r
+}
+
+/// A point on a circle, cut to whole numbers as KiCad does.
+fn cut_round(c: kicad_plot.P, radius: i64, angle: f64) -> kicad_plot.P {
+    pt(c.x + (std.f64.cos(angle) * radius.to_f64()).to_i64(), c.y - (std.f64.sin(angle) * radius.to_f64()).to_i64())
+}
+
+fn SprintBoard.circle(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fails { Broken } {
+    let layer = o.layer(t.layer)
+    let c = o.spot(t.x, t.y)
+    let radius = o.size(to_small(to_small(t.outer + t.inner) / 2.0))
+    let width = o.size(to_small(t.outer - t.inner))
+    if width <= 0 { width = 250000 }
+    let (from, to): (f64, f64) = (0.0, 0.0)
+    if o.version >= 3 {
+        from = t.start.to_f64(); to = t.width.to_f64()
+        // Nothing tells degrees from thousandths of them but how many there are.
+        if o.version >= 6 && (from > 1000.0 || from < -1000.0 || to > 1000.0 || to < -1000.0) { from /= 1000.0; to /= 1000.0 }
+    }
+    let full = (from == 0.0 && to == 0.0) || to - from >= 360.0 || from == to
+    if !full && (std.f64.abs(from) > 100000.0 || std.f64.abs(to) > 100000.0) { fail broken("") }
+    if layer == EDGE {
+        let all: Vec<kicad_plot.P> = []
+        if full { for i in 0..25i64 { all.push(cut_round(c, radius, i.to_f64() / 24.0 * 2.0 * PI)) } }
+        else {
+            let (a, z) = ((from * 1000.0).to_i64(), (to * 1000.0).to_i64())
+            if z <= a { z += 360000 }
+            while a <= z { all.push(cut_round(c, radius, a.to_f64() / 1000.0 * PI / 180.0)); a += 15000 }
+            all.push(cut_round(c, radius, z.to_f64() / 1000.0 * PI / 180.0))
+        }
+        o.edges.push(all)
+        return
+    }
+    let d = Drawn { layer, form: Form.Circle, a: c, m: c, b: pt(c.x + radius, c.y), width, net: if is_copper(layer) { o.net_of(t, layer) } else { 0 } }
+    if !full {
+        if to < from { to += 360.0 }
+        let sweep = from - to
+        let a = cut_round(c, radius, from * PI / 180.0)
+        let whole = sweep
+        while whole < -360.0 { whole += 360.0 }
+        while whole >= 360.0 { whole -= 360.0 }
+        let b = kicad_plot.spin_about(a, c, -whole)
+        if sweep < 0.0 { let k = a; a = b; b = k }
+        d.form = Form.Arc
+        d.a = a; d.b = b
+        d.m = kicad_plot.spin_about(a, c, -sweep_of(a, b, c) / 2.0)
+        d.c = .Some(c)
+    }
+    o.draw(t, d, owner)
+}
+
+const SIGNS: [(str, str); 14] = [
+    ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|"), ("comma", ",")
+    ("colon", ":"), ("space", " "), ("dollar", "$"), ("tab", "\t"), ("return", "\n"), ("brace", "{")
+]
+
+/// A text as it is drawn, with signs for names such as `{slash}`.
+fn shown_words(s: str) -> str {
+    if !s.contains("{") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '{' { out.push_byte(s.byte(i)); i += 1; continue }
+        let (end, depth): (u64, u64) = (i + 1, 1)
+        while end < s.len() { if s.byte(end) == '{' { depth += 1 } else if s.byte(end) == '}' { depth -= 1; if depth == 0 { break } }; end += 1 }
+        let word = s[i + 1..end].clone()
+        let kept = i > 0 && (s.byte(i - 1) == '$' || s.byte(i - 1) == '~' || s.byte(i - 1) == '^' || s.byte(i - 1) == '_')
+        let sign = ""
+        if end < s.len() && !kept { for q in SIGNS { if q.0 == word { sign = q.1.clone() } } }
+        if sign.is_empty() { out.push_byte('{'); out.push_str(shown_words(word)); if end < s.len() { out.push_byte('}') } } else { out.push_str(sign) }
+        i = end + 1
+    }
+    out.into_str_lossy()
+}
+
+fn Words.label(w: Words, at: kicad_plot.P) -> kicad_plot.Label { kicad_plot.Label { text: shown_words(w.text), at, angle: w.angle, w: w.wide, h: w.high, hjust: w.across, vjust: w.down, mirror: w.mirror } }
+
+/// Turns a text around a point. KiCad takes the part's own turn off and adds it again.
+fn Foot.turn_words(f: Foot, mut w: Words, about: kicad_plot.P, angle: f64, part: bool) {
+    let p = kicad_plot.spin_about(if part { f.outside(w.at) } else { w.at }, about, angle)
+    w.at = if part { f.seen_from(p) } else { p }
+    let to = turned(w.angle + angle)
+    w.angle = if part { turned(to - f.angle + f.angle) } else { to }
+}
+
+/// What a text would say with the values of its names is KiCad's to find.
+/// What a processor makes of a real number as a whole one of 32 bits: the least there is, when it is too large.
+fn in_32_bits(v: f64) -> i64 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i64() } else { -2147483648 } }
+
+fn has_names(s: str) -> bool { s.contains("$${") || s.contains("@{") }
+
+fn SprintBoard.text(mut o: SprintBoard, t: SprintThing, owner: Option<u64>) fails { Broken } {
+    let layer = o.layer(t.layer)
+    if layer == EDGE { return }
+    let part = owner is .Some(_)
+    let i = owner ?? 0
+    // Of a part's texts one is its name and one its value.
+    let field = if part && t.kind == S_TEXT && t.shape <= 2 { t.shape } else { 0 }
+    if field == 0 && !t.said { return }
+    let f = if part { o.b.foots[i].clone() } else { sprint_foot("", 0.0) }
+    let w = if field == 1 { f.reference.clone() } else if field == 2 { f.value.clone() } else { hold_words("", layer, pt(0, 0)) }
+    if part && field == 0 { w.angle = turned(f.angle) }
+    w.layer = layer
+    w.text = t.text.clone()
+    w.free = true
+    w.hidden = t.owner != 0 && !t.shown
+    w.across = -1; w.down = 1
+    if t.kind == S_TEXT {
+        let high = (o.size(t.outer).to_f64() * 0.75).to_i64()
+        if high <= 0 { high = 1000000 }
+        w.wide = text_size(in_32_bits(high.to_f64() * (0.8 + 0.2 * t.width.to_f64())))
+        w.high = text_size(high)
+        w.pen = in_32_bits(high.to_f64() * (0.06 + 0.05 * t.inner))
+        if w.pen <= 0 { w.pen = std.num.max(1, high / 8) }
+    } else {
+        let high = (o.size(to_small((wrap_number(size_of(t.width) * 100 % 4294967296) / 133).to_f64())).to_f64() * 0.75).to_i64()
+        if t.width < 0 { w.down = -1 }
+        w.wide = text_size(high); w.high = w.wide
+        w.pen = high / 8
+    }
+    let at = o.spot(t.x, t.y)
+    let middle = pt(0, 0)
+    if t.drawn { if t.middle is .Some(m) { middle = o.spot(m.0, m.1) } } else {
+        if has_names(shown_words(w.text)) { fail broken("") }
+        if part { at = f.outside(f.seen_from(at)) }
+        let box = o.font.text_box(w.label(at), kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0), true)
+        let e = NO_EXTENT
+        for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] { e.take(if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, at, w.angle) }) }
+        middle = e.middle()
+    }
+    w.across = 0; w.down = 0
+    w.at = if part { f.seen_from(middle) } else { middle }
+    let turn = if o.version == 4 { wrap_number(t.start * 90 % 4294967296) } else { t.turn }
+    if t.across != t.down { w.mirror = true; turn = -turn }
+    if t.down { f.turn_words(mut w, middle, 180.0, part) }
+    f.turn_words(mut w, middle, (-turn).to_f64(), part)
+    if !part { o.join(t, Held { kind: 4, index: o.b.words.len() }); o.b.words.push(w); return }
+    if field == 1 { o.b.foots[i].reference = w; o.join(t, Held { kind: 8, index: 2 * i }); return }
+    if field == 2 { o.b.foots[i].value = w; o.join(t, Held { kind: 8, index: 2 * i + 1 }); return }
+    o.word_room(i, f, w)?
+    o.b.foots[i].texts.push(w)
+    let h = o.within()
+    o.join(t, h)
+}
+
+/// Adds the box around a part's text to what the part takes up.
+fn SprintBoard.word_room(mut o: SprintBoard, i: u64, f: Foot, w: Words) fails { Broken } {
+    if has_names(shown_words(w.text)) { fail broken("") }
+    let at = f.outside(w.at)
+    let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0)
+    let all = kicad_plot.PolySet.new()
+    for s in o.font.strokes(w.label(at), w.pen) { all.oval(s.a, s.b, pen, SPRINT_ERROR, 0, true) }
+    if !all.polys.is_empty() { all = all.simplified().grown(SPRINT_ERROR, kicad_plot.Corners.Round, SPRINT_ERROR) }
+    let box = all.hull(at, w.angle, 0)
+    // KiCad has a text without strokes at the board's zero.
+    if box.is_empty() { box.push(kicad_plot.spin_about(pt(0, 0), at, w.angle)) }
+    for p in box { o.rooms[i].take(p) }
+}
+
+/// Gives a part its anchor in the middle of what it takes up.
+fn Foot.anchor(mut f: Foot, room: Extent) {
+    let room = room
+    // KiCad gives a part of nothing, or of a text or two without strokes, a square around where it was.
+    if room.taken < 3 { room.take(pt(f.at.x - 1000000, f.at.y - 1000000)); room.take(pt(f.at.x + 1000000, f.at.y + 1000000)) }
+    f.at = room.middle()
+    let zero = pt(0, 0)
+    let by = kicad_plot.spin_about(kicad_plot.spin_about(pt(-f.at.x, -f.at.y), zero, f.angle), zero, -f.angle)
+    let me = Foot { lib: "", name: "", back: false, at: f.at, angle: f.angle, reference: f.reference.clone(), value: f.value.clone() }
+    f.reference.at = me.moved(f.reference.at, by)
+    f.value.at = me.moved(f.value.at, by)
+    for k in 0..f.more.len() { f.more[k].1.at = me.moved(f.more[k].1.at, by) }
+    for k in 0..f.texts.len() { f.texts[k].at = me.moved(f.texts[k].at, by) }
+    for k in 0..f.pads.len() { f.pads[k].at = me.moved(f.pads[k].at, by) }
+    for k in 0..f.drawn.len() {
+        let d = f.drawn[k].clone()
+        d.reframe(me, true)
+        if d.form == Form.Arc { let (a, m, b) = (d.a, d.m, d.b); d.set_arc(a, m, b) }
+        d.shift(by)
+        d.reframe(me, false)
+        f.drawn[k] = d
+    }
+    let step = minus(me.seen_from(by), me.seen_from(zero))
+    for k in 0..f.zones.len() { for r in 0..f.zones[k].rings.len() { f.zones[k].rings[r].shift(step) } }
+}
+
+/// Where a point of a part gets to when it is moved on the board.
+fn Foot.moved(f: Foot, p: kicad_plot.P, by: kicad_plot.P) -> kicad_plot.P { f.seen_from(plus(f.outside(p), by)) }
+
+fn close_enough(a: kicad_plot.P, b: kicad_plot.P) -> bool { size_of(a.x - b.x) < 100 && size_of(a.y - b.y) < 100 }
+
+/// Joins the outline's runs end to end where they meet.
+fn join_runs(mut all: Vec<Vec<kicad_plot.P>>) {
+    for _ in 0..all.len() {
+        let joined = false
+        for i in 0..all.len() {
+            if all[i].len() < 2 { continue }
+            for k in 0..all.len() {
+                if i == k || all[k].is_empty() { continue }
+                let end = all[i][all[i].len() - 1]
+                let first = close_enough(end, all[k][0])
+                if !first && !close_enough(end, all[k][all[k].len() - 1]) { continue }
+                let more = all[k].clone()
+                all[k] = []
+                if !first { more.reverse() }
+                for n in 0..more.len() { if n > 0 || !alike(end, more[0]) { all[i].push(more[n]) } }
+                joined = true
+                break
+            }
+        }
+        if !joined { return }
+    }
+}
+
+fn SprintBoard.outline(mut o: SprintBoard, s: SprintSheet) {
+    let runs = o.edges.clone()
+    join_runs(mut runs)
+    if !runs.any({ r => r.len() >= 2 }) {
+        let (w, h) = (o.size(to_small(s.wide.to_f64())), o.size(to_small(s.high.to_f64())))
+        if w > 0 && h > 0 { for q in [(pt(0, 0), pt(w, 0)), (pt(w, 0), pt(w, h)), (pt(w, h), pt(0, h)), (pt(0, h), pt(0, 0))] { let d = line(q.0, q.1, 100000, EDGE); d.pen = 1; o.b.drawn.push(d) } }
+        return
+    }
+    // A side drawn twice counts once.
+    let met: Set<(i64, i64, i64, i64)> = Set.new()
+    for r in runs {
+        for k in 1..r.len() {
+            let (a, b) = (r[k - 1], r[k])
+            let key = if a.x < b.x || (a.x == b.x && a.y <= b.y) { (a.x, a.y, b.x, b.y) } else { (b.x, b.y, a.x, a.y) }
+            if met.contains(key) { continue }
+            met.insert(key)
+            let d = line(a, b, 100000, EDGE)
+            d.pen = 1
+            o.b.drawn.push(d)
+        }
+    }
+}
+
+/// Makes the groups, small ones first: what is in one already brings it along into the next.
+fn SprintBoard.gather(mut o: SprintBoard, ids: [u64]) {
+    let order: Vec<(u64, u64, u64)> = []
+    for id in ids {
+        if o.sets.lookup(id) is .Some(all) { order.push((all.len(), id, o.b.clusters.len())); o.b.clusters.push(Cluster { members: [] }) }
+    }
+    order.sort()
+    let home: Map<(u64, u64), u64> = Map.new()
+    for q in order {
+        for h in o.sets.lookup(q.1) ?? [] {
+            if h.kind >= 7 { continue }
+            let key = (h.kind, h.index)
+            if home.lookup(key) is .Some(g) {
+                if g == q.2 { continue }
+                if home.lookup((6, g)) is .Some(old) {
+                    if old == q.2 { continue }
+                    let left: Vec<(u64, u64)> = []
+                    for m in o.b.clusters[old].members { if m.0 != 6 || m.1 != g { left.push(m) } }
+                    o.b.clusters[old].members = left
+                }
+                key = (6, g)
+            }
+            home.insert(key, q.2)
+            o.b.clusters[q.2].members.push(key)
+        }
+    }
+}
+
+/// The first board in a file of Sprint Layout. An empty reason leaves the file to KiCad.
+pub fn read_sprint(move d: Vec<u8>) -> Board fails { Broken } {
+    let (version, s) = read_sprint_file(move d)?
+    let o = SprintBoard { b: Board.new(), version, planes: s.planes, font: kicad_plot.Font.new(), owners: Map.new(), sets: Map.new(), met: Set.new() }
+    o.b.thick = 1600000
+    o.b.copper = if s.inside || s.things.any({ t => t.layer == 5 || t.layer == 6 }) { 4 } else { 2 }
+    let planes = NO_LAYERS
+    for k in [F_CU, B_CU, IN1_CU, 6] { if o.has_plane(k) { planes.put(k) } }
+    if planes.count() > 0 {
+        o.net = 1
+        o.b.nets.push("GND_PLANE")
+        let (w, h) = (o.size(to_small(s.wide.to_f64())), o.size(to_small(s.high.to_f64())))
+        o.b.zones.push(Zone { layers: planes, net: 1, rings: [closed_ring([pt(0, 0), pt(w, 0), pt(w, h), pt(0, h)])], clear: 300000, islands: 1, name: "GND_PLANE" })
+    }
+    for t in s.things { if t.part is .Some(_) { let _ = o.owner(t)? } }
+    for t in s.things {
+        let owner = o.owner(t)?
+        match t.kind {
+            1 => o.stroke(t, owner), 2 | 8 => o.pad(t, owner), 4 => o.area(t, owner), 5 => o.circle(t, owner)?, 6 => o.path(t, owner), _ => o.text(t, owner)?,
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    let ids: Vec<u64> = []
+    for t in s.things { for g in t.groups { if !seen.contains(g) { seen.insert(g); ids.push(g) } } }
+    ids.sort()
+    o.gather(ids)
+    for i in 0..o.b.foots.len() { o.b.foots[i].anchor(o.rooms[i]) }
+    let first = o.b.drawn.len()
+    o.outline(s)
+    let room = NO_EXTENT
+    for i in first..o.b.drawn.len() { room.take(o.b.drawn[i].a); room.take(o.b.drawn[i].b) }
+    if room.any {
+        // The middle of KiCad's A4 page.
+        let by = minus(pt(148501100, 105003600), room.middle())
+        for i in 0..o.b.foots.len() { o.b.foots[i].at = plus(o.b.foots[i].at, by) }
+        for i in 0..o.b.zones.len() { for r in 0..o.b.zones[i].rings.len() { o.b.zones[i].rings[r].shift(by) } }
+        for i in 0..o.b.drawn.len() { o.b.drawn[i].shift(by) }
+        for i in 0..o.b.words.len() { o.b.words[i].at = plus(o.b.words[i].at, by) }
+    }
+    let b = o.b.clone()
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    b.name_layers()
+    b
+}
+
+/// Puts whole numbers of 32 bits into a file made for a test, and zeros after them.
+fn put_wholes(mut d: Vec<u8>, all: [i64], zeros: u64) {
+    for v in all { let u = v & 0xffffffff; for k in [0i64, 8, 16, 24] { d.push(((u >> k) & 0xff).to_u8()) } }
+    for _ in 0..zeros { d.push(0) }
+}
+
+test "a small Sprint Layout board" {
+    // Version 4 has whole numbers of a hundredth of a millimetre. Each thing has its kind, x, y, outer, inner, width, layer and group.
+    let things: Vec<[i64; 8]> = [
+        [1, 0, 0, 1000, 0, 0, 7, 0], [1, 1000, 1000, 1000, 0, 0, 7, 0], [1, 1000, 1000, 0, 0, 0, 7, 0]
+        [1, 100, 100, 300, 100, 20, 1, 9], [1, 300, 100, 300, 400, 20, 3, 9], [2, 500, 500, 80, 40, 0, 1, 0]
+    ]
+    let d: Vec<u8> = [4, 0x33, 0xaa, 0xff]
+    put_wholes(mut d, [1], 35)
+    put_wholes(mut d, [1000, 1000], 7 + 471)
+    put_wholes(mut d, [6], 0)
+    for t in things {
+        d.push(t[0].to_u8())
+        put_wholes(mut d, t[1..6], 1)
+        d.push(t[6].to_u8())
+        d.push(0)
+        for _ in 0..7u64 + 4 + 5 + 1 + 4 + 9 + 3 + 18 { d.push(0) }
+        put_wholes(mut d, [0], 0)
+        if t[7] == 0 { put_wholes(mut d, [0], 0) } else { put_wholes(mut d, [1, t[7]], 0) }
+        if t[0] == 2 { put_wholes(mut d, [0], 0) }
+    }
+    put_wholes(mut d, [0], 4 + 3 * 101 + 4)
+    assert is_sprint(d)
+    let short = d[..200].to_vec()
+    let b = read_sprint(d) catch { _ => Board.new() }
+    // The outline is a triangle, whose middle comes to the page's; a group has both tracks.
+    assert b.foots.len() == 1 && b.foots[0].pads.len() == 1 && b.foots[0].pads[0].lands[0].size.x == 1600000 && alike(b.foots[0].at, pt(148501100, 105003600))
+    assert b.clusters.len() == 1 && b.clusters[0].members.len() == 2 && b.drawn.any({ q => q.layer == EDGE })
+    let why = ""
+    let _ = read_sprint(short) catch { Broken { what } => { why = what.clone(); Board.new() } }
+    assert why == "Unexpected end of Sprint Layout file"
+}
+
+test "words and numbers of Sprint Layout" {
+    assert shown_words("a{slash}b") == "a/b" && shown_words("plain") == "plain"
+    assert to_small(0.1) == 0.10000000149011612 && to_small(-3.0) == -3.0
+    assert (small_real(0x40490fdb) ?? 0.0) == 3.1415927410125732 && small_real(0x7f800000) is .None
+    assert (sprint_words([0xcf, 0xf0]) catch { _ => "" }) == "Пр" && (sprint_words([0x4b, 0xf6]) catch { _ => "" }) == "Kö"
+}

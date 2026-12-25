@@ -13,11 +13,19 @@ use sheet_paths::{Around, Laid};
 fn same(a: XY, b: XY) -> bool {
     (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5
 }
-fn on(p: XY, [a, b]: [XY; 2]) -> bool {
+fn on(p: XY, l: [XY; 2]) -> bool {
+    within(p, l, 1e-5)
+}
+/// Whether a label is on this line. Beside a slanted one it is up to a step of the sheet off, which KiCad allows
+/// as well; the rest is what single precision loses.
+fn labels(p: XY, l: [XY; 2]) -> bool {
+    within(p, l, 1.3e-4)
+}
+fn within(p: XY, [a, b]: [XY; 2], slack: f64) -> bool {
     let (v, w) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
     let long = v[0].hypot(v[1]);
     let along = v[0] * w[0] + v[1] * w[1];
-    long > 0. && ((v[0] * w[1] - v[1] * w[0]) / long).abs() < 1e-5 && along > -1e-5 * long && along < (long + 1e-5) * long
+    long > 0. && ((v[0] * w[1] - v[1] * w[0]) / long).abs() < slack && along > -slack * long && along < (long + slack) * long
 }
 fn between(p: XY, l: [XY; 2]) -> bool {
     on(p, l) && !l.iter().any(|q| same(p, *q))
@@ -164,7 +172,7 @@ fn pulled(parts: &[(u64, Part)], selection: &[u64]) -> Pulled {
                 for (k, (id, other)) in parts.iter().enumerate().filter(|(_, p)| !moving.contains(&p.0)).map(|(k, p)| (k, p)).collect::<Vec<_>>() {
                     let _ = id;
                     match other {
-                        Part::Label(p, _) if on(*p, *ends) => ride(k, &mut moving, &mut out),
+                        Part::Label(p, _) if labels(*p, *ends) => ride(k, &mut moving, &mut out),
                         // An entry joins a bus anywhere, and a wire by its end.
                         Part::Entry(e) if e.iter().any(|p| if *bus { on(*p, *ends) } else { ends.iter().any(|q| same(*p, *q)) }) => ride(k, &mut moving, &mut out),
                         _ => {}
@@ -319,12 +327,28 @@ fn tidy(legs: Vec<(bool, [XY; 2])>, lines: &[(bool, [XY; 2])]) -> Vec<(bool, [XY
 }
 
 /// Whether a label or a pin of this name stands for a bus.
-fn names_bus(name: &str) -> bool {
+pub(super) fn names_bus(name: &str) -> bool {
     sheet_nets::bus_group(name).is_some()
         || name.find('[').is_some_and(|i| name[i..].contains("..") && name[i..].contains(']'))
 }
 
 impl Doc {
+    /// The labels on these wires and buses that are not locked: which, on which of them, where.
+    pub(super) fn labels_on(&self, ids: &[u64]) -> R<Vec<(u64, usize, XY)>> {
+        let lines = self.lines_of(ids)?;
+        let mut out = vec![];
+        for (t, &id) in self.items.iter().zip(&self.ids).filter(|(t, _)| t.kind == KB_ITEM_LABEL) {
+            let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
+            let here = lines.iter().position(|(n, l)| n.key() != "polyline" && labels(at, *l));
+            let Some(line) = here.filter(|_| !ids.contains(&id)) else { continue };
+            // The scene has it in single precision.
+            let n = self.expression(*t)?;
+            if !n.get("locked").is_some_and(|l| l.arg(0) != "no") {
+                out.push((id, line, n.xy("at").unwrap_or(at)));
+            }
+        }
+        Ok(out)
+    }
     fn parts(&self) -> R<Vec<(u64, Part)>> {
         let mut out = vec![];
         for (t, &id) in self.items.iter().zip(&self.ids) {

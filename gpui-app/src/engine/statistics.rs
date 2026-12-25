@@ -115,43 +115,43 @@ pub struct Counting {
     usual: f64,
 }
 
-type Contour = Vec<Point>;
+pub(super) type Contour = Vec<Point>;
 
-fn corner(p: XY) -> Point {
+pub(super) fn corner(p: XY) -> Point {
     let n = |v: f64| (v * 1e6).round().clamp(-2e9, 2e9) as i32;
     Point::new(n(p[0]), n(p[1]))
 }
-fn turned([x, y]: XY, [s, c]: [f64; 2]) -> XY {
+pub(super) fn turned([x, y]: XY, [s, c]: [f64; 2]) -> XY {
     [x * c + y * s, y * c - x * s]
 }
-fn way(degrees: f64) -> [f64; 2] {
+pub(super) fn way(degrees: f64) -> [f64; 2] {
     degrees.to_radians().sin_cos().into()
 }
 /// How many lines stand for a whole circle.
-fn sides(r: f64, error: f64) -> f64 {
+pub(super) fn sides(r: f64, error: f64) -> f64 {
     sides_exact(r, error).round()
 }
 fn sides_exact(r: f64, error: f64) -> f64 {
     360. / (2. * (1. - error / r.max(1e-6)).max(-1.).acos().to_degrees()).min(45.)
 }
-fn eighths(n: f64) -> f64 {
+pub(super) fn eighths(n: f64) -> f64 {
     (n / 8.).ceil() * 8.
 }
 fn around(c: XY, r: f64, n: f64) -> Contour {
     (0..n as usize).map(|i| (TAU * (i as f64 + 0.5) / n).sin_cos()).map(|(s, k)| corner([c[0] + r * k, c[1] + r * s])).collect()
 }
 /// A circle inside the real one, or around it.
-fn disc(c: XY, r: f64, least: f64, outside: bool) -> Contour {
-    let n = eighths(sides(r, ROUGH).max(least));
+fn disc(c: XY, r: f64, least: f64, outside: bool, error: f64) -> Contour {
+    let n = eighths(sides(r, error).max(least));
     around(c, if outside { r / (PI / n).cos() } else { r }, n)
 }
 /// A line with round ends.
-fn capsule(a: XY, b: XY, r: f64, least: f64) -> Contour {
-    ended(a, b, r, eighths(sides(r, ROUGH).max(least)), true)
+fn capsule(a: XY, b: XY, r: f64, least: f64, error: f64) -> Contour {
+    ended(a, b, r, eighths(sides(r, error).max(least)), true)
 }
 /// The same with this many corners to a circle. Around a real one the lines along it stay as
 /// they are, so that only the ends reach further out.
-fn ended(a: XY, b: XY, r: f64, n: f64, inside: bool) -> Contour {
+pub(super) fn ended(a: XY, b: XY, r: f64, n: f64, inside: bool) -> Contour {
     let along = (b[1] - a[1]).atan2(b[0] - a[0]);
     let half = (n / 2.) as usize;
     let end = |c: XY, from: f64| {
@@ -164,7 +164,7 @@ fn ended(a: XY, b: XY, r: f64, n: f64, inside: bool) -> Contour {
     end(b, along - PI / 2.).chain(end(a, along + PI / 2.)).collect()
 }
 /// A rectangle with corners of this radius.
-fn block(c: XY, half: XY, r: f64, turn: f64) -> Contour {
+fn block(c: XY, half: XY, r: f64, turn: f64, error: f64) -> Contour {
     let by = way(turn);
     let put = |p: XY| {
         let [x, y] = turned(p, by);
@@ -173,7 +173,7 @@ fn block(c: XY, half: XY, r: f64, turn: f64) -> Contour {
     if r <= 0. {
         return [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| put([x * half[0], y * half[1]])).to_vec();
     }
-    let step = 360. / sides(r, ROUGH).max(16.);
+    let step = 360. / sides(r, error).max(16.);
     let mut rest = 90.;
     while rest > step {
         rest -= step;
@@ -197,12 +197,16 @@ fn block(c: XY, half: XY, r: f64, turn: f64) -> Contour {
 }
 /// The contours that a shape on copper covers, wider by `more` all around.
 fn covers(shape: &Shape, more: f64) -> Vec<Contour> {
+    covers_within(shape, more, ROUGH)
+}
+/// The same, off anything round by no more than `error`.
+pub(super) fn covers_within(shape: &Shape, more: f64, error: f64) -> Vec<Contour> {
     let run = |v: &[XY], r: f64| -> Vec<Contour> {
-        if v.len() == 1 { vec![disc(v[0], r, 8., false)] } else { v.windows(2).map(|w| capsule(w[0], w[1], r, 8.)).collect() }
+        if v.len() == 1 { vec![disc(v[0], r, 8., false, error)] } else { v.windows(2).map(|w| capsule(w[0], w[1], r, 8., error)).collect() }
     };
     match shape {
-        Shape::Line(a, b, w) => vec![capsule(*a, *b, w / 2. + more, 8.)],
-        Shape::Circle(c, r, 0.) => vec![disc(*c, r + more, 8., false)],
+        Shape::Line(a, b, w) => vec![capsule(*a, *b, w / 2. + more, 8., error)],
+        Shape::Circle(c, r, 0.) => vec![disc(*c, r + more, 8., false, error)],
         Shape::Strokes(lines, w, ..) => lines.iter().filter(|l| !l.is_empty()).flat_map(|l| run(l, w / 2. + more)).collect(),
         Shape::Polygon(v, w) => {
             let mut out = vec![];
@@ -217,7 +221,7 @@ fn covers(shape: &Shape, more: f64) -> Vec<Contour> {
         }
         Shape::Arc(c, r, from, sweep, w) => {
             let half = w / 2. + more;
-            let steps = |r: f64, sweep: f64| ((sweep.abs() / (360. / sides_exact(r, ROUGH))).round().max(2.)) + 1.;
+            let steps = |r: f64, sweep: f64| ((sweep.abs() / (360. / sides_exact(r, error))).round().max(2.)) + 1.;
             let on = |c: XY, r: f64, a: f64| {
                 let p = turned([r, 0.], way(a));
                 [c[0] + p[0], c[1] + p[1]]
@@ -244,12 +248,12 @@ fn covers(shape: &Shape, more: f64) -> Vec<Contour> {
         Shape::Circle(c, r, w) => {
             let half = w / 2. + more;
             if *r <= half {
-                return vec![disc(*c, r + half, 8., false)];
+                return vec![disc(*c, r + half, 8., false, error)];
             }
-            let (outer, inner) = (disc(*c, r + half, 8., false), disc(*c, r - half, 8., true));
+            let (outer, inner) = (disc(*c, r + half, 8., false, error), disc(*c, r - half, 8., true, error));
             combine(&[vec![outer]], &[vec![inner]], OverlayRule::Difference).into_iter().flat_map(|a| cut_apart(&a)).collect()
         }
-        Shape::Rect(c, [w, h], angle, round) => vec![block(*c, [w / 2. + more, h / 2. + more], round + more, *angle)],
+        Shape::Rect(c, [w, h], angle, round) => vec![block(*c, [w / 2. + more, h / 2. + more], round + more, *angle, error)],
         Shape::Text(..) => vec![],
     }
 }
@@ -259,7 +263,7 @@ pub fn overlap(a: &[Shape], b: &[Shape], more: f64) -> bool {
     square(&combine(&joined(all(a, 0.)), &joined(all(b, more)), OverlayRule::Intersect)) > 1e-9
 }
 /// All of it as one. Contours may run either way round.
-fn joined(contours: Vec<Contour>) -> Vec<Area> {
+pub(super) fn joined(contours: Vec<Contour>) -> Vec<Area> {
     let twice = |v: &Contour| (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(p, q)| p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64).sum::<f64>();
     let all: Vec<Area> = contours.into_iter().filter(|c| c.len() > 2).map(|mut c| {
         if twice(&c) < 0. {
@@ -357,8 +361,8 @@ impl<'a> Pad<'a> {
     /// Its copper, wider by `more`. A pad has at least sixteen corners to a circle.
     fn covers(&self, side: usize, drawn: &[&Piece], more: f64) -> Vec<Contour> {
         match &self.form[side] {
-            Some(Shape::Circle(c, r, _)) => vec![disc(*c, r + more, 16., false)],
-            Some(Shape::Line(a, b, w)) => vec![capsule(*a, *b, w / 2. + more, 16.)],
+            Some(Shape::Circle(c, r, _)) => vec![disc(*c, r + more, 16., false, ROUGH)],
+            Some(Shape::Line(a, b, w)) => vec![capsule(*a, *b, w / 2. + more, 16., ROUGH)],
             Some(shape) => covers(shape, more),
             None => drawn.iter().flat_map(|p| covers(&p.shape, more)).collect(),
         }
@@ -369,7 +373,7 @@ impl<'a> Pad<'a> {
         let d = turned([x / 2. - r, y / 2. - r], way(self.turn));
         let [a, b] = [-1., 1.].map(|k| [self.at[0] + k * d[0], self.at[1] + k * d[1]]);
         let n = eighths(sides(r, ROUGH));
-        Some(if x == y { disc(self.at, r, 8., outside) } else { ended(a, b, if outside { r / (PI / n).cos() } else { r }, n, !outside) })
+        Some(if x == y { disc(self.at, r, 8., outside, ROUGH) } else { ended(a, b, if outside { r / (PI / n).cos() } else { r }, n, !outside) })
     }
 }
 
@@ -757,7 +761,7 @@ impl Counting {
             bore([d; 2], false, true, false, Some([&ends[0], &ends[1]]));
             holes += PI / 4. * d * d;
             for (i, _) in ["F.Cu", "B.Cu"].iter().enumerate().filter(|(i, l)| ends[*i] == **l) {
-                pierced[i].push(disc(v.xy("at").unwrap_or_default(), d / 2., 8., true));
+                pierced[i].push(disc(v.xy("at").unwrap_or_default(), d / 2., 8., true, ROUGH));
             }
         }
         out.drills.sort_by_key(|d| std::cmp::Reverse(d.count));

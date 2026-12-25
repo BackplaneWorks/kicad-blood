@@ -167,7 +167,7 @@ impl Kind for FootprintKind {
         0.1
     }
 
-    fn draw(&self, _: &LibDoc, cell: &Sexpr, _: Unit) -> Vec<Item> {
+    fn draw(&self, doc: &LibDoc, cell: &Sexpr, _: Unit) -> Vec<Item> {
         let mut pen = Pen { items: vec![], y: self.y() };
         let reference = cell.all("property").find(|p| p.arg(0) == "Reference").map_or("REF**".into(), |p| p.arg(1));
         // Back to front: pads lie between the back and front drawings.
@@ -186,12 +186,10 @@ impl Kind for FootprintKind {
                 }
                 match n.key() {
                     "fp_text" | "property" => {
-                        let (h, just, hide) = effects(n);
-                        let Some(at) = n.xy("at").filter(|_| !hide) else { continue };
+                        let Some(at) = n.xy("at").filter(|_| !effects(n).2) else { continue };
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
-                        let just: Vec<_> = just.iter().map(String::as_str).collect();
                         let text = n.arg(1).replace("${REFERENCE}", &reference).replace("%R", &reference);
-                        pen.text(key, color(&layer), at, &text, h, angle, &just);
+                        pen.words((key, color(&layer)), at, n, &text, angle, doc.heavy());
                     }
                     "zone" => {
                         for outline in n.all("polygon") {

@@ -13,7 +13,7 @@ pub use presence::Presence;
 pub(crate) use review::REVIEW_LAYER;
 pub use review::{Review, ReviewCallout, ReviewNet};
 /// Newstroke advance in multiples of the requested text height.
-pub use text::text_width;
+pub use text::{letter_lines, text_width};
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{FrameStats, Rect, Viewport, XY};

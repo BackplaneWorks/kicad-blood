@@ -1,0 +1,336 @@
+namespace kicad_import
+
+// Boards of gEDA / Lepton PCB.
+
+/// Lengths in a hundredth of a mil, as in `[`, and in mils, as in `(`.
+const FINE_UNIT: f64 = 254.0
+const MIL_UNIT: f64 = 25400.0
+
+/// What KiCad still reckons with in whole numbers.
+const FAR: i64 = 1000000000
+
+struct Geda { t: GedaText, b: Board, unit: f64 = FINE_UNIT, copper: i64 = 2, nets: Map<str, u64>, name: str }
+
+fn Geda.units(mut g: Geda, w: [str]) { if w.len() > 3 { g.unit = if w[1] == "(" { MIL_UNIT } else { FINE_UNIT } } }
+
+/// KiCad's layer for one of gEDA's, by its name and then its number.
+fn geda_layer(number: i64, name: str) -> i64 {
+    let n = all_small(name)
+    let under = n.contains("solder") || n.contains("bottom")
+    if n.contains("outline") || n.contains("route") { return EDGE }
+    if n.contains("silk") { return if under { B_SILK } else { F_SILK } }
+    if n.contains("mask") { return if under { B_MASK } else { F_MASK } }
+    if n.contains("paste") { return if under { B_PASTE } else { F_PASTE } }
+    if n.contains("fab") { return F_FAB }
+    if n.contains("component") || n.contains("top") || (number == 1 && !n.contains("solder")) { return F_CU }
+    if under || number == 2 { return B_CU }
+    if number >= 3 && number <= 16 { return 2 * number - 2 }
+    F_CU
+}
+
+fn rim(c: kicad_plot.P, radius: i64, angle: f64) -> kicad_plot.P { plus(kicad_plot.spin_about(pt(radius, 0), pt(0, 0), angle), c) }
+
+/// The arc or circle around `c`, from KiCad's zero angle on; a whole turn back is a circle.
+fn geda_arc(c: kicad_plot.P, radius: i64, from: i64, sweep: i64, width: i64, layer: i64) -> Drawn {
+    if sweep == -3600 { return Drawn { layer, form: Form.Circle, a: c, m: c, b: pt(c.x + radius, c.y), width } }
+    let start = from.to_f64() / 10.0 + 180.0
+    let turn = sweep.to_f64() / 10.0
+    let a = rim(c, radius, -start)
+    let by = turn
+    while by < -360.0 { by += 360.0 }
+    while by >= 360.0 { by -= 360.0 }
+    let b = kicad_plot.spin_about(a, c, -by)
+    let (first, last) = if turn < 0.0 { (b, a) } else { (a, b) }
+    Drawn { layer, form: Form.Arc, a: first, m: kicad_plot.spin_about(first, c, -sweep_of(first, last, c) / 2.0), b: last, c: .Some(c), width }
+}
+
+fn close_by(all: [i64]) -> bool { all.all({ v => v < FAR && v > -FAR }) }
+
+fn Geda.via(mut g: Geda, w: [str]) fails { Broken } {
+    if w.len() < 10 { fail broken("Via token contains ${w.len()} parameters, expected at least 10.") }
+    let at = pt(geda_int(w[2], g.unit)?, geda_int(w[3], g.unit)?)
+    let size = geda_int(w[4], g.unit)?
+    g.b.vias.push(Via { at, size, drill: geda_int(w[7], g.unit)?, from: F_CU, to: B_CU, kind: 0, net: 0, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+}
+
+fn geda_words(text: str, other: str, layer: i64) -> Words { Words { text: if text.is_empty() { other.clone() } else { text.clone() }, layer, at: pt(0, 0), wide: 1270000, high: 1270000, room: pt(0, 0) } }
+
+fn Geda.element(mut g: Geda, w: [str]) fails { Broken } {
+    let n = w.len()
+    if n < 10 || n > 14 { fail broken("Element token contains $n parameters.") }
+    let long = n > 10
+    let k: u64 = if long { 3 } else { 2 }
+    let f = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: 0.0, own_frame: true, about: w[k].clone()
+        reference: geda_words(w[k + 1], "REF**", F_SILK), value: geda_words(if long { w[5] } else { "" }, "VAL**", F_FAB) }
+    if n > 12 { f.at = pt(geda_int(w[6], g.unit)?, geda_int(w[7], g.unit)?) }
+    if !close_by([f.at.x, f.at.y]) { fail broken("") }
+    let outer = g.unit
+    while g.t.line()? {
+        let q = g.t.words()?
+        if q.is_empty() || q[0] == "(" { continue }
+        if q[0] == ")" { break }
+        g.units(q)
+        if called(q[0], "ElementLine") { if q.len() == 8 { g.element_line(q, mut f)? } }
+        else if called(q[0], "ElementArc") { if q.len() == 10 { g.element_arc(q, mut f)? } }
+        else if called(q[0], "Pad") { if q.len() >= 10 && q.len() <= 13 { g.pad(q, mut f)? } }
+        else if called(q[0], "Pin") { if q.len() >= 8 && q.len() <= 12 { g.pin(q, mut f)? } }
+    }
+    g.unit = outer
+    if w[2].contains("onsolder") { f.upside_down() }
+    if f.at.x == 0 && f.at.y == 0 { f.place_fields()? }
+    g.b.foots.push(f)
+}
+
+fn Geda.element_line(g: Geda, q: [str], mut f: Foot) fails { Broken } {
+    let (a, b) = (pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?), pt(geda_int(q[4], g.unit)?, geda_int(q[5], g.unit)?))
+    if !close_by([a.x, a.y, b.x, b.y]) { fail broken("") }
+    f.drawn.push(line(a, b, geda_int(q[6], g.unit)?, F_SILK))
+}
+
+fn Geda.element_arc(g: Geda, q: [str], mut f: Foot) fails { Broken } {
+    let radius = (geda_int(q[4], g.unit)? + geda_int(q[5], g.unit)?) / 2
+    let c = pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?)
+    if !close_by([radius, c.x, c.y]) { fail broken("") }
+    f.drawn.push(geda_arc(c, radius, geda_int(q[6], -10.0)?, geda_int(q[7], -10.0)?, geda_int(q[8], g.unit)?, F_SILK))
+}
+
+fn geda_land(look: Look, size: kicad_plot.P) -> Land { Land { layer: F_CU, look, size, offset: pt(0, 0), spoke: .Some(45.0) } }
+
+/// VECTOR2::EuclideanNorm.
+fn norm_of(v: kicad_plot.P) -> f64 {
+    let (x, y) = (size_of(v.x), size_of(v.y))
+    if x == y { return x.to_f64() * 1.41421356237309504880 }
+    if x == 0 { return y.to_f64() }
+    if y == 0 { return x.to_f64() }
+    length(v)
+}
+
+fn Geda.pad(mut g: Geda, q: [str], mut f: Foot) fails { Broken } {
+    let n = q.len()
+    let (x1, x2, y1, y2) = (geda_int(q[2], g.unit)?, geda_int(q[4], g.unit)?, geda_int(q[3], g.unit)?, geda_int(q[5], g.unit)?)
+    let width = geda_int(q[6], g.unit)?
+    if !close_by([x1, x2, y1, y2, width]) { fail broken("") }
+    let way = pt(x2 - x1, y2 - y1)
+    let size = pt(nearest(norm_of(way) + width.to_f64()), width)
+    let look = if has_flag(q[n - 2], 0x0100, "square") { Look.Box } else if size.x == size.y { Look.Circle } else { Look.Oval }
+    let p = Pad {
+        name: q[n - 3].clone(), net: 0, at: pt((x1 + x2) / 2, (y1 + y2) / 2), angle: turned(-bearing_of(way)), mount: Mount.Smd, drill: pt(0, 0), slot: false
+        layers: layers_of(if has_flag(q[n - 2], 0x0080, "onsolder") { [B_CU, B_MASK, B_PASTE] } else { [F_CU, F_MASK, F_PASTE] }), mode: 0, lands: [geda_land(look, size)]
+    }
+    if n == 13 { p.clear = .Some(geda_int(q[7], g.unit)? / 2); p.mask = .Some((geda_int(q[8], g.unit)? - width) / 2) }
+    if size.x <= 0 || size.y <= 0 { g.b.tell(2, "Invalid zero-sized pad ignored in\nfile: ${g.name}"); return }
+    f.pads.push(p)
+}
+
+fn Geda.pin(g: Geda, q: [str], mut f: Foot) fails { Broken } {
+    let n = q.len()
+    let at = pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?)
+    let size = geda_int(q[4], g.unit)?
+    if !close_by([at.x, at.y, size]) { fail broken("") }
+    let p = Pad {
+        name: q[n - 3].clone(), net: 0, at, angle: 0.0, mount: Mount.Plated, drill: pt(0, 0), slot: false
+        layers: ALL_COPPER.either(layers_of([F_SILK, F_MASK, B_MASK])), mode: 0, lands: [geda_land(if has_flag(q[n - 2], 0x0100, "square") { Look.Box } else { Look.Circle }, pt(size, size))]
+    }
+    let drill = geda_int(q[if n == 12 { 7 } else { 5 }], g.unit)?
+    if n == 12 { p.clear = .Some(geda_int(q[5], g.unit)? / 2); p.mask = .Some((geda_int(q[6], g.unit)? - size) / 2) }
+    p.drill = pt(drill, drill)
+    f.pads.push(p)
+}
+
+/// Turns a part over its own level line.
+fn Foot.upside_down(mut f: Foot) {
+    f.back = true
+    f.turned_over = true
+    f.angle = -0.0
+    for i in 0..f.drawn.len() {
+        let d = f.drawn[i].over()
+        if d.c is .Some(c) { d.c = .Some(pt(c.x, -c.y)) }
+        d.layer = B_SILK
+        f.drawn[i] = d
+    }
+    for i in 0..f.pads.len() {
+        f.pads[i].at.y = -f.pads[i].at.y
+        f.pads[i].angle = turned(-f.pads[i].angle)
+        let was = f.pads[i].layers
+        let now = was.both(ALL_COPPER)
+        if f.pads[i].mount == Mount.Smd { now = layers_of([if was.has(F_CU) { B_CU } else { F_CU }]) }
+        for s in [(F_MASK, B_MASK), (F_PASTE, B_PASTE), (F_SILK, B_SILK)] { if was.has(s.0) { now.put(s.1) }; if was.has(s.1) { now.put(s.0) } }
+        f.pads[i].layers = now
+    }
+    f.reference.layer = B_SILK; f.reference.mirror = true; f.reference.angle = 180.0
+    f.value.layer = B_FAB; f.value.mirror = true; f.value.angle = 180.0
+}
+
+/// The room a land takes, straight or turned.
+fn Pad.room(p: Pad) -> (kicad_plot.P, kicad_plot.P) {
+    let size = p.lands[0].size
+    let half = pt(size.x / 2, size.y / 2)
+    let all: Vec<kicad_plot.P> = []
+    let round: i64 = 0
+    match p.lands[0].look {
+        .Circle => { round = half.x; all.push(p.at) }
+        .Oval => {
+            round = std.num.min(half.x, half.y)
+            let far_end = kicad_plot.spin_about(pt(half.x - round, half.y - round), pt(0, 0), p.angle)
+            all.push(minus(p.at, far_end)); all.push(plus(p.at, far_end))
+        }
+        _ => { for c in [pt(-half.x, -half.y), pt(half.x, -half.y), half, pt(-half.x, half.y)] { all.push(plus(p.at, kicad_plot.spin_about(c, pt(0, 0), p.angle))) } }
+    }
+    let (low, high) = bounds(all)
+    let hole = p.drill.x / 2
+    (pt(std.num.min(low.x - round, p.at.x - hole), std.num.min(low.y - round, p.at.y - hole)), pt(std.num.max(high.x + round, p.at.x + hole), std.num.max(high.y + round, p.at.y + hole)))
+}
+
+/// FOOTPRINT::AutoPositionFields for a part at the board's zero, whose texts KiCad takes for ones without a place.
+fn Foot.place_fields(mut f: Foot) fails { Broken } {
+    // The texts themselves take part when there is nothing else.
+    if f.drawn.is_empty() && f.pads.is_empty() { fail broken("") }
+    let all: Vec<kicad_plot.P> = [pt(-250000, -250000), pt(250000, 250000)]
+    for d in f.drawn { let r = d.box(); all.push(r.0); all.push(r.1) }
+    for p in f.pads { let r = p.room(); all.push(r.0); all.push(r.1) }
+    let (low, high) = bounds(all)
+    let x = low.x - 200000 + (high.x - low.x + 400000) / 2
+    f.reference.at = pt(x, low.y - 200000 - 635000)
+    f.value.at = pt(x, high.y + 200000 + 635000)
+    f.reference.angle = 0.0
+    f.value.angle = 0.0
+}
+
+fn Geda.layer(mut g: Geda, w: [str]) fails { Broken } {
+    if w.len() < 4 { return }
+    let number = int_or(w[2], 0)
+    let layer = geda_layer(number, if w.len() > 4 { w[3] } else { "" })
+    let copper = is_copper(layer)
+    if copper { g.copper = std.num.max(g.copper, number) }
+    let outer = g.unit
+    while g.t.line()? {
+        let q = g.t.words()?
+        if q.is_empty() || q[0] == "(" { continue }
+        if q[0] == ")" { break }
+        g.units(q)
+        if called(q[0], "Line") { if q.len() >= 9 { g.stroke(q, layer)? } }
+        else if called(q[0], "Arc") { if q.len() >= 11 { g.arc(q, layer)? } }
+        else if called(q[0], "Polygon") { g.polygon(layer)? }
+        else if called(q[0], "Text") { if q.len() >= 8 { g.text(q, layer)? } }
+    }
+    g.unit = outer
+}
+
+fn Geda.stroke(mut g: Geda, q: [str], layer: i64) fails { Broken } {
+    let (a, b) = (pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?), pt(geda_int(q[4], g.unit)?, geda_int(q[5], g.unit)?))
+    let width = geda_int(q[6], g.unit)?
+    if is_copper(layer) { g.b.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net: 0 }) } else { g.b.drawn.push(line(a, b, width, layer)) }
+}
+
+fn Geda.arc(mut g: Geda, q: [str], layer: i64) fails { Broken } {
+    let c = pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?)
+    let radius = (geda_int(q[4], g.unit)? + geda_int(q[5], g.unit)?) / 2
+    let width = geda_int(q[6], g.unit)?
+    if !close_by([radius, c.x, c.y]) { fail broken("") }
+    let (from, sweep) = (geda_int(q[8], -10.0)?, geda_int(q[9], -10.0)?)
+    if !is_copper(layer) { g.b.drawn.push(geda_arc(c, radius, from, sweep, width, layer)); return }
+    let (start, turn) = (from.to_f64() / 10.0 + 180.0, sweep.to_f64() / 10.0)
+    g.b.tracks.push(Track { a: rim(c, radius, -start), m: rim(c, radius, -start - turn / 2.0), b: rim(c, radius, -start - turn), center: c, round: true, width, layer, net: 0 })
+}
+
+/// A polygon. KiCad reads the first point of a line only, and that only when a word stands before its bracket.
+fn Geda.polygon(mut g: Geda, layer: i64) fails { Broken } {
+    let ring = Ring.new()
+    let inside = false
+    while g.t.line()? {
+        let q = g.t.words()?
+        if q.is_empty() { continue }
+        if q[0] == ")" { break }
+        if q[0] == "(" { inside = true; continue }
+        if !inside { continue }
+        let i: u64 = 0
+        while i < q.len() {
+            if q[i] == "[" && i + 2 < q.len() { ring.point(pt(geda_int(q[i + 1], g.unit)?, geda_int(q[i + 2], g.unit)?)); i += 3 }
+            i += 1
+        }
+    }
+    if ring.nodes.len() >= 3 { g.b.zones.push(Zone { layers: layers_of([layer]), rings: [ring], clear: 0 }) }
+}
+
+/// What KiCad makes of a text's size.
+fn text_size(v: i64) -> i64 { held(1000, v, 250000000) }
+
+fn Geda.text(mut g: Geda, q: [str], layer: i64) fails { Broken } {
+    let at = pt(geda_int(q[2], g.unit)?, geda_int(q[3], g.unit)?)
+    let (turn, scale) = (int_or(q[4], 0), int_or(q[5], 100))
+    if !close_by([turn, scale]) { fail broken("") }
+    let size = text_size(nearest(1016000.0 * scale.to_f64() / 100.0))
+    g.b.words.push(Words { text: q[6].clone(), layer, at, angle: (turn % 4).to_f64() * 90.0, wide: size, high: size, room: pt(0, 0) })
+}
+
+/// KiCad has pads of a net without a name on the net that comes after it; here they are on none.
+fn Geda.net_list(mut g: Geda) fails { Broken } {
+    // Of parts with one name the last counts.
+    let parts: Map<str, u64> = Map.new()
+    for i in 0..g.b.foots.len() { parts.insert(g.b.foots[i].reference.text.clone(), i) }
+    while g.t.line()? {
+        let q = g.t.words()?
+        if q.is_empty() || q[0] == "(" { continue }
+        if q[0] == ")" { break }
+        if !called(q[0], "Net") { continue }
+        let name = if q.len() > 3 { q[2].clone() } else { "" }
+        if !g.nets.contains(name) { g.nets.insert(name.clone(), if name.is_empty() { 0 } else { g.b.nets.len() }); if !name.is_empty() { g.b.nets.push(name.clone()) } }
+        let net = g.nets.lookup(name) ?? 0
+        while g.t.line()? {
+            let c = g.t.words()?
+            if c.is_empty() || c[0] == "(" { continue }
+            if c[0] == ")" { break }
+            if !called(c[0], "Connect") || c.len() <= 3 { continue }
+            let at = c[2].len()
+            while at > 0 && c[2].byte(at - 1) != '-' { at -= 1 }
+            if at == 0 { continue }
+            // KiCad has the pad that came last first.
+            let i = parts.lookup(c[2][0..at - 1].clone()) ?? continue
+            for back in 0..g.b.foots[i].pads.len() { let k = g.b.foots[i].pads.len() - 1 - back; if g.b.foots[i].pads[k].name == c[2][at..c[2].len()] { g.b.foots[i].pads[k].net = net; break } }
+        }
+    }
+}
+
+/// The board in a gEDA / Lepton file. An empty reason leaves the file to KiCad.
+pub fn read_geda(move data: Vec<u8>, name: str) -> Board fails { Broken } {
+    let g = Geda { t: GedaText { data }, b: Board.new(), nets: Map.new(), name: name.clone() }
+    g.read() catch { Broken { what } => {
+        if what.is_empty() { fail broken("") }
+        // What was told before the end is still told.
+        for n in g.b.notes { what.push("\n${n.text}") }
+        fail broken(what)
+    } }
+    if g.copper > 32 { fail broken("") }
+    let b = g.b.clone()
+    b.copper = g.copper
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    b.name_layers()
+    b
+}
+
+fn Geda.read(mut g: Geda) fails { Broken } {
+    g.b.thick = 1600000
+    while g.t.line()? {
+        let w = g.t.words()?
+        if w.is_empty() { continue }
+        g.units(w)
+        if called(w[0], "PCB") {
+            if w.len() > 4 {
+                let (x, y) = (geda_int(w[3], g.unit)?.to_f64() / 25400.0, geda_int(w[4], g.unit)?.to_f64() / 25400.0)
+                g.b.page = .Some((std.f64.max(x, 10.0) * 25.4 / 1000.0, std.f64.max(y, 10.0) * 25.4 / 1000.0))
+            }
+        } else if called(w[0], "Via") { g.via(w)? }
+        else if called(w[0], "Element") { g.element(w)? }
+        else if called(w[0], "Layer") { g.layer(w)? }
+        else if called(w[0], "NetList") { g.net_list()? }
+    }
+}
+
+test "a small board" {
+    let data: Vec<u8> = []
+    for c in std.bytes.of_str("PCB[\"a\" 1000 2000]\nVia[100 200 3000 2000 0 1500 \"\" \"\"]\nElement[\"onsolder\" \"d\" \"R1\" \"\" 100 200 0 0 0 100 \"\"]\n(\n Pad[0 0 0 1000 3000 2000 4000 \"\" \"1\" \"square\"]\n)\nLayer(3 \"x\")\n(\n Line[0 0 1mm 0 1000 2000 \"\"]\n)\nNetList()\n(\n Net(\"A\" \"\")\n (\n  Connect(\"R1-1\")\n )\n)\n") { data.push(c) }
+    let b = read_geda(move data, "x.pcb") catch { _ => Board.new() }
+    assert b.vias.len() == 1 && b.tracks.len() == 1 && b.tracks[0].layer == IN1_CU && b.copper == 3 && b.foots.len() == 1
+    let f = b.foots[0].clone()
+    assert f.back && f.value.text == "VAL**" && f.at.x == 25400 && f.pads[0].at.y == -127000 && f.pads[0].layers.has(B_CU) && b.nets[f.pads[0].net] == "A"
+}

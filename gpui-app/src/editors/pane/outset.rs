@@ -30,7 +30,7 @@ pub(super) struct Outsets {
 }
 
 /// As `KiCad` has it where the board says nothing.
-fn usual(defaults: &serde_json::Value, layer: &str) -> f64 {
+pub(super) fn usual(defaults: &serde_json::Value, layer: &str) -> f64 {
     let class = text_graphics::class_of(layer);
     let plain = match class {
         "silk" | "fab" | "other" => 0.1,
@@ -43,13 +43,19 @@ fn usual(defaults: &serde_json::Value, layer: &str) -> f64 {
 impl Form {
     /// What was last drawn with it, but for the pads.
     fn keep_outset(&self) -> Vec<(String, String)> {
+        let mut all = self.settings();
+        all.retain(|f| f.0 != PADS);
+        all
+    }
+    /// What every row says, by its name.
+    pub(super) fn settings(&self) -> Vec<(String, String)> {
         let said = |f: &Field| match &f.value {
             Value::Tick(on) => on.to_string(),
             Value::One(all, i) => all[*i].clone(),
             Value::Text(t) => t.text.clone(),
             Value::Head => String::new(),
         };
-        self.fields.iter().filter(|f| f.name != PADS && !matches!(f.value, Value::Head)).map(|f| (f.name.clone(), said(f))).collect()
+        self.fields.iter().filter(|f| !matches!(f.value, Value::Head)).map(|f| (f.name.clone(), said(f))).collect()
     }
     fn lay_out_outset(&mut self, layers: &[String], numbers: Vec<String>, number: Option<&str>, kept: &[(String, String)]) {
         self.head("What to draw");
@@ -71,6 +77,11 @@ impl Form {
         self.text(GRID, "0.01 mm");
         self.head("Afterwards");
         self.tick(DELETE, false);
+        self.set_again(kept);
+        self.active = self.fields.iter().position(|f| f.name == BY).unwrap_or(0);
+    }
+    /// The rows as `settings` had them.
+    pub(super) fn set_again(&mut self, kept: &[(String, String)]) {
         for f in &mut self.fields {
             let Some((_, was)) = kept.iter().find(|k| k.0 == f.name) else { continue };
             match &mut f.value {
@@ -80,7 +91,6 @@ impl Form {
                 Value::Head => {}
             }
         }
-        self.active = self.fields.iter().position(|f| f.name == BY).unwrap_or(0);
     }
     /// What it draws, in words. Keeps the edit that does it.
     pub(super) fn outset_outcome(&mut self) -> Result<String, String> {

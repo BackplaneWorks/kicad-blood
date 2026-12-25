@@ -259,12 +259,66 @@ pub fn put_together(cell: &mut Sexpr, Apart { pad: name, own }: &Apart) -> Resul
     for i in gone.into_iter().rev() {
         cell.items_mut().remove(i);
     }
-    for group in cell.items_mut().iter_mut().filter(|n| n.key() == "group") {
-        if let Some(m) = group.get_mut("members") {
+    leave_groups(cell, went);
+    Ok(count)
+}
+
+/// Takes these out of their groups. A group that is left with nothing goes too, and out of its own.
+pub(super) fn leave_groups(cell: &mut Sexpr, mut went: Vec<String>) {
+    while !went.is_empty() {
+        let mut empty = vec![];
+        cell.items_mut().retain_mut(|group| {
+            let Some(m) = Some(&mut *group).filter(|n| n.key() == "group").and_then(|g| g.get_mut("members")) else { return true };
+            let before = m.items().len();
             m.items_mut().retain(|m| !went.contains(&m.text()));
+            let left = m.items().len();
+            if left > 1 || left == before {
+                return true;
+            }
+            empty.extend(group.get("id").map(|i| i.arg(0)).or_else(|| identity(group)));
+            false
+        });
+        went = empty;
+    }
+}
+/// The pad numbers of a net tie group, where a backslash takes the next letter as it is.
+fn tied(group: &str) -> Vec<String> {
+    let mut all = vec![String::new()];
+    let mut letters = group.chars();
+    while let Some(c) = letters.next() {
+        match c {
+            ',' => all.push(String::new()),
+            c => {
+                let c = if c == '\\' { letters.next() } else { Some(c) };
+                if let Some(last) = all.last_mut() {
+                    last.extend(c);
+                }
+            }
         }
     }
-    Ok(count)
+    all.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect()
+}
+/// Drawings that lie on a pad become part of it, for every pad but those of a net tie and those with
+/// a shape for each layer. Gives how many drawings went into how many pads.
+pub fn merge_all(cell: &mut Sexpr) -> Result<[usize; 2], String> {
+    let ties: Vec<String> = cell.get("net_tie_pad_groups").map(|g| g.items()[1..].iter().flat_map(|g| tied(&g.text())).collect()).unwrap_or_default();
+    let mut pads = vec![];
+    for pad in cell.items_mut().iter_mut().filter(|n| n.key() == "pad" && n.get("padstack").is_none()) {
+        if ties.contains(&pad.arg(0)) {
+            continue;
+        }
+        if identity(pad).is_none() {
+            pad.items_mut().push(list("uuid", [uuid()]));
+        }
+        pads.extend(identity(pad));
+    }
+    let mut done = [0; 2];
+    for pad in pads {
+        let n = put_together(cell, &Apart { pad, own: vec![] })?;
+        done[0] += n;
+        done[1] += usize::from(n > 0);
+    }
+    Ok(done)
 }
 
 #[cfg(test)]

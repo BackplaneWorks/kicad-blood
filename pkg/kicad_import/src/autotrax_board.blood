@@ -1,0 +1,239 @@
+namespace kicad_import
+
+// Boards of Protel Autotrax and Easytrax.
+
+const TRAX_KEEPOUT: i64 = 12
+
+/// BOX2D: a corner and a size, so that sums are rounded as KiCad's are.
+struct RealBox { any: bool = false, x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+fn RealBox.take(mut b: RealBox, x: f64, y: f64) {
+    if !b.any { b.any = true; b.x = x; b.y = y; return }
+    let (x1, y1) = (std.f64.max(b.x + b.w, x), std.f64.max(b.y + b.h, y))
+    b.x = std.f64.min(b.x, x); b.y = std.f64.min(b.y, y)
+    b.w = x1 - b.x; b.h = y1 - b.y
+}
+fn RealBox.holds(b: RealBox, o: RealBox) -> bool {
+    o.x - b.x >= 0.0 && o.y - b.y >= 0.0 && o.x - b.x <= b.w && o.y - b.y <= b.h && o.x + o.w - b.x <= b.w && o.y + o.h - b.y <= b.h && o.x + o.w - b.x >= 0.0 && o.y + o.h - b.y >= 0.0
+}
+
+/// `top` is the height that becomes KiCad's zero; `keepout` the layer that keepouts of the board are drawn on.
+struct TraxBoard { b: Board, top: i64 = 0, keepout: i64 = USER_1, targets: u64 = 0, off: u64 = 0, planes: u64 = 0, lost: u64 = 0 }
+
+fn mils(v: f64) -> i64 { nearest(v * 25400.0) }
+fn at_least(v: i64, least: i64) -> i64 { if v < least { least } else { v } }
+fn TraxBoard.spot(o: TraxBoard, x: f64, y: f64) -> kicad_plot.P { pt(mils(x), o.top - mils(y)) }
+
+fn TraxBoard.layer(o: TraxBoard, k: i64, part: bool) -> i64 {
+    match k {
+        1 | 13 => F_CU, 2 | 3 | 4 | 5 => 2 * k, 6 => B_CU, 7 => F_SILK, 8 => B_SILK, 9 => 12, 10 => 14, 11 => EDGE
+        12 => if part { USER_1 } else { o.keepout }, _ => LOST,
+    }
+}
+
+/// The arcs of a set of quarters, as start and sweep.
+fn trax_spans(code: i64) -> Vec<(f64, f64)> {
+    if code <= 0 || code >= 15 { return [(0.0, 360.0)] }
+    let out: Vec<(f64, f64)> = []
+    for q in 0..4i64 {
+        if (code >> q) & 1 == 0 || (code >> ((q + 3) % 4)) & 1 == 1 { continue }
+        let n: i64 = 1
+        while (code >> ((q + n) % 4)) & 1 == 1 { n += 1 }
+        out.push((90.0 * q.to_f64(), 90.0 * n.to_f64()))
+    }
+    out
+}
+
+fn TraxItem.rim(q: TraxItem, degrees: f64) -> (f64, f64) { let a = degrees * PI / 180.0; (q.x + q.u * std.f64.cos(a), q.y + q.u * std.f64.sin(a)) }
+
+/// The room of the item's own points, in mils.
+fn TraxItem.reach(q: TraxItem, mut room: RealBox) {
+    if q.kind != Trax.Arc { room.take(q.x, q.y); room.take(q.u, q.v); return }
+    for s in trax_spans(q.code) {
+        let a = s.0
+        while a <= s.0 + s.1 { let p = q.rim(a); room.take(p.0, p.1); a += 90.0 }
+    }
+}
+
+fn TraxItem.highest(q: TraxItem) -> f64 { match q.kind { .Track | .Fill => std.f64.max(q.y, q.v), .Arc => q.y + q.u, _ => q.y } }
+
+fn hold_words(text: str, layer: i64, at: kicad_plot.P) -> Words { Words { text: text.clone(), layer, at, wide: 1270000, high: 1270000, room: pt(0, 0) } }
+
+/// Gives a text its place and look; false when its layer is none of KiCad's.
+fn TraxBoard.set_words(mut o: TraxBoard, q: TraxItem, mut w: Words, part: bool) -> bool {
+    let layer = o.layer(q.layer, part)
+    if layer < 0 { o.lost += 1; return false }
+    w.layer = layer
+    w.at = o.spot(q.x, q.y)
+    w.high = text_size(mils(q.u))
+    w.wide = w.high
+    w.pen = at_least(mils(q.width), 1)
+    w.mirror = q.code & 16 != 0
+    let angle = 90.0 * (q.code & 3).to_f64()
+    w.angle = turned(if w.mirror { -angle } else { angle })
+    w.free = true
+    true
+}
+
+fn TraxBoard.pad(mut o: TraxBoard, q: TraxItem, mut f: Foot, part: bool) {
+    if q.code == 5 || q.code == 6 { o.targets += 1; return }
+    if q.planes > 1 { o.planes += 1 }
+    if q.layer != 1 && q.layer != 6 && q.layer != 13 { o.off += 1; return }
+    let at = o.spot(q.x, q.y)
+    let size = pt(at_least(mils(q.u), 1), at_least(mils(q.v), 1))
+    let look = match q.code { 2 => Look.Box, 3 => Look.Cut, 4 => Look.Soft, _ => if q.u == q.v { Look.Circle } else { Look.Oval } }
+    let land = Land { layer: F_CU, look, size, offset: pt(0, 0), chamfer: 0.25, spoke: .Some(45.0) }
+    let drill = mils(q.drill)
+    let p = Pad { name: q.text.clone(), net: 0, at, angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of(if q.layer == 6 { [B_CU, B_MASK, B_PASTE] } else { [F_CU, F_MASK, F_PASTE] }), mode: 0, lands: [land] }
+    if drill > 0 { p.mount = Mount.Plated; p.drill = pt(drill, drill); p.layers = ALL_COPPER.either(layers_of([F_MASK, B_MASK])) }
+    if part { f.pads.push(p); return }
+    // A pad on its own has a part of its own.
+    let own = trax_foot("", "", at)
+    own.pads.push(p)
+    o.b.foots.push(own)
+}
+
+fn trax_foot(name: str, value: str, at: kicad_plot.P) -> Foot { Foot { lib: "", name: "", back: false, at, angle: 0.0, reference: hold_words(name, F_SILK, at), value: hold_words(value, F_FAB, at) } }
+
+/// Puts an item in the part it belongs to. For one on the board `f` only gathers its drawings and texts.
+fn TraxBoard.put(mut o: TraxBoard, q: TraxItem, mut f: Foot, part: bool) {
+    if q.kind == Trax.Pad { o.pad(q, mut f, part); return }
+    if q.kind == Trax.Via {
+        // A part has a pad in its place.
+        if part { let p = q.clone(); p.kind = Trax.Pad; p.code = 1; p.layer = 13; o.pad(p, mut f, part); return }
+        let drill = at_least(mils(q.drill), 1)
+        o.b.vias.push(Via { at: o.spot(q.x, q.y), size: at_least(mils(q.u), drill + 2), drill, from: F_CU, to: B_CU, kind: 0, net: 0, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+        return
+    }
+    if q.kind == Trax.Text {
+        let w = hold_words(q.text, F_SILK, pt(0, 0))
+        if !o.set_words(q, mut w, part) { return }
+        f.texts.push(w)
+        return
+    }
+    let layer = o.layer(q.layer, part)
+    if layer < 0 { o.lost += 1; return }
+    let width = at_least(mils(q.width), 1)
+    let out: Vec<Drawn> = []
+    if q.kind == Trax.Arc {
+        let c = o.spot(q.x, q.y)
+        for s in trax_spans(q.code) {
+            if s.1 >= 360.0 { out.push(Drawn { layer, form: Form.Circle, a: c, m: c, b: pt(c.x + mils(q.u), c.y), width }); continue }
+            let (a, m, b) = (q.rim(s.0), q.rim(s.0 + s.1 / 2.0), q.rim(s.0 + s.1))
+            let d = Drawn { layer, form: Form.Arc, a: c, m: c, b: c, width }
+            d.set_arc(o.spot(a.0, a.1), o.spot(m.0, m.1), o.spot(b.0, b.1))
+            out.push(d)
+        }
+    } else {
+        let (a, b) = (o.spot(q.x, q.y), o.spot(q.u, q.v))
+        let free_copper = is_copper(layer) && !part
+        if q.kind == Trax.Track {
+            if free_copper { o.b.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net: 0 }); return }
+            out.push(line(a, b, width, layer))
+        } else {
+            let (low, high) = bounds([a, b])
+            if free_copper {
+                let ring = Ring.new()
+                for p in [low, pt(high.x, low.y), high, pt(low.x, high.y)] { ring.point(p) }
+                o.b.zones.push(Zone { layers: layers_of([layer]), rings: [ring] })
+                return
+            }
+            out.push(Drawn { layer, form: Form.Box, a: low, m: low, b: high, filled: true })
+        }
+    }
+    for shape in out {
+        let d = shape.clone()
+        d.pen = 1
+        f.drawn.push(d)
+    }
+}
+
+fn TraxBoard.part(mut o: TraxBoard, p: TraxPart) {
+    let f = trax_foot(p.name, p.value, o.spot(p.x, p.y))
+    f.name = p.kind.clone()
+    f.reference.hidden = !p.name_on
+    f.value.hidden = !p.value_on
+    if p.name_at is .Some(q) { if !o.set_words(q, mut f.reference, true) { f.reference.hidden = true } }
+    if p.value_at is .Some(q) { if !o.set_words(q, mut f.value, true) { f.value.hidden = true } }
+    for q in p.items { o.put(q, mut f, true) }
+    o.b.foots.push(f)
+}
+
+/// Joins pads to nets by names such as `U1-3`, in which either half may hold a dash too.
+fn TraxBoard.join(mut o: TraxBoard, pins: [(str, str)], first: u64) {
+    let places: Map<str, Vec<u64>> = Map.new()
+    for i in first..o.b.foots.len() { let k = o.b.foots[i].reference.text.clone(); let all = places.lookup(k) ?? []; all.push(i); places.insert(k, all) }
+    let nets: Map<str, u64> = Map.new()
+    for q in pins {
+        if !nets.contains(q.0) { nets.insert(q.0.clone(), o.b.nets.len()); o.b.nets.push(q.0.clone()) }
+        let net = nets.lookup(q.0) ?? 0
+        let met: Vec<(u64, u64)> = []
+        let owners: Set<u64> = Set.new()
+        for d in 0..q.1.len() {
+            if q.1.byte(d) != '-' || d + 1 == q.1.len() { continue }
+            for i in places.lookup(q.1[0..d].clone()) ?? [] { for k in 0..o.b.foots[i].pads.len() { if o.b.foots[i].pads[k].name == q.1[d + 1..q.1.len()] { met.push((i, k)); owners.insert(i) } } }
+        }
+        if owners.len() == 1 { for m in met { o.b.foots[m.0].pads[m.1].net = net } }
+        else { o.b.tell(1, "Autotrax import: net '${q.0}' node '${q.1}' matches ${if owners.len() == 0 { "no pad." } else { "pads in more than one footprint and was not connected." }}") }
+    }
+}
+
+/// The board in an Autotrax or Easytrax file. An empty reason leaves the file to KiCad.
+pub fn read_autotrax(d: [u8]) -> Board fails { Broken } {
+    let t = read_trax(d)?
+    let o = TraxBoard { b: Board.new() }
+    o.b.thick = 1600000
+    for n in t.notes { o.b.tell(1, n) }
+    let (deep, top): (i64, f64) = (0, 0.0)
+    let (board, free, bound) = (false, false, false)
+    let (keepout, drilled) = (RealBox {}, RealBox {})
+    let all: Vec<(TraxItem, bool)> = []
+    for q in t.items { all.push((q.clone(), true)) }
+    for p in t.parts {
+        for q in p.items { all.push((q.clone(), false)) }
+        if p.name_at is .Some(q) { all.push((q.clone(), false)) }
+        if p.value_at is .Some(q) { all.push((q.clone(), false)) }
+    }
+    for x in all {
+        let (q, mine) = (x.0.clone(), x.1)
+        top = std.f64.max(top, q.highest())
+        if q.kind == Trax.Pad || q.kind == Trax.Via { drilled.take(q.x, q.y); continue }
+        deep = std.num.max(deep, match q.layer { 2 => 1, 3 => 2, 4 => 3, 5 => 4, 9 => 5, 10 => 6, _ => 0 })
+        if q.layer == 11 { board = true }
+        if q.layer == TRAX_KEEPOUT {
+            if mine { free = true; if q.kind != Trax.Text { q.reach(mut keepout) } } else { bound = true }
+        }
+    }
+    o.b.copper = 2 + deep
+    o.top = mils(top)
+    // Many drew the board's edge as a keepout.
+    let edge = keepout.any && !board && (!drilled.any || keepout.holds(drilled))
+    if edge { o.keepout = EDGE; o.b.tell(0, "Autotrax import: keepout layer used as the board outline.") }
+    if bound || (free && !edge) { o.b.names.insert(USER_1, "Keepout") }
+    let loose = trax_foot("", "", pt(0, 0))
+    for q in t.items { o.put(q, mut loose, false) }
+    o.b.drawn = loose.drawn.clone()
+    o.b.words = loose.texts.clone()
+    let first = o.b.foots.len()
+    for p in t.parts { o.part(p) }
+    o.join(t.pins, first)
+    if o.targets > 0 { o.b.tell(1, "Autotrax import: ${o.targets} pad(s) with a target shape were skipped.") }
+    if o.off > 0 { o.b.tell(1, "Autotrax import: ${o.off} pad(s) on unsupported layers were skipped.") }
+    if o.planes > 0 { o.b.tell(1, "Autotrax import: ${o.planes} pad(s) ask for a ground or power plane connection, which is not imported.") }
+    if o.lost > 0 { o.b.tell(1, "Autotrax import: ${o.lost} item(s) on a layer with no KiCad equivalent were skipped.") }
+    let b = o.b.clone()
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    b.name_layers()
+    b
+}
+
+test "a small Autotrax board" {
+    let data: Vec<u8> = []
+    for c in std.bytes.of_str("PCB FILE 4\r\nCOMP\r\nU-1\r\nDIP\r\n\r\n0 0 60 0 10 7\r\n0 100 60 17 10 7\r\n0 0 2 1\r\nCP\r\n0 0 62 62 2 25 1 13\r\n1\r\nCA\r\n0 0 50 3 8 7\r\nENDCOMP\r\nFT\r\n0 0 1000 1000 10 3\r\nFT\r\n1 2\r\nNETDEF\r\nVCC\r\n(\r\nU-1-1\r\nU9-1\r\n)\r\nENDPCB\r\n") { data.push(c) }
+    assert is_autotrax(data)
+    let b = read_autotrax(data) catch { _ => Board.new() }
+    assert b.tracks.len() == 1 && b.tracks[0].layer == 6 && b.copper == 4 && b.tracks[0].b.y == 0 && b.foots.len() == 1
+    let f = b.foots[0].clone()
+    assert f.reference.hidden && f.reference.mirror && f.reference.angle == 270.0 && !f.value.hidden && f.at.y == 25400000 && f.drawn.len() == 1 && b.nets[f.pads[0].net] == "VCC"
+    assert b.notes.len() == 2 && b.notes[0].text == "Autotrax import, line 18: insufficient track fields" && b.notes[1].text == "Autotrax import: net 'VCC' node 'U9-1' matches no pad."
+}

@@ -508,19 +508,36 @@ priv fn made_id(path: str) -> kicad_sexpr.Tree {
     kicad_sexpr.strings("uuid", [kicad_scene.uuid_text((hi & 0xffffffffffff0fff) | 0x4000, (lo & 0x3fffffffffffffff) | 0x8000000000000000)])
 }
 
-/// Ids for the items that have none. KiCad draws them at random; these depend only on the file.
-priv fn with_ids(t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
-    if t is .Atom(_) { return t.clone() }
+/// The elements of a list that is given up for them.
+priv fn opened(move t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> { match move t { .List(items) => items, .Atom(_) => [] } }
+
+/// Takes an element out of a list that nobody reads again.
+priv fn taken(mut items: Vec<kicad_sexpr.Tree>, i: u64) -> kicad_sexpr.Tree { std.mem.replace(mut items[i], .List([])) }
+
+priv fn has_id(t: kicad_sexpr.Tree) -> bool {
     let head = t.head()
-    if head != "kicad_pcb" && head != "footprint" && head != "property" && head != "pad" && head != "segment" && head != "arc" && head != "via" && head != "zone" && head != "group" && head != "image" && head != "dimension" && !(head == "model" && t.value("type", 0) == "extruded") && !head.starts_with("gr_") && !head.starts_with("fp_") { return t.clone() }
-    let out: Vec<kicad_sexpr.Tree> = []
-    let items = t.items()
-    for i in 0..items.len() {
-        // A pad's own properties and an item's parts have no id.
-        if head == "footprint" || head == "kicad_pcb" { out.push(with_ids(items[i], "$path/$i")) } else { out.push(items[i].clone()) }
+    match head {
+        "" => false,
+        "footprint" | "property" | "pad" | "segment" | "arc" | "via" | "zone" | "group" | "image" | "dimension" => true,
+        "model" => t.value("type", 0) == "extruded",
+        _ => head.starts_with("gr_") || head.starts_with("fp_"),
     }
-    let whole: kicad_sexpr.Tree = .List(move out)
-    if head == "kicad_pcb" || t.find("uuid") is .Some(_) || is_teardrop(t) || (head == "property" && t.find("at") is .None) { return whole }
+}
+
+/// What stands before an item's id.
+priv const BEFORE_ID: [str; 42] = ["at", "start", "mid", "center", "end", "pts", "angle", "margins", "size", "width", "stroke", "fill", "rect_delta", "drill", "layer", "layers", "solder_mask_margin", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer", "net", "pinfunction", "pintype", "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "clearance", "solder_paste_margin", "teardrops", "options", "primitives", "locked", "free", "capping", "covering", "plugging", "filling", "tenting"]
+
+/// Ids for the items that have none. KiCad draws them at random; these depend only on the file.
+priv fn with_ids(move t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
+    let head = t.head()
+    if head != "kicad_pcb" && !has_id(t) { return t }
+    let bare = head != "kicad_pcb" && !t.parts().any({ x => x.is("uuid") }) && !is_teardrop(t) && (head != "property" || t.parts().any({ x => x.is("at") }))
+    let out = opened(move t)
+    // A pad's own properties and an item's parts have no id.
+    if head == "footprint" || head == "kicad_pcb" {
+        for i in 0..out.len() { if has_id(out[i]) { let x = taken(mut out, i); out[i] = with_ids(move x, "$path/$i") } }
+    }
+    if !bare { return .List(move out) }
     let id = made_id(path)
     let before: [str] = match head {
         "footprint" => ["layer"],
@@ -528,9 +545,14 @@ priv fn with_ids(t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
         "zone" => ["net", "layer", "layers"],
         "property" | "gr_text" | "fp_text" => ["at", "unlocked", "layer", "hide"],
         "image" => ["at", "layer", "scale", "data"],
-        _ => ["at", "start", "mid", "center", "end", "pts", "angle", "margins", "size", "width", "stroke", "fill", "rect_delta", "drill", "layer", "layers", "solder_mask_margin", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer", "net", "pinfunction", "pintype", "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "clearance", "solder_paste_margin", "teardrops", "options", "primitives", "locked", "free", "capping", "covering", "plugging", "filling", "tenting"],
+        _ => BEFORE_ID,
     }
-    after(whole, before, [id])
+    let at: u64 = 0
+    for i in 0..out.len() { if i == 0 || out[i] is .Atom(_) || before.any({ b => out[i].is(b) }) { at = i + 1 } }
+    let whole: Vec<kicad_sexpr.Tree> = []
+    for i in 0..out.len() { if i == at { whole.push(id.clone()) }; whole.push(taken(mut out, i)) }
+    if at >= out.len() { whole.push(id) }
+    .List(move whole)
 }
 
 /// The checksums of the embedded files as KiCad 10.99 makes them, by the one in the file.
@@ -604,16 +626,18 @@ priv fn footprint(t: kicad_sexpr.Tree, nets: Nets, on_board: bool) -> kicad_sexp
         if !is_list(x, "fields") { whole.push(x.clone()); continue }
         for p in x.parts() { if p is .List(_) { whole.push(p.clone()) } }
     }
-    .List(in_order(whole, true))
+    .List(in_order(move whole, true))
 }
 
 /// `v` with zeros in front up to `width`, so that text order is number order.
 pub fn wide(v: u64, width: u64) -> str {
-    let n = "$v"
-    let out = ""
-    for _ in n.len()..width { out.push("0") }
-    out.push(n)
-    out
+    let out = std.bytes.Bytes.new()
+    let digits: u64 = 1
+    let k = v / 10
+    while k > 0 { digits += 1; k /= 10 }
+    while digits < width { out.push_byte('0'); digits += 1 }
+    out.push_str("$v")
+    out.into_str_lossy()
 }
 
 /// A length or angle as sortable text.
@@ -781,24 +805,26 @@ priv fn net_places(t: kicad_sexpr.Tree, mut places: Map<str, u64>, mut count: u6
 }
 
 /// The tracks of the board by net, layer, kind and id.
-priv fn tracks_in_order(items: [kicad_sexpr.Tree], places: Map<str, u64>) -> Vec<kicad_sexpr.Tree> {
+priv fn tracks_in_order(move items: Vec<kicad_sexpr.Tree>, places: Map<str, u64>) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
     let keys: Vec<str> = []
     for i in 0..items.len() {
-        let t = items[i]
-        if kind_rank(t) != 4 { out.push(t.clone()); continue }
+        if kind_rank(items[i]) != 4 { out.push(taken(mut items, i)); continue }
+        let t: view kicad_sexpr.Tree = items[i]
         let kind: u64 = match t.head() { "segment" => 0, "via" => 1, _ => 2 }
         keys.push("${wide(places.lookup(t.value("net", 0)) ?? 0, 9)}${layer_place(t)}$kind${t.value("uuid", 0)} ${wide(i, 9)}")
     }
     keys.sort()
-    for k in keys { out.push(items[whole_number(k[k.len() - 9..k.len()])].clone()) }
+    for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
     out
 }
 
 /// Board items grouped by kind as KiCad saves them.
-priv fn by_kind(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+priv fn by_kind(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
-    for kind in 0..11 { for x in items { if kind_rank(x) == kind { out.push(x.clone()) } } }
+    let ranks: Vec<u64> = []
+    for x in items { ranks.push(kind_rank(x)) }
+    for kind in 0..11u64 { for i in 0..items.len() { if ranks[i] == kind { out.push(taken(mut items, i)) } } }
     out
 }
 
@@ -819,17 +845,17 @@ priv fn without_pads(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 /// Runs of footprints, drawings, pads and zones in the order KiCad saves them; everything else stays put.
-priv fn in_order(items: [kicad_sexpr.Tree], in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
+priv fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
     let i: u64 = 0
     while i < items.len() {
         let kind = run_kind(items[i])
-        if kind == 0 { out.push(items[i].clone()); i += 1; continue }
+        if kind == 0 { out.push(taken(mut items, i)); i += 1; continue }
         let keys: Vec<str> = []
         while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i], in_footprint)} ${wide(i, 9)}"); i += 1 }
         keys.sort()
         if kind == 3 { settle(mut keys) }
-        for k in keys { out.push(items[whole_number(k[k.len() - 9..k.len()])].clone()) }
+        for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
     }
     out
 }
@@ -1170,7 +1196,7 @@ pub fn upgraded_board(src: str, lower: bool = false) -> Upgraded fails { NoUpgra
     let bytes: [u8] = src
     for b in bytes { mark = (mark ^ b.to_u64()).wrapping_mul(1099511628211) }
     let ready: kicad_sexpr.Tree = with_ids(.List(move out), "${src.len()} $mark")
-    let done: kicad_sexpr.Tree = .List(in_order(by_kind(arranged(tracks_in_order(ready.items(), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], [])), false))
+    let done: kicad_sexpr.Tree = .List(in_order(by_kind(arranged(tracks_in_order(opened(move ready), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], [])), false))
     if !src.contains("(embedded_files") { return Upgraded { tree: move done, nets: move places } }
     let known: Map<str, str> = Map.new()
     checksums(done, mut known)
