@@ -80,7 +80,7 @@ fn pins_and_labels_swap_on_a_sheet() {
     fs::write(&path, sheet(&four())).unwrap();
     fs::write(folder.join("swap.kicad_pro"), "{}").unwrap();
     let nets = || {
-        let (_, nodes) = update_pcb::read_netlist(&update_pcb::schematic(&path).unwrap().0, &folder).unwrap();
+        let (_, nodes) = update_pcb::read_netlist(&update_pcb::schematic(&path).unwrap().netlist, &folder).unwrap();
         ["1", "2", "3", "4"].map(|p| nodes[&("U1".to_string(), p.to_string())].net.clone())
     };
     assert_eq!(nets(), ["/A", "B", "/C", "/D"]);

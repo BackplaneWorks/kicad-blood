@@ -92,6 +92,8 @@ pub mod live_probe;
 pub mod tabs;
 mod replace;
 mod page_settings;
+#[path = "pane/transactions.rs"]
+mod transactions;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -956,6 +958,9 @@ struct PendingEdit {
 struct Transaction {
     actor: String,
     mode: EditorMode,
+    /// The document it began on, which its pane may not show any more when it ends.
+    on: u64,
+    path: PathBuf,
     edits: usize,
     pending: Vec<PendingEdit>,
 }
@@ -1015,7 +1020,6 @@ pub struct KicadBloodPane {
     found: find::Found,
     ipc: IpcBridge,
     transactions: HashMap<u64, Transaction>,
-    transaction_count: u64,
     /// Zones are being poured on another thread.
     filling: bool,
     /// A timer is waiting to clear marks and expired regions.
@@ -1065,6 +1069,8 @@ pub struct KicadBloodPane {
     seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
+    /// The sheets its list was made from.
+    update_from: u64,
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
@@ -1303,7 +1309,6 @@ impl KicadBloodPane {
             found: Default::default(),
             ipc,
             transactions: HashMap::new(),
-            transaction_count: 0,
             filling: false,
             expiring: false,
             behind: false,
@@ -1337,6 +1342,7 @@ impl KicadBloodPane {
             sync_pins: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            update_from: 0,
             back_annotation: None,
             page_settings: None,
             placing: None,
@@ -1958,7 +1964,8 @@ impl KicadBloodPane {
         tx: Option<u64>,
         edit: &Edit,
     ) -> Result<Vec<u64>, String> {
-        let open = self.transactions.iter().find(|(_, t)| t.actor == actor && t.mode == mode).map(|(id, _)| *id);
+        let on = self.sheets.get(&mode).ok_or("That document is not open")?.doc.handle();
+        let open = self.open_transaction(actor, mode, on);
         if open != tx {
             return Err(match open {
                 Some(id) => format!("Transaction {id} is open; pass its tx_id"),
@@ -1983,9 +1990,12 @@ impl KicadBloodPane {
             transaction.edits += 1;
             return Ok(ids);
         }
+        let before = sheet.doc.revision();
         let made = sheet.doc.apply_actor(actor, edit)?;
+        // What changed nothing has no step to take back.
+        let step = sheet.doc.revision() != before;
         sheet.shared.record(actor, op_name(edit), made.clone());
-        if let Some(tx) = tx.and_then(|id| self.transactions.get_mut(&id)) {
+        if step && let Some(tx) = tx.and_then(|id| self.transactions.get_mut(&id)) {
             tx.edits += 1;
         }
         self.refresh(mode)?;
@@ -3913,8 +3923,10 @@ impl KicadBloodPane {
         {
             return self.review_request(cmd, params.clone(), request, cx);
         }
+        let Some((request, settled)) = self.for_transaction(request, window, cx) else { return };
         // A document that only another pane has open.
-        if let Some(name) = request.document.as_deref()
+        if !settled
+            && let Some(name) = request.document.as_deref()
             && self.target(Some(name), false).is_err()
             && let Some(pane) = self.other_panes().into_iter().find(|p| p.read(cx).target(Some(name), false).is_ok())
         {
@@ -4209,12 +4221,14 @@ impl KicadBloodPane {
             }
             TxBegin { .. } => {
                 let mode = target?;
-                if self.transactions.values().any(|t| t.actor == actor && t.mode == mode) {
+                let doc = &self.sheets.get(&mode).ok_or("That document is not open")?.doc;
+                let (on, path) = (doc.handle(), doc.path().to_owned());
+                if self.open_transaction(&actor, mode, on).is_some() {
                     return Err(format!("{actor} already has a transaction open"));
                 }
-                self.transaction_count += 1;
-                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0, pending: Vec::new() });
-                Ok(json!({ "tx_id": self.transaction_count }))
+                let id = transactions::next_number();
+                self.transactions.insert(id, Transaction { actor, mode, on, path, edits: 0, pending: Vec::new() });
+                Ok(json!({ "tx_id": id }))
             }
             TxCommit { tx_id } => {
                 let tx = self.close(if tx_id == 0 { tx.unwrap_or(0) } else { tx_id }, &actor)?;
@@ -4231,13 +4245,15 @@ impl KicadBloodPane {
                 }
                 Ok(json!({ "undone": tx.edits }))
             }
-            Undo => self.history_agent(target?, &actor, false).and_then(|_| done()),
-            Redo => self.history_agent(target?, &actor, true).and_then(|_| done()),
             UndoActor { actor_id } | RedoActor { actor_id } if actor_id != actor => {
                 Err(format!("{actor} cannot undo {actor_id}'s work"))
             }
-            UndoActor { .. } => self.history_agent(target?, &actor, false).and_then(|_| done()),
-            RedoActor { .. } => self.history_agent(target?, &actor, true).and_then(|_| done()),
+            Undo | UndoActor { .. } | Redo | RedoActor { .. } => {
+                let mode = target?;
+                self.history_free(mode, &actor)?;
+                self.history_agent(mode, &actor, matches!(command, Redo | RedoActor { .. }))?;
+                done()
+            }
             SubscribeEvents { since_seq } => Ok(sheet!().shared.since(since_seq)),
             LeaseAcquire { label, bbox_mm, item_ids, op_label, .. } => {
                 let sheet = sheet!();
@@ -5422,21 +5438,19 @@ impl KicadBloodPane {
         self.refresh_update_preview();
     }
 
-    /// What the update would do to the board, from the schematic as it is saved.
+    /// What the update would do to the board, from the schematic as it stands in any pane.
     fn plan_board_update(&mut self) -> Result<BoardUpdate, String> {
         let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?;
         // The board's own schematic, open or not.
         let own = board.doc.path().with_extension("kicad_sch");
         let root = if own.is_file() { own } else { self.schematic_root_path().ok_or("This board has no schematic beside it")? };
-        if self.dirty(EditorMode::Schematic) {
-            return Err("Save the schematic first".into());
-        }
         let options = self.update_pcb_dialog.options;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         board.doc.plan_update(&root, options)
     }
     fn refresh_update_preview(&mut self) {
         let made = self.plan_board_update();
+        self.update_from = made.as_ref().map_or(0, |plan| plan.sheets);
         let dialog = &mut self.update_pcb_dialog;
         (dialog.lines, dialog.warnings, dialog.status) = match made {
             Ok(plan) => (plan.lines, plan.warnings, None),
@@ -5447,7 +5461,7 @@ impl KicadBloodPane {
     /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
     fn update_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let plan = self.plan_board_update()?;
-        if plan.lines != self.update_pcb_dialog.lines {
+        if plan.lines != self.update_pcb_dialog.lines || plan.sheets != self.update_from {
             return Err("The board or the schematic changed. Look at the new list, then update".into());
         }
         if plan.lines.is_empty() {

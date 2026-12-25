@@ -145,7 +145,7 @@ fn a_board_follows_its_schematic() {
     println!("note: written in {:?}, {} new parts selected", began.elapsed(), made.len());
     let after = doc.text().unwrap();
     // KiCad's parity check does not look at the links, so look here.
-    let drawn: BTreeSet<String> = read_sheets(&root).unwrap().into_values().flat_map(|d| d.units).collect();
+    let drawn: BTreeSet<String> = read_sheets(&schematic(&root).unwrap()).into_values().flat_map(|d| d.units).collect();
     let on_board = parse(&after).unwrap();
     let links: Vec<_> = on_board.all("footprint").filter(|f| !has(f, "board_only")).map(|f| word(f, "path")).filter(|p| !p.is_empty()).collect();
     let lost: Vec<_> = links.iter().filter(|p| !drawn.contains(*p)).collect();
@@ -203,5 +203,72 @@ fn a_new_part_takes_its_dimensions_along() {
         doc.save().unwrap();
         fs::copy(&at, Path::new(&out).join("new-part.kicad_pcb")).unwrap();
     }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A sheet that is changed in one pane, or by an agent, and not saved counts for the board in another.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn the_schematic_is_read_as_it_stands() {
+    let folder = std::env::temp_dir().join(format!("as-it-stands-{}", std::process::id()));
+    fs::create_dir_all(folder.join("T.pretty")).unwrap();
+    let write = |name: &str, text: &str| fs::write(folder.join(name), text).unwrap();
+    let u = |n: u32| format!("40000000-0000-4000-8000-{n:012}");
+    let small = "(effects (font (size 1.27 1.27)))";
+    let thick = "(effects (font (size 1 1) (thickness 0.15)))";
+    write("fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "T")(type "KiCad")(uri "${KIPRJMOD}/T.pretty")(options "")(descr "")))"#);
+    write("T.pretty/P.kicad_mod", &format!(r#"(footprint "P" (version 20260206) (generator "pcbnew") (generator_version "10.99") (layer "F.Cu") (attr smd)
+        (property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") {thick}) (property "Value" "P" (at 0 2 0) (layer "F.Fab") {thick})
+        (pad "1" smd rect (at -1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste")) (pad "2" smd rect (at 1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste")))"#));
+    write("x.kicad_pcb", r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#);
+    write("x.kicad_pro", "{}");
+    let head = |n: u32, library: &str| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols {library})"#, u(n));
+    write("x.kicad_sch", &format!(r#"{} (sheet (at 50 50) (size 20 20) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+        (property "Sheetname" "C" (at 50 49 0) {small}) (property "Sheetfile" "c.kicad_sch" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "2")))))
+        (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#, head(1, ""), u(2), u(1)));
+    let pin = |n: u32, x: f64, turn: u32| format!(r#"(pin passive line (at {x} 0 {turn}) (length 1.27) (name "" {small}) (number "{n}" {small}))"#);
+    let label = |n: u32, name: &str, x: f64| format!(r#"(label "{name}" (at {x} 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(n));
+    let part = |value: &str| format!(r#"(symbol (lib_id "T:R") (at 100 50 0) (unit 1) (body_style 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (dnp no) (uuid "{}")
+        (property "Reference" "R1" (at 100 50 0) {small}) (property "Value" "{value}" (at 100 50 0) {small}) (property "Footprint" "T:P" (at 100 50 0) {small})
+        (pin "1" (uuid "{}")) (pin "2" (uuid "{}")) (instances (project "x" (path "/{}/{}" (reference "R1") (unit 1)))))"#, u(10), u(11), u(12), u(1), u(2));
+    let library = format!(r#"(symbol "T:R" (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (property "Reference" "R" (at 0 0 0) {small}) (property "Value" "R" (at 0 0 0) {small}) (symbol "R_1_1" {} {}) (embedded_fonts no))"#, pin(1, -5.08, 0), pin(2, 5.08, 180));
+    write("c.kicad_sch", &format!("{} {} {} {} (embedded_fonts no))", head(3, &library), part("1k"), label(20, "A", 94.92), label(21, "B", 105.08)));
+
+    let (root, child) = (folder.join("x.kicad_sch"), folder.join("c.kicad_sch"));
+    let disk = [&root, &child].map(|f| fs::read(f).unwrap());
+    let mut board = Document::open_shared(&folder.join("x.kicad_pcb")).unwrap();
+    let said = |plan: &BoardUpdate| plan.lines.iter().map(|l| format!("{} {}", l.reference, l.detail)).collect::<Vec<_>>().join("; ");
+    let saved = board.plan_update(&root, UpdateOptions::default()).unwrap();
+    assert_eq!(said(&saved), "R1 new part");
+
+    // Only the sheet inside is open, then the top sheet too.
+    let mut inside = Document::open_shared(&child).unwrap();
+    assert_eq!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, saved.sheets, "opened, not changed");
+    inside.rewrite("Value", &[parse(&part("2k")).unwrap()]).unwrap();
+    let one = board.plan_update(&root, UpdateOptions::default()).unwrap();
+    assert_ne!(one.sheets, saved.sheets);
+    let _top = Document::open_shared(&root).unwrap();
+    let both = board.plan_update(&root, UpdateOptions::default()).unwrap();
+    assert_eq!((said(&both), both.sheets), (said(&one), one.sheets));
+    // The list stays as it was, the net does not.
+    inside.rewrite("Net", &[parse(&label(20, "NEW", 94.92)).unwrap()]).unwrap();
+    let net = board.plan_update(&root, UpdateOptions::default()).unwrap();
+    assert_eq!(said(&net), said(&both));
+    assert_ne!(net.sheets, both.sheets);
+    board.update_board(net).unwrap();
+    let now = board.text().unwrap();
+    assert!(now.contains("\"/C/NEW\"") && now.contains("\"/C/B\"") && !now.contains("\"/C/A\"") && now.contains("\"2k\""), "{now}");
+    assert!(board.plan_update(&root, UpdateOptions::default()).unwrap().lines.is_empty());
+
+    // The other way round: the sheet inside is unsaved, and matches the board as it stands.
+    let options = BackOptions::default();
+    let back = plan_back_annotation(&root, &now, options).unwrap();
+    assert!(back.lines.is_empty(), "{:?}", back.lines);
+    let back = plan_back_annotation(&root, &now.replace("\"2k\"", "\"3k\""), options).unwrap();
+    assert_eq!(back.lines.len(), 1, "{:?}", back.lines);
+    inside.rewrite("Back", &back.sheets[0].1).unwrap();
+    let text = inside.text().unwrap();
+    assert!(text.contains("\"3k\"") && text.contains("\"NEW\""), "{text}");
+    assert_eq!([&root, &child].map(|f| fs::read(f).unwrap()), disk, "nothing was saved");
     fs::remove_dir_all(&folder).unwrap();
 }

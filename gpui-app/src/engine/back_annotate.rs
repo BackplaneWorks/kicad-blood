@@ -63,6 +63,8 @@ pub struct SchematicUpdate {
     pub sheets: Vec<(PathBuf, Vec<Sexpr>)>,
     /// Footprints that are linked to other symbols.
     pub board: Vec<Sexpr>,
+    /// Tells the sheets it was made from.
+    pub mark: u64,
 }
 
 /// The sheets while they are being changed.
@@ -672,18 +674,14 @@ fn settings(root: &Path) -> Project {
     }
 }
 
-/// What the saved schematic of `tree` would take over from `board`, the text of a board.
-pub fn plan_back_annotation(tree: &HierarchyTree, board: &str, options: BackOptions) -> R<SchematicUpdate> {
+/// What the schematic at `root`, as it stands, would take over from `board`, the text of a board.
+pub fn plan_back_annotation(root: &Path, board: &str, options: BackOptions) -> R<SchematicUpdate> {
     let board = sexpr::parse(board).map_err(|e| e.to_string())?;
-    let folder = tree.root_file.parent().unwrap_or(Path::new(""));
-    let (_, nodes) = read_netlist(&schematic(&tree.root_file)?.0, folder)?;
-    let mut files = vec![];
-    for file in tree.unique_files() {
-        let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        files.push((file, sexpr::parse(&text).map_err(|e| e.to_string())?));
-    }
+    let read = schematic(root)?;
+    let (_, nodes) = read_netlist(&read.netlist, root.parent().unwrap_or(Path::new("")))?;
     let nodes = nodes.into_iter().map(|(pin, n)| (pin, n.net)).collect();
-    Ok(plan(files, tree, &board, &nodes, &settings(&tree.root_file), options))
+    let made = plan(read.files, &read.tree, &board, &nodes, &settings(root), options);
+    Ok(SchematicUpdate { mark: read.mark, ..made })
 }
 
 fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes: &Nets, project: &Project, options: BackOptions) -> SchematicUpdate {
