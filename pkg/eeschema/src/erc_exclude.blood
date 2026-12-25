@@ -1,0 +1,292 @@
+namespace eeschema.erc
+
+// Findings a person accepted, as `erc_exclusions` in the project file keeps them. KiCad compares the whole saved
+// entry: rule, place, items and sheet paths. It also takes some older forms, and entries that name another item of
+// the same net. What fits no finding is still listed, as excluded.
+
+/// The rule's name in KiCad's `ErcErrorType`.
+pub fn Rule.api_name(r: Rule) -> str {
+    let name = match r {
+        .DuplicateSheetName => "DUPLICATE_SHEET_NAME", .EndpointOffGrid => "ENDPOINT_OFF_GRID"
+        .PinNotConnected => "PIN_NOT_CONNECTED", .PinNotDriven => "PIN_NOT_DRIVEN"
+        .PowerpinNotDriven => "POWERPIN_NOT_DRIVEN", .HierLabelMismatch => "HIERARCHICAL_LABEL"
+        .NoConnectConnected => "NOCONNECT_CONNECTED", .NoConnectDangling => "NOCONNECT_NOT_CONNECTED"
+        .LabelDangling => "LABEL_NOT_CONNECTED", .SimilarLabels => "SIMILAR_LABELS"
+        .SimilarPower => "SIMILAR_POWER", .SimilarLabelAndPower => "SIMILAR_LABEL_AND_POWER"
+        .SingleGlobalLabel => "SINGLE_GLOBAL_LABEL", .SameLocalGlobalLabel => "SAME_LOCAL_GLOBAL_LABEL"
+        .SameLocalGlobalPower => "SAME_LOCAL_GLOBAL_POWER", .DifferentUnitFootprint => "DIFFERENT_UNIT_FP"
+        .MissingPowerInputPin => "MISSING_POWER_INPUT_PIN", .MissingInputPin => "MISSING_INPUT_PIN"
+        .MissingBidiPin => "MISSING_BIDI_PIN", .MissingUnits => "MISSING_UNIT"
+        .DifferentUnitNet => "DIFFERENT_UNIT_NET", .BusDefinitionConflict => "BUS_ALIAS_CONFLICT"
+        .MultipleNetNames => "DRIVER_CONFLICT", .NetNotBusMember => "BUS_ENTRY_CONFLICT"
+        .BusToBusConflict => "BUS_TO_BUS_CONFLICT", .BusToNetConflict => "BUS_TO_NET_CONFLICT"
+        .GroundPinNotGround => "GROUND_PIN_NOT_GROUND", .IsolatedPinLabel => "LABEL_SINGLE_PIN"
+        .UnresolvedVariable => "UNRESOLVED_VARIABLE", .UndefinedNetclass => "UNDEFINED_NETCLASS"
+        .SimulationModelIssues => "SIMULATION_MODEL", .WireDangling => "WIRE_DANGLING"
+        .LibSymbolIssues => "LIB_SYMBOL_ISSUES", .LibSymbolMismatch => "LIB_SYMBOL_MISMATCH"
+        .FootprintLinkIssues => "FOOTPRINT_LINK_ISSUES", .FootprintFilters => "FOOTPRINT_FILTERS"
+        .Unannotated => "UNANNOTATED", .ExtraUnits => "EXTRA_UNITS"
+        .DifferentUnitValue => "DIFFERENT_UNIT_VALUE", .DuplicateReference => "DUPLICATE_REFERENCE"
+        .BusEntryNeeded => "BUS_ENTRY_NEEDED", .FourWayJunction => "FOUR_WAY_JUNCTION"
+        .LabelMultipleWires => "LABEL_MULTIPLE_WIRES", .UnconnectedWireEndpoint => "UNCONNECTED_WIRE_ENDPOINT"
+        .StackedPinName => "STACKED_PIN_SYNTAX", .PinMapBadPad => "PIN_MAP_BAD_PAD"
+        .PinMapUnmappedPin => "PIN_MAP_UNMAPPED_PIN", .PinMapDuplicatePad => "PIN_MAP_DUPLICATE_PAD"
+        .PinMapStalePin => "PIN_MAP_STALE_PIN", .EmptyLabelName => "EMPTY_LABEL_NAME"
+        .VariantSymbolInvalid => "VARIANT_SYMBOL_INVALID", .VariantSymbolIncompatible => "VARIANT_SYMBOL_INCOMPATIBLE"
+        .DuplicatePinError => "DUPLICATE_PIN_ERROR", .PinTableWarning => "PIN_TO_PIN_WARNING"
+        .PinTableError => "PIN_TO_PIN_ERROR", .GenericWarning => "GENERIC_WARNING", .GenericError => "GENERIC_ERROR"
+        .FieldNameWhitespace => "FIELD_NAME_WHITESPACE", .WiredImplicitPower => "WIRED_IMPLICIT_POWER"
+        .EmptyPowerValue => "EMPTY_POWER_VALUE", .DuplicateSheetSuffix => "DUPLICATE_SHEET_SUFFIX"
+        .RefSuffixMismatch => "REF_SUFFIX_MISMATCH", .LibPartNotReleased => "LIB_PART_NOT_RELEASED"
+    }
+    "ERCET_$name"
+}
+
+/// The rule an `ErcErrorType` name stands for.
+pub fn Rule.from_api_name(name: str) -> Option<Rule> {
+    for r in Rule.all() { if r.api_name() == name { return .Some(r) } }
+    .None
+}
+
+/// Rules whose finding may sit on a field, which has no lasting id: the entry holds the owner and the text.
+fn Rule.by_text(r: Rule) -> bool { r is .GenericWarning | .GenericError | .UnresolvedVariable }
+
+priv fn text_at(owner: str, name: str) -> str { "~f$owner/$name" }
+
+/// The field of `owner` whose raw text is `text`; the last one wins, as in KiCad.
+priv fn field_by_text(m: Model, owner: str, text: str) -> str {
+    let out = ""
+    for y in m.symbols { if y.id == owner { for f in y.fields { if f.text == text { out = text_at(owner, f.name) } } } }
+    for y in m.sheet_symbols { if y.id == owner { for f in y.fields { if f.text == text { out = text_at(owner, f.name) } } } }
+    out
+}
+
+priv fn field_text_of(m: Model, id: str) -> (str, str) {
+    let slash = std.text.find_from(id, "/", 0) ?? id.len()
+    let owner = id[2..slash].clone()
+    for y in m.symbols { if y.id == owner { for f in y.fields { if text_at(owner, f.name) == id { return (owner, f.text.clone()) } } } }
+    for y in m.sheet_symbols { if y.id == owner { for f in y.fields { if text_at(owner, f.name) == id { return (owner, f.text.clone()) } } } }
+    (owner, "")
+}
+
+priv fn path_json(name: str, path: str) -> str {
+    let ids: Vec<str> = []
+    for p in path.split("/") { if !p.is_empty() { ids.push("{\"value\": ${std.json.encode(p)}}") } }
+    ", \"$name\": {\"path\": [${std.text.join(ids, ", ")}]}"
+}
+
+/// The entry KiCad would save for a finding, for `erc.erc_exclusions` in the project file.
+pub fn Violation.entry(v: Violation, m: Model, comment: str) -> str {
+    let ids: Vec<str> = []
+    let child = ""
+    for i in v.items {
+        if i.starts_with("~f") && v.rule.by_text() {
+            let f = field_text_of(m, i)
+            ids.push("{\"value\": ${std.json.encode(f.0)}}")
+            child = ", \"child\": {\"text_value\": ${std.json.encode(f.1)}}"
+        } else if !i.starts_with("~") { ids.push("{\"value\": ${std.json.encode(i)}}") }
+    }
+    let paths = ""
+    if v.sheet_specific { paths.push(path_json("sheet_specific_path", m.sheets[v.sheet].uuid_path)) }
+    if v.main_sheet != NONE { paths.push(path_json("main_item_sheet_path", m.sheets[v.main_sheet].uuid_path)) }
+    if v.aux_sheet != NONE { paths.push(path_json("aux_item_sheet_path", m.sheets[v.aux_sheet].uuid_path)) }
+    let list = if ids.is_empty() { "" } else { ", \"items\": [${std.text.join(ids, ", ")}]" }
+    "{\"comment\": ${std.json.encode(comment)}, \"marker\": {\"error_type\": \"${v.rule.api_name()}\", \"position\": {\"x_nm\": \"${v.at.x}\", \"y_nm\": \"${v.at.y}\"}$list$paths$child}}"
+}
+
+/// An entry without what the project file needn't hold, ready to compare.
+priv struct Accepted { from: Exclusion, rule: Rule, key: str, free: str, used: bool, lost: bool }
+
+priv fn entry_key(rule: Rule, at: Point, items: Vec<str>, sheet: str, main: str, aux: str) -> str {
+    "${rule.api_number()} ${at.x} ${at.y} ${std.text.join(items, " ")}|$sheet|$main|$aux"
+}
+
+priv fn path_of(m: Model, i: u64) -> str { if i == NONE { "" } else { m.sheets[i].uuid_path.clone() } }
+
+/// What an exclusion pass changes in the report.
+struct Accepting {
+    /// By finding: the comment of the entry that excludes it.
+    comments: Map<u64, str>
+    /// Entries that fit no finding, as findings of their own.
+    extra: Vec<(Violation, str)>
+    /// Entries for a sheet that is not in the schematic.
+    lost: Vec<Exclusion>
+}
+
+/// Which findings the project excludes, by KiCad's `SCHEMATIC::ResolveERCExclusions`.
+fn accept(m: Model, s: Settings, found: Vec<Violation>) -> Accepting {
+    let out = Accepting { comments: Map.new(), extra: [], lost: [] }
+    if s.exclusions.is_empty() { return out }
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..m.sheets.len() { by_path.insert(m.sheets[i].uuid_path.clone(), i) }
+    let list: Vec<Accepted> = []
+    let index: Map<str, u64> = Map.new()
+    for given in s.exclusions {
+        let x = given.clone()
+        let .Some(rule) = Rule.from_exclusion(x) else { continue }
+        let known = !(x.main.is_empty() && !x.aux.is_empty())
+        for p in [x.sheet.clone(), x.main.clone(), x.aux.clone()] { if !p.is_empty() && !by_path.contains(p) { known = false } }
+        if x.by_text && known {
+            let id = if x.items.is_empty() { "" } else { field_by_text(m, x.items[0], x.child) }
+            if id.is_empty() { known = false } else { x.items = [id] }
+        }
+        let key = "${entry_key(rule, x.at, x.items, x.sheet, x.main, x.aux)}${if known { "" } else { "?${x.child}" }}"
+        if index.lookup(key) is .Some(k) {
+            // Of two equal entries the first counts. Only in the old text form does a later comment fill an empty one.
+            if x.kind.is_empty() && list[k].from.comment.is_empty() { list[k].from.comment = x.comment.clone() }
+            continue
+        }
+        index.insert(key.clone(), list.len())
+        list.push(Accepted { rule, key, free: entry_key(rule, x.at, x.items, "", "", ""), from: x.clone(), used: !known, lost: !known })
+    }
+    let facts: Map<(u64, str), u64> = Map.new()
+    let anywhere: Map<str, u64> = Map.new()
+    for i in 0..m.facts.len() {
+        facts.insert((m.facts[i].sheet, m.facts[i].id.clone()), i)
+        if !anywhere.contains(m.facts[i].id) { anywhere.insert(m.facts[i].id.clone(), i) }
+    }
+    let g = Groups { facts, anywhere, clashes: clashes(m) }
+    // Entries without a sheet path stay in play until all findings are through: one may cover many sheets.
+    let shared: Vec<u64> = []
+    let groups: Map<str, u64> = Map.new()
+    for i in 0..found.len() {
+        let v = found[i]
+        let sheet = if v.sheet_specific { path_of(m, v.sheet) } else { "" }
+        let main = path_of(m, v.main_sheet)
+        let aux = path_of(m, v.aux_sheet)
+        let hit = index.lookup(entry_key(v.rule, v.at, v.items, sheet, main, aux)) ?? NONE
+        if hit != NONE && list[hit].used { hit = NONE }
+        if hit == NONE && v.sheet_specific {
+            let free = entry_key(v.rule, v.at, v.items, "", "", "")
+            let here = v.main_sheet == v.sheet
+            let alone = v.aux_sheet == NONE
+            if v.rule == Rule.PinNotConnected {
+                if v.main_sheet == NONE && alone && m.sheets[v.sheet].parent == NONE {
+                    if g.fact(v.items[0]) is .Some(f) { if m.facts[f].kind == Kind.HierLabel { hit = index.lookup(free) ?? NONE } }
+                }
+            } else if v.rule.by_text() || v.rule is .VariantSymbolInvalid | .VariantSymbolIncompatible {
+                if here && alone { hit = index.lookup(entry_key(v.rule, v.at, v.items, sheet, "", "")) ?? NONE }
+                if hit != NONE && list[hit].used { hit = NONE }
+            } else if v.rule is .UndefinedNetclass | .EndpointOffGrid | .FootprintLinkIssues | .LibSymbolIssues
+                | .LibSymbolMismatch | .SimulationModelIssues | .FootprintFilters | .PinMapUnmappedPin {
+                if here && alone { hit = index.lookup(free) ?? NONE }
+                if hit == NONE && here && alone && v.rule == Rule.EndpointOffGrid { hit = other_pin(m, s, g, index, list, v) }
+            } else if v.rule == Rule.DuplicateSheetName {
+                if here && v.aux_sheet == v.sheet { hit = index.lookup(free) ?? NONE }
+            } else if v.rule == Rule.DifferentUnitFootprint {
+                if v.main_sheet != NONE && v.aux_sheet == v.sheet { hit = index.lookup(free) ?? NONE }
+            }
+            if hit != NONE && list[hit].key == list[hit].free && !shared.contains(hit) { shared.push(hit) }
+        }
+        if hit != NONE {
+            out.comments.insert(i, list[hit].from.comment.clone())
+            if !shared.contains(hit) { list[hit].used = true }
+        } else {
+            let k = g.key(m, v)
+            if !k.is_empty() && !groups.contains(k) { groups.insert(k, i) }
+        }
+    }
+    for k in shared { list[k].used = true }
+    for x in list {
+        if x.lost { out.lost.push(x.from.clone()) }
+        if x.used { continue }
+        let sheet = by_path.lookup(x.from.sheet) ?? NONE
+        let main = by_path.lookup(x.from.main) ?? NONE
+        let v = Violation {
+            rule: x.rule, message: x.rule.title(), sheet: if sheet == NONE { 0 } else { sheet }, sheet_specific: sheet != NONE,
+            at: x.from.at, items: x.from.items.clone(), main_sheet: main, aux_sheet: by_path.lookup(x.from.aux) ?? NONE,
+        }
+        let k = g.key(m, v)
+        let twin = if k.is_empty() { NONE } else { groups.lookup(k) ?? NONE }
+        if twin != NONE && found[twin].items.len() == v.items.len() {
+            out.comments.insert(twin, x.from.comment.clone())
+            groups.remove(k)
+            continue
+        }
+        out.extra.push((v, x.from.comment.clone()))
+    }
+    out
+}
+
+/// An off-grid symbol reports one pin; an entry for any other of its off-grid pins fits as well.
+priv fn other_pin(m: Model, s: Settings, g: Groups, index: Map<str, u64>, list: Vec<Accepted>, v: Violation) -> u64 {
+    let f = g.facts.lookup((v.sheet, v.items[0].clone())) ?? NONE
+    if f == NONE || m.facts[f].kind != Kind.Pin { return NONE }
+    let path = path_of(m, v.sheet)
+    for q in m.facts {
+        if q.sheet != v.sheet || q.owner != m.facts[f].owner || nc_pin(q) || q.kind != Kind.Pin || !off_grid(q.at(), s.grid) { continue }
+        for k in [entry_key(v.rule, q.at(), [q.id.clone()], path, path, ""), entry_key(v.rule, q.at(), [q.id.clone()], "", "", "")] {
+            let hit = index.lookup(k) ?? NONE
+            if hit != NONE && !list[hit].used { return hit }
+        }
+    }
+    NONE
+}
+
+// KiCad picks one item of a net to report, and which one can change with the version. For these rules an entry that
+// names another item of the same group fits too.
+priv struct Groups { facts: Map<(u64, str), u64>, anywhere: Map<str, u64>, clashes: Vec<Clash> }
+
+priv fn Groups.fact(g: Groups, id: str) -> Option<u64> { g.anywhere.lookup(id) }
+
+/// The group a finding or an entry belongs to, or empty.
+priv fn Groups.key(g: Groups, m: Model, v: Violation) -> str {
+    let grouped = v.rule is .WireDangling | .BusToNetConflict | .BusToBusConflict | .NoConnectConnected | .NoConnectDangling
+        | .PinNotConnected | .LabelMultipleWires | .FourWayJunction | .HierLabelMismatch
+    if !grouped || !v.sheet_specific || v.items.is_empty() { return "" }
+    let n = v.rule.api_number()
+    let plain = v.main_sheet == NONE && v.aux_sheet == NONE
+    let head = "$n ${v.sheet}"
+    let ids: Vec<u64> = []
+    for i in v.items {
+        let k = g.facts.lookup((v.sheet, i.clone())) ?? NONE
+        if k == NONE { return "" }
+        ids.push(k)
+    }
+    let main = m.facts[ids[0]]
+    if v.rule == Rule.FourWayJunction {
+        if !plain { return "" }
+        for k in ids {
+            let f = m.facts[k]
+            if !(f.kind is .Pin | .Wire | .Bus) { return "" }
+            let touches = false
+            for p in f.ports { if p.at == v.at { touches = true } }
+            if !touches { return "" }
+        }
+        return "$head ${v.at.x} ${v.at.y}"
+    }
+    if main.at() != v.at { return "" }
+    if v.rule == Rule.PinNotConnected && (main.kind != Kind.Pin || power_symbol(main)) { return "" }
+    if v.rule == Rule.LabelMultipleWires {
+        if !plain || !(main.kind is .Label | .GlobalLabel | .HierLabel) { return "" }
+        for k in ids {
+            if k == ids[0] { continue }
+            let w = m.facts[k]
+            if !(w.kind is .Wire | .Bus) || !main.neighbors.contains(k) || w.ports[0].at == v.at || w.ports[1].at == v.at { return "" }
+        }
+        return "$head ${v.at.x} ${v.at.y}"
+    }
+    if v.rule == Rule.HierLabelMismatch {
+        if v.main_sheet != v.sheet || v.aux_sheet != NONE || !(main.kind is .HierLabel | .SheetPin) { return "" }
+        return "$head ${main.owner} ${main.name}"
+    }
+    if v.rule == Rule.NoConnectConnected && plain {
+        for c in g.clashes {
+            if c.sheet != v.sheet || c.at != v.at { continue }
+            if !c.pins.contains(ids[0]) { return "" }
+            for k in ids { if !c.pins.contains(k) && !c.others.contains(k) { return "" } }
+            return "$head pin ${v.at.x} ${v.at.y}"
+        }
+        return ""
+    }
+    if v.rule is .NoConnectConnected | .NoConnectDangling {
+        if v.main_sheet != v.sheet || v.aux_sheet != NONE { return "" }
+        let flag = NONE
+        for k in ids { if m.facts[k].kind == Kind.NoConnect { flag = k } }
+        if flag == NONE || m.facts[flag].island == NONE { return "" }
+        for k in ids { if k != flag && (m.facts[k].kind != Kind.Pin || m.facts[k].component != m.facts[flag].component) { return "" } }
+        return "$head flag ${m.facts[flag].island}"
+    }
+    for k in ids { if m.facts[k].island == NONE || m.facts[k].island != main.island { return "" } }
+    "$head ${main.island}"
+}
