@@ -7,6 +7,10 @@ use std::{ffi::OsString, path::PathBuf};
 /// Set for a start that is to load every driver.
 const ALL: &str = "KICAD_BLOOD_ALL_GPUS";
 
+/// Set by somebody who has chosen the drivers, or for the second try.
+const CHOSEN: [&str; 6] =
+    ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE", ALL];
+
 /// Manifest names, and the kernel drivers of the cards they are for: none for one that needs no card.
 const KNOWN: [(&str, &[&str]); 9] = [
     ("nvidia_", &["nvidia"]),
@@ -95,9 +99,7 @@ fn cards() -> Vec<String> {
 /// # Safety
 /// No other thread may run yet, as this sets an environment variable.
 pub unsafe fn narrow() {
-    // Someone has chosen, or this is the second try.
-    let chosen = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", ALL];
-    if chosen.iter().any(|name| std::env::var_os(name).is_some()) {
+    if CHOSEN.iter().any(|name| std::env::var_os(name).is_some()) {
         return;
     }
     if let Some(kept) = choose(&manifests(), &cards())
