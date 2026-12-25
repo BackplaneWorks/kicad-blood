@@ -179,3 +179,55 @@ fn missing_dimension_picture_is_reported() {
     assert_eq!(d.left_out["dimensions without graphics"], 1);
     assert!(d.pieces.is_empty());
 }
+
+#[test]
+fn closed_svg_strokes_are_independent_unfilled_polygons() {
+    let text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10">
+        <path fill="none" stroke="#123456" stroke-width="0.25" transform="translate(1 1)"
+          d="M0 0H8V8H0Z M2 2H5V5H2V2 M10 0Q14 8 18 0Z M10 8H15"/>
+    </svg>"##;
+    let d = svg::read(text.as_bytes()).unwrap();
+    for board in [true, false] {
+        let m = made(&d, board, 0.);
+        assert_eq!(m.items.len(), 4);
+        for (i, node) in m.items[..3].iter().enumerate() {
+            assert_eq!(node.key(), if board { "gr_poly" } else { "polyline" });
+            let ring: Vec<_> = node.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
+            assert_eq!(ring.first() == ring.last(), !board);
+            if i < 2 {
+                assert_eq!(ring.len(), if board { 4 } else { 5 });
+                assert!((size(&ring).abs() - [64., 9.][i]).abs() < 1e-3);
+            } else {
+                assert!(ring.len() > 8);
+            }
+            assert!((node.at(&["stroke", "width"]).unwrap().num(0).unwrap() - 0.25).abs() < 1e-5);
+            if board {
+                assert_eq!(node.get("fill").unwrap().arg(0), "no");
+            } else {
+                assert_eq!(node.at(&["fill", "type"]).unwrap().arg(0), "none");
+                assert_eq!(node.at(&["stroke", "color"]).unwrap().num(2), Some(86.));
+            }
+        }
+        assert_eq!(m.items[3].key(), if board { "gr_line" } else { "polyline" });
+    }
+}
+
+#[test]
+fn a_closed_two_point_svg_stroke_stays_visible() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+        <path fill="none" stroke="black" d="M0 0H10Z"/>
+    </svg>"#).unwrap();
+    let m = made(&d, true, 0.);
+    assert!(!m.items.is_empty() && m.items.iter().all(|n| n.key() == "gr_line"));
+}
+
+#[test]
+fn single_anchor_loop_and_crossing_stroke_keep_their_contours() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <path fill="none" stroke="black" d="M50 80C80 20 20 20 50 80Z M0 0L8 8H0L8 0Z"/>
+    </svg>"#).unwrap();
+    let m = made(&d, true, 0.);
+    assert_eq!(m.items.iter().map(Sexpr::key).collect::<Vec<_>>(), ["gr_poly", "gr_poly"]);
+    assert!(m.items[0].get("pts").unwrap().all("xy").count() > 8);
+    assert_eq!(m.items[1].get("pts").unwrap().all("xy").count(), 4);
+}

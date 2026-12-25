@@ -167,6 +167,7 @@ fn draw(path: &usvg::Path, t: Transform, out: &mut Drawing) {
     for (bits, closed) in parts {
         match circle(&bits).filter(|_| closed) {
             Some((c, r)) => put(Shape::Circle(c, r), false, width),
+            None if closed => put(Shape::Outline(bits), false, width),
             None => bits.into_iter().for_each(|b| put(Shape::Bit(b), false, width)),
         }
     }

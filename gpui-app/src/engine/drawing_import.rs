@@ -40,6 +40,8 @@ pub(crate) enum Shape {
     Circle(XY, f64),
     /// Closed outlines and what is inside them, by the even-odd or the winding rule.
     Area(Vec<Vec<Bit>>, bool),
+    /// One closed stroke. Preserve its traversal even where it crosses itself.
+    Outline(Vec<Bit>),
     Text(Words),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +234,7 @@ impl Drawing {
                     add([c[0] - r, c[1] - r]);
                     add([c[0] + r, c[1] + r]);
                 }
+                Shape::Outline(bits) => bits.iter().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Area(rings, _) => rings.iter().flatten().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Text(w) => add(w.at),
             }
@@ -253,6 +256,7 @@ impl Drawing {
                 Shape::Bit(b) => *b = b.map(scaled),
                 Shape::Circle(c, r) => (*c, *r) = (scaled(*c), *r * how.scale),
                 Shape::Text(w) => (w.at, w.height, w.width) = (scaled(w.at), w.height * how.scale, w.width * how.scale),
+                Shape::Outline(bits) => bits.iter_mut().for_each(|b| *b = b.map(scaled)),
                 Shape::Area(rings, _) => rings.iter_mut().flatten().for_each(|b| *b = b.map(scaled)),
             }
             p.width = Some(p.width.map_or(how.width, |w| w * how.scale));
@@ -423,6 +427,28 @@ fn write(p: &Piece, layer: &str, how: &Manner, out: &mut Vec<Sexpr>) {
         },
         Shape::Circle(c, r) if how.board => put("gr_circle", "", vec![xy("center", *c), xy("end", [c[0] + r, c[1]])], true, p.filled),
         Shape::Circle(c, r) => put("", "circle", vec![xy("center", *c), list("radius", [num(*r)])], true, p.filled),
+        Shape::Outline(bits) => {
+            // Flatten after scaling, at the same tolerance as filled paths.
+            // The board closes polygons implicitly, the sheet needs the last point.
+            let mut ring = vec![bits[0].ends()[0]];
+            bits.iter().for_each(|b| b.flat(0.005, &mut ring));
+            ring.dedup();
+            if ring.first() == ring.last() {
+                ring.pop();
+            }
+            // A stroke can simply double back along a line.
+            if ring.len() < 3 || ring[2..].iter().all(|p| {
+                let [a, b] = ring[0];
+                (ring[1][0] - a) * (p[1] - b) == (ring[1][1] - b) * (p[0] - a)
+            }) {
+                bits.iter().for_each(bit);
+            } else {
+                if !how.board {
+                    ring.push(ring[0]);
+                }
+                put("gr_poly", "polyline", vec![points(&ring)], true, false);
+            }
+        }
         Shape::Area(rings, odd) => {
             for mut ring in filled(rings, *odd) {
                 if !how.board {
