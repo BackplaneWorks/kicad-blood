@@ -10,6 +10,9 @@ use crate::editors::sexpr::{Sexpr, list, quote};
 pub(super) struct Groups {
     parent: HashMap<u64, u64>,
     count: HashMap<u64, usize>,
+    /// The groups that have a tuning pattern or via stack in them, by its UUID. As those are not drawn,
+    /// their tracks and vias count as members of the group.
+    made: HashMap<(u64, u64), u64>,
 }
 
 impl Groups {
@@ -27,18 +30,22 @@ impl Groups {
             let Some(members) = node.get("members") else {
                 continue;
             };
-            groups
-                .count
-                .insert(id, members.items().len().saturating_sub(1));
+            // Some files name the tracks of a pattern next to it.
+            let mut all = HashSet::new();
             for j in 1..members.items().len() {
-                if let Some(member) =
-                    uuid_words(&members.arg(j - 1)).and_then(|k| doc.stable.get(&k))
-                    && doc.index.contains_key(member)
-                    && *member != id
-                {
-                    groups.parent.insert(*member, id);
+                let Some(key) = uuid_words(&members.arg(j - 1)) else { continue };
+                let drawn = |k: &(u64, u64)| doc.stable.get(k).copied().filter(|m| *m != id && doc.index.contains_key(m));
+                if let Some(n) = doc.made_node(key) {
+                    let within = via_stacks::members(&n);
+                    all.extend(within.iter().copied());
+                    groups.parent.extend(within.iter().filter_map(drawn).map(|m| (m, id)));
+                    groups.made.insert(key, id);
+                } else {
+                    all.insert(key);
+                    groups.parent.extend(drawn(&key).map(|m| (m, id)));
                 }
             }
+            groups.count.insert(id, all.len());
         }
         Ok(groups)
     }
@@ -126,6 +133,28 @@ impl Groups {
         out
     }
 
+    /// These, with what is in the groups among them, however deep, in the place of those.
+    pub(super) fn leaves(&self, ids: &[u64]) -> Vec<u64> {
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        if ids.iter().any(|id| self.count.contains_key(id)) {
+            self.parent.iter().for_each(|(member, group)| children.entry(*group).or_default().push(*member));
+        }
+        children.values_mut().for_each(|all| all.sort_unstable());
+        let (mut seen, mut out) = (HashSet::new(), vec![]);
+        let mut pending: Vec<u64> = ids.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.count.contains_key(&id) {
+                pending.extend(children.get(&id).into_iter().flatten().rev());
+            } else {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     pub(super) fn contains_member(&self, id: u64) -> bool {
         self.parent.contains_key(&id)
     }
@@ -155,7 +184,7 @@ impl Doc {
         let mut told: BTreeMap<u64, (Vec<(u64, u64)>, Vec<String>)> = BTreeMap::new();
         for t in &batch.gone {
             let key = (t.uuid_hi, t.uuid_lo);
-            if let Some(group) = self.stable.get(&key).and_then(|id| self.groups.parent.get(id)) {
+            if let Some(group) = self.stable.get(&key).and_then(|id| self.groups.parent.get(id)).or_else(|| self.groups.made.get(&key)) {
                 told.entry(*group).or_default().0.push(key);
             }
         }
@@ -249,6 +278,7 @@ mod tests {
         let mut g = Groups {
             parent: HashMap::from([(1, 10), (2, 10), (10, 11), (3, 11)]),
             count: HashMap::from([(10, 2), (11, 2)]),
+            ..Default::default()
         };
         assert_eq!(g.enclosing(&[1], true).unwrap(), Some((10, vec![1, 2])));
         assert_eq!(
@@ -264,10 +294,19 @@ mod tests {
     }
 
     #[test]
+    fn groups_stand_for_what_is_in_them() {
+        let groups = Groups { parent: [(1, 10), (2, 10), (10, 20), (3, 20), (30, 30)].into(), count: [(10, 2), (20, 2), (30, 1)].into(), ..Default::default() };
+        assert_eq!(groups.leaves(&[20, 4]), [3, 1, 2, 4]);
+        assert_eq!(groups.leaves(&[2, 10]), [2, 1]);
+        assert_eq!(groups.leaves(&[4, 1]), [4, 1]);
+        assert!(groups.leaves(&[30]).is_empty(), "a group in itself does not hang");
+    }
+    #[test]
     fn nearest_group_lock_and_cycles() {
         let mut g = Groups {
             parent: HashMap::from([(1, 2), (2, 3)]),
             count: HashMap::from([(2, 1), (3, 1)]),
+            ..Default::default()
         };
         assert_eq!(g.locked_parent(1, |id| id == 3), Some(3));
         assert_eq!(g.locked_parent(1, |_| true), Some(2));

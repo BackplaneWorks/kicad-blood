@@ -28,6 +28,13 @@ impl KicadBloodPane {
         Ok(())
     }
     pub(super) fn swap_places(&mut self) -> Result<(), String> {
+        self.schematic_only()?;
+        let (sheet, filter) = self.picked()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        if tools.swap_in_hand(&mut pick) {
+            // What cannot change places stays as it is held.
+            return sheet.lay().map(|_| ()).inspect_err(|_| sheet.tools.swap_back());
+        }
         let ids = self.chosen_items()?;
         self.apply(&[Edit::SwapPlaces { ids }]).map(|_| ())
     }

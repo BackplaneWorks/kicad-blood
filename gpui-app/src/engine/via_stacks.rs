@@ -1,5 +1,5 @@
 //! Microvia stacks on a board: making one, taking one apart from its text, finding room for one,
-//! and keeping what is generated in step with its vias. The stack itself is in `editors/via_stacks.rs`.
+//! and keeping what is generated in step with its vias and tracks, length-tuning patterns too. The stack itself is in `editors/via_stacks.rs`.
 use super::board_edits::identity;
 use super::routing::place;
 use super::*;
@@ -8,6 +8,7 @@ use crate::editors::library::uuid;
 use crate::editors::tools::Span;
 use crate::editors::via_stacks::{Stack, TYPE};
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 type Key = (u64, u64);
 
@@ -19,6 +20,8 @@ pub(super) struct Stacks {
     known: RefCell<BTreeSet<Key>>,
     /// Which stack a via or track belongs to, as of a revision.
     now: RefCell<Option<(u64, HashMap<Key, Key>)>>,
+    /// The same for length-tuning patterns, which are only asked for when something changes.
+    tuned: RefCell<Option<(u64, HashMap<Key, Key>)>>,
 }
 impl Stacks {
     pub(super) fn of_file(path: &Path) -> Self {
@@ -26,8 +29,7 @@ impl Stacks {
         let scan = move || {
             let Ok(bytes) = fs::read(path) else { return vec![] };
             let text = String::from_utf8_lossy(&bytes);
-            let all = if text.contains(TYPE) { router_drag::made_items(&text) } else { vec![] };
-            all.iter().filter(|n| Stack::read(n).is_some()).filter_map(key_of).collect()
+            router_drag::made_items(&text).iter().filter(|n| Stack::read(n).is_some() || is_tuning(n)).filter_map(key_of).collect()
         };
         Self { reading: RefCell::new(std::thread::Builder::new().name("stacks".into()).spawn(scan).ok()), ..Self::default() }
     }
@@ -42,7 +44,29 @@ impl Stacks {
 fn key_of(n: &Sexpr) -> Option<Key> {
     identity(n).and_then(|u| uuid_words(&u.arg(0)))
 }
-fn members(n: &Sexpr) -> Vec<Key> {
+fn is_tuning(n: &Sexpr) -> bool {
+    n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "tuning_pattern")
+}
+/// What is generated, once its points are on the other side: its layers, and where a tuning pattern begins.
+fn turn_over(n: &mut Sexpr, copper: usize) {
+    board_edits::flip_layers(n, copper);
+    for key in ["start_layer", "end_layer"] {
+        if let Some(l) = n.get_mut(key) {
+            *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
+        }
+    }
+    // As in KiCad, which takes it from the line, also where the file said something else.
+    let line: Vec<Sexpr> = n.get("base_line").and_then(|l| l.get("pts")).into_iter().flat_map(|p| p.all("xy")).cloned().collect();
+    if let [first, .., last] = &line[..] {
+        n.set(sexpr::list("origin", [first.clone()]));
+        n.set(sexpr::list("end", [last.clone()]));
+    }
+    // As in KiCad, for which all but `right` comes out as `right`.
+    if let Some(side) = n.get_mut("initial_side") {
+        *side = sexpr::list("initial_side", [quote(if side.arg(0) == "right" { "left" } else { "right" })]);
+    }
+}
+pub(super) fn members(n: &Sexpr) -> Vec<Key> {
     n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)).collect()
 }
 fn yes(n: &Sexpr, key: &str) -> bool {
@@ -70,44 +94,81 @@ pub struct Footing {
 impl Doc {
     /// The stack that each via and track belongs to.
     fn stacks(&self) -> R<std::cell::Ref<'_, HashMap<Key, Key>>> {
+        self.belongs(&self.stacks.now, |n| Stack::read(n).is_some())
+    }
+    /// The length-tuning pattern that each track belongs to.
+    fn tunings(&self) -> R<std::cell::Ref<'_, HashMap<Key, Key>>> {
+        self.belongs(&self.stacks.tuned, is_tuning)
+    }
+    fn belongs<'a>(&self, now: &'a RefCell<Option<(u64, HashMap<Key, Key>)>>, wanted: fn(&Sexpr) -> bool) -> R<std::cell::Ref<'a, HashMap<Key, Key>>> {
         if let Some(reading) = self.stacks.reading.borrow_mut().take() {
             self.stacks.known.borrow_mut().extend(reading.join().unwrap_or_default());
         }
-        let fresh = self.stacks.now.borrow().as_ref().is_some_and(|n| n.0 == self.rev);
+        let fresh = now.borrow().as_ref().is_some_and(|n| n.0 == self.rev);
         if !fresh {
             let mut all = HashMap::new();
             for &owner in self.stacks.known.borrow().iter() {
                 // One that was deleted may come back with undo.
-                let Some(n) = self.stack_node(owner) else { continue };
+                let Some(n) = self.made_node(owner).filter(wanted) else { continue };
                 all.extend(members(&n).into_iter().map(|m| (m, owner)));
             }
-            *self.stacks.now.borrow_mut() = Some((self.rev, all));
+            *now.borrow_mut() = Some((self.rev, all));
         }
-        Ok(std::cell::Ref::map(self.stacks.now.borrow(), |n| &n.as_ref().expect("just made").1))
+        Ok(std::cell::Ref::map(now.borrow(), |n| &n.as_ref().expect("just made").1))
     }
-    fn stack_node(&self, (uuid_hi, uuid_lo): Key) -> Option<Sexpr> {
-        self.expression(Raw { uuid_hi, uuid_lo, ..Raw::default() }).ok().filter(|n| Stack::read(n).is_some())
+    pub(super) fn made_node(&self, (uuid_hi, uuid_lo): Key) -> Option<Sexpr> {
+        self.expression(Raw { uuid_hi, uuid_lo, ..Raw::default() }).ok().filter(|n| n.key() == "generated")
+    }
+    fn stack_node(&self, key: Key) -> Option<Sexpr> {
+        self.made_node(key).filter(|n| Stack::read(n).is_some())
+    }
+    /// The UUID of one that is generated, which has an id only once it was asked for.
+    fn key_known(&self, id: u64) -> Option<Key> {
+        self.key(id).filter(|k| self.stacks.known.borrow().contains(k))
+    }
+    /// These with the members of the groups, stacks and tuning patterns among them in the place of those.
+    pub(super) fn drawn_items(&self, ids: &[u64]) -> R<Vec<u64>> {
+        let mut out: Vec<u64> = vec![];
+        for id in self.groups.leaves(ids) {
+            let all = match self.key_known(id).and_then(|k| self.made_node(k)) {
+                Some(n) => members(&n).iter().filter_map(|k| self.stable.get(k).copied()).filter(|id| self.index.contains_key(id)).collect(),
+                None => vec![id],
+            };
+            all.into_iter().for_each(|id| if !out.contains(&id) { out.push(id) });
+        }
+        Ok(out)
     }
     fn key(&self, id: u64) -> Option<Key> {
         self.get(id).ok().map(|t| (t.uuid_hi, t.uuid_lo))
     }
-    /// These with the rest of every stack that one of them belongs to.
+    /// These with the rest of every stack and tuning pattern that one of them belongs to.
     pub(super) fn whole_stacks(&self, ids: &[u64]) -> R<Vec<u64>> {
         if self.kind != KB_DOC_BOARD {
             return Ok(ids.to_vec());
         }
-        let stacks = self.stacks()?;
-        let owners: BTreeSet<Key> = if stacks.is_empty() { BTreeSet::new() } else { ids.iter().filter_map(|id| stacks.get(&self.key(*id)?).copied()).collect() };
         let mut out = ids.to_vec();
-        for owner in owners {
-            let all = self.stack_node(owner).map(|n| members(&n)).unwrap_or_default();
-            out.extend(all.iter().filter_map(|k| self.stable.get(k)).filter(|id| self.index.contains_key(id) && !ids.contains(id)));
+        let mut has: HashSet<u64> = ids.iter().copied().collect();
+        for (_, n) in self.made_of(ids, true)? {
+            out.extend(members(&n).iter().filter_map(|k| self.stable.get(k)).filter(|id| self.index.contains_key(id) && has.insert(**id)));
         }
         Ok(out)
     }
+    /// The tracks among these whose tuning pattern is here as a whole, which keeps its shape.
+    pub(super) fn whole_tunings(&self, ids: &[u64]) -> R<HashSet<u64>> {
+        let all = self.owners_of(&*self.tunings()?, ids, false)?;
+        Ok(all.iter().flat_map(|(_, n)| members(n)).filter_map(|k| self.stable.get(&k).copied()).collect())
+    }
     /// The stacks that all of their vias and tracks move with, or, when `any`, that lose some.
     fn stacks_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
-        let stacks = self.stacks()?;
+        self.owners_of(&*self.stacks()?, ids, any)
+    }
+    /// The same with the length-tuning patterns.
+    fn made_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
+        let mut all = self.stacks_of(ids, any)?;
+        all.extend(self.owners_of(&*self.tunings()?, ids, any)?);
+        Ok(all)
+    }
+    fn owners_of(&self, stacks: &HashMap<Key, Key>, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
         if stacks.is_empty() {
             return Ok(vec![]);
         }
@@ -115,31 +176,27 @@ impl Doc {
         for owner in ids.iter().filter_map(|id| stacks.get(&self.key(*id)?)) {
             *count.entry(*owner).or_default() += 1;
         }
-        let whole = |(owner, n): (Key, usize)| Some((owner, self.stack_node(owner)?)).filter(|(_, s)| any || members(s).len() == n);
+        let whole = |(owner, n): (Key, usize)| Some((owner, self.made_node(owner)?)).filter(|(_, s)| any || members(s).len() == n);
         Ok(count.into_iter().filter_map(whole).collect())
     }
-    /// The generated items of stacks that move as `to` does, to be written with their vias.
+    /// The generated items of stacks and tuning patterns that move as `to` does, to be written with their vias.
     pub(super) fn stacks_moved(&self, ids: &[u64], to: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {
-        let mut all = self.stacks_of(ids, false)?;
+        if self.kind != KB_DOC_BOARD {
+            return Ok(vec![]);
+        }
+        let mut all = self.made_of(ids, false)?;
         all.iter_mut().for_each(|(_, n)| board_edits::move_to(n, to));
         Ok(all.into_iter().map(|s| s.1).collect())
     }
     /// The same turned over with the board, which `over` does to points.
     pub(super) fn stacks_flipped(&self, ids: &[u64], over: &dyn Fn(XY) -> XY, copper: usize) -> R<Vec<Sexpr>> {
         let mut all = self.stacks_moved(ids, over)?;
-        for n in &mut all {
-            board_edits::flip_layers(n, copper);
-            for key in ["start_layer", "end_layer"] {
-                if let Some(l) = n.get_mut(key) {
-                    *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
-                }
-            }
-        }
+        all.iter_mut().for_each(|n| turn_over(n, copper));
         Ok(all)
     }
-    /// Stacks go with the first of their vias. What is left of one is plain copper.
+    /// Stacks go with the first of their vias, and tuning patterns with the first of their tracks. What is left of one is plain copper.
     pub(super) fn stacks_deleted(&mut self, ids: &[u64]) -> R<Vec<u64>> {
-        let gone: Vec<Key> = self.stacks_of(ids, true)?.into_iter().map(|s| s.0).collect();
+        let gone: Vec<Key> = self.made_of(ids, true)?.into_iter().map(|s| s.0).collect();
         Ok(gone.into_iter().map(|k| self.known(k)).collect())
     }
     /// Copies of stacks for copies of their vias: `new` gives the UUID of each copy by that of the original.

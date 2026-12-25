@@ -1566,7 +1566,9 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, chains: [Vec<Rout
             if pad.drill_nm <= 0 || !pad.drill_oval || pad.drill_y_nm <= 0 || pad.drill_y_nm == pad.drill_nm { continue }
             let d_w = std.num.min(pad.drill_nm, pad.drill_y_nm)
             let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
-            let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
+            // KiCad's SHAPE_SEGMENT stores width = 2 * KiROUND(d_w / 2.0).
+            let eff_w = ((d_w + 1) / 2) * 2
+            let sym = sym_intern(mut syms, "r${fmt_um(eff_w)}")
             let half = (d_l - d_w) / 2
             let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 180000 }
             let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
@@ -2691,9 +2693,10 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
     move hidden
 }
 
-/// When a footprint's courtyard consists of >= 2 pairwise-disjoint courtyard rectangles (e.g.
-/// dual-row header or mezzanine connector), return them in file order as Y-up `(x0, y0, x1, y1)`
-/// inset by KiCad's 5 µm courtyard tolerance so `emit_eda_packages` emits one CT..CE per island.
+/// When a footprint's courtyard consists of >= 2 pairwise-disjoint axis-aligned courtyard
+/// rectangles (either `fp_rect` or closed 4-segment `fp_line` loops, e.g. dual-row headers
+/// or breakout connectors), return them as Y-up `(x0, y0, x1, y1)` inset by KiCad's 5 µm
+/// courtyard tolerance so `emit_eda_packages` emits one CT..CE per island.
 priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i64, i64)> {
     let want_layer = ""
     for r in fp.rects {
@@ -2701,7 +2704,16 @@ priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i
         if lay == "B.Courtyard" { want_layer = "B.Courtyard" }
         else if lay == "F.Courtyard" && want_layer.is_empty() { want_layer = "F.Courtyard" }
     }
+    for l in fp.lines {
+        let lay = canon_layer(l.layer)
+        if lay == "B.Courtyard" { want_layer = "B.Courtyard" }
+        else if lay == "F.Courtyard" && want_layer.is_empty() { want_layer = "F.Courtyard" }
+    }
     if want_layer.is_empty() { return [] }
+    for a in fp.arcs { if canon_layer(a.layer) == want_layer { return [] } }
+    for c in fp.circles { if canon_layer(c.layer) == want_layer { return [] } }
+    for p in fp.polys { if canon_layer(p.layer) == want_layer { return [] } }
+
     let boxes: Vec<(i64, i64, i64, i64)> = []
     for r in fp.rects {
         if canon_layer(r.layer) != want_layer { continue }
@@ -2714,11 +2726,64 @@ priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i
         if x1 <= x0 || y1 <= y0 { continue }
         boxes.push((x0, -y1, x1, -y0))
     }
+
+    // Collect axis-aligned courtyard lines and extract closed 4-segment rectangles.
+    let segs: Vec<(i64, i64, i64, i64)> = []
+    for l in fp.lines {
+        if canon_layer(l.layer) != want_layer { continue }
+        let p1 = fp_local_pt(fp, l.x1, l.y1)
+        let p2 = fp_local_pt(fp, l.x2, l.y2)
+        if p1.x != p2.x && p1.y != p2.y { return [] }
+        if p1.x == p2.x && p1.y == p2.y { continue }
+        segs.push((p1.x, p1.y, p2.x, p2.y))
+    }
+    if !segs.is_empty() {
+        let used: Vec<bool> = []
+        for _ in 0..segs.len() { used.push(false) }
+        for i in 0..segs.len() {
+            if used[i] { continue }
+            // BFS connected component of touching endpoints (tolerance 10 nm).
+            let comp: Vec<u64> = [i]
+            used[i] = true
+            let head: u64 = 0
+            while head < comp.len() {
+                let s = segs[comp[head]]
+                head += 1
+                for j in 0..segs.len() {
+                    if used[j] { continue }
+                    let t = segs[j]
+                    let touch = (abs_i64(s.0 - t.0) <= 10 && abs_i64(s.1 - t.1) <= 10)
+                        || (abs_i64(s.0 - t.2) <= 10 && abs_i64(s.1 - t.3) <= 10)
+                        || (abs_i64(s.2 - t.0) <= 10 && abs_i64(s.3 - t.1) <= 10)
+                        || (abs_i64(s.2 - t.2) <= 10 && abs_i64(s.3 - t.3) <= 10)
+                    if touch {
+                        used[j] = true
+                        comp.push(j)
+                    }
+                }
+            }
+            if comp.len() != 4 { return [] }
+            let x0 = segs[comp[0]].0
+            let x1 = x0
+            let y0 = segs[comp[0]].1
+            let y1 = y0
+            for idx in comp {
+                let s = segs[idx]
+                x0 = std.num.min(x0, std.num.min(s.0, s.2))
+                x1 = std.num.max(x1, std.num.max(s.0, s.2))
+                y0 = std.num.min(y0, std.num.min(s.1, s.3))
+                y1 = std.num.max(y1, std.num.max(s.1, s.3))
+            }
+            let ix0 = x0 + 5000
+            let ix1 = x1 - 5000
+            let iy0 = y0 + 5000
+            let iy1 = y1 - 5000
+            if ix1 <= ix0 || iy1 <= iy0 { return [] }
+            boxes.push((ix0, -iy1, ix1, -iy0))
+        }
+    }
+
     if boxes.len() < 2 { return [] }
-    for l in fp.lines { if canon_layer(l.layer) == want_layer { return [] } }
-    for a in fp.arcs { if canon_layer(a.layer) == want_layer { return [] } }
-    for c in fp.circles { if canon_layer(c.layer) == want_layer { return [] } }
-    for p in fp.polys { if canon_layer(p.layer) == want_layer { return [] } }
     for i in 0..boxes.len() {
         for j in (i + 1)..boxes.len() {
             let a = boxes[i]
