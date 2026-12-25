@@ -214,12 +214,17 @@ impl LibraryEditor {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) };
         let answer = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = answer.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let chosen = crate::editors::project::chosen(answer.await);
             let _ = this.update(cx, |this, cx| {
                 if let Some(import) = &mut this.import {
-                    this.editing = None;
-                    import.set(0, &path.display().to_string());
+                    match chosen {
+                        Ok(Some(path)) => {
+                            this.editing = None;
+                            import.set(0, &path.display().to_string());
+                        }
+                        Ok(None) => return,
+                        Err(e) => this.message = Some(e),
+                    }
                     this.sync(cx);
                 }
             });

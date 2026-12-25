@@ -288,11 +288,14 @@ impl KicadBloodPane {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) };
         let answer = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = answer.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let chosen = crate::editors::project::chosen(answer.await);
             let _ = this.update(cx, |this, cx| {
                 if let Some(form) = this.bulk.as_mut().filter(|f| f.kind == Kind::Import) {
-                    form.take_file(&path);
+                    match chosen {
+                        Ok(Some(path)) => form.take_file(&path),
+                        Ok(None) => return,
+                        Err(e) => this.message = Some(e),
+                    }
                     cx.notify();
                 }
             });

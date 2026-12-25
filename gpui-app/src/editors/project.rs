@@ -6,7 +6,7 @@ use crate::{
     ui::{Icon, icon, tooltip},
 };
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString, Window, div, prelude::*,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Render, SharedString, Window, div, prelude::*,
     px, uniform_list,
 };
 use std::{
@@ -474,6 +474,8 @@ pub struct ExportOlder;
 
 #[derive(Clone, Copy, PartialEq)]
 enum New {
+    /// Nothing new: a file that is there already, to be opened.
+    Open,
     /// A project, by its folder.
     Project,
     /// A multi-board schematic, by its file. The view writes it when it is first saved.
@@ -488,6 +490,8 @@ pub struct ProjectManager {
     /// The path being typed for something new.
     naming: Option<(New, String)>,
     message: Option<String>,
+    /// The system's file dialog is up.
+    asking: bool,
     /// Only the newest load may land.
     load: u64,
     /// The load that landed last.
@@ -530,6 +534,7 @@ impl ProjectManager {
             selected: 0,
             naming: None,
             message: None,
+            asking: false,
             load: 0,
             landed: 0,
             changed: None,
@@ -638,30 +643,16 @@ impl ProjectManager {
             match k.key.as_str() {
                 "escape" => self.naming = None,
                 "backspace" => drop(text.pop()),
-                "enter" if *what == New::System => match super::multiboard_view::new_file(text, &here(self.project.as_ref())) {
-                    Ok(file) => {
-                        self.naming = None;
-                        self.message = None;
-                        cx.emit(Open(file));
-                    }
-                    Err(e) => self.message = Some(e),
-                },
                 "enter" => {
-                    let folder = PathBuf::from(text.trim());
-                    if folder.is_absolute() {
-                        match Project::create(&folder) {
-                            Ok(file) => {
-                                self.naming = None;
-                                self.load(file, cx);
-                            }
-                            Err(e) => self.message = Some(e),
-                        }
-                    } else {
-                        self.message = Some("Give the full path of the new project's folder".into());
-                    }
+                    let (what, text) = (*what, text.clone());
+                    self.named(what, &text, cx);
                 }
                 "v" if ctrl => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        // A whole path takes the place of what was there.
+                        if Path::new(&plain_path(&t)).is_absolute() {
+                            text.clear();
+                        }
                         text.push_str(t.trim());
                     }
                 }
@@ -677,6 +668,7 @@ impl ProjectManager {
             "down" => self.step(1, cx),
             "enter" => self.activate(self.selected, cx),
             "n" if ctrl => self.start_naming(cx),
+            "o" if ctrl => self.ask_file(cx),
             "f5" => {
                 if let Some(p) = &self.project {
                     self.load(p.file.clone(), cx);
@@ -691,17 +683,100 @@ impl ProjectManager {
         let dir = here(self.project.as_ref());
         let name = (1..).map(|n| if n == 1 { "system.kicad_mbsch".to_owned() } else { format!("system{n}.kicad_mbsch") });
         let free = name.map(|n| dir.join(n)).find(|p| p.symlink_metadata().is_err()).unwrap_or_default();
-        self.naming = Some((New::System, free.to_string_lossy().into_owned()));
-        self.message = None;
-        cx.notify();
+        self.ask_name(New::System, free, cx);
     }
 
     fn start_naming(&mut self, cx: &mut Context<Self>) {
         let base = new_project_base(self.project.as_ref());
-        self.naming = Some((New::Project, format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)));
-        self.message = None;
-        cx.notify();
+        let name = (1..).map(|n| if n == 1 { "project".to_owned() } else { format!("project{n}") });
+        let free = name.map(|n| base.join(n)).find(|p| p.symlink_metadata().is_err()).unwrap_or_default();
+        self.ask_name(New::Project, free, cx);
     }
+
+    /// Asks for a file that is there already.
+    fn ask_file(&mut self, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Open".into()) };
+        let answer = cx.prompt_for_paths(options);
+        // Typing starts in the folder of the project.
+        let typed = format!("{}{}", here(self.project.as_ref()).display(), std::path::MAIN_SEPARATOR);
+        self.await_choice(New::Open, typed, async move { chosen(answer.await) }, cx);
+    }
+
+    /// Asks for the place of something new. `free` is the name proposed.
+    fn ask_name(&mut self, what: New, free: PathBuf, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        let answer = cx.prompt_for_new_path(free.parent().unwrap_or(Path::new("/")), free.file_name().and_then(|n| n.to_str()));
+        let typed = free.to_string_lossy().into_owned();
+        self.await_choice(what, typed, async move { chosen(answer.await.map(|r| r.map(|p| p.map(|p| vec![p])))) }, cx);
+    }
+
+    /// Waits for the system's dialog. Without one the path is typed in, starting from `typed`.
+    fn await_choice(&mut self, what: New, typed: String, answer: impl Future<Output = Result<Option<PathBuf>, String>> + 'static, cx: &mut Context<Self>) {
+        (self.asking, self.naming, self.message) = (true, None, None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.asking = false;
+                match answer {
+                    Ok(Some(path)) if what == New::Open => cx.emit(Open(path)),
+                    Ok(Some(path)) => this.named(what, &path.to_string_lossy(), cx),
+                    Ok(None) => {}
+                    Err(e) => (this.naming, this.message) = (Some((what, typed)), Some(e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens or makes what was chosen or typed. A path that is refused stays to be corrected.
+    fn named(&mut self, what: New, text: &str, cx: &mut Context<Self>) {
+        let here = here(self.project.as_ref());
+        let done = match what {
+            New::Open => existing_file(text, &here).map(|f| cx.emit(Open(f))),
+            New::System => super::multiboard_view::new_file(text, &here).map(|f| cx.emit(Open(f))),
+            New::Project => new_project_folder(text).and_then(|f| Project::create(&f)).map(|f| self.load(f, cx)),
+        };
+        (self.naming, self.message) = match done {
+            Ok(()) => (None, None),
+            Err(e) => (Some((what, text.to_owned())), Some(e)),
+        };
+    }
+}
+
+/// The file chosen in the system's dialog, none when it was cancelled.
+pub(crate) fn chosen<E>(answer: Result<anyhow::Result<Option<Vec<PathBuf>>>, E>) -> Result<Option<PathBuf>, String> {
+    match answer {
+        Ok(Ok(paths)) => Ok(paths.and_then(|p| p.into_iter().next())),
+        _ => Err("This system offers no file dialog. Type the path instead".into()),
+    }
+}
+
+/// The file a person names to open it.
+fn existing_file(text: &str, folder: &Path) -> Result<PathBuf, String> {
+    let file = folder.join(plain_path(text));
+    if file.is_file() || file.extension().is_some_and(|e| e == "pretty") && file.is_dir() {
+        Ok(file)
+    } else if file.is_dir() {
+        Err(format!("{} is a folder. Name a file in it", file.display()))
+    } else {
+        Err(format!("There is no file {}", file.display()))
+    }
+}
+
+/// The folder of a new project. Its name may be given with the ending of the project file.
+fn new_project_folder(text: &str) -> Result<PathBuf, String> {
+    let folder = PathBuf::from(plain_path(text));
+    if !folder.is_absolute() {
+        return Err("Give the full path of the new project's folder".into());
+    }
+    Ok(if folder.extension().is_some_and(|e| e == "kicad_pro") { folder.with_extension("") } else { folder })
 }
 
 fn new_project_base(project: Option<&Project>) -> PathBuf {
@@ -999,6 +1074,13 @@ impl Render for ProjectManager {
                         )
                     })
                     .child(
+                        button("open-file", Icon::Folder, "Open", "Open a Project, Schematic, Board or Library", Some("Ctrl+O"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.ask_file(cx);
+                            })),
+                    )
+                    .child(
                         button("new-system", Icon::Hierarchy, "New multi-board", "Create a Schematic that Joins Several Boards", None)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window);
@@ -1025,7 +1107,11 @@ impl Render for ProjectManager {
                         .border_b_1()
                         .border_color(t.line())
                         .child(icon(Icon::Folder).size(px(13.)).text_color(t.accent()))
-                        .child(div().text_color(t.dim()).child(if what == New::System { "New multi-board schematic" } else { "New project folder" }))
+                        .child(div().text_color(t.dim()).child(match what {
+                            New::Open => "File to open",
+                            New::System => "New multi-board schematic",
+                            New::Project => "New project folder",
+                        }))
                         .child(format!("{text}|")),
                 )
             })
@@ -1059,6 +1145,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kb-project-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_path_from_the_dialog_or_typed_is_taken_or_refused_with_the_reason() {
+        let d = dir("choose");
+        std::fs::create_dir_all(d.join("My.pretty")).unwrap();
+        std::fs::write(d.join("a.kicad_pcb"), "").unwrap();
+        assert_eq!(existing_file("a.kicad_pcb", &d), Ok(d.join("a.kicad_pcb")));
+        assert_eq!(existing_file(&d.join("My.pretty").to_string_lossy(), Path::new("/")), Ok(d.join("My.pretty")));
+        assert!(existing_file(&d.to_string_lossy(), &d).unwrap_err().contains("is a folder"));
+        assert!(existing_file("b.kicad_pcb", &d).unwrap_err().contains("There is no file"));
+        assert_eq!(new_project_folder(&d.join("amp.kicad_pro").to_string_lossy()), Ok(d.join("amp")));
+        assert_eq!(new_project_folder(&d.join("amp-1.2").to_string_lossy()), Ok(d.join("amp-1.2")));
+        assert!(new_project_folder("amp").is_err());
+        let cancelled: Result<_, ()> = Ok(Ok(None));
+        assert_eq!(chosen(cancelled), Ok(None));
+        assert_eq!(chosen::<()>(Ok(Ok(Some(vec![d.clone()])))), Ok(Some(d.clone())));
+        assert!(chosen(Err(())).is_err());
+        assert!(chosen::<()>(Ok(Err(anyhow::anyhow!("no portal")))).unwrap_err().contains("Type the path"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
