@@ -1,0 +1,372 @@
+namespace kicad_import
+
+// The parts of a DipTrace board. Each is found by the bytes that stand before it, and its pads, holes, drawings and
+// texts by where they lie from there.
+
+struct DipPad { net: i64, at: kicad_plot.P, name: str, size: kicad_plot.P, drill: kicad_plot.P, style: i64, smd: bool, way: i64, ring: Vec<kicad_plot.P> = [] }
+struct DipHole { at: kicad_plot.P, size: i64, drill: i64 }
+
+/// What a drawing of a part is.
+const DIP_LINE: i64 = 1
+const DIP_BOX: i64 = 2
+const DIP_RING: i64 = 3
+const DIP_ARC: i64 = 6
+const DIP_DOT: i64 = 700
+
+/// A drawing, in ten thousandths of the part's size.
+struct DipMark { kind: i64, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64 }
+
+/// `quarters` and `angle` are the ways the file tells of the part's turn. `head_end` is where its texts end, `pads_end` where its pads do.
+/// `labels` say how far down the name and the value stand, and whether they are shown.
+struct DipPart {
+    path: str = "", at: kicad_plot.P, turn: i64 = 0, quarters: Option<i64> = .None, angle: Option<f64> = .None, back: bool = false
+    pattern: str = "", title: str = "", name: str = "", value: str = "", size: kicad_plot.P, pad_wide: i64 = 0, drill: i64 = 0
+    pads: Vec<DipPad> = [], holes: Vec<DipHole> = [], marks: Vec<DipMark> = [], head_end: u64 = 0, pads_end: u64 = 0
+    labels: Option<(i64, i64, bool)> = .None
+}
+
+fn DipPart.is_via(c: DipPart) -> bool { c.pattern.is_empty() && c.path.is_empty() && (c.title == "Static Via" || c.title == "Via") }
+
+const DIP_EDGE: [u8; 13] = [0x0f, 0x42, 0x40, 0x0f, 0x42, 0x3f, 0x0f, 0x42, 0x3f, 0x3b, 0x9a, 0xca, 0x00]
+const DIP_EDGE_2: [u8; 13] = [0x0f, 0x42, 0x40, 0x0f, 0x42, 0x40, 0x0f, 0x42, 0x40, 0x3b, 0x9a, 0xca, 0x00]
+const DIP_TAHOMA: [u8; 14] = [0x00, 0x06, 0x00, 0x54, 0x00, 0x61, 0x00, 0x68, 0x00, 0x6f, 0x00, 0x6d, 0x00, 0x61]
+
+fn past(v: i64, most: i64) -> bool { v > most || v < -most }
+
+/// Where the parts start: the place of their mark, and of their first text.
+fn Dip.edges(r: Dip) -> Vec<(u64, u64)> {
+    let from = if r.rules_end > 200 { r.rules_end - 200 } else { r.layers_end }
+    let least = if r.rules_end > 50 { r.rules_end - 50 } else { 0 }
+    let all: Vec<u64> = r.find_all(DIP_EDGE, from, r.bound)
+    for p in r.find_all(DIP_EDGE_2, from, r.bound) { all.push(p) }
+    all.sort()
+    let first: Option<u64> = .None
+    for p in all {
+        if p < least || first.is_some() { continue }
+        for k in 14..21u64 { if first.is_none() { if r.shown_text(p + k) is .Some(s) { if !s.is_empty() { first = .Some(k) } } } }
+    }
+    let delta = first ?? 14
+    let out: Vec<(u64, u64)> = []
+    for p in all { if p >= least && r.shown_text(p + delta).is_some() { out.push((p, p + delta)) } }
+    if out.len() > 1 || all.len() < 2 { return out }
+    // A file in which this differs from part to part.
+    out = []
+    for p in all {
+        if p < least { continue }
+        let own: Option<u64> = .None
+        for k in 14..21u64 { if own.is_none() && r.shown_text(p + k).is_some() { own = .Some(k) } }
+        if own is .Some(k) { out.push((p, p + k)) } else if p + delta + 3 < r.d.len() { out.push((p, p + delta)) }
+    }
+    out
+}
+
+/// The quarters a part is turned by, told near its start: the nearest such numbers count.
+fn Dip.quarters(r: Dip, edge: u64) -> Option<i64> {
+    let out: Option<i64> = .None
+    if edge < 6 { return out }
+    let from = if edge > 4096 { edge - 4096 } else { 6 }
+    let to = std.num.min(r.d.len(), edge + 1024)
+    let best: u64 = 1 << 40
+    let p = from
+    while p + 7 <= to {
+        if r.d[p - 1] == 0x3f && r.d[p - 2] == 0x42 && r.d[p - 3] == 0x0f {
+            let (turn, id, kind) = (r.at3(p - 6), r.at3(p), r.at3(p + 3))
+            if turn >= 0 && turn <= 3 && kind >= 0 && kind <= 3 && r.d[p + 6] <= 1 && id >= 0 && id <= 100000 {
+                let far = if p > edge { p - edge } else { edge - p }
+                if far < best { best = far; out = .Some(turn) }
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+fn Dip.read_parts(mut r: Dip) -> Vec<DipPart> fails { Broken } {
+    let out: Vec<DipPart> = []
+    r.bound = r.d.len()
+    if r.find_text("Project Libraries", 0, r.d.len()) is .Some(p) { r.bound = p }
+    if r.find([0x0f, 0x42, 0x44, 0x0f, 0x42, 0x44, 0x0f, 0x42, 0x40], r.layers_end, r.d.len()) is .Some(p) { r.bound = std.num.min(r.bound, p) }
+    let edges = r.edges()
+    let failed = 0u64
+    for i in 0..edges.len() {
+        if out.len() >= 10000 { break }
+        let edge = edges[i].0
+        r.at = edges[i].1
+        let c = DipPart { at: pt(0, 0), size: pt(0, 0) }
+        if !r.part(edge, mut c)? { if !out.is_empty() { failed += 1; if failed >= 3 { break } }; continue }
+        failed = 0
+        let end = if i + 1 < edges.len() { edges[i + 1].0 } else { r.bound }
+        r.part_pads(mut c, edge, end)
+        r.part_holes(mut c, end)
+        r.part_marks(mut c, edge, end)
+        r.part_labels(mut c, end)
+        out.push(c)
+    }
+    out
+}
+
+/// Reads a part's head; false when there is none. What was read before the file ends is kept when it has a pattern.
+fn Dip.part(mut r: Dip, edge: u64, mut c: DipPart) -> bool fails { Broken } {
+    c.quarters = r.quarters(edge)
+    let wrong: Vec<str> = []
+    let good = r.part_head(edge, mut c, mut wrong) catch { Broken { .. } => {
+        if !wrong.is_empty() { fail broken(wrong[0]) }
+        !c.pattern.is_empty()
+    } }
+    good
+}
+
+fn Dip.part_head(mut r: Dip, edge: u64, mut c: DipPart, mut wrong: Vec<str>) -> bool fails { Broken } {
+    c.path = r.text()?
+    let _ = r.int3()?
+    let _ = r.int3()?
+    let flags: Vec<i64> = []
+    for i in 0..4u64 { flags.push(r.byte()?) }
+    for f in flags {
+        if f <= 10 { continue }
+        if f >= 128 && (c.path.contains("\\") || c.path.contains("/") || c.path.contains(":")) { wrong.push("DipTrace: invalid component flag byte $f at boundary ${dip_hex(edge)}"); fail broken("") }
+        return false
+    }
+    c.back = flags[1] == 1
+    c.at.x = r.int4()?
+    c.at.y = r.int4()?
+    c.turn = r.int4()?
+    let _ = r.int4()?
+    if r.byte()? != 0 { return false }
+    let _ = r.int4()?
+    let (one, two) = (r.byte()?, r.byte()?)
+    if one > 1 || two != 0 { return false }
+    let _ = r.int3()?
+    let _ = r.int3()?
+    c.pattern = r.text()?
+    c.size.x = r.int4()?
+    c.size.y = r.int4()?
+    c.pad_wide = r.int4()?
+    let _ = r.int4()?
+    c.drill = r.int4()?
+    c.drill = std.num.max(c.drill, r.int4()?)
+    let _ = r.int3()?
+    let _ = r.int3()?
+    c.title = r.text()?
+    c.name = r.text()?
+    c.value = r.text()?
+    let _ = r.text()?
+    c.head_end = r.at
+    true
+}
+
+/// Whether a part's first pad starts here.
+fn Dip.first_pad(r: Dip, at: u64, from: u64, end: u64) -> bool {
+    if at < from || at + 18 > end || r.at3(at) != 1 { return false }
+    let net = r.at3(at + 3)
+    if net < -1 || net > 10000 || past(r.at4(at + 6), DIP_FAR) || past(r.at4(at + 10), DIP_FAR) { return false }
+    let name = r.text_size(at + 14)
+    if name == 0 { return false }
+    let label = r.text_size(at + 14 + name)
+    let size = at + 14 + name + label
+    if label == 0 || size + 16 > end { return false }
+    let (w, h) = (r.at4(size), r.at4(size + 4))
+    w > 0 && h > 0 && w <= 10000000 && h <= 10000000
+}
+
+fn Dip.part_pads(r: Dip, mut c: DipPart, from: u64, end: u64) {
+    let at: u64 = 0
+    if c.head_end > 0 {
+        let usual = c.head_end + (if r.version <= DIP_OLD { 76 } else { 74 })
+        if r.first_pad(usual, from, end) { at = usual }
+    }
+    if at == 0 { for p in r.find_all([0x0f, 0x42, 0x41], from, end) { if at == 0 && r.first_pad(p, from, end) { at = p } } }
+    if at == 0 { return }
+    for n in 1..500i64 {
+        if at + 14 > end { break }
+        let (id, net) = (r.at3(at), r.at3(at + 3))
+        let place = pt(r.at4(at + 6), r.at4(at + 10))
+        if id != n || net < -1 || net > 10000 || past(place.x, DIP_FAR) || past(place.y, DIP_FAR) { break }
+        let name = r.text_size(at + 14)
+        if name == 0 { break }
+        let label = r.text_size(at + 14 + name)
+        let q = at + 14 + name + label
+        if label == 0 || q + 16 > end { break }
+        let size = pt(r.at4(q), r.at4(q + 4))
+        if size.x <= 0 || size.y <= 0 || size.x > 10000000 || size.y > 10000000 { break }
+        let more = q + 16
+        if more + 11 > end { break }
+        let p = DipPad { net, at: place, name: r.shown_text(at + 14) ?? "", size, drill: pt(r.at4(q + 8), r.at4(q + 12)), style: r.at3(more + 4), smd: r.b(more + 3) == 1, way: 0 }
+        if p.name.is_empty() { p.name = r.shown_text(at + 14 + name) ?? "" }
+        let long: u64 = 36
+        if p.style == 3 {
+            let corners = r.at3(more + 8)
+            if corners > 0 && corners <= 200 && more + 36 + 8 * corners.to_u64() <= end {
+                for i in 0..corners.to_u64() { p.ring.push(pt(r.at4(more + 11 + 8 * i), r.at4(more + 15 + 8 * i))) }
+                long += 8 * corners.to_u64()
+            }
+        }
+        if more + long > end { break }
+        p.way = r.b(more + long - 1)
+        c.pads.push(p)
+        at = more + long
+    }
+    c.pads_end = at
+}
+
+fn Dip.holes_at(r: Dip, at: u64, end: u64) -> Option<Vec<DipHole>> {
+    if at + 56 > end { return .None }
+    let n = r.at3(at) - 2
+    if n <= 0 || n > 64 || r.b(at + 3) > 1 { return .None }
+    for i in 0..4u64 { if r.at4(at + 4 + 4 * i) != 0 { return .None } }
+    let last = at + 20 + 18 * n.to_u64()
+    if last + 18 > end { return .None }
+    let out: Vec<DipHole> = []
+    for i in 0..n.to_u64() {
+        let p = at + 20 + 18 * i
+        if r.b(p) != 0 || r.b(p + 1) > 1 { return .None }
+        let (x, y, size, drill) = (r.at4(p + 2), r.at4(p + 6), r.at4(p + 10), r.at4(p + 14))
+        if past(x, DIP_FAR) || past(y, DIP_FAR) || size <= 0 || size > DIP_FAR || drill <= 0 || drill > size { return .None }
+        out.push(DipHole { at: pt(x, y), size, drill })
+    }
+    if r.b(last) != 0 || r.b(last + 1) != 0 { return .None }
+    for i in 0..4u64 { if r.at4(last + 2 + 4 * i) != 0 { return .None } }
+    .Some(out)
+}
+
+/// How long a drawing's record is in files before version 46.
+fn Dip.mark_size(r: Dip) -> u64 { if r.version <= DIP_OLD { 62 } else { 60 } }
+
+fn Dip.part_holes(r: Dip, mut c: DipPart, end: u64) {
+    if c.pads.is_empty() { return }
+    let last = std.num.min(end, r.d.len())
+    if last > 37 { last -= 37 }
+    let spots: Vec<u64> = []
+    if c.pads_end + 74 <= last {
+        let n = r.at3(c.pads_end + 71)
+        if n > 0 && n <= 500 { spots.push(c.pads_end + 74 + n.to_u64() * r.mark_size()) }
+    }
+    if r.version >= 46 && c.pads_end + 72 <= last {
+        let n = r.at3(c.pads_end + 69)
+        if n >= 3 && n <= 200 { spots.push(c.pads_end + 72 + (n.to_u64() - 1) * 76 + 44) }
+    }
+    spots.push(c.pads_end)
+    for p in spots { if r.holes_at(p, last) is .Some(all) { c.holes = all.clone(); return } }
+}
+
+fn in_norm(v: i64) -> bool { !past(v, 10000) }
+
+fn Dip.part_marks(r: Dip, mut c: DipPart, from: u64, end: u64) {
+    if c.size.x == 0 || c.size.y == 0 { return }
+    if r.version >= 46 {
+        r.font_marks(mut c, from, end)
+        if c.marks.is_empty() { r.chain_marks(mut c, end) }
+        return
+    }
+    if c.pads.is_empty() || c.pads_end + 74 > end { return }
+    let n = r.at3(c.pads_end + 71)
+    let long = r.mark_size()
+    if n <= 0 || n > 500 || c.pads_end + 74 + n.to_u64() * long > end { return }
+    for i in 0..n.to_u64() {
+        let p = c.pads_end + 74 + i * long
+        let kind = r.at3(p)
+        if kind != DIP_LINE && kind != DIP_RING && kind != DIP_ARC { continue }
+        c.marks.push(DipMark { kind, a: pt(r.at4(p + 3), r.at4(p + 7)), b: pt(r.at4(p + 11), r.at4(p + 15)), m: pt(r.at4(p + 19), r.at4(p + 23)), width: r.at4(p + long - 7), layer: r.at3(p + long - 3) })
+    }
+}
+
+/// The blocks with a drawing each that follow the pads, one behind the other; .None when they do not.
+fn Dip.font_blocks(r: Dip, c: DipPart, end: u64) -> Option<Vec<u64>> {
+    if c.pads_end == 0 || c.pads_end + 165 > end { return .None }
+    let label = r.at2(c.pads_end + 163)
+    if label > 256 { return .None }
+    let out: Vec<u64> = []
+    let at = c.pads_end + 165 + 2 * label
+    while at + 14 <= end && r.is_at(DIP_TAHOMA, at) {
+        let body = at + 39
+        let points: Option<u64> = .None
+        for n in 0..4u64 {
+            if points.is_some() || body + 8 * n + 3 > end { continue }
+            let kind = r.at3(body + 8 * n)
+            if (kind >= 0 && kind <= 7 && kind != 4) || kind == DIP_DOT { points = .Some(n) }
+        }
+        let n = points ?? 0
+        if n == 0 { if body + 3 > end { return .None }; out.push(at); break }
+        let q = body + 8 * n + 31
+        if q + 2 > end { return .None }
+        let more = r.at2(q)
+        if more > 256 { return .None }
+        out.push(at)
+        at += 72 + 8 * n + 2 * more
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+fn Dip.font_marks(r: Dip, mut c: DipPart, from: u64, end: u64) {
+    let blocks = r.font_blocks(c, end) ?? r.find_all(DIP_TAHOMA, from, end)
+    for i in 0..blocks.len() {
+        let at = blocks[i]
+        let next = if i + 1 < blocks.len() { blocks[i + 1] } else { end }
+        let q = at + 39
+        if q + 19 > next { continue }
+        let (a, b) = (pt(r.at4(q), r.at4(q + 4)), pt(r.at4(q + 8), r.at4(q + 12)))
+        if !in_norm(a.x) || !in_norm(a.y) || !in_norm(b.x) || !in_norm(b.y) || (a.x == 0 && a.y == 0 && b.x == 0 && b.y == 0) { continue }
+        let kind = match r.at3(q + 16) { 0 => DIP_BOX, 1 | 5 => DIP_LINE, 3 => DIP_RING, 2 | 6 => DIP_ARC, 700 => DIP_DOT, _ => continue }
+        let mark = DipMark { kind, a, b, m: pt(0, 0), width: r.at4(at + 32), layer: if at >= 5 { r.at3(at - 5) } else { 0 } }
+        if kind == DIP_ARC { if q + 43 > next { continue }; mark.m = pt(r.at4(q + 35), r.at4(q + 39)) }
+        c.marks.push(mark)
+    }
+}
+
+fn Dip.chain_marks(r: Dip, mut c: DipPart, end: u64) {
+    if c.pads.is_empty() || c.pads_end + 72 > end { return }
+    let n = r.at3(c.pads_end + 69)
+    if n < 3 || n > 200 || c.pads_end + 72 + 76 * n.to_u64() > end { return }
+    // The first and the last are only a frame.
+    for i in 1..n.to_u64() - 1 {
+        let p = c.pads_end + 72 + 76 * i
+        let kind = r.at3(p + 41)
+        let (a, b, e) = (pt(r.at4(p + 44), r.at4(p + 48)), pt(r.at4(p + 52), r.at4(p + 56)), pt(r.at4(p + 60), r.at4(p + 64)))
+        if !in_norm(a.x) || !in_norm(a.y) || !in_norm(b.x) || !in_norm(b.y) { continue }
+        let (width, layer) = (r.at4(p + 37), if c.back { 3i64 } else { 2 })
+        if kind == 2 { c.marks.push(DipMark { kind: DIP_LINE, a, m: pt(0, 0), b, width, layer }) }
+        else if kind == 3 && in_norm(e.x) && in_norm(e.y) { c.marks.push(DipMark { kind: DIP_ARC, a, m: b, b: e, width, layer }) }
+    }
+}
+
+/// The part's last bytes: which side it is on, and where its name and value stand.
+fn Dip.part_labels(r: Dip, mut c: DipPart, end: u64) {
+    if end < 37 { return }
+    let at = end - 37
+    if !r.is_at([0x0f, 0x42, 0x40, 0x3b, 0x9a, 0xca, 0x00, 0x3b, 0x9a, 0xca, 0x00], at) || r.at4(at + 11) != 0 || r.at4(at + 15) != 0 { return }
+    let shown = r.at3(at + 20)
+    let (name, value) = (r.at4(at + 27), r.at4(at + 31))
+    if (shown != 0 && shown != -1) || r.b(at + 35) > 1 || r.b(at + 36) != 0 || past(name, DIP_FAR) || past(value, DIP_FAR) { return }
+    c.labels = .Some((name, value, shown == 0))
+    if r.b(at + 19) == 1 && r.b(at + 23) == 1 { c.back = true }
+}
+
+/// The angles that are told more finely, in a list of their own further on: each goes with the names that follow it.
+fn Dip.fine_angles(r: Dip, mut parts: Vec<DipPart>) {
+    if parts.is_empty() { return }
+    let turns: Map<str, f64> = Map.new()
+    let size = r.d.len()
+    let last: Option<f64> = .None
+    let p: u64 = 0
+    while p + 4 <= size {
+        if p >= 4 && p + 32 <= size && r.d[p] <= 1 && r.d[p + 1] == r.d[p] && r.b(p + 2) == 0x0f && r.b(p + 3) == 0x42 && r.b(p + 5) == 0x0f && r.b(p + 6) == 0x42 && r.b(p + 8) == 0x0f && r.b(p + 9) == 0x42 {
+            let good = r.d[p] == 1
+            if !good { good = r.d[p + 20] == 0x0f && r.d[p + 21] == 0x42; for i in 11..20u64 { if r.d[p + i] != 0 { good = false } } }
+            let fine = r.at4(p - 4)
+            if good && !past(fine, 200000) { last = .Some(fine.to_f64() * ((180.0 / PI) / 1.0e4)) }
+        }
+        let n = r.at2(p)
+        if n >= 1 && n <= 12 && p + 2 + 2 * n <= size && last.is_some() {
+            let name = std.bytes.Bytes.new()
+            let digit = false
+            for i in 0..n { let c = r.at2(p + 2 + 2 * i); if c < 32 || c > 126 { break }; name.push_byte(c.to_u8()); if c >= 48 && c <= 57 { digit = true } }
+            if name.len() == n && digit {
+                let s = name.into_str_lossy()
+                let c = s.byte(0) | 32
+                if c >= 'a' && c <= 'z' && !turns.contains(s) { turns.insert(s, last ?? 0.0) }
+            }
+        }
+        p += 1
+    }
+    for i in 0..parts.len() { if turns.lookup(parts[i].name) is .Some(a) { parts[i].angle = .Some(a) } }
+}

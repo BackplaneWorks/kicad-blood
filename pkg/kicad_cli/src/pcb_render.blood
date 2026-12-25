@@ -1,0 +1,932 @@
+/// Native 3D PCB software renderer (`pcb render`) producing RGBA PNG images
+/// over `models3d_glb` + `mesh3d` overlays with zero regular KiCad dependency.
+namespace kicad_cli.pcb_render
+
+const DEG2RAD: f64 = 0.017453292519943295
+pub const BRIDGE: u8 = 254
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+priv fn v3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+priv fn v3_add(a: Vec3, b: Vec3) -> Vec3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+priv fn v3_sub(a: Vec3, b: Vec3) -> Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+priv fn v3_scale(a: Vec3, s: f64) -> Vec3 { v3(a.x * s, a.y * s, a.z * s) }
+priv fn v3_dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+priv fn v3_norm(a: Vec3) -> Vec3 {
+    let l = std.f64.sqrt(v3_dot(a, a))
+    if l > 1e-12 { v3_scale(a, 1.0 / l) } else { v3(0.0, 1.0, 0.0) }
+}
+
+/// 3x3 rotation matrix stored row-major.
+@derive(Copy)
+priv struct Mat3 {
+    r0: Vec3, r1: Vec3, r2: Vec3
+}
+
+priv fn m3_id() -> Mat3 { Mat3 { r0: v3(1.0, 0.0, 0.0), r1: v3(0.0, 1.0, 0.0), r2: v3(0.0, 0.0, 1.0) } }
+
+priv fn m3_mul_v(m: Mat3, p: Vec3) -> Vec3 {
+    v3(v3_dot(m.r0, p), v3_dot(m.r1, p), v3_dot(m.r2, p))
+}
+
+priv fn m3_mul(a: Mat3, b: Mat3) -> Mat3 {
+    let c0 = v3(b.r0.x, b.r1.x, b.r2.x)
+    let c1 = v3(b.r0.y, b.r1.y, b.r2.y)
+    let c2 = v3(b.r0.z, b.r1.z, b.r2.z)
+    Mat3 {
+        r0: v3(v3_dot(a.r0, c0), v3_dot(a.r0, c1), v3_dot(a.r0, c2)),
+        r1: v3(v3_dot(a.r1, c0), v3_dot(a.r1, c1), v3_dot(a.r1, c2)),
+        r2: v3(v3_dot(a.r2, c0), v3_dot(a.r2, c1), v3_dot(a.r2, c2)),
+    }
+}
+
+priv fn rot_x(deg: f64) -> Mat3 {
+    let r = deg * DEG2RAD
+    let (c, s) = (std.f64.cos(r), std.f64.sin(r))
+    Mat3 { r0: v3(1.0, 0.0, 0.0), r1: v3(0.0, c, -s), r2: v3(0.0, s, c) }
+}
+
+priv fn rot_y(deg: f64) -> Mat3 {
+    let r = deg * DEG2RAD
+    let (c, s) = (std.f64.cos(r), std.f64.sin(r))
+    Mat3 { r0: v3(c, 0.0, s), r1: v3(0.0, 1.0, 0.0), r2: v3(-s, 0.0, c) }
+}
+
+priv fn rot_z(deg: f64) -> Mat3 {
+    let r = deg * DEG2RAD
+    let (c, s) = (std.f64.cos(r), std.f64.sin(r))
+    Mat3 { r0: v3(c, -s, 0.0), r1: v3(s, c, 0.0), r2: v3(0.0, 0.0, 1.0) }
+}
+
+/// Column-major 4x4 matrix multiply for a 3D point.
+priv fn m4_point(m: [f64], p: Vec3) -> Vec3 {
+    if m.len() < 16 { return p }
+    v3(
+        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    )
+}
+
+/// Column-major 4x4 linear part multiply for a normal vector.
+priv fn m4_dir(m: [f64], n: Vec3) -> Vec3 {
+    if m.len() < 16 { return n }
+    v3_norm(v3(
+        m[0] * n.x + m[4] * n.y + m[8] * n.z,
+        m[1] * n.x + m[5] * n.y + m[9] * n.z,
+        m[2] * n.x + m[6] * n.y + m[10] * n.z,
+    ))
+}
+
+pub struct RenderOptions {
+    pub input: str = ""
+    pub output: str = ""
+    pub width: i64 = 1600
+    pub height: i64 = 900
+    pub side: str = "top"
+    pub background: str = ""
+    pub quality: str = "basic"
+    pub preset: str = "follow_plot_settings"
+    pub use_stackup_colors: bool = false
+    pub floor: bool = false
+    pub perspective: bool = false
+    pub focus: str = ""
+    pub focus_bbox: str = ""
+    pub margin_mm: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub pan: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub pivot: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotate: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub light_top: Vec3 = Vec3 { x: 0.85, y: 0.85, z: 0.85 }
+    pub light_bottom: Vec3 = Vec3 { x: 0.35, y: 0.35, z: 0.35 }
+    pub light_side: Vec3 = Vec3 { x: 0.55, y: 0.55, z: 0.55 }
+    pub light_camera: Vec3 = Vec3 { x: 0.45, y: 0.45, z: 0.45 }
+    pub light_side_elev: f64 = 60.0
+    pub variants: Vec<str> = []
+    pub defined: Map<str, str> = Map.new()
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("'") && t.ends_with("'")) || (t.starts_with("\"") && t.ends_with("\""))) {
+        return t[1..t.len() - 1].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn parse_vec3(s: str) -> Option<Vec3> {
+    let t = strip_quotes(s)
+    if t.is_empty() { return .Some(v3(0.0, 0.0, 0.0)) }
+    let parts = t.split(",")
+    if parts.len() != 3 { return .None }
+    let x = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
+    let y = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
+    let z = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
+    .Some(v3(x, y, z))
+}
+
+priv fn parse_light(s: str) -> Option<Vec3> {
+    let t = strip_quotes(s)
+    if t.is_empty() { return .None }
+    let parts = t.split(",")
+    if parts.len() == 1 {
+        let v = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
+        if v < 0.0 || v > 1.0 { return .None }
+        return .Some(v3(v, v, v))
+    }
+    if parts.len() != 3 { return .None }
+    let r = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
+    let g = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
+    let b = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
+    if r < 0.0 || r > 1.0 || g < 0.0 || g > 1.0 || b < 0.0 || b > 1.0 { return .None }
+    .Some(v3(r, g, b))
+}
+
+priv fn parse_bbox(s: str) -> Option<(f64, f64, f64, f64)> {
+    let t = strip_quotes(s)
+    let parts = t.split(",")
+    if parts.len() != 4 { return .None }
+    let x0 = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
+    let y0 = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
+    let x1 = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
+    let y1 = std.num.parse_f64(parts[3].trim()) catch { _ => return .None }
+    .Some((std.f64.min(x0, x1), std.f64.min(y0, y1), std.f64.max(x0, x1), std.f64.max(y0, y1)))
+}
+
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        if (try arg.find("=")).ok() is .Some(eq) {
+            return (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn take_val(args: [str], flag: str, inline: Option<str>, mut i: u64) -> Result<str, str> {
+    if inline is .Some(v) { return .Ok(v.clone()) }
+    if i + 1 >= args.len() { return .Err("missing value for $flag") }
+    i += 1
+    .Ok(args[i].clone())
+}
+
+pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
+    let o = RenderOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i])
+        if flag == "-o" || flag == "--output" {
+            o.output = kicad_cli.paths.portable(take_val(args, flag, inline, mut i)?)
+        } else if flag == "-w" || flag == "--width" {
+            let v = take_val(args, flag, inline, mut i)?
+            o.width = std.num.parse_i64(v.trim()) catch { _ => return .Err("Invalid image dimensions") }
+        } else if flag == "-h" || flag == "--height" {
+            let v = take_val(args, flag, inline, mut i)?
+            o.height = std.num.parse_i64(v.trim()) catch { _ => return .Err("Invalid image dimensions") }
+        } else if flag == "--side" {
+            let v = take_val(args, flag, inline, mut i)?.lower()
+            if v != "top" && v != "bottom" && v != "left" && v != "right" && v != "front" && v != "back" {
+                return .Err("Invalid side '$v'")
+            }
+            o.side = move v
+        } else if flag == "--background" {
+            let v = take_val(args, flag, inline, mut i)?.lower()
+            if !v.is_empty() && v != "default" && v != "transparent" && v != "opaque" {
+                return .Err("Invalid background '$v'")
+            }
+            o.background = move v
+        } else if flag == "--quality" {
+            let v = take_val(args, flag, inline, mut i)?.lower()
+            if v != "basic" && v != "high" && v != "user" && v != "job_settings" {
+                return .Err("Invalid quality '$v'")
+            }
+            o.quality = move v
+        } else if flag == "--preset" {
+            o.preset = take_val(args, flag, inline, mut i)?
+        } else if flag == "--use-board-stackup-colors" {
+            o.use_stackup_colors = true
+        } else if flag == "--floor" {
+            o.floor = true
+        } else if flag == "--perspective" {
+            o.perspective = true
+        } else if flag == "--focus" {
+            o.focus = take_val(args, flag, inline, mut i)?
+        } else if flag == "--focus-bbox" {
+            let v = take_val(args, flag, inline, mut i)?
+            if parse_bbox(v).is_none() { return .Err("Invalid --focus-bbox '$v'") }
+            o.focus_bbox = move v
+        } else if flag == "--margin-mm" {
+            let v = take_val(args, flag, inline, mut i)?
+            o.margin_mm = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --margin-mm '$v'") }
+        } else if flag == "--zoom" {
+            let v = take_val(args, flag, inline, mut i)?
+            let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
+            if z <= 0.0 { return .Err("Invalid --zoom '$v'") }
+            o.zoom = z
+        } else if flag == "--pan" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pan '$v'") }
+            o.pan = vec
+        } else if flag == "--pivot" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pivot '$v'") }
+            o.pivot = vec
+        } else if flag == "--rotate" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --rotate '$v'") }
+            o.rotate = vec
+        } else if flag == "--light-top" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-top '$v'") }
+            o.light_top = c
+        } else if flag == "--light-bottom" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-bottom '$v'") }
+            o.light_bottom = c
+        } else if flag == "--light-side" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-side '$v'") }
+            o.light_side = c
+        } else if flag == "--light-camera" {
+            let v = take_val(args, flag, inline, mut i)?
+            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-camera '$v'") }
+            o.light_camera = c
+        } else if flag == "--light-side-elevation" {
+            let v = take_val(args, flag, inline, mut i)?
+            let deg = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --light-side-elevation '$v'") }
+            if deg < 0.0 || deg > 90.0 { return .Err("Invalid --light-side-elevation '$v'") }
+            o.light_side_elev = deg
+        } else if flag == "-D" || flag == "--define-var" {
+            let v = take_val(args, flag, inline, mut i)?
+            let parts = v.split("=")
+            if parts.len() < 2 { return .Err("Invalid --define-var '$v'") }
+            o.defined.insert(parts[0].clone(), v[parts[0].len() + 1..v.len()].clone())
+        } else if flag == "--variant" {
+            o.variants.push(take_val(args, flag, inline, mut i)?)
+        } else if flag.starts_with("-") {
+            return .Err("Unknown option '$flag'")
+        } else {
+            if !o.input.is_empty() { return .Err("Maximum number of positional arguments exceeded") }
+            o.input = kicad_cli.paths.portable(flag)
+        }
+        i += 1
+    }
+    if o.input.is_empty() { return .Err("Missing input file") }
+    if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
+        return .Err("Invalid image dimensions")
+    }
+    .Ok(move o)
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn hex_byte(s: str, idx: u64) -> Option<f32> {
+    let hi = hex_digit(s.byte(idx))?
+    let lo = hex_digit(s.byte(idx + 1))?
+    .Some(((hi * 16 + lo).to_f64() / 255.0).to_f32())
+}
+
+/// Map a KiCad stackup color string (named or #RRGGBB) to linear-ish RGB in [0, 1].
+priv fn stackup_color(name: str) -> Option<[f32; 3]> {
+    let low = name.trim().lower()
+    if low.is_empty() { return .None }
+    if low == "green" || low == "solder mask" { return .Some([0.06, 0.28, 0.14]) }
+    if low == "red" { return .Some([0.55, 0.08, 0.08]) }
+    if low == "blue" { return .Some([0.07, 0.18, 0.48]) }
+    if low == "black" || low == "matte black" { return .Some([0.08, 0.09, 0.10]) }
+    if low == "white" { return .Some([0.90, 0.90, 0.88]) }
+    if low == "purple" { return .Some([0.28, 0.10, 0.42]) }
+    if low == "yellow" { return .Some([0.78, 0.65, 0.10]) }
+    if low == "orange" { return .Some([0.78, 0.34, 0.08]) }
+    if low.starts_with("#") && low.len() == 7 {
+        return .Some([hex_byte(low, 1)?, hex_byte(low, 3)?, hex_byte(low, 5)?])
+    }
+    .None
+}
+
+/// Extract optional mask and silk colors from `(setup (stackup ...))`.
+priv fn read_stackup_colors(src: str) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
+    let mask: Option<[f32; 3]> = .None
+    let silk: Option<[f32; 3]> = .None
+    let nodes = kicad_sexpr.parse(src) catch { _ => return (mask, silk) }
+    if nodes.is_empty() || !nodes[0].list { return (mask, silk) }
+    let .Some(setup) = kicad_sexpr.child(src, nodes, 0, "setup") else { return (mask, silk) }
+    let .Some(stack) = kicad_sexpr.child(src, nodes, setup, "stackup") else { return (mask, silk) }
+    let idx = stack + 2
+    let stop = nodes[stack].after
+    while idx < stop {
+        let n = nodes[idx]
+        if n.list && idx + 2 < n.after && src[nodes[idx + 1].start..nodes[idx + 1].end] == "layer" {
+            let lname = kicad_sexpr.unquote(src[nodes[idx + 2].start..nodes[idx + 2].end].clone())
+            if kicad_sexpr.child(src, nodes, idx, "color") is .Some(cidx) && cidx + 2 < nodes[cidx].after {
+                let cname = kicad_sexpr.unquote(src[nodes[cidx + 2].start..nodes[cidx + 2].end].clone())
+                if (lname == "F.Mask" || lname == "B.Mask") && mask.is_none() {
+                    mask = stackup_color(cname)
+                } else if (lname == "F.SilkS" || lname == "F.Silkscreen" || lname == "B.SilkS" || lname == "B.Silkscreen") && silk.is_none() {
+                    silk = stackup_color(cname)
+                }
+            }
+        }
+        idx = n.after
+    }
+    (mask, silk)
+}
+
+/// Build the camera view rotation matrix (world glTF Y-up -> camera space where +X is right, +Y is up, +Z is toward viewer).
+priv fn view_matrix(side: str, rotate_deg: Vec3) -> Mat3 {
+    // Base orientation from --side in glTF Y-up space (+X right, +Y board-up, +Z board-down).
+    let base = match side {
+        "bottom" => Mat3 { r0: v3(-1.0, 0.0, 0.0), r1: v3(0.0, 0.0, -1.0), r2: v3(0.0, -1.0, 0.0) },
+        "front"  => Mat3 { r0: v3(1.0, 0.0, 0.0),  r1: v3(0.0, 1.0, 0.0),  r2: v3(0.0, 0.0, 1.0) },
+        "back"   => Mat3 { r0: v3(-1.0, 0.0, 0.0), r1: v3(0.0, 1.0, 0.0),  r2: v3(0.0, 0.0, -1.0) },
+        "left"   => Mat3 { r0: v3(0.0, 0.0, 1.0),  r1: v3(0.0, 1.0, 0.0),  r2: v3(-1.0, 0.0, 0.0) },
+        "right"  => Mat3 { r0: v3(0.0, 0.0, -1.0), r1: v3(0.0, 1.0, 0.0),  r2: v3(1.0, 0.0, 0.0) },
+        _        => Mat3 { r0: v3(1.0, 0.0, 0.0),  r1: v3(0.0, 0.0, -1.0), r2: v3(0.0, 1.0, 0.0) }, // top
+    }
+    if rotate_deg.x == 0.0 && rotate_deg.y == 0.0 && rotate_deg.z == 0.0 {
+        return base
+    }
+    // Apply board rotation in KiCad convention: Rx(rx) around X, Ry(ry) around -Z_gltf, Rz(rz) around +Y_gltf.
+    let board_rot = m3_mul(rot_x(rotate_deg.x), m3_mul(rot_z(-rotate_deg.y), rot_y(rotate_deg.z)))
+    m3_mul(base, board_rot)
+}
+
+@derive(Copy)
+priv struct Tri2d {
+    x0: f64, y0: f64, z0: f64
+    x1: f64, y1: f64, z1: f64
+    x2: f64, y2: f64, z2: f64
+    r: u32, g: u32, b: u32, a: u32
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn shade_rgb(n_cam: Vec3, n_world: Vec3, r: f32, g: f32, b: f32, metallic: f32, o: RenderOptions) -> (u32, u32, u32) {
+    // Two-sided normal toward viewer (+Z in camera space).
+    let nc = if n_cam.z < 0.0 { v3_scale(n_cam, -1.0) } else { n_cam }
+    let nw = if n_cam.z < 0.0 { v3_scale(n_world, -1.0) } else { n_world }
+
+    let elev = o.light_side_elev * DEG2RAD
+    let side_dir = v3_norm(v3(0.55 * std.f64.cos(elev), std.f64.sin(elev), 0.55 * std.f64.cos(elev)))
+    let side_dir2 = v3_norm(v3(-0.65 * std.f64.cos(elev), std.f64.sin(elev), -0.45 * std.f64.cos(elev)))
+
+    let d_top = std.f64.max(0.0, nw.y)
+    let d_bot = std.f64.max(0.0, -nw.y)
+    let d_side = std.f64.max(0.0, v3_dot(nw, side_dir)) * 0.65 + std.f64.max(0.0, v3_dot(nw, side_dir2)) * 0.35
+    let d_cam = std.f64.max(0.0, nc.z)
+
+    // Subtle specular highlight from camera/key direction.
+    let spec_pow = if metallic > 0.4 { 16.0 } else { 6.0 }
+    let spec_k = if metallic > 0.4 { 0.35 } else { 0.10 }
+    let spec = std.f64.pow(d_cam, spec_pow) * spec_k
+
+    let amb = 0.22
+    let lr = amb + o.light_top.x * d_top * 0.48 + o.light_bottom.x * d_bot * 0.35 + o.light_side.x * d_side * 0.35 + o.light_camera.x * d_cam * 0.38
+    let lg = amb + o.light_top.y * d_top * 0.48 + o.light_bottom.y * d_bot * 0.35 + o.light_side.y * d_side * 0.35 + o.light_camera.y * d_cam * 0.38
+    let lb = amb + o.light_top.z * d_top * 0.48 + o.light_bottom.z * d_bot * 0.35 + o.light_side.z * d_side * 0.35 + o.light_camera.z * d_cam * 0.38
+
+    let rr = clamp01(r.to_f64() * lr + spec)
+    let gg = clamp01(g.to_f64() * lg + spec)
+    let bb = clamp01(b.to_f64() * lb + spec)
+    ((rr * 255.0 + 0.5).to_u32(), (gg * 255.0 + 0.5).to_u32(), (bb * 255.0 + 0.5).to_u32())
+}
+
+priv fn raster_tri(
+    mut pixels: Vec<u32>,
+    mut zbuf: Vec<f32>,
+    w: i64,
+    h: i64,
+    t: Tri2d,
+    blend: bool,
+) {
+    let min_x = std.f64.floor(std.f64.min(t.x0, std.f64.min(t.x1, t.x2))).to_i64()
+    let max_x = std.f64.ceil(std.f64.max(t.x0, std.f64.max(t.x1, t.x2))).to_i64()
+    let min_y = std.f64.floor(std.f64.min(t.y0, std.f64.min(t.y1, t.y2))).to_i64()
+    let max_y = std.f64.ceil(std.f64.max(t.y0, std.f64.max(t.y1, t.y2))).to_i64()
+    if max_x < 0 || min_x >= w || max_y < 0 || min_y >= h { return }
+    let x_lo = if min_x < 0 { 0 } else { min_x }
+    let x_hi = if max_x >= w { w - 1 } else { max_x }
+    let y_lo = if min_y < 0 { 0 } else { min_y }
+    let y_hi = if max_y >= h { h - 1 } else { max_y }
+
+    let area = (t.x1 - t.x0) * (t.y2 - t.y0) - (t.y1 - t.y0) * (t.x2 - t.x0)
+    let abs_area = std.f64.abs(area)
+    if abs_area < 1e-9 { return }
+    let inv_abs_area = 1.0 / abs_area
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+
+    let dx01 = (t.x1 - t.x0) * sign
+    let dy01 = (t.y1 - t.y0) * sign
+    let dx12 = (t.x2 - t.x1) * sign
+    let dy12 = (t.y2 - t.y1) * sign
+    let dx20 = (t.x0 - t.x2) * sign
+    let dy20 = (t.y0 - t.y2) * sign
+
+    let pack_opaque = (t.r << 24) | (t.g << 16) | (t.b << 8) | 255u32
+    let a = t.a
+    let inv_a = 255u32 - a
+
+    let y = y_lo
+    while y <= y_hi {
+        let py = y.to_f64() + 0.5
+        let px0 = x_lo.to_f64() + 0.5
+        let e0 = (py - t.y1) * dx12 - (px0 - t.x1) * dy12
+        let e1 = (py - t.y2) * dx20 - (px0 - t.x2) * dy20
+        let e2 = (py - t.y0) * dx01 - (px0 - t.x0) * dy01
+        let row = (y * w).to_u64()
+        let x = x_lo
+        while x <= x_hi {
+            if e0 >= -1e-6 && e1 >= -1e-6 && e2 >= -1e-6 {
+                let w0 = e0 * inv_abs_area
+                let w1 = e1 * inv_abs_area
+                let w2 = 1.0 - w0 - w1
+                let z = (w0 * t.z0 + w1 * t.z1 + w2 * t.z2).to_f32()
+                let idx = row + x.to_u64()
+                if !blend {
+                    if z > zbuf[idx] {
+                        zbuf[idx] = z
+                        pixels[idx] = pack_opaque
+                    }
+                } else if z >= zbuf[idx] - 1e-6f32 {
+                    let dst = pixels[idx]
+                    let da = dst & 255u32
+                    if da == 0 {
+                        pixels[idx] = (t.r << 24) | (t.g << 16) | (t.b << 8) | a
+                    } else {
+                        let dr = (dst >> 24) & 255u32
+                        let dg = (dst >> 16) & 255u32
+                        let db = (dst >> 8) & 255u32
+                        let nr = (t.r * a + dr * inv_a + 127u32) / 255u32
+                        let ng = (t.g * a + dg * inv_a + 127u32) / 255u32
+                        let nb = (t.b * a + db * inv_a + 127u32) / 255u32
+                        let na = a + (da * inv_a + 127u32) / 255u32
+                        pixels[idx] = (nr << 24) | (ng << 16) | (nb << 8) | na
+                    }
+                }
+            }
+            e0 -= dy12
+            e1 -= dy20
+            e2 -= dy01
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Render a `Scene3d` into an RGBA pixel buffer (`RRGGBBAA` u32) and encode as RGBA PNG.
+pub fn render_scene_png(
+    scene: kicad_cli.models3d_glb.Scene3d,
+    board: kicad_cli.model.BoardModel,
+    o: RenderOptions,
+    transparent_bg: bool,
+) -> std.bytes.Bytes {
+    let w = o.width
+    let h = o.height
+    let total = (w * h).to_u64()
+    let pixels = Vec.with_capacity<u32>(total)
+    let zbuf = Vec.with_capacity<f32>(total)
+    if transparent_bg {
+        for _ in 0..total { pixels.push(0u32); zbuf.push(-1e30f32) }
+    } else {
+        // Subtle vertical dark-slate gradient matching KiCad opaque 3D background.
+        let hf = std.f64.max(1.0, (h - 1).to_f64())
+        for y in 0..h.to_u64() {
+            let t = y.to_f64() / hf
+            let r = (44.0 * (1.0 - t) + 26.0 * t + 0.5).to_u32()
+            let g = (50.0 * (1.0 - t) + 31.0 * t + 0.5).to_u32()
+            let b = (59.0 * (1.0 - t) + 38.0 * t + 0.5).to_u32()
+            let bg = (r << 24) | (g << 16) | (b << 8) | 255u32
+            for _ in 0..w.to_u64() { pixels.push(bg); zbuf.push(-1e30f32) }
+        }
+    }
+
+    let vm = view_matrix(o.side, o.rotate)
+
+    // Pass 1: compute world-space bounding box of scene (or focus region) and scene center.
+    let wmin = v3(1e30, 1e30, 1e30)
+    let wmax = v3(-1e30, -1e30, -1e30)
+    for node in scene.nodes {
+        let mid = node.1
+        if mid >= scene.meshes.len() { continue }
+        for prim in scene.meshes[mid] {
+            if prim.lines { continue }
+            let nverts = prim.positions.len() / 3
+            for vi in 0..nverts {
+                let lp = v3(prim.positions[vi * 3].to_f64(), prim.positions[vi * 3 + 1].to_f64(), prim.positions[vi * 3 + 2].to_f64())
+                let wp = m4_point(node.2.view_of(), lp)
+                wmin = v3(std.f64.min(wmin.x, wp.x), std.f64.min(wmin.y, wp.y), std.f64.min(wmin.z, wp.z))
+                wmax = v3(std.f64.max(wmax.x, wp.x), std.f64.max(wmax.y, wp.y), std.f64.max(wmax.z, wp.z))
+            }
+        }
+    }
+    if wmin.x > wmax.x {
+        return encode_rgba_png(w.to_u64(), h.to_u64(), pixels.view_of())
+    }
+
+    let center = v3_scale(v3_add(wmin, wmax), 0.5)
+    // Apply --pivot (in cm -> 0.01 m) relative to board center.
+    center = v3_add(center, v3(o.pivot.x * 0.01, o.pivot.z * 0.01, -o.pivot.y * 0.01))
+
+    // Optional --focus or --focus-bbox overrides camera framing bounds.
+    let fmin = v3(1e30, 1e30, 1e30)
+    let fmax = v3(-1e30, -1e30, -1e30)
+    let has_focus = false
+    if !o.focus_bbox.is_empty() {
+        if parse_bbox(o.focus_bbox) is .Some((x0, y0, x1, y1)) {
+            let m = o.margin_mm * 0.001
+            fmin = v3(x0 * 0.001 - m, wmin.y, y0 * 0.001 - m)
+            fmax = v3(x1 * 0.001 + m, wmax.y, y1 * 0.001 + m)
+            has_focus = true
+        }
+    } else if !o.focus.is_empty() {
+        let want: Vec<str> = []
+        for tok in o.focus.split(",") {
+            let s = tok.trim()
+            if !s.is_empty() { want.push(s.clone()) }
+        }
+        let m = o.margin_mm * 0.001 + 0.002
+        for fp in board.footprints {
+            if want.contains(fp.refdes) {
+                let fx = fp.x.to_f64() * 1e-9
+                let fz = fp.y.to_f64() * 1e-9
+                fmin = v3(std.f64.min(fmin.x, fx - m), wmin.y, std.f64.min(fmin.z, fz - m))
+                fmax = v3(std.f64.max(fmax.x, fx + m), wmax.y, std.f64.max(fmax.z, fz + m))
+                has_focus = true
+            }
+        }
+    }
+    if has_focus {
+        center = v3_scale(v3_add(fmin, fmax), 0.5)
+    }
+
+    // Compute camera-space bounding box of the framing box corners.
+    let bmin = if has_focus { fmin } else { wmin }
+    let bmax = if has_focus { fmax } else { wmax }
+    let cmin = v3(1e30, 1e30, 1e30)
+    let cmax = v3(-1e30, -1e30, -1e30)
+    for ix in [bmin.x, bmax.x] {
+        for iy in [bmin.y, bmax.y] {
+            for iz in [bmin.z, bmax.z] {
+                let cp = m3_mul_v(vm, v3_sub(v3(ix, iy, iz), center))
+                cmin = v3(std.f64.min(cmin.x, cp.x), std.f64.min(cmin.y, cp.y), std.f64.min(cmin.z, cp.z))
+                cmax = v3(std.f64.max(cmax.x, cp.x), std.f64.max(cmax.y, cp.y), std.f64.max(cmax.z, cp.z))
+            }
+        }
+    }
+
+    let span_x = std.f64.max(1e-5, cmax.x - cmin.x)
+    let span_y = std.f64.max(1e-5, cmax.y - cmin.y)
+    let span_z = std.f64.max(1e-5, cmax.z - cmin.z)
+    let pad = 0.90
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let ortho_scale = std.f64.min((wf * pad) / span_x, (hf * pad) / span_y) * o.zoom
+    let cam_dist = std.f64.max(span_x, std.f64.max(span_y, span_z)) * 2.2 + cmax.z
+    let persp_focal = std.f64.min(wf, hf) * 1.35 * o.zoom
+
+    let pan_x = o.pan.x * 0.01
+    let pan_y = o.pan.y * 0.01
+
+    let blend_tris: Vec<Tri2d> = []
+    for node in scene.nodes {
+        let mid = node.1
+        if mid >= scene.meshes.len() { continue }
+        let mat = node.2.view_of()
+        for prim in scene.meshes[mid] {
+            if prim.lines || prim.indices.len() < 3 { continue }
+            let nverts = prim.positions.len() / 3
+            let has_norms = prim.normals.len() == prim.positions.len()
+            let sxs = Vec.with_capacity<f64>(nverts)
+            let sys = Vec.with_capacity<f64>(nverts)
+            let szs = Vec.with_capacity<f64>(nverts)
+            let wps = Vec.with_capacity<Vec3>(nverts)
+            let wns = Vec.with_capacity<Vec3>(nverts)
+            for vi in 0..nverts {
+                let lp = v3(prim.positions[vi * 3].to_f64(), prim.positions[vi * 3 + 1].to_f64(), prim.positions[vi * 3 + 2].to_f64())
+                let wp = m4_point(mat, lp)
+                let cp = m3_mul_v(vm, v3_sub(wp, center))
+                let px = cp.x + pan_x
+                let py = cp.y + pan_y
+                let (sx, sy, sz) = if o.perspective {
+                    let depth = std.f64.max(1e-4, cam_dist - cp.z)
+                    (wf * 0.5 + (px / depth) * persp_focal, hf * 0.5 - (py / depth) * persp_focal, -depth)
+                } else {
+                    (wf * 0.5 + px * ortho_scale, hf * 0.5 - py * ortho_scale, cp.z)
+                }
+                sxs.push(sx); sys.push(sy); szs.push(sz)
+                wps.push(wp)
+                if has_norms {
+                    let ln = v3(prim.normals[vi * 3].to_f64(), prim.normals[vi * 3 + 1].to_f64(), prim.normals[vi * 3 + 2].to_f64())
+                    wns.push(m4_dir(mat, ln))
+                }
+            }
+            let a_u8 = (clamp01(prim.a.to_f64()) * 255.0 + 0.5).to_u32()
+            let is_blend = prim.blend || a_u8 < 255u32
+            let ti: u64 = 0
+            while ti + 2 < prim.indices.len() {
+                let i0 = prim.indices[ti].to_u64()
+                let i1 = prim.indices[ti + 1].to_u64()
+                let i2 = prim.indices[ti + 2].to_u64()
+                ti += 3
+                if i0 >= nverts || i1 >= nverts || i2 >= nverts { continue }
+                let wn = if has_norms {
+                    v3_norm(v3_add(wns[i0], v3_add(wns[i1], wns[i2])))
+                } else {
+                    v3_norm(v3_cross(v3_sub(wps[i1], wps[i0]), v3_sub(wps[i2], wps[i0])))
+                }
+                let nc = m3_mul_v(vm, wn)
+                let (cr, cg, cb) = shade_rgb(nc, wn, prim.r, prim.g, prim.b, prim.metallic, o)
+                let tri = Tri2d {
+                    x0: sxs[i0], y0: sys[i0], z0: szs[i0],
+                    x1: sxs[i1], y1: sys[i1], z1: szs[i1],
+                    x2: sxs[i2], y2: sys[i2], z2: szs[i2],
+                    r: cr, g: cg, b: cb, a: a_u8,
+                }
+                if is_blend {
+                    blend_tris.push(tri)
+                } else {
+                    raster_tri(mut pixels, mut zbuf, w, h, tri, false)
+                }
+            }
+        }
+    }
+    // Second pass: alpha-blended overlays (soldermask, glass, etc.).
+    for tri in blend_tris {
+        raster_tri(mut pixels, mut zbuf, w, h, tri, true)
+    }
+
+    encode_rgba_png(w.to_u64(), h.to_u64(), pixels.view_of())
+}
+
+// ---- Minimal pure-Blood 8-bit RGBA PNG encoder (color type 6, deflate fixed Huffman + RLE) ----
+
+priv struct Bits {
+    buf: std.bytes.Bytes
+    pending: u64 = 0
+    count: u64 = 0
+}
+
+priv fn put_bits(mut s: Bits, code: u32, len: u64) {
+    s.pending |= code.to_u64() << s.count
+    s.count += len
+    while s.count >= 8 {
+        s.buf.push_byte((s.pending & 255).to_u8())
+        s.pending >>= 8
+        s.count -= 8
+    }
+}
+
+priv fn rev_bits(value: u32, len: u64) -> u32 {
+    let out: u32 = 0
+    let v = value
+    for _ in 0..len { out = (out << 1) | (v & 1); v >>= 1 }
+    out
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8], table: [u32]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc: u32 = 0xffffffff
+    for i in 0..4 {
+        let b = tag.byte(i)
+        out.push_byte(b)
+        crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8)
+    }
+    out.push_bytes(data)
+    for b in data { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    out.push_u32_be(crc ^ 0xffffffff)
+}
+
+/// Emit fixed-Huffman distance-4 repeat for `count` identical RGBA pixels.
+priv fn repeat_rgba(mut s: Bits, count: u64) {
+    let remaining = count
+    // 64 RGBA pixels = 256 bytes, max deflate match is 258 bytes (64*4 = 256).
+    while remaining >= 64 {
+        // Length 256: code 284 (8 bits: 284-256 = 28 -> 7-bit? No, 280..287 are 8-bit: 192 + (code - 280))
+        // Length 256 is base 227 + extra 29? Actually code 284 has base 227, 5 extra bits (227..257), so 256 = 227 + 29.
+        put_bits(mut s, rev_bits(196, 8), 8)
+        put_bits(mut s, 29, 5)
+        // Distance 4: code 3 (5 bits, 0 extra bits), reversed 5-bit = 24.
+        put_bits(mut s, 24, 5)
+        remaining -= 64
+    }
+    if remaining == 0 { return }
+    let n = (remaining * 4).to_u32()
+    let code = 254u32 + n
+    let extra: u32 = 0
+    let base: u32 = 3
+    if n >= 11 {
+        extra = 1
+        base = 11
+        while n >= base + (4u32 << extra) {
+            base += 4u32 << extra
+            extra += 1
+        }
+        let slot = (n - base) >> extra
+        code = 261 + 4 * extra + slot
+        base += slot << extra
+    }
+    if code < 280 { put_bits(mut s, rev_bits(code - 256, 7), 7) }
+    else { put_bits(mut s, rev_bits(code - 88, 8), 8) }
+    if extra > 0 { put_bits(mut s, n - base, extra.to_u64()) }
+    // Distance 4 -> code 3 (5 bits, 0 extra bits) -> reversed 5 bits = 0b11000 = 24.
+    put_bits(mut s, 24, 5)
+}
+
+pub fn encode_rgba_png(width: u64, height: u64, pixels: [u32]) -> std.bytes.Bytes {
+    let literals: Vec<u32> = []
+    for i in 0..256 {
+        let v = i.to_u32()
+        literals.push(if v < 144 { rev_bits(48 + v, 8) } else { rev_bits(256 + v, 9) })
+    }
+    let s = Bits { buf: std.bytes.Bytes.with_capacity(4096) }
+    s.buf.push_bytes([120, 1]) // zlib header
+    put_bits(mut s, 3, 3) // final block, fixed Huffman
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    for y in 0..height {
+        put_bits(mut s, literals[0], 8) // filter type 0 (None)
+        b += a
+        let end = (y + 1) * width
+        while i < end {
+            let p = pixels[i]
+            let start = i
+            i += 1
+            while i < end && pixels[i] == p { i += 1 }
+            let n = i - start
+            let r = (p >> 24).to_u64()
+            let g = ((p >> 16) & 255).to_u64()
+            let bl = ((p >> 8) & 255).to_u64()
+            let al = (p & 255).to_u64()
+            for ch in [r, g, bl, al] {
+                put_bits(mut s, literals[ch], if ch < 144 { 8 } else { 9 })
+            }
+            if n > 1 { repeat_rgba(mut s, n - 1) }
+            // Exact Adler-32 over n repetitions of 4 bytes [r, g, bl, al].
+            let sum = r + g + bl + al
+            b += n * (4 * a + 4 * r + 3 * g + 2 * bl + al) + 4 * sum * n * (n - 1) / 2
+            a += n * sum
+        }
+        a = a % 65521
+        b = b % 65521
+    }
+    put_bits(mut s, 0, 7) // end-of-block
+    if s.count != 0 { s.buf.push_byte(s.pending.to_u8()) }
+    s.buf.push_u32_be(((b << 16) | a).to_u32())
+
+    let table: Vec<u32> = []
+    for k in 0..256 {
+        let v = k.to_u32()
+        for _ in 0..8 { v = if (v & 1) == 1 { (v >> 1) ^ 0xedb88320 } else { v >> 1 } }
+        table.push(v)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_bytes([8, 6, 0, 0, 0]) // 8-bit RGBA
+    png_chunk(mut out, "IHDR", ihdr.view_of(), table.view_of())
+    png_chunk(mut out, "IDAT", s.buf.view_of(), table.view_of())
+    png_chunk(mut out, "IEND", [], table.view_of())
+    move out
+}
+
+priv fn stem_of(path: str) -> str {
+    let leaf = kicad_cli.paths.leaf(path)
+    if leaf.ends_with(".kicad_pcb") { return leaf[0..leaf.len() - 10].clone() }
+    leaf
+}
+
+/// Entry point for `blood-kicad-cli pcb render <args...>`.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let o = match parse_args(args) {
+        .Ok(opts) => opts,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let stem = stem_of(o.input)
+    let out_template = if o.output.is_empty() { "${stem}.png" } else { o.output.clone() }
+    let low_out = out_template.lower()
+    if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") {
+        return BRIDGE
+    }
+    if o.variants.len() > 1 && !out_template.contains(r#"${VARIANT}"#) {
+        std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
+        return 1
+    }
+
+    let src = std.sys.Fs.read_text(o.input) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: cannot read ${o.input}")
+            return 2
+        }
+    }
+    let variants: Vec<str> = if o.variants.is_empty() { [""] } else { o.variants.clone() }
+    let dir = kicad_cli.paths.parent(o.input)
+
+    for variant in variants {
+        let board_src = src.clone()
+        if !variant.is_empty() {
+            if kicad_cli.board_variant.applied(board_src, variant) is .Some(v) && !v.text.is_empty() {
+                board_src = move v.text
+            }
+        }
+        let board = kicad_cli.model.checked_board(board_src, stem) catch {
+            kicad_sexpr.Bad { at } => {
+                std.sys.Stdio.eprintln("error: invalid board at byte $at in ${o.input}")
+                return 1
+            }
+        }
+        kicad_cli.models3d_glb.prepare_body(mut board)
+        let body = kicad_cli.mesh3d.board_body_prim_opts(board, 0, 0, true)
+        let glb_opts = kicad_cli.mesh3d.GlbOptions {
+            cut_vias: true,
+            include_pads: true,
+            include_tracks: true,
+            include_zones: true,
+            include_silkscreen: true,
+            include_soldermask: true,
+        }
+        let overlays = kicad_cli.mesh3d.glb_overlays(board, board_src, o.input, 0, 0, glb_opts) catch {
+            kicad_plot.Unsupported { .. } => []
+        }
+
+        // Apply board stackup colors if requested.
+        if o.use_stackup_colors {
+            let (mask_col, silk_col) = read_stackup_colors(board_src)
+            if mask_col is .Some(mc) {
+                if body is .Some(bp) {
+                    let b2 = bp.clone()
+                    b2.r = mc[0]; b2.g = mc[1]; b2.b = mc[2]
+                    body = .Some(move b2)
+                }
+                for k in 0..overlays.len() {
+                    if overlays[k].blend && overlays[k].a < 0.88f32 {
+                        overlays[k].r = mc[0]; overlays[k].g = mc[1]; overlays[k].b = mc[2]
+                    }
+                }
+            }
+            if silk_col is .Some(sc) {
+                for k in 0..overlays.len() {
+                    if overlays[k].blend && overlays[k].a >= 0.88f32 {
+                        overlays[k].r = sc[0]; overlays[k].g = sc[1]; overlays[k].b = sc[2]
+                    }
+                }
+            }
+        }
+
+        let told: Vec<kicad_cli.export3d.Told> = []
+        let (scene, _rc) = kicad_cli.models3d_glb.assemble_scene_told(
+            body,
+            board_src,
+            dir,
+            board.aux_x,
+            board.aux_y,
+            false,
+            false,
+            false,
+            kicad_cli.models3d_glb.Selection {},
+            overlays,
+            .None,
+            true,
+            mut told,
+            [],
+            true,
+        )
+        if scene.failed {
+            std.sys.Stdio.eprintln("error: failed to assemble 3D board scene for ${o.input}")
+            return 2
+        }
+
+        let transparent_bg = o.background != "opaque"
+        let png = render_scene_png(scene, board, o, transparent_bg)
+        let dest = if variant.is_empty() { out_template.clone() } else { out_template.replace(r#"${VARIANT}"#, variant) }
+        if !kicad_cli.paths.ensure_parent(dest) {
+            std.sys.Stdio.eprintln("error: cannot create directory for $dest")
+            return 1
+        }
+        let ok = try {
+            kicad_cli.paths.put_bytes(dest, png.into_vec())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("error: failed to write $dest")
+            return 1
+        }
+    }
+    0
+}

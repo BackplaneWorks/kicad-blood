@@ -1785,6 +1785,63 @@ pub fn combined_bounds(layers: &[GerbLayer]) -> Option<Rect> {
     acc
 }
 
+/// Collects highlightable X2 nets, components, and D-codes from visible layers, filtered
+/// case-insensitively by `query` (all whitespace-separated terms must match), and returns
+/// `(visible_chips, total_matching, any_attributes_exist)`.
+pub fn collect_highlight_targets(
+    layers: &[GerbLayer],
+    query: &str,
+    limit: usize,
+) -> (Vec<(String, GerbHighlight)>, usize, bool) {
+    let mut nets = BTreeSet::new();
+    let mut comps = BTreeSet::new();
+    let mut dcodes = BTreeSet::new();
+    for l in layers.iter().filter(|l| l.visible) {
+        for m in &l.meta {
+            if let Some(n) = &m.net {
+                nets.insert(n.clone());
+            }
+            if let Some(c) = &m.component {
+                comps.insert(c.clone());
+            }
+            if m.dcode >= 10 {
+                dcodes.insert(m.dcode);
+            }
+        }
+    }
+    let has_attrs = !nets.is_empty() || !comps.is_empty() || !dcodes.is_empty();
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let matches_query = |label: &str| {
+        if terms.is_empty() {
+            return true;
+        }
+        let lower = label.to_ascii_lowercase();
+        terms.iter().all(|t| lower.contains(t.as_str()))
+    };
+    let all = nets
+        .into_iter()
+        .map(|n| (format!("Net:{n}"), GerbHighlight::Net(n)))
+        .chain(
+            comps
+                .into_iter()
+                .map(|c| (format!("Comp:{c}"), GerbHighlight::Component(c))),
+        )
+        .chain(dcodes.into_iter().map(|d| (format!("D{d}"), GerbHighlight::Dcode(d))))
+        .filter(|(label, _)| matches_query(label));
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for item in all {
+        total += 1;
+        if out.len() < limit {
+            out.push(item);
+        }
+    }
+    (out, total, has_attrs)
+}
+
 // ---- GPUI Interactive Gerber Viewer
 
 pub struct GerbView {
@@ -1797,6 +1854,8 @@ pub struct GerbView {
     focus: FocusHandle,
     xray: bool,
     highlight: GerbHighlight,
+    highlight_query: String,
+    searching_highlight: bool,
     dragging: Option<[f64; 2]>,
     message: Option<String>,
 }
@@ -1839,6 +1898,8 @@ impl GerbView {
             focus: cx.focus_handle(),
             xray: true,
             highlight: GerbHighlight::None,
+            highlight_query: String::new(),
+            searching_highlight: false,
             dragging: None,
             message: None,
         }
@@ -1981,10 +2042,44 @@ impl GerbView {
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
+        if self.searching_highlight {
+            let ctrl = m.secondary();
+            match e.keystroke.key.as_str() {
+                "escape" => {
+                    if !self.highlight_query.is_empty() {
+                        self.highlight_query.clear();
+                    } else {
+                        self.searching_highlight = false;
+                    }
+                }
+                "enter" => self.searching_highlight = false,
+                "backspace" => {
+                    self.highlight_query.pop();
+                }
+                "v" if ctrl => {
+                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.highlight_query.push_str(t.trim());
+                    }
+                }
+                _ if !m.control && !m.alt && !m.platform && !m.function => {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        self.highlight_query.push_str(ch);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if m.control || m.alt || m.platform || m.function {
             return;
         }
         match e.keystroke.key.as_str() {
+            "/" => {
+                self.searching_highlight = true;
+                cx.notify();
+            }
             "home" | "f" => self.fit(cx),
             "x" => {
                 self.xray = !self.xray;
@@ -2116,39 +2211,11 @@ impl Render for GerbView {
             })
             .collect();
 
-        let mut nets = BTreeSet::new();
-        let mut comps = BTreeSet::new();
-        let mut dcodes = BTreeSet::new();
-        for l in self.layers.iter().filter(|l| l.visible) {
-            for m in &l.meta {
-                if let Some(n) = &m.net {
-                    nets.insert(n.clone());
-                }
-                if let Some(c) = &m.component {
-                    comps.insert(c.clone());
-                }
-                if m.dcode >= 10 {
-                    dcodes.insert(m.dcode);
-                }
-            }
-        }
-        let has_attrs = !nets.is_empty() || !comps.is_empty() || !dcodes.is_empty();
-        let highlight_chips: Vec<_> = nets
+        let (matched_targets, total_targets, has_attrs) =
+            collect_highlight_targets(&self.layers, &self.highlight_query, 120);
+        let hidden_targets = total_targets.saturating_sub(matched_targets.len());
+        let highlight_chips: Vec<_> = matched_targets
             .into_iter()
-            .take(32)
-            .map(|n| (format!("Net:{n}"), GerbHighlight::Net(n)))
-            .chain(
-                comps
-                    .into_iter()
-                    .take(32)
-                    .map(|c| (format!("Comp:{c}"), GerbHighlight::Component(c))),
-            )
-            .chain(
-                dcodes
-                    .into_iter()
-                    .take(32)
-                    .map(|d| (format!("D{d}"), GerbHighlight::Dcode(d))),
-            )
             .enumerate()
             .map(|(i, (label, target))| {
                 let active = self.highlight == target;
@@ -2164,6 +2231,7 @@ impl Render for GerbView {
                     .text_color(if active { t.accent() } else { t.dim() })
                     .child(SharedString::from(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.searching_highlight = false;
                         this.set_highlight(target.clone(), cx);
                     }))
             })
@@ -2263,8 +2331,12 @@ impl Render for GerbView {
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, e: &MouseDownEvent, window, _| {
+                                cx.listener(|this, e: &MouseDownEvent, window, cx| {
                                     this.focus.focus(window);
+                                    if this.searching_highlight {
+                                        this.searching_highlight = false;
+                                        cx.notify();
+                                    }
                                     this.dragging =
                                         Some([f32::from(e.position.x) as f64, f32::from(e.position.y) as f64]);
                                 }),
@@ -2296,6 +2368,8 @@ impl Render for GerbView {
                     .child(
                         div()
                             .w(px(260.))
+                            .min_h_0()
+                            .overflow_hidden()
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
@@ -2304,6 +2378,7 @@ impl Render for GerbView {
                             .border_color(t.line())
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_2()
                                     .py(px(5.))
                                     .bg(t.panel())
@@ -2316,10 +2391,22 @@ impl Render for GerbView {
                                         self.layers.len()
                                     ))),
                             )
-                            .child(div().flex_1().min_h_0().flex().flex_col().children(layer_rows))
+                            .child(
+                                div()
+                                    .id("gerb-layers-list")
+                                    .flex_1()
+                                    .min_h(px(140.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .children(layer_rows),
+                            )
                             .when(has_attrs, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink()
+                                        .min_h_0()
+                                        .max_h(px(260.))
                                         .p_2()
                                         .bg(t.panel())
                                         .border_t_1()
@@ -2329,6 +2416,7 @@ impl Render for GerbView {
                                         .gap_1()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -2338,29 +2426,90 @@ impl Render for GerbView {
                                                         .text_color(t.faint())
                                                         .child("HIGHLIGHT (X2 / D-CODE)"),
                                                 )
-                                                .when(self.highlight != GerbHighlight::None, |b| {
-                                                    b.child(
-                                                        div()
-                                                            .id("gv-hl-clear")
-                                                            .px(px(4.))
-                                                            .cursor_pointer()
-                                                            .text_size(px(10.))
-                                                            .text_color(t.warn())
-                                                            .child("Clear")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.highlight = GerbHighlight::None;
-                                                                this.rebuild();
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                }),
+                                                .when(
+                                                    self.highlight != GerbHighlight::None
+                                                        || !self.highlight_query.is_empty(),
+                                                    |b| {
+                                                        b.child(
+                                                            div()
+                                                                .id("gv-hl-clear")
+                                                                .px(px(4.))
+                                                                .cursor_pointer()
+                                                                .text_size(px(10.))
+                                                                .text_color(t.warn())
+                                                                .child("Clear")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.highlight = GerbHighlight::None;
+                                                                    this.highlight_query.clear();
+                                                                    this.searching_highlight = false;
+                                                                    this.rebuild();
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    },
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .id("gv-hl-search")
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .py(px(3.))
+                                                .cursor_text()
+                                                .bg(t.bg())
+                                                .border_1()
+                                                .border_color(if self.searching_highlight {
+                                                    t.accent()
+                                                } else {
+                                                    t.line()
+                                                })
+                                                .text_size(px(10.))
+                                                .text_color(if self.highlight_query.is_empty() {
+                                                    t.faint()
+                                                } else {
+                                                    t.text()
+                                                })
+                                                .child(SharedString::from(
+                                                    if self.highlight_query.is_empty() {
+                                                        if self.searching_highlight {
+                                                            "Type to filter nets, parts, D-codes…".to_owned()
+                                                        } else {
+                                                            "Filter nets, parts, D-codes (/)…".to_owned()
+                                                        }
+                                                    } else if self.searching_highlight {
+                                                        format!("{}|", self.highlight_query)
+                                                    } else {
+                                                        self.highlight_query.clone()
+                                                    },
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.focus.focus(window);
+                                                    this.searching_highlight = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("gerb-highlight-list")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scroll()
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap_1()
-                                                .children(highlight_chips),
+                                                .children(highlight_chips)
+                                                .when(hidden_targets > 0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w_full()
+                                                            .pt(px(2.))
+                                                            .text_size(px(10.))
+                                                            .text_color(t.faint())
+                                                            .child(SharedString::from(format!(
+                                                                "+{hidden_targets} more — type to filter"
+                                                            ))),
+                                                    )
+                                                }),
                                         ),
                                 )
                             }),
@@ -2878,5 +3027,34 @@ M02*
             cpolys.iter().any(|p| point_in_poly([5.0 + 2.490 * cap_ang.cos(), 2.490 * cap_ang.sin()], p)),
             "point at r=2.490 mm on 5 mm stroke cap must lie inside X-Ray contour"
         );
+    }
+
+    #[test]
+    fn highlight_filter_reaches_nets_parts_and_dcodes_past_32() {
+        let mut gbr = String::from("%FSLAX46Y46*%\n%MOMM*%\n");
+        for d in 10..=42 {
+            gbr.push_str(&format!("%ADD{d}C,0.5*%\n"));
+        }
+        for i in 1..=33 {
+            let d = 9 + i;
+            let net = if i == 33 { "GND".to_owned() } else { format!("A_NET_{i:02}") };
+            let comp = format!("U{i:02}");
+            gbr.push_str(&format!("%TO.N,{net}*%\n%TO.C,{comp}*%\nD{d}*\nX{}Y0D03*\n", i * 1_000_000));
+        }
+        gbr.push_str("M02*\n");
+        let layer = parse_gerber(PathBuf::from("many.gtl"), &gbr).unwrap();
+
+        let (gnd, gnd_total, has) = collect_highlight_targets(std::slice::from_ref(&layer), "gnd", 120);
+        assert!(has);
+        assert_eq!(gnd_total, 1);
+        assert_eq!(gnd, vec![("Net:GND".to_owned(), GerbHighlight::Net("GND".into()))]);
+
+        let (d42, d42_total, _) = collect_highlight_targets(std::slice::from_ref(&layer), "d42", 120);
+        assert_eq!(d42_total, 1);
+        assert_eq!(d42, vec![("D42".to_owned(), GerbHighlight::Dcode(42))]);
+
+        let (u33, u33_total, _) = collect_highlight_targets(std::slice::from_ref(&layer), "u33", 120);
+        assert_eq!(u33_total, 1);
+        assert_eq!(u33, vec![("Comp:U33".to_owned(), GerbHighlight::Component("U33".into()))]);
     }
 }
