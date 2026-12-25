@@ -1,0 +1,443 @@
+/// What KiCad's exporter of 3D files makes solid on each layer of a board: copper by net, pads one by one,
+/// silkscreen, and solder mask as what is left of the board around its openings. EXPORTER_STEP::buildBoard3DShapes.
+namespace kicad_plot
+
+/// Copper on the wall of a plated hole.
+pub const PLATING: i64 = 25000
+
+pub struct SolidWish {
+    /// The layers to draw, by number.
+    pub layers: Vec<u64>
+    pub pads: bool = false
+    pub tracks: bool = false
+    pub zones: bool = false
+    pub mask: bool = false
+    pub fill_vias: bool = false
+    /// Names of nets, with `*` and `?`. None for all.
+    pub nets: Vec<str> = []
+    /// Round openings of machined holes: the layer, the middle and the diameter.
+    pub cuts: Vec<(u64, P, i64)> = []
+    /// The board, without arcs.
+    pub outline: PolySet
+}
+
+pub struct LayerArea { pub layer: u64, pub net: str, pub area: PolySet }
+
+/// A pad: its copper on each layer and, where plated, the middle line and the width of its hole. A pad
+/// cut by the edge of the board has the cut hole as `wall` instead.
+pub struct PadSolid { pub part: u64, pub number: str, pub net: str, pub at: P, pub lands: Vec<(u64, PolySet)> = [], pub bore: Option<(P, P, i64)> = .None, pub wall: Option<PolySet> = .None }
+
+pub struct SolidLayers { pub areas: Vec<LayerArea>, pub pads: Vec<PadSolid> }
+
+/// Whether a name is what is asked for: `*` stands for anything and `?` for one letter.
+pub fn name_fits(name: str, pattern: str) -> bool {
+    let (s, p) = (std.bytes.of_str(name), std.bytes.of_str(pattern))
+    let (i, j) = (0u64, 0u64)
+    let back: Option<(u64, u64)> = .None
+    while i < s.len() {
+        if j < p.len() && p[j] == '*' {
+            back = .Some((i, j))
+            j += 1
+        } else if j < p.len() && (p[j] == '?' || p[j] == s[i]) {
+            i += 1
+            // A letter may take more than one byte.
+            if p[j] == '?' { while i < s.len() && s[i] & 0xC0 == 0x80 { i += 1 } }
+            j += 1
+        } else if back is .Some(b) {
+            i = b.0 + 1
+            j = b.1 + 1
+            back = .Some((i, b.1))
+        } else { return false }
+    }
+    while j < p.len() && p[j] == '*' { j += 1 }
+    j == p.len()
+}
+
+fn SolidWish.takes(w: SolidWish, net: str) -> bool {
+    if w.nets.is_empty() { return true }
+    for p in w.nets { if name_fits(net, p) { return true } }
+    false
+}
+
+// TestSegmentHit with some room.
+fn is_beside(p: P, a: P, b: P, room: i64) -> bool {
+    let (l, r, t, u) = (low(a.x, b.x), high(a.x, b.x), low(a.y, b.y), high(a.y, b.y))
+    if t - p.y > room || p.y - u > room || l - p.x > room || p.x - r > room { return false }
+    if a.x == b.x && p.y > t && p.y < u { return magnitude(a.x - p.x).to_i64() <= room }
+    if a.y == b.y && p.x > l && p.x < r { return magnitude(a.y - p.y).to_i64() <= room }
+    let d = minus(b, a)
+    let q = minus(p, a)
+    let along = d.x * q.x + d.y * q.y
+    let long = d.x * d.x + d.y * d.y
+    let limit = (room + 1) * (room + 1)
+    if long == 0 || along <= 0 { return q.x * q.x + q.y * q.y < limit }
+    if along >= long { return (p.x - b.x) * (p.x - b.x) + (p.y - b.y) * (p.y - b.y) < limit }
+    let cross = d.x.to_f64() * q.y.to_f64() - d.y.to_f64() * q.x.to_f64()
+    near(cross * cross / long.to_f64()) < limit
+}
+
+// SHAPE_LINE_CHAIN::Simplify of a closed ring.
+fn eased_ring(ring: [P], room: i64) -> Vec<P> {
+    let n = ring.len()
+    let out: Vec<P> = []
+    if n < 3 {
+        for p in ring { out.push(p) }
+        return out
+    }
+    let start: u64 = 0
+    while start < n {
+        out.push(ring[start])
+        let end = (start + 2) % n
+        while end != start {
+            let k = (start + 1) % n
+            while k != end && is_beside(ring[k], ring[start], ring[end], room) { k = (k + 1) % n }
+            if k != end { break }
+            end = (end + 1) % n
+        }
+        if end == (start + 2) % n { start += 1 } else {
+            let next = (end + n - 1) % n
+            if next <= start { break }
+            start = next
+        }
+    }
+    if out.len() == 1 { out.push(ring[n - 1]) }
+    out
+}
+
+fn PolySet.eased(s: PolySet, room: i64) -> PolySet {
+    let out = PolySet.new()
+    for poly in s.polys {
+        let one: Vec<Vec<P>> = []
+        for ring in poly { one.push(eased_ring(ring, room)) }
+        out.polys.push(one)
+    }
+    out
+}
+
+struct SolidNets { at: Map<(u64, str), u64>, all: Vec<LayerArea> }
+
+fn SolidNets.place(mut s: SolidNets, layer: u64, net: str) -> u64 {
+    if s.at.lookup((layer, net.clone())) is .Some(k) { return k }
+    s.at.insert((layer, net.clone()), s.all.len())
+    s.all.push(LayerArea { layer, net: net.clone(), area: PolySet.new() })
+    s.all.len() - 1
+}
+
+fn SolidNets.add(mut s: SolidNets, layer: u64, net: str, move more: PolySet) {
+    if more.polys.is_empty() { return }
+    let k = s.place(layer, net)
+    s.all[k].area.append(move more)
+}
+
+// A graphic, text or table on its own layer.
+fn BoardPlot.solid_item(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut out: PolySet) fails { Unsupported } {
+    let i = t.node
+    let kind = b.d.name(i).to_owned()
+    if kind == "dimension" || kind == "target" || kind == "zone" { return }
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
+        if part != NOWHERE { return }
+        for cell in b.table_cells(i) { b.text_areas(cell, b.d.said(cell, 0), part, layer, mut out)? }
+        for (p, q, line) in b.table_lines(i, part)? {
+            let width = b.d.length(b.d.kid(line, "stroke"), "width")
+            out.oval(p, q, width, b.error, 0)
+        }
+        return
+    }
+    if kind == "gr_text" || kind == "fp_text" || kind == "property" {
+        b.text_areas(i, b.d.said(i, if kind == "gr_text" { 0 } else { 1 }), part, layer, mut out)?
+        return
+    }
+    if is_text_box(kind) {
+        if b.has_border(i) {
+            let width = b.d.length(b.d.kid(i, "stroke"), "width")
+            let r = b.frame_of(i, part)?
+            for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, b.error, 0) }
+        }
+        b.text_areas(i, b.d.said(i, 0), part, layer, mut out)?
+        return
+    }
+    if kind == "barcode" { return b.item_areas(t, part, layer, mut out)? }
+    // Only graphics of the board itself have dashes and endings here.
+    if part == NOWHERE && (is_dashed(b.d.string(b.d.kid(i, "stroke"), "type")) || b.has_endings(i)) {
+        let c = Canvas.new(1000000.0)
+        c.dash_ratio = b.dash_ratio
+        c.gap_ratio = b.gap_ratio
+        b.shape(mut c, i, t.on, part, layer)?
+        b.areas(c, mut out)?
+        return
+    }
+    let d = b.read_drawn(i, t.on, part, false, true)?
+    let hatch = b.hatch_kind(i)
+    if hatch is .Some(_) { d.solid = false }
+    out.drawn(d, 0, b.error, true)?
+    if hatch is .Some(_) { out.append(b.hatch_ink(i, t.on, part)?) }
+}
+
+// PAD::GetSolderMaskExpansion.
+fn BoardPlot.pad_mask_room(b: BoardPlot, k: u64, x: u64, layer: u64) -> i64 fails { Unsupported } {
+    let pad = b.parts[k].pads[x]
+    if !pad.on.copper() { return 0 }
+    if b.margin_rules { fail Unsupported { what: "margin rule" } }
+    let size = b.face(pad.node, layer).size
+    high(b.d.given(pad.node, "solder_mask_margin") ?? b.d.given(b.parts[k].node, "solder_mask_margin") ?? b.mask_margin, -(low(size.x, size.y) / 2))
+}
+
+fn BoardPlot.solid_pads(mut b: BoardPlot, w: SolidWish, k: u64, mut holes: Vec<PolySet>, mut s: SolidNets, mut pads: Vec<PadSolid>) fails { Unsupported } {
+    for x in 0..b.parts[k].pads.len() {
+        let pad = b.parts[k].pads[x]
+        let i = pad.node
+        let bore = b.pad_bore(k, i)
+        if bore is .Some(h) {
+            let hole = PolySet.new()
+            hole.oval(h.0, h.1, h.2, b.error, 0)
+            let tight = hole.grown(-PLATING / 2, .Round, b.error)
+            for l in w.layers { if pad.on.has(l) { holes[l].append(tight.clone()) } }
+            for l in [F_SILK, B_SILK] { holes[l].append(hole.clone()) }
+        }
+        let net = b.net_of(i)
+        if !w.takes(net) || !w.pads { continue }
+        let kind = b.d.word(i, 1)
+        let edge = b.d.string(i, "property") == "pad_prop_castellated"
+        let at = b.parts[k].world(b.d.spot(i, "at"))
+        let one = PadSolid { part: k, number: b.d.word(i, 0), net: net.clone(), at }
+        for l in w.layers {
+            if !is_copper(l) || !pad.on.has(l) || !b.has_copper(k, x, l)? { continue }
+            let area = PolySet.new()
+            b.pad_spread(k, x, l, 0, b.error, mut area)?
+            if edge { area = area.with(.Intersect, w.outline) }
+            if !area.polys.is_empty() { one.lands.push((l, area.simplified())) }
+        }
+        if kind == "thru_hole" && pad.on.has(F_CU) && pad.on.has(B_CU) && bore is .Some(h) {
+            if edge {
+                let hole = PolySet.new()
+                hole.oval(h.0, h.1, h.2, b.error, 0, true)
+                one.wall = .Some(hole.with(.Intersect, w.outline).simplified())
+            } else { one.bore = .Some(h) }
+        }
+        if !one.lands.is_empty() || one.bore.is_some() || one.wall.is_some() { pads.push(move one) }
+        if !w.mask { continue }
+        for (l, cu) in [(F_MASK, F_CU), (B_MASK, B_CU)] {
+            if !pad.on.has(l) { continue }
+            let open = PolySet.new()
+            b.pad_spread(k, x, cu, b.pad_mask_room(k, x, cu)?, b.error, mut open)?
+            s.add(l, "", open)
+        }
+    }
+}
+
+// The graphics of a part. Those on copper belong to the net of the pad they touch.
+fn BoardPlot.solid_part(mut b: BoardPlot, w: SolidWish, k: u64, mut s: SolidNets) fails { Unsupported } {
+    for l in w.layers {
+        if is_copper(l) && !w.tracks { continue }
+        let all = PolySet.new()
+        let things: Vec<Thing> = []
+        for t in b.parts[k].texts { things.push(t) }
+        for t in b.parts[k].shapes { things.push(t) }
+        for t in things {
+            if !t.on.has(l) || b.main_layer(t.node, t.on) != l { continue }
+            let kind = b.d.name(t.node)
+            let role = if kind == "fp_text" { b.d.word(t.node, 0).lower() } else { "" }
+            if kind == "property" || role == "reference" || role == "value" {
+                if b.is_hidden(t.node) { continue }
+            } else if b.parts[k].own.has(l) { continue }
+            b.solid_item(t, k, l, mut all)?
+        }
+        if !is_copper(l) {
+            s.add(l, "", all)
+            continue
+        }
+        let pads: Vec<(str, PolySet)> = []
+        if !all.polys.is_empty() {
+            for x in 0..b.parts[k].pads.len() {
+                let i = b.parts[k].pads[x].node
+                let net = b.net_of(i)
+                if !b.parts[k].pads[x].on.has(l) || !w.takes(net) { continue }
+                let area = PolySet.new()
+                b.pad_spread(k, x, l, 0, b.error, mut area)?
+                pads.push((net, move area))
+            }
+        }
+        for poly in all.polys {
+            let one = PolySet { polys: [poly.clone()] }
+            let found: Option<u64> = .None
+            for n in 0..pads.len() { if !one.with(.Intersect, pads[n].1).polys.is_empty() { found = .Some(n); break } }
+            if found is .Some(n) { s.add(l, pads[n].0, one) } else if w.nets.is_empty() { s.add(l, "", one) }
+        }
+    }
+}
+
+fn BoardPlot.solid_ways(mut b: BoardPlot, w: SolidWish, mut holes: Vec<PolySet>, mut s: SolidNets) fails { Unsupported } {
+    if w.mask && b.margin_rules { fail Unsupported { what: "margin rule" } }
+    for t in b.tracks {
+        let width = b.d.length(t.node, "width")
+        let net = b.net_of(t.node)
+        for l in w.layers {
+            if !t.on.has(l) { continue }
+            let wide = width
+            if is_copper(l) { if !w.tracks || !w.takes(net) { continue } } else {
+                wide += 2 * high(b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin, -(width / 2))
+            }
+            let one = PolySet.new()
+            let (p, q) = (b.d.spot(t.node, "start"), b.d.spot(t.node, "end"))
+            if b.d.name(t.node) == "arc" { one.arc(p, b.d.spot(t.node, "mid"), q, wide, b.error, true) } else { one.oval(p, q, wide, b.error, 0) }
+            s.add(l, if is_copper(l) { net.clone() } else { "" }, one)
+        }
+    }
+    for t in b.vias {
+        let at = b.d.spot(t.node, "at")
+        let drill = b.d.length(t.node, "drill")
+        let net = b.net_of(t.node)
+        let copper = w.tracks && w.takes(net)
+        let hole = PolySet.new()
+        if drill > 0 { hole.oval(at, at, drill, b.error, 0) }
+        let tight = hole.grown(-PLATING / 2, .Round, b.error)
+        for l in w.layers {
+            if !t.on.has(l) { continue }
+            let one = PolySet.new()
+            if is_copper(l) {
+                if !copper { continue }
+                one.circle(at, if b.via_is_ringed(t.node, l)? { b.via_width(t.node, l) / 2 } else { drill / 2 }, b.error, 0)
+            } else if l == F_MASK || l == B_MASK { one.circle(at, b.via_here(t.node, l)? / 2, b.error, 0) } else { continue }
+            s.add(l, if is_copper(l) { net.clone() } else { "" }, one)
+            holes[l].append(tight.clone())
+        }
+        if w.fill_vias || b.via_is_shut(t.node) { continue }
+        if t.on.has(F_CU) { holes[F_SILK].append(hole.clone()) }
+        if t.on.has(B_CU) { holes[B_SILK].append(hole.clone()) }
+    }
+}
+
+// Whether a via is filled or capped, by its own word or the board's.
+fn BoardPlot.via_is_shut(b: BoardPlot, i: u64) -> bool {
+    for word in ["filling", "capping"] {
+        let own = b.d.string(i, word)
+        if own == "yes" || own != "no" && b.d.string(b.d.kid(0, "setup"), word) == "yes" { return true }
+    }
+    false
+}
+
+fn BoardPlot.solid_zones(mut b: BoardPlot, w: SolidWish, mut s: SolidNets) {
+    for t in b.zones {
+        if b.d.kid(t.node, "keepout") != NOWHERE { continue }
+        let net = b.net_of(t.node)
+        if t.on.copper() && !w.takes(net) { continue }
+        for l in w.layers {
+            if !t.on.has(l) || !w.zones && l != F_MASK && l != B_MASK { continue }
+            let one = PolySet.new()
+            let j = t.node + 2
+            while j < b.d.n[t.node].after {
+                let now = j
+                j = b.d.n[j].after
+                if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
+                let own = b.d.string(now, "layer")
+                if own.is_empty() || layer_number(own) == l { one.add(b.d.outline(now)) }
+            }
+            if b.old_fill(t.node) is .Some(old) { one = old }
+            if !one.polys.is_empty() { s.add(l, net, one.reopened().eased(50)) }
+        }
+    }
+}
+
+fn BoardPlot.solid_drawings(mut b: BoardPlot, w: SolidWish, mut s: SolidNets) fails { Unsupported } {
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        let l = b.main_layer(t.node, t.on)
+        if !w.layers.contains(l) || is_copper(l) && !w.tracks { continue }
+        let kind = b.d.name(t.node).to_owned()
+        let shape = kind.starts_with("gr_") && kind != "gr_text" && !is_text_box(kind)
+        let net = if shape && is_copper(l) { b.net_of(t.node) } else { "" }
+        if shape && is_copper(l) && !w.takes(net) { continue }
+        let one = PolySet.new()
+        b.solid_item(t, NOWHERE, l, mut one)?
+        s.add(l, net, one)
+        if !shape || !w.mask || !is_copper(l) { continue }
+        for m in [F_MASK, B_MASK] {
+            if !t.on.has(m) { continue }
+            let open = PolySet.new()
+            b.item_areas(t, NOWHERE, m, mut open)?
+            s.add(m, "", open)
+        }
+    }
+}
+
+/// The areas to make solid, layer by layer in the order asked for and by the names of their nets.
+pub fn BoardPlot.solid_layers(mut b: BoardPlot, w: SolidWish) -> SolidLayers fails { Unsupported } {
+    let (refs, values, hide, sketch) = (b.o.refs, b.o.values, b.o.hide_dnp, b.o.sketch_dnp)
+    b.o.refs = true
+    b.o.values = true
+    b.o.hide_dnp = false
+    b.o.sketch_dnp = false
+    b.drew = []
+    for _ in 0..b.parts.len() { b.drew.push(false) }
+    let holes: Vec<PolySet> = []
+    for _ in 0..64 { holes.push(PolySet.new()) }
+    let s = SolidNets { at: Map.new(), all: [] }
+    let pads: Vec<PadSolid> = []
+    for k in 0..b.parts.len() {
+        b.solid_pads(w, k, mut holes, mut s, mut pads)?
+        b.solid_part(w, k, mut s)?
+    }
+    b.solid_ways(w, mut holes, mut s)?
+    b.solid_drawings(w, mut s)?
+    b.solid_zones(w, mut s)
+    for (l, at, wide) in w.cuts { holes[l].circle(at, wide / 2, b.error, 0) }
+    b.o.refs = refs
+    b.o.values = values
+    b.o.hide_dnp = hide
+    b.o.sketch_dnp = sketch
+    let out: Vec<LayerArea> = []
+    // Every set is simplified once more at the end: that moves where rings start, and arcs are looked for from there.
+    for l in w.layers {
+        let gone = std.mem.take(mut holes[l].polys)
+        let cut = PolySet { polys: move gone }.simplified()
+        let mine: Vec<LayerArea> = []
+        for a in s.all { if a.layer == l { mine.push(LayerArea { layer: l, net: a.net.clone(), area: a.area.clone().simplified().eased(3000).simplified() }) } }
+        mine.sort_by(|p, q| p.net.cmp(q.net))
+        if l == F_MASK || l == B_MASK {
+            let coat = w.outline.clone()
+            for a in mine { coat = coat.with(.Subtract, a.area) }
+            if !cut.polys.is_empty() { coat = coat.with(.Subtract, cut) }
+            out.push(LayerArea { layer: l, net: "", area: coat.simplified() })
+            continue
+        }
+        let spots: Vec<Box> = []
+        for h in cut.polys { spots.push(box_around(h[0])) }
+        for a in mine {
+            let area = a.area.clone()
+            if !cut.polys.is_empty() { area = area.with(.Subtract, cut.level_with(spots, area)) }
+            out.push(LayerArea { layer: l, net: a.net.clone(), area: area.with(.Intersect, w.outline).simplified() })
+        }
+    }
+    SolidLayers { areas: out, pads }
+}
+
+test "names with wildcards" {
+    assert name_fits("GND", "GND") && name_fits("/a/VCC", "*VCC") && name_fits("NET1", "NET?") && name_fits("", "*")
+    assert !name_fits("GNDA", "GND") && !name_fits("NET", "NET?") && name_fits("abcabd", "*ab?") && !name_fits("gnd", "GND")
+}
+
+/// The hole of a pad: its middle line, its width, and whether its wall is plated.
+@derive(Copy)
+pub struct PadBore { pub a: P, pub b: P, pub width: i64, pub plated: bool }
+
+pub fn BoardPlot.pad_bores(b: BoardPlot) -> Vec<PadBore> {
+    let out: Vec<PadBore> = []
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            let i = b.parts[k].pads[x].node
+            if b.pad_bore(k, i) is .Some(h) { if h.2 > 1 { out.push(PadBore { a: h.0, b: h.1, width: h.2, plated: b.d.word(i, 1) == "thru_hole" }) } }
+        }
+    }
+    out
+}
+
+/// Whether the board has a layer.
+pub fn BoardPlot.has_layer(b: BoardPlot, layer: u64) -> bool { b.enabled.has(layer) }
+
+/// How far from their curves polygons may stay.
+pub fn BoardPlot.closeness(b: BoardPlot) -> i64 { b.error }
+
+pub fn BoardPlot.reference_of(b: BoardPlot, part: u64) -> str { b.parts[part].reference.clone() }
+
+/// The edges of the board, each followed by its cutouts. Empty where they do not close.
+pub fn BoardPlot.board_edges(b: BoardPlot) -> PolySet { b.edge_polys() ?? PolySet.new() }

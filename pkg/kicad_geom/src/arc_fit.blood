@@ -1,0 +1,335 @@
+/// Rings of straight sides turned back into the arcs they were made from, as KiCad's STEP exporter
+/// (`approximateLineChainWithArcs`) finds them.
+namespace kicad_geom.arcs
+
+
+priv const TURN: f64 = 6.283185307179586
+/// How far a point may lie off the circle, in nanometres.
+priv const OFF: f64 = 1000.0
+
+/// A side of a ring, in whatever unit. `turn` is 0 for a straight one, 1 for an arc against the clock and -1 for one with it.
+/// An arc that ends where it starts is a whole circle.
+@derive(Copy)
+pub struct Side {
+    pub ax: f64, pub ay: f64, pub bx: f64, pub by: f64
+    pub cx: f64 = 0.0, pub cy: f64 = 0.0, pub r: f64 = 0.0
+    pub turn: i64 = 0
+}
+
+@derive(Copy)
+priv enum Piece { Spot(kicad_geom.clip.P), Bow(kicad_geom.clip.P, kicad_geom.clip.P, kicad_geom.clip.P), Hoop(kicad_geom.clip.P, kicad_geom.clip.P) }
+
+@derive(Copy)
+priv struct Round { a: kicad_geom.clip.P, m: kicad_geom.clip.P, b: kicad_geom.clip.P, x: f64, y: f64, r: f64, start: f64, sweep: f64 }
+
+priv fn gap(a: kicad_geom.clip.P, b: kicad_geom.clip.P) -> f64 { std.f64.hypot((a.x - b.x).to_f64(), (a.y - b.y).to_f64()) }
+
+priv fn same(a: kicad_geom.clip.P, b: kicad_geom.clip.P) -> bool { a.x == b.x && a.y == b.y }
+
+/// The middle of the circle through three points.
+pub fn middle(ax: f64, ay: f64, mx: f64, my: f64, bx: f64, by: f64) -> Option<(f64, f64)> {
+    let (px, py) = (ax - mx, ay - my)
+    let (qx, qy) = (bx - mx, by - my)
+    let d = 2.0 * (px * qy - py * qx)
+    if d == 0.0 { return .None }
+    let (p, q) = (px * px + py * py, qx * qx + qy * qy)
+    .Some((mx + (qy * p - py * q) / d, my + (px * q - qx * p) / d))
+}
+
+priv fn round_of(a: kicad_geom.clip.P, m: kicad_geom.clip.P, b: kicad_geom.clip.P) -> Option<Round> {
+    if same(a, b) {
+        // All the way round: the middle point is right across.
+        let (x, y) = ((a.x + m.x).to_f64() / 2.0, (a.y + m.y).to_f64() / 2.0)
+        return .Some(Round { a, m, b, x, y, r: std.f64.hypot(a.x.to_f64() - x, a.y.to_f64() - y), start: std.f64.atan2(a.y.to_f64() - y, a.x.to_f64() - x), sweep: TURN })
+    }
+    let (x, y) = middle(a.x.to_f64(), a.y.to_f64(), m.x.to_f64(), m.y.to_f64(), b.x.to_f64(), b.y.to_f64())?
+    let start = std.f64.atan2(a.y.to_f64() - y, a.x.to_f64() - x)
+    let sweep = std.f64.atan2(b.y.to_f64() - y, b.x.to_f64() - x) - start
+    let left = (m.x - a.x).to_f64() * (b.y - a.y).to_f64() - (m.y - a.y).to_f64() * (b.x - a.x).to_f64() < 0.0
+    // The middle point is to the right of the way across on an arc against the clock.
+    if left {
+        while sweep >= 0.0 { sweep -= TURN }
+        while sweep < -TURN { sweep += TURN }
+    } else {
+        while sweep <= 0.0 { sweep += TURN }
+        while sweep > TURN { sweep -= TURN }
+    }
+    .Some(Round { a, m, b, x, y, r: std.f64.hypot(a.x.to_f64() - x, a.y.to_f64() - y), start, sweep })
+}
+
+priv fn Round.holds(c: Round, x: f64, y: f64) -> bool {
+    let at = std.f64.atan2(y - c.y, x - c.x) - c.start
+    if c.sweep > 0.0 {
+        while at < 0.0 { at += TURN }
+        while at >= TURN { at -= TURN }
+        at <= c.sweep
+    } else {
+        while at > 0.0 { at -= TURN }
+        while at <= -TURN { at += TURN }
+        at >= c.sweep
+    }
+}
+
+priv fn close(x: f64, y: f64, p: kicad_geom.clip.P) -> bool { (x - p.x.to_f64()) * (x - p.x.to_f64()) + (y - p.y.to_f64()) * (y - p.y.to_f64()) <= 2.0 }
+
+/// Whether an arc meets a side anywhere but where one goes on into the other.
+priv fn Round.meets(c: Round, a: kicad_geom.clip.P, b: kicad_geom.clip.P) -> bool {
+    let (px, py) = (a.x.to_f64() - c.x, a.y.to_f64() - c.y)
+    let (dx, dy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let long = dx * dx + dy * dy
+    if long == 0.0 { return false }
+    let along = -(px * dx + py * dy) / long
+    let (nx, ny) = (px + along * dx, py + along * dy)
+    let far = nx * nx + ny * ny
+    if far > c.r * c.r { return false }
+    let half = std.f64.sqrt((c.r * c.r - far) / long)
+    for t in [along - half, along + half] {
+        if t < 0.0 || t > 1.0 { continue }
+        let (x, y) = (a.x.to_f64() + t * dx, a.y.to_f64() + t * dy)
+        if same(c.b, a) && close(x, y, a) || same(b, c.a) && close(x, y, b) { continue }
+        if c.holds(x, y) { return true }
+    }
+    false
+}
+
+priv fn Round.crosses(c: Round, o: Round) -> bool {
+    let (dx, dy) = (o.x - c.x, o.y - c.y)
+    let d = std.f64.hypot(dx, dy)
+    if d == 0.0 || d > c.r + o.r || d < std.f64.abs(c.r - o.r) { return false }
+    let along = (d * d + c.r * c.r - o.r * o.r) / (2.0 * d)
+    let up = std.f64.sqrt(std.f64.max(0.0, c.r * c.r - along * along))
+    for s in [-1.0f64, 1.0] {
+        let x = c.x + (along * dx - s * up * dy) / d
+        let y = c.y + (along * dy + s * up * dx) / d
+        if same(c.b, o.a) && close(x, y, c.b) || same(o.b, c.a) && close(x, y, o.b) { continue }
+        if c.holds(x, y) && o.holds(x, y) { return true }
+    }
+    false
+}
+
+/// Whether the ring as it would be with this arc after `done` runs into the arc.
+priv fn spoils(done: [Piece], c: Round, ring: [kicad_geom.clip.P], from: u64) -> bool {
+    let at: Option<kicad_geom.clip.P> = .None
+    let first: Option<kicad_geom.clip.P> = .None
+    let none: Option<Round> = .None
+    for piece in done {
+        let (a, b, bow) = match piece {
+            .Spot(p) => (p, p, none),
+            .Bow(p, m, q) => (p, q, round_of(p, m, q)),
+            .Hoop(_, p) => (p, p, none)
+        }
+        if first is .None { first = .Some(a) }
+        if at is .Some(p) && c.meets(p, a) { return true }
+        if bow is .Some(o) && c.crosses(o) { return true }
+        at = .Some(b)
+    }
+    if at is .Some(p) && c.meets(p, c.a) { return true }
+    let p = c.b
+    for k in from..ring.len() {
+        if c.meets(p, ring[k]) { return true }
+        p = ring[k]
+    }
+    if first is .Some(q) && c.meets(p, q) { return true }
+    false
+}
+
+priv fn bend(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    std.f64.abs(std.f64.atan2(ax * by - ay * bx, ax * bx + ay * by)) * 360.0 / TURN
+}
+
+priv fn ring_spots(ring: [kicad_geom.clip.P]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in ring { out.push(.Spot(p)) }
+    out
+}
+
+priv fn pieces(ring: [kicad_geom.clip.P]) -> Vec<Piece> {
+    let n = ring.len().to_i64()
+    let done: Vec<Piece> = []
+    if n < 4 {
+        for p in ring { done.push(.Spot(p)) }
+        return done
+    }
+    let end = n - 3
+    let short = false
+    let i = 0i64
+    while i < n {
+        let first = i - 3
+        let last = -1000i64
+        let p0 = ring[((first + n) % n).to_u64()]
+        let p1 = ring[((first + 1 + n) % n).to_u64()]
+        let p2 = ring[((first + 2 + n) % n).to_u64()]
+        let (ux, uy) = ((p1.x - p0.x).to_f64(), (p1.y - p0.y).to_f64())
+        let (vx, vy) = ((p2.x - p1.x).to_f64(), (p2.y - p1.y).to_f64())
+        let (d0, d1) = (std.f64.hypot(ux, uy), std.f64.hypot(vx, vy))
+        let turned = bend(ux, uy, vx, vy)
+        let most = if std.f64.max(d0, d1) < 100000.0 { 46.0 } else { 30.0 }
+        if std.f64.abs(d0 - d1) <= std.f64.max(d0, d1) * 0.8 && turned >= 0.1 && turned < most {
+            if middle(p0.x.to_f64(), p0.y.to_f64(), p1.x.to_f64(), p1.y.to_f64(), p2.x.to_f64(), p2.y.to_f64()) is .Some(o) {
+                let r = std.f64.hypot(p0.x.to_f64() - o.0, p0.y.to_f64() - o.1)
+                let before = p2
+                let (wx, wy) = (vx, vy)
+                let j = i
+                while j <= end {
+                    let q = ring[(j % n).to_u64()]
+                    let (x, y) = ((q.x - before.x).to_f64(), (q.y - before.y).to_f64())
+                    let long = std.f64.hypot(x, y)
+                    if std.f64.abs(r - std.f64.hypot(q.x.to_f64() - o.0, q.y.to_f64() - o.1)) > OFF { break }
+                    let limit = if std.f64.max(std.f64.max(d0, d1), long) < 100000.0 { 46.0 } else { 30.0 }
+                    if bend(wx, wy, x, y) >= limit { break }
+                    if std.f64.abs(long - d0) > std.f64.max(long, d0) * 0.8 { break }
+                    last = j
+                    before = q
+                    wx = x
+                    wy = y
+                    j += 1
+                }
+            }
+        }
+        if last != -1000 {
+            let half = (first + last) / 2
+            let found = round_of(p0, ring[((half + n) % n).to_u64()], ring[(last % n).to_u64()])
+            let good = false
+            if found is .Some(c) {
+                good = std.f64.abs(c.sweep) * 360.0 / TURN >= 10.0
+                let k = first + 1
+                while good && k < last {
+                    let p = ring[((k + n) % n).to_u64()]
+                    let off = if c.holds(p.x.to_f64(), p.y.to_f64()) { std.f64.abs(std.f64.hypot(p.x.to_f64() - c.x, p.y.to_f64() - c.y) - c.r) } else { std.f64.min(gap(p, c.a), gap(p, c.b)) }
+                    if off > OFF { good = false }
+                    k += 1
+                }
+                if good {
+                    let starts_bent = if done.is_empty() { false } else if done[0] is .Spot(_) { false } else { true }
+                    // An arc found at the end takes in the points put down at the start.
+                    if last > n - 3 && !starts_bent {
+                        let less: Vec<Piece> = []
+                        for x in (last - (n - 3)).to_u64()..done.len() { less.push(done[x]) }
+                        done = move less
+                        short = true
+                    }
+                    // Up to the last point but two the rest of the ring still follows, the others come round again.
+                    let rest: Vec<kicad_geom.clip.P> = []
+                    let x = last + 1
+                    while x <= n - 3 { rest.push(ring[x.to_u64()]); x += 1 }
+                    if spoils(done, c, rest, 0) {
+                        // The points taken off the start are not put back. KiCad then finds fault with the ring and keeps it straight.
+                        if short { return ring_spots(ring) }
+                        good = false
+                    }
+                }
+            }
+            if good {
+                done.push(.Bow(p0, ring[((half + n) % n).to_u64()], ring[(last % n).to_u64()]))
+                i = last + 4
+                continue
+            }
+            last = -1000
+        }
+        if first < 0 { end = first + n }
+        let again = false
+        if !done.is_empty() {
+            match done[done.len() - 1] {
+                .Spot(p) => again = same(p, p0),
+                .Bow(_, _, p) => again = same(p, p0),
+                .Hoop(_, _) => {}
+            }
+        }
+        if !again { done.push(.Spot(p0)) }
+        i += 1
+    }
+    whole(done)
+}
+
+/// Joins the arcs at both ends of the list where they are one.
+priv fn whole(move done: Vec<Piece>) -> Vec<Piece> {
+    if done.is_empty() { return done }
+    let n = done.len()
+    let .Bow(a, m, b) = done[0] else { return done }
+    let .Bow(p, q, e) = done[n - 1] else { return done }
+    let .Some(one) = round_of(a, m, b) else { return done }
+    let .Some(two) = round_of(p, q, e) else { return done }
+    if n == 1 {
+        if gap(a, b) < 1000000.0 { return [.Hoop(kicad_geom.clip.P { x: std.f64.round(one.x).to_i64(), y: std.f64.round(one.y).to_i64() }, a)] }
+        return done
+    }
+    if std.f64.abs(one.r - two.r) > OFF || std.f64.hypot(one.x - two.x, one.y - two.y) > OFF { return done }
+    let out: Vec<Piece> = []
+    for k in 1..n - 1 { out.push(done[k]) }
+    out.push(.Bow(p, q, b))
+    out
+}
+
+priv fn straight(mut out: Vec<Side>, a: kicad_geom.clip.P, b: kicad_geom.clip.P) {
+    if !same(a, b) { out.push(Side { ax: a.x.to_f64(), ay: a.y.to_f64(), bx: b.x.to_f64(), by: b.y.to_f64() }) }
+}
+
+/// An arc through three points.
+pub fn bow(ax: f64, ay: f64, mx: f64, my: f64, bx: f64, by: f64) -> Side {
+    let .Some(o) = middle(ax, ay, mx, my, bx, by) else { return Side { ax, ay, bx, by } }
+    let turn: i64 = if (mx - ax) * (by - ay) - (my - ay) * (bx - ax) > 0.0 { 1 } else { -1 }
+    Side { ax, ay, bx, by, cx: o.0, cy: o.1, r: std.f64.hypot(ax - o.0, ay - o.1), turn }
+}
+
+/// A whole circle, from its rightmost point.
+pub fn hoop(x: f64, y: f64, r: f64) -> Side { Side { ax: x + r, ay: y, bx: x + r, by: y, cx: x, cy: y, r, turn: 1 } }
+
+/// The sides of a ring as KiCad draws them for a STEP file.
+pub fn fitted(ring: [kicad_geom.clip.P]) -> Vec<Side> {
+    let out: Vec<Side> = []
+    let path: Vec<kicad_geom.clip.P> = []
+    for p in ring { if path.is_empty() || !same(path[path.len() - 1], p) { path.push(p) } }
+    while path.len() > 1 && same(path[0], path[path.len() - 1]) { let _ = (try path.pop()).ok() }
+    if path.len() < 3 { return out }
+    let first: Option<kicad_geom.clip.P> = .None
+    let at = path[0]
+    for piece in pieces(path) {
+        match piece {
+            .Hoop(o, p) => return [hoop(o.x.to_f64(), o.y.to_f64(), gap(o, p))],
+            .Spot(p) => {
+                if first is .None { first = .Some(p) } else { straight(mut out, at, p) }
+                at = p
+            }
+            .Bow(a, m, b) => {
+                if first is .None { first = .Some(a) } else { straight(mut out, at, a) }
+                out.push(bow(a.x.to_f64(), a.y.to_f64(), m.x.to_f64(), m.y.to_f64(), b.x.to_f64(), b.y.to_f64()))
+                at = b
+            }
+        }
+    }
+    if first is .Some(p) { straight(mut out, at, p) }
+    out
+}
+
+/// A ring as it is.
+pub fn plain(ring: [kicad_geom.clip.P]) -> Vec<Side> {
+    let out: Vec<Side> = []
+    for k in 0..ring.len() { straight(mut out, ring[k], ring[(k + 1) % ring.len()]) }
+    out
+}
+
+test "a polygon of a circle is a circle again, and a square stays one" {
+    let ring: Vec<kicad_geom.clip.P> = []
+    for k in 0..32 {
+        let a = (k.to_f64() + 0.5) * TURN / 32.0
+        ring.push(kicad_geom.clip.P { x: std.f64.round(5000000.0 + 800000.0 * std.f64.cos(a)).to_i64(), y: std.f64.round(800000.0 * std.f64.sin(a)).to_i64() })
+    }
+    let one = fitted(ring)
+    assert one.len() == 1 && one[0].turn == 1 && std.f64.abs(one[0].r - 800000.0) < 2.0 && std.f64.abs(one[0].cx - 5000000.0) < 2.0
+    let square = fitted([kicad_geom.clip.P { x: 0, y: 0 }, kicad_geom.clip.P { x: 10, y: 0 }, kicad_geom.clip.P { x: 10, y: 10 }, kicad_geom.clip.P { x: 0, y: 10 }])
+    assert square.len() == 4 && square[0].turn == 0
+}
+
+test "the ends of a track are two arcs" {
+    let ring: Vec<kicad_geom.clip.P> = []
+    for half in 0..2 {
+        for k in 0..=16 {
+            let a = (k.to_f64() / 16.0 + half.to_f64() - 0.5) * TURN / 2.0
+            ring.push(kicad_geom.clip.P { x: std.f64.round((if half == 0 { 3000000.0 } else { 0.0 }) + 125000.0 * std.f64.cos(a)).to_i64(), y: std.f64.round(125000.0 * std.f64.sin(a)).to_i64() })
+        }
+    }
+    let s = fitted(ring)
+    let bent = 0u64
+    for x in s { if x.turn == 1 { bent += 1 } }
+    assert s.len() == 4 && bent == 2
+}

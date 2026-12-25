@@ -1,0 +1,178 @@
+/// Solids of a board as triangles, for GLB, STL and PLY.
+namespace kicad_cli.solids
+
+priv const ROUND: f64 = 6.283185307179586
+
+@derive(Copy)
+priv struct Dot { x: f64, y: f64, z: f64, t: f64 = 0.0 }
+
+/// How many straight pieces an arc becomes. OpenCASCADE takes 24 for a whole circle.
+fn pieces_of(sweep: f64) -> u64 {
+    let n = std.f64.ceil(std.f64.abs(sweep) / (ROUND / 24.0) - 0.000001).to_i64()
+    if n < 1 { 1 } else { n.to_u64() }
+}
+
+/// The spots along an edge from its start to its end, both with it.
+priv fn walked(s: kicad_geom.stack.Shape, k: u64) -> Vec<Dot> {
+    let e = s.edges[k]
+    let (a, b) = (s.spots[e.a], s.spots[e.b])
+    let out = [Dot { x: a.x, y: a.y, z: a.z }]
+    if e.side.turn != 0 {
+        let n = pieces_of(kicad_geom.stack.sweep(e.side))
+        for i in 1..n {
+            let (x, y) = kicad_geom.stack.along(e.side, i.to_f64() / n.to_f64())
+            out.push(Dot { x, y, z: a.z })
+        }
+    }
+    out.push(Dot { x: b.x, y: b.y, z: b.z })
+    out
+}
+
+priv struct Drawing { spots: Vec<f32> = [], turns: Vec<f32> = [], corners: Vec<u32> = [] }
+
+/// glTF has metres with y up.
+priv fn Drawing.dot(mut d: Drawing, x: f64, y: f64, z: f64, n: [f64; 3]) -> u32 {
+    let k = (d.spots.len() / 3).to_u32()
+    for v in [x, z, -y] { d.spots.push((v * 0.001).to_f32()) }
+    for v in [n[0], n[2], -n[1]] { d.turns.push(v.to_f32()) }
+    k
+}
+
+/// A face that is flat, and how it looks: level at a height, or upright from a spot in a direction.
+priv enum Plane { Level(f64, bool), Wall(f64, f64, f64, f64) }
+
+priv fn Drawing.flat(mut d: Drawing, move rings: Vec<Vec<pcbnew.geom.P>>, on: Plane) -> bool {
+    let cut = pcbnew.triangles.cut_set([move rings])
+    if !cut.whole { return false }
+    for m in cut.meshes {
+        let first = (d.spots.len() / 3).to_u32()
+        for p in m.spots {
+            let (u, v) = (p.x.to_f64() * 0.000001, p.y.to_f64() * 0.000001)
+            let _ = match on {
+                .Level(z, up) => d.dot(u, v, z, [0.0, 0.0, if up { 1.0 } else { -1.0 }]),
+                .Wall(x, y, dx, dy) => d.dot(x + dx * u, y + dy * u, v, [dy, -dx, 0.0])
+            }
+        }
+        let ahead = match on { .Level(_, up) => up, .Wall(_, _, _, _) => true }
+        for i in 0..m.corners.len() / 3 {
+            let (a, b, c) = (m.corners[i * 3], m.corners[i * 3 + 1], m.corners[i * 3 + 2])
+            let (p, q, r) = (m.spots[a], m.spots[b], m.spots[c])
+            let left = (q.x - p.x).to_f64() * (r.y - p.y).to_f64() - (q.y - p.y).to_f64() * (r.x - p.x).to_f64()
+            if left == 0.0 { continue }
+            let keep = (left > 0.0) == ahead
+            d.corners.push(first + a.to_u32())
+            d.corners.push(first + (if keep { b } else { c }).to_u32())
+            d.corners.push(first + (if keep { c } else { b }).to_u32())
+        }
+    }
+    true
+}
+
+priv fn nm_of(v: f64) -> i64 { std.f64.round(v * 1000000.0).to_i64() }
+
+/// Spots along the foot or the top of a round wall, from its left as seen from outside the cylinder.
+priv fn tidy(move row: Vec<Dot>) -> Vec<Dot> {
+    row.sort_by(|a, b| (a.t * 1000000000.0).to_i64().cmp((b.t * 1000000000.0).to_i64()))
+    let out: Vec<Dot> = []
+    for p in row { if out.is_empty() || p.t - out[out.len() - 1].t > 0.0000001 { out.push(p) } }
+    out
+}
+
+/// A round wall between two heights as a strip. False where its edge has steps.
+priv fn Drawing.strip(mut d: Drawing, s: kicad_geom.stack.Shape, f: kicad_geom.stack.Face, walks: [Vec<Dot>]) -> bool {
+    let (from, to) = around(f.side)
+    let (low, high) = (1e300f64, -1e300f64)
+    for ring in f.loops { for (k, _ahead) in ring { if !s.edges[k].upright { low = std.f64.min(low, walks[k][0].z); high = std.f64.max(high, walks[k][0].z) } } }
+    let foot: Vec<Dot> = []
+    let head: Vec<Dot> = []
+    for ring in f.loops { for (k, _ahead) in ring {
+        let e = s.edges[k]
+        if e.upright { continue }
+        let z = walks[k][0].z
+        if z != low && z != high { return false }
+        let (p, q) = around(e.side)
+        let shift = (p + q) / 2.0
+        while shift < from - 0.0000001 { shift += ROUND }
+        while shift > to + 0.0000001 { shift -= ROUND }
+        shift -= (p + q) / 2.0
+        let n = walks[k].len() - 1
+        for i in 0..=n {
+            let part = i.to_f64() / n.to_f64()
+            let dot = walks[k][i]
+            dot.t = shift + (if e.side.turn > 0 { p + (q - p) * part } else { q - (q - p) * part })
+            if z == low { foot.push(dot) } else { head.push(dot) }
+        }
+    } }
+    let (a, b) = (tidy(foot), tidy(head))
+    if a.len() < 2 || b.len() < 2 { return false }
+    let out = if f.side.turn > 0 { 1.0f64 } else { -1.0f64 }
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    for p in a { left.push(d.dot(p.x, p.y, p.z, [out * std.f64.cos(p.t), out * std.f64.sin(p.t), 0.0])) }
+    for p in b { right.push(d.dot(p.x, p.y, p.z, [out * std.f64.cos(p.t), out * std.f64.sin(p.t), 0.0])) }
+    let (i, j) = (0u64, 0u64)
+    while i + 1 < a.len() || j + 1 < b.len() {
+        let below = j + 1 >= b.len() || i + 1 < a.len() && a[i + 1].t <= b[j + 1].t
+        let (p, q, r) = if below { (left[i], left[i + 1], right[j]) } else { (left[i], right[j + 1], right[j]) }
+        if below { i += 1 } else { j += 1 }
+        d.corners.push(p)
+        d.corners.push(if out > 0.0 { q } else { r })
+        d.corners.push(if out > 0.0 { r } else { q })
+    }
+    true
+}
+
+/// Where an arc starts and ends on its circle, against the clock.
+priv fn around(s: kicad_geom.arcs.Side) -> (f64, f64) {
+    let (x, y) = if s.turn > 0 { (s.ax, s.ay) } else { (s.bx, s.by) }
+    let from = std.f64.atan2(y - s.cy, x - s.cx)
+    (from, from + std.f64.abs(kicad_geom.stack.sweep(s)))
+}
+
+priv fn prim(move d: Drawing, l: Look) -> kicad_cli.models3d_glb.GlbPrim {
+    kicad_cli.models3d_glb.GlbPrim {
+        blend: l.alpha < 1.0, positions: std.mem.take(mut d.spots), normals: std.mem.take(mut d.turns), indices: std.mem.take(mut d.corners)
+        r: l.rgb[0].to_f32(), g: l.rgb[1].to_f32(), b: l.rgb[2].to_f32(), a: l.alpha.to_f32(), metallic: l.metallic.to_f32(), roughness: l.rough.to_f32()
+    }
+}
+
+/// Every product as triangles, face by face or in one. None where a face cannot be cut.
+pub fn meshes(all: [Product], stem: str, by_face: bool) -> Option<Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)>> {
+    let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []
+    for p in all {
+        let s = p.shape
+        let walks: Vec<Vec<Dot>> = []
+        for k in 0..s.edges.len() { walks.push(walked(s, k)) }
+        let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
+        let d = Drawing {}
+        for f in s.faces {
+            let done = !f.flat && f.side.turn != 0 && d.strip(s, f, walks)
+            if !done {
+                // Round walls with steps are cut as they look from the front.
+                let long = std.f64.max(0.000000001, std.f64.hypot(f.side.bx - f.side.ax, f.side.by - f.side.ay))
+                let (dx, dy) = ((f.side.bx - f.side.ax) / long, (f.side.by - f.side.ay) / long)
+                let rings: Vec<Vec<pcbnew.geom.P>> = []
+                for ring in f.loops {
+                    let one: Vec<pcbnew.geom.P> = []
+                    for (k, ahead) in ring {
+                        let n = walks[k].len()
+                        for i in 0..n - 1 {
+                            let q = walks[k][if ahead { i } else { n - 1 - i }]
+                            one.push(if f.flat { pcbnew.geom.P { x: nm_of(q.x), y: nm_of(q.y) } } else { pcbnew.geom.P { x: nm_of((q.x - f.side.ax) * dx + (q.y - f.side.ay) * dy), y: nm_of(q.z) } })
+                        }
+                    }
+                    rings.push(move one)
+                }
+                let z = walks[f.loops[0][0].0][0].z
+                if !d.flat(move rings, if f.flat { Plane.Level(z, f.up) } else { Plane.Wall(f.side.ax, f.side.ay, dx, dy) }) { return .None }
+            }
+            if by_face {
+                prims.push(prim(move d, p.look))
+                d = Drawing {}
+            }
+        }
+        if !by_face { prims.push(prim(move d, p.look)) }
+        out.push(("${stem}_${p.tail}", move prims))
+    }
+    .Some(out)
+}
