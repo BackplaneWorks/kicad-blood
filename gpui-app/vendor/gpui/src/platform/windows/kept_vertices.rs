@@ -48,6 +48,8 @@ pub(super) struct KeptVertices {
     layout: ID3D11InputLayout,
     kept: FxHashMap<usize, Kept>,
     pages: Vec<Option<Page>>,
+    /// The last page made.
+    last: usize,
     /// Where the vertices of each path of the frame are.
     places: Vec<Option<(usize, u64)>>,
     /// The numbers from 0 on: a draw's first instance names its path.
@@ -81,6 +83,7 @@ impl KeptVertices {
             layout: layout.context("no input layout")?,
             kept: Default::default(),
             pages: Vec::new(),
+            last: 0,
             places: Vec::new(),
             numbers: None,
             part: None,
@@ -199,7 +202,7 @@ impl KeptVertices {
                 let lasting = kept.seen || Arc::strong_count(vertices) > 1;
                 kept.seen = true;
                 if lasting && kept.at.is_none() {
-                    kept.at = room(&mut self.pages, device, count);
+                    kept.at = room(&mut self.pages, &mut self.last, device, count);
                     if let Some((page, start)) = kept.at
                         && let Some(page) = &self.pages[page]
                     {
@@ -277,14 +280,25 @@ fn write(context: &ID3D11DeviceContext, page: &ID3D11Buffer, at: u64, vertices: 
     unsafe { context.UpdateSubresource(page, 0, Some(&to), vertices.as_ptr() as _, 0, 0) };
 }
 
-fn room(pages: &mut Vec<Option<Page>>, device: &ID3D11Device, count: u64) -> Option<(usize, u64)> {
+/// Puts a page where one has gone, or behind the others. Each picture's pages are made before the last one's go, so
+/// without this the list would only grow.
+fn put(pages: &mut Vec<Option<Page>>, page: Page) -> usize {
+    let i = pages.iter().position(Option::is_none).unwrap_or(pages.len());
+    if i == pages.len() {
+        pages.push(None);
+    }
+    pages[i] = Some(page);
+    i
+}
+
+fn room(pages: &mut Vec<Option<Page>>, last: &mut usize, device: &ID3D11Device, count: u64) -> Option<(usize, u64)> {
     // The last page made has the room if any has.
-    if let Some((i, page)) = pages.iter_mut().enumerate().rev().find_map(|(i, page)| Some((i, page.as_mut()?)))
+    if let Some(Some(page)) = pages.get_mut(*last)
         && page.size - page.used >= count
     {
         page.used += count;
         page.live += count;
-        return Some((i, page.used - count));
+        return Some((*last, page.used - count));
     }
     let size = count.max(PAGE);
     let held: u64 = pages.iter().flatten().map(|page| page.size).sum();
@@ -300,6 +314,6 @@ fn room(pages: &mut Vec<Option<Page>>, device: &ID3D11Device, count: u64) -> Opt
     let mut buffer = None;
     // More than this device allows, or has left: the frame sends these.
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }.ok()?;
-    pages.push(Some(Page { buffer: buffer?, size, used: count, live: count }));
-    Some((pages.len() - 1, 0))
+    *last = put(pages, Page { buffer: buffer?, size, used: count, live: count });
+    Some((*last, 0))
 }
