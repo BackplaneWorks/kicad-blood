@@ -599,7 +599,8 @@ mod path_tests {
         );
         assert_eq!(
             plain_path_with("~/drawings/a.dxf", Some(home)),
-            "/home/user/drawings/a.dxf"
+            // With a backslash on Windows.
+            home.join("drawings/a.dxf").display().to_string()
         );
         assert_eq!(
             plain_path_with("FILE:///C:/logo.svg#layer1", Some(home)),
