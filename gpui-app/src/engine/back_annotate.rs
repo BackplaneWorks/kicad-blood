@@ -132,6 +132,8 @@ pub(super) struct Part<'a> {
     pub(super) copies: Vec<usize>,
     /// The nets on the pads of a number, by their short names.
     pub(super) pads: BTreeMap<String, BTreeSet<String>>,
+    /// The same by their full names: `/A/D` and `/B/D` are two nets.
+    full: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The net of each pin, by the part's reference and the pin's number.
@@ -251,16 +253,17 @@ fn matched<'a>(board: &'a Sexpr, copies: &[Copy], options: BackOptions, sheets: 
             continue;
         }
         taken.extend(units.iter().map(|u| (*u, reference.clone())));
-        let mut pads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let (mut pads, mut full): (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, BTreeSet<String>>) = Default::default();
         for pad in fp.all("pad") {
             let net = word(pad, "net");
             // Before KiCad 10 the net's number comes first.
             let net = pad.get("net").filter(|n| n.items().len() > 2).map_or(net, |n| n.arg(1));
             if !pad.arg(0).is_empty() && !net.is_empty() {
                 pads.entry(pad.arg(0)).or_default().insert(short(&net).to_owned());
+                full.entry(pad.arg(0)).or_default().insert(net);
             }
         }
-        out.push(Part { fp, reference, copies: units, pads });
+        out.push(Part { fp, reference, copies: units, pads, full });
     }
     if !loose.is_empty() {
         sheets.warn(format!("Not linked to a symbol: {}", some(&loose)));
@@ -453,8 +456,8 @@ fn units(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, pro
             .iter()
             .map(|&c| {
                 let numbers = || copies[c].pins.iter().filter(|p| !p.common).flat_map(|p| &p.numbers);
-                let there = numbers().map(|n| p.pads.get(n).and_then(|s| s.first()).map(|s| bare(s)).unwrap_or_default());
-                let drawn = numbers().map(|n| nodes.get(&(copies[c].reference.clone(), n.clone())).map(|n| bare(short(n))).unwrap_or_default());
+                let there = numbers().map(|n| p.full.get(n).and_then(|s| s.first()).map(|s| bare(s)).unwrap_or_default());
+                let drawn = numbers().map(|n| nodes.get(&(copies[c].reference.clone(), n.clone())).map(|n| bare(n)).unwrap_or_default());
                 (there.collect(), drawn.collect())
             })
             .collect();
@@ -516,8 +519,8 @@ fn pins(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, unit
             let alone = |pin: &&Pin| pin.numbers.len() == 1 && !pin.power() && copy.pins.iter().filter(|o| (o.at[0] - pin.at[0]).hypot(o.at[1] - pin.at[1]) < 1e-6).count() == 1;
             let wrong: Vec<(&str, &str, &str)> = copy.pins.iter().filter(alone).filter_map(|pin| {
                 let number = &pin.numbers[0];
-                let new = p.pads.get(number).filter(|n| n.len() == 1)?.first()?;
-                let old = short(nodes.get(&(copy.reference.clone(), number.clone()))?);
+                let new = p.full.get(number).filter(|n| n.len() == 1)?.first()?;
+                let old = nodes.get(&(copy.reference.clone(), number.clone()))?.as_str();
                 (!new.is_empty() && !old.is_empty() && new != old).then_some((number.as_str(), old, new.as_str()))
             }).collect();
             let mut pairs: Vec<[&str; 2]> = vec![];

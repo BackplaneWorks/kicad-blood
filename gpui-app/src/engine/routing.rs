@@ -18,7 +18,7 @@ pub(super) struct Rules {
     clearance: f64,
     /// The engine could not use them, so only the net class's clearance is kept.
     refused: bool,
-    /// The least track width in nm. The engine does not answer for tracks below it.
+    /// The least track width in nm. The engine finds no way for a thinner track, but says what is in its way.
     least_width: i64,
     /// They have been used once, so a later refusal is about the route.
     pub(super) proven: bool,
@@ -193,14 +193,15 @@ impl Doc {
     fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, push: Option<(&[Path], &[String])>, room: Option<(f64, u32)>) -> R<Value> {
         let shove = push.is_some();
         let rules = self.rules.clone();
-        // Tracks that are thinner than the project allows are asked about by their net class, and only they.
-        let thin = |p: &[Value]| p.iter().any(|l| l["trace"]["width"].as_i64().is_some_and(|w| w < rules.least_width));
+        // Tracks thinner than the project allows find room by their net class, and only they.
+        let plain = op == "route.board_hits" && !shove;
+        let thin = |p: &[Value]| !plain && p.iter().any(|l| l["trace"]["width"].as_i64().is_some_and(|w| w < rules.least_width));
         let ruled = !rules.project.is_empty() && !rules.refused && !thin(path) && !push.is_some_and(|p| p.0.iter().any(|h| thin(h.1)));
         let gap = if ruled { 0 } else { units(rules.clearance)? };
         let mut input = json!({
             "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
         });
-        if op == "route.board_hits" && !shove {
+        if plain {
             // As much short of a clearance as KiCad's router lets pass: its DRC epsilon, in nm.
             input["slack"] = json!(500);
         }

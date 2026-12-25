@@ -155,6 +155,13 @@ fn units_change_places_before_any_label_does() {
     // No order of the units explains this.
     case.board = footprint("U1", "Q", "/a", &(pad("1", "/Y") + &pad("2", "/Z")));
     assert_eq!(told(&case.all()), ["X → Y, on 1 label", "Y → Z, on 1 label"]);
+    // Two sheets may each have a net of one short name.
+    let exchanged = ["U1 unit A becomes unit B", "U1 unit B becomes unit A"];
+    for (nets, board, want) in [(["/A/D", "/A/Q"], ["/B/Q", "/B/D"], false), (["/A/D", "/B/D"], ["/B/D", "/A/D"], true)] {
+        case.nets = vec![("U1", "1", nets[0]), ("U1", "2", nets[1])];
+        case.board = footprint("U1", "Q", "/a", &(pad("1", board[0]) + &pad("2", board[1])));
+        assert_eq!(told(&case.all()) == exchanged, want, "{nets:?} {board:?}");
+    }
 }
 
 #[test]
@@ -180,6 +187,14 @@ fn pins_change_places_before_any_label_does() {
     // Not a mutual exchange: the label changes.
     case.board = footprint("R1", "1k", "/a", &(pad("1", "/Y") + &pad("2", "/Z")));
     assert_eq!(told(&case.plan(how)), ["X → Y, on 1 label", "Y → Z, on 1 label"]);
+    // Nets of two sheets with one short name are two nets: these are no exchange,
+    case.nets = vec![("R1", "1", "/A/D"), ("R1", "2", "/A/Q")];
+    case.board = footprint("R1", "1k", "/a", &(pad("1", "/B/Q") + &pad("2", "/B/D")));
+    assert!(case.plan(how).lines.iter().all(|l| l.kind != BackKind::Pin));
+    // and these are one.
+    case.nets = vec![("R1", "1", "/A/D"), ("R1", "2", "/B/D")];
+    case.board = footprint("R1", "1k", "/a", &(pad("1", "/B/D") + &pad("2", "/A/D")));
+    assert_eq!(told(&case.plan(how)), ["R1 pins 1 and 2 change places"]);
 }
 
 fn wire(id: &str, pts: &str) -> String {
