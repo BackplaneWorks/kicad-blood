@@ -1,0 +1,84 @@
+namespace router_probe.moved;
+
+@derive(std.Json)
+priv struct MoveRequest {
+    uuids: Vec<str>,
+    going: Vec<str> = [],
+    dx: i64 = 300000,
+    dy: i64 = -120000,
+    project: str,
+    rules: str,
+}
+
+@derive(std.Json)
+priv struct Hit { item: str, uuid: str }
+
+// Run with BOARD_STEM [REFERENCE]. Without a reference pick the footprint
+// closest to 100 pads. Time only the engine call, including its JSON codec.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args.len() > 2 { return 1 }
+        let base = args[0]
+        let text = std.sys.Fs.read_text("${base}.kicad_pcb") ?? return 2
+        let project = std.sys.Fs.read_text("${base}.kicad_pro") ?? ""
+        let rules = std.sys.Fs.read_text("${base}.kicad_dru") ?? ""
+        let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let ids: Vec<str> = []
+        let reference = ""
+        let best = pcbnew.board.NONE
+        for fp in b.fps {
+            if args.len() == 2 && fp.reference != args[1] { continue }
+            let pads: Vec<str> = []
+            for i in fp.first..fp.first + fp.count {
+                if b.items[i].kind == .Pad { pads.push(b.items[i].uuid.clone()) }
+            }
+            let n = pads.len()
+            let distance = if n > 100 { n-100 } else { 100-n }
+            if n > 0 && distance < best {
+                best = distance
+                ids = move pads
+                reference = fp.reference.clone()
+            }
+        }
+        if ids.is_empty() { return 4 }
+        let snap = pcbnew.router.snapshot(move b)
+        let q = MoveRequest { uuids:ids.clone(),project,rules }
+        let input = std.json.encode(q)
+        let start = std.sys.Clock.now()
+        let first = pcbnew.router.snapshot_moved_hits(mut snap,input) ?? .None
+        let cold = std.sys.Clock.now()-start
+        let .Some(answer) = first else { return 5 }
+        let samples: Vec<u64> = []
+        for j in 0..31 {
+            q.dx = 300000 + j.to_i64()*10000
+            let query = std.json.encode(q)
+            let t = std.sys.Clock.now()
+            let reply = pcbnew.router.snapshot_moved_hits(mut snap,query) ?? .None
+            samples.push(std.sys.Clock.now()-t)
+            if reply.is_none() || (j == 0 && reply != first) { return 6 }
+        }
+        samples.sort()
+        let .Ok(hits) = try std.json.decode<Vec<Hit>>(answer) else { return 7 }
+        std.sys.Stdio.eprintln("$reference pads ${ids.len()} hits ${hits.len()} cold_ns $cold median_ns ${samples[15]} max_ns ${samples[30]}")
+        // Decompose the rigid move while excluding the other original pads.
+        let remaining: Set<str> = Set.new()
+        for h in hits {
+            if ids.contains(h.uuid) || !remaining.insert("${h.item}:${h.uuid}") { return 8 }
+        }
+        q.dx = 300000
+        for id in ids {
+            q.uuids = [id.clone()]
+            q.going.clear()
+            for other in ids { if other != id { q.going.push(other.clone()) } }
+            let raw = pcbnew.router.snapshot_moved_hits(mut snap,std.json.encode(q)) ?? .None
+            let .Ok(rows) = try std.json.decode<Vec<Hit>>(raw ?? "") else { return 9 }
+            for h in rows {
+                if h.item != id || !remaining.remove("${h.item}:${h.uuid}") { return 10 }
+            }
+        }
+        if !remaining.is_empty() { return 11 }
+        if (pcbnew.router.snapshot_moved_hits(mut snap,input) ?? .None) != first { return 12 }
+        0
+    }
+}
