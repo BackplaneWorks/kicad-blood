@@ -329,19 +329,28 @@ impl Form {
             let say = format!("Puts {} in place{left}", counted(held.len().min(n), "item"));
             return Ok((Edit::Arrange { moves, copies: vec![], renumber: false }, say));
         }
+        // Promote footprint child pieces (texts, fields, pads) to their parent footprint before
+        // computing array transforms, matching KiCad's ARRAY_TOOL::CreateArray (array_tool.cpp:253-270).
+        let mut targets: Vec<(u64, XY)> = Vec::with_capacity(held.len());
+        for s in held {
+            let (id, at) = s.owner.unwrap_or((s.id, s.at));
+            if !targets.iter().any(|&(existing, _)| existing == id) {
+                targets.push((id, at));
+            }
+        }
         let (mut moves, mut copies) = (vec![], vec![]);
         for k in 0..n {
-            for s in held {
-                let p = place(k, s.at);
+            for &(id, at) in &targets {
+                let p = place(k, at);
                 // The first place is for what is there, which the schematic knows.
                 if k > 0 {
-                    copies.push((s.id, p));
+                    copies.push((id, p));
                 } else if !stays(&p) {
-                    moves.push((s.id, p));
+                    moves.push((id, p));
                 }
             }
         }
-        let what = if held.len() == 1 { String::new() } else { format!(" of {} items", held.len()) };
+        let what = if targets.len() == 1 { String::new() } else { format!(" of {} items", targets.len()) };
         let say = format!("Adds {}{what}", if n == 2 { "1 copy".into() } else { format!("{} copies", n - 1) });
         Ok((Edit::Arrange { moves, copies, renumber: self.index("References") == 0 }, say))
     }
@@ -353,7 +362,7 @@ mod tests {
     use super::{Edit, Form, Grid, Ground, Kind, Place, Spot, XY, by_number, turned};
 
     fn form(kind: Kind) -> Form {
-        let spot = |id, x, y, r: &str| Spot { id, at: [x, y], reference: (!r.is_empty()).then(|| r.into()) };
+        let spot = |id, x, y, r: &str| Spot { id, at: [x, y], reference: (!r.is_empty()).then(|| r.into()), owner: None };
         let mut f = blank(kind);
         let mut held = vec![spot(3, 5., 5., ""), spot(1, 20., 10., "R10"), spot(2, 10., 10., "R2")];
         by_number(&mut held);
@@ -404,7 +413,7 @@ mod tests {
         assert_eq!(say, "R2 goes to 45 mm, 40 mm, and 2 items with it");
         assert_eq!(deltas(&f), [[35., 30.]; 3]);
         // Without a chosen footprint a chosen pad leads, and its footprint goes along.
-        f.ground.pads = vec![Spot { id: 77, at: [22., 11.], reference: Some("Pad 1 of R10".into()) }, Spot { id: 78, at: [21., 12.], reference: Some("Pad 2 of R10".into()) }];
+        f.ground.pads = vec![Spot { id: 77, at: [22., 11.], reference: Some("Pad 1 of R10".into()), owner: None }, Spot { id: 78, at: [21., 12.], reference: Some("Pad 2 of R10".into()), owner: None }];
         assert_eq!(f.ground.lead().unwrap().id, 78);
         let (moves, _, _) = parts(&f);
         assert!(moves.iter().all(|m| ![77, 78].contains(&m.0)));
@@ -454,5 +463,34 @@ mod tests {
         // R2 stays, R10 goes to the right of the centre, the drawing below it.
         assert_eq!(moves.iter().map(|m| (m.0, m.1.delta)).collect::<Vec<_>>(), [(1, [0., 10.]), (3, [5., 25.])]);
         assert_eq!(turned([1., 0.], [0.; 2], 90.).map(|v| v.round()), [0., -1.]);
+    }
+
+    #[test]
+    fn circular_copy_array_uses_parent_footprint_origin_for_child_pieces() {
+        let parent = Spot { id: 10, at: [10., 0.], reference: Some("R1".into()), owner: None };
+        let pad = Spot { id: (1 << 51) | (1 << 49) | 1, at: [12., 0.], reference: None, owner: Some((10, [10., 0.])) };
+        let run = |held: Vec<Spot>| {
+            let mut f = blank(Kind::Ring);
+            f.selected = held.iter().map(|s| s.id).collect();
+            f.ground = Ground { held, pads: vec![], parts: vec![parent.clone()], middle: [10., 0.], origins: vec![] };
+            f.lay_out(&[]);
+            set(&mut f, "Count", "2");
+            set(&mut f, "Centre X", "0");
+            set(&mut f, "Centre Y", "0");
+            set(&mut f, "Turn the items too", "no");
+            let (edit, say) = f.edit().unwrap();
+            let Edit::Arrange { moves, copies, .. } = edit else { panic!() };
+            (moves, copies, say)
+        };
+        let (m_parent, c_parent, say_parent) = run(vec![parent.clone()]);
+        let (m_pad, c_pad, say_pad) = run(vec![pad.clone()]);
+        let (m_both, c_both, say_both) = run(vec![pad, parent.clone()]);
+        // All three produce the exact same parent footprint copy at (-10, 0) (delta = [-20, 0]).
+        assert!(m_parent.is_empty() && m_pad.is_empty() && m_both.is_empty());
+        assert_eq!(c_parent, vec![(10, Place { delta: [-20., 0.], degrees: 0., about: None })]);
+        assert_eq!(c_pad, c_parent);
+        assert_eq!(c_both, c_parent);
+        assert_eq!(say_pad, "Adds 1 copy");
+        assert_eq!(say_both, say_parent);
     }
 }

@@ -16,6 +16,8 @@ pub struct Spot {
     pub at: XY,
     /// Footprints only.
     pub reference: Option<String>,
+    /// For footprint child pieces (texts, fields, pads) on a board: `(parent_footprint_id, parent_at)`.
+    pub owner: Option<(u64, XY)>,
 }
 
 /// Where a point goes with an item that is put in this place. Without a point to turn about, each
@@ -126,10 +128,12 @@ impl Doc {
             }
             let n = self.expression(self.get(id)?)?;
             let Some(at) = position(&n) else { continue };
-            out.push(Spot { id, at, reference: reference(&n).filter(|_| n.key() == "footprint") });
+            out.push(Spot { id, at, reference: reference(&n).filter(|_| n.key() == "footprint"), owner: None });
         }
         // Texts of footprints by themselves, and pads, on the board.
         for id in wanted.into_iter().filter(|id| pieces::is_piece(*id)) {
+            let owner_id = self.owner(id)?;
+            let owner_at = position(&self.expression(self.get(owner_id)?)?);
             let at = if pieces::is_pad(id) {
                 let (_, place, fp) = self.pad_in_file(self.piece_at(id)?)?;
                 let at = fp.all("pad").nth(place).and_then(|p| p.xy("at")).ok_or("The pad has no position")?;
@@ -137,7 +141,7 @@ impl Doc {
             } else {
                 position(&self.node_of(id)?)
             };
-            out.extend(at.map(|at| Spot { id, at, reference: None }));
+            out.extend(at.map(|at| Spot { id, at, reference: None, owner: owner_at.map(|p| (owner_id, p)) }));
         }
         Ok(out)
     }
