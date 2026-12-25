@@ -42,7 +42,7 @@ pub struct ContactTask {
     parts: Vec<ContactPart> = []
 }
 
-priv fn contact_board(mut parts: Vec<ContactPart>, x: pcbnew.mb.Instance, src: str) needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
+priv fn contact_board(mut parts: Vec<ContactPart>, x: pcbnew.mb.Instance, src: str, can_mesh: bool) needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
     let g = pcbnew.mb.geometry(src)?
     if !g.valid { fail pcbnew.mb.Bad { why: "Collision check incomplete for ${x.id}" } }
     let pose = pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(x.at[0],x.at[1],x.at[2]), rot: pcbnew.assembly.vec3(x.deg[0],x.deg[1],x.deg[2]) }
@@ -68,6 +68,9 @@ priv fn contact_board(mut parts: Vec<ContactPart>, x: pcbnew.mb.Instance, src: s
             let m = j
             j = r.nodes[m].after
             if head(r.text,r.nodes,m) != "model" { continue }
+            if !can_mesh {
+                fail pcbnew.mb.Bad { why:"Collision check incomplete for ${x.id}:${p.reference} (embedded IPC cannot mesh footprint models)" }
+            }
             path = word(r,m,0)
             if path.is_empty() { continue }
             offset = contact_xyz(r,m,"offset")
@@ -112,12 +115,21 @@ priv fn contact_pairs(parts: [ContactPart], a: pcbnew.mb.Assembly) -> Vec<pcbnew
     out
 }
 
-priv fn mb_contact(q: pcbnew.mb.Request) -> ContactTask needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
+priv fn mb_contact(s: Server, q: pcbnew.mb.Request) -> ContactTask needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
     let a = if q.source.is_empty() { pcbnew.mb.load_assembly(q.path)? } else { pcbnew.mb.read_assembly(q.source)? }
     a.base = std.path.parent_in(std.path.host_flavor(),q.path) ?? ""
     let parts: Vec<ContactPart> = []
     for x in a.instances {
-        contact_board(mut parts,x,std.sys.Fs.read_text(pcbnew.mb.resolved(a.base,x.pcb)) ?? "")?
+        let file = pcbnew.mb.resolved(a.base,x.pcb)
+        // Manifest and alignment also use the saved board. Do not mix revisions.
+        if s.embedded {
+            for doc in s.docs {
+                if doc.kind == DOC_PCB && normalize_path(doc.path) == normalize_path(file) && (modified(doc) || !doc.txs.is_empty()) {
+                    fail pcbnew.mb.Bad { why:"Save board ${x.id} before checking contacts" }
+                }
+            }
+        }
+        contact_board(mut parts,x,std.sys.Fs.read_text(file) ?? "",s.contact_mesher)?
     }
     let paths: Vec<str> = []
     let seen: Set<str> = Set.new()
