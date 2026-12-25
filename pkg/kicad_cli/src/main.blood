@@ -693,20 +693,13 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 if !pat.trim().is_empty() { selection.patterns.push(pat.trim().clone()) }
             }
             i += 2
-        } else if (fmt == "step" || fmt == "stpz") && a == "--folded" {
-            if fold.is_none() { fold = .Some(1.0) }
-            i += 1
-        } else if (fmt == "step" || fmt == "stpz") && (a == "--fold-percent" || a.starts_with("--fold-percent=")) {
-            // Without a number it is the whole way.
-            let given = a != "--fold-percent"
-            let next = !given && i + 1 < args.len() && (!args[i+1].starts_with("-") || (try std.num.parse_f64(args[i+1])).ok().is_some())
-            let share = if given { std.num.parse_f64(a[15..a.len()]) ?? -1.0 } else if next { std.num.parse_f64(args[i+1]) ?? -1.0 } else { 100.0 }
-            if !(share >= 0.0 && share <= 100.0) {
+        } else if (fmt == "step" || fmt == "stpz" || fmt == "glb" || fmt == "stl" || fmt == "ply") && (a == "--folded" || a == "--fold-percent" || a.starts_with("--fold-percent=")) {
+            let (share, used) = kicad_cli.step.fold_asked(args, i) ?? {
                 std.sys.Stdio.eprintln("--fold-percent must be between 0 and 100")
                 return 1
             }
-            fold = .Some(share / 100.0)
-            i += if next { 2 } else { 1 }
+            if a != "--folded" || fold.is_none() { fold = .Some(share) }
+            i += used
         } else if mesh_format && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
             if a == "--drill-origin" { use_drill_origin = true }
             if a == "--board-only" || a == "--no-components" { bare = true }
@@ -1014,18 +1007,20 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 if !fp.smd && !fp.through_hole { selection.excluded.insert(if fp.uuid.is_empty() { fp.refdes.clone() } else { fp.uuid.clone() }) }
             }
         }
-        if fmt == "step" || fmt == "stpz" {
-            if fmt == "stpz" && out_path.is_empty() {
-                std.sys.Stdio.eprintln("Unknown export format")
-                return 2
-            }
+        let flex: Option<kicad_cli.step.FlexBoard> = .None
+        if fmt == "step" || fmt == "stpz" || fmt == "glb" || fmt == "stl" || fmt == "ply" {
             let layout = kicad_cli.gerber.load_structure(input_path) ?? pcbnew.structure.Structure {}
-            let flex: Option<kicad_cli.step.FlexBoard> = .None
             if fold.is_some() || !pcbnew.structure.is_empty(layout) {
                 flex = .Some(kicad_cli.step.flex_board(board, src, layout, fold, use_drill_origin) catch { pcbnew.structure.Bad { why } => {
                     std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
                     return 2
                 } })
+            }
+        }
+        if fmt == "step" || fmt == "stpz" {
+            if fmt == "stpz" && out_path.is_empty() {
+                std.sys.Stdio.eprintln("Unknown export format")
+                return 2
             }
             let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
             let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(dest), timestamp: kicad_cli.plot.timestamp() }
@@ -1056,9 +1051,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
 
         if fmt == "stl" || fmt == "ply" {
-            if !no_board_body {
-                let .Some(layout) = kicad_cli.gerber.load_structure(input_path) else { return bridge_reason(args, "board structure") }
-                if !pcbnew.structure.is_empty(layout) { return bridge_reason(args, "rigid-flex mesh") }
+            if !no_board_body && flex.is_none() {
                 for curve in board.gr_curves {
                     if curve.layer == "Edge.Cuts" { return bridge_reason(args, "curved mesh outline") }
                 }
@@ -1072,21 +1065,18 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let dest = if out_path.is_empty() { "${stem}.$fmt" } else { out_path.clone() }
             let ox = if use_drill_origin { board.aux_x } else { 0 }
             let oy = if use_drill_origin { board.aux_y } else { 0 }
-            let body: Option<kicad_cli.models3d_glb.GlbPrim> = if no_board_body { .None } else { kicad_cli.mesh3d.board_body_prim(board, ox, oy) }
-            if !no_board_body && body.is_none() { return bridge_reason(args, "board outline") }
+            let body: Option<kicad_cli.models3d_glb.GlbPrim> = if no_board_body || flex.is_some() { .None } else { kicad_cli.mesh3d.board_body_prim(board, ox, oy) }
+            if !no_board_body && flex.is_none() && body.is_none() { return bridge_reason(args, "board outline") }
             let bdir = std.path.parent(input_path) catch { _ => "." }
-            let data = kicad_cli.models3d_glb.export_glb_assembly_inner(body, if bare { "" } else { src.clone() }, bdir, ox, oy, no_dnp_3d, subst_models_3d, use_drill_origin, selection, fmt)
+            let data = kicad_cli.models3d_glb.export_glb_assembly_inner(body, if bare { "" } else { src.clone() }, bdir, ox, oy, no_dnp_3d, subst_models_3d, use_drill_origin, selection, fmt, [], flex, !no_board_body)
+            // It has been said why.
+            if data.len() == 0 && fold.is_some() { return 2 }
             if data.len() == 0 { return bridge_reason(args, "empty mesh") }
             if !write_bytes_or_err(dest, move data) { return 1 }
             return 0
         }
 
         if fmt == "glb" {
-            if kicad_cli.gerber.load_structure(input_path) is .Some(layout) {
-                if !pcbnew.structure.is_empty(layout) {
-                    std.sys.Stdio.write_out(std.bytes.of_str("Warning: ${input_path} has rigid-flex layers that are left out of this export.\n")) ?? ()
-                }
-            }
             let dest = if out_path.is_empty() { "${stem}.glb" } else { out_path.clone() }
             for (enabled, flag) in [
                 (glb_opts.include_tracks, "--include-tracks"), (glb_opts.include_pads, "--include-pads"),
@@ -1104,7 +1094,10 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     kicad_plot.Unsupported { what } => return bridge_reason(args, what)
                 }
             }
-            let glb_bytes = if no_board_body {
+            let glb_bytes = if flex.is_some() {
+                let bdir = std.path.parent(input_path) catch { _ => "." }
+                kicad_cli.models3d_glb.export_glb_assembly_inner(.None, if bare { "" } else { src.clone() }, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin, selection, "glb", overlays, flex, !no_board_body)
+            } else if no_board_body {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
                 // Component transforms use stackup, footprints and embedded files only.
                 let (short, skipped) = kicad_plot.without_top_zones_from(src, board_nodes)
@@ -1119,6 +1112,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let bdir = std.path.parent(input_path) catch { _ => "." }
                 kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, selection, glb_opts, overlays)
             }
+            if glb_bytes.len() < 20 && fold.is_some() { return 2 }
             if glb_bytes.len() < 20 {
                 std.sys.Stdio.eprintln("error: GLB export produced empty mesh")
                 return 1
