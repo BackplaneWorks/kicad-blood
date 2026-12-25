@@ -171,6 +171,43 @@ fn pieces_of_grouped_tracks_stay_in_the_group() {
     assert!(doc.text().unwrap() == was);
 }
 
+/// A via and a track push one that is in a group inside of another, and its pieces stay in it.
+#[test]
+#[ignore = "requires the real Blood library with groups in route.drag"]
+fn grouped_tracks_are_pushed() {
+    let items = [
+        format!(r#"(via (at 6 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, id(3)),
+        track(1, "A", [6., 10.], [2., 10.]), track(2, "A", [2., 30.], [8., 30.]), track(5, "A", [8., 30.], [8., 36.]),
+        track(8, "D", [10., 2.], [10., 26.]), track(9, "D", [10., 26.], [10., 38.]),
+        format!(r#"(group "inner" (uuid "{}") (members "{}" "{}"))"#, id(20), id(8), id(9)),
+        format!(r#"(group "outer" (uuid "{}") (members "{}"))"#, id(21), id(20)),
+    ].concat();
+    let mut doc = open("pushed", &items);
+    let was = doc.text().unwrap();
+    for (n, from, to) in [(3, [6., 10.], [9.8, 10.]), (5, [8., 33.], [9.8, 33.])] {
+        let one = doc.find(&id(n)).unwrap();
+        let held = doc.hold_track(&[one], from, false, false).unwrap().unwrap();
+        let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+        println!("note: {n} {lead:?}");
+        assert!(lead.clear && !lead.round && away(lead.to, to) < 1e-6, "{n}: {lead:?}");
+        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        let mut pieces: Vec<String> = tracks(&mut doc, "D").into_iter().map(|t| t.0).collect();
+        pieces.sort();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let of = |name: &str| {
+            let m = tree.all("group").find(|g| g.arg(0) == name).unwrap().get("members").unwrap();
+            (1..m.items().len()).map(|j| m.arg(j - 1)).collect::<Vec<_>>()
+        };
+        assert!(pieces.len() > 2, "{n} pushed nothing");
+        assert_eq!((of("inner"), of("outer")), (pieces, vec![id(20)]), "{n}");
+        if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+            doc.save_as(&PathBuf::from(out).join(format!("pushed-{n}.kicad_pcb"))).unwrap();
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was);
+    }
+}
+
 #[test]
 #[ignore = "requires the real Blood library"]
 fn groups_hear_of_what_a_batch_does() {

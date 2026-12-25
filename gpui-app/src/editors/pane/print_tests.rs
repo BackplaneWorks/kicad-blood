@@ -101,6 +101,18 @@ fn copies_lie_as_the_files_do() {
     let read = |f: &str| std::fs::read_to_string(top.with_file_name(f)).unwrap();
     assert_eq!([read("a.kicad_sch"), read("sub/b.kicad_sch"), read("../shared/s.kicad_sch"), read("frame.kicad_wks")], ["a", "new", "s", "w"]);
     assert!(top.with_extension("kicad_pro").is_file() && !at("p/sub/b.kicad_sch").exists());
+    // Two names for one file, in either order: what is not saved is in both.
+    let mut p = printing(false, &[("1", true)]);
+    p.path = at("p/a.kicad_sch");
+    p.files = vec![at("p/a.kicad_sch"), at("shared/s.kicad_sch"), at("p/../shared/s.kicad_sch")];
+    for _ in 0..2 {
+        let unsaved: Vec<_> = spelled(&p.files, &at("shared/s.kicad_sch")).into_iter().map(|f| (f, "newer".to_owned())).collect();
+        assert_eq!(unsaved.len(), 2);
+        let to = tempfile::tempdir().unwrap();
+        let top = copied(&p.job(&Choice::default(), unsaved).unwrap().copies, &p.path, to.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(top.with_file_name("../shared/s.kicad_sch")).unwrap(), "newer");
+        p.files.reverse();
+    }
 }
 #[test]
 fn a_page_is_put_in_where_there_is_none() {
