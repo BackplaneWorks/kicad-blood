@@ -439,6 +439,8 @@ mod tests {
     }
     #[test]
     fn subfolder_child_resolves_project_vars_and_worksheet_template() {
+        // A document needs the engine, which no other test may have loaded yet.
+        super::super::library().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
