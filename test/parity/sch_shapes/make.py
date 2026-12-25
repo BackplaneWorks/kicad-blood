@@ -302,6 +302,13 @@ SHEETS = {
         symbol("X1", 203.2, 38.1, 0, "", TWO_PINS + [text("\\\\${DNP} ${REFERENCE}", -5.08, -10.16)],
                more="user_fields " + told("F0", "\\\\${VALUE} ${VALUE}", 200, 50.8)),
     ],
+    # What version control says, in every kind of text.
+    "words": [
+        *[f(said, i) for i, said in enumerate(["${VCSSHORTHASH}", "of ${VCSHASH}", "\\\\${VCSHASH} ${VCSSHORTHASH}", "${VCSHASHES} ${VCSSHORTHASH}${VCSSHORTHASH}"]) for f in (
+            lambda said, i: text(said, 25.4, 25.4 + 5.08 * i), lambda said, i: box(said, 101.6, 25.4 + 10.16 * i, 76.2, 7.62),
+            lambda said, i: label("Global", "G%d " % i + said, 25.4, 76.2 + 15.24 * i, [said], "INPUT"))],
+        symbol("X1", 203.2, 38.1, 0, "", TWO_PINS + [text("${VCSSHORTHASH} ${REFERENCE}", -5.08, -10.16)], more="user_fields " + told("F0", "${VCSSHORTHASH}", 200, 50.8)),
+    ],
     "variants": [
         *[symbol(ref, x, 50.8, 0, "", TWO_PINS + [text("${REFERENCE} ${VALUE} ${DNP}${EXCLUDE_FROM_BOM}", -5.08, -10.16)], dnp,
                  " ".join("user_fields " + told("F%d" % i, f, x - 5.08, 63.5 + 2.54 * i) for i, f in enumerate(asks(WITH_VARIANT + ["F9"]) + ["plain"] * 2
@@ -408,7 +415,7 @@ def draw(cli, name):
     fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])], VARIANTS.get(name, []))
 
 
-def fill(cli, path, kind, items, variants=()):
+def fill(cli, path, kind, items, variants=(), classes=None):
     """Puts ITEMS on an empty document: a schematic is of KIND 1, a board of 3."""
     name = path.stem
     if kind == 1 and "(uuid" in path.read_text().split("(lib_symbols", 1)[-1]:
@@ -433,6 +440,12 @@ def fill(cli, path, kind, items, variants=()):
             head = ld(1, ld(1, doc))
             for v in variants:
                 ask("AddVariant", ld(1, doc) + ld(2, v[0]) + ld(3, v[1]))
+            if classes:
+                names, nets = classes
+                ask("SetNetClasses", b"".join(ld(1, encode("kiapi.common.project.NetClass", 'name: "%s" type: NCT_EXPLICIT board { clearance { value_nm: %d } }' % (n, 300000 + k)))
+                                              for k, n in enumerate(names)) + varint(3 << 3) + varint(1))
+                ask("SetNetClassAssignments", ld(1, ld(1, name) + ld(2, str(path.parent))) + varint(2 << 3) + varint(1) + b"".join(
+                    ld(4, encode("kiapi.common.project.NetClassPatternAssignment", 'pattern: "%s" netclass: "%s"' % n)) for n in nets))
             made = ask("CreateItems", head + b"".join(ld(2, ld(1, "type.googleapis.com/" + k) + ld(2, encode(k, t))) for k, t in items))
             ask("SaveDocument", ld(1, doc))
             print(name, len(items), "shapes,", len(made), "bytes of answer")

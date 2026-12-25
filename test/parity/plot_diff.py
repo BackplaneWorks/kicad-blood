@@ -61,6 +61,9 @@ CASES = {
                                        "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers", "--scale", "1.5", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-svg-fab": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,B.Fab", "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers",
                                    "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-svg-variant": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,F.Silkscreen,F.Mask", "--variant", "B", "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-pdf-variant": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Fab,F.Silkscreen,Edge.Cuts", "--crossout-DNP-footprints-on-fab-layers", "--variant", "B",
+                                       "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100

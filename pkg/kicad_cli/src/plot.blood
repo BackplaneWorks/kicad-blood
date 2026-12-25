@@ -103,7 +103,7 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
 priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
     let o = kicad_plot.SchematicOptions {
         mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)?
-        default_hop: schematic_hop(), background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), today: timestamp()[0..10].clone(), world: world_now()
+        default_hop: schematic_hop(), background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), world: world_here()
     }
     if !r.variants.is_empty() && !r.variants[0].is_empty() && r.variants[0] != "all" {
         let .Some(v) = kicad_cli.netlist.schematic_in(r.input, r.variants[0]) else { fail kicad_plot.Unsupported { what: "this variant" } }
@@ -359,6 +359,16 @@ priv fn project_folder(path: str) -> str needs { std.sys.Fs } {
     kicad_cli.paths.parent(kicad_cli.paths.portable(resolved))
 }
 
+// Links and menus ask the project too: what its version control and the clock say, once one of them does.
+priv fn add_link_words(mut vars: Map<str, str>, notes: kicad_plot.Notes, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !notes.links.any({ l => link_asks(l.url) }) && !notes.menus.any({ m => m.items.any({ s => link_asks(s) }) }) { return }
+    let w = world_here()
+    w.learn("$${VCSHASH}", path)
+    for key in kicad_plot.WORLD_WORDS { if w.word(key) is .Some(v) { vars.insert(key.clone(), v) } }
+}
+
+priv fn link_asks(s: str) -> bool { s.contains("$${VCS") || s.contains("$${CURRENT_") }
+
 pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(r) = read_request(args, true) else { return BRIDGE }
     if r.out.ends_with("/") { return BRIDGE }
@@ -392,6 +402,7 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
             canvas: p.canvas.clone(), w: p.w, h: p.h, number: p.number.clone(), name: p.name.clone(), parent: p.above.clone()
             line: p.line
         })
+        add_link_words(mut info.vars, p.canvas.notes, r.input)
     }
     let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let dir = kicad_cli.paths.parent(path)
@@ -694,6 +705,23 @@ pub fn lettered(path: str, text: str, variant: str = "") -> Option<str> needs { 
     kicad_plot.with_letters(text, variant, project, places_here(), path)
 }
 
+/// The same, with how the locale here writes the time.
+pub fn world_here() -> kicad_plot.World needs { std.sys.Clock, std.sys.Env } {
+    let w = world_now()
+    w.half_days = half_days_here()
+    w
+}
+
+// Windows keeps this elsewhere.
+priv fn half_days_here() -> Option<bool> needs { std.sys.Env } {
+    if (std.sys.Env.var("OS") ?? "") == "Windows_NT" { return .None }
+    for name in ["LC_ALL", "LC_TIME", "LANG"] {
+        let set = std.sys.Env.var(name) ?? ""
+        if !set.is_empty() { return kicad_plot.half_day_locale(set) }
+    }
+    .Some(false)
+}
+
 /// Populate `board.fonts` and `board.places` for CLI and IPC board plots.
 // The clock and the time zone, for expressions in texts.
 pub fn world_now() -> kicad_plot.World needs { std.sys.Clock } {
@@ -823,12 +851,15 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
     r.board.defined = r.defines.clone()
     if r.board.frame && !r.sheet.is_empty() { r.board.sheet = sheet_place(r.sheet, project_folder(r.input), r.board.vars) }
     if !r.variants.is_empty() {
-        let .Some(v) = kicad_cli.board_variant.applied(text, r.variants[0]) else { fail kicad_plot.Unsupported { what: "this variant" } }
+        if text.contains("PROPERTY.") || text.contains("NET_CLASS(") { r.board.plain = text.clone() }
+        let .Some(v) = kicad_cli.board_variant.applied(text, r.variants[0], true) else { fail kicad_plot.Unsupported { what: "this variant" } }
         text = v.text.clone()
         r.board.variant = v.name.clone()
         r.board.variant_about = v.about.clone()
     }
-    r.board.world = if r.board.frame || text.contains("@{") || pro.contains("@{") { world_now() } else { world_today() }
+    if r.board.variant.is_empty() { r.board.plain = "" }
+    r.board.world = if r.board.frame || text.contains("@{") || pro.contains("@{") { world_here() } else { world_today() }
+    r.board.world.half_days = half_days_here()
     configure_fonts(mut r.board)
     kicad_plot.board_from(move text, r.input, r.board)?
 }
@@ -843,9 +874,9 @@ pub fn gerber_board(path: str, given: str = "") -> kicad_plot.BoardPlot needs { 
 }
 
 /// Already-normalized board text and parsed nodes, ready for Gerber files without re-reading or re-parsing.
-/// `sheet` draws the drawing sheet too: the one named, or the project's for "".
-pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
-    let opt = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true, defined: defined.clone(), variant: variant.clone(), variant_about: about.clone() }
+/// `sheet` draws the drawing sheet too: the one named, or the project's for "". `plain` is the board before its variant.
+pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
+    let opt = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true, defined: defined.clone(), variant: variant.clone(), variant_about: about.clone(), plain: plain.clone() }
     opt.config = settings_folder()
     opt.vars = sheet_vars()
     if sheet is .Some(name) {
@@ -853,7 +884,8 @@ pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, pat
         opt.version = BUILD
         if !name.is_empty() { opt.sheet = sheet_place(name, project_folder(path), opt.vars) }
     }
-    opt.world = if opt.frame || text.contains("@{") || pro.contains("@{") { world_now() } else { world_today() }
+    opt.world = if opt.frame || text.contains("@{") || pro.contains("@{") { world_here() } else { world_today() }
+    opt.world.half_days = half_days_here()
     configure_fonts(mut opt)
     kicad_plot.board_from_nodes(move text, move nodes, path, pro, opt)?
 }
@@ -1065,6 +1097,7 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     for i in 0..runs.len() {
         let name = b.title_of(runs[i][0])
         let c = b.page([runs[i].clone()], name, i + 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        add_link_words(mut vars, c.notes, r.input)
         pages.push(kicad_plot.PdfPage { canvas: c, w: b.w, h: b.h, number: "${i + 1}", name: name.clone(), line: 0, head: .Some(b.frame_view()) })
         if !r.many && i + 1 < runs.len() { continue }
         let path = if r.many { kicad_cli.paths.join(r.out, "$stem-${file_part(name)}.pdf") } else if r.out.is_empty() {
