@@ -20,6 +20,8 @@ mod item_form;
 mod cleanup;
 #[path = "cleanup_drawings.rs"]
 mod cleanup_drawings;
+#[path = "outset.rs"]
+mod outset;
 #[path = "text_graphics.rs"]
 mod text_graphics;
 #[path = "import_drawing.rs"]
@@ -38,6 +40,8 @@ pub(super) enum Kind {
     Own,
     /// Cleanup Graphics.
     Neaten,
+    /// Outset Items.
+    Outset,
     Layers,
     Move,
     Relative,
@@ -58,6 +62,7 @@ impl Kind {
             Self::Own => ("Properties", Icon::Properties, "Apply"),
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
+            Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -149,6 +154,7 @@ pub(super) struct Form {
     tidy: cleanup::Tidy,
     neat: cleanup_drawings::Neat,
     brought: import_drawing::Brought,
+    outset: outset::Outsets,
 }
 
 const KEEP: &str = "leave as it is";
@@ -193,6 +199,7 @@ impl Form {
             tidy: Default::default(),
             neat: Default::default(),
             brought: Default::default(),
+            outset: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -291,6 +298,7 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
+            Kind::Outset => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -432,6 +440,7 @@ impl Form {
             Kind::Pad => self.pad_edit(),
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
+            Kind::Outset => self.outset_edit(),
             _ => self.place(),
         }
     }
@@ -568,6 +577,7 @@ impl KicadBloodPane {
             Kind::Import => return self.open_import(),
             Kind::Pad => return self.open_pad(),
             Kind::Own => return self.open_own(),
+            Kind::Outset => return self.open_outset(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -719,6 +729,7 @@ impl KicadBloodPane {
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
+            Kind::Outset => self.outset_done(&what),
             Kind::Drops => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),

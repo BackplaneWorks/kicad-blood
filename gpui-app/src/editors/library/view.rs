@@ -15,6 +15,8 @@ use std::rc::Rc;
 
 #[path = "import.rs"]
 mod import;
+#[path = "outset.rs"]
+mod outset;
 #[path = "table.rs"]
 mod table;
 
@@ -37,6 +39,7 @@ enum Target {
     Row(Vec<u64>),
     Array(usize),
     Import(usize),
+    Outset(usize),
     Search,
 }
 
@@ -91,6 +94,9 @@ pub struct LibraryEditor {
     editing: Option<Editing>,
     menu: Option<Menu>,
     array: Option<Vec<Field>>,
+    outset: Option<Vec<Field>>,
+    /// As it was last drawn.
+    outset_kept: Vec<Field>,
     import: Option<import::Import>,
     panel: Option<Panel>,
     table: table::Table,
@@ -144,6 +150,8 @@ impl LibraryEditor {
             editing: None,
             menu: None,
             array: None,
+            outset: None,
+            outset_kept: outset::rows(),
             import: None,
             panel: None,
             table: Default::default(),
@@ -189,6 +197,7 @@ impl LibraryEditor {
         self.editing = None;
         self.menu = None;
         self.array = None;
+        self.outset = None;
         self.import = None;
     }
 
@@ -955,6 +964,7 @@ impl LibraryEditor {
             Target::Items(ids) => self.fields_of(ids),
             Target::Row(pins) => self.row_fields(pins),
             Target::Array(_) => self.array.clone().unwrap_or_default(),
+            Target::Outset(_) => self.outset.clone().unwrap_or_default(),
             Target::Import(_) => self.import.as_ref().map(|i| i.rows().to_vec()).unwrap_or_default(),
             Target::Search => vec![Field { label: "Search".into(), path: vec![], index: 0, kind: FieldKind::Text, value: self.search.clone() }],
         }
@@ -980,6 +990,7 @@ impl LibraryEditor {
                 (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => rows[i].value = value.trim().into(),
                 _ => self.message = Some(format!("{} must be a number up to 1000", e.field.label)),
             },
+            Target::Outset(i) => self.set_outset(i, &value),
             Target::Import(i) => {
                 if let Some(import) = &mut self.import {
                     import.set(i, &value);
@@ -1007,6 +1018,11 @@ impl LibraryEditor {
                     }
                 }),
             });
+            return cx.notify();
+        }
+        if let Target::Outset(row) = target
+            && self.pick_outset(row, f, at)
+        {
             return cx.notify();
         }
         let ids = match &target {
@@ -1074,12 +1090,16 @@ impl LibraryEditor {
                     let target = match target {
                         Target::Array(_) => Target::Array(i),
                         Target::Import(_) => Target::Import(i),
+                        Target::Outset(_) => Target::Outset(i),
                         _ => target.clone(),
                     };
                     Some((target, fields[i].label.clone()))
                 });
                 if k.key == "enter" && matches!(target, Target::Array(_)) {
                     return self.make_array(cx);
+                }
+                if k.key == "enter" && matches!(target, Target::Outset(_)) {
+                    return self.make_outset(cx);
                 }
                 self.commit_field(cx);
                 if let Some(Some((target, label))) = next {
@@ -1153,17 +1173,19 @@ impl LibraryEditor {
             (true, "v") => self.paste(cx),
             (true, "t") => self.open_array(cx),
             (true, "e") if !self.doc.symbols => self.edit_pad(cx),
+            (true, "o") if shift && !self.doc.symbols => self.open_outset(cx),
             (true, "f") if shift => self.open_import(cx),
             (true, "a") => {
                 self.selected = self.scene.items().iter().map(|i| i.id).filter(|i| *i != 0).collect();
                 self.sync(cx);
             }
-            (false, "escape") if self.menu.is_some() || self.array.is_some() || self.import.is_some() || !self.points.is_empty() || self.drag.is_some() => {
+            (false, "escape") if self.menu.is_some() || self.array.is_some() || self.outset.is_some() || self.import.is_some() || !self.points.is_empty() || self.drag.is_some() => {
                 self.cancel();
                 self.sync(cx);
             }
             (false, "escape") => self.set_tool(Tool::Select, cx),
             (false, "enter" | "end") if self.array.is_some() => self.make_array(cx),
+            (false, "enter") if self.outset.is_some() => self.make_outset(cx),
             (false, "enter") if self.import.is_some() => self.make_import(cx),
             (false, "enter" | "end") if self.tool.points().is_none() && self.points.len() >= if self.tool == Tool::Polygon { 3 } else { 2 } => self.finish(cx),
             (false, "backspace") if !self.points.is_empty() => {
@@ -1615,6 +1637,7 @@ impl LibraryEditor {
             .child(button("array", Icon::Array, "Repeat in a grid", "Ctrl+T", some, |e, _, cx| e.open_array(cx)))
             .child(button("delete", Icon::Delete, "Delete", "Del", some, |e, _, cx| e.delete_selected(cx)))
             .child(button("import", Icon::Import, "Import graphics (DXF or SVG)", "Ctrl+Shift+F", true, |e, _, cx| e.open_import(cx)))
+            .when(!symbols, |d| d.child(button("outset", Icon::Courtyard, "Outset: draw around the selection", "Ctrl+Shift+O", some, |e, _, cx| e.open_outset(cx))))
             .when(!symbols, |d| {
                 let one = self.selected.len() == 1 && self.selected.first().and_then(|i| node(self.cell()?, *i)).is_some_and(|n| n.key() == "pad");
                 let on = self.pad.is_some();
@@ -1737,32 +1760,35 @@ impl LibraryEditor {
         deferred(anchored().position(m.at + gpui::point(px(0.), px(14.))).snap_to_window().child(list)).with_priority(1)
     }
 
-    fn render_array(&self, rows: &[Field], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// A few rows over the canvas, with what draws them.
+    fn render_ask(&self, title: &'static str, verb: &'static str, fields: Vec<AnyElement>, make: fn(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme;
-        let fields: Vec<_> =
-            rows.iter().enumerate().map(|(i, f)| self.render_field(1000 + i, Target::Array(i), f.clone(), cx)).collect();
         div()
             .absolute()
             .top_2()
             .left_2()
-            .w(px(240.))
+            .w(px(260.))
             .occlude()
             .bg(t.raise())
             .border_1()
             .border_color(t.rule())
-            .child(div().px_2().py_1().text_color(t.dim()).child("Repeat in a grid"))
+            .child(div().px_2().py_1().text_color(t.dim()).child(title))
             .children(fields)
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .p_1()
-                    .child(self.text_button("array-cancel", Icon::Close, "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    .child(self.text_button("ask-cancel", Icon::Close, "Cancel").on_click(cx.listener(|this, _, _, cx| {
                         this.cancel();
                         cx.notify();
                     })))
-                    .child(self.text_button("array-make", Icon::Check, "Create").on_click(cx.listener(|this, _, _, cx| this.make_array(cx)))),
+                    .child(self.text_button("ask-make", Icon::Check, verb).on_click(cx.listener(move |this, _, _, cx| make(this, cx)))),
             )
+    }
+    fn render_array(&self, rows: &[Field], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let fields = rows.iter().enumerate().map(|(i, f)| self.render_field(1000 + i, Target::Array(i), f.clone(), cx)).collect();
+        self.render_ask("Repeat in a grid", "Create", fields, Self::make_array, cx)
     }
 }
 
@@ -1780,6 +1806,7 @@ impl Render for LibraryEditor {
         });
         let menu = self.menu.as_ref().map(|m| self.render_menu(m, cx).into_any_element());
         let array = self.array.as_ref().map(|a| self.render_array(a, cx).into_any_element());
+        let outset = self.outset.as_ref().map(|a| self.render_outset(a, cx).into_any_element());
         let import = self.import.as_ref().map(|i| self.render_import(i, cx).into_any_element());
         let t = &self.theme;
         let mut rail = div()
@@ -1824,6 +1851,7 @@ impl Render for LibraryEditor {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .children(array)
+            .children(outset)
             .children(import)
             .when_some(self.message.clone(), |d, m| {
                 d.child(

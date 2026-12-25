@@ -870,6 +870,8 @@ pub struct KicadBloodPane {
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
     corners: reshape::Last,
+    /// What the outset form was last given, by the names of its rows.
+    outset_kept: Vec<(String, String)>,
     /// For Repeat Last Item: what was last drawn on a sheet.
     last_made: Option<Edit>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
@@ -1041,6 +1043,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
         Edit::Mend { .. } => "mend",
+        Edit::Outset { .. } => "outset",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -1131,6 +1134,7 @@ impl KicadBloodPane {
             plan_hand: None,
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
+            outset_kept: vec![],
             last_made: None,
             viewer: None,
             prompt: None,
@@ -1698,7 +1702,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
@@ -4078,8 +4082,7 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
         "shape.simplify" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Simplify { tolerance: 0.1 }))),
         "shape.heal" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Heal { tolerance: 0.5 }))),
-        "shape.outset" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: true }))),
-        "shape.outset_square" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Outset { by: 1., round: false }))),
+        "shape.outset" => return Some(Bulk(bulk::Kind::Outset)),
         "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),

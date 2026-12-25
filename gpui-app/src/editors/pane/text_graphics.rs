@@ -76,7 +76,7 @@ impl Manner {
 }
 
 /// The settings of one layer class from Board Setup.
-fn class_of(layer: &str) -> &'static str {
+pub(super) fn class_of(layer: &str) -> &'static str {
     match layer {
         "Edge.Cuts" => "board_outline",
         l if l.ends_with(".Cu") => "copper",
@@ -489,6 +489,7 @@ impl Form {
             Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
             Kind::Neaten => self.ink.outcome = Some(self.neat_outcome()),
             Kind::Pad => self.settle_pad(),
+            Kind::Outset => self.ink.outcome = Some(self.outset_outcome()),
             _ => {}
         }
     }

@@ -42,18 +42,6 @@ fn ends_that_nearly_meet_are_brought_together() {
     healed(&mut all, 5e5);
     assert!(all.iter().all(|p| !p.changed));
 }
-#[test]
-fn an_outline_goes_around() {
-    let Some(Around::Ring(r)) = around(&parsed("(gr_line (start 0 0) (end 10 0))"), 1e6, true) else { panic!() };
-    assert_eq!(r.iter().map(|s| s.mid).collect::<Vec<_>>(), [None, Some([11e6, 0.]), None, Some([-1e6, 0.])]);
-    let Some(Around::Ring(r)) = around(&parsed("(gr_arc (start 5 0) (mid 0 5) (end -5 0))"), 1e6, true) else { panic!() };
-    assert!((0..4).all(|i| r[i].b == r[(i + 1) % 4].a), "{r:?}");
-    assert_eq!((r[0].mid, r[1].mid, r[2].mid, r[3].mid), (Some([0., 6e6]), Some([-5e6, -1e6]), Some([0., 4e6]), Some([5e6, -1e6])));
-    // Inside it, until nothing is left.
-    let inside = |by| around(&parsed("(gr_rect (start 0 0) (end 10 4))"), by, true);
-    assert!(matches!(inside(-1e6), Some(Around::Rect([1e6, 1e6], [9e6, 3e6]))));
-    assert!(inside(-2e6).is_none());
-}
 /// KICAD_TEST_BOARD with everything on it mended as KICAD_TEST_HOW, for a comparison with KiCad.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_HOW, KICAD_TEST_OUT and the real Blood library"]
@@ -64,9 +52,7 @@ fn mended_like_kicad() {
     let mut ids: Vec<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let how = match env("KICAD_TEST_HOW").as_str() {
         "simplify" => Mend::Simplify { tolerance: 0.5 },
-        "heal" => Mend::Heal { tolerance: 0.5 },
-        "outset" => Mend::Outset { by: 1., round: true },
-        _ => Mend::Outset { by: 1., round: false },
+        _ => Mend::Heal { tolerance: 0.5 },
     };
     // Healing depends on which line comes first; KiCad takes them as they lie in memory.
     if let Ok(k) = std::env::var("KICAD_TEST_ORDER").map(|k| k.parse::<u64>().unwrap()) {

@@ -28,6 +28,8 @@ pub const FREE: usize = 5;
 pub const SHAPES: [&str; 8] = ["circle", "oval", "rectangle", "trapezoid", "rounded rectangle", "chamfered rectangle", "chamfered and rounded", "custom"];
 const SHAPE_WORDS: [&str; 8] = ["circle", "oval", "rect", "trapezoid", "roundrect", "roundrect", "roundrect", "custom"];
 pub const CIRCLE: usize = 0;
+pub const OVAL: usize = 1;
+pub const RECT: usize = 2;
 pub const TRAPEZOID: usize = 3;
 pub const ROUNDED: usize = 4;
 pub const CHAMFERED: usize = 5;
@@ -195,6 +197,32 @@ impl Face {
         wrong(self.delta[0].abs() > h || self.delta[1].abs() > w, "The trapezoid is too slanted for its size")?;
         wrong(self.delta[0] != 0. && self.delta[1] != 0., "A trapezoid slants one way only")
     }
+}
+
+/// Where the copper of a pad lies, in mm and degrees of the board, or of the footprint in a library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Copper {
+    pub at: XY,
+    pub angle: f64,
+    /// Each that differs, with the layer it is seen on. Without copper that is the paste or mask.
+    pub faces: Vec<(String, Face)>,
+}
+impl Copper {
+    fn read(n: &Sexpr, place: &Place, copper: &[String]) -> Self {
+        let look = Look::read(n, place, copper);
+        let on = names(n);
+        let first = copper.iter().find(|l| covers(&on, l)).cloned().or_else(|| Some(on.first()?.replacen("*.", "F.", 1).replacen("F&B.", "F.", 1)));
+        let mut faces = vec![(first.unwrap_or_default(), look.face(0))];
+        for (name, face) in &look.layers {
+            let name = if name == INNER { copper.get(1).filter(|_| copper.len() > 2) } else { Some(name) };
+            faces.extend(name.map(|l| (l.clone(), face.clone())));
+        }
+        Self { at: look.at, angle: look.angle + place.turn, faces }
+    }
+}
+/// Of a pad in a footprint file.
+pub fn copper_in_library(n: &Sexpr) -> Copper {
+    Copper::read(n, &Place { at: [0.; 2], turn: 0., scale: [1.; 2] }, &["F.Cu", "B.Cu"].map(str::to_owned))
 }
 
 /// Which pads get the settings too: those of all footprints of the kind or of this one, that were
@@ -768,6 +796,12 @@ impl Doc {
             return Err("Only a footprint on a board has pads".into());
         }
         Ok((t, self.expression(t)?))
+    }
+    /// Of each pad of a footprint, with its number.
+    pub(super) fn coppers(&self, id: u64) -> R<Vec<(String, Copper)>> {
+        let (_, fp) = self.pad_part(id)?;
+        let (place, copper) = (Place::of(&fp)?, self.copper_names());
+        Ok(fp.all("pad").map(|p| (p.arg(0), Copper::read(p, &place, &copper))).collect())
     }
     pub(super) fn copper_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
