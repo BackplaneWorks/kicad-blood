@@ -1472,6 +1472,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
 }
 
 /// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
+/// Returns an error if any file referenced by a `.gbrjob` is missing or unreadable.
 pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     let ext = path
         .extension()
@@ -1485,6 +1486,7 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
             .map_err(|e| format!("Invalid .gbrjob JSON in {}: {e}", path.display()))?;
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut layers = Vec::new();
+        let mut missing = Vec::new();
         if let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) {
             for entry in files {
                 let Some(rel) = entry.get("Path").and_then(|v| v.as_str()) else {
@@ -1492,20 +1494,26 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 };
                 let child = dir.join(rel);
                 if !child.is_file() {
+                    missing.push(rel.to_owned());
                     continue;
                 }
-                if let Ok(mut loaded) = load_gerber_path(&child) {
-                    if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
-                        for l in &mut loaded {
-                            if l.function.is_empty() {
-                                l.function = func.to_owned();
-                                l.color_rgb = layer_color_rgb(func, &l.name);
-                            }
+                let mut loaded = load_gerber_path(&child)?;
+                if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
+                    for l in &mut loaded {
+                        if l.function.is_empty() {
+                            l.function = func.to_owned();
+                            l.color_rgb = layer_color_rgb(func, &l.name);
                         }
                     }
-                    layers.extend(loaded);
                 }
+                layers.extend(loaded);
             }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "Missing Gerber job member(s): {}",
+                missing.join(", ")
+            ));
         }
         return Ok(layers);
     }
@@ -1516,6 +1524,34 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     } else {
         Ok(vec![parse_gerber(path.to_path_buf(), &text)?])
     }
+}
+
+/// Reloads the root file (or `.gbrjob`) and any extra loaded sibling layers from disk,
+/// preserving per-layer `visible` toggles. On error, returns `Err` so the caller can keep
+/// the previous intact layers.
+pub fn reload_gerber_layers(path: &Path, existing: &[GerbLayer]) -> Result<Vec<GerbLayer>, String> {
+    let vis_map: BTreeMap<PathBuf, bool> = existing
+        .iter()
+        .map(|l| (l.path.clone(), l.visible))
+        .collect();
+    let mut fresh = load_gerber_path(path)?;
+    let mut seen: BTreeSet<PathBuf> = fresh.iter().map(|l| l.path.clone()).collect();
+    for old in existing {
+        if seen.contains(&old.path) {
+            continue;
+        }
+        let reloaded = load_gerber_path(&old.path)?;
+        for l in reloaded {
+            seen.insert(l.path.clone());
+            fresh.push(l);
+        }
+    }
+    for l in &mut fresh {
+        if let Some(&vis) = vis_map.get(&l.path) {
+            l.visible = vis;
+        }
+    }
+    Ok(fresh)
 }
 
 /// Builds a GPUI `canvas::Scene` from visible Gerber layers.
@@ -1809,7 +1845,28 @@ impl GerbView {
         cx.notify();
     }
 
+    /// Reloads all loaded Gerber/drill layers from disk while keeping the current viewport and
+    /// per-layer visibility intact. On error, keeps the previous layers and shows the error.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        match reload_gerber_layers(&self.path, &self.layers) {
+            Ok(fresh) => {
+                let count = fresh.len();
+                self.layers = fresh;
+                self.rebuild();
+                self.message = Some(format!("Reloaded {count} layer(s)"));
+            }
+            Err(why) => {
+                self.message = Some(format!("Reload failed (kept previous view): {why}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = &e.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
         match e.keystroke.key.as_str() {
             "home" | "f" => self.fit(cx),
             "x" => {
@@ -1817,6 +1874,7 @@ impl GerbView {
                 self.rebuild();
                 cx.notify();
             }
+            "f5" => self.reload(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -2016,6 +2074,10 @@ impl Render for GerbView {
                     .child(icon(Icon::Plot).size(px(14.)).text_color(t.accent()))
                     .child(SharedString::from(format!("GerbView — {title}")))
                     .child(div().flex_1())
+                    .child(
+                        tool_btn("gv-reload", Icon::Refresh, "Reload", "Reload layers from disk (F5)")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    )
                     .child(
                         tool_btn("gv-fit", Icon::Refresh, "Fit", "Fit board to view (Home / F)")
                             .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
@@ -2470,5 +2532,44 @@ M02*
         assert!(rpolys.iter().any(|p| point_in_poly([0.0, 0.0], p)));
         assert!(!rpolys.iter().any(|p| point_in_poly([1.2, 0.0], p)));
         assert!(rpolys.iter().any(|p| point_in_poly([3.5, 0.0], p)));
+    }
+
+    #[test]
+    fn reload_updates_changed_flash_preserves_visibility_and_errors_on_missing_job_member() {
+        let dir = std::env::temp_dir().join(format!("kb-gerbview-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let top = dir.join("top.gbr");
+        let bot = dir.join("bot.gbr");
+        let job = dir.join("board.gbrjob");
+        std::fs::write(&top, "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\nD10*\nX1000000Y0D03*\nM02*\n").unwrap();
+        std::fs::write(&bot, "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\nD10*\nX2000000Y0D03*\nM02*\n").unwrap();
+        std::fs::write(
+            &job,
+            r#"{"FilesAttributes":[{"Path":"top.gbr","FileFunction":"Copper,L1,Top"},{"Path":"bot.gbr","FileFunction":"Copper,L2,Bot"}]}"#,
+        )
+        .unwrap();
+
+        let mut layers = load_gerber_path(&job).unwrap();
+        assert_eq!(layers.len(), 2);
+        layers[1].visible = false;
+
+        // Move flash in top.gbr from X=1 to X=5 and reload: new coords appear, bot stays hidden.
+        std::fs::write(&top, "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\nD10*\nX5000000Y0D03*\nM02*\n").unwrap();
+        let reloaded = reload_gerber_layers(&job, &layers).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded[0].visible);
+        assert!(!reloaded[1].visible);
+        match reloaded[0].primitives[0] {
+            GerbPrimitive::Circle { center, .. } => assert!((center[0] - 5.0).abs() < 1e-4),
+            _ => panic!("expected moved flash circle"),
+        }
+
+        // Remove bot.gbr: reload must fail naming bot.gbr instead of silently returning only top.gbr.
+        std::fs::remove_file(&bot).unwrap();
+        let err = reload_gerber_layers(&job, &reloaded).unwrap_err();
+        assert!(err.contains("bot.gbr"), "expected missing member name in error, got: {err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
