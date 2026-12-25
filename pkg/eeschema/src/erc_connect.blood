@@ -1284,6 +1284,38 @@ priv fn World.bind(w: World, m: Model, bundle: u64, children: Map<str, u64>, mut
 
 priv struct Naming { node: u64, base: str, bucket: str, claim: Claim }
 
+/// The component's first island in KiCad's order: by instance path, then by its smallest item id.
+priv fn first_island(m: Model, c: u64) -> u64 {
+    let best = NONE
+    for k in m.components[c].islands { if best == NONE || island_cmp(m, k, best) == Ordering.Less { best = k } }
+    best
+}
+
+priv fn island_cmp(m: Model, a: u64, b: u64) -> Ordering {
+    if a == b { return .Equal }
+    if a == NONE || b == NONE { return if b == NONE { .Less } else { .Greater } }
+    let o = path_cmp(m.sheets[m.islands[a].sheet].uuid_path, m.sheets[m.islands[b].sheet].uuid_path)
+    if o != Ordering.Equal { return o }
+    num_cmp(a, b)
+}
+
+/// The order KiCad hands out names and suffixes in. Nets that only a bus names come last, as they were made.
+priv fn in_name_order(m: Model, list: Vec<Naming>) -> Vec<Naming> {
+    let firsts: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..list.len() { firsts.push(first_island(m, list[i].node)); order.push(i) }
+    order.sort_by { a, b =>
+        let o = island_cmp(m, firsts[a], firsts[b])
+        if o == Ordering.Equal { num_cmp(a, b) } else { o }
+    }
+    let out: Vec<Naming> = []
+    for i in order {
+        let n = list[i]
+        out.push(Naming { node: n.node, base: n.base.clone(), bucket: n.bucket.clone(), claim: n.claim.clone() })
+    }
+    out
+}
+
 /// Gives each net its base name, and `_1`, `_2`... to the weaker of two nets with one name.
 priv fn assign_names(mut m: Model, list: Vec<Naming>, mut taken: Set<str>) -> Map<u64, u64> {
     let suffixes: Map<u64, u64> = Map.new()
@@ -1299,6 +1331,7 @@ priv fn assign_names(mut m: Model, list: Vec<Naming>, mut taken: Set<str>) -> Ma
     for i in 0..list.len() {
         if holder.lookup(list[i].bucket) != .Some(i) { continue }
         m.components[list[i].node].name = list[i].base.clone()
+        m.components[list[i].node].named = true
         taken.insert(list[i].base.clone())
     }
     let next: Map<str, u64> = Map.new()
@@ -1321,6 +1354,7 @@ priv fn assign_names(mut m: Model, list: Vec<Naming>, mut taken: Set<str>) -> Ma
         next.insert(list[i].base.clone(), n)
         suffixes.insert(list[i].node, n)
         m.components[list[i].node].name = name
+        m.components[list[i].node].named = true
     }
     suffixes
 }
@@ -1366,7 +1400,7 @@ priv fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<st
         if x.schema is .Some(s) { if !s.group { bucket = "${x.path}${s.prefix}[]" } }
         bus_names.push(Naming { node: c, base: x.full(), bucket, claim: x })
     }
-    let bus_suffix = assign_names(mut m, bus_names, mut taken)
+    let bus_suffix = assign_names(mut m, in_name_order(m, bus_names), mut taken)
 
     // Nets: islands and bus member positions.
     let n = nets.len()
@@ -1404,9 +1438,7 @@ priv fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<st
             witnesses[c - buses] += nets[k].witnesses
         } else {
             let s = slots[k - n]
-            let names = s.edges.clone()
-            for e in s.parent_edges { if claimed.contains(sheet_edge(e.0, e.1)) { names.push(e.clone()) } }
-            m.components[c].slots.push(Slot { claim: s.claim.clone(), sheet_names: names })
+            m.components[c].slots.push(Slot { claim: s.claim.clone(), sheet_names: s.edges.clone() })
             m.components[s.bundle].slot_members.push(c)
             if s.canonical { m.components[s.bundle].members.push(c) }
         }
@@ -1457,7 +1489,7 @@ priv fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<st
         m.components[c].path = x.path.clone()
         list.push(Naming { node: c, base: base.clone(), bucket: base, claim: x })
     }
-    assign_names(mut m, list, mut taken)
+    assign_names(mut m, in_name_order(m, list), mut taken)
     for i in 0..m.facts.len() { m.facts[i].component = m.islands[m.facts[i].island].component }
 }
 
@@ -1551,13 +1583,6 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
     for l in s.labels {
         let fields = w.shown_fields(l.fields, "", sheet, true)
         add_field_checks(mut m, sheet, l.id, l.at, fields)
-        // The label's own text counts as well as its fields.
-        let shown = w.shown(l.text, Scope { fields: l.fields.clone(), sheet, label: true })
-        if shown.contains(r"${") || l.text.contains(r"${") {
-            m.texts.push(TextCheck {
-                sheet, item: l.id.clone(), assertion_item: l.id.clone(), text: l.text.clone(), shown, at: l.at, assertion_at: l.at,
-            })
-        }
     }
     for c in s.sheets {
         let fields = w.shown_fields(c.fields, "", sheet, false)

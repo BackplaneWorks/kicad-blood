@@ -11,6 +11,14 @@ pub struct Row {
     pub items: Vec<Shown>
     /// Stays the same while the finding does: rule, sheet and item ids. A stream compares by it.
     pub key: str
+    /// The first sheet with the file the finding is in. Those listed under the root sheet keep that order.
+    from: u64 = 0
+}
+
+/// The first sheet that shows the same file.
+priv fn first_use(m: Model, sheet: u64) -> u64 {
+    for i in 0..sheet { if m.sheets[i].screen == m.sheets[sheet].screen { return i } }
+    sheet
 }
 
 pub struct Report {
@@ -103,6 +111,8 @@ priv fn describe(m: Model, found: Vec<Violation>) -> Lookup {
     for y in m.sheet_symbols {
         if wanted.contains(y.id) { l.shown.insert((y.sheet, y.id.clone()), Shown { id: y.id.clone(), text: "Hierarchical Sheet '${y.name}'", at: y.at }) }
     }
+    for y in m.symbols { for f in y.fields { field_shown(mut l, wanted, y.sheet, y.id, f) } }
+    for y in m.sheet_symbols { for f in y.fields { field_shown(mut l, wanted, y.sheet, y.id, f) } }
     for t in m.texts {
         let key = (t.sheet, t.assertion_item.clone())
         if !wanted.contains(t.assertion_item) || l.shown.contains(key) { continue }
@@ -116,6 +126,11 @@ priv fn describe(m: Model, found: Vec<Violation>) -> Lookup {
         if key.0 >= (l.last.lookup(key.1) ?? 0) { l.last.insert(key.1.clone(), key.0) }
     }
     l
+}
+
+priv fn field_shown(mut l: Lookup, wanted: Set<str>, sheet: u64, owner: str, f: Field) {
+    let id = "~f$owner/${f.name}"
+    if wanted.contains(id) { l.shown.insert((sheet, id.clone()), Shown { id, text: "Field ${f.name} '${f.shown}'", at: f.at }) }
 }
 
 priv fn accepted(s: Settings, v: Violation) -> Option<(u64, str)> {
@@ -136,10 +151,12 @@ pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
     let matched_excl: Vec<bool> = Vec.filled(s.exclusions.len(), false)
     for given in found {
         let v = given.clone()
+        let from = first_use(m, v.sheet)
         if !v.sheet_specific { v.sheet = 0 }
         let key = "${v.rule.key()} ${m.sheets[v.sheet].uuid_path}"
         for i in v.items { key.push(" $i") }
-        if !seen.insert("$key ${v.at.x} ${v.at.y} ${v.message}") { continue }
+        // One label pair can clash once on its own sheet and once more across two sheets.
+        if !seen.insert("$key ${v.aux_sheet} ${v.at.x} ${v.at.y} ${v.message}") { continue }
         let items: Vec<Shown> = []
         for i in 0..v.items.len() {
             if i > 1 { break }
@@ -162,7 +179,7 @@ pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
             r.exclusions += 1
         } else if severity == Severity.Error { r.errors += 1 }
         else { r.warnings += 1 }
-        r.rows.push(Row { violation: move v, severity, excluded: is_excl, comment, items, key })
+        r.rows.push(Row { violation: move v, severity, excluded: is_excl, comment, items, key, from })
     }
     // Unresolved exclusions whose items no longer exist in the schematic are reported on the root sheet.
     if !s.exclusions.is_empty() && !m.sheets.is_empty() {
@@ -185,19 +202,49 @@ pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
             }
             let key = "${rule.key()} ${m.sheets[root].uuid_path} unresolved $idx"
             r.exclusions += 1
-            r.rows.push(Row { violation: move v, severity, excluded: true, comment: x.comment.clone(), items: [], key })
+            r.rows.push(Row { violation: move v, severity, excluded: true, comment: x.comment.clone(), items: [], key, from: root })
         }
     }
-    r.rows.sort_by { a, b =>
+    let order: Vec<(str, u64)> = []
+    for i in 0..r.rows.len() { order.push((place_key(m, r.rows[i].violation), i)) }
+    order.sort_by { p, q =>
+        let a = r.rows[p.1]
+        let b = r.rows[q.1]
         let x = a.violation
         let y = b.violation
         if x.sheet != y.sheet { num_cmp(x.sheet, y.sheet) }
-        else if a.severity != b.severity { if a.severity == Severity.Error { Ordering.Less } else { Ordering.Greater } }
+        // KiCad lists what is excluded after the warnings.
+        else if a.excluded != b.excluded { if b.excluded { Ordering.Less } else { Ordering.Greater } }
+        else if !a.excluded && a.severity != b.severity { if a.severity == Severity.Error { Ordering.Less } else { Ordering.Greater } }
+        else if a.from != b.from { num_cmp(a.from, b.from) }
         else if x.at.x != y.at.x { if x.at.x < y.at.x { Ordering.Less } else { Ordering.Greater } }
         else if x.at.y != y.at.y { if x.at.y < y.at.y { Ordering.Less } else { Ordering.Greater } }
-        else { std.text.cmp("${x.rule.key()} ${x.message}", "${y.rule.key()} ${y.message}") }
+        else if x.rule != y.rule { num_cmp(x.rule.api_number(), y.rule.api_number()) }
+        else {
+            let c = std.text.cmp(p.0, q.0)
+            if c != Ordering.Equal { c } else { std.text.cmp(x.message, y.message) }
+        }
     }
+    let rows: Vec<Row> = []
+    for p in order { rows.push(r.rows[p.1].clone()) }
+    r.rows = rows
     r
+}
+
+/// What KiCad compares for two findings of one rule at one place: the ids they name, a longer list first,
+/// then the sheets those are on.
+priv fn place_key(m: Model, v: Violation) -> str {
+    let out = ""
+    for i in v.items {
+        if i.starts_with("~f") {
+            let slash = std.text.find_from(i, "/", 0) ?? i.len()
+            out.push("1${i[2..slash]}1~${i[slash..i.len()]}")
+        } else { out.push("1$i") }
+    }
+    if v.sheet_specific { out.push("2") }
+    if v.main_sheet != NONE { out.push("3${m.sheets[v.main_sheet].uuid_path}") }
+    if v.aux_sheet != NONE { out.push("4${m.sheets[v.aux_sheet].uuid_path}") }
+    out
 }
 
 priv fn quote(s: str) -> str { std.json.encode(s) }
