@@ -15,6 +15,10 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window, div,
     prelude::*, px,
 };
+use i_overlay::{
+    core::{fill_rule::FillRule, overlay::Overlay, overlay_rule::OverlayRule},
+    i_float::int::point::IntPoint,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::PI,
@@ -116,6 +120,15 @@ pub enum GerbPrimitive {
 }
 
 impl GerbPrimitive {
+    fn is_clear(&self) -> bool {
+        match self {
+            Self::Stroke { clear, .. }
+            | Self::Circle { clear, .. }
+            | Self::Rect { clear, .. }
+            | Self::Polygon { clear, .. } => *clear,
+        }
+    }
+
     fn translated(&self, dx: f64, dy: f64, invert_polarity: bool) -> Self {
         match self {
             Self::Stroke { a, b, width, clear } => Self::Stroke {
@@ -152,6 +165,8 @@ pub struct GerbLayer {
     pub visible: bool,
     pub primitives: Vec<GerbPrimitive>,
     pub meta: Vec<GerbMeta>,
+    /// Pre-composited dark/clear polygons when the layer contains `%LPC` clear polarity.
+    pub resolved_lpc: Option<Vec<Arc<[XY]>>>,
     pub bounds: Option<Rect>,
 }
 
@@ -1110,6 +1125,10 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         .unwrap_or_else(|| "Layer".into());
     let color_rgb = layer_color_rgb(&function, &name);
     let bounds = compute_bounds(&prims);
+    let resolved_lpc = prims
+        .iter()
+        .any(GerbPrimitive::is_clear)
+        .then(|| compose_lpc_polygons(&prims, None));
     Ok(GerbLayer {
         path,
         name,
@@ -1118,8 +1137,192 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         visible: true,
         primitives: prims,
         meta: metas,
+        resolved_lpc,
         bounds,
     })
+}
+
+// ---- per-layer `%LPC` boolean compositing via `i_overlay`
+
+const LPC_SCALE: f64 = 10_000.0; // 0.1 µm integer grid
+
+fn to_ip(p: XY) -> IntPoint<i32> {
+    IntPoint::new(
+        (p[0] * LPC_SCALE).round().clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32,
+        (p[1] * LPC_SCALE).round().clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32,
+    )
+}
+
+fn from_ip(p: IntPoint<i32>) -> XY {
+    [p.x as f64 / LPC_SCALE, p.y as f64 / LPC_SCALE]
+}
+
+fn signed_area_ip(ring: &[IntPoint<i32>]) -> i128 {
+    (0..ring.len())
+        .map(|i| {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            i128::from(a.x) * i128::from(b.y) - i128::from(b.x) * i128::from(a.y)
+        })
+        .sum()
+}
+
+fn ensure_ccw(mut ring: Vec<IntPoint<i32>>) -> Option<Vec<IntPoint<i32>>> {
+    ring.dedup();
+    if ring.len() > 1 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return None;
+    }
+    if signed_area_ip(&ring) < 0 {
+        ring.reverse();
+    }
+    Some(ring)
+}
+
+fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
+    match prim {
+        GerbPrimitive::Circle { center, radius, .. } => {
+            let n = 24usize;
+            let pts: Vec<_> = (0..n)
+                .map(|i| {
+                    let a = (i as f64) * 2.0 * PI / (n as f64);
+                    to_ip([center[0] + radius * a.cos(), center[1] + radius * a.sin()])
+                })
+                .collect();
+            ensure_ccw(pts)
+        }
+        GerbPrimitive::Rect { center, w, h, .. } => {
+            let hw = w * 0.5;
+            let hh = h * 0.5;
+            ensure_ccw(vec![
+                to_ip([center[0] - hw, center[1] - hh]),
+                to_ip([center[0] + hw, center[1] - hh]),
+                to_ip([center[0] + hw, center[1] + hh]),
+                to_ip([center[0] - hw, center[1] + hh]),
+            ])
+        }
+        GerbPrimitive::Polygon { pts, .. } => ensure_ccw(pts.iter().copied().map(to_ip).collect()),
+        GerbPrimitive::Stroke { a, b, width, .. } => {
+            let r = (width * 0.5).max(0.025);
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-6 {
+                return prim_to_contour(&GerbPrimitive::Circle {
+                    center: *a,
+                    radius: r,
+                    clear: false,
+                });
+            }
+            let base = dy.atan2(dx);
+            let steps = 8usize;
+            let mut pts = Vec::with_capacity((steps + 1) * 2);
+            for i in 0..=steps {
+                let ang = base - PI * 0.5 + (i as f64) * PI / (steps as f64);
+                pts.push(to_ip([b[0] + r * ang.cos(), b[1] + r * ang.sin()]));
+            }
+            for i in 0..=steps {
+                let ang = base + PI * 0.5 + (i as f64) * PI / (steps as f64);
+                pts.push(to_ip([a[0] + r * ang.cos(), a[1] + r * ang.sin()]));
+            }
+            ensure_ccw(pts)
+        }
+    }
+}
+
+/// Bridges holes into an outer contour via horizontal left-ray cuts so a single `Shape::Polygon`
+/// renders the exact pierced region without overpainting lower layers.
+fn bridge_holes(mut outer: Vec<IntPoint<i32>>, mut holes: Vec<Vec<IntPoint<i32>>>) -> Vec<IntPoint<i32>> {
+    if holes.is_empty() {
+        return outer;
+    }
+    for h in &mut holes {
+        let left = (0..h.len())
+            .min_by_key(|&i| (h[i].x, h[i].y))
+            .unwrap_or(0);
+        h.rotate_left(left);
+    }
+    holes.sort_by_key(|h| (h[0].x, h[0].y));
+    for h in holes {
+        let p = h[0];
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..outer.len() {
+            let a = outer[i];
+            let b = outer[(i + 1) % outer.len()];
+            let (lo, hi) = if a.y <= b.y { (a, b) } else { (b, a) };
+            if p.y < lo.y || p.y > hi.y || lo.y == hi.y {
+                continue;
+            }
+            let t = (p.y - lo.y) as f64 / (hi.y - lo.y) as f64;
+            let ix = lo.x as f64 + t * (hi.x - lo.x) as f64;
+            if ix <= p.x as f64 + 0.5 {
+                if best.is_none_or(|(bx, _)| ix > bx) {
+                    best = Some((ix, (i + 1) % outer.len()));
+                }
+            }
+        }
+        if let Some((ix, insert_at)) = best {
+            let join = IntPoint::new(ix.round() as i32, p.y);
+            let mut splice = Vec::with_capacity(h.len() + 3);
+            splice.push(join);
+            splice.extend_from_slice(&h);
+            splice.push(p);
+            splice.push(join);
+            let idx = if insert_at == 0 { outer.len() } else { insert_at };
+            outer.splice(idx..idx, splice);
+        }
+    }
+    outer
+}
+
+/// Evaluates dark/clear polarity runs in file order using `i_overlay`, returning pierced polygons.
+/// When `dark_mask` is `Some`, only dark primitives where `dark_mask[i]` is true are unioned
+/// (clear primitives always subtract).
+pub fn compose_lpc_polygons(
+    prims: &[GerbPrimitive],
+    dark_mask: Option<&[bool]>,
+) -> Vec<Arc<[XY]>> {
+    let mut acc: Vec<Vec<Vec<IntPoint<i32>>>> = Vec::new();
+    let mut i = 0;
+    while i < prims.len() {
+        let is_clear = prims[i].is_clear();
+        let mut run: Vec<Vec<Vec<IntPoint<i32>>>> = Vec::new();
+        while i < prims.len() && prims[i].is_clear() == is_clear {
+            if is_clear || dark_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false)) {
+                if let Some(contour) = prim_to_contour(&prims[i]) {
+                    run.push(vec![contour]);
+                }
+            }
+            i += 1;
+        }
+        if run.is_empty() {
+            continue;
+        }
+        if is_clear {
+            if !acc.is_empty() {
+                acc = Overlay::from_subj_and_clip(&acc, &run)
+                    .overlay(OverlayRule::Difference, FillRule::NonZero);
+            }
+        } else {
+            acc = Overlay::from_subj_and_clip(&acc, &run)
+                .overlay(OverlayRule::Union, FillRule::NonZero);
+        }
+    }
+    let mut out = Vec::with_capacity(acc.len());
+    for mut shape in acc {
+        if shape.is_empty() {
+            continue;
+        }
+        let outer = shape.remove(0);
+        let bridged = bridge_holes(outer, shape);
+        let pts: Vec<XY> = bridged.into_iter().map(from_ip).collect();
+        if pts.len() >= 3 {
+            out.push(Arc::from(pts));
+        }
+    }
+    out
 }
 
 // ---- Excellon drill parser
@@ -1264,6 +1467,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         visible: true,
         primitives: prims,
         meta: metas,
+        resolved_lpc: None,
         bounds,
     })
 }
@@ -1338,6 +1542,44 @@ pub fn build_scene_highlighted(
             continue;
         }
         let z = layer_idx as i32;
+        if let Some(resolved) = &layer.resolved_lpc {
+            if !filtering {
+                let fg = (layer.color_rgb << 8) | base_alpha;
+                for pts in resolved {
+                    items.push(Item {
+                        id: next_id,
+                        layer: z,
+                        color: fg,
+                        shape: Shape::Polygon(pts.clone(), 0.0),
+                    });
+                    next_id += 1;
+                }
+                continue;
+            }
+            let mask: Vec<bool> = (0..layer.primitives.len())
+                .map(|p_idx| layer.meta.get(p_idx).is_some_and(|m| highlight.matches(m)))
+                .collect();
+            let dimmed_color = (layer.color_rgb << 8) | 0x28;
+            for pts in resolved {
+                items.push(Item {
+                    id: next_id,
+                    layer: z,
+                    color: dimmed_color,
+                    shape: Shape::Polygon(pts.clone(), 0.0),
+                });
+                next_id += 1;
+            }
+            for pts in compose_lpc_polygons(&layer.primitives, Some(&mask)) {
+                items.push(Item {
+                    id: next_id,
+                    layer: z,
+                    color: 0xfff066ff,
+                    shape: Shape::Polygon(pts, 0.0),
+                });
+                next_id += 1;
+            }
+            continue;
+        }
         for (p_idx, prim) in layer.primitives.iter().enumerate() {
             let matched = !filtering
                 || layer
@@ -2175,5 +2417,45 @@ M02*
             GerbPrimitive::Circle { center, .. } => assert!((center[0] - 25.4).abs() < 1e-4),
             _ => panic!("expected 2:5 drill circle"),
         }
+    }
+
+    fn point_in_poly(p: XY, pts: &[XY]) -> bool {
+        let mut inside = false;
+        let n = pts.len();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x_int = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                if p[0] < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    #[test]
+    fn lpc_boolean_cutout_leaves_hole_transparent_and_later_dark_refills_it() {
+        // Dark disk r=5 at (0,0), then LPC clear disk r=2 at (0,0).
+        let ring_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,10.0*%\n%ADD11C,4.0*%\n%LPD*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX0Y0D03*\nM02*\n";
+        let layer = parse_gerber(PathBuf::from("ring.gbr"), ring_gbr).unwrap();
+        let polys = layer.resolved_lpc.as_ref().expect("LPC layer should be composited");
+        assert!(!polys.is_empty());
+        // Center (0,0) is carved out (transparent to lower layers); rim (3.5,0) is solid copper.
+        assert!(!polys.iter().any(|p| point_in_poly([0.0, 0.0], p)));
+        assert!(polys.iter().any(|p| point_in_poly([3.5, 0.0], p)));
+
+        // Scene emits only foreground copper polygons (zero opaque background overpaint).
+        let scene = build_scene(std::slice::from_ref(&layer), true, 0x10161e);
+        assert!(scene.items().iter().all(|it| (it.color >> 8) == layer.color_rgb));
+
+        // Adding a later dark flash r=0.5 at (0,0) after LPC refills the center.
+        let refilled_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,10.0*%\n%ADD11C,4.0*%\n%ADD12C,1.0*%\n%LPD*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX0Y0D03*\n%LPD*%\nD12*\nX0Y0D03*\nM02*\n";
+        let refilled = parse_gerber(PathBuf::from("refilled.gbr"), refilled_gbr).unwrap();
+        let rpolys = refilled.resolved_lpc.as_ref().unwrap();
+        assert!(rpolys.iter().any(|p| point_in_poly([0.0, 0.0], p)));
+        assert!(!rpolys.iter().any(|p| point_in_poly([1.2, 0.0], p)));
+        assert!(rpolys.iter().any(|p| point_in_poly([3.5, 0.0], p)));
     }
 }
