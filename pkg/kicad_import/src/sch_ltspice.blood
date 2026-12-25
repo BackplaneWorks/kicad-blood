@@ -1,0 +1,418 @@
+namespace kicad_import
+
+// LTspice uses 16 units per 50 mil grid step. Round in mils before
+// converting to the nanometres used by mm() and mm2().
+fn lt_scale(v: i64) -> i64 { nearest(v.to_f64()*3.125)*25400 }
+fn lt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
+    kicad_sexpr.tree(s) catch { _ => fail broken("") }
+}
+
+struct LtRow { w: Vec<str> }
+fn LtRow.get(r: LtRow, i: u64) -> str { if i < r.w.len() { r.w[i].clone() } else { "" } }
+fn LtRow.num(r: LtRow, i: u64) -> i64 fails { Broken } {
+    let v = pcad_whole(r.get(i)) ?? fail broken("")
+    if v < -1000000 || v > 1000000 { fail broken("") }
+    v
+}
+fn LtRow.pos(r: LtRow, i: u64) -> kicad_plot.P fails { Broken } {
+    pt(lt_scale(r.num(i)?),lt_scale(r.num(i+1)?))
+}
+fn LtRow.tail(r: LtRow, from: u64) -> str {
+    let text = ""
+    for i in from..r.w.len() { if i > from { text.push(" ") }; text.push(r.w[i]) }
+    move text
+}
+// LTspice libraries also circulate in UTF-16LE and Windows-1252.
+pub fn ltspice_text(data: [u8]) -> str {
+    if data.len() >= 2 && data[0] == 255 && data[1] == 254 { return wide_text(data,2,data.len()-2) }
+    if data.len() >= 4 && data[1] == 0 && data[3] == 0 { return wide_text(data,0,data.len()) }
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { return utf8(data[3..data.len()]) }
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) { return s }
+    let high: [u64;32] = [8364,129,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,141,381,143,
+                          144,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,157,382,376]
+    let b = std.bytes.Bytes.new()
+    for c in data { put_letter(mut b, if c >= 128 && c < 160 { high[c.to_u64()-128] } else { c.to_u64() }) }
+    b.into_str_lossy()
+}
+
+fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
+    let s = ltspice_text(data)
+    if s.contains("\0") { fail broken("") }
+    let rows: Vec<LtRow> = []
+    for line in s.split("\n") {
+        let w = trax_words(line)
+        if !w.is_empty() { rows.push(LtRow { w }) }
+    }
+    if rows.is_empty() || rows[0].get(0) != "Version" { fail broken("") }
+    move rows
+}
+fn lt_font(index: str) -> str {
+    match index {
+        "0" => "0.508", "1" => "0.9144", "3" => "1.27", "4" => "1.524",
+        "5" => "1.8288", "6" => "2.2352", "7" => "2.7432", _ => "1.0668",
+    }
+}
+fn lt_effects(size: str, align: str) -> str {
+    let j = if align.is_empty() { "" } else { "(justify $align)" }
+    "(effects (font (size $size $size)) $j)"
+}
+fn lt_justify(s: str) -> str {
+    match pcad_small(s) {
+        "left" | "vleft" => "left", "right" | "vright" => "right",
+        "top" | "vtop" => "top", "bottom" | "vbottom" => "bottom", _ => "",
+    }
+}
+fn lt_add(a: kicad_plot.P,b: kicad_plot.P) -> kicad_plot.P { pt(a.x+b.x,a.y+b.y) }
+
+struct LtPage {
+    min: kicad_plot.P
+    max: kicad_plot.P
+    origin: kicad_plot.P
+    wires: Vec<(kicad_plot.P,kicad_plot.P)> = []
+    ports: Map<str,str>
+    ground: u64 = 0
+    pins: Vec<kicad_plot.P> = []
+}
+fn LtPage.take(mut p: LtPage,a: kicad_plot.P) {
+    p.min.x = std.num.min(p.min.x,a.x); p.max.x = std.num.max(p.max.x,a.x)
+    p.min.y = std.num.min(p.min.y,a.y); p.max.y = std.num.max(p.max.y,a.y)
+}
+fn LtPage.layout(mut p: LtPage, rows: [LtRow]) -> str fails { Broken } {
+    let last = pt(0,0)
+    for r in rows {
+        match r.get(0) {
+            "WIRE" => {
+                let a = r.pos(1)?; let b = r.pos(3)?
+                p.take(a); p.take(b); p.wires.push((a,b))
+            },
+            "FLAG" | "TEXT" => p.take(r.pos(1)?),
+            "IOPIN" => { let a = r.pos(1)?; p.take(a); p.ports.insert(mm2(a),r.get(3)) },
+            "SYMBOL" => { last = r.pos(2)?; p.take(last) },
+            "WINDOW" => p.take(lt_add(last,r.pos(2)?)),
+            "LINE" | "RECTANGLE" | "CIRCLE" => { p.take(r.pos(2)?); p.take(r.pos(4)?) },
+            "Version" | "SHEET" | "SYMATTR" => {},
+            _ => fail broken(""),
+        }
+    }
+    if p.min.x > p.max.x { p.min = pt(0,0); p.max = pt(0,0) }
+    for (name,w,h) in [("A5",210i64,148i64),("A4",297,210),("A3",420,297),("A2",594,420),("A1",841,594),("A0",1189,841)] {
+        if name != "A0" && (p.max.x-p.min.x+12700000 >= w*1000000 || p.max.y-p.min.y+12700000 >= h*1000000) { continue }
+        let grid: i64 = 1270000
+        p.origin = pt(nearest((w*500000-(p.max.x+p.min.x)/2).to_f64()/grid.to_f64())*grid,
+                      nearest((h*500000-(p.max.y+p.min.y)/2).to_f64()/grid.to_f64())*grid)
+        return name.clone()
+    }
+    fail broken("")
+}
+
+fn LtPage.spin(p: LtPage, a: kicad_plot.P, fallback: i64) -> i64 {
+    let left = false; let right = false; let up = false; let down = false
+    for (b,c) in p.wires {
+        if a.x == b.x && a.x == c.x && a.y >= std.num.min(b.y,c.y) && a.y <= std.num.max(b.y,c.y) {
+            if a.y == std.num.min(b.y,c.y) { up = true }
+            else if a.y == std.num.max(b.y,c.y) { down = true } else { left = true }
+        } else if a.y == b.y && a.y == c.y && a.x >= std.num.min(b.x,c.x) && a.x <= std.num.max(b.x,c.x) {
+            if a.x == std.num.min(b.x,c.x) { left = true }
+            else if a.x == std.num.max(b.x,c.x) { right = true } else { up = true }
+        }
+    }
+    if up && down && left != right { return if left { 180 } else { 0 } }
+    if up && down && left && right { return fallback }
+    if up { 90 } else if down { 270 } else if left != right { if left { 180 } else { 0 } } else { fallback }
+}
+
+fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool) -> str fails { Broken } {
+    let a = lt_add(origin,r.pos(2)?)
+    let b = lt_add(origin,r.pos(4)?)
+    if lib { a.y = -a.y; b.y = -b.y }
+    let width = if r.get(1) == "Wide" { "0.3048" } else { "0.1524" }
+    let kind = match r.get(6) { "1" => "dash", "2" => "dot", "3" => "dash_dot", "4" => "dash_dot_dot", _ => "solid" }
+    let pen = "(stroke (width $width) (type $kind))"
+    if lib || r.get(0) != "LINE" { pen.push(" (fill (type none))") }
+    match r.get(0) {
+        "RECTANGLE" => "(rectangle (start ${mm2(b)}) (end ${mm2(a)}) $pen)",
+        "CIRCLE" => {
+            let center = pt((a.x+b.x)/2,(a.y+b.y)/2)
+            let radius = std.num.max(b.x-a.x,a.x-b.x)/2
+            "(circle (center ${mm2(center)}) (radius ${mm(radius)}) $pen)"
+        },
+        _ => {
+            let first = if lib { b } else { a }
+            let end = if lib { a } else { b }
+            "(polyline (pts (xy ${mm2(first)}) (xy ${mm2(end)})) $pen)"
+        },
+    }
+}
+
+fn lt_tran(line: str) -> str fails { Broken } {
+    let words = trax_words(line)
+    if words.len() < 2 || !called(words[0],".tran") { return line.clone() }
+    let n: u64 = 1
+    while n < words.len() {
+        match pcad_small(words[n]) {
+            "uic" | "steady" | "nodiscard" | "startup" | "step" => break,
+            _ => { n += 1 },
+        }
+    }
+    if n == 1 { return line.clone() }
+    let stop: u64 = if n == 2 { 1 } else { 2 }
+    let step = if n == 2 { "0" } else { words[1].clone() }
+    if (eeschema.sim.to_number(step) ?? fail broken("")) == 0.0 {
+        let end = eeschema.sim.to_number(words[stop]) ?? fail broken("")
+        let start = if n > 3 { eeschema.sim.to_number(words[3]) ?? fail broken("") } else { 0.0 }
+        if end <= start { fail broken("") }
+        step = eeschema.sim.to_spice(eeschema.sim.normalize((end-start)/10000.0))
+    }
+    let out = ".tran $step"
+    for i in stop..words.len() { out.push(" ${words[i]}") }
+    move out
+}
+
+fn lt_text(r: LtRow, origin: kicad_plot.P) -> str fails { Broken } {
+    let raw = r.tail(5)
+    if raw.starts_with("!") || raw.starts_with(";") { raw = raw[1..raw.len()].clone() }
+    let text = ""
+    for line in raw.replace("\\n","\n").split("\n") {
+        if !text.is_empty() { text.push("\n") }
+        text.push(lt_tran(line)?)
+    }
+    let a: i64 = if r.get(3).starts_with("V") { 90 } else { 0 }
+    let e = lt_effects(lt_font(r.get(4)),lt_justify(r.get(3)))
+    "(text ${quoted(text)} (at ${mm2(lt_add(origin,r.pos(1)?))} $a) $e)"
+}
+
+fn lt_field(name: str, value: str, pos: kicad_plot.P, size: str, align: str, hidden: bool, angle: i64) -> str {
+    let hide = if hidden { "(hide yes)" } else { "" }
+    "(property ${quoted(name)} ${quoted(value)} (at ${mm2(pos)} $angle) $hide ${lt_effects(size,align)})"
+}
+
+fn lt_properties(pos: kicad_plot.P) -> str {
+    let s = ""
+    for key in ["Footprint","Datasheet","Description"] { s.push(lt_field(key,"",pos,"1.27","",true,0)) }
+    move s
+}
+fn lt_look(name: str, settings: str, body: str) -> kicad_sexpr.Tree fails { Broken } {
+    let s = "(symbol ${quoted(name)} $settings"
+    for key in ["Reference","Value"] { s.push(lt_field(key,"",pt(0,0),"1.27","",false,0)) }
+    s.push(lt_properties(pt(0,0)))
+    s.push("(symbol ${quoted("${name}_0_0")} $body)(symbol ${quoted("${name}_1_1")}))")
+    lt_tree(s)?
+}
+fn LtPage.flag(mut p: LtPage, r: LtRow, stem: str, mut design: SchDesign, mut ruler: SchMeasure) -> kicad_sexpr.Tree fails { Broken } {
+    let a = r.pos(1)?
+    let pos = lt_add(a,p.origin)
+    let value = r.get(3)
+    if value == "0" {
+        let id = "$stem-import-syms:GND"
+        if !design.looks.contains(id) {
+            let line = "(polyline (pts (xy 1.27 0) (xy -1.27 0) (xy 0 -1.1938) (xy 1.27 0) (xy -1.27 0) (xy 0 -1.1938)) (stroke (width 0.1524) (type solid)) (fill (type none)))"
+            let font = lt_effects("1.27","")
+            let pin = "(pin power_in line (at 0 0 0) (length 0.0005) (name \"\" $font) (number \"\" $font))"
+            design.looks.insert(id.clone(),lt_look("GND","(power global)","$line$pin")?)
+        }
+        let angle = (p.spin(a,270)+90)%360
+        let pad = if p.ground < 10 { "00" } else if p.ground < 100 { "0" } else { "" }
+        let reference = lt_field("Reference","#GND$pad${p.ground}",pos,"1.27","",true,0)
+        p.ground += 1
+        let v = lt_field("Value","0",pos,"1.0668","",true,0)
+        return lt_tree("(symbol (lib_id ${quoted(id)}) (at ${mm2(pos)} $angle) (unit 1) (body_style 0) $reference $v ${lt_properties(pos)} (pin \"\"))")?
+    }
+    let angle = p.spin(a,0)
+    let align = if angle == 180 || angle == 270 { "right" } else { "left" }
+    if p.ports.lookup(mm2(a)) is .Some(dir) {
+        let shape = match dir { "In" => "input", "Out" => "output", _ => "bidirectional" }
+        return lt_tree("(hierarchical_label ${quoted(value)} (shape $shape) (at ${mm2(pos)} $angle) ${lt_effects("1.27",align)})")?
+    }
+    let prop = lt_field("Intersheetrefs","$${INTERSHEET_REFS}",pos,"1.27",align,true,0)
+    let t = lt_tree("(global_label ${quoted(value)} (shape bidirectional) (at ${mm2(pos)} $angle) (fields_autoplaced yes) ${lt_effects("1.0668",align)} $prop)")?
+    ruler.autoplace_label(t)
+}
+
+fn lt_turn(a: kicad_plot.P, rot: str) -> kicad_plot.P {
+    match rot {
+        "R90" => pt(-a.y,a.x), "R180" => pt(-a.x,-a.y), "R270" => pt(a.y,-a.x),
+        "M0" => pt(-a.x,a.y), "M90" => pt(a.y,a.x), "M180" => pt(a.x,-a.y), "M270" => pt(-a.y,-a.x),
+        _ => pt(a.x,a.y),
+    }
+}
+fn lt_pin(rows: [LtRow], i: u64, number: u64, passive: bool) -> (str,str) fails { Broken } {
+    let r = rows[i]
+    let at = r.pos(1)?
+    let n = "$number"
+    let name = ""
+    let j = i+1
+    while j < rows.len() && rows[j].get(0) == "PINATTR" {
+        if rows[j].get(1) == "PinName" && !passive { name = rows[j].tail(2) }
+        if rows[j].get(1) == "SpiceOrder" && rows[j].num(2)? > 0 { n = rows[j].get(2) }
+        j += 1
+    }
+    let length = mm(std.num.max(254000i64,lt_scale(r.num(4)?-8)))
+    let dir = pcad_small(r.get(3))
+    let angle: i64 = match dir {
+        "right" | "vbottom" => 180, "bottom" | "vleft" => 90, "top" | "vright" => 270, _ => 0,
+    }
+    if dir == "none" {
+        for line in rows {
+            if line.get(0) != "LINE" { continue }
+            let a = line.pos(2)?; let b = line.pos(4)?
+            let x = std.num.min(a.x,b.x); let y = std.num.min(a.y,b.y)
+            let z = std.num.max(a.x,b.x); let w = std.num.max(a.y,b.y)
+            if at.x == x && at.y == y { angle = if z-x >= w-y { 0 } else { 270 } }
+            else if at.x == z && at.y == w { angle = if z-x >= w-y { 180 } else { 90 } }
+        }
+    }
+    let size = if !passive && dir == "none" { "0" } else { "1.27" }
+    let pin = "(pin passive line (at ${mm(at.x)} ${mm(-at.y)} $angle) (length $length) (name ${quoted(name)} ${lt_effects(size,"")}) (number ${quoted(n)} ${lt_effects("1.27","")}))"
+    (pin,n)
+}
+
+fn lt_symbol(rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+    let instance = rows[index]
+    let name = instance.get(1).replace("\\","/")
+    if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail broken("") }
+    let rot = instance.get(4)
+    let pos = lt_add(page.origin,instance.pos(2)?)
+    let file = "$folder/$name.asy"
+    if !(std.sys.Fs.exists(file) ?? false) { file = "$folder/lib/sym/$name.asy" }
+    let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
+    let sym = lt_read(bytes)?
+    let leaf = name.split("/")
+    let key = leaf[leaf.len()-1]
+    let id = "$stem-import-syms:$key"
+    let attrs: Map<str,str> = Map.new()
+    let windows: Map<str,LtRow> = Map.new()
+    let pins: u64 = 0
+    for r in sym {
+        match r.get(0) {
+            "SYMBOLTYPE" | "SymbolType" => { if !called(r.get(1),"cell") { fail broken("") } },
+            "WINDOW" => { windows.insert(r.get(1),r.clone()) },
+            "SYMATTR" => { attrs.insert(pcad_small(r.get(1)),r.tail(2)) },
+            "PIN" => { pins += 1 },
+            "Version" | "PINATTR" | "LINE" | "CIRCLE" | "RECTANGLE" => {},
+            _ => fail broken(""),
+        }
+    }
+    let next = index+1
+    while next < rows.len() {
+        let r = rows[next]
+        if r.get(0) == "WINDOW" { windows.insert(r.get(1),r.clone()) }
+        else if r.get(0) == "SYMATTR" { attrs.insert(pcad_small(r.get(1)),r.tail(2)) }
+        else { break }
+        next += 1
+    }
+    let prefix = upper(attrs.lookup("prefix") ?? "")
+    let reference = upper(attrs.lookup("instname") ?? "")
+    let value = attrs.lookup("value") ?? ""
+    let passive = pins == 2 && (key == "res" || key == "cap" || key == "ind")
+    let body = ""
+    let placed = ""
+    let n: u64 = 0
+    for j in 0..sym.len() {
+        let r = sym[j]
+        match r.get(0) {
+            "PIN" => {
+                page.pins.push(lt_add(instance.pos(2)?,lt_turn(r.pos(1)?,rot)))
+                n += 1
+                let (pin,num) = lt_pin(sym,j,n,passive)?
+                body.push(pin); placed.push("(pin ${quoted(num)})")
+            },
+            "LINE" | "RECTANGLE" | "CIRCLE" => body.push(lt_graphic(r,pt(0,0),true)?),
+            _ => {},
+        }
+    }
+    if !d.looks.contains(id) { d.looks.insert(id.clone(),lt_look(key,"(pin_numbers (hide yes))",body)?) }
+    let angle: i64 = match rot { "R90" | "M270" => 270, "R180" => 180, "R270" | "M90" => 90, "R0" | "M0" | "M180" => 0, _ => fail broken("") }
+    let mirror = if rot == "M180" || rot == "M90" || rot == "M270" { "(mirror x)" } else if rot.starts_with("M") { "(mirror y)" } else { "" }
+    let s = "(symbol (lib_id ${quoted(id)}) (at ${mm2(pos)} $angle) $mirror (unit 1) (body_style 0)"
+    for (slot,field,v) in [("0","Reference",reference),("3","Value",value.clone())] {
+        if windows.lookup(slot) is .Some(w) {
+            let where = lt_add(pos,lt_turn(w.pos(2)?,rot))
+            let align = w.get(4)
+            s.push(lt_field(field,v,where,lt_font(w.get(5)),lt_justify(align),called(align,"NONE"),if align.starts_with("V") { 90 } else { 0 }))
+        } else { s.push(lt_field(field,v,pos,"1.27","",false,0)) }
+    }
+    s.push(lt_properties(pos))
+    let device = "SPICE"
+    let params = "model=\"$value\""
+    match prefix {
+        "R" | "C" | "L" => { device = prefix.clone(); params = "$prefix=$${VALUE}" },
+        "E" | "F" | "G" | "H" => { device = prefix.clone(); params = "gain=$${VALUE}" },
+        "V" => { if value.contains("FILE=") { fail broken("") }; params = "type=\"V\" model=\"$${VALUE}\" " },
+        "X" | "B" | "T" => fail broken(""),
+        _ => { if attrs.lookup("spiceline") is .Some(line) { params = line.clone() } },
+    }
+    if attrs.contains("modelfile") || attrs.contains("value2") { fail broken("") }
+    s.push(lt_field("Sim.Device",device,pos,"1.27","",true,0))
+    s.push(lt_field("Sim.Params",params,pos,"1.27","",true,0))
+    s.push("$placed)")
+    move s
+}
+
+// The root sheet supplies the four standard model includes and the PWL
+// adapter expected by LTspice voltage sources in the ngspice deck.
+fn lt_preamble() -> str {
+    let deck = ""
+    for ext in ["dio","bjt","jft","mos"] { deck.push(".include ltspice_cmp/standard.$ext\n") }
+    deck.push("\n.subckt pwl_file outp outn file=\"\" timerelative=1\nAfs %vd([outp outn]) filesrc\n")
+    deck.push(".model filesrc filesource (file={file} amploffset=[0] amplscale=[1] timeoffset=0 timescale=1 timerelative={timerelative})\n.ends\n")
+    "(text ${quoted(deck)} (at 0 0 0) ${lt_effects("1.27","left bottom")})"
+}
+
+pub fn read_ltspice(data: [u8], folder: str, stem: str) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let rows = lt_read(data)?
+    let p = LtPage { min: pt(100000000000,100000000000), max: pt(-100000000000,-100000000000), origin: pt(0,0), ports: Map.new() }
+    let paper = p.layout(rows)?
+    let d = SchDesign.new()
+    if !(std.sys.Fs.exists("$folder/lib") ?? false) {
+        d.warnings.push("Unable to find LTspice symbols.\nInstall LTspice or put its library files into $folder/lib/")
+    }
+    let sh = SchSheet { file: "", page: "1", items: [lt_tree("(paper ${quoted(paper)})")?,lt_tree(lt_preamble())?] }
+    let ruler = SchMeasure.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let item = match r.get(0) {
+            "WIRE" => continue,
+            "LINE" | "CIRCLE" | "RECTANGLE" => lt_tree(lt_graphic(r,p.origin,false)?)?,
+            "TEXT" => lt_tree(lt_text(r,p.origin)?)?,
+            "FLAG" => p.flag(r,stem,mut d,mut ruler)?,
+            "SYMBOL" => lt_tree(lt_symbol(rows,i,mut p,stem,folder,mut d)?)?,
+            _ => continue,
+        }
+        sh.items.push(move item)
+    }
+    p.connect(mut sh)?
+    d.sheets.push(move sh)
+    move d
+}
+
+// Preserve a T connection at a pin or wire endpoint in the middle of
+// another wire. Two wires that merely cross stay independent.
+fn LtPage.connect(p: LtPage, mut sh: SchSheet) fails { Broken } {
+    let points = p.pins.clone()
+    for (a,b) in p.wires { points.push(a); points.push(b) }
+    let seen: Set<str> = Set.new()
+    let count: Map<str,u64> = Map.new()
+    for a in points { count.insert(mm2(a),(count.lookup(mm2(a)) ?? 0)+1) }
+    for (a,b) in p.wires {
+        let cuts: Vec<(i64,i64)> = [(a.x,a.y),(b.x,b.y)]
+        for c in points {
+            if c.x < std.num.min(a.x,b.x) || c.x > std.num.max(a.x,b.x) || c.y < std.num.min(a.y,b.y) || c.y > std.num.max(a.y,b.y) { continue }
+            if (c.x == a.x && c.y == a.y) || (c.x == b.x && c.y == b.y) { continue }
+            if ((c.x-a.x)/25400)*((b.y-a.y)/25400) != ((c.y-a.y)/25400)*((b.x-a.x)/25400) { continue }
+            cuts.push((c.x,c.y))
+            count.insert(mm2(c),3)
+        }
+        cuts.sort()
+        for i in 1..cuts.len() {
+            if cuts[i] == cuts[i-1] { continue }
+            let u = lt_add(p.origin,pt(cuts[i-1].0,cuts[i-1].1))
+            let v = lt_add(p.origin,pt(cuts[i].0,cuts[i].1))
+            sh.items.push(lt_tree("(wire (pts (xy ${mm2(u)}) (xy ${mm2(v)})) (stroke (width 0.1524) (type solid)))")?)
+        }
+    }
+    for a in points {
+        if (count.lookup(mm2(a)) ?? 0) >= 3 && seen.insert(mm2(a)) {
+            sh.items.push(lt_tree("(junction (at ${mm2(lt_add(a,p.origin))}))")?)
+        }
+    }
+}
