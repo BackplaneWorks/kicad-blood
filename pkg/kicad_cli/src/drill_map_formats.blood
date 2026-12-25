@@ -1,19 +1,29 @@
 namespace kicad_cli.drill
 
-/// The drawing with texts, areas and curves as runs of lines.
+/// A text, an area or a box as runs of lines; anything else as it is.
+fn plain_op(op:kicad_plot.Op,mut font:kicad_plot.Font) -> Vec<kicad_plot.Op> {
+    let runs:Vec<Vec<kicad_plot.P>> = []
+    match op.shape {
+        .Poly(pts) => runs.push(pts.clone()),
+        .Rect(p,q) => runs.push([p,mp(q.x,p.y),q,mp(p.x,q.y),p]),
+        .Text(t) => for s in font.strokes(t,op.pen.width) { runs.push([s.a,s.b]) },
+        _ => return [op.clone()]
+    }
+    let out:Vec<kicad_plot.Op> = []
+    for pts in move runs { out.push(kicad_plot.Op { pen:op.pen,fill:false,shape:kicad_plot.Shape.Path(pts) }) }
+    out
+}
+
+/// The drawing with nothing but lines, arcs and circles.
 fn plain_strokes(c:kicad_plot.Canvas) -> kicad_plot.Canvas {
     let out = kicad_plot.Canvas.new(c.per_mm)
     out.view = c.view
     let font = kicad_plot.Font.new()
-    for op in c.ops {
-        out.pen = op.pen
-        match op.shape {
-            .Poly(pts) => out.path(pts.clone()),
-            .Rect(p,q) => out.path([p,mp(q.x,p.y),q,mp(p.x,q.y),p]),
-            .Text(t) => for s in font.strokes(t,op.pen.width) { out.path([s.a,s.b]) },
-            _ => out.ops.push(op.clone())
-        }
-    }
+    for op in c.ops { for o in plain_op(op,mut font) {
+        out.ops.push(o.clone())
+        // A circle without a size is a unit wide.
+        if o.shape is .Circle(at,d) { if d == 0 { out.ops[out.ops.len()-1].shape = .Circle(at,2) } }
+    } }
     out
 }
 
@@ -43,7 +53,7 @@ fn GerberMap.spot(mut w:GerberMap,p:kicad_plot.P,end:str) {
     w.data.push_str("X${device(p.x-w.off.x,5)}Y${device(w.off.y-p.y,5)}$end")
 }
 
-fn GerberMap.arc(mut w:GerberMap,p:kicad_plot.P,r:f64,a:f64,sweep:f64) {
+fn GerberMap.arc(mut w:GerberMap,p:kicad_plot.P,r:f64,a:f64,sweep:f64,joined:bool) {
     let full = sweep == 360.0
     let steps:u64 = if full { 2 } else { 1 }
     let da = sweep/steps.to_f64()
@@ -53,7 +63,7 @@ fn GerberMap.arc(mut w:GerberMap,p:kicad_plot.P,r:f64,a:f64,sweep:f64) {
         let t = kicad_plot.spin(v,-a-da*(i+1).to_f64())
         let x = kicad_plot.near(q.x)
         let y = kicad_plot.near(q.y)
-        w.spot(mp(p.x+x,p.y+y),"D02*\n")
+        if !joined { w.spot(mp(p.x+x,p.y+y),"D02*\n") }
         w.data.push_str(if da > 0.0 { "G75*\nG02*\n" } else { "G75*\nG03*\n" })
         w.spot(mp(p.x+kicad_plot.near(t.x),p.y+kicad_plot.near(t.y)),"")
         let unit = 100000.0/25400000.0*25.4
@@ -63,19 +73,27 @@ fn GerberMap.arc(mut w:GerberMap,p:kicad_plot.P,r:f64,a:f64,sweep:f64) {
     }
 }
 
+fn GerberMap.put(mut w:GerberMap,op:kicad_plot.Op) {
+    w.width(op.pen.width)
+    match op.shape {
+        .Path(pts) => for i in (if op.tag == JOINED { 1u64 } else { 0u64 })..pts.len() { w.spot(pts[i],if i == 0 { "D02*\n" } else { "D01*\n" }) },
+        .Circle(p,d) => w.arc(p,d.to_f64()/2.0,0.0,360.0,false),
+        .Arc(o,r,a,s) => w.arc(mp(kicad_plot.near(o.x),kicad_plot.near(o.y)),r,a,s,op.tag == JOINED),
+        _ => {}
+    }
+}
+
 fn gerber_map(c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel) -> std.bytes.Bytes needs { std.sys.Clock } {
     let w = GerberMap { off:c.view.off }
-    for op in plain_strokes(c).ops {
-        w.width(op.pen.width)
-        match op.shape {
-            .Path(pts) => for i in 1..pts.len() {
-                w.spot(pts[i-1],"D02*\n")
-                w.spot(pts[i],"D01*\n")
-            },
-            .Circle(p,d) => w.arc(p,d.to_f64()/2.0,0.0,360.0),
-            .Arc(o,r,a,s) => w.arc(mp(kicad_plot.near(o.x),kicad_plot.near(o.y)),r,a,s),
-            _ => return std.bytes.Bytes.new()
+    let font = kicad_plot.Font.new()
+    let touch:u64 = 0
+    for i in 0..c.ops.len() {
+        // A width that is picked gets its aperture, used or not.
+        while touch < c.touches.len() && c.touches[touch].0 <= i {
+            w.width(c.touches[touch].1)
+            touch += 1
         }
+        for op in plain_op(c.ops[i],mut font) { w.put(op) }
     }
     let out = std.bytes.Bytes.new()
     out.push_str(gerber_head(b,"%TF.FileFunction,Drillmap*%\n",5))

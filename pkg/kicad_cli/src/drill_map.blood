@@ -26,14 +26,14 @@ fn marker(mut c:kicad_plot.Canvas, x:i64,y:i64,d:i64, index:u64) {
 }
 
 // The outline of a slot, upright and then turned: a side, the arc at its foot, the other side, the arc on top.
-fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit,ox:i64,oy:i64) {
+fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit) {
     let (w,l,turn) = if h.wide > h.high { (h.high,h.wide,h.turn+90.0) } else { (h.wide,h.high,h.turn) }
     let half = (l-w)/2
     let r = w/2
     let pts:Vec<kicad_plot.P> = []
     for p in [mp(-r,-half),mp(-r,half),mp(0,half),mp(r,half),mp(r,-half),mp(0,-half)] {
         let q = kicad_plot.spin_about(p,mp(0,0),turn)
-        pts.push(mp(q.x+h.x-ox,q.y+h.y-oy))
+        pts.push(mp(q.x+h.x,q.y+h.y))
     }
     c.pen.width = 100000
     c.line(pts[0],pts[1])
@@ -44,13 +44,17 @@ fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit,ox:i64,oy:i64) {
 
 // KiCad approximates each quarter with half-length end segments.
 // Split the maximum radial error between the chords and their vertices.
-fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:bool) {
-    let l = kicad_plot.low(s.x1,s.x2)-x
-    let t = kicad_plot.low(s.y1,s.y2)-y
-    let r = kicad_plot.high(s.x1,s.x2)-x
-    let b = kicad_plot.high(s.y1,s.y2)-y
+fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool) {
+    let l = kicad_plot.low(s.x1,s.x2)
+    let t = kicad_plot.low(s.y1,s.y2)
+    let r = kicad_plot.high(s.x1,s.x2)
+    let b = kicad_plot.high(s.y1,s.y2)
     let radius = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,b-t)/2)
-    if radius <= 0 { c.rect(mp(l,t),mp(r,b),false,s.width_nm); return }
+    if radius <= 0 {
+        let (k,m,n,o) = (mp(l,t),mp(r,t),mp(r,b),mp(l,b))
+        if pdf { c.chain([k,m,n,o],false,s.width_nm) } else { c.poly([k,m,n,o,k],false,s.width_nm) }
+        return
+    }
     let rad = radius.to_f64()
     let pi = 3.141592653589793
     let cos = std.f64.max(0.0,1.0-1000.0/rad)
@@ -83,78 +87,90 @@ fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:
         }
     }
     pts.push(pts[0])
-    c.poly(move pts,false,s.width_nm)
+    if pdf {
+        c.pen.width = s.width_nm
+        c.ops.push(kicad_plot.Op { pen:c.pen,fill:false,shape:kicad_plot.Shape.Trace(pts) })
+        return
+    }
+    // Without a straight side between them, two corners share a point.
+    let own:Vec<kicad_plot.P> = [pts[0]]
+    for i in 1..pts.len() { if pts[i].x != pts[i-1].x || pts[i].y != pts[i-1].y { own.push(pts[i]) } }
+    c.poly(move own,false,s.width_nm)
 }
 
-fn edge_arc(mut c:kicad_plot.Canvas,drawn:kicad_cli.model.GrArc,x:i64,y:i64,actual:bool) {
-    // An arc is kept clockwise, whichever way it was drawn.
+// Centre, radius, first angle and sweep of an arc as KiCad keeps it: clockwise, whichever way it was drawn.
+fn arc_of(drawn:kicad_cli.model.GrArc) -> (kicad_plot.P,i64,f64,f64) {
     let a = drawn.clone()
     let across = (a.mx-a.x1).to_f64()*(a.y2-a.y1).to_f64()-(a.my-a.y1).to_f64()*(a.x2-a.x1).to_f64()
     if across < 0.0 { a.x1 = drawn.x2; a.y1 = drawn.y2; a.x2 = drawn.x1; a.y2 = drawn.y1 }
-    let (at,r,start,sweep) = kicad_plot.arc_through(kicad_plot.real(mp(a.x1,a.y1)),
+    let center = kicad_plot.arc_center(kicad_plot.real(mp(a.x1,a.y1)),
         kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
-    if actual {
-        let center = kicad_plot.arc_center(kicad_plot.real(mp(a.x1,a.y1)),
-            kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
-        let cx = kicad_plot.near(center.x)
-        let cy = kicad_plot.near(center.y)
-        let from = kicad_plot.bearing((a.x1-cx).to_f64(),(a.y1-cy).to_f64())
-        let to = kicad_plot.bearing((a.x2-cx).to_f64(),(a.y2-cy).to_f64())
-        let delta = kicad_plot.turn(to-from)
-        if sweep < 0.0 { delta -= 360.0 }
-        c.arc(kicad_plot.real(mp(cx-x,cy-y)),kicad_plot.near(r).to_f64(),from,delta,false,a.width_nm)
-    } else {
-        c.arc(kicad_plot.PF { x:at.x-x.to_f64(),y:at.y-y.to_f64() },r,start,sweep,false,a.width_nm)
-    }
+    let o = mp(kicad_plot.near(center.x),kicad_plot.near(center.y))
+    let dx = (a.x1-o.x).to_f64()
+    let dy = (a.y1-o.y).to_f64()
+    let from = kicad_plot.bearing(dx,dy)
+    let sweep = kicad_plot.turn(kicad_plot.bearing((a.x2-o.x).to_f64(),(a.y2-o.y).to_f64())-from)
+    (o,kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),from,sweep)
 }
 
-fn edge_rect(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:bool,gerber:bool) {
+fn edge_arc(mut c:kicad_plot.Canvas,a:kicad_cli.model.GrArc) {
+    let (o,r,from,sweep) = arc_of(a)
+    c.arc(kicad_plot.real(o),r.to_f64(),from,sweep,false,a.width_nm)
+}
+
+/// The mark of what goes on where the last line or arc ended.
+const JOINED:u64 = 1
+
+fn edge_rect(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,pdf:bool,gerber:bool) {
     if gerber && s.radius_nm > 0 {
-        let l = kicad_plot.low(s.x1,s.x2)-x
-        let t = kicad_plot.low(s.y1,s.y2)-y
-        let r = kicad_plot.high(s.x1,s.x2)-x
-        let btm = kicad_plot.high(s.y1,s.y2)-y
+        let l = kicad_plot.low(s.x1,s.x2)
+        let t = kicad_plot.low(s.y1,s.y2)
+        let r = kicad_plot.high(s.x1,s.x2)
+        let btm = kicad_plot.high(s.y1,s.y2)
         let d = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,btm-t)/2)
         let centers = [mp(l+d,t+d),mp(r-d,t+d),mp(r-d,btm-d),mp(l+d,btm-d)]
         let vertices = [mp(l+d,t),mp(r-d,t),mp(r,t+d),mp(r,btm-d),
                         mp(r-d,btm),mp(l+d,btm),mp(l,btm-d),mp(l,t+d)]
         c.pen.width = s.width_nm
         c.line(vertices[7],vertices[7])
+        let first = c.ops.len()
         for i in 0..4 {
             c.arc(kicad_plot.real(centers[i]),d.to_f64(),180.0+90.0*i.to_f64(),90.0,false,s.width_nm)
             c.line(vertices[i*2],vertices[i*2+1])
         }
-    } else { rounded_box(mut c,s,x,y,pdf) }
+        // One run of the pen.
+        for i in first..c.ops.len() { c.ops[i].tag = JOINED }
+    } else { rounded_box(mut c,s,pdf) }
 }
 
-fn edge_poly(mut c:kicad_plot.Canvas,p:kicad_cli.model.GrPoly,x:i64,y:i64) {
+fn edge_poly(mut c:kicad_plot.Canvas,p:kicad_cli.model.GrPoly,pdf:bool) {
     if p.pts.is_empty() { return }
-    let pts:Vec<kicad_plot.P> = []
-    for t in p.pts { pts.push(mp(t.x-x,t.y-y)) }
-    pts.push(mp(p.pts[0].x-x,p.pts[0].y-y))
+    let pts = [mp(t.x,t.y) for t in p.pts]
+    if pdf { c.chain(move pts,false,p.width_nm); return }
+    pts.push(mp(p.pts[0].x,p.pts[0].y))
     c.poly(move pts,false,p.width_nm)
 }
 
-fn edge_circle(mut c:kicad_plot.Canvas,o:kicad_cli.model.GrCircle,x:i64,y:i64) {
+fn edge_circle(mut c:kicad_plot.Canvas,o:kicad_cli.model.GrCircle) {
     let dx = (o.ex-o.cx).to_f64()
     let dy = (o.ey-o.cy).to_f64()
-    c.circle(mp(o.cx-x,o.cy-y),2*kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),false,o.width_nm)
+    c.circle(mp(o.cx,o.cy),2*kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),false,o.width_nm)
 }
 
-fn edge_curve(mut c:kicad_plot.Canvas,q:kicad_cli.model.GrCurve,x:i64,y:i64,whole:bool) {
+fn edge_curve(mut c:kicad_plot.Canvas,q:kicad_cli.model.GrCurve,whole:bool) {
     if q.pts.len() != 4 { return }
     c.pen.width = q.width_nm
-    let pts:Vec<kicad_plot.P> = []
-    for p in kicad_cli.ipc2581.curve_points(q.pts) { pts.push(mp(p.x-x,p.y-y)) }
-    if !whole { c.path(move pts); return }
     let k:Vec<kicad_plot.P> = []
-    for p in q.pts { k.push(mp(p.x-x,p.y-y)) }
-    c.bends.push((c.ops.len(),pts))
-    c.ops.push(kicad_plot.Op { pen:c.pen,fill:false,shape:kicad_plot.Shape.Bezier(k[0],k[1],k[2],k[3]) })
+    for p in q.pts { k.push(mp(p.x,p.y)) }
+    if whole { c.ops.push(kicad_plot.Op { pen:c.pen,fill:false,shape:kicad_plot.Shape.Bezier(k[0],k[1],k[2],k[3]) }); return }
+    // Cut at whole units, not rounded.
+    let pts:Vec<kicad_plot.P> = []
+    for p in kicad_plot.curve_points(k[0],k[1],k[2],k[3],5000) { pts.push(mp(p.x.to_i64(),p.y.to_i64())) }
+    for i in 1..pts.len() { c.line(pts[i-1],pts[i]) }
 }
 
 /// The edges as they follow each other: the board's own, then those of each footprint.
-fn outline(mut c:kicad_plot.Canvas,e:kicad_cli.ipc2581.Edges,own:u64,x:i64,y:i64,ext:str,actual:bool) {
+fn outline(mut c:kicad_plot.Canvas,e:kicad_cli.ipc2581.Edges,own:u64,ext:str) {
     let order:Vec<(u64,u64,u64)> = []
     for i in 0..e.gr_lines.len() { order.push((e.gr_lines[i].seq,0,i)) }
     for i in 0..e.gr_arcs.len() { order.push((e.gr_arcs[i].seq,1,i)) }
@@ -169,33 +185,42 @@ fn outline(mut c:kicad_plot.Canvas,e:kicad_cli.ipc2581.Edges,own:u64,x:i64,y:i64
         if t.1 == 0 {
             let l = e.gr_lines[i]
             c.pen.width = l.width_nm
-            c.line(mp(l.x1-x,l.y1-y),mp(l.x2-x,l.y2-y))
+            c.line(mp(l.x1,l.y1),mp(l.x2,l.y2))
         }
-        if t.1 == 1 { edge_arc(mut c,e.gr_arcs[i],x,y,actual) }
-        if t.1 == 2 { edge_rect(mut c,e.gr_rects[i],x,y,ext == "pdf",ext == "gbr") }
-        if t.1 == 3 { edge_poly(mut c,e.gr_polys[i],x,y) }
-        if t.1 == 4 { edge_circle(mut c,e.gr_circles[i],x,y) }
-        if t.1 == 5 { edge_curve(mut c,e.gr_curves[i],x,y,ext == "svg" || ext == "pdf") }
+        if t.1 == 1 { edge_arc(mut c,e.gr_arcs[i]) }
+        if t.1 == 2 { edge_rect(mut c,e.gr_rects[i],ext == "pdf",ext == "gbr") }
+        if t.1 == 3 { edge_poly(mut c,e.gr_polys[i],ext == "pdf") }
+        if t.1 == 4 { edge_circle(mut c,e.gr_circles[i]) }
+        if t.1 == 5 { edge_curve(mut c,e.gr_curves[i],ext == "svg") }
     }
 }
 
-/// What the edges take up, in footprints too.
-fn edges_box(b:kicad_cli.model.BoardModel,e:kicad_cli.ipc2581.Edges) -> kicad_cli.model.BBox {
+/// What the edges take up, in footprints too; nothing where there are none.
+fn edges_box(e:kicad_cli.ipc2581.Edges) -> kicad_cli.model.BBox {
     let all = kicad_cli.model.parse_board("(kicad_pcb)","edges")
     all.gr_lines = e.gr_lines.clone()
-    all.gr_arcs = e.gr_arcs.clone()
     all.gr_rects = e.gr_rects.clone()
-    all.gr_circles = e.gr_circles.clone()
     all.gr_polys = e.gr_polys.clone()
-    for q in e.gr_curves {
-        let pts = kicad_cli.ipc2581.curve_points(q.pts)
-        for i in 1..kicad_plot.high(pts.len().to_i64(),1).to_u64() {
-            all.gr_lines.push(kicad_cli.model.GrLine { x1:pts[i-1].x,y1:pts[i-1].y,x2:pts[i].x,y2:pts[i].y,width_nm:q.width_nm,layer:"Edge.Cuts" })
+    for a in e.gr_arcs {
+        let (o,r,start,sweep) = arc_of(a)
+        let pts:Vec<kicad_plot.P> = [mp(a.x1,a.y1),mp(a.x2,a.y2)]
+        // Where it turns back: right, below, left and above.
+        for k in 0..4 {
+            if sweep < 360.0 && kicad_plot.turn(90.0*k.to_f64()-start) >= sweep { continue }
+            pts.push([mp(o.x+r,o.y),mp(o.x,o.y+r),mp(o.x-r,o.y),mp(o.x,o.y-r)][k])
         }
+        for p in pts { all.gr_lines.push(reach(p,a.width_nm)) }
     }
-    let bb = kicad_cli.model.edge_bbox(all,true)
-    if bb.valid { bb } else { kicad_cli.model.edge_bbox(b,true) }
+    for o in e.gr_circles {
+        let r = kicad_plot.near(std.f64.hypot((o.ex-o.cx).to_f64(),(o.ey-o.cy).to_f64()))
+        for p in [mp(o.cx-r,o.cy-r),mp(o.cx+r,o.cy+r)] { all.gr_lines.push(reach(p,o.width_nm)) }
+    }
+    for q in e.gr_curves { for p in kicad_cli.ipc2581.curve_points(q.pts) { all.gr_lines.push(reach(mp(p.x,p.y),q.width_nm)) } }
+    if all.gr_lines.is_empty() && all.gr_rects.is_empty() && all.gr_polys.is_empty() { return kicad_cli.model.BBox { valid:true,min_x:0,min_y:0,max_x:0,max_y:0 } }
+    kicad_cli.model.edge_bbox(all,true)
 }
+
+fn reach(p:kicad_plot.P,wide:i64) -> kicad_cli.model.GrLine { kicad_cli.model.GrLine { x1:p.x,y1:p.y,x2:p.x,y2:p.y,width_nm:wide,layer:"Edge.Cuts" } }
 
 fn caption(t:DrillTool) -> str {
     let n = t.count
@@ -218,29 +243,30 @@ fn caption(t:DrillTool) -> str {
 fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes needs { std.sys.Clock } {
     let pdf = ext == "pdf"
     let actual = ext == "dxf" || ext == "gbr"
-    // These take the board as it lies.
-    let flat = actual || ext == "ps"
     let edges = kicad_cli.ipc2581.edges_only(b)
-    let bb = edges_box(b,edges)
-    if !bb.valid { bb = kicad_cli.model.BBox { valid:true,min_x:0,min_y:0,max_x:0,max_y:0 } }
+    // A line without a width gets the usual one.
+    for i in 0..edges.gr_lines.len() { if edges.gr_lines[i].width_nm <= 0 { edges.gr_lines[i].width_nm = 100000 } }
+    for i in 0..edges.gr_arcs.len() { if edges.gr_arcs[i].width_nm <= 0 { edges.gr_arcs[i].width_nm = 100000 } }
+    for i in 0..edges.gr_curves.len() { if edges.gr_curves[i].width_nm <= 0 { edges.gr_curves[i].width_nm = 100000 } }
+    let bb = edges_box(edges)
     let w = (bb.max_x-bb.min_x).to_f64()
     let h = (bb.max_y-bb.min_y).to_f64()
     let scale = 3.0
     if w > 0.0 { scale = std.f64.min(scale,277002200.0/w) }
     if h > 0.0 { scale = std.f64.min(scale,116004320.0/h) }
-    let off = mp(kicad_plot.near(((bb.min_x+bb.max_x)/2).to_f64()-148501100.0/scale),kicad_plot.near(((bb.min_y+bb.max_y)/2).to_f64()-63002160.0/scale))
+    let off = mp(kicad_plot.near((bb.min_x+(bb.max_x-bb.min_x)/2).to_f64()-148501100.0/scale),kicad_plot.near((bb.min_y+(bb.max_y-bb.min_y)/2).to_f64()-63002160.0/scale))
     // The foot of the page. KiCad sets it against places on the board.
     let foot = (200007200.0/std.f64.min(scale,1.0)).to_i64()
     if actual {
         scale = 1.0
         foot = 0
     }
-    let (x,y) = if flat { (0i64,0i64) } else { (off.x,off.y) }
-    let c = kicad_plot.Canvas.new(if flat { 1000000.0 } else { 1000000.0/scale })
-    outline(mut c,edges,(b.footprints.len()+1)*1099511627776,x,y,ext,actual)
+    let c = kicad_plot.Canvas.new(1000000.0)
+    outline(mut c,edges,(b.footprints.len()+1)*1099511627776,ext)
+    c.touch(200000)
     for a in holes.hits {
-        marker(mut c,a.x-x,a.y-y,a.diam_nm,a.tool)
-        if a.is_slot { slot_outline(mut c,a,x,y) }
+        marker(mut c,a.x,a.y,a.diam_nm,a.tool)
+        if a.is_slot { slot_outline(mut c,a) }
     }
     let factor = std.f64.min(1.0,1.0/scale)
     let tall = 2000000.0*factor
@@ -251,7 +277,9 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
     let ty = bb.max_y+step
     let widest = 0i64
     let black = kicad_plot.rgb(0,0,0)
-    c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx-x,ty-y),w:size,h:size,hjust:-1 },black,thick)
+    // The usual line is taken up again after marks.
+    c.touch(200000)
+    c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx,ty),w:size,h:size,hjust:-1 },black,thick)
     for i in 0..holes.tools.len() {
         let tool = holes.tools[i]
         ty += step
@@ -262,16 +290,17 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
         }
         let d = kicad_plot.low(size,tool.diam_nm)
         let row = kicad_plot.near(ty.to_f64()+tall)
-        marker(mut c,kicad_plot.near(tx.to_f64()-tall-d.to_f64()/2.0)-x,row-y,d,i)
+        marker(mut c,kicad_plot.near(tx.to_f64()-tall-d.to_f64()/2.0),row,d,i)
+        c.touch(200000)
         let said = caption(tool)
-        c.text(kicad_plot.Label { text:said.clone(), at:mp(tx-x,row-y),w:size,h:size,hjust:-1 },black,thick)
+        c.text(kicad_plot.Label { text:said.clone(), at:mp(tx,row),w:size,h:size,hjust:-1 },black,thick)
         step = kicad_plot.near((tall+thick.to_f64())*1.2)
         let least = d.to_f64()+1000000.0/scale+thick.to_f64()
         if step.to_f64() < least { step = least.to_i64() }
         widest = kicad_plot.high(widest,(said.len().to_f64()*(tall+thick.to_f64())).to_i64()+d)
     }
+    if !actual { c.view = kicad_plot.View { off,scale,mirror:false } }
     if ext == "ps" {
-        c.view = kicad_plot.View { off,scale,mirror:false }
         let sheet = kicad_plot.PsPage { creator:"PCBNEW",date:kicad_cli.plot.today_in_words(),number:"1",paper:"A4",w:11693.0,h:8268.0,line:200000,stretch:kicad_plot.PF { x:1.0,y:1.0 } }
         let font = kicad_plot.Font.new()
         return kicad_plot.write_ps(c,sheet,mut font) catch { _ => std.bytes.Bytes.new() }
@@ -287,7 +316,7 @@ fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,o
         return kicad_plot.write_pdf([sheet],info,mut font) catch { _ => std.bytes.Bytes.new() }
     }
     let page = kicad_plot.SvgPage { name:name.clone(),creator:"PCBNEW",date:date.clone(),
-        view:kicad_plot.Box { x:0,y:0,w:kicad_plot.near(297002200.0/scale),h:kicad_plot.near(210007200.0/scale) } }
+        view:kicad_plot.Box { x:0,y:0,w:297002200,h:210007200 } }
     kicad_plot.write_svg(c,page,mut font)
 }
 

@@ -67,6 +67,8 @@ struct DrillHit {
     wide: i64 = 0
     high: i64 = 0
     turn: f64 = 0.0
+    /// Its pad is for a press-fit part, plated or not.
+    press: bool = false
     front: kicad_cli.model.Machining = kicad_cli.model.Machining {}
     back: kicad_cli.model.Machining = kicad_cli.model.Machining {}
     /// How deep a backdrill goes.
@@ -190,7 +192,7 @@ fn holes_of(board: kicad_cli.model.BoardModel, s: Span, plating: Plating, plot_o
                     match p.fabrication { "pad_prop_castellated" => HoleUse.Castellated, "pad_prop_pressfit" => HoleUse.PressFit, _ => HoleUse.Pad }
                 }
                 hits.push(DrillHit {
-                    use, bare, diam_nm: kicad_plot.low(w, h), x: p.x, y: p.y, x1_nm: p.x - arm.x, y1_nm: p.y - arm.y, x2_nm: p.x + arm.x, y2_nm: p.y + arm.y, is_slot: slot, wide: w, high: h, turn: p.angle_mdeg.to_f64() * 0.001
+                    use, bare, diam_nm: kicad_plot.low(w, h), x: p.x, y: p.y, x1_nm: p.x - arm.x, y1_nm: p.y - arm.y, x2_nm: p.x + arm.x, y2_nm: p.y + arm.y, is_slot: slot, wide: w, high: h, turn: kicad_plot.turn(p.angle_mdeg.to_f64() * 0.001), press: p.fabrication == "pad_prop_pressfit"
                     source: fi,
                 })
             }
@@ -456,15 +458,17 @@ pub fn report(board: kicad_cli.model.BoardModel, split: bool, gerber: bool) -> s
     let rule = "    =============================================================\n"
     out.push_str("Drill report for ${board.name}.kicad_pcb\nCreated on ${stamps().0}\n\nCopper Layer Stackup:\n$rule")
     let copper: Vec<str> = []
-    for l in board.layers {
-        if !l.name.ends_with(".Cu") { continue }
-        copper.push(if l.label.is_empty() { l.name.clone() } else { l.label.clone() })
+    let sheets = [(l.name.clone(), l.label.clone()) for l in board.layers if l.name.ends_with(".Cu")]
+    // A board without a list of layers has two.
+    if sheets.is_empty() { sheets = [("F.Cu", ""), ("B.Cu", "")] }
+    for (own, label) in sheets {
+        copper.push(if label.is_empty() { own.clone() } else { label.clone() })
         let n = copper.len()
         out.push_str("    L$n${if n < 10 { " " } else { "" }}:  ${copper[n - 1]}")
         let wide: u64 = 0
         for b in std.bytes.of_str(copper[n - 1]) { if b & 0xC0 != 0x80 { wide += 1 } }
         for _ in wide..26 { out.push_byte(32) }
-        out.push_str("${if l.name == "F.Cu" { "front" } else if l.name == "B.Cu" { "back" } else { "in${n - 1}" }}\n")
+        out.push_str("${if own == "F.Cu" { "front" } else if own == "B.Cu" { "back" } else { "in${n - 1}" }}\n")
     }
     let ext = if gerber { "-drl.gbr" } else { ".drl" }
     let plating = if split { Plating.Plated } else { Plating.All }
@@ -521,6 +525,11 @@ fn Cover.name(c: Cover) -> str {
 
 fn Cover.at_front(c: Cover) -> bool { c == .CoveringFront || c == .PluggingFront || c == .TentingFront }
 
+fn land_of(v: kicad_cli.model.Via, layer: str) -> i64 {
+    for l in v.lands { if l.layer == layer { return l.sx } }
+    v.size_nm
+}
+
 // How wide a via is covered, if it is.
 fn Cover.width(c: Cover, v: kicad_cli.model.Via, count: i64) -> Option<i64> {
     let (a, b) = kicad_cli.model.via_span(v, count)
@@ -528,12 +537,12 @@ fn Cover.width(c: Cover, v: kicad_cli.model.Via, count: i64) -> Option<i64> {
     match c {
         .Filling => if v.filling { .Some(v.drill_nm) } else { .None },
         .Capping => if v.capping { .Some(v.drill_nm) } else { .None },
-        .CoveringBack => if bottom && v.cover_back { .Some(v.size_nm) } else { .None },
-        .CoveringFront => if top && v.cover_front { .Some(v.size_nm) } else { .None },
+        .CoveringBack => if bottom && v.cover_back { .Some(land_of(v, "B.Cu")) } else { .None },
+        .CoveringFront => if top && v.cover_front { .Some(land_of(v, "F.Cu")) } else { .None },
         .PluggingBack => if bottom && v.plug_back { .Some(v.drill_nm) } else { .None },
         .PluggingFront => if top && v.plug_front { .Some(v.drill_nm) } else { .None },
-        .TentingBack => if bottom && v.tent_back { .Some(v.size_nm) } else { .None },
-        .TentingFront => if top && v.tent_front { .Some(v.size_nm) } else { .None },
+        .TentingBack => if bottom && v.tent_back { .Some(land_of(v, "B.Cu")) } else { .None },
+        .TentingFront => if top && v.tent_front { .Some(land_of(v, "F.Cu")) } else { .None },
     }
 }
 
@@ -545,6 +554,7 @@ struct Flashes {
     part: str = ""
 }
 
+/// `part` is empty for a via, and else a mark and the name of the part, which may have none.
 fn Flashes.put(mut f: Flashes, h: DrillHit, wide: i64, attr: str, part: str, precision: u64) {
     let key = (attr.clone(), wide, h.is_slot)
     let code = f.codes.lookup(key) ?? 0
@@ -558,7 +568,7 @@ fn Flashes.put(mut f: Flashes, h: DrillHit, wide: i64, attr: str, part: str, pre
     }
     if f.part != part && part.is_empty() { f.body.push_str("%TD*%\n") }
     if !h.is_slot && f.active != code { f.body.push_str("D$code*\n") }
-    if f.part != part && !part.is_empty() { f.body.push_str("%TO.C,${kicad_cli.gerber.field(part)}*%\n") }
+    if f.part != part && !part.is_empty() { f.body.push_str("%TO.C,${kicad_plot.gerber_name(part[1..part.len()].clone())}*%\n") }
     f.part = part.clone()
     if h.is_slot {
         if f.active != code { f.body.push_str("D$code*\n") }
@@ -607,8 +617,8 @@ fn gerber_holes(board: kicad_cli.model.BoardModel, holes: Holes, s: Span, platin
     for h in holes.hits {
         if h.is_slot { slots = true } else { rounds = true }
         if h.is_slot && h.diam_nm == 0 { continue }
-        let attr = match h.use { .Via | .BuriedVia => "ViaDrill", .ViaBackdrill => "BackDrill", .Castellated => "CastellatedDrill", .PressFit => "ComponentDrill,PressFit", _ => "ComponentDrill" }
-        f.put(h, h.diam_nm, attr, if h.of_via() { "" } else { board.footprints[h.source].refdes.clone() }, precision)
+        let attr = match h.use { .Via | .BuriedVia => "ViaDrill", .ViaBackdrill => "BackDrill", .Castellated => "CastellatedDrill", .PressFit => "ComponentDrill,PressFit", _ => if h.press { "ComponentDrill,PressFit" } else { "ComponentDrill" } }
+        f.put(h, h.diam_nm, attr, if h.of_via() { "" } else { ".${board.footprints[h.source].refdes}" }, precision)
     }
     let mode = if slots && rounds { ",Mixed" } else if slots { ",Rout" } else { ",Drill" }
     gerber_text(board, f, "%TF.FileFunction,${file_function(s, plating, board.copper_layers)}$mode*%\n", precision)
