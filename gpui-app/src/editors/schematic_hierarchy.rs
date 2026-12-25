@@ -32,6 +32,8 @@ pub struct SheetNode {
     pub name: String,
     /// Absolute or project-relative path to the `.kicad_sch` file.
     pub file: PathBuf,
+    /// Canonicalized file path cached at tree construction for alias-safe matching.
+    canonical_file: PathBuf,
     /// The page as KiCad has it, which need not be a number. Can be empty.
     pub page: String,
     /// Nesting depth (`0` for root).
@@ -239,11 +241,13 @@ impl Walk<'_> {
             let inside = if missing || looped { None } else { self.file(&child_file) };
             let (symbol_count, wire_count) = inside.map(|s| count_symbols_and_wires(&s)).unwrap_or_default();
             let page = sheet_page(sheet, &parent_full).or_else(|| self.old.get(&instance_path).cloned()).unwrap_or_default();
+            let canonical_file = std::fs::canonicalize(&child_file).unwrap_or_else(|_| child_file.clone());
             self.out.push(SheetNode {
                 instance_path: instance_path.clone(),
                 sheet_uuid: uuid,
                 name,
                 file: child_file.clone(),
+                canonical_file,
                 page,
                 depth,
                 symbol_count,
@@ -303,8 +307,9 @@ impl HierarchyTree {
             let page = walk.old.get("").cloned().unwrap_or_else(|| (walk.out.len() + 1).to_string());
             let (symbol_count, wire_count) = root.as_ref().map(|r| count_symbols_and_wires(r)).unwrap_or_default();
             let start = walk.out.len();
+            let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
             walk.out.push(SheetNode {
-                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, file: file.clone(), page, depth: 0,
+                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, file: file.clone(), canonical_file, page, depth: 0,
                 symbol_count, wire_count, pins: vec![], missing: root.is_none(), looped: false,
             });
             walk.children(&file, "/", 1, &mut vec![file.clone()]);
@@ -340,20 +345,17 @@ impl HierarchyTree {
 
     /// Update live in-memory symbol and wire counts for every sheet instance referencing `file`.
     pub fn update_counts(&mut self, file: &Path, symbol_count: usize, wire_count: usize) {
-        let mut matched = false;
+        let mut canon = None;
         for node in &mut self.nodes {
-            if node.file == file {
+            let same = if node.file == file || node.canonical_file == file {
+                true
+            } else {
+                let target = canon.get_or_insert_with(|| std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()));
+                node.canonical_file == *target
+            };
+            if same {
                 node.symbol_count = symbol_count;
                 node.wire_count = wire_count;
-                matched = true;
-            }
-        }
-        if !matched && let Ok(canon) = std::fs::canonicalize(file) {
-            for node in &mut self.nodes {
-                if std::fs::canonicalize(&node.file).is_ok_and(|c| c == canon) {
-                    node.symbol_count = symbol_count;
-                    node.wire_count = wire_count;
-                }
             }
         }
     }
@@ -1185,6 +1187,32 @@ mod tests {
         assert_eq!((tree.nodes[0].symbol_count, tree.nodes[0].wire_count), (0, 0));
         assert_eq!((tree.nodes[1].symbol_count, tree.nodes[1].wire_count), (4, 7));
         assert_eq!((tree.nodes[2].symbol_count, tree.nodes[2].wire_count), (4, 7));
+
+        // Mixed-path alias (`channel.kicad_sch` and `sub/../channel.kicad_sch`) updates both nodes.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let alias_root = dir.join("alias.kicad_sch");
+        std::fs::write(
+            &alias_root,
+            r#"(kicad_sch (version 20261130) (uuid "alias-root")
+  (sheet (at 20 20) (size 30 20) (uuid "a1")
+    (property "Sheetname" "Direct" (at 20 19 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
+    (instances (project "alias" (path "/alias-root" (page "2"))))
+  )
+  (sheet (at 60 20) (size 30 20) (uuid "a2")
+    (property "Sheetname" "Aliased" (at 60 19 0))
+    (property "Sheetfile" "sub/../channel.kicad_sch" (at 60 41 0))
+    (instances (project "alias" (path "/alias-root" (page "3"))))
+  )
+)"#,
+        ).unwrap();
+        let mut alias_tree = HierarchyTree::from_root(&alias_root).unwrap();
+        alias_tree.update_counts(&dir.join("channel.kicad_sch"), 9, 3);
+        assert_eq!((alias_tree.nodes[1].symbol_count, alias_tree.nodes[1].wire_count), (9, 3));
+        assert_eq!((alias_tree.nodes[2].symbol_count, alias_tree.nodes[2].wire_count), (9, 3));
+        alias_tree.update_counts(&dir.join("sub/../channel.kicad_sch"), 5, 2);
+        assert_eq!((alias_tree.nodes[1].symbol_count, alias_tree.nodes[1].wire_count), (5, 2));
+        assert_eq!((alias_tree.nodes[2].symbol_count, alias_tree.nodes[2].wire_count), (5, 2));
 
         let ch1_file = nav.enter_sheet("/ch1-uuid").unwrap();
         assert_eq!(ch1_file, dir.join("channel.kicad_sch"));
