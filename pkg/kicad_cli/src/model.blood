@@ -261,6 +261,8 @@ pub struct LayerLand {
     pub delta_y: i64 = 0
     pub chamfer_ppb: i64 = 0
     pub chamfers: Vec<str> = []
+    /// Cut at the corners named, or at none of them.
+    pub chamfered: bool = false
     pub offset_x: i64 = 0
     pub offset_y: i64 = 0
 }
@@ -289,6 +291,8 @@ pub struct Pad {
     pub delta_y: i64 = 0
     pub chamfer_ppb: i64 = 0
     pub chamfers: Vec<str> = []
+    /// Cut at the corners named, or at none of them.
+    pub chamfered: bool = false
     pub mask_margin: i64
     pub paste_margin: i64
     pub paste_ratio_ppb: i64 = 0
@@ -1663,13 +1667,18 @@ fn paste_delta(span: i64, ratio: i64) -> i64 {
 }
 
 /// Which of a pad's per-layer shapes a layer takes: masks and paste follow the copper beside them.
-priv fn land_at(lands: [LayerLand], layer: str) -> Option<u64> {
+pub fn land_at(lands: [LayerLand], layer: str) -> Option<u64> {
     let want = if layer.starts_with("F.") { "F.Cu" } else if layer.starts_with("B.") { "B.Cu" } else { layer.clone() }
     for i in 0..lands.len() {
         if lands[i].layer == want || lands[i].layer == "Inner" && want.starts_with("In") { return .Some(i) }
     }
+    // Of three, a back that says nothing is as the middle is.
+    if want == "B.Cu" { for i in 0..lands.len() { if lands[i].layer == "Inner" { return .Some(i) } } }
     .None
 }
+
+/// Whether a pad is a chamfered one, be it at no corner.
+pub fn has_cuts(p: Pad) -> bool { p.chamfered || !p.chamfers.is_empty() }
 
 /// The pad as it is on one layer.
 pub fn pad_on(p: Pad, layer: str) -> Pad {
@@ -1682,6 +1691,7 @@ pub fn pad_on(p: Pad, layer: str) -> Pad {
     out.delta_x = x.delta_x; out.delta_y = x.delta_y
     out.chamfer_ppb = x.chamfer_ppb
     out.chamfers = x.chamfers.clone()
+    out.chamfered = x.chamfered
     out.offset_x = x.offset_x; out.offset_y = x.offset_y
     move out
 }
@@ -1703,26 +1713,46 @@ priv fn word_list(src: str, nodes: [kicad_sexpr.Node], parent: u64, name: str) -
 /// KiCad makes a land with no width or no height, or less, 1 um both ways.
 priv fn land_size(x: i64, y: i64) -> (i64, i64) { if x <= 0 || y <= 0 { (1000, 1000) } else { (x, y) } }
 
+priv fn is_cut(src: str, nodes: [kicad_sexpr.Node], item: u64) -> bool {
+    !word_list(src, nodes, item, "chamfer").is_empty() || find_child(src, nodes, item, "chamfer_ratio").is_some() && chamfer_ratio(src, nodes, item) > 0
+}
+
+/// What an entry leaves out is as in the pad, or in the middle where that came first of three, but for the offset and the slant.
 priv fn layer_lands(src: str, nodes: [kicad_sexpr.Node], item: u64, via: bool) -> Vec<LayerLand> {
     let out: Vec<LayerLand> = []
     let .Some(ps) = find_child(src, nodes, item, "padstack") else { return move out }
+    let three = child_arg(src, nodes, ps, "mode", 0) == "front_inner_back"
+    let wide = mm_to_nm(child_arg(src, nodes, item, "size", 0))
+    let (ax, ay) = if via { (wide, wide) } else { land_size(wide, mm_to_nm(child_arg(src, nodes, item, "size", 1))) }
+    let base = LayerLand {
+        layer: "", shape: if via { "" } else { nth_arg(src, nodes, item, 2) }, sx: ax, sy: ay
+        rratio_ppb: round_ratio(src, nodes, item), chamfer_ppb: chamfer_ratio(src, nodes, item), chamfers: word_list(src, nodes, item, "chamfer")
+    }
+    let cut = is_cut(src, nodes, item)
     let k = ps + 2
     while k < nodes[ps].after {
         if nodes[k].list && list_head(src, nodes, k) == "layer" {
-            let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
-            let second = child_arg(src, nodes, k, "size", 1)
-            let (wide, high) = if via { (sx, sx) } else { land_size(sx, if second.is_empty() { sx } else { mm_to_nm(second) }) }
-            // Without a shape of its own a pad's is the front's.
+            let one = base.clone()
+            one.layer = nth_arg(src, nodes, k, 0)
+            if find_child(src, nodes, k, "size").is_some() {
+                let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
+                let second = child_arg(src, nodes, k, "size", 1)
+                let (x, y) = if via { (sx, sx) } else { land_size(sx, if second.is_empty() { sx } else { mm_to_nm(second) }) }
+                one.sx = x; one.sy = y
+            }
             let shape = child_arg(src, nodes, k, "shape", 0)
-            if shape.is_empty() && !via { shape = nth_arg(src, nodes, item, 2) }
-            out.push(LayerLand {
-                layer: nth_arg(src, nodes, k, 0), shape,
-                sx: wide, sy: high,
-                rratio_ppb: round_ratio(src, nodes, k),
-                delta_x: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)), delta_y: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1)),
-                chamfer_ppb: chamfer_ratio(src, nodes, k), chamfers: word_list(src, nodes, k, "chamfer"),
-                offset_x: mm_to_nm(child_arg(src, nodes, k, "offset", 0)), offset_y: mm_to_nm(child_arg(src, nodes, k, "offset", 1)),
-            })
+            let own_cut = is_cut(src, nodes, k) || cut && shape.is_empty()
+            if !shape.is_empty() { one.shape = shape }
+            if find_child(src, nodes, k, "roundrect_rratio").is_some() { one.rratio_ppb = round_ratio(src, nodes, k) }
+            if find_child(src, nodes, k, "chamfer_ratio").is_some() { one.chamfer_ppb = chamfer_ratio(src, nodes, k) }
+            if find_child(src, nodes, k, "chamfer").is_some() { one.chamfers = word_list(src, nodes, k, "chamfer") }
+            if three && one.layer == "Inner" { base = one.clone(); cut = own_cut }
+            one.delta_x = mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)); one.delta_y = mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1))
+            one.offset_x = mm_to_nm(child_arg(src, nodes, k, "offset", 0)); one.offset_y = mm_to_nm(child_arg(src, nodes, k, "offset", 1))
+            // Corners named elsewhere say nothing about a land that is not cut.
+            one.chamfered = own_cut
+            if own_cut { if !via { one.shape = "roundrect" } } else { one.chamfers = [] }
+            out.push(one)
         }
         k = nodes[k].after
     }
@@ -1934,7 +1964,9 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
             } else if h == "pad" {
                 let pnum = nth_arg(src, nodes, cur, 0)
                 let pkind = nth_arg(src, nodes, cur, 1)
-                let pshape = nth_arg(src, nodes, cur, 2)
+                let chamfered = is_cut(src, nodes, cur)
+                // Cut corners make a chamfered box of any shape.
+                let pshape = if chamfered { "roundrect" } else { nth_arg(src, nodes, cur, 2) }
                 let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                 let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
                 let pang_s = child_arg(src, nodes, cur, "at", 2)
@@ -2067,7 +2099,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     delta_x: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 0)),
                     delta_y: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 1)),
                     chamfer_ppb: chamfer_ratio(src, nodes, cur),
-                    chamfers: move cuts,
+                    chamfers: move cuts, chamfered,
                     mask_margin: effective.mask, offset_x: offset_x, offset_y: offset_y,
                     paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
                     custom_polys: move polys,
@@ -2503,7 +2535,8 @@ test "a land's corners are a quarter round and a fifth cut where the file does n
     let p = b.footprints[0].pads[0]
     assert(p.rratio_ppb == 250000000 && p.chamfer_ppb == 200000000)
     let back = pad_on(p, "B.Cu")
-    assert(back.shape == "roundrect" && back.rratio_ppb == 250000000 && back.chamfers.is_empty())
+    assert(back.shape == "roundrect" && back.rratio_ppb == 250000000 && back.chamfers.len() == 1 && back.sx == 4000000)
+    assert(pad_on(p, "In1.Cu").sx == 3000000)
     assert(land_radius(b.footprints[0].pads[1], Pt { x: 0, y: 0 }) == 0)
 }
 
