@@ -17,6 +17,10 @@ use std::rc::Rc;
 mod import;
 #[path = "outset.rs"]
 mod outset;
+#[path = "cleanup.rs"]
+mod cleanup;
+#[path = "convert.rs"]
+mod convert;
 #[path = "table.rs"]
 mod table;
 
@@ -94,9 +98,11 @@ pub struct LibraryEditor {
     editing: Option<Editing>,
     menu: Option<Menu>,
     array: Option<Vec<Field>>,
+    /// The rows of Outset, or of what else `asked` says.
     outset: Option<Vec<Field>>,
-    /// As it was last drawn.
-    outset_kept: Vec<Field>,
+    asked: outset::Asked,
+    /// As each was last drawn.
+    outset_kept: [Vec<Field>; 3],
     import: Option<import::Import>,
     panel: Option<Panel>,
     table: table::Table,
@@ -151,7 +157,8 @@ impl LibraryEditor {
             menu: None,
             array: None,
             outset: None,
-            outset_kept: outset::rows(),
+            asked: outset::Asked::Outset,
+            outset_kept: [outset::rows(), cleanup::rows(), convert::rows()],
             import: None,
             panel: None,
             table: Default::default(),
@@ -1174,6 +1181,8 @@ impl LibraryEditor {
             (true, "t") => self.open_array(cx),
             (true, "e") if !self.doc.symbols => self.edit_pad(cx),
             (true, "o") if shift && !self.doc.symbols => self.open_outset(cx),
+            (true, "p") if shift && !self.doc.symbols => self.open_convert(cx),
+            (true, "g") if shift && !self.doc.symbols => self.open_cleanup(cx),
             (true, "f") if shift => self.open_import(cx),
             (true, "a") => {
                 self.selected = self.scene.items().iter().map(|i| i.id).filter(|i| *i != 0).collect();
@@ -1638,6 +1647,8 @@ impl LibraryEditor {
             .child(button("delete", Icon::Delete, "Delete", "Del", some, |e, _, cx| e.delete_selected(cx)))
             .child(button("import", Icon::Import, "Import graphics (DXF or SVG)", "Ctrl+Shift+F", true, |e, _, cx| e.open_import(cx)))
             .when(!symbols, |d| d.child(button("outset", Icon::Courtyard, "Outset: draw around the selection", "Ctrl+Shift+O", some, |e, _, cx| e.open_outset(cx))))
+            .when(!symbols, |d| d.child(button("create", Icon::Zone, "Create polygons, rule areas or lines from the selection", "Ctrl+Shift+P", some, |e, _, cx| e.open_convert(cx))))
+            .when(!symbols, |d| d.child(button("cleanup", Icon::Merge, "Clean up the drawings", "Ctrl+Shift+G", true, |e, _, cx| e.open_cleanup(cx))))
             .when(!symbols, |d| {
                 let one = self.selected.len() == 1 && self.selected.first().and_then(|i| node(self.cell()?, *i)).is_some_and(|n| n.key() == "pad");
                 let on = self.pad.is_some();

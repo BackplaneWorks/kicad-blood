@@ -65,13 +65,30 @@ fn drawn(rows: &[Field], nodes: &[&Sexpr]) -> Result<(Vec<Sexpr>, Vec<bool>), St
     Ok((made, done))
 }
 
+/// What the rows on screen are for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Asked {
+    Outset,
+    Cleanup,
+    Create,
+}
+
 impl LibraryEditor {
+    pub(super) fn ask_rows(&mut self, what: Asked) {
+        self.cancel();
+        self.asked = what;
+        self.outset = Some(self.outset_kept[what as usize].clone());
+    }
+    /// Done with them: they come back the next time.
+    pub(super) fn keep_rows(&mut self, rows: Vec<Field>) {
+        self.outset_kept[self.asked as usize] = rows;
+        self.outset = None;
+    }
     pub(super) fn open_outset(&mut self, cx: &mut Context<Self>) {
         if self.picked().is_empty() {
             self.message = Some("Select drawings or pads first".into());
         } else {
-            self.cancel();
-            self.outset = Some(self.outset_kept.clone());
+            self.ask_rows(Asked::Outset);
         }
         cx.notify();
     }
@@ -93,7 +110,7 @@ impl LibraryEditor {
                 self.menu = Some(Menu {
                     at,
                     current: options.iter().position(|o| *o == f.value),
-                    options: options.iter().map(|o| ((*o).into(), (*o != ORIGINAL).then(|| layer_color(o)))).collect(),
+                    options: options.iter().map(|o| ((*o).into(), footprint_editor::LAYERS.contains(o).then(|| layer_color(o)))).collect(),
                     pick: Rc::new(move |this, i, _| put(this, options[i])),
                 });
             }
@@ -103,6 +120,11 @@ impl LibraryEditor {
     }
     pub(super) fn make_outset(&mut self, cx: &mut Context<Self>) {
         self.commit_field(cx);
+        match self.asked {
+            Asked::Outset => {}
+            Asked::Cleanup => return self.make_cleanup(cx),
+            Asked::Create => return self.make_convert(cx),
+        }
         let (Some(rows), Some(cell)) = (&self.outset, self.cell()) else { return };
         let picked: Vec<(u64, &Sexpr)> = self.selected.iter().filter_map(|&i| Some((i, node(cell, i)?))).filter(|n| n.1.key() != "property").collect();
         let nodes: Vec<&Sexpr> = picked.iter().map(|p| p.1).collect();
@@ -130,8 +152,7 @@ impl LibraryEditor {
             Ok(footprint_editor::insert(cell, made))
         });
         if let Some(ids) = placed {
-            self.outset_kept = rows;
-            self.outset = None;
+            self.keep_rows(rows);
             self.selected = ids.into_iter().collect();
             let left = if left > 0 { format!(". {left} cannot have one") } else { String::new() };
             self.message = Some(format!("{count} new drawing{} around the selection{left}", if count == 1 { "" } else { "s" }));
@@ -140,7 +161,12 @@ impl LibraryEditor {
     }
     pub(super) fn render_outset(&self, rows: &[Field], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let fields = rows.iter().enumerate().map(|(i, f)| self.render_field(1100 + i, Target::Outset(i), f.clone(), cx)).collect();
-        self.render_ask("Outset: draw around the selection", "Draw", fields, Self::make_outset, cx)
+        let (title, verb) = match self.asked {
+            Asked::Outset => ("Outset: draw around the selection", "Draw"),
+            Asked::Cleanup => ("Clean up the drawings", "Clean Up"),
+            Asked::Create => ("Create from the selection", "Create"),
+        };
+        self.render_ask(title, verb, fields, Self::make_outset, cx)
     }
 }
 
