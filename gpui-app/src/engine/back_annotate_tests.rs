@@ -30,6 +30,9 @@ struct Case {
 }
 impl Case {
     fn plan(&self, options: BackOptions) -> SchematicUpdate {
+        self.with_variables(options, BTreeMap::new())
+    }
+    fn with_variables(&self, options: BackOptions, variables: BTreeMap<String, String>) -> SchematicUpdate {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The tree only follows sheets that are there.
@@ -48,7 +51,7 @@ impl Case {
         fs::remove_dir_all(&folder).unwrap();
         let nodes = self.nets.iter().map(|(r, p, n)| ((r.to_string(), p.to_string()), n.to_string())).collect();
         let board = sexpr::parse(&format!("(kicad_pcb {})", self.board)).unwrap();
-        plan(files, &tree, &board, &nodes, &Project { suffixes: false, text: 1.27 }, options)
+        plan(files, &tree, &board, &nodes, &Project { variables, suffixes: false, text: 1.27 }, options)
     }
     fn all(&self) -> SchematicUpdate {
         self.plan(BackOptions::default())
@@ -136,6 +139,22 @@ fn a_footprint_is_linked_again_by_its_reference() {
     assert_eq!(told(&u), ["R1 the footprint is linked to the symbol on /", "R1 1k → 2k"]);
     assert_eq!(word(&u.board[0], "path"), "/a");
     assert_eq!(word(&u.board[0], "sheetfile"), "p.kicad_sch");
+}
+
+#[test]
+fn relinking_uses_the_shown_sheet_name_and_the_original_uuid_path() {
+    let case = Case {
+        sheets: vec![
+            ("p.kicad_sch", r#"(sheet (at 50 10) (size 10 10) (uuid "s") (property "Sheetname" "${TV}s") (property "Sheetfile" "c.kicad_sch"))"#.into()),
+            ("c.kicad_sch", symbol("R", "10 10 0", "1k", "a", &[("/top/s", "R1", 1)], "")),
+        ],
+        board: footprint("R1", "1k", "/old", ""),
+        nets: vec![],
+    };
+    let u = case.with_variables(BackOptions { relink: true, ..Default::default() }, [("TV".into(), "seven".into())].into());
+    assert_eq!(word(&u.board[0], "sheetname"), "/sevens/");
+    assert_eq!(word(&u.board[0], "path"), "/s/a");
+    assert_eq!(told(&u), ["R1 the footprint is linked to the symbol on /sevens/"]);
 }
 
 #[test]

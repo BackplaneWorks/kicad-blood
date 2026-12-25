@@ -142,7 +142,7 @@ impl KicadBloodPane {
             return Err("Finish or cancel the drawing first".into());
         }
         let (path, revision) = (sheet.doc.path().to_owned(), sheet.doc.revision());
-        let ids: BTreeSet<u64> = sheet.tools.selection.iter().copied().chain(sheet.children.iter().map(|c| c.parent)).collect();
+        let ids: BTreeSet<u64> = sheet.whole_parts().into_iter().collect();
         let mut held: BTreeSet<String> = BTreeSet::new();
         for id in ids {
             if sheet.doc.kind(id).is_ok_and(|k| k.0 == "symbol") {

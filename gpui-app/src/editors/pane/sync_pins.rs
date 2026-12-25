@@ -171,7 +171,7 @@ impl KicadBloodPane {
         // The sheet that is selected, or the one on screen, or else the first with something to do.
         let s = self.sheet()?;
         let here = s.doc.path().to_owned();
-        let picked: Vec<String> = s.tools.selection.iter().filter_map(|&id| s.doc.uuid(id).ok()).collect();
+        let picked: Vec<String> = s.whole_selection().into_iter().filter_map(|id| s.doc.uuid(id).ok()).collect();
         let at = rows.iter().position(|r| picked.iter().any(|u| u.eq_ignore_ascii_case(&r.uuid)))
             .or_else(|| rows.iter().position(|r| r.off() > 0 && r.inside.as_deref().is_some_and(|f| is_file(f, &here))))
             .or_else(|| rows.iter().position(|r| r.off() > 0));

@@ -17,7 +17,8 @@ fn done(n: &mut Sexpr, steps: &[(&str, &str)]) -> R<()> {
     steps.iter().try_for_each(|(k, v)| set(n, k, v, &board_layers(), NEW).map(|known| assert!(known, "{k}")))
 }
 fn says(n: &Sexpr, key: &str) -> Option<String> {
-    properties(n).into_iter().find(|p| p.0 == key).map(|p| p.1)
+    let (layers, on) = where_it_is(n);
+    properties(n, &board_layers()).into_iter().chain([(layers.to_owned(), on)]).find(|p| p.0 == key).map(|p| p.1)
 }
 
 #[test]
@@ -35,6 +36,33 @@ fn a_hatch_is_written_as_kicad_writes_it() {
     done(&mut n, &[("Fill mode", "solid"), ("Corner smoothing", "none"), ("Remove islands", "always"), ("Outline display", "hatched edge"), ("Outline hatch pitch", "0.5")]).unwrap();
     assert_eq!(n.compact(), was);
     assert!(!set(&mut n, "Clearance", "1", &board_layers(), NEW).unwrap());
+}
+
+#[test]
+fn a_hatch_can_start_elsewhere_on_each_layer() {
+    let mut n = zone("");
+    assert!(done(&mut n, &[("Pattern offset B.Cu", "1, 1")]).is_err());
+    done(&mut n, &[("Fill mode", "hatch")]).unwrap();
+    assert_eq!(says(&n, "Pattern offset B.Cu").as_deref(), Some(""));
+    done(&mut n, &[("Pattern offset In1.Cu", "0 0"), ("Pattern offset B.Cu", "0.5, -0.25")]).unwrap();
+    let file = n.compact();
+    let (b, i) = (r#"(property (layer "B.Cu") (hatch_position (xy 0.5 -0.25)))"#, r#"(property (layer "In1.Cu") (hatch_position (xy 0 0)))"#);
+    assert!(file.contains(&format!("(hatch_min_hole_area 0.15)) {b} {i} (polygon")), "{file}");
+    assert_eq!((says(&n, "Pattern offset B.Cu").unwrap().as_str(), says(&n, "Pattern offset In1.Cu").unwrap().as_str()), ("0.5, -0.25", "0, 0"));
+    for (key, value) in [("Pattern offset F.Cu", "1, 1"), ("Pattern offset B.Cu", "1"), ("Pattern offset B.Cu", "1, 2, 3"), ("Pattern offset B.Cu", "a, 1")] {
+        assert!(done(&mut n, &[(key, value)]).is_err() && n.compact() == file, "{key} {value}");
+    }
+    done(&mut n, &[("Pattern offset B.Cu", ""), ("Layers", "B.Cu, F.Cu")]).unwrap();
+    assert!(!n.compact().contains("hatch_position"));
+    // Layers in short are single ones here, and thieving starts there too.
+    n.set(list("layers", [quote("*.Cu")]));
+    done(&mut n, &[("Pattern offset In1.Cu", "1 0"), ("Pattern offset F.Cu", "2 0")]).unwrap();
+    assert!(says(&n, "Pattern offset *.Cu").is_none() && says(&n, "Pattern offset In1.Cu").as_deref() == Some("1, 0"));
+    done(&mut n, &[("Fill mode", "copper thieving")]).unwrap();
+    assert_eq!((says(&n, "Pattern offset F.Cu").as_deref(), says(&n, "Pattern offset In1.Cu")), (Some("2, 0"), None));
+    done(&mut n, &[("Pattern offset F.Cu", "")]).unwrap();
+    assert!(!n.compact().contains("hatch_position"));
+    assert!(set(&mut n, "Pattern offset F.Cu", "1 1", &board_layers(), 20241229).unwrap_err().contains("newer KiCad"));
 }
 
 #[test]
@@ -59,7 +87,7 @@ fn thieving_has_no_net_and_one_layer() {
 #[test]
 fn layers_are_put_in_order_and_rule_areas_keep_things_out() {
     let mut n = zone("");
-    done(&mut n, &[("Layers", "in1.cu; B.Cu, F.Cu")]).unwrap();
+    done(&mut n, &[("Layers", "in1.cu; B.Cu F.Cu")]).unwrap();
     assert_eq!((says(&n, "Layers").unwrap().as_str(), n.all("filled_polygon").count()), ("F.Cu, In1.Cu, B.Cu", 2));
     done(&mut n, &[("Layers", "*.Cu"), ("Layers", "B.Cu")]).unwrap();
     assert_eq!((n.get("layer").unwrap().compact().as_str(), n.get("layers"), n.all("filled_polygon").count()), (r#"(layer "B.Cu")"#, None, 1));
@@ -87,9 +115,9 @@ fn every_way_to_fill_is_filled() {
         &[("Corner smoothing", "fillet"), ("Corner radius", "2")],
         &[("Corner smoothing", "chamfer"), ("Corner radius", "2"), ("Remove islands", "never")],
         &[("Fill mode", "hatch")],
-        &[("Fill mode", "hatch"), ("Hatch orientation", "30"), ("Hatch smoothing effort", "3"), ("Hatch smoothing amount", "0.5"), ("Hatch gap", "2")],
+        &[("Fill mode", "hatch"), ("Hatch orientation", "30"), ("Hatch smoothing effort", "3"), ("Hatch smoothing amount", "0.5"), ("Hatch gap", "2"), ("Pattern offset F.Cu", "0.7, 0.4")],
         &[("Fill mode", "copper thieving")],
-        &[("Fill mode", "copper thieving"), ("Thieving pattern", "squares"), ("Thieving stagger", "yes"), ("Thieving orientation", "20")],
+        &[("Fill mode", "copper thieving"), ("Thieving pattern", "squares"), ("Thieving stagger", "yes"), ("Thieving orientation", "20"), ("Pattern offset F.Cu", "0.3, 0.2")],
         &[("Fill mode", "copper thieving"), ("Thieving pattern", "hatch")],
     ];
     let all: String = (0..ways.len()).map(|i| { let x = 10. + 25. * i as f64; square(x, i + 1) + &pad(x + 5., "A", i * 2) + &pad(x + 12., "B", i * 2 + 1) }).collect();

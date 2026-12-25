@@ -52,7 +52,7 @@ impl KicadBloodPane {
     pub(super) fn ask_page(&mut self, instance: Option<String>) -> Result<(), String> {
         let mut selected = || -> Option<String> {
             let sheet = self.sheets.get_mut(&EditorMode::Schematic)?;
-            let id = Some(*sheet.tools.selection.first()?).filter(|_| sheet.tools.selection.len() == 1)?;
+            let &[id] = &sheet.whole_selection()[..] else { return None };
             (sheet.doc.kind(id).ok()?.0 == "sheet").then(|| sheet.doc.uuid(id).ok())?
         };
         let instance = match (instance, selected()) {

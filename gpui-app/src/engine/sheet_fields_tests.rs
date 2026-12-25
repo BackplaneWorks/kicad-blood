@@ -38,6 +38,39 @@ fn a_field_is_hidden_the_way_its_file_does_it() {
     assert_eq!(n.compact(), field("(at 1 2 0) (effects (font (size 1 1)))").compact());
 }
 
+#[test]
+fn only_a_sheet_is_tied_to_the_file_that_a_field_names() {
+    let [sheet, symbol] = ["(sheet)", "(symbol)"].map(|n| parse(n).unwrap());
+    assert!(links(&sheet, "Sheetfile") && links(&sheet, "Sheet file") && !links(&sheet, "Sheetname"));
+    assert!(!links(&symbol, "Sheetfile") && !links(&symbol, "Sheet file"));
+}
+#[test]
+#[ignore = "requires the real Blood library"]
+fn the_file_of_a_sheet_is_not_changed_on_its_text_but_a_part_may_have_such_a_field() {
+    let folder = std::env::temp_dir().join(format!("kb-linked-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("l.kicad_sch");
+    let font = "(effects (font (size 1.27 1.27)))";
+    let inner = |word: &str, n: u32, x: u32| format!(r#"(sheet (at {x} 100) (size 20 10) (stroke (width 0.1) (type solid)) (fill (color 0 0 0 0)) (uuid "50000000-0000-4000-8000-00000000000{n}") (property "Sheetname" "S{n}" (at {x} 99 0) {font}) (property "{word}" "s{n}.kicad_sch" (at {x} 111 0) {font}) (instances (project "swap" (path "/40000000-0000-4000-8000-000000000001" (page "{n}")))))"#);
+    let text = sheet(&(inner("Sheetfile", 2, 150) + &inner("Sheet file", 3, 200)));
+    let text = text.replacen(r#"(property "Value" "Q" (at 100 50 0)"#, &format!(r#"(property "Sheetfile" "mine" (at 100 60 0) {font}) (property "Value" "Q" (at 100 50 0)"#), 1);
+    std::fs::write(&file, &text).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+    let named = fields(&mut doc, "Sheetfile");
+    let (own, linked) = (named[0], [named[1], fields(&mut doc, "Sheet file")[0]]);
+    let free = |doc: &mut Document, id: u64| doc.properties(id).unwrap().into_iter().any(|p| p.0 == "Text" && p.2);
+    let to = |id: u64| Edit::SetProperty { id, key: "Text".into(), value: "other.kicad_sch".into() };
+    for id in linked {
+        assert!(!free(&mut doc, id) && doc.apply(&to(id)).is_err());
+    }
+    assert_eq!(doc.text().unwrap(), before);
+    assert!(free(&mut doc, own));
+    doc.apply(&to(own)).unwrap();
+    assert_eq!(of(&mut doc, own, "Text"), "other.kicad_sch");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The numbers of the fields of this name, by where they are from the left and the top.
 fn fields(doc: &mut Document, name: &str) -> Vec<u64> {
     let ids: BTreeSet<u64> = doc.scene().unwrap().pieces.iter().map(|p| p.1).filter(|id| is_sheet_field(*id)).collect();

@@ -99,7 +99,13 @@ priv fn split_reference(m: Model, i: u64) -> Mark {
 }
 
 /// KiCad's reference list shows an empty value as `~`.
-priv fn mark_value(y: SymbolInfo) -> str { if y.value.is_empty() { "~" } else { y.value.clone() } }
+priv fn mark_value(y: SymbolInfo) -> str { if y.value.is_empty() { "~" } else { unescape(y.value) } }
+
+/// How a unit goes after a reference, by the unit names of `y`'s library symbol.
+priv fn unit_after(s: Settings, y: SymbolInfo, unit: u64) -> str {
+    if unit < 1 || unit > y.units.len() { return s.unit_text(unit) }
+    if s.unit_separator == 0 { y.units[unit - 1].name.clone() } else { "${std.text.from_scalar(s.unit_separator.to_u32())}${y.units[unit - 1].name}" }
+}
 
 priv fn mark_cmp(m: Model, a: Mark, b: Mark) -> Ordering {
     let x = m.symbols[a.symbol]
@@ -150,7 +156,7 @@ priv fn annotation(m: Model, s: Settings, mut o: Out) {
             break
         }
         if y.embedded && y.units.len() < y.unit {
-            let sub = s.unit_text(y.unit)
+            let sub = unit_after(s, y, y.unit)
             o.mark(m, .ExtraUnits, k.symbol, NONE,
                 "Error: symbol ${k.base}$digits$sub (unit ${y.unit}) exceeds units defined (${y.units.len()})")
             break
@@ -164,15 +170,15 @@ priv fn annotation(m: Model, s: Settings, mut o: Out) {
         let y = m.symbols[b.symbol]
         let digits = if a.number >= 0 { a.digits.clone() } else { "?" }
         if x.unit == y.unit {
-            let sub = if x.units.len() > 1 { s.unit_text(x.unit) } else { "" }
+            let sub = if x.units.len() > 1 { unit_after(s, x, x.unit) } else { "" }
             o.mark(m, .DuplicateReference, a.symbol, b.symbol, "Duplicate items ${a.base}$digits$sub\n")
         } else if x.embedded && y.embedded && x.units.len() != y.units.len() {
             let other = if b.number >= 0 { b.digits.clone() } else { "?" }
             o.mark(m, .DuplicateReference, a.symbol, b.symbol,
-                "Differing unit counts for item ${a.base}$digits${s.unit_text(x.unit)} and ${b.base}$other${s.unit_text(y.unit)}\n")
+                "Differing unit counts for item ${a.base}$digits${unit_after(s, x, x.unit)} and ${b.base}$other${unit_after(s, x, y.unit)}\n")
         } else if x.value != y.value {
             o.mark(m, .DifferentUnitValue, a.symbol, b.symbol,
-                "Different values for ${a.base}${a.number}${s.unit_text(x.unit)} (${mark_value(x)}) and ${b.base}${b.number}${s.unit_text(y.unit)} (${mark_value(y)})")
+                "Different values for ${a.base}${a.number}${unit_after(s, x, x.unit)} (${mark_value(x)}) and ${b.base}${b.number}${unit_after(s, x, y.unit)} (${mark_value(y)})")
         }
     }
 }
@@ -1137,29 +1143,70 @@ priv fn unresolved(text: str) -> bool {
     false
 }
 
-/// The text of a field without the names of KiCad's folders, which it looks up in the environment.
-priv fn without_folders(text: str) -> str {
-    let out = ""
-    let from: u64 = 0
-    while true {
-        let i = std.text.find_from(text, r"${", from) catch { _ => break }
-        let e = std.text.find_from(text, "}", i) catch { _ => break }
-        let name = text[i + 2..e].clone()
-        let folder = name == "KIPRJMOD" || name.starts_with("KICAD") && (name.ends_with("_DIR") || name.ends_with("_3RD_PARTY"))
-        out.push(text[from..if folder { i } else { e + 1 }])
-        from = e + 1
+/// The text with what the environment knows filled in (ExpandEnvVarSubstitutions): `$NAME`, `$(NAME)` and `${NAME}`.
+/// `within` has the names this text came from, which stand for themselves in it.
+priv fn from_environment(s: Settings, text: str, within: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < text.len() && text.byte(i + 1) is '$' | '%' {
+            out.push_str(text[i..i + 2])
+            i += 2
+            continue
+        }
+        if c != '$' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let open: u64 = if i + 1 < text.len() && text.byte(i + 1) is '(' | '{' { 1 } else { 0 }
+        let e = i + 1 + open
+        while e < text.len() && (is_digit(text.byte(e)) || is_letter(text.byte(e)) || text.byte(e) is '_' | ':') { e += 1 }
+        let name = text[i + 1 + open..e].clone()
+        let end = e
+        if open == 1 && e < text.len() && text.byte(e) == (if text.byte(i + 1) == '(' { ')' } else { '}' }) { end += 1 }
+        let value: Option<str> = if within.contains(name) || name is "ERC_ERROR" | "ERC_WARNING" | "DRC_ERROR" | "DRC_WARNING" { .None } else { of_environment(s, name) }
+        if value is .Some(v) {
+            let deeper = within.clone()
+            deeper.push(name)
+            out.push_str(from_environment(s, v, deeper))
+        } else { out.push_str(text[i..end]) }
+        i = end
     }
-    out.push(text[from..text.len()])
-    out
+    out.to_str() ?? text.clone()
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn of_environment(s: Settings, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    if s.text_vars.lookup(name) is .Some(v) { return .Some(v) }
+    if s.environment.lookup(name) is .Some(v) { return .Some(v) }
+    // Folders of other versions stand for the ones of this one.
+    for kind in ["3DMODEL_DIR", "SYMBOL_DIR", "FOOTPRINT_DIR", "3RD_PARTY"] {
+        let versioned = name.starts_with("KICAD") && name.ends_with("_$kind") && name.len() > kind.len() + 6
+        if versioned { for k in 5..name.len() - kind.len() - 1 { if !is_digit(name.byte(k)) { versioned = false } } }
+        if versioned || kind == "3DMODEL_DIR" && name.contains("KISYS3DMOD") || kind == "SYMBOL_DIR" && name == "KICAD_SYMBOL_DIR" {
+            return if s.environment.is_empty() { .Some("") } else { s.environment.lookup("KICAD10_$kind") }
+        }
+    }
+    if s.environment.is_empty() && (name == "KIPRJMOD" || name.starts_with("KICAD") && name.ends_with("_DIR")) { return .Some("") }
+    .None
 }
 
 priv fn texts(m: Model, s: Settings, mut o: Out) {
     for t in m.texts {
         let found = assertions(t.text)
+        if t.item.starts_with("~wks") {
+            for a in found { o.add(if a.0 { .GenericWarning } else { .GenericError }, t.sheet, t.assertion_at, [], true, "${a.1} (in drawing sheet)") }
+            if found.is_empty() && unresolved(t.shown) { o.add(.UnresolvedVariable, t.sheet, t.at, [], true, "Unresolved text variable in drawing sheet") }
+            continue
+        }
         for a in found {
             o.add(if a.0 { .GenericWarning } else { .GenericError }, t.sheet, t.assertion_at, [t.assertion_item.clone()], true, a.1)
         }
-        if found.is_empty() && unresolved(if t.assertion_item.starts_with("~f") { without_folders(t.shown) } else { t.shown }) { o.add(.UnresolvedVariable, t.sheet, t.at, [t.item.clone()], true, "") }
+        if found.is_empty() && unresolved(if t.outside { from_environment(s, t.shown, []) } else { t.shown.clone() }) { o.add(.UnresolvedVariable, t.sheet, t.at, [t.item.clone()], true, "") }
     }
     for r in m.netclass_refs {
         if r.name == s.default_netclass || s.netclasses.contains(r.name) { continue }

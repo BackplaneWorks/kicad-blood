@@ -182,7 +182,7 @@ impl Pen {
         let room = if table == Table::Class { 66. } else { 22. };
         let ends = |d: Div, tail: Vec<Stateful<Div>>| d.child(div().w(px(room)).flex_shrink_0().flex().justify_end().children(tail));
         let head = table.columns().iter().zip(widths).map(|(c, w)| {
-            let label = if matches!(c.kind, Kind::Size | Kind::Length) { format!("{} {unit}", c.label) } else { c.label.to_owned() };
+            let label = if matches!(c.kind, Kind::Size | Kind::Length | Kind::Shift) { format!("{} {unit}", c.label) } else { c.label.to_owned() };
             div()
                 .px(px(6.))
                 .whitespace_nowrap()
@@ -476,6 +476,13 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
                         .child(pen.hint("What new teardrops of pads and vias start with, in % of the pad's smaller side or the via. Edit Teardrops adds them, and existing ones keep what they have."))
                         .child(pen.grid(s, Table::Drop, &rows, &widths, |_| vec![]))
                         .child(pen.hint("Those of tracks always follow this page, in % of the wider track: they change with the next zone fill. Edit Teardrops switches them on."))
+                }
+                Tab::Zones => {
+                    let rows: Vec<usize> = (0..s.rows(Table::Offset)).collect();
+                    div()
+                        .child(pen.hint("How far the pattern of hatched and thieving zones is moved on each layer, so that the holes of one layer need not lie over those of the next."))
+                        .child(pen.grid(s, Table::Offset, &rows, &[Some(160.), Some(110.), Some(110.)], |_| vec![]))
+                        .child(pen.hint("A zone with an offset of its own keeps that. Fill the zones again to see a change."))
                 }
                 _ => pen.severity(s),
             };

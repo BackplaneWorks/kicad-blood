@@ -3,6 +3,7 @@
 
 use super::board_edits::{is_poured, length, positive, without_net, yes};
 use super::*;
+use crate::editors::board_setup::offsets;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use crate::editors::text_style::put;
 
@@ -72,14 +73,16 @@ fn least(n: &Sexpr) -> f64 {
     n.get("min_thickness").and_then(|m| m.num(0)).unwrap_or(0.25)
 }
 
-pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
+/// The row for the layers of a zone, which only for thieving is a single one to choose.
+pub(super) fn where_it_is(n: &Sexpr) -> (&'static str, String) {
+    (if mode(n) == THIEVING { "Layer" } else { "Layers" }, layers(n).join(", "))
+}
+/// `all` are the layers of the board.
+pub(super) fn properties(n: &Sexpr, all: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     let mut add = |k: &str, v: String| out.push((k.into(), v));
     let flag = |on: bool| if on { "yes" } else { "no" }.to_owned();
     let mode = mode(n);
-    if mode != THIEVING {
-        add("Layers", layers(n).join(", "));
-    }
     add("Outline display", here(DISPLAYS, &said(n, &["hatch"], "edge")));
     add("Outline hatch pitch", n.get("hatch").map_or("0.5".into(), |h| h.arg(1)));
     if let Some(no) = n.get("keepout") {
@@ -123,7 +126,10 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
             add("Thieving stagger", flag(t("stagger", "no") == "yes"));
             add("Thieving orientation", t("orientation", "0"));
         }
-        _ => {}
+        _ => return out,
+    }
+    for layer in copper(n, all) {
+        add(&format!("{OFFSET}{layer}"), offsets::of(n, &layer).map_or(String::new(), |xy| format!("{}, {}", xy.arg(0), xy.arg(1))));
     }
     out
 }
@@ -135,6 +141,30 @@ const HATCHES: [(&str, &str, &str); 6] = [
     ("Hatch smoothing amount", "hatch_smoothing_value", "0.1"),
     ("Hatch minimum hole ratio", "hatch_min_hole_area", "0.15"),
 ];
+
+/// Before the name of the layer. An empty one leaves it to the board.
+const OFFSET: &str = "Pattern offset ";
+/// The copper that a zone with a pattern is on, layer by layer.
+fn copper(n: &Sexpr, all: &[String]) -> Vec<String> {
+    named(&layers(n).join(","), all).into_iter().filter(|l| l.ends_with(".Cu")).collect()
+}
+fn set_offset(n: &mut Sexpr, layer: &str, value: &str, all: &[String], version: i64) -> R<()> {
+    if !copper(n, all).iter().any(|l| l == layer) {
+        return Err(format!("The zone is not on the copper layer {layer}"));
+    }
+    let by = if value.trim().is_empty() { None } else {
+        if version < offsets::SINCE {
+            return Err(offsets::OLDER.into());
+        }
+        let parts: Vec<&str> = if value.contains([',', ';']) { value.split([',', ';']).collect() } else { value.split_whitespace().collect() };
+        let [x, y] = parts[..] else { return Err("Expected two lengths, as in 0.5, 0.25".into()) };
+        Some([length(x)?, length(y)?])
+    };
+    offsets::set(n, layer, by, |items| {
+        items.iter().position(|c| c.key() == "fill").map(|i| i + 1).or_else(|| items.iter().position(|c| c.key() == "polygon")).unwrap_or(items.len())
+    });
+    Ok(())
+}
 
 fn angle(value: &str) -> R<f64> {
     let v: f64 = value.trim().trim_end_matches('°').parse().map_err(|_| format!("{value} is not an angle"))?;
@@ -195,7 +225,7 @@ pub(super) fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
     put(n, new, &IN_ZONE);
     // What was filled elsewhere, or set for another layer, is gone.
     n.items_mut().retain(|c| {
-        let of_layer = c.key() == "filled_polygon" || c.key() == "property" && c.get("hatch_position").is_some();
+        let of_layer = c.key() == "filled_polygon" || offsets::is_one(c);
         !of_layer || c.get("layer").is_none_or(|l| on.contains(&l.arg(0)))
     });
     without_net(n);
@@ -204,7 +234,10 @@ pub(super) fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
 /// The layers a person names, or that a file says in short.
 fn named(value: &str, all: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for word in value.split([',', ';']).map(str::trim).filter(|w| !w.is_empty()) {
+    let known = |w: &str| all.iter().any(|l| l.eq_ignore_ascii_case(w));
+    // An old board may have a layer with a space in its name.
+    let words = value.split([',', ';']).map(str::trim).flat_map(|w| if known(w) { vec![w] } else { w.split_whitespace().collect() });
+    for word in words {
         match word {
             "*.Cu" => out.extend(all.iter().filter(|l| l.ends_with(".Cu")).cloned()),
             "F&B.Cu" => out.extend(["F.Cu", "B.Cu"].map(String::from)),
@@ -335,6 +368,10 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, all: &[String], version
         "Thieving line width" => thieve(n, "width", num(positive(value)?))?,
         "Thieving stagger" => thieve(n, "stagger", atom(if yes(value)? { "yes" } else { "no" }))?,
         "Thieving orientation" => thieve(n, "orientation", num(angle(value)?))?,
+        _ if key.starts_with(OFFSET) => {
+            only(had != SOLID, "zones with a pattern")?;
+            set_offset(n, &key[OFFSET.len()..], value, all, version)?;
+        }
         _ => {
             let Some((_, word, _)) = HATCHES.iter().find(|h| h.0 == key) else { return Ok(false) };
             only(had == HATCH, "zones with a hatch pattern")?;

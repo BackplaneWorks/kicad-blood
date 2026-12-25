@@ -144,6 +144,10 @@ fn change(n: &mut Sexpr, key: &str, value: &str, inside: bool) -> R<bool> {
 fn old_way(owner: &Sexpr) -> bool {
     owner.all("property").any(|p| p.get("effects").is_some_and(|e| e.flag("hide")))
 }
+/// Whether this field says which file a sheet shows. Files of KiCad 6 write it as two words.
+fn links(owner: &Sexpr, name: &str) -> bool {
+    owner.key() == "sheet" && matches!(name, "Sheetfile" | "Sheet file")
+}
 /// Once a person has put a field somewhere, KiCad arranges none of that item by itself.
 fn by_hand(owner: &mut Sexpr) {
     owner.items_mut().retain(|c| c.key() != "fields_autoplaced");
@@ -169,7 +173,7 @@ impl Doc {
         // Parts of a sheet that is there more than once have a number for each.
         let text = Some(&owner).filter(|o| o.key() == "symbol" && name == "Reference").and_then(|o| self.reference(o)).unwrap_or(n.arg(1));
         let said = |k: &str, v: String, free: bool| (k.to_owned(), v, free);
-        let mut out = vec![said("Kind", "field".into(), false), said("Name", name.clone(), false), said("Text", text, name != "Sheetfile")];
+        let mut out = vec![said("Kind", "field".into(), false), said("Name", name.clone(), false), said("Text", text, !links(&owner, &name))];
         out.extend(sheet_settings::letters(&n).into_iter().chain(settings(&n)).map(|(k, v)| said(k, v, true)));
         Ok(out)
     }
@@ -177,7 +181,7 @@ impl Doc {
     pub(super) fn set_field(&self, owner: &mut Sexpr, id: u64, key: &str, value: &str) -> R<()> {
         let name = self.field_name(id)?;
         if key == "Text" {
-            if name == "Sheetfile" {
+            if links(owner, &name) {
                 return Err("The file of a sheet is changed on the sheet, not on this text".into());
             }
             return self.set_one(owner, &name, value);

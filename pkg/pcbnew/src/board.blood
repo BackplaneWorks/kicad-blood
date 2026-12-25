@@ -27,6 +27,10 @@ pub enum Kind {
 pub enum PadType { Plated, Surface, Edge, Unplated }
 
 @derive(Copy, Eq)
+/// What the lengths in reports are given in.
+pub enum Measure { Mm, Inch, Mils }
+
+@derive(Copy, Eq)
 pub enum ViaType { Through, Blind, Buried, Micro }
 
 @derive(Copy, Eq)
@@ -84,6 +88,9 @@ pub struct Item {
     pub visual: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub shapes: Vec<LayerShape>
     pub locked: bool = false
+    /// Copper whose file names no net, not even the empty one. KiCad keeps such an item in a net class of its own that
+    /// is called Default too. Pads never are, and it ends when the item takes a net.
+    pub orphan: bool = false
     /// Drilled hole as a stadium: axis `ha`-`hb`, radius `hr`. No hole when `hr` is 0.
     pub ha: pcbnew.geom.P
     pub hb: pcbnew.geom.P
@@ -505,6 +512,7 @@ pub struct Board {
     pub copper: u64 = 0
     pub enabled: u64 = 0
     pub names: Vec<str>
+    pub shown_in: Measure = Measure.Mm
     pub version: u64 = 0
     pub thickness: i64 = 1600000
     pub mask_expansion: i64 = 0
@@ -967,6 +975,7 @@ priv fn read_track(mut b: Board, d: Doc, i: u64, arc: bool) {
     it.width = length(d, i, "width")
     it.layers = mask_of(d, i, copper_mask(b.copper))
     it.net = net_of(mut b, d, i)
+    it.orphan = kid(d, i, "net") == NONE
     it.locked = flag(d, i, "locked")
     it.mask_margin = maybe_length(d, i, "solder_mask_margin")
     let id: u64 = 0
@@ -1059,6 +1068,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     it.end = it.at
     it.width = length(d, i, "size")
     it.net = net_of(mut b, d, i)
+    it.orphan = kid(d, i, "net") == NONE
     it.locked = flag(d, i, "locked")
     let drill = length(d, i, "drill")
     let default_drill = drill <= 0
@@ -2313,6 +2323,7 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     let shape = got.0
     shape.hatched = hatched
     shape.orphan = kid(d, i, "net") == NONE
+    it.orphan = shape.orphan
     b.shapes.push(shape)
     let _ = put(mut b, move it)
 }
@@ -2750,6 +2761,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.fp = f.fp
     it.net = net_of(mut b, d, i)
     it.layers = mask_of(d, i, copper_mask(b.copper))
+    it.orphan = kid(d, i, "net") == NONE && it.layers & ALL_CU != 0 && kid(d, i, "keepout") == NONE
     it.locked = flag(d, i, "locked")
     // What the file leaves out is as ZONE_SETTINGS has it.
     let z = Zone {
@@ -3477,6 +3489,16 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
         if id != 0 && b.nets[id].declaration == NONE { b.nets[id].declaration = node }
     }
     if !b.setup.legacy_classes.is_empty() { resolve_via_drills(mut b, std.json.Value.Null) }
+    let used: Set<str> = Set.new()
+    for k in 0..b.items.len() {
+        let it = b.items[k]
+        if it.kind != .Zone || !b.zones[it.sub].teardrop || it.layers == 0 || !uuid(d, it.node).is_empty() { continue }
+        let corners = ""
+        for ring in b.zones[it.sub].outline { for p in ring { corners.push(";${p.x},${p.y}") } }
+        let first: u64 = 0
+        while !has(it.layers, first) { first += 1 }
+        b.items[k].uuid = pcbnew.teardrops.saved_name(layer_name(first), corners, mut used)
+    }
     // Cells follow all other items, so those keep the order of the file.
     for t in tables { read_cells(mut b, d, t.0, t.1) }
     let paper = kid(d, 0, "paper")

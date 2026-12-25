@@ -344,3 +344,37 @@ fn a_stack_is_saved_only_when_its_hole_fits() {
     assert_eq!(saved.iter().map(|s| (s.size, s.drill, s.by_class)).collect::<Vec<_>>(), [(0.3, 0.1, false)]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn patterns_start_elsewhere_on_each_layer() {
+    let (dir, mut doc, mut s) = board(project());
+    let file = dir.join("a.kicad_pcb");
+    let cell = |row, column| Cell(Table::Offset, row, column);
+    assert_eq!((s.rows(Table::Offset), s.text(cell(1, 0)), s.text(cell(1, 2))), (2, "B.Cu".into(), "0".into()));
+    assert!(!s.open_to(cell(0, 0)));
+    assert_eq!(put(&mut s, &mut doc, cell(1, 1), "-10 mil"), None);
+    assert_eq!(put(&mut s, &mut doc, cell(0, 2), "0.5"), None);
+    assert!(put(&mut s, &mut doc, cell(0, 2), "far").is_some());
+    let own = |s: &BoardSetup| s.part("setup").get("zone_defaults").map(Sexpr::compact);
+    let both = r#"(zone_defaults (property (layer "F.Cu") (hatch_position (xy 0 0.5))) (property (layer "B.Cu") (hatch_position (xy -0.254 0))))"#;
+    assert_eq!(own(&s).as_deref(), Some(both));
+    // Inner layers that go take theirs along.
+    s.act(Action::Copper(true), &mut doc);
+    let inner = s.copper().iter().position(|l| l == "In2.Cu").unwrap();
+    assert_eq!(put(&mut s, &mut doc, cell(inner, 1), "1"), None);
+    s.act(Action::Copper(false), &mut doc);
+    assert_eq!(own(&s).as_deref(), Some(both));
+    s.act(Action::Save, &mut doc);
+    assert_eq!(s.error, None);
+    let mut s = BoardSetup::open(&doc, false).unwrap();
+    assert_eq!(s.text(cell(1, 1)), "-0.254");
+    for at in [cell(1, 1), cell(0, 2)] {
+        assert_eq!(put(&mut s, &mut doc, at, "0"), None);
+    }
+    assert_eq!(own(&s), None);
+    std::fs::write(&file, BOARD.replace("20260206", "20241229")).unwrap();
+    let mut old = Document::open(&file).unwrap();
+    let mut s = BoardSetup::open(&old, false).unwrap();
+    assert!(put(&mut s, &mut old, cell(0, 1), "1").unwrap().contains("newer KiCad"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
