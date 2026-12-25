@@ -1,0 +1,117 @@
+/// The outlines a Specctra design file has: the board, courtyards and drawings of parts, as KiCad makes them.
+/// A part on the back is turned over about its own place first, and its points are given turned over.
+namespace kicad_plot
+
+fn part_laid(p: pcbnew.geom.P, axis: i64, back: bool) -> P { P { x: p.x, y: if back { 2 * axis - p.y } else { p.y } } }
+
+/// The board with the holes in it; nothing where its outline is open.
+pub fn board_area(b: pcbnew.board.Board) -> PolySet {
+    let ids: Vec<u64> = []
+    for i in 0..b.items.len() {
+        if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) { ids.push(i) }
+    }
+    let .Some(rings) = pcbnew.outline.sound(b, ids) else { return PolySet.new() }
+    // KiCad takes the holes of footprints away, which puts the rings in Clipper's order.
+    nested(rings).with(.Subtract, PolySet.new())
+}
+
+/// The rectangle that stands for a board without an outline.
+pub fn box_ring(r: Box) -> PolySet {
+    let room = if r.w == 0 || r.h == 0 { r.grown(1000000) } else { r }
+    let out = PolySet.new()
+    out.add([P { x: room.x, y: room.y }, P { x: room.x, y: room.bottom() }, P { x: room.right(), y: room.bottom() }, P { x: room.right(), y: room.y }])
+    out.with(.Subtract, PolySet.new())
+}
+
+/// The courtyards of each part, its own side's first.
+pub fn all_yards(from: pcbnew.board.Board) -> Vec<Vec<Vec<P>>> {
+    let out: Vec<Vec<Vec<P>>> = []
+    let b = from.clone()
+    let mask = pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD)
+    for part in 0..from.fps.len() {
+        let whole = from.fps[part]
+        // One on the back is turned over before it is drawn, unless it has shapes that are turned as they are drawn.
+        let ids: Vec<u64> = []
+        let bare = whole.back
+        for i in whole.first..whole.first + whole.count {
+            let it = from.items[i]
+            if it.kind != .Shape || (it.layers & mask) == 0 { continue }
+            ids.push(i)
+            let form = from.shapes[it.sub].form
+            if form != .Line && form != .Rect && form != .Circle && form != .Arc { bare = false }
+        }
+        if ids.is_empty() { out.push([]); continue }
+        if bare { for i in ids { lay_edge(mut b, i) catch { _ => {} } } }
+        out.push(yards_of(b, part, ids, whole.back && !bare))
+    }
+    out
+}
+
+fn yards_of(b: pcbnew.board.Board, part: u64, ids: [u64], turn: bool) -> Vec<Vec<P>> {
+    let fp = b.fps[part]
+    let axis = b.items[fp.item].at.y
+    let both = PolySet.new()
+    for side in [pcbnew.board.F_CRTYD, pcbnew.board.B_CRTYD] {
+        let on = if !fp.back { side } else if side == pcbnew.board.F_CRTYD { pcbnew.board.B_CRTYD } else { pcbnew.board.F_CRTYD }
+        let mine: Vec<u64> = []
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for i in ids {
+            let it = b.items[i]
+            if !pcbnew.board.has(it.layers, on) { continue }
+            if b.shapes[it.sub].form != .Circle { mine.push(i); continue }
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in arc_circle(part_laid(it.at, axis, turn), b.shapes[it.sub].radius, 5000) { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            rings.push(ring)
+        }
+        let found = pcbnew.outline.courtyard(b, mine)
+        if !found.open.is_empty() { continue }
+        for ring in found.rings {
+            let pts: Vec<pcbnew.geom.P> = []
+            for p in ring { let q = part_laid(p, axis, turn); pts.push(pcbnew.geom.pt(q.x, q.y)) }
+            rings.push(pts)
+        }
+        if !rings.is_empty() { both.append(nested(rings).simplified().grown(-5000, .Miter, 5000)) }
+    }
+    let out: Vec<Vec<P>> = []
+    for poly in (move both).simplified().polys { for ring in poly { out.push(ring.clone()) } }
+    out
+}
+
+/// How wide and high KiCad takes each part's pads to be, by part and pad as the file has them.
+pub fn pad_frames(text: str, path: str) -> Vec<Vec<(i64, i64)>> needs { std.sys.Fs } {
+    let out: Vec<Vec<(i64, i64)>> = []
+    let b = board_from(text.clone(), path, BoardOptions { frame: false, drill: 0 }) catch { _ => return out }
+    for k in 0..b.parts.len() {
+        let row: Vec<(i64, i64)> = []
+        for t in b.parts[k].pads {
+            let r = b.pad_box(t.node, k, 0.0) catch { _ => Box { x: 0, y: 0, w: 0, h: 0 } }
+            row.push((r.w, r.h))
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// A circle as a line that starts and ends at its rightmost point, its corners on it.
+pub fn circle_line(at: P, radius: i64) -> Vec<P> {
+    let n = if radius >= 5000 { arc_sides(radius, 5000, 360.0) + 1 } else { 2 }
+    let out: Vec<P> = []
+    for i in 0..=n {
+        let a = 2.0 * PI * i.to_f64() / n.to_f64()
+        out.push(P { x: near(at.x.to_f64() + radius.to_f64() * std.f64.cos(a)), y: near(at.y.to_f64() + radius.to_f64() * std.f64.sin(a)) })
+    }
+    out
+}
+
+/// A drawn arc as the area it covers.
+pub fn arc_ring(a: P, m: P, e: P, width: i64) -> Vec<P> {
+    let out = PolySet.new()
+    out.arc(a, m, e, width, 5000, true)
+    if out.polys.is_empty() { return [] }
+    out.polys[0][0].clone()
+}
+
+test "a circle's line comes back to where it started" {
+    let c = circle_line(P { x: 0, y: 0 }, 1000000)
+    assert c[0].x == 1000000 && c[0].y == 0 && c[c.len() - 1].x == 1000000 && c[c.len() - 1].y == 0 && c.len() == 33
+}

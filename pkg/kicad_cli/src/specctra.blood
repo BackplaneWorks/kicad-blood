@@ -16,6 +16,8 @@ pub struct NetClassSpec {
 pub struct DesignRules {
     pub hole_clearance_nm: i64 = 250_000
     pub pro_root: std.json.Value = .Null
+    /// How far a chord may stray from its arc.
+    pub max_error_nm: i64 = 5000
 }
 
 priv fn json_f64(v: std.json.Value, key: str) -> Option<f64> {
@@ -38,6 +40,7 @@ priv fn read_rules(pcb_path: str) -> DesignRules needs { std.sys.Fs } {
                 if json_f64(dr, "min_hole_clearance") is .Some(hc) && hc >= 0.0 {
                     r.hole_clearance_nm = pcbnew.geom.round(hc * 1_000_000.0)
                 }
+                if json_f64(dr, "max_error") is .Some(e) && e > 0.0 { r.max_error_nm = pcbnew.geom.round(e * 1_000_000.0) }
             }
         }
     }
@@ -91,6 +94,16 @@ priv fn fmt_g6(nm: i64) -> str {
             if diff > 0.0 || (diff == 0.0 && (q % 2) != 0) { q += 1 }
         }
         val_nm = q * scale
+    }
+    // From a million on C writes 1.5e+06.
+    if val_nm >= 1_000_000_000 {
+        let power: u64 = 5
+        let unit: i64 = 100_000_000
+        while val_nm / unit >= 10 { unit *= 10; power += 1 }
+        let rest = "${1_000_000 + val_nm % unit / (unit / 100_000) * 10}"
+        let end: u64 = 6
+        while end > 1 && rest.byte(end - 1) == '0' { end -= 1 }
+        return "${if neg { "-" } else { "" }}${val_nm / unit}${if end > 1 { ".${rest[1..end]}" } else { "" }}e+${if power < 10 { "0" } else { "" }}$power"
     }
     fmt_um(if neg { -val_nm } else { val_nm })
 }
@@ -247,11 +260,6 @@ priv fn pad_layers_tag(cu: [u64], mask: u64) -> str {
     tag.into_str_lossy()
 }
 
-priv fn fnv_mix(h: u64, v: i64) -> u64 {
-    let x = h ^ v.to_u64()
-    x.wrapping_mul(1099511628211)
-}
-
 priv fn u64_hex(v: u64) -> str {
     let digits = "0123456789ABCDEF"
     let o = std.bytes.Bytes.with_capacity(16)
@@ -265,27 +273,116 @@ priv fn u64_hex(v: u64) -> str {
     o.into_str_lossy()
 }
 
-priv fn custom_pad_hash(b: pcbnew.board.Board, it: pcbnew.board.Item, back: bool) -> str {
-    let h: u64 = 14695981039346656037
-    let rad = it.deg * PI / 180.0
-    let ca = std.f64.cos(rad)
-    let sa = std.f64.sin(rad)
-    if !it.shapes.is_empty() {
-        let ls = it.shapes[0]
-        h = fnv_mix(h, ls.span.len.to_i64())
-        for pi in ls.span.first..ls.span.first + ls.span.len {
-            let q = b.geo.prims[pi]
-            h = fnv_mix(h, q.r / 1000)
-            h = fnv_mix(h, q.len.to_i64())
-            for m in 0..q.len {
-                let pt = b.geo.pts[q.first + m]
-                let (lx, ly) = to_local_dsn(pt.x, pt.y, it.at.x, it.at.y, ca, sa, back)
-                h = fnv_mix(h, (lx + (if lx >= 0 { 500 } else { -500 })) / 1000)
-                h = fnv_mix(h, (ly + (if ly >= 0 { 500 } else { -500 })) / 1000)
+/// The joined outline of a pad that is drawn, y up, by the pad's place among the items.
+pub struct Drawn {
+    ring: Vec<(i64, i64)> = []
+    name: str = ""
+}
+
+/// The convex hull of all corners, from the leftmost on, as KiCad walks it.
+priv fn convex(rings: [Vec<pcbnew.polygon.Point>]) -> Vec<pcbnew.polygon.Point> {
+    let all: Vec<pcbnew.polygon.Point> = []
+    for ring in rings { for p in ring { all.push(p) } }
+    all.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    if all.len() < 2 { return all }
+    let out: Vec<pcbnew.polygon.Point> = []
+    for back in [false, true] {
+        let least = out.len() + if back { 1 } else { 2 }
+        for i in 0..all.len() {
+            if back && i == 0 { continue }
+            let p = all[if back { all.len() - 1 - i } else { i }]
+            while out.len() >= least {
+                let (a, b) = (out[out.len() - 2], out[out.len() - 1])
+                if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0 { break }
+                out.truncate(out.len() - 1)
             }
+            out.push(p)
         }
     }
-    u64_hex(h)
+    if out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
+}
+
+test "a hull leaves out corners that turn inwards" {
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for q in [(0i64, 0i64), (10, 0), (5, 5), (10, 10), (0, 10)] { ring.push(pcbnew.polygon.point(q.0, q.1)) }
+    let h = convex([ring])
+    assert h.len() == 4 && h[0].x == 0 && h[0].y == 0 && h[1].x == 10 && h[1].y == 0 && h[3].x == 0 && h[3].y == 10
+}
+
+/// The outlines of all drawn pads. The board that is exported keeps their parts only, so they are read from the text.
+pub fn drawn_pads(b: pcbnew.board.Board, raw: str, path: str) -> Map<u64, Drawn> needs { std.sys.Fs } {
+    let out: Map<u64, Drawn> = Map.new()
+    let some = false
+    for p in b.pads { if p.shape == .Custom { some = true; break } }
+    if !some { return move out }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return move out }
+    let frames = kicad_plot.pad_frames(raw, path)
+    // Each part's pads as they come in the file.
+    let mine: Vec<Vec<u64>> = []
+    for _ in b.fps { mine.push([]) }
+    for i in 0..b.items.len() { if b.items[i].kind == .Pad && b.items[i].fp < mine.len() { mine[b.items[i].fp].push(i) } }
+    let part: u64 = 0
+    let n: u64 = 2
+    while n < nodes[0].after {
+        let now = n
+        n = nodes[n].after
+        let kind = head_of(raw, nodes, now)
+        if kind != "footprint" && kind != "module" { continue }
+        if part >= mine.len() { break }
+        let k: u64 = 0
+        let j = now + 2
+        while j < nodes[now].after {
+            let pad = j
+            j = nodes[j].after
+            if head_of(raw, nodes, pad) != "pad" { continue }
+            if k >= mine[part].len() { break }
+            let i = mine[part][k]
+            let place = k
+            k += 1
+            if b.pads[b.items[i].sub].shape != .Custom { continue }
+            // Read at the origin, not turned, so that its corners are the ones it was drawn with.
+            let at = pad + 2
+            while at < nodes[pad].after && head_of(raw, nodes, at) != "at" { at = nodes[at].after }
+            if at >= nodes[pad].after { continue }
+            let alone = "(kicad_pcb (version ${b.version}) (footprint \"x\" (layer \"F.Cu\") (at 0 0) ${raw[nodes[pad].start..nodes[at].start]}(at 0 0)${raw[nodes[at].end..nodes[pad].end]}))"
+            let read = kicad_cli.model.parse_board(alone, "").footprints
+            if read.is_empty() || read[0].pads.is_empty() { continue }
+            let it = b.items[i]
+            let rings = kicad_cli.ipc2581.own_outline(read[0].pads[0], b.fps[part].back)
+            if rings.is_empty() { continue }
+            let frame = if part < frames.len() && place < frames[part].len() { frames[part][place] } else { (it.bb.x1 - it.bb.x0, it.bb.y1 - it.bb.y0) }
+            let ring: Vec<(i64, i64)> = []
+            for q in convex(rings) { ring.push((q.x, -q.y)) }
+            let said = std.bytes.Bytes.new()
+            push_word(mut said, rings.len().to_i64())
+            for one in rings {
+                push_word(mut said, 1)
+                push_word(mut said, one.len().to_i64())
+                for q in one { push_word(mut said, q.x); push_word(mut said, q.y) }
+            }
+            let name = "${fmt_um_fixed6(frame.0)}x${fmt_um_fixed6(frame.1)}_${ring.len() + 1}_um_${mmh3(said.view_of(), 0x68AF835D)}"
+            out.insert(i, Drawn { ring: move ring, name })
+        }
+        part += 1
+    }
+    move out
+}
+
+priv fn head_of(raw: str, nodes: [kicad_sexpr.Node], i: u64) -> str {
+    if !nodes[i].list || nodes[i].after <= i + 1 { return "" }
+    raw[nodes[i + 1].start..nodes[i + 1].end].clone()
+}
+
+/// Four bytes, the lowest first.
+priv fn push_word(mut o: std.bytes.Bytes, v: i64) {
+    let x = v
+    for _ in 0..4 {
+        let low = x % 256
+        if low < 0 { low += 256 }
+        o.push_byte(low.to_u8())
+        x = (x - low) / 256
+    }
 }
 
 /// The copper of a pad on the layers `mask`, as a pad of that shape alone.
@@ -381,7 +478,7 @@ priv fn cut_ratio(p: pcbnew.board.Pad) -> f64 {
 }
 
 /// Family, offset and dimensions, which tell one copper from another.
-priv fn face_name(b: pcbnew.board.Board, it: pcbnew.board.Item, p: pcbnew.board.Pad, back: bool) -> (str, str, str) {
+priv fn face_name(b: pcbnew.board.Board, it: pcbnew.board.Item, p: pcbnew.board.Pad, drawn: Drawn) -> (str, str, str) {
     let off = if p.offset.x != 0 || p.offset.y != 0 {
         "[${fmt_um_fixed6(p.offset.x)},${fmt_um_fixed6(-p.offset.y)}]"
     } else {
@@ -408,20 +505,20 @@ priv fn face_name(b: pcbnew.board.Board, it: pcbnew.board.Item, p: pcbnew.board.
             let sy_sign = if dy < 0 { "n" } else { "p" }
             ("Trapz", "${sx}x${sy}_${sx_sign}${fmt_um_fixed6(dx.abs())}x${sy_sign}${fmt_um_fixed6(dy.abs())}_um")
         },
-        .Custom => ("Cust", "${sx}x${sy}_${custom_pad_hash(b, it, back)}_um"),
+        .Custom => ("Cust", "${sx}x${sy}_${drawn.name}"),
     }
     (family, off, dims)
 }
 
 /// The name of a pad's copper. One that differs by layer spells out the first and has the rest as a digest.
-priv fn padstack_name(b: pcbnew.board.Board, cu: [u64], mask: u64, it: pcbnew.board.Item, sides: [Face], back: bool) -> str {
+priv fn padstack_name(b: pcbnew.board.Board, cu: [u64], mask: u64, it: pcbnew.board.Item, sides: [Face], drawn: Drawn) -> str {
     let tag = pad_layers_tag(cu, mask)
     if sides.is_empty() { return "Empty${tag}Pad" }
-    let first = face_name(b, it, sides[0].pad, back)
+    let first = face_name(b, it, sides[0].pad, drawn)
     let same = true
     let said = std.bytes.Bytes.new()
     for f in sides {
-        let one = face_name(b, it, f.pad, back)
+        let one = face_name(b, it, f.pad, drawn)
         if one != first { same = false }
         for l in cu { if (f.mask & mask & pcbnew.board.bit(l)) != 0 { said.push_str(layer_str(b, l)) } }
         said.push_str(one.0)
@@ -429,7 +526,7 @@ priv fn padstack_name(b: pcbnew.board.Board, cu: [u64], mask: u64, it: pcbnew.bo
         said.push_str(one.2)
     }
     if same { return "${first.0}${tag}${first.1}Pad_${first.2}" }
-    "Complex${tag}${first.1}Pad_${first.0}_${first.2}_${mmh3(said.view_of())}"
+    "Complex${tag}${first.1}Pad_${first.0}_${first.2}_${mmh3(said.view_of(), 0)}"
 }
 
 priv fn rolled(v: u64, by: u64) -> u64 { (v << by) | (v >> (64 - by)) }
@@ -442,11 +539,11 @@ priv fn stirred(v: u64) -> u64 {
 }
 
 /// MurmurHash3_x64_128 from nothing, as KiCad writes it.
-priv fn mmh3(data: [u8]) -> str {
+priv fn mmh3(data: [u8], seed: u64) -> str {
     let c: u64 = 0x87c37b91114253d5
     let d: u64 = 0x4cf5ad432745937f
-    let h: u64 = 0
-    let g: u64 = 0
+    let h = seed
+    let g = seed
     let i: u64 = 0
     while i < data.len() {
         let n = std.num.min(data.len() - i, 16)
@@ -475,8 +572,11 @@ priv fn mmh3(data: [u8]) -> str {
 priv fn lead(head: str) -> u64 {
     let start: u64 = 0
     let seen = false
+    let quoted = false
     for i in 0..head.len() {
         let c = head.byte(i)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
         if c == '\n' { start = i + 1; seen = false } else if c == '(' { if seen { start = i }; seen = true }
     }
     head.len() - start
@@ -518,7 +618,7 @@ priv fn bare_text(s: str) -> str {
     o.into_str_lossy()
 }
 
-priv fn push_pad_shape(mut o: std.bytes.Bytes, layer_name: str, p: pcbnew.board.Pad) {
+priv fn push_pad_shape(mut o: std.bytes.Bytes, layer_name: str, p: pcbnew.board.Pad, drawn: Drawn, error: i64) {
     let hx = p.size.x / 2
     let hy = p.size.y / 2
     let ox = p.offset.x
@@ -558,11 +658,20 @@ priv fn push_pad_shape(mut o: std.bytes.Bytes, layer_name: str, p: pcbnew.board.
             push_dsn_pts(mut o, lead(hdr), pts, false)
             o.push_str("))\n")
         },
+        .Custom => {
+            let pts: Vec<(i64, i64)> = []
+            for q in drawn.ring { pts.push((q.0 + ox, q.1 + oy)) }
+            if pts.is_empty() { for q in [(-hx, hy), (hx, hy), (hx, -hy), (-hx, -hy)] { pts.push((q.0 + ox, q.1 + oy)) } }
+            let hdr = "      (shape (polygon $ql 0"
+            o.push_str(hdr)
+            push_dsn_pts(mut o, lead(hdr), pts, true)
+            o.push_str("))\n")
+        },
         _ => {
             let pts: Vec<(i64, i64)> = []
             let ring = kicad_plot.PolySet.new()
             let cut = if p.shape == .Chamfered { p.cuts } else { [false, false, false, false] }
-            ring.soft(kicad_plot.P { x: 0, y: 0 }, kicad_plot.P { x: p.size.x, y: p.size.y }, 0.0, p.corner, if p.shape == .Chamfered { cut_ratio(p) } else { 0.0 }, cut, 0, 5000, true)
+            ring.soft(kicad_plot.P { x: 0, y: 0 }, kicad_plot.P { x: p.size.x, y: p.size.y }, 0.0, p.corner, if p.shape == .Chamfered { cut_ratio(p) } else { 0.0 }, cut, 0, error, true)
             for q in ring.polys[0][0] { pts.push((q.x + ox, -q.y + oy)) }
             let hdr = "      (shape (polygon $ql 0"
             o.push_str(hdr)
@@ -586,12 +695,218 @@ priv fn emit_geom_poly(mut o: std.bytes.Bytes, prefix: str, pts: [pcbnew.geom.P]
     push_dsn_pts(mut o, lead(prefix), pairs, true)
 }
 
-pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> str {
+/// Where a part lies, and how its drawings are given to the design file.
+@derive(Copy)
+priv struct Placed { at: pcbnew.geom.P, ca: f64, sa: f64, back: bool }
+
+/// A point once the part has been turned over to the front.
+priv fn Placed.laid(s: Placed, p: pcbnew.geom.P) -> kicad_plot.P { kicad_plot.P { x: p.x, y: if s.back { 2 * s.at.y - p.y } else { p.y } } }
+
+priv fn push_outline(mut o: std.bytes.Bytes, head: str, ring: [kicad_plot.P], s: Placed) {
+    if ring.len() < 2 { return }
+    let pts: Vec<(i64, i64)> = []
+    for p in ring { pts.push(to_local_dsn(p.x, if s.back { 2 * s.at.y - p.y } else { p.y }, s.at.x, s.at.y, s.ca, s.sa, s.back)) }
+    o.push_str(head)
+    push_dsn_pts(mut o, lead(head), pts, false)
+    o.push_str("))\n")
+}
+
+priv fn emit_ring(mut o: std.bytes.Bytes, head: str, ring: [kicad_plot.P]) {
+    let pts: Vec<(i64, i64)> = []
+    for p in ring { pts.push((p.x, -p.y)) }
+    o.push_str(head)
+    push_dsn_pts(mut o, lead(head), pts, true)
+}
+
+/// A rule area on one layer. KiCad moves the holes of a part's area but does not turn them.
+priv fn push_keepout(mut o: std.bytes.Bytes, indent: str, z: pcbnew.board.Zone, layer: str, part: Option<Placed>) {
+    if z.outline.is_empty() || z.outline[0].len() < 3 { return }
+    let kind = if z.no_vias && z.no_tracks { "keepout" } else if z.no_vias { "via_keepout" } else { "wire_keepout" }
+    for k in 0..z.outline.len() {
+        let pts: Vec<(i64, i64)> = []
+        for p in z.outline[k] {
+            pts.push(if part is .Some(s) {
+                if k == 0 { to_local_dsn(p.x, p.y, s.at.x, s.at.y, s.ca, s.sa, s.back) } else { (p.x - s.at.x, if s.back { p.y - s.at.y } else { s.at.y - p.y }) }
+            } else { (p.x, -p.y) })
+        }
+        let head = if k == 0 { "$indent($kind \"\" (polygon $layer 0" } else { "$indent  (window (polygon $layer 0" }
+        if k == 1 { o.push_str("\n") }
+        o.push_str(head)
+        push_dsn_pts(mut o, lead(head), pts, true)
+        o.push_str(if k == 0 { ")" } else { "))\n" })
+    }
+    o.push_str(if z.outline.len() > 1 { "$indent)\n" } else { ")\n" })
+}
+
+/// Is this an area of copper on the board itself?
+priv fn is_pour(b: pcbnew.board.Board, it: pcbnew.board.Item, copper: u64) -> bool {
+    if it.kind != .Zone || it.fp != pcbnew.board.NONE || (it.layers & copper) == 0 { return false }
+    let z = b.zones[it.sub]
+    !z.rule_area && !z.outline.is_empty() && z.outline[0].len() >= 3
+}
+
+priv fn zone_net(b: pcbnew.board.Board, it: pcbnew.board.Item) -> str { if it.net > 0 && it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" } }
+
+/// The size of the vias of each class an old board keeps itself.
+priv fn legacy_vias(raw: str) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let from: u64 = 0
+    loop {
+        let at = from + (raw[from..].find("(net_class ") catch { _ => break }) + 11
+        let quoted = raw.byte(at) == '"'
+        let end = at + 1
+        while end < raw.len() && raw.byte(end) != if quoted { '"' } else { ' ' } { end += 1 }
+        let name: str = raw[if quoted { at + 1 } else { at }..end].clone()
+        from = end
+        let stop = from + (raw[from..].find("(net_class ") catch { _ => raw.len() - from })
+        let via = from + (raw[from..stop].find("(via_dia ") catch { _ => continue }) + 9
+        let close = via
+        while close < stop && raw.byte(close) != ')' { close += 1 }
+        if (try std.num.parse_f64(raw[via..close].trim())).ok() is .Some(v) { out.push((name, v)) }
+    }
+    move out
+}
+
+test "an old board's classes say how wide their vias are" {
+    assert legacy_vias("(net_class Default \"d\" (clearance 0.2) (via_dia 0.8) (via_drill 0.4)) (net_class \"A B\" \"\" (via_dia 1))") == [("Default", 0.8), ("A B", 1.0)]
+}
+
+/// The numbers a board gives its nets.
+priv fn net_table(raw: str) -> Map<str, u64> {
+    let codes: Map<str, u64> = Map.new()
+    let at = raw.find("(net 0 \"\")") catch { _ => raw.len() }
+    while at < raw.len() && raw[at..].starts_with("(net ") {
+        let i = at + 5
+        let start = i
+        while i < raw.len() && raw.byte(i) >= '0' && raw.byte(i) <= '9' { i += 1 }
+        let code = std.num.parse_u64(raw[start..i]) ?? 0
+        while i < raw.len() && raw.byte(i) == ' ' { i += 1 }
+        let from = i
+        let quoted = i < raw.len() && raw.byte(i) == '"'
+        if quoted {
+            i += 1
+            while i < raw.len() && raw.byte(i) != '"' { i += if raw.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= raw.len() { break }
+            let said: str = raw[from + 1..i].clone()
+            codes.insert(said.replace("\\\"", "\"").replace("\\\\", "\\"), code)
+            i += 1
+        } else {
+            while i < raw.len() && raw.byte(i) != ')' { i += 1 }
+            codes.insert(raw[from..i].clone(), code)
+        }
+        while i < raw.len() && raw.byte(i) != '(' { i += 1 }
+        at = i
+    }
+    move codes
+}
+
+/// The nets by those numbers, or as they come where there are none.
+priv fn nets_by_code(b: pcbnew.board.Board, codes: Map<str, u64>) -> Vec<u64> {
+    let out: Vec<(u64, u64)> = []
+    for ni in 1..b.nets.len() { out.push((codes.lookup(b.nets[ni].name) ?? codes.len() + ni, ni)) }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    let ids: Vec<u64> = []
+    for x in out { ids.push(x.1) }
+    ids
+}
+
+/// std::hash of a name held as 32-bit characters.
+priv fn wide_hash(name: str) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let marks: Vec<u64> = []
+    for c in name.chars() { marks.push(c.to_u64()) }
+    let h: u64 = 0xc70f6907 ^ (marks.len() * 4).wrapping_mul(m)
+    let i: u64 = 0
+    while i + 1 < marks.len() {
+        let d = (marks[i] | (marks[i + 1] << 32)).wrapping_mul(m)
+        d = (d ^ (d >> 47)).wrapping_mul(m)
+        h = (h ^ d).wrapping_mul(m)
+        i += 2
+    }
+    if i < marks.len() { h = (h ^ marks[i]).wrapping_mul(m) }
+    h = (h ^ (h >> 47)).wrapping_mul(m)
+    h ^ (h >> 47)
+}
+
+priv fn hang(mut row: Vec<(u64, u64)>, x: (u64, u64), room: u64) {
+    let at: u64 = 0
+    for i in 0..row.len() { if row[i].0 % room == x.0 % room { at = i; break } }
+    let whole: Vec<(u64, u64)> = []
+    for i in 0..row.len() { if i == at { whole.push(x) }; whole.push(row[i]) }
+    if row.is_empty() { whole.push(x) }
+    row = move whole
+}
+
+/// The classes in the order KiCad meets them: it keeps them in a hash table (libstdc++'s unordered_map).
+priv fn as_hashed(all: [NetClassSpec]) -> Vec<NetClassSpec> {
+    let row: Vec<(u64, u64)> = []
+    let room: u64 = 0
+    for k in 0..all.len() {
+        if k + 1 > room {
+            for p in [13u64, 29, 59, 127, 257, 541, 1109, 2357, 5087] { if p > room && p > k { room = p; break } }
+            let old = row.clone()
+            row = []
+            for x in old { hang(mut row, x, room) }
+        }
+        hang(mut row, (wide_hash(all[k].name), k), room)
+    }
+    let out: Vec<NetClassSpec> = []
+    for x in row { out.push(all[x.1].clone()) }
+    out
+}
+
+test "classes come in the order of KiCad's hash table" {
+    let all: Vec<NetClassSpec> = []
+    for n in ["PowerNet", "GroundNet", "SwitchingNode", "FeedbackNet"] { all.push(NetClassSpec { name: n.clone() }) }
+    let got: Vec<str> = []
+    for c in as_hashed(all) { got.push(c.name.clone()) }
+    assert got == ["FeedbackNet", "SwitchingNode", "GroundNet", "PowerNet"]
+}
+
+/// What the board's table says each copper layer is for, top to bottom.
+priv fn layer_kinds(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = raw.find("(layers") catch { _ => return out }
+    let i = from + 7
+    let n = raw.len()
+    while i < n && raw.byte(i) != ')' {
+        if raw.byte(i) != '(' { i += 1; continue }
+        let end = i + 1
+        let words: Vec<str> = []
+        while end < n && raw.byte(end) != ')' {
+            let c = raw.byte(end)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { end += 1; continue }
+            let start = end
+            if c == '"' {
+                end += 1
+                while end < n && raw.byte(end) != '"' { end += if raw.byte(end) == '\\' { 2 } else { 1 } }
+                end += 1
+            } else {
+                while end < n && raw.byte(end) != ' ' && raw.byte(end) != ')' && raw.byte(end) != '\n' && raw.byte(end) != '\t' { end += 1 }
+            }
+            words.push(raw[start..std.num.min(end, n)].clone())
+        }
+        if words.len() >= 3 && words[2] != "user" { out.push(if words[2] == "power" || words[2] == "jumper" { words[2].clone() } else { "signal" }) }
+        i = end + 1
+    }
+    move out
+}
+
+test "the layer table says which layers are for power" {
+    assert layer_kinds("(kicad_pcb (layers (0 \"F.Cu\" signal \"A (top)\") (4 In1.Cu power) (2 \"B.Cu\" mixed) (37 \"F.SilkS\" user)) (x))") == ["signal", "power", "signal"]
+}
+
+/// `raw` is the text `b` was read from.
+/// `area` is the board's outline with its holes.
+pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignRules, area: kicad_plot.PolySet, drawings: Map<u64, Drawn> = Map.new()) -> str {
     let cu = copper_layers(b)
     let cu_mask: u64 = 0
     for lid in cu { cu_mask = cu_mask | pcbnew.board.bit(lid) }
+    // Zones go by a layer's number, which puts the bottom before the inner ones.
+    let by_id = cu.clone()
+    by_id.sort()
     let o = std.bytes.Bytes.with_capacity(16384)
-    o.push_str("(pcb \"$dsn_path\"\n")
+    o.push_str("(pcb ${quote_dsn(dsn_path)}\n")
     o.push_str("  (parser\n")
     o.push_str("    (string_quote \")\n")
     o.push_str("    (space_in_quoted_tokens on)\n")
@@ -609,16 +924,31 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     let def_vd = pcbnew.geom.round((ns.value(def_of, 2) ?? 0.6) * 1_000_000.0)
     let def_vdr = pcbnew.geom.round((ns.value(def_of, 3) ?? 0.3) * 1_000_000.0)
 
-    let net_titles: Vec<str> = []
-    for _ in 0..b.nets.len() { net_titles.push("Default") }
+    if !b.setup.legacy_classes.is_empty() { for x in legacy_vias(raw) { ns.give(x.0, 2, x.1) } }
+    // Nets the board lists count without any copper on them. KiCad goes through them by name.
+    let codes = net_table(raw)
+    let every: Vec<str> = []
+    for ni in 1..b.nets.len() { every.push(b.nets[ni].name.clone()) }
+    for name in codes.keys() { if b.net_ids.lookup(name) is .None { every.push(name.clone()) } }
+    every.sort()
+    let chain_classes: Map<str, str> = Map.new()
+    if rules.pro_root.get_view("net_settings") is .Some(all) {
+        if all.get_view("net_chain_netclasses") is .Some(q) {
+            if q is .Object { keys, values } { for i in 0..keys.len() { chain_classes.insert(keys[i].clone(), values[i].as_str() ?? "") } }
+        }
+    }
+    let class_nets: Map<str, Vec<str>> = Map.new()
     let eff_classes: Vec<NetClassSpec> = []
     let eff_seen: Set<str> = Set.new()
-    for ni in 1..b.nets.len() {
-        let nname = b.nets[ni].name
+    for nname in every {
         if nname.is_empty() { continue }
-        let of = ns.of(nname, [])
+        let extra: Vec<str> = []
+        if b.net_ids.lookup(nname) is .Some(id) { if chain_classes.lookup(b.nets[id].chain) is .Some(c) { extra.push(c) } }
+        let of = ns.of(nname, extra)
         let title = ns.title(of)
-        net_titles[ni] = title.clone()
+        let held = if class_nets.get_view(title) is .Some(v) { v.to_owned() } else { [] }
+        held.push(nname.clone())
+        class_nets.insert(title.clone(), move held)
         if title != "Default" && eff_seen.insert(title.clone()) {
             let cl = pcbnew.geom.round((ns.value(of, 0) ?? 0.2) * 1_000_000.0)
             let tw = pcbnew.geom.round((ns.value(of, 1) ?? 0.2) * 1_000_000.0)
@@ -645,6 +975,7 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     via_seen.insert(def_vname.clone())
     via_names.push(def_vname.clone())
     via_specs.push((0, bot_idx, [def_vd]))
+    eff_classes = as_hashed(eff_classes)
     for cls in eff_classes {
         let vn = via_name(0, bot_idx, cls.via_size_nm, cls.via_drill_nm)
         if via_seen.insert(vn.clone()) {
@@ -663,60 +994,21 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
 
     // (structure ...)
     o.push_str("  (structure\n")
+    let kinds = layer_kinds(raw)
     for idx in 0..cu.len() {
         let lname = layer_str(b, cu[idx])
         o.push_str("    (layer ${quote_dsn(lname)}\n")
-        o.push_str("      (type signal)\n")
+        o.push_str("      (type ${if idx < kinds.len() { kinds[idx] } else { "signal" }})\n")
         o.push_str("      (property\n        (index $idx)\n      )\n")
         o.push_str("    )\n")
     }
-    let edge_ids: Vec<u64> = []
-    for i in 0..b.items.len() {
-        if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) { edge_ids.push(i) }
-    }
-    let outline_polys: Vec<pcbnew.shapes.Poly> = if !edge_ids.is_empty() && pcbnew.outline.join(b, edge_ids, 2000).open.is_empty() {
-        pcbnew.structure.board_outline(b)
-    } else {
-        []
-    }
-    if !outline_polys.is_empty() {
-        for poly in outline_polys {
-            if poly.outline.len() >= 3 {
-                o.push_str("    (boundary\n")
-                emit_board_poly(mut o, "      (path pcb 0", poly.outline)
-                o.push_str(")\n    )\n")
-            }
-            for h in poly.holes {
-                if h.len() >= 3 {
-                    o.push_str("    (keepout \"\"\n")
-                    emit_board_poly(mut o, "      (polygon signal 0", h)
-                    o.push_str(")\n    )\n")
-                }
-            }
-        }
-    } else {
-        // Fallback for open/malformed Edge.Cuts (e.g. variant_test): board items bounding box.
-        let min_x: i64 = 9_223_372_036_854_775_807
-        let min_y: i64 = 9_223_372_036_854_775_807
-        let max_x: i64 = -9_223_372_036_854_775_807
-        let max_y: i64 = -9_223_372_036_854_775_807
-        for it in b.items {
-            if it.bb.x1 <= it.bb.x0 && it.bb.y1 <= it.bb.y0 { continue }
-            if it.bb.x0 < min_x { min_x = it.bb.x0 }
-            if it.bb.y0 < min_y { min_y = it.bb.y0 }
-            if it.bb.x1 > max_x { max_x = it.bb.x1 }
-            if it.bb.y1 > max_y { max_y = it.bb.y1 }
-        }
-        if max_x > min_x && max_y > min_y {
-            let pts: Vec<pcbnew.polygon.Point> = [
-                pcbnew.polygon.point(max_x, max_y),
-                pcbnew.polygon.point(min_x, max_y),
-                pcbnew.polygon.point(min_x, min_y),
-                pcbnew.polygon.point(max_x, min_y),
-            ]
-            o.push_str("    (boundary\n")
-            emit_board_poly(mut o, "      (path pcb 0", pts)
-            o.push_str(")\n    )\n")
+    if !area.polys.is_empty() { o.push_str("    (boundary\n") }
+    for poly in area.polys { emit_ring(mut o, "      (path pcb 0", poly[0]); o.push_str(")\n") }
+    if !area.polys.is_empty() { o.push_str("    )\n") }
+    for poly in area.polys {
+        for h in 1..poly.len() {
+            emit_ring(mut o, "    (keepout \"\" (polygon signal 0", poly[h])
+            o.push_str("))\n")
         }
     }
     // Board-level rule-area keepouts (tracks/vias).
@@ -724,24 +1016,7 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
         if it.kind != .Zone || it.fp != pcbnew.board.NONE { continue }
         let z = b.zones[it.sub]
         if !z.rule_area || (!z.no_vias && !z.no_tracks) { continue }
-        let ko_kind = if z.no_vias && z.no_tracks { "keepout" } else if z.no_vias { "via_keepout" } else { "wire_keepout" }
-        for lid in cu {
-            if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
-            let lname = quote_dsn(layer_str(b, lid))
-            if !z.outline.is_empty() && z.outline[0].len() >= 3 {
-                o.push_str("    ($ko_kind \"\"\n")
-                emit_geom_poly(mut o, "      (polygon $lname 0", z.outline[0])
-                o.push_str(")\n")
-                for hi in 1..z.outline.len() {
-                    if z.outline[hi].len() >= 3 {
-                        o.push_str("      (window\n")
-                        emit_geom_poly(mut o, "        (polygon $lname 0", z.outline[hi])
-                        o.push_str(")\n      )\n")
-                    }
-                }
-                o.push_str("    )\n")
-            }
-        }
+        for lid in by_id { if (it.layers & pcbnew.board.bit(lid)) != 0 { push_keepout(mut o, "    ", z, quote_dsn(layer_str(b, lid)), .None) } }
     }
     if !via_names.is_empty() {
         o.push_str("    (via")
@@ -786,7 +1061,7 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
         let it = b.items[i]
         if it.fp == pcbnew.board.NONE { continue }
         if it.kind == .Pad {
-            if (it.layers & cu_mask) != 0 { fp_pads[it.fp].push(i) }
+            fp_pads[it.fp].push(i)
         } else if it.kind == .Shape {
             if (it.layers & (f_crtyd_bit | b_crtyd_bit)) != 0 {
                 fp_crtyd[it.fp].push(i)
@@ -796,8 +1071,9 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
         }
     }
 
+    let yards = kicad_plot.all_yards(b)
     // Build per-footprint image bodies, deduplicating identical images (base, base::1, base::2...).
-    let padstack_defs: Vec<(str, u64, Vec<Face>)> = []
+    let padstack_defs: Vec<(str, u64, Vec<Face>, Drawn)> = []
     let padstack_seen: Set<str> = Set.new()
     let img_order: Vec<str> = []
     let img_body: Map<str, str> = Map.new()
@@ -810,81 +1086,39 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     for fi in 0..b.fps.len() {
         let fp = b.fps[fi]
         let f_it = b.items[fp.item]
-        let base = if fp.lib_id.is_empty() { "FP_$fi" } else { fp.lib_id.clone() }
+        let base = fp.lib_id.clone()
         let rad = f_it.deg * PI / 180.0
         let ca = std.f64.cos(rad)
         let sa = std.f64.sin(rad)
         let body = std.bytes.Bytes.with_capacity(512)
 
-        // Courtyard polygons (with KiCad's 5 um inset when closed).
+        let spot = Placed { at: f_it.at, ca, sa, back: fp.back }
         if !fp_crtyd[fi].is_empty() {
-            let r = pcbnew.outline.courtyard(b, fp_crtyd[fi])
-            for raw_ring in r.rings {
-                if raw_ring.len() < 3 { continue }
-                let ring = pcbnew.outline.shrink(raw_ring, if r.open.is_empty() { 5000 } else { 0 })
-                if ring.len() < 3 { continue }
-                let pts: Vec<(i64, i64)> = []
-                for pt in ring {
-                    pts.push(to_local_dsn(pt.x, pt.y, f_it.at.x, f_it.at.y, ca, sa, fp.back))
-                }
-                let hdr = "      (outline (polygon signal 0"
-                body.push_str(hdr)
-                push_dsn_pts(mut body, lead(hdr), pts, false)
-                body.push_str("))\n")
-            }
+            for ring in yards[fi] { push_outline(mut body, "      (outline (polygon signal 0", ring, spot) }
         }
 
         // Non-courtyard footprint graphics (SilkS, Fab, etc.).
         for si in fp_shapes[fi] {
             let sit = b.items[si]
             let sh = b.shapes[sit.sub]
-            let w_um = fmt_g6(if sit.width > 0 { sit.width } else { 100_000 })
+            let w_um = fmt_g6(sit.width)
             match sh.form {
                 .Line => {
                     let (lx0, ly0) = to_local_dsn(sit.at.x, sit.at.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
                     let (lx1, ly1) = to_local_dsn(sit.end.x, sit.end.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
                     body.push_str("      (outline (path signal $w_um  ${fmt_g6(lx0)} ${fmt_g6(ly0)}  ${fmt_g6(lx1)} ${fmt_g6(ly1)}))\n")
                 },
-                .Circle => {
-                    let r = sh.radius
-                    if r > 0 {
-                        let (lcx, lcy) = to_local_dsn(sit.at.x, sit.at.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
-                        let pts: Vec<(i64, i64)> = []
-                        let segs: u64 = 32
-                        for k in 0..=segs {
-                            let a = 2.0 * PI * k.to_f64() / segs.to_f64()
-                            pts.push((lcx + pcbnew.geom.round(r.to_f64() * std.f64.cos(a)), lcy + pcbnew.geom.round(r.to_f64() * std.f64.sin(a))))
-                        }
-                        let hdr = "      (outline (path signal $w_um"
-                        body.push_str(hdr)
-                        push_dsn_pts(mut body, lead(hdr), pts, false)
-                        body.push_str("))\n")
-                    }
+                .Circle => { push_outline(mut body, "      (outline (path signal $w_um", kicad_plot.circle_line(spot.laid(sit.at), sh.radius), spot) },
+                .Rect => {
+                    let (g, h) = (spot.laid(sit.at), spot.laid(sit.end))
+                    let p = kicad_plot.P { x: std.num.min(g.x, h.x), y: std.num.min(g.y, h.y) }
+                    let q = kicad_plot.P { x: std.num.max(g.x, h.x), y: std.num.max(g.y, h.y) }
+                    let ring: Vec<kicad_plot.P> = [p, kicad_plot.P { x: q.x, y: p.y }, q, kicad_plot.P { x: p.x, y: q.y }, p]
+                    push_outline(mut body, "      (outline (path signal $w_um", ring, spot)
                 },
-                _ => {
-                    let emitted = false
-                    for ls in sit.shapes {
-                        for pi in ls.span.first..ls.span.first + ls.span.len {
-                            let q = b.geo.prims[pi]
-                            if q.len < 2 { continue }
-                            let pts: Vec<(i64, i64)> = []
-                            for m in 0..q.len {
-                                let pt = b.geo.pts[q.first + m]
-                                pts.push(to_local_dsn(pt.x, pt.y, f_it.at.x, f_it.at.y, ca, sa, fp.back))
-                            }
-                            let hdr = "      (outline (path signal $w_um"
-                            body.push_str(hdr)
-                            push_dsn_pts(mut body, lead(hdr), pts, sh.form == .Rect || sh.form == .Poly)
-                            body.push_str("))\n")
-                            emitted = true
-                        }
-                    }
-                    if !emitted && sit.at != sit.end {
-                        let (lx0, ly0) = to_local_dsn(sit.at.x, sit.at.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
-                        let (lx1, ly1) = to_local_dsn(sit.end.x, sit.end.y, f_it.at.x, f_it.at.y, ca, sa, fp.back)
-                        body.push_str("      (outline (path signal $w_um  ${fmt_g6(lx0)} ${fmt_g6(ly0)}  ${fmt_g6(lx1)} ${fmt_g6(ly1)}))\n")
-                    }
-                },
+                .Arc => { push_outline(mut body, "      (outline (polygon signal 0", kicad_plot.arc_ring(spot.laid(sit.at), spot.laid(sit.mid), spot.laid(sit.end), sit.width), spot) },
+                // KiCad leaves the others out.
+                _ => {},
             }
         }
 
@@ -902,14 +1136,17 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
             if p.shape == .Circle && !p.oblong && (hole || !has_cu) {
                 let diam = p.drill.x + rules.hole_clearance_nm * 2
                 for lid in cu {
-                    keepouts.push_str("      (keepout \"\"\n        (circle ${quote_dsn(layer_str(b, lid))} ${fmt_g6(diam)} ${fmt_g6(lx)} ${fmt_g6(ly)})\n      )\n")
+                    let spot = if lx == 0 && ly == 0 { "" } else { " ${fmt_g6(lx)} ${fmt_g6(ly)}" }
+                    keepouts.push_str("      (keepout \"\" (circle ${quote_dsn(layer_str(b, lid))} ${fmt_g6(diam)}$spot))\n")
                 }
                 continue
             }
+            if !has_cu { continue }
             let eff_mask = flip_copper_mask(cu, pit.layers & cu_mask, fp.back)
-            let psn = padstack_name(b, cu, eff_mask, pit, sides, fp.back)
+            let drawn = drawings.lookup(pi) ?? Drawn {}
+            let psn = padstack_name(b, cu, eff_mask, pit, sides, drawn)
             if padstack_seen.insert(psn.clone()) {
-                padstack_defs.push((psn.clone(), eff_mask, move sides))
+                padstack_defs.push((psn.clone(), eff_mask, move sides, drawn))
             }
             let pin_id = if !p.number.is_empty() && pin_seen.lookup(p.number) is .None {
                 pin_seen.insert(p.number.clone(), 0)
@@ -927,11 +1164,20 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
                 body.push_str("      (pin ${quote_dsn(psn)} ${quote_dsn(pin_id)} ${fmt_g6(lx)} ${fmt_g6(ly)})\n")
             }
         }
+        for i in fp.first..fp.first + fp.count {
+            let it = b.items[i]
+            if it.kind != .Zone { continue }
+            let z = b.zones[it.sub]
+            if !z.rule_area || (!z.no_vias && !z.no_tracks) { continue }
+            let on = flip_copper_mask(cu, it.layers & cu_mask, fp.back)
+            for lid in cu { if (on & pcbnew.board.bit(lid)) != 0 { push_keepout(mut keepouts, "      ", z, quote_dsn(layer_str(b, lid)), .Some(spot)) } }
+        }
         let ko_str = keepouts.into_str_lossy()
         if !ko_str.is_empty() { body.push_str(ko_str) }
 
         let body_str = body.into_str_lossy()
-        let key = "$base\n$body_str"
+        // Parts of different names share one image when they look the same.
+        let key = body_str.clone()
         let iname = if body_to_img.lookup(key) is .Some(existing) {
             existing.clone()
         } else {
@@ -978,10 +1224,10 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     // KiCad keeps them in a set, ordered by what they say without blanks, brackets and quotes, then by name.
     let stacks: Vec<(str, str, str)> = []
     for def in padstack_defs {
-        let (psn, eff_mask, sides) = def
+        let (psn, eff_mask, sides, drawn) = def
         let text = std.bytes.Bytes.new()
         for f in sides {
-            for lid in cu { if (eff_mask & f.mask & pcbnew.board.bit(lid)) != 0 { push_pad_shape(mut text, layer_str(b, lid), f.pad) } }
+            for lid in cu { if (eff_mask & f.mask & pcbnew.board.bit(lid)) != 0 { push_pad_shape(mut text, layer_str(b, lid), f.pad, drawn, b.setup.max_error) } }
         }
         text.push_str("      (attach off)\n")
         let said = text.into_str_lossy()
@@ -1014,15 +1260,12 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
         }
     }
     o.push_str("  (network\n")
-    let class_nets: Map<str, Vec<str>> = Map.new()
-    for ni in 1..b.nets.len() {
+    let bare: u64 = 0
+    for it in b.items { if is_pour(b, it, cu_mask) && zone_net(b, it).is_empty() { o.push_str("    (net @:no_net_$bare\n    )\n"); bare += 1 } }
+    for ni in nets_by_code(b, codes) {
         let nname = b.nets[ni].name
         if nname.is_empty() { continue }
         let qn = quote_dsn(nname)
-        let cn = net_titles[ni].clone()
-        let cnets = if class_nets.get_view(cn) is .Some(v) { v.to_owned() } else { [] }
-        cnets.push(qn.clone())
-        class_nets.insert(cn, move cnets)
         if net_pins[ni].is_empty() { continue }
         o.push_str("    (net $qn\n")
         o.push_str("      (pins")
@@ -1039,7 +1282,8 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     def_nets.sort()
     o.push_str("    (class kicad_default")
     let col: u64 = 24
-    for qn in def_nets {
+    for name in def_nets {
+        let qn = quote_dsn(name)
         if col > 72 {
             o.push_str("\n      $qn")
             col = 6 + qn.len()
@@ -1057,7 +1301,8 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
         let qcn = quote_dsn(cls.name)
         o.push_str("    (class $qcn")
         let ccol: u64 = 11 + qcn.len()
-        for qn in cnets {
+        for name in cnets {
+            let qn = quote_dsn(name)
             if ccol > 72 {
                 o.push_str("\n      $qn")
                 ccol = 6 + qn.len()
@@ -1078,26 +1323,25 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     // (wiring ...)
     o.push_str("  (wiring\n")
     // Copper zones: fractured outline + cutouts (outline - fill) as windows.
+    bare = 0
     for it in b.items {
-        if it.kind != .Zone || it.fp != pcbnew.board.NONE { continue }
+        if !is_pour(b, it, cu_mask) { continue }
         let z = b.zones[it.sub]
-        if z.rule_area || z.outline.is_empty() || z.outline[0].len() < 3 { continue }
-        let nname = if it.net > 0 && it.net < b.nets.len() { b.nets[it.net].name } else { "" }
-        let outline_ps = kicad_geom.clip.PolySet.new()
-        let out_ring: Vec<kicad_geom.clip.P> = []
-        let out_a2 = pcbnew.outline.area2(z.outline[0])
-        if out_a2 < 0.0 {
-            let k = z.outline[0].len()
-            while k > 0 { k -= 1; let p = z.outline[0][k]; out_ring.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
-        } else {
-            for p in z.outline[0] { out_ring.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        let nname = zone_net(b, it)
+        if nname.is_empty() { nname = "@:no_net_$bare"; bare += 1 }
+        let outline_ps = kicad_plot.PolySet.new()
+        let sides: Vec<Vec<kicad_plot.P>> = []
+        for k in 0..z.outline.len() {
+            let ring: Vec<kicad_plot.P> = []
+            for p in z.outline[k] { ring.push(kicad_plot.P { x: p.x, y: p.y }) }
+            sides.push(move ring)
         }
-        outline_ps.add(out_ring)
-        for lid in cu {
+        outline_ps.polys.push(move sides)
+        for lid in by_id {
             if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
             let lname = quote_dsn(layer_str(b, lid))
             // Gather filled polygons on this layer (normalize outer rings to positive area).
-            let fill_ps = kicad_geom.clip.PolySet.new()
+            let fill_ps = kicad_plot.PolySet.new()
             for ls in it.shapes {
                 if (ls.mask & pcbnew.board.bit(lid)) == 0 { continue }
                 for pi in ls.span.first..ls.span.first + ls.span.len {
@@ -1105,12 +1349,12 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
                     if q.len < 3 { continue }
                     let gpts: Vec<pcbnew.geom.P> = []
                     for m in 0..q.len { gpts.push(b.geo.pts[q.first + m]) }
-                    let ring: Vec<kicad_geom.clip.P> = []
+                    let ring: Vec<kicad_plot.P> = []
                     if pcbnew.outline.area2(gpts) < 0.0 {
                         let k = gpts.len()
-                        while k > 0 { k -= 1; ring.push(kicad_geom.clip.P { x: gpts[k].x, y: gpts[k].y }) }
+                        while k > 0 { k -= 1; ring.push(kicad_plot.P { x: gpts[k].x, y: gpts[k].y }) }
                     } else {
-                        for pt in gpts { ring.push(kicad_geom.clip.P { x: pt.x, y: pt.y }) }
+                        for pt in gpts { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
                     }
                     fill_ps.add(ring)
                 }
@@ -1125,10 +1369,11 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
             o.push_str(hdr)
             push_dsn_pts(mut o, lead(hdr), main_pairs, true)
             o.push_str(")")
-            if !nname.is_empty() { o.push_str("(net ${quote_dsn(nname)})") }
+            o.push_str("(net ${if nname.starts_with("@:no_net_") { nname.clone() } else { quote_dsn(nname) }})")
             o.push_str("(type protect)")
+            let opened = false
             if !fill_ps.polys.is_empty() {
-                let cutouts = outline_ps.with(.Subtract, fill_ps.simplified())
+                let cutouts = outline_ps.with(.Subtract, fill_ps.reopened())
                 for poly in cutouts.polys {
                     if poly.is_empty() || poly[0].len() < 3 { continue }
                     let hpairs: Vec<(i64, i64)> = []
@@ -1137,9 +1382,10 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
                     o.push_str(whdr)
                     push_dsn_pts(mut o, lead(whdr), hpairs, true)
                     o.push_str("))")
+                    opened = true
                 }
             }
-            o.push_str(")\n")
+            o.push_str(if opened { "\n    )\n" } else { ")\n" })
         }
     }
     // Tracks and arcs (KiCad exports both as 2-point paths from start to end; skips net == 0).
@@ -1177,7 +1423,15 @@ pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> s
     o.into_str_lossy()
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// The box of the board's edges or, without any, of all that gets made.
+priv fn stand_in(raw: str, path: str) -> kicad_plot.PolySet needs { std.sys.Fs, std.sys.Env } {
+    let plot = kicad_plot.board_from(raw.clone(), path, kicad_plot.BoardOptions { frame: false, drill: 0 }) catch { _ => return kicad_plot.PolySet.new() }
+    let r = plot.whole_area(false, true) catch { _ => return kicad_plot.PolySet.new() }
+    if r.w == 0 || r.h == 0 { r = plot.whole_area(true, false) catch { _ => return kicad_plot.PolySet.new() } }
+    kicad_plot.box_ring(r)
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let out_path = ""
     let input_path = ""
     let i: u64 = 0
@@ -1204,7 +1458,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
     let rules = read_rules(input_path)
-    let text = export_dsn(b, dest, rules)
+    b.setup.max_error = rules.max_error_nm
+    let loose = false
+    for it in b.items { if it.kind == .Track || it.kind == .Arc || it.kind == .Via { loose = true; break } }
+    // Copper takes the net of what it touches.
+    if loose { let _ = pcbnew.drc.settle_nets(mut b, "", "") }
+    let area = kicad_plot.board_area(b)
+    if area.polys.is_empty() { area = stand_in(raw, input_path) }
+    let text = export_dsn(b, raw, dest, rules, area, drawn_pads(b, raw, input_path))
     if !kicad_cli.paths.write_export(dest, text) { return 1 }
     0
 }
@@ -1226,7 +1487,7 @@ test "pcb export specctra writes valid DSN structure, placement, library, networ
       (segment (start 10 4.2) (end 15 4.2) (width 0.25) (layer "F.Cu") (net 1 "GND"))
       (via (at 15 4.2) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1 "GND")))"#
     let b = pcbnew.board.parse(src)?
-    let dsn = export_dsn(b, "demo.dsn", DesignRules {})
+    let dsn = export_dsn(b, src, "demo.dsn", DesignRules {}, kicad_plot.board_area(b))
     assert dsn.contains("(pcb \"demo.dsn\"")
     assert dsn.contains("(layer F.Cu") && dsn.contains("(layer In1.Cu") && dsn.contains("(layer In2.Cu") && dsn.contains("(layer B.Cu")
     assert dsn.contains("(boundary\n      (path pcb 0")
@@ -1259,7 +1520,7 @@ test "pcb export specctra deduplicates custom pads, applies isRoundKeepout, and 
           (primitives (gr_poly (pts (xy -0.5 -0.25) (xy 0.5 -0.25) (xy 0.5 0.25) (xy -0.5 0.25)) (width 0) (fill yes))))))"#
     let b = pcbnew.board.parse(src)?
     let pro = std.json.Value.parse(r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.45,"via_drill":0.1},{"name":"Diff","clearance":0.15,"priority":0},{"name":"ioin","clearance":0.1,"track_width":0.15,"via_diameter":0.45,"via_drill":0.1,"priority":1}],"netclass_assignments":{"DP_P":["Diff"]},"netclass_patterns":[{"pattern":"in\\d+","netclass":"ioin"}]}}"#)?
-    let dsn = export_dsn(b, "demo.dsn", DesignRules { pro_root: pro })
+    let dsn = export_dsn(b, src, "demo.dsn", DesignRules { pro_root: pro }, kicad_plot.board_area(b))
     // thru_hole with drill >= size is a round keepout, not a padstack.
     assert !dsn.contains("Round[A]Pad_1600.000000_um")
     // np_thru_hole with drill < size and copper layers IS a padstack.
