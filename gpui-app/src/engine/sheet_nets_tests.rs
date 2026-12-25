@@ -39,6 +39,11 @@ fn a_bus_has_its_nets() {
     assert_eq!(of("USB{DP DM}"), "USB.DP USB.DM");
     assert_eq!(of("{I2C INT}"), "SCL SDA INT");
     assert_eq!(of("PCIe_{C1x1}{PCIe}"), "PCIe_{C1x1}.TX0+ PCIe_{C1x1}.~{RST} PCIe_{C1x1}.~{CLKREQ}");
+    assert_eq!(of("PCIe_{C1x1}{~{RST},~{CLKREQ}}"), "PCIe_{C1x1}.~{RST} PCIe_{C1x1}.~{CLKREQ}");
+    assert_eq!(members(r#"{"CLK REQ" EN}"#, &aliases), ["CLK REQ", "EN"]);
+    assert_eq!(members(r#"{A\ B,C}"#, &aliases), ["A B", "C"]);
+    assert_eq!(of("D_{[1..2]}"), "D_{1} D_{2}");
+    assert_eq!(of("{A {B C}}"), "");
     assert_eq!(of("I2C_{SYS}{I2C}"), "I2C_{SYS}.SCL I2C_{SYS}.SDA");
     assert_eq!(of("{SCL ~{RST}}"), "SCL ~{RST}");
     assert_eq!(of("PCIe_{C1x1}.~{CLKREQ}"), "");

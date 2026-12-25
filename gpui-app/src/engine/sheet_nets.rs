@@ -95,6 +95,59 @@ fn aliases_are_found_in_a_sheet() {
     assert_eq!(found[0].get("members").unwrap().arg(0), "A");
 }
 
+/// Split a bus group's inner member list on whitespace or unquoted commas, honoring quoted
+/// strings and backslash-escaped characters, and rejecting literal unformatted nested `{...}`.
+fn split_bus_members(inside: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut brace_depth = 0usize;
+    let mut chars = inside.chars();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '\\' => cur.push(chars.next()?),
+                '"' => in_quotes = false,
+                _ => cur.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\\' => cur.push(chars.next().unwrap_or('\\')),
+            '"' => in_quotes = true,
+            '{' => {
+                if brace_depth == 0 && !cur.ends_with(['~', '^', '_', '$']) {
+                    return None;
+                }
+                brace_depth += 1;
+                cur.push('{');
+            }
+            '}' => {
+                brace_depth = brace_depth.checked_sub(1)?;
+                cur.push('}');
+            }
+            ',' if brace_depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c if c.is_whitespace() && brace_depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_quotes || brace_depth != 0 {
+        return None;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Split a KiCad bus group (`PREFIX{MEMBERS}` or `{MEMBERS}`) into its prefix and member list,
 /// ignoring markup braces (`~{...}`, `^{...}`, `_{...}`, `${...}`) in the prefix or at the end.
 pub(super) fn bus_group(bus: &str) -> Option<(&str, &str)> {
@@ -114,9 +167,7 @@ pub(super) fn bus_group(bus: &str) -> Option<(&str, &str)> {
                         return None;
                     }
                     let inside = &trimmed[i + 1..trimmed.len() - 1];
-                    if inside.trim().is_empty() {
-                        return None;
-                    }
+                    split_bus_members(inside)?;
                     return Some((prefix.trim().trim_end_matches([':', '.']), inside));
                 }
             }
@@ -142,13 +193,13 @@ pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<
             return Some(names);
         };
         let mut out = Vec::new();
-        for name in inside.split_whitespace() {
-            if let Some(names) = aliases.get(name) {
+        for name in split_bus_members(inside)? {
+            if let Some(names) = aliases.get(&name) {
                 for member in names {
                     out.extend(expand(member, aliases, depth + 1, budget)?);
                 }
             } else {
-                out.extend(expand(name, aliases, depth + 1, budget)?);
+                out.extend(expand(&name, aliases, depth + 1, budget)?);
             }
         }
         if !prefix.is_empty() {
