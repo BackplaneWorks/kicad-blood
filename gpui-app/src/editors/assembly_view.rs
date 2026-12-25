@@ -119,6 +119,27 @@ fn seen_from(base: &Path, path: &Path) -> String {
     up.chain(down).collect::<Vec<_>>().join("/")
 }
 
+/// Where the arc from `a` over `m` to `b` reaches farthest right, up, left and down, if it does so between its ends.
+fn arc_reach([a, m, b]: [[f64; 2]; 3]) -> Vec<[f64; 2]> {
+    // Seen from `a`, which keeps the numbers small.
+    let ([mx, my], [bx, by]) = ([m[0] - a[0], m[1] - a[1]], [b[0] - a[0], b[1] - a[1]]);
+    let d = 2. * (mx * by - my * bx);
+    if d.abs() < 1e-9 {
+        return vec![];
+    }
+    let (mm, bb) = (mx * mx + my * my, bx * bx + by * by);
+    let (cx, cy) = ((by * mm - my * bb) / d, (mx * bb - bx * mm) / d);
+    let r = cx.hypot(cy);
+    // A point of the circle is on the arc when it lies on the same side of the chord as `m`.
+    let side = |x: f64, y: f64| bx * y - by * x;
+    [[r, 0.], [0., r], [-r, 0.], [0., -r]]
+        .into_iter()
+        .map(|[x, y]| [cx + x, cy + y])
+        .filter(|&[x, y]| side(x, y) * side(mx, my) > 0.)
+        .map(|[x, y]| [a[0] + x, a[1] + y])
+        .collect()
+}
+
 /// The box around a board's outline, as left, top, right and bottom on the board.
 fn outline(pcb: &Path) -> Result<Option<[f64; 4]>, String> {
     let text = std::fs::read_to_string(pcb).map_err(|e| format!("Cannot read {}: {e}", pcb.display()))?;
@@ -133,8 +154,16 @@ fn outline(pcb: &Path) -> Result<Option<[f64; 4]>, String> {
             points.extend([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
             continue;
         }
-        points.extend(["start", "mid", "end"].iter().filter_map(|k| shape.xy(k)));
-        let corners = shape.get("pts").into_iter().flat_map(|p| p.all("xy"));
+        // The corners of an outline drawn as one shape can be arcs too.
+        let pts = shape.get("pts");
+        for part in std::iter::once(shape).chain(pts.into_iter().flat_map(|p| p.all("arc"))) {
+            let on = ["start", "mid", "end"].map(|k| part.xy(k));
+            points.extend(on.iter().flatten());
+            if let [Some(a), Some(m), Some(b)] = on {
+                points.extend(arc_reach([a, m, b]));
+            }
+        }
+        let corners = pts.into_iter().flat_map(|p| p.all("xy"));
         points.extend(corners.filter_map(|p| Some([p.num(0)?, p.num(1)?])));
     }
     Ok(points.into_iter().map(|[x, y]| [x, y, x, y]).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]))
@@ -1740,6 +1769,29 @@ mod tests {
         assert!(new_instance(&asm, &at("b/none.kicad_pro")).is_err());
         assert!(new_instance(&asm, &at("sys")).is_err());
         assert_eq!(seen_from(Path::new("/x/y"), Path::new("/x/y/c/c.kicad_pcb")), "c/c.kicad_pcb");
+    }
+
+    #[test]
+    fn an_outline_reaches_as_far_as_its_arcs() {
+        let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let dir = tempfile::tempdir().unwrap();
+        let of = |shape: &str| {
+            let file = dir.path().join("a.kicad_pcb");
+            std::fs::write(&file, format!("(kicad_pcb {shape})")).unwrap();
+            outline(&file).unwrap().unwrap()
+        };
+        // Half a circle of radius 100 around 0, 0, closed by its chord.
+        let half = r#"(gr_arc (start 60 -80) (mid 80 60) (end -60 80) (layer "Edge.Cuts")) (gr_line (start -60 80) (end 60 -80) (layer "Edge.Cuts"))"#;
+        assert!(near(of(half), [-60., -80., 100., 100.]));
+        // Drawn the other way round it is the same, and the other half reaches the other way.
+        assert!(near(of(r#"(gr_arc (start -60 80) (mid 80 60) (end 60 -80) (layer "Edge.Cuts"))"#), [-60., -80., 100., 100.]));
+        assert!(near(of(r#"(gr_arc (start 60 -80) (mid -80 -60) (end -60 80) (layer "Edge.Cuts"))"#), [-100., -100., 60., 80.]));
+        // More than half a circle, and a rounded corner, which reaches no farther than its ends.
+        assert!(near(of(r#"(gr_arc (start 60 80) (mid -100 0) (end 60 -80) (layer "Edge.Cuts"))"#), [-100., -100., 60., 100.]));
+        let h = 10. * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(near(of(&format!(r#"(gr_arc (start 10 0) (mid {h} {h}) (end 0 10) (layer "Edge.Cuts"))"#)), [0., 0., 10., 10.]));
+        assert!(near(of(r#"(gr_poly (pts (xy -60 80) (arc (start 60 -80) (mid 80 60) (end -60 80))) (layer "Edge.Cuts"))"#), [-60., -80., 100., 100.]));
+        assert!(near(of(r#"(gr_arc (start 0 0) (mid 5 0) (end 10 0) (layer "Edge.Cuts"))"#), [0., 0., 10., 0.]));
     }
 
     #[test]
