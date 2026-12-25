@@ -6,8 +6,11 @@ pub struct Varied {
     /// Not fitted, and left out of the BOM, the board, simulation and position files. The first four also hold when a
     /// sheet above says so.
     pub flags: [bool; 5]
-    /// The board flag as KiCad's table of fields has it: the symbol's own, whatever the variant says.
-    pub off_board: bool
+    /// The same as KiCad's table of fields has them: rule areas do not count, and the board flag is the symbol's own,
+    /// whatever the variant says.
+    pub cells: [bool; 5]
+    /// What the symbol itself says in the variant.
+    pub own: [bool; 5]
     /// Fields with another text than the symbol's own.
     pub fields: Vec<(str, str)>
 }
@@ -23,8 +26,6 @@ pub struct Variants {
     listed: Map<str, str>
     folder: str
     home: Option<eeschema.erc.LibraryHome>
-    /// Whether a sheet file has a rule area that sets flags.
-    areas: bool = false
 }
 
 pub fn no_variants() -> Variants { Variants { facts: Map.new(), others: Map.new(), listed: Map.new(), folder: "", home: .None } }
@@ -36,7 +37,6 @@ pub fn variants_of(model: eeschema.erc.Model, project: str, path: str, home: Opt
     for sh in model.sheets {
         if v.facts.contains(sh.file) { continue }
         let src = std.sys.Fs.read_text(sh.file) ?? ""
-        if src.contains("(rule_area") { v.areas = true }
         let facts = read_facts(src)
         for p in facts.placed.values() { for c in p.changes { v.listed.insert(c.variant.clone(), "") } }
         for s in facts.sheets.values() { for c in s.flags.changes { v.listed.insert(c.variant.clone(), "") } }
@@ -127,33 +127,32 @@ priv fn Variants.placed(v: Variants, file: str, id: str) -> Option<Placed> {
     match v.facts.get_view(file) { .Some(f) => f.placed.lookup(id), .None => .None }
 }
 
-/// A symbol of the model in a variant, or in none when the name is empty. Nothing when the files don't tell: a rule area
-/// may set a flag that the symbol sets too, and only the variant takes it back.
+pub fn Varied.turn(v: Varied) -> eeschema.erc.InVariant {
+    eeschema.erc.InVariant { texts: v.fields.clone(), flags: [v.flags[0], v.flags[1], v.flags[2], v.flags[3]], own: v.own }
+}
+
+/// A symbol of the model in a variant, or in none when the name is empty. Nothing when its file does not have it.
 pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name: str) -> Option<Varied> needs { std.sys.Fs } {
     let y = model.symbols[k]
     let sh = model.sheets[y.sheet]
     let .Some(p) = v.placed(sh.file, y.id) else { return .None }
     let change = change_of(p.changes, name, v.use_of(p, sh.uuid_path))
     let (own, flags) = both_flags(p, change)
-    let off_board = own[2]
+    let cells = flags
+    let said = flags
+    cells[2] = own[2]
     let here = y.sheet
     while model.sheets[here].parent != eeschema.erc.NONE {
         let up = model.sheets[here].parent
+        for i in 0..4 { if model.sheets[here].by_area[i] { cells[i] = true; flags[i] = true } }
         let above: Option<SheetFlags> = match v.facts.get_view(model.sheets[up].file) { .Some(f) => f.sheets.lookup(model.sheets[here].id), .None => .None }
         if above is .Some(s) {
-            let (was, is_now) = both_flags(s.flags, change_of(s.flags.changes, name, v.use_of(s.flags, model.sheets[up].uuid_path)))
-            for i in 0..4 { own[i] = own[i] || was[i]; flags[i] = flags[i] || is_now[i] }
-            off_board = off_board || is_now[2]
+            let (_, is_now) = both_flags(s.flags, change_of(s.flags.changes, name, v.use_of(s.flags, model.sheets[up].uuid_path)))
+            for i in 0..4 { if is_now[i] { cells[i] = true; flags[i] = true } }
         }
         here = up
     }
-    let whole: [bool; 4] = [y.dnp, !y.in_bom, !y.on_board, y.no_sim]
-    for i in 0..4 {
-        if flags[i] || !whole[i] { continue }
-        if own[i] && v.areas { return .None }
-        // Neither the symbol nor a sheet says it, so a rule area does.
-        if !own[i] { flags[i] = true; if i == 2 { off_board = true } }
-    }
+    for i in 0..4 { if y.by_area[i] { flags[i] = true } }
     let fields: Vec<(str, str)> = []
     if change is .Some(c) {
         fields = c.fields.clone()
@@ -168,7 +167,7 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
             }
         }
     }
-    .Some(Varied { flags, off_board, fields })
+    .Some(Varied { flags, cells, own: said, fields })
 }
 
 /// The sheet files as they would be if the variant were the design itself. Nothing when a file is used more than once

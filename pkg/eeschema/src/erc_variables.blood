@@ -17,6 +17,10 @@ struct Scope {
     drawn_on: u64 = NONE
     /// The symbol's file is being read: it has no library copy yet, and all there is of the schematic is an empty sheet.
     opening: bool = false
+    /// What the variant asked for makes of the symbol; nothing for the design itself.
+    turn: Option<InVariant> = .None
+    /// How often a footprint was asked for on the way here. KiCad does not come back from one that names itself.
+    prints: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -41,7 +45,26 @@ struct World {
     /// Net names by sheet, uuid and pin number, once they are known; empty while the nets are being named.
     nets: Map<str, NetSaid>
     named: bool = false
+    /// Symbols as variants have them, by sheet, place in the sheet's file and variant.
+    varied: Map<str, InVariant> = Map.new()
 }
+
+/// What a variant makes of a symbol.
+pub struct InVariant {
+    /// The texts it gives, by field, as they are written.
+    pub texts: Vec<(str, str)>
+    /// Not fitted, and left out of the BOM, the board and simulation, also where a sheet or a rule area says so.
+    pub flags: [bool; 4]
+    /// What the symbol itself says there, and whether it is left out of position files.
+    pub own: [bool; 5]
+}
+
+fn InVariant.text(t: InVariant, name: str) -> Option<str> {
+    if name != "Reference" { for x in t.texts { if x.0 == name { return .Some(x.1.clone()) } } }
+    .None
+}
+
+fn Scope.given(s: Scope, name: str) -> Option<str> { if s.turn is .Some(t) { t.text(name) } else { .None } }
 
 struct NetSaid { full: str, local: str, class: str = "" }
 
@@ -127,6 +150,17 @@ fn World.kept(w: World, text: str, scope: Scope, level: u64 = 0) -> str {
     kicad_doc.text_vars.inside_in(text, level, w.settings.world) { key, deep => w.lookup(scope, key, deep) }
 }
 
+/// The same for a text whose escapes stay, as those of variants do.
+fn World.kept_raw(w: World, text: str, scope: Scope, level: u64) -> str {
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    kicad_doc.text_vars.opened(kicad_doc.text_vars.marked_in(text, level, w.settings.world, mut asked) { key, deep => w.lookup(scope, key, deep) }, r"\${", "\\@{")
+}
+
+/// What a field of a symbol shows, in the variant the scope is for.
+fn World.field_said(w: World, f: Field, scope: Scope, level: u64) -> str {
+    if scope.given(f.name) is .Some(t) { w.kept_raw(t, scope, level) } else { w.kept(unescape(f.text), scope, level) }
+}
+
 fn World.lookup(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
     match scope.kind {
         .Symbol => w.of_symbol(scope, token, level)
@@ -186,12 +220,17 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
         // A field that only names itself ends the search, and the bare name is what KiCad shows.
         if f.text.len() > 3 && upper(f.text.replace(" ", "")) == upper("$${${f.name}}") { return .Some(token.clone()) }
         if upper(f.name) != key { continue }
-        return .Some(if f.name == "Reference" { scope.who.with_unit.clone() } else { w.kept(unescape(f.text), scope, level + 1) })
+        return .Some(if f.name == "Reference" { scope.who.with_unit.clone() } else { w.field_said(f, scope, level + 1) })
     }
     if token is "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" { return .Some("") }
     for t in w.settings.template_fields { if token == t || token == upper(t) { return .Some("") } }
     if token == "FOOTPRINT_LIBRARY" || token == "FOOTPRINT_NAME" {
-        let parts = w.kept(field_text(scope.fields, "Footprint"), scope).split(":")
+        if scope.prints > 40 { return .Some("") }
+        let deeper = scope.clone()
+        deeper.prints += 1
+        let print = ""
+        for f in scope.fields { if f.name == "Footprint" { print = w.field_said(f, deeper, 0); break } }
+        let parts = print.split(":")
         if token == "FOOTPRINT_LIBRARY" { return .Some(if parts.is_empty() { "" } else { parts[0].clone() }) }
         return .Some(if parts.len() > 1 { parts[1].clone() } else { "" })
     }
@@ -215,6 +254,11 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
             "EXCLUDE_FROM_SIM" => if y.no_sim { "Excluded from simulation" } else { "" }
             _ => if y.dnp { "DNP" } else { "" }
         })
+    }
+    if scope.turn is .Some(t) {
+        let names = ["DNP", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM"]
+        let said = ["DNP", "Excluded from BOM", "Excluded from board", "Excluded from simulation"]
+        for k in 0..4 { if token == names[k] { return .Some(if t.flags[k] { said[k].clone() } else { "" }) } }
     }
     if token == "EXCLUDE_FROM_BOM" { return .Some(if !y.in_bom || !sh.in_bom { "Excluded from BOM" } else { "" }) }
     if token == "EXCLUDE_FROM_BOARD" { return .Some(if !y.on_board || !sh.on_board { "Excluded from board" } else { "" }) }
@@ -252,19 +296,20 @@ fn World.of_empty_sheet(w: World, token: str) -> Option<str> {
 /// `PROPERTY.NAME`: what the properties panel says about the symbol. The case of a name does not count.
 priv fn property_of(scope: Scope, y: RawSymbol, part: Option<view LibPart>, name: str) -> Option<str> {
     let key = lower(name)
+    let own: [bool; 5] = match scope.turn { .Some(t) => t.own, .None => [y.own[0], y.own[1], y.own[2], y.own[3], !y.in_pos_files] }
     match key {
         "position x" => return .Some("${in_mils(y.at.x)} mils")
         "position y" => return .Some("${in_mils(y.at.y)} mils")
         "reference" => return .Some(scope.who.reference.clone())
-        "value" => return .Some(unescape(field_text(scope.fields, "Value")))
+        "value" => return .Some(scope.given("Value") ?? unescape(field_text(scope.fields, "Value")))
         "library link" => return .Some(y.lib_id.clone())
         "library description" => return .Some(if part is .Some(p) { p.description.clone() } else { "" })
         "keywords" => return .Some(if part is .Some(p) { p.keywords.clone() } else { "" })
-        "exclude from simulation" => return .Some(said_bool(y.no_sim))
-        "exclude from bill of materials" => return .Some(said_bool(!y.in_bom))
-        "exclude from board" => return .Some(said_bool(!y.on_board))
-        "exclude from position files" => return .Some(said_bool(!y.in_pos_files))
-        "do not populate" => return .Some(said_bool(y.dnp))
+        "exclude from simulation" => return .Some(said_bool(own[3]))
+        "exclude from bill of materials" => return .Some(said_bool(own[1]))
+        "exclude from board" => return .Some(said_bool(own[2]))
+        "exclude from position files" => return .Some(said_bool(own[4]))
+        "do not populate" => return .Some(said_bool(own[0]))
         "locked" | "private" => return .Some("false")
         "orientation" | "mirror x" | "mirror y" => {
             // A mirrored symbol counts as mirrored in X, or in Y where X would need a half turn.
@@ -282,7 +327,10 @@ priv fn property_of(scope: Scope, y: RawSymbol, part: Option<view LibPart>, name
         if key == "pin names" { return .Some(said_bool(p.names_shown)) }
         if key == "local power" && p.power != 0 { return .Some(said_bool(p.power == 2)) }
     }
-    for f in scope.fields { if f.name != "Reference" && f.name != "Value" && !f.hidden && lower(f.name) == lower(name) { return .Some(f.text.clone()) } }
+    for f in scope.fields { if f.name != "Reference" && f.name != "Value" && !f.hidden && lower(f.name) == lower(name) {
+        // With a variant in hand KiCad asks for the footprint in another way, which leaves out the escapes.
+        return .Some(scope.given(f.name) ?? (if f.name == "Footprint" && scope.turn.is_some() { unescape(f.text) } else { f.text.clone() }))
+    } }
     .None
 }
 
@@ -455,10 +503,6 @@ fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
 /// What the project and the clock say, on every sheet.
 fn World.of_schematic(w: World, token: str) -> Option<str> {
     if w.of_project(token) is .Some(v) { return .Some(v) }
-    // Paths KiCad always has a value for; only whether they resolve matters here.
-    if token == "KIPRJMOD" || (token.starts_with("KICAD") && (token.ends_with("_DIR") || token.ends_with("_3RD_PARTY"))) {
-        return .Some(token.clone())
-    }
     // The clock and the variant come with the project's variables where a command knows them.
     if token is "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" | "CURRENT_DATE" | "CURRENT_TIME_HH_MM_SS" | "CURRENT_TIME_LOCALE" { return .Some("") }
     .None
@@ -482,17 +526,11 @@ fn World.reference(w: World, token: str, level: u64) -> str {
     let who = token[0..colon].clone()
     let rest = token[colon + 1..token.len()].clone()
     let name = rest[0..std.text.find(rest, ":") ?? rest.len()].clone()
-    let slash = NONE
-    for i in 0..who.len() { if who.byte(i) == '/' { slash = i } }
-    let id = lower(if slash == NONE { who.clone() } else { who[slash + 1..who.len()].clone() })
     let at = NONE
-    if w.by_id.get_view(id) is .Some(all) {
-        at = all[0]
-        if slash != NONE && slash > 0 {
-            let path = lower(if who.starts_with("/") { who[0..slash].clone() } else { "/${who[0..slash]}" })
-            for j in 0..all.len() { let k = all[j]; if w.sheets[w.spots[k].sheet].uuid_path == path { at = k } }
-        }
-    } else {
+    if w.by_uuid(who) is .Some(k) { at = k } else {
+        let slash = NONE
+        for i in 0..who.len() { if who.byte(i) == '/' { slash = i } }
+        let id = lower(if slash == NONE { who.clone() } else { who[slash + 1..who.len()].clone() })
         for i in 0..w.sheets.len() {
             if w.sheets[i].id != id || w.sheets[i].parent == NONE { continue }
             if w.of_sheet(i, rest, level + 1) is .Some(v) { return v }
@@ -504,11 +542,134 @@ fn World.reference(w: World, token: str, level: u64) -> str {
     let spot = w.spots[at]
     let y = w.screens[w.sheets[spot.sheet].screen].symbols[spot.symbol]
     let scope = w.symbol_scope(y, spot.symbol, spot.who, spot.sheet)
+    if name.len() < rest.len() {
+        if w.varied.lookup("${spot.sheet} ${spot.symbol} ${rest[name.len() + 1..rest.len()]}") is .Some(t) { scope.turn = .Some(t) }
+    }
     if w.of_symbol(scope, name, level + 1) is .Some(v) {
         // A title that names itself is not found, yet KiCad has already changed the name.
         return if v == "$${$${$name}}" { "<Unresolved: ${spot.who.reference}:$${$name}>" } else { v }
     }
     "<Unresolved: ${spot.who.reference}:$name>"
+}
+
+/// The symbol with a uuid, or with a path of uuids, among `spots`.
+fn World.by_uuid(w: World, who: str) -> Option<u64> {
+    let slash = NONE
+    for i in 0..who.len() { if who.byte(i) == '/' { slash = i } }
+    let id = lower(if slash == NONE { who.clone() } else { who[slash + 1..who.len()].clone() })
+    let .Some(all) = w.by_id.get_view(id) else { return .None }
+    let at = all[0]
+    if slash != NONE && slash > 0 {
+        let path = lower(if who.starts_with("/") { who[0..slash].clone() } else { "/${who[0..slash]}" })
+        for j in 0..all.len() { let k = all[j]; if w.sheets[w.spots[k].sheet].uuid_path == path { at = k } }
+    }
+    .Some(at)
+}
+
+/// A text with the names of symbols where it has their uuids (SCHEMATIC::ConvertKIIDsToRefs).
+fn World.with_names(w: World, text: str) -> str {
+    if !text.contains("$${") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 2 < text.len() && text.byte(i + 1) is '$' | '@' && text.byte(i + 2) == '{' {
+            let from = i
+            let deep: u64 = 1
+            i += 3
+            while i < text.len() && deep > 0 {
+                if text.byte(i) == '{' { deep += 1 }
+                if text.byte(i) == '}' { deep -= 1 }
+                i += 1
+            }
+            out.push_str(text[from..i])
+            continue
+        }
+        if text.byte(i) != '$' || i + 1 >= text.len() || text.byte(i + 1) != '{' {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        let end = std.text.find_from(text, "}", i) ?? text.len()
+        let token = text[i + 2..end].clone()
+        let k = std.text.find(token, ":") ?? NONE
+        if k != NONE {
+            if w.by_uuid(token[0..k].clone()) is .Some(at) { token = "${w.spots[at].who.with_unit}${token[k..token.len()]}" }
+        }
+        out.push_str("$${$token}")
+        i = end + 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// What a schematic knows after its model is built.
+pub struct Asker { world: World }
+
+/// A symbol as a table of parts has it, in a variant or in none.
+pub struct PartRow {
+    /// Its place in `Model.symbols`.
+    pub symbol: u64
+    /// The reference as composed for the sheet, and the same with the unit.
+    pub reference: str
+    pub with_unit: str
+    /// Its fields without the variant, by the names the table has for them.
+    pub fields: Vec<Field>
+    pub turn: Option<InVariant> = .None
+    /// What the table itself has for its columns, in the order of their names.
+    pub cells: Vec<(str, str)>
+}
+
+/// Sets a variable of the project.
+pub fn Asker.define(mut a: Asker, name: str, text: str) { a.world.settings.text_vars.insert(name.clone(), text.clone()) }
+
+/// Says what a variant makes of a symbol, for those who ask with its name, as `R2:VALUE:B` does.
+pub fn Asker.vary(mut a: Asker, m: Model, symbol: u64, name: str, turn: InVariant) {
+    a.world.varied.insert("${m.symbols[symbol].sheet} ${a.place(m, symbol)} $name", turn.clone())
+}
+
+/// The place of a symbol of the model in its sheet's file: the model has them sheet by sheet, each as its file does.
+fn Asker.place(a: Asker, m: Model, symbol: u64) -> u64 {
+    let n = symbol
+    for i in 0..m.symbols[symbol].sheet { n -= a.world.screens[a.world.sheets[i].screen].symbols.len() }
+    n
+}
+
+/// Adds what version control says.
+pub fn Asker.learn(mut a: Asker, key: str, text: str) { a.world.settings.world.answers.insert(key.clone(), text.clone()) }
+
+/// A text with the names of symbols where it has their uuids.
+pub fn Asker.with_names(a: Asker, text: str) -> str { a.world.with_names(text) }
+
+fn Asker.scope(a: Asker, row: PartRow, m: Model) -> Scope {
+    let sheet = m.symbols[row.symbol].sheet
+    let n = a.place(m, row.symbol)
+    let y = a.world.screens[a.world.sheets[sheet].screen].symbols[n]
+    let who = Placed { reference: row.reference.clone(), with_unit: row.with_unit.clone(), unit: m.symbols[row.symbol].unit, found: true }
+    Scope { kind: .Symbol, fields: standard_first(row.fields), sheet, symbol: n, who, id: y.id.clone(), turn: row.turn.clone() }
+}
+
+/// A cell of a table of parts. Its text is as it is stored, with its escapes, and names of columns stand for what the
+/// table has there; a `computed` one is a variable that names the column, which only the symbol answers. What a
+/// backslash protects has KiCad's marks unless it is `shown`.
+pub fn Asker.cell(a: Asker, row: PartRow, m: Model, text: str, computed: bool, shown: bool, mut asked: Vec<kicad_doc.text_math.Asked>) -> str {
+    let w = a.world
+    let scope = a.scope(row, m)
+    let out = kicad_doc.text_vars.marked_in(text, 0, w.settings.world, mut asked) { key, deep =>
+        if computed { w.lookup(scope, key, deep) } else {
+            match row.cell_named(key) { .Some(v) => .Some(unescape(v)), .None => w.lookup(scope, key, deep - 1) }
+        }
+    }
+    if shown { kicad_doc.text_vars.opened(out, "$${", "@{") } else { kicad_doc.text_vars.opened(out, "<<<ESC_DOLLAR:", "<<<ESC_AT:") }
+}
+
+/// A field that is named like a variable, as the symbol shows it.
+pub fn Asker.field(a: Asker, row: PartRow, m: Model, f: Field) -> str { a.world.field_said(f, a.scope(row, m), 0) }
+
+/// What the table has under a name; the case counts only between names that differ by nothing else.
+fn PartRow.cell_named(r: PartRow, key: str) -> Option<str> {
+    let at = NONE
+    for k in 0..r.cells.len() { if r.cells[k].0 == key { at = k } }
+    if at == NONE { for k in 0..r.cells.len() { if at == NONE && lower(r.cells[k].0) == lower(key) { at = k } } }
+    if at == NONE { .None } else { .Some(r.cells[at].1.clone()) }
 }
 
 /// The files with several symbols of one name, such as the units of a part, that a text asks by that name.

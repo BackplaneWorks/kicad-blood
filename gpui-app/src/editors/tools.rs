@@ -1567,7 +1567,11 @@ impl Tools {
             }
         }
         if let Phase::Pairing { legs, drawn, vias, spans, .. } = &mut self.phase {
-            legs.push(PairLeg::new(next.clone(), at));
+            let last = legs.last().expect("a pair has a leg");
+            let mut before = last.before.clone();
+            before.traces.push((last.layer.clone(), lead.traces.clone()));
+            before.vias.push((at, span.clone().unwrap_or(whole)));
+            legs.push(PairLeg { before, ..PairLeg::new(next.clone(), at) });
             drawn.push(lead.traces);
             vias.push(at);
             spans.push(span);
