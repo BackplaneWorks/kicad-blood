@@ -490,7 +490,7 @@ impl Doc {
         }
         renew(&mut node);
         // Libraries may leave these out; on a board each is an item of its own.
-        for child in node.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "zone") || c.key().starts_with("fp_")) {
+        for child in node.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "zone" | "dimension") || c.key().starts_with("fp_")) {
             if child.get("uuid").is_none() && !child.arg(0).starts_with("ki_") {
                 child.items_mut().push(fresh());
             }
@@ -921,4 +921,43 @@ fn a_placed_footprint_is_named_by_its_library() {
     assert_eq!(doc.footprint(file.to_str().unwrap(), [0., 0.], 0.).unwrap().arg(0), "Vendor:X");
     std::mem::forget(doc);
     fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_placed_footprint_translates_dimensions_and_assigns_missing_uuid() {
+    let tmp = tempfile::Builder::new().prefix("kb-fp-dim-").tempdir().unwrap();
+    let lib = tmp.path().join("Dim.pretty");
+    fs::create_dir_all(&lib).unwrap();
+    let fp_file = lib.join("WithDim.kicad_mod");
+    fs::write(
+        &fp_file,
+        r#"(footprint "WithDim"
+            (layer "F.Cu")
+            (dimension
+                (type aligned)
+                (layer "F.SilkS")
+                (pts (xy 0 0) (xy 10 0))
+                (height 3)
+                (format (prefix "") (suffix "") (units 3) (units_format 0) (precision 4) (suppress_zeroes yes))
+                (style (thickness 0.1) (arrow_length 0.5) (text_position_mode 0) (arrow_direction outward) (extension_height 0.3) (extension_offset 0.2) (keep_text_aligned yes))
+                (gr_text "10" (at 5 3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            )
+        )"#,
+    )
+    .unwrap();
+    let mut doc = Doc::default();
+    doc.folder = tmp.path().to_path_buf();
+    let placed = doc.footprint(fp_file.to_str().unwrap(), [100., 50.], 90.).unwrap();
+    let dim = placed.get("dimension").expect("dimension kept on placed footprint");
+    assert!(dim.get("uuid").is_some(), "missing dimension uuid must be assigned on placement");
+    let pts: Vec<[f64; 2]> = dim
+        .get("pts")
+        .unwrap()
+        .all("xy")
+        .map(|xy| [xy.num(0).unwrap(), xy.num(1).unwrap()])
+        .collect();
+    assert_eq!(pts.len(), 2);
+    assert!((pts[0][0] - 100.).abs() < 1e-6 && (pts[0][1] - 50.).abs() < 1e-6);
+    assert!((pts[1][0] - 100.).abs() < 1e-6 && (pts[1][1] - 40.).abs() < 1e-6);
+    std::mem::forget(doc);
 }
