@@ -252,6 +252,7 @@ pub struct MultiBoardView {
     own: Vec<ProbeEvent>,
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: lit::Lit,
+    ime_marked_utf16: usize,
 }
 
 /// All views of the program. One may stand for a file that is not written yet, which no look at the disk finds.
@@ -343,6 +344,118 @@ fn moved_to(s: &MbSchematic, old: &Path, new: &Path) -> MbSchematic {
     s
 }
 
+fn textbox_utf16_selection(tb: &TextBox) -> gpui::UTF16Selection {
+    let a = tb.text[..tb.anchor.min(tb.text.len())].encode_utf16().count();
+    let c = tb.text[..tb.caret.min(tb.text.len())].encode_utf16().count();
+    gpui::UTF16Selection {
+        range: a.min(c)..a.max(c),
+        reversed: c < a,
+    }
+}
+
+impl gpui::EntityInputHandler for MultiBoardView {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        self.typing.as_ref().map(|(_, tb)| textbox_utf16_selection(tb))
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (self.typing.is_some() && self.ime_marked_utf16 > 0).then_some(0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = 0;
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty()
+            && let Some((_, tb)) = &mut self.typing
+        {
+            tb.insert(&clean);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = if self.typing.is_some() {
+            new_text.encode_utf16().count()
+        } else {
+            0
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+
+    #[test]
+    fn textbox_utf16_selection_handles_surrogate_pair_backward_selection() {
+        let mut tb = TextBox::line("A😀B".into());
+        // Byte offsets: 'A' = 0..1, '😀' = 1..5 (2 UTF-16 code units), 'B' = 5..6.
+        // Backward selection of '😀': anchor=5, caret=1.
+        tb.anchor = 5;
+        tb.caret = 1;
+        let sel = textbox_utf16_selection(&tb);
+        assert_eq!(sel.range, 1..3);
+        assert!(sel.reversed);
+        tb.insert("C");
+        assert_eq!(tb.text, "ACB");
+    }
+}
+
 impl MultiBoardView {
     /// The view of a file. One that is not there yet is made when it is first saved.
     pub fn open(path: &Path, cx: &mut App) -> Result<Entity<Self>, String> {
@@ -399,6 +512,7 @@ impl MultiBoardView {
             own: vec![],
             heard: None,
             lit: Default::default(),
+            ime_marked_utf16: 0,
         };
         this.files = this.stamps();
         this.check(cx);

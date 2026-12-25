@@ -590,6 +590,18 @@ impl Render for MultiBoardView {
         );
         let panel = self.panels.last().map(|p| self.render_panel(p, cx));
         let menu = self.menu.as_ref().map(|m| self.render_menu(m, cx));
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        );
         div()
             .relative()
             .size_full()
@@ -600,6 +612,7 @@ impl Render for MultiBoardView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .child(ime_hook.absolute().size_full())
             .child(measure.absolute().size_full())
             .child(self.render_bar(cx))
             .child(div().flex().map(|d| if narrow { d.flex_col() } else { d }).flex_1().min_h_0().child(middle).child(self.render_side(cx)))

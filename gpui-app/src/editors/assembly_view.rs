@@ -71,6 +71,7 @@ pub struct AssemblyView {
     own_mate: Option<String>,
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: Lit,
+    ime_marked_utf16: usize,
 }
 
 /// The boards and mates, by their places in the assembly, that are pointed at.
@@ -390,6 +391,7 @@ impl AssemblyView {
             own_mate: None,
             heard: None,
             lit: Lit::default(),
+            ime_marked_utf16: 0,
         };
         this.find_poses(cx);
         this
@@ -1106,6 +1108,101 @@ impl AssemblyView {
     }
 }
 
+fn assembly_textbox_utf16_selection(tb: &TextBox) -> gpui::UTF16Selection {
+    let a = tb.text[..tb.anchor.min(tb.text.len())].encode_utf16().count();
+    let c = tb.text[..tb.caret.min(tb.text.len())].encode_utf16().count();
+    gpui::UTF16Selection {
+        range: a.min(c)..a.max(c),
+        reversed: c < a,
+    }
+}
+
+impl gpui::EntityInputHandler for AssemblyView {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        self.typing
+            .as_ref()
+            .map(|(_, tb)| assembly_textbox_utf16_selection(tb))
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (self.typing.is_some() && self.ime_marked_utf16 > 0).then_some(0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 > 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = 0;
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty()
+            && let Some((_, tb)) = &mut self.typing
+        {
+            tb.insert(&clean);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_utf16 = if self.typing.is_some() {
+            new_text.encode_utf16().count()
+        } else {
+            0
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<gpui::Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for AssemblyView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -1624,6 +1721,18 @@ impl Render for AssemblyView {
             |_, _, _, _| {},
         );
 
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        );
         div()
             .relative()
             .size_full()
@@ -1632,6 +1741,7 @@ impl Render for AssemblyView {
             .bg(t.bg())
             .text_color(t.text())
             .text_size(px(12.))
+            .child(ime_hook.absolute().size_full())
             .child(measure.absolute().size_full())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
