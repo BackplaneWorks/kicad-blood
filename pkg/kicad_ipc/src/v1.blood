@@ -297,11 +297,11 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             if s.docs[i].kind == DOC_SCH {
                 return schematic_items(mut s, root, i, spec, c, kinds)
             }
-            get_items(s.docs[i], c, kinds)
+            get_items(mut s.docs[i], c, kinds)
         }
         "kiapi.common.commands.GetItemsById" => {
             let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
-            get_by_id(s.docs[i], c, body, sp)
+            get_by_id(mut s.docs[i], c, body, sp)
         }
         "kiapi.common.commands.CreateItems" => {
             let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
@@ -715,9 +715,56 @@ priv fn defer_edit(mut d: Open, c: Call, label: str, e: kicad_doc.Edit) -> bool 
 
 // ---- items ----
 
-priv fn copper_of(d: Open, id: str, item: str) -> Result<Copper, str> {
+priv fn staged_by(d: Open, actor: str, id: str) -> bool {
+    let .Some(t) = tx_of(d, actor) else { return false }
+    for e in d.txs[t].edits { if e.id == id { return true } }
+    false
+}
+
+/// Computes and caches effective nets of touching loose copper for the current committed revision,
+/// mirroring KiCad's connectivity propagation on board load without mutating saved document text.
+priv fn ensure_settled_nets(mut d: Open) needs { std.sys.Fs, std.tasks.Tasks } {
+    let seq = kicad_doc.sequence(d.src.doc)
+    if d.settled_seq == seq { return }
+    d.settled_seq = seq
+    d.settled_nets = Map.new()
+    if d.kind != DOC_PCB || d.nets.len() <= 1 { return }
+    let raw = kicad_doc.render(d.src) catch { _ => return }
+    let b = pcbnew.board.parse(raw) catch { _ => return }
+    if b.own_nets { return }
+    let has_copper = false
+    for it in b.items {
+        if it.kind == .Track || it.kind == .Arc || it.kind == .Via {
+            has_copper = true
+            break
+        }
+    }
+    if !has_copper { return }
+    record_settled_nets(mut d, mut b, seq)
+}
+
+priv fn record_settled_nets(mut d: Open, mut b: pcbnew.board.Board, seq: u64) needs { std.tasks.Tasks } {
+    d.settled_seq = seq
+    d.settled_nets = Map.new()
+    if b.own_nets { return }
+    let before: Vec<u64> = []
+    for it in b.items { before.push(it.net) }
+    if !pcbnew.drc.settle_nets(mut b, "", "") { return }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.net != before[i] && (it.kind == .Track || it.kind == .Arc || it.kind == .Via) {
+            let name = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+            d.settled_nets.insert(it.uuid.lower(), name)
+        }
+    }
+}
+
+priv fn copper_of(d: Open, id: str, item: str, actor: str = "") -> Result<Copper, str> {
     try {
         let c = from_text(item, d.numbered)?
+        if !d.settled_nets.is_empty() && (actor.is_empty() || !staged_by(d, actor, id)) {
+            if d.settled_nets.lookup(id.lower()) is .Some(net) { c.net = net }
+        }
         // Boards from before KiCad 10 have no filled, capped, plugged or covered vias, whatever the stackup says.
         if c.kind == VIA && d.version < 20250228 {
             if c.cap == 0 { c.cap = 2 }
@@ -781,16 +828,19 @@ priv fn append_sheet_items(mut o: std.bytes.Bytes, d: Open, c: Call, kinds: Vec<
     }
 }
 
-priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply needs { std.sys.Fs } {
-    let a = around(d)
-    if kinds.is_empty() || kinds.contains(KOT_FOOTPRINT) { a.files = board_files(d) }
-    let ids = visible(d, c.actor)
-    let o = std.bytes.Bytes.with_capacity(65536)
-    put_uint(mut o, 2, 1)
+priv fn get_items(mut d: Open, c: Call, kinds: Vec<u64>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     let all = kinds.is_empty()
     let some = all
     for k in kinds { if board_kind(k) { some = true } }
     if !some { return refuse(BAD, "none of the requested types are valid for a Board object") }
+    if all || kinds.contains(TRACE) || kinds.contains(VIA) || kinds.contains(ARC) {
+        ensure_settled_nets(mut d)
+    }
+    let a = around(d)
+    if all || kinds.contains(KOT_FOOTPRINT) { a.files = board_files(d) }
+    let ids = visible(d, c.actor)
+    let o = std.bytes.Bytes.with_capacity(65536)
+    put_uint(mut o, 2, 1)
     let loose: Vec<(str, std.bytes.Bytes, u64)> = []
     if all || kinds.contains(KOT_ZONE) {
         loose = placed_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") }
@@ -857,7 +907,7 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply needs { std.sys.Fs
             continue
         }
         if !all && !kinds.contains(kind) { continue }
-        match copper_of(d, id, item) {
+        match copper_of(d, id, item, c.actor) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
             .Err(e) => return refuse(UNIMPLEMENTED, e),
         }
@@ -878,7 +928,7 @@ priv fn visible(d: Open, actor: str) -> Vec<str> {
     out
 }
 
-priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply needs { std.sys.Fs } {
+priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     let a = around(d)
     let o = std.bytes.Bytes.new()
     put_uint(mut o, 2, 1)
@@ -937,7 +987,8 @@ priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply needs 
             }
             return refuse(UNIMPLEMENTED, "item $id is not one this server gives as a message yet; kiapi.backplane.v2.GetItem gives any item as file text")
         }
-        match copper_of(d, id, item) {
+        ensure_settled_nets(mut d)
+        match copper_of(d, id, item, c.actor) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
             .Err(e) => return refuse(UNIMPLEMENTED, e),
         }
@@ -1467,4 +1518,79 @@ priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs
     put_bool(mut o, 1, problem.is_empty())
     put_text(mut o, 2, problem)
     good("kiapi.backplane.coedit.UndoAgentChangeResponse", move o)
+}
+
+test "GetItems and GetItemsById spread touching copper nets as a read overlay preserving staged edits" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let pad_free = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "A") (net 2 "B")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "10000000-0000-4000-8000-000000000001"))
+  (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 2) (uuid "10000000-0000-4000-8000-000000000002"))
+)"#
+        let conflict = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "A") (net 2 "B")
+  (footprint "R" (layer "F.Cu") (at 0 0) (uuid "20000000-0000-4000-8000-000000000001")
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A") (uuid "20000000-0000-4000-8000-000000000002"))
+    (pad "2" smd rect (at 20 0) (size 1 1) (layers "F.Cu") (net 2 "B") (uuid "20000000-0000-4000-8000-000000000003"))
+  )
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "10000000-0000-4000-8000-000000000001"))
+  (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 2) (uuid "10000000-0000-4000-8000-000000000002"))
+)"#
+        std.sys.Fs.write("/padfree.kicad_pcb", std.bytes.of_str(pad_free))?
+        std.sys.Fs.write("/conflict.kicad_pcb", std.bytes.of_str(conflict))?
+        let s = server("")
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/padfree.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+        assert s.docs.len() == 1
+        // 1. Pad-free pair: track 2 takes net "A" via GetItems and GetItemsById; saved text keeps (net 2).
+        let c1 = Call { kind: "kiapi.common.commands.GetItems", client: "a", actor: "alice", arrived: 0, now: 1 }
+        let r1 = get_items(mut s.docs[0], c1, [TRACE])
+        assert r1.code == OK
+        let got1: Vec<str> = []
+        for f in every(r1.body.view_of(), 3) {
+            let item_pb = part(r1.body.view_of()[f.from..f.to], 2)
+            got1.push(text(part(item_pb, 7), 2))
+        }
+        assert got1.len() == 2 && got1[0] == "A" && got1[1] == "A"
+        let by_id = std.bytes.Bytes.new()
+        put_id(mut by_id, 2, "10000000-0000-4000-8000-000000000002")
+        let r2 = get_by_id(mut s.docs[0], c1, by_id.view_of(), "")
+        assert r2.code == OK
+        let id_item = part(part(r2.body.view_of(), 3), 2)
+        assert text(part(id_item, 7), 2) == "A"
+        let rendered = kicad_doc.render(s.docs[0].src)?
+        assert rendered.contains("(net 2)")
+        // 2. Staged actor edit: alice stages track 2 back to net "B"; alice sees "B", bob still sees "A".
+        let seg_b = r#"(segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 2) (uuid "10000000-0000-4000-8000-000000000002"))"#
+        s.docs[0].txs.push(Tx {
+            actor: "alice", id: "tx1", base: kicad_doc.sequence(s.docs[0].src.doc),
+            edits: [edit(s.docs[0], "10000000-0000-4000-8000-000000000002", .Some(seg_b))],
+        })
+        let r_alice = get_by_id(mut s.docs[0], c1, by_id.view_of(), "")
+        assert text(part(part(part(r_alice.body.view_of(), 3), 2), 7), 2) == "B"
+        let c_bob = Call { kind: "kiapi.common.commands.GetItemsById", client: "b", actor: "bob", arrived: 0, now: 1 }
+        let r_bob = get_by_id(mut s.docs[0], c_bob, by_id.view_of(), "")
+        assert text(part(part(part(r_bob.body.view_of(), 3), 2), 7), 2) == "A"
+        // 3. Conflicting pads: tracks keep their own nets ("A" and "B").
+        let s2 = server("")
+        let open_req2 = std.bytes.Bytes.new()
+        put_uint(mut open_req2, 1, DOC_PCB)
+        put_text(mut open_req2, 2, "/conflict.kicad_pcb")
+        let _ = open_document(mut s2, open_req2.view_of())
+        assert s2.docs.len() == 1
+        let r3 = get_items(mut s2.docs[0], c_bob, [TRACE])
+        assert r3.code == OK
+        let got3: Vec<str> = []
+        for f in every(r3.body.view_of(), 3) {
+            let item_pb = part(r3.body.view_of()[f.from..f.to], 2)
+            got3.push(text(part(item_pb, 7), 2))
+        }
+        assert got3.len() == 2 && got3[0] == "A" && got3[1] == "B"
+    }
 }
