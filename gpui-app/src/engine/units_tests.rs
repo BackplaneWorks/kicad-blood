@@ -27,6 +27,8 @@ fn a_part_placed_unit_by_unit() {
     let first = Edit::PlaceSymbol { lib_id: "Amplifier_Operational:LM358".into(), at: [101.6, 76.2], angle: 0., numbers: Some(numbers), part };
     let ghost = doc.ghost(&first).unwrap();
     assert!(ghost.len() > 5);
+    let says = |what: &str| ghost.iter().any(|i| matches!(&i.shape, crate::canvas::Shape::Strokes(.., t) if t.contains(what)));
+    assert!(says("U1") && !says("U?"), "the number is shown before it is placed");
     assert!(doc.text().unwrap() == was, "looking changes nothing");
     let mut id = doc.apply(&first).unwrap()[0];
     let whole = sexpr::parse(&doc.text().unwrap()).unwrap();

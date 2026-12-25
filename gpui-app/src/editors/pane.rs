@@ -141,6 +141,8 @@ struct Sheet {
     figured: Option<(u64, u64)>,
     /// What the tools' ghost was drawn from.
     ghosted: Option<Edit>,
+    /// What a new symbol's number has to fit in with, and the sheets it was read from.
+    foreseen: Option<(Vec<(PathBuf, u64)>, Option<super::tools::Numbers>)>,
     aim: Option<RouteAim>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
@@ -351,7 +353,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, foreseen: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1891,6 +1893,7 @@ impl KicadBloodPane {
         if mode == EditorMode::Schematic {
             self.follow_sheets();
         }
+        self.foresee();
         let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
         let sheet_steps = (mode == EditorMode::Schematic).then(|| self.sheet_steps());
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());

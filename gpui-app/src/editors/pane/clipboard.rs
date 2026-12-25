@@ -149,7 +149,7 @@ impl KicadBloodPane {
         Ok(edits.into())
     }
     /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
-    fn numbers(&mut self, taken: Vec<String>) -> Option<crate::editors::tools::Numbers> {
+    pub(super) fn numbers(&mut self, taken: Vec<String>) -> Option<crate::editors::tools::Numbers> {
         let file = self.sheet().ok()?.doc.path().to_owned();
         let rules = self.numbering_rules();
         let tree = self.hierarchy.tree.as_ref()?;

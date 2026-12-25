@@ -5,7 +5,10 @@ use crate::engine::{Unit, placed_units};
 impl Sheet {
     /// Draws what the tool in hand would place, when that is not what it was.
     pub(super) fn show_ghost(&mut self) {
-        let now = self.tools.placing([0.; 2]);
+        let mut now = self.tools.placing([0.; 2]);
+        if let Some(Edit::PlaceSymbol { numbers, .. }) = &mut now {
+            *numbers = self.foreseen.as_ref().and_then(|f| f.1.clone());
+        }
         if self.ghosted != now {
             // One that cannot be drawn says why once it is placed.
             self.tools.ghost = now.as_ref().and_then(|edit| self.doc.ghost(edit).ok()).unwrap_or_default();
@@ -15,6 +18,34 @@ impl Sheet {
 }
 
 impl KicadBloodPane {
+    /// Before a new symbol is drawn at the cursor: what it will be called, as in KiCad. Read again when a sheet changed.
+    pub(super) fn foresee(&mut self) {
+        if self.mode() != EditorMode::Schematic {
+            return;
+        }
+        let Ok(sheet) = self.sheet() else { return };
+        if !matches!(sheet.tools.mode(), Mode::PlaceSymbol(_)) {
+            sheet.foreseen = None;
+            return;
+        }
+        // Nothing waits here for an agent that is busy with the sheet.
+        if sheet.doc.turn_now().is_none() {
+            return;
+        }
+        let mut now: Vec<_> = self.open_schematics().map(|s| (s.doc.path().to_owned(), s.doc.revision())).collect();
+        now.sort();
+        // Another copy of the same sheet has other numbers.
+        now.push((format!("{:?}", self.hierarchy.active_path).into(), 0));
+        if self.sheet().is_ok_and(|s| s.foreseen.as_ref().is_some_and(|f| f.0 == now)) {
+            return;
+        }
+        let taken = self.sheets_now().map(|all| all.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect());
+        // Without them it says `U?` until it is placed.
+        let numbers = taken.ok().and_then(|taken| self.numbers(taken));
+        if let Ok(sheet) = self.sheet() {
+            sheet.foreseen = Some((now, numbers));
+        }
+    }
     fn missing_units(&mut self, part: &Unit) -> Vec<u32> {
         let sheets = self.sheets_now().unwrap_or_default();
         let placed = placed_units(sheets.iter().map(|s| &s.1), part);
