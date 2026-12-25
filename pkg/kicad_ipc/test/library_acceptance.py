@@ -1,6 +1,7 @@
 """Run library placement against a packaged IPC server on disposable project copies.
 
 python3 pkg/kicad_ipc/test/library_acceptance.py SERVER [PROJECT.kicad_pro]
+Set KICAD_DEMOS to a KiCad demos directory for the project-library pin tests.
 Use a paired schematic and PCB. No project tables are copied. To test a bare
 development binary, set KICAD_STOCK_DATA_HOME to the package's share/kicad.
 """
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from kipc import Client, fields, ld, one, varint
+from kipc import RUNTIME, Client, fields, ld, one, varint
 
 COMMON = "kiapi.common.commands."
 SYMBOL = "Device:R_Small"
@@ -49,9 +50,40 @@ def session(server, root, project):
         proc.wait(timeout=10)
 
 
-def place(ask, docs, item, x, missing=False):
+def verify_pins(instance, item, distance):
+    """Library-local coordinates and orientations from the 17.4 placement reply."""
+    definition = one(instance, 6)
+    identifier = one(definition, 1)
+    assert (one(identifier, 1), one(identifier, 2)) == tuple(item.encode().split(b":")), item
+    pins = []
+    for field, _, child in fields(definition):
+        if field != 9 or one(one(child, 2), 1, 0) not in (0, 1):
+            continue
+        message = one(child, 1)
+        if not one(message, 1).endswith(b".SchematicPin"):
+            continue
+        pin = one(message, 2)
+        pos = one(pin, 4)
+        y = one(pos, 2, 0)
+        if y >= 1 << 63:
+            y -= 1 << 64
+        pins.append((one(pin, 3), one(pos, 1, 0), y, one(pin, 6)))
+    assert sorted(pins) == [(b"1", 0, -distance, 4), (b"2", 0, distance, 3)], (item, pins)
+
+
+def read_pins(ask, docs, uid, item, distance):
+    # GetItems: KOT_SCH_SYMBOL, selecting by the placed instance's UUID.
+    for cmd, query in [("GetItems", b"\x10\x23"), ("GetItemsById", ld(2, ld(1, uid)))]:
+        result = ask(COMMON + cmd, ld(1, docs[1]) + query)
+        found = [one(v, 2) for n, _, v in fields(result)
+                 if n == 3 and one(one(one(v, 2), 1), 1) == uid]
+        assert len(found) == 1, (cmd, item, uid)
+        verify_pins(found[0], item, distance)
+
+
+def place(ask, docs, item, x, missing=False, distance=None):
     nick, name = item.split(":")
-    symbol = nick == "Device"
+    symbol = nick == "Device" or distance is not None
     cmd = "kiapi.schematic.commands.PlaceSymbolFromLibrary" if symbol else "kiapi.board.commands.PlaceFootprintFromLibrary"
     point = b"\x08" + varint(x * 1000000) + b"\x10" + varint(40000000)
     body = ld(1, docs[1 if symbol else 3]) + ld(2, ld(1, nick) + ld(2, name)) + ld(3, point)
@@ -72,6 +104,12 @@ def place(ask, docs, item, x, missing=False):
     item_msg = one(ask(cmd, body), 2)
     assert one(item_msg, 2), item
     print("Placed", item)
+    if distance is not None:
+        for response in (template, item_msg):
+            verify_pins(one(response, 2), item, distance)
+        uid = one(one(one(item_msg, 2), 1), 1)
+        assert uid
+        return uid
 
 
 def statuses(ask):
@@ -86,6 +124,28 @@ def statuses(ask):
     assert (2, "NoSuchLibrary") not in rows
 
 
+def project_pins(server, source, demos):
+    for demo, library, item, distance in [
+        ("ecc83", "ecc83-pp.kicad_sym", "ecc83-pp:R", 3810000),
+        ("video", "libs/video_schlib.kicad_sym", "video_schlib:CAPAPOL", 5080000),  # extends CP
+    ]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project" / source.name
+            (project.parent / library).parent.mkdir(parents=True)
+            for ext in (".kicad_pro", ".kicad_sch", ".kicad_pcb"):
+                shutil.copyfile(source.with_suffix(ext), project.with_suffix(ext))
+            for f in ("sym-lib-table", library):
+                shutil.copyfile(demos / demo / f, project.parent / f)
+            with session(server, root, project) as (ask, docs):
+                uid = place(ask, docs, item, 20, distance=distance)
+                read_pins(ask, docs, uid, item, distance)
+                ask(COMMON + "SaveDocument", docs[1])
+            with session(server, root, project) as (ask, docs):
+                read_pins(ask, docs, uid, item, distance)
+            print(item, "template, placement and live/reopened pins passed")
+
+
 def run(server, source):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -98,7 +158,9 @@ def run(server, source):
                 return one(ask(COMMON + "SaveDocumentToString", docs[kind]), 2)
 
             before = {k: snapshot(k) for k in docs}
-            for x, item in enumerate([SYMBOL, RESISTOR, HOLE], 1):
+            stock_id = place(ask, docs, SYMBOL, 20, distance=2540000)
+            read_pins(ask, docs, stock_id, SYMBOL, 2540000)
+            for x, item in enumerate([RESISTOR, HOLE], 2):
                 place(ask, docs, item, 20 * x)
             statuses(ask)
             for item in ["Resistor_SMD:NoSuchPart", "NoSuchLibrary:NoSuchPart", "Device:NoSuchPart"]:
@@ -106,6 +168,7 @@ def run(server, source):
             for doc in docs.values():
                 ask(COMMON + "SaveDocument", doc)
         with session(server, root, project) as (ask, docs):
+            read_pins(ask, docs, stock_id, SYMBOL, 2540000)
             for k, item in [(1, SYMBOL), (3, RESISTOR), (3, HOLE)]:
                 saved = one(ask(COMMON + "SaveDocumentToString", docs[k]), 2)
                 token = ('(lib_id "' if k == 1 else '(footprint "') + item + '"'
@@ -133,4 +196,7 @@ def run(server, source):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]) if len(sys.argv) > 2 else SAMPLE)
+    server = Path(sys.argv[1]).resolve()
+    source = Path(sys.argv[2]) if len(sys.argv) > 2 else SAMPLE
+    project_pins(server, source, Path(os.environ.get("KICAD_DEMOS", Path(RUNTIME) / "share/kicad/demos")))
+    run(server, source)
