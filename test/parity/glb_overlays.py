@@ -1,8 +1,11 @@
 """Check GLB assembly overlays on a populated board with copper, mask, silk and vias.
 
-Usage: python3 test/parity/glb_overlays.py CLI BOARD
+Usage: python3 test/parity/glb_overlays.py CLI BOARD [--coverage]
+--coverage also requires the symmetric difference of occupied faces at each
+elevation to be below 1% of the corresponding KiCad union area.
 KICAD_CLI selects the reference exporter. Requires numpy, shapely 2 and backplane-step2glb.
 """
+import argparse
 from collections import defaultdict
 import json
 import os
@@ -37,7 +40,7 @@ def read(path):
     return doc, array
 
 
-def layers(path, native):
+def layers(path, native, surfaces=None):
     doc, array = read(path)
     if native:
         meshes = [doc["meshes"][n["mesh"]] for n in doc["nodes"] if n.get("name") == "PCB"]
@@ -71,6 +74,8 @@ def layers(path, native):
             if not keep.any():
                 continue
             value = abs(signed[keep]).sum()/2
+            if surfaces is not None:
+                surfaces[round(h, 5)].append(np.stack((a[keep], b[keep], c[keep]), axis=1)[:, :, [0, 2]])
             color = doc["materials"][p["material"]]["pbrMetallicRoughness"]["baseColorFactor"]
             if name.endswith("_pad") or native and color[:3] == [0.5]*3:
                 # Some exposed pad faces overlap other pads or their plating.
@@ -94,7 +99,21 @@ def compare(ref, got):
     return good and len(ref) >= 4
 
 
-def run(cli, board):
+def compare_coverage(ref, got):
+    """Union first so overlapping plating and alternative triangulations cancel."""
+    print("height_mm missing_mm2 extra_mm2 symmetric_difference")
+    good = bool(ref) and ref.keys() == got.keys()
+    for y in sorted(ref.keys() & got.keys()):
+        a, b = (shapely.union_all(shapely.polygons(np.concatenate(side[y])))
+                for side in (ref, got))
+        missing, extra = (a - b).area, (b - a).area
+        error = (missing + extra) / max(a.area, 1e-10)
+        print(f"{y:.5f} {missing:.5f} {extra:.5f} {error:.3%}")
+        good &= error < 0.01
+    return good
+
+
+def run(cli, board, coverage=False):
     oracle = os.environ.get("KICAD_CLI", "kicad-cli")
     env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
     with tempfile.TemporaryDirectory() as root:
@@ -124,10 +143,25 @@ def run(cli, board):
             assert doc["nodes"] == plain["nodes"], flag
             cut = flag == "--cut-vias-in-body"
             assert np.array_equal(body(plain, pos), body(doc, data)) != cut, flag
-            assert bool(layers(single, True)) != cut, flag
+            areas = layers(single, True)
+            assert bool(areas) != cut, flag
+            if flag == "--include-soldermask":
+                mask = areas
         ref = export(oracle, "reference", ["--board-only", *FLAGS])
-        return compare(layers(ref, False), layers(full, True))
+        expected, actual = (defaultdict(list), defaultdict(list)) if coverage else (None, None)
+        full_area = layers(full, True, actual)
+        # A body drill must not remove the coating over a tented via.
+        for y, area in mask.items():
+            assert np.isclose(full_area[y], area, rtol=1e-8), (y, full_area[y], area)
+        good = compare(layers(ref, False, expected), full_area)
+        if coverage:
+            good &= compare_coverage(expected, actual)
+        return good
 
 
 if __name__ == "__main__":
-    sys.exit(0 if run(*sys.argv[1:]) else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli")
+    parser.add_argument("board")
+    parser.add_argument("--coverage", action="store_true")
+    sys.exit(0 if run(**vars(parser.parse_args())) else 1)
