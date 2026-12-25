@@ -311,3 +311,118 @@ fn locks_on_a_real_board() {
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
 }
+
+/// Points, height, and where the text is, how it is turned and whether it is mirrored.
+fn dimension(n: &Sexpr) -> (Vec<f64>, Option<f64>, Option<(f64, f64, f64)>, bool, String) {
+    let pts = n.get("pts").unwrap().all("xy").flat_map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
+    let text = n.get("gr_text");
+    let at = text.and_then(|t| t.get("at")).map(|a| (a.num(0).unwrap(), a.num(1).unwrap(), a.num(2).unwrap_or(0.)));
+    let mirrored = text.and_then(|t| t.at(&["effects", "justify"])).is_some_and(|j| j.items().iter().any(|w| w.text() == "mirror"));
+    (pts, n.get("height").and_then(|h| h.num(0)), at, mirrored, n.get("layer").unwrap().arg(0))
+}
+fn a_dimension(kind: &str, more: &str, pts: [f64; 4], text: &str) -> String {
+    let [a, b, c, d] = pts;
+    let text = if text.is_empty() { String::new() } else { format!(r#"(gr_text "7" (at {text}) (layer "F.Fab") (uuid "9") (effects (font (size 1 1) (thickness 0.15))))"#) };
+    // The text of one with a height of -2 was put there by hand.
+    let (place, turns) = if more == "(height -2)" { (2, "no") } else { (0, "yes") };
+    let style = if kind == "leader" || kind == "center" { String::new() } else { format!("(style (thickness 0.1) (arrow_length 0.5) (text_position_mode {place}) (extension_offset 0.2) (keep_text_aligned {turns}))") };
+    format!(r#"(dimension (type {kind}) (layer "F.Fab") (uuid "9") (pts (xy {a} {b}) (xy {c} {d})) {more} {style} {text})"#)
+}
+
+/// What KiCad 17.4's own FlipItems, left to right, wrote for these. Text it places itself it works out again.
+#[test]
+fn free_dimensions_flip_as_in_kicad() {
+    for (kind, more, from, text, to, height, there) in [
+        ("aligned", "(height -2)", [10., 30., 17., 32.], "11 25 20", [10., 30., 3., 32.], Some(2.), Some((9., 25., 340.))),
+        ("orthogonal", "(height 3) (orientation 0)", [10., 51., 17., 52.], "13.5 52.85 0", [10., 51., 3., 52.], Some(3.), Some((6.5, 52.85, 0.))),
+        ("orthogonal", "(height 3) (orientation 1)", [10., 71., 17., 72.], "11.85 71.5 90", [10., 71., 3., 72.], Some(-3.), Some((5.85, 71.5, 90.))),
+        ("leader", "", [10., 91., 17., 92.], "19 92 30", [10., 91., 3., 92.], None, Some((1., 92., 330.))),
+        ("center", "", [10., 100., 11., 101.], "", [10., 100., 9., 101.], None, None),
+        ("radial", "(leader_length 2)", [10., 110., 12., 111.], "16 112 357", [10., 110., 8., 111.], None, Some((4., 112., 3.))),
+    ] {
+        let first = parse(&a_dimension(kind, more, from, text));
+        let mut n = first.clone();
+        flip_item(&mut n, 10., 2).unwrap();
+        let (pts, h, at, mirrored, layer) = dimension(&n);
+        assert_eq!((pts, h, mirrored, layer.as_str()), (to.to_vec(), height, !text.is_empty(), "B.Fab"), "{kind} {more}");
+        assert!(there.is_none() || at == there, "{kind}: {at:?}");
+        flip_item(&mut n, 10., 2).unwrap();
+        assert_eq!(dimension(&n), dimension(&first), "{kind} {more}");
+    }
+}
+
+/// As above for footprints. A dimension in one is in board coordinates and goes along when the footprint moves.
+#[test]
+fn dimensions_in_a_footprint_go_along_and_flip() {
+    for (kind, more, from, text, to, height, there) in [
+        ("aligned", "(height -2)", [-3., 0., 4., 2.], "88.366025 45.169873 50", [183., 0., 176., 2.], Some(2.), Some((91.633975, 45.169873, 130.))),
+        ("leader", "", [-3., 1., 4., 2.], "96.196152 48.732051 30", [183., 1., 176., 2.], None, Some((83.803848, 48.732051, 150.))),
+        ("center", "", [0., 0., 1., 1.], "", [180., 0., 179., 1.], None, None),
+        // Its line stays above what it measures, unlike KiCad's.
+        ("orthogonal", "(height 3) (orientation 0)", [-3., 1., 4., 2.], "0.5 2.85 0", [183., 1., 176., 2.], Some(3.), None),
+        ("orthogonal", "(height 3) (orientation 1)", [-3., 1., 4., 2.], "-1.15 1.5 90", [183., 1., 176., 2.], Some(-3.), None),
+    ] {
+        let one = a_dimension(kind, more, from, text);
+        let fp = parse(&format!(r#"(footprint "L:P" (layer "F.Cu") (uuid "0") (transform (translate 90 50) (rotate 30) (scale 1 1)) {one})"#));
+        let mut over = fp.clone();
+        flip_footprint(&mut over, 90., 2).unwrap();
+        let (pts, h, at, mirrored, layer) = dimension(over.get("dimension").unwrap());
+        assert_eq!((pts, h, mirrored, layer.as_str()), (to.to_vec(), height, !text.is_empty(), "B.Fab"), "{kind} {more}");
+        let near = |a: (f64, f64, f64), b: (f64, f64, f64)| (a.0 - b.0).abs() < 2e-6 && (a.1 - b.1).abs() < 2e-6 && (a.2 - b.2).abs() < 1e-6;
+        assert!(there.is_none_or(|t| near(at.unwrap(), t)), "{kind}: {at:?}");
+        flip_footprint(&mut over, 90., 2).unwrap();
+        assert_eq!(dimension(over.get("dimension").unwrap()), dimension(fp.get("dimension").unwrap()), "{kind} {more}");
+        let mut moved = fp.clone();
+        shift(&mut moved, [10., 5.]);
+        let (pts, ..) = dimension(moved.get("dimension").unwrap());
+        assert_eq!(pts, [from[0] + 10., from[1] + 5., from[2] + 10., from[3] + 5.]);
+    }
+}
+
+/// What KiCad 17.4 wrote when the part at 150, 50 turned from 30 to 90 degrees.
+#[test]
+fn dimensions_in_a_footprint_turn_as_in_kicad() {
+    for (kind, more, from, text, to, there) in [
+        ("aligned", "(height -2)", [-3., 0., 4., 2.], "148.366025 45.169873 50", [30.19873, 157.501887, 35.430781, 152.439709], Some((145., 49., 110.))),
+        ("aligned", "(height 3)", [-3., 0., 4., 2.], "-0.008234 2.778819 344.0546041", [30.19873, 157.501887, 35.430781, 152.439709], Some((34.101142, 156.300351, 44.05459855))),
+        ("leader", "", [-3., 1., 4., 2.], "156.196152 48.732051 30", [31.064755, 158.001887, 35.430781, 152.439709], Some((152., 44., 90.))),
+        ("center", "", [0., 0., 1., 1.], "", [31.69873, 154.903811, 33.064755, 154.537785], None),
+        ("orthogonal", "(height 3) (orientation 1)", [-3., 1., 4., 2.], "-1.15 1.5 90", [31.064755, 158.001887, 35.430781, 152.439709], Some((32.914755, 155.220798, 90.))),
+        ("orthogonal", "(height 3) (orientation 0)", [-3., 1., 4., 2.], "0.5 2.85 0", [31.064755, 158.001887, 35.430781, 152.439709], Some((33.247768, 159.851887, 0.))),
+    ] {
+        let fp = parse(&format!(r#"(footprint "L:P" (layer "F.Cu") (uuid "0") (transform (translate 150 50) (rotate 30) (scale 1 1)) {})"#, a_dimension(kind, more, from, text)));
+        let mut over = fp.clone();
+        set_footprint_angle(&mut over, 90.).unwrap();
+        let (pts, h, at, ..) = dimension(over.get("dimension").unwrap());
+        assert!(pts.iter().zip(to).all(|(a, b)| (a - b).abs() < 2.1e-6), "{kind} {more}: {pts:?}");
+        assert_eq!(h, dimension(fp.get("dimension").unwrap()).1);
+        let near = |a: (f64, f64, f64), b: (f64, f64, f64)| (a.0 - b.0).abs() < 2.1e-6 && (a.1 - b.1).abs() < 2.1e-6 && (a.2 - b.2).abs() < 2e-5;
+        assert_eq!(at.is_some(), there.is_some());
+        assert!(there.is_none_or(|t| near(at.unwrap(), t)), "{kind} {more}: {at:?}");
+        if kind == "orthogonal" {
+            // It measured 1 and 7 before.
+            let says: f64 = over.at(&["dimension", "gr_text"]).unwrap().arg(0).trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap();
+            let there = if more.ends_with("1)") { 5.5622 } else { 4.366 };
+            assert!((says - there).abs() < 1e-4 || (says * 25.4 - there).abs() < 1e-2, "{says}");
+        }
+    }
+}
+
+/// A footprint file with dimensions is placed, turned over and saved. KiCad reads the board afterwards.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_PART (a .kicad_mod with dimensions) and the real Blood library"]
+fn a_part_with_dimensions_on_a_real_board() {
+    let env = |k: &str| std::path::PathBuf::from(std::env::var_os(k).unwrap());
+    let mut doc = Document::open(&env("KICAD_TEST_BOARD")).unwrap();
+    let lib = env("KICAD_TEST_PART").to_str().unwrap().to_owned();
+    for (i, angle) in [0., 30., 90., 200.].into_iter().enumerate() {
+        for back in [false, true] {
+            let at = [50. + 40. * i as f64, if back { 120. } else { 60. }];
+            let ids = doc.apply(&Edit::PlaceFootprint { lib_id: lib.clone(), at, angle }).unwrap();
+            if back {
+                doc.apply(&Edit::Flip { ids, center: at, mirror: Mirror::Horizontal }).unwrap();
+            }
+        }
+    }
+    doc.save().unwrap();
+}
