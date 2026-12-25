@@ -230,6 +230,8 @@ pub struct GrText {
     pub border_nm: Option<i64> = .None
     pub border_style: str = ""
     pub stored_angle_mdeg: i64 = 0
+    /// Its angle against its footprint in degrees, with every digit: at 90 the last one turns the text around.
+    pub part_angle: f64 = 0.0
     pub unlocked: bool = false
     pub family: str = ""
     pub knockout: bool = false
@@ -320,6 +322,7 @@ pub struct Footprint {
     pub x: i64
     pub y: i64
     pub angle_mdeg: i64
+    pub angle: f64 = 0.0
     pub refdes: str
     pub value: str
     pub mpn: str
@@ -1396,7 +1399,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 board_text(mut board, src, nodes, cur, h)
             } else if h == "footprint" || h == "module" {
                 let dims: Vec<u64> = []
-                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults, mut dims, settled))
+                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults, mut dims, settled, board.version))
                 let f = board.footprints.len()-1
                 for d in dims {
                     let index = board.dimensions.len()
@@ -1580,13 +1583,22 @@ priv fn text_unlocked(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
     child_arg(src, nodes, idx, "unlocked", 0) == "yes" || child_arg(src, nodes, idx, "at", 3) == "unlocked" || child_arg(src, nodes, idx, "at", 2) == "unlocked"
 }
 
-priv fn footprint_text_angle(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i64 {
-    let a = deg_to_mdeg(child_arg(src, nodes, idx, "at", 2))
-    a = a % 360000
-    if !text_unlocked(src, nodes, idx) {
-        while a > 90000 { a -= 180000 }
-        while a <= -90000 { a += 180000 }
-    }
+// A footprint text's angle on the board, and against its footprint with every digit KiCad has.
+priv fn footprint_text_angle(src: str, nodes: [kicad_sexpr.Node], idx: u64, footprint: f64, version: i64) -> (i64, f64) {
+    let deg = std.num.parse_f64(child_arg(src, nodes, idx, "at", 2)) ?? 0.0
+    if text_unlocked(src, nodes, idx) { return (deg_to_mdeg(child_arg(src, nodes, idx, "at", 2)) % 360000, kicad_plot.part_angle(deg, footprint, version)) }
+    let kept = kicad_plot.part_angle(deg, footprint, version)
+    let a = kept + kicad_plot.within_half(footprint)
+    (kicad_plot.near(upright(a) * 1000.0), kept)
+}
+
+/// The same direction or the opposite one, whichever reads from below or the right.
+pub fn upright(angle: f64) -> f64 {
+    let a = angle
+    while a < 0.0 { a += 360.0 }
+    while a >= 360.0 { a -= 360.0 }
+    while a > 90.0 { a -= 180.0 }
+    while a <= -90.0 { a += 180.0 }
     a
 }
 
@@ -1748,21 +1760,24 @@ priv fn own_field(key: str) -> bool {
     }
 }
 
-fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled) -> Footprint {
+fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled, version: i64) -> Footprint {
     let inherited = margins(src, nodes, fp_idx, defaults)
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
     let lay = child_arg(src, nodes, fp_idx, "layer", 0)
     let fx: i64 = 0
     let fy: i64 = 0
     let fang: i64 = 0
+    let own_angle = 0.0
     if find_child(src, nodes, fp_idx, "transform") is .Some(tr) {
         fx = mm_to_nm(child_arg(src, nodes, tr, "translate", 0))
         fy = mm_to_nm(child_arg(src, nodes, tr, "translate", 1))
         fang = deg_to_mdeg(child_arg(src, nodes, tr, "rotate", 0))
+        own_angle = std.num.parse_f64(child_arg(src, nodes, tr, "rotate", 0)) ?? 0.0
     } else {
         fx = mm_to_nm(child_arg(src, nodes, fp_idx, "at", 0))
         fy = mm_to_nm(child_arg(src, nodes, fp_idx, "at", 1))
         fang = deg_to_mdeg(child_arg(src, nodes, fp_idx, "at", 2))
+        own_angle = std.num.parse_f64(child_arg(src, nodes, fp_idx, "at", 2)) ?? 0.0
     }
     let fp = Footprint {
         uuid: child_arg(src, nodes, fp_idx, "uuid", 0),
@@ -1770,7 +1785,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
         layer: lay,
         x: fx,
         y: fy,
-        angle_mdeg: fang,
+        angle_mdeg: fang, angle: own_angle,
         refdes: "",
         value: "",
         mpn: "",
@@ -1830,11 +1845,11 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     if !tlay.is_empty() {
                         let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                         let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                        let tang = footprint_text_angle(src, nodes, cur)
+                        let (tang, part_angle) = footprint_text_angle(src, nodes, cur, own_angle, version)
                         let pt = transform_fp_pt(fx, fy, fang, lx, ly)
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
-                            seq: cur,
+                            seq: cur, part_angle,
                             unlocked: text_unlocked(src, nodes, cur),
                             stored_angle_mdeg: deg_to_mdeg(child_arg(src, nodes, cur, "at", 2)),
                             family: font_family(src, nodes, cur),
@@ -1861,11 +1876,11 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     if !tlay.is_empty() {
                         let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                         let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                        let tang = footprint_text_angle(src, nodes, cur)
+                        let (tang, part_angle) = footprint_text_angle(src, nodes, cur, own_angle, version)
                         let pt = transform_fp_pt(fx, fy, fang, lx, ly)
                         let sz = parse_font_size(src, nodes, cur)
                         fp.texts.push(GrText {
-                            seq: cur,
+                            seq: cur, part_angle,
                             unlocked: text_unlocked(src, nodes, cur),
                             stored_angle_mdeg: deg_to_mdeg(child_arg(src, nodes, cur, "at", 2)),
                             family: font_family(src, nodes, cur),
