@@ -721,7 +721,11 @@ for each preview in a drag. Discard a refused preview.
 - **Drag a straight segment.** Build `board_index(board, limits)` once.
   `drag_segment(mut board, index, seed, cursor)` returns `Option<LineChanges>`.
   Horizontal, vertical and diagonal segments move between two existing
-  bends. The two outer endpoints stay fixed. The sweep stops at the first
+  bends or with one or both ends loose. Each loose end moves perpendicular
+  to the seed without a stub, while each connected flank keeps its outer
+  endpoint fixed. Pads, vias and branches touching the swept seed block
+  this simple drag. Tracks with explicit mask layers or margins are refused
+  because the replacements carry copper only. The sweep stops at the first
   obstruction and rounds half-grid intersections toward the original line.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
   with one fresh UUID per segment in `changes.changed`.

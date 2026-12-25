@@ -17,7 +17,8 @@ priv fn drag_dot(v: Point,n: Point) -> i64 { v.x*n.x+v.y*n.y }
 priv fn drag_bend(p: Point,fixed: Point,step: Point,n: Point,d: i64) -> Option<Point> {
     let count = d/drag_dot(step,n)
     let q = shift(p,count*step.x,count*step.y)
-    if drag_dot(q,step) <= drag_dot(fixed,step) { return .None }
+    if q.x < -2147483648 || q.x > 2147483647 || q.y < -2147483648 || q.y > 2147483647 { return .None }
+    if p != fixed && drag_dot(q,step) <= drag_dot(fixed,step) { return .None }
     .Some(q)
 }
 
@@ -92,13 +93,22 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
     let _ = seen.insert(seed)
     let left = follow_line(b,idx,seed,true,mut seen)
     let right = follow_line(b,idx,seed,false,mut seen)
-    if left.is_empty() || right.is_empty() { return .None }
+    // A missing flank can also mean a pad, via or branch. drag_clear
+    // checks the entire swept seed, including its original contacts.
+    let links: Vec<Link> = []
+    if !left.is_empty() { links.push(left[0]) }
+    let center = links.len()
+    links.push(Link { item:seed,reverse:false })
+    if !right.is_empty() { links.push(right[0]) }
     let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
     let result = LineChanges { considered:1,optimized:1 }
-    let chain: Vec<u64> = [left[0].item,seed,right[0].item]
-    for link in [left[0],Link { item:seed,reverse:false },right[0]] {
+    let chain: Vec<u64> = []
+    for link in links {
+        chain.push(link.item)
         let item = b.items[link.item]
-        if item.kind != .Track || item.locked || item.uuid.is_empty() || !item.mask_margin.is_none() { return .None }
+        // selection_delta creates copper-only replacements.
+        if item.kind != .Track || item.locked || item.uuid.is_empty() ||
+            item.layers != trace.layers || item.mask_margin.is_some() { return .None }
         for g in b.groups { if g.members.contains(item.uuid) { return .None } }
         let a = if link.reverse { item.end } else { item.at }
         let z = if link.reverse { item.at } else { item.end }
@@ -106,11 +116,13 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
         result.original.push(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },trace })
     }
     let start = result.original[0].a
-    let end = result.original[2].b
-    let mid = result.original[1]
+    let end = result.original[links.len()-1].b
+    let mid = result.original[center]
     if start == end { return .None }
-    let .Some(incoming) = drag_step(mid.a,start) else { return .None }
-    let .Some(outgoing) = drag_step(mid.b,end) else { return .None }
+    // KiCad dragSegment45 uses a perpendicular guide at each loose
+    // end. Its original point stands in for the absent fixed terminal.
+    let incoming = if left.is_empty() { normal } else { drag_step(mid.a,start) ?? return .None }
+    let outgoing = if right.is_empty() { normal } else { drag_step(mid.b,end) ?? return .None }
     let u = abs_nm(drag_dot(incoming,normal))
     let v = abs_nm(drag_dot(outgoing,normal))
     if u == 0 || v == 0 { return .None }
@@ -126,13 +138,15 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
         if drag_bend(mid.a,start,incoming,normal,d) is .Some(a) {
             if drag_bend(mid.b,end,outgoing,normal,d) is .Some(z) {
                 if drag_dot(z,dir) > drag_dot(a,dir) {
-                    candidate = [Segment { a:start,b:a,trace },Segment { a,b:z,trace },Segment { a:z,b:end,trace }]
+                    if !left.is_empty() { candidate.push(Segment { a:start,b:a,trace }) }
+                    candidate.push(Segment { a,b:z,trace })
+                    if !right.is_empty() { candidate.push(Segment { a:z,b:end,trace }) }
                 }
             }
         }
         let clear = !candidate.is_empty()
         for i in 0..candidate.len() {
-            if !drag_clear(mut b,idx,chain,candidate[i],result.original[i],i == 1) { clear = false; break }
+            if !drag_clear(mut b,idx,chain,candidate[i],result.original[i],i == center) { clear = false; break }
         }
         if clear { lo = step; result.changed = move candidate } else { hi = step-1 }
         step = lo+(hi-lo+1)/2
