@@ -6,7 +6,7 @@
 Ids are KiCad's own on every run, so they are left out: sheets are named by where they are, and items are
 compared as sets. So are the warnings about PADS files, which KiCad takes out of a hash table. A look that a sheet keeps under several names counts as one. BIN runs without a way to KiCad;
 what it leaves to KiCad is counted apart. BIN `kicad` compares KiCad with itself."""
-import concurrent.futures, json, os, re, subprocess, sys, tempfile
+import base64, concurrent.futures, json, os, re, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -50,6 +50,19 @@ def look(x):
     return show(out)
 
 
+def unpacked(x):
+    """An embedded file with what is in it in place of how that is packed."""
+    out = []
+    for c in x:
+        if isinstance(c, list) and c and c[0] == "data":
+            packed = base64.b64decode("".join(w.strip("|") for w in c[1:]))
+            c = ["data", subprocess.run(["zstd", "-dcq"], input=packed, capture_output=True, check=True).stdout.decode("utf-8", "replace")]
+        elif isinstance(c, list):
+            c = unpacked(c)
+        out.append(c)
+    return out
+
+
 def sheets(folder):
     files = {f.name: read(f.read_text()) for f in sorted(folder.glob("*.kicad_sch"))}
     names = {}
@@ -85,6 +98,8 @@ def sheets(folder):
         for x in t[1:]:
             if not isinstance(x, list) or x[0] in ("uuid", "lib_symbols", "group"):
                 continue
+            if x[0] == "embedded_files":
+                x = unpacked(x)
             row = show(plain(x))
             if x[0] == "symbol":
                 key = child(x, "lib_name") or child(x, "lib_id")

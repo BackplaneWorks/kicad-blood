@@ -1,0 +1,260 @@
+namespace kicad_import
+
+// The buses, wires, dots, connectors and net names of a sheet of a binary PADS Logic schematic.
+
+/// The special parts whose decals are connectors, ground symbols and power symbols.
+fn PbFile.owned_by(p: PbFile, part: str, decal: u64) -> bool {
+    for t in p.types { if t.name == part { for g in t.gates { if g.decal == decal.to_i64() || g.others.contains(decal) { return true } } } }
+    false
+}
+
+/// Which wires end at each row of a table, counted for one end of one wire.
+fn pb_link(mut links: Vec<Vec<u64>>, row: u64, wire: u64) { let all = links[row].clone(); all.push(wire); links[row] = move all }
+
+fn PbFile.read_wiring(mut p: PbFile, t: PbTables) fails { Broken } {
+    let (buses, dots, ports, wires, corners, names) = (t.base[18], t.base[19], t.base[20], t.base[21], t.base[22], t.base[23])
+    let sheet = t.sheet
+    // Nets that are buses have no wires of their own.
+    let is_bus: Set<u64> = Set.new()
+    for i in 0..t.rows[18] {
+        let g = p.u32(buses + i * 44 + 8)
+        if g >= p.globals.len() || p.globals[g].dead || (p.globals[g].kind != 1 && p.globals[g].kind != 5) { fail p.bad(t.src("bus", 18, i, buses + i * 44), "bus global-net handle targets wrong or unresolved object class") }
+        is_bus.insert(g)
+    }
+    let nets: Vec<i64> = []
+    for g in 0..p.globals.len() {
+        let here: i64 = -1
+        let one = p.globals[g].clone()
+        if !one.dead && one.members.is_empty() && !is_bus.contains(g) {
+            for m in one.start..one.start + one.count { if p.owners[m] == sheet {
+                here = p.nets.len().to_i64()
+                p.nets.push(PbNet { sheet, name: one.name.clone() })
+            } }
+        }
+        nets.push(here)
+    }
+    let first_part: u64 = p.parts.len()
+    while first_part > 0 && p.parts[first_part - 1].sheet == sheet { first_part -= 1 }
+    let parts = p.parts.len() - first_part
+    for i in 0..t.rows[19] {
+        let at = dots + i * 12
+        match p.u16(at + 10) { 0 | 0xfc | 0xfd => {}, _ => fail p.bad(t.src("junction", 19, i, at), "invalid junction object-class marker") }
+        p.dots.push((sheet, p.spot(at + 4)))
+    }
+    // Buses and then wires share the table of corners; each owns what lies up to the next one.
+    let owners: Vec<(u64, u64)> = []
+    for i in 0..t.rows[18] { owners.push((p.u32(buses + i * 44 + 4), i)) }
+    for i in 0..t.rows[21] { owners.push((p.u32(wires + i * 40 + 4), t.rows[18] + i)) }
+    owners.sort()
+    let runs: Vec<Vec<kicad_plot.P>> = Vec.filled(owners.len(), [])
+    for i in 0..owners.len() {
+        let (from, who) = (owners[i].0, owners[i].1)
+        let end = if i + 1 < owners.len() { owners[i + 1].0 } else { t.rows[22] }
+        if (i == 0 && from != 0) || from >= end || end > t.rows[22] { fail p.bad(t.src("connectivity vertex ownership", if who < t.rows[18] { 18 } else { 21 }, who, corners), "connectivity vertex slices do not exactly tile controller 22") }
+        let run: Vec<kicad_plot.P> = []
+        for k in from..end {
+            if p.u32(corners + k * 8) != 0 { fail p.bad(t.src("connection vertex", 22, k, corners + k * 8), "nonzero connection-vertex padding") }
+            run.push(p.spot(corners + k * 8 + 4))
+        }
+        runs[who] = move run
+    }
+    if owners.is_empty() && t.rows[22] != 0 { fail p.bad(t.src("connection vertex", 22, 0, corners), "unclaimed connection vertices") }
+    // The net of each wire.
+    let of: Vec<u64> = []
+    let dot_links: Vec<Vec<u64>> = Vec.filled(t.rows[19], [])
+    let port_links: Vec<Vec<u64>> = Vec.filled(t.rows[20], [])
+    for i in 0..t.rows[21] {
+        let at = wires + i * 40
+        let src = t.src("connection", 21, i, at)
+        let g = p.u32(at + 8)
+        if g >= nets.len() || nets[g] < 0 { fail p.bad(src, "connection net handle targets wrong or unresolved object class") }
+        let mark = p.u16(at + 34)
+        if mark >> 8 < 2 || mark >> 8 > 6 || (mark & 255 != 0 && mark & 255 != 0xfc && mark & 255 != 0xfd) { fail p.bad(src, "invalid connection object-class marker") }
+        let run = runs[t.rows[18] + i].clone()
+        if run.len() < 2 { fail p.bad(src, "connection lacks explicit endpoint vertices") }
+        let w = PbWire { points: run }
+        let handles = [p.u16(at + 12), p.u16(at + 14)]
+        for e in 0..2u64 {
+            let end_src = t.src("connection endpoint", 21, i, at + 12 + e * 2)
+            let here = if e == 0 { w.points[0] } else { w.points[w.points.len() - 1] }
+            let row = handles[e] & 0xfff
+            match handles[e] >> 12 {
+                0 => {
+                    if row >= parts { fail p.bad(end_src, "unresolved placement endpoint") }
+                    let q = p.parts[first_part + row].clone()
+                    let found: Option<u64> = .None
+                    for k in 0..p.decals[q.decal].pins.len() { if alike(q.pin_at(p.decals[q.decal].pins[k].at), here) {
+                        if found is .Some(_) { fail p.bad(end_src, "placement has duplicate pins at connection endpoint") }
+                        found = .Some(k)
+                    } }
+                    let .Some(k) = found else { fail p.bad(end_src, "placement has no pin at connection endpoint; angle ${q.angle} mirror ${q.mirror}") }
+                    w.ends.push(.Some((row, k)))
+                },
+                2 | 3 => {
+                    let port = handles[e] >> 12 == 2
+                    if row >= t.rows[if port { 20u64 } else { 19u64 }] { fail p.bad(end_src, if port { "unresolved off-page endpoint" } else { "unresolved junction endpoint" }) }
+                    if !alike(p.spot(if port { ports + row * 32 + 22 } else { dots + row * 12 + 4 }), here) { fail p.bad(end_src, "typed endpoint position does not match wire endpoint vertex") }
+                    if e == 1 && handles[0] == handles[1] { fail p.bad(end_src, "duplicate typed endpoint backlink") }
+                    if port { pb_link(mut port_links, row, i) } else { pb_link(mut dot_links, row, i) }
+                    w.ends.push(.None)
+                },
+                _ => fail p.bad(end_src, "wrong endpoint object class"),
+            }
+        }
+        let n = nets[g].to_u64()
+        p.nets[n].wires.push(move w)
+        of.push(n)
+    }
+    for i in 0..t.rows[19] {
+        let src = t.src("junction", 19, i, dots + i * 12 + 8)
+        let owner = p.u16(dots + i * 12 + 8)
+        if owner >= of.len() { fail p.bad(src, "junction connection handle leaves controller 21") }
+        if !dot_links[i].contains(owner) { fail p.bad(src, "junction connection handle does not point back") }
+        for w in dot_links[i] { if of[w] != of[owner] { fail p.bad(src, "junction is shared across different nets") } }
+    }
+    for i in 0..t.rows[20] {
+        let src = t.src("off-page reference", 20, i, ports + i * 32 + 8)
+        let owner = p.u16(ports + i * 32 + 8)
+        if owner >= of.len() { fail p.bad(src, "off-page net handle leaves controller 21") }
+        if !port_links[i].contains(owner) { fail p.bad(src, "off-page connection handle does not point back") }
+        for w in port_links[i] { if of[w] != of[owner] { fail p.bad(src, "off-page reference is shared across different nets") } }
+    }
+    let claimed = p.read_buses(t, runs, of)?
+    p.read_ports(t, of, claimed)?
+    p.read_net_names(t, nets, first_part)?
+}
+
+/// Answers which rows of the table of connectors are ends of bus wires.
+fn PbFile.read_buses(mut p: PbFile, t: PbTables, runs: [Vec<kicad_plot.P>], of: [u64]) -> Vec<bool> fails { Broken } {
+    let (buses, ports) = (t.base[18], t.base[20])
+    let claimed: Vec<bool> = Vec.filled(t.rows[20], false)
+    for i in 0..t.rows[18] {
+        let at = buses + i * 44
+        let src = t.src("bus", 18, i, at)
+        let mark = p.u16(at + 38)
+        if mark >> 8 < 2 || mark >> 8 > 4 || (mark & 255 != 0 && mark & 255 != 0xfd) { fail p.bad(src, "invalid bus object-class marker") }
+        let g = p.globals[p.u32(at + 8)].clone()
+        let here = false
+        for m in g.start..g.start + g.count { if p.owners[m] == t.sheet { here = true } }
+        if !here { fail p.bad(src, "bus global-net handle does not belong to this sheet") }
+        let b = PbBus { src: src.clone(), sheet: t.sheet, row: i, name: g.name.clone(), points: runs[i].clone(), members: g.members.clone() }
+        let chain: Vec<u64> = []
+        let handle = p.u16(at + 24)
+        while handle >> 12 == 2 {
+            let k = handle & 0xfff
+            if k >= t.rows[20] { fail p.bad(src, "unresolved bus-entry handle") }
+            if chain.contains(k) { fail p.bad(src, "cyclic bus-entry handle chain") }
+            chain.push(k)
+            handle = p.u16(ports + k * 32 + 4)
+        }
+        if i > 0xfff || handle != 0xbfff - i { fail p.bad(src, "bus-entry chain terminates in wrong object class") }
+        chain.reverse()
+        for n in 0..chain.len() {
+            let k = chain[n]
+            let from = t.src("bus entry", 20, k, ports + k * 32)
+            if p.u8(ports + k * 32 + 30) != 0xff { fail p.bad(from, "bus-entry handle targets wrong off-page object class") }
+            if claimed[k] { fail p.bad(from, "duplicate bus-entry membership") }
+            let net = of[p.u16(ports + k * 32 + 8)]
+            if chain.len() == g.members.len() && p.nets[net].name != g.members[n] { fail p.bad(from, "bus alias member does not match connected net") }
+            claimed[k] = true
+            b.entries.push(PbEntry { row: k, at: p.spot(ports + k * 32 + 22), net })
+        }
+        p.buses.push(move b)
+    }
+    claimed
+}
+
+fn PbFile.read_ports(mut p: PbFile, t: PbTables, of: [u64], claimed: [bool]) fails { Broken } {
+    for i in 0..t.rows[20] {
+        let at = t.base[20] + i * 32
+        let src = t.src("off-page reference", 20, i, at)
+        let which = p.u8(at + 30)
+        if which == 0xff {
+            if !claimed[i] { fail p.bad(src, "unclaimed bus-entry record") }
+            continue
+        }
+        let angle = p.turn(at + 26)
+        let mirror = p.u16(at + 28)
+        if mirror & 1 != 0 { angle = (5400 - angle) % 3600 }
+        if mirror & 2 != 0 { angle = (3600 - angle) % 3600 }
+        let l = PbLabel { src: src.clone(), sheet: t.sheet, row: i, text: p.nets[of[p.u16(at + 8)]].name.clone(), at: p.spot(at + 22), angle, text_angle: angle, which, look: PbLook { src: src.clone() } }
+        if mirror & 0xfc != 0 { p.note(t.src("off-page reference", 20, i, at + 28), "unsupported PADS off-page mirror flag bits preserved") }
+        let handle = p.u16(at + 4)
+        if which == 0xfe { l.kind = "local" } else if handle == 0xffff { l.kind = "global" } else {
+            if handle >= t.rows[7] { fail p.bad(src, "off-page decal handle leaves controller 7") }
+            let row = t.base[7] + handle * 108
+            let from = t.src("used decal", 7, handle, row)
+            let _ = p.word(row, 40, from)?
+            if p.u32(row + 48) >= t.rows[3] { fail p.bad(from, "off-page decal definition leaves controller 3") }
+            if p.used_decal(t, handle) is .Some(d) {
+                l.decal = d.to_i64()
+                l.kind = if p.owned_by("$$OSR_SYMS", d) { "global" } else if p.owned_by("$$GND_SYMS", d) { "ground" } else if p.owned_by("$$PWR_SYMS", d) { "power" } else { "" }
+            }
+            if l.kind.is_empty() { p.note(from, "unsupported off-page decal class preserved") }
+        }
+        if l.kind == "ground" || l.kind == "power" { l.look.shown = false }
+        p.labels.push(move l)
+    }
+}
+
+/// Where the names of nets stand and how they look. A name at a pin or at a bus is a text of its own.
+fn PbFile.read_net_names(mut p: PbFile, t: PbTables, nets: [i64], first_part: u64) fails { Broken } {
+    for i in 0..t.rows[23] {
+        let at = t.base[23] + i * 48
+        let src = t.src("net-name presentation", 23, i, at)
+        let g = p.u32(at + 16)
+        let (owner, child) = (p.u16(at + 38), p.u16(at + 40))
+        if owner >> 12 == 4 {
+            if g >= p.globals.len() || p.globals[g].dead { fail p.bad(src, "bus net-name record targets wrong global-net object class") }
+            let good = false
+            for b in p.buses { if b.sheet == t.sheet && b.row == owner & 0xfff { good = child != 0 && child <= b.entries.len() && b.name == p.globals[g].name } }
+            if !good { fail p.bad(src, "net-name bus owner targets wrong object class") }
+            continue
+        }
+        if g >= nets.len() || nets[g] < 0 { fail p.bad(src, "net-name record targets wrong or unresolved net object class") }
+        let net = nets[g].to_u64()
+        let name = p.nets[net].name.clone()
+        let shift = p.near(at + 20)
+        let angle = p.turn(at + 24)
+        let just = p.u16(at + 26)
+        let look = PbLook { src: src.clone(), height: p.u16(at + 2).to_i64() * 2, width: p.u16(at + 4).to_i64() * 2, across: pb_across(just), down: pb_down(just), font: "Default Font" }
+        let font = p.i16(at)
+        if font != -1 {
+            if font < 0 || font.to_u64() >= p.rows[19] { fail p.bad(src, "net-name font handle leaves outer controller 19") }
+            let row = p.base[19] + font.to_u64() * 36
+            look.font = p.word(row + 4, 32, PbSrc { what: "net-name font", table: 19, row: font.to_u64(), at: row + 4 })?
+            // The two flags are the other way round here, and KiCad reads them so.
+            look.bold = p.u32(row) & 1 != 0
+            look.italic = p.u32(row) & 2 != 0
+            if p.u32(row) >> 2 != 0 { p.note(src, "unsupported net-name font style flags preserved") }
+        }
+        let place: Option<kicad_plot.P> = .None
+        if owner >> 12 == 2 {
+            let row = owner & 0xfff
+            let mine = false
+            for k in 0..p.labels.len() { if p.labels[k].sheet == t.sheet && p.labels[k].row == row {
+                if p.labels[k].text != name { fail p.bad(src, "net-name off-page owner targets wrong net object") }
+                p.labels[k].look = look.clone()
+                p.labels[k].shift = shift
+                p.labels[k].text_angle = angle
+                mine = true
+                break
+            } }
+            if mine { continue }
+            for b in p.buses { if b.sheet == t.sheet { for e in b.entries { if e.row == row && e.net == net {
+                if place is .Some(_) { fail p.bad(src, "net-name bus-entry owner is ambiguous") }
+                place = .Some(e.at)
+            } } } }
+            if place is .None { fail p.bad(src, "net-name off-page owner targets wrong object class") }
+        } else {
+            if first_part + owner >= p.parts.len() { fail p.bad(src, "net-name placement owner targets wrong object class") }
+            if child >= p.decals[p.parts[first_part + owner].decal].pins.len() { fail p.bad(src, "net-name placement pin ordinal leaves placement") }
+            for w in p.nets[net].wires { for e in 0..w.ends.len() { if w.ends[e] is .Some(x) { if x.0 == owner && x.1 == child {
+                if place is .Some(_) { fail p.bad(src, "net-name placement pin owner is ambiguous") }
+                place = .Some(if e == 0 { w.points[0] } else { w.points[w.points.len() - 1] })
+            } } } }
+            if place is .None { fail p.bad(src, "net-name placement pin owner is unresolved") }
+        }
+        if place is .Some(q) { p.texts.push(PbText { sheet: t.sheet, text: name, at: q.by(shift.x, shift.y), angle, look }) }
+    }
+}

@@ -1,0 +1,492 @@
+namespace kicad_import
+
+// Turns what a binary PADS Logic schematic holds into KiCad's sheets, as PADS_SCH_BINARY_BUILDER does. The file counts in
+// half mils with y up; `P` here is KiCad's 100 nm with y down.
+
+struct PbBuild {
+    p: PbFile, high: i64, out: SchDesign, cells: Map<str, f64>,
+    /// The looks under each part type's name, by what they hold, and the name each goes by.
+    named: Map<str, Vec<(str, str)>>, marks: u64 = 0,
+}
+
+/// KiCad takes whole mils only: the odd half is lost.
+fn pb_unit(v: i64) -> i64 { let u = v / 2 * 254; if size_of(u) > 0x7fffffff { -0x80000000 } else { u } }
+fn pb_near(p: kicad_plot.P) -> kicad_plot.P { pt(pb_unit(p.x), -pb_unit(p.y)) }
+fn PbBuild.at(b: PbBuild, p: kicad_plot.P) -> kicad_plot.P { pt(pb_unit(p.x), b.high - pb_unit(p.y)) }
+fn pb_spot(p: kicad_plot.P) -> str { "${sch_mm(p.x)} ${sch_mm(p.y)}" }
+/// The same in a library, where y goes up.
+fn pb_shelf_spot(p: kicad_plot.P) -> str { "${sch_mm(p.x)} ${sch_mm(-p.y)}" }
+fn pb_degrees(tenths: i64) -> str { kicad_sexpr.unfixed(tenths, 1) }
+fn pb_stroke(width: i64, kind: str) -> str { "(stroke (width ${sch_mm(width)})(type ${if kind == "default" { "solid" } else { kind }}))" }
+
+/// The same without thick or slanted letters: pins have none.
+fn PbLook.plain(k: PbLook) -> PbLook { let out = k.clone(); out.bold = false; out.italic = false; out }
+
+fn pb_cell_key(face: str, bold: bool, italic: bool) -> str { "$face/$bold/$italic" }
+
+/// The font a text is in, empty for KiCad's own.
+fn PbFile.face_of(p: PbFile, k: PbLook) -> str { if k.font.is_empty() || k.font == "Default Font" { if p.system && p.face != "Default Font" { p.face.clone() } else { "" } } else { k.font.clone() } }
+
+/// Width and height of the letters.
+fn PbBuild.letters(b: PbBuild, k: PbLook) -> (i64, i64) fails { Broken } {
+    let high = pb_unit(k.height).to_f64()
+    let face = b.p.face_of(k)
+    if face.is_empty() { return (nearest(high * 0.46), nearest(high * 0.5)) }
+    // Without the font only KiCad can tell.
+    let v = nearest(high * (b.cells.lookup(pb_cell_key(face, k.bold, k.italic)) ?? fail broken("")))
+    (v, v)
+}
+
+fn PbBuild.effects(mut b: PbBuild, k: PbLook, across: i64, down: i64) -> str fails { Broken } {
+    let face = b.p.face_of(k)
+    let out = "(effects (font "
+    if !face.is_empty() { out.push("(face ${kicad_sexpr.quote(face)})") }
+    let (w, h) = if k.height > 0 { b.letters(k)? } else { (12700i64, 12700i64) }
+    w = std.num.min(std.num.max(w, 10), 2500000)
+    h = std.num.min(std.num.max(h, 10), 2500000)
+    out.push("(size ${sch_mm(h)} ${sch_mm(w)})")
+    if k.width > 0 {
+        let pen = pb_unit(k.width)
+        // KiCad thickens bold letters of its own font by itself.
+        if k.bold && face.is_empty() { pen = std.num.max(2, nearest(pen.to_f64() / 1.6)) }
+        out.push("(thickness ${sch_mm(pen)})")
+    }
+    if k.bold { out.push("(bold yes)") }
+    if k.italic { out.push("(italic yes)") }
+    out.push(")")
+    if across != 0 || down != 0 { out.push("(justify${if across < 0 { " left" } else if across > 0 { " right" } else { "" }}${if down < 0 { " top" } else if down > 0 { " bottom" } else { "" }})") }
+    if k.under { b.p.note(k.src, "PADS underline presentation is unsupported") }
+    "$out)"
+}
+
+fn PbBuild.property(mut b: PbBuild, f: PbField, name: str, at: kicad_plot.P) -> str fails { Broken } {
+    "(property ${kicad_sexpr.quote(name)} ${kicad_sexpr.quote(f.value)}(at ${pb_spot(at)} ${pb_degrees(f.angle)})${if f.shown && f.look.shown { "" } else { "(hide yes)" }}${b.effects(f.look, f.look.across, f.look.down)?})"
+}
+fn pb_bare_field(name: str, text: str, at: kicad_plot.P, hide: bool) -> str { "(property ${kicad_sexpr.quote(name)} ${kicad_sexpr.quote(text)}(at ${pb_spot(at)} 0)${if hide { "(hide yes)" } else { "" }}(effects (font (size 1.27 1.27))))" }
+
+/// A drawing, in a library or on the page.
+fn PbBuild.shape(b: PbBuild, g: PbShape, on_page: bool) -> str fails { Broken } {
+    if g.points.len() < 2 { fail b.p.bad(g.src, "graphic has inconsistent geometry") }
+    let at: Vec<kicad_plot.P> = []
+    for q in g.points { at.push(if on_page { b.at(q) } else { pb_near(q) }) }
+    let tail = "${pb_stroke(pb_unit(g.width), g.style)}(fill (type ${if !g.full { "none" } else if on_page { "background" } else { "outline" }})))"
+    match g.kind {
+        "rectangle" => "(rectangle (start ${pb_side(at[0], on_page)})(end ${pb_side(at[1], on_page)})$tail",
+        "circle" => {
+            let mid = pt((g.points[0].x + g.points[1].x) / 2, (g.points[0].y + g.points[1].y) / 2)
+            let c = if on_page { b.at(mid) } else { pb_near(mid) }
+            "(circle (center ${pb_side(c, on_page)})(radius ${sch_mm(std.num.max(1, nearest(length(minus(at[0], c)))))})$tail"
+        }
+        "arc" => {
+            let (first, last) = (g.points[0], g.points[g.points.len() - 1])
+            let v = minus(first, g.center)
+            let turn = size_of(g.sweep).to_f64() * std.f64.PI / 1800.0
+            if g.clockwise { turn = -turn }
+            let way = std.f64.atan2(v.y.to_f64(), v.x.to_f64()) + turn / 2.0
+            let r = std.f64.hypot(v.x.to_f64(), v.y.to_f64())
+            let half = pt(g.center.x + nearest(r * std.f64.cos(way)), g.center.y + nearest(r * std.f64.sin(way)))
+            let (s, m, e) = if on_page { (b.at(first), b.at(half), b.at(last)) } else { (pb_near(first), pb_near(half), pb_near(last)) }
+            // KiCad turns the arc round when the middle it works out is nearer to the centre than to the one it got.
+            let o = kicad_plot.arc_center(kicad_plot.real(s), kicad_plot.real(m), kicad_plot.real(e))
+            let c = pt(nearest(o.x), nearest(o.y))
+            let guess = kicad_plot.spin_about(s, c, -sweep_of(s, e, c) / 2.0)
+            if length(minus(guess, m)) > length(minus(guess, c)) { let k = s; s = e; e = k }
+            "(arc (start ${pb_side(s, on_page)})(mid ${pb_side(m, on_page)})(end ${pb_side(e, on_page)})$tail"
+        }
+        _ => {
+            let pts = ""
+            for q in at { pts.push("(xy ${pb_side(q, on_page)})") }
+            "(polyline (pts $pts)$tail"
+        }
+    }
+}
+fn pb_side(p: kicad_plot.P, on_page: bool) -> str { if on_page { pb_spot(p) } else { pb_shelf_spot(p) } }
+
+fn PbBuild.page_text(mut b: PbBuild, text: str, at: kicad_plot.P, angle: i64, k: PbLook) -> str fails { Broken } {
+    if !k.shown { b.p.note(k.src, "hidden PADS text is unsupported") }
+    "(text ${kicad_sexpr.quote(text)}(at ${pb_spot(b.at(at))} ${pb_degrees(angle)})${b.effects(k, k.across, k.down)?})"
+}
+
+fn PbBuild.page_drawing(mut b: PbBuild, g: PbShape, mut items: Vec<str>) fails { Broken } {
+    if g.kind == "text" {
+        if g.points.is_empty() { fail b.p.bad(g.src, "page text has no position") }
+        items.push(b.page_text(g.text, g.points[0], g.angle, g.look)?)
+    } else if g.kind is "line" | "polyline" && !g.full {
+        if g.points.len() < 2 { fail b.p.bad(g.src, "page polyline has inconsistent geometry") }
+        for i in 1..g.points.len() { items.push("(polyline (pts (xy ${pb_spot(b.at(g.points[i - 1]))})(xy ${pb_spot(b.at(g.points[i]))}))${pb_stroke(pb_unit(g.width), g.style)})") }
+    } else { items.push(b.shape(g, true)?) }
+}
+
+fn pb_pin_way(q: PbPin) -> i64 {
+    if q.decal.contains("VRT") { return if q.side == 2 { 90 } else { 270 } }
+    let odd = q.side % 2 != 0
+    match (q.angle % 3600 + 3600) % 3600 { 900 => if q.side >= 2 { 270 } else { 90 }, 1800 => if odd { 0 } else { 180 }, 2700 => if q.side >= 2 { 90 } else { 270 }, _ => if odd { 180 } else { 0 } }
+}
+fn pb_pin_kind(k: u64) -> str { match k { 0 => "passive", 1 => "input", 2 => "output", 3 => "bidirectional", 4 => "tri_state", 5 => "open_collector", 6 => "open_emitter", 7 => "power_in", _ => "unspecified" } }
+
+/// The drawings and pins of a decal as a unit. `words` names its first pins, `plug` all of them; with `most` there are no more.
+fn PbBuild.unit(mut b: PbBuild, decal: u64, words: [PbWord], plug: Option<PbWord>, most: Option<u64>) -> Vec<str> fails { Broken } {
+    let out: Vec<str> = []
+    let d = b.p.decals[decal].clone()
+    for g in d.shapes {
+        if g.kind != "text" { out.push(b.shape(g, false)?); continue }
+        if g.points.is_empty() { fail b.p.bad(g.src, "symbol text has no position") }
+        out.push("(text ${kicad_sexpr.quote(g.text)}(at ${pb_shelf_spot(pb_near(g.points[0]))} ${g.angle})${b.effects(g.look, g.look.across, g.look.down)?})")
+    }
+    for i in 0..d.pins.len() {
+        if most is .Some(n) && i >= n { break }
+        let q = d.pins[i].clone()
+        let w = plug ?? if i < words.len() { words[i].clone() } else { PbWord { number: q.number.clone(), name: q.name.clone(), kind: q.kind } }
+        let style = match q.style { 1 => "inverted", 2 => "clock", 3 => "inverted_clock", _ => "line" }
+        let sizes: Vec<str> = []
+        for k in [q.name_look.plain(), q.number_look.plain()] { sizes.push(sch_mm(b.letters(k)?.1)) }
+        out.push("(pin ${pb_pin_kind(w.kind)} $style (at ${pb_shelf_spot(pb_near(q.at))} ${pb_pin_way(q)})(length ${sch_mm(pb_unit(q.long))})(name ${kicad_sexpr.quote(w.name)}(effects (font (size ${sizes[0]} ${sizes[0]}))))(number ${kicad_sexpr.quote(w.number)}(effects (font (size ${sizes[1]} ${sizes[1]})))))")
+    }
+    out
+}
+
+/// The name before its last `-`.
+fn pb_before_dash(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '-' { at -= 1 }
+    if at < 2 { name.clone() } else { name[0..at - 1].clone() }
+}
+
+/// How a part looks, and its reference and unit: what `makeLibrarySymbol` gives. The units, and what is hidden, as text.
+fn PbBuild.look_of(mut b: PbBuild, q: PbPart) -> (Vec<Vec<str>>, str, i64) fails { Broken } {
+    let t = b.p.types[q.kind].clone()
+    let units: Vec<Vec<str>> = []
+    let (name, unit) = (q.name.clone(), q.unit)
+    let plug: Option<u64> = .None
+    for i in 0..t.gates.len() { if !t.gates[i].connectors.is_empty() { plug = .Some(i); break } }
+    if plug is .Some(g) {
+        units.push([])
+        name = pb_before_dash(q.name)
+        let ends = t.gates[g].connectors.clone()
+        for i in 0..ends.len() {
+            units.push(b.unit(q.decal, [], .Some(ends[i].clone()), .None)?)
+            if q.name.ends_with("-${ends[i].number}") { unit = (i + 1).to_i64() }
+        }
+    } else if t.gates.len() > 1 {
+        name = pb_before_dash(q.name)
+        for _ in 0..t.gates.len() + 1 { units.push([]) }
+        for g in t.gates {
+            let own = g.unit == q.unit
+            if !own && g.decal < 0 { fail broken("") }
+            let rows = b.unit(if own { q.decal } else { g.decal.to_u64() }, g.pins, .None, if own || g.pins.is_empty() { .None } else { .Some(g.pins.len()) })?
+            while units.len() <= g.unit.to_u64() { units.push([]) }
+            units[g.unit.to_u64()] = move rows
+        }
+    } else {
+        let words: Vec<PbWord> = []
+        if !t.gates.is_empty() { words = t.gates[0].pins.clone() }
+        units.push(b.unit(q.decal, words, .None, .None)?)
+    }
+    for h in t.hidden { units[0].push("(pin power_in line (at 0 0 0)(length 0)(hide yes)(name ${kicad_sexpr.quote(h.name)}(effects (font (size 1.27 1.27))))(number ${kicad_sexpr.quote(h.number)}(effects (font (size 1.27 1.27)))))") }
+    (units, name, unit)
+}
+
+/// The symbol's text, `X` for its name.
+fn pb_look_text(units: [Vec<str>], head: str, several: bool, reference: str) -> str {
+    let out = "(symbol \"X\"$head"
+    for f in first_fields() {
+        let g = f.clone()
+        if g.name == "Reference" { g.text = reference.clone(); g.hide = !reference.is_empty() }
+        out.push(flat_text(g.property(true)))
+    }
+    if several { out.push(flat_text(EaField { name: "ki_locked" }.property(true))) }
+    for u in 0..std.num.max(units.len(), 2) {
+        if u < units.len() && !units[u].is_empty() { out.push("(symbol \"X_${u}_0\""); for x in units[u] { out.push(x) }; out.push(")") }
+        if u > 0 { out.push("(symbol \"X_${u}_1\")") }
+    }
+    "$out)"
+}
+
+fn pb_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail broken("") } }
+
+fn PbBuild.place(mut b: PbBuild, q: PbPart, mut items: Vec<str>) fails { Broken } {
+    let (units, reference, unit) = b.look_of(q)?
+    let kind = b.p.types[q.kind].name.clone()
+    let head = "${if q.pin_names { "" } else { "(pin_names (hide yes))" }}${if q.pin_numbers { "" } else { "(pin_numbers (hide yes))" }}"
+    let same = head.clone()
+    for u in 0..units.len() { let rows = units[u].clone(); rows.sort(); for r in rows { same.push("$u $r\n") } }
+    let known = b.named.lookup(kind) ?? []
+    let name = ""
+    for k in known { if k.0 == same { name = k.1.clone(); break } }
+    if name.is_empty() {
+        name = if known.is_empty() { kind.clone() } else { "${kind}_${known.len()}" }
+        known.push((same, name.clone()))
+        b.named.insert(kind.clone(), known)
+        b.out.looks.insert("part/$kind/$name", pb_tree(pb_look_text(units, head, units.len() > 1, ""))?)
+    }
+    let pinned = units.any({ u => u.any({ r => r.starts_with("(pin ") }) })
+    let at = b.at(q.at)
+    let turn = match (q.angle % 3600 + 3600) % 3600 { 900 => 90i64, 1800 => 180, 2700 => 270, _ => 0 }
+    let body = pl_symbol("pads_import:$name", "part/$kind/$name", at, turn, (q.mirror % 4).to_i64(), unit, [], .List([]))
+    // Fields turn with their part.
+    let pose = sch_pose(body)
+    // Reference, value and three more are always there, and new ones follow.
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    for f in FIRST_FIELDS { names.push(f.clone()); texts.push(pb_bare_field(f, if f == "Reference" { reference.clone() } else { "" }, at, false)) }
+    let valued = q.fields.any({ f => lower_text(f.name) == "value" })
+    for f in q.fields {
+        if f.name == "*" { continue }
+        let word = lower_text(f.name)
+        if word == "part-type" && valued && !f.shown { continue }
+        let name = if word == "ref-des" { "Reference" } else if word == "value" || (word == "part-type" && !valued) { "Value" } else if word == "part-type" { "Part Type" } else { f.name.clone() }
+        if name.is_empty() { fail b.p.bad(f.src, "could not stage symbol field") }
+        let own = f.clone()
+        if name == "Reference" { own.value = reference.clone() }
+        let text = b.property(own, name, pose.put(pb_near(f.at)))?
+        let k: u64 = 0
+        while k < names.len() && names[k] != name { k += 1 }
+        if k < names.len() { texts[k] = text } else { names.push(name); texts.push(text) }
+    }
+    let base = flat_text(body)
+    let out = "${base[0..base.len() - 1]}${if pinned { "" } else { "(on_board no)" }}"
+    for t in texts { out.push(t) }
+    items.push("$out)")
+}
+
+/// Corners of a library drawing in mils, which KiCad has with y down.
+fn pb_mil_points(v: [(i64, i64)]) -> str { let s = ""; for c in v { s.push("(xy ${sch_mm(c.0 * 254)} ${sch_mm(-c.1 * 254)})") }; s }
+
+/// The symbol for a ground or power sign.
+fn pb_sign(l: PbLabel) -> (str, str) {
+    let name = if l.kind == "power" { "PADS_POWER_${l.which}" } else { match l.which { 1 => "PADS_GNDA", 2 => "PADS_GNDCH", _ => "PADS_GND" } }
+    // In mils, y up as in the library.
+    let lines: Vec<[(i64, i64)]> = if l.kind == "power" { match l.which { 1 | 3 => [[(0i64, 0i64), (0, 250)]], 4 => [[(0i64, 0i64), (0, 200)]], _ => [[(0i64, 0i64), (0, 100)]] } } else { match l.which {
+        1 => [[(0i64, 0i64), (0, -50), (-100, -50), (0, -200), (100, -50), (0, -50)]],
+        2 => [[(0i64, 0i64), (0, -100)], [(-100i64, -100i64), (100, -100)], [(-100i64, -100i64), (-150, -200)], [(0i64, -100i64), (-50, -200)], [(100i64, -100i64), (50, -200)]],
+        _ => [[(0i64, 0i64), (0, -100)], [(-100i64, -100i64), (100, -100)], [(-60i64, -150i64), (60, -150)], [(-20i64, -200i64), (20, -200)]],
+    } }
+    let rows: Vec<str> = []
+    // KiCad gives these numbers as its own, with y down.
+    for v in lines { rows.push("(polyline (pts ${pb_mil_points(v)})(stroke (width 0.254)(type solid))(fill (type none)))") }
+    if l.kind == "power" {
+        if l.which is 1 | 3 | 4 {
+            let top: i64 = if l.which == 4 { 200 } else { 250 }
+            rows.push("(polyline (pts ${pb_mil_points([(0i64, top), (-50, 100), (50, 100), (0, top)])})(stroke (width 0.254)(type solid))(fill (type outline)))")
+        } else { rows.push("(circle (center 0 -3.81)(radius 1.27)(stroke (width 0.254)(type solid))(fill (type none)))") }
+    }
+    rows.push("(pin power_in line (at 0 0 ${if l.kind == "power" { "90" } else { "270" }})(length 0)(hide yes)(name ${kicad_sexpr.quote(name)}(effects (font (size 1.27 1.27))))(number \"1\"(effects (font (size 1.27 1.27)))))")
+    (name, pb_look_text([rows], "(power global)(pin_names (hide yes))(pin_numbers (hide yes))", false, "#PWR"))
+}
+
+fn PbBuild.sign(mut b: PbBuild, l: PbLabel, mut items: Vec<str>) fails { Broken } {
+    let (name, text) = pb_sign(l)
+    if !b.out.looks.contains("sign/$name") { b.out.looks.insert("sign/$name", pb_tree(text)?) }
+    b.marks += 1
+    let digits = "${b.marks}"
+    while digits.len() < 4 { digits = "0$digits" }
+    let at = b.at(l.at)
+    let turn: i64 = if l.kind == "power" && l.which is 2 | 3 { 0 } else { 180 }
+    let base = flat_text(pl_symbol("pads_import:$name", "sign/$name", at, turn, 0, 1, [], .List([])))
+    let value = b.property(PbField { src: l.src.clone(), name: "Value", value: l.text.clone(), angle: l.text_angle, look: l.look.clone() }, "Value", b.at(plus(l.at, l.shift)))?
+    let out = "${base[0..base.len() - 1]}${pb_bare_field("Reference", "#PWR$digits", at, true)}$value"
+    for f in ["Footprint", "Datasheet", "Description"] { out.push(pb_bare_field(f, "", at, false)) }
+    items.push("$out)")
+}
+
+fn PbBuild.label(mut b: PbBuild, l: PbLabel, mut items: Vec<str>) fails { Broken } {
+    if l.kind is "ground" | "power" { b.sign(l, mut items)?; return }
+    if l.kind.is_empty() { return }
+    let at = b.at(l.at)
+    let (across, down, angle, shape) = (l.look.across, l.look.down, l.text_angle, "bidirectional")
+    if l.kind == "global" && l.decal >= 0 {
+        let d = b.p.decals[l.decal.to_u64()].clone()
+        let (low, high): (i64, i64) = (0x7fffffffffff, -0x7fffffffffff)
+        for g in d.shapes { if g.kind != "text" { for q in g.points { low = std.num.min(low, q.x); high = std.num.max(high, q.x) } } }
+        let left = low < 0 && high <= 0
+        if left || (low >= 0 && high > 0) {
+            let quarter = (((l.angle + if left { 1800 } else { 0 }) % 3600 + 3600) % 3600 + 450) / 900 % 4
+            across = if quarter < 2 { -1 } else { 1 }
+            down = 1
+            angle = if quarter % 2 == 0 { 0 } else { 900 }
+            if d.pins.len() == 1 { shape = match d.pins[0].kind { 1 => "output", 2 => "input", _ => shape } }
+        }
+    }
+    let hide = if l.look.shown { "" } else { "(hide yes)" }
+    let saved = pb_degrees(angle + if across > 0 { 1800 } else { 0 })
+    if l.kind == "global" {
+        items.push("(global_label ${kicad_sexpr.quote(l.text)}(shape $shape)(at ${pb_spot(at)} $saved as_told)$hide${b.effects(l.look, across, down)?}${pb_bare_field("Intersheetrefs", "$${INTERSHEET_REFS}", at, true)})")
+    } else { items.push("(label ${kicad_sexpr.quote(l.text)}(at ${pb_spot(at)} $saved as_told)$hide${b.effects(l.look, across, down)?})") }
+}
+
+/// A piece of a net's wire, whichever way it runs.
+fn pb_piece_key(net: u64, a: kicad_plot.P, c: kicad_plot.P) -> str { let (p, q) = if a.x < c.x || (a.x == c.x && a.y <= c.y) { (a, c) } else { (c, a) }; "$net ${p.x} ${p.y} ${q.x} ${q.y}" }
+fn pb_wire(kind: str, a: kicad_plot.P, c: kicad_plot.P, width: i64) -> str { "($kind (pts (xy ${pb_spot(a)})(xy ${pb_spot(c)}))${pb_stroke(width, "solid")})" }
+
+fn PbBuild.buses(mut b: PbBuild, sheet: u64, mut done: Set<str>, mut items: Vec<str>) fails { Broken } {
+    for u in b.p.buses.clone() {
+        if u.sheet != sheet { continue }
+        if u.points.len() < 2 { fail b.p.bad(u.src, "bus has inconsistent geometry") }
+        for i in 1..u.points.len() { items.push(pb_wire("bus", b.at(u.points[i - 1]), b.at(u.points[i]), pb_unit(b.p.bus_width))) }
+        let name = u.name.clone()
+        if !u.members.is_empty() { let all = ""; for m in u.members { if !all.is_empty() { all.push(" ") }; all.push(m) }; name = "$name{$all}" }
+        items.push("(label ${kicad_sexpr.quote(name)}(at ${pb_spot(b.at(u.points[0]))} 0)(effects (font (size 1.27 1.27))))")
+        for e in u.entries {
+            let next: Vec<kicad_plot.P> = []
+            for w in b.p.nets[e.net].wires {
+                let n = w.points.len()
+                if n < 2 { continue }
+                if alike(w.points[0], e.at) { next.push(w.points[1]) }
+                if alike(w.points[n - 1], e.at) { next.push(w.points[n - 2]) }
+            }
+            let src = PbSrc { what: "bus entry", table: 20, row: e.row, at: u.src.at, sheet: u.src.sheet }
+            if next.is_empty() { fail b.p.bad(src, "bus-entry geometry is unresolved") }
+            if next.len() != 1 { fail b.p.bad(src, "bus-entry geometry is ambiguous") }
+            let (a, z) = (b.at(e.at), b.at(next[0]))
+            let v = minus(z, a)
+            let span = std.num.max(size_of(v.x), size_of(v.y))
+            let long = std.num.min(span, 25400)
+            let size = if span == 0 { v } else { pt(v.x * long / span, v.y * long / span) }
+            items.push("(bus_entry (at ${pb_spot(a)})(size ${pb_spot(size)})(stroke (width 0)(type default)))")
+            if !alike(plus(a, size), z) { items.push(pb_wire("wire", plus(a, size), z, 0)) }
+            done.insert(pb_piece_key(e.net, e.at, next[0]))
+        }
+    }
+}
+
+fn PbBuild.wires(mut b: PbBuild, sheet: u64, done: Set<str>, mut items: Vec<str>) fails { Broken } {
+    // Where a net already has a sign of its own name.
+    let told: Set<str> = Set.new()
+    for l in b.p.labels { if l.sheet == sheet && l.kind is "global" | "power" | "ground" { told.insert("${l.at.x} ${l.at.y} ${l.text}") } }
+    for k in 0..b.p.nets.len() {
+        let g = b.p.nets[k].clone()
+        if g.sheet != sheet { continue }
+        for w in g.wires {
+            for i in 1..w.points.len() { if !done.contains(pb_piece_key(k, w.points[i - 1], w.points[i])) { items.push(pb_wire("wire", b.at(w.points[i - 1]), b.at(w.points[i]), 0)) } }
+            let at = w.points[0]
+            let pin = -1i64
+            for e in 0..w.ends.len() { if w.ends[e] is .Some(_) { pin = e.to_i64(); break } }
+            if pin >= 0 { at = if pin == 0 { w.points[0] } else { w.points[w.points.len() - 1] } }
+            else if done.contains(pb_piece_key(k, w.points[0], w.points[1])) { at = w.points[1] }
+            if told.contains("${at.x} ${at.y} ${g.name}") { continue }
+            let p = b.at(at)
+            items.push("(global_label ${kicad_sexpr.quote(g.name)}(shape bidirectional)(at ${pb_spot(p)} 0)(effects (font (size 0.001 0.001)))${pb_bare_field("Intersheetrefs", "$${INTERSHEET_REFS}", p, true)})")
+        }
+    }
+}
+
+/// Which fields of the title block go where in KiCad's.
+fn PbFile.title_places(p: PbFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    let rest: Vec<str> = []
+    let company = false
+    for f in p.title {
+        let name = lower_text(f.0)
+        let to = match name {
+            "title" => "TITLE", "revision" => "REVISION", "date" | "drawn date" => "ISSUE_DATE", "company name" => "COMPANY", "designed" => "COMMENT1", "des date" => "COMMENT2", "drawn by" => "COMMENT3",
+            "checked by" => "COMMENT4", "checked date" => "COMMENT5", "approved" => "COMMENT6", "app date" => "COMMENT7", "drawing number" => "COMMENT8", "scale" => "COMMENT9", _ => "",
+        }
+        if !to.is_empty() {
+            out.insert(name, to.clone())
+            taken.insert(to.clone())
+            if to == "COMPANY" && !f.1.is_empty() { company = true }
+        } else if name != "code" { rest.push(name) }
+    }
+    if !company { out.insert("code", "COMPANY") }
+    let n: u64 = 0
+    for name in rest {
+        if out.contains(name) { continue }
+        while n < 9 && taken.contains("COMMENT${n + 1}") { n += 1 }
+        if n == 9 { break }
+        n += 1
+        out.insert(name.clone(), "COMMENT$n")
+    }
+    out
+}
+
+fn PbFile.title_block(p: PbFile) -> str {
+    let places = p.title_places()
+    let held: Map<str, str> = Map.new()
+    for f in p.title { if places.lookup(lower_text(f.0)) is .Some(to) { if to != "COMPANY" || !f.1.is_empty() { held.insert(to, f.1.clone()) } } }
+    let out = ""
+    for (key, head) in [("TITLE", "title"), ("ISSUE_DATE", "date"), ("REVISION", "rev"), ("COMPANY", "company")] { let v = held.lookup(key) ?? ""; if !v.is_empty() { out.push("($head ${kicad_sexpr.quote(v)})") } }
+    for i in 1..10 { let v = held.lookup("COMMENT$i") ?? ""; if !v.is_empty() { out.push("(comment $i ${kicad_sexpr.quote(v)})") } }
+    if out.is_empty() { "" } else { "(title_block $out)" }
+}
+
+fn PbBuild.sheet(mut b: PbBuild, s: PbSheet, root: str) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let (wide, tall) = (b.p.page.x / 2, b.p.page.y / 2)
+    let items: Vec<str> = ["(uuid \"$root\")", "(paper \"User\" ${sch_mm(wide * 254)} ${sch_mm(tall * 254)})"]
+    b.high = tall * 254
+    let title = b.p.title_block()
+    if !title.is_empty() { items.push(title) }
+    for q in b.p.parts.clone() { if q.sheet == s.index { b.place(q, mut items)? } }
+    let done: Set<str> = Set.new()
+    b.buses(s.index, mut done, mut items)?
+    b.wires(s.index, done, mut items)?
+    for d in b.p.dots { if d.0 == s.index { items.push("(junction (at ${pb_spot(b.at(d.1))}))") } }
+    for l in b.p.labels.clone() { if l.sheet == s.index { b.label(l, mut items)? } }
+    for t in b.p.texts.clone() { if t.sheet == s.index { items.push(b.page_text(t.text, t.at, t.angle, t.look)?) } }
+    for g in b.p.drawn.clone() { if g.sheet == s.index { b.page_drawing(g, mut items)? } }
+    for q in b.p.pictures.clone() { if q.sheet == s.index { let x = b.picture(q)?; if !x.is_empty() { items.push(x) } } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { out.push(pb_tree(x)?) }
+    out
+}
+
+fn pb_file_name(name: str, k: u64, mut used: Set<str>) -> str {
+    let stem = name.clone()
+    for c in ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"] { if stem.contains(c) { stem = stem.replace(c, "_") } }
+    stem = trimmed_ends(stem)
+    if stem.is_empty() { stem = "pads_sheet_${k + 1}" }
+    let out = "$stem.kicad_sch"
+    let n: u64 = 2
+    while used.contains(out.lower()) { out = "${stem}_$n.kicad_sch"; n += 1 }
+    used.insert(out.lower())
+    out
+}
+
+/// Reads a PADS Logic schematic that its program saved in its own format. `places` says where fonts are: their letters are
+/// measured to get their size.
+pub fn read_sch_pads_binary(data: [u8], path: str, stem: str, places: kicad_plot.FontPlaces) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let p = read_pads_binary(data, path)?
+    let b = PbBuild { cells: p.cells(places), p, high: 0, out: SchDesign.new(), named: Map.new() }
+    let frame = b.worksheet()?
+    let order: Vec<(u64, u64)> = []
+    for s in b.p.sheets { order.push((s.id, s.index)) }
+    order.sort()
+    let single = order.len() == 1
+    let used: Set<str> = Set.new()
+    for k in 0..order.len() {
+        let s = b.p.sheets[order[k].1].clone()
+        let items = b.sheet(s, if k == 0 { "root" } else { "page-$k" })?
+        if k == 0 && !frame.is_empty() { items.push(pb_tree(frame)?) }
+        let file = if single { "$stem.kicad_sch" } else { pb_file_name(s.name, k, mut used) }
+        b.out.sheets.push(SchSheet { file, top: true, page: "${k + 1}", items: move items })
+    }
+    let notes = b.p.notes.clone()
+    notes.sort_by() { x, y => x.text.cmp(y.text) }
+    for n in notes { b.out.warnings.push("${b.p.line(n.src, n.text)}${if n.count > 1 { " (${n.count} occurrences)" } else { "" }}") }
+    b.out.clone()
+}
+
+/// The size in KiCad of a line cell of height 1 for every font a text is in.
+fn PbFile.cells(p: PbFile, places: kicad_plot.FontPlaces) -> Map<str, f64> needs { std.sys.Fs } {
+    let looks: Vec<PbLook> = []
+    for d in p.decals {
+        for g in d.shapes { if g.kind == "text" { looks.push(g.look.clone()) } }
+        for q in d.pins { looks.push(q.name_look.plain()); looks.push(q.number_look.plain()) }
+    }
+    for q in p.parts { for f in q.fields { looks.push(f.look.clone()) } }
+    for l in p.labels { looks.push(l.look.clone()) }
+    for t in p.texts { looks.push(t.look.clone()) }
+    for g in p.drawn { if g.kind == "text" { looks.push(g.look.clone()) } }
+    for f in p.frames { for g in f.shapes { if g.kind == "text" { looks.push(g.look.clone()) } } }
+    let out: Map<str, f64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let fonts = kicad_plot.Font.new()
+    for k in looks {
+        let face = p.face_of(k)
+        let key = pb_cell_key(face, k.bold, k.italic)
+        if face.is_empty() || seen.contains(key) { continue }
+        seen.insert(key.clone())
+        if fonts.cell_size(face, k.bold, k.italic, places) is .Some(v) { out.insert(key, v) }
+    }
+    out
+}

@@ -1,0 +1,612 @@
+namespace kicad_import
+
+// The sheets of a binary PADS Logic schematic: drawings, decals, part types, parts and wiring. Follows KiCad's PADS_SCH_BINARY_PARSER.
+
+fn pb_across(just: u64) -> i64 { if just & 4 != 0 { 0 } else if just & 1 != 0 { 1 } else { -1 } }
+fn pb_down(just: u64) -> i64 { if just & 8 != 0 { 0 } else if just & 2 != 0 { -1 } else { 1 } }
+/// The sides change places when a field stands upright.
+fn pb_sides(just: u64, angle: i64) -> u64 { if angle / 900 % 2 == 0 { just } else { just & 0xfffc | (just & 1) << 1 | (just & 2) >> 1 } }
+
+fn PbFile.tables(p: PbFile, sheet: u64) -> PbTables {
+    let at = p.blocks[sheet] + 20
+    let t = PbTables { sheet, rows: [0], used: [0], base: [0] }
+    let from = at + 24 * 28
+    for i in 0..23u64 {
+        t.rows.push(p.u32(at + i * 28 + 12))
+        t.used.push(p.u32(at + i * 28 + 16))
+        t.base.push(from)
+        from += t.used[i + 1]
+    }
+    t
+}
+
+fn PbTables.src(t: PbTables, what: str, table: u64, row: u64, at: u64) -> PbSrc { PbSrc { what: what.clone(), table: table.to_i64(), row, at, sheet: t.sheet.to_i64() } }
+
+fn PbFile.fixed(p: PbFile, t: PbTables, table: u64, wide: u64) fails { Broken } {
+    if t.used[table] != t.rows[table] * wide { fail p.bad(t.src("controller directory", table, 0, t.base[table]), "controller byte count does not match $wide-byte records") }
+}
+
+fn PbFile.read_sheet(mut p: PbFile, sheet: u64) fails { Broken } {
+    let t = p.tables(sheet)
+    if t.used[1] != t.rows[1] * 32 { fail p.bad(t.src("text controller", 1, 0, t.base[1]), "text-controller byte count does not match 32-byte records") }
+    if p.version == 12 {
+        // KiCad does not know the records of the older format.
+        for k in 1..24u64 {
+            if k > 2 && t.used[k] == 0 { continue }
+            p.note(t.src(if k == 1 { "text controller" } else if k == 2 { "text string controller" } else { "definition controller" }, k, 0, t.base[k]), "PADS controller payload retained without schematic construction")
+        }
+        return
+    }
+    p.free_texts(t)?
+    for (k, wide) in [(3u64, 80u64), (4, 6), (5, 6), (6, 14), (7, 108), (8, 26), (9, 76), (10, 12), (11, 24), (12, 64)] { p.fixed(t, k, wide)? }
+    p.read_drawings(mut t)?
+    p.read_types(t)?
+    for (k, wide) in [(15u64, 136u64), (16, 12), (17, 24)] { p.fixed(t, k, wide)? }
+    p.read_parts(t)?
+    for (k, wide) in [(18u64, 44u64), (19, 12), (20, 32), (21, 40), (22, 8), (23, 48)] { p.fixed(t, k, wide)? }
+    p.read_wiring(t)?
+}
+
+fn PbFile.free_texts(mut p: PbFile, t: PbTables) fails { Broken } {
+    for i in 0..t.rows[1] {
+        let at = t.base[1] + i * 32
+        if p.u16(at + 24) != p.u16(at + 26) { continue }
+        let src = t.src("free text", 1, i, at)
+        let from = p.u32(at + 8)
+        let long = p.u16(at + 20)
+        if from > t.used[2] { fail p.bad(t.src("free text", 1, i, at + 8), "free-text string offset leaves controller 2") }
+        if long == 0 || long > t.used[2] - from { fail p.bad(t.src("free text", 1, i, at + 20), "free-text string length leaves controller 2") }
+        let word = t.base[2] + from
+        if p.d[word + long - 1] != 0 { fail p.bad(t.src("free text string terminator", 2, i, word + long - 1), "free-text string is not NUL terminated") }
+        let just = p.u16(at + 18)
+        // These alone have their height and pen in whole numbers of half mils.
+        let look = PbLook { src: src.clone(), height: p.u16(at + 22).to_i64(), width: p.u8(at + 30).to_i64(), across: pb_across(just), down: pb_down(just), shown: p.u8(at + 31) & 1 == 0 }
+        p.font(p.i16(at), false, src, mut look)?
+        p.texts.push(PbText { sheet: t.sheet, text: pb_western(p.d[word..word + long - 1]), at: p.spot(at + 12), angle: p.turn(at + 16), look })
+    }
+}
+
+/// A text of a decal or of a drawing on the page.
+fn PbFile.drawn_text(p: PbFile, t: PbTables, row: u64, what: str) -> PbShape fails { Broken } {
+    let at = t.base[1] + row * 32
+    // KiCad calls a text of the page so only once it is read.
+    let src = t.src(if what == "page text" { "embedded symbol text" } else { what }, 1, row, at)
+    let from = p.u32(at + 8)
+    let long = p.u16(at + 20)
+    if row >= t.rows[1] { fail p.bad(src, "definition field handle leaves controller 1") }
+    if long == 0 || from > t.used[2] || long > t.used[2] - from || p.d[t.base[2] + from + long - 1] != 0 { fail p.bad(src, "definition field string leaves controller 2") }
+    let word = t.base[2] + from
+    let just = p.u16(at + 18)
+    let font = p.i16(at + 28)
+    let look = PbLook { src: src.clone(), height: p.u16(at + 22).to_i64() * 2, width: p.u8(at + 30).to_i64() * 2, font: if what == "page text" || font == -1 || font == -4 { "Default Font" } else { "" }, across: pb_across(just), down: pb_down(just) }
+    src.what = what.clone()
+    PbShape { src, kind: "text", points: [p.near(at + 12)], text: pb_western(p.d[word..word + long - 1]), look, angle: p.turn(at + 16), sheet: t.sheet }
+}
+
+/// One line, circle or arc. `first` is its first corner, `arc` its place in the table of arcs.
+fn PbFile.piece(mut p: PbFile, t: PbTables, row: u64, first: u64, arc: Option<u64>, on_page: bool) -> PbShape fails { Broken } {
+    let at = t.base[4] + row * 6
+    let src = t.src(if on_page { "page graphic" } else { "symbol graphic" }, 4, row, at)
+    let count = p.u16(at + 2)
+    let s = PbShape { src: src.clone(), look: PbLook { src: src.clone() }, sheet: t.sheet }
+    let pen = p.u8(at + 4)
+    match pen { 1 | 2 | 5 | 7 | 8 | 10 | 11 | 15 | 20 | 25 | 30 | 31 | 40 => { s.width = pen.to_i64() * 2 }, _ => p.note(t.src(src.what, 4, row, at + 4), "unproved graphic stroke width preserved; using hairline") }
+    if on_page {
+        let style = p.u8(at + 1)
+        match style { 255 => {}, 0 => { s.style = "dash" }, 1 => { s.style = "dot" }, _ => { p.note(src, "unknown page graphic line style $style preserved"); s.style = "default" } }
+    }
+    let kind = p.u8(at)
+    match kind {
+        0 => { s.kind = if count == 2 { "line" } else { "polyline" } },
+        1 => { s.kind = "polyline" },
+        2 => { s.kind = "circle" },
+        4 => { s.kind = "polyline"; s.full = true },
+        _ => { p.note(src, "unknown ${src.what} kind $kind preserved"); s.kind = "polyline" },
+    }
+    for i in 0..count { s.points.push(p.near(t.base[5] + (first + i) * 6)) }
+    if !on_page && kind == 1 && count == 5 && alike(s.points[0], s.points[4]) {
+        let (lo, hi) = (s.points[0], s.points[0])
+        for q in s.points { if q.x < lo.x { lo.x = q.x }; if q.y < lo.y { lo.y = q.y }; if q.x > hi.x { hi.x = q.x }; if q.y > hi.y { hi.y = q.y } }
+        let square = true
+        for q in s.points { if (q.x != lo.x && q.x != hi.x) || (q.y != lo.y && q.y != hi.y) { square = false } }
+        if square { s.kind = "rectangle"; s.points = [lo, hi] }
+    }
+    if kind == 0 && p.i16(t.base[5] + first * 6 + 4) >= 0 {
+        let .Some(n) = arc else { fail p.bad(src, if on_page { "page arc has no controller-6 record" } else { "symbol arc has no controller-6 record" }) }
+        let a = t.base[6] + n * 14
+        s.kind = "arc"
+        s.sweep = p.u16(a).to_i64()
+        s.clockwise = p.i16(a + 2) < 0
+        s.begin = p.near(a + 6)
+        s.end = p.near(a + 10)
+        s.center = kicad_plot.P { x: (s.begin.x + s.end.x) / 2, y: (s.begin.y + s.end.y) / 2 }
+    }
+    s
+}
+
+fn PbShape.shifted(mut s: PbShape, by: kicad_plot.P) {
+    for i in 0..s.points.len() { s.points[i] = s.points[i].by(by.x, by.y) }
+    if s.kind == "arc" { s.begin = s.begin.by(by.x, by.y); s.end = s.end.by(by.x, by.y); s.center = s.center.by(by.x, by.y) }
+}
+
+fn PbLook.like(a: PbLook, b: PbLook) -> bool {
+    a.height == b.height && a.width == b.width && a.font == b.font && a.across == b.across && a.down == b.down && a.bold == b.bold && a.italic == b.italic && a.under == b.under && a.shown == b.shown
+}
+
+fn pb_same_points(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if !alike(a[i], b[i]) { return false } }; true }
+
+fn PbShape.like(a: PbShape, b: PbShape) -> bool {
+    a.kind == b.kind && a.text == b.text && a.style == b.style && a.width == b.width && a.full == b.full && a.look.like(b.look) && a.angle == b.angle && a.sweep == b.sweep && a.clockwise == b.clockwise
+        && alike(a.center, b.center) && alike(a.begin, b.begin) && alike(a.end, b.end) && pb_same_points(a.points, b.points)
+}
+
+fn pb_like(a: [PbShape], b: [PbShape]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].like(b[i]) { return false } }
+    true
+}
+
+/// The drawings of a list, without its texts, or its texts alone.
+fn pb_only(all: [PbShape], texts: bool) -> Vec<PbShape> {
+    let out: Vec<PbShape> = []
+    for s in all { if (s.kind == "text") == texts { out.push(s.clone()) } }
+    out
+}
+
+fn PbFrame.like(a: PbFrame, b: PbFrame) -> bool {
+    if !pb_like(pb_only(a.shapes, false), pb_only(b.shapes, false)) { return false }
+    let (x, y) = (pb_only(a.shapes, true), pb_only(b.shapes, true))
+    if x.len() != y.len() { return false }
+    let used: Vec<bool> = Vec.filled(y.len(), false)
+    for s in x {
+        let found = false
+        for i in 0..y.len() { if !used[i] && s.like(y[i]) { used[i] = true; found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+/// Decals and drawings on the page share their tables.
+fn PbFile.read_drawings(mut p: PbFile, mut t: PbTables) fails { Broken } {
+    let n = t.rows[3]
+    let pieces: Vec<u64> = []
+    let sum: u64 = 0
+    for i in 0..n { pieces.push(sum); sum += p.u16(t.base[3] + i * 80 + 0x2a) }
+    if sum != t.rows[4] { fail p.bad(t.src("symbol definition", 3, 0, t.base[3]), "symbol graphic-piece counts leave controller 4") }
+    pieces.push(sum)
+    let corners: Vec<u64> = []
+    let at: u64 = 0
+    for i in 0..t.rows[4] { corners.push(at); at += p.u16(t.base[4] + i * 6 + 2) }
+    if at != t.rows[5] { fail p.bad(t.src("symbol piece", 4, 0, t.base[4]), "symbol piece vertex counts do not consume controller 5") }
+    corners.push(at)
+    for i in 0..n {
+        let row = t.base[3] + i * 80
+        let from = p.u32(row + 0x34)
+        let to = if i + 1 < n { p.u32(row + 80 + 0x34) } else { t.rows[5] }
+        let (a, b) = (pieces[i], pieces[i + 1])
+        if !(a == b && from == to) && !(a < b && corners[a] == from && corners[b] == to) { fail p.bad(t.src("symbol definition", 3, i, row), "symbol piece/vertex ownership mismatch") }
+    }
+    let arcs: Vec<Option<u64>> = []
+    let seen: u64 = 0
+    for i in 0..t.rows[4] {
+        let first: Option<u64> = .None
+        for k in corners[i]..corners[i + 1] { if p.i16(t.base[5] + k * 6 + 4) >= 0 { if first is .None { first = .Some(seen) }; seen += 1 } }
+        arcs.push(first)
+    }
+    if seen != t.rows[6] { fail p.bad(t.src("symbol arc", 6, seen, t.base[6]), "arc markers do not consume controller 6") }
+    let groups: Vec<u64> = []
+    for i in 0..n {
+        let row = t.base[3] + i * 80
+        let src = t.src("symbol definition", 3, i, row)
+        let name = p.word(row, 38, src)?
+        let class = p.u8(row + 0x29)
+        t.decals.push(-1)
+        if class == 0 {
+            let texts = p.u16(row + 64)
+            let owns = texts == 0 || (texts <= t.rows[1] && p.u16(row + 66) < t.rows[1])
+            let origin = p.spot(row + 60)
+            for k in pieces[i]..pieces[i + 1] {
+                let s = p.piece(t, k, corners[k], arcs[k], true)?
+                s.shifted(origin)
+                s.group = name.clone()
+                s.frame = pieces[i + 1] - pieces[i] == 69 && texts == 58
+                if !owns { p.note(t.src("symbol definition", 3, i, row + 64), "unsupported class-zero drawing text relationship preserved") }
+                p.drawn.push(move s)
+            }
+            if owns { groups.push(i) }
+        } else if class == 6 {
+            let d = PbDecal { src, name }
+            for k in pieces[i]..pieces[i + 1] { d.shapes.push(p.piece(t, k, corners[k], arcs[k], false)?) }
+            t.decals[i] = p.decals.len().to_i64()
+            p.decals.push(move d)
+        }
+    }
+    let used = p.read_used(t)?
+    for g in groups { p.page_texts(t, g)? }
+    p.drop_known_frames()
+    // Texts belong to a decal from its first one to where the next decal starts.
+    used.sort_by() { a, b => a.0.cmp(b.0) }
+    for i in 0..used.len() {
+        let (from, row, decal) = (used[i].0, used[i].1, used[i].2)
+        if i > 0 && used[i - 1].0 == from {
+            let was = used[i - 1].1
+            fail p.bad(t.src("used decal", 7, row, t.base[7] + row * 108), "duplicate field ID; first at v0x${pb_hex(p.version, 4)} used decal controller 7 record $was sheet ${t.sheet} offset 0x${pb_hex(t.base[7] + was * 108, 1)}")
+        }
+        let here = t.base[3] + p.u32(t.base[7] + row * 108 + 48) * 80
+        let count = p.u16(here + 0x40)
+        if count != 0 {
+            let last = p.u16(here + 0x42)
+            if count > t.rows[1] || last >= t.rows[1] { fail p.bad(p.decals[decal].src, "embedded definition text ownership leaves controller 1") }
+            let first = last + t.rows[1] + 1 - count
+            for k in 0..count { let s = p.drawn_text(t, (first + k) % t.rows[1], "embedded symbol text")?; p.decals[decal].shapes.push(move s) }
+        }
+        let end = if i + 1 < used.len() { used[i + 1].0 } else { t.rows[1] }
+        for k in from..end { let _ = p.drawn_text(t, k, "definition field")? }
+    }
+}
+
+/// The decal that a row of the table of used decals stands for.
+fn PbFile.used_decal(p: PbFile, t: PbTables, row: u64) -> Option<u64> {
+    if row >= t.rows[7] { return .None }
+    let k = p.u32(t.base[7] + row * 108 + 48)
+    if k >= t.decals.len() || t.decals[k] < 0 { .None } else { .Some(t.decals[k].to_u64()) }
+}
+/// The same for a gate, where a row without a name counts for nothing.
+fn PbFile.gate_decal(p: PbFile, t: PbTables, row: u64) -> Option<u64> { if row < t.rows[7] && p.u8(t.base[7] + row * 108) == 0 { .None } else { p.used_decal(t, row) } }
+
+/// Gives decals their pins. Answers where the texts of each start: first text, row, decal.
+fn PbFile.read_used(mut p: PbFile, t: PbTables) -> Vec<(u64, u64, u64)> fails { Broken } {
+    let out: Vec<(u64, u64, u64)> = []
+    let taken: Vec<Option<PbSrc>> = Vec.filled(t.rows[8], .None)
+    for i in 0..t.rows[7] {
+        let at = t.base[7] + i * 108
+        let src = t.src("used decal", 7, i, at)
+        let name = p.word(at, 40, src)?
+        let k = p.u32(at + 48)
+        if name.is_empty() || k == PB_NONE { continue }
+        if k >= t.rows[3] { fail p.bad(src, "unresolved symbol definition reference") }
+        let row = t.base[3] + k * 80
+        if p.word(row, 38, t.src("symbol definition", 3, k, row))? != name { fail p.bad(src, if p.u8(row + 0x29) == 6 { "used-decal handle name mismatch" } else { "used-decal handle targets wrong object class" }) }
+        let .Some(decal) = p.used_decal(t, i) else { continue }
+        let texts = p.u32(at + 52)
+        if p.u16(row + 0x40) != 0 && texts > t.rows[1] && texts < 0x80000000 { fail p.bad(src, "embedded definition text handle leaves controller 1") }
+        let (first, count) = (p.u16(at + 44), p.u8(at + 42))
+        if first + count > t.rows[8] { fail p.bad(src, "used-decal terminal slice leaves controller 8") }
+        for n in first..first + count {
+            let pin = p.read_pin(t, at, n)?
+            if taken[n] is .Some(was) { fail p.bad(pin.src, "duplicate pin ID ${t.sheet * 0x100000 + 0x10000 + n}; first at v0x${pb_hex(p.version, 4)} symbol pin controller 8 record $n sheet ${t.sheet} offset 0x${pb_hex(was.at, 1)}") }
+            taken[n] = .Some(pin.src.clone())
+            p.decals[decal].pins.push(move pin)
+        }
+        if texts < t.rows[1] { out.push((texts, i, decal)) }
+    }
+    out
+}
+
+fn PbFile.pin_font(p: PbFile, at: u64) -> str { let h = p.i16(at); if h == -1 || h == -4 { "Default Font" } else { "" } }
+
+fn PbFile.read_pin(mut p: PbFile, t: PbTables, decal: u64, row: u64) -> PbPin fails { Broken } {
+    let at = t.base[8] + row * 26
+    let src = t.src("symbol pin", 8, row, at)
+    let look = p.u16(at + 22)
+    let places = p.u16(at + 24) & 0xf00
+    let pin = PbPin {
+        row, src: src.clone(), at: p.near(at + 2), side: (look & 6) >> 1, angle: if look & 1 != 0 { 900 } else { 0 },
+        number_look: PbLook { src: src.clone(), height: p.u16(decal + 92).to_i64() * 2, width: p.u8(decal + 98).to_i64() * 2, font: p.pin_font(decal + 104) },
+        name_look: PbLook { src: src.clone(), height: p.u16(decal + 94).to_i64() * 2, width: p.u8(decal + 99).to_i64() * 2, font: p.pin_font(decal + 106) }
+    }
+    if look & 0xf8 != 0 { p.note(src, "unknown terminal side $look preserved") }
+    match places { 0 | 0x800 | 0x400 | 0xc00 | 0x500 | 0xd00 | 0xf00 => {}, _ => p.note(src, "unknown terminal name-offset presentation $places preserved") }
+    match places { 0 | 0x800 | 0xc00 | 0xd00 | 0xf00 => {}, _ => p.note(src, "unknown terminal number-offset presentation $places preserved") }
+    let handle = p.u16(at)
+    if handle == 0xffff { return pin }
+    let .Some(k) = p.used_decal(t, handle) else { fail p.bad(src, "unresolved pin-decal handle") }
+    pin.decal = p.decals[k].name.clone()
+    for s in p.decals[k].shapes {
+        let here = false
+        for q in s.points { if q.x == 0 && q.y == 0 { here = true } }
+        if here { for q in s.points { for v in [q.x, q.y] { let v = if v < 0 { -v } else { v }; if v > pin.long { pin.long = v } } } }
+    }
+    if pin.long == 0 { p.note(src, "PADS property 'pin_length' retained with unsupported disposition") }
+    pin.style = match pin.decal { "PINB" | "PINORB" | "PINIEB" => 1, "PCLK" => 2, "PCLKB" => 3, _ => 0 }
+    pin
+}
+
+/// The texts of a drawing on the page. A drawing that is a page frame with a title block becomes the drawing sheet.
+fn PbFile.page_texts(mut p: PbFile, t: PbTables, group: u64) fails { Broken } {
+    let row = t.base[3] + group * 80
+    let src = t.src("page graphic group", 3, group, row)
+    let name = p.word(row, 38, src)?
+    let count = p.u16(row + 64)
+    let origin = p.spot(row + 60)
+    let order: Vec<u64> = []
+    let been: Set<u64> = Set.new()
+    let at = p.u16(row + 66)
+    for k in 0..count {
+        if at >= t.rows[1] { fail p.bad(src, "page-text predecessor leaves controller 1") }
+        if been.contains(at) { fail p.bad(src, "page-text predecessor repeats controller 1 record") }
+        been.insert(at)
+        order.push(at)
+        if k + 1 < count { at = p.u16(t.base[1] + at * 32 + 24) }
+    }
+    order.reverse()
+    for k in order {
+        let s = p.drawn_text(t, k, "page text")?
+        s.shifted(origin)
+        s.group = name.clone()
+        s.frame = p.u16(row + 42) == 69 && count == 58
+        p.drawn.push(move s)
+    }
+    let (digits, letters, texts, lines) = (0u64, 0u64, 0u64, 0u64)
+    let (title, number, revision) = (false, false, false)
+    for s in p.drawn {
+        if s.sheet != t.sheet || s.group != name { continue }
+        if s.kind != "text" { lines += 1; continue }
+        texts += 1
+        let w = s.text.upper()
+        if w.len() == 1 && is_digit(w.byte(0)) { digits += 1 }
+        if w.len() == 1 && w.byte(0) >= 'A' && w.byte(0) <= 'Z' { letters += 1 }
+        if w == "TITLE" || w.starts_with("TITLE:") { title = true }
+        if w == "SHEET NUMBER" || w == "NUMBER OF SHEETS" || w.starts_with("SHEET:") { number = true }
+        if w == "REVISION" || w.starts_with("REV:") || w.starts_with("REVISION ") { revision = true }
+    }
+    if lines < 30 || texts < 30 || digits < 4 || letters < 4 || !title || !number || !revision { return }
+    let f = PbFrame { src: src.clone(), sheet: t.sheet, name: name.clone(), shapes: [] }
+    let rest: Vec<PbShape> = []
+    for s in p.drawn { if s.sheet == t.sheet && s.group == name { f.shapes.push(s.clone()) } else { rest.push(s.clone()) } }
+    p.drawn = move rest
+    for o in p.frames { if o.sheet == t.sheet {
+        if !o.like(f) {
+            p.note(src, "distinct worksheet layout preserved as schematic page graphics")
+            for s in f.shapes { p.drawn.push(s.clone()) }
+        }
+        return
+    } }
+    p.frames.push(move f)
+}
+
+/// Drawings that are the same as the frame of the design are not drawn again.
+fn PbFile.drop_known_frames(mut p: PbFile) {
+    let lines: Vec<PbShape> = []
+    let known = false
+    for f in p.frames { if !known && f.name == "DRW5982" { known = true; lines = pb_only(f.shapes, false) } }
+    if !known { return }
+    let groups: Vec<(u64, str)> = []
+    for s in p.drawn { if s.frame && s.kind != "text" {
+        let old = false
+        for g in groups { if g.0 == s.sheet && g.1 == s.group { old = true } }
+        if !old { groups.push((s.sheet, s.group.clone())) }
+    } }
+    for g in groups {
+        let own: Vec<PbShape> = []
+        for s in p.drawn { if s.frame && s.kind != "text" && s.sheet == g.0 && s.group == g.1 { own.push(s.clone()) } }
+        if !pb_like(own, lines) { continue }
+        let rest: Vec<PbShape> = []
+        for s in p.drawn { if !(s.frame && s.sheet == g.0 && s.group == g.1) { rest.push(s.clone()) } }
+        p.drawn = move rest
+    }
+}
+
+fn PbFile.pin_kind(mut p: PbFile, at: u64, src: PbSrc) -> u64 {
+    let c = p.u8(at)
+    match c.to_u8() {
+        'U' => 0, 'L' => 1, 'S' => 2, 'B' => 3, 'T' => 4, 'C' => 5, 'E' => 6, 'P' | 'G' => 7, 'Z' => 8,
+        _ => { p.note(src, "unknown pin electrical type $c preserved"); 8 },
+    }
+}
+
+fn PbFile.type_pin(mut p: PbFile, t: PbTables, row: u64, names: u64, what: str, name_what: str) -> PbWord fails { Broken } {
+    let at = t.base[11] + row * 24
+    let src = t.src(what, 11, row, at)
+    let number = p.word(at + 4, 16, t.src(what, 11, row, at + 4))?
+    let from = p.u32(at)
+    let name = ""
+    if from != PB_NONE {
+        if from >= t.used[14] - names { fail p.bad(src, "pin-name offset leaves controller 14") }
+        let here = t.base[14] + names + from
+        name = p.word(here, t.used[14] - names - from, t.src(name_what, 14, row, here))?
+    }
+    PbWord { number, name, kind: p.pin_kind(at + 21, src) }
+}
+
+fn PbFile.read_types(mut p: PbFile, t: PbTables) fails { Broken } {
+    let hidden: u64 = 0
+    let n = t.rows[9]
+    for i in 0..n {
+        let at = t.base[9] + i * 76
+        let src = t.src("part type", 9, i, at)
+        let kind = PbType { sheet: t.sheet, row: i, name: p.word(at, 44, src)? }
+        let (gate, pin, names) = (p.u32(at + 44), p.u32(at + 48), p.u32(at + 60))
+        let gate_end = if i + 1 < n { p.u32(at + 76 + 44) } else { t.rows[10] }
+        let pin_end = if i + 1 < n { p.u32(at + 76 + 48) } else { t.rows[11] }
+        if gate > gate_end || gate_end > t.rows[10] || pin > pin_end || pin_end > t.rows[11] { fail p.bad(src, "part-type gate or pin slice leaves its controller") }
+        if p.u16(at + 68) != gate_end - gate { fail p.bad(src, "stored gate count does not match controller-10 slice") }
+        if names > t.used[14] { fail p.bad(src, "part-type pin-name base leaves controller 14") }
+        let unit: i64 = 0
+        for k in gate..gate_end {
+            let row = t.base[10] + k * 12
+            let from = t.src("gate", 10, k, row)
+            let count = p.u16(row + 8)
+            if count == 0 { continue }
+            unit += 1
+            let g = PbGate { src: from.clone(), unit }
+            let main = p.u16(row)
+            let .Some(decal) = p.gate_decal(t, main) else {
+                // The decals that follow each stand for one pin of a connector.
+                let group = main == 0xffff && k + 1 < gate_end
+                for m in k + 1..gate_end { if p.u16(t.base[10] + m * 12 + 8) != 0 || p.gate_decal(t, p.u16(t.base[10] + m * 12)) is .None { group = false } }
+                if !group || pin + count > pin_end { fail p.bad(from, "unresolved symbol definition reference") }
+                for m in k + 1..gate_end { if p.gate_decal(t, p.u16(t.base[10] + m * 12)) is .Some(d) { g.members.push(d) } }
+                for _ in 0..count { g.connectors.push(p.type_pin(t, pin, names, "connector logical pin", "connector pin name")?); pin += 1 }
+                kind.gates.push(move g)
+                continue
+            }
+            g.decal = decal.to_i64()
+            for o in 1..4u64 {
+                let h = p.u16(row + o * 2)
+                if h == 0xffff { continue }
+                g.others.push(p.gate_decal(t, h) ?? fail p.bad(from, "unresolved alternate symbol definition reference"))
+            }
+            if pin + count > pin_end || count > p.decals[decal].pins.len() { fail p.bad(from, "gate pin slice leaves part type or symbol definition") }
+            for m in 0..count {
+                let w = p.type_pin(t, pin, names, "part pin", "pin name")?
+                pin += 1
+                // Of the types that share a decal the last one names its pins.
+                p.decals[decal].pins[m].number = w.number.clone()
+                p.decals[decal].pins[m].name = w.name.clone()
+                p.decals[decal].pins[m].kind = w.kind
+                g.pins.push(move w)
+            }
+            kind.gates.push(move g)
+        }
+        if pin != pin_end { fail p.bad(src, "part-type gates do not consume its pin slice") }
+        let count = p.u16(at + 70)
+        if hidden + count > t.rows[12] { fail p.bad(src, "part-type signal-pin slice leaves controller 12") }
+        for _ in 0..count {
+            let row = t.base[12] + hidden * 64
+            let number = p.word(row, 16, t.src("signal pin", 12, hidden, row))?
+            kind.hidden.push(PbWord { number, name: p.word(row + 16, 48, t.src("signal pin", 12, hidden, row + 16))? })
+            hidden += 1
+        }
+        p.types.push(move kind)
+    }
+    if hidden != t.rows[12] { fail p.bad(t.src("signal pin", 12, hidden, t.base[12]), "unowned signal-pin record") }
+}
+
+/// `NAME\x01VALUE` of the design's attributes.
+fn PbFile.attribute(p: PbFile, row: u64, valued: bool) -> (str, str, PbSrc) fails { Broken } {
+    if row >= p.rows[7] { fail p.bad(PbSrc { what: "attribute offset", table: 7, row, at: p.base[7] }, "attribute offset index leaves outer controller 7") }
+    let from = p.u32(p.base[7] + row * 4)
+    let src = PbSrc { what: "placement attribute", table: 2, row, at: p.base[2] + from }
+    if from >= p.used[2] { fail p.bad(src, "attribute string offset leaves outer controller 2") }
+    let end = src.at
+    while end < p.base[2] + p.used[2] && p.d[end] != 0 { end += 1 }
+    if end == p.base[2] + p.used[2] { fail p.bad(src, "placement attribute is not NUL terminated") }
+    let cut = src.at
+    while cut < end && p.d[cut] != 1 { cut += 1 }
+    if valued && cut == end { fail p.bad(src, "placement attribute lacks key/value separator") }
+    (pb_western(p.d[src.at..cut]), if cut < end { pb_western(p.d[cut + 1..end]) } else { "" }, src)
+}
+
+fn PbFile.read_parts(mut p: PbFile, t: PbTables) fails { Broken } {
+    let (pin, extra): (u64, u64) = (0, 0)
+    let first: u64 = p.types.len()
+    while first > 0 && p.types[first - 1].sheet == t.sheet { first -= 1 }
+    for i in 0..t.rows[15] {
+        let at = t.base[15] + i * 136
+        let src = t.src("placement", 15, i, at)
+        let row = p.u16(at + 0x42)
+        if first + row >= p.types.len() { fail p.bad(src, if row < t.decals.len() && t.decals[row] >= 0 { "placement part-type handle targets definition object class" } else { "unresolved placement part-type reference" }) }
+        let kind = first + row
+        let group = p.u32(at + 0x1c)
+        if group >= p.rows[6] { fail p.bad(src, "placement component-group handle leaves outer controller 6") }
+        let names = p.u32(p.base[6] + group * 24)
+        let count = p.u16(p.base[6] + group * 24 + 20)
+        if count < 2 || names > p.rows[7] || count > p.rows[7] - names { fail p.bad(src, "placement component-group attribute slice leaves controller 7") }
+        if p.attribute(names + 1, false)?.0 != p.types[kind].name { fail p.bad(src, "placement component-group targets wrong part-type object class") }
+        let handle = p.u16(at + 0x44)
+        if handle >= t.rows[7] { fail p.bad(src, "unresolved placement decal reference") }
+        let decal = p.used_decal(t, handle) ?? fail p.bad(src, "placement decal targets wrong definition object class")
+        let unit = p.u16(at + 0x4a)
+        let gates = p.types[kind].gates.clone()
+        let gate: Option<PbGate> = .None
+        if unit < gates.len() { gate = .Some(gates[unit].clone()) } else if gates.len() == 1 && !gates[0].members.is_empty() { gate = .Some(gates[0].clone()) }
+        else if !(gates.is_empty() && unit == 0 && p.decals[decal].pins.is_empty()) { fail p.bad(src, if unit < t.decals.len() && t.decals[unit] >= 0 { "placement gate handle targets definition object class" } else { "unresolved placement gate reference" }) }
+        if gate is .Some(g) {
+            if g.decal != decal.to_i64() && !g.others.contains(decal) && !g.members.contains(decal) { fail p.bad(src, "placement decal and gate reference target different object classes") }
+        }
+        let pins = p.u16(at + 0x4c)
+        if p.u32(at + 0x14) != pin || pins > t.rows[16] - pin || pins != p.decals[decal].pins.len() { fail p.bad(src, "placement pin ownership does not match controller 16") }
+        let shown = p.u8(at + 0x87)
+        let q = PbPart { src: src.clone(), sheet: t.sheet, row: i, kind, decal, unit: unit.to_i64() + 1, at: p.spot(at + 0x20), angle: p.turn(at + 0x24), mirror: p.u16(at + 0x26), pin_names: shown & 8 == 0, pin_numbers: shown & 16 == 0 }
+        match p.u16(at + 0x24) { 0 | 900 | 1800 | 2700 => {}, _ => p.note(t.src("placement", 15, i, at + 0x24), "unknown placement transform enum preserved") }
+        if q.mirror > 3 { p.note(t.src("placement", 15, i, at + 0x26), "unknown placement transform enum preserved") }
+        q.name = p.word(at + 0x5e, 40, t.src("placement", 15, i, at + 0x5e))?
+        for k in 0..pins {
+            let here = t.base[16] + (pin + k) * 12
+            if p.u16(here + 4) != k { fail p.bad(t.src("placed pin", 16, pin + k, here), "placed-pin handle leaves placement definition") }
+        }
+        pin += pins
+        let own = q.name.clone()
+        q.fields.push(p.inline_field(t, i, at, "REF-DES", own, shown & 1 == 0, 0)?)
+        let own = p.types[kind].name.clone()
+        q.fields.push(p.inline_field(t, i, at, "PART-TYPE", own, shown & 2 == 0, 1)?)
+        let more = p.u16(at + 0x4e)
+        if more > t.rows[17] - extra { fail p.bad(src, "placement field ownership does not match controller 17") }
+        for _ in 0..more {
+            let here = t.base[17] + extra * 24
+            let from = t.src("placement field", 17, extra, here)
+            extra += 1
+            let k = p.u16(here + 16)
+            let (name, value): (str, str) = ("*", "")
+            if k != 0xffff {
+                if k >= count { fail p.bad(from, "placement field attribute index leaves component group") }
+                let a = p.attribute(names + k, true)?
+                name = a.0
+                value = a.1
+            }
+            let angle = p.turn(here + 12)
+            if angle % 900 != 0 { fail p.bad(from, "unsupported placement-field rotation") }
+            let just = pb_sides(p.u8(here + 14), angle)
+            let seen = p.u8(here + 21) & 8 == 0
+            let look = PbLook { src: from.clone(), height: p.u16(here + 18).to_i64() * 2, width: p.u8(here + 20).to_i64() * 2, across: pb_across(just), down: pb_down(just), shown: seen }
+            p.font(p.i16(here), true, from, mut look)?
+            q.fields.push(PbField { src: from, name, value, at: p.near(here + 8), angle, shown: seen, look })
+        }
+        for k in 2..count {
+            let (name, value, from) = p.attribute(names + k, true)?
+            let low = name.lower()
+            let old = low == "pcb decal"
+            for f in q.fields { if f.name.lower() == low { old = true } }
+            if !old { q.fields.push(PbField { src: from.clone(), name, value, shown: false, look: PbLook { src: from, shown: false } }) }
+        }
+        p.parts.push(move q)
+    }
+    if pin != t.rows[16] { fail p.bad(t.src("placed pin", 16, pin, t.base[16]), "unowned placed-pin record") }
+    if extra != t.rows[17] { fail p.bad(t.src("placement field", 17, extra, t.base[17]), "unowned placement-field record") }
+}
+
+/// The reference, `k` 0, or the name of the part type, `k` 1.
+fn PbFile.inline_field(mut p: PbFile, t: PbTables, row: u64, at: u64, name: str, value: str, shown: bool, k: u64) -> PbField fails { Broken } {
+    let place = at + 0x28 + k * 8
+    let src = t.src("placement field", 15, row, place)
+    let angle = p.turn(place + 4)
+    let just = pb_sides(p.u16(place + 6), angle)
+    let look = PbLook { src: src.clone(), height: p.u16(at + 0x50 + k * 2).to_i64() * 2, width: p.u8(at + 0x58 + k).to_i64() * 2, across: pb_across(just), down: pb_down(just), shown }
+    p.font(p.i16(at + k * 2), false, t.src("placement field", 15, row, at + k * 2), mut look)?
+    PbField { src, name: name.clone(), value: value.clone(), at: p.near(place), angle, shown, look }
+}
+
+fn PbPart.pin_at(q: PbPart, at: kicad_plot.P) -> kicad_plot.P {
+    let (x, y): (i64, i64) = match q.angle { 900 => (-at.y, at.x), 1800 => (-at.x, -at.y), 2700 => (at.y, -at.x), _ => (at.x, at.y) }
+    kicad_plot.P { x: q.at.x + if q.mirror & 1 != 0 { -x } else { x }, y: q.at.y + if q.mirror & 2 != 0 { -y } else { y } }
+}
+
+fn PbFile.sheet_src(p: PbFile, i: u64) -> PbSrc { PbSrc { what: "sheet", table: 3, row: i, at: p.base[3] + i * 48, sheet: i.to_i64() } }
+
+/// What KiCad looks at once all is read.
+fn PbFile.check_others(p: PbFile) fails { Broken } {
+    for i in 0..p.sheets.len() { for k in 0..i { if p.sheets[k].id == p.sheets[i].id {
+        fail p.bad(p.sheet_src(i), "duplicate sheet ID ${p.sheets[i].id}; first at v0x${pb_hex(p.version, 4)} sheet controller 3 record $k sheet $k offset 0x${pb_hex(p.base[3] + k * 48, 1)}")
+    } } }
+    for i in 0..p.sheets.len() { if p.sheets[i].id == 0 || p.sheets[i].id > p.sheets.len() { fail p.bad(p.sheet_src(i), "sheet source index leaves the declared sheet range") } }
+    // A decal that is its own substitute would never end.
+    let next: Map<u64, Vec<u64>> = Map.new()
+    for t in p.types { for g in t.gates { if g.decal >= 0 {
+        let all = next.lookup(g.decal.to_u64()) ?? []
+        for o in g.others { all.push(o) }
+        next.insert(g.decal.to_u64(), move all)
+    } } }
+    for t in p.types { for g in t.gates {
+        if g.decal < 0 { continue }
+        let from = g.decal.to_u64()
+        let been: Set<u64> = Set.new()
+        let todo = next.lookup(from) ?? []
+        while (try todo.pop()).ok() is .Some(k) {
+            if k == from { fail p.bad(g.src, "cyclic symbol definition reference") }
+            if been.contains(k) { continue }
+            been.insert(k)
+            for o in next.lookup(k) ?? [] { todo.push(o) }
+        }
+    } }
+}
