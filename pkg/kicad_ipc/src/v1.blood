@@ -223,7 +223,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let doc = part(body, 1)
             if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
             let .Some(index) = spec_root(mut s, doc) else { return unhandled(c.kind) }
-            return hierarchy_reply(s.docs[index], doc)
+            return live_hierarchy_reply(s.docs[index], doc, s.docs.view_of())
         }
         "kiapi.common.commands.GetOpenDocuments" => return open_documents(s, c, uint(body, 1)),
         "kiapi.backplane.coedit.GetChanges" => return changes_since(s, uint(body, 1), text(body, 2)),
@@ -311,19 +311,23 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             get_items(mut s.docs[i], c, kinds)
         }
         "kiapi.common.commands.GetItemsById" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             get_by_id(mut s.docs[i], c, body, sp)
         }
         "kiapi.common.commands.CreateItems" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
-            let uses = if s.docs[i].kind == DOC_SCH { sheet_uses(s.docs[root], s.docs[i].path) } else { [] }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
+            let uses = if s.docs[i].kind == DOC_SCH { sheet_uses(s.docs[root], s.docs[i].path, s.docs.view_of()) } else { [] }
             let project = s.docs[root].project.clone()
-            write_items(mut s.docs[i], c, body, true, sp, project, uses)
+            let pending: Vec<Open> = []
+            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending)
+            if reply.code == OK { attach_children(mut s, move pending) }
+            move reply
         }
         "kiapi.common.commands.UpdateItems" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             let project = s.docs[root].project.clone()
-            write_items(mut s.docs[i], c, body, false, sp, project, [])
+            let pending: Vec<Open> = []
+            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending)
         }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
@@ -661,7 +665,7 @@ priv fn begin_commit(mut s: Server, root: u64, i: u64, c: Call) -> Reply needs {
     good("kiapi.common.commands.BeginCommitResponse", move o)
 }
 
-priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if s.docs[i].kind != DOC_SCH { return end(mut s.docs[i], c, body) }
     let anchor = if tx_of(s.docs[root], c.actor).is_some() { root } else { i }
     let .Some(t0) = tx_of(s.docs[anchor], c.actor) else {
@@ -691,6 +695,10 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
         let label = text(body, 3)
         if label.is_empty() { label = "API commit" }
         let full_label = if edited_count > 1 { "$label [commit:$id]" } else { label.clone() }
+        let pending: Vec<Open> = []
+        for entry in staged {
+            prepare_children(s.docs[entry.0], entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        }
         let committed: Vec<u64> = []
         for entry in staged {
             let k = entry.0
@@ -705,6 +713,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
+        attach_children(mut s, move pending)
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }
@@ -859,7 +868,7 @@ priv fn schematic_items(mut s: Server, root: u64, target: u64, spec: [u8], c: Ca
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
     if has(spec, 3) {
-        let sp = resolved_sheet_path(s.docs[root], spec)
+        let sp = live_sheet_path(s.docs[root], spec, s.docs.view_of())
         append_sheet_items(mut o, s.docs[target], c, kinds, sp)
     } else {
         // KiCad treats an absent filter differently from an explicit
@@ -1066,7 +1075,7 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>) -> Reply needs { std.sys.Random, std.sys.Fs } {
+priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>) -> Reply needs { std.sys.Random, std.sys.Fs } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
@@ -1123,6 +1132,9 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
             rows.push(move row)
         }
         if claimed(d, c, late) is .Some(r) { return move r }
+        if creating && tx_of(d, c.actor).is_none() {
+            prepare_children(d, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        }
         if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
         for e in late {
             if !defer_edit(mut d, c, label, e) { return refuse(BUSY, "${e.id} is claimed by someone else") }

@@ -20,10 +20,10 @@
 
 #define KB_DOC_BOARD 1u
 #define KB_DOC_FOOTPRINT_FILE 2u
+#define KB_DOC_MBASM 6u
+#define KB_DOC_MBSCH 5u
 #define KB_DOC_SCHEMATIC 3u
 #define KB_DOC_SYMBOL_LIB 4u
-#define KB_DOC_MBSCH 5u
-#define KB_DOC_MBASM 6u
 #define KB_E_BUSY (-10)
 #define KB_E_CLAIMED (-14)
 #define KB_E_DEPENDENCY (-15)

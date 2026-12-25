@@ -17,7 +17,7 @@ priv struct LibrarySpot {
     scope: u64
     /// The global table that holds it, KiCad's own for a project's.
     table: str
-    /// Only the package names it: it can be read and placed from, but nothing is saved there.
+    /// It is in the installed package, or only the package names it: it can be read and placed from, but nothing is saved there.
     packaged: bool = false
 }
 
@@ -48,6 +48,33 @@ priv fn api_library_home(known: Option<eeschema.erc.LibraryHome>) -> eeschema.er
     home
 }
 
+/// Where a path leads, links and `..` followed, as far as it is there.
+priv fn led_to(path: str) -> str needs { std.sys.Fs } {
+    let here = normalize_path(path)
+    let rest = ""
+    loop {
+        if (try std.sys.Fs.resolve(here)).ok() is .Some(real) { return "${trim_trailing_slash(kicad_cli.paths.portable(real))}$rest" }
+        let up = kicad_cli.paths.parent(here)
+        if up == here || up.is_empty() { return "$here$rest" }
+        rest = "/${kicad_cli.paths.leaf(here)}$rest"
+        here = move up
+    }
+}
+
+/// Whether a path is in the installed package, which only an update changes, whatever table names it.
+/// Letter case is not told apart: some systems do not, and there it is the same folder.
+priv fn in_package(home: eeschema.erc.LibraryHome, path: str) -> bool needs { std.sys.Fs } {
+    !home.stock.is_empty() && is_under(led_to(home.stock).lower(), path)
+}
+
+priv fn is_under(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let at = led_to(path).lower()
+    at == root || at.starts_with("$root/")
+}
+
+priv const PACKAGE_KEPT: str = "is part of the installed KiCad and cannot be changed: save to a library of your own"
+
 /// Every library of a type, in the order of the global table: a project's row takes the place of the global one
 /// with its name, and a packaged library is there when no other table names it.
 priv fn libraries_of(home: eeschema.erc.LibraryHome, dir: str, typ: u64) -> Vec<LibrarySpot> needs { std.sys.Fs } {
@@ -58,11 +85,13 @@ priv fn libraries_of(home: eeschema.erc.LibraryHome, dir: str, typ: u64) -> Vec<
     let index: Map<str, u64> = Map.new()
     let found = eeschema.library.rows(library_kind(typ), folder, global, home.vars)
     let mine: Vec<LibrarySpot> = []
+    let package = if home.stock.is_empty() { "" } else { led_to(home.stock).lower() }
     for x in found {
         let path = kicad_cli.paths.portable(x.path)
         if !path.is_empty() && !path.contains("$${") && !kicad_cli.paths.absolute(path) { path = kicad_cli.paths.join(folder, path) }
         let project = x.scope == "project"
         let spot = LibrarySpot { row: x.row.clone(), path: move path, scope: if project { 2 } else { 1 }, table: global.clone() }
+        spot.packaged = !package.is_empty() && is_under(package, spot.path)
         if project { mine.push(move spot); continue }
         if index.contains(x.row.name) { continue }
         index.insert(x.row.name.clone(), out.len())
@@ -178,8 +207,8 @@ test "a stock library is found without any table of the project or the person" {
         assert footprint_file(all, "R", "R2") == .Err("footprint 'R:R2' not found: the library 'R' at '/stock/footprints/R.pretty' has no such footprint")
         assert footprint_file(all, "Z", "R1") == .Err("footprint 'Z:R1' not found: there is no footprint library 'Z' in the library tables")
         assert footprint_file(all, "R", "../C.pretty/C1").is_err()
-        // The template stands in for a person's own table that is not there, as KiCad copies it to be that table.
-        for spot in all { assert spot.packaged == (spot.row.name == "House") }
+        for spot in all { assert spot.packaged }
+        assert in_package(home, "/stock/../stock/footprints/New.pretty") && !in_package(home, "/stocks/R.pretty") && !in_package(home, "/prj/own.pretty")
     }
 }
 

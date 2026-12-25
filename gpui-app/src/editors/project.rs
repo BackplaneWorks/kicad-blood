@@ -294,8 +294,21 @@ impl Project {
         Ok(Self { file, entries })
     }
 
+    /// Directory containing this project (or `self.file` itself when opened as a standalone folder).
+    pub fn directory(&self) -> &Path {
+        if self.file.is_dir() {
+            &self.file
+        } else {
+            self.file.parent().unwrap_or(Path::new("."))
+        }
+    }
+
     pub fn name(&self) -> String {
-        stem(&self.file)
+        if self.file.is_dir() {
+            file_name(&self.file)
+        } else {
+            stem(&self.file)
+        }
     }
 
     /// The files in a library folder, one per part.
@@ -441,16 +454,28 @@ pub struct Open(pub PathBuf);
 /// The project is wanted as a copy for an older KiCad.
 pub struct ExportOlder;
 
+#[derive(Clone, Copy, PartialEq)]
+enum New {
+    /// A project, by its folder.
+    Project,
+    /// A multi-board schematic, by its file. The view writes it when it is first saved.
+    System,
+}
+
 pub struct ProjectManager {
     project: Option<Project>,
     open_libs: BTreeSet<PathBuf>,
     rows: Vec<Entry>,
     selected: usize,
-    /// The folder being typed for a new project.
-    naming: Option<String>,
+    /// The path being typed for something new.
+    naming: Option<(New, String)>,
     message: Option<String>,
     /// Only the newest load may land.
     load: u64,
+    /// The load that landed last.
+    landed: u64,
+    /// When the project's folder last got or lost a file, as listed.
+    changed: Option<std::time::SystemTime>,
     focus: FocusHandle,
     theme: Theme,
 }
@@ -470,6 +495,16 @@ impl ProjectManager {
         cx.notify();
     }
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // Files are made by the views beside this one, by agents and by other programs.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.look_at_folder(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         Self {
             project: None,
             open_libs: BTreeSet::new(),
@@ -478,6 +513,8 @@ impl ProjectManager {
             naming: None,
             message: None,
             load: 0,
+            landed: 0,
+            changed: None,
             focus: cx.focus_handle(),
             theme: Theme::default(),
         }
@@ -487,22 +524,46 @@ impl ProjectManager {
         self.project.as_ref()
     }
 
+    /// Lists the files again when the folder got or lost one. A load under way is left alone.
+    fn look_at_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.project.as_ref().filter(|_| self.load == self.landed) else { return };
+        let (file, now) = (p.file.clone(), folder_time(&p.file));
+        if now.is_some() && now != self.changed {
+            // Also when the reading fails, so that it is not tried again every second.
+            self.changed = now;
+            self.load(file, cx);
+        }
+    }
+
     /// Reads the project on a background thread; call again to refresh after files change.
     pub fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.load += 1;
         let load = self.load;
-        let work = cx.background_executor().spawn(async move { Project::load(&path) });
+        let work = cx.background_executor().spawn(async move {
+            // The time of before the reading, so that a file made during it is seen as a change.
+            let time = if path.is_dir() { folder_time(&path.join("x")) } else { folder_time(&path) };
+            (Project::load(&path), time)
+        });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, time) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.load != load {
                     return;
                 }
+                this.landed = load;
                 match result {
                     Ok(p) => {
+                        this.changed = time;
+                        let chosen = this.rows.get(this.selected).map(|r| r.path.clone());
                         this.project = Some(p);
                         this.message = None;
                         this.list();
+                        // The row stays with its file when others come or go above it.
+                        // A board of two systems is listed twice; the nearest is meant.
+                        let near = |c: PathBuf| (0..this.rows.len()).filter(|i| this.rows[*i].kind != FileKind::Section && this.rows[*i].path == c).min_by_key(|i| i.abs_diff(this.selected));
+                        if let Some(i) = chosen.and_then(near) {
+                            this.selected = i;
+                        }
                     }
                     Err(e) => this.message = Some(e),
                 }
@@ -555,10 +616,18 @@ impl ProjectManager {
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let ctrl = k.modifiers.secondary();
-        if let Some(text) = &mut self.naming {
+        if let Some((what, text)) = &mut self.naming {
             match k.key.as_str() {
                 "escape" => self.naming = None,
                 "backspace" => drop(text.pop()),
+                "enter" if *what == New::System => match super::multiboard_view::new_file(text, &here(self.project.as_ref())) {
+                    Ok(file) => {
+                        self.naming = None;
+                        self.message = None;
+                        cx.emit(Open(file));
+                    }
+                    Err(e) => self.message = Some(e),
+                },
                 "enter" => {
                     let folder = PathBuf::from(text.trim());
                     if folder.is_absolute() {
@@ -600,16 +669,39 @@ impl ProjectManager {
         cx.stop_propagation();
     }
 
-    fn start_naming(&mut self, cx: &mut Context<Self>) {
-        let beside = self.project.as_ref().and_then(|p| p.file.parent()?.parent());
-        let base = beside
-            .map(Path::to_path_buf)
-            .or_else(user_home_dir)
-            .unwrap_or_default();
-        self.naming = Some(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
+    fn name_system(&mut self, cx: &mut Context<Self>) {
+        let dir = here(self.project.as_ref());
+        let name = (1..).map(|n| if n == 1 { "system.kicad_mbsch".to_owned() } else { format!("system{n}.kicad_mbsch") });
+        let free = name.map(|n| dir.join(n)).find(|p| p.symlink_metadata().is_err()).unwrap_or_default();
+        self.naming = Some((New::System, free.to_string_lossy().into_owned()));
         self.message = None;
         cx.notify();
     }
+
+    fn start_naming(&mut self, cx: &mut Context<Self>) {
+        let base = new_project_base(self.project.as_ref());
+        self.naming = Some((New::Project, format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)));
+        self.message = None;
+        cx.notify();
+    }
+}
+
+fn new_project_base(project: Option<&Project>) -> PathBuf {
+    project
+        .and_then(|p| p.directory().parent())
+        .map(Path::to_path_buf)
+        .or_else(user_home_dir)
+        .unwrap_or_default()
+}
+
+fn folder_time(file: &Path) -> Option<std::time::SystemTime> {
+    let dir = if file.is_dir() { file } else { file.parent()? };
+    dir.metadata().and_then(|m| m.modified()).ok()
+}
+
+/// Where a new file of the project goes.
+fn here(project: Option<&Project>) -> PathBuf {
+    project.map(|p| p.directory().to_path_buf()).or_else(user_home_dir).unwrap_or_default()
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
@@ -768,7 +860,7 @@ impl Render for ProjectManager {
                 .child(label)
         };
         let title = self.project.as_ref().map_or("No project is open".into(), |p| p.name());
-        let place = self.project.as_ref().and_then(|p| p.file.parent()).map(|d| d.display().to_string());
+        let place = self.project.as_ref().map(|p| p.directory().display().to_string());
         let has_project = self.project.is_some();
         let list = uniform_list(
             "files",
@@ -879,6 +971,13 @@ impl Render for ProjectManager {
                         )
                     })
                     .child(
+                        button("new-system", Icon::Hierarchy, "New multi-board", "Create a Schematic that Joins Several Boards", None)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus.focus(window);
+                                this.name_system(cx);
+                            })),
+                    )
+                    .child(
                         button("new-project", Icon::New, "New project", "Create New KiCad Project", Some("Ctrl+N"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus.focus(window);
@@ -886,7 +985,7 @@ impl Render for ProjectManager {
                             })),
                     ),
             )
-            .when_some(self.naming.clone(), |d, text| {
+            .when_some(self.naming.clone(), |d, (what, text)| {
                 d.child(
                     div()
                         .px_3()
@@ -898,7 +997,7 @@ impl Render for ProjectManager {
                         .border_b_1()
                         .border_color(t.line())
                         .child(icon(Icon::Folder).size(px(13.)).text_color(t.accent()))
-                        .child(div().text_color(t.dim()).child("New project folder"))
+                        .child(div().text_color(t.dim()).child(if what == New::System { "New multi-board schematic" } else { "New project folder" }))
                         .child(format!("{text}|")),
                 )
             })
@@ -1025,13 +1124,18 @@ mod tests {
         );
 
         // Standalone directory with Gerbers only in mfg/gerbers/ and gerbers/ keeps root dir for F5 reload.
-        let sub = dir("gerbers-sub");
+        let sub = dir("gerbers-sub.rev2");
         std::fs::create_dir_all(sub.join("mfg/gerbers")).unwrap();
         std::fs::create_dir_all(sub.join("gerbers")).unwrap();
         std::fs::write(sub.join("mfg/gerbers/top.gbr"), "M02*\n").unwrap();
         std::fs::write(sub.join("gerbers/holes.drl"), "M30\n").unwrap();
         let sub_p = Project::load(&sub).unwrap();
         assert_eq!(sub_p.file, sub);
+        assert_eq!(sub_p.directory(), sub.as_path());
+        assert_eq!(sub_p.name(), file_name(&sub));
+        assert!(sub_p.name().ends_with(".rev2"), "dotted folder name should not be stripped");
+        assert_eq!(new_project_base(Some(&sub_p)), sub.parent().unwrap().to_path_buf());
+        assert_eq!(here(Some(&sub_p)), sub);
         let sub_gerbs: Vec<_> = sub_p
             .entries
             .iter()

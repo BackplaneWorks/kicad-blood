@@ -227,22 +227,48 @@ priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
     }
 }
 
-/// Whether KiCad's box of a symbol holds a library point: its drawings and visible pins, with half a default pen around.
-/// The visible fields, which KiCad's box also takes in, are left out: their size needs the font.
-priv fn in_box(part: LibPart, y: RawSymbol, p: Point) -> bool {
+/// Whether a hidden pin lies outside the plain box of its unit, so that it takes a closer look to say if KiCad finds it.
+fn LibPart.hides_outside(part: LibPart) -> bool {
+    for p in part.pins { if p.hidden && !in_boxes(part.boxes, p.unit, p.style, p.at) { return true } }
+    false
+}
+
+priv fn in_boxes(boxes: [LibBox], unit: u64, style: u64, p: Point) -> bool {
     let some = false
     let lo = p
     let hi = p
-    for b in part.boxes {
-        if b.hidden || (b.unit != 0 && b.unit != y.unit) || (b.style != 0 && b.style != y.style) { continue }
+    for b in boxes {
+        if b.hidden || (b.unit != 0 && b.unit != unit) || (b.style != 0 && b.style != style) { continue }
         lo = Point { x: if some { std.num.min(lo.x, b.x0) } else { b.x0 }, y: if some { std.num.min(lo.y, b.y0) } else { b.y0 } }
         hi = Point { x: if some { std.num.max(hi.x, b.x1) } else { b.x1 }, y: if some { std.num.max(hi.y, b.y1) } else { b.y1 } }
         some = true
     }
-    some && p.x >= lo.x - HALF_PEN && p.x <= hi.x + HALF_PEN && p.y >= lo.y - HALF_PEN && p.y <= hi.y + HALF_PEN
+    some && p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
 }
 
-priv const HALF_PEN: i64 = 76200
+/// The corners of KiCad's box of a symbol when it repairs the wires: body, visible pins and the fields that show.
+priv fn Screen.symbol_box(s: Screen, i: u64, mut ruler: eeschema.text_ruler.Ruler) -> (Point, Point) {
+    let y = s.symbols[i]
+    let fields = y.fields.clone()
+    // By then a symbol goes by its first reference, without the unit.
+    if !y.instances.is_empty() {
+        for k in 0..fields.len() { if fields[k].name == "Reference" { fields[k].text = y.instances[0].reference.clone() } }
+    }
+    let all = fields.clone()
+    for k in 0..fields.len() { fields[k].shown = with_own_fields(unescape(fields[k].text), all) }
+    around(s.body_corners(i, y.unit), y.field_boxes(fields, mut ruler))
+}
+
+/// A text with the variables that name another field of the same symbol filled in; others stay as they are written.
+priv fn with_own_fields(text: str, fields: Vec<Field>) -> str {
+    if !text.contains(r"${") { return text.clone() }
+    let out = text.clone()
+    for f in fields {
+        if f.text.contains(r"${") { continue }
+        for name in [f.name.clone(), upper(f.name)] { out = std.text.replace(out, "${r"${"}$name}", unescape(f.text)) }
+    }
+    out
+}
 
 /// How far KiCad's box of a bus entry reaches past its ends: one and a half default pens and a unit.
 priv const ENTRY_REACH: i64 = 228700
@@ -254,7 +280,10 @@ pub fn Screen.repair(mut s: Screen, old: bool) {
     for l in s.lines { t.add(l) }
     let spots: Map<Point, Spot> = Map.new()
     let points: Vec<Point> = []
-    for y in s.symbols {
+    let ruler = eeschema.text_ruler.Ruler {}
+    for n in 0..s.symbols.len() {
+        let y = s.symbols[n]
+        let box: Option<(Point, Point)> = .None
         let .Some(part) = s.parts.get_view(y.part) else { continue }
         let sym_pts: Set<Point> = Set.new()
         let alts: Map<str, str> = Map.new()
@@ -265,7 +294,13 @@ pub fn Screen.repair(mut s: Screen, old: bool) {
             // A pin of type "unconnected" is a point to look at, but no direction of its own.
             let etype = if alternate(p, alts.lookup(p.number) ?? "") is .Some(a) { a.etype } else { p.etype }
             // KiCad looks symbols up by their box, so a hidden pin outside it is missed.
-            if etype == PinType.NoConnect || (p.hidden && !in_box(part, y, p.at)) { spot(mut spots, mut points, pt, Spot {}); continue }
+            let missed = false
+            if p.hidden && !in_boxes(part.boxes, y.unit, y.style, p.at) {
+                let b = box ?? s.symbol_box(n, mut ruler)
+                box = .Some(b)
+                missed = pt.x < b.0.x || pt.x > b.1.x || pt.y < b.0.y || pt.y > b.1.y
+            }
+            if etype == PinType.NoConnect || missed { spot(mut spots, mut points, pt, Spot {}); continue }
             if sym_pts.insert(pt) { spot(mut spots, mut points, pt, Spot { pins: 1 }) }
         }
     }
