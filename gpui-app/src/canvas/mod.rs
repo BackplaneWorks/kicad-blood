@@ -61,6 +61,10 @@ use std::{
 /// Generated footprint labels keep the pad ID for picking and selection.
 /// Their display layer lets the painter contrast them against the pad fill.
 pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
+/// The same for the hole of such a pad, which stays in sight when the pad is selected.
+pub(crate) const PAD_HOLE_LAYER: i32 = i32::MIN + 1;
+/// Its ink. On paper it is dark as well, as the white number goes over it.
+pub(crate) const PAD_HOLE: u32 = 0x0a0e15ff;
 
 /// What a shape belongs to, for showing and hiding. A pad of a part on the back is both.
 pub mod class {

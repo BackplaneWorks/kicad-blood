@@ -3,11 +3,16 @@ use gpui::{Path, Pixels, Point, Window, point, px, rgba};
 
 // Transform each submitted path once. The mesh stays reusable across theme
 // switches, and layer values from the engine never change.
+/// The hole of a selected or a lit pad: darker than its copper, and the number still reads on it.
+const CHOSEN_HOLE: u32 = 0xb08f2cff;
+const LIT_HOLE: u32 = 0x239f97ff;
+
 fn paper_ink(color: u32) -> u32 {
     let [r, g, b, a] = color.to_be_bytes();
     match color >> 8 {
         // Schematic knockouts and board / footprint drill holes.
         0x10161e | 0x0a0e14 => return 0xfafbfb00 | a as u32,
+        c if c == super::PAD_HOLE >> 8 => return 0x33290c00 | a as u32, // holes under pad numbers
         0x3a3520 => return 0xfff2c600 | a as u32, // symbol body
         0xff9494 | 0xe05252 => return 0xa1293000 | a as u32, // symbol outlines and pins
         0x70dbda | 0x4ec9b0 => return 0x00686600 | a as u32, // pin names
@@ -832,6 +837,8 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                 0x10161eff => 0xffffffff, // selected pad number
                 0xffffffff => 0x163e62ff, // routing guides
                 0xffe26aff => 0xad4c00ff,
+                CHOSEN_HOLE => 0x6b2c00ff,
+                LIT_HOLE => 0x0d3b38ff,
                 _ => paper_ink(*color),
             };
         }
@@ -1065,6 +1072,10 @@ fn shapes<'a>(
             && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
         {
             0x10161eff
+        } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
+            CHOSEN_HOLE
+        } else if item.layer == super::PAD_HOLE_LAYER && (lit || scene.highlighted.contains(&item.id)) {
+            LIT_HOLE
         } else if chosen || scene.selected.contains(&item.id) {
             0xffe26aff
         } else if lit || scene.highlighted.contains(&item.id) {
@@ -1138,16 +1149,29 @@ fn highlighted_pad_keeps_a_contrasting_number() {
         },
         Item {
             id: 1,
+            layer: super::PAD_HOLE_LAYER,
+            color: super::PAD_HOLE,
+            shape: Shape::Circle([0., 0.], 0.5, 0.),
+        },
+        Item {
+            id: 1,
             layer: super::PAD_NUMBER_LAYER,
             color: 0xffffffff,
             shape: Shape::Text([0., 0.], "1".into(), 1., 0.),
         },
     ]);
-    for (light, selected, fill, ink) in [
-        (false, false, 0x48fff3ff, 0x10161eff),
-        (true, false, paper_ink(0x48fff3ff), 0xffffffff),
-        (false, true, 0xffe26aff, 0x10161eff),
-        (true, true, 0xad4c00ff, 0xffffffff),
+    let luma = |c: u32| {
+        let [r, g, b, _] = c.to_be_bytes().map(|v| (v as f64 / 255.).powf(2.2));
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let contrast = |a: u32, b: u32| (luma(a) / luma(b)).max(luma(b) / luma(a));
+    // Neither lit nor selected, the number is white in both themes.
+    assert!(contrast(super::PAD_HOLE, 0xffffffff) > 4.5 && contrast(paper_ink(super::PAD_HOLE), 0xffffffff) > 4.5);
+    for (light, selected, fill, hole, ink) in [
+        (false, false, 0x48fff3ff, LIT_HOLE, 0x10161eff),
+        (true, false, paper_ink(0x48fff3ff), 0x0d3b38ff, 0xffffffff),
+        (false, true, 0xffe26aff, CHOSEN_HOLE, 0x10161eff),
+        (true, true, 0xad4c00ff, 0x6b2c00ff, 0xffffffff),
     ] {
         scene.highlighted.insert(1);
         if selected {
@@ -1168,8 +1192,9 @@ fn highlighted_pad_keeps_a_contrasting_number() {
         batch.flush();
         assert_eq!(
             batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
-            [fill, ink]
+            [fill, hole, ink]
         );
+        assert!(contrast(hole, ink) > 4.5 && contrast(fill, hole) > 1.8, "{light} {selected}: {} {}", contrast(hole, ink), contrast(fill, hole));
     }
 }
 

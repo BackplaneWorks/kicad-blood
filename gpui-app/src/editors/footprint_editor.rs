@@ -9,7 +9,7 @@ use crate::{
     theme::layer_color_u32,
 };
 
-const HOLE: u32 = 0x0a0e14ff;
+const HOLE: u32 = crate::canvas::PAD_HOLE;
 const THROUGH: u32 = 0xc9a227ff;
 const NUMBER: u32 = 0xffffffff;
 
@@ -63,7 +63,7 @@ pub(super) fn is_filled(n: &Sexpr) -> bool {
 pub(super) fn pad_copper(n: &Sexpr) -> Vec<Shape> {
     let mut pen = Pen { items: vec![], y: 1. };
     draw_pad(&mut pen, 1, n);
-    pen.items.into_iter().filter(|i| i.color != HOLE && i.layer == 0).map(|i| i.shape).collect()
+    pen.items.into_iter().filter(|i| i.layer == 0).map(|i| i.shape).collect()
 }
 
 fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
@@ -116,6 +116,7 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         let filled = is_filled(&g);
         pen.graphic(key, &g, paint, filled.then_some(paint), stroke_width(&g).unwrap_or(0.));
     }
+    let bore = pen.items.len();
     if let Some(d) = drill {
         if d.arg(0) == "oval" {
             let x = d.num(1).unwrap_or(0.);
@@ -125,6 +126,7 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
             pen.push(key, HOLE, Shape::Circle(at, d / 2., 0.));
         }
     }
+    pen.items[bore..].iter_mut().for_each(|i| i.layer = crate::canvas::PAD_HOLE_LAYER);
     let number = n.arg(0);
     if !number.is_empty() && least > 0. {
         // Fits the pad along its longer side and stays readable from the bottom or the right.
