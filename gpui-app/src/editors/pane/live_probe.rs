@@ -125,6 +125,17 @@ fn scope(root: &Path, browser: Option<&project::Project>) -> PathBuf {
     twin
 }
 
+/// A late clear from one split must not erase another split's newer probe.
+fn clear_from<'a>(owner: &mut Option<EntityId>, source: Option<EntityId>, scenes: impl Iterator<Item = &'a mut Scene>) -> bool {
+    if *owner != source { return false }
+    *owner = None;
+    let mut changed = false;
+    for scene in scenes {
+        changed |= scene.set_probe(&[], &[]);
+    }
+    changed
+}
+
 impl KicadBloodPane {
     fn probe_scope(&self, cx: &App) -> Option<PathBuf> {
         let mode = self.mode();
@@ -137,14 +148,31 @@ impl KicadBloodPane {
 
     /// Apply an event from another view of this project. Receiving never emits.
     pub fn receive_probe(&mut self, event: &ProbeEvent, center: bool, cx: &mut Context<Self>) {
+        self.probe_from_view(None, event, center, cx);
+    }
+
+    fn remove_probe(&mut self, source: Option<EntityId>, cx: &mut Context<Self>) {
+        let scenes = self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.scene);
+        if clear_from(&mut self.probe_from, source, scenes) { cx.notify(); }
+    }
+
+    fn probe_from_view(&mut self, source: Option<EntityId>, event: &ProbeEvent, center: bool, cx: &mut Context<Self>) {
+        if event.references.is_empty() && event.pins.is_empty() && event.nets.is_empty() {
+            return self.remove_probe(source, cx);
+        }
         let mode = self.mode();
         let outside = event.project.as_ref().zip(self.probe_scope(cx))
             .is_some_and(|(source, here)| !is_file(source, &here));
-        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
-        if outside {
-            if sheet.scene.set_probe(&[], &[]) { cx.notify(); }
-            return;
+        if outside || !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return self.remove_probe(source, cx);
         }
+        // Only the visible document owns the overlay. Parked scenes may return later.
+        for (_, sheet) in self.sheets.iter_mut().filter(|(m, _)| **m != mode) {
+            sheet.scene.set_probe(&[], &[]);
+        }
+        for sheet in self.parked_schematics.values_mut() { sheet.scene.set_probe(&[], &[]); }
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        self.probe_from = source;
         let ids = match mode {
             EditorMode::Schematic => event.schematic(&mut sheet.doc),
             EditorMode::Pcb => event.board(sheet),
@@ -173,13 +201,32 @@ impl KicadBloodPane {
             ..Default::default()
         };
         event.collect(&mut sheet.doc);
+        self.probe_clear = Some(ProbeEvent {
+            document: event.document.clone(),
+            project: event.project.clone(),
+            sheet_path: event.sheet_path.clone(),
+            ..Default::default()
+        });
+        self.send_probe(event, center, cx);
+    }
+
+    /// The tab may already have lost its document. Keep its last address for the embedder.
+    pub(super) fn clear_live_probe(&mut self, cx: &mut Context<Self>) {
+        self.remove_probe(self.probe_from, cx);
+        if let Some(clear) = self.probe_clear.take() {
+            self.send_probe(clear, false, cx);
+        }
+    }
+
+    fn send_probe(&self, event: ProbeEvent, center: bool, cx: &mut Context<Self>) {
         cx.emit(event.clone());
+        let source = self.id();
         let peers = self.other_panes();
         if peers.is_empty() { return }
         // A parent can still be rendering its child. Update after that borrow ends.
         cx.defer(move |cx| {
             for peer in peers {
-                peer.update(cx, |pane, cx| pane.receive_probe(&event, center, cx));
+                peer.update(cx, |pane, cx| pane.probe_from_view(Some(source), &event, center, cx));
             }
         });
     }
@@ -199,6 +246,27 @@ mod tests {
             browser.file = outer.into();
             assert_ne!(scope(a, Some(&browser)), scope(b, Some(&browser)));
             assert_eq!(scope(a, Some(&browser)), scope(Path::new("a/main.kicad_sch"), None));
+        }
+    }
+
+    #[test]
+    fn only_the_sending_view_clears_visible_and_parked_probes() {
+        let mut scenes = [Scene::new(vec![]), Scene::new(vec![])];
+        for scene in &mut scenes {
+            scene.selected.insert(4);
+            scene.highlighted.insert(5);
+            scene.lit_nets.insert(6);
+            scene.set_probe(&[7], &[]);
+        }
+        let mut owner = Some(EntityId::from(2u64));
+        assert!(!clear_from(&mut owner, Some(EntityId::from(1u64)), scenes.iter_mut()));
+        assert!(!clear_from(&mut owner, None, scenes.iter_mut()));
+        assert!(scenes.iter_mut().all(|s| !s.set_probe(&[7], &[])));
+        assert!(clear_from(&mut owner, Some(EntityId::from(2u64)), scenes.iter_mut()));
+        assert_eq!(owner, None);
+        for scene in &mut scenes {
+            assert!(!scene.set_probe(&[], &[]));
+            assert!(scene.selected.contains(&4) && scene.highlighted.contains(&5) && scene.lit_nets.contains(&6));
         }
     }
 
