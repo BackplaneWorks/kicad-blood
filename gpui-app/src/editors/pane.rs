@@ -3087,7 +3087,18 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
-                        self.spice_sim.open();
+                        if self.spice_sim.open() {
+                            let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
+                            cx.spawn(async move |this, cx| {
+                                let ready = check.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.spice_sim.checked(ready);
+                                    if this.spice_sim.is_open {
+                                        cx.notify();
+                                    }
+                                });
+                            }).detach();
+                        }
                         cx.notify();
                         return;
                     }
