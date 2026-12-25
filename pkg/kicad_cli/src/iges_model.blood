@@ -615,6 +615,76 @@ priv fn IgesReader.solid_edge(mut q: IgesReader, m: Put, list: u64, n: u64) -> u
     id
 }
 
+/// Some IGES solid writers stop a periodic face at the first copy of
+/// its seam. Recover a circular rim only from its sole use on a neighbour.
+priv fn IgesReader.rim(mut q: IgesReader, m: Put, shell: Entity, list: u64, vertex: u64, same: bool) -> u64 fails { NotIges } {
+    let found: u64 = 0
+    let forward = false
+    let edges = q.at(list)?
+    for i in 0..shell.count(0) {
+        let face = q.at(shell.count(1 + 2 * i))?
+        for k in 0..face.count(1) {
+            let loop_entry = q.at(face.count(3 + k))?
+            let at: u64 = 1
+            for _ in 0..loop_entry.count(0) {
+                let n = loop_entry.count(at + 2)
+                if loop_entry.count(at) == 0 && loop_entry.count(at + 1) == list && n > 0 && n <= edges.count(0) {
+                    let j = 1 + (n - 1) * 5
+                    if edges.count(j + 1) == edges.count(vertex) && edges.count(j + 2) == edges.count(vertex + 1) &&
+                        edges.count(j + 3) == edges.count(vertex) && edges.count(j + 4) == edges.count(vertex + 1) &&
+                        q.at(edges.count(j))?.kind == 100 {
+                        if found != 0 { return 0 }
+                        found = n
+                        forward = (loop_entry.count(at + 3) != 0) != ((shell.count(2 + 2 * i) != 0) == same)
+                    }
+                }
+                at += 5 + 2 * loop_entry.count(at + 4)
+            }
+        }
+    }
+    if found == 0 { return 0 }
+    let id = q.solid_edge(m, list, found)?
+    if id == 0 { return 0 }
+    q.say("ORIENTED_EDGE('',*,*,#$id,.${if forward { "T" } else { "F" }}.)")
+}
+
+/// Recognise a lone seam on a torus or a circle followed by the seam
+/// on a surface of revolution. Leave ordinary closed loops untouched.
+priv fn IgesReader.complete_seam(mut q: IgesReader, m: Put, shell: Entity, l: Entity, kind: u64, same: bool, mut ring: Vec<u64>) -> u64 fails { NotIges } {
+    if !(kind == 198 && ring.len() == 1) && !(kind == 120 && ring.len() == 2) { return 0 }
+    // Each loop edge has five fields and a pair per parametric curve.
+    let pos: u64 = if kind == 198 { 1 } else { 6 + 2 * l.count(5) }
+    let list = l.count(pos + 1)
+    let n = l.count(pos + 2)
+    let edges = q.at(list)?
+    let j = 1 + (n - 1) * 5
+    let ahead = l.count(pos + 3) != 0
+    let start = if ahead { j + 1 } else { j + 3 }
+    let end = if ahead { j + 3 } else { j + 1 }
+    if edges.count(start) != edges.count(end) || edges.count(start + 1) == edges.count(end + 1) ||
+        q.at(edges.count(j))?.kind != 100 { return 0 }
+    if kind == 198 {
+        // Two independent bounds let the BREP writer place a fresh seam
+        // on the torus. The truncated arc can be off the surface.
+        let first = q.rim(m, shell, list, start, same)?
+        if first == 0 { return 0 }
+        let last = q.rim(m, shell, list, end, same)?
+        if last != 0 { ring = [first] }
+        return last
+    }
+    let rim = 1 + (l.count(3) - 1) * 5
+    if l.count(2) != list || edges.count(rim + 1) != edges.count(start) ||
+        edges.count(rim + 3) != edges.count(start) || edges.count(rim + 2) != edges.count(start + 1) ||
+        edges.count(rim + 4) != edges.count(start + 1) || q.at(edges.count(rim))?.kind != 100 { return 0 }
+    let last = q.rim(m, shell, list, end, same)?
+    if last != 0 {
+        let seam = q.solid_edge(m, list, n)?
+        ring.push(last)
+        ring.push(q.say("ORIENTED_EDGE('',*,*,#$seam,.${if ahead { "F" } else { "T" }}.)"))
+    }
+    0
+}
+
 priv fn IgesReader.shell(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool) fails { NotIges } {
     let e = q.at(pointer)?
     if e.kind != 514 { fail NotIges { why: "a shell of kind ${e.kind}" } }
@@ -642,8 +712,17 @@ priv fn IgesReader.shell(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool)
                 }
                 at += 5 + l.count(at + 4) * 2
             }
+            let other: u64 = 0
+            if f.count(1) == 1 && ring.len() == l.count(0) && (ring.len() == 1 || ring.len() == 2) {
+                let kind = q.at(f.count(0))?.kind
+                other = q.complete_seam(within, e, l, kind, same, mut ring)?
+            }
             let line = if ring.is_empty() && lone > 0 { q.say("VERTEX_LOOP('',#$lone)") } else { q.say("EDGE_LOOP('',(${listed(ring)}))") }
             bounds.push(q.say("${if k == 0 && f.count(2) != 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$line,.${if same { "T" } else { "F" }}.)"))
+            if other != 0 {
+                let inner = q.say("EDGE_LOOP('',(#$other))")
+                bounds.push(q.say("FACE_BOUND('',#$inner,.${if same { "T" } else { "F" }}.)"))
+            }
         }
         if bounds.is_empty() { fail NotIges { why: "a face without an outline" } }
         let face = q.say("ADVANCED_FACE('',(${listed(bounds)}),#$surface,.${if same != flipped { "T" } else { "F" }}.)")
@@ -819,4 +898,28 @@ test "numbers and texts of IGES files" {
     let why = ""
     let _ = iges_step(told_iges([(110, 0, "110,0.,0.,0.,1.,0.,0.;")]), "a") catch { NotIges { why: w } => { why = w; "" } }
     assert why == "no solid and no face"
+}
+
+test "IGES periodic seams take circular rims only from unique neighbours" {
+    // A quarter bend. The torus loop contains just the seam, between
+    // vertices 1 and 2. The cap faces already use the two circular rims.
+    for torus in [false, true] { for duplicate in [false, true] {
+        let surface: (u64, u64, str) = if torus { (198, 0, "198,21,23,2.,1.;") } else { (120, 0, "120,33,25,0.,6.283185307;") }
+        let outline = if torus { "508,1,0,19,1,1,0;" } else { "508,2,0,19,2,1,0,0,19,1,1,0;" }
+        let shell = if duplicate { "514,4,3,1,5,1,7,1,7,1;" } else { "514,3,3,1,5,1,7,1;" }
+        let text = told_iges([
+            (514, 1, shell), (510, 0, "510,15,1,1,9;"), (510, 0, "510,17,1,1,11;"), (510, 0, "510,17,1,1,13;")
+            (508, 1, outline), (508, 1, "508,1,0,19,2,0,0;"), (508, 1, "508,1,0,19,3,0,0;")
+            surface, (108, 0, "108,0.,0.,1.,0.,0,0.,0.,0.,0.;")
+            (504, 1, "504,3,25,31,1,31,2,27,31,1,31,1,29,31,2,31,2;")
+            (116, 0, "116,0.,0.,0.,0;"), (123, 0, "123,0.,0.,1.;")
+            (100, 0, "100,0.,0.,0.,1.,0.,0.,1.;"), (100, 0, "100,0.,2.,0.,1.,0.,1.,0.;")
+            (100, 0, "100,0.,0.,2.,0.,1.,0.,1.;"), (502, 1, "502,2,1.,0.,0.,0.,1.,0.;")
+            (110, 0, "110,0.,2.,0.,1.,2.,0.;")
+        ])
+        let out = iges_step(text, "bend") catch { NotIges { why } => { assert why == ""; "" } }
+        assert out.split("=EDGE_CURVE(").len() == 4
+        if torus { assert out.split("=FACE_BOUND(").len() == (if duplicate { 1 } else { 2 }) }
+        else { assert out.split("=ORIENTED_EDGE(").len() == (if duplicate { 6 } else { 7 }) }
+    } }
 }
