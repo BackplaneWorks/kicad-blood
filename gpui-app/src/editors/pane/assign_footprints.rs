@@ -191,6 +191,9 @@ pub(in crate::editors::pane) enum Command {
     Clear,
     ClearAll,
     Automatic,
+    LoadEqu,
+    LoadCmp,
+    SaveCmp,
     Undo,
     Redo,
     Apply,
@@ -224,6 +227,7 @@ pub(in crate::editors::pane) struct Assign {
     pairs: Vec<(String, String)>,
     pub drawn: Option<(PathBuf, canvas::Scene)>,
     pub view: canvas::Viewport,
+    session: Arc<()>,
     leaving: bool,
     pub error: String,
     pub note: String,
@@ -255,7 +259,7 @@ impl Assign {
         let mut out = Self {
             symbols, items, prints: None, libraries: vec![], library: 0, by_symbol: true, by_pins: false, by_library: false,
             text: TextBox::line(String::new()), shown: vec![], at: 0, picked: [0].into(), from: 0, print: 0, focus: Focus::Parts,
-            to: Given::new(), past: vec![], future: vec![], pairs, drawn: None, view: Default::default(), leaving: false,
+            to: Given::new(), past: vec![], future: vec![], pairs, drawn: None, view: Default::default(), session: Arc::new(()), leaving: false,
             error: String::new(), note: String::new(), scrolls: Default::default(),
         };
         if !out.items.is_empty() && !out.of(0).is_empty() {
@@ -383,16 +387,18 @@ impl Assign {
         }
         Ok(())
     }
-    fn automatic(&mut self) -> Result<(), String> {
+    fn automatic(&mut self, selected: Option<&[(String, String)]>) -> Result<(), String> {
+        let source = selected.unwrap_or(&self.pairs);
+        let count = source.len();
         let prints = self.prints.clone().ok_or("The libraries are still being read")?;
         let by_id: HashMap<&str, &Print> = prints.iter().map(|p| (p.id.as_str(), p)).collect();
         let give: Vec<(usize, String)> = (0..self.items.len()).filter(|&i| self.of(i).is_empty()).filter_map(|i| {
             let item = &self.items[i];
-            Some((i, automatic(&item.value, &item.filters, &self.pairs, &by_id)?.to_owned()))
+            Some((i, automatic(&item.value, &item.filters, source, &by_id)?.to_owned()))
         }).collect();
         let n = give.len();
         self.step(|a| give.iter().for_each(|(i, id)| a.give(*i, id)));
-        self.note = match (n, self.pairs.len()) {
+        self.note = match (n, count) {
             (0, 0) => "No part names a single footprint, and the project lists no association files".into(),
             (0, _) => "No part without a footprint is in the association files".into(),
             (1, _) => "1 part got a footprint".into(),
@@ -472,6 +478,153 @@ impl Assign {
             out.entry(known.file.clone()).or_default().push(node);
         }
         Ok(out)
+    }
+}
+
+/// Only overwrite the exact name confirmed in the save dialog.
+fn save_links(mut path: PathBuf, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let append = path.extension().is_none();
+    if append {
+        path.set_extension("cmp");
+    }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmp")) {
+        return Err("Choose a .cmp filename".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    let result = if append { file.persist_noclobber(&path) } else { file.persist(&path) };
+    result.map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Read the reference and library ID fields shared by CvPcb and Pcbnew.
+/// An explicit empty IdModule clears the assignment. A missing field is an error.
+fn cmp_links(text: &str) -> Result<HashMap<&str, &str>, String> {
+    let mut links = HashMap::new();
+    let mut record = None;
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        match line {
+            "BeginCmp" if record.is_none() => record = Some((None, None)),
+            "BeginCmp" => return Err("Nested BeginCmp".into()),
+            "EndCmp" => {
+                let Some((Some(reference), Some(id))) = record.take() else {
+                    return Err("Incomplete footprint link".into());
+                };
+                if reference == "" || links.insert(reference, id).is_some_and(|old| old != id) {
+                    return Err(format!("Missing or conflicting reference '{reference}'"));
+                }
+            }
+            _ => {
+                let Some((reference, id)) = record.as_mut() else { continue };
+                let Some((key, value)) = line.split_once('=') else { continue };
+                let field = match key.trim() {
+                    "Reference" => reference,
+                    "IdModule" => id,
+                    _ => continue,
+                };
+                let value = value.trim_end().strip_suffix(';').ok_or("Incomplete footprint link")?;
+                if field.replace(value.trim()).is_some() {
+                    return Err(format!("Duplicate {} field", key.trim()));
+                }
+            }
+        }
+    }
+    if record.is_some() || links.is_empty() {
+        return Err("Expected complete BeginCmp and EndCmp records".into());
+    }
+    Ok(links)
+}
+
+impl Assign {
+    fn import_links(&mut self, text: &str) -> Result<(), String> {
+        let links = cmp_links(text)?;
+        let mut changes = Given::new();
+        let mut matched = 0;
+        for item in &self.items {
+            let Some(&id) = links.get(item.reference.as_str()) else { continue };
+            matched += 1;
+            for &s in &item.symbols {
+                if changes.insert(s, id.into()).is_some_and(|old| old != id) {
+                    return Err(format!("Conflicting footprints for shared symbol {}", item.reference));
+                }
+            }
+        }
+        if matched == 0 {
+            return Err("No references match the schematic".into());
+        }
+        self.step(|a| a.to.extend(changes));
+        self.note = format!("Matched {matched} parts. Review the assignments before applying");
+        self.narrow();
+        Ok(())
+    }
+
+    fn export_links(&self) -> Result<String, String> {
+        let mut out = String::from("Cmp-Mod V01 Created by Blood\n");
+        let mut seen = HashSet::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let reference = &item.reference;
+            let id = self.of(i);
+            if reference.is_empty() || reference.ends_with('?') || !seen.insert(reference) {
+                return Err("Annotate all parts with unique references before exporting".into());
+            }
+            if reference.contains(['\r','\n']) || id.contains(['\r','\n']) {
+                return Err(format!("Cannot export a multiline footprint link for {reference}"));
+            }
+            let value = item.value.replace(['\r','\n'], " ");
+            out.push_str(&format!("\nBeginCmp\nReference = {reference};\nValeurCmp = {value};\nIdModule  = {id};\nEndCmp\n"));
+        }
+        out.push_str("\nEndListe\n");
+        Ok(out)
+    }
+
+    fn choose_links(&self, command: Command, cx: &mut Context<KicadBloodPane>) -> Result<(), String> {
+        let session = self.session.clone();
+        let output = if command == Command::SaveCmp { Some(self.export_links()?) } else { None };
+        let root = &self.symbols[self.items[0].symbols[0]].file;
+        let save = output.as_ref().map(|_| cx.prompt_for_new_path(root.parent().unwrap_or(Path::new(".")), root.with_extension("cmp").file_name().and_then(|n| n.to_str())));
+        let equ = command == Command::LoadEqu;
+        let open = save.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
+            files: true, directories: false, multiple: equ, prompt: Some(if equ { "Use .equ files" } else { "Import .cmp" }.into()),
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                if let (Some(prompt), Some(text)) = (save, output) {
+                    let Some(path) = prompt.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())? else { return Ok(None) };
+                    cx.background_executor().spawn(async move { save_links(path, &text) }).await?;
+                    return Ok(Some(String::new()));
+                }
+                let Some(paths) = open.unwrap().await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())? else { return Ok(None) };
+                cx.background_executor().spawn(async move {
+                    let mut data = String::new();
+                    for path in paths {
+                        let ext = if equ { "equ" } else { "cmp" };
+                        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                            return Err(format!("Choose a .{ext} file"));
+                        }
+                        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if equ && pairs(&text).is_empty() {
+                            return Err(format!("No equivalences in {}", path.display()));
+                        }
+                        data.push_str(&text);
+                        data.push('\n');
+                    }
+                    Ok(Some(data))
+                }).await
+            }.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(a) = this.assign.as_mut().filter(|a| Arc::ptr_eq(&a.session, &session)) else { return };
+                let done = result.and_then(|text| match text {
+                    None => Ok(()),
+                    Some(_) if command == Command::SaveCmp => { a.note = "Saved footprint links".into(); Ok(()) }
+                    Some(text) if equ => a.automatic(Some(&pairs(&text))),
+                    Some(text) => a.import_links(&text),
+                });
+                if let Err(e) = done { a.error = e; }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
     }
 }
 
@@ -610,7 +763,8 @@ impl KicadBloodPane {
                 a.narrow();
                 Ok(())
             }
-            Command::Automatic => a.automatic(),
+            Command::Automatic => a.automatic(None),
+            Command::LoadEqu | Command::LoadCmp | Command::SaveCmp => a.choose_links(command, cx),
             Command::Undo | Command::Redo => {
                 let redo = command == Command::Redo;
                 if let Some(to) = if redo { &mut a.future } else { &mut a.past }.pop() {
