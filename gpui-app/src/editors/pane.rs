@@ -5980,9 +5980,12 @@ impl KicadBloodPane {
                 let same_root = self.spice_sim.source_schematic.as_deref() == Some(root.as_path());
                 if !same_root {
                     self.spice_sim.analysis_overridden = false;
+                    self.spice_sim.clear_tuning();
                 }
                 let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
                 let fallback_analysis = self.spice_sim.analysis;
+                let tuner_overrides = self.spice_sim.tuner_overrides();
+                let custom_probes = self.spice_sim.custom_probes();
                 self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 let seq = self.spice_run_seq;
                 self.spice_sim.source_schematic = Some(root.clone());
@@ -6000,7 +6003,13 @@ impl KicadBloodPane {
                         mode_override,
                         fallback_analysis,
                     );
-                    let run_res = schematic_dialogs::run_ngspice_in(&deck, root.parent());
+                    let run_deck = schematic_dialogs::apply_tuner_and_probes(
+                        &deck,
+                        final_analysis,
+                        &tuner_overrides,
+                        &custom_probes,
+                    );
+                    let run_res = schematic_dialogs::run_ngspice_in(&run_deck, root.parent());
                     Ok::<_, String>((root, final_analysis, deck, run_res))
                 });
                 cx.spawn(async move |this, cx| {

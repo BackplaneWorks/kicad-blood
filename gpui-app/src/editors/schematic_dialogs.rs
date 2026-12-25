@@ -758,6 +758,13 @@ impl SpiceWaveform {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TunableComponent {
+    pub refdes: String,
+    pub nominal: f64,
+    pub unit: &'static str,
+}
+
 #[derive(Debug, Clone)]
 struct SpicePlotUi {
     cursors_enabled: bool,
@@ -765,6 +772,10 @@ struct SpicePlotUi {
     c2_frac: f64,
     active_cursor: u8,
     show_phase: bool,
+    show_tuner: bool,
+    show_probes: bool,
+    tuner_overrides: Vec<(String, f64)>,
+    custom_probes: Vec<String>,
     plot_x_range: Option<(f64, f64)>,
 }
 
@@ -776,6 +787,10 @@ impl Default for SpicePlotUi {
             c2_frac: 0.75,
             active_cursor: 0,
             show_phase: true,
+            show_tuner: false,
+            show_probes: false,
+            tuner_overrides: Vec::new(),
+            custom_probes: Vec::new(),
             plot_x_range: None,
         }
     }
@@ -1655,6 +1670,286 @@ impl SpiceSimState {
             self.deck = apply_analysis_to_deck(&self.deck, analysis);
         }
     }
+
+    pub fn tuner_overrides(&self) -> Vec<(String, f64)> {
+        self.ui.borrow().tuner_overrides.clone()
+    }
+
+    pub fn custom_probes(&self) -> Vec<String> {
+        self.ui.borrow().custom_probes.clone()
+    }
+
+    pub fn clear_tuning(&mut self) {
+        let mut st = self.ui.borrow_mut();
+        st.tuner_overrides.clear();
+        st.custom_probes.clear();
+    }
+}
+
+/// Parse a SPICE numeric value with standard engineering suffixes (`f`, `p`, `n`, `u`, `m`,
+/// `k`, `meg`, `g`, `t`, case-insensitive, optional trailing unit letters like `ohm`/`F`/`H`).
+pub fn parse_spice_value(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('{') || s.contains('=') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+        has_digit = true;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let exp_start = i;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut has_exp_digit = false;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            has_exp_digit = true;
+            i += 1;
+        }
+        if !has_exp_digit {
+            i = exp_start;
+        }
+    }
+    let num: f64 = s[..i].parse().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
+    let suffix = s[i..].trim().to_ascii_lowercase();
+    let mult = if suffix.is_empty() || suffix == "ohm" || suffix == "ohms" || suffix == "f" || suffix == "h" {
+        if suffix == "f" {
+            // Bare 'f' in SPICE is femto (1e-15), e.g. 10f = 10 fF
+            1e-15
+        } else {
+            1.0
+        }
+    } else if suffix.starts_with("meg") {
+        1e6
+    } else if suffix.starts_with("mil") {
+        25.4e-6
+    } else if suffix.starts_with('t') {
+        1e12
+    } else if suffix.starts_with('g') {
+        1e9
+    } else if suffix.starts_with('k') {
+        1e3
+    } else if suffix.starts_with('m') {
+        1e-3
+    } else if suffix.starts_with('u') {
+        1e-6
+    } else if suffix.starts_with('n') {
+        1e-9
+    } else if suffix.starts_with('p') {
+        1e-12
+    } else if suffix.starts_with('f') {
+        1e-15
+    } else {
+        return None;
+    };
+    let val = num * mult;
+    val.is_finite().then_some(val)
+}
+
+/// Format a positive physical value in ngspice-compatible notation with no spaces.
+pub fn format_spice_value(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1e9 {
+        format!("{:.4}g", v / 1e9)
+    } else if a >= 1e6 {
+        format!("{:.4}meg", v / 1e6)
+    } else if a >= 1e3 {
+        format!("{:.4}k", v / 1e3)
+    } else if a >= 1.0 {
+        format!("{:.4}", v)
+    } else if a >= 1e-3 {
+        format!("{:.4}m", v * 1e3)
+    } else if a >= 1e-6 {
+        format!("{:.4}u", v * 1e6)
+    } else if a >= 1e-9 {
+        format!("{:.4}n", v * 1e9)
+    } else if a >= 1e-12 {
+        format!("{:.4}p", v * 1e12)
+    } else {
+        format!("{:.4e}", v)
+    }
+}
+
+/// Extract top-level tunable passive components (`R`, `C`, `L`) from a SPICE deck,
+/// skipping line 0 (title), comments, `.subckt ... .ends`, and `.control ... .endc`.
+pub fn extract_tunable_components(deck: &str) -> Vec<TunableComponent> {
+    let mut out = Vec::new();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+
+    for (line_idx, raw_line) in deck.lines().enumerate() {
+        let line = raw_line.trim();
+        if line_idx == 0 && !line.starts_with('*') && !line.starts_with('.') {
+            continue;
+        }
+        if line.is_empty() || line.starts_with('*') || line.starts_with(';') || line.starts_with('+') {
+            continue;
+        }
+        if line.starts_with('.') {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if subckt_depth > 0 || control_depth > 0 {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let refdes = tokens[0];
+        let unit = match refdes.chars().next().unwrap_or_default().to_ascii_lowercase() {
+            'r' => "Ω",
+            'c' => "F",
+            'l' => "H",
+            _ => continue,
+        };
+        if let Some(nominal) = parse_spice_value(tokens[3]).filter(|&v| v > 0.0) {
+            out.push(TunableComponent {
+                refdes: refdes.to_string(),
+                nominal,
+                unit,
+            });
+        }
+    }
+    out
+}
+
+/// Apply live component tuner value overrides (`R`/`C`/`L`) and optional custom node probes
+/// (`.print <mode> v(node) ...`) to a prepared SPICE deck without mutating `.subckt` bodies.
+pub fn apply_tuner_and_probes(
+    deck: &str,
+    analysis: SpiceAnalysis,
+    overrides: &[(String, f64)],
+    custom_probes: &[String],
+) -> String {
+    if overrides.is_empty() && custom_probes.is_empty() {
+        return deck.to_string();
+    }
+    let print_kind = match analysis {
+        SpiceAnalysis::Transient => Some("tran"),
+        SpiceAnalysis::AcSweep => Some("ac"),
+        SpiceAnalysis::DcSweep => Some("dc"),
+        SpiceAnalysis::OperatingPoint => None,
+    };
+    let custom_print_line = print_kind.and_then(|kind| {
+        if custom_probes.is_empty() {
+            None
+        } else {
+            let exprs = custom_probes
+                .iter()
+                .map(|n| format!("v({n})"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!(".print {kind} {exprs}"))
+        }
+    });
+
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut inserted_print = false;
+
+    for (line_idx, raw_line) in deck.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if line_idx == 0 && !trimmed.starts_with('*') && !trimmed.starts_with('.') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        if trimmed.starts_with('.') {
+            if let Some(tok) = first_spice_token(trimmed) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    ".print" if subckt_depth == 0 && control_depth == 0 && custom_print_line.is_some() => {
+                        if !inserted_print {
+                            if let Some(ref pl) = custom_print_line {
+                                out_lines.push(pl.clone());
+                            }
+                            inserted_print = true;
+                        }
+                        continue;
+                    }
+                    ".end" if subckt_depth == 0 && control_depth == 0 => {
+                        if !inserted_print {
+                            if let Some(ref pl) = custom_print_line {
+                                out_lines.push(pl.clone());
+                            }
+                            inserted_print = true;
+                        }
+                        out_lines.push(raw_line.to_string());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        if subckt_depth == 0
+            && control_depth == 0
+            && !overrides.is_empty()
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('*')
+            && !trimmed.starts_with(';')
+            && !trimmed.starts_with('+')
+        {
+            let mut tokens: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+            if tokens.len() >= 4 {
+                if let Some((_, val)) = overrides
+                    .iter()
+                    .find(|(r, _)| r.eq_ignore_ascii_case(&tokens[0]))
+                {
+                    if *val > 0.0 && val.is_finite() {
+                        tokens[3] = format_spice_value(*val);
+                        out_lines.push(tokens.join(" "));
+                        continue;
+                    }
+                }
+            }
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    if !inserted_print {
+        if let Some(pl) = custom_print_line {
+            out_lines.push(pl);
+        }
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Format an engineering value compactly for waveform axis readouts.
@@ -2397,10 +2692,22 @@ pub fn render_spice_sim_dialog(
         .map(|r| r.waveforms.clone())
         .unwrap_or_default();
 
-    let (cursors_enabled, c1_frac, c2_frac, active_cursor, show_phase) = {
+    let (cursors_enabled, c1_frac, c2_frac, active_cursor, show_phase, show_tuner, show_probes, tuner_overrides, custom_probes) = {
         let st = state.ui.borrow();
-        (st.cursors_enabled, st.c1_frac, st.c2_frac, st.active_cursor, st.show_phase)
+        (
+            st.cursors_enabled,
+            st.c1_frac,
+            st.c2_frac,
+            st.active_cursor,
+            st.show_phase,
+            st.show_tuner,
+            st.show_probes,
+            st.tuner_overrides.clone(),
+            st.custom_probes.clone(),
+        )
     };
+    let tunables = extract_tunable_components(&state.deck);
+    let (all_nodes, _) = extract_spice_signals_and_sources(&state.deck);
     let bode = is_bode_plot(&waveforms);
     let cursor_readout = if cursors_enabled {
         compute_cursor_readout(&waveforms, c1_frac, c2_frac)
@@ -2408,13 +2715,16 @@ pub fn render_spice_sim_dialog(
         None
     };
 
-    // Interactive cursor & Bode phase controls bar
+    // Interactive cursor, Bode phase, Tuner & Probes controls bar
     let ui_cur_toggle = state.ui.clone();
     let ui_c1 = state.ui.clone();
     let ui_c2 = state.ui.clone();
     let ui_step_l = state.ui.clone();
     let ui_step_r = state.ui.clone();
     let ui_phase = state.ui.clone();
+    let ui_tuner = state.ui.clone();
+    let ui_probes = state.ui.clone();
+    let tuned_count = tuner_overrides.len();
     let tools_bar = div()
         .flex()
         .flex_row()
@@ -2538,6 +2848,54 @@ pub fn render_spice_sim_dialog(
                             })
                             .child(if show_phase { "Phase: On" } else { "Phase: Off" }),
                     )
+                })
+                .when(!tunables.is_empty(), |d| {
+                    let lbl = if tuned_count > 0 {
+                        format!("Tuner ({tuned_count})")
+                    } else {
+                        "Tuner".to_string()
+                    };
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if show_tuner { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(if show_tuner || tuned_count > 0 { theme.accent() } else { theme.line() })
+                            .text_size(px(10.0))
+                            .text_color(if show_tuner { theme.text() } else { theme.dim() })
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_tuner.borrow_mut();
+                                st.show_tuner = !st.show_tuner;
+                                window.refresh();
+                            })
+                            .child(SharedString::from(lbl)),
+                    )
+                })
+                .when(!all_nodes.is_empty(), |d| {
+                    let lbl = if !custom_probes.is_empty() {
+                        format!("Probes ({})", custom_probes.len())
+                    } else {
+                        "Probes".to_string()
+                    };
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if show_probes { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(if show_probes || !custom_probes.is_empty() { theme.accent() } else { theme.line() })
+                            .text_size(px(10.0))
+                            .text_color(if show_probes { theme.text() } else { theme.dim() })
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_probes.borrow_mut();
+                                st.show_probes = !st.show_probes;
+                                window.refresh();
+                            })
+                            .child(SharedString::from(lbl)),
+                    )
                 }),
         )
         .child(
@@ -2546,6 +2904,185 @@ pub fn render_spice_sim_dialog(
                 .text_color(theme.faint())
                 .child("Click plot: C1 · Right/Shift+click: C2"),
         );
+
+    // Live Component Value Tuner panel
+    let tuner_panel = if show_tuner && !tunables.is_empty() {
+        let mut box_el = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .px_2()
+            .py_1()
+            .bg(theme.bg())
+            .border_1()
+            .border_color(theme.line());
+        for comp in tunables.iter().take(6) {
+            let cur = tuner_overrides
+                .iter()
+                .find(|(r, _)| r.eq_ignore_ascii_case(&comp.refdes))
+                .map(|(_, v)| *v)
+                .unwrap_or(comp.nominal);
+            let is_tuned = (cur - comp.nominal).abs() / comp.nominal.max(1e-18) > 1e-4;
+            let val_lbl = if is_tuned {
+                format!(
+                    "{}: {} {} (×{:.2})",
+                    comp.refdes,
+                    fmt_eng(cur),
+                    comp.unit,
+                    cur / comp.nominal
+                )
+            } else {
+                format!("{}: {} {}", comp.refdes, fmt_eng(cur), comp.unit)
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(if is_tuned { theme.accent() } else { theme.text() })
+                        .child(SharedString::from(val_lbl)),
+                );
+            let mut btns = div().flex().flex_row().gap_1();
+            for (lbl, factor_opt) in [
+                ("÷2", Some(0.5_f64)),
+                ("-10%", Some(0.9)),
+                ("Reset", None),
+                ("+10%", Some(1.1)),
+                ("×2", Some(2.0)),
+            ] {
+                let ui_btn = state.ui.clone();
+                let cb_btn = on_action.clone();
+                let refdes = comp.refdes.clone();
+                let nominal = comp.nominal;
+                btns = btns.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .cursor_pointer()
+                        .bg(theme.raise())
+                        .border_1()
+                        .border_color(theme.line())
+                        .text_size(px(9.0))
+                        .text_color(theme.dim())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            {
+                                let mut st = ui_btn.borrow_mut();
+                                if let Some(factor) = factor_opt {
+                                    let prev = st
+                                        .tuner_overrides
+                                        .iter()
+                                        .find(|(r, _)| r.eq_ignore_ascii_case(&refdes))
+                                        .map(|(_, v)| *v)
+                                        .unwrap_or(nominal);
+                                    let next = (prev * factor).max(1e-15);
+                                    if let Some(slot) = st
+                                        .tuner_overrides
+                                        .iter_mut()
+                                        .find(|(r, _)| r.eq_ignore_ascii_case(&refdes))
+                                    {
+                                        slot.1 = next;
+                                    } else {
+                                        st.tuner_overrides.push((refdes.clone(), next));
+                                    }
+                                } else {
+                                    st.tuner_overrides
+                                        .retain(|(r, _)| !r.eq_ignore_ascii_case(&refdes));
+                                }
+                            }
+                            cb_btn(SpiceSimAction::RunSimulation, window, cx);
+                        })
+                        .child(lbl),
+                );
+            }
+            row = row.child(btns);
+            box_el = box_el.child(row);
+        }
+        Some(box_el)
+    } else {
+        None
+    };
+
+    // Interactive Schematic Node Probe Picker panel
+    let probes_panel = if show_probes && !all_nodes.is_empty() {
+        let active_set: Vec<String> = if !custom_probes.is_empty() {
+            custom_probes.clone()
+        } else {
+            waveforms
+                .iter()
+                .filter_map(|w| {
+                    let s = w.name.trim();
+                    let inner = s
+                        .strip_prefix("v(")
+                        .or_else(|| s.strip_prefix("V("))
+                        .and_then(|rest| rest.strip_suffix(')'))?;
+                    Some(inner.to_string())
+                })
+                .collect()
+        };
+        let mut strip = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(theme.bg())
+            .border_1()
+            .border_color(theme.line())
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(theme.faint())
+                    .child("NODES:"),
+            );
+        for node in all_nodes.iter().take(16) {
+            let is_probed = active_set.iter().any(|n| n.eq_ignore_ascii_case(node));
+            let ui_p = state.ui.clone();
+            let cb_p = on_action.clone();
+            let node_name = node.clone();
+            let seed_active = active_set.clone();
+            strip = strip.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .cursor_pointer()
+                    .bg(if is_probed { theme.active() } else { theme.raise() })
+                    .border_1()
+                    .border_color(if is_probed { theme.accent() } else { theme.line() })
+                    .text_size(px(9.0))
+                    .text_color(if is_probed { theme.accent() } else { theme.dim() })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        {
+                            let mut st = ui_p.borrow_mut();
+                            if st.custom_probes.is_empty() {
+                                st.custom_probes = seed_active.clone();
+                            }
+                            if let Some(pos) = st
+                                .custom_probes
+                                .iter()
+                                .position(|n| n.eq_ignore_ascii_case(&node_name))
+                            {
+                                if st.custom_probes.len() > 1 {
+                                    st.custom_probes.remove(pos);
+                                }
+                            } else {
+                                st.custom_probes.push(node_name.clone());
+                            }
+                        }
+                        cb_p(SpiceSimAction::RunSimulation, window, cx);
+                    })
+                    .child(SharedString::from(format!("v({node})"))),
+            );
+        }
+        Some(strip)
+    } else {
+        None
+    };
 
     let mut legend = div().flex().flex_row().flex_wrap().items_center().gap_2();
     if waveforms.len() > 1 {
@@ -2708,15 +3245,20 @@ pub fn render_spice_sim_dialog(
                 )
                 .child(
                     div()
+                        .id("spice-sim-body")
                         .flex_1()
                         .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .p_3()
                         .gap_2()
                         .child(tools_bar)
+                        .when_some(tuner_panel, |el, p| el.child(p))
+                        .when_some(probes_panel, |el, p| el.child(p))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .border_1()
                                 .border_color(theme.line())
                                 .child(render_waveform_plot(waveforms, state.ui.clone(), theme)),
@@ -3379,5 +3921,57 @@ C1 out 0 159.15494n
         // Phase +179° -> -179° midpoint must stay at ±180°, never interpolating through 0°.
         let p2 = sig.phase2_deg.unwrap();
         assert!(p2.abs() > 179.9, "expected ±180° across wrap, got {p2}");
+    }
+
+    #[test]
+    fn spice_tuner_and_node_probes_shift_rc_cutoff_live_in_ngspice() {
+        assert!((parse_spice_value("1k").unwrap() - 1_000.0).abs() < 1e-9);
+        assert!((parse_spice_value("1.5meg").unwrap() - 1_500_000.0).abs() < 1e-6);
+        assert!((parse_spice_value("159.15n").unwrap() - 159.15e-9).abs() < 1e-15);
+        assert!((parse_spice_value("4.7uF").unwrap() - 4.7e-6).abs() < 1e-12);
+        assert!((parse_spice_value("10m").unwrap() - 0.01).abs() < 1e-12);
+        assert!(parse_spice_value("{RVAL}").is_none());
+
+        let deck = "\
+RC Tuner Test
+V1 in 0 DC 0 AC 1
+R1 in out 1k
+C1 out 0 159.15494n
+.subckt dummy a b
+R1 a b 50
+.ends
+.ac dec 10 10 100k
+.print ac v(out)
+.end
+";
+        let tunables = extract_tunable_components(deck);
+        assert_eq!(tunables.len(), 2, "must skip .subckt R1 and find top-level R1, C1");
+        assert_eq!(tunables[0].refdes, "R1");
+        assert_eq!(tunables[1].refdes, "C1");
+
+        // Double R1 -> 2k (shifts fc from 1 kHz down to 500 Hz) and add v(in) probe.
+        let tuned = apply_tuner_and_probes(
+            deck,
+            SpiceAnalysis::AcSweep,
+            &[("R1".into(), 2_000.0)],
+            &["out".into(), "in".into()],
+        );
+        assert!(tuned.contains("R1 in out 2.0000k"));
+        assert!(tuned.contains("R1 a b 50"), ".subckt body must stay untouched");
+        assert!(tuned.contains(".print ac v(out) v(in)"));
+
+        if find_ngspice().is_ok() {
+            let res = run_ngspice(&tuned).expect("live ngspice tuned AC sweep");
+            assert_eq!(res.waveforms.len(), 2);
+            // At f = 500 Hz (log10(500) over [10..100k] -> frac = (2.69897 - 1.0)/4.0 = 0.42474)
+            let frac_500 = (500.0_f64.log10() - 1.0) / 4.0;
+            let cr = compute_cursor_readout(&res.waveforms, 0.0, frac_500).unwrap();
+            let out_sig = cr.signals.iter().find(|s| s.name == "v(out)").unwrap();
+            assert!(
+                (out_sig.y2 - (-3.0103)).abs() < 0.08,
+                "expected -3.01 dB at 500 Hz after doubling R1, got {}",
+                out_sig.y2
+            );
+        }
     }
 }
