@@ -245,12 +245,21 @@ fn texts_are_moved_exactly_by_themselves() {
         assert!(doc.text().unwrap().contains("\n\t\t(uuid \"11111111-0000-4000-8000-000000000001\")\n"), "{}", doc.text().unwrap());
         doc.undo().unwrap();
 
-        // With its part it moves once, and it is not copied.
+        // With its part it moves once; in an array a footprint text or pad copies its parent footprint once.
         doc.apply(&Edit::Arrange { moves: vec![(word, by(0., None)), (part, by(0., None))], copies: vec![], renumber: false }).unwrap();
         near(spot(&mut doc, word), to);
         near(spot(&mut doc, part), [41.5, 47.75]);
         doc.undo().unwrap();
-        assert!(doc.apply(&Edit::Arrange { moves: vec![], copies: vec![(word, by(0., None))], renumber: false }).is_err());
+        let before_fps = doc.lines().unwrap().iter().filter(|l| l.class == Class::Footprint).count();
+        let made = doc.apply(&Edit::Arrange {
+            moves: vec![],
+            copies: vec![(word, by(0., None)), (pad, by(0., None))],
+            renumber: true,
+        }).unwrap();
+        let after_fps = doc.lines().unwrap().iter().filter(|l| l.class == Class::Footprint).count();
+        assert_eq!(after_fps, before_fps + 1, "two pieces of one footprint must create one copy");
+        assert!(made.contains(&part));
+        doc.undo().unwrap();
         assert!(doc.apply(&Edit::Arrange { moves: vec![(pad, by(0., None))], copies: vec![], renumber: false }).is_err());
         assert!(doc.text().unwrap() == before);
     }

@@ -72,6 +72,48 @@ pub(super) fn reference(n: &Sexpr) -> Option<String> {
     n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))
 }
 
+/// Resolve footprint child pieces (texts, fields, pads) in a `Create Array` call to their parent
+/// footprint, matching KiCad's `ARRAY_TOOL::CreateArray` (`pcbnew/tools/array_tool.cpp:253-270`).
+/// When multiple children (or a child and its parent footprint) are selected together, pick one
+/// canonical source ID per parent footprint (preferring the footprint itself if selected) so each
+/// footprint is copied/moved once per array slot even when non-rotating circular deltas differ.
+fn resolve_array_targets(
+    moves: &[(u64, Place)],
+    copies: &[(u64, Place)],
+    mut owner_of: impl FnMut(u64) -> R<u64>,
+) -> R<(Vec<(u64, Place)>, Vec<(u64, Place)>)> {
+    if copies.is_empty() {
+        return Ok((moves.to_vec(), vec![]));
+    }
+    let mut canonical: HashMap<u64, u64> = HashMap::new();
+    for &(id, _) in copies {
+        let owner = if pieces::is_piece(id) { owner_of(id)? } else { id };
+        let entry = canonical.entry(owner).or_insert(id);
+        if id == owner {
+            *entry = owner;
+        }
+    }
+    let mut resolved_copies = Vec::with_capacity(copies.len());
+    for &(id, place) in copies {
+        let owner = if pieces::is_piece(id) { owner_of(id)? } else { id };
+        if canonical.get(&owner) == Some(&id) {
+            resolved_copies.push((owner, place));
+        }
+    }
+    let mut resolved_moves = Vec::with_capacity(moves.len());
+    for &(id, place) in moves {
+        let owner = if pieces::is_piece(id) { owner_of(id)? } else { id };
+        if let Some(&canon) = canonical.get(&owner) {
+            if id == canon {
+                resolved_moves.push((owner, place));
+            }
+        } else {
+            resolved_moves.push((id, place));
+        }
+    }
+    Ok((resolved_moves, resolved_copies))
+}
+
 impl Doc {
     /// Where these items are, and all footprints when `parts`.
     pub(super) fn spots(&self, ids: &[u64], parts: bool) -> R<Vec<Spot>> {
@@ -109,9 +151,10 @@ impl Doc {
         if moves.is_empty() && copies.is_empty() {
             return Err("Nothing would move".into());
         }
-        if copies.iter().any(|c| pieces::is_piece(c.0)) {
-            return Err("A text of a footprint cannot be copied into an array".into());
-        }
+        let (resolved_moves, resolved_copies) =
+            resolve_array_targets(moves, copies, |id| self.owner(id))?;
+        let moves = &resolved_moves[..];
+        let copies = &resolved_copies[..];
         // One whose footprint moves goes along with it.
         let ids: Vec<u64> = moves.iter().map(|m| m.0).collect();
         let (alone, _) = self.split_pieces(&ids)?;
@@ -317,6 +360,52 @@ mod tests {
         let mut taken: HashSet<String> = ["R1", "R2", "R4", "LOGO"].map(String::from).into();
         assert_eq!([(); 3].map(|_| next_free("R1", &mut taken)), ["R3", "R5", "R6"]);
         assert_eq!(next_free("LOGO", &mut taken), "LOGO1");
+    }
+
+    #[test]
+    fn array_resolves_footprint_pieces_to_parent_and_deduplicates_per_slot() {
+        let part = 10u64;
+        let text1 = (1u64 << 51) + 1;
+        let text2 = (1u64 << 51) + 2;
+        let pad = (1u64 << 51) | (1u64 << 49) | 3;
+        let p = |dx, dy| Place { delta: [dx, dy], degrees: 0., about: None };
+        let owner = |id: u64| -> R<u64> {
+            Ok(if id == text1 || id == text2 || id == pad { part } else { id })
+        };
+
+        // Single footprint text in a 3-slot array (with shifted k=0) resolves to parent footprint.
+        let (m, c) = resolve_array_targets(
+            &[(text1, p(-5., 0.))],
+            &[(text1, p(0., 0.)), (text1, p(5., 0.))],
+            owner,
+        )
+        .unwrap();
+        assert_eq!(m, vec![(part, p(-5., 0.))]);
+        assert_eq!(c, vec![(part, p(0., 0.)), (part, p(5., 0.))]);
+
+        // Selecting text + parent footprint prefers the parent's exact deltas and copies once per slot.
+        let (m, c) = resolve_array_targets(
+            &[(text1, p(1., 2.)), (part, p(1.5, 2.5))],
+            &[(text1, p(10., 0.)), (part, p(10.5, 0.5))],
+            owner,
+        )
+        .unwrap();
+        assert_eq!(m, vec![(part, p(1.5, 2.5))]);
+        assert_eq!(c, vec![(part, p(10.5, 0.5))]);
+
+        // Selecting two texts + a pad of the same footprint duplicates the parent footprint once per slot.
+        let (_, c) = resolve_array_targets(
+            &[],
+            &[(text1, p(5., 0.)), (text2, p(5.1, 0.)), (pad, p(5.2, 0.))],
+            owner,
+        )
+        .unwrap();
+        assert_eq!(c, vec![(part, p(5., 0.))]);
+
+        // Pure move (no copies) keeps pieces untouched so Move Exactly still moves a single text.
+        let (m, c) = resolve_array_targets(&[(text1, p(2., 3.))], &[], owner).unwrap();
+        assert_eq!(m, vec![(text1, p(2., 3.))]);
+        assert!(c.is_empty());
     }
 
     /// On KICAD_TEST_BOARD, best without its tracks: a part's nearest open neighbours are the
