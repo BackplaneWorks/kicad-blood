@@ -46,6 +46,8 @@ pub struct Mate {
     pub fixed_anchor: Vec3 = Vec3 {}
     pub moving_anchor: Vec3 = Vec3 {}
     pub standoff_mm: f64 = 0.0
+    /// Minimum separation for collision checks. Does not move either anchor.
+    pub clearance_mm: f64 = 0.0
     /// Local directions for an axis mate, on fixed and moving instances respectively.
     pub first_axis: Vec3 = Vec3 { z: 1.0 }
     pub second_axis: Vec3 = Vec3 { z: 1.0 }
@@ -293,6 +295,7 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
             let .Some(ti) = id_to_idx.lookup(mt.moving_instance) else { continue }
             if !placed[fi] { continue }
             if out.instances[ti].fixed || conflicts.contains(mt.moving_instance) { continue }
+            if mt.clearance_mm < 0.0 || !std.f64.is_finite(mt.clearance_mm) { continue }
             let .Some(rot) = mate_rotation(mt, out.instances[fi].pose.rot, out.instances[ti].pose.rot) else { continue }
             let fixed_pose = out.instances[fi].pose
             let target_local = add3(mt.fixed_anchor, vec3(0.0, 0.0, mt.standoff_mm))
@@ -316,17 +319,47 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
     ResolvedManifest { manifest: move out, solved_count: solved, unresolved_mates: move unresolved, error: err }
 }
 
-/// Check pairwise 3D collisions across all instances with `clearance_mm < min_clearance_mm`.
+// FlattenAssembly applies each positive mate clearance to all pairs
+// of leaves under its two instance paths. The order of the pair is immaterial.
+priv fn mate_clearances(m: Manifest) -> Map<(u64,u64), f64> {
+    let limits: Map<(u64,u64), f64> = Map.new()
+    for mt in m.mates {
+        if mt.clearance_mm <= 0.0 { continue }
+        let first: Vec<u64> = []
+        let second: Vec<u64> = []
+        let a = "${mt.fixed_instance}/"
+        let b = "${mt.moving_instance}/"
+        for i in 0..m.instances.len() {
+            let id = m.instances[i].id
+            if id == mt.fixed_instance || id.starts_with(a) { first.push(i) }
+            if id == mt.moving_instance || id.starts_with(b) { second.push(i) }
+        }
+        for i in first {
+            for j in second {
+                if i == j { continue }
+                let key = (std.num.min(i,j), std.num.max(i,j))
+                let prior = limits.lookup(key) ?? 0.0
+                if mt.clearance_mm > prior { limits.insert(key,mt.clearance_mm) }
+            }
+        }
+    }
+    limits
+}
+
+/// Check world bounding boxes against the global minimum and any
+/// positive mate clearance, using KiCad's 1 nm tolerance for the latter.
 pub fn check_collisions(m: Manifest, min_clearance_mm: f64) -> Vec<Collision> {
     let boxes: Vec<Box3> = []
     for inst in m.instances {
         boxes.push(world_box(inst.pose, inst.bounds))
     }
+    let limits = mate_clearances(m)
     let hits: Vec<Collision> = []
     for i in 0..m.instances.len() {
         for j in (i + 1)..m.instances.len() {
             let clr = box3_clearance_mm(boxes[i], boxes[j])
-            if clr < min_clearance_mm {
+            let required = limits.lookup((i,j)) ?? 0.0
+            if clr < min_clearance_mm || (required > 0.0 && clr <= required + 1e-6) {
                 hits.push(Collision {
                     first_instance: m.instances[i].id.clone(),
                     second_instance: m.instances[j].id.clone(),
