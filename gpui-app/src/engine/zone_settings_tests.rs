@@ -39,6 +39,24 @@ fn a_hatch_is_written_as_kicad_writes_it() {
 }
 
 #[test]
+fn a_hatch_can_start_elsewhere_on_each_layer() {
+    let mut n = zone("");
+    assert!(done(&mut n, &[("Hatch offset B.Cu", "1, 1")]).is_err());
+    done(&mut n, &[("Fill mode", "hatch")]).unwrap();
+    assert_eq!(says(&n, "Hatch offset B.Cu").as_deref(), Some(""));
+    done(&mut n, &[("Hatch offset In1.Cu", "0 0"), ("Hatch offset B.Cu", "0.5, -0.25")]).unwrap();
+    let file = n.compact();
+    let (b, i) = (r#"(property (layer "B.Cu") (hatch_position (xy 0.5 -0.25)))"#, r#"(property (layer "In1.Cu") (hatch_position (xy 0 0)))"#);
+    assert!(file.contains(&format!("(hatch_min_hole_area 0.15)) {b} {i} (polygon")), "{file}");
+    assert_eq!((says(&n, "Hatch offset B.Cu").unwrap().as_str(), says(&n, "Hatch offset In1.Cu").unwrap().as_str()), ("0.5, -0.25", "0, 0"));
+    for (key, value) in [("Hatch offset F.Cu", "1, 1"), ("Hatch offset B.Cu", "1"), ("Hatch offset B.Cu", "1, 2, 3"), ("Hatch offset B.Cu", "a, 1")] {
+        assert!(done(&mut n, &[(key, value)]).is_err() && n.compact() == file, "{key} {value}");
+    }
+    done(&mut n, &[("Hatch offset B.Cu", ""), ("Layers", "B.Cu, F.Cu")]).unwrap();
+    assert!(!n.compact().contains("hatch_position"));
+}
+
+#[test]
 fn thieving_has_no_net_and_one_layer() {
     let mut n = zone("");
     assert!(set(&mut n, "Fill mode", "copper thieving", &board_layers(), 20260206).unwrap_err().contains("newest KiCad"));
@@ -88,7 +106,7 @@ fn every_way_to_fill_is_filled() {
         &[("Corner smoothing", "fillet"), ("Corner radius", "2")],
         &[("Corner smoothing", "chamfer"), ("Corner radius", "2"), ("Remove islands", "never")],
         &[("Fill mode", "hatch")],
-        &[("Fill mode", "hatch"), ("Hatch orientation", "30"), ("Hatch smoothing effort", "3"), ("Hatch smoothing amount", "0.5"), ("Hatch gap", "2")],
+        &[("Fill mode", "hatch"), ("Hatch orientation", "30"), ("Hatch smoothing effort", "3"), ("Hatch smoothing amount", "0.5"), ("Hatch gap", "2"), ("Hatch offset F.Cu", "0.7, 0.4")],
         &[("Fill mode", "copper thieving")],
         &[("Fill mode", "copper thieving"), ("Thieving pattern", "squares"), ("Thieving stagger", "yes"), ("Thieving orientation", "20")],
         &[("Fill mode", "copper thieving"), ("Thieving pattern", "hatch")],
