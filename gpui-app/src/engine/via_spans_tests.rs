@@ -108,15 +108,26 @@ fn only_the_layers_of_a_via_count() {
 
 #[test]
 #[ignore = "requires a four-or-more-layer KICAD_TEST_BOARD and the Blood router"]
+fn routing_toggle_works_with_current_and_legacy_routers() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let outer = ["F.Cu".into(), "B.Cu".into()];
+    let at = [12.5, 5.];
+    doc.check_toggle("F.Cu", &outer, at).unwrap();
+    doc.check_toggle("B.Cu", &outer, at).unwrap();
+    doc.check_toggle("In1.Cu", &outer, at).unwrap();
+    assert!(doc.check_toggle("F.Cu", &["F.Cu".into(), "missing".into()], at).is_err());
+    assert_eq!(doc.text().unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires a four-or-more-layer KICAD_TEST_BOARD and the rigid-flex router"]
 fn routing_toggle_respects_the_local_stack() {
     let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
     let before = doc.text().unwrap();
     let outer = ["F.Cu".into(), "B.Cu".into()];
     let inner = ["In1.Cu".into(), "In2.Cu".into()];
     let at = [12.5, 5.];
-    doc.check_toggle("F.Cu", &outer, at).unwrap();
-    doc.check_toggle("B.Cu", &outer, at).unwrap();
-    doc.check_toggle("In1.Cu", &outer, at).unwrap();
     let structure = json!({
         "schema_version":1,
         "stacks":[{"id":"f","name":"Flex","kind":"flex","copper_layers":[4,6],

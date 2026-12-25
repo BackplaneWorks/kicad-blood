@@ -1277,6 +1277,9 @@ impl Session for Doc {
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }
+    fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
+        self.check_toggle(from, pair, at)
+    }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
     }

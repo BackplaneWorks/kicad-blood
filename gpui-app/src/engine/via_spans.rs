@@ -14,8 +14,13 @@ impl crate::engine::Document {
     /// Ask the retained router about the stackup at the actual via centre.
     pub(crate) fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
         let _turn = self.turn()?;
-        let layers = self.layers()?;
-        let id = |name: &str| layers.iter()
+        self.engine.check_toggle(from, pair, at)
+    }
+}
+
+impl Doc {
+    pub(super) fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
+        let id = |name: &str| self.layers.iter()
             .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))
             .map(|l| l.id).ok_or_else(|| format!("{name} is not a copper layer here"));
         let (from, top, bottom) = (id(from)?, id(&pair[0])?, id(&pair[1])?);
@@ -26,17 +31,26 @@ impl crate::engine::Document {
             "from": from, "at": at_nm(at)?, "toggle": {"top":top, "bottom":bottom},
             "spans":"through", "visible": 1u64 << target
         });
-        let reply = self.engine.zone_read("route.layer_change", &input)?;
-        let result: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+        let op = "route.layer_change";
+        let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+        let mut unknown = false;
+        let reply = read(512, |p, n, r| {
+            let code = unsafe { api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r) };
+            unknown = code == KB_E_NOT_FOUND;
+            code
+        });
+        // Libraries without this operation use the editor's original layer pair.
+        if unknown {
+            return Ok(());
+        }
+        let result: Value = serde_json::from_slice(&reply?).map_err(|e| e.to_string())?;
         if result["ok"] == true && result["layer"] == target {
             return Ok(());
         }
         Err(result["message"].as_str().filter(|s| !s.is_empty())
             .unwrap_or("Cannot switch routing layers here").into())
     }
-}
 
-impl Doc {
     /// All copper from the front to the back.
     fn stack(&self) -> Vec<(i32, &str)> {
         let mut all: Vec<_> = self.layers.iter().filter(|l| l.copper && (0..64).contains(&l.id)).map(|l| (l.id, l.name.as_str())).collect();
