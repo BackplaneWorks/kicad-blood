@@ -27,6 +27,9 @@ pub(super) struct Pin {
     /// The number as its symbol has it, and its name.
     pub(super) number: String,
     pub(super) name: String,
+    /// What it is electrically: `input`, `passive`, ...
+    pub(super) kind: String,
+    pub(super) hidden: bool,
     pub(super) at: XY,
     /// Which way a wire leaves it.
     pub(super) away: XY,
@@ -89,7 +92,7 @@ pub(super) fn pins(library: &Sexpr, symbol: &Sexpr, unit: u32) -> Vec<Pin> {
                 Some(p) => (super::update_pcb::said(symbol, "Value"), p.arg(0) != "local"),
                 None => (word(pin, "name"), true),
             });
-            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), at: transform_pin(at, angle, mx, my, p), away, common: its_unit == 0, names });
+            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), kind: pin.arg(0), hidden: pin.flag("hide"), at: transform_pin(at, angle, mx, my, p), away, common: its_unit == 0, names });
         }
     }
     out

@@ -375,6 +375,7 @@ trait Session {
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn swappable(&mut self) -> Result<Vec<Swappable>, String>;
+    fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String>;
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
@@ -577,6 +578,11 @@ impl Document {
     pub fn swappable(&mut self) -> Result<Vec<Swappable>, String> {
         let _turn = agents::person();
         self.engine.swappable()
+    }
+    /// The ends on a sheet that nothing is connected to, where a click starts a wire.
+    pub fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String> {
+        let _turn = self.turn()?;
+        self.engine.free_ends()
     }
     /// The labels that change places when these units of a part exchange theirs.
     pub fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String> {
@@ -1261,7 +1267,7 @@ pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
-pub use blood::pin_swaps::Swappable;
+pub use blood::{loose_ends::LooseEnd, pin_swaps::Swappable};
 pub(crate) use blood::renew;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};

@@ -1,4 +1,4 @@
-//! Editing Options: how `R` and `F` work on a board.
+//! Editing Options: how `R` and `F` work on a board, and what a click on a sheet starts.
 use super::*;
 use crate::editors::{editing::{self, Editing}, tools::Mirror};
 
@@ -6,6 +6,7 @@ const STEP: &str = "R turns by, in degrees";
 const FLIP: &str = "F turns over";
 const ACROSS: &str = "left to right";
 const DOWN: &str = "top to bottom";
+const STARTS: &str = "Start a wire by a click on a free end";
 
 impl Form {
     pub(super) fn lay_out_options(&mut self, now: Editing) {
@@ -15,11 +16,13 @@ impl Form {
         if let (Mirror::Vertical, Some(Field { value: Value::One(_, at), .. })) = (now.flip, self.fields.last_mut()) {
             *at = 1;
         }
+        self.head("On a schematic");
+        self.tick(STARTS, now.start_wires);
         self.active = 1;
     }
     pub(super) fn options(&self) -> Result<Editing, String> {
         let flip = if self.chosen(FLIP).is_some() { Mirror::Vertical } else { Mirror::Horizontal };
-        Ok(Editing { step: editing::step(self.typed(STEP)?)?, flip })
+        Ok(Editing { step: editing::step(self.typed(STEP)?)?, flip, start_wires: self.is(STARTS) })
     }
     pub(super) fn options_said(&self) -> Result<String, String> {
         let o = self.options()?;
@@ -59,7 +62,7 @@ mod tests {
             f.lay_out_options(now);
             f
         };
-        for now in [Editing::default(), Editing { step: 22.5, flip: Mirror::Vertical }] {
+        for now in [Editing::default(), Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false }] {
             assert_eq!(of(now).options(), Ok(now));
         }
         let mut f = of(Editing::default());

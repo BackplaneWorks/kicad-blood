@@ -195,3 +195,15 @@ fn edits_of_real_sheets_come_back() {
         println!("note: {} items, {count} dots, {moved} after moving all in {took} ms, slowest wire {slowest} ms | {path}", all.len());
     }
 }
+
+/// How long it takes to find the free ends of real sheets, which happens once after each edit.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
+fn free_ends_of_real_sheets() {
+    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+        let Ok(mut doc) = Document::open(path.as_ref()) else { continue };
+        let clock = std::time::Instant::now();
+        let found = doc.free_ends().unwrap();
+        println!("note: {} free ends in {} ms | {path}", found.len(), clock.elapsed().as_millis());
+    }
+}

@@ -327,7 +327,7 @@ fn tidy(legs: Vec<(bool, [XY; 2])>, lines: &[(bool, [XY; 2])]) -> Vec<(bool, [XY
 }
 
 /// Whether a label or a pin of this name stands for a bus.
-fn names_bus(name: &str) -> bool {
+pub(super) fn names_bus(name: &str) -> bool {
     sheet_nets::bus_group(name).is_some()
         || name.find('[').is_some_and(|i| name[i..].contains("..") && name[i..].contains(']'))
 }

@@ -9,7 +9,7 @@ fn pin(n: u32, y: f64, x: f64, turn: u32) -> String {
     format!(r#"(pin passive line (at {x} {y} {turn}) (length 1.27) (name "P{n}" {FONT}) (number "{n}" {FONT}))"#)
 }
 /// A part of two units with an input and an output each, U1 all over. Its symbols are ids 10 and 20.
-fn sheet(items: &str) -> String {
+pub(in crate::engine::blood) fn sheet(items: &str) -> String {
     let unit = |id: u32, y: u32, unit: u32| format!(
         r#"(symbol (lib_id "T:Q") (at 100 {y} 0) (unit {unit}) (body_style 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (dnp no) (uuid "{}")
         (property "Reference" "U1" (at 100 {y} 0) {FONT}) (property "Value" "Q" (at 100 {y} 0) {FONT}) (property "Footprint" "" (at 100 {y} 0) {FONT})
@@ -22,11 +22,11 @@ fn sheet(items: &str) -> String {
         {} {} {items} (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
         uuid(1), text("Reference", "U"), text("Value", "Q"), pin(1, 0., -5.08, 0), pin(2, 0., 5.08, 180), pin(3, 0., -5.08, 0), pin(4, 0., 5.08, 180), unit(10, 50, 1), unit(20, 80, 2))
 }
-fn label(n: u32, kind: &str, t: &str, x: f64, y: f64) -> String {
+pub(in crate::engine::blood) fn label(n: u32, kind: &str, t: &str, x: f64, y: f64) -> String {
     let shape = if kind == "label" { "" } else { "(shape input) " };
     format!(r#"({kind} "{t}" {shape}(at {x} {y} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, uuid(n))
 }
-fn wire(n: u32, x: [f64; 2], y: [f64; 2]) -> String {
+pub(in crate::engine::blood) fn wire(n: u32, x: [f64; 2], y: [f64; 2]) -> String {
     format!(r#"(wire (pts (xy {} {}) (xy {} {})) (stroke (width 0) (type default)) (uuid "{}"))"#, x[0], y[0], x[1], y[1], uuid(n))
 }
 /// A label on the pin itself, one at the end of its wire and one on the middle of it.

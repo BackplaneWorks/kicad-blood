@@ -18,9 +18,9 @@ pub struct Swappable {
     pub label: Option<(u64, String)>,
 }
 
-type At = (i64, i64);
+pub(super) type At = (i64, i64);
 
-fn nm([x, y]: XY) -> At {
+pub(super) fn nm([x, y]: XY) -> At {
     ((x * 1e6).round() as i64, (y * 1e6).round() as i64)
 }
 fn on(p: At, [a, b]: [At; 2]) -> bool {
@@ -102,7 +102,7 @@ fn labels(sheet: &Sexpr, all: &[(usize, Pin)]) -> Vec<Option<usize>> {
 }
 
 /// Every pin that is drawn, with the place of its symbol in the sheet.
-fn drawn(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32) -> Vec<(usize, Pin)> {
+pub(super) fn drawn(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32) -> Vec<(usize, Pin)> {
     let own: BTreeMap<String, &Sexpr> = library(sheet);
     let of = |n: &Sexpr| Some(word(n, "lib_name")).filter(|w| !w.is_empty()).unwrap_or_else(|| word(n, "lib_id"));
     sheet.items().iter().enumerate().filter(|(_, n)| n.key() == "symbol")
@@ -128,13 +128,13 @@ fn rows(sheet: &Sexpr, all: &[(usize, Pin)], units: &[usize]) -> R<Vec<Vec<usize
 }
 
 impl Doc {
-    fn whole_sheet(&mut self) -> R<Sexpr> {
+    pub(super) fn whole_sheet(&mut self) -> R<Sexpr> {
         if self.kind != KB_DOC_SCHEMATIC {
             return Err("Open a schematic first".into());
         }
         sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())
     }
-    fn unit_here(&self, n: &Sexpr) -> (Option<String>, u32) {
+    pub(super) fn unit_here(&self, n: &Sexpr) -> (Option<String>, u32) {
         let (project, here) = self.copy();
         let own = instances::reference_unit(n, project, here);
         let unit = own.as_ref().and_then(|o| o.1).or_else(|| word(n, "unit").parse().ok()).unwrap_or(1);
@@ -218,4 +218,4 @@ impl Doc {
 
 #[cfg(test)]
 #[path = "pin_swaps_tests.rs"]
-mod tests;
+pub(super) mod tests;

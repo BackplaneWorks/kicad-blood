@@ -148,6 +148,8 @@ mod back_annotate;
 pub(crate) mod renew;
 #[path = "pin_swaps.rs"]
 pub(crate) mod pin_swaps;
+#[path = "loose_ends.rs"]
+pub(crate) mod loose_ends;
 #[path = "back_nets.rs"]
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
@@ -1342,6 +1344,9 @@ impl Session for Doc {
     }
     fn swappable(&mut self) -> R<Vec<pin_swaps::Swappable>> {
         Doc::swappable(self)
+    }
+    fn free_ends(&mut self) -> R<Vec<loose_ends::LooseEnd>> {
+        Doc::free_ends(self)
     }
     fn unit_labels(&mut self, ids: &[u64]) -> R<Vec<Vec<u64>>> {
         Doc::unit_labels(self, ids)

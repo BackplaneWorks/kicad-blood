@@ -13,7 +13,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Becomes, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
+use super::tools::{Becomes, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
@@ -151,6 +151,8 @@ struct Sheet {
     /// What a new symbol's number has to fit in with, and the sheets it was read from.
     foreseen: Option<(Vec<(PathBuf, u64)>, Option<super::tools::Numbers>)>,
     aim: Option<RouteAim>,
+    /// The free ends on the sheet, as of this revision and copy of it.
+    free_ends: FreeEnds,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
@@ -181,7 +183,11 @@ fn nearest_target(aim: &RouteAim, head: XY) -> Option<crate::engine::RouteTarget
     }).copied()
 }
 
+/// Which revision and which copy of a sheet, and its free ends.
+type FreeEnds = Option<((u64, Option<(String, String)>), Vec<crate::engine::LooseEnd>)>;
+
 struct Pick<'a> {
+    free_ends: &'a mut FreeEnds,
     aim: Option<&'a RouteAim>,
     doc: &'a mut Document,
     scene: &'a Scene,
@@ -203,7 +209,30 @@ impl Pick<'_> {
         self.error.is_none() && self.filter.allows_kind(&kind, locked) && (kind != "zone" || self.doc.uuid(id).is_ok())
     }
 }
+impl Pick<'_> {
+    /// The free ends at `at`, or as close to `raw` as the pointer reaches.
+    fn ends_at(&mut self, raw: XY, at: XY) -> Vec<crate::engine::LooseEnd> {
+        let now = (self.doc.revision(), self.doc.shown_copy());
+        if self.free_ends.as_ref().is_none_or(|f| f.0 != now) {
+            let found = self.doc.free_ends();
+            *self.free_ends = Some((now, self.ok(found)));
+        }
+        let far = |p: XY, q: XY| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let near = |e: &&crate::engine::LooseEnd| far(e.at, at) < 1e-4 || far(e.at, raw) <= self.tolerance;
+        self.free_ends.iter().flat_map(|f| &f.1).filter(near).cloned().collect()
+    }
+    /// The free end a click here would start from.
+    fn start_at(&mut self, raw: XY, at: XY) -> Option<(XY, Starts)> {
+        let ends = self.ends_at(raw, at);
+        // Only near one is it worth asking what lies under the pointer.
+        let item = if ends.is_empty() { None } else { self.hit(raw) }?;
+        ends.into_iter().find(|e| e.owner == item).map(|e| (e.at, e.starts))
+    }
+}
 impl Picker for Pick<'_> {
+    fn loose_end(&mut self, item: u64, raw: XY, at: XY) -> Option<(XY, Starts)> {
+        self.ends_at(raw, at).into_iter().find(|e| e.owner == item).map(|e| (e.at, e.starts))
+    }
     fn hit(&mut self, at: XY) -> Option<u64> {
         // What the filter keeps out does not hide what lies under it.
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
@@ -376,7 +405,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -615,7 +644,7 @@ impl Sheet {
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
-        (&mut self.tools, Pick { aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
     }
     /// What these turn about, or mirror at.
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
@@ -3545,6 +3574,8 @@ impl KicadBloodPane {
         let schematic = self.mode() == EditorMode::Schematic;
         let Ok(sheet) = self.sheet() else { return };
         sheet.tools.keeps_wires = schematic;
+        self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
+        let Ok(sheet) = self.sheet() else { return };
         sheet.tools.moved(at, threshold);
         if let Some(turn) = sheet.tools.turning_mut() {
             turn.point(raw);
@@ -3572,6 +3603,15 @@ impl KicadBloodPane {
         }
         self.sync();
         cx.notify();
+    }
+    /// Shows where a click would start a wire.
+    fn see_start(&mut self, raw: XY, at: XY, mods: Mods, up: bool) {
+        let on = self.editing.start_wires && self.mode() == EditorMode::Schematic;
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.self_starting = on;
+        let idle = on && up && mods == Mods::default() && tools.mode() == &Mode::Select && !tools.busy() && !tools.on_grip(raw, pick.tolerance);
+        tools.start = if idle { pick.start_at(raw, at) } else { None };
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.drop_plan() {

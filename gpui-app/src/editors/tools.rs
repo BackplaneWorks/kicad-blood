@@ -490,6 +490,14 @@ pub enum GraphicKind {
     Poly,
 }
 
+/// What a click on the free end of something on a sheet begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starts {
+    Wire,
+    Bus,
+    Line,
+}
+
 /// What a label or text on a sheet can be changed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -664,6 +672,10 @@ pub trait Picker {
     fn stack_fits(&mut self, _net: &str, _stack: &Stack, _steps: usize) -> bool {
         true
     }
+    /// The free end of `item` at `at`, or that close to `raw`, and what a click there begins.
+    fn loose_end(&mut self, _item: u64, _raw: XY, _at: XY) -> Option<(XY, Starts)> {
+        None
+    }
     /// These with what is only selected together with them.
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
@@ -747,6 +759,12 @@ pub struct Tools {
     phase: Phase,
     /// The mouse drags with wires joined, as KiCad does on sheets, instead of moving.
     pub keeps_wires: bool,
+    /// A click on a free end starts a wire there.
+    pub self_starting: bool,
+    /// The tool in hand came with such a click and goes once the wire is drawn.
+    once: bool,
+    /// The free end under the pointer.
+    pub start: Option<(XY, Starts)>,
     /// How what is carried or pasted is held, once `R` or `F` changed that.
     twist: Option<Twist>,
     /// What is in the hand on a sheet as the engine draws it with this twist.
@@ -828,6 +846,9 @@ impl Default for Tools {
             mode: Mode::Select,
             phase: Phase::Idle,
             keeps_wires: false,
+            self_starting: false,
+            once: false,
+            start: None,
             pulled: None,
             held: None,
             free: false,
@@ -1075,6 +1096,8 @@ impl Tools {
     }
     pub fn set_mode(&mut self, mode: Mode) {
         self.each = None;
+        self.once = false;
+        self.start = None;
         self.phase = Phase::Idle;
         self.lead = None;
         self.pair_lead = None;
@@ -1102,6 +1125,7 @@ impl Tools {
         if self.busy() {
             self.leave_steps();
             self.phase = Phase::Idle;
+            self.leave_once();
         } else if self.mode != Mode::Select {
             self.mode = Mode::Select;
         } else {
@@ -1113,6 +1137,12 @@ impl Tools {
     fn leave_steps(&mut self) {
         if matches!(self.phase, Phase::Stepping { routed: true, .. }) {
             self.mode = Mode::Route;
+        }
+    }
+    /// The wire that a click on a free end began is done, and its tool with it.
+    fn leave_once(&mut self) {
+        if std::mem::take(&mut self.once) {
+            self.mode = Mode::Select;
         }
     }
     fn ids(&self) -> Vec<u64> {
@@ -2171,8 +2201,19 @@ impl Tools {
     pub fn up(&mut self, at: XY, doc: &mut dyn Picker) -> Vec<Edit> {
         self.cursor = at;
         match self.phase.clone() {
-            Phase::Pressed { with, mods, .. } => {
+            Phase::Pressed { hit, with, mods, .. } => {
                 self.phase = Phase::Idle;
+                let ready = self.self_starting && self.mode == Mode::Select && mods == Mods::default();
+                if let Some((from, starts)) = hit.filter(|_| ready).and_then(|id| doc.loose_end(id, self.grabbed, at)) {
+                    self.selection.clear();
+                    self.set_mode(match starts {
+                        Starts::Line => Mode::Graphic(GraphicKind::Line),
+                        other => Mode::Wire { bus: other == Starts::Bus },
+                    });
+                    self.once = true;
+                    self.phase = Phase::Path { points: vec![from] };
+                    return vec![];
+                }
                 self.select(with, mods);
                 vec![]
             }
@@ -2214,6 +2255,9 @@ impl Tools {
             _ => true,
         };
         all.iter().filter(|g| wide(g)).copied().collect()
+    }
+    pub fn on_grip(&self, at: XY, reach: f64) -> bool {
+        self.grip_at(at, reach).is_some()
     }
     fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
         let shown = self.grips(reach);
@@ -2291,6 +2335,11 @@ impl Tools {
 
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
+        let done = self.finished();
+        self.leave_once();
+        done
+    }
+    fn finished(&mut self) -> Vec<Edit> {
         if self.each.is_some() {
             self.cancel();
             return vec![];
@@ -2435,6 +2484,14 @@ impl Tools {
                 let mut out = run(&t.points, t.width, color);
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
+            }).collect(),
+            Phase::Idle if self.start.is_some() && self.mode == Mode::Select => self.start.iter().map(|&(at, starts)| {
+                let name = match starts {
+                    Starts::Wire => "Wires",
+                    Starts::Bus => "Buses",
+                    Starts::Line => "Notes",
+                };
+                item(color(name), Shape::Circle(at, 7. * hair, 1.5 * hair))
             }).collect(),
             Phase::Idle | Phase::Path { .. } if self.seen && matches!(self.mode, Mode::Unfold { .. }) => {
                 let Mode::Unfold { at, label, .. } = &self.mode else { return vec![] };
@@ -2989,6 +3046,61 @@ mod tests {
         assert!(click(&mut t, [0., 0.], 1, NONE).is_empty());
         let made = click(&mut t, [20., 5.], 1, NONE);
         assert_eq!(made, [Edit::Wire { points: vec![[0., 0.], [20., 0.], [20., 5.]], bus: false }]);
+        assert_eq!(t.mode(), &Mode::Wire { bus: false });
+    }
+
+    /// An item at the origin with a free end at (0.5, 0).
+    struct Open;
+    impl Picker for Open {
+        fn loose_end(&mut self, item: u64, _: XY, at: XY) -> Option<(XY, Starts)> {
+            (item == 1 && at == [0.5, 0.]).then_some((at, Starts::Wire))
+        }
+        fn hit(&mut self, at: XY) -> Option<u64> {
+            Fake.hit(at)
+        }
+        fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
+            Fake.within(area, touching)
+        }
+        fn connects(&mut self, at: XY) -> bool {
+            Fake.connects(at)
+        }
+    }
+    #[test]
+    fn a_click_on_a_free_end_draws_one_wire() {
+        let ready = || Tools { self_starting: true, ..Tools::default() };
+        let click = |t: &mut Tools, at: XY, clicks: usize, mods: Mods| {
+            t.moved(at, 0.1);
+            let mut out = t.down(at, at, clicks, mods, &mut Open);
+            out.extend(t.up(at, &mut Open));
+            out
+        };
+        let free = [0.5, 0.];
+        let mut t = ready();
+        click(&mut t, free, 1, NONE);
+        assert_eq!((t.mode(), t.selection.len()), (&Mode::Wire { bus: false }, 0));
+        assert_eq!(click(&mut t, [20., 0.], 1, NONE), [Edit::Wire { points: vec![free, [20., 0.]], bus: false }]);
+        assert_eq!(t.mode(), &Mode::Select, "the tool goes with the wire");
+        // Given up, and clicked twice in the same place.
+        click(&mut t, free, 1, NONE);
+        t.cancel();
+        assert_eq!((t.mode(), t.busy()), (&Mode::Select, false));
+        click(&mut t, free, 1, NONE);
+        assert!(click(&mut t, free, 2, NONE).is_empty() && t.mode() == &Mode::Select);
+        // Beside the end, with a key held or switched off it selects; pulled, the item is dragged.
+        for (at, mods, on) in [([0., 0.], NONE, true), (free, Mods { shift: true, ctrl: false }, true), (free, NONE, false)] {
+            let mut t = Tools { self_starting: on, ..Tools::default() };
+            click(&mut t, at, 1, mods);
+            assert_eq!((t.mode(), t.selection.len()), (&Mode::Select, 1));
+        }
+        let mut t = ready();
+        t.moved(free, 0.1);
+        t.down(free, free, 1, NONE, &mut Open);
+        t.moved([5., 0.], 0.1);
+        assert!(matches!(t.up([5., 0.], &mut Open)[..], [Edit::Move { .. }]));
+        // The tool taken by hand stays.
+        t.set_mode(Mode::Wire { bus: false });
+        click(&mut t, free, 1, NONE);
+        click(&mut t, [20., 0.], 1, NONE);
         assert_eq!(t.mode(), &Mode::Wire { bus: false });
     }
 
