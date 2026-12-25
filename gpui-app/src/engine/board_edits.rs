@@ -803,7 +803,7 @@ impl Doc {
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
                 let (pieces, whole) = self.split_pieces(ids)?;
-                let ids = &if board { self.drawn_items(&whole)? } else { ids.clone() };
+                let ids = &if board { self.drawn_items(&whole)? } else { whole };
                 for t in if ids.is_empty() && !pieces.is_empty() { vec![] } else { self.owners(ids)? } {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
@@ -818,6 +818,9 @@ impl Doc {
                         _ => mirror_symbolic(&mut n, *center, *mirror)?,
                     }
                     batch.put.push(n);
+                }
+                if !board {
+                    batch.put.extend(self.staged_pieces(&pieces, edit)?);
                 }
                 if board {
                     batch.made = (0..batch.put.len()).collect();

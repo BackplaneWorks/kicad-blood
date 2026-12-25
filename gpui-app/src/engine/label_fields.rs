@@ -32,12 +32,12 @@ fn put_at(n: &mut Sexpr, p: Point, angle: i64) {
     }
 }
 /// The word of `pair` in how a text is aligned, or none in the middle.
-fn aligned(n: &Sexpr, pair: [&str; 2]) -> Option<usize> {
+pub(in crate::engine::blood) fn aligned(n: &Sexpr, pair: [&str; 2]) -> Option<usize> {
     let j = n.at(&["effects", "justify"])?;
     pair.iter().position(|w| j.flag(w))
 }
-const ACROSS: [&str; 2] = ["left", "right"];
-fn align(n: &mut Sexpr, pair: [&str; 2], to: Option<usize>) {
+pub(in crate::engine::blood) const ACROSS: [&str; 2] = ["left", "right"];
+pub(in crate::engine::blood) fn align(n: &mut Sexpr, pair: [&str; 2], to: Option<usize>) {
     if aligned(n, pair) == to {
         return;
     }

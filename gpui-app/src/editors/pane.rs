@@ -17,7 +17,7 @@ use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, La
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -253,12 +253,8 @@ impl Picker for Pick<'_> {
         self.ok(found).into_iter().find(|&id| self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
-        let pins = self.scene.pieces.first().is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
-        let fields: Vec<i32> = match self.doc.layers() {
-            Ok(all) => all.iter().filter(|l| l.is_field()).map(|l| l.id).collect(),
-            Err(_) => vec![],
-        };
-        within(self.scene, area, touching, pins, &fields, &mut |id| self.allowed(id))
+        let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
+        within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
     }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
         match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
@@ -366,9 +362,8 @@ fn overlap(a: Rect, b: Rect) -> bool {
 /// `allowed` has the last word. As in KiCad the texts of a footprint do not count for where it is, and are
 /// taken by themselves when it is not.
 ///
-/// `pins`: the pieces are pins, which are only taken when there is nothing else. What is on the layers `fields`
-/// does not count for where its symbol is either.
-fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, fields: &[i32], allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
+/// `pins`: the pieces that are no fields of a schematic are pins, which are only taken when there is nothing else.
+fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
     let grow = |a: &mut Option<Rect>, b: Rect| *a = Some(a.map_or(b, |a| shared::union(a, b)));
     // What an item has by itself, and with its pieces.
     let mut boxes: HashMap<u64, [Option<Rect>; 2]> = HashMap::new();
@@ -386,11 +381,10 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, fields: &[i32],
         let all = boxes.entry(item.id).or_default();
         grow(&mut all[1], b);
         match piece {
-            None if fields.contains(&item.layer) => {}
             Some(piece) => {
                 let part = &mut parts.entry(piece).or_insert((item.id, [None; 2])).1;
                 grow(&mut part[1], b);
-                if !lines || !item.shape.is_text() {
+                if !lines || is_sheet_field(piece) || !item.shape.is_text() {
                     grow(&mut part[0], b);
                 }
             }
@@ -401,6 +395,8 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, fields: &[i32],
     let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
     let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
     let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
+    let (fields, texts): (Vec<u64>, Vec<u64>) = texts.into_iter().partition(|id| is_sheet_field(*id));
+    ids.extend(fields);
     if !pins || ids.is_empty() {
         ids.extend(texts);
     }
@@ -5471,14 +5467,19 @@ mod tests {
         let text = |x: f64| Shape::Strokes(vec![vec![[x, 0.], [x + 1., 0.]]].into(), 0.1, 1., "P".into());
         // A body from 0 to 4, its pin from 4 to 6 with the name in the body, and a field above it.
         let mut scene = Scene::new(vec![item(0, Shape::Rect([2., 0.], [4., 4.], 0., 0.)), item(1, Shape::Line([4., 0.], [6., 0.], 0.)), item(2, text(2.)), item(3, Shape::Line([0., -9.], [4., -9.], 0.))]);
-        scene.pieces = vec![(1, 7), (2, 7)].into();
-        let mut all = |area, touching| within(&scene, area, touching, true, &[3], &mut |_| true);
+        let field = 3 << 50;
+        assert!(is_sheet_field(field));
+        scene.pieces = vec![(1, 7), (2, 7), (3, field)].into();
+        let mut all = |area, touching| within(&scene, area, touching, true, &mut |_| true);
         assert_eq!(all([3.5, -1., 7., 1.], false), [7], "wholly around the line");
         assert_eq!(all([5., -1., 7., 1.], false), [0u64; 0]);
         assert_eq!(all([5., -1., 7., 1.], true), [7]);
         assert_eq!(all([-1., -3., 5., 3.], false), [1], "the body alone, without pin and field");
         assert_eq!(all([-1., -3., 7., 3.], false), [1], "a pin only when there is nothing else");
-        assert_eq!(all([-1., -10., 7., -8.], true), [0u64; 0], "a field is not its symbol");
+        assert_eq!(all([-1., -10., 7., -8.], true), [field], "a field is not its symbol");
+        assert_eq!(all([-1., -10., 7., 3.], false), [1], "and goes with it");
+        assert_eq!(all([5., -10., 7., 3.], true), [7]);
+        assert_eq!(all([3.5, -10., 7., -8.], true), [field]);
     }
 
     #[test]
@@ -5486,10 +5487,10 @@ mod tests {
         let pad = |id, layer, x| Item { id, layer, color: 0, shape: Shape::Circle([x, 0.], 1., 0.) };
         let mut scene = Scene::new(vec![pad(1, 0, 0.), pad(1, 0, 10.), pad(2, 1, 0.)]);
         let left = [-2., -2., 5., 2.];
-        assert_eq!(within(&scene, left, false, false, &[], &mut |_| true), [2]);
-        assert_eq!(within(&scene, left, true, false, &[], &mut |_| true), [1, 2]);
+        assert_eq!(within(&scene, left, false, false, &mut |_| true), [2]);
+        assert_eq!(within(&scene, left, true, false, &mut |_| true), [1, 2]);
         scene.hidden.insert(1);
-        assert_eq!(within(&scene, left, true, false, &[], &mut |_| true), [1]);
+        assert_eq!(within(&scene, left, true, false, &mut |_| true), [1]);
     }
 
     #[test]

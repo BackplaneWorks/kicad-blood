@@ -1,5 +1,5 @@
 //! What can be picked by itself though it belongs to something else: the texts of a footprint on a board, and the
-//! pins of a symbol or of a sheet on a schematic. Pins are only chosen, for what is done on them.
+//! pins and the fields of what is on a schematic. Pins of symbols are only chosen, for what is done on them.
 //! A piece has a number of its own beside that of its owner. What a scene draws keeps the owner's, so that a
 //! whole part is still one item. `Doc::get` knows no pieces, so an edit that was not made for them refuses them.
 use super::board_edits::{self, identity};
@@ -13,6 +13,12 @@ use crate::editors::{pad_shapes, tools::Edit};
 const FIRST: u64 = 1 << 51;
 pub fn is_piece(id: u64) -> bool {
     id >> 51 == 1
+}
+
+/// In the number of a field on a schematic beside `FIRST`.
+const FIELD: u64 = 1 << 50;
+pub fn is_sheet_field(id: u64) -> bool {
+    is_piece(id) && id & FIELD != 0
 }
 
 fn is_piece_ref(id: &u64) -> bool {
@@ -47,7 +53,8 @@ impl Doc {
     fn may_stand_alone(&self, t: &Raw) -> bool {
         let Some(owner) = self.items.get(t.parent as usize).filter(|_| t.parent != KB_NONE) else { return false };
         if self.kind == KB_DOC_SCHEMATIC {
-            return matches!((owner.kind, t.kind), (KB_ITEM_SYMBOL, KB_ITEM_PIN) | (KB_ITEM_SHEET, KB_ITEM_SHEET_PIN));
+            let fields = matches!(owner.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET | KB_ITEM_LABEL) && (owner.uuid_hi, owner.uuid_lo) != (0, 0);
+            return fields && t.kind == KB_ITEM_FIELD || matches!((owner.kind, t.kind), (KB_ITEM_SYMBOL, KB_ITEM_PIN) | (KB_ITEM_SHEET, KB_ITEM_SHEET_PIN));
         }
         self.kind == KB_DOC_BOARD && owner.kind == KB_ITEM_FOOTPRINT && matches!(t.kind, KB_ITEM_TEXT | KB_ITEM_FIELD) && (t.uuid_hi, t.uuid_lo) != (0, 0)
     }
@@ -69,11 +76,14 @@ impl Doc {
         let mut seen: HashMap<Name, u32> = HashMap::new();
         let mut texts: HashMap<u32, Texts> = HashMap::new();
         for (i, t) in self.items.iter().enumerate().filter(|(_, t)| self.may_stand_alone(t)) {
-            let mut name = (self.ids[i], t.kind, (t.uuid_hi, t.uuid_lo), 0);
+            let field = self.kind == KB_DOC_SCHEMATIC && t.kind == KB_ITEM_FIELD;
+            // One of a schematic has no UUID and goes by its name.
+            let uuid = if field { sheet_fields::key_of(self.text_at(t.name_off, t.name_len).unwrap_or_default()) } else { (t.uuid_hi, t.uuid_lo) };
+            let mut name = (self.ids[i], t.kind, uuid, 0);
             let nth = seen.entry(name).or_default();
             name.3 = *nth;
             *nth += 1;
-            let next = FIRST + pieces.numbers.len() as u64;
+            let next = FIRST + pieces.numbers.len() as u64 + if field { FIELD } else { 0 };
             let id = *pieces.numbers.entry(name).or_insert_with(|| {
                 let real = t.kind != KB_ITEM_TEXT || match texts.entry(t.parent).or_insert_with(|| self.texts_of(self.items[t.parent as usize])) {
                     Texts::All => true,
@@ -110,24 +120,28 @@ impl Doc {
     pub(super) fn owner(&self, id: u64) -> R<u64> {
         if is_piece(id) { Ok(self.ids[self.piece_at(id)?]) } else { Ok(id) }
     }
-    /// Pins among what was hit at `at`, those right under it before all else, as in KiCad. The others are only near
-    /// and wait their turn before what they belong to. One that is not drawn is not there.
-    pub(super) fn pins_first(&self, at: XY, found: &mut Vec<u64>) -> R<()> {
+    /// What was hit at `at`, as KiCad has it: pins right under it before all else, then fields. Other pins are only
+    /// near and wait their turn before what they belong to. One that is not drawn is not there. Fields that are only
+    /// near are taken out and given back, as they count when nothing else does.
+    pub(super) fn pins_first(&self, at: XY, found: &mut Vec<u64>) -> R<Vec<u64>> {
         let pin = |id: &u64| self.pieces.places.get(id).copied();
         if !found.iter().any(is_piece_ref) {
-            return Ok(());
+            return Ok(vec![]);
         }
         let under = self.hits(at, 0.16)?;
         found.retain(|id| pin(id).is_none_or(|i| self.owners.contains(&(i as u32))));
-        found.sort_by_key(|id| !pin(id).is_some_and(|i| under.contains(&(i as u32))));
-        Ok(())
+        let exact = |id: &u64| pin(id).is_some_and(|i| under.contains(&(i as u32)));
+        let near = found.extract_if(.., |id| is_sheet_field(*id) && !exact(id)).collect();
+        found.sort_by_key(|id| if !exact(id) { 2 } else { is_sheet_field(*id) as u8 });
+        Ok(near)
     }
     /// What an edit of whole items takes when these are chosen: one pin stands for its symbol, several for nothing.
+    /// Fields stand for themselves.
     pub(super) fn in_place_of_pins(&self, ids: &[u64]) -> R<Vec<u64>> {
         if self.kind != KB_DOC_SCHEMATIC {
             return Ok(ids.to_vec());
         }
-        let (pins, whole): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_piece(**id));
+        let (pins, whole): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_piece(**id) && !is_sheet_field(**id));
         match pins[..] {
             // Those of a sheet can go by themselves.
             _ if whole.is_empty() && self.are_sheet_pins(&pins) => Ok(pins),
@@ -154,6 +168,9 @@ impl Doc {
     pub(super) fn node_of(&self, id: u64) -> R<Sexpr> {
         if !is_piece(id) {
             return self.expression(self.get(id)?);
+        }
+        if is_sheet_field(id) {
+            return self.field_node(id);
         }
         let owner = self.expression(self.get(self.owner(id)?)?)?;
         let at = self.place_in(&owner, id)?;
@@ -193,7 +210,7 @@ impl Doc {
             Ok(())
         })
     }
-    fn each_owner(&self, pieces: &[u64], f: &mut dyn FnMut(&mut Sexpr, &[u64]) -> R<()>) -> R<Vec<Sexpr>> {
+    pub(super) fn each_owner(&self, pieces: &[u64], f: &mut dyn FnMut(&mut Sexpr, &[u64]) -> R<()>) -> R<Vec<Sexpr>> {
         let mut by: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for id in pieces {
             by.entry(self.owner(*id)?).or_default().push(*id);
@@ -208,6 +225,7 @@ impl Doc {
     pub(super) fn staged_pieces(&self, pieces: &[u64], edit: &Edit) -> R<Vec<Sexpr>> {
         match edit {
             _ if pieces.is_empty() => Ok(vec![]),
+            _ if pieces.iter().all(|id| is_sheet_field(*id)) => self.staged_fields(pieces, edit),
             _ if self.are_sheet_pins(pieces) => self.staged_pins(pieces, edit),
             Edit::Move { delta, .. } | Edit::Drag { delta, .. } => self.with_pieces(pieces, &mut |n| {
                 board_edits::shift(n, *delta);
@@ -222,6 +240,13 @@ impl Doc {
     pub(super) fn takes_pieces(&self, edit: &Edit) -> R<()> {
         let fine = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. });
         let board = self.kind == KB_DOC_BOARD;
+        if !board {
+            let ids: Vec<u64> = crate::editors::shared::touches(edit).0.into_iter().filter(|id| is_piece(*id)).collect();
+            if !ids.is_empty() && ids.iter().all(|id| is_sheet_field(*id)) {
+                let turns = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Flip { .. } | Edit::Delete { .. });
+                return if turns || matches!(edit, Edit::SetProperty { .. } | Edit::SetProperties { .. }) { Ok(()) } else { Err(Self::not_a_field().into()) };
+            }
+        }
         let along = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Flip { .. });
         if along && self.are_sheet_pins(&crate::editors::shared::touches(edit).0) {
             return Ok(());

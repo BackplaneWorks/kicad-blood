@@ -40,7 +40,7 @@ fn label(n: &Sexpr) -> bool {
     matches!(n.key(), "label" | "global_label" | "hierarchical_label" | "pin")
 }
 /// Puts `new` in the place of the item of its name, or before the first of `after`.
-fn put(n: &mut Sexpr, new: Sexpr, after: &[&str]) {
+pub(super) fn put(n: &mut Sexpr, new: Sexpr, after: &[&str]) {
     if n.get(new.key()).is_some() {
         return n.set(new);
     }
@@ -74,7 +74,7 @@ fn colors(n: &Sexpr) -> Vec<(&'static str, &'static [&'static str])> {
     if filled(n) || n.key() == "sheet" {
         out.push(("Fill color", &["fill", "color"]));
     }
-    if label(n) || matches!(n.key(), "text" | "text_box") {
+    if label(n) || matches!(n.key(), "text" | "text_box" | "property") {
         out.push(("Text color", &["effects", "font", "color"]));
     }
     if n.key() == "junction" {
@@ -149,7 +149,7 @@ fn settings(n: &Sexpr, units: u32, styles: u32) -> Vec<(&'static str, String)> {
     }
     if matches!(n.key(), "netclass_flag" | "directive_label") {
         out.push(("Pin length", word("length").unwrap_or("2.54".into())));
-    } else if label(n) || matches!(n.key(), "text" | "text_box") {
+    } else if label(n) || matches!(n.key(), "text" | "text_box" | "property") {
         let f = n.at(&["effects", "font"]);
         out.push(("Text size", f.and_then(|f| f.get("size")).map_or("1.27".into(), |s| s.arg(0))));
         for (key, word) in [("Bold", "bold"), ("Italic", "italic")] {
@@ -197,6 +197,13 @@ fn settings(n: &Sexpr, units: u32, styles: u32) -> Vec<(&'static str, String)> {
     out
 }
 
+/// The settings of a field's letters.
+pub(super) fn letters(n: &Sexpr) -> Vec<(&'static str, String)> {
+    settings(n, 1, 1)
+}
+pub(super) fn set_letters(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
+    change(n, key, value, 1, 1)
+}
 /// Changes one of `settings`. `Ok(false)` when there is none of that name.
 fn change(n: &mut Sexpr, key: &str, value: &str, units: u32, styles: u32) -> R<bool> {
     let Some(now) = settings(n, units, styles).into_iter().find(|s| s.0 == key).map(|s| s.1) else { return Ok(false) };
@@ -309,6 +316,9 @@ impl Doc {
         (units::count(&def), units::styles(&def))
     }
     pub(super) fn choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
+        if pieces::is_sheet_field(id) {
+            return sheet_fields::choices(key).iter().map(|c| c.to_string()).collect();
+        }
         let Ok(n) = self.get(id).and_then(|t| self.expression(t)) else { return vec![] };
         match key {
             "Unit" => (1..=self.ways(&n).0).map(unit_name).collect(),
@@ -344,9 +354,13 @@ impl Doc {
             if self.put_at(*id, key, value)?.is_some() {
                 continue;
             }
-            let t = self.get(*id)?;
+            let field = pieces::is_sheet_field(*id);
+            let t = self.raw(*id)?;
+            if pieces::is_piece(*id) && !field {
+                return Err(pieces::PIN.into());
+            }
             let pin = t.kind == KB_ITEM_SHEET_PIN;
-            let owner = if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
+            let owner = if field { self.owner(*id)? } else if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
             let at = match place.get(&owner) {
                 Some(&at) => at,
                 None => {
@@ -355,7 +369,9 @@ impl Doc {
                 }
             };
             let n = &mut out[at];
-            if pin {
+            if field {
+                self.set_field(n, *id, key, value)?;
+            } else if pin {
                 let uuid = uuid_text(t.uuid_hi, t.uuid_lo);
                 let own = |p: &&mut Sexpr| p.key() == "pin" && p.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&uuid));
                 self.set_one(n.items_mut().iter_mut().find(own).ok_or("The pin is not on its sheet")?, key, value)?;
@@ -409,7 +425,7 @@ impl Doc {
         status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
         read.map(|()| (out, place))
     }
-    fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+    pub(super) fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         let (project, here) = self.copy();
         if n.key() == "rule_area" && let Some(line) = n.get_mut("polyline")
             && change(line, key, value, 1, 1)? {
@@ -447,7 +463,7 @@ impl Doc {
     }
     /// The edit that a typed position or angle stands for.
     pub(super) fn put_at(&self, id: u64, key: &str, value: &str) -> R<Option<Edit>> {
-        if !matches!(key, "X" | "Y" | "Angle") {
+        if !matches!(key, "X" | "Y" | "Angle") || pieces::is_sheet_field(id) {
             return Ok(None);
         }
         let t = self.get(id)?;
