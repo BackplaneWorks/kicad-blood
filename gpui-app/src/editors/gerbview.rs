@@ -1308,7 +1308,8 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                         let width = current_ap
                             .and_then(|c| apertures.get(&c))
                             .map(Aperture::stroke_width)
-                            .unwrap_or(0.15);
+                            .unwrap_or(0.15)
+                            * xf.scale;
                         match interp {
                             Interp::Linear => {
                                 prims.push(GerbPrimitive::Stroke {
@@ -3898,6 +3899,31 @@ M02*
         // D20 flashed under %LPC inverts both polarities: dark rect becomes clear, clear circle becomes dark.
         assert!(layer.primitives[4].is_clear());
         assert!(!layer.primitives[5].is_clear());
+
+        // %LS scales both D01 stroke width and D03 flash diameter while leaving path coordinates unchanged.
+        let ls_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.200*%\n%LPD*%\nD10*\n%LS2.0*%\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y0D03*\n%LS1.0*%\nX20000000Y0D01*\nM02*\n";
+        let ls_layer = parse_gerber(PathBuf::from("ls.gtl"), ls_gbr).unwrap();
+        assert_eq!(ls_layer.primitives.len(), 3);
+        match &ls_layer.primitives[0] {
+            GerbPrimitive::Stroke { a, b, width, .. } => {
+                assert!((a[0] - 0.0).abs() < 1e-6 && (b[0] - 10.0).abs() < 1e-6);
+                assert!((width - 0.4).abs() < 1e-6, "expected 0.4 mm scaled stroke, got {width}");
+            }
+            other => panic!("expected scaled stroke, got {other:?}"),
+        }
+        match &ls_layer.primitives[1] {
+            GerbPrimitive::Circle { radius, .. } => {
+                assert!((radius - 0.2).abs() < 1e-6, "expected 0.2 mm radius (0.4 mm dia), got {radius}");
+            }
+            other => panic!("expected scaled circle flash, got {other:?}"),
+        }
+        match &ls_layer.primitives[2] {
+            GerbPrimitive::Stroke { a, b, width, .. } => {
+                assert!((a[0] - 10.0).abs() < 1e-6 && (b[0] - 20.0).abs() < 1e-6);
+                assert!((width - 0.2).abs() < 1e-6, "expected 0.2 mm unscaled stroke after %LS1.0, got {width}");
+            }
+            other => panic!("expected unscaled stroke, got {other:?}"),
+        }
     }
 
     #[test]
