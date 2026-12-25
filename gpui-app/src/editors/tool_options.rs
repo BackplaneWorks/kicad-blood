@@ -39,6 +39,8 @@ pub enum Opt {
     RemoveLoops,
     /// A zone covers this layer too.
     Also(String),
+    /// One more layer without copper, from a list.
+    Another,
     Solid,
     FillPolygon,
     /// Sizes come from the net's class.
@@ -126,6 +128,7 @@ impl Opt {
             PairsStay => "Keep pairs together",
             RemoveLoops => "Remove loops",
             Also(_) => "Layers",
+            Another => "Another layer",
             Solid => "Solid pads",
             FillPolygon => "Fill",
             ClassSizes => "Net class sizes",
@@ -220,6 +223,8 @@ impl Opt {
             }
             Written(what) => tools.set_mode(writing(*what, value.into())),
             Net => tools.zone.net = value.into(),
+            Another if value.is_empty() || Also(value.into()).on(tools) => {}
+            Another => tools.zone.layers.push(value.into()),
             Name => tools.zone.name = value.into(),
             Priority => {
                 tools.zone.priority = value.parse().map_err(|_| format!("{value} is not a whole number"))?;
@@ -339,6 +344,11 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
     };
     out.retain(|o| (board || *o != Layer) && !(tools.zone.solid && matches!(o, ThermalGap | Spoke)));
     out
+}
+
+/// The layers without copper that a zone on one of them can cover besides those it has, as in `KiCad`'s dialog.
+pub fn other_layers(tools: &Tools, layers: &[LayerInfo]) -> Vec<String> {
+    layers.iter().filter(|l| !l.copper && !Also(l.name.clone()).on(tools)).map(|l| l.name.clone()).collect()
 }
 
 pub type OptCallback = Rc<dyn Fn(Opt, &mut Window, &mut App)>;
@@ -525,6 +535,11 @@ pub fn render(
             let tip = format!("Cover {}", l.name);
             check(Also(l.name.clone()), l.name.clone().into(), tip, Some(swatch(&l.name)))
         }));
+        // KiCad keeps things out of copper only.
+        if !copper && tools.zone.keepout.is_none() && !other_layers(tools, layers).is_empty() {
+            let add = icon_button(id(&Another), Icon::Plus, "Cover another layer", "", false, theme).size(px(22.));
+            bar = bar.child(add.on_mouse_down(MouseButton::Left, press(Another)));
+        }
     }
     Some(bar)
 }
@@ -591,6 +606,23 @@ mod tests {
         assert!(Also("B.Cu".into()).on(&tools) && Also("F.Cu".into()).on(&tools));
         press(&mut tools, "F.Cu");
         assert_eq!((tools.layer.as_str(), tools.zone.layers.len()), ("B.Cu", 0));
+    }
+
+    #[test]
+    fn a_zone_without_copper_covers_any_layers_like_it() {
+        let layers = ["F.Cu", "F.SilkS", "B.SilkS", "User.1", "User.2"];
+        let layers = layers.map(|l| LayerInfo { id: 0, name: l.into(), color: 0, copper: l.ends_with(".Cu") });
+        let mut tools = Tools::default();
+        tools.layer = "F.SilkS".into();
+        tools.set_mode(Mode::Zone);
+        assert!(!Another.press(&mut tools));
+        assert_eq!(other_layers(&tools, &layers), ["B.SilkS", "User.1", "User.2"]);
+        Another.set(&mut tools, "User.2").unwrap();
+        Another.set(&mut tools, "User.2").unwrap();
+        Another.set(&mut tools, "F.SilkS").unwrap();
+        Another.set(&mut tools, "").unwrap();
+        assert_eq!((tools.layer.as_str(), tools.zone.layers.clone()), ("F.SilkS", vec!["User.2".to_owned()]));
+        assert_eq!(other_layers(&tools, &layers), ["B.SilkS", "User.1"]);
     }
 
     #[test]

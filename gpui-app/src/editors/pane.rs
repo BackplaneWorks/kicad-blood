@@ -2758,6 +2758,7 @@ impl KicadBloodPane {
                 let own = if is_pad(*id) { crate::engine::pads::pad_choices(key) } else { vec![] };
                 if own.is_empty() { self.choices(key) } else { own }
             }
+            Ask::Option(Opt::Another) => self.sheet().map(|s| tool_options::other_layers(&s.tools, &s.layers)).unwrap_or_default(),
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
@@ -2828,7 +2829,12 @@ impl KicadBloodPane {
         Ok(())
     }
     fn set_option(&mut self, option: &Opt, value: &str) {
-        let result = self.sheet().and_then(|s| option.set(&mut s.tools, value));
+        let result = self.sheet().and_then(|s| {
+            if *option == Opt::Another && !value.is_empty() && !tool_options::other_layers(&s.tools, &s.layers).iter().any(|l| l == value) {
+                return Err(format!("{value} is not another layer without copper"));
+            }
+            option.set(&mut s.tools, value)
+        });
         self.say(result);
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
