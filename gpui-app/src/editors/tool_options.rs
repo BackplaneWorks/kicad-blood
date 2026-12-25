@@ -36,6 +36,7 @@ pub enum Opt {
     Measures(Kind),
     Around(Way),
     PairsStay,
+    RemoveLoops,
     /// A zone covers this layer too.
     Also(String),
     Solid,
@@ -122,6 +123,7 @@ impl Opt {
             Measures(_) => "Kind",
             Around(_) => "Obstacles",
             PairsStay => "Keep pairs together",
+            RemoveLoops => "Remove loops",
             Also(_) => "Layers",
             Solid => "Solid pads",
             ClassSizes => "Net class sizes",
@@ -242,6 +244,7 @@ impl Opt {
             Measures(kind) => tools.set_mode(Mode::Dimension(*kind)),
             Around(way) => tools.way = *way,
             PairsStay => flip(&mut tools.alone),
+            RemoveLoops => flip(&mut tools.keep_loops),
             ClassSizes => tools.own_sizes = !tools.own_sizes,
             Partner => {
                 flip(&mut tools.tune.partner);
@@ -286,6 +289,7 @@ impl Opt {
             Measures(kind) => *tools.mode() == Mode::Dimension(*kind),
             Around(way) => tools.way == *way,
             PairsStay => !tools.alone,
+            RemoveLoops => !tools.keep_loops,
             ClassSizes => !tools.own_sizes,
             Partner => tools.tune.partner,
             Both => tools.tune.pair,
@@ -447,6 +451,8 @@ pub fn render(
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
         let tip = "Dragging a track of a differential pair moves the other half along";
         bar = bar.child(check(PairsStay, PairsStay.label().into(), tip.into(), None));
+        let tip = "Remove redundant tracks when a new route connects the same points";
+        bar = bar.child(check(RemoveLoops, RemoveLoops.label().into(), tip.into(), None));
     }
     if *tools.mode() == Mode::Tune {
         let tip = "Make the shorter half of a differential pair as long as the other";
@@ -515,6 +521,18 @@ pub fn render(
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn loop_removal_defaults_on_and_is_shared_by_single_and_pair_routing() {
+        let mut tools = Tools::default();
+        tools.set_mode(Mode::Route);
+        assert!(RemoveLoops.on(&tools));
+        assert!(RemoveLoops.press(&mut tools));
+        tools.set_mode(Mode::Pair);
+        assert!(!RemoveLoops.on(&tools));
+        assert!(RemoveLoops.press(&mut tools));
+        assert!(!tools.keep_loops);
+    }
 
     #[test]
     fn typed_settings_read_back_and_refuse_nonsense() {

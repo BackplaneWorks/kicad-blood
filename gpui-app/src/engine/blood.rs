@@ -1898,7 +1898,7 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
-        if let (Edit::Route { legs, vias, spans, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+        if let (Edit::Route { legs, vias, spans, width, via_size, via_drill, shove, keep_loops }, KB_DOC_BOARD) = (edit, self.kind) {
             let (net, path, nodes) = self.route(legs, vias, spans, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
                 self.shove(&[(&net, &path)], *via_drill, &[], nodes)?
@@ -1906,7 +1906,9 @@ impl Session for Doc {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
-            self.drop_loops(&net, &mut batch)?;
+            if !*keep_loops {
+                self.drop_loops(&net, &mut batch)?;
+            }
             return self.commit_batch(actor, "Route", batch);
         }
         if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {
@@ -1920,8 +1922,8 @@ impl Session for Doc {
             let batch = self.reshape_pair(*ids, points)?;
             return self.commit_batch(actor, "Tune pair", batch);
         }
-        if let (Edit::RoutePair { halves, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove)?;
+        if let (Edit::RoutePair { halves, width, via_size, via_drill, shove, keep_loops }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove, *keep_loops)?;
             return self.commit_batch(actor, "Route pair", batch);
         }
         if matches!(

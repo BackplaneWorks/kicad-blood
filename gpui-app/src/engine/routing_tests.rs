@@ -70,7 +70,7 @@ fn routes(way: Way, name: &str) {
                 width: sizes[0],
                 via_size: sizes[1],
                 via_drill: sizes[2],
-                shove: way == Way::Shove,
+                keep_loops: false, shove: way == Way::Shove,
             };
             doc.apply(&edit).unwrap_or_else(|e| panic!("{} from {a:?} to {b:?}: {e}", s.net));
         }
@@ -143,7 +143,7 @@ fn neighbours_give_way() {
         tried += 1;
         let legs = vec![Leg { layer: layer.clone(), points: vec![a, p, q, b] }];
         let began = Instant::now();
-        let drawn = doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width, via_size: sizes[1], via_drill: sizes[2], shove: true });
+        let drawn = doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width, via_size: sizes[1], via_drill: sizes[2], keep_loops: false, shove: true });
         slow.push(began.elapsed().as_secs_f64() * 1e3);
         match drawn {
             Ok(_) => done += 1,
@@ -158,4 +158,48 @@ fn neighbours_give_way() {
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(PathBuf::from(out).join("aside.kicad_pcb"), doc.text().unwrap()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn route_loop_switch_preserves_the_original_track_when_off() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let whole = crate::editors::sexpr::parse(&before).unwrap();
+    let point = |n: &Sexpr, k: &str| n.get(k).map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).unwrap();
+    for n in whole.all("segment").take(100) {
+        let id = n.get("uuid").unwrap().arg(0);
+        let (a, b) = (point(n, "start"), point(n, "end"));
+        let layer = n.get("layer").unwrap().arg(0);
+        let Ok(start) = doc.route_start(a, &layer, 0.01) else { continue };
+        if start.layer != layer || start.net != n.get("net").unwrap().arg(0) {
+            continue;
+        }
+        let edit = |keep_loops| Edit::Route {
+            legs: vec![Leg { layer: layer.clone(), points: vec![a, b] }],
+            vias: vec![],
+            spans: vec![],
+            width: n.get("width").unwrap().num(0).unwrap(),
+            via_size: start.via_size.unwrap_or(0.6),
+            via_drill: start.via_drill.unwrap_or(0.3),
+            shove: false,
+            keep_loops,
+        };
+        if doc.apply(&edit(false)).is_err() {
+            continue;
+        }
+        let removed = doc.find(&id).is_err();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        if !removed {
+            continue;
+        }
+        doc.apply(&edit(true)).unwrap();
+        assert!(doc.find(&id).is_ok());
+        assert!(doc.text().unwrap() != before);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        return;
+    }
+    panic!("no replaceable track found");
 }

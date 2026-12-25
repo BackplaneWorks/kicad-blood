@@ -316,6 +316,8 @@ pub enum Edit {
         /// Push other tracks and vias aside where they are in the way.
         #[serde(default)]
         shove: bool,
+        #[serde(default)]
+        keep_loops: bool,
     },
     /// Zones without their copper. Boards only.
     Unfill { ids: Vec<u64> },
@@ -387,7 +389,7 @@ pub enum Edit {
     /// The same for the two halves of a pair, which stay side by side.
     ReshapePair { ids: Two<u64>, points: Two<Vec<XY>> },
     /// Both traces of a differential pair, the positive one first.
-    RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64, shove: bool },
+    RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64, shove: bool, #[serde(default)] keep_loops: bool },
     Zone {
         layer: String,
         points: Vec<XY>,
@@ -711,6 +713,7 @@ pub struct Tools {
     pub way: Way,
     /// A dragged track of a differential pair leaves the other half where it is.
     pub alone: bool,
+    pub keep_loops: bool,
     /// The net being routed.
     pub net: String,
     lead: Option<Lead>,
@@ -769,6 +772,7 @@ impl Default for Tools {
             own_sizes: false,
             way: Way::default(),
             alone: false,
+            keep_loops: false,
             net: String::new(),
             lead: None,
             pair_lead: None,
@@ -1705,6 +1709,7 @@ impl Tools {
                 vec![]
             }
             Mode::Via => vec![Edit::Route {
+                keep_loops: false,
                 shove: false,
                 legs: vec![],
                 vias: vec![at],
@@ -1914,7 +1919,7 @@ impl Tools {
                     vias: vias.iter().map(|v| v[i]).collect(),
                 });
                 let r = &self.rules;
-                vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, shove: self.way == Way::Shove }]
+                vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, keep_loops: self.keep_loops, shove: self.way == Way::Shove }]
             }
             (Phase::Routing { mut legs, vias, spans }, _) => {
                 for leg in &mut legs {
@@ -1925,7 +1930,7 @@ impl Tools {
                     return vec![];
                 }
                 vec![Edit::Route {
-                    shove: self.way == Way::Shove,
+                    keep_loops: self.keep_loops, shove: self.way == Way::Shove,
                     legs,
                     vias,
                     spans: if spans.iter().any(Option::is_some) { spans } else { vec![] },
@@ -2576,8 +2581,9 @@ mod tests {
         let (nets, [p, n]) = t.paired().unwrap();
         assert_eq!(nets, &["D+", "D-"]);
         assert!((p - n).abs() < 1e-9 && p > 10.);
+        t.keep_loops = true;
         let made = at(&mut t, [20., 0.], 1);
-        let [Edit::RoutePair { halves, width, .. }] = &made[..] else { panic!("{made:?}") };
+        let [Edit::RoutePair { halves, width, keep_loops: true, .. }] = &made[..] else { panic!("{made:?}") };
         assert_eq!((*width, t.busy()), (0.2, false));
         for (half, y) in halves.iter().zip([0.5, -0.5]) {
             assert_eq!(half.vias, [[10.6, y]]);
