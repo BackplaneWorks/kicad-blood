@@ -30,6 +30,10 @@ impl What {
             _ => return None,
         })
     }
+    // 10.0 retains variants. Flattening only applies to a 9.0 design copy.
+    fn flattens(self, target: usize) -> bool {
+        TARGETS[target] == "9.0" && matches!(self, Self::Board | Self::Schematic | Self::Project)
+    }
     fn command(self) -> &'static str {
         match self {
             Self::Project => "project",
@@ -114,11 +118,15 @@ struct Pass {
     path: PathBuf,
     target: usize,
     drop: bool,
+    variant: String,
     to: PathBuf,
 }
 impl Pass {
     fn args(&self, report: &Path, write: bool) -> Vec<std::ffi::OsString> {
         let mut args: Vec<std::ffi::OsString> = vec![self.what.command().into(), "downgrade".into(), self.path.clone().into(), "--target".into(), TARGETS[self.target].into()];
+        if self.what.flattens(self.target) && !self.variant.is_empty() {
+            args.extend(["--variant".into(), self.variant.clone().into()]);
+        }
         if self.drop {
             args.push("--drop-approximations".into());
         }
@@ -191,6 +199,9 @@ pub struct OlderVersion {
     path: PathBuf,
     target: usize,
     drop: bool,
+    variants: Vec<String>,
+    variant: TextBox,
+    editing_variant: bool,
     folder: TextBox,
     step: Step,
     /// Counts what is being worked out, so that an answer for an earlier question is let go.
@@ -236,10 +247,23 @@ fn folder(text: &str, project: &Path, var: impl Fn(&str) -> Option<String>) -> R
     if path.is_absolute() { Ok(path) } else { Err("Give the whole path of the folder".into()) }
 }
 
+// The project registry supplies suggestions. A standalone file can also
+// contain variant overrides, so allow a name validated by the CLI.
+fn variants(what: What, path: &Path) -> Vec<String> {
+    if matches!(what, What::Symbols | What::Footprints) {
+        return vec![];
+    }
+    let Some(project) = std::fs::read(path.with_extension("kicad_pro")).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else { return vec![] };
+    project["schematic"]["variants"].as_array().into_iter().flatten()
+        .filter_map(|v| v["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
 impl OlderVersion {
     /// `unsaved` and `save` are about all that is open, wherever.
     pub fn new(what: What, path: PathBuf, theme: Theme, unsaved: Unsaved, save: SaveAll, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
+            variants: variants(what, &path), variant: TextBox::default(), editing_variant: false,
             what, path, target: 0, drop: false, folder: TextBox::line(documents().to_string_lossy().into_owned()), step: Step::Choose, turn: 0, busy: false, message: None,
             left: vec![], unsaved, save, theme, focus: cx.focus_handle(),
         };
@@ -266,6 +290,7 @@ impl OlderVersion {
     fn save_first(&mut self, cx: &mut Context<Self>) {
         let (f, unsaved, folder) = (self.save.clone(), self.unsaved.clone(), self.reads());
         let done = f(cx);
+        self.variants = variants(self.what, &self.path);
         self.left = unsaved(cx).into_iter().filter(|p| p.starts_with(&folder)).collect();
         self.message = done.err().map(|e| (true, e));
         self.step = Step::Choose;
@@ -273,7 +298,7 @@ impl OlderVersion {
     }
     fn pass(&self) -> Result<Pass, String> {
         let folder = folder(&self.folder.text, self.path.parent().unwrap_or(Path::new("")), |v| std::env::var(v).ok())?;
-        let pass = Pass { what: self.what, path: self.path.clone(), target: self.target, drop: self.drop, to: self.what.place(&self.path, &folder) };
+        let pass = Pass { what: self.what, path: self.path.clone(), target: self.target, variant: self.variant.text.clone(), drop: self.drop, to: self.what.place(&self.path, &folder) };
         pass.free()?;
         Ok(pass)
     }
@@ -375,13 +400,15 @@ impl OlderVersion {
         cx.notify();
         let k = &e.keystroke;
         let cmd = k.modifiers.secondary();
+        let field = if self.editing_variant { &mut self.variant } else { &mut self.folder };
         match k.key.as_str() {
+            "tab" if matches!(self.step, Step::Choose) && self.what.flattens(self.target) && !self.busy => self.editing_variant ^= true,
             "escape" if matches!(self.step, Step::Look(..)) => self.back(cx),
             "escape" => cx.emit(Close),
             "enter" => self.go(cx),
-            key if matches!(self.step, Step::Choose) && !self.busy => match self.folder.key(key, cmd, k.modifiers.shift, k.key_char.as_deref().filter(|_| !cmd)) {
+            key if matches!(self.step, Step::Choose) && !self.busy => match field.key(key, cmd, k.modifiers.shift, k.key_char.as_deref().filter(|_| !cmd)) {
                 Some(Clip::Copy(t)) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
-                Some(Clip::Paste) => if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { self.folder.insert(&t) },
+                Some(Clip::Paste) => if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { field.insert(&t) },
                 None => {}
             },
             _ => {}
@@ -412,10 +439,34 @@ impl OlderVersion {
                 div().id(("older-target", i)).px_2().py_1().cursor_pointer().whitespace_nowrap().border_1().border_color(if on { t.accent() } else { t.line() })
                     .bg(if on { t.active() } else { t.bg() })
                     .child(format!("KiCad {v}"))
-                    .on_click(cx.listener(move |this, _, _, cx| { this.target = i; cx.notify() }))
+                    .on_click(cx.listener(move |this, _, _, cx| { if !this.busy { this.target = i; this.editing_variant = false; this.message = None; cx.notify() } }))
             }))))
+            .when(self.what.flattens(self.target), |d| d
+                .child(self.line("Variant", div().flex_1().min_w_0().flex().gap_2()
+                    .child(div().id("older-variant").flex_1().min_w_0().h(px(26.)).px_2().flex().items_center().bg(t.bg())
+                        .border_1().border_color(if self.editing_variant { t.accent() } else { t.line() }).cursor_text()
+                        .when_else(self.editing_variant, |d| d.child(typed(&self.variant, &t)), |d| d.child(
+                            div().truncate().child(if self.variant.text.is_empty() { "Base design".to_owned() } else { self.variant.text.clone() })))
+                        .on_click(cx.listener(|this, _, _, cx| { this.editing_variant = true; cx.notify() })))
+                    .child(self.button("older-base", Icon::Close, "Base design", false, !self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| if !this.busy { this.variant = TextBox::default(); this.editing_variant = false; cx.notify() })))))
+                .when(!self.variants.is_empty(), |d| d.child(self.line("", div().id("older-variants").flex_1().min_w_0()
+                    .max_h(px(80.)).overflow_y_scroll().flex().flex_wrap().gap_1()
+                    .children(self.variants.iter().enumerate().map(|(i, name)| {
+                        let name = name.clone();
+                        div().id(("older-name", i)).px_2().py_1().cursor_pointer().border_1().border_color(t.line())
+                            .bg(if name == self.variant.text { t.active() } else { t.bg() }).child(name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| if !this.busy {
+                                this.variant = TextBox::line(name.clone());
+                                this.editing_variant = false;
+                                this.message = None;
+                                cx.notify()
+                            }))
+                    }))))))
             .child(self.line("Folder", div().flex_1().min_w_0().flex().gap_2()
-                .child(div().flex_1().min_w_0().h(px(26.)).px_2().flex().items_center().bg(t.bg()).border_1().border_color(t.accent()).cursor_text().child(typed(&self.folder, &t)))
+                .child(div().flex_1().min_w_0().h(px(26.)).px_2().flex().items_center().bg(t.bg()).border_1().border_color(if self.editing_variant { t.line() } else { t.accent() }).cursor_text()
+                    .id("older-folder").when_else(self.editing_variant, |d| d.child(div().truncate().child(self.folder.text.clone())), |d| d.child(typed(&self.folder, &t)))
+                    .on_click(cx.listener(|this, _, _, cx| { this.editing_variant = false; cx.notify() })))
                 .child(self.button("older-browse", Icon::Folder, "Browse", false, true).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))))))
             .child(self.line("", div().min_w_0().truncate().text_color(t.dim()).child(to.map_or_else(|e| e, |p| format!("Written as {}", p.display())))))
             .child(self.line("", div().id("older-drop").flex().items_center().gap_2().cursor_pointer()
@@ -433,7 +484,10 @@ impl OlderVersion {
     fn render_report(&self, pass: &Pass, r: &Report) -> Div {
         let t = self.theme;
         let version = TARGETS[pass.target];
-        let head = if r.blocked() { format!("This {} uses features that KiCad {version} cannot represent.", self.what.name()) } else { format!("The copy for KiCad {version} will differ in this:") };
+        let mut head = if r.blocked() { format!("This {} uses features that KiCad {version} cannot represent.", self.what.name()) } else { format!("The copy for KiCad {version} will differ in this:") };
+        if pass.what.flattens(pass.target) && !pass.variant.is_empty() {
+            head = format!("{} — {head}", pass.variant);
+        }
         let ink = |fate: &str| -> Rgba { match fate { "Approximate" => t.warn(), _ => t.danger() } };
         let row = |a: AnyElement, b: AnyElement, c: AnyElement| div().flex().gap_2().px_2().py_1()
             .child(div().w(px(90.)).flex_none().child(a)).child(div().w(px(200.)).flex_none().child(b)).child(div().flex_1().min_w_0().child(c));
@@ -532,7 +586,7 @@ mod tests {
         let pass = |name: &str| {
             let path = PathBuf::from(name);
             let what = What::of(&path).unwrap();
-            Pass { what, to: what.place(&path, dir.path()), path, target: 1, drop: true }
+            Pass { what, to: what.place(&path, dir.path()), path, target: 1, variant: String::new(), drop: true }
         };
         let (project, sheet, board) = (pass("a.kicad_pro"), pass("a.kicad_sch"), pass("a.kicad_pcb"));
         assert_eq!((&project.to, &sheet.to, &board.to), (&dir.path().join("a"), &dir.path().join("a"), &dir.path().join("a.kicad_pcb")));
@@ -545,6 +599,21 @@ mod tests {
         let args = |write| board.args(Path::new("r"), write).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert_eq!(args(false), "pcb downgrade a.kicad_pcb --target 9.0 --drop-approximations --dry-run --report r");
         assert!(args(true).contains("--force -o ") && !args(true).contains("--dry-run"));
+    }
+
+    #[test]
+    fn flatten_only_designs_for_nine_in_preview_and_write() {
+        for what in [What::Project, What::Board, What::Schematic, What::Symbols, What::Footprints] {
+            for target in 0..2 {
+                let pass = Pass { what, path: "a".into(), target, variant: "Variant 1".into(), drop: false, to: "b".into() };
+                for write in [true, false] {
+                    let args = pass.args(Path::new("report"), write);
+                    let selected = args.windows(2).find(|w| w[0] == "--variant").map(|w| w[1].to_str().unwrap());
+                    let supported = target == 1 && matches!(what, What::Board | What::Schematic | What::Project);
+                    assert_eq!(selected, supported.then_some("Variant 1"));
+                }
+            }
+        }
     }
 
     #[test]
