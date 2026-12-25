@@ -120,26 +120,251 @@ priv fn place_at(text: str, nodes: [kicad_sexpr.Node], i: u64) -> Option<pcbnew.
     .Some(pcbnew.geom.pt(pcbnew.geom.round(x * 1000000.0), pcbnew.geom.round(y * 1000000.0)))
 }
 
-/// Carry the retained board over a commit that only moved item `id`, so the
-/// next preview need not read the whole board again. `before` is its text at
-/// revision `was`. Anything else leaves ensure_board to read it.
-priv fn keep_up(mut s: Session, was: u64, id: str, before: str) {
+priv struct KeepDelta {
+    id: str,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+/// Extract (start, end, width) in nm when two `(segment ...)` expressions differ
+/// only in `start`, `end`, and/or `width`. Every other token must match verbatim.
+priv fn reshaped_seg(before: str, after: str) -> Option<(pcbnew.geom.P, pcbnew.geom.P, i64)> {
+    if !before.starts_with("(segment") || !after.starts_with("(segment") { return .None }
+    let a = kicad_sexpr.parse(before) catch { _ => return .None }
+    let b = kicad_sexpr.parse(after) catch { _ => return .None }
+    if a.len() != b.len() { return .None }
+    let start: Option<pcbnew.geom.P> = .None
+    let end: Option<pcbnew.geom.P> = .None
+    let width: Option<i64> = .None
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].list != b[i].list || a[i].after != b[i].after { return .None }
+        if !a[i].list {
+            if before[a[i].start..a[i].end] != after[b[i].start..b[i].end] { return .None }
+        } else if i + 2 < a[i].after {
+            let word = before[a[i + 1].start..a[i + 1].end].clone()
+            if (word == "start" || word == "end") && a[i].after == i + 4 {
+                if after[b[i + 1].start..b[i + 1].end] != word { return .None }
+                let .Some(q) = place_at(after, b, i + 2) else { return .None }
+                if word == "start" { start = .Some(q) } else { end = .Some(q) }
+                i = a[i].after
+                continue
+            }
+            if word == "width" && a[i].after == i + 3 {
+                if after[b[i + 1].start..b[i + 1].end] != word { return .None }
+                let w_mm = std.num.parse_f64(after[b[i + 2].start..b[i + 2].end]) ?? return .None
+                width = .Some(pcbnew.geom.round(w_mm * 1000000.0))
+                i = a[i].after
+                continue
+            }
+        }
+        i += 1
+    }
+    let .Some(st) = start else { return .None }
+    let .Some(en) = end else { return .None }
+    let .Some(wd) = width else { return .None }
+    .Some((st, en, wd))
+}
+
+/// Parse an ordinary unlocked standalone `(segment ...)` for `pcbnew.router.splice_tracks`.
+priv fn new_seg_for_splice(id: str, text: str, b: pcbnew.board.Board) -> Option<pcbnew.router.NewTrack> {
+    if !text.starts_with("(segment") { return .None }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
+    let start: Option<pcbnew.geom.P> = .None
+    let end: Option<pcbnew.geom.P> = .None
+    let width: Option<i64> = .None
+    let layer_mask: u64 = 0
+    let net_name = ""
+    let uuid = id.clone()
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if !nodes[i].list || i + 2 >= nodes[i].after { return .None }
+        let word = text[nodes[i + 1].start..nodes[i + 1].end].clone()
+        if word == "start" && nodes[i].after == i + 4 {
+            start = place_at(text, nodes, i + 2)
+        } else if word == "end" && nodes[i].after == i + 4 {
+            end = place_at(text, nodes, i + 2)
+        } else if word == "width" && nodes[i].after == i + 3 {
+            let w_mm = std.num.parse_f64(text[nodes[i + 2].start..nodes[i + 2].end]) ?? return .None
+            width = .Some(pcbnew.geom.round(w_mm * 1000000.0))
+        } else if word == "layer" && nodes[i].after == i + 3 {
+            let lname = kicad_scene.unquote(text[nodes[i + 2].start..nodes[i + 2].end].clone())
+            let lid = pcbnew.board.layer_id(lname)
+            if lid >= 64 || !pcbnew.board.is_copper(lid) { return .None }
+            layer_mask = 1u64 << lid
+        } else if word == "net" && nodes[i].after == i + 3 {
+            let raw = text[nodes[i + 2].start..nodes[i + 2].end].clone()
+            let unq = kicad_scene.unquote(raw.clone())
+            if !raw.starts_with("\"") {
+                let code_opt: Option<u64> = try { .Some(std.num.parse_u64(unq)?) } catch { _ => .None }
+                if code_opt is .Some(code) {
+                    if code < b.nets.len() { net_name = b.nets[code].name.clone() } else { return .None }
+                } else { net_name = unq }
+            } else {
+                net_name = unq
+            }
+        } else if word == "uuid" && nodes[i].after == i + 3 {
+            uuid = kicad_scene.unquote(text[nodes[i + 2].start..nodes[i + 2].end].clone())
+        } else {
+            // Any extra property (locked, status, fields, etc.) falls back to full rebuild.
+            return .None
+        }
+        i = nodes[i].after
+    }
+    let .Some(st) = start else { return .None }
+    let .Some(en) = end else { return .None }
+    let .Some(wd) = width else { return .None }
+    if layer_mask == 0 || net_name.is_empty() || uuid != id { return .None }
+    .Some(pcbnew.router.NewTrack { uuid, net: net_name, layers: layer_mask, start: st, end: en, width: wd })
+}
+
+priv fn clear_zone_cache(mut r: RouteSnapshot) {
+    // The zone indexes hold the copper where it was.
+    r.zone_layer = pcbnew.board.NO_LAYER
+    r.zone_indices.clear()
+    r.refill_rules.clear()
+    r.refill_key = ""
+    r.refill_payload = ""
+}
+
+/// Carry the retained board over a committed drag/shove/route edit without
+/// re-parsing the whole board. Supports:
+/// - 1-item rigid translation of a track or via (`translate_snapshot`),
+/// - batch straight-track reshapes, deletions, and additions
+///   (`reshape_tracks`, `delete_tracks`, `splice_tracks`).
+/// Anything else leaves `ensure_board` to rebuild from the document.
+priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
     let seq = kicad_doc.sequence(s.source.doc)
-    if s.routing.is_empty() || s.routing[0].seq != was || seq != was + 1 { return }
-    let .Some(now) = kicad_doc.item(s.source.doc, id) else { return }
-    let .Some(d) = slid(before, now.fields.lookup("sexpr") ?? "") else { return }
-    let at: Option<u64> = .None
+    if s.routing.is_empty() || s.routing[0].seq != was || seq != was + 1 || deltas.is_empty() { return }
+
+    // Fast path 1: single-item rigid translation (track or via).
+    if deltas.len() == 1 {
+        if deltas[0].before is .Some(bef) && deltas[0].after is .Some(aft) {
+            if slid(bef, aft) is .Some(d) {
+                let id = deltas[0].id.clone()
+                let at: Option<u64> = .None
+                {
+                    let b = pcbnew.router.board_view(s.routing[0].snapshot)
+                    for i in 0..b.items.len() { if b.items[i].uuid == id { at = .Some(i); break } }
+                }
+                if at is .Some(i) {
+                    if !pcbnew.router.translate_snapshot(mut s.routing[0].snapshot, i, id, d) { s.routing.clear(); return }
+                    s.routing[0].seq = seq
+                    clear_zone_cache(mut s.routing[0])
+                    return
+                }
+            }
+        }
+    }
+
+    // Fast path 2: batch straight-track reshapes, deletions, and additions.
+    let reshaped: Vec<pcbnew.router.TrackEdit> = []
+    let del_ids: Vec<str> = []
+    let added: Vec<pcbnew.router.NewTrack> = []
     {
         let b = pcbnew.router.board_view(s.routing[0].snapshot)
-        for i in 0..b.items.len() { if b.items[i].uuid == id { at = .Some(i); break } }
+        let by_id: Map<str, u64> = Map.new()
+        for i in 0..b.items.len() {
+            if !b.items[i].uuid.is_empty() { by_id.insert(b.items[i].uuid.clone(), i) }
+        }
+        for delta in deltas {
+            match (delta.before, delta.after) {
+                (.Some(bef), .Some(aft)) => {
+                    let .Some((st, en, wd)) = reshaped_seg(bef, aft) else { return }
+                    let .Some(item) = by_id.lookup(delta.id) else { return }
+                    reshaped.push(pcbnew.router.TrackEdit { item, uuid: delta.id.clone(), start: st, end: en, width: wd })
+                },
+                (.Some(bef), .None) => {
+                    if !bef.starts_with("(segment") { return }
+                    del_ids.push(delta.id.clone())
+                },
+                (.None, .Some(aft)) => {
+                    let .Some(nt) = new_seg_for_splice(delta.id, aft, b) else { return }
+                    added.push(move nt)
+                },
+                (.None, .None) => (),
+            }
+        }
     }
-    let .Some(i) = at else { return }
-    if !pcbnew.router.translate_snapshot(mut s.routing[0].snapshot, i, id, d) { s.routing.clear(); return }
+
+    let mutated = false
+    if !reshaped.is_empty() {
+        if !pcbnew.router.reshape_tracks(mut s.routing[0].snapshot, reshaped.view_of()) {
+            return
+        }
+        mutated = true
+    }
+    let spliced_added = false
+    if !del_ids.is_empty() {
+        if pcbnew.router.delete_tracks(mut s.routing[0].snapshot, del_ids.view_of()) {
+            mutated = true
+        } else if pcbnew.router.splice_tracks(mut s.routing[0].snapshot, del_ids.view_of(), added.view_of()) {
+            mutated = true
+            spliced_added = true
+        } else {
+            if mutated { s.routing.clear() }
+            return
+        }
+    }
+    if !spliced_added && !added.is_empty() {
+        let none_rm: Vec<str> = []
+        if !pcbnew.router.splice_tracks(mut s.routing[0].snapshot, none_rm.view_of(), added.view_of()) {
+            if mutated { s.routing.clear() }
+            return
+        }
+    }
     s.routing[0].seq = seq
-    // The zone indexes hold the copper where it was.
-    s.routing[0].zone_layer = pcbnew.board.NO_LAYER
-    s.routing[0].zone_indices.clear()
-    s.routing[0].refill_rules.clear()
-    s.routing[0].refill_key = ""
-    s.routing[0].refill_payload = ""
+    clear_zone_cache(mut s.routing[0])
+}
+
+test "keep_up_commit preserves routing snapshot across multi-track reshape, delete, and add" {
+    let pcb = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "SIG")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000001"))
+  (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000002"))
+  (segment (start 20 0) (end 30 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000003"))
+)"#
+    let nodes = kicad_sexpr.parse(pcb)?
+    let kicad_scene.Built { scene, src, nodes: tree } = kicad_scene.build_parsed(pcb.clone(), move nodes)?
+    let open = pcbnew.router.open_parsed_board(move src, move tree)?
+    let s = Session {
+        source: move open.source,
+        scene: move scene,
+        routing: [RouteSnapshot { seq: 0, regions: false, snapshot: move open.routing }],
+    }
+    let id1 = "00000000-0000-4000-8000-000000000001"
+    let id2 = "00000000-0000-4000-8000-000000000002"
+    let id3 = "00000000-0000-4000-8000-000000000003"
+    let id4 = "00000000-0000-4000-8000-000000000004"
+    let s1_old = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000001"))"#
+    let s1_new = r#"(segment (start 0 0) (end 12 2) (width 0.3) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000001"))"#
+    let s2_old = r#"(segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000002"))"#
+    let s2_new = r#"(segment (start 12 2) (end 20 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000002"))"#
+    let s3_old = r#"(segment (start 20 0) (end 30 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000003"))"#
+    let s4_new = r#"(segment (start 20 0) (end 25 5) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000004"))"#
+    let edits: Vec<kicad_doc.Edit> = [
+        kicad_doc.raw(id1, s1_new),
+        kicad_doc.raw(id2, s2_new),
+        kicad_doc.Edit { id: id3, value: .None, regions: [] },
+        kicad_doc.raw(id4, s4_new),
+    ]
+    let r = kicad_doc.atomic_at(mut s.source.doc, 0, "human", "drag", edits, [], 1)
+    assert r.status == "OK" && r.seq == 1
+    let deltas: Vec<KeepDelta> = [
+        KeepDelta { id: id1, before: .Some(s1_old), after: .Some(s1_new) },
+        KeepDelta { id: id2, before: .Some(s2_old), after: .Some(s2_new) },
+        KeepDelta { id: id3, before: .Some(s3_old), after: .None },
+        KeepDelta { id: id4, before: .None, after: .Some(s4_new) },
+    ]
+    keep_up_commit(mut s, 0, deltas.view_of())
+    assert s.routing.len() == 1 && s.routing[0].seq == 1
+    let b = pcbnew.router.board_view(s.routing[0].snapshot)
+    assert b.items.len() == 3
+    assert b.items[0].uuid == id1 && b.items[0].end.x == 12000000 && b.items[0].end.y == 2000000 && b.items[0].width == 300000
+    assert b.items[1].uuid == id2 && b.items[1].at.x == 12000000 && b.items[1].at.y == 2000000
+    assert b.items[2].uuid == id4 && b.items[2].end.x == 25000000 && b.items[2].end.y == 5000000
 }
