@@ -446,6 +446,9 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn shown_project_dir(&self) -> Option<&Path> {
+        None
+    }
     fn shown_copy(&self) -> Option<(String, String)> {
         None
     }

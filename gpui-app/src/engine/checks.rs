@@ -19,13 +19,13 @@ impl Drop for Scratch {
 // instance path and verify that a dependency actually uses this live sheet.
 pub(crate) fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
-    root_from_tree(path, &tree, None)
+    root_from_tree(path, &tree, None, None)
 }
 
 /// A part keeps its place in every project that its sheet was ever in, so the first of them may be
 /// one that is no more. The root that has the sheet in it counts before one that only bears the name.
 /// `shown` is the project and place of the copy that is open: two projects may share a sheet.
-pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, shown: Option<(String, String)>) -> Result<PathBuf, String> {
+pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, shown: Option<(String, String)>, project_dir: Option<&Path>) -> Result<PathBuf, String> {
     let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut next_best = None;
     let mut roots: HashMap<PathBuf, Option<(String, HashSet<String>)>> = HashMap::new();
@@ -51,7 +51,9 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
         if project.is_empty() || project.contains(['/', '\\']) {
             continue;
         }
-        for base in path.ancestors().skip(1).take(12) {
+        // A shared child can be outside the project directory. Check the displayed
+        // hierarchy first, still verifying its root and first sheet UUIDs.
+        for base in project_dir.into_iter().chain(path.ancestors().skip(1).take(12)) {
             let root = base.join(format!("{project}.kicad_sch"));
             if root == path || !root.is_file() {
                 continue;
@@ -93,8 +95,10 @@ fn a_sheet_is_in_the_project_that_has_it() {
     // Of two projects that share it, the one it is shown in.
     fs::write(dir.join("other.kicad_sch"), r#"(kicad_sch (uuid "o") (sheet (uuid "in2")))"#).unwrap();
     let both = parse(r#"(kicad_sch (uuid "s") (symbol (instances (project "main" (path "/m/in")) (project "other" (path "/o/in2")))))"#).unwrap();
-    assert_eq!(root_from_tree(&sheet, &both, None), main);
-    assert_eq!(root_from_tree(&sheet, &both, Some(("other".into(), "/o/in2".into()))), Ok(dir.join("other.kicad_sch")));
+    assert_eq!(root_from_tree(&sheet, &both, None, None), main);
+    assert_eq!(root_from_tree(&sheet, &both, Some(("other".into(), "/o/in2".into())), None), Ok(dir.join("other.kicad_sch")));
+    let sibling = dir.with_file_name(format!("kb-shared-{}", std::process::id())).join("sub.kicad_sch");
+    assert_eq!(root_from_tree(&sibling, &both, Some(("other".into(), "/o/in2".into())), Some(&dir)), Ok(dir.join("other.kicad_sch")));
     let whose = |name: &str, place: &str| project_of(Some((name.into(), place.into())));
     assert_eq!(whose("main", "/m/in"), whose("main", "/m/again"));
     assert_ne!(whose("main", "/m/in"), whose("other", "/o/in2"));
@@ -107,10 +111,73 @@ fn a_sheet_is_in_the_project_that_has_it() {
     assert_eq!(used(&[("sub", "/s"), ("main", "/m/in")]), Ok(sheet.clone()));
 }
 
+// Mirror the volume-relative path under scratch. Every referenced sheet keeps
+// its relative location, including siblings reached via one or more parent steps.
+fn snapshot_path(scratch: &Path, source: &Path) -> Result<PathBuf, String> {
+    let mut relative = PathBuf::new();
+    for component in source.components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return Err("Sheet path climbs above the volume root".into());
+                }
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("Invalid relative sheet path".into());
+    }
+    Ok(scratch.join(relative))
+}
+
+#[test]
+fn snapshot_preserves_sibling_paths_inside_scratch() {
+    let dst = Path::new("snapshot");
+    let root = snapshot_path(dst, Path::new("work/design/project")).unwrap();
+    let child = snapshot_path(dst, Path::new("work/design/project/../../shared/sub.kicad_sch")).unwrap();
+    assert_eq!(root.parent().unwrap().parent().unwrap().join("shared/sub.kicad_sch"), child);
+    assert!(snapshot_path(dst, Path::new("work/../../outside")).is_err());
+}
+
+#[test]
+fn sibling_snapshot_uses_the_live_copy() {
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample");
+    let base = super::agents::canonical_path(&sample.join("carrier")).unwrap();
+    let live = super::agents::canonical_path(&sample.join("daughter/daughter.kicad_sch")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = r#"(kicad_sch (sheet (property "Sheetfile" "../daughter/daughter.kicad_sch")))"#;
+    let mut seen = HashSet::new();
+    let text = fs::read_to_string(&live).unwrap() + "\n";
+    sheets((&live, &text), &base, temp.path(), root, &mut seen).unwrap();
+    assert!(seen.contains(&live));
+    let staged = snapshot_path(temp.path(), &live).unwrap();
+    assert_eq!(fs::read_to_string(staged).unwrap(), text);
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_SHARED pointing to KiCad shared_by_multiple_projects and KiCad CLI"]
+fn erc_on_a_shared_project() {
+    let sample = PathBuf::from(std::env::var_os("KICAD_TEST_SHARED").unwrap());
+    let path = sample.join("project_a/project_a.kicad_sch");
+    let report = Check {
+        text: fs::read_to_string(&path).unwrap(),
+        path,
+        revision: 0,
+        shown: Some(("project_b".into(), "/b3f257ad-640c-4beb-bc70-dea79d3e6f3f/03fd8cff-6eb0-4392-9ef3-50dc68f78e90".into())),
+        project_dir: Some(sample.join("project_b")),
+    }.run().unwrap();
+    assert!(!report.root);
+    let sheets = report.data["sheets"].as_array().unwrap();
+    assert!(sheets.iter().any(|s| s["path"] == "/shared_with_project_a/"));
+    eprintln!("ERC findings by sheet: {:?}", sheets.iter().map(|s| (s["path"].as_str(), s["violations"].as_array().unwrap().len())).collect::<Vec<_>>());
+}
+
 fn sheets(
     live: (&Path, &str),
     src: &Path,
-    dst: &Path,
+    scratch: &Path,
     text: &str,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
@@ -124,17 +191,24 @@ fn sheets(
         let name = Path::new(&name);
         if name
             .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
             || name.extension().is_none_or(|e| e != "kicad_sch")
         {
             return Err(format!("Cannot snapshot external sheet {}", name.display()));
         }
         let source = src.join(name);
-        let target = dst.join(name);
-        if !seen.insert(source.clone()) {
+        let target = snapshot_path(scratch, &source)?;
+        // Keep the logical directory for nested links, but match the live buffer
+        // by canonical path. Never silently omit an alias at another location.
+        let actual = super::agents::canonical_path(&source)
+            .map_err(|e| format!("{}: {e}", source.display()))?;
+        if !seen.insert(actual.clone()) {
+            if !target.is_file() {
+                return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
+            }
             continue;
         }
-        let child = if source == live.0 {
+        let child = if actual == live.0 {
             live.1.to_owned()
         } else {
             fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
@@ -144,7 +218,7 @@ fn sheets(
         sheets(
             live,
             source.parent().unwrap(),
-            target.parent().unwrap(),
+            scratch,
             &child,
             seen,
         )?;
@@ -160,6 +234,7 @@ pub struct Check {
     revision: u64,
     /// The project and place of the copy that was open.
     shown: Option<(String, String)>,
+    project_dir: Option<PathBuf>,
 }
 
 pub struct Report {
@@ -405,6 +480,7 @@ impl Document {
             path: self.path().to_owned(),
             revision: self.engine.revision(),
             shown: self.shown_copy(),
+            project_dir: self.engine.shown_project_dir().map(Path::to_owned),
         })
     }
     /// Whether the document has changed since the check began.
@@ -626,13 +702,14 @@ fn run(check: Check) -> Result<Report, String> {
         path,
         revision,
         shown,
+        project_dir,
     } = check;
     let within = project_of(shown.clone());
     let live = super::agents::strip_verbatim_prefix(
         path.canonicalize().map_err(|e| e.to_string())?,
     );
     let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
-        root_from_tree(&live, &parse(&text).map_err(|e| e.to_string())?, shown)?
+        root_from_tree(&live, &parse(&text).map_err(|e| e.to_string())?, shown, project_dir.as_deref())?
     } else {
         live.clone()
     };
@@ -674,6 +751,14 @@ fn run(check: Check) -> Result<Report, String> {
     }
     builder.create(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
+    let scratch = dir;
+    let dir = if schematic {
+        let mirrored = snapshot_path(&scratch, path.parent().ok_or("Missing project directory")?)?;
+        fs::create_dir_all(&mirrored).map_err(|e| e.to_string())?;
+        mirrored
+    } else {
+        scratch.clone()
+    };
     let input = dir.join(path.file_name().ok_or("Missing filename")?);
     persist(&input, source.as_bytes()).map_err(|e| e.to_string())?;
     let base = path.parent().unwrap();
@@ -697,7 +782,7 @@ fn run(check: Check) -> Result<Report, String> {
     }
     if args[0] == "sch" {
         let mut seen = HashSet::from([root.clone()]);
-        sheets((&live, &text), base, &dir, source, &mut seen)?;
+        sheets((&live, &text), base, &scratch, source, &mut seen)?;
         if !seen.contains(&live) {
             return Err("Root does not reference the live sheet".into());
         }
