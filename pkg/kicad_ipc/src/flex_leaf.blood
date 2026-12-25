@@ -1,0 +1,43 @@
+namespace kicad_ipc
+
+/// STEP of a flex or rigid-flex board in an assembly, folded when the assembly says so. Nothing for a plain board.
+priv fn flex_leaf(leaf: AssemblyLeaf) -> Option<str> needs { std.sys.Fs } fails { Failed } {
+    let layout = kicad_cli.gerber.load_structure(leaf.file) ?? pcbnew.structure.Structure {}
+    if !leaf.folded && pcbnew.structure.is_empty(layout) { return .None }
+    let raw = std.sys.Fs.read_text(leaf.file) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Failed { why: "could not read board ${leaf.file}" } }
+    let src = kicad_cli.plot.known_layers(raw)
+    let board = kicad_cli.model.checked_board(src, leaf.id) catch { kicad_sexpr.Bad { at } => fail Failed { why: "malformed board ${leaf.file} at byte $at" } }
+    let solids = kicad_cli.step.flex_solids(board, src, layout, if leaf.folded { .Some(1.0) } else { .None }, false) catch {
+        pcbnew.structure.Bad { why } => fail Failed { why }
+    }
+    .Some(kicad_cli.step.export_solids(leaf.id, solids))
+}
+
+test "a folded board comes first in an assembly with all its solids" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let s = meta_test_server("/board.kicad_pcb")
+        let board = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 40 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000012")))"#
+        let build = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"f","name":"f","kind":"flex","copper_layers":[0],"materials":[{"id":"c","category":"copper","material":"Copper","thickness_nm":20000,"min_thickness_nm":20000,"max_thickness_nm":20000},{"id":"m","category":"dielectric","material":"Polyimide","thickness_nm":180000,"min_thickness_nm":180000,"max_thickness_nm":180000}],"layers":[{"material_id":"m","global_copper_layer":-1,"z_offset_nm":-100000},{"material_id":"c","global_copper_layer":0,"z_offset_nm":80000}],"continuity_id":"f"}],"regions":[{"id":"r","name":"r","stack_id":"f","shape":{"outline":[[0,0],[40000000,0],[40000000,20000000],[0,20000000]],"holes":[]}}],"boundaries":[],"region_seeds":[{"region_id":"r","point":[20000000,10000000]}],"stiffeners":[],"coverlays":[],"bends":[{"id":"b","region_id":"r","start":[10000000,0],"end":[10000000,20000000],"angle_degrees":90,"inner_radius_mm":2,"neutral_axis_offset_mm":-1,"moving_side_left":false,"sequence":0}]}}}}"#
+        std.sys.Fs.write("/flex.kicad_pcb", std.bytes.of_str(board)) ?? ()
+        std.sys.Fs.write("/flex.kicad_pcb.backplane.json", std.bytes.of_str(build)) ?? ()
+        let call = meta_call("kiapi.backplane.ExportAssemblyStep", "human")
+        for (folded, count) in [("true", 8u64), ("false", 1u64)] {
+            let body = std.bytes.Bytes.new()
+            put_text(mut body, 2, "{\"instances\":[{\"id\":\"F\",\"kind\":\"board\",\"source\":\"/flex.kicad_pcb\",\"folded\":$folded},{\"id\":\"PCB\",\"kind\":\"board\",\"source\":\"/board.kicad_pcb\"}]}")
+            put_text(mut body, 3, "/result.step")
+            let reply = handle_assembly(s, call, body.view_of())
+            assert uint(reply.body.view_of(), 1) == 1
+            let data = std.sys.Fs.read_text("/result.step") ?? ""
+            assert data.split("MANIFOLD_SOLID_BREP('r flex'").len() == count + 1 && data.split("=MANIFOLD_SOLID_BREP(").len() == count + 2
+            assert data.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','F'") && data.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','PCB'")
+        }
+        // Without bends there is nothing to fold.
+        let plain = std.bytes.Bytes.new()
+        put_text(mut plain, 2, r#"{"instances":[{"id":"PCB","kind":"board","source":"/board.kicad_pcb","folded":true}]}"#)
+        put_text(mut plain, 3, "/result.step")
+        let no = handle_assembly(s, call, plain.view_of())
+        assert uint(no.body.view_of(), 1) == 2
+        let text = no.body.to_str() ?? ""
+        assert text.is_empty() || text.contains("requires a board structure with bend definitions")
+    }
+}
