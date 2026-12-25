@@ -84,7 +84,7 @@ def words(path, top):
                 out.append(zlib.decompressobj().decompress(m.group(1)))
             except zlib.error:
                 pass
-        b = re.sub(rb"/GS\d+ gs\n", b"", b"\n".join(sorted(s for s in out if b" m\n" in s or b" l " in s)))
+        b = re.sub(rb"/GS\d+ gs\n", b"", b"\n%%\n".join(sorted(s for s in out if b" m\n" in s or b" l " in s)))
     elif path.endswith(".svg"):
         # The groups that hold a colour are cut up in other places.
         b = re.sub(rb"</?g[^>]*>|</g>", b"", b)
@@ -92,14 +92,16 @@ def words(path, top):
         b = re.sub(rb">\s*<", b">\n<", b)
     out, now, want = [], {}, {}
     for s in b.split(b"\n"):
-        if OWN.search(s):
+        if not s.strip() or OWN.search(s):
             continue
         # A colour or a width counts where it takes effect.
+        if s == b"%%":
+            now, want = {}, {}  # Another drawing.
         kind = {b"RG": 0, b"rg": 0, b"setrgbcolor": 0, b"w": 1, b"setlinewidth": 1}.get(s.split()[-1] if s.split() else b"") if path.endswith((".pdf", ".ps")) else None
         if kind is not None:
             want[kind] = s.split(b" RG")[0].split(b" rg ")[-1] if kind == 0 else s
             continue
-        for k in want if s not in (b"showpage", b"grestore") and not s.startswith(b"%") else ():
+        for k in want if s not in (b"showpage", b"grestore", b"end") and not s.startswith(b"%") else ():
             if now.get(k) != want[k]:
                 out.append(want[k])
                 now[k] = want[k]

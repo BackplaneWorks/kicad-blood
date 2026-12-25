@@ -53,14 +53,27 @@ priv struct Dimensions {
     inches: bool = false
 }
 
+/// A length as KiCad writes it: of the trailing zeros one stays.
 priv fn push_length(mut out: std.bytes.Bytes, nm: i64, prec: Dimensions) {
-    if !prec.inches && prec.digits == 6 { kicad_cli.model.push_nm_mm(mut out, nm, 6); return }
+    if !prec.inches && prec.digits == 6 {
+        let (digits, rest) = (6u64, nm)
+        while digits > 1 && rest % 100 == 0 { digits -= 1; rest /= 10 }
+        kicad_cli.model.push_nm_mm(mut out, nm, digits)
+        return
+    }
     // KiCad applies this binary scale before rounding to the requested decimals.
     let factor: f64 = if prec.inches { (1.0 / 25.4) / 1000000.0 } else { 0.000001 }
-    let value = nm.to_f64() * factor
+    push_value(mut out, nm.to_f64() * factor, prec)
+}
+
+/// A number that is no length, in the same style.
+priv fn push_value(mut out: std.bytes.Bytes, value: f64, prec: Dimensions) {
     let threshold: f64 = 0.5
     for _ in 0..prec.digits { threshold /= 10.0 }
-    kicad_plot.push_fixed(mut out, if value < 0.0 && value >= -threshold { 0.0 } else { value }, prec.digits)
+    let s = kicad_plot.fixed_text(if value < 0.0 && value >= -threshold { 0.0 } else { value }, prec.digits)
+    let end = s.len()
+    while end > 3 && s.byte(end - 1) == '0' && s.byte(end - 2) == '0' && s[0..end - 2].contains(".") { end -= 1 }
+    out.push_str(s[0..end])
 }
 
 priv fn fmt_length(nm: i64, prec: Dimensions) -> str {
@@ -675,7 +688,8 @@ priv fn machining_refs(mut d: Dicts, front: kicad_cli.model.Machining, back: kic
         b.push_str("        <SecondaryDrill type=\"MAJOR_DIAMETER\"><Property value=\""); push_length(mut b, c.diameter, prec)
         b.push_str("\" unit=\"${if prec.inches { "INCH" } else { "MM" }}\"/></SecondaryDrill>\n")
         if c.mode == 1 {
-            b.push_str("        <SecondaryDrill type=\"ANGLE\"><Property value=\"${c.angle / 10}.${c.angle % 10}\" unit=\"DEGREES\"/></SecondaryDrill>\n")
+            b.push_str("        <SecondaryDrill type=\"ANGLE\"><Property value=\""); push_value(mut b, c.angle.to_f64() / 10.0, prec)
+            b.push_str("\" unit=\"DEGREES\"/></SecondaryDrill>\n")
         } else {
             b.push_str("        <SecondaryDrill type=\"DEPTH\"><Property value=\""); push_length(mut b, c.depth, prec)
             b.push_str("\" unit=\"${if prec.inches { "INCH" } else { "MM" }}\"/></SecondaryDrill>\n")
@@ -1921,7 +1935,7 @@ priv fn emit_pad_instance(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.
     out.push_str("<Pad padstackDefRef=\""); out.push_str(ps_name); out.push_str("\">")
     if rot != 0 {
         out.push_str("<Xform rotation=\"")
-        kicad_cli.model.push_nm_mm(mut out, rot * 1000, 3)
+        push_value(mut out, rot.to_f64() / 1000.0, prec)
         out.push_str("\"/>")
     }
     // IPC-2581 adds the local offset directly, with orientation in Xform.
@@ -2962,7 +2976,7 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
         pb.push_str(if pad.drill_nm > 0 { "THRU" } else { "SURFACE" })
         pb.push_str("\">")
         if rel_ang != 0 {
-            pb.push_str("<Xform rotation=\""); kicad_cli.model.push_nm_mm(mut pb, rel_ang * 1000, 3); pb.push_str("\"/>")
+            pb.push_str("<Xform rotation=\""); push_value(mut pb, rel_ang.to_f64() / 1000.0, prec); pb.push_str("\"/>")
         }
         pb.push_str("<Location x=\""); push_length(mut pb, lp.x + pad.offset_x, prec)
         pb.push_str("\" y=\""); push_length(mut pb, -lp.y - pad.offset_y, prec); pb.push_str("\"/>")
@@ -3621,7 +3635,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 lf_buf.push_str("<Location x=\""); push_length(mut lf_buf, pad.x, prec)
                 lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -pad.y, prec); lf_buf.push_str("\"/>")
                 if rot != 0 {
-                    lf_buf.push_str("<Xform rotation=\""); kicad_cli.model.push_nm_mm(mut lf_buf, rot * 1000, 3); lf_buf.push_str("\"/>")
+                    lf_buf.push_str("<Xform rotation=\""); push_value(mut lf_buf, rot.to_f64() / 1000.0, prec); lf_buf.push_str("\"/>")
                 }
                 lf_buf.push_str("<Oval width=\""); push_length(mut lf_buf, ow, prec)
                 lf_buf.push_str("\" height=\""); push_length(mut lf_buf, oh, prec)
@@ -3737,6 +3751,13 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         out.push_str("_1\"><Color r=\"$red\" g=\"$green\" b=\"$blue\"/></EntryColor>\n")
     }
     out.push_str("    </DictionaryColor>\n")
+    out.push_str("    <DictionaryLineDesc units=\"$unit\">\n")
+    for i in 0..dicts.line_entries.len() {
+        out.push_str("      <EntryLineDesc id=\""); out.push_str(dicts.line_entries[i].0)
+        out.push_str("\">"); out.push_str(dicts.line_entries[i].1); out.push_str("</EntryLineDesc>\n")
+    }
+    out.push_str("    </DictionaryLineDesc>\n")
+    out.push_str("    <DictionaryFillDesc units=\"$unit\"/>\n")
     out.push_str("    <DictionaryStandard units=\"$unit\">\n")
     for i in 0..dicts.std_entries.len() {
         out.push_str("      <EntryStandard id=\""); out.push_str(dicts.std_entries[i].0)
@@ -3749,13 +3770,6 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         out.push_str("\">"); out.push_str(dicts.usr_entries[i].1); out.push_str("</EntryUser>\n")
     }
     out.push_str("    </DictionaryUser>\n")
-    out.push_str("    <DictionaryLineDesc units=\"$unit\">\n")
-    for i in 0..dicts.line_entries.len() {
-        out.push_str("      <EntryLineDesc id=\""); out.push_str(dicts.line_entries[i].0)
-        out.push_str("\">"); out.push_str(dicts.line_entries[i].1); out.push_str("</EntryLineDesc>\n")
-    }
-    out.push_str("    </DictionaryLineDesc>\n")
-    out.push_str("    <DictionaryFillDesc units=\"$unit\"/>\n")
     out.push_str("  </Content>\n")
 
     out.push_str("  <LogisticHeader>\n")
@@ -3874,8 +3888,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 out.push_str("\"/><Property text=\"Type : "); push_xml_esc(mut out, sm.kind); out.push_str("\"/></General>\n")
                 let eps = if sm.epsilon.is_empty() { "0.0" } else { sm.epsilon }
                 let loss = if sm.loss.is_empty() { "0.0" } else { sm.loss }
-                out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_xml_esc(mut out, eps); out.push_str("\"/></Dielectric>\n")
-                out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_xml_esc(mut out, loss); out.push_str("\"/></Dielectric>\n")
+                out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_value(mut out, parse_f64_loose(eps), prec); out.push_str("\"/></Dielectric>\n")
+                out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_value(mut out, parse_f64_loose(loss), prec); out.push_str("\"/></Dielectric>\n")
             } else if sref == "F.Silkscreen" || sref == "B.Silkscreen" {
                 let col = if sm.color.is_empty() { "Not specified" } else { sm.color }
                 let typ = if sm.kind.is_empty() { if sref == "F.Silkscreen" { "Top Silk Screen" } else { "Bottom Silk Screen" } } else { sm.kind }
@@ -3889,10 +3903,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 push_xml_esc(mut out, col)
                 out.push_str("\"/><Property text=\"Type : "); push_xml_esc(mut out, typ); out.push_str("\"/></General>\n")
                 if parse_f64_loose(sm.epsilon) > 1.0 {
-                    out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_xml_esc(mut out, sm.epsilon); out.push_str("\"/></Dielectric>\n")
+                    out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_value(mut out, parse_f64_loose(sm.epsilon), prec); out.push_str("\"/></Dielectric>\n")
                 }
                 if parse_f64_loose(sm.loss) > 0.0 {
-                    out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_xml_esc(mut out, sm.loss); out.push_str("\"/></Dielectric>\n")
+                    out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_value(mut out, parse_f64_loose(sm.loss), prec); out.push_str("\"/></Dielectric>\n")
                 }
             } else {
                 out.push_str("        <General type=\"MATERIAL\"><Property/></General>\n")
