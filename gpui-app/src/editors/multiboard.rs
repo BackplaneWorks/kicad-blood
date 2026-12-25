@@ -1480,6 +1480,98 @@ impl MbAssemblyEditor {
         true
     }
 
+    pub fn set_mate_offset(&mut self, id: &str, offset: [f64; 2]) -> bool {
+        let Some(idx) = self.assembly.mate_index(id) else { return false };
+        self.checkpoint();
+        self.assembly.mates[idx].offset = offset;
+        true
+    }
+
+    pub fn set_mate_rotate(&mut self, id: &str, deg: f64) -> bool {
+        let Some(idx) = self.assembly.mate_index(id) else { return false };
+        self.checkpoint();
+        self.assembly.mates[idx].deg = deg % 360.0;
+        true
+    }
+
+    /// Returns the connector mate that drives `instance_id`'s solved pose (`mate.to_instance == instance_id`), if any.
+    pub fn driving_mate(&self, instance_id: &str) -> Option<&MbMate> {
+        self.assembly.mates.iter().find(|m| m.to_instance == instance_id)
+    }
+
+    /// Nudges `instance_id` along `axis` (0=X, 1=Y, 2=Z). For mate-driven target boards,
+    /// edits the driving mate's `offset` (X/Y) or `standoff` (Z) so `pcbnew.mb.resolve`
+    /// reflects the change instead of overwriting `translation`.
+    pub fn nudge_instance_translation(
+        &mut self,
+        instance_id: &str,
+        axis: usize,
+        delta: f64,
+    ) -> Result<(), String> {
+        let idx = self
+            .assembly
+            .instance_index(instance_id)
+            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
+        if self.assembly.instances[idx].fixed {
+            return Err(format!("Board instance '{instance_id}' is fixed"));
+        }
+        if let Some(mate_idx) = self.assembly.mates.iter().position(|m| m.to_instance == instance_id)
+        {
+            self.checkpoint();
+            let mate = &mut self.assembly.mates[mate_idx];
+            match axis {
+                0 => mate.offset[0] += delta,
+                1 => mate.offset[1] += delta,
+                2 => mate.standoff = (mate.standoff + delta).max(0.0),
+                _ => return Err(format!("Invalid translation axis {axis}")),
+            }
+            return Ok(());
+        }
+        if axis > 2 {
+            return Err(format!("Invalid translation axis {axis}"));
+        }
+        self.checkpoint();
+        self.assembly.instances[idx].at[axis] += delta;
+        Ok(())
+    }
+
+    /// Nudges `instance_id`'s rotation around `axis` (0=RX, 1=RY, 2=RZ). For mate-driven target
+    /// boards, Z-rotation updates the driving mate's `rotate`, while tilt axes require detaching.
+    pub fn nudge_instance_rotation(
+        &mut self,
+        instance_id: &str,
+        axis: usize,
+        delta: f64,
+    ) -> Result<(), String> {
+        let idx = self
+            .assembly
+            .instance_index(instance_id)
+            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
+        if self.assembly.instances[idx].fixed {
+            return Err(format!("Board instance '{instance_id}' is fixed"));
+        }
+        if let Some(mate_idx) = self.assembly.mates.iter().position(|m| m.to_instance == instance_id)
+        {
+            if axis == 2 {
+                self.checkpoint();
+                let mate = &mut self.assembly.mates[mate_idx];
+                mate.deg = (mate.deg + delta) % 360.0;
+                return Ok(());
+            }
+            return Err(
+                "Tilt of a mated board is controlled by its mate; detach the mate to rotate RX/RY freely"
+                    .into(),
+            );
+        }
+        if axis > 2 {
+            return Err(format!("Invalid rotation axis {axis}"));
+        }
+        self.checkpoint();
+        let cur = self.assembly.instances[idx].deg[axis];
+        self.assembly.instances[idx].deg[axis] = (cur + delta) % 360.0;
+        Ok(())
+    }
+
     pub fn resolve_pcb_path(&self, instance_id: &str) -> Option<PathBuf> {
         let inst = self.assembly.instances.get(self.assembly.instance_index(instance_id)?)?;
         (!inst.pcb.is_empty()).then(|| resolve_rel(&self.assembly.base, &inst.pcb))
@@ -2043,6 +2135,24 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.assembly.mates.len(), 1);
         assert!(ed.assembly.mates[0].flip);
+
+        // Mate-driven target instance routes X/Y/Z/RZ nudges to the driving mate, and detaching restores free placement.
+        assert_eq!(ed.driving_mate("sensor_1").map(|m| m.id.as_str()), Some("m1"));
+        ed.nudge_instance_translation("sensor_1", 0, 1.5).unwrap();
+        ed.nudge_instance_translation("sensor_1", 2, 2.0).unwrap();
+        ed.nudge_instance_rotation("sensor_1", 2, 90.0).unwrap();
+        assert!((ed.assembly.mates[0].offset[0] - 1.75).abs() < 1e-9);
+        assert!((ed.assembly.mates[0].standoff - 12.5).abs() < 1e-9);
+        assert!((ed.assembly.mates[0].deg - 270.0).abs() < 1e-9);
+        assert!(ed.nudge_instance_rotation("sensor_1", 0, 15.0).is_err());
+
+        assert!(ed.remove_mate("m1"));
+        assert!(ed.driving_mate("sensor_1").is_none());
+        ed.nudge_instance_translation("sensor_1", 0, 5.0).unwrap();
+        assert!((ed.assembly.instances[1].at[0] - 15.0).abs() < 1e-9);
+        assert!(ed.undo());
+        assert!(ed.undo());
+        assert_eq!(ed.driving_mate("sensor_1").map(|m| m.id.as_str()), Some("m1"));
 
         // 90 deg around Z maps (1, 0, 0) -> (0, 1, 0) plus translation (10, 20, 12.5).
         let m = world_transform_rows(&ed.assembly.instances[1]);
