@@ -1,0 +1,424 @@
+namespace pcbnew.fold_body
+
+// A flex or rigid-flex board as closed solids, flat or folded, after the fork's
+// `pcbnew/exporters/step/step_pcb_model.cpp`: regions, stiffeners, coverlays and their
+// adhesives, cut at each bend into strips that follow the arc to 0.02 mm.
+// KiCad leaves a bent strip as loose prisms. Here each piece is one solid.
+
+const PI: f64 = 3.14159265358979323846
+/// Largest gap between the chord of a strip and its arc.
+const CHORD_MM: f64 = 0.02
+/// Corners further from a common plane than this get triangles.
+const LEVEL_MM: f64 = 0.000002
+/// What is no thicker than this is no solid.
+const THIN_MM: f64 = 0.0000001
+
+@derive(Copy, Eq, std.Json)
+pub enum Role { Rigid, Flex, Stiffener, Coverlay, Adhesive }
+
+@derive(std.Json)
+/// One polygon with holes. The outline runs against the clock seen from outside.
+pub struct Face { pub rings: Vec<Vec<pcbnew.rigid_flex.V3>> }
+
+@derive(std.Json)
+/// Millimetres from the origin, y up. `piece` counts the pieces the board is cut into; loose prisms of one share it.
+pub struct Solid { pub role: Role, pub owner: str, pub piece: u64, pub faces: Vec<Face> }
+
+pub struct Input {
+    pub fold: pcbnew.rigid_flex.Fold = pcbnew.rigid_flex.Fold {}
+    /// Board body from the stackup, for what has no stack of its own.
+    pub body_mm: f64 = 1.6
+    /// Drills that go through, from `cutouts`.
+    pub cutouts: Vec<Vec<pcbnew.polygon.Point>> = []
+    pub origin: pcbnew.polygon.Point = pcbnew.polygon.point(0, 0)
+    /// Leave a bent strip as KiCad does: a prism for each triangle, with a sliver missing between
+    /// neighbours where the wall they share is twisted. For comparisons.
+    pub loose: bool = false
+}
+
+/// Drills of pads on both outer layers, each a little wide so that it holds the round hole.
+pub fn cutouts(b: pcbnew.board.Board) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let all: Vec<Vec<pcbnew.polygon.Point>> = []
+    for it in b.items {
+        if it.kind != .Pad || it.hr <= 0 || !pcbnew.board.has(it.layers, pcbnew.board.F_CU) || !pcbnew.board.has(it.layers, pcbnew.board.B_CU) { continue }
+        for r in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: pcbnew.teardrops.oval(it.ha, it.hb, it.hr, 5000, true) }) { all.push(r.clone()) }
+    }
+    pcbnew.polygon.boolean(all, [], .Union)
+}
+
+/// Height and thickness of the substrate at a region.
+priv struct Slab { z: f64, t: f64, flex: bool }
+
+priv fn slab(s: pcbnew.structure.Structure, owner: str, body: f64) -> Slab {
+    let out = Slab { z: 0.0, t: body, flex: false }
+    let .Some(i) = s.regions.find_index({ r => r.id == owner }) else { return out }
+    let .Some(k) = pcbnew.structure.stack_at(s, s.regions[i]) else { return out }
+    let t = pcbnew.structure.stack_mm(s.stacks[k])
+    if t > 0.0 { out.t = t }
+    out.flex = s.stacks[k].flex
+    let first = true
+    for l in s.stacks[k].layers {
+        let z = l.z.to_f64() * 0.000001
+        if first || z < out.z { out.z = z }
+        first = false
+    }
+    out
+}
+
+/// Thickness that sets the neutral line of every bend: the stack of the first one.
+priv fn fold_mm(s: pcbnew.structure.Structure, body: f64) -> f64 {
+    let t = pcbnew.structure.bend_mm(s, s.bends[0])
+    if t > 0.0 { t } else { body }
+}
+
+/// Unit axis of a bend and unit normal towards its moving side.
+priv fn axes(b: pcbnew.structure.Bend) -> Option<(f64, f64, f64, f64)> {
+    let dx = (b.end.x - b.start.x).to_f64()
+    let dy = (b.end.y - b.start.y).to_f64()
+    let d = std.f64.hypot(dx, dy)
+    if d <= 0.0 { return .None }
+    let side = if b.left { 1.0 } else { -1.0 }
+    .Some((dx / d, dy / d, -(dy / d) * side, dx / d * side))
+}
+
+/// Where a bend is cut across, in nm from its start line.
+priv fn steps(b: pcbnew.structure.Bend, thickness: f64) -> Vec<f64> {
+    let wide = pcbnew.structure.strip_mm(b, thickness)
+    let width = wide * 1000000.0
+    if !std.f64.is_finite(width) || width <= 1.0 { return [] }
+    let angle = std.f64.abs(b.angle * PI / 180.0)
+    let radius = wide / std.f64.max(angle, 0.000000000001)
+    let step = if radius > CHORD_MM { 2.0 * std.f64.max(0.0, 1.0 - CHORD_MM / radius).acos() } else { angle }
+    let n = std.num.max(1, (angle / std.f64.max(step, 0.000001)).ceil().to_i64())
+    let out: Vec<f64> = [0.0]
+    for i in 1..n { out.push(width * i.to_f64() / n.to_f64()) }
+    out.push(width)
+    out
+}
+
+/// Pieces of a flat shape that a fold moves as one or bends evenly.
+priv fn sections(set: Vec<Vec<pcbnew.polygon.Point>>, s: pcbnew.structure.Structure, thickness: f64) -> Vec<Vec<Vec<pcbnew.polygon.Point>>> {
+    let now = [set.clone()].to_vec()
+    for b in s.bends {
+        let .Some((tx, ty, nx, ny)) = axes(b) else { return [] }
+        let inner = steps(b, thickness)
+        if inner.is_empty() { continue }
+        let ox = b.start.x.to_f64()
+        let oy = b.start.y.to_f64()
+        let next: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+        for piece in now {
+            let (a0, a1, s0, s1) = (std.f64.MAX, -std.f64.MAX, std.f64.MAX, -std.f64.MAX)
+            for ring in piece { for p in ring {
+                let px = p.x.to_f64() - ox
+                let py = p.y.to_f64() - oy
+                let along = px * tx + py * ty
+                let side = px * nx + py * ny
+                a0 = std.f64.min(a0, along)
+                a1 = std.f64.max(a1, along)
+                s0 = std.f64.min(s0, side)
+                s1 = std.f64.max(s1, side)
+            } }
+            if a0 > a1 { continue }
+            let cuts: Vec<f64> = [s0 - 1000.0]
+            for c in inner { cuts.push(c) }
+            cuts.push(s1 + 1000.0)
+            for k in 1..cuts.len() {
+                if cuts[k] - cuts[k - 1] < 1.0 { continue }
+                let clip: Vec<pcbnew.polygon.Point> = []
+                for (along, side) in [(a0 - 1000000.0, cuts[k - 1]), (a1 + 1000000.0, cuts[k - 1]), (a1 + 1000000.0, cuts[k]), (a0 - 1000000.0, cuts[k])] {
+                    clip.push(pcbnew.polygon.point(pcbnew.geom.round(ox + tx * along + nx * side), pcbnew.geom.round(oy + ty * along + ny * side)))
+                }
+                let got = pcbnew.shapes.both(piece, pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move clip }))
+                if !got.is_empty() { next.push(move got) }
+            }
+        }
+        now = move next
+    }
+    now
+}
+
+priv fn minus(a: pcbnew.rigid_flex.V3, b: pcbnew.rigid_flex.V3) -> pcbnew.rigid_flex.V3 { pcbnew.rigid_flex.V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn dot(a: pcbnew.rigid_flex.V3, b: pcbnew.rigid_flex.V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Do all corners of a polygon lie in one plane?
+priv fn level(rings: Vec<Vec<pcbnew.rigid_flex.V3>>) -> bool {
+    let n = pcbnew.rigid_flex.V3 {}
+    let o = rings[0][0]
+    for i in 1..rings[0].len() - 1 {
+        let a = minus(rings[0][i], o)
+        let b = minus(rings[0][i + 1], o)
+        n.x += a.y * b.z - a.z * b.y
+        n.y += a.z * b.x - a.x * b.z
+        n.z += a.x * b.y - a.y * b.x
+    }
+    let size = std.f64.sqrt(dot(n, n))
+    if size <= 0.0 { return false }
+    for r in rings { for p in r { if std.f64.abs(dot(minus(p, o), n)) > LEVEL_MM * size { return false } } }
+    true
+}
+
+/// Corners and faces of one flat piece, before it is raised.
+priv struct Net { spots: Vec<pcbnew.polygon.Point>, rings: Vec<Vec<u64>>, corners: Vec<u64> }
+
+priv fn net_of(p: pcbnew.shapes.Poly) -> Net {
+    let out = Net { spots: [], rings: [], corners: [] }
+    let at: Map<(i64, i64), u64> = Map.new()
+    for ring in pcbnew.shapes.rings(p) {
+        let ids: Vec<u64> = []
+        for q in ring {
+            let i = at.get((q.x, q.y)) ?? out.spots.len()
+            if i == out.spots.len() {
+                at.insert((q.x, q.y), i)
+                out.spots.push(q)
+            }
+            ids.push(i)
+        }
+        out.rings.push(move ids)
+    }
+    out
+}
+
+/// Cuts the piece into triangles, and takes its rim from them so that the solid closes.
+priv fn facet(mut n: Net) -> bool {
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    for r in n.rings { rings.push(r.map { i => pcbnew.geom.pt(n.spots[i].x, n.spots[i].y) }) }
+    let .Some(mesh) = pcbnew.triangles.cut_holed(rings) else { return false }
+    let at: Map<(i64, i64), u64> = Map.new()
+    for i in 0..n.spots.len() { at.insert((n.spots[i].x, n.spots[i].y), i) }
+    let id: Vec<u64> = []
+    for q in mesh.spots {
+        let i = at.get((q.x, q.y)) ?? n.spots.len()
+        if i == n.spots.len() {
+            at.insert((q.x, q.y), i)
+            n.spots.push(pcbnew.polygon.point(q.x, q.y))
+        }
+        id.push(i)
+    }
+    let edges: Set<(u64, u64)> = Set.new()
+    let k: u64 = 0
+    while k + 2 < mesh.corners.len() {
+        let t = [id[mesh.corners[k]], id[mesh.corners[k + 1]], id[mesh.corners[k + 2]]]
+        k += 3
+        let up = pcbnew.shapes.twice([n.spots[t[0]], n.spots[t[1]], n.spots[t[2]]])
+        if up == 0 { continue }
+        if up < 0 { t = [t[0], t[2], t[1]] }
+        for e in 0u64..3 {
+            n.corners.push(t[e])
+            edges.insert((t[e], t[(e + 1) % 3]))
+        }
+    }
+    n.rings = []
+    k = 0
+    while k < n.corners.len() {
+        for e in 0u64..3 {
+            let a = n.corners[k + e]
+            let b = n.corners[k + (e + 1) % 3]
+            if !edges.contains((b, a)) { n.rings.push([a, b]) }
+        }
+        k += 3
+    }
+    !n.corners.is_empty()
+}
+
+/// Raises flat pieces from `z` by `t` and folds them.
+priv fn raise(mut out: Vec<Solid>, s: pcbnew.structure.Structure, v: Input, role: Role, owner: str, set: Vec<Vec<pcbnew.polygon.Point>>, z: f64, t: f64) -> bool {
+    if t <= 0.0 { return false }
+    let from = out.len()
+    let (thickness, datum) = if v.fold.folded { (fold_mm(s, v.body_mm), pcbnew.structure.datum_mm(s, s.bends[0])) } else { (0.0f64, 0.0f64) }
+    let parts = if v.fold.folded { sections(set, s, thickness) } else { [set.clone()].to_vec() }
+    for part in parts { for p in pcbnew.shapes.pieces(part) {
+        let n = net_of(p)
+        if n.rings.is_empty() { continue }
+        let piece = if out.is_empty() { 0u64 } else { out[out.len() - 1].piece + 1 }
+        let (low, high) = lift(s, v, n.spots, z, t, thickness, datum)
+        if v.fold.folded {
+            let (made, how) = prisms(s, v, role, owner, piece, n, z, t, thickness, datum)
+            if how == .Crushed { return false }
+            if how == .Crossed || (how == .Twisted && v.loose) {
+                for x in made { out.push(x.clone()) }
+                continue
+            }
+        }
+        let flat = level(n.rings.map { r => r.map { i => low[i] } }) && level(n.rings.map { r => r.map { i => high[i] } })
+        if !flat {
+            if !facet(mut n) { return false }
+            let again = lift(s, v, n.spots, z, t, thickness, datum)
+            low = again.0
+            high = again.1
+        }
+        let faces: Vec<Face> = []
+        // y points up in the result, which turns every ring over.
+        if flat {
+            faces.push(Face { rings: n.rings.map { r => r.map { i => low[i] } } })
+            faces.push(Face { rings: n.rings.map { r =>
+                let up = r.map { i => high[i] }
+                up.reverse()
+                up
+            } })
+        } else {
+            let k: u64 = 0
+            while k < n.corners.len() {
+                let (a, b, c) = (n.corners[k], n.corners[k + 1], n.corners[k + 2])
+                k += 3
+                faces.push(Face { rings: [[low[a], low[b], low[c]]] })
+                faces.push(Face { rings: [[high[a], high[c], high[b]]] })
+            }
+        }
+        for r in n.rings {
+            // A rim taken from triangles comes edge by edge.
+            for i in 0..(if flat { r.len() } else { 1 }) { wall(mut faces, low, high, r[i], r[(i + 1) % r.len()]) }
+        }
+        out.push(outward(Solid { role, owner: owner.clone(), piece, faces }))
+    } }
+    out.len() > from || !v.fold.folded
+}
+
+/// Bends that run into each other can turn a piece inside out.
+priv fn outward(move x: Solid) -> Solid {
+    if volume(x) >= 0.0 { return x }
+    let faces: Vec<Face> = []
+    for f in x.faces { faces.push(Face { rings: f.rings.map { r =>
+        let back = r.clone()
+        back.reverse()
+        back
+    } }) }
+    Solid { role: x.role, owner: x.owner.clone(), piece: x.piece, faces }
+}
+
+/// The side over one edge. Its two halves meet on the line from the first corner up to the second.
+priv fn wall(mut faces: Vec<Face>, low: Vec<pcbnew.rigid_flex.V3>, high: Vec<pcbnew.rigid_flex.V3>, a: u64, b: u64) {
+    let one = [[low[a], high[a], high[b], low[b]].to_vec()].to_vec()
+    if level(one) {
+        faces.push(Face { rings: move one })
+    } else {
+        faces.push(Face { rings: [[low[a], high[b], low[b]]] })
+        faces.push(Face { rings: [[low[a], high[a], high[b]]] })
+    }
+}
+
+/// How the prisms of one piece fit together. Bends that are folded in the wrong order can press a piece
+/// flat, which KiCad refuses, or turn part of it over, so that only its prisms are proper solids.
+@derive(Copy, Eq)
+priv enum Fit { Whole, Twisted, Crossed, Crushed }
+
+/// One solid for each triangle.
+priv fn prisms(s: pcbnew.structure.Structure, v: Input, role: Role, owner: str, piece: u64, whole: Net, z: f64, t: f64, thickness: f64, datum: f64) -> (Vec<Solid>, Fit) {
+    let n = Net { spots: whole.spots.clone(), rings: whole.rings.clone(), corners: [] }
+    let made: Vec<Solid> = []
+    if !facet(mut n) { return (made, .Crushed) }
+    let (low, high) = lift(s, v, n.spots, z, t, thickness, datum)
+    let twisted = false
+    let up = false
+    let down = false
+    let k: u64 = 0
+    while k < n.corners.len() {
+        let c = [n.corners[k], n.corners[k + 1], n.corners[k + 2]]
+        k += 3
+        let faces: Vec<Face> = [Face { rings: [[low[c[0]], low[c[1]], low[c[2]]]] }, Face { rings: [[high[c[0]], high[c[2]], high[c[1]]]] }]
+        for e in 0u64..3 { wall(mut faces, low, high, c[e], c[(e + 1) % 3]) }
+        if faces.len() > 5 { twisted = true }
+        let one = Solid { role, owner: owner.clone(), piece, faces }
+        let size = volume(one)
+        if std.f64.abs(size) <= THIN_MM * 0.5 * pcbnew.shapes.twice([n.spots[c[0]], n.spots[c[1]], n.spots[c[2]]]).to_f64() * 0.000000000001 { return (made, .Crushed) }
+        if size > 0.0 { up = true } else { down = true }
+        made.push(outward(one))
+    }
+    (made, if up && down { .Crossed } else if twisted { .Twisted } else { .Whole })
+}
+
+priv fn lift(s: pcbnew.structure.Structure, v: Input, spots: Vec<pcbnew.polygon.Point>, z: f64, t: f64, thickness: f64, datum: f64) -> (Vec<pcbnew.rigid_flex.V3>, Vec<pcbnew.rigid_flex.V3>) {
+    let pts: Vec<pcbnew.rigid_flex.V3> = []
+    for h in [z, z + t] { for p in spots { pts.push(pcbnew.rigid_flex.V3 { x: p.x.to_f64() * 0.000001, y: p.y.to_f64() * 0.000001, z: h }) } }
+    let got = pcbnew.rigid_flex.fold(s, v.fold, pts, thickness, datum)
+    let low: Vec<pcbnew.rigid_flex.V3> = []
+    let high: Vec<pcbnew.rigid_flex.V3> = []
+    for i in 0..got.len() {
+        let p = pcbnew.rigid_flex.V3 { x: got[i].x - v.origin.x.to_f64() * 0.000001, y: -(got[i].y - v.origin.y.to_f64() * 0.000001), z: got[i].z }
+        if i < spots.len() { low.push(p) } else { high.push(p) }
+    }
+    (low, high)
+}
+
+priv fn bad(why: str) -> pcbnew.structure.Bad { pcbnew.structure.Bad { why: why.clone() } }
+
+priv fn check(s: pcbnew.structure.Structure, v: Input) fails { pcbnew.structure.Bad } {
+    let errors = pcbnew.structure.validate(s)
+    if !errors.is_empty() { fail bad(std.text.join(errors, "\n")) }
+    if v.fold.folded && s.bends.is_empty() { fail bad("Folded STEP export requires a board structure with bend definitions.") }
+}
+
+/// The board as solids: regions, then stiffeners, then coverlays, each with its adhesive first.
+pub fn solids(s: pcbnew.structure.Structure, v: Input) -> Vec<Solid> fails { pcbnew.structure.Bad } {
+    check(s, v)?
+    let out: Vec<Solid> = []
+    for r in s.regions {
+        let at = slab(s, r.id, v.body_mm)
+        let set = pcbnew.shapes.less(pcbnew.shapes.rings(r.shape), v.cutouts)
+        if !raise(mut out, s, v, if at.flex { .Flex } else { .Rigid }, r.id, set, at.z, at.t) { fail bad("OCC error creating structured region.") }
+    }
+    for x in s.stiffeners {
+        let t = (if x.thickness > 0 { x.thickness } else { x.thickest }).to_f64() * 0.000001
+        if t <= 0.0 { continue }
+        let at = slab(s, x.owner, v.body_mm)
+        let set = pcbnew.shapes.less(pcbnew.shapes.rings(x.shape), v.cutouts)
+        let glue = std.f64.max(0.0, x.adhesive_thickness.to_f64() * 0.000001)
+        if glue > 0.0 && !raise(mut out, s, v, .Adhesive, x.id, set, if x.top { at.z + at.t } else { at.z - glue }, glue) {
+            fail bad("OCC error creating stiffener adhesive solid.")
+        }
+        if !raise(mut out, s, v, .Stiffener, x.id, set, if x.top { at.z + at.t + glue } else { at.z - glue - t }, t) {
+            fail bad("OCC error creating stiffener solid.")
+        }
+    }
+    for x in s.coverlays {
+        let set = pcbnew.shapes.rings(x.coverage)
+        for o in x.openings { set = pcbnew.shapes.less(set, pcbnew.shapes.rings(o)) }
+        set = pcbnew.shapes.less(set, v.cutouts)
+        if set.is_empty() { continue }
+        let at = slab(s, x.owner, v.body_mm)
+        let glue = std.f64.max(0.0, x.adhesive_thickness.to_f64() * 0.000001)
+        let t = std.f64.max(0.0, x.thickness.to_f64() * 0.000001)
+        if glue > 0.0 && !raise(mut out, s, v, .Adhesive, x.id, set, if x.top { at.z + at.t } else { at.z - glue }, glue) {
+            fail bad("OCC error creating coverlay adhesive solid.")
+        }
+        if t > 0.0 && !raise(mut out, s, v, .Coverlay, x.id, set, if x.top { at.z + at.t + glue } else { at.z - glue - t }, t) {
+            fail bad("OCC error creating coverlay solid.")
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+/// Where a part goes that stands beyond a bend: the new place of its anchor, then its x, y and z axes.
+pub struct Seat { pub at: pcbnew.rigid_flex.V3, pub x: pcbnew.rigid_flex.V3, pub y: pcbnew.rigid_flex.V3, pub z: pcbnew.rigid_flex.V3 }
+
+/// Nothing when the part stays where it is on the flat board. `reference` is for the message.
+pub fn seat(s: pcbnew.structure.Structure, v: Input, anchor: pcbnew.polygon.Point, reference: str) -> Option<Seat> fails { pcbnew.structure.Bad } {
+    if !v.fold.folded || s.bends.is_empty() { return .None }
+    let beyond = false
+    for b in s.bends {
+        let .Some((_, _, nx, ny)) = axes(b) else { fail bad("Cannot fold a component around a degenerate bend axis.") }
+        let side = (anchor.x - b.start.x).to_f64() * 0.000001 * nx + (anchor.y - b.start.y).to_f64() * 0.000001 * ny
+        let own = pcbnew.structure.bend_mm(s, b)
+        let width = pcbnew.structure.strip_mm(b, if own > 0.0 { own } else { v.body_mm })
+        if side > 0.000001 && side < width - 0.000001 { fail bad("Cannot place component $reference in a bend strip.") }
+        if side >= width - 0.000001 { beyond = true }
+    }
+    if !beyond { return .None }
+    let x = anchor.x.to_f64() * 0.000001
+    let y = anchor.y.to_f64() * 0.000001
+    // Up on the part is down on the flat board.
+    let got = pcbnew.rigid_flex.fold(s, v.fold, [pcbnew.rigid_flex.V3 { x, y }, pcbnew.rigid_flex.V3 { x: x + 1.0, y },
+        pcbnew.rigid_flex.V3 { x, y: y - 1.0 }, pcbnew.rigid_flex.V3 { x, y, z: 1.0 }], fold_mm(s, v.body_mm), pcbnew.structure.datum_mm(s, s.bends[0]))
+    let pts = got.map { p => pcbnew.rigid_flex.V3 { x: p.x - v.origin.x.to_f64() * 0.000001, y: -(p.y - v.origin.y.to_f64() * 0.000001), z: p.z } }
+    .Some(Seat { at: pts[0], x: minus(pts[1], pts[0]), y: minus(pts[2], pts[0]), z: minus(pts[3], pts[0]) })
+}
+
+/// Volume in mm³. Each face is taken as a fan from its first corner.
+pub fn volume(x: Solid) -> f64 {
+    let six = 0.0
+    for f in x.faces { for r in f.rings { for i in 2..r.len() {
+        let (a, b, c) = (r[0], r[i - 1], r[i])
+        six += a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)
+    } } }
+    six / 6.0
+}

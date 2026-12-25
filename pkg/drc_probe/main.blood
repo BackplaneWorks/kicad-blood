@@ -72,6 +72,8 @@ pub fn main() -> u8 {
         if args.len() == 4 && args[1] == "edit-fuzz" { return drc_probe.dirty.edit_fuzz(args[0], args[2], args[3]) }
         if args.len() == 3 && args[1] == "plans" { return plans(args[0], args[2]) }
         if args.len() == 2 && args[0] == "multiboard" { return multiboard(args[1]) }
+        if args.len() == 3 && args[0] == "fold" { return fold(args[1], args[2]) }
+        if args.len() == 5 && args[0] == "seat" { return seat(args[1], args[2], args[3], args[4]) }
         if args.len() == 3 && args[0] == "ems" { provide { kicad_opencl.OnCard, pcbnew.ems.Watch.Quiet } { return ems(args[1], args[2]) } }
         if args.len() == 3 && args[1] == "edits" { return drc_probe.dirty.edits(args[0], args[2]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
@@ -242,6 +244,44 @@ priv fn ems_answer(b: pcbnew.board.Board, q: EmsAsk) -> str needs { std.tasks.Ta
 
 /// Answers the multi-board requests of a file, one in JSON on each line. A push names its
 /// open board in `board`, "eco" applies all changes as `kicad-cli multiboard eco` does.
+/// Prints where a part at `x`, `y` (nm) goes on the folded board, or `null` when it stays.
+priv fn seat(path: str, how: str, x: str, y: str) -> u8 needs { std.sys.Host } {
+    let v = std.json.Value.parse(pcbnew.drc.structure_source(path, .None)) catch { std.json.Bad { .. } => { return 5 } }
+    let line = seat_line(v, how, pcbnew.polygon.point(std.num.parse_i64(x) ?? 0, std.num.parse_i64(y) ?? 0)) catch { pcbnew.structure.Bad { why } => "{\"error\":${std.json.encode(why)}}" }
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => { return 3 } }
+    0
+}
+
+priv fn seat_line(v: std.json.Value, how: str, at: pcbnew.polygon.Point) -> str fails { pcbnew.structure.Bad } {
+    let s = pcbnew.structure.parse(v)?
+    let fold = pcbnew.rigid_flex.Fold { folded: true, fraction: (std.num.parse_f64(how) ?? 0.0) / 100.0 }
+    std.json.encode(pcbnew.fold_body.seat(s, pcbnew.fold_body.Input { fold }, at, "P1")?)
+}
+
+/// Prints a flex or rigid-flex board as solids, one per line: `flat`, or the percentage to fold it by.
+/// `loose` in front of that leaves bent strips as KiCad does.
+priv fn fold(path: str, how: str) -> u8 needs { std.sys.Host } {
+    let b = pcbnew.board.parse(std.sys.Fs.read_text(path) ?? "") catch { pcbnew.board.Bad { .. } => { return 4 } }
+    let said = pcbnew.drc.structure_source(path, .None)
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(said) catch { std.json.Bad { .. } => { return 5 } }
+    let got = fold_solids(b, v, how) catch { pcbnew.structure.Bad { why } => {
+        std.sys.Stdio.write_out("{\"error\":${std.json.encode(why)}}\n") catch { std.sys.IoError { .. } => { return 3 } }
+        return 0
+    } }
+    for x in got { out.push_str("${std.json.encode(x)}\n") }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    0
+}
+
+priv fn fold_solids(b: pcbnew.board.Board, v: std.json.Value, how: str) -> Vec<pcbnew.fold_body.Solid> fails { pcbnew.structure.Bad } {
+    let s = pcbnew.structure.parse(v)?
+    let loose = how.starts_with("loose")
+    let asked = if loose { how[5..how.len()] } else { how }
+    let part = (std.num.parse_f64(asked) ?? 0.0) / 100.0
+    pcbnew.fold_body.solids(s, pcbnew.fold_body.Input { cutouts: pcbnew.fold_body.cutouts(b), fold: pcbnew.rigid_flex.Fold { folded: asked != "flat", fraction: part }, loose })?
+}
+
 priv fn multiboard(asked: str) -> u8 needs { std.sys.Host } {
     let out = std.bytes.Bytes.new()
     for line in (std.sys.Fs.read_text(asked) ?? "").split("\n") {
