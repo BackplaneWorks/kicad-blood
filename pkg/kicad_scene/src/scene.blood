@@ -903,7 +903,7 @@ pub fn prim_box(s: Scene, p: Prim) -> Option<kicad_geom.Box> {
     .Some(kicad_geom.Box { lo: kicad_geom.Point { x: x0 - half, y: y0 - half }, hi: kicad_geom.Point { x: x1 + half, y: y1 + half } })
 }
 
-priv fn seg_dist(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
+priv fn seg_dist_sq(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
     let ax = a.x.to_f64()
     let ay = a.y.to_f64()
     let dx = b.x.to_f64() - ax
@@ -912,27 +912,109 @@ priv fn seg_dist(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
     let t = if len == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, ((px - ax) * dx + (py - ay) * dy) / len)) }
     let ex = ax + t * dx - px
     let ey = ay + t * dy - py
-    std.f64.sqrt(ex * ex + ey * ey)
+    ex * ex + ey * ey
+}
+
+priv fn seg_dist(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
+    std.f64.sqrt(seg_dist_sq(px, py, a, b))
 }
 
 priv fn near_run(v: [Pt], closed: bool, solid: bool, px: f64, py: f64) -> f64 {
-    let best = 1.0e300
+    let best_sq = 1.0e300
     let inside = false
     let n = v.len()
-    for i in 0..n {
-        if i + 1 == n && !closed { break }
-        let a = v[i]
-        let b = v[(i + 1) % n]
-        best = std.f64.min(best, seg_dist(px, py, a, b))
-        let ay = a.y.to_f64()
-        let by = b.y.to_f64()
-        if (ay > py) != (by > py) {
-            let x = a.x.to_f64() + (py - ay) / (by - ay) * (b.x - a.x).to_f64()
-            if px < x { inside = !inside }
+    if n == 0 { return best_sq }
+    if n == 1 { return seg_dist(px, py, v[0], v[0]) }
+    let a = if closed { v[n - 1] } else { v[0] }
+    let start: u64 = if closed { 0 } else { 1 }
+    for i in start..n {
+        let b = v[i]
+        let d2 = seg_dist_sq(px, py, a, b)
+        if d2 < best_sq { best_sq = d2 }
+        if solid {
+            let ay = a.y.to_f64()
+            let by = b.y.to_f64()
+            if (ay > py) != (by > py) {
+                let x = a.x.to_f64() + (py - ay) / (by - ay) * (b.x - a.x).to_f64()
+                if px < x { inside = !inside }
+            }
         }
+        a = b
     }
-    if n == 1 { best = seg_dist(px, py, v[0], v[0]) }
-    if solid && inside { 0.0 } else { best }
+    if solid && inside { 0.0 } else { std.f64.sqrt(best_sq) }
+}
+
+priv fn within_run(v: [Pt], closed: bool, solid: bool, x: i64, y: i64, lim: f64) -> bool {
+    let n = v.len()
+    if n == 0 { return false }
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let lim_sq = lim * lim
+    if n == 1 { return seg_dist_sq(px, py, v[0], v[0]) <= lim_sq }
+    let lim_i64 = (lim + 1.0).to_i64()
+    let inside = false
+    let a = if closed { v[n - 1] } else { v[0] }
+    let start: u64 = if closed { 0 } else { 1 }
+    for i in start..n {
+        let b = v[i]
+        let lo_x = if a.x < b.x { a.x } else { b.x }
+        let hi_x = if a.x > b.x { a.x } else { b.x }
+        let lo_y = if a.y < b.y { a.y } else { b.y }
+        let hi_y = if a.y > b.y { a.y } else { b.y }
+        if x + lim_i64 >= lo_x && x - lim_i64 <= hi_x && y + lim_i64 >= lo_y && y - lim_i64 <= hi_y {
+            if seg_dist_sq(px, py, a, b) <= lim_sq { return true }
+        }
+        if solid && (a.y > y) != (b.y > y) {
+            if x < lo_x {
+                inside = !inside
+            } else if x <= hi_x {
+                let ay = a.y.to_f64()
+                let by = b.y.to_f64()
+                let cross_x = a.x.to_f64() + (py - ay) / (by - ay) * (b.x - a.x).to_f64()
+                if px < cross_x { inside = !inside }
+            }
+        }
+        a = b
+    }
+    solid && inside
+}
+
+/// Fast hit predicate equivalent to `distance(s, p, x, y) <= slack.to_f64()`.
+pub fn hits_prim(s: Scene, p: Prim, x: i64, y: i64, slack: i64) -> bool {
+    let lim = slack.to_f64() + p.width.to_f64() / 2.0
+    if p.kind == LINE {
+        let lim_i64 = (lim + 1.0).to_i64()
+        let lo_x = if p.x0 < p.x1 { p.x0 } else { p.x1 }
+        let hi_x = if p.x0 > p.x1 { p.x0 } else { p.x1 }
+        let lo_y = if p.y0 < p.y1 { p.y0 } else { p.y1 }
+        let hi_y = if p.y0 > p.y1 { p.y0 } else { p.y1 }
+        if x + lim_i64 < lo_x || x - lim_i64 > hi_x || y + lim_i64 < lo_y || y - lim_i64 > hi_y { return false }
+        return seg_dist_sq(x.to_f64(), y.to_f64(), Pt { x: p.x0, y: p.y0 }, Pt { x: p.x1, y: p.y1 }) <= lim * lim
+    }
+    let solid = p.flags & FILLED != 0
+    if p.kind == CIRCLE {
+        let dx = (x - p.x0).to_f64()
+        let dy = (y - p.y0).to_f64()
+        let d2 = dx * dx + dy * dy
+        let outer = p.x1.to_f64() + lim
+        if d2 > outer * outer { return false }
+        if solid { return true }
+        let inner = p.x1.to_f64() - lim
+        return inner <= 0.0 || d2 >= inner * inner
+    }
+    if p.kind == ARC {
+        let v: Vec<Pt> = []
+        flatten(Pt { x: p.x0, y: p.y0 }, Pt { x: p.x1, y: p.y1 }, Pt { x: p.x2, y: p.y2 }, 1000.0, mut v)
+        return within_run(v, false, false, x, y, lim)
+    }
+    if p.kind == TEXT {
+        let (q0, q1, q2, q3) = text_box(s, p)
+        let v: Vec<Pt> = [q0, q1, q2, q3]
+        return within_run(v, true, true, x, y, slack.to_f64())
+    }
+    let first = p.first.to_u64()
+    let v = s.points.view_of()[first..first + p.count.to_u64()]
+    within_run(v, p.kind == POLYGON, solid, x, y, lim)
 }
 
 /// Distance from a point to the drawn shape, 0 inside it.
@@ -1037,7 +1119,7 @@ pub fn pick(s: Scene, x: i64, y: i64, slack: i64, layers: [i32]) -> Vec<u32> {
         for k in t.first_prim.to_u64()..(t.first_prim + t.prim_count).to_u64() {
             let q = s.prims[k]
             if !layers.is_empty() && !listed(layers, q.layer) { continue }
-            if distance(s, q, x, y) <= slack.to_f64() {
+            if hits_prim(s, q, x, y, slack) {
                 own = true
                 break
             }
@@ -1088,4 +1170,31 @@ pub fn within(s: Scene, x0: i64, y0: i64, x1: i64, y1: i64, inside: bool) -> Vec
     }
     out.sort()
     out
+}
+
+test "hits_prim matches distance <= slack across primitive kinds and concave polygons" {
+    let pcb = r#"(kicad_pcb (version 20241229) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (37 "F.SilkS" user))
+        (net 0 "") (net 1 "GND")
+        (segment (start 0 0) (end 10 0) (width 0.4) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000001"))
+        (gr_circle (center 20 0) (end 23 0) (stroke (width 0.2)) (fill none) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000002"))
+        (gr_circle (center 30 0) (end 33 0) (stroke (width 0.2)) (fill yes) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000003"))
+        (gr_poly (pts (xy 0 10) (xy 10 10) (xy 10 20) (xy 6 20) (xy 6 14) (xy 4 14) (xy 4 20) (xy 0 20)) (stroke (width 0.1)) (fill yes) (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004"))
+        (gr_text "HI" (at 40 0) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000005") (effects (font (size 1 1) (thickness 0.15))))
+    )"#
+    let s = build(pcb) catch { _ => { assert false; return } }
+    let probes: Vec<(i64, i64, i64)> = [
+        (5000000, 0, 100000), (5000000, 350000, 100000), (5000000, 250000, 100000),
+        (20000000, 0, 100000), (23000000, 0, 100000), (23250000, 0, 100000),
+        (30000000, 0, 100000), (34000000, 0, 100000),
+        (2000000, 12000000, 50000), (5000000, 17000000, 50000), (5000000, 12000000, 50000), (15000000, 15000000, 50000),
+        (40000000, 0, 100000), (45000000, 0, 100000),
+    ]
+    for q in s.prims {
+        for pt in probes {
+            let want = distance(s, q, pt.0, pt.1) <= pt.2.to_f64()
+            let got = hits_prim(s, q, pt.0, pt.1, pt.2)
+            assert got == want
+        }
+    }
 }
