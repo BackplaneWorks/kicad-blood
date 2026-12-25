@@ -1,0 +1,161 @@
+/// Simulation models of older schematics, which KiCad turns into today's fields as it loads them.
+namespace kicad_plot
+
+/// The fields of a model before KiCad 7.
+priv const OLD_MODEL: [str; 4] = ["Spice_Primitive", "Spice_Node_Sequence", "Spice_Model", "Spice_Lib_File"]
+
+/// How a field looks that comes from none.
+priv const UNSEEN: str = "(at 0 0 0) (effects (font (size 1.27 1.27)) hide)"
+
+/// A file can hold fields that KiCad changes.
+fn has_old_models(text: str) -> bool {
+    if text.contains("\"Spice_") || text.contains("\"Sim_") { return OLD_MODEL.any({ k => text.contains("\"$k\"") }) || text.contains("\"Sim_") }
+    text.contains("\"Sim.Type\"") && ["\"POT\"", "\"RAND", "\"MUTUAL\""].any({ k => text.contains(k) })
+}
+
+/// A field in the file: where it is, where its name and text are, and its place and effects as written.
+priv struct Property { start: u64, end: u64, name: str, name_at: u64, name_end: u64, text_at: u64, text_end: u64, look: str }
+
+priv struct Change { start: u64, end: u64, put: str }
+
+priv fn property(text: str, nodes: [kicad_sexpr.Node], at: u64) -> Property {
+    let x = nodes[at]
+    let k = at + 2
+    if text[nodes[k].start..nodes[k].end] == "private" && k + 2 < x.after { k += 1 }
+    let look = ""
+    let n = nodes[k + 1].after
+    while n < x.after {
+        if nodes[n].list {
+            let head = text[nodes[n + 1].start..nodes[n + 1].end].clone()
+            if head == "at" || head == "effects" || head == "hide" { look.push(" ${text[nodes[n].start..nodes[n].end]}") }
+        } else if text[nodes[n].start..nodes[n].end] == "hide" { look.push(" hide") }
+        n = nodes[n].after
+    }
+    let name = kicad_sexpr.unquote(text[nodes[k].start..nodes[k].end].clone())
+    Property {
+        start: x.start, end: x.end, name, name_at: nodes[k].start, name_end: nodes[k].end
+        text_at: nodes[k + 1].start, text_end: nodes[k + 1].end, look
+    }
+}
+
+priv fn named(props: [Property], name: str) -> Option<u64> {
+    for i in 0..props.len() { if props[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn field_text(fields: [eeschema.erc.Field], name: str) -> Option<str> {
+    for f in fields { if f.name == name { return .Some(f.text.clone()) } }
+    .None
+}
+
+/// The look of a new field, which is that of the old one it was made from.
+priv fn look_of(name: str, props: [Property], before: [eeschema.erc.Field], after: [eeschema.erc.Field]) -> str fails { Unsupported } {
+    let model = if named(props, "Spice_Model").is_some() { "Spice_Model" } else { "Value" }
+    let library = field_text(after, "Sim.Library").is_some()
+    let source = if name == "Sim.Device" { "Spice_Primitive" } else if name == "Sim.Library" { "Spice_Lib_File" } else if name == "Sim.Pins" { "Spice_Node_Sequence" } else if name == "Sim.Name" {
+        model
+    } else if name == "Sim.Params" {
+        // What SPICE has to read by itself is a text of its own, unless there is nothing but a model.
+        let device = (field_text(before, "Spice_Primitive") ?? "").trim().clone()
+        let file = (field_text(before, "Spice_Lib_File") ?? "").trim().clone()
+        let raw = (field_text(after, "Sim.Device") ?? "") == "SPICE" && !(device.is_empty() && file.is_empty())
+        if raw { "" } else { model }
+    } else { "" }
+    let .Some(i) = named(props, source) else { return UNSEEN.clone() }
+    // KiCad puts these behind the model's name, as wide as that is.
+    if name == "Sim.Params" && library && !props[i].look.contains("hide") { fail Unsupported { what: "parameters behind a model name" } }
+    props[i].look.clone()
+}
+
+/// The text of a sheet with its symbols' simulation fields as KiCad has them once the file is loaded.
+fn with_new_models(text: str, file: str, folder: str, vars: Map<str, str>, model: eeschema.erc.Model) -> str needs { std.sys.Fs } fails { Unsupported } {
+    let .Ok(nodes) = try kicad_sexpr.parse(text) else { return text.clone() }
+    let placed: Map<str, u64> = Map.new()
+    for i in 0..model.symbols.len() {
+        let y = model.symbols[i]
+        if model.sheets[y.sheet].file == file && placed.lookup(y.id).is_none() { placed.insert(y.id.clone(), i) }
+    }
+    let changes: Vec<Change> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        let x = nodes[at]
+        i = x.after
+        if !x.list || at + 1 >= x.after || text[nodes[at + 1].start..nodes[at + 1].end] != "symbol" { continue }
+        let props: Vec<Property> = []
+        let id = ""
+        let k = at + 2
+        while k < x.after {
+            let n = nodes[k]
+            if n.list && k + 2 < n.after {
+                let head = text[nodes[k + 1].start..nodes[k + 1].end].clone()
+                if head == "uuid" { id = kicad_sexpr.unquote(text[nodes[k + 2].start..nodes[k + 2].end].clone()) }
+                if head == "property" && k + 3 < n.after { props.push(property(text, nodes, k)) }
+            }
+            k = n.after
+        }
+        if !props.any({ p => p.name.starts_with("Spice_") || p.name.starts_with("Sim") }) { continue }
+        let .Some(which) = placed.lookup(id) else { continue }
+        let y = model.symbols[which].clone()
+        let now = eeschema.sim.migrated_fields(folder, vars, y.fields, y.reference, y.all_pins)
+        // The names of the middle of 7.0's development became today's in place.
+        for f in 0..y.fields.len() {
+            let old = y.fields[f].name.clone()
+            let .Some(p) = named(props, old) else { continue }
+            let kept = old.clone()
+            if old.starts_with("Sim_") && f < now.len() && now[f].name != old {
+                kept = now[f].name.clone()
+                changes.push(Change { start: props[p].name_at, end: props[p].name_end, put: kicad_sexpr.quote(kept) })
+            }
+            match field_text(now, kept) {
+                .Some(t) => { if t != y.fields[f].text { changes.push(Change { start: props[p].text_at, end: props[p].text_end, put: kicad_sexpr.quote(t) }) } }
+                .None => { changes.push(Change { start: props[p].start, end: props[p].end, put: "" }) }
+            }
+        }
+        let more = ""
+        for f in now {
+            if named(props, f.name).is_some() || (f.name.starts_with("Sim.") && named(props, std.text.replace(f.name, "Sim.", "Sim_")).is_some()) { continue }
+            if !f.name.starts_with("Sim.") { continue }
+            more.push(" (property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} ${look_of(f.name, props, y.fields, now)?})")
+        }
+        if !more.is_empty() {
+            let end = props[props.len() - 1].end
+            changes.push(Change { start: end, end, put: more })
+        }
+    }
+    if changes.is_empty() { return text.clone() }
+    changes.sort_by { a, b => a.start.cmp(b.start) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for c in changes {
+        out.push_str(text[from..c.start])
+        out.push_str(c.put)
+        from = c.end
+    }
+    out.push_str(text[from..text.len()])
+    out.into_str_lossy()
+}
+
+priv fn changed(props: str) -> str needs { std.sys.Fs } fails { Unsupported } {
+    let head = "(kicad_sch (version 20211123) (uuid 00000000-0000-4000-8000-000000000001) (lib_symbols) (symbol (lib_id \"S:V\") (at 10 10 0) (unit 1) (uuid 00000000-0000-4000-8000-000000000002) (property \"Reference\" \"V1\" (id 0) (at 1 1 0))"
+    let tail = " (pin \"1\" (uuid 00000000-0000-4000-8000-000000000003))))"
+    let text = "$head$props$tail"
+    std.sys.Fs.make_dir_all("/p") catch { _ => fail Unsupported { what: "folder" } }
+    std.sys.write_text("/p/a.kicad_sch", text) catch { _ => fail Unsupported { what: "write" } }
+    let screens = eeschema.erc.load_screens_with_settings("/p/a.kicad_sch", Map.new(), eeschema.erc.Settings.new()) catch { _ => fail Unsupported { what: "load" } }
+    let model = eeschema.erc.Model.build(move screens, eeschema.erc.Settings.new(), "a")
+    let out = with_new_models(text, model.sheets[0].file, "/p", Map.new(), model)?
+    out[head.len()..out.len() - tail.len()].clone()
+}
+
+test "a model of an old schematic gets today's fields, with the look of the old ones" {
+    provide { std.sys.MemFs() } {
+        // A source's function, seen where its model was.
+        let sine = changed(" (property \"Value\" \"VSIN\" (id 1) (at 2 2 0)) (property \"Spice_Primitive\" \"V\" (id 5) (at 3 3 0) (effects (font (size 1 1)) hide)) (property \"Spice_Model\" \"sin(0 1 60)\" (id 6) (at 4 4 90) (effects (font (size 1 1))))")?
+        assert sine.contains("(property \"Sim.Device\" \"V\"  (at 3 3 0) (effects (font (size 1 1)) hide)) (property \"Sim.Type\" \"SIN\" $UNSEEN)")
+        assert sine.contains("(property \"Sim.Params\" \"dc=0 ampl=1 f=60\"  (at 4 4 90) (effects (font (size 1 1))))") && !sine.contains("Spice_")
+        // A constant becomes the value, and a model only SPICE reads is not seen.
+        assert changed(" (property \"Value\" \"VDC\" (id 1) (at 2 2 0)) (property \"Spice_Primitive\" \"V\" (id 5) (at 3 3 0)) (property \"Spice_Model\" \"dc 15\" (id 6) (at 4 4 0))")?.contains("(property \"Value\" \"15\" (id 1) (at 2 2 0))")
+        assert changed(" (property \"Value\" \"X\" (id 1) (at 2 2 0)) (property \"Spice_Primitive\" \"X\" (id 5) (at 3 3 0)) (property \"Spice_Model\" \"amp\" (id 6) (at 4 4 0))")?.contains("model=\\\"amp\\\" lib=\\\"\\\"\" $UNSEEN)")
+    }
+}

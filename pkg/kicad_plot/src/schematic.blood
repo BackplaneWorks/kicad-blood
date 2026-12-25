@@ -444,8 +444,6 @@ fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
     if !p.bodies[k].power { p.c.notes.marks.push(Bookmark { area, title: s.name.clone(), group: "Symbols" }) }
 }
 
-priv const OLD_MODEL: [str; 4] = ["Spice_Primitive", "Spice_Model", "Spice_Node_Sequence", "Spice_Lib_File"]
-
 /// The fields every symbol has.
 priv const FIXED: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
 priv const SMALL: [str; 5] = ["reference", "value", "footprint", "datasheet", "description"]
@@ -521,15 +519,12 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     if x.find("text_vars").is_some() { fail Unsupported { what: "symbol variables" } }
     let .List(items) = x else { return s }
     let titles: Vec<str> = []
-    // KiCad turns old model fields into new ones, unless there are some.
-    let old_model = !items.any({ f => f is .List(_) && f.head() == "property" && f.arg(0).starts_with("Sim.") })
     let described = false
     let n: u64 = 0
     for f in items {
         if f is .Atom(_) { continue }
         if f.head() == "pin" && f.find("alternate").is_some() { s.alts.insert(f.arg(0), f.value("alternate", 0)) }
         if f.head() != "property" { continue }
-        if old_model && OLD_MODEL.any({ k => f.arg(0) == k }) { fail Unsupported { what: "simulation model of an old schematic" } }
         // Old switches for simulation are no fields any more.
         if f.arg(0) == "Sim.Enable" || f.arg(0) == "Spice_Netlist_Enabled" { continue }
         if n >= info.fields.len() { fail Unsupported { what: "symbol fields" } }
@@ -1790,6 +1785,41 @@ fn with_ids(text: str, sheet: u64) -> str {
     out.into_str_lossy()
 }
 
+/// What KiCad knows in a schematic.
+priv const KNOWN: [str; 40] = [
+    "version", "generator", "host", "generator_version", "uuid", "paper", "page", "title_block", "lib_symbols", "symbol", "image", "sheet", "junction", "no_connect"
+    "bus_entry", "polyline", "bus", "wire", "arc", "circle", "rectangle", "bezier", "ellipse", "ellipse_arc", "rule_area", "netclass_flag", "text", "label", "global_label"
+    "hierarchical_label", "directive_label", "net_chain", "text_box", "table", "sheet_instances", "symbol_instances", "bus_alias", "embedded_fonts", "embedded_files", "group"
+]
+
+/// KiCad stops reading a sheet at what it does not know and goes on with what it has, except for a top sheet.
+/// Only files laid out as KiCad does are looked at.
+fn readable_part(text: str) -> str fails { Unsupported } {
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(text, "\n\t(", from) catch { _ => break }
+        let start = at + 3
+        let end = start
+        while end < text.len() && (text.byte(end) == '_' || (text.byte(end) >= 'a' && text.byte(end) <= 'z')) { end += 1 }
+        let word = text[start..end].clone()
+        if !KNOWN.any({ k => k == word }) {
+            let kept = text[0..at].clone()
+            // Its symbols would be without their library copies.
+            if kept.contains("\n\t(symbol") { fail Unsupported { what: "symbols of a sheet that can't be read" } }
+            return "$kept\n)\n"
+        }
+        from = end
+    }
+    text.clone()
+}
+
+test "a sheet is read up to what KiCad does not know" {
+    assert readable_part("(kicad_sch\n\t(paper \"A4\")\n\t(wrong 1)\n\t(wire))\n")? == "(kicad_sch\n\t(paper \"A4\")\n)\n"
+    let good = "(kicad_sch\n\t(paper \"A4\")\n\t(wire\n\t\t(wrong)))\n"
+    assert readable_part(good)? == good
+    assert (try readable_part("(kicad_sch\n\t(symbol)\n\t(wrong))")).is_err()
+}
+
 priv const NO_ID: str = "00000000-0000-0000-0000-000000000000"
 
 // Files write a page without a number as "". Where no page has one, KiCad counts them.
@@ -1885,8 +1915,12 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let screens = eeschema.erc.load_screens_with_settings(path, options.texts.clone(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     // A sheet whose file is missing still has a page, an empty one.
     let made: Map<str, str> = Map.new()
+    let modelled: Vec<(str, str)> = []
     let world = options.world.clone()
     world.learn(pro, path)
+    let tops: Set<str> = Set.new()
+    tops.insert(screens[0].file.clone())
+    for t in settings.top_level_sheets { tops.insert(eeschema.erc.child_file(screens[0].file, t.filename)) }
     for k in 0..screens.len() {
         for c in screens[k].sheets {
             let file = eeschema.erc.child_file(screens[k].file, c.file)
@@ -1894,13 +1928,25 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         }
         let kept = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
         let text = options.texts.lookup(screens[k].file) ?? kept.clone()
+        if !tops.contains(screens[k].file) { text = readable_part(text)? }
         world.learn(text, path)
         if text.contains("$${CURRENT_DATE}") {
             if options.today.is_empty() { fail Unsupported { what: "variable CURRENT_DATE" } }
             text = std.text.replace(text, "$${CURRENT_DATE}", options.today)
         }
         if screens[k].version < 20211123 { text = with_ids(text, k) }
-        if text != kept { made.insert(screens[k].file.clone(), text) }
+        if text != kept { made.insert(screens[k].file.clone(), text.clone()) }
+        if has_old_models(text) { modelled.push((screens[k].file.clone(), text)) }
+    }
+    if !modelled.is_empty() {
+        // What KiCad makes of a model depends on the symbol's reference and pins.
+        let first = eeschema.erc.load_screens_with_settings(path, made.clone(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
+        let known = eeschema.erc.Model.build(move first, settings, base_name(stem))
+        let folder = std.path.parent(path) catch { _ => "." }
+        for (file, text) in modelled {
+            let now = with_new_models(text, file, folder, options.vars, known)?
+            if now != text { made.insert(file.clone(), now) }
+        }
     }
     if made.len() > 0 {
         screens = eeschema.erc.load_screens_with_settings(path, made.clone(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
