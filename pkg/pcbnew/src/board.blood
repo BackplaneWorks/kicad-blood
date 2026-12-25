@@ -328,6 +328,7 @@ pub struct Footprint {
     pub path: str = ""
     pub allow_missing_courtyard: bool = false
     pub allow_mask_bridges: bool = false
+    pub board_only: bool = false
     pub dnp: bool = false
     pub no_bom: bool = false
     pub no_sim: bool = false
@@ -339,8 +340,11 @@ pub struct Footprint {
     pub overrides: Vec<(str, str)> = []
     /// Those of them that are no fields of the footprint itself, so `${NAME}` does not find them.
     pub added: Vec<str> = []
-    /// What only `${PROPERTY.NAME}` and `${R1:PROPERTY.NAME}` ask for, by its small-letter name; empty when no text on the board does.
-    pub facts: Vec<(str, str)> = []
+    pub descr: str = ""
+    pub tags: str = ""
+    pub height: i64 = 0
+    pub paste_margin: Option<i64> = .None
+    pub paste_ratio: Option<f64> = .None
     pub clearance: Option<i64> = .None
     pub mask_margin: Option<i64> = .None
     pub zone_connect: i64 = -1
@@ -607,7 +611,7 @@ pub fn copper_mask(count: u64) -> u64 {
 
 // ---- reading ----
 
-struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str>, layer_aliases: Map<str, u64> = Map.new(), asks: bool = false }
+struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str>, layer_aliases: Map<str, u64> = Map.new() }
 
 priv fn doc_layer_id(d: Doc, name: str) -> u64 {
     let id = layer_id(name)
@@ -3029,6 +3033,7 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
             if w == "smd" || w == "through_hole" { fp.attr = w.to_owned() }
             if w == "allow_missing_courtyard" { fp.allow_missing_courtyard = true }
             if w == "allow_soldermask_bridges" { fp.allow_mask_bridges = true }
+            if w == "board_only" { fp.board_only = true }
             if w == "dnp" { fp.dnp = true }
             if w == "exclude_from_bom" { fp.no_bom = true }
             if w == "exclude_from_sim" { fp.no_sim = true }
@@ -3089,13 +3094,12 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
         }
     }
     fp.own_stackup = kid(d, i, "stackup") != NONE
-    // A variable of the project that asks in place of the board gets no answer from here.
-    if d.asks { fp.facts = facts_of(d, i) }
     b.fps.push(move fp)
     let own = b.items.len()
     b.items.push(move it)
     let me = fr.fp
     let expand_plated = kid(d, i, "stackup") == NONE
+    let saw_margin_ratio = false
     let j = i + 2
     while j < d.n[i].after {
         if d.n[j].list {
@@ -3128,6 +3132,19 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
                 read_zone(mut b, d, j, fr)
             } else if h == "fp_line" || h == "fp_arc" || h == "fp_circle" || h == "fp_rect" || h == "fp_poly" || h == "fp_curve" || h == "fp_ellipse" || h == "fp_ellipse_arc" {
                 read_shape(mut b, d, j, fr)
+            } else if h == "descr" && b.fps[me].descr.is_empty() && j + 2 < d.n[j].after {
+                b.fps[me].descr = text_at(d, j + 2)
+            } else if h == "tags" && b.fps[me].tags.is_empty() && j + 2 < d.n[j].after {
+                b.fps[me].tags = text_at(d, j + 2)
+            } else if h == "height" && b.fps[me].height == 0 && j + 2 < d.n[j].after {
+                b.fps[me].height = len_at(d, j + 2)
+            } else if h == "solder_paste_margin" && b.fps[me].paste_margin.is_none() && j + 2 < d.n[j].after {
+                b.fps[me].paste_margin = .Some(len_at(d, j + 2))
+            } else if h == "solder_paste_margin_ratio" && !saw_margin_ratio && j + 2 < d.n[j].after {
+                b.fps[me].paste_ratio = .Some(num_at(d, j + 2))
+                saw_margin_ratio = true
+            } else if h == "solder_paste_ratio" && b.fps[me].paste_ratio.is_none() && j + 2 < d.n[j].after {
+                b.fps[me].paste_ratio = .Some(num_at(d, j + 2))
             }
         }
         j = d.n[j].after
@@ -3246,9 +3263,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
-    // Also of another part, as in `${R1:PROPERTY.Height}`.
-    let asks = src.contains("PROPERTY.")
-    let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new(), asks }
+    let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new() }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
@@ -3938,9 +3953,9 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
             b.custom_sheet = !path.is_empty()
         }
     }
-    name_classes(mut b, root)
     resolve_via_drills(mut b, root)
     if b.drillings.is_some() || json.contains("DRILL_") { recount_drillings(mut b) }
+    let reletter = false
     if root.get_view("text_variables") is .Some(v) {
         if v is .Object { keys, values } {
             for i in 0..keys.len() {
@@ -3948,9 +3963,11 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
                 b.sheet_vars.insert(keys[i].clone(), value.clone())
                 if !title_field(keys[i]) { b.vars.insert(keys[i].clone(), move value) }
             }
-            letter(mut b, true)
+            reletter = true
         }
     }
+    if name_classes(mut b, root) { reletter = true }
+    if reletter { letter(mut b, true) }
     apply_project_setup(mut b.setup,root)
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
