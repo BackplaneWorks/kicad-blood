@@ -82,6 +82,8 @@ pub struct State {
     all: pcbnew.boxes.Tree
     /// Hidden fields that still count on the mask.
     ghosts: Vec<u64> = []
+    /// Drawn arcs KiCad loads as the opposite arc, with the box of the mask opening it still makes the other way round.
+    turned_arcs: Vec<(u64, pcbnew.geom.Box2)> = []
     /// Largest solder mask expansion.
     swell: i64 = 0
     /// Mask openings of pads, front and back, where they differ from the pad.
@@ -338,6 +340,10 @@ priv fn indexed_geometry(mut b: pcbnew.board.Board, project: str, dru: str,
     for i in 0..b.items.len() {
         let it = b.items[i]
         if unseen(b, i) { s.ghosts.push(i) }
+        if it.kind == .Shape && it.layers & MASKS != 0 && b.shapes[it.sub].form == .Arc && b.shapes[it.sub].stored_mid is .Some(mid) {
+            let open = pcbnew.geom.box_grow(pcbnew.geom.arc_box(it.at, mid, it.end), std.num.max(it.width, 0) / 2)
+            if open.x0 < it.bb.x0 || open.y0 < it.bb.y0 || open.x1 > it.bb.x1 || open.y1 > it.bb.y1 { s.turned_arcs.push((i, open)) }
+        }
         if it.kind == .Footprint || (it.shapes.is_empty() && it.hr == 0) { continue }
         every.push(entry(it.bb, i))
         s.swell = std.num.max(s.swell, std.num.max(mask_extra(b, i), mask_extra(b, i, true)))
@@ -3215,23 +3221,23 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     let f = pcbnew.rules.find(s.rules, b, .Silk, i, NONE, l)
     let c = f.min ?? 0
     if f.severity == .Ignore || c < 0 { return }
-    let zone = pcbnew.geom.box_grow(b.items[i].bb, c + b.mask_min_width + EPS)
+    let zone = pcbnew.geom.box_grow(b.items[i].bb, c + b.mask_min_width + s.swell + EPS)
     let ghosts: Vec<u64> = []
     for j in s.ghosts { if pcbnew.geom.box_hits(zone, b.items[j].bb) { ghosts.push(j) } }
+    for a in s.turned_arcs { if pcbnew.geom.box_hits(zone, a.1) { ghosts.push(a.0) } }
     for k in 0..near.len() + ghosts.len() {
         let j = if k < near.len() { near[k] } else { ghosts[k - near.len()] }
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
         if pcbnew.board.is_cell(b, j) { continue }
-        let extra = if b.items[j].kind == .Pad { 0 } else { mask_extra(b, j) }
+        // Boxes decide, as in KiCad: the area it makes of an opening can reach further than the drawing, as inside an arc
+        // that goes most of the way round.
         let reach = if b.items[i].plotted_annotation { c } else { c + b.mask_min_width + EPS }
-        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, reach + extra)), extra)
-        if b.items[i].plotted_annotation || b.items[j].plotted_annotation { h = nearer(h, table_gap(b, i, j, reach)) }
-        // Two arcs can cross without KiCad's distance between arcs showing it; the joined openings have no arcs.
-        if !hits(h, reach) && !b.items[i].plotted_annotation && !b.items[j].plotted_annotation && has_bow(b, face(s, b, i, first)) && has_bow(b, face(s, b, j, l))
-            && pcbnew.geom.box_hits(pcbnew.geom.box_grow(pcbnew.geom.span_box(b.geo, face(s, b, i, first)), reach + extra), pcbnew.geom.span_box(b.geo, face(s, b, j, l))) {
-            h = pcbnew.geom.Hit { d: 0.0, at: b.items[i].at }
-        }
+        let h = pcbnew.geom.Hit { d: 0.0, at: b.items[i].at }
+        if b.items[i].plotted_annotation || b.items[j].plotted_annotation {
+            let extra = if b.items[j].kind == .Pad { 0 } else { mask_extra(b, j) }
+            h = nearer(swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, reach + extra)), extra), table_gap(b, i, j, reach))
+        } else if k < near.len() && !pcbnew.geom.box_hits(zone, b.items[j].bb) { continue }
         if hits(h, reach) {
             let v = single("silk_over_copper", i, h.at, first)
             v.actual = h.d.to_i64()
@@ -3241,11 +3247,6 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
             return
         }
     }
-}
-
-priv fn has_bow(b: pcbnew.board.Board, sp: pcbnew.geom.Span) -> bool {
-    for k in sp.first..sp.first + sp.len { if b.geo.prims[k].bow != NONE { return true } }
-    false
 }
 
 /// The nearer hit; an overlap comes before a mere touch.
