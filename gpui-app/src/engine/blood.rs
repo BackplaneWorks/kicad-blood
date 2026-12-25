@@ -267,6 +267,8 @@ struct Doc {
     /// Where that copy is, and whether a text on it says so.
     place: text_vars::Place,
     placed: std::cell::Cell<bool>,
+    /// How long the text of all of it was when last written out.
+    written: std::cell::Cell<u64>,
     remote_keys: std::cell::RefCell<BTreeSet<String>>,
     remote: std::sync::Arc<HashMap<String, String>>,
     // Only detached previews carry a variant and the root project file.
@@ -437,6 +439,14 @@ impl Doc {
             .get(&id)
             .map(|&i| self.items[i])
             .ok_or_else(|| format!("Unknown item {id}"))
+    }
+    /// The text of all of it. With too little room the engine writes everything twice, once only to
+    /// find the length, so this asks for a little more than it took before.
+    fn written_out(&self) -> R<Vec<u8>> {
+        let last = self.written.get();
+        let text = read(last + last / 64, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+        self.written.set(text.len() as u64);
+        Ok(text)
     }
     fn refresh(&mut self) -> R<()> {
         let mut profile = Profile::start();
@@ -1806,9 +1816,7 @@ impl Session for Doc {
         Doc::copy_out(self, ids, from)
     }
     fn render(&mut self) -> R<Vec<u8>> {
-        read(0, |p, n, r| unsafe {
-            api().kb_doc_serialize(self.h, p, n, r)
-        })
+        self.written_out()
     }
     fn scene(&mut self) -> R<Scene> {
         self.scene

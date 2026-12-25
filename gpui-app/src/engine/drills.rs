@@ -470,7 +470,7 @@ impl Doc {
         if self.items.iter().filter(drilled).any(|t| (t.uuid_hi, t.uuid_lo) == (0, 0) || !ids.insert((t.uuid_hi, t.uuid_lo))) {
             // Boards from other programs may have no ids or the same twice, so that only the whole
             // text has it all.
-            let raw = read(1 << 16, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+            let raw = self.written_out()?;
             let board = sexpr::parse(&decode_snapshot(raw)?).map_err(|e| format!("Board parse: {e:?}"))?;
             known.insert(0, board.items().iter().filter(|n| matches!(n.key(), "via" | "footprint" | "module")).flat_map(|n| holes_of(n, setup)).collect());
             return Ok(vec![0]);
