@@ -407,6 +407,9 @@ trait Session {
     fn show_remote(&mut self, fields: HashMap<String, String>) -> Result<bool, String>;
     fn show_place(&mut self, place: Place) -> Result<bool, String>;
     fn sheets_mark(&self) -> u64;
+    fn symbol_and_wire_counts(&self) -> (usize, usize) {
+        (0, 0)
+    }
     fn reread_project(&mut self) -> Result<(), String>;
     fn show_classes(&mut self) -> Result<bool, String> {
         Ok(false)
@@ -856,6 +859,10 @@ impl Document {
     /// A number that changes when a sheet symbol of a schematic does.
     pub fn sheets_mark(&self) -> u64 {
         self.engine.sheets_mark()
+    }
+    /// Live in-memory `(symbol_count, wire_count)` for a schematic document.
+    pub fn symbol_and_wire_counts(&self) -> (usize, usize) {
+        self.engine.symbol_and_wire_counts()
     }
     /// Gives the wires of a schematic the colours of their net classes as they are now. True when
     /// the scene has to be read again.

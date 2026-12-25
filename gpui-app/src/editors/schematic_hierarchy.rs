@@ -306,6 +306,26 @@ impl HierarchyTree {
         self.nodes.iter().filter(|n| n.file == file).collect()
     }
 
+    /// Update live in-memory symbol and wire counts for every sheet instance referencing `file`.
+    pub fn update_counts(&mut self, file: &Path, symbol_count: usize, wire_count: usize) {
+        let mut matched = false;
+        for node in &mut self.nodes {
+            if node.file == file {
+                node.symbol_count = symbol_count;
+                node.wire_count = wire_count;
+                matched = true;
+            }
+        }
+        if !matched && let Ok(canon) = std::fs::canonicalize(file) {
+            for node in &mut self.nodes {
+                if std::fs::canonicalize(&node.file).is_ok_and(|c| c == canon) {
+                    node.symbol_count = symbol_count;
+                    node.wire_count = wire_count;
+                }
+            }
+        }
+    }
+
     /// Return all unique `.kicad_sch` files referenced by the hierarchy (in traversal order).
     pub fn unique_files(&self) -> Vec<PathBuf> {
         let mut seen = BTreeSet::new();
@@ -1098,13 +1118,17 @@ mod tests {
 
         let mut nav = HierarchyNavState::default();
         nav.load_root(&root).unwrap();
-        let tree = nav.tree.as_ref().unwrap();
+        let tree = nav.tree.as_mut().unwrap();
         assert_eq!(tree.nodes.len(), 3);
         assert_eq!(tree.unique_files().len(), 2);
         assert_eq!(tree.children_of("/").len(), 2);
         assert_eq!(tree.nodes[1].name, "Channel 1");
         assert_eq!(tree.nodes[1].pins.len(), 1);
         assert_eq!(tree.nodes[1].symbol_count, 1);
+        tree.update_counts(&dir.join("channel.kicad_sch"), 4, 7);
+        assert_eq!((tree.nodes[0].symbol_count, tree.nodes[0].wire_count), (0, 0));
+        assert_eq!((tree.nodes[1].symbol_count, tree.nodes[1].wire_count), (4, 7));
+        assert_eq!((tree.nodes[2].symbol_count, tree.nodes[2].wire_count), (4, 7));
 
         let ch1_file = nav.enter_sheet("/ch1-uuid").unwrap();
         assert_eq!(ch1_file, dir.join("channel.kicad_sch"));
