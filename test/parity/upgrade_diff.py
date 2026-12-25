@@ -14,7 +14,8 @@ REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
         "usb-test-board/usb-test-board", "MVAVE_FM1/boards/fm1_main/fm1_main"]
 
 # Exercise these writers even when the corpus sampling positions change.
-TARGETS = {QA / name for name in ("pcbnew/api_kitchen_sink.kicad_pcb", "pcbnew/issue24772/fw16_MCIO8i.kicad_pcb",
+TARGETS = {QA / name for name in ("pcbnew/issue24175/issue24175.kicad_pcb", "pcbnew/issue24649.kicad_pcb",
+           "pcbnew/api_kitchen_sink.kicad_pcb", "pcbnew/issue24772/fw16_MCIO8i.kicad_pcb",
            "downgrade/golden/current/modern_metadata.kicad_pcb", "pcbnew/issue14549.kicad_pcb")}
 # The native writer keeps two pin properties discarded by KiCad on this sheet.
 PRESERVED = QA / "eeschema/api_kitchen_sink.kicad_sch"
@@ -54,7 +55,8 @@ def run(cli, src, folder, env):
     r = subprocess.run([cli, kind, "upgrade", src.name], cwd=folder, env=env, capture_output=True, text=True)
     # KiCad gives items without a UUID a random one and sorts by it, so two of
     # its own runs differ in those UUIDs and in line order.
-    text = sorted(re.sub(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", b"UUID", f.read_bytes()).split(b"\n"))
+    text = re.sub(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", b"UUID", f.read_bytes()).split(b"\n")
+    if src not in TARGETS: text.sort()
     err = re.sub(r"(?m)^\d\d:\d\d:\d\d( [AP]M)?: ", "", r.stderr)
     return r.returncode, r.stdout, err, text, f.read_bytes()
 

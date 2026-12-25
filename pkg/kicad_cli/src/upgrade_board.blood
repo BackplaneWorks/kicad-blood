@@ -370,7 +370,7 @@ priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgr
         }
         out.push(x.clone())
     }
-    .List(fills_by_layer(out))
+    .List(fills_by_layer(arranged(out, ["net", "locked", "layer", "layers", "uuid", "name"], [])))
 }
 
 /// A zone's items with its fills in the order of their layers.
@@ -592,20 +592,18 @@ priv fn settled(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if frame.square { return t.clone() }
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
-        let place: Option<kicad_sexpr.Tree> = if is_list(x, "property") || is_list(x, "fp_text") { x.find("at") } else { .None }
-        if is_list(x, "pad") {
-            // A pad is kept where it lies on the board.
-            if x.find("at") is .Some(p) {
-                let there = frame.out(nanometres(p.arg(0)), nanometres(p.arg(1)))
-                let home = frame.back(there.0, there.1)
-                let row = p.items()
-                row[1] = kicad_sexpr.atom(kicad_scene.millimetres(home.0))
-                row[2] = kicad_sexpr.atom(kicad_scene.millimetres(home.1))
-                out.push(x.with("at", .List(move row)))
-                continue
-            }
-        }
-        out.push(match place { .Some(p) => x.with("at", frame.settled(p)), .None => x.clone() })
+        let text = is_list(x, "property") || is_list(x, "fp_text")
+        if !text && !is_list(x, "pad") { out.push(x.clone()); continue }
+        let .Some(at) = x.find("at") else { out.push(x.clone()); continue }
+        // Legacy text is first rotated and moved on load. The writer then
+        // takes both text and pad positions from the board back to local space.
+        let p = if text { frame.settled(at) } else { at.clone() }
+        let there = frame.out(nanometres(p.arg(0)), nanometres(p.arg(1)))
+        let home = frame.back(there.0, there.1)
+        let row = p.items()
+        row[1] = kicad_sexpr.atom(kicad_scene.millimetres(home.0))
+        row[2] = kicad_sexpr.atom(kicad_scene.millimetres(home.1))
+        out.push(x.with("at", .List(move row)))
     }
     .List(move out)
 }
@@ -1122,7 +1120,7 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
 }
 
 /// File upgrades can also resolve the project's drills and outline fonts.
-pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { NoUpgrade } {
+pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
     if !src.contains("(drill_chart") && !src.contains("(render_cache") { return upgrade_board(src)? }
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
@@ -1151,6 +1149,7 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
     }
     let font = kicad_plot.Font.new()
     let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, kicad_cli.plot.places_here(), path, .None, vars) else { return text }
+    for n in font.notes { std.sys.Stdio.eprintln(n.replace("font '", "Font '").replace("' is not installed: drawn in ", "' not found; substituting '").replace(", as KiCad does", "'.")) }
     let fresh = kicad_sexpr.tree(now) catch { _ => return text }
     let out = tree.items()
     for i in 0..out.len() {
@@ -1294,6 +1293,23 @@ priv fn all(t: kicad_sexpr.Tree, name: str) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() { if is_list(x, name) { out.push(x.clone()) } }
     out
+}
+
+test "upgrade writes a zone ID after its layer and before its hatch" {
+    let board = upgraded(r#"(zone (net 1) (layer "B.Cu") (hatch none 0.1) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))) (uuid "24649000-0000-0000-0000-000000000011"))"#)
+    let z = board.find("zone") ?? .List([])
+    assert z.parts()[2].is("layer")
+    assert z.parts()[3].is("uuid")
+    assert z.parts()[4].is("hatch")
+}
+
+test "upgrade serializes the board position of a rotated legacy field" {
+    let board = upgraded(r#"(footprint "test" (layer "F.Cu") (at 155.160223 65.685783 -36.95) (property "Value" "A" (at -0.000002 2 143.05) (layer "F.Fab")))"#)
+    let fp = board.find("footprint") ?? .List([])
+    let field: kicad_sexpr.Tree = .List([])
+    for item in fp.parts() { if item.is("property") && item.arg(0) == "Value" { field = item.clone() } }
+    assert field.value("at", 0) == "-0.000002"
+    assert field.value("at", 1) == "2"
 }
 
 test "tracks name their net, also when they have none" {
