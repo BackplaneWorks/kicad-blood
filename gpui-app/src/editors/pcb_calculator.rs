@@ -1180,13 +1180,10 @@ impl Render for PcbCalculatorView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.att_kind = kind;
                                         if kind == AttenuatorKind::Splitter {
-                                            this.att_db = "6.0".into();
-                                            this.att_zin = this.att_zout.clone();
                                             if matches!(this.active_field, Some(FieldId::AttDb | FieldId::AttZin)) {
                                                 this.active_field = None;
                                             }
                                         } else if kind == AttenuatorKind::BridgedTee {
-                                            this.att_zin = this.att_zout.clone();
                                             if this.active_field == Some(FieldId::AttZin) {
                                                 this.active_field = None;
                                             }
