@@ -645,6 +645,10 @@ impl Doc {
         if ids.len() > 1 && let Some(via) = self.stack_grip(ids, at)? {
             return self.hold_track(&[via], at, free, alone);
         }
+        // A tuning pattern goes as it is, as in KiCad.
+        if !self.whole_tunings(ids)?.is_empty() {
+            return Ok(None);
+        }
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
         let t = self.get(id)?;
         let n = self.expression(t)?;

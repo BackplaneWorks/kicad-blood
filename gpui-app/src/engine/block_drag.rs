@@ -251,6 +251,7 @@ impl Doc {
                 _ => return Ok(None),
             }
         }
+        let stiff = self.whole_tunings(&picked)?;
         let selected: HashSet<u64> = picked.iter().copied().collect();
         // The pads and vias that move, by their net.
         let mut lands: HashMap<String, Vec<Land>> = HashMap::new();
@@ -282,7 +283,7 @@ impl Doc {
                     let mut free = [false; 2];
                     for (k, p) in t.ends.into_iter().enumerate() {
                         let fixed = web.on.get(&key(p)).into_iter().flatten().map(|l| self.locked(web.links[*l].id)).collect::<R<Vec<_>>>()?.contains(&true);
-                        free[k] = !fixed && !self.landed(net, layer, p, &rigid)?[1];
+                        free[k] = stiff.contains(&t.id) || !fixed && !self.landed(net, layer, p, &rigid)?[1];
                         if free[k] {
                             carried.insert(key(p), p);
                         }

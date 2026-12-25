@@ -8,6 +8,7 @@ use crate::editors::library::uuid;
 use crate::editors::tools::Span;
 use crate::editors::via_stacks::{Stack, TYPE};
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 type Key = (u64, u64);
 
@@ -53,6 +54,12 @@ fn turn_over(n: &mut Sexpr, copper: usize) {
         if let Some(l) = n.get_mut(key) {
             *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
         }
+    }
+    // As in KiCad, which takes it from the line, also where the file said something else.
+    let line: Vec<Sexpr> = n.get("base_line").and_then(|l| l.get("pts")).into_iter().flat_map(|p| p.all("xy")).cloned().collect();
+    if let [first, .., last] = &line[..] {
+        n.set(sexpr::list("origin", [first.clone()]));
+        n.set(sexpr::list("end", [last.clone()]));
     }
     // As in KiCad, for which all but `right` comes out as `right`.
     if let Some(side) = n.get_mut("initial_side") {
@@ -134,19 +141,22 @@ impl Doc {
     fn key(&self, id: u64) -> Option<Key> {
         self.get(id).ok().map(|t| (t.uuid_hi, t.uuid_lo))
     }
-    /// These with the rest of every stack that one of them belongs to.
+    /// These with the rest of every stack and tuning pattern that one of them belongs to.
     pub(super) fn whole_stacks(&self, ids: &[u64]) -> R<Vec<u64>> {
         if self.kind != KB_DOC_BOARD {
             return Ok(ids.to_vec());
         }
-        let stacks = self.stacks()?;
-        let owners: BTreeSet<Key> = if stacks.is_empty() { BTreeSet::new() } else { ids.iter().filter_map(|id| stacks.get(&self.key(*id)?).copied()).collect() };
         let mut out = ids.to_vec();
-        for owner in owners {
-            let all = self.stack_node(owner).map(|n| members(&n)).unwrap_or_default();
-            out.extend(all.iter().filter_map(|k| self.stable.get(k)).filter(|id| self.index.contains_key(id) && !ids.contains(id)));
+        let mut has: HashSet<u64> = ids.iter().copied().collect();
+        for (_, n) in self.made_of(ids, true)? {
+            out.extend(members(&n).iter().filter_map(|k| self.stable.get(k)).filter(|id| self.index.contains_key(id) && has.insert(**id)));
         }
         Ok(out)
+    }
+    /// The tracks among these whose tuning pattern is here as a whole, which keeps its shape.
+    pub(super) fn whole_tunings(&self, ids: &[u64]) -> R<HashSet<u64>> {
+        let all = self.owners_of(&*self.tunings()?, ids, false)?;
+        Ok(all.iter().flat_map(|(_, n)| members(n)).filter_map(|k| self.stable.get(&k).copied()).collect())
     }
     /// The stacks that all of their vias and tracks move with, or, when `any`, that lose some.
     fn stacks_of(&self, ids: &[u64], any: bool) -> R<Vec<(Key, Sexpr)>> {
