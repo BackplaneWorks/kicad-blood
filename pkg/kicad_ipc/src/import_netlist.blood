@@ -54,6 +54,13 @@ priv fn imported_part(d: Open, libs: [LibrarySpot], lib: str, id: str, old: str,
     .Some(pair.0.clone())
 }
 
+priv fn import_net_name(item: kicad_sexpr.Tree, codes: Map<str,str>) -> str {
+    let .Some(net) = item.find("net") else { return "" }
+    if net.parts().len() < 2 { return "" }
+    if net.parts()[1].raw().starts_with("\"") { return net.arg(0) }
+    codes.lookup(net.arg(0)) ?? net.arg(1)
+}
+
 priv fn import_netlist(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if d.kind != DOC_PCB { return unhandled(c.kind) }
     let file = text(body, 2)
@@ -100,6 +107,17 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
         }
         existing.push(id.clone())
     }
+    // Keep the live board consistent with its numbered tracks until save.
+    let codes = d.numbered.clone()
+    let eco = kicad_doc.section_id("eco_nets")
+    let group = seen_by(d, c.actor, eco) ?? ""
+    if !group.is_empty() {
+        let staged = kicad_sexpr.tree(group) catch { _ => return refuse(BAD, "invalid staged net declarations") }
+        for n in staged.parts() { if n.head() == "net" { codes.insert(n.arg(0), n.arg(1)) } }
+    }
+    let declarations = ""
+    let next: u64 = 1
+    let rewired = false
     let kept: Set<str> = Set.new()
     let renames: Map<str,str> = Map.new()
     let announced: Set<str> = Set.new()
@@ -157,15 +175,26 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
                 let num = items[j].arg(0)
                 if num.is_empty() { continue }
                 let .Some(name) = pins.lookup("$reference\n$num") else {
-                    let _ = kept.insert(items[j].value("net", 0))
+                    let _ = kept.insert(import_net_name(items[j], codes))
                     warnings += 1
                     report.push("No net found for component $reference pad $num (no pin $num in symbol).\n")
                     continue
                 }
-                let prev = items[j].value("net", 0)
-                if prev == name || d.numbered.lookup(prev) == .Some(name.clone()) { continue }
-                if !d.numbered.is_empty() { return refuse(UNIMPLEMENTED, "net changes require a named-net board") }
-                items[j] = net_set(items[j], "net", kicad_sexpr.strings("net", [name.clone()]))
+                let prev = import_net_name(items[j], codes)
+                if prev == name { continue }
+                let field = kicad_sexpr.strings("net", [name.clone()])
+                if !codes.is_empty() {
+                    rewired = true
+                    let code = net_code(codes, name) ?? ""
+                    if code.is_empty() {
+                        while codes.contains("$next") { next += 1 }
+                        code = "$next"
+                        codes.insert(code.clone(), name.clone())
+                        declarations.push("\n\t(net $code ${quoted(name)})")
+                    }
+                    field = .List([kicad_sexpr.atom("net"), kicad_sexpr.atom(code), kicad_sexpr.quoted(name)])
+                }
+                items[j] = net_set(items[j], "net", move field)
                 if !d.net_seen.contains(name) && announced.insert(name.clone()) {
                     report.push("Add net $name.\n")
                 }
@@ -211,7 +240,7 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
         } else if !renames.is_empty() {
             let fp = kicad_sexpr.tree(old) catch { _ => return refuse(BAD, "invalid footprint") }
             for pad in fp.items() {
-                if pad.head() == "pad" { let _ = kept.insert(pad.value("net", 0)) }
+                if pad.head() == "pad" { let _ = kept.insert(import_net_name(pad, codes)) }
             }
         }
     }
@@ -226,9 +255,17 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
             let tag = opening(raw_item)
             if tag != "(via" && tag != "(segment" && tag != "(arc" && tag != "(zone" { continue }
             let item = kicad_sexpr.tree(raw_item) catch { _ => return refuse(BAD, "invalid copper item") }
-            let prev = item.value("net", 0)
+            let prev = import_net_name(item, codes)
             let .Some(name) = renames.lookup(prev) else { continue }
-            let updated = item.with("net", kicad_sexpr.strings("net", [name.clone()]))
+            let field = kicad_sexpr.strings("net", [name.clone()])
+            if !codes.is_empty() {
+                let .Some(code) = net_code(codes, name) else { return refuse(BAD, "missing net $name") }
+                field = kicad_sexpr.atoms("net", [code.clone()])
+            }
+            let updated = item.with("net", move field)
+            if tag == "(zone" && !codes.is_empty() {
+                updated = net_set(updated, "net_name", kicad_sexpr.strings("net_name", [name.clone()]))
+            }
             edits.push(edit(d, id, .Some(updated.pretty().trim().clone())))
             if tag == "(via" { report.push("$reconnect via from $prev to $name.\n") }
         }
@@ -237,6 +274,13 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc
         }
     }
     if !dry && errors == 0 {
+        if rewired {
+            let prefix = "(eco_nets named_save"
+            if group.starts_with(prefix) { prefix = group[0..group.len()-1].clone() }
+            else if !group.is_empty() { prefix.push(group["(eco_nets".len()..group.len()-1]) }
+            let updated = "$prefix$declarations)"
+            if updated != group { edits.push(kicad_doc.raw(eco, updated)) }
+        }
         if apply_edits(mut d, c, "ImportNetlist", move edits) is .Some(err) { return err }
     }
     report.push("\n\nTotal warnings: $warnings, errors: $errors.\n")

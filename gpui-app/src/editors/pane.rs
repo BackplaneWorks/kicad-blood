@@ -2623,8 +2623,32 @@ impl KicadBloodPane {
         let task = cx.background_executor().spawn(async move {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             if verb == "render" {
-                let board = viewer3d::Board3dSummary::from_kicad_pcb(&path).map_err(|e| e.to_string())?;
-                return viewer3d::Viewer3dView::new(board).capture_png(&out, 1920, 1200).map(|_| ());
+                let parent = out.parent().unwrap_or(Path::new("."));
+                let staging = tempfile::Builder::new()
+                    .prefix(".kb-render-")
+                    .tempdir_in(parent)
+                    .map_err(|e| format!("Cannot create render staging dir: {e}"))?;
+                let staged = staging.path().join("sexy.png");
+                let sexy_err = match viewer3d::Board3dSummary::from_kicad_pcb(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|board| {
+                        viewer3d::Viewer3dView::new(board)
+                            .capture_png(&staged, 1920, 1200)
+                            .map_err(|e| e.to_string())
+                    })
+                    .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200))
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                };
+                let cli = find_blood_cli().ok_or_else(|| {
+                    format!(
+                        "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
+                    )
+                })?;
+                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200).map_err(|cli_err| {
+                    format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
+                });
             }
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
@@ -4874,6 +4898,74 @@ fn fresh_export_written(
     })
 }
 
+fn validate_and_persist_png(
+    staged: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let bytes = std::fs::read(staged)
+        .map_err(|_| "render failed: no output PNG was written".to_string())?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("render produced invalid PNG: {e}"))?;
+    if img.width() != width || img.height() != height {
+        return Err(format!(
+            "render produced {}x{} PNG, expected {}x{}",
+            img.width(),
+            img.height(),
+            width,
+            height
+        ));
+    }
+    #[cfg(windows)]
+    if out.exists() {
+        let _ = std::fs::remove_file(out);
+    }
+    std::fs::rename(staged, out)
+        .map_err(|e| format!("Cannot move rendered PNG to {}: {e}", out.display()))
+}
+
+fn run_blood_pcb_render(
+    cli: &Path,
+    board: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let parent = out.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".kb-render-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("Cannot create render staging dir: {e}"))?;
+    let staged = staging.path().join("render.png");
+
+    let mut cmd = std::process::Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let w = width.to_string();
+    let h = height.to_string();
+    let run = cmd
+        .args(["pcb", "render", "-o"])
+        .arg(&staged)
+        .args(["--width", &w, "--height", &h])
+        .arg(board)
+        .env("BLOOD_KICAD_NO_BRIDGE", "1")
+        .output()
+        .map_err(|e| format!("{}: {e}", cli.display()))?;
+    let said = String::from_utf8_lossy(&run.stderr);
+    if !run.status.success() || said.contains("exited with status") {
+        return Err(format!(
+            "pcb render failed: {}",
+            said.lines().next().unwrap_or("non-zero exit")
+        ));
+    }
+    validate_and_persist_png(&staged, out, width, height)
+}
+
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
     use ui::ExportFormat::*;
     Some(match name {
@@ -6167,6 +6259,78 @@ mod tests {
             &before_drill,
             began
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blood_pcb_render_fallback_validates_png_and_rejects_empty_runs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::Builder::new().prefix("kb-render-fb-").tempdir().unwrap();
+        let board = tmp.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)\n").unwrap();
+        let out_png = tmp.path().join("board.png");
+
+        // Pre-seed a valid sentinel PNG so we can verify failed runs never overwrite it.
+        let sentinel_path = tmp.path().join("sentinel.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .save(&sentinel_path)
+            .unwrap();
+        let sentinel_bytes = std::fs::read(&sentinel_path).unwrap();
+        std::fs::write(&out_png, &sentinel_bytes).unwrap();
+
+        let make_cli = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        // 1. Zero-exit CLI that writes nothing must fail and leave out_png intact
+        let noop_cli = make_cli("noop-cli.sh", "#!/bin/sh\nexit 0\n");
+        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 32, 24).is_err());
+        assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
+
+        // 2. Truncated PNG (signature + FAKE) must fail and leave out_png intact
+        let trunc_cli = make_cli(
+            "trunc-cli.sh",
+            "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
+        );
+        assert!(run_blood_pcb_render(&trunc_cli, &board, &out_png, 32, 24).is_err());
+        assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
+
+        // 3. Valid PNG with wrong dimensions (1x1 instead of 32x24) must fail and leave out_png intact
+        let wrong_size = tmp.path().join("1x1.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+            .save(&wrong_size)
+            .unwrap();
+        let wrong_cli = make_cli(
+            "wrong-size-cli.sh",
+            &format!(
+                "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\ncp '{}' \"$out\"\n",
+                wrong_size.display()
+            ),
+        );
+        assert!(run_blood_pcb_render(&wrong_cli, &board, &out_png, 32, 24).is_err());
+        assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
+
+        // 4. Positive control: CLI verifies `pcb render`, `--width 32`, `--height 24`, and writes a real 32x24 PNG
+        let good_src = tmp.path().join("32x24.png");
+        image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 180, 90, 255]))
+            .save(&good_src)
+            .unwrap();
+        let good_bytes = std::fs::read(&good_src).unwrap();
+        let good_cli = make_cli(
+            "good-cli.sh",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\ncp '{}' \"$out\"\n",
+                good_src.display()
+            ),
+        );
+        run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24).unwrap();
+        assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
     }
 }
 

@@ -176,3 +176,113 @@ test "model aliases prefer explicit roots and leave non-model paths alone" {
     assert expand_model_path(":missing:part.step", "/pcb", env) == (":missing:part.step", true)
     assert expand_model_path("D:/part.step", "/pcb", env) == ("D:/part.step", false)
 }
+
+test "UpdateFootprintsFromLibrary honors reset flags, locked order, and 17.4 messages" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/R_0402.kicad_mod", std.bytes.of_str(r#"(footprint "R_0402"
+  (version 20261031)
+  (layer "F.Cu")
+  (attr smd)
+  (clearance 0.15)
+  (property "Reference" "REF**" (at 0 -1.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "R_0402" (at 0 1.5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+  (pad "1" smd roundrect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu"))
+)"#))?
+        std.sys.Fs.write("/R_0603.kicad_mod", std.bytes.of_str(r#"(footprint "R_0603"
+  (version 20261031)
+  (layer "F.Cu")
+  (attr smd)
+  (property "Reference" "REF**" (at 0 -1.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "R_0603" (at 0 1.5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+  (pad "1" smd roundrect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu"))
+)"#))?
+        let table = r#"(fp_lib_table (lib (name "L") (type "KiCad") (uri "/")))"#
+        let pcb = r#"(kicad_pcb (version 20261031)
+  (footprint "L:R_0402"
+    (locked yes)
+    (layer "F.Cu")
+    (uuid "11111111-1111-4111-8111-111111111111")
+    (transform (translate 10 20) (rotate 0) (scale 2 2))
+    (attr smd dnp)
+    (clearance 0.35)
+    (property "Reference" "R1" (at 0 -2 0) (layer "B.SilkS") (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") (effects (font (size 2 2) (thickness 0.25))))
+    (property "Value" "10k" (at 0 2 0) (layer "F.Fab") (uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") (effects (font (size 1 1) (thickness 0.15))))
+    (property "MPN" "RC0402" (at 0 3 0) (layer "F.Fab") (uuid "cccccccc-cccc-4ccc-8ccc-cccccccccccc") (effects (font (size 1 1) (thickness 0.15))))
+    (fp_text user "NOTE" (at 0 4 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "VCC") (uuid "dddddddd-dddd-4ddd-8ddd-dddddddddddd"))
+  )
+)"#
+        // 1. Locked footprint skipped with exact 17.4 message
+        let locked_res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), project_fp_lib_table: table.clone(), references: ["R1"],
+        })
+        assert locked_res.skipped_locked_count == 1 && locked_res.results.len() == 1
+        assert locked_res.results[0].status == "FUS_SKIPPED_LOCKED"
+        assert locked_res.results[0].message == "footprint is locked (set override_locks=true to update)"
+
+        // 2. Dry run reports exact 17.4 message without mutating pcb
+        let dry_res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), project_fp_lib_table: table.clone(), references: ["R1"],
+            override_locks: true, dry_run: true,
+        })
+        assert dry_res.updated_count == 1 && dry_res.results[0].status == "FUS_UPDATED"
+        assert dry_res.results[0].message == "would update from library"
+        assert dry_res.pcb == pcb
+
+        // 3. Preserve all custom metadata when reset flags are false + locked before layer
+        let keep_res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), project_fp_lib_table: table.clone(), references: ["R1"],
+            override_locks: true,
+            delete_extra_texts: false,
+            reset_text_positions: false,
+            reset_text_layers: false,
+            reset_text_effects: false,
+            reset_fabrication_attrs: false,
+            reset_clearance_overrides: false,
+            reset_transform: false,
+        })
+        assert keep_res.updated_count == 1 && keep_res.results[0].message == "updated from library"
+        let p_lock = std.text.find(keep_res.pcb, "(locked yes)") catch { _ => 999999u64 }
+        let p_layer = std.text.find(keep_res.pcb, "(layer \"F.Cu\")") catch { _ => 0u64 }
+        assert p_lock < p_layer
+        assert keep_res.pcb.contains("(at 0 -2 0)")
+        assert keep_res.pcb.contains("(layer \"B.SilkS\")")
+        assert keep_res.pcb.contains("(size 2 2)")
+        assert keep_res.pcb.contains("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        assert keep_res.pcb.contains("(attr smd dnp)")
+        assert keep_res.pcb.contains("(clearance 0.35)")
+        assert keep_res.pcb.contains("(scale 2 2)")
+        assert keep_res.pcb.contains("\"MPN\"") && keep_res.pcb.contains("\"NOTE\"")
+
+        // 4. Reset all flags to true: positions/layers/effects/attrs/clearances/scale reset, extra texts deleted, UUID still preserved
+        let reset_res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), project_fp_lib_table: table.clone(), references: ["R1"],
+            override_locks: true,
+            delete_extra_texts: true,
+            reset_text_positions: true,
+            reset_text_layers: true,
+            reset_text_effects: true,
+            reset_fabrication_attrs: true,
+            reset_clearance_overrides: true,
+            reset_transform: true,
+        })
+        assert reset_res.updated_count == 1 && reset_res.results[0].message == "updated from library"
+        assert reset_res.pcb.contains("(at 0 -1.5 0)") && !reset_res.pcb.contains("(at 0 -2 0)")
+        assert !reset_res.pcb.contains("(layer \"B.SilkS\")")
+        assert !reset_res.pcb.contains("(size 2 2)")
+        assert reset_res.pcb.contains("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        assert reset_res.pcb.contains("(attr smd)") && !reset_res.pcb.contains("(attr smd dnp)")
+        assert reset_res.pcb.contains("(clearance 0.15)") && !reset_res.pcb.contains("(clearance 0.35)")
+        assert reset_res.pcb.contains("(scale 1 1)") && !reset_res.pcb.contains("(scale 2 2)")
+        assert !reset_res.pcb.contains("\"MPN\"") && !reset_res.pcb.contains("\"NOTE\"")
+
+        // 5. Exchange footprint reports exact 17.4 message
+        let ex_res = update_footprints_from_library(UpdateFootprintsRequest {
+            pcb: pcb.clone(), project_fp_lib_table: table.clone(), references: ["R1"],
+            new_fpid: "L:R_0603", override_locks: true,
+        })
+        assert ex_res.updated_count == 1 && ex_res.results[0].status == "FUS_UPDATED"
+        assert ex_res.results[0].message == "exchanged footprint"
+        assert ex_res.pcb.contains("(footprint \"L:R_0603\"")
+    }
+}
