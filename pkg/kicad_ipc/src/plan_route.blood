@@ -340,6 +340,23 @@ priv fn copper_length(it: pcbnew.board.Item) -> f64 {
     pcbnew.geom.norm(it.at, it.end)
 }
 
+priv fn board_has_plane_zone(b: pcbnew.board.Board, net_name: str, layer_name: str) -> bool {
+    if net_name.is_empty() { return false }
+    let api_l = layer_number(layer_name)
+    if api_l == 0 { return false }
+    let bl = api_layer_to_board(api_l)
+    if bl == pcbnew.board.NO_LAYER { return false }
+    let bit = 1u64 << bl
+    for it in b.items {
+        if it.kind != .Zone || it.net == 0 || it.net >= b.nets.len() { continue }
+        if it.sub >= b.zones.len() { continue }
+        let z = b.zones[it.sub]
+        if z.teardrop || z.rule_area { continue }
+        if (it.layers & bit) != 0 && b.nets[it.net].name == net_name { return true }
+    }
+    false
+}
+
 /// Each group against its nets' connections, errors, length and skew. KiCad counts the
 /// markers its last check left; here the check is run on the board as it is now.
 priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
@@ -378,11 +395,11 @@ priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.
     let report = std.json.object()
     let corridors = plan_rows(p, "corridors")
     for g in plan_rows(p, "groups") {
-        let (open, drc) = (0i64, 0i64)
+        let (open, drc, missing) = (0i64, 0i64, 0i64)
         let lo: Option<f64> = .None
         let hi = 0.0
         for net in jl(g, "nets") {
-            if !there.contains(net) { continue }
+            if !there.contains(net) { missing += 1; continue }
             if loose.nets.contains(net) { open += 1 }
             drc += marks.lookup(net) ?? 0
             let l = lengths.lookup(net) ?? 0.0
@@ -394,7 +411,7 @@ priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.
         let skew = (hi - (lo ?? 0.0)) / 1000000.0
         let most = json_at(g, "max_length").as_f64() ?? 0.0
         let apart = json_at(g, "max_skew").as_f64() ?? 0.0
-        let ok = open == 0 && drc == 0 && (most <= 0.0 || high <= most) && (apart <= 0.0 || skew <= apart)
+        let ok = missing == 0 && open == 0 && drc == 0 && (most <= 0.0 || high <= most) && (apart <= 0.0 || skew <= apart)
         let r = std.json.object()
         r.push("drc", std.json.Value.from_i64(drc))
         r.push("max_length", std.json.Value.from_f64(high))
@@ -415,9 +432,16 @@ priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.
     p.rows.insert("corridors", move corridors)
     let planes = plan_rows(p, "planes")
     for x in mut planes {
-        if js(x, "status") != "routed" || (marks.lookup(js(x, "net")) ?? 0) != 0 { continue }
-        x = with_status(x, "verified")
-        verified.push(js(x, "id"))
+        let st = js(x, "status")
+        if st != "routed" && st != "verified" { continue }
+        let net = js(x, "net")
+        let ok = board_has_plane_zone(b, net, js(x, "layer")) && (marks.lookup(net) ?? 0) == 0
+        if ok {
+            x = with_status(x, "verified")
+            verified.push(js(x, "id"))
+        } else if st == "verified" {
+            x = with_status(x, "routed")
+        }
     }
     p.rows.insert("planes", move planes)
     commit_plan(d.path, before, mut p, plan_actor(c), "verify", verified) catch { Failed { why } => return refuse(INTERNAL, why) }
@@ -427,4 +451,61 @@ priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.
     write_json(mut out, report.finish(), -1, false)
     put_text(mut o, 2, out)
     good("kiapi.backplane.plan.VerifyPlanResponse", move o)
+}
+
+test "verify_live_plan rejects undone plane zones and absent group nets" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        std.sys.Fs.make_dir_all("/p")?
+        let pcb = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
+)"#
+        let plan = r#"{
+  "format": 1,
+  "revision": 1,
+  "groups": [{"id": "g_gone", "nets": ["REMOVED_NET"]}],
+  "corridors": [{"id": "c_gone", "group": "g_gone", "layer": "F.Cu", "path": [[2, 2], [18, 2]], "status": "routed"}],
+  "planes": [{"id": "pl_gnd", "net": "GND", "layer": "B.Cu", "status": "routed", "outline": [[[1,1],[19,1],[19,19],[1,19]]]}]
+}"#
+        std.sys.Fs.write("/p/b.kicad_pcb", std.bytes.of_str(pcb))?
+        std.sys.Fs.write("/p/b.kicad_pro", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("/p/b.kicad_plan", std.bytes.of_str(plan))?
+
+        let s = server("agent")
+        let open_body = std.bytes.Bytes.new()
+        put_uint(mut open_body, 1, DOC_PCB)
+        put_text(mut open_body, 2, "/p/b.kicad_pcb")
+        let _ = run_v1(mut s, Call { kind: "kiapi.common.commands.OpenDocument", client: "agent:test", actor: "agent:test", arrived: 1, now: 1 }, open_body.view_of())
+        assert s.docs.len() == 1
+
+        // 1. Without a GND zone on B.Cu and with REMOVED_NET absent, neither pl_gnd nor c_gone verifies and g_gone.ok == false.
+        let rep = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 2, now: 2 })
+        assert rep.words == "" && rep.code == OK
+        assert every(rep.body.view_of(), 1).is_empty()
+        let rjson = std.json.Value.parse(text(rep.body.view_of(), 2))?
+        assert json_at(json_at(rjson, "g_gone"), "ok").as_bool() == .Some(false)
+
+        // 2. Add a real GND zone on B.Cu: now pl_gnd verifies, while g_gone still stays ok=false.
+        let pcb_with_zone = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
+  (zone (net 1) (net_name "GND") (layer "B.Cu") (uuid "00000001-0000-4000-8000-000000000077")
+    (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19))))
+)"#
+        assert replace_board_text(mut s.docs[0], pcb_with_zone).is_none()
+        let rep2 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 3, now: 3 })
+        assert rep2.code == OK
+        let vids = every(rep2.body.view_of(), 1)
+        assert vids.len() == 1 && (std.bytes.to_str(rep2.body.view_of()[vids[0].from..vids[0].to]) ?? "") == "pl_gnd"
+        let rjson2 = std.json.Value.parse(text(rep2.body.view_of(), 2))?
+        assert json_at(json_at(rjson2, "g_gone"), "ok").as_bool() == .Some(false)
+
+        // 3. Remove the zone again (simulating Undo pour): pl_gnd is demoted out of verified.
+        assert replace_board_text(mut s.docs[0], pcb).is_none()
+        let rep3 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 4, now: 4 })
+        assert rep3.code == OK
+        assert every(rep3.body.view_of(), 1).is_empty()
+    }
 }
