@@ -2016,19 +2016,33 @@ pub fn is_bode_plot(waveforms: &[SpiceWaveform]) -> bool {
     has_complex
 }
 
-/// Linearly interpolate `y` at `target_x` over a sorted waveform axis.
+/// Linearly interpolate `y` at `target_x` over a monotonic (ascending or descending) waveform axis.
 pub fn sample_waveform_at(x: &[f64], y: &[f64], target_x: f64) -> Option<f64> {
     if x.is_empty() || x.len() != y.len() || !target_x.is_finite() {
         return None;
     }
-    if x.len() == 1 || target_x <= x[0] {
+    if x.len() == 1 {
         return Some(y[0]);
     }
     let last = x.len() - 1;
-    if target_x >= x[last] {
-        return Some(y[last]);
-    }
-    let idx = x.partition_point(|&v| v < target_x);
+    let descending = x[last] < x[0];
+    let idx = if descending {
+        if target_x >= x[0] {
+            return Some(y[0]);
+        }
+        if target_x <= x[last] {
+            return Some(y[last]);
+        }
+        x.partition_point(|&v| v > target_x)
+    } else {
+        if target_x <= x[0] {
+            return Some(y[0]);
+        }
+        if target_x >= x[last] {
+            return Some(y[last]);
+        }
+        x.partition_point(|&v| v < target_x)
+    };
     if idx == 0 {
         return Some(y[0]);
     }
@@ -2418,6 +2432,55 @@ pub fn compute_cursor_readout_in_view(
     Some(CursorReadout { x_label, is_bode: bode, x1, x2, dx, inv_dx, signals })
 }
 
+/// Compute visible Y bounds over `[min_x, max_x]`, including interpolated boundary values so a
+/// zoomed window containing 0 or 1 sampled vertices still frames crossing segments accurately.
+fn visible_y_bounds(
+    waveforms: &[SpiceWaveform],
+    min_x: f64,
+    max_x: f64,
+    bode: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+        for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
+            if !zoomed || (xv >= min_x && xv <= max_x) {
+                let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                min_y = min_y.min(val);
+                max_y = max_y.max(val);
+            }
+        }
+        if zoomed {
+            let wf_lo = wf.x[0].min(wf.x[wf.x.len() - 1]);
+            let wf_hi = wf.x[0].max(wf.x[wf.x.len() - 1]);
+            if wf_lo <= max_x && wf_hi >= min_x {
+                for bx in [min_x.clamp(wf_lo, wf_hi), max_x.clamp(wf_lo, wf_hi)] {
+                    let sampled = if bode && wf.is_complex() {
+                        sample_bode_db_at(&wf.x, &wf.y, bx)
+                    } else {
+                        sample_waveform_at(&wf.x, &wf.y, bx)
+                    };
+                    if let Some(val) = sampled {
+                        min_y = min_y.min(val);
+                        max_y = max_y.max(val);
+                    }
+                }
+            }
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        for wf in waveforms.iter().filter(|w| w.visible) {
+            for &yv in &wf.y {
+                let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                min_y = min_y.min(val);
+                max_y = max_y.max(val);
+            }
+        }
+    }
+    (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y))
+}
+
 fn waveform_range_summary(
     waveforms: &[SpiceWaveform],
     show_phase: bool,
@@ -2426,8 +2489,7 @@ fn waveform_range_summary(
 ) -> Option<String> {
     let (min_x, max_x, bode) = visible_x_bounds(waveforms, view_x0, view_x1)?;
     let zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    let (min_y, max_y) = visible_y_bounds(waveforms, min_x, max_x, bode, zoomed)?;
     let mut min_ph = f64::INFINITY;
     let mut max_ph = f64::NEG_INFINITY;
     let mut x_label = "x";
@@ -2436,39 +2498,13 @@ fn waveform_range_summary(
             x_label = &wf.x_label;
         }
         if bode && wf.is_complex() {
-            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
-                if !zoomed || (xv >= min_x && xv <= max_x) {
-                    let db = SpiceWaveform::mag_db(yv);
-                    min_y = min_y.min(db);
-                    max_y = max_y.max(db);
-                }
-            }
             for (&xv, &pv) in wf.x.iter().zip(wf.phase_deg.iter()) {
                 if !zoomed || (xv >= min_x && xv <= max_x) {
                     min_ph = min_ph.min(pv);
                     max_ph = max_ph.max(pv);
                 }
             }
-        } else {
-            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
-                if !zoomed || (xv >= min_x && xv <= max_x) {
-                    min_y = min_y.min(yv);
-                    max_y = max_y.max(yv);
-                }
-            }
         }
-    }
-    if !min_y.is_finite() {
-        for wf in waveforms.iter().filter(|w| w.visible) {
-            for &yv in &wf.y {
-                let v = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
-                min_y = min_y.min(v);
-                max_y = max_y.max(v);
-            }
-        }
-    }
-    if !min_y.is_finite() {
-        return None;
     }
     let ztag = if zoomed { " (zoomed)" } else { "" };
     if bode {
@@ -2785,28 +2821,12 @@ fn render_waveform_plot(
                         let zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
                         let (min_x, max_x, bode) = visible_x_bounds(&waveforms, view_x0, view_x1)
                             .unwrap_or((f64::INFINITY, f64::NEG_INFINITY, false));
-                        let mut min_y = f64::INFINITY;
-                        let mut max_y = f64::NEG_INFINITY;
-                        let mut in_window_pts = 0usize;
-                        for wf in waveforms.iter().filter(|w| w.visible) {
-                            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
-                                if !zoomed || (xv >= min_x && xv <= max_x) {
-                                    let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
-                                    min_y = min_y.min(val);
-                                    max_y = max_y.max(val);
-                                    in_window_pts += 1;
-                                }
-                            }
-                        }
-                        if in_window_pts < 2 {
-                            for wf in waveforms.iter().filter(|w| w.visible) {
-                                for &yv in &wf.y {
-                                    let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
-                                    min_y = min_y.min(val);
-                                    max_y = max_y.max(val);
-                                }
-                            }
-                        }
+                        let (mut min_y, mut max_y) = if min_x.is_finite() && max_x.is_finite() {
+                            visible_y_bounds(&waveforms, min_x, max_x, bode, zoomed)
+                                .unwrap_or((f64::INFINITY, f64::NEG_INFINITY))
+                        } else {
+                            (f64::INFINITY, f64::NEG_INFINITY)
+                        };
 
                         // Gridlines (logarithmic decades for Bode X-axis, 4x4 linear otherwise)
                         let mut gpath = PathBuilder::stroke(px(1.0));
@@ -4523,5 +4543,70 @@ C1 out 0 159.15494n
         assert!((cr.x2 - 3162.27766).abs() < 1e-2);
         assert!((cr.signals[0].y1 - (-3.0)).abs() < 1e-4);
         assert!((cr.signals[0].y2 - (-11.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spice_descending_dc_sweep_cursors_zoom_y_and_csv_order() {
+        // Descending DC sweep: X=[3, 2, 1, 0], v(out)=[1.5, 1.0, 0.5, 0.0]
+        let wf = SpiceWaveform {
+            name: "v(out)".into(),
+            x_label: "v-sweep".into(),
+            x: vec![3.0, 2.0, 1.0, 0.0],
+            y: vec![1.5, 1.0, 0.5, 0.0],
+            phase_deg: vec![],
+            color: 0x58a6ff,
+            visible: true,
+        };
+        assert!((sample_waveform_at(&wf.x, &wf.y, 1.5).unwrap() - 0.75).abs() < 1e-12);
+        assert!((sample_waveform_at(&wf.x, &wf.y, 3.5).unwrap() - 1.5).abs() < 1e-12);
+        assert!((sample_waveform_at(&wf.x, &wf.y, -0.5).unwrap() - 0.0).abs() < 1e-12);
+
+        // At 25% of [0..2] on X=[2, 1, 0], Y=[2, 1, 0], expect 0.5 V; zoom 0.25..0.75 frames [0.5..1.5]
+        // even when a 2-point descending segment [2, 0] has no sampled vertex inside [0.5, 1.5].
+        let seg = SpiceWaveform {
+            name: "v(n)".into(),
+            x_label: "v-sweep".into(),
+            x: vec![2.0, 0.0],
+            y: vec![2.0, 0.0],
+            phase_deg: vec![],
+            color: 0x58a6ff,
+            visible: true,
+        };
+        let cr = compute_cursor_readout_in_view(&[seg.clone()], 0.25, 0.75, 0.0, 1.0).unwrap();
+        assert!((cr.x1 - 0.5).abs() < 1e-12);
+        assert!((cr.signals[0].y1 - 0.5).abs() < 1e-12);
+        assert!((cr.signals[0].y2 - 1.5).abs() < 1e-12);
+        let (ymin, ymax) = visible_y_bounds(&[seg], 0.5, 1.5, false, true).unwrap();
+        assert!((ymin - 0.5).abs() < 1e-12);
+        assert!((ymax - 1.5).abs() < 1e-12);
+
+        // CSV preserves raw descending sweep order.
+        let res = SpiceRunResult { waveforms: vec![wf], op_values: vec![], raw_log: String::new() };
+        let csv = format_spice_csv(&res).unwrap();
+        let rows: Vec<&str> = csv.lines().collect();
+        assert_eq!(rows.len(), 5);
+        assert!(rows[1].starts_with("3.000000000000e0,"));
+        assert!(rows[4].starts_with("0.000000000000e0,"));
+
+        // Live ngspice descending DC sweep check when ngspice is installed.
+        if find_ngspice().is_ok() {
+            let deck = "\
+Descending DC Divider
+Vbias in 0 1
+R1 in out 1k
+R2 out 0 1k
+.dc Vbias 3 0 -1
+.print dc v(out)
+.end
+";
+            let live = run_ngspice(deck).expect("live ngspice descending DC sweep");
+            assert_eq!(live.waveforms.len(), 1);
+            assert!(live.waveforms[0].x[0] > *live.waveforms[0].x.last().unwrap());
+            let cr_live = compute_cursor_readout(&live.waveforms, 0.5, 0.25).unwrap();
+            assert!((cr_live.x1 - 1.5).abs() < 1e-6);
+            assert!((cr_live.signals[0].y1 - 0.75).abs() < 1e-4);
+            assert!((cr_live.x2 - 0.75).abs() < 1e-6);
+            assert!((cr_live.signals[0].y2 - 0.375).abs() < 1e-4);
+        }
     }
 }
