@@ -212,8 +212,12 @@ test "aligned subscriber revisions preserve changed rows and match the general p
     let aligned = std.json.Value.parse(r#"{"known":{"a":"1","b":"3"}}"#)?
     let reordered = std.json.Value.parse(r#"{"known":{"b":"3","a":"1"}}"#)?
     let current = std.json.Value.parse(r#"{"known":{"a":"2","b":"3"}}"#)?
-    assert aligned_changes(aligned, rows) == .Some([0u64])
-    assert aligned_changes(reordered, rows).is_none()
+    let .Some(news) = sorted_changes(aligned, rows) else {
+        assert false
+        return
+    }
+    assert news.changed == [0u64] && news.removed.is_empty()
+    assert sorted_changes(reordered, rows).is_none()
     let op = "StreamIncrementalDrc"
     assert encode_drc(op, aligned, rows, []) == encode_drc(op, reordered, rows, [])
     let reply = encode_drc(op, current, rows, []) ?? ""
@@ -382,5 +386,50 @@ test "edits of tracks are taken from the text alone and answer like a fresh chec
                 assert dispatch_live(mut cache, op, ask, now) == dispatch_live(mut fresh, op, ask, now)
             }
         }
+    }
+}
+
+test "a subscriber in key order gets the same news as one in any order" {
+    let all: Vec<Sent> = []
+    for k in ["b", "c", "d", "f"] { all.push(Sent { key: k.clone(), rev: "v2", text: "{\"key\":\"$k\"}", bad: true, excluded: false }) }
+    let op = "StreamIncrementalDrc"
+    let steps: [(str, str, str); 5] = [
+        (r#""a":"v1","b":"v2","c":"v1","e":"v1","f":"v2","g":"v1""#, r#""changed":[{"key":"c"},{"key":"d"}]"#, r#""removed":["a","e","g"]"#)
+        (r#""b":"v2","c":"v2","d":"v2","f":"v2""#, r#""changed":[]"#, r#""removed":[]"#)
+        (r#""f":"v2","b":"v2","a":"v1""#, r#""changed":[{"key":"c"},{"key":"d"}]"#, r#""removed":["a"]"#)
+        ("", r#""changed":[{"key":"b"},{"key":"c"},{"key":"d"},{"key":"f"}]"#, r#""removed":[]"#)
+        (r#""x":"v2","y":"v2","z":"v2""#, r#""changed":[{"key":"b"},{"key":"c"},{"key":"d"},{"key":"f"}]"#, r#""removed":["x","y","z"]"#)
+    ]
+    for t in steps {
+        let got = encode_drc(op, std.json.Value.parse("{\"known\":{${t.0}}}")?, all, []) ?? ""
+        assert got.contains(t.1) && got.contains(t.2) && got.contains("\"total\":4")
+    }
+}
+
+test "properties that rules ask for follow an edit without the rest of the board" {
+    let text = r#"(kicad_pcb (version 20260206) (layers (0 F.Cu signal) (2 B.Cu signal) (1 F.Mask user) (3 B.Mask user))
+        TRACKS
+        (segment (start 0 0.5) (end 5 0.5) (width 0.2) (layer F.Cu) (net "B") (uuid "b"))
+        (footprint "T" (layer F.Cu) (at 20 0) (uuid "fp") (pad "1" thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.4) (layers *.Cu) (net "B") (uuid "pad"))))"#
+    let line = r#"(segment (start 0 0) (end 5 0) (width 0.2) (layers F.Cu F.Mask) (solder_mask_margin 0.05) (net "A") (uuid "a"))"#
+    let via = r#"(via (at 10 0) (size 0.6) (drill 0.3) (layers F.Cu B.Cu) (tenting front back) (net "A") (uuid "v"))"#
+    let rules = r#"(version 1)
+        (rule margin (condition "A.Soldermask_Margin_Override > 0.04mm") (constraint clearance (min 0.4mm)))
+        (rule kind (condition "A.Via_Type == 'Through'") (constraint via_diameter (min 0.7mm)))
+        (rule ring (condition "A.Pad_Type == 'Through-hole'") (constraint annular_width (min 0.3mm)))"#
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let op = "StreamIncrementalDrc"
+        let q = std.json.Value.parse("{\"path\":\"/a.kicad_pcb\",\"rules\":${std.json.encode(rules)},\"project\":\"\"}")?
+        let cache = DrcCache.new()
+        for step in ["$line $via", line.replace("0.05", "0.03"), "$via $line", line.replace("(solder_mask_margin 0.05)", ""), "$line $via"] {
+            let now = text.replace("TRACKS", step)
+            let fresh = DrcCache.new()
+            let got = dispatch_live(mut cache, op, q, now) ?? ""
+            assert got == (dispatch_live(mut fresh, op, q, now) ?? "none")
+            assert got.contains("rule 'margin'") == step.contains("0.05")
+            assert got.contains("rule 'kind'") == step.contains("(via")
+            assert got.contains("rule 'ring'")
+        }
+        assert cache.patches == 4
     }
 }

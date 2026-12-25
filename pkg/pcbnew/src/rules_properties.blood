@@ -3,8 +3,10 @@ namespace pcbnew.rules
 // Item properties that board checks have no other use for. They are read from the text of the board,
 // once for each property that a rule names. property_oracle.py compares every one with KiCad.
 
-/// The file and its nodes.
-struct Page { s: str, n: Vec<kicad_sexpr.Node> }
+/// The file and its nodes. It may also hold nothing but the one track or via that is asked about.
+struct Page { s: str, n: Vec<kicad_sexpr.Node>, sole: bool = false }
+
+priv fn node_in(p: Page, it: pcbnew.board.Item) -> u64 { if p.sole { 0 } else { it.node } }
 
 priv fn open_page(src: str) -> Page {
     let n = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => {
@@ -321,7 +323,7 @@ priv fn padded(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
 priv fn bored(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
     let it = b.items[i]
     let v = b.vias[it.sub]
-    let node = it.node
+    let node = node_in(p, it)
     match name {
         "automatically update net" => yes(!v.free)
         "diameter" => num(it.width)
@@ -658,7 +660,7 @@ priv fn written(r: Rules, p: Page, b: pcbnew.board.Board, i: u64, name: str) -> 
         .Track | .Arc => match name {
             "width" => num(it.width)
             "soldermask" => if outer(it.layers) { yes(masked(it.layers)) } else { Val.Undef }
-            "soldermask margin override" => if outer(it.layers) { maybe(p, it.node, "solder_mask_margin") } else { Val.Undef }
+            "soldermask margin override" => if outer(it.layers) { maybe(p, node_in(p, it), "solder_mask_margin") } else { Val.Undef }
             _ => if teardrop(p, NONE, name) is .Absent { Val.Absent } else { Val.Undef }
         }
         .Via => bored(p, b, i, name)
@@ -695,6 +697,21 @@ priv fn live(name: str) -> bool {
     }
 }
 
+/// The column as it was before the tracks were edited, with those read anew.
+priv fn kept_column(r: Rules, b: pcbnew.board.Board, name: str) -> Option<Vec<Val>> {
+    let .Some(kept) = b.outlines else { return .None }
+    let at = kept.column_names.find_index { x => x == name } ?? return .None
+    let out = kept.columns[at].clone()
+    if out.len() != b.items.len() { return .None }
+    for e in kept.edited {
+        let page = open_page(e.1)
+        page.sole = true
+        let v = written(r, page, b, e.0, name)
+        out[e.0] = if v is .Absent { .Undef } else { move v }
+    }
+    .Some(move out)
+}
+
 /// Reads the properties that rules name and that no column holds yet.
 priv fn fill(mut r: Rules, b: pcbnew.board.Board) {
     let page = Page { s: "", n: [] }
@@ -713,6 +730,13 @@ priv fn fill(mut r: Rules, b: pcbnew.board.Board) {
             if !(width_cached ?? false) { continue }
         }
         let at = r.column_names.find_index { x => x == name } ?? NONE
+        if at == NONE {
+            if kept_column(r, b, name) is .Some(column) {
+                at = r.columns.len()
+                r.columns.push(column)
+                r.column_names.push(name.clone())
+            }
+        }
         if at == NONE {
             if page.n.is_empty() {
                 if b.source.is_empty() {

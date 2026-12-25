@@ -166,16 +166,29 @@ priv fn carried(mut r: Sent, to: [u64]) -> bool {
     whole
 }
 
+/// Rows looked at in one go.
+const ROWS: u64 = 8192
+
 /// The rows after an edit: those it cannot have touched, and new ones for what the check of it found. `to` gives the
 /// new numbers of the items when they have moved, `NONE` for one that is gone.
-priv fn merged(b: pcbnew.board.Board, s: State, run: Run, move old: Vec<Sent>, move found: Vec<Violation>, to: [u64]) -> Vec<Sent> {
+priv fn merged(b: pcbnew.board.Board, s: State, run: Run, move old: Vec<Sent>, move found: Vec<Violation>, to: [u64]) -> Vec<Sent> needs { std.tasks.Tasks } {
     let drop: Vec<bool> = Vec.with_capacity(old.len())
     let bases: Map<str, bool> = Map.new()
+    let lost: Vec<u64> = []
+    if !to.is_empty() { for i in 0..old.len() { if !carried(mut old[i], to) { lost.push(i) } } }
+    let blocks: Vec<u64> = []
+    for k in 0..(old.len() + ROWS - 1) / ROWS { blocks.push(k * ROWS) }
+    let stale_rows = std.tasks.par_map_dynamic(blocks, 1, |from: u64| -> Vec<bool> {
+        let out: Vec<bool> = []
+        for i in from..std.num.min(from + ROWS, old.len()) {
+            out.push(if old[i].said is .Some(v) { (to.is_empty() || !v.items.contains(NONE)) && stale(run, s, b, v) } else { true })
+        }
+        out
+    })
+    for block in stale_rows { for out in block { drop.push(out) } }
+    for i in lost { drop[i] = true }
     for i in 0..old.len() {
-        let out = !to.is_empty() && !carried(mut old[i], to)
-        if !out { out = if old[i].said is .Some(v) { stale(run, s, b, v) } else { true } }
-        if out { bases.insert(old[i].key[0..old[i].base].clone(), true) }
-        drop.push(out)
+        if drop[i] { bases.insert(old[i].key[0..old[i].base].clone(), true) }
     }
     let lines: Vec<Line> = Vec.with_capacity(found.len())
     for v in move found {
@@ -396,6 +409,8 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     } else if !legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, legacy) }
     let sheet = load_drawing_sheet(mut b, text, path)
     if !build.is_empty() { load_structure(mut b, build) }
+    let shapes = pcbnew.rules.outlines(mut b)
+    b.outlines = .Some(move shapes)
     let base = pcbnew.board.extent(b)
     let s = if !cache.entries.is_empty() && cache.entries[0].path == path && cache.entries[0].board.variant == b.variant {
         prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
@@ -448,7 +463,11 @@ priv fn follow_edit(mut cache: DrcCache, area: Option<pcbnew.geom.Box2>, text: s
             if prior.state.authored.get_view(i) is .Some(net) { nets.push(prior.board.nets[net.to_owned()].name.clone()) }
         }
         if !e.gone.is_empty() || !e.added.is_empty() { to = new_numbers(prior.board.items.len(), e.gone, e.added) }
+        // The text need not be copied to be replaced.
+        let source = ""
+        std.mem.swap(mut source, mut prior.board.source)
         let b = prior.board.clone()
+        std.mem.swap(mut source, mut prior.board.source)
         pcbnew.board.cut_back(mut b, prior.base)
         b.ruled_masks.clear()
         for i in prior.state.authored.keys() { if prior.state.authored.get_view(i) is .Some(net) { b.items[i].net = net.to_owned() } }
@@ -458,9 +477,11 @@ priv fn follow_edit(mut cache: DrcCache, area: Option<pcbnew.geom.Box2>, text: s
             return false
         }
         prior.base = pcbnew.board.extent(b)
+        pcbnew.rules.keep_columns(mut b, prior.state.rules, to, pcbnew.board.texts_of(index, b, items))
         prior.index = move index
         for i in items { seen = pcbnew.geom.box_union(seen, b.items[i].bb) }
         let s = prepare_reusing(mut b, prior.project, prior.rules, prior.state, prior.board)
+        pcbnew.rules.drop_columns(mut b)
         prior.board = move b
         prior.state = move s
         change = .Some(Change { items: move items, area: seen, prior_nets: .Some(move nets), translation_only: slide.is_some() })
@@ -600,20 +621,34 @@ priv fn reply(name: str, v: std.json.Value, mut entry: PreparedDrc, slot: u64) -
     encode_drc(name, v, all, report.skipped)
 }
 
-// The initial stream is sorted by key. A subscriber returning that
-// sequence can be compared in place without copying keys into two maps.
-// Fall back to the general path for insertions, removals or reordering.
-priv fn aligned_changes(v: std.json.Value, all: [Sent]) -> Option<Vec<u64>> {
+priv struct News { changed: Vec<u64>, removed: Vec<u64> }
+
+// A stream is sorted by key, and so is what a subscriber that keeps its order sends back. The two are then compared in
+// one pass, without copying keys into maps. Any other order takes the general path.
+priv fn sorted_changes(v: std.json.Value, all: [Sent]) -> Option<News> {
     let .Some(known) = v.get_view("known") else { return .None }
     if known is .Object { keys, values } {
-        if keys.len() != all.len() { return .None }
-        let changed: Vec<u64> = []
+        let news = News { changed: [], removed: [] }
+        let k: u64 = 0
         for i in 0..all.len() {
-            if keys[i] != all[i].key || (i > 0 && keys[i-1] == keys[i]) { return .None }
-            let .Some(rev) = values[i].as_str_view() else { return .None }
-            if rev != all[i].rev { changed.push(i) }
+            while k < keys.len() && keys[k] < all[i].key {
+                if k > 0 && keys[k - 1] >= keys[k] { return .None }
+                news.removed.push(k)
+                k += 1
+            }
+            if k < keys.len() && keys[k] == all[i].key {
+                if k > 0 && keys[k - 1] >= keys[k] { return .None }
+                let .Some(rev) = values[k].as_str_view() else { return .None }
+                if rev != all[i].rev { news.changed.push(i) }
+                k += 1
+            } else { news.changed.push(i) }
         }
-        return .Some(move changed)
+        while k < keys.len() {
+            if k > 0 && keys[k - 1] >= keys[k] { return .None }
+            news.removed.push(k)
+            k += 1
+        }
+        return .Some(move news)
     }
     .None
 }
@@ -626,14 +661,22 @@ priv fn encode_drc(name: str, v: std.json.Value, all: [Sent], skipped: [str]) ->
     let o = std.bytes.Bytes.new()
     o.push_str("{\"ok\":true,\"errors\":$errors,\"warnings\":$warnings")
     let stream = name == "StreamIncrementalDrc"
-    let aligned: Option<Vec<u64>> = if stream { aligned_changes(v, all) } else { .None }
-    if aligned is .Some(changes) {
+    let sorted: Option<News> = if stream { sorted_changes(v, all) } else { .None }
+    if sorted is .Some(news) {
+        let changes = news.changed
         o.push_str(",\"changed\":[")
         for i in 0..changes.len() {
             if i > 0 { o.push_str(",") }
             o.push_str(all[changes[i]].text)
         }
-        o.push_str("],\"removed\":[],\"total\":${all.len()}")
+        o.push_str("],\"removed\":[")
+        if v.get_view("known") is .Some(known) { if known is .Object { keys, .. } {
+            for i in 0..news.removed.len() {
+                if i > 0 { o.push_str(",") }
+                o.push_str(std.json.encode(keys[news.removed[i]]))
+            }
+        } }
+        o.push_str("],\"total\":${all.len()}")
     } else {
         let known: Map<str, str> = Map.new()
         if v.get_view("known") is .Some(k) {

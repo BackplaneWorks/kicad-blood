@@ -584,19 +584,59 @@ pub fn route_local(b: pcbnew.board.Board,dru: str,root: std.json.Value) -> Optio
     .Some(move r)
 }
 
-/// Builds everything rule lookups need. `project` and `dru` may be empty.
-pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
-    let r = blank_rules()
-    let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
-    assign(mut r, b, root)
+/// What rules need of zones and courtyards. No edit of tracks changes it.
+pub struct Outlines {
+    areas: Vec<pcbnew.outline.Area> = []
+    front: Vec<pcbnew.outline.Area> = []
+    back: Vec<pcbnew.outline.Area> = []
+    bad_courtyard: Vec<u64> = []
+    /// The properties of the items that rules asked for the last time, as in `Rules`.
+    columns: Vec<Vec<Val>> = []
+    column_names: Vec<str> = []
+    /// The items that were edited since, each with its own text.
+    edited: Vec<(u64, str)> = []
+}
+
+/// Hands `b`, whose tracks were edited, the properties `r` had read of its items. `to` has their new numbers, or
+/// nothing when they kept them.
+pub fn keep_columns(mut b: pcbnew.board.Board, r: Rules, to: [u64], move edited: Vec<(u64, str)>) {
+    let .Some(kept) = b.outlines.take() else { return }
+    kept.columns = []
+    kept.column_names = r.column_names.clone()
+    for old in r.columns {
+        if to.is_empty() { kept.columns.push(old.clone()) } else {
+            let column: Vec<Val> = Vec.with_capacity(b.items.len())
+            for i in 0..std.num.min(old.len(), to.len()) {
+                if to[i] == NONE { continue }
+                while column.len() < to[i] { column.push(.Undef) }
+                column.push(old[i].clone())
+            }
+            while column.len() < b.items.len() { column.push(.Undef) }
+            kept.columns.push(move column)
+        }
+    }
+    kept.edited = move edited
+    b.outlines = .Some(move kept)
+}
+
+/// They served their purpose once the board is prepared.
+pub fn drop_columns(mut b: pcbnew.board.Board) {
+    let .Some(kept) = b.outlines.take() else { return }
+    kept.columns.clear()
+    kept.column_names.clear()
+    kept.edited.clear()
+    b.outlines = .Some(move kept)
+}
+
+/// Works out the outlines of zones and courtyards; their shapes go to the geometry of the board.
+pub fn outlines(mut b: pcbnew.board.Board) -> Outlines {
+    let r = Outlines {}
     for i in 0..b.items.len() {
         if b.items[i].kind != .Zone { continue }
         let z = b.items[i].sub
         while r.areas.len() <= z { r.areas.push(pcbnew.outline.none()) }
         let rings = pcbnew.triangles.inset(b.zones[z].outline, EPS)
         r.areas[z] = pcbnew.outline.store(mut b.geo, rings, 0)
-        let k = b.zones[z]
-        if k.rule_area && (k.no_tracks || k.no_vias || k.no_pads || k.no_pour || k.no_footprints) { r.keepouts.push(i) }
     }
     for f in 0..b.fps.len() {
         let fp = b.fps[f]
@@ -614,6 +654,25 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
         r.front.push(if fr.rings.is_empty() { pcbnew.outline.none() } else { pcbnew.outline.store_yard(mut b.geo, fr.rings, if fr.open.is_empty() { 5000 } else { 0 }) })
         r.back.push(if bk.rings.is_empty() { pcbnew.outline.none() } else { pcbnew.outline.store_yard(mut b.geo, bk.rings, if bk.open.is_empty() { 5000 } else { 0 }) })
     }
+    r
+}
+
+/// Builds everything rule lookups need. `project` and `dru` may be empty.
+pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
+    let r = blank_rules()
+    let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
+    assign(mut r, b, root)
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Zone { continue }
+        let k = b.zones[b.items[i].sub]
+        if k.rule_area && (k.no_tracks || k.no_vias || k.no_pads || k.no_pour || k.no_footprints) { r.keepouts.push(i) }
+    }
+    let shapes = if b.outlines is .Some(kept) { kept.clone() } else { outlines(mut b) }
+    let Outlines { areas, front, back, bad_courtyard, .. } = move shapes
+    r.areas = move areas
+    r.front = move front
+    r.back = move back
+    r.bad_courtyard = move bad_courtyard
     for i in 0..b.items.len() { r.ties.push(tie_nets(b, i)) }
     assign_components(mut r, b, root)
     load(mut r, b, dru)
