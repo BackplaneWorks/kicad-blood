@@ -3947,6 +3947,9 @@ impl KicadBloodPane {
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
+            return self.route_plan(request, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
