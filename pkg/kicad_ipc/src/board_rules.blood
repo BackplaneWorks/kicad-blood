@@ -201,14 +201,62 @@ priv fn rules_fit(d: Open, dru: str) -> bool {
 
 priv fn layer_of_name(name: str) -> u64 { let n = layer_number(name); if n == 0 { F_CU } else { n } }
 
+/// Use the wire names from the descriptor. Several DrcErrorType names differ
+/// from the corresponding project severity keys.
+priv fn exclusion_enums() -> Map<str, u64> {
+    let values: Map<str, u64> = Map.new()
+    for line in API.split("\n") {
+        if !line.contains(" DRCET_") && !line.contains(" MT_") && !line.contains(" BL_") { continue }
+        let words = line.split(" ")
+        if (try std.num.parse_u64(words[0])).ok() is .Some(n) { values.insert(words[1].clone(), n) }
+    }
+    values
+}
+
+priv fn exclusion_number(v: std.json.Value, names: Map<str, u64>) -> u64 {
+    let name = v.as_str() ?? ""
+    names.lookup(name) ?? std.num.parse_u64(name) ?? v.as_u64() ?? 0
+}
+
+priv fn exclusion_coord(p: std.json.Value, key: str, alias: str) -> i64 {
+    let v = if p.get_view(key).is_some() { json_at(p,key) } else { json_at(p,alias) }
+    std.num.parse_i64(v.as_str() ?? "") ?? v.as_i64() ?? 0
+}
+
+/// Like DRC_EXCLUSION::FromProto, discard transient rule text, description,
+/// severity and excluded state. Only the sort key omits the ratsnest layer.
+priv fn exclusion_marker(m: std.json.Value, names: Map<str, u64>, sorting: bool) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let code = exclusion_number(if m.get_view("error_type").is_some() { json_at(m,"error_type") } else { json_at(m,"errorType") }, names)
+    put_uint(mut o, 1, code)
+    let p = json_at(m, "position")
+    if p.is_object() { put_pos(mut o, 2, Pos { x: exclusion_coord(p,"x_nm","xNm"), y: exclusion_coord(p,"y_nm","yNm") }) }
+    let items = json_at(m, "items")
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { put_id(mut o, 3, js(item.to_owned(), "value")) }
+    }
+    if !sorting || code != 1 { put_uint(mut o, 4, exclusion_number(json_at(m,"layer"), names)) }
+    let kind = if m.get_view("marker_type").is_some() { json_at(m,"marker_type") } else { json_at(m,"markerType") }
+    put_uint(mut o, 9, exclusion_number(kind, names))
+    o
+}
+
 /// The violations a person has excluded, in KiCad's order: by the bytes of what identifies them.
 priv fn exclusions(all: Vec<std.json.Value>) -> Vec<std.bytes.Bytes> {
     let out: Vec<(Vec<u8>, std.bytes.Bytes)> = []
+    let names = if all.any({ e => e.is_object() }) { exclusion_enums() } else { Map<str, u64>.new() }
     for e in all {
         let marker = std.bytes.Bytes.new()
         let sorted = std.bytes.Bytes.new()
         let comment = ""
-        if !e.is_object() {
+        if e.is_object() {
+            comment = js(e, "comment")
+            let m = json_at(e, "marker")
+            if m.is_object() {
+                marker = exclusion_marker(m, names, false)
+                sorted = exclusion_marker(m, names, true)
+            }
+        } else {
             let words: Vec<str> = []
             if e.as_str() is .Some(s) { words.push(s) } else { for i in 0..e.len() { if e.at_view(i) is .Some(v) { words.push(v.as_str() ?? "") } } }
             if words.is_empty() { continue }
@@ -240,7 +288,7 @@ priv fn exclusions(all: Vec<std.json.Value>) -> Vec<std.bytes.Bytes> {
             }
         }
         let x = std.bytes.Bytes.new()
-        put_message(mut x, 1, marker)
+        if !e.is_object() || json_at(e, "marker").is_object() { put_message(mut x, 1, marker) }
         put_text(mut x, 2, comment)
         out.push((sorted.into_vec(), move x))
     }
@@ -253,7 +301,6 @@ priv fn exclusions(all: Vec<std.json.Value>) -> Vec<std.bytes.Bytes> {
 /// GetBoardDesignRules.
 priv fn rules_reply(d: Open) -> Reply needs { std.sys.Fs } {
     let all = design_settings(d)
-    if listed(all, "drc_exclusions").any({ e => e.is_object() }) { return refuse(UNIMPLEMENTED, "GetBoardDesignRules on a board with DRC exclusions of KiCad 11") }
     let setup = board_setup(d) catch { _ => return refuse(INTERNAL, "cannot read the board") }
     let o = std.bytes.Bytes.new()
 
@@ -533,42 +580,42 @@ priv fn br_setup_sides(move setup: kicad_sexpr.Tree, key: str, front: bool, back
     br_setup_set(move setup, key, .List([kicad_sexpr.atom(key), move f, move b]))
 }
 
-priv fn br_drc_exclusion_to_json(raw: [u8]) -> Option<std.json.Value> {
-    let mk = part(raw, 1)
-    let code = uint(mk, 1)
-    let rule_name = ""
-    for c in CHECKS {
-        if c.1 == code && !c.0.is_empty() {
-            rule_name = c.0.clone()
-            break
+priv fn br_drc_exclusion_to_json(raw: [u8], names: Map<str, u64>) -> std.json.Value {
+    let out = std.json.object()
+    if has(raw, 1) {
+        let mk = part(raw, 1)
+        let m = std.json.object()
+        for (field, key, prefix) in [(1u64,"error_type","DRCET_"), (4,"layer","BL_"), (9,"marker_type","MT_")] {
+            let n = uint(mk, field)
+            if n == 0 { continue }
+            let value = std.json.Value.from_i64(n.to_i64())
+            for name in names.keys() {
+                if name.starts_with(prefix) && names.lookup(name) == .Some(n) { value = .Str(name.clone()); break }
+            }
+            m.push(key, value)
         }
-    }
-    if rule_name.is_empty() { return .None }
-    let pos = part(mk, 2)
-    let x = int(pos, 1)
-    let y = int(pos, 2)
-    let ids: Vec<str> = []
-    for sp in every(mk, 3) {
-        let uid = text(mk[sp.from..sp.to], 1)
-        if !uid.is_empty() { ids.push(uid) }
-    }
-    let id1 = if ids.len() > 0 { ids[0].clone() } else { "00000000-0000-0000-0000-000000000000" }
-    let id2 = if ids.len() > 1 { ids[1].clone() } else { "00000000-0000-0000-0000-000000000000" }
-    let line = if rule_name == "copper_sliver" || rule_name == "generic_warning" || rule_name == "generic_error" {
-        let lname = layer_text(uint(mk, 4))
-        "$rule_name|$x|$y|$id1|$lname"
-    } else if rule_name == "starved_thermal" {
-        let lname = layer_text(uint(mk, 4))
-        "$rule_name|$x|$y|$id1|$id2|$lname"
-    } else {
-        "$rule_name|$x|$y|$id1|$id2"
+        if has(mk, 2) {
+            let pos = part(mk, 2)
+            let p = std.json.object()
+            for (field, key) in [(1u64,"x_nm"), (2,"y_nm")] {
+                let n = int(pos, field)
+                if n != 0 { p.push(key, std.json.Value.Str("$n")) }
+            }
+            m.push("position", p.finish())
+        }
+        let items: Vec<std.json.Value> = []
+        for sp in every(mk, 3) {
+            let id = std.json.object()
+            let uid = text(mk[sp.from..sp.to], 1)
+            if !uid.is_empty() { id.push("value", std.json.Value.Str(uid.clone())) }
+            items.push(id.finish())
+        }
+        if !items.is_empty() { m.push("items", json_list(items)) }
+        out.push("marker", m.finish())
     }
     let comment = text(raw, 2)
-    if comment.is_empty() {
-        .Some(std.json.Value.Str(line))
-    } else {
-        .Some(json_list([std.json.Value.Str(line), std.json.Value.Str(comment)]))
-    }
+    if !comment.is_empty() { out.push("comment", std.json.Value.Str(comment.clone())) }
+    out.finish()
 }
 
 /// Native IPC `kiapi.board.commands.SetBoardDesignRules`.
@@ -741,10 +788,9 @@ priv fn handle_set_board_design_rules(mut s: Server, c: Call, body: [u8]) -> Rep
     // 7. exclusions
     let ex_spans = every(rules, 7)
     let ex_list: Vec<std.json.Value> = []
-    for sp in ex_spans {
-        if br_drc_exclusion_to_json(rules[sp.from..sp.to]) is .Some(v) {
-            ex_list.push(move v)
-        }
+    if !ex_spans.is_empty() {
+        let names = exclusion_enums()
+        for sp in ex_spans { ex_list.push(br_drc_exclusion_to_json(rules[sp.from..sp.to], names)) }
     }
     ds_obj = json_with_key(ds_obj, "drc_exclusions", json_list(ex_list))
 
@@ -821,4 +867,26 @@ test "board_rules SetBoardDesignRules updates constraints, sizes, mask, via prot
         assert uint(part(got, 5), 1) == 0
         assert uint(part(got, 5), 7) == 1
     }
+}
+
+test "board_rules structured exclusions retain all ids and deduplicate ratsnest layers" {
+    let raw = r#"{"comment":"checked","marker":{"error_type":"DRCET_UNCONNECTED_ITEMS","position":{"x_nm":"-25","y_nm":19},"items":[{"value":"one"},{"value":"two"},{"value":"three"}],"layer":"BL_F_Cu","marker_type":"MT_RATSNEST","description":"transient","excluded":true}}"#
+    let x = std.json.Value.parse(raw)?
+    let y = std.json.Value.parse(raw.replace("BL_F_Cu","BL_B_Cu"))?
+    let replies = exclusions([x, y])
+    assert replies.len() == 1
+    let msg = replies[0].view_of()
+    let mk = part(msg, 1)
+    assert text(msg, 2) == "checked"
+    assert uint(mk, 1) == 1
+    assert int(part(mk, 2), 1) == -25
+    assert int(part(mk, 2), 2) == 19
+    assert every(mk, 3).len() == 3
+    assert uint(mk, 4) == F_CU
+    assert !has(mk, 6) && !has(mk, 8)
+    assert uint(mk, 9) == 4
+    let saved = br_drc_exclusion_to_json(msg, exclusion_enums())
+    assert js(json_at(saved,"marker"), "layer") == "BL_F_Cu"
+    let again = exclusions([saved])
+    assert again[0].view_of() == msg
 }
