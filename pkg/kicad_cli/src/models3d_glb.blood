@@ -472,6 +472,27 @@ pub fn export_glb_assembly_inner(
     flex: Option<kicad_cli.step.FlexBoard> = .None,
     flex_body: bool = true,
 ) -> (std.bytes.Bytes, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let told: Vec<kicad_cli.export3d.Told> = []
+    glb_told(board_prim, pcb_text, board_dir, aux_x_nm, aux_y_nm, no_dnp, subst_models, drill_origin, selection, format, overlays, flex, flex_body, mut told)
+}
+
+/// The same, with what became of every part in `told`.
+pub fn glb_told(
+    board_prim: Option<GlbPrim>,
+    pcb_text: str,
+    board_dir: str,
+    aux_x_nm: i64,
+    aux_y_nm: i64,
+    no_dnp: bool,
+    subst_models: bool,
+    drill_origin: bool,
+    selection: Selection,
+    format: str,
+    overlays: Vec<GlbPrim>,
+    flex: Option<kicad_cli.step.FlexBoard>,
+    flex_body: bool,
+    mut told: Vec<kicad_cli.export3d.Told>,
+) -> (std.bytes.Bytes, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = if drill_origin { aux_x_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let oy_mm = if drill_origin { aux_y_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let req = pcbnew.models3d.Resolve3DRequest {
@@ -519,11 +540,10 @@ pub fn export_glb_assembly_inner(
         // Match KiCad: skip models whose external/embedded file does not exist on disk
         if !selected(selection,p) { continue }
         if !p.file_exists {
-            if format == "glb" {
-                std.sys.Stdio.write_out(std.bytes.of_str(missing_model_warning(p))) ?? ()
-            }
+            std.sys.Stdio.write_out(std.bytes.of_str(missing_model_warning(p))) ?? ()
             continue
         }
+        told.push(kicad_cli.export3d.Told { uuid: p.footprint_uuid.clone(), reference: p.reference.clone(), index: p.model_index, file: .Some(p.resolved_path.clone()) })
         uses.insert(p.resolved_path.clone(), (uses.lookup(p.resolved_path) ?? 0) + 1)
         let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
@@ -547,6 +567,7 @@ pub fn export_glb_assembly_inner(
     let seed = std.sys.Fs.temp_seed("glb")
     let dir = kicad_cli.paths.join(tmp, "blood-glb-${seed.0}-${seed.1}")
     let ready = jobs.len() > 1 && !helper.is_empty() && (try std.sys.Fs.create_dir_mode(dir,448)).is_ok()
+    let files: Map<str, Option<str>> = Map.new()
     let base: u64 = 0
     while base < jobs.len() {
         let paths: Vec<str> = []
@@ -577,6 +598,7 @@ pub fn export_glb_assembly_inner(
             let prims: Vec<GlbPrim> = []
             let said: Vec<str> = []
             let failed = false
+            let file: Option<str> = .None
             let step = if p.step_path.is_empty() { p.resolved_path.clone() } else { p.step_path.clone() }
             if states[j] is .Ready {
                 if (try std.sys.Fs.read("$dir/$base-$j.glb")).ok() is .Some(bytes) { prims = step_prims(bytes.view_of()) }
@@ -589,7 +611,8 @@ pub fn export_glb_assembly_inner(
                 let made = mesh_part(helper, p, pcb_text, embedded, mut said)
                 prims = made.prims.clone()
                 failed = made.failed
-            }
+                file = made.file.clone()
+            } else { file = .Some(step.clone()) }
             if prims.is_empty() && failed && try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
                 if (try std.sys.Fs.read_text(wrl_path)).ok() is .Some(wrl_text) { prims = parse_wrl_prims(wrl_text) }
             }
@@ -606,10 +629,12 @@ pub fn export_glb_assembly_inner(
                 for _ in 0..times { for line in said { std.sys.Stdio.eprintln(line) } }
                 if prims.is_empty() || kicad_cli.step.pressed_flat(p) { status = 2 }
             }
+            files.insert(p.resolved_path.clone(), file)
             meshes.push(move prims)
         }
         base += paths.len()
     }
+    for k in 0..told.len() { if told[k].file is .Some(named) { told[k].file = files.lookup(named) ?? .None } }
     if ready { std.sys.Fs.remove_tree(dir) ?? () }
 
     if pcb_text.contains("(type extruded)") {
