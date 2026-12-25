@@ -17,15 +17,30 @@ fn point(key: &str, p: XY) -> R<Sexpr> {
 pub(super) fn fresh() -> Sexpr {
     list("uuid", [uuid()])
 }
+/// New UUIDs throughout. A group inside names the new ones of what it has in here.
 pub(super) fn renew(node: &mut Sexpr) {
-    if matches!(node.key(), "uuid" | "tstamp") {
-        *node = fresh();
-        return;
-    }
-    if let Sexpr::List(children) = node {
-        for child in children {
-            renew(child)
+    fn each(n: &mut Sexpr, new: &mut HashMap<String, String>) {
+        if matches!(n.key(), "uuid" | "tstamp") {
+            let made = fresh();
+            new.entry(n.arg(0)).or_insert_with(|| made.arg(0));
+            *n = made;
+        } else if let Sexpr::List(children) = n {
+            children.iter_mut().for_each(|c| each(c, new));
         }
+    }
+    let mut new = HashMap::new();
+    each(node, &mut new);
+    name_members(node, &|m| Some(new.get(m).cloned().unwrap_or(m.to_owned())));
+}
+/// The members of all groups in here by other names. Those without one are left out.
+pub(super) fn name_members(node: &mut Sexpr, name: &dyn Fn(&str) -> Option<String>) {
+    if node.key() == "group" && let Some(members) = node.get_mut("members") {
+        let mut all: Vec<String> = (0..members.items().len() - 1).filter_map(|i| name(&members.arg(i))).collect();
+        // As KiCad files them.
+        all.sort();
+        *members = list("members", all.iter().map(|m| quote(m)));
+    } else if let Sexpr::List(children) = node {
+        children.iter_mut().for_each(|c| name_members(c, name));
     }
 }
 fn position([x, y]: XY, angle: f64) -> R<Sexpr> {
@@ -412,9 +427,6 @@ impl Doc {
                 .ok_or("Use an existing front-side footprint ID or a .kicad_mod path")?;
             self.expression(*t)?
         };
-        if node.get("group").is_some() {
-            return Err("Grouped footprints require member remapping".into());
-        }
         let prev = node
             .at(&["transform", "rotate"])
             .and_then(|n| n.num(0))
@@ -483,6 +495,8 @@ impl Doc {
                 child.items_mut().push(fresh());
             }
         }
+        let there: BTreeSet<String> = node.items().iter().filter_map(|c| Some(c.get("uuid")?.arg(0))).collect();
+        name_members(&mut node, &|m| there.contains(m).then(|| m.to_owned()));
         Ok(node)
     }
 

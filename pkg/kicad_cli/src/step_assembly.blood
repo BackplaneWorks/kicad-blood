@@ -87,6 +87,8 @@ pub const ABORTED: str = "\n** Error building STEP board model. Export aborted. 
 /// Status of an export without a part that KiCad would have in it.
 const LEFT_OUT: u8 = 1
 
+const VRML: str = "Cannot use VRML models when exporting to non-mesh formats."
+
 priv fn step_nm(mm: f64) -> i64 { std.f64.round(mm*1000000.0).to_i64() }
 
 pub fn assembly_step(board: kicad_cli.model.BoardModel, src: str, dir: str, no_dnp: bool, subst: bool,
@@ -134,57 +136,55 @@ pub fn assembly_step(board: kicad_cli.model.BoardModel, src: str, dir: str, no_d
             if !quiet { std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.models3d_glb.missing_model_warning(p))) ?? () }
             continue
         }
-        let path = if p.step_path.is_empty() { p.resolved_path.clone() } else { p.step_path.clone() }
-        if path.lower().ends_with(".wrl") || path.lower().ends_with(".vrml") {
-            // KiCad still writes the partial assembly of a flat board and reports a conversion error.
-            if !quiet { std.sys.Stdio.eprintln("Cannot use VRML models when exporting to non-mesh formats.") }
+        // The scale of the part is for the file the board names. KiCad leaves a packed one and one it takes instead at their size.
+        let said: Vec<str> = []
+        let found: Option<Vec<StepPart>> = .None
+        for path in part_files(p) {
+            let own_size = at_own_size(p)
+            let scale: [f64; 3] = if own_size || p.scale.len() != 3 { [1.0, 1.0, 1.0] } else { [p.scale[0], p.scale[1], p.scale[2]] }
+            let key = "$path ${scale[0]} ${scale[1]} ${scale[2]}"
+            if cache.lookup(key) is .Some(roots) { found = .Some(roots); break }
+            let raw = if embedded.lookup(path) is .Some(span) { kicad_cli.models3d_glb.unpack_step(src[span.0..span.1]) } else { std.sys.Fs.read(path) ?? [] }
+            let file = model_file(path, raw.view_of())
+            if file.holds is .Vrml { said.push(VRML.clone()); break }
+            if file.holds is .Iges(_) { status = LEFT_OUT }
+            why_unread(file, path, mut said)
+            let .Step(text) = file.holds else { continue }
+            if pressed_flat(p) && !file.packed && p.companions.is_empty() {
+                said.push("Scale factor is too small.")
+                if status == 0 { status = 2 }
+            }
+            if scale[0] != 1.0 || scale[1] != 1.0 || scale[2] != 1.0 {
+                text = scaled_step(text, scale) catch { NotScaled { why } => {
+                    said.push("Cannot scale $why in $path.")
+                    status = LEFT_OUT
+                    continue
+                } }
+            }
+            let roots = import_step(mut w, text, h.axis)
+            if roots.is_empty() { said.push("readSTEP() failed on filename '$path'."); continue }
+            cache.insert(key, roots.clone())
+            found = .Some(roots)
+            break
+        }
+        if found is .None && (!p.companions.is_empty() || !said.contains(VRML)) { said.push(if p.companions.is_empty() { "No model for filename '${p.resolved_path}'." } else { VRML.clone() }) }
+        if !quiet { for line in said { std.sys.Stdio.eprintln(line) } }
+        let .Some(roots) = found else {
             if status == 0 { status = 2 }
             failed = p.footprint_uuid.clone()
             continue
         }
-        if !path.lower().ends_with(".step") && !path.lower().ends_with(".stp") {
-            // KiCad also reads IGES and packed STEP.
-            if !quiet { std.sys.Stdio.eprintln("Cannot import $path: only plain STEP models are supported so far.") }
-            status = LEFT_OUT
-            failed = p.footprint_uuid.clone()
-            continue
-        }
-        if !cache.contains(path) {
-            let raw = if embedded.lookup(path) is .Some(span) {
-                kicad_cli.models3d_glb.unpack_step(src[span.0..span.1])
-            } else { std.sys.Fs.read(path) ?? [] }
-            // Some older exporters used local code pages in product labels.
-            let data = std.text.from_utf8_lossy(raw.view_of())
-            let roots = import_step(mut w,data,h.axis)
-            if roots.is_empty() {
-                if !quiet {
-                    std.sys.Stdio.eprintln(if data.starts_with("ISO-10303-21;") { "readSTEP() failed on filename '$path'." } else { "Cannot identify actual file type for '$path'." })
-                    std.sys.Stdio.eprintln("No model for filename '$path'.")
-                }
-                if status == 0 { status = 2 }
-                failed = p.footprint_uuid.clone()
-                continue
-            }
-            cache.insert(path.clone(),move roots)
-        }
-        let m = on_board(flex, p, asm.top_z_mm, asm.bottom_z_mm) catch { pcbnew.structure.Bad { why } => {
+        let m = on_board(flex, p, asm.top_z_mm, asm.bottom_z_mm, true) catch { pcbnew.structure.Bad { why } => {
             if !quiet { std.sys.Stdio.eprintln(why) }
             if status == 0 { status = 2 }
             failed = p.footprint_uuid.clone()
             continue
         } }
-        let sx = std.f64.sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8])
-        let sy = std.f64.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
-        let sz = std.f64.sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10])
-        if !quiet && (std.f64.abs(sx - 1.0) > 1e-4 || std.f64.abs(sy - 1.0) > 1e-4 || std.f64.abs(sz - 1.0) > 1e-4) {
-            let part_name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
-            std.sys.Stdio.write_out(std.bytes.of_str("Warning: 3D model scale for ${part_name} was not applied in STEP export.\n")) ?? ()
-        }
         let pt = if folded { triple(mut w, "CARTESIAN_POINT", m[3], m[7], m[11], 12) } else { emit_pt(mut w,step_nm(m[3]),step_nm(m[7]),step_nm(m[11])) }
         let z = if folded { triple(mut w, "DIRECTION", m[2], m[6], m[10], 15) } else { emit_dir(mut w,m[2],m[6],m[10]) }
         let x = if folded { triple(mut w, "DIRECTION", m[0], m[4], m[8], 15) } else { emit_dir(mut w,m[0],m[4],m[8]) }
         let axis = emit_axis2(mut w,pt,z,x)
-        for part in cache.lookup(path) ?? [] { instances.push((part,axis,p.reference.clone())) }
+        for part in roots { instances.push((part,axis,p.reference.clone())) }
     }
     if folded && status != 0 {
         if !quiet { std.sys.Stdio.eprintln("$ABORTED") }
@@ -203,7 +203,7 @@ pub fn assembly_step(board: kicad_cli.model.BoardModel, src: str, dir: str, no_d
         w.offset_y = 0
     }
     if no_board && instances.is_empty() {
-        if !quiet { std.sys.Stdio.eprintln("No valid PCB assembly") }
+        if !quiet { std.sys.Stdio.eprintln(nothing_made(if file.dest.is_empty() { file.name } else { file.dest }, "STEP")) }
         return ("", 2)
     }
     (finish_occurrences(mut w, h, instances), status)

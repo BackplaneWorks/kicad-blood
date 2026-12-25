@@ -38,6 +38,12 @@ pub struct Model3DPlacement {
     pub file_exists: bool = false
     /// Exact 4x4 row-major transform matrix in mm (matching KiCad STEP/GLB placement)
     pub matrix: Vec<f64> = []
+    /// The same without the scale of the model, which KiCad's exports to CAD formats give the shapes instead.
+    pub pose: Vec<f64> = []
+    /// Scale along the axes of the model as the board has it.
+    pub scale: Vec<f64> = []
+    /// The files that stand in for a VRML model, in the order KiCad tries them. It leaves their size as it is.
+    pub companions: Vec<str> = []
     pub board_x_mm: f64 = 0.0
     pub board_y_mm: f64 = 0.0
     pub board_rot_deg: f64 = 0.0
@@ -231,19 +237,21 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.read(path)).is_ok()
 }
 
-priv fn find_step_companion(path: str) -> str needs { std.sys.Fs } {
+/// The endings KiCad looks for beside a VRML model, best first (`STEP_PCB_MODEL::getModelLabel`).
+const COMPANIONS: [str; 15] = ["stp", "step", "STP", "STEP", "Stp", "Step", "stpz", "stpZ", "STPZ", "step.gz", "stp.gz", "iges", "IGES", "igs", "IGS"]
+
+/// `embedded` has the names of the files kept in the board, for a model that is one of them.
+priv fn companions(path: str, embedded: Set<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
     let lower = path.lower()
-    if lower.ends_with(".step") || lower.ends_with(".stp") || lower.ends_with(".stpz") {
-        return if file_exists(path) { path.clone() } else { "" }
+    if !lower.ends_with(".wrl") && !lower.ends_with(".wrz") { return out }
+    let stem = path[0..path.len() - 4]
+    for ending in COMPANIONS {
+        let other = "${stem}.$ending"
+        let there = if other.starts_with("kicad-embed://") { embedded.contains(other[14..other.len()]) } else { file_exists(other) }
+        if there { out.push(other) }
     }
-    if lower.ends_with(".wrl") || lower.ends_with(".wrz") {
-        let stem = path[0..path.len() - 4]
-        for ext in [".step", ".stp", ".STEP", ".STP", ".stpz", ".STPZ"] {
-            let cand = "${stem}${ext}"
-            if file_exists(cand) { return cand }
-        }
-    }
-    ""
+    out
 }
 
 /// KiCad BuildDefaultStackupList truncates each dielectric to whole nm.
@@ -504,26 +512,35 @@ pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sy
                 let is_emb = raw_path.starts_with("kicad-embed://")
                 let resolved = ""
                 let step_path = ""
+                let others: Vec<str> = []
                 let exists = false
                 if is_emb {
                     let ename = raw_path[14..raw_path.len()].clone()
                     resolved = raw_path.clone()
                     exists = embedded.contains(ename)
+                    if exists && req.substitute_step { others = companions(resolved, embedded) }
                 } else {
                     let (exp, unresolved) = pcbnew.pcb_sync.expand_model_path(normalize_path(raw_path), norm_dir, req.env)
                     resolved = normalize_path(exp)
                     if !unresolved && is_abs_path(resolved) {
                         exists = file_exists(resolved)
                         if req.substitute_step {
-                            step_path = find_step_companion(resolved)
+                            others = companions(resolved, embedded)
+                            let lower = resolved.lower()
+                            if exists && (lower.ends_with(".step") || lower.ends_with(".stp") || lower.ends_with(".stpz")) { step_path = resolved.clone() }
                         }
                     }
                 }
+                if !others.is_empty() { step_path = others[0].clone() }
                 if exists || !step_path.is_empty() { asm.resolved_count += 1 } else { asm.missing_count += 1 }
 
                 let mat = compute_model_matrix(
                     bottom, fp_x - req.origin_x_mm, fp_y - req.origin_y_mm, fp_rot,
                     top_z, bot_z, ox, oy, oz, rx, ry, rz, sx, sy, sz
+                )
+                let pose = compute_model_matrix(
+                    bottom, fp_x - req.origin_x_mm, fp_y - req.origin_y_mm, fp_rot,
+                    top_z, bot_z, ox, oy, oz, rx, ry, rz, 1.0, 1.0, 1.0
                 )
                 asm.placements.push(Model3DPlacement {
                     footprint_uuid: fp_uuid.clone(),
@@ -541,6 +558,9 @@ pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sy
                     embedded: is_emb,
                     file_exists: exists,
                     matrix: move mat,
+                    pose: move pose,
+                    scale: [sx, sy, sz],
+                    companions: move others,
                     board_x_mm: fp_x,
                     board_y_mm: fp_y,
                     board_rot_deg: fp_rot,

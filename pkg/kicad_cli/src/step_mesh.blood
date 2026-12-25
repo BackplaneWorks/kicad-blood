@@ -203,6 +203,49 @@ fn mesh_step(program: str, input: str, embedded: str, linear: str = "0.14") -> V
     result
 }
 
+/// A part as triangles. `failed` when there is a model in its file and nothing here can cut it into triangles.
+struct PartMesh { prims: Vec<GlbPrim>, failed: bool }
+
+fn mesh_part(program: str, p: pcbnew.models3d.Model3DPlacement, src: str, embedded: Map<str, (u64, u64)>, mut said: Vec<str>) -> PartMesh needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let files = kicad_cli.step.part_files(p)
+    if !p.companions.is_empty() { files.push(p.resolved_path.clone()) }
+    let out = PartMesh { prims: [], failed: false }
+    for path in files {
+        let kept = embedded.lookup(path)
+        let raw = if kept is .Some(span) { unpack_step(src[span.0..span.1]) } else { std.sys.Fs.read(path) ?? [] }
+        let file = kicad_cli.step.model_file(path, raw.view_of())
+        if file.holds is .Vrml {
+            out.prims = parse_wrl_prims(std.text.from_utf8_lossy(raw.view_of()))
+            if !out.prims.is_empty() { return out }
+            said.push("readVRML() failed on filename '$path'.")
+            continue
+        }
+        if file.holds is .Iges(_) { out.failed = true }
+        kicad_cli.step.why_unread(file, path, mut said)
+        let .Step(text) = file.holds else { continue }
+        if !kicad_cli.step.whole_step(text) { said.push("readSTEP() failed on filename '$path'."); continue }
+        let lower = path.lower()
+        let as_it_is = kept is .None && !file.packed && (lower.ends_with(".step") || lower.ends_with(".stp"))
+        out.prims = if program.is_empty() { [] } else if as_it_is { mesh_step(program, path, "") } else { mesh_text(program, text) }
+        if !out.prims.is_empty() { return out }
+        out.failed = true
+    }
+    if !out.failed { said.push("No model for filename '${p.resolved_path}'.") }
+    out
+}
+
+/// STEP that is not a file of its own.
+priv fn mesh_text(program: str, text: str) -> Vec<GlbPrim> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("part")
+    let dir = kicad_cli.paths.join(tmp, "blood-part-${seed.0}-${seed.1}")
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return [] }
+    let path = "$dir/model.step"
+    let prims: Vec<GlbPrim> = if (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() { mesh_step(program, path, "") } else { [] }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    prims
+}
+
 /// Triangle coordinates in the STEP model frame, in mm, for multi-board checks.
 pub fn contact_model(path: str) -> Vec<f64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let xyz: Vec<f64> = []
