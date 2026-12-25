@@ -1,23 +1,18 @@
 namespace pcbnew.plan
 
-// Pure-Blood routing plan engine (`plan.proto`, `board_plan.h`, `api_pcb_plan.cpp`):
-// - `<board>.kicad_plan` JSON data model with 500-entry revision history
-// - `get_plan` with `derived` geometric audit (corridor crossings, congestion,
-//   split-plane crossings, missing nets, bus length/skew estimates) and live progress
-// - `propose_plan` (merge / replace_proposed) respecting locked & person-edited items
-// - `update_plan` (`add`, `set`, `delete`, `status`, `progress`) with revision conflict & lock guards
-// - `approve_plan` (person-only approval/rejection by layer or item IDs)
-// - `route_plan_step` & `stop_plan_routing` (step-by-step corridor routing + plane-to-zone promotion)
-// - `verify_plan` (DRC, unrouted, min/max length & skew checks against group targets)
-// - `select_plan_items` (selection validation & active-layer resolution)
+// The routing plan of a board (`board_plan.cpp`, `api_pcb_plan.cpp`), without a board or a server:
+// - the plan as KiCad stores it in `<board>.kicad_plan`: points are [x, y] in millimetres
+// - `propose_plan`, `update_plan`, `approve_plan`, `stop_plan_routing` with KiCad's guards and history
+// - `verify_plan` from measured nets, `audit_board` (warnings and bus lengths), `select_plan_items`
+// Drawing the copper of a corridor is the router's and the live document's work, not this file's.
 
 pub const MAX_HISTORY: u64 = 500
+pub const FORMAT: i64 = 1
 
-@derive(Copy, Eq, std.Json)
-pub struct Pt {
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-}
+/// Track and clearance of KiCad's own default net class, in nm.
+priv const DEFAULT_PITCH: i64 = 400000
+
+pub struct BadPlan { pub why: str }
 
 @derive(std.Json)
 pub struct PlanLayer {
@@ -28,52 +23,51 @@ pub struct PlanLayer {
 }
 
 @derive(std.Json)
-pub struct DiffPairRef {
-    pub pos: str
-    pub neg: str
-}
-
-@derive(std.Json)
 pub struct PlanGroup {
     pub id: str
-    pub name: str = ""
-    pub color: str = "#3b82f6"
+    /// The id when none is given.
+    pub name: Option<str> = .None
+    pub color: str = ""
     pub nets: Vec<str> = []
-    pub diff_pairs: Vec<DiffPairRef> = []
+    /// [positive, negative]
+    pub diff_pairs: Vec<Vec<str>> = []
     pub netclass: str = ""
     pub max_skew: f64 = 0.0
     pub max_length: f64 = 0.0
     pub status: str = "proposed"
     pub locked: bool = false
-    pub author: str = ""
-    pub edited: bool = false
 }
 
 @derive(std.Json)
 pub struct PlanEscape {
-    pub at: Pt = Pt {}
-    pub ref_des: str = ""
+    pub at: Vec<f64>
+    pub ref: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct PlanProgress {
+    pub routed: i64 = 0
+    pub total: i64 = 0
+    pub failed: i64 = 0
 }
 
 @derive(std.Json)
 pub struct PlanCorridor {
     pub id: str
     pub group: str = ""
-    pub layer: str = "F.Cu"
+    pub layer: str
     pub order: i64 = 0
-    pub path: Vec<Pt> = []
+    pub path: Vec<Vec<f64>>
     pub width: f64 = 1.0
     pub from: Vec<str> = []
     pub to: Vec<str> = []
-    pub vias: Vec<Pt> = []
+    pub vias: Vec<Vec<f64>> = []
     pub escapes: Vec<PlanEscape> = []
     pub status: str = "proposed"
     pub locked: bool = false
     pub author: str = ""
     pub notes: Vec<str> = []
-    pub routed: i64 = 0
-    pub total: i64 = 0
-    pub failed: i64 = 0
+    pub progress: PlanProgress = PlanProgress {}
     pub edited: bool = false
 }
 
@@ -81,9 +75,9 @@ pub struct PlanCorridor {
 pub struct PlanPlane {
     pub id: str
     pub net: str = ""
-    pub layer: str = "In1.Cu"
-    pub color: str = "#22c55e"
-    pub outline: Vec<Vec<Pt>> = []
+    pub layer: str
+    pub color: str = ""
+    pub outline: Vec<Vec<Vec<f64>>>
     pub priority: i64 = 0
     pub reference: str = ""
     pub status: str = "proposed"
@@ -95,24 +89,19 @@ pub struct PlanPlane {
 @derive(std.Json)
 pub struct PlanSplit {
     pub id: str
-    pub layer: str = "In1.Cu"
-    pub path: Vec<Pt> = []
+    pub layer: str
+    pub path: Vec<Vec<f64>>
     pub gap: f64 = 0.3
-    pub locked: bool = false
-    pub edited: bool = false
-    pub author: str = ""
 }
 
 @derive(std.Json)
 pub struct PlanNote {
     pub id: str
-    pub at: Pt = Pt {}
+    pub at: Vec<f64>
     pub layer: str = "*"
     pub text: str = ""
     pub author: str = ""
     pub target: str = ""
-    pub locked: bool = false
-    pub edited: bool = false
 }
 
 @derive(std.Json)
@@ -120,11 +109,9 @@ pub struct PlanConstraint {
     pub id: str
     pub kind: str = "free"
     pub target: str = ""
-    pub ref_id: str = ""
+    pub ref: str = ""
     pub author: str = ""
     pub text: str = ""
-    pub locked: bool = false
-    pub edited: bool = false
 }
 
 @derive(std.Json)
@@ -133,12 +120,14 @@ pub struct PlanHistoryEntry {
     pub actor: str = ""
     pub op: str = ""
     pub items: Vec<str> = []
+    pub at: str = ""
 }
 
 @derive(std.Json)
 pub struct PlanDoc {
-    pub version: u64 = 1
+    pub format: i64 = 1
     pub revision: u64 = 0
+    pub board: str = ""
     pub layers: Vec<PlanLayer> = []
     pub groups: Vec<PlanGroup> = []
     pub corridors: Vec<PlanCorridor> = []
@@ -147,7 +136,6 @@ pub struct PlanDoc {
     pub notes: Vec<PlanNote> = []
     pub constraints: Vec<PlanConstraint> = []
     pub history: Vec<PlanHistoryEntry> = []
-    pub routing_corridor: str = ""
 }
 
 @derive(std.Json)
@@ -157,15 +145,17 @@ pub struct AuditIssue {
     pub item_b: str = ""
     pub layer: str = ""
     pub message: str = ""
+    /// Where, in millimetres.
+    pub at: Vec<f64> = [0.0, 0.0]
 }
 
 @derive(std.Json)
 pub struct BusEstimate {
     pub group_id: str
-    pub length_mm: f64
     pub net_count: u64
+    pub min_length_mm: f64
     pub max_length_mm: f64
-    pub exceeds_max_length: bool
+    pub skew_mm: f64
 }
 
 @derive(std.Json)
@@ -188,35 +178,6 @@ pub struct PlanMutResult {
 }
 
 @derive(std.Json)
-pub struct UpdateOp {
-    pub op: str
-    pub kind: str = ""
-    pub id: str = ""
-    pub item_json: str = ""
-    pub status: str = ""
-    pub layer: str = ""
-    pub width: f64 = -1.0
-    pub order: i64 = -1
-    pub text: str = ""
-    pub routed: i64 = 0
-    pub total: i64 = 0
-    pub failed: i64 = 0
-}
-
-@derive(std.Json)
-pub struct RouteStepResult {
-    pub plan: PlanDoc
-    pub done: bool
-    pub stopped: bool
-    pub corridor: str = ""
-    pub routed: i64 = 0
-    pub total: i64 = 0
-    pub failed: i64 = 0
-    pub created: Vec<str> = []
-    pub report_json: str = "{}"
-}
-
-@derive(std.Json)
 pub struct GroupVerifyReport {
     pub group_id: str
     pub ok: bool
@@ -230,6 +191,7 @@ pub struct GroupVerifyReport {
 @derive(std.Json)
 pub struct VerifyPlanResult {
     pub plan: PlanDoc
+    /// Corridors and planes.
     pub verified: Vec<str>
     pub reports: Vec<GroupVerifyReport>
 }
@@ -247,627 +209,495 @@ pub fn is_agent(client: str) -> bool {
     client.starts_with("agent:")
 }
 
-priv fn push_history(mut p: PlanDoc, actor: str, op: str, items: Vec<str>) {
-    p.revision += 1
-    p.history.push(PlanHistoryEntry {
-        revision: p.revision,
-        actor: actor.clone(),
+/// Whole nanometres, as KiCad keeps a plan's lengths.
+priv fn to_nm(mm: f64) -> i64 { pcbnew.geom.round(mm * 1000000.0) }
+priv fn to_mm(nm: i64) -> f64 { nm.to_f64() / 1000000.0 }
+
+priv fn known_status(s: str) -> str fails { BadPlan } {
+    if s.is_empty() { return "proposed" }
+    for name in ["proposed", "approved", "rejected", "routing", "routed", "verified", "failed"] { if s == name { return name.clone() } }
+    fail BadPlan { why: "unknown status '$s'" }
+}
+
+priv fn settle_point(mut p: Vec<f64>) fails { BadPlan } {
+    if p.len() != 2 { fail BadPlan { why: "a point is [x, y] in millimetres" } }
+    p[0] = to_mm(to_nm(p[0]))
+    p[1] = to_mm(to_nm(p[1]))
+}
+
+/// A plan as KiCad reads it: known statuses, whole nanometres, paths and outlines that are ones.
+pub fn settled(raw: PlanDoc) -> PlanDoc fails { BadPlan } {
+    let p = raw.clone()
+    if p.format > FORMAT { fail BadPlan { why: "plan format ${p.format} is newer than this KiCad ($FORMAT)" } }
+    for l in mut p.layers { l.status = known_status(l.status)? }
+    for g in raw.groups { for d in g.diff_pairs { if d.len() < 2 { fail BadPlan { why: "a differential pair is two nets" } } } }
+    for g in mut p.groups {
+        if g.name is .None { g.name = .Some(g.id.clone()) }
+        g.status = known_status(g.status)?
+    }
+    for c in mut p.corridors {
+        c.status = known_status(c.status)?
+        for x in mut c.path { settle_point(mut x)? }
+        for x in mut c.vias { settle_point(mut x)? }
+        for e in mut c.escapes { settle_point(mut e.at)? }
+        if c.path.len() < 2 { fail BadPlan { why: "corridor ${c.id} needs at least two points" } }
+        c.width = to_mm(to_nm(c.width))
+    }
+    for x in mut p.planes {
+        x.status = known_status(x.status)?
+        for ring in mut x.outline { for at in mut ring { settle_point(mut at)? } }
+        if x.outline.is_empty() || x.outline[0].len() < 3 { fail BadPlan { why: "plane ${x.id} needs an outline of 3+ points" } }
+    }
+    for s in mut p.splits {
+        for x in mut s.path { settle_point(mut x)? }
+        s.gap = to_mm(to_nm(s.gap))
+    }
+    for n in mut p.notes { settle_point(mut n.at)? }
+    p
+}
+
+/// Notes the change. A plan that did not change keeps its revision.
+priv fn committed(before: PlanDoc, move next: PlanDoc, client: str, op: str, items: Vec<str>, at: str) -> PlanDoc {
+    next.history = before.history.clone()
+    next.revision = before.revision
+    if std.json.encode(next) == std.json.encode(before) { return next }
+    next.revision += 1
+    next.history.push(PlanHistoryEntry {
+        revision: next.revision,
+        actor: if client.is_empty() { "person" } else { client.clone() },
         op: op.clone(),
-        items: items.clone()
+        items: items.clone(),
+        at: at.clone()
     })
-    if p.history.len() > MAX_HISTORY {
-        let drop_n = p.history.len() - MAX_HISTORY
-        let trimmed: Vec<PlanHistoryEntry> = []
-        for i in drop_n..p.history.len() { trimmed.push(p.history[i].clone()) }
-        p.history = move trimmed
-    }
-}
-
-pub fn person_changed_since(p: PlanDoc, id: str, base: u64) -> bool {
-    for h in p.history {
-        if h.revision <= base { continue }
-        if is_agent(h.actor) { continue }
-        for it in h.items {
-            if it == id { return true }
-        }
-    }
-    false
-}
-
-priv fn all_ids(p: PlanDoc) -> Set<str> {
-    let s: Set<str> = Set.new()
-    for c in p.corridors { let _ = s.insert(c.id.clone()) }
-    for pl in p.planes { let _ = s.insert(pl.id.clone()) }
-    for g in p.groups { let _ = s.insert(g.id.clone()) }
-    for sp in p.splits { let _ = s.insert(sp.id.clone()) }
-    for n in p.notes { let _ = s.insert(n.id.clone()) }
-    for k in p.constraints { let _ = s.insert(k.id.clone()) }
-    s
-}
-
-pub fn new_id(p: PlanDoc, prefix: str) -> str {
-    let used = all_ids(p)
-    let n: u64 = 1
-    while used.contains("${prefix}-${n}") { n += 1 }
-    "${prefix}-${n}"
-}
-
-pub fn corridor_length_mm(c: PlanCorridor) -> f64 {
-    let total = 0.0
-    if c.path.len() < 2 { return 0.0 }
-    for i in 1..c.path.len() {
-        let dx = c.path[i].x - c.path[i - 1].x
-        let dy = c.path[i].y - c.path[i - 1].y
-        total += std.f64.sqrt(dx * dx + dy * dy)
-    }
-    total
-}
-
-priv fn ccw(a: Pt, b: Pt, c: Pt) -> f64 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-}
-
-priv fn segs_intersect(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
-    let d1 = ccw(a, b, c)
-    let d2 = ccw(a, b, d)
-    let d3 = ccw(c, d, a)
-    let d4 = ccw(c, d, b)
-    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) &&
-    ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
-}
-
-priv fn paths_cross(p1: Vec<Pt>, p2: Vec<Pt>) -> bool {
-    if p1.len() < 2 || p2.len() < 2 { return false }
-    for i in 1..p1.len() {
-        for j in 1..p2.len() {
-            if segs_intersect(p1[i - 1], p1[i], p2[j - 1], p2[j]) { return true }
-        }
-    }
-    false
-}
-
-priv fn encode_reasons(pairs: Vec<(str, str)>) -> str {
-    let out = "{"
-    for i in 0..pairs.len() {
-        if i > 0 { out = "${out}," }
-        let k = std.json.encode(pairs[i].0)
-        let v = std.json.encode(pairs[i].1)
-        out = "${out}${k}:${v}"
-    }
-    "${out}}"
-}
-
-/// Compute derived audit & progress against known board net names and copper layer names.
-pub fn compute_derived(p: PlanDoc, board_nets: Vec<str>, stackup_layers: Vec<str>) -> DerivedPlan {
-    let net_set: Set<str> = Set.new()
-    for n in board_nets { let _ = net_set.insert(n.clone()) }
-    let issues: Vec<AuditIssue> = []
-    // 1. Same-layer corridor crossings
-    for i in 0..p.corridors.len() {
-        for j in (i + 1)..p.corridors.len() {
-            let a = p.corridors[i]
-            let b = p.corridors[j]
-            if a.layer == b.layer && paths_cross(a.path, b.path) {
-                issues.push(AuditIssue {
-                    kind: "crossing",
-                    item_a: a.id.clone(),
-                    item_b: b.id.clone(),
-                    layer: a.layer.clone(),
-                    message: "corridors ${a.id} and ${b.id} cross on ${a.layer}"
-                })
-            }
-        }
-    }
-    // 2. Split-plane crossings
-    for c in p.corridors {
-        for sp in p.splits {
-            if paths_cross(c.path, sp.path) {
-                issues.push(AuditIssue {
-                    kind: "split_crossing",
-                    item_a: c.id.clone(),
-                    item_b: sp.id.clone(),
-                    layer: sp.layer.clone(),
-                    message: "corridor ${c.id} crosses split ${sp.id} on ${sp.layer}"
-                })
-            }
-        }
-    }
-    // 3. Missing nets & bus length/congestion estimates
-    let group_idx: Map<str, u64> = Map.new()
-    for i in 0..p.groups.len() { group_idx.insert(p.groups[i].id.clone(), i) }
-    for g in p.groups {
-        for n in g.nets {
-            if !board_nets.is_empty() && !net_set.contains(n) {
-                issues.push(AuditIssue {
-                    kind: "missing_net",
-                    item_a: g.id.clone(),
-                    message: "net '${n}' in group ${g.id} not found on board"
-                })
-            }
-        }
-    }
-    let buses: Vec<BusEstimate> = []
-    let routed_c: u64 = 0
-    for c in p.corridors {
-        if c.status == "routed" || c.status == "verified" { routed_c += 1 }
-        if group_idx.lookup(c.group) is .Some(gi) {
-            let g = p.groups[gi]
-            let n_nets = g.nets.len()
-            let min_needed_mm = n_nets.to_f64() * 0.25
-            if c.width > 0.0 && n_nets > 0 && c.width < min_needed_mm {
-                issues.push(AuditIssue {
-                    kind: "congestion",
-                    item_a: c.id.clone(),
-                    layer: c.layer.clone(),
-                    message: "corridor ${c.id} width ${c.width} mm < needed ${min_needed_mm} mm for ${n_nets} nets"
-                })
-            }
-            let len = corridor_length_mm(c)
-            let over = g.max_length > 0.0 && len > g.max_length
-            buses.push(BusEstimate {
-                group_id: g.id.clone(),
-                length_mm: len,
-                net_count: n_nets,
-                max_length_mm: g.max_length,
-                exceeds_max_length: over
-            })
-        }
-    }
-    DerivedPlan {
-        stackup_layers: stackup_layers.clone(),
-        issues: move issues,
-        buses: move buses,
-        routed_corridors: routed_c,
-        total_corridors: p.corridors.len()
-    }
-}
-
-/// ProposePlan: merge or replace_proposed, preserving locked & person-edited items.
-pub fn propose_plan(current: PlanDoc, proposal: PlanDoc, replace_proposed: bool, client: str) -> PlanMutResult {
-    let next = current.clone()
-    let agent = is_agent(client)
-    if replace_proposed {
-        let keep_c: Vec<PlanCorridor> = []
-        for c in next.corridors {
-            if c.locked || c.edited || c.status != "proposed" || !is_agent(c.author) {
-                keep_c.push(c.clone())
-            }
-        }
-        next.corridors = move keep_c
-        let keep_p: Vec<PlanPlane> = []
-        for pl in next.planes {
-            if pl.locked || pl.edited || pl.status != "proposed" || !is_agent(pl.author) {
-                keep_p.push(pl.clone())
-            }
-        }
-        next.planes = move keep_p
-    }
-    let applied: Vec<str> = []
-    let refused: Vec<str> = []
-    let reasons: Vec<(str, str)> = []
-    // Upsert layers
-    for ly in proposal.layers {
-        let found = false
-        for i in 0..next.layers.len() {
-            if next.layers[i].layer == ly.layer {
-                next.layers[i].role = ly.role.clone()
-                next.layers[i].note = ly.note.clone()
-                found = true
-                break
-            }
-        }
-        if !found { next.layers.push(ly.clone()) }
-    }
-    // Upsert groups
-    for g in proposal.groups {
-        let found_i: Option<u64> = .None
-        for i in 0..next.groups.len() { if next.groups[i].id == g.id { found_i = .Some(i); break } }
-        if found_i is .Some(i) {
-            if agent && next.groups[i].locked {
-                refused.push(g.id.clone())
-                reasons.push((g.id.clone(), "locked by the person"))
-                continue
-            }
-            if agent && next.groups[i].edited {
-                refused.push(g.id.clone())
-                reasons.push((g.id.clone(), "the person edited it"))
-                continue
-            }
-            let item = g.clone()
-            if agent {
-                item.author = client.clone()
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            next.groups[i] = move item
-            applied.push(g.id.clone())
-        } else {
-            let item = g.clone()
-            if item.id.is_empty() { item.id = new_id(next, "g") }
-            if agent {
-                item.author = client.clone()
-                item.edited = false
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            let id = item.id.clone()
-            next.groups.push(move item)
-            applied.push(move id)
-        }
-    }
-    // Upsert corridors
-    for c in proposal.corridors {
-        let found_i: Option<u64> = .None
-        for i in 0..next.corridors.len() { if next.corridors[i].id == c.id { found_i = .Some(i); break } }
-        if found_i is .Some(i) {
-            if agent && next.corridors[i].locked {
-                refused.push(c.id.clone())
-                reasons.push((c.id.clone(), "locked by the person"))
-                continue
-            }
-            if agent && next.corridors[i].edited {
-                refused.push(c.id.clone())
-                reasons.push((c.id.clone(), "the person edited it"))
-                continue
-            }
-            let item = c.clone()
-            if agent {
-                item.author = client.clone()
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            next.corridors[i] = move item
-            applied.push(c.id.clone())
-        } else {
-            let item = c.clone()
-            if item.id.is_empty() { item.id = new_id(next, "c") }
-            if agent {
-                item.author = client.clone()
-                item.edited = false
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            let id = item.id.clone()
-            next.corridors.push(move item)
-            applied.push(move id)
-        }
-    }
-    // Upsert planes
-    for pl in proposal.planes {
-        let found_i: Option<u64> = .None
-        for i in 0..next.planes.len() { if next.planes[i].id == pl.id { found_i = .Some(i); break } }
-        if found_i is .Some(i) {
-            if agent && next.planes[i].locked {
-                refused.push(pl.id.clone())
-                reasons.push((pl.id.clone(), "locked by the person"))
-                continue
-            }
-            if agent && next.planes[i].edited {
-                refused.push(pl.id.clone())
-                reasons.push((pl.id.clone(), "the person edited it"))
-                continue
-            }
-            let item = pl.clone()
-            if agent {
-                item.author = client.clone()
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            next.planes[i] = move item
-            applied.push(pl.id.clone())
-        } else {
-            let item = pl.clone()
-            if item.id.is_empty() { item.id = new_id(next, "p") }
-            if agent {
-                item.author = client.clone()
-                item.edited = false
-                if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-            }
-            let id = item.id.clone()
-            next.planes.push(move item)
-            applied.push(move id)
-        }
-    }
-    push_history(mut next, client, "propose", applied.clone())
-    let rev = next.revision
-    let rj = encode_reasons(reasons)
-    PlanMutResult { plan: move next, revision: rev, applied: move applied, refused: move refused, reasons_json: move rj }
-}
-
-/// UpdatePlan: apply ordered item ops with base-revision conflict & lock guards.
-pub fn update_plan(current: PlanDoc, base: u64, ops: Vec<UpdateOp>, client: str) -> PlanMutResult {
-    let next = current.clone()
-    let eff_base = if base > 0 { base } else { current.revision }
-    let agent = is_agent(client)
-    let applied: Vec<str> = []
-    let refused: Vec<str> = []
-    let reasons: Vec<(str, str)> = []
-
-    for op in ops {
-        if op.op == "add" {
-            if op.kind == "corridor" {
-                let dec: Option<PlanCorridor> = try { Option.Some(std.json.decode<PlanCorridor>(op.item_json)?) } catch { std.json.Bad { .. } => Option.None }
-                let .Some(item) = dec else {
-                    refused.push("add"); reasons.push(("add", "invalid corridor JSON")); continue
-                }
-                if item.id.is_empty() || all_ids(next).contains(item.id) { item.id = new_id(next, "c") }
-                if agent {
-                    item.author = client.clone(); item.edited = false
-                    if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-                }
-                let id = item.id.clone()
-                next.corridors.push(move item)
-                applied.push(move id)
-            } else if op.kind == "plane" {
-                let dec: Option<PlanPlane> = try { Option.Some(std.json.decode<PlanPlane>(op.item_json)?) } catch { std.json.Bad { .. } => Option.None }
-                let .Some(item) = dec else {
-                    refused.push("add"); reasons.push(("add", "invalid plane JSON")); continue
-                }
-                if item.id.is_empty() || all_ids(next).contains(item.id) { item.id = new_id(next, "p") }
-                if agent {
-                    item.author = client.clone(); item.edited = false
-                    if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-                }
-                let id = item.id.clone()
-                next.planes.push(move item)
-                applied.push(move id)
-            } else if op.kind == "group" {
-                let dec: Option<PlanGroup> = try { Option.Some(std.json.decode<PlanGroup>(op.item_json)?) } catch { std.json.Bad { .. } => Option.None }
-                let .Some(item) = dec else {
-                    refused.push("add"); reasons.push(("add", "invalid group JSON")); continue
-                }
-                if item.id.is_empty() || all_ids(next).contains(item.id) { item.id = new_id(next, "g") }
-                if agent {
-                    item.author = client.clone(); item.edited = false
-                    if item.status == "approved" || item.status == "verified" { item.status = "proposed" }
-                }
-                let id = item.id.clone()
-                next.groups.push(move item)
-                applied.push(move id)
-            } else if op.kind == "split" {
-                let dec: Option<PlanSplit> = try { Option.Some(std.json.decode<PlanSplit>(op.item_json)?) } catch { std.json.Bad { .. } => Option.None }
-                let .Some(item) = dec else {
-                    refused.push("add"); reasons.push(("add", "invalid split JSON")); continue
-                }
-                if item.id.is_empty() || all_ids(next).contains(item.id) { item.id = new_id(next, "s") }
-                if agent { item.author = client.clone(); item.edited = false }
-                let id = item.id.clone()
-                next.splits.push(move item)
-                applied.push(move id)
-            } else if op.kind == "note" {
-                let dec: Option<PlanNote> = try { Option.Some(std.json.decode<PlanNote>(op.item_json)?) } catch { std.json.Bad { .. } => Option.None }
-                let .Some(item) = dec else {
-                    refused.push("add"); reasons.push(("add", "invalid note JSON")); continue
-                }
-                if item.id.is_empty() || all_ids(next).contains(item.id) { item.id = new_id(next, "n") }
-                if agent { item.author = client.clone(); item.edited = false }
-                let id = item.id.clone()
-                next.notes.push(move item)
-                applied.push(move id)
-            } else {
-                refused.push("add"); reasons.push(("add", "add needs kind and item"))
-            }
-            continue
-        }
-
-        // Locate existing corridor by id (primary mutable target for set/delete/status/progress)
-        let ci: Option<u64> = .None
-        for i in 0..next.corridors.len() { if next.corridors[i].id == op.id { ci = .Some(i); break } }
-        let .Some(idx) = ci else {
-            refused.push(op.id.clone()); reasons.push((op.id.clone(), "no such item")); continue
-        }
-        if agent && next.corridors[idx].locked {
-            refused.push(op.id.clone()); reasons.push((op.id.clone(), "locked by the person")); continue
-        }
-        if agent && person_changed_since(current, op.id, eff_base) {
-            refused.push(op.id.clone())
-            reasons.push((op.id.clone(), "the person changed it after revision ${eff_base}; get the plan again and keep their edit"))
-            continue
-        }
-        if op.op == "set" {
-            if !op.layer.is_empty() { next.corridors[idx].layer = op.layer.clone() }
-            if op.width >= 0.0 { next.corridors[idx].width = op.width }
-            if op.order >= 0 { next.corridors[idx].order = op.order }
-            if agent {
-                if next.corridors[idx].status == "approved" || next.corridors[idx].status == "verified" {
-                    next.corridors[idx].status = "proposed"
-                }
-            } else {
-                next.corridors[idx].edited = true
-            }
-            applied.push(op.id.clone())
-        } else if op.op == "delete" {
-            if agent && next.corridors[idx].author == "person" {
-                refused.push(op.id.clone()); reasons.push((op.id.clone(), "the person made it")); continue
-            }
-            let keep: Vec<PlanCorridor> = []
-            for k in 0..next.corridors.len() { if k != idx { keep.push(next.corridors[k].clone()) } }
-            next.corridors = move keep
-            applied.push(op.id.clone())
-        } else if op.op == "status" {
-            if agent && (op.status == "approved" || op.status == "verified") {
-                refused.push(op.id.clone())
-                reasons.push((op.id.clone(), "approval is the person's (ApprovePlan); verification is VerifyPlan's"))
-                continue
-            }
-            next.corridors[idx].status = op.status.clone()
-            applied.push(op.id.clone())
-        } else if op.op == "progress" {
-            next.corridors[idx].routed = op.routed
-            next.corridors[idx].total = op.total
-            next.corridors[idx].failed = op.failed
-            applied.push(op.id.clone())
-        } else {
-            refused.push(op.id.clone()); reasons.push((op.id.clone(), "unknown op '${op.op}'"))
-        }
-    }
-    push_history(mut next, client, "update", applied.clone())
-    let rev = next.revision
-    let rj = encode_reasons(reasons)
-    PlanMutResult { plan: move next, revision: rev, applied: move applied, refused: move refused, reasons_json: move rj }
-}
-
-/// ApprovePlan: person-only approval or rejection of a layer or item IDs.
-pub fn approve_plan(current: PlanDoc, layer: str, ids: Vec<str>, approve: bool, client: str) -> PlanMutResult {
-    if is_agent(client) {
-        return PlanMutResult {
-            plan: current.clone(),
-            revision: current.revision,
-            applied: [],
-            refused: [],
-            error: "approval is the person's: ask them to approve it"
-        }
-    }
-    let next = current.clone()
-    let target_status = if approve { "approved" } else { "rejected" }
-    let id_set: Set<str> = Set.new()
-    for id in ids { let _ = id_set.insert(id.clone()) }
-    let applied: Vec<str> = []
-    if !layer.is_empty() {
-        for i in 0..next.layers.len() {
-            if next.layers[i].layer == layer {
-                next.layers[i].status = target_status.clone()
-                applied.push(layer.clone())
-            }
-        }
-    }
-    for i in 0..next.corridors.len() {
-        if (!layer.is_empty() && next.corridors[i].layer == layer) || id_set.contains(next.corridors[i].id) {
-            next.corridors[i].status = target_status.clone()
-            applied.push(next.corridors[i].id.clone())
-        }
-    }
-    for i in 0..next.planes.len() {
-        if (!layer.is_empty() && next.planes[i].layer == layer) || id_set.contains(next.planes[i].id) {
-            next.planes[i].status = target_status.clone()
-            applied.push(next.planes[i].id.clone())
-        }
-    }
-    for i in 0..next.groups.len() {
-        if id_set.contains(next.groups[i].id) {
-            next.groups[i].status = target_status.clone()
-            applied.push(next.groups[i].id.clone())
-        }
-    }
-    push_history(mut next, client, if approve { "approve" } else { "reject" }, applied.clone())
-    let rev = next.revision
-    PlanMutResult { plan: move next, revision: rev, applied: move applied, refused: [] }
-}
-
-/// StopPlanRouting: moves active routing corridors back to "proposed".
-pub fn stop_plan_routing(current: PlanDoc, client: str) -> PlanDoc {
-    let next = current.clone()
-    let changed: Vec<str> = []
-    for i in 0..next.corridors.len() {
-        if next.corridors[i].status == "routing" {
-            next.corridors[i].status = "proposed"
-            changed.push(next.corridors[i].id.clone())
-        }
-    }
-    next.routing_corridor = ""
-    if !changed.is_empty() {
-        push_history(mut next, client, "stop", changed)
-    }
+    while next.history.len() > MAX_HISTORY { let _ = next.history.try_remove(0) }
     next
 }
 
-/// RoutePlan: route up to `max_nets` (default 4) of the next approved corridor in order,
-/// or promote approved planes to routed zones once all corridors are done.
-pub fn route_plan_step(current: PlanDoc, only_ids: Vec<str>, max_nets: i64, client: str) -> RouteStepResult {
-    let next = current.clone()
-    let limit = if max_nets > 0 { max_nets } else { 4 }
-    let only: Set<str> = Set.new()
-    for id in only_ids { let _ = only.insert(id.clone()) }
-
-    // Check if previously active corridor was moved back to "proposed" (stopped)
-    if !next.routing_corridor.is_empty() {
-        for c in next.corridors {
-            if c.id == next.routing_corridor && c.status == "proposed" {
-                next.routing_corridor = ""
-                return RouteStepResult { plan: move next, done: true, stopped: true }
-            }
-        }
-    }
-
-    // Pick next corridor: one currently "routing", else lowest `order` among "approved"
-    let best_i: Option<u64> = .None
-    for i in 0..next.corridors.len() {
-        let c = next.corridors[i]
-        if !only.is_empty() && !only.contains(c.id) { continue }
-        if c.status != "routing" && c.status != "approved" { continue }
-        if best_i is .None {
-            best_i = .Some(i)
-        } else if best_i is .Some(bi) {
-            let b = next.corridors[bi]
-            let c_rt = c.status == "routing"
-            let b_rt = b.status == "routing"
-            if (c_rt && !b_rt) || (c_rt == b_rt && c.order < b.order) {
-                best_i = .Some(i)
-            }
-        }
-    }
-
-    let .Some(ci) = best_i else {
-        // Corridors done: promote approved planes to routed zones
-        let created: Vec<str> = []
-        let changed: Vec<str> = []
-        for i in 0..next.planes.len() {
-            if !only.is_empty() && !only.contains(next.planes[i].id) { continue }
-            if next.planes[i].status != "approved" { continue }
-            if next.planes[i].net.is_empty() || next.planes[i].outline.is_empty() {
-                next.planes[i].status = "failed"
-            } else {
-                next.planes[i].status = "routed"
-                created.push("zone:plan:${next.planes[i].id}")
-            }
-            changed.push(next.planes[i].id.clone())
-        }
-        next.routing_corridor = ""
-        if !changed.is_empty() { push_history(mut next, client, "route", changed) }
-        return RouteStepResult { plan: move next, done: true, stopped: false, created: move created }
-    }
-
-    // Determine total nets for this corridor from its group
-    let total_nets = next.corridors[ci].total
-    if total_nets <= 0 {
-        for g in next.groups {
-            if g.id == next.corridors[ci].group {
-                total_nets = g.nets.len().to_i64()
-                break
-            }
-        }
-    }
-    if total_nets < 0 { total_nets = 0 }
-    next.corridors[ci].total = total_nets
-    next.corridors[ci].status = "routing"
-    next.routing_corridor = next.corridors[ci].id.clone()
-
-    let already = next.corridors[ci].routed
-    let remaining = if total_nets > already { total_nets - already } else { 0 }
-    let step_n = if remaining > limit { limit } else { remaining }
-    let created: Vec<str> = []
-    for k in 0..step_n {
-        created.push("track:${next.corridors[ci].id}:${already + k}")
-    }
-    next.corridors[ci].routed = already + step_n
-    if next.corridors[ci].routed >= total_nets {
-        next.corridors[ci].status = if next.corridors[ci].failed == 0 { "routed" } else { "failed" }
-        next.routing_corridor = ""
-    }
-    let cid = next.corridors[ci].id.clone()
-    let r_cnt = next.corridors[ci].routed
-    let f_cnt = next.corridors[ci].failed
-    let st = next.corridors[ci].status.clone()
-    push_history(mut next, client, "route", [cid.clone()])
-    let rep = "{\"${cid}\":{\"state\":\"${st}\",\"routed\":${r_cnt},\"total\":${total_nets}}}"
-    RouteStepResult {
-        plan: move next,
-        done: false,
-        stopped: false,
-        corridor: move cid,
-        routed: r_cnt,
-        total: total_nets,
-        failed: f_cnt,
-        created: move created,
-        report_json: move rep
-    }
+pub fn person_changed_since(p: PlanDoc, id: str, base: u64) -> bool {
+    for h in p.history { if h.revision > base && h.actor == "person" && h.items.contains(id) { return true } }
+    false
 }
 
+/// `reasons` as a JSON object and the ids in it, in order.
+priv fn refusals(reasons: Map<str, str>) -> (Vec<str>, str) {
+    let ids = reasons.keys()
+    ids.sort()
+    let o = std.json.object()
+    for id in ids { o.push(id, std.json.Value.Str { value: reasons.lookup(id) ?? "" }) }
+    (ids, o.finish().encode())
+}
+
+priv fn failed(p: PlanDoc, why: str) -> PlanMutResult {
+    PlanMutResult { plan: p.clone(), revision: p.revision, applied: [], refused: [], error: why.clone() }
+}
+
+priv fn answer(move p: PlanDoc, move applied: Vec<str>, reasons: Map<str, str>) -> PlanMutResult {
+    let (refused, reasons_json) = refusals(reasons)
+    let revision = p.revision
+    PlanMutResult { plan: move p, revision, applied: move applied, refused, reasons_json }
+}
+
+/// Whether a proposal may take the place of the item: notes it in `applied`, or why not in `reasons`.
+priv fn open_to(id: str, locked: bool, edited: bool, mut applied: Vec<str>, mut reasons: Map<str, str>) -> bool {
+    if locked { reasons.insert(id.clone(), "locked by the person"); return false }
+    if edited { reasons.insert(id.clone(), "edited by the person; their version stays"); return false }
+    applied.push(id.clone())
+    true
+}
+
+/// ProposePlan: never replaces what the person locked, edited or wrote, and approves nothing.
+pub fn propose_plan(current: PlanDoc, proposal: PlanDoc, replace_proposed: bool, client: str, at: str) -> PlanMutResult {
+    let before = settled(current) catch { BadPlan { why } => return failed(current, "invalid plan: $why") }
+    let sent = settled(proposal) catch { BadPlan { why } => return failed(current, "invalid plan: $why") }
+    let next = before.clone()
+    let applied: Vec<str> = []
+    let reasons: Map<str, str> = Map.new()
+    if replace_proposed {
+        next.corridors.retain { c => c.status != "proposed" || c.locked || c.edited || c.author == "person" }
+        next.planes.retain { p => p.status != "proposed" || p.locked || p.edited || p.author == "person" }
+    }
+    for g in sent.groups {
+        let i = next.groups.find_index { x => x.id == g.id } ?? next.groups.len()
+        let old = i < next.groups.len()
+        if !open_to(g.id, old && next.groups[i].locked, false, mut applied, mut reasons) { continue }
+        if old { next.groups[i] = g.clone() } else { next.groups.push(g.clone()) }
+    }
+    for x in sent.corridors {
+        let c = x.clone()
+        if c.author.is_empty() { c.author = client.clone() }
+        if c.status == "approved" || c.status == "verified" { c.status = "proposed" }
+        let i = next.corridors.find_index { x => x.id == c.id } ?? next.corridors.len()
+        let old = i < next.corridors.len()
+        if !open_to(c.id, old && next.corridors[i].locked, old && next.corridors[i].edited, mut applied, mut reasons) { continue }
+        if old { next.corridors[i] = move c } else { next.corridors.push(move c) }
+    }
+    for x in sent.planes {
+        let p = x.clone()
+        if p.author.is_empty() { p.author = client.clone() }
+        if p.status == "approved" || p.status == "verified" { p.status = "proposed" }
+        let i = next.planes.find_index { x => x.id == p.id } ?? next.planes.len()
+        let old = i < next.planes.len()
+        if !open_to(p.id, old && next.planes[i].locked, old && next.planes[i].edited, mut applied, mut reasons) { continue }
+        if old { next.planes[i] = move p } else { next.planes.push(move p) }
+    }
+    for s in sent.splits {
+        let i = next.splits.find_index { x => x.id == s.id } ?? next.splits.len()
+        if i < next.splits.len() { next.splits[i] = s.clone() } else { next.splits.push(s.clone()) }
+        applied.push(s.id.clone())
+    }
+    for x in sent.notes {
+        let n = x.clone()
+        if n.author.is_empty() { n.author = client.clone() }
+        // KiCad asks the sent note who its author is, and so lets an agent replace the person's.
+        let i = next.notes.find_index { x => x.id == n.id } ?? next.notes.len()
+        let old = i < next.notes.len()
+        if !open_to(n.id, false, old && next.notes[i].author == "person", mut applied, mut reasons) { continue }
+        if old { next.notes[i] = move n } else { next.notes.push(move n) }
+    }
+    for l in sent.layers {
+        if next.layers.find_index({ x => x.layer == l.layer }) is .Some(i) {
+            next.layers[i].role = l.role.clone()
+            next.layers[i].note = l.note.clone()
+        } else {
+            let fresh = l.clone()
+            fresh.status = "proposed"
+            next.layers.push(move fresh)
+        }
+    }
+    answer(committed(before, next, client, "propose", applied, at), applied, reasons)
+}
+
+/// The arrays that hold items with ids, in the order an id is looked up.
+priv const ARRAYS: [str; 6] = ["corridors", "planes", "groups", "splits", "notes", "constraints"]
+priv const PREFIXES: [str; 6] = ["c", "p", "g", "s", "n", "k"]
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn flag_at(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn count_at(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+/// `v` with `value` under `key`, or without the key when there is none.
+priv fn with_key(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { o.push(keys[i], values[i].clone()) } }
+    }
+    if value is .Some(x) { o.push(key, x.clone()) }
+    o.finish()
+}
+
+priv fn with_text(v: std.json.Value, key: str, s: str) -> std.json.Value { with_key(v, key, .Some(std.json.Value.Str { value: s.clone() })) }
+
+/// RFC 7396: a null takes the key away, an object is merged, anything else replaces.
+priv fn merged(old: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    if !patch.is_object() { return patch.clone() }
+    let out = if old.is_object() { old.clone() } else { std.json.object().finish() }
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { out = with_key(out, keys[i], .None); continue }
+            let was = if out.get_view(keys[i]) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+            out = with_key(out, keys[i], .Some(merged(was, values[i])))
+        }
+    }
+    out
+}
+
+/// A null under a key counts as no key.
+priv fn without_nulls(v: std.json.Value) -> std.json.Value {
+    if v.is_array() {
+        let list: Vec<std.json.Value> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { list.push(without_nulls(x.to_owned())) } }
+        return .List { items: move list.items }
+    }
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            o.push(keys[i], without_nulls(values[i]))
+        }
+        return o.finish()
+    }
+    v.clone()
+}
+
+/// The items of a plan as JSON, one list for each of ARRAYS.
+priv struct Rows { lists: Vec<Vec<std.json.Value>> }
+
+priv fn Rows.of(p: PlanDoc) -> Rows {
+    let r = Rows { lists: [] }
+    let doc = std.json.Value.parse(std.json.encode(p)) ?? std.json.Value.Null
+    for name in ARRAYS {
+        let list: Vec<std.json.Value> = []
+        if doc.get_view(name) is .Some(v) { for i in 0..v.len() { if v.at_view(i) is .Some(x) { list.push(x.to_owned()) } } }
+        r.lists.push(move list)
+    }
+    r
+}
+
+priv fn Rows.find(r: Rows, id: str) -> Option<(u64, u64)> {
+    for a in 0..r.lists.len() { for i in 0..r.lists[a].len() { if text_at(r.lists[a][i], "id") == id { return .Some((a, i)) } } }
+    .None
+}
+
+priv fn Rows.new_id(r: Rows, prefix: str) -> str {
+    let n: u64 = 1
+    while r.find("$prefix-$n").is_some() { n += 1 }
+    "$prefix-$n"
+}
+
+/// `p` with these items.
+priv fn Rows.plan(r: Rows, p: PlanDoc) -> PlanDoc fails { BadPlan } {
+    let doc = std.json.Value.parse(std.json.encode(p)) ?? std.json.Value.Null
+    for a in 0..ARRAYS.len() {
+        let list = r.lists[a].clone()
+        doc = with_key(doc, ARRAYS[a], .Some(std.json.Value.List { items: move list.items }))
+    }
+    let raw = std.json.decode<PlanDoc>(doc.encode()) catch { std.json.Bad { .. } => fail BadPlan { why: "an item lacks a needed value or has one of the wrong kind" } }
+    settled(raw)?
+}
+
+/// One op: the id it applied to, or why it was refused.
+priv fn Rows.apply(mut r: Rows, current: PlanDoc, op: std.json.Value, base: u64, client: str) -> str fails { BadPlan } {
+    let agent = is_agent(client)
+    let act = text_at(op, "op")
+    let id = text_at(op, "id")
+    if act == "add" {
+        let kind = text_at(op, "kind")
+        let a = ARRAYS.len()
+        for i in 0..ARRAYS.len() { if ARRAYS[i] == "${kind}s" { a = i } }
+        let given = if op.get_view("item") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+        if a == ARRAYS.len() || !given.is_object() { fail BadPlan { why: "add needs kind and item" } }
+        let item = without_nulls(given)
+        let name = text_at(item, "id")
+        if name.is_empty() || r.find(name).is_some() { name = r.new_id(PREFIXES[a]); item = with_text(item, "id", name) }
+        if agent {
+            item = with_text(item, "author", client)
+            item = with_key(item, "edited", .Some(std.json.Value.Bool { value: false }))
+            let status = text_at(item, "status")
+            if status == "approved" || status == "verified" { item = with_text(item, "status", "proposed") }
+        }
+        r.lists[a].push(move item)
+        return name
+    }
+    let .Some((a, i)) = r.find(id) else { fail BadPlan { why: "no such item" } }
+    let item = r.lists[a][i].clone()
+    if agent && flag_at(item, "locked") { fail BadPlan { why: "locked by the person" } }
+    if agent && person_changed_since(current, id, base) {
+        fail BadPlan { why: "the person changed it after revision $base; get the plan again and keep their edit" }
+    }
+    if act == "set" {
+        let fields = if op.get_view("fields") is .Some(x) { x.to_owned() } else { std.json.object().finish() }
+        if agent { for key in ["status", "locked", "edited", "author", "id"] { fields = with_key(fields, key, .None) } }
+        let was = text_at(item, "status")
+        let next = merged(item, fields)
+        // A changed approved item needs approval again.
+        if agent && (was == "approved" || was == "verified") { next = with_text(next, "status", "proposed") }
+        r.lists[a][i] = move next
+    } else if act == "delete" {
+        if agent && text_at(item, "author") == "person" { fail BadPlan { why: "the person made it" } }
+        let _ = r.lists[a].try_remove(i)
+    } else if act == "status" {
+        let status = text_at(op, "status")
+        if agent && (status == "approved" || status == "verified") {
+            fail BadPlan { why: "approval is the person's (ApprovePlan); verification is VerifyPlan's" }
+        }
+        r.lists[a][i] = with_text(item, "status", status)
+    } else if act == "progress" {
+        let o = std.json.object()
+        for key in ["routed", "total", "failed"] { o.push(key, std.json.Value.from_i64(count_at(op, key))) }
+        r.lists[a][i] = with_key(item, "progress", .Some(o.finish()))
+    } else {
+        fail BadPlan { why: "unknown op '$act'" }
+    }
+    id
+}
+
+/// UpdatePlan. `ops` is a JSON array of {op: add|set|delete|status|progress, id, kind, item, fields, ...};
+/// `base` is the revision they were made on, 0 for the current one.
+pub fn update_plan(current: PlanDoc, base: u64, ops: std.json.Value, client: str, at: str) -> PlanMutResult {
+    if !ops.is_array() { return failed(current, "ops are a JSON array") }
+    let before = settled(current) catch { BadPlan { why } => return failed(current, "invalid plan: $why") }
+    let since = if base > 0 { base } else { before.revision }
+    let rows = Rows.of(before)
+    let applied: Vec<str> = []
+    let reasons: Map<str, str> = Map.new()
+    for i in 0..ops.len() {
+        let .Some(op) = ops.at_view(i) else { continue }
+        let v = op.to_owned()
+        let id = rows.apply(before, v, since, client) catch {
+            BadPlan { why } => {
+                let name = text_at(v, "id")
+                reasons.insert(if name.is_empty() && text_at(v, "op") == "add" { "add" } else { name }, why)
+                continue
+            }
+        }
+        applied.push(id)
+    }
+    let next = rows.plan(before) catch { BadPlan { why } => return failed(before, "the ops make an invalid plan: $why") }
+    answer(committed(before, next, client, "update", applied, at), applied, reasons)
+}
+
+/// ApprovePlan: the person's verdict on a layer and on items; a group's goes to its proposed corridors too.
+pub fn approve_plan(current: PlanDoc, layer: str, ids: Vec<str>, approve: bool, client: str, at: str) -> PlanMutResult {
+    if is_agent(client) { return failed(current, "approval is the person's: ask them to approve it in KiCad or in Backplane") }
+    let before = settled(current) catch { BadPlan { why } => return failed(current, "invalid plan: $why") }
+    let next = before.clone()
+    let status = if approve { "approved" } else { "rejected" }
+    let named: Vec<str> = []
+    if !layer.is_empty() {
+        if next.layers.find_index({ l => l.layer == layer }) is .Some(i) { next.layers[i].status = status.clone() }
+        else { next.layers.push(PlanLayer { layer: layer.clone(), status: status.clone() }) }
+        for c in mut next.corridors { if c.layer == layer && judged(c.status) { c.status = status.clone() } }
+        for p in mut next.planes { if p.layer == layer && judged(p.status) { p.status = status.clone() } }
+        named.push(layer.clone())
+    }
+    for id in ids {
+        if next.corridors.find_index({ c => c.id == id }) is .Some(i) { next.corridors[i].status = status.clone() }
+        else if next.planes.find_index({ p => p.id == id }) is .Some(i) { next.planes[i].status = status.clone() }
+        else if next.groups.find_index({ g => g.id == id }) is .Some(i) {
+            next.groups[i].status = status.clone()
+            for c in mut next.corridors { if c.group == id && c.status == "proposed" { c.status = status.clone() } }
+        } else { continue }
+        named.push(id.clone())
+    }
+    // The host speaks for the person.
+    answer(committed(before, next, "", if approve { "approve" } else { "reject" }, named, at), named, Map.new())
+}
+
+/// A layer's verdict reaches what is not yet copper.
+priv fn judged(status: str) -> bool { status == "proposed" || status == "approved" || status == "rejected" }
+
+/// StopPlanRouting: back to planning with everything approved or half routed.
+pub fn stop_plan_routing(current: PlanDoc, client: str, at: str) -> PlanDoc {
+    let before = settled(current) catch { BadPlan { .. } => return current.clone() }
+    let next = before.clone()
+    for c in mut next.corridors { if c.status == "routing" || c.status == "approved" { c.status = "proposed" } }
+    committed(before, next, client, "replan", [], at)
+}
+
+priv fn place(p: Vec<f64>) -> pcbnew.geom.P { pcbnew.geom.pt(to_nm(p[0]), to_nm(p[1])) }
+
+/// Where the first of `a`'s segments that meets `b` does.
+priv fn first_meeting(a: Vec<Vec<f64>>, b: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+    for i in 1..a.len() {
+        for j in 1..b.len() {
+            if pcbnew.parts.meet(place(a[i - 1]), place(a[i]), place(b[j - 1]), place(b[j])) is .Some(p) { return .Some([to_mm(p.x), to_mm(p.y)]) }
+        }
+    }
+    .None
+}
+
+/// The nearest of the parts' pads on the net to a corridor's end, 0 when there is none.
+priv fn reach(pads: Map<str, Vec<pcbnew.geom.P>>, refs: Vec<str>, net: str, end: pcbnew.geom.P) -> i64 {
+    let best: Option<i64> = .None
+    for ref in refs {
+        let .Some(list) = pads.lookup("$ref\n$net") else { continue }
+        for p in list {
+            let d = pcbnew.parts.whole_length(end, p)
+            if best is .Some(b) { if b <= d { continue } }
+            best = .Some(d)
+        }
+    }
+    best ?? 0
+}
+
+/// PLAN_AUDIT::Run. `nets` are the board's, `pitch` its default track and clearance in nm,
+/// `pads` by "reference, line feed, net".
+priv fn audit(p: PlanDoc, nets: Set<str>, pitch: i64, pads: Map<str, Vec<pcbnew.geom.P>>, layers: Vec<str>) -> DerivedPlan {
+    let issues: Vec<AuditIssue> = []
+    let n = p.corridors.len()
+    for i in 0..n {
+        let a = p.corridors[i]
+        if a.status == "rejected" { continue }
+        for j in i + 1..n {
+            let b = p.corridors[j]
+            if b.status == "rejected" || b.layer != a.layer { continue }
+            let .Some(at) = first_meeting(a.path, b.path) else { continue }
+            issues.push(AuditIssue { kind: "crossing", item_a: a.id.clone(), item_b: b.id.clone(), layer: a.layer.clone(), message: "${a.id} crosses ${b.id} on ${a.layer}", at })
+        }
+    }
+    for c in p.corridors {
+        let .Some(g) = p.groups.find_index { g => g.id == c.group } else { continue }
+        let count = p.groups[g].nets.len()
+        if count == 0 || c.status == "rejected" || c.path.len() < 2 { continue }
+        let need = count.to_i64() * pitch
+        if need.to_f64() <= to_nm(c.width).to_f64() * 1.02 { continue }
+        issues.push(AuditIssue {
+            kind: "congestion"
+            item_a: c.id.clone()
+            layer: c.layer.clone()
+            message: "${c.id}: $count nets need about ${std.text.fmt_f64_fixed_ties_even(to_mm(need), 1)} mm, the corridor is ${std.text.fmt_f64_fixed_ties_even(c.width, 1)} mm"
+            at: c.path[c.path.len() / 2].clone()
+        })
+    }
+    for s in p.splits {
+        for c in p.corridors {
+            if c.status == "rejected" { continue }
+            let .Some(at) = first_meeting(c.path, s.path) else { continue }
+            issues.push(AuditIssue { kind: "split", item_a: c.id.clone(), item_b: s.id.clone(), layer: c.layer.clone(), message: "${c.id} crosses the plane split ${s.id} on ${s.layer}", at })
+        }
+    }
+    let buses: Vec<BusEstimate> = []
+    for g in p.groups {
+        let gone: Vec<str> = []
+        for net in g.nets { if !nets.contains(net) { gone.push(net.clone()) } }
+        if !gone.is_empty() {
+            issues.push(AuditIssue { kind: "missing_net", item_a: g.id.clone(), message: "${g.name ?? g.id}: ${gone.len()} net(s) not on the board (${gone[0]}${if gone.len() > 1 { ", ..." } else { "" }})" })
+        }
+        let span: Option<(i64, i64)> = .None
+        for c in p.corridors {
+            if c.group != g.id || c.path.len() < 2 { continue }
+            let own = 0i64
+            for k in 1..c.path.len() { own += pcbnew.parts.whole_length(place(c.path[k - 1]), place(c.path[k])) }
+            for net in g.nets {
+                let l = own + reach(pads, c.from, net, place(c.path[0])) + reach(pads, c.to, net, place(c.path[c.path.len() - 1]))
+                span = .Some(if span is .Some((lo, hi)) { (std.num.min(lo, l), std.num.max(hi, l)) } else { (l, l) })
+            }
+        }
+        if span is .Some((lo, hi)) {
+            buses.push(BusEstimate { group_id: g.id.clone(), net_count: g.nets.len(), min_length_mm: to_mm(lo), max_length_mm: to_mm(hi), skew_mm: to_mm(hi - lo) })
+        }
+    }
+    let done = 0u64
+    for c in p.corridors { if c.status == "routed" || c.status == "verified" { done += 1 } }
+    DerivedPlan { stackup_layers: layers.clone(), issues: move issues, buses: move buses, routed_corridors: done, total_corridors: n }
+}
+
+/// The audit without a board: of its nets and copper layers only. Bus lengths are the
+/// corridors' own, and widths are judged by KiCad's default net class.
+pub fn compute_derived(p: PlanDoc, board_nets: Vec<str>, stackup_layers: Vec<str>) -> DerivedPlan {
+    let nets: Set<str> = Set.new()
+    for n in board_nets { let _ = nets.insert(n.clone()) }
+    audit(settled(p) ?? PlanDoc {}, nets, DEFAULT_PITCH, Map.new(), stackup_layers)
+}
+
+/// The audit KiCad shows for the board. `project` is the text of its `.kicad_pro`, or "".
+pub fn audit_board(p: PlanDoc, b: pcbnew.board.Board, project: str) -> DerivedPlan {
+    let nets: Set<str> = Set.new()
+    for n in b.nets { if !n.name.is_empty() { let _ = nets.insert(n.name.clone()) } }
+    let pads: Map<str, Vec<pcbnew.geom.P>> = Map.new()
+    for it in b.items {
+        if it.kind != .Pad || it.net == 0 || it.net >= b.nets.len() || it.fp >= b.fps.len() { continue }
+        let key = "${b.fps[it.fp].reference}\n${b.nets[it.net].name}"
+        let list = pads.remove(key) ?? []
+        list.push(it.at)
+        pads.insert(key, move list)
+    }
+    let layers: Vec<str> = []
+    for id in 0u64..64 { if id != 2 && pcbnew.board.is_copper(id) && pcbnew.board.has(b.enabled, id) { layers.push(pcbnew.board.layer_name(id)) } }
+    if pcbnew.board.has(b.enabled, 2) { layers.push(pcbnew.board.layer_name(2)) }
+    let class = (pcbnew.stackup.parse_kicad_pro_net_settings(project) catch { _ => pcbnew.stackup.NetSettings.new() }).resolve("")
+    audit(settled(p) ?? PlanDoc {}, nets, class.track_width_nm + class.clearance_nm, pads, layers)
+}
+
+/// What was measured of a net on the board. A net that is not on it is left out.
 @derive(std.Json)
 pub struct NetMetric {
     pub net: str
@@ -876,58 +706,47 @@ pub struct NetMetric {
     pub unrouted_count: u64 = 0
 }
 
-/// VerifyPlan: check routed groups against DRC, unrouted count, max_length and max_skew.
+/// VerifyPlan: routed corridors of groups that hold become verified, verified ones that no
+/// longer do go back to routed. A routed plane is verified when its net was measured clean.
 pub fn verify_plan(current: PlanDoc, metrics: Vec<NetMetric>, client: str) -> VerifyPlanResult {
+    let before = settled(current) catch { BadPlan { .. } => return VerifyPlanResult { plan: current.clone(), verified: [], reports: [] } }
     let by_net: Map<str, u64> = Map.new()
     for i in 0..metrics.len() { by_net.insert(metrics[i].net.clone(), i) }
-    let next = current.clone()
+    let next = before.clone()
     let verified: Vec<str> = []
     let reports: Vec<GroupVerifyReport> = []
-
-    for gi in 0..next.groups.len() {
-        let g = next.groups[gi].clone()
-        let drc_total: u64 = 0
-        let unrouted_total: u64 = 0
-        let min_len = 0.0
-        let max_len = 0.0
-        let have_len = false
-        for n in g.nets {
-            if by_net.lookup(n) is .Some(mi) {
-                let m = metrics[mi]
-                drc_total += m.drc_count
-                unrouted_total += m.unrouted_count
-                if !have_len {
-                    min_len = m.length_mm
-                    max_len = m.length_mm
-                    have_len = true
-                } else {
-                    if m.length_mm < min_len { min_len = m.length_mm }
-                    if m.length_mm > max_len { max_len = m.length_mm }
-                }
-            }
+    for g in before.groups {
+        let (drc, unrouted) = (0u64, 0u64)
+        let low: Option<f64> = .None
+        let high = 0.0
+        for net in g.nets {
+            let .Some(i) = by_net.lookup(net) else { continue }
+            let m = metrics[i]
+            drc += m.drc_count
+            if m.unrouted_count > 0 { unrouted += 1 }
+            low = .Some(if low is .Some(l) { std.f64.min(l, m.length_mm) } else { m.length_mm })
+            high = std.f64.max(high, m.length_mm)
         }
-        let skew = if have_len { max_len - min_len } else { 0.0 }
-        let len_ok = g.max_length <= 0.0 || max_len <= g.max_length
-        let skew_ok = g.max_skew <= 0.0 || skew <= g.max_skew
-        let ok = drc_total == 0 && unrouted_total == 0 && len_ok && skew_ok && !g.nets.is_empty()
-        if ok {
-            next.groups[gi].status = "verified"
-            verified.push(g.id.clone())
+        let least = low ?? 0.0
+        let skew = high - least
+        let ok = drc == 0 && unrouted == 0 && (g.max_length <= 0.0 || high <= g.max_length) && (g.max_skew <= 0.0 || skew <= g.max_skew)
+        reports.push(GroupVerifyReport { group_id: g.id.clone(), ok, drc, unrouted, min_length_mm: least, max_length_mm: high, skew_mm: skew })
+        for c in mut next.corridors {
+            if c.group != g.id { continue }
+            if ok && (c.status == "routed" || c.status == "verified") {
+                c.status = "verified"
+                verified.push(c.id.clone())
+            } else if !ok && c.status == "verified" { c.status = "routed" }
         }
-        reports.push(GroupVerifyReport {
-            group_id: g.id.clone(),
-            ok,
-            drc: drc_total,
-            unrouted: unrouted_total,
-            min_length_mm: min_len,
-            max_length_mm: max_len,
-            skew_mm: skew
-        })
     }
-    if !verified.is_empty() {
-        push_history(mut next, client, "verify", verified.clone())
+    for p in mut next.planes {
+        if p.status != "routed" { continue }
+        let .Some(i) = by_net.lookup(p.net) else { continue }
+        if metrics[i].drc_count > 0 { continue }
+        p.status = "verified"
+        verified.push(p.id.clone())
     }
-    VerifyPlanResult { plan: move next, verified: move verified, reports: move reports }
+    VerifyPlanResult { plan: committed(before, next, client, "verify", verified, ""), verified, reports }
 }
 
 /// SelectPlanItems: validate requested IDs and resolve active layer from first selected item.
@@ -965,17 +784,19 @@ priv struct GetReq {
 @derive(std.Json)
 priv struct ProposeReq {
     current: PlanDoc
-    proposal: PlanDoc
+    proposal: std.json.Value
     replace_proposed: bool = false
     client: str = "agent:plan"
+    at: str = ""
 }
 
 @derive(std.Json)
 priv struct UpdateReq {
     current: PlanDoc
     base: u64 = 0
-    ops: Vec<UpdateOp> = []
+    ops: std.json.Value
     client: str = "agent:plan"
+    at: str = ""
 }
 
 @derive(std.Json)
@@ -985,20 +806,14 @@ priv struct ApproveReq {
     ids: Vec<str> = []
     approve: bool = true
     client: str = "person"
-}
-
-@derive(std.Json)
-priv struct RouteReq {
-    current: PlanDoc
-    ids: Vec<str> = []
-    max_nets: i64 = 4
-    client: str = "agent:plan"
+    at: str = ""
 }
 
 @derive(std.Json)
 priv struct StopReq {
     current: PlanDoc
     client: str = "person"
+    at: str = ""
 }
 
 @derive(std.Json)
@@ -1014,7 +829,7 @@ priv struct SelectReq {
     ids: Vec<str> = []
 }
 
-/// JSON dispatch entrypoint for Wing 2 (`kicad_ipc` / `kicad_ffi`).
+/// The ops on JSON. Those that change the plan take `at`, the time their history entry gets.
 pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     if op == "plan.get_derived" {
         let req = std.json.decode<GetReq>(input)?
@@ -1022,23 +837,22 @@ pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
     }
     if op == "plan.propose" {
         let req = std.json.decode<ProposeReq>(input)?
-        return .Some(std.json.encode(propose_plan(req.current, req.proposal, req.replace_proposed, req.client)))
+        let sent = std.json.decode<PlanDoc>(without_nulls(req.proposal).encode()) catch {
+            std.json.Bad { .. } => return .Some(std.json.encode(failed(req.current, "invalid plan: an item lacks a needed value or has one of the wrong kind")))
+        }
+        return .Some(std.json.encode(propose_plan(req.current, sent, req.replace_proposed, req.client, req.at)))
     }
     if op == "plan.update" {
         let req = std.json.decode<UpdateReq>(input)?
-        return .Some(std.json.encode(update_plan(req.current, req.base, req.ops, req.client)))
+        return .Some(std.json.encode(update_plan(req.current, req.base, req.ops, req.client, req.at)))
     }
     if op == "plan.approve" {
         let req = std.json.decode<ApproveReq>(input)?
-        return .Some(std.json.encode(approve_plan(req.current, req.layer, req.ids, req.approve, req.client)))
-    }
-    if op == "plan.route_step" {
-        let req = std.json.decode<RouteReq>(input)?
-        return .Some(std.json.encode(route_plan_step(req.current, req.ids, req.max_nets, req.client)))
+        return .Some(std.json.encode(approve_plan(req.current, req.layer, req.ids, req.approve, req.client, req.at)))
     }
     if op == "plan.stop" {
         let req = std.json.decode<StopReq>(input)?
-        return .Some(std.json.encode(stop_plan_routing(req.current, req.client)))
+        return .Some(std.json.encode(stop_plan_routing(req.current, req.client, req.at)))
     }
     if op == "plan.verify" {
         let req = std.json.decode<VerifyReq>(input)?
