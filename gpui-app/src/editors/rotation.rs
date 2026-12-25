@@ -17,9 +17,9 @@ pub fn to_next(angle: f64, step: f64) -> f64 {
     if step == 0. {
         return 0.;
     }
-    // In units of the signed step both ways go up.
+    // In units of the signed step both ways go up. An angle is kept to a millionth of a degree.
     let mut index = half(angle) / step;
-    if (index - index.round()).abs() < 1e-6 {
+    if (index - index.round()).abs() * step.abs() < 1.1e-6 {
         index = index.round();
     }
     half(step * (index.floor() + 1.) - angle)
@@ -253,6 +253,7 @@ mod tests {
         }
         // A board keeps six digits, and a snapped angle read from it is there already.
         near(to_next(59.9999999, 30.), 30.);
+        assert!((to_next(89.99995, 90.) - 5e-5).abs() < 1e-9 && (to_next(90.00005, -90.) + 5e-5).abs() < 1e-9);
     }
     #[test]
     fn steps_and_the_pointer_take_turns() {
