@@ -26,7 +26,7 @@ priv struct EvaluateTextRequest {
 @derive(std.Json)
 priv struct EvaluatedText { text: str }
 
-priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { std.json.Bad } {
     if op == "EvaluateText" {
         let req = std.json.decode<EvaluateTextRequest>(input)?
         let world = kicad_plot.World { now: req.now, zone: [(0, req.offset)] }
@@ -54,6 +54,18 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     }
     if pcbnew.drc_parity.dispatch(op, input) is .Some(res) {
         return .Some(move res)
+    }
+    // A disk-backed export needs the footprint tables to distinguish
+    // unmapped pins from pads. Keep inline project overrides in eeschema.
+    if op == "sch.export_netlist" || op == "SchExportNetlist" {
+        let v = std.json.Value.parse(input)?
+        let path = jtext(v, "schematic")
+        if v.get_view("project").is_none() && path.ends_with(".kicad_sch") {
+            let reply = kicad_cli.netlist.netlist_reply(path, Map.new()) catch {
+                eeschema.erc.BadSheet { file, .. } => "\"error\":${std.json.encode("cannot read $file")}"
+            }
+            return .Some("{$reply}")
+        }
     }
     if eeschema.netlist.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
@@ -103,12 +115,12 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
 /// KB_E_UTF8 (-2) or KB_E_PARSE (-3) on malformed input.
 @export("kb_engine_dispatch")
 pub fn c_engine_dispatch(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
         engine_bytes(op, input, mut out, mut needed)
     }
 }
 
-priv fn engine_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn engine_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     needed = 0
     let .Some(op_s) = utf8(op) else { return E_UTF8 }
     let .Some(in_s) = utf8(input) else { return E_UTF8 }
@@ -623,7 +635,7 @@ priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rul
 }
 
 test "kb_engine_dispatch routes workflow_annotate, library, structure, rules_merge, rigid_flex" {
-    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks.Deterministic } {
         let needed: u64 = 0
         let buf = [0u8; 4096]
 
@@ -678,7 +690,7 @@ test "kb_engine_dispatch routes workflow_annotate, library, structure, rules_mer
 }
 
 test "EvaluateText shares plot math, caller time and literal fallback" {
-    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks.Deterministic } {
         let op: [u8] = "EvaluateText"
         let buf = [0u8; 1024]
         let needed: u64 = 0
@@ -802,4 +814,20 @@ test "StageTeardrops stages redraws into open tx and route.drag.commit teardrops
     assert c_serialize(doc, mut rendered, mut rlen) == OK
     assert !(utf8(rendered[0..rlen]) ?? "").contains("(attr (teardrop")
     assert c_close(doc) == OK
+}
+
+test "stateless netlist uses the board exporter unless the caller supplies project text" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks.Deterministic } {
+        let path = "/a.kicad_sch"
+        std.sys.Fs.write(path, std.bytes.of_str(r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols))"#))?
+        let req = r#"{"schematic":"/a.kicad_sch"}"#
+        let custom = r#"{"schematic":"/a.kicad_sch","project":"{}"}"#
+        for op in ["sch.export_netlist", "SchExportNetlist"] {
+            let reply = dispatch_stateless(op, req)? ?? ""
+            let v = std.json.Value.parse(reply)?
+            assert jtext(v,"netlist").contains("(export")
+            assert v.get_view("components").is_some() && v.get_view("nets").is_some()
+            assert (dispatch_stateless(op, custom)? ?? "") == (eeschema.netlist.dispatch(op, custom)? ?? "")
+        }
+    }
 }
