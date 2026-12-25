@@ -454,8 +454,8 @@ fn open_doc(path: &Path) -> R<Doc> {
     doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
     if routable {
         doc.stacks = via_stacks::Stacks::of_file(path);
+        doc.fonts = board_text::Fonts::of_board(path);
     }
-    doc.fonts.none = routable && !board_text::has_outlines(path);
     doc.refresh()?;
     doc.fonts.none = false;
     agents::offer(h, path, stamp);
@@ -685,7 +685,7 @@ impl Doc {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
-                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
+                    for (shape, color) in self.inked(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
                 }
@@ -847,6 +847,10 @@ impl Doc {
         if infer {
             let dots = joints.dots(&self.items, &passes[1]);
             passes[5].extend(dots);
+        }
+        // Texts in fonts that were not looked up yet are drawn anew with the rest.
+        if self.lay_out_wanted()? {
+            return self.refresh();
         }
         if info.kind == KB_DOC_BOARD {
             let cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);

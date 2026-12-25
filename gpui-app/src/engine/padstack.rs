@@ -184,6 +184,61 @@ impl Machining {
             }
         }
     }
+    /// For the side panel. `through` for a hole that can be drilled out; a drill that is there can always be taken away.
+    pub(super) fn rows(&self, through: bool) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = vec![];
+        let mut add = |k: &str, v: &str| out.push((k.into(), v.into()));
+        let long = |v: f64| num(v).text();
+        for side in 0..2 {
+            if through || self.drills[side].is_some() {
+                add(DRILLED[side], if self.drills[side].is_some() { "yes" } else { "no" });
+            }
+            if let Some((size, to)) = &self.drills[side] {
+                add(WIDE[side], &long(*size));
+                add(CUT[side], to);
+            }
+        }
+        for side in 0..2 {
+            add(END[side], FINISHES[self.ends[side].as_ref().map_or(0, |e| 1 + usize::from(e.bore))]);
+            if let Some(e) = &self.ends[side] {
+                add(END_SIZE[side], &long(e.size));
+                if e.bore { add(END_DEPTH[side], &long(e.depth)) } else { add(END_ANGLE[side], &format!("{}°", long(e.angle))) }
+            }
+        }
+        out
+    }
+    /// Whether it is one of these rows, which then has this value.
+    pub(super) fn change(&mut self, key: &str, value: &str, hole: f64, copper: &[String]) -> R<bool> {
+        let was = self.clone();
+        let side_of = |all: &[&str; 2]| all.iter().position(|k| *k == key);
+        if let Some(side) = side_of(&DRILLED) {
+            self.drills[side] = if board_edits::yes(value)? { self.drills[side].take().or_else(|| Some(Machining::usual(hole, side))) } else { None };
+        } else if let Some(side) = side_of(&WIDE) {
+            self.drills[side].as_mut().ok_or("There is no backdrill from there")?.0 = board_edits::positive(value)?;
+        } else if let Some(side) = side_of(&CUT) {
+            self.drills[side].as_mut().ok_or("There is no backdrill from there")?.1 = value.into();
+        } else if let Some(side) = side_of(&END) {
+            let to = FINISHES.iter().position(|c| c.eq_ignore_ascii_case(value)).ok_or_else(|| format!("{key} is one of: {}", FINISHES.join("; ")))?;
+            self.ends[side] = (to > 0).then(|| match &self.ends[side] {
+                Some(e) if e.bore == (to == 2) => e.clone(),
+                Some(e) => e.other(to == 2),
+                None => Finish::usual(to == 2, hole),
+            });
+        } else if let Some(side) = side_of(&END_SIZE) {
+            self.ends[side].as_mut().ok_or("The hole has no finish there")?.size = board_edits::positive(value)?;
+        } else if let Some(side) = side_of(&END_DEPTH) {
+            self.ends[side].as_mut().filter(|e| e.bore).ok_or("There is no counterbore there")?.depth = board_edits::length(value)?;
+        } else if let Some(side) = side_of(&END_ANGLE) {
+            let v = value.trim_end_matches('°').trim_end().parse().map_err(|_| format!("{value} is not an angle"))?;
+            self.ends[side].as_mut().filter(|e| !e.bore).ok_or("There is no countersink there")?.angle = v;
+        } else {
+            return Ok(false);
+        }
+        if *self != was {
+            self.check(hole, copper)?;
+        }
+        Ok(true)
+    }
     pub fn check(&self, hole: f64, copper: &[String]) -> R<()> {
         for (size, to) in self.drills.iter().flatten() {
             units(*size)?;
@@ -301,7 +356,6 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
     }
     let mut out: Vec<(String, String)> = vec![];
     let mut add = |k: &str, v: &str| out.push((k.into(), v.into()));
-    let long = |v: f64| num(v).text();
     let sort = sort(n);
     let ends = [0, 1].map(|i| n.get("layers").map_or(String::new(), |l| l.arg(i)));
     add(TYPE, TYPES[sort]);
@@ -318,23 +372,8 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
             add(&on(&name), &l.get("size").map_or(String::new(), |s| s.arg(0)));
         }
     }
-    let m = Machining::read(n);
-    for side in 0..2 {
-        // A blind one has none, but one that is there can be taken away.
-        if sort == 0 || m.drills[side].is_some() {
-            add(DRILLED[side], if m.drills[side].is_some() { "yes" } else { "no" });
-        }
-        if let Some((size, to)) = &m.drills[side] {
-            add(WIDE[side], &long(*size));
-            add(CUT[side], to);
-        }
-    }
-    for side in 0..2 {
-        add(END[side], FINISHES[m.ends[side].as_ref().map_or(0, |e| 1 + usize::from(e.bore))]);
-        if let Some(e) = &m.ends[side] {
-            add(END_SIZE[side], &long(e.size));
-            if e.bore { add(END_DEPTH[side], &long(e.depth)) } else { add(END_ANGLE[side], &format!("{}°", long(e.angle))) }
-        }
+    for (key, value) in Machining::read(n).rows(sort == 0) {
+        add(&key, &value);
     }
     for (name, key, side) in COVERS {
         add(name, SETTING[cover(n, key, side)]);
@@ -351,8 +390,6 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, copper: &[String], buri
     let value = value.trim();
     let pick = |all: &[&str]| all.iter().position(|c| c.eq_ignore_ascii_case(value)).ok_or_else(|| format!("{key} is one of: {}", all.join("; ")));
     let hole = n.get("drill").and_then(|d| d.num(0)).unwrap_or(0.);
-    let was = Machining::read(n);
-    let mut made = was.clone();
     let side_of = |all: &[&str; 2]| all.iter().position(|k| *k == key);
     if key == TYPE {
         let to = pick(&TYPES)?;
@@ -399,26 +436,6 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, copper: &[String], buri
         }
         let l = all_mut(n).find(|l| on(&l.arg(0)) == key).ok_or("The via has no size of its own there")?;
         l.set(list("size", [num(v)]));
-    } else if let Some(side) = side_of(&DRILLED) {
-        made.drills[side] = if board_edits::yes(value)? { made.drills[side].take().or_else(|| Some(Machining::usual(hole, side))) } else { None };
-    } else if let Some(side) = side_of(&WIDE) {
-        made.drills[side].as_mut().ok_or("There is no backdrill from there")?.0 = board_edits::positive(value)?;
-    } else if let Some(side) = side_of(&CUT) {
-        made.drills[side].as_mut().ok_or("There is no backdrill from there")?.1 = value.into();
-    } else if let Some(side) = side_of(&END) {
-        let to = pick(&FINISHES)?;
-        made.ends[side] = (to > 0).then(|| match &made.ends[side] {
-            Some(e) if e.bore == (to == 2) => e.clone(),
-            Some(e) => e.other(to == 2),
-            None => Finish::usual(to == 2, hole),
-        });
-    } else if let Some(side) = side_of(&END_SIZE) {
-        made.ends[side].as_mut().ok_or("The hole has no finish there")?.size = board_edits::positive(value)?;
-    } else if let Some(side) = side_of(&END_DEPTH) {
-        made.ends[side].as_mut().filter(|e| e.bore).ok_or("There is no counterbore there")?.depth = board_edits::length(value)?;
-    } else if let Some(side) = side_of(&END_ANGLE) {
-        let v = value.trim_end_matches('°').trim_end().parse().map_err(|_| format!("{value} is not an angle"))?;
-        made.ends[side].as_mut().filter(|e| !e.bore).ok_or("There is no countersink there")?.angle = v;
     } else if let Some((_, key, side)) = COVERS.iter().find(|c| c.0 == key) {
         let to = pick(&SETTING)?;
         if to != cover(n, key, *side) {
@@ -429,11 +446,14 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, copper: &[String], buri
         n.items_mut().retain(|c| c.text() != "free");
         put(n, &VIA, "free", free.then(|| list("free", [atom("yes")])));
     } else {
-        return Ok(false);
-    }
-    if made != was {
-        made.check(hole, copper)?;
-        made.write(&was, n);
+        let was = Machining::read(n);
+        let mut made = was.clone();
+        if !made.change(key, value, hole, copper)? {
+            return Ok(false);
+        }
+        if made != was {
+            made.write(&was, n);
+        }
     }
     Ok(true)
 }

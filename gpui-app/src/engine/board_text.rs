@@ -18,6 +18,32 @@ struct StrokeKey {
     flags: u32,
 }
 
+/// A text in a font of the computer, about its own anchor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Asked {
+    text: String,
+    face: String,
+    width: i64,
+    height: i64,
+    angle: i64,
+    spacing: i64,
+    flags: u32,
+    /// Of the fonts that the file brings along: other ones may give the same name other letters.
+    brought: u64,
+}
+/// What the engine makes of one, in nanometres.
+#[derive(Clone, Default, serde::Deserialize)]
+struct Drawn {
+    ok: bool,
+    rings: Vec<Vec<i64>>,
+    /// Bars over letters, drawn with the pen of the text.
+    bars: Vec<Vec<i64>>,
+    /// How high its first line is.
+    line: i64,
+}
+/// So many are kept; more only if one drawing needs them all.
+const MAX_DRAWN: usize = 4096;
+
 /// The texts known to be in KiCad's own font, plus a pure origin-relative stroke cache
 /// and reusable scratch buffers so repeated labels and post-edit refreshes avoid FFI churn.
 #[derive(Clone, Default)]
@@ -26,11 +52,40 @@ pub(super) struct Fonts {
     plain: RefCell<(u64, HashSet<u64>)>,
     strokes: RefCell<HashMap<StrokeKey, Vec<Vec<[i64; 2]>>>>,
     scratch: RefCell<(Vec<kicad_scene_StrokeRun>, Vec<kicad_scene_Pt>)>,
+    /// Texts in fonts of the computer that KiCad saved no letters for, and those met that are not among them.
+    /// Each with the drawing it was last used in.
+    drawn: RefCell<HashMap<Asked, (std::sync::Arc<Drawn>, u64)>>,
+    drawing: u64,
+    wanted: RefCell<HashSet<Asked>>,
+    /// What a board brings along.
+    brought: (u64, std::sync::Arc<str>),
     /// What the texts of one item say beside what a scene has, as their file does: of the last item asked
     /// for, since its texts follow each other.
     parts: RefCell<Option<((u64, u64, u64), HashMap<(u64, u64), sexpr::Sexpr>)>>,
     /// The file just opened has no text in another font.
     pub(super) none: bool,
+}
+
+impl Fonts {
+    /// Of a board that is being opened: whether any text is in a font of the computer (if it cannot be told,
+    /// one may be), and the fonts the board brings along, which the engine has no section for.
+    pub(super) fn of_board(path: &Path) -> Self {
+        let Ok(file) = fs::read(path) else { return Self::default() };
+        let none = !contains_bytes(&file, b"(face ");
+        // Also if no text has one yet: the next that is changed may.
+        let held = contains_bytes(&file, b"(type font)");
+        let tree = held.then(|| sexpr::parse(&String::from_utf8_lossy(&file)).ok()).flatten();
+        Self { none, brought: marked(tree.as_ref().and_then(brought).unwrap_or_default()), ..Default::default() }
+    }
+    /// A drawing is done: if too much is kept, all goes that it did not use.
+    fn tidy(&mut self, most: usize) {
+        let now = self.drawing;
+        let drawn = self.drawn.get_mut();
+        if drawn.len() > most {
+            drawn.retain(|_, d| d.1 == now);
+        }
+        self.drawing += 1;
+    }
 }
 
 fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
@@ -47,16 +102,29 @@ fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Whether a board's file keeps outlines for any text. If it cannot be told, it may.
-pub(super) fn has_outlines(path: &Path) -> bool {
-    fs::read(path).map_or(true, |b| contains_bytes(&b, b"(render_cache"))
+
+/// The files that a document or part carries, if fonts are among them.
+pub(super) fn brought(n: &sexpr::Sexpr) -> Option<String> {
+    let files = n.get("embedded_files")?;
+    files.all("file").any(|f| f.get("type").is_some_and(|t| t.arg(0) == "font")).then(|| files.compact())
+}
+pub(super) fn marked(files: String) -> (u64, std::sync::Arc<str>) {
+    let mut mark = DefaultHasher::new();
+    files.hash(&mut mark);
+    (mark.finish(), files.into())
+}
+
+/// KiCad's two directions for a free text on a sheet.
+fn sheet_angle(angle: f64) -> f64 {
+    let a = angle.rem_euclid(360.);
+    if a <= 45. || a >= 315. || (a > 135. && a <= 225.) { 0. } else { 90. }
 }
 
 impl Doc {
     /// A text as the file has it, if there is more to it than usual. One of a footprint or a table is no
     /// item to the engine, so it comes out of the whole.
     fn as_filed(&self, t: Raw) -> Option<sexpr::Sexpr> {
-        const MORE: [&str; 4] = ["(render_cache", "unlocked", "(fp_text_box", "(table"];
+        const MORE: [&str; 5] = ["(render_cache", "(face ", "unlocked", "(fp_text_box", "(table"];
         let mut top = t;
         while let Some(up) = self.items.get(top.parent as usize).filter(|_| top.parent != KB_NONE) {
             top = *up;
@@ -111,6 +179,57 @@ impl Doc {
             p.get("pts")?.items()[1..].iter().map(|q| if q.key() == "xy" { Some([q.num(0)?, q.num(1)?]) } else { None }).collect()
         };
         saved.all("polygon").map(ring).collect::<Option<Vec<_>>>().filter(|r| !r.is_empty())
+    }
+
+    /// The font of the computer that an item or a field of a file names.
+    pub(super) fn face(n: &sexpr::Sexpr) -> Option<String> {
+        n.at(&["effects", "font", "face"]).map(|f| f.arg(0)).filter(|f| !f.is_empty() && f != "KiCad Font")
+    }
+    /// A text laid out in such a font, by the engine as KiCad does it. One that was not asked for yet is noted, to be
+    /// asked for with the others: looking for fonts takes long, and once is enough for all.
+    fn laid_out(&self, p: &kicad_scene_Prim, face: String, text: &str, angle: f64) -> R<Option<std::sync::Arc<Drawn>>> {
+        let key = Asked { text: text.to_owned(), face, width: p.x1, height: p.y1, angle: units(angle)?, spacing: p.y2, flags: p.flags, brought: self.fonts_brought().0 };
+        let found = self.fonts.drawn.borrow_mut().get_mut(&key).map(|d| {
+            d.1 = self.fonts.drawing;
+            d.0.clone()
+        });
+        if found.is_none() {
+            self.fonts.wanted.borrow_mut().insert(key);
+        }
+        Ok(found.filter(|d| d.ok))
+    }
+    /// The fonts that the document itself brings along, with a mark that tells them from others. Not those of
+    /// its footprints or library symbols: KiCad draws a text without them.
+    fn fonts_brought(&self) -> (u64, std::sync::Arc<str>) {
+        if self.kind == KB_DOC_SCHEMATIC {
+            return self.looks.files.clone();
+        }
+        self.fonts.brought.clone()
+    }
+    /// Asks for all the texts that were noted. True if there were any. Nothing is dropped before a drawing
+    /// has all it needs, or two that do not fit together would ask for each other's letters without end.
+    pub(super) fn lay_out_wanted(&mut self) -> R<bool> {
+        let wanted: Vec<Asked> = self.fonts.wanted.take().into_iter().collect();
+        if wanted.is_empty() {
+            self.fonts.tidy(MAX_DRAWN);
+            return Ok(false);
+        }
+        let side = |a: &Asked, low, high| if a.flags & low != 0 { -1 } else { (a.flags & high != 0) as i64 };
+        let texts: Vec<Value> = wanted.iter().map(|a| serde_json::json!({
+            "text": a.text, "face": a.face, "w": a.width, "h": a.height, "angle": mm(a.angle),
+            "hjust": side(a, KB_FLAG_LEFT, KB_FLAG_RIGHT), "vjust": side(a, KB_FLAG_TOP, KB_FLAG_BOTTOM),
+            "bold": a.flags & KB_FLAG_BOLD != 0, "italic": a.flags & KB_FLAG_ITALIC != 0, "mirror": a.flags & KB_FLAG_MIRROR != 0,
+            "spacing": if a.spacing > 0 { mm(a.spacing) } else { 1. },
+        })).collect();
+        let files = self.fonts_brought().1;
+        #[derive(serde::Deserialize)]
+        struct Reply { texts: Vec<Drawn> }
+        // An engine that does not know them, or cannot: the letters stay those of KiCad's own font.
+        let reply = dispatch("TextOutlines", &serde_json::json!({ "texts": texts, "files": &*files })).ok().and_then(|v| serde_json::from_value::<Reply>(v).ok());
+        let mut found = reply.map(|r| r.texts).unwrap_or_default().into_iter();
+        let mut drawn = self.fonts.drawn.borrow_mut();
+        drawn.extend(wanted.into_iter().map(|a| (a, (std::sync::Arc::new(found.next().unwrap_or_default()), self.fonts.drawing))));
+        Ok(true)
     }
 
     /// The pen for a text. The engine gives an eighth of the letters where a file names none, as on
@@ -215,14 +334,35 @@ impl Doc {
             let known = self.fonts.plain.borrow();
             known.0 == self.rev && known.1.contains(&key)
         };
-        // Only a board turns the text of its parts; a schematic's is turned already.
-        let turn = |own| if self.kind == KB_DOC_BOARD { Self::upright(t, own, mm(p.x2)) } else { mm(p.x2) };
+        // A board turns the text of its parts. On a sheet KiCad reads the angle of a free text as level or
+        // as upwards, whatever the file has.
+        let turn = |own| if self.kind == KB_DOC_BOARD {
+            Self::upright(t, own, mm(p.x2))
+        } else if self.kind == KB_DOC_SCHEMATIC && self.is_raised(t) {
+            sheet_angle(mm(p.x2))
+        } else {
+            mm(p.x2)
+        };
         let turned = turn(None) != mm(p.x2);
+        let sheet = self.kind == KB_DOC_SCHEMATIC;
         let known = self.kind == KB_DOC_BOARD && (t.uuid_hi, t.uuid_lo) != (0, 0);
         let own = if known && (turned || !plain) { self.as_filed(t) } else { None };
         let angle = turn(own.as_ref());
-        let font = own.as_ref().and_then(|n| Self::outlines(n, text));
-        if font.is_none() {
+        let mut font = own.as_ref().and_then(|n| Self::outlines(n, text));
+        let mut bars = vec![];
+        let face = if sheet { self.sheet_face(t) } else { own.as_ref().and_then(Self::face) };
+        let named = face.is_some();
+        if let Some(face) = face.filter(|_| font.is_none() && !text.is_empty() && p.x1 > 0 && p.y1 > 0)
+            && let Some(laid) = self.laid_out(p, face, text, angle)?
+        {
+            // KiCad sets a free text on a sheet to where a field would have it.
+            let up = if sheet && self.is_raised(t) { ((laid.line - p.y1) as f64 * 0.4).round() } else { 0. };
+            let (s, c) = angle.to_radians().sin_cos();
+            let by = [p.x0 - (up * s).round() as i64, p.y0 - (up * c).round() as i64];
+            let lines = |all: &[Vec<i64>]| all.iter().map(|l| l.chunks_exact(2).map(|q| xy(q[0] + by[0], q[1] + by[1])).collect()).collect::<Vec<Vec<XY>>>();
+            (font, bars) = (Some(lines(&laid.rings)), lines(&laid.bars));
+        }
+        if !named && font.is_none() && !sheet {
             let mut known = self.fonts.plain.borrow_mut();
             if known.0 != self.rev {
                 *known = (self.rev, HashSet::new());
@@ -231,12 +371,13 @@ impl Doc {
         }
         let outlined = font.is_some();
         let lines = font.map_or_else(|| self.strokes(p, text, angle), Ok)?;
-        if lines.is_empty() {
+        if lines.is_empty() && bars.is_empty() {
             return Ok(vec![]);
         }
         let pen = self.pen(p);
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
-            lines.into_iter().map(|l| (Shape::Polygon(l.into(), 0.), cut)).collect()
+            let over = (!bars.is_empty()).then(|| (Shape::Strokes(bars.clone().into(), pen, mm(p.y1), String::new()), cut));
+            lines.into_iter().map(|l| (Shape::Polygon(l.into(), 0.), cut)).chain(over).collect()
         } else {
             vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.to_owned()), cut)]
         };
@@ -247,7 +388,7 @@ impl Doc {
         let margin = if outlined { 0. } else { pen * 0.5 } + (pen * 0.5).max(mm(p.y1) / 9.);
         let (s, c) = angle.to_radians().sin_cos();
         let mut area = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for &[x, y] in lines.iter().flatten() {
+        for &[x, y] in lines.iter().chain(&bars).flatten() {
             let [u, v] = [x * c - y * s, x * s + y * c];
             area = [area[0].min(u), area[1].min(v), area[2].max(u), area[3].max(v)];
         }

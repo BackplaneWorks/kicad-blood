@@ -39,7 +39,10 @@ impl Style {
     /// Those of a pad or via.
     pub(super) fn read(n: &Sexpr) -> Self {
         let Some(t) = n.get("teardrops") else { return Self::default() };
-        let flag = |key: &str| t.get(key).is_some_and(|f| f.items().len() == 1 || f.arg(0) == "yes");
+        // Older files have true and false, or the bare word, which is no for the last of these.
+        let flag_or = |key: &str, bare: bool| t.items()[1..].iter().find(|c| if c.items().is_empty() { c.text() == key } else { c.key() == key })
+            .is_some_and(|f| match f.items() { [] | [_] => bare, _ => matches!(f.arg(0).as_str(), "yes" | "true") });
+        let flag = |key: &str| flag_or(key, true);
         let of = |key: &str, or: f64| t.get(key).and_then(|v| v.num(0)).unwrap_or(or);
         let d = Self::default();
         Self {
@@ -52,7 +55,7 @@ impl Style {
             // The number of points, before it was yes or no.
             curved: flag("curved_edges") || of("curve_points", 0.) > 0.,
             two_tracks: flag("allow_two_segments"),
-            prefer_zone: flag("prefer_zone_connections"),
+            prefer_zone: flag_or("prefer_zone_connections", false),
         }
     }
     /// Where KiCad writes them, and only when they are not the usual ones.
@@ -447,9 +450,9 @@ const NAMES: [&str; 8] = [
     "Teardrops", "Teardrop best length", "Teardrop maximum length", "Teardrop best width", "Teardrop maximum width",
     "Teardrop track width limit", "Teardrop curved edges", "Teardrop spans two tracks",
 ];
-/// Those of a via, for the inspector.
+/// Those of a via or a pad, for the inspector.
 pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
-    if n.key() != "via" {
+    if !matches!(n.key(), "via" | "pad") {
         return vec![];
     }
     let s = Style::read(n);
@@ -460,7 +463,7 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
     NAMES.iter().map(|n| n.to_string()).zip(all).take(if s.on { NAMES.len() } else { 1 }).collect()
 }
 pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
-    let Some(at) = NAMES.iter().position(|k| *k == key).filter(|_| n.key() == "via") else { return Ok(false) };
+    let Some(at) = NAMES.iter().position(|k| *k == key).filter(|_| matches!(n.key(), "via" | "pad")) else { return Ok(false) };
     let mut s = Style::read(n);
     match at {
         0 => s.on = board_edits::yes(value)?,

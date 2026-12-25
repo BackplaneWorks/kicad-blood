@@ -61,6 +61,10 @@ pub(super) struct Looks {
     entries: HashSet<u64>,
     /// The symbols whose bodies have colours or line styles of their own.
     bodies: HashMap<(u64, u64), Body>,
+    /// The fonts of the computer that texts name, by the item, and for a field with its name.
+    faces: HashMap<(u64, u64), Vec<(String, String)>>,
+    /// The fonts that the sheet brings along.
+    pub(super) files: (u64, std::sync::Arc<str>),
     /// The colours of fields, by what they are on and their name.
     fields: HashMap<(u64, u64), Vec<(String, u32)>>,
     /// The parts that are not to be fitted, which are drawn in grey.
@@ -287,6 +291,23 @@ impl Looks {
         *n += 1;
         body[usize::from(text)].get(*n - 1).copied()
     }
+    fn read_faces(&mut self, tree: &Sexpr) {
+        self.faces.clear();
+        for n in tree.items().iter().filter(|n| n.key() != "lib_symbols") {
+            let inside = n.items().iter().filter(|c| matches!(c.key(), "property" | "pin")).chain(n.get("cells").into_iter().flat_map(|c| c.all("table_cell")));
+            for (c, own) in inside.map(|c| (c, false)).chain([(n, true)]) {
+                let Some(face) = Doc::face(c) else { continue };
+                let field = !own && c.key() == "property";
+                let id = if field { n } else { c }.get("uuid").and_then(|u| uuid_words(&u.arg(0)));
+                if let Some(id) = id {
+                    self.faces.entry(id).or_default().push((if field { c.arg(0) } else { String::new() }, face));
+                }
+            }
+        }
+        // Not those of its library symbols: KiCad has them only for what is drawn in the symbols.
+        let files = if self.faces.is_empty() { None } else { super::board_text::brought(tree) };
+        self.files = super::board_text::marked(files.unwrap_or_default());
+    }
     fn read_bodies(&mut self, tree: &Sexpr) {
         let libs: HashMap<String, &Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|n| (n.arg(0), n)).collect();
         let mut known: HashMap<(String, u32, u32), Option<Body>> = HashMap::new();
@@ -483,6 +504,7 @@ impl Doc {
             Some((uuid_words(&table.get("uuid")?.arg(0))?, TableStyle::read(table)?))
         }).collect();
         self.looks.read_bodies(&tree);
+        self.looks.read_faces(&tree);
         let mut mark = std::hash::DefaultHasher::new();
         for n in tree.items().iter().filter(|n| matches!(n.key(), "sheet" | "sheet_instances")) {
             std::hash::Hash::hash(&n.compact(), &mut mark);
@@ -490,6 +512,31 @@ impl Doc {
         self.looks.sheets = std::hash::Hasher::finish(&mark);
         self.looks.unfitted = unfitted.filter_map(|n| uuid_words(&n.get("uuid")?.arg(0))).collect();
         Ok(())
+    }
+
+    /// The font of the computer that a text of the sheet names.
+    pub(super) fn sheet_face(&self, t: Raw) -> Option<String> {
+        if self.looks.faces.is_empty() {
+            return None;
+        }
+        let field = t.kind == KB_ITEM_FIELD;
+        let on = if field { *self.items.get(t.parent as usize)? } else { t };
+        let name = if field { self.text_at(t.name_off, t.name_len).ok()? } else { "" };
+        self.looks.faces.get(&(on.uuid_hi, on.uuid_lo))?.iter().find(|f| f.0 == name).map(|f| f.1.clone())
+    }
+    /// Whether KiCad draws this a little above its place.
+    pub(super) fn is_raised(&self, t: Raw) -> bool {
+        self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).is_some_and(|l| l.raised)
+    }
+    /// Letters that are drawn as areas have the colour of the text, which `styled` knows for strokes, and its place.
+    pub(super) fn inked(&self, p: &kicad_scene_Prim, id: u64, layer: u32, shape: Shape, body: Option<Look>) -> Vec<(Shape, u32)> {
+        let outlined = self.kind == KB_DOC_SCHEMATIC && matches!(shape, Shape::Polygon(..));
+        if !outlined {
+            return self.styled(p, id, layer, shape, body);
+        }
+        let up = if self.is_raised(self.items[p.item as usize]) { RAISED } else { 0. };
+        let ink = self.styled(p, id, layer, Shape::Strokes(vec![].into(), 0., 0., String::new()), body).first().map_or(layer, |s| s.1);
+        vec![(crate::editors::tools::shifted(&shape, [0., -up]), ink)]
     }
 
     /// Whether an item is, or belongs to, a part that is not to be fitted.
