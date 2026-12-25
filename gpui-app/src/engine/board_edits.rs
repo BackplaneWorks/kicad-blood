@@ -1446,7 +1446,10 @@ impl Doc {
             let a = n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2));
             add("Angle", num(a.unwrap_or(0.)).text());
         }
-        if kind != "footprint" && kind != "via" {
+        if kind == "zone" {
+            let (key, on) = zone_settings::where_it_is(n);
+            add(key, on);
+        } else if kind != "footprint" && kind != "via" {
             let track = matches!(kind, "segment" | "arc");
             if let Some(l) = if track { exposed::copper(n) } else { of(n, "layer") } {
                 add("Layer", l.clone());

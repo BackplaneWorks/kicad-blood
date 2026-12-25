@@ -72,14 +72,15 @@ fn least(n: &Sexpr) -> f64 {
     n.get("min_thickness").and_then(|m| m.num(0)).unwrap_or(0.25)
 }
 
+/// The row for the layers of a zone, which only for thieving is a single one to choose.
+pub(super) fn where_it_is(n: &Sexpr) -> (&'static str, String) {
+    (if mode(n) == THIEVING { "Layer" } else { "Layers" }, layers(n).join(", "))
+}
 pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     let mut add = |k: &str, v: String| out.push((k.into(), v));
     let flag = |on: bool| if on { "yes" } else { "no" }.to_owned();
     let mode = mode(n);
-    if mode != THIEVING {
-        add("Layers", layers(n).join(", "));
-    }
     add("Outline display", here(DISPLAYS, &said(n, &["hatch"], "edge")));
     add("Outline hatch pitch", n.get("hatch").map_or("0.5".into(), |h| h.arg(1)));
     if let Some(no) = n.get("keepout") {
@@ -204,7 +205,10 @@ pub(super) fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
 /// The layers a person names, or that a file says in short.
 fn named(value: &str, all: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for word in value.split([',', ';']).map(str::trim).filter(|w| !w.is_empty()) {
+    let known = |w: &str| all.iter().any(|l| l.eq_ignore_ascii_case(w));
+    // An old board may have a layer with a space in its name.
+    let words = value.split([',', ';']).map(str::trim).flat_map(|w| if known(w) { vec![w] } else { w.split_whitespace().collect() });
+    for word in words {
         match word {
             "*.Cu" => out.extend(all.iter().filter(|l| l.ends_with(".Cu")).cloned()),
             "F&B.Cu" => out.extend(["F.Cu", "B.Cu"].map(String::from)),

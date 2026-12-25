@@ -17,7 +17,8 @@ fn done(n: &mut Sexpr, steps: &[(&str, &str)]) -> R<()> {
     steps.iter().try_for_each(|(k, v)| set(n, k, v, &board_layers(), NEW).map(|known| assert!(known, "{k}")))
 }
 fn says(n: &Sexpr, key: &str) -> Option<String> {
-    properties(n).into_iter().find(|p| p.0 == key).map(|p| p.1)
+    let (layers, on) = where_it_is(n);
+    properties(n).into_iter().chain([(layers.to_owned(), on)]).find(|p| p.0 == key).map(|p| p.1)
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn thieving_has_no_net_and_one_layer() {
 #[test]
 fn layers_are_put_in_order_and_rule_areas_keep_things_out() {
     let mut n = zone("");
-    done(&mut n, &[("Layers", "in1.cu; B.Cu, F.Cu")]).unwrap();
+    done(&mut n, &[("Layers", "in1.cu; B.Cu F.Cu")]).unwrap();
     assert_eq!((says(&n, "Layers").unwrap().as_str(), n.all("filled_polygon").count()), ("F.Cu, In1.Cu, B.Cu", 2));
     done(&mut n, &[("Layers", "*.Cu"), ("Layers", "B.Cu")]).unwrap();
     assert_eq!((n.get("layer").unwrap().compact().as_str(), n.get("layers"), n.all("filled_polygon").count()), (r#"(layer "B.Cu")"#, None, 1));
