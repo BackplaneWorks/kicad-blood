@@ -1,0 +1,365 @@
+namespace eeschema.erc
+
+// What the variables in the texts of a schematic stand for. `kicad_doc.text_vars` fills them in.
+
+/// Where a text stands, for the names that depend on it.
+struct Scope {
+    kind: ScopeKind
+    fields: Vec<Field>
+    sheet: u64
+    /// Place among the symbols of the sheet's file, for a symbol.
+    symbol: u64 = NONE
+    who: Placed = Placed { reference: "", with_unit: "", unit: 0, found: false }
+    /// The uuid of the symbol or label.
+    id: str = ""
+}
+
+@derive(Copy, Eq)
+enum ScopeKind { Symbol, Label, Sheet }
+
+/// A symbol on one sheet.
+struct Stood { sheet: u64, symbol: u64, who: Placed }
+
+struct World {
+    screens: Vec<Screen>
+    settings: Settings
+    project: str
+    sheets: Vec<Sheet>
+    sheet_names: Vec<str>
+    /// Fields of the sheet symbol above each sheet.
+    sheet_fields: Vec<Vec<Field>>
+    spots: Vec<Stood>
+    /// Places in `spots` by reference, by reference with the unit, and by uuid.
+    by_reference: Map<str, u64>
+    by_unit: Map<str, u64>
+    by_id: Map<str, Vec<u64>>
+    /// Net names by sheet, uuid and pin number, once they are known; empty while the nets are being named.
+    nets: Map<str, NetSaid>
+    named: bool = false
+}
+
+struct NetSaid { full: str, local: str }
+
+priv const MANDATORY: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+
+priv fn mandatory(name: str) -> bool { for m in MANDATORY { if m == name { return true } }; false }
+
+/// The fields of a symbol in KiCad's order: the five every symbol has, written or not, then its own.
+priv fn standard_first(fields: Vec<Field>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for m in MANDATORY {
+        let have = Field { name: m.clone(), text: "", shown: "", at: Point { x: 0, y: 0 } }
+        for f in fields { if f.name == m { have = f.clone(); break } }
+        out.push(have)
+    }
+    for f in fields { if !mandatory(f.name) { out.push(f.clone()) } }
+    out
+}
+
+fn World.symbol_scope(w: World, y: RawSymbol, n: u64, who: Placed, sheet: u64) -> Scope {
+    let _ = w
+    Scope { kind: .Symbol, fields: standard_first(y.fields), sheet, symbol: n, who: who.clone(), id: y.id.clone() }
+}
+
+priv fn sheet_scope(sheet: u64) -> Scope { Scope { kind: .Sheet, fields: [], sheet } }
+
+/// `OP`, `OP.3V`: an operating point of the simulation. The point may be any character, as in KiCad.
+priv fn operating_point(token: str, pins: bool) -> Option<str> {
+    if !token.starts_with("OP") { return .None }
+    let i: u64 = 2
+    let pin = ""
+    if pins && i < token.len() && token.byte(i) == ':' {
+        let e = i
+        while e < token.len() && token.byte(e) != '.' { e += 1 }
+        pin = token[i + 1..e].clone()
+        i = e
+        if i == token.len() { return .Some(pin) }
+    }
+    if i == token.len() { return .Some(pin) }
+    i += 1
+    while i < token.len() && token.byte(i) >= 128 && token.byte(i) < 192 { i += 1 }
+    if i < token.len() && is_digit(token.byte(i)) { i += 1 }
+    while i < token.len() {
+        let c = token.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { return .None }
+        i += 1
+    }
+    .Some(pin)
+}
+
+/// Text for messages, netlists and net names: what a backslash protects is written without it.
+fn World.shown(w: World, text: str, scope: Scope) -> str {
+    kicad_doc.text_vars.drawn(text, 0) { key, level => w.lookup(scope, key, level) }
+}
+
+/// The same with the backslash still there, as ERC reads it.
+fn World.kept(w: World, text: str, scope: Scope, level: u64 = 0) -> str {
+    kicad_doc.text_vars.inside(text, level) { key, deep => w.lookup(scope, key, deep) }
+}
+
+fn World.lookup(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
+    match scope.kind {
+        .Symbol => w.of_symbol(scope, token, level)
+        .Label => w.of_label(scope, token, level)
+        .Sheet => w.of_sheet(scope.sheet, token, level)
+    }
+}
+
+/// SCH_SYMBOL::ResolveTextVar.
+fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
+    let y = w.screens[w.sheets[scope.sheet].screen].symbols[scope.symbol]
+    let part = w.screens[w.sheets[scope.sheet].screen].parts.get_view(y.part)
+    if operating_point(token, true) is .Some(pin) {
+        if !w.named { return .Some("") }
+        if pin.is_empty() || lower(pin) == "power" { return .Some("--") }
+        if part is .Some(p) { for q in p.pins { if lower(q.number) == lower(pin) || lower(q.name) == lower(pin) { return .Some("--") } } }
+        return .Some("?")
+    }
+    if !w.named && (token.starts_with("NET_NAME(") || token.starts_with("SHORT_NET_NAME(") || token.starts_with("NET_CLASS(")) { return .Some("") }
+    if token.contains(":") { return .Some(w.reference(token, level + 1)) }
+    let key = upper(token)
+    for f in scope.fields {
+        // A field that only names itself ends the search, and the bare name is what KiCad shows.
+        if f.text.len() > 3 && upper(f.text.replace(" ", "")) == upper("$${${f.name}}") { return .Some(token.clone()) }
+        if upper(f.name) != key { continue }
+        return .Some(if f.name == "Reference" { scope.who.with_unit.clone() } else { w.kept(f.text, scope, level + 1) })
+    }
+    if token is "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" { return .Some("") }
+    for t in w.settings.template_fields { if token == t || token == upper(t) { return .Some("") } }
+    if token == "FOOTPRINT_LIBRARY" || token == "FOOTPRINT_NAME" {
+        let parts = w.kept(field_text(scope.fields, "Footprint"), scope).split(":")
+        if token == "FOOTPRINT_LIBRARY" { return .Some(if parts.is_empty() { "" } else { parts[0].clone() }) }
+        return .Some(if parts.len() > 1 { parts[1].clone() } else { "" })
+    }
+    if token == "UNIT" { return .Some(w.unit_said(part, scope.who.unit, true)) }
+    if token == "SHORT_REFERENCE" { return .Some(scope.who.reference.clone()) }
+    if token == "SYMBOL_LIBRARY" || token == "SYMBOL_NAME" {
+        let colon = std.text.find(y.lib_id, ":") ?? NONE
+        if token == "SYMBOL_LIBRARY" { return .Some(if colon == NONE { "" } else { y.lib_id[0..colon].clone() }) }
+        return .Some(if colon == NONE { y.lib_id.clone() } else { y.lib_id[colon + 1..y.lib_id.len()].clone() })
+    }
+    let power: u64 = if part is .Some(p) { p.power } else { 0 }
+    if token == "SYMBOL_IS_POWER" { return .Some(if power != 0 { "Power Symbol" } else { "" }) }
+    if token == "SYMBOL_IS_LOCAL_POWER" { return .Some(if power == 2 { "Local Power Symbol" } else { "" }) }
+    if token == "SYMBOL_DESCRIPTION" { return .Some(if part is .Some(p) { w.kept(p.description, scope, level + 1) } else { "" }) }
+    if token == "SYMBOL_KEYWORDS" { return .Some(if part is .Some(p) { w.kept(p.keywords, scope, level + 1) } else { "" }) }
+    let sh = w.sheets[scope.sheet]
+    if token == "EXCLUDE_FROM_BOM" { return .Some(if !y.in_bom || !sh.in_bom { "Excluded from BOM" } else { "" }) }
+    if token == "EXCLUDE_FROM_BOARD" { return .Some(if !y.on_board || !sh.on_board { "Excluded from board" } else { "" }) }
+    if token == "EXCLUDE_FROM_SIM" { return .Some(if y.no_sim || sh.no_sim { "Excluded from simulation" } else { "" }) }
+    if token == "DNP" { return .Some(if y.dnp || sh.dnp { "DNP" } else { "" }) }
+    for x in ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME(", "PIN_BASE_NAME(", "PIN_ALT_LIST(", "REFERENCE(", "SHORT_REFERENCE(", "UNIT("] {
+        if !token.starts_with(x) { continue }
+        let e = token.len()
+        while e > x.len() && token.byte(e - 1) != ')' { e -= 1 }
+        let number = if e > x.len() { token[x.len()..e - 1].clone() } else { "" }
+        return .Some(w.of_pin(scope, y, part, x[0..x.len() - 1].clone(), number))
+    }
+    w.of_sheet(scope.sheet, token, level + 1)
+}
+
+fn World.unit_said(w: World, part: Option<view LibPart>, unit: u64, separator: bool) -> str {
+    if part is .Some(p) { unit_label(w.settings, p, unit, separator) } else { w.settings.unit_text(unit) }
+}
+
+/// `NET_NAME(3)` and the other names that ask about a pin.
+fn World.of_pin(w: World, scope: Scope, y: RawSymbol, part: Option<view LibPart>, what: str, number: str) -> str {
+    let missing = "<Unresolved: pin $number>"
+    let .Some(p) = part else { return missing }
+    let whole = what is "REFERENCE" | "SHORT_REFERENCE" | "UNIT"
+    let found = NONE
+    for k in 0..p.pins.len() {
+        let q = p.pins[k]
+        if q.number != number { continue }
+        if found == NONE { found = k }
+        if whole { break }
+        // The unit on this sheet goes first.
+        if (q.unit == 0 || q.unit == scope.who.unit) && (q.style == 0 || q.style == y.style) { found = k; break }
+    }
+    if found == NONE { return missing }
+    let q = p.pins[found]
+    if what == "SHORT_REFERENCE" || what == "REFERENCE" && q.unit == 0 { return scope.who.reference.clone() }
+    if what == "REFERENCE" { return "${scope.who.reference}${w.unit_said(part, q.unit, true)}" }
+    if what == "UNIT" { return if q.unit == 0 { "" } else { w.unit_said(part, q.unit, false) } }
+    if what == "PIN_BASE_NAME" { return q.name.clone() }
+    if what == "PIN_ALT_LIST" {
+        let names: Vec<str> = []
+        for a in q.alts { if !names.contains(a.name) { names.push(a.name.clone()) } }
+        names.sort()
+        return std.text.join(names, ", ")
+    }
+    let sheet = scope.sheet
+    let id = y.id.clone()
+    let alt = ""
+    for r in y.pins { if r.number == number && !r.alt.is_empty() { alt = r.alt.clone() } }
+    if q.unit != 0 && q.unit != scope.who.unit {
+        let at = NONE
+        for k in 0..w.spots.len() { if w.spots[k].who.reference == scope.who.reference && w.spots[k].who.unit == q.unit { at = k; break } }
+        if at == NONE { return "<Unit ${w.unit_said(part, q.unit, false)} not placed>" }
+        sheet = w.spots[at].sheet
+        let other = w.screens[w.sheets[sheet].screen].symbols[w.spots[at].symbol]
+        id = other.id.clone()
+        alt = ""
+        for r in other.pins { if r.number == number && !r.alt.is_empty() { alt = r.alt.clone() } }
+    }
+    if what == "PIN_NAME" { return if alt.is_empty() { q.name.clone() } else { alt } }
+    let said = w.nets.lookup("$sheet $id $number") ?? NetSaid { full: "", local: "" }
+    if what == "NET_NAME" { return said.full.clone() }
+    if what == "NET_CLASS" { return w.settings.default_netclass.clone() }
+    if lower(said.local).starts_with("unconnected") { "NC" } else { said.local.clone() }
+}
+
+/// SCH_LABEL_BASE::ResolveTextVar.
+fn World.of_label(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
+    if token is "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" {
+        if !w.named { return .Some("") }
+        let said = w.nets.lookup("${scope.sheet} ${scope.id} ") ?? NetSaid { full: "", local: "" }
+        return .Some(if token == "NET_NAME" { said.full.clone() } else if token == "NET_CLASS" { if said.full.is_empty() { "" } else { w.settings.default_netclass.clone() } } else { said.local.clone() })
+    }
+    if operating_point(token, false).is_some() { return .Some(if w.named { "?" } else { "" }) }
+    if token.contains(":") { return .Some(w.reference(token, level + 1)) }
+    if token == "CONNECTION_TYPE" { return .Some("") }
+    if token == "INTERSHEET_REFS" {
+        let page = w.sheets[scope.sheet].page.clone()
+        let inner = if w.settings.intersheets_ref_own_page && !page.is_empty() { page } else { "" }
+        return .Some("${w.settings.intersheets_ref_prefix}$inner${w.settings.intersheets_ref_suffix}")
+    }
+    for f in scope.fields { if f.name == token { return .Some(w.kept(f.text, scope, level + 1)) } }
+    w.of_sheet(scope.sheet, token, level + 1)
+}
+
+/// SCH_SHEET::ResolveTextVar, up to the schematic itself.
+fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
+    if token.contains(":") { return .Some(w.reference(token, level + 1)) }
+    let up = sheet
+    let deep = level
+    while up != NONE {
+        let sh = w.sheets[up]
+        for f in w.sheet_fields[up] {
+            let name = if f.name is "Sheetname" | "Sheet name" { "SHEETNAME" } else if f.name is "Sheetfile" | "Sheet file" { "SHEETFILE" } else { f.name.clone() }
+            if name == token { return .Some(w.kept(f.text, sheet_scope(up), deep + 1)) }
+        }
+        if w.sheet_fields[up].is_empty() {
+            if token == "SHEETNAME" { return .Some(w.sheet_names[up].clone()) }
+            if token == "SHEETFILE" { return .Some(leaf(w.screens[sh.screen].file)) }
+        }
+        let t = sh.title_block
+        let said: Option<str> = match token {
+            "TITLE" => .Some(t.title.clone())
+            "ISSUE_DATE" => .Some(t.date.clone())
+            "REVISION" => .Some(t.rev.clone())
+            "COMPANY" => .Some(t.company.clone())
+            _ => .None
+        }
+        if token.len() == 8 && token.starts_with("COMMENT") && token.byte(7) >= '1' && token.byte(7) <= '9' {
+            said = .Some("")
+            for c in t.comments { if c.0 == (token.byte(7) - '0').to_u64() { said = .Some(c.1.clone()) } }
+        }
+        if said is .Some(v) {
+            // Only the project's own variables count in a title block, and one that names itself stays open.
+            let text = kicad_doc.text_vars.once(v, deep, 0) { key, _ => w.of_project(key) }
+            let name = "$${$token}"
+            return .Some(if text == name { "$${$name}" } else { text })
+        }
+        if up == sheet {
+            if token == "#" { return .Some(sh.page.clone()) }
+            if token == "##" { return .Some("${w.sheets.len()}") }
+            if token == "SHEETPATH" { return .Some(sh.human_path.clone()) }
+            if token == "EXCLUDE_FROM_BOM" { return .Some(if sh.in_bom { "" } else { "Excluded from BOM" }) }
+            if token == "EXCLUDE_FROM_BOARD" { return .Some(if sh.on_board { "" } else { "Excluded from board" }) }
+            if token == "EXCLUDE_FROM_SIM" { return .Some(if sh.no_sim { "Excluded from simulation" } else { "" }) }
+            if token == "DNP" { return .Some(if sh.dnp { "DNP" } else { "" }) }
+        }
+        up = sh.parent
+        deep += 1
+    }
+    if token == "FILENAME" { return .Some(leaf(w.screens[0].file)) }
+    if token == "FILEPATH" { return .Some(w.screens[0].file.clone()) }
+    if w.of_project(token) is .Some(v) { return .Some(v) }
+    // Paths KiCad always has a value for; only whether they resolve matters here.
+    if token == "KIPRJMOD" || (token.starts_with("KICAD") && (token.ends_with("_DIR") || token.ends_with("_3RD_PARTY"))) {
+        return .Some(token.clone())
+    }
+    // The clock and the variant come with the project's variables where a command knows them.
+    if token is "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" | "CURRENT_DATE" | "CURRENT_TIME_HH_MM_SS" | "CURRENT_TIME_LOCALE" { return .Some("") }
+    .None
+}
+
+fn World.of_project(w: World, token: str) -> Option<str> {
+    if token == "PROJECTNAME" { return .Some(w.project.clone()) }
+    w.settings.text_vars.lookup(token)
+}
+
+priv fn leaf(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) is '/' | '\\' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// `R1:VALUE`, or the uuid of a symbol or sheet and a name (SCHEMATIC::ResolveCrossReference). There is always a text.
+fn World.reference(w: World, token: str, level: u64) -> str {
+    let colon = std.text.find(token, ":") ?? token.len()
+    let who = token[0..colon].clone()
+    let rest = token[colon + 1..token.len()].clone()
+    let name = rest[0..std.text.find(rest, ":") ?? rest.len()].clone()
+    let slash = NONE
+    for i in 0..who.len() { if who.byte(i) == '/' { slash = i } }
+    let id = lower(if slash == NONE { who.clone() } else { who[slash + 1..who.len()].clone() })
+    let at = NONE
+    if w.by_id.get_view(id) is .Some(all) {
+        at = all[0]
+        if slash != NONE && slash > 0 {
+            let path = lower(if who.starts_with("/") { who[0..slash].clone() } else { "/${who[0..slash]}" })
+            for j in 0..all.len() { let k = all[j]; if w.sheets[w.spots[k].sheet].uuid_path == path { at = k } }
+        }
+    } else {
+        for i in 0..w.sheets.len() {
+            if w.sheets[i].id != id || w.sheets[i].parent == NONE { continue }
+            if w.of_sheet(i, rest, level + 1) is .Some(v) { return v }
+            return "<Unresolved: ${w.sheet_names[i]}:$rest>"
+        }
+        at = w.by_unit.lookup(who) ?? (w.by_reference.lookup(who) ?? NONE)
+    }
+    if at == NONE { return "<Unresolved: $who>" }
+    let spot = w.spots[at]
+    let y = w.screens[w.sheets[spot.sheet].screen].symbols[spot.symbol]
+    let scope = w.symbol_scope(y, spot.symbol, spot.who, spot.sheet)
+    if w.of_symbol(scope, name, level + 1) is .Some(v) { return v }
+    "<Unresolved: ${spot.who.reference}:$name>"
+}
+
+/// Finds the symbols that texts may name.
+fn World.find_symbols(mut w: World, old: Map<str, u64>) {
+    let spots: Vec<Stood> = []
+    for i in 0..w.sheets.len() {
+        let sc = w.screens[w.sheets[i].screen]
+        for n in 0..sc.symbols.len() {
+            let y = sc.symbols[n]
+            spots.push(Stood { sheet: i, symbol: n, who: w.placed(y, sc.parts.get_view(y.part), i, old) })
+        }
+    }
+    for k in 0..spots.len() {
+        let s = spots[k]
+        let sc = w.screens[w.sheets[s.sheet].screen]
+        let y = sc.symbols[s.symbol]
+        Map.push_entry(mut w.by_id, lower(y.id), k)
+        // Power symbols and those without a library copy are not found by reference.
+        if s.who.reference.is_empty() || s.who.reference.starts_with("#") || !sc.parts.contains(y.part) { continue }
+        if !w.by_unit.contains(s.who.with_unit) { w.by_unit.insert(s.who.with_unit.clone(), k) }
+        if !w.by_reference.contains(s.who.reference) { w.by_reference.insert(s.who.reference.clone(), k) }
+    }
+    w.spots = spots
+}
+
+/// Remembers the names of the nets for the texts that ask for them.
+fn World.name_nets(mut w: World, m: Model) {
+    for f in m.facts {
+        if f.component == NONE { continue }
+        let c = m.components[f.component]
+        let said = NetSaid { full: c.name.clone(), local: c.name.clone() }
+        if !c.path.is_empty() && c.name.starts_with(c.path) { said.local = c.name[c.path.len()..c.name.len()].clone() }
+        if f.pin is .Some(p) { w.nets.insert("${f.sheet} ${f.owner} ${p.number}", said) }
+        else if label_like(f.kind) { w.nets.insert("${f.sheet} ${f.id} ", said) }
+    }
+    w.named = true
+}

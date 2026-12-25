@@ -184,12 +184,14 @@ pub struct LibPart {
     pub pin_maps: Vec<PinMap>
     pub assoc_footprints: Vec<AssocFootprint>
     pub unreleased: bool = false
+    pub description: str = ""
+    pub keywords: str = ""
     pub body: SymbolBody
 }
 
 pub struct RawPin { pub number: str, pub id: str, pub alt: str }
 
-pub struct RawInstance { pub path: str, pub reference: str, pub unit: u64, pub project: str = "", pub value: str = "" }
+pub struct RawInstance { pub path: str, pub reference: str, pub unit: u64, pub project: str = "", pub value: str = "", pub footprint: str = "" }
 
 pub struct RawSymbol {
     pub id: str
@@ -280,6 +282,45 @@ priv fn read_fields(s: Src, list: u64) -> Vec<Field> {
     out
 }
 
+/// The fields of a symbol as KiCad keeps them. The standard ones are found in any case and lose the blanks around their
+/// text; a name that comes again gets a number.
+priv fn symbol_fields(all: Vec<Field>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let taken: Set<str> = Set.new()
+    for x in all {
+        let f = x.clone()
+        let again = false
+        for m in MANDATORY {
+            if lower(f.name) != lower(m) { continue }
+            if taken.contains(m) { again = true; break }
+            f.name = m.clone()
+            f.text = f.text.trim().clone()
+        }
+        if again || taken.contains(f.name) {
+            let free = ""
+            for n in 1..10 { if !taken.contains("${f.name}_$n") { free = "${f.name}_$n"; break } }
+            if free.is_empty() { continue }
+            f.name = free
+        }
+        taken.insert(f.name.clone())
+        out.push(move f)
+    }
+    out
+}
+
+/// The same for a sheet, which has a name and a file.
+priv fn sheet_symbol_fields(all: Vec<Field>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for x in all {
+        let f = x.clone()
+        let name = lower(f.name)
+        if name == "sheetname" || name == "sheet name" { f.name = "Sheetname"; f.text = f.text.trim().clone() }
+        if name == "sheetfile" || name == "sheet file" { f.name = "Sheetfile"; f.text = f.text.trim().clone() }
+        out.push(move f)
+    }
+    out
+}
+
 pub fn field_text(fields: Vec<Field>, name: str) -> str {
     for f in fields { if f.name == name { return f.text.clone() } }
     ""
@@ -318,6 +359,8 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         if s.is(i, "property") && s.arg(i, 0) == "ki_fp_filters" {
             for f in s.arg(i, 1).split(" ") { if !f.is_empty() { part.filters.push(f.clone()) } }
         }
+        if s.is(i, "property") && s.arg(i, 0) is "Description" | "ki_description" { part.description = s.arg(i, 1) }
+        if s.is(i, "property") && s.arg(i, 0) == "ki_keywords" { part.keywords = s.arg(i, 1) }
         if s.is(i, "property") && (s.arg(i, 0) == "ki_status" || s.arg(i, 0) == "Status") {
             let st = lower(s.arg(i, 1))
             if st == "draft" || st == "unreleased" || st == "preliminary" || st == "wip" { part.unreleased = true }
@@ -534,7 +577,7 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
         else if f.name == "Spice_Netlist_Enabled" { y.no_sim = f.text == "N" }
         else { kept.push(f.clone()) }
     }
-    y.fields = kept
+    y.fields = symbol_fields(kept)
     for i in s.args(list) {
         if s.is(i, "pin") {
             y.pins.push(RawPin { number: s.arg(i, 0), id: s.id(i), alt: s.value(i, "alternate") })
@@ -591,7 +634,7 @@ priv fn read_page(s: Src, k: u64) -> str {
 
 priv fn read_sheet(s: Src, list: u64) -> RawSheet {
     let sh = RawSheet {
-        id: s.id(list), at: s.at(list), name: "", file: "", fields: read_fields(s, list),
+        id: s.id(list), at: s.at(list), name: "", file: "", fields: sheet_symbol_fields(read_fields(s, list)),
         pins: [], pages: [],
     }
     for f in sh.fields {
@@ -733,7 +776,7 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
             for k in s.args(i) {
                 out.old_symbols.push(RawInstance {
                     path: s.arg(k, 0), reference: s.value(k, "reference"), unit: number_or(s.value(k, "unit"), 1),
-                    value: s.value(k, "value"),
+                    value: s.plain(s.value(k, "value")).trim().clone(), footprint: s.plain(s.value(k, "footprint")).trim().clone(),
                 })
             }
         }
@@ -822,20 +865,27 @@ pub fn child_file(parent: str, file: str) -> str {
     std.path.normalize(std.path.join(dir, file.replace("\\", "/")))
 }
 
-/// Files before 2022-10-02 keep each symbol's value in a table in the root sheet.
+/// Files before 2022-10-02 keep each symbol's value and footprint in a table in the root sheet.
 fn old_values(mut all: Vec<Screen>) {
-    let values: Map<str, str> = Map.new()
-    for i in all[0].old_symbols {
-        let parts = i.path.split("/")
-        if !i.value.is_empty() { values.insert(parts[parts.len() - 1].clone(), i.value.clone()) }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..all[0].old_symbols.len() {
+        let parts = all[0].old_symbols[i].path.split("/")
+        at.insert(parts[parts.len() - 1].clone(), i)
     }
-    if values.is_empty() { return }
+    if at.is_empty() { return }
     for k in 0..all.len() {
         for j in 0..all[k].symbols.len() {
-            let .Some(v) = values.lookup(all[k].symbols[j].id) else { continue }
-            for f in 0..all[k].symbols[j].fields.len() {
-                if all[k].symbols[j].fields[f].name == "Value" { all[k].symbols[j].fields[f].text = v.clone() }
+            let .Some(i) = at.lookup(all[k].symbols[j].id) else { continue }
+            let old = all[0].old_symbols[i].clone()
+            let fields = all[k].symbols[j].fields.clone()
+            for name in ["Value", "Footprint"] {
+                let text = if name == "Value" { old.value.clone() } else { old.footprint.clone() }
+                if text.is_empty() { continue }
+                let found = false
+                for f in 0..fields.len() { if fields[f].name == name { fields[f].text = text.clone(); found = true } }
+                if !found { fields.push(Field { name: name.clone(), text, shown: "", at: all[k].symbols[j].at }) }
             }
+            all[k].symbols[j].fields = fields
         }
     }
 }

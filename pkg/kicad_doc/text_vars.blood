@@ -1,0 +1,215 @@
+namespace kicad_doc.text_vars
+
+// Escapes, variables and expressions in the texts of boards and schematics, in the steps KiCad takes: UnescapeString,
+// then ResolveTextVars, which goes over a text again until nothing asks to be filled in. What a name stands for is the
+// caller's to say.
+
+/// Rounds over one text, and how deep one text may ask for another (ResolveTextRecursionDepth).
+pub const ROUNDS: u64 = 6
+// Stand for a variable or an expression behind a backslash while its text is worked on.
+pub const KEPT_NAME: u8 = 5
+pub const KEPT_SUM: u8 = 6
+
+/// Escapes KiCad stores in names, such as `{slash}`.
+pub const ESCAPES: [(str, str); 14] = [
+    ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|")
+    ("comma", ","), ("colon", ":"), ("space", " "), ("dollar", "$"), ("tab", "\t"), ("return", "\n"), ("brace", "{")
+]
+
+/// A name as it is read: `a{slash}b` is `a/b`.
+pub fn unescaped(s: str) -> str {
+    if s.len() <= 2 || !s.contains("{") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let before: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '{' {
+            out.push_byte(c)
+            before = c
+            i += 1
+            continue
+        }
+        let e = closing(s, i + 1)
+        let inner: view str = s[i + 1..e]
+        let put = false
+        if e < s.len() && !(before is '$' | '~' | '^' | '_') {
+            for x in ESCAPES { if x.0 == inner { out.push_str(x.1); put = true } }
+        }
+        if !put {
+            out.push_byte('{')
+            out.push_str(unescaped(inner.to_owned()))
+            if e < s.len() { out.push_byte('}') }
+        }
+        before = '}'
+        i = e + 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Where the bracket opened just before `from` closes, or the end of the text.
+priv fn closing(s: str, from: u64) -> u64 {
+    let deep: u64 = 1
+    for i in from..s.len() {
+        if s.byte(i) == '{' { deep += 1 }
+        if s.byte(i) == '}' {
+            deep -= 1
+            if deep == 0 { return i }
+        }
+    }
+    s.len()
+}
+
+/// Text as KiCad draws it, with escapes, `${...}` and `@{...}` replaced; unknown variables stay as written.
+pub fn drawn(text: str, depth: u64, known: (str, u64) -> Option<str>) -> str {
+    if !text.contains("{") { return text.clone() }
+    opened(filled(text, depth, known), r"${", "@{")
+}
+
+/// The same for a text inside another one, which must not open what a backslash kept closed.
+pub fn inside(text: str, depth: u64, known: (str, u64) -> Option<str>) -> str {
+    if !text.contains("{") { return text.clone() }
+    opened(filled(text, depth, known), r"\${", "\\@{")
+}
+
+/// What stands for a kept variable or expression, written out.
+pub fn opened(move s: str, name: str, sum: str) -> str {
+    if s.contains("\u{5}") { s = std.text.replace(s, "\u{5}", name) }
+    if s.contains("\u{6}") { s = std.text.replace(s, "\u{6}", sum) }
+    s
+}
+
+priv fn filled(text: str, depth: u64, known: (str, u64) -> Option<str>) -> str {
+    let s = unescaped(text)
+    let level = depth + 1
+    while level <= ROUNDS && (s.contains(r"${") || s.contains("@{")) {
+        let now = once(s, level, 0, known)
+        if now.contains("@{") {
+            now = reckoned(now)
+        }
+        // What stays the same once stays the same.
+        if now == s { break }
+        s = now
+        level += 1
+    }
+    s
+}
+
+/// One time over a text (ExpandTextVars). `known` gives what a name stands for and how deep that is; `level` counts texts within texts, `nested` names within names.
+pub fn once(s: str, level: u64, nested: u64, known: (str, u64) -> Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == KEPT_NAME || c == KEPT_SUM {
+            let e = std.num.min(closing(s, i + 1) + 1, s.len())
+            out.push_str(s[i..e])
+            i = e
+            continue
+        }
+        if c == '\\' && i + 2 < s.len() && (s.byte(i + 1) is '$' | '@') && s.byte(i + 2) == '{' {
+            let e = std.num.min(closing(s, i + 3) + 1, s.len())
+            out.push_byte(if s.byte(i + 1) == '$' { KEPT_NAME } else { KEPT_SUM })
+            out.push_str(s[i + 3..e])
+            i = e
+            continue
+        }
+        if !(c is '$' | '@') || i + 1 >= s.len() || s.byte(i + 1) != '{' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let sum = c == '@'
+        let e = i + 2
+        let deep: u64 = 1
+        while e < s.len() {
+            let x = s.byte(e)
+            if x == KEPT_NAME || x == KEPT_SUM { e = std.num.min(closing(s, e + 1) + 1, s.len()); continue }
+            if sum {
+                let n = quoted(s, e)
+                if n > 0 { e += n; continue }
+            }
+            if x == '{' { deep += 1 }
+            if x == '}' {
+                deep -= 1
+                if deep == 0 { break }
+            }
+            e += 1
+        }
+        // The end of the text closes what is left open.
+        let key = s[i + 2..e].clone()
+        i = e + 1
+        if key.is_empty() { continue }
+        if nested < ROUNDS && (key.contains(r"${") || key.contains("@{")) {
+            key = once(key, level, nested + 1, known)
+            if !sum && key.contains("@{") {
+                key = reckoned(key)
+            }
+        }
+        if sum {
+            out.push_str("@{")
+            out.push_str(key)
+            out.push_byte('}')
+            continue
+        }
+        // Diagnostic directives are read by the raw DRC notes pass but draw no glyphs.
+        if key.starts_with("DRC_ERROR") || key.starts_with("DRC_WARNING") || key.starts_with("ERC_ERROR") || key.starts_with("ERC_WARNING") { continue }
+        if known(key, level + 1) is .Some(v) { out.push_str(v) } else {
+            out.push_str(r"${")
+            out.push_str(key)
+            out.push_byte('}')
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// A text with its expressions worked out. The evaluator counts brackets, so those in strings are hidden from it.
+priv fn reckoned(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let deep: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if deep == 0 {
+            if c == '@' && i + 1 < s.len() && s.byte(i + 1) == '{' { deep = 1; out.push_byte(c); i += 1; c = '{' }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let n = quoted(s, i)
+        if n > 0 {
+            for k in i..i + n { out.push_byte(if s.byte(k) == '{' { 3 } else if s.byte(k) == '}' { 4 } else { s.byte(k) }) }
+            i += n
+            continue
+        }
+        if c == '{' { deep += 1 }
+        if c == '}' { deep -= 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    let done = kicad_doc.text_math.worked_out(out.to_str() ?? s.clone(), kicad_doc.text_math.World {}, mut asked)
+    std.text.replace(std.text.replace(done, "\u{3}", "{"), "\u{4}", "}")
+}
+
+/// The length of a string in an expression, from its opening quote, or 0 where the quote opens none:
+/// after a number it is an inch mark (ExpressionStringLiteralLength).
+priv fn quoted(s: str, at: u64) -> u64 {
+    if !(s.byte(at) is '"' | '\'') { return 0 }
+    let run = at
+    while run > 0 {
+        let c = s.byte(run - 1)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 128 || c == '"' || c == '\'') { break }
+        run -= 1
+    }
+    if run > 0 && (s.byte(run - 1) >= '0' && s.byte(run - 1) <= '9' || s.byte(run - 1) == '.') { return 0 }
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() { i += 2; continue }
+        if c == s.byte(at) { return i - at + 1 }
+        if c == '\n' { break }
+        i += 1
+    }
+    0
+}

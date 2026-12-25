@@ -1,135 +1,5 @@
 namespace eeschema.erc
 
-// Text variables.
-
-priv struct Scope {
-    fields: Vec<Field>
-    sheet: u64
-    label: bool
-}
-
-priv struct World {
-    screens: Vec<Screen>
-    settings: Settings
-    project: str
-    sheets: Vec<Sheet>
-    sheet_names: Vec<str>
-    /// Fields of the sheet symbol above each sheet.
-    sheet_fields: Vec<Vec<Field>>
-    /// Symbol fields indexed by reference, for `${REF:FIELD}` lookups.
-    ref_fields: Map<str, Vec<Field>>
-}
-
-priv fn World.lookup(w: World, scope: Scope, token: str, depth: u64) -> Option<str> {
-    if scope.label {
-        if token == "NET_NAME" || token == "SHORT_NET_NAME" || token == "NET_CLASS" { return .Some("") }
-        if token == "OP" || token.starts_with("OP.") { return .Some("--") }
-        if token == "CONNECTION_TYPE" { return .Some("") }
-        if token == "INTERSHEET_REFS" {
-            let page = w.sheets[scope.sheet].page.clone()
-            let inner = if w.settings.intersheets_ref_own_page && !page.is_empty() { page } else { "" }
-            return .Some("${w.settings.intersheets_ref_prefix}$inner${w.settings.intersheets_ref_suffix}")
-        }
-    }
-    let key = upper(token)
-    for f in scope.fields {
-        if f.name == token || (!scope.label && upper(f.name) == key) { return .Some(w.expand(f.text, scope, depth + 1)) }
-    }
-    // A sheet symbol's own fields, then those of the sheets above it.
-    let up = scope.sheet
-    while up != NONE {
-        for f in w.sheet_fields[up] {
-            if f.name == token || upper(f.name) == token && (f.name == "Sheetname" || f.name == "Sheetfile") {
-                return .Some(w.expand(f.text, Scope { fields: [], sheet: up, label: false }, depth + 1))
-            }
-        }
-        up = w.sheets[up].parent
-    }
-    // Paths KiCad always has a value for; only whether they resolve matters here.
-    if token == "KIPRJMOD" || (token.starts_with("KICAD") && (token.ends_with("_DIR") || token.ends_with("_3RD_PARTY"))) {
-        return .Some(token.clone())
-    }
-    let i = scope.sheet
-    if token == "#" { return .Some(w.sheets[i].page.clone()) }
-    if token == "##" { return .Some("${w.sheets.len()}") }
-    if token == "SHEETPATH" { return .Some(w.sheets[i].human_path.clone()) }
-    if token == "SHEETNAME" { return .Some(w.sheet_names[i].clone()) }
-    if token == "PROJECTNAME" { return .Some(w.project.clone()) }
-    if token == "TITLE" { return .Some(w.sheets[i].title_block.title.clone()) }
-    if token == "ISSUE_DATE" { return .Some(w.sheets[i].title_block.date.clone()) }
-    if token == "REVISION" { return .Some(w.sheets[i].title_block.rev.clone()) }
-    if token == "COMPANY" { return .Some(w.sheets[i].title_block.company.clone()) }
-    if token == "PAPER" { return .Some(w.sheets[i].paper.clone()) }
-    if token == "FILEPATH" { return .Some(w.screens[0].file.clone()) }
-    if token == "FILENAME" {
-        let root_f = w.screens[0].file.replace("\\", "/")
-        let parts = root_f.split("/")
-        return .Some(if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() })
-    }
-    if token.starts_with("COMMENT") && token.len() == 8 {
-        let n = std.text.parse_u64(token[7..8]) ?? 0
-        for c in w.sheets[i].title_block.comments { if c.0 == n { return .Some(c.1.clone()) } }
-        return .Some("")
-    }
-    // Cross-symbol field reference: `${REF:FIELD}`
-    if (try std.text.find_from(token, ":", 0)).ok() is .Some(colon) {
-        let ref_name = token[0..colon].clone()
-        let fld_name = token[(colon + 1)..token.len()].clone()
-        if w.ref_fields.lookup(ref_name) is .Some(flds) {
-            let fkey = upper(fld_name)
-            for f in flds {
-                if f.name == fld_name || upper(f.name) == fkey {
-                    return .Some(w.expand(f.text, Scope { fields: flds.clone(), sheet: scope.sheet, label: false }, depth + 1))
-                }
-            }
-        }
-    }
-    for known in ["VARIANT", "VARIANTNAME", "VARIANT_DESC",
-                  "CURRENT_DATE", "EXCLUDE_FROM_BOM",
-                  "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "OP", "UNIT", "SYMBOL_LIBRARY",
-                  "SYMBOL_NAME", "SYMBOL_DESCRIPTION", "SYMBOL_KEYWORDS", "SHORT_REFERENCE"] {
-        if token == known { return .Some("") }
-    }
-    w.settings.text_vars.lookup(token)
-}
-
-/// Replaces `${NAME}`. A name nothing defines stays as written.
-priv fn World.expand(w: World, text: str, scope: Scope, depth: u64) -> str {
-    if depth > 10 || !text.contains(r"${") { return text.clone() }
-    let out = ""
-    let from: u64 = 0
-    let i: u64 = 0
-    while i + 1 < text.len() {
-        if text.byte(i) != '$' || text.byte(i + 1) != '{' || (i > 0 && text.byte(i - 1) == '\\') {
-            i += 1
-            continue
-        }
-        let end = i + 2
-        let nest: u64 = 1
-        while end < text.len() {
-            if text.byte(end) == '{' { nest += 1 }
-            if text.byte(end) == '}' { nest -= 1 }
-            if nest == 0 { break }
-            end += 1
-        }
-        if nest != 0 { break }
-        out.push(text[from..i])
-        let token = w.expand(text[(i + 2)..end].clone(), scope, depth + 1)
-        // User-defined errors show only as their own finding.
-        let own = token.starts_with("ERC_WARNING") || token.starts_with("ERC_ERROR") || token.starts_with("DRC_WARNING")
-            || token.starts_with("DRC_ERROR")
-        if own {}
-        else if w.lookup(scope, token, depth) is .Some(v) { out.push(v) }
-        else { out.push(r"${"); out.push(token); out.push("}") }
-        i = end + 1
-        from = i
-    }
-    out.push(text[from..text.len()])
-    out
-}
-
-priv fn World.shown(w: World, text: str, scope: Scope) -> str { evaluate(w.expand(unescape(text), scope, 0)) }
-
 // Bus names.
 
 priv fn markup_at(s: str, i: u64) -> bool {
@@ -552,20 +422,20 @@ priv fn page_cmp(a: str, b: str) -> Ordering {
 
 // Items of one sheet instance.
 
-priv struct Draft {
+struct Draft {
     fact: Fact
     jump: Vec<str>
 }
 
 /// Symbol data that depends on the sheet instance.
-priv struct Placed { reference: str, with_unit: str, unit: u64, found: bool }
+struct Placed { reference: str, with_unit: str, unit: u64, found: bool }
 
 priv fn below_root(path: str) -> str {
     let k = std.text.find_from(path, "/", 1) catch { _ => return "" }
     path[k..path.len()].clone()
 }
 
-priv fn World.placed(w: World, y: RawSymbol, part: Option<view LibPart>, sheet: u64, old: Map<str, u64>) -> Placed {
+fn World.placed(w: World, y: RawSymbol, part: Option<view LibPart>, sheet: u64, old: Map<str, u64>) -> Placed {
     let path = w.sheets[sheet].uuid_path.clone()
     let out = Placed { reference: "", with_unit: "", unit: y.unit, found: false }
     for i in y.instances {
@@ -708,11 +578,10 @@ priv fn pin_net_name(
     out
 }
 
-priv fn World.symbol_drafts(
-    w: World, y: RawSymbol, part: LibPart, who: Placed, sheet: u64, mut out: Vec<Draft>,
+fn World.symbol_drafts(
+    w: World, y: RawSymbol, n: u64, part: LibPart, who: Placed, sheet: u64, mut out: Vec<Draft>,
 ) {
-    let scope = Scope { fields: y.fields.clone(), sheet, label: false }
-    scope.fields.push(Field { name: "Reference", text: who.reference.clone(), shown: "", at: y.at })
+    let scope = w.symbol_scope(y, n, who, sheet)
     let value = escape_net(w.shown(field_text(y.fields, "Value"), scope))
     let pairs = pair_pins(y, part)
     let groups: Map<str, str> = Map.new()
@@ -789,8 +658,8 @@ priv fn World.symbol_drafts(
     }
 }
 
-priv fn World.label_draft(w: World, l: RawLabel, owner: str, sheet: u64, scope_sheet: u64) -> Draft {
-    let scope = Scope { fields: l.fields.clone(), sheet: scope_sheet, label: true }
+fn World.label_draft(w: World, l: RawLabel, owner: str, sheet: u64, scope_sheet: u64) -> Draft {
+    let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet: scope_sheet, id: l.id.clone() }
     let name = escape_net(w.shown(l.text, scope))
     // A directive has no text of its own; its first field describes it.
     let raw = w.shown(l.text, scope)
@@ -807,13 +676,14 @@ priv fn World.label_draft(w: World, l: RawLabel, owner: str, sheet: u64, scope_s
     }, jump: [] }
 }
 
-priv fn World.drafts(w: World, sheet: u64, children: Map<str, u64>, old: Map<str, u64>) -> Vec<Draft> {
+fn World.drafts(w: World, sheet: u64, children: Map<str, u64>, old: Map<str, u64>) -> Vec<Draft> {
     let s = w.screens[w.sheets[sheet].screen]
     let out: Vec<Draft> = []
-    for y in s.symbols {
+    for n in 0..s.symbols.len() {
+        let y = s.symbols[n]
         let .Some(part) = s.parts.get_view(y.part) else { continue }
         let who = w.placed(y, .Some(part), sheet, old)
-        w.symbol_drafts(y, part, who, sheet, mut out)
+        w.symbol_drafts(y, n, part, who, sheet, mut out)
     }
     for l in s.labels { out.push(w.label_draft(l, "", sheet, sheet)) }
     for c in s.sheets {
@@ -1099,7 +969,7 @@ priv fn build_islands(mut m: Model, sheet: u64, from: u64, jumps: Vec<Vec<str>>,
 
 // Islands to nets.
 
-priv fn World.claim_of(w: World, m: Model, f: u64, aliases: Map<str, Vec<str>>) -> Option<Claim> {
+fn World.claim_of(w: World, m: Model, f: u64, aliases: Map<str, Vec<str>>) -> Option<Claim> {
     let x = m.facts[f]
     let priority: u64 = match x.kind {
         .Label => PRIORITY_LOCAL_LABEL
@@ -1137,7 +1007,7 @@ priv struct Net {
 priv fn sheet_edge(sheet: u64, name: str) -> str { "S$sheet $name" }
 
 /// Fills the claims and ERC facts of an island, and gives its join names.
-priv fn World.record(w: World, mut m: Model, k: u64, aliases: Map<str, Vec<str>>, children: Map<str, u64>) -> Net {
+fn World.record(w: World, mut m: Model, k: u64, aliases: Map<str, Vec<str>>, children: Map<str, u64>) -> Net {
     let sheet = m.islands[k].sheet
     let claims: Vec<Claim> = []
     let wire = false
@@ -1224,7 +1094,7 @@ priv fn leaf_local(l: Leaf) -> str {
 }
 
 /// The member positions of one bus, with the names each joins.
-priv fn World.bind(w: World, m: Model, bundle: u64, children: Map<str, u64>, mut out: Vec<SlotDraft>) {
+fn World.bind(w: World, m: Model, bundle: u64, children: Map<str, u64>, mut out: Vec<SlotDraft>) {
     let claims: Vec<Claim> = []
     let drives: Vec<bool> = []
     for k in m.components[bundle].islands {
@@ -1359,7 +1229,7 @@ priv fn assign_names(mut m: Model, list: Vec<Naming>, mut taken: Set<str>) -> Ma
     suffixes
 }
 
-priv fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<str, u64>) {
+fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<str, u64>) {
     // Buses first: a bus member joins nets, never the other way round.
     let sets = Sets { up: [] }
     for k in 0..nets.len() { sets.up.push(k) }
@@ -1495,22 +1365,25 @@ priv fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<st
 
 // Data for the checks that don't need nets.
 
-priv fn World.shown_fields(w: World, fields: Vec<Field>, reference: str, sheet: u64, label: bool) -> Vec<Field> {
-    let scope = Scope { fields: fields.clone(), sheet, label }
-    if !reference.is_empty() {
-        for i in 0..scope.fields.len() { if scope.fields[i].name == "Reference" { scope.fields[i].text = reference.clone() } }
+fn World.shown_fields(w: World, fields: Vec<Field>, scope: Scope) -> Vec<Field> {
+    let out = fields.clone()
+    for i in 0..out.len() {
+        if scope.kind == ScopeKind.Symbol && out[i].name == "Reference" {
+            if !scope.who.reference.is_empty() { out[i].text = scope.who.reference.clone() }
+            out[i].shown = out[i].text.clone()
+            continue
+        }
+        out[i].shown = w.shown(out[i].text, scope)
     }
-    let out = scope.fields.clone()
-    for i in 0..out.len() { out[i].shown = w.shown(out[i].text, scope) }
     out
 }
 
-priv fn add_field_checks(mut m: Model, sheet: u64, owner: str, at: Point, fields: Vec<Field>) {
+fn World.add_field_checks(w: World, scope: Scope, mut m: Model, sheet: u64, owner: str, at: Point, fields: Vec<Field>) {
     for f in fields {
         if f.text.contains(r"${") || f.shown.contains(r"${") {
             m.texts.push(TextCheck {
                 sheet, item: owner.clone(), assertion_item: "~f$owner/${f.name}", text: f.text.clone(),
-                shown: f.shown.clone(), at: f.at, assertion_at: f.at,
+                shown: w.kept(f.text, scope), at: f.at, assertion_at: f.at,
             })
         }
         if f.name == "Netclass" && !f.shown.is_empty() {
@@ -1519,13 +1392,15 @@ priv fn add_field_checks(mut m: Model, sheet: u64, owner: str, at: Point, fields
     }
 }
 
-priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>) {
+fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>, old: Map<str, u64>) {
     let s = w.screens[w.sheets[sheet].screen]
-    for y in s.symbols {
+    for n in 0..s.symbols.len() {
+        let y = s.symbols[n]
         let part = s.parts.get_view(y.part)
         let who = w.placed(y, part, sheet, old)
-        let fields = w.shown_fields(y.fields, who.reference, sheet, false)
-        add_field_checks(mut m, sheet, y.id, y.at, fields)
+        let scope = w.symbol_scope(y, n, who, sheet)
+        let fields = w.shown_fields(y.fields, scope)
+        w.add_field_checks(scope, mut m, sheet, y.id, y.at, fields)
         let sh_flags = w.sheets[sheet]
         let info = SymbolInfo {
             id: y.id.clone(), sheet, at: y.at, lib_id: y.lib_id.clone(), reference: who.reference.clone(),
@@ -1568,35 +1443,36 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
                 }
                 info.units.push(unit)
             }
-            let scope = Scope { fields: y.fields.clone(), sheet, label: false }
             for raw in p.texts {
                 let t = raw.clone()
                 if !t.contains(r"${") { continue }
                 m.texts.push(TextCheck {
                     sheet, item: y.id.clone(), assertion_item: y.id.clone(), text: t.clone(),
-                    shown: w.shown(t, scope), at: y.at, assertion_at: y.at,
+                    shown: w.kept(t, scope), at: y.at, assertion_at: y.at,
                 })
             }
         }
         m.symbols.push(move info)
     }
     for l in s.labels {
-        let fields = w.shown_fields(l.fields, "", sheet, true)
-        add_field_checks(mut m, sheet, l.id, l.at, fields)
+        let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet, id: l.id.clone() }
+        let fields = w.shown_fields(l.fields, scope)
+        w.add_field_checks(scope, mut m, sheet, l.id, l.at, fields)
     }
     for c in s.sheets {
-        let fields = w.shown_fields(c.fields, "", sheet, false)
-        add_field_checks(mut m, sheet, c.id, c.at, fields)
+        let scope = sheet_scope(children.lookup("${w.sheets[sheet].uuid_path}/${c.id}") ?? sheet)
+        let fields = w.shown_fields(c.fields, scope)
+        w.add_field_checks(scope, mut m, sheet, c.id, c.at, fields)
         m.sheet_symbols.push(SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name).trim().clone(), ref_suffix: c.ref_suffix.clone(), fields })
     }
     for t in s.texts {
         m.sheet_texts.push(SheetText {
-            sheet, id: t.id.clone(), shown: w.shown(t.text, Scope { fields: [], sheet, label: false }), at: t.at, boxed: t.boxed, no_sim: t.no_sim,
+            sheet, id: t.id.clone(), shown: w.shown(t.text, sheet_scope(sheet)), at: t.at, boxed: t.boxed, no_sim: t.no_sim,
         })
         if !t.text.contains(r"${") { continue }
         m.texts.push(TextCheck {
             sheet, item: t.id.clone(), assertion_item: t.id.clone(), text: t.text.clone(),
-            shown: w.shown(t.text, Scope { fields: [], sheet, label: false }), at: t.at, assertion_at: t.at,
+            shown: w.kept(t.text, sheet_scope(sheet)), at: t.at, assertion_at: t.at,
         })
     }
 }
@@ -1656,7 +1532,7 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     }
     let place: Vec<u64> = Vec.filled(sheets.len(), 0)
     for i in 0..order.len() { place[order[i]] = i }
-    let w = World { screens: move screens, settings: settings.clone(), project: project.clone(), sheets: [], sheet_names: [], sheet_fields: [], ref_fields: Map.new() }
+    let w = World { screens: move screens, settings: settings.clone(), project: project.clone(), sheets: [], sheet_names: [], sheet_fields: [], spots: [], by_reference: Map.new(), by_unit: Map.new(), by_id: Map.new(), nets: Map.new() }
     // Propagate sheet flags top-down in topological order (`add_sheets` always emits parent before child).
     for i in 0..sheets.len() {
         let p = sheets[i].parent
@@ -1687,17 +1563,7 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     for i in 0..w.sheets.len() { children.insert(w.sheets[i].uuid_path.clone(), i) }
     let old: Map<str, u64> = Map.new()
     for i in 0..w.screens[0].old_symbols.len() { old.insert(w.screens[0].old_symbols[i].path.clone(), i) }
-    // Pre-index symbol fields by reference for `${REF:FIELD}` lookups.
-    for i in 0..w.sheets.len() {
-        let sc = w.screens[w.sheets[i].screen]
-        for y in sc.symbols {
-            let part = sc.parts.get_view(y.part)
-            let who = w.placed(y, part, i, old)
-            if !who.reference.is_empty() && !w.ref_fields.contains(who.reference) {
-                w.ref_fields.insert(who.reference.clone(), y.fields.clone())
-            }
-        }
-    }
+    w.find_symbols(old)
     let aliases: Map<str, Vec<str>> = Map.new()
     for n in settings.bus_aliases.keys() { aliases.insert(n.clone(), settings.bus_aliases.lookup(n) ?? []) }
     for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } }
@@ -1713,10 +1579,11 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
             m.facts.push(d.fact.clone())
         }
         build_islands(mut m, i, from, jumps, w.screens[w.sheets[i].screen].rule_areas)
-        w.add_details(mut m, i, old)
     }
     let nets: Vec<Net> = []
     for k in 0..m.islands.len() { nets.push(w.record(mut m, k, aliases, children)) }
     w.join_nets(mut m, nets, children)
+    w.name_nets(m)
+    for i in 0..w.sheets.len() { w.add_details(mut m, i, children, old) }
     m
 }
