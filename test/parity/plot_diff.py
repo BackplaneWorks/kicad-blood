@@ -204,6 +204,15 @@ def pdf_words(line, fonts):
     return re.sub(r"/(KiCadStroke\d+) (\S+) Tf \(((?:\\.|[^\\)])*)\) Tj", shown, line)
 
 
+def without_drive_colons(shapes):
+    """Our links to a file on a Windows drive as KiCad 17.4 writes them. It leaves the colon out, file:///C/a, and
+    ours has it on purpose. Only our side is changed, so a colon that only KiCad has still differs."""
+    out = collections.Counter()
+    for item, n in shapes.items():
+        out[re.sub(r"(?<=file:///)([A-Za-z]):/", r"\1/", item) if re.match(r"\d+ note ", item) else item] += n
+    return out
+
+
 def pdf_shapes(path):
     """Each page's drawing operators, every one with the graphics state it is drawn in,
     and what the file holds besides: links, menus, bookmarks and what it says about itself."""
@@ -358,7 +367,7 @@ def compare(name, ref, got, work):
         x, y = svg_shapes(ref.read_text()), svg_shapes(got.read_text())
         y = pair_rings(x, y)
     else:
-        x, y = pdf_shapes(ref), pdf_shapes(got)
+        x, y = pdf_shapes(ref), without_drive_colons(pdf_shapes(got))
     for title, only in (("missing", x - y), ("extra", y - x)):
         for item, n in list(only.items())[:LIMIT]:
             notes.append(f"{name}: {title} x{n}: {item[:20000 if LIMIT > 2 else 400]}")
