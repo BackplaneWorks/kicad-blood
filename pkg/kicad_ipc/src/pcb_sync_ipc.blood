@@ -274,6 +274,45 @@ pub fn embed_board_3d_models_ipc(mut d: Open, body: [u8]) -> Reply needs { std.s
     good("kiapi.backplane.EmbedBoard3DModelsResponse", move o)
 }
 
+/// On KiCad 9 boards (`version < LIBRARY_PLACES`), footprints updated from a `.kicad_mod`
+/// carry library-local `(zone ...)` / `(point ...)` coordinates. Convert each updated
+/// footprint back to board coordinates via `as_in_file` so reopening the saved KiCad 9
+/// board places embedded keepout zones right on the footprint.
+priv fn fix_updated_zones(pcb: str, updated_ids: [str], version: i64) -> str {
+    if version >= LIBRARY_PLACES || updated_ids.is_empty() { return pcb.clone() }
+    let nodes = kicad_sexpr.parse(pcb) catch { _ => return pcb.clone() }
+    if nodes.is_empty() || !nodes[0].list { return pcb.clone() }
+    let out = std.bytes.Bytes.with_capacity(pcb.len())
+    let cursor: u64 = 0
+    let idx: u64 = 2
+    let stop = nodes[0].after
+    while idx < stop {
+        let n = nodes[idx]
+        if n.list && idx + 1 < n.after && pcb[nodes[idx + 1].start..nodes[idx + 1].end] == "footprint" {
+            let fp_id = if kicad_sexpr.child(pcb, nodes, idx, "uuid") is .Some(u) && u + 2 < nodes[u].after {
+                kicad_sexpr.unquote(pcb[nodes[u + 2].start..nodes[u + 2].end].clone())
+            } else { "" }
+            let matched = false
+            if !fp_id.is_empty() {
+                for uid in updated_ids { if uid == fp_id { matched = true; break } }
+            }
+            if matched {
+                let raw_fp = pcb[n.start..n.end].clone()
+                let fixed = as_in_file(raw_fp, version)
+                if fixed != raw_fp {
+                    out.push_str(pcb[cursor..n.start])
+                    out.push_str(fixed)
+                    cursor = n.end
+                }
+            }
+        }
+        idx = n.after
+    }
+    if cursor == 0 { return pcb.clone() }
+    out.push_str(pcb[cursor..pcb.len()])
+    out.to_str() ?? pcb.clone()
+}
+
 pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Env } {
     let fp_ids: Vec<str> = []
     for f in every(body, 2) {
@@ -318,7 +357,12 @@ pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8], home: eeschem
     }
     let res = pcbnew.pcb_sync.update_footprints_from_library(req)
     if !dry_run && res.updated_count > 0 && !res.pcb.is_empty() {
-        if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
+        let updated_ids: Vec<str> = []
+        for r in res.results {
+            if r.status == "FUS_UPDATED" && !r.footprint_id.is_empty() { updated_ids.push(r.footprint_id.clone()) }
+        }
+        let next_pcb = fix_updated_zones(res.pcb, updated_ids.view_of(), d.version)
+        if replace_board_text(mut d, move next_pcb) is .Some(err) { return err }
     }
     let o = std.bytes.Bytes.new()
     if res.matched_count > 0 { put_uint(mut o, 1, res.matched_count) }

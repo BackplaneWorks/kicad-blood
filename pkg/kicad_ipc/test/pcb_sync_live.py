@@ -177,6 +177,61 @@ def canon_board(text):
         return open(path).read()
 
 
+def check_kicad9_keepout(server):
+    """KiCad 9 board (version 20241229): UpdateFootprintsFromLibrary keeps ESP32 antenna keepout on the rotated part."""
+    rf_pretty = SHARE + "/footprints/RF_Module.pretty"
+    if not os.path.isdir(rf_pretty):
+        return True
+    board9 = '''(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+ (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (7 "B.SilkS" user)
+  (13 "F.Paste" user) (15 "B.Paste" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user) (35 "F.Fab" user))
+ (net 0 "") (net 1 "GND")
+ (footprint "RF_Module:ESP32-WROOM-32" (layer "F.Cu") (uuid "00000010-0000-4000-8000-000000000001") (at 80 60 90)
+  (property "Reference" "U1" (at 0 -10 0) (layer "F.SilkS") (uuid "00000010-0000-4000-8000-000000000002") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "ESP32-WROOM-32" (at 0 10 0) (layer "F.Fab") (uuid "00000010-0000-4000-8000-000000000003") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (pad "1" smd rect (at -8 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "GND") (uuid "00000010-0000-4000-8000-000000000004"))
+ ))\n'''
+
+    def run_k9(argv):
+        with tempfile.TemporaryDirectory(prefix="pcbsync-k9-", dir=os.environ.get("BP_TMP") or None) as root:
+            path, sock = root + "/b.kicad_pcb", root + "/s"
+            open(path, "w").write(board9)
+            open(root + "/b.kicad_pro", "w").write("{}")
+            open(root + "/fp-lib-table", "w").write(
+                f'(fp_lib_table (version 7) (lib (name "RF_Module") (type "KiCad") (uri "{rf_pretty}") (options "") (descr "")))')
+            env = dict(os.environ, KICAD10_3DMODEL_DIR=SHARE + "/3dmodels", KICAD10_FOOTPRINT_DIR=SHARE + "/footprints")
+            proc = subprocess.Popen(argv + ["--socket", sock, "--parent-pid", str(os.getpid())], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                c, end = Client(sock, "agent:k9z"), time.monotonic() + 15
+                while True:
+                    r = c.send("kiapi.common.commands.OpenDocument", varint(8) + varint(3) + ld(2, path))
+                    if r[0] != "AS_NOT_READY" or time.monotonic() > end:
+                        break
+                    time.sleep(0.025)
+                assert r[0] == "AS_OK", (argv[0], r[:2])
+                c.call("kiapi.common.commands.GetLibraryItems", 'type: LT_FOOTPRINT nickname: "RF_Module"')
+                st, _, _, _ = c.call(NS + "UpdateFootprintsFromLibrary",
+                                     'board: {type: DOCTYPE_PCB board_filename: "b.kicad_pcb"} references: "U1"')
+                assert st == "AS_OK", (argv[0], st)
+                st2, _, _, _ = c.send("kiapi.common.commands.SaveDocument",
+                                      ld(1, varint(8) + varint(3) + ld(4, "b.kicad_pcb")))
+                assert st2 == "AS_OK", (argv[0], st2)
+                return canon_board(open(path).read())
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+    ours, theirs = run_k9([server]), run_k9(ORACLE)
+    zone_pts = lambda t: re.findall(r"\(zone[\s\S]*?\(pts\s+([\s\S]*?)\)", t)
+    op, tp = zone_pts(ours), zone_pts(theirs)
+    good = bool(op) and op == tp
+    if not good:
+        print("KiCad 9 keepout zone mismatch:\n  ours :", op, "\n  KiCad:", tp)
+    return good
+
+
 def main(server):
     with ThreadPoolExecutor(6) as pool:
         jobs = {k: (pool.submit(run, [server], v), pool.submit(run, ORACLE, v)) for k, v in CASES.items()}
@@ -195,7 +250,8 @@ def main(server):
             cut = lambda l: " ".join(s.strip()[:110] for s in l[max(0, at - 3):at + 4])
             print(f"{k}: {name}: {st} / KiCad {st2}\n   ours : {cut(x)}\n   KiCad: {cut(y)}")
     bad += not kept_by_kicad(run([server], CASES["embed one"])[-1][2])
-    print(f"pcb-sync-3d: {len(CASES)} cases, {bad} answers differ from KiCad")
+    bad += not check_kicad9_keepout(server)
+    print(f"pcb-sync-3d: {len(CASES)} cases + kicad9 keepout, {bad} answers differ from KiCad")
     return bad
 
 

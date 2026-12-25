@@ -719,6 +719,14 @@ fn a_text_of_a_footprint_is_copied_by_itself() {
     let want = [("R7", "(at 0 3 300)"), ("10k", "(at 0 6 90)"), ("R7", "(at 0 9 120)"), ("Ref ${REFERENCE}", "(at 0 12 -45)"), ("locked", "(at 0 15 0)")];
     assert_eq!(texts, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
     assert!(clip.all("gr_text").all(|n| !n.flag("unlocked")), "{}", clip.compact());
+    // Repeating them where they are is for other items only.
+    let repeat = |ids: &[u64]| Edit::Duplicate { ids: ids.to_vec(), delta: [1., 1.], numbers: None };
+    assert!(doc.apply(&repeat(&[name])).is_err());
+    doc.apply(&repeat(&[name, table])).unwrap();
+    let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!((now.all("table").count(), now.all("footprint").count(), now.get("gr_text")), (2, 1, None));
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
     // With its footprint it goes once.
     let clip = copied(&mut doc, &[name, part]);
     assert!(clip.get("gr_text").is_none() && clip.all("footprint").count() == 1);
