@@ -1256,6 +1256,7 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
 pub use blood::pin_swaps::Swappable;
+pub(crate) use blood::renew;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};
 pub(crate) use blood::sheet_settings::{color as read_color, color_name};
@@ -1284,7 +1285,7 @@ pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::Pulled;
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 /// Where KiCad keeps its settings.
 pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {

@@ -144,6 +144,8 @@ pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
 mod update_pcb;
 #[path = "back_annotate.rs"]
 mod back_annotate;
+#[path = "renew.rs"]
+pub(crate) mod renew;
 #[path = "pin_swaps.rs"]
 pub(crate) mod pin_swaps;
 #[path = "back_nets.rs"]
@@ -2043,14 +2045,8 @@ impl Session for Doc {
         if let Edit::Arrange { moves, copies, renumber } = edit {
             return self.arrange(actor, moves, copies, *renumber);
         }
-        if let Edit::ChangeSymbol { ids, lib_id } = edit {
-            return self.change_symbols(actor, ids, lib_id);
-        }
         if let Edit::Paste { text, from, to, numbers } = edit {
             return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
-        }
-        if let Edit::UpdateSymbols { lib_ids } = edit {
-            return self.update_symbols(actor, lib_ids);
         }
         if let Edit::ChangeFootprint { ids, lib_id } = edit {
             return self.change_footprints(actor, ids, lib_id);
