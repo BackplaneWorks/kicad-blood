@@ -167,10 +167,6 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
     let mut out = placed.clone();
     let power = def.get("power").is_some();
     if word(placed, "lib_id") != lib {
-        let was = field(placed, "Reference").map(text_of).unwrap_or_default().starts_with('#');
-        if was != power {
-            return Err(if power { "a part does not become a power symbol" } else { "a power symbol does not become a part" }.into());
-        }
         out.set(list("lib_id", [quote(lib)]));
         what.insert("symbol");
     }

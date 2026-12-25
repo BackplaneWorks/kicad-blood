@@ -139,16 +139,30 @@ fn what_cannot_be_renewed_says_why() {
     let done = run(&tree, &Renewal::default(), &|_| true);
     assert_eq!(done.left.keys().collect::<Vec<_>>(), ["A:R has too few units", "A:X is in no library"]);
     assert!(done.items.is_empty());
-    let power = [("P:G".to_owned(), Ok(parse(r#"(symbol "P:G" (power) (symbol "G_1_1"))"#).unwrap()))].into();
-    let done = renew(&tree, &|s| word(s, "uuid") == "u", Some("P:G"), &power, &Renewal::default(), &mut Numbers::default(), "p");
-    assert!(done.left.keys().next().unwrap().contains("power"));
+}
+
+/// KiCad has no rule against changing a part to a power symbol, or a mark numbered `#SYM` to another.
+#[test]
+fn any_symbol_can_take_the_place_of_another() {
+    let made = |lib: &str, def: &str, reference: &str| {
+        let library = [(lib.to_owned(), Ok(parse(def).unwrap()))].into();
+        renew(&sheet(LIB, &[placed("u", reference, "")]), &|_| true, Some(lib), &library, &Renewal::default(), &mut Numbers::default(), "p")
+    };
+    for (lib, def, reference) in [("P:G", r#"(symbol "P:G" (power) (symbol "G_1_1"))"#, "R1"), ("G:L", r##"(symbol "G:L" (property "Reference" "#SYM" (at 0 0 0)) (symbol "L_0_1"))"##, "#SYM1")] {
+        let done = made(lib, def, reference);
+        assert!(done.left.is_empty() && word(&done.items[0], "lib_id") == lib, "{done:?}");
+        assert_eq!(numbers_of(&done.items[0], "p")[0], reference);
+    }
 }
 
 /// The sheets in KICAD_TEST_SHEETS (with commas), as an update starts and with everything ticked. The results
-/// are saved beside each sheet, as `NAME.start` and `NAME.all`, for KiCad to read.
+/// are saved beside each sheet, as `NAME.start` and `NAME.all`, for KiCad to read. With KICAD_TEST_CHANGE, as
+/// `A:R>B:R`, or for numbers that begin so `R>B:R`, those symbols are changed instead, as Change Symbols starts, and saved as `NAME.change`.
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, KiCad's libraries and the real Blood library"]
 fn real_sheets_are_renewed_and_put_back() {
+    let change = std::env::var("KICAD_TEST_CHANGE").ok();
+    let change = change.as_deref().and_then(|c| c.split_once('>'));
     for file in std::env::var("KICAD_TEST_SHEETS").unwrap().split(',') {
         let path = Path::new(file);
         let mut doc = crate::engine::Document::open(path).unwrap();
@@ -157,15 +171,18 @@ fn real_sheets_are_renewed_and_put_back() {
         // The project may lie in a folder above.
         let own = |dir: &Path| dir.read_dir().ok()?.find_map(|f| f.ok()?.path().file_name()?.to_str()?.strip_suffix(".kicad_pro").map(str::to_owned));
         let project = path.ancestors().skip(1).take(2).find_map(own).unwrap_or_default();
-        let ids: BTreeSet<String> = tree.all("symbol").map(|s| word(s, "lib_id")).collect();
+        let ids: BTreeSet<String> = tree.all("symbol").map(|s| word(s, "lib_id")).chain(change.map(|c| c.1.to_owned())).collect();
         let library = placement::library_symbols(path.parent().unwrap(), ids.iter().map(String::as_str));
         let all: BTreeSet<String> = tree.all("symbol").flat_map(|s| s.all("property")).chain(library.values().flatten().flat_map(given)).map(name_of).collect();
         let usual: BTreeSet<String> = all.iter().filter(|n| !matches!(n.as_str(), "Reference" | "Value")).cloned().collect();
         let start = Renewal { fields: usual, text: true, ..Default::default() };
         let most = Renewal { fields: all, extra: true, text: true, empty: true, shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, power: true };
-        for (name, how) in [("start", start), ("all", most)] {
+        let new = Renewal { shown: true, looks: true, places: true, attributes: true, alternates: true, maps: true, ..start.clone() };
+        let meant = |s: &Sexpr| change.is_none_or(|c| if c.0.contains(':') { word(s, "lib_id") == c.0 } else { numbers_of(s, &project).iter().any(|r| r.starts_with(c.0)) });
+        let to = change.map(|c| c.1);
+        for (name, how) in if to.is_some() { vec![("change", new)] } else { vec![("start", start), ("all", most)] } {
             let taken = tree.all("symbol").flat_map(|s| numbers_of(s, &project)).collect::<BTreeSet<_>>();
-            let done = renew(&tree, &|_| true, None, &library, &how, &mut Numbers { taken, ..Default::default() }, &project);
+            let done = renew(&tree, &meant, to, &library, &how, &mut Numbers { taken, ..Default::default() }, &project);
             println!("{name} {}: {} items, {:?}, left {:?}", path.display(), done.items.len(), done.parts.iter().flat_map(|p| &p.1).fold(BTreeMap::new(), |mut n, w| { *n.entry(w).or_insert(0) += 1; n }), done.left);
             if done.items.is_empty() {
                 continue;
@@ -175,7 +192,7 @@ fn real_sheets_are_renewed_and_put_back() {
             fs::write(path.with_extension(name), &now).unwrap();
             // Nothing is left to do.
             let tree = parse(&now).unwrap();
-            let again = renew(&tree, &|_| true, None, &library, &how, &mut Numbers::default(), &project);
+            let again = renew(&tree, &meant, to, &library, &how, &mut Numbers::default(), &project);
             assert!(again.items.is_empty(), "{:?}", again.parts);
             doc.undo().unwrap();
             assert!(doc.text().unwrap() == was);
