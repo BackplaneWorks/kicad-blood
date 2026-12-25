@@ -73,6 +73,7 @@ pub struct ElectricalLink {
 @derive(std.Json)
 pub struct Manifest {
     pub version: u64 = 1
+    pub anchor: str = ""
     pub instances: Vec<Instance> = []
     pub mates: Vec<Mate> = []
     pub links: Vec<ElectricalLink> = []
@@ -278,6 +279,7 @@ priv fn rejected_mates(m: Manifest, why: str) -> ResolvedManifest {
 
 /// Solve mate constraints by BFS propagation from fixed/unconstrained root instances.
 pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
+    if m.version != 1 { return rejected_mates(m,"unsupported assembly schema") }
     let out = m.clone()
     let id_to_idx: Map<str, u64> = Map.new()
     for i in 0..out.instances.len() {
@@ -285,17 +287,44 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
         if id.is_empty() || id_to_idx.contains(id) {
             return rejected_mates(m,"duplicate or empty instance id: $id")
         }
+        let kind = out.instances[i].kind
+        if kind != "board" && kind != "part" && kind != "assembly" {
+            return rejected_mates(m,"invalid instance kind: $id")
+        }
         id_to_idx.insert(id.clone(), i)
     }
+    if !m.anchor.is_empty() && !id_to_idx.contains(m.anchor) {
+        return rejected_mates(m,"anchor instance does not exist: ${m.anchor}")
+    }
     let moving_set: Set<str> = Set.new()
-    let conflicts: Set<str> = Set.new()
     let mate_ids: Set<str> = Set.new()
     for mt in out.mates {
         if mt.id.is_empty() || !mate_ids.insert(mt.id.clone()) {
             return rejected_mates(m,"duplicate or empty mate id: ${mt.id}")
         }
-        if moving_set.contains(mt.moving_instance) { let _ = conflicts.insert(mt.moving_instance.clone()) }
-        let _ = moving_set.insert(mt.moving_instance.clone())
+        if !id_to_idx.contains(mt.fixed_instance) || !id_to_idx.contains(mt.moving_instance) {
+            return rejected_mates(m,"mate references missing instance: ${mt.id}")
+        }
+        if mt.kind == "axis" {
+            if mate_unit(mt.first_axis) is .None || mate_unit(mt.second_axis) is .None {
+                return rejected_mates(m,"axis mate has a zero axis: ${mt.id}")
+            }
+        } else if mt.kind != "point" && mt.kind != "board_to_board" && mt.kind != "connector"
+                && mt.kind != "coplanar" && mt.kind != "coaxial" && mt.kind != "distance" {
+            return rejected_mates(m,"invalid mate type: ${mt.id}")
+        }
+        if mt.clearance_mm < 0.0 || !std.f64.is_finite(mt.clearance_mm) {
+            return rejected_mates(m,"invalid mate clearance: ${mt.id}")
+        }
+        if mt.fixed_instance == mt.moving_instance {
+            return rejected_mates(m,"mate cannot reference the same instance twice: ${mt.id}")
+        }
+        if mt.moving_instance == m.anchor {
+            return rejected_mates(m,"mate cannot move the anchored instance: ${mt.id}")
+        }
+        if !moving_set.insert(mt.moving_instance.clone()) {
+            return rejected_mates(m,"multiple mates drive instance: ${mt.moving_instance}")
+        }
     }
     let placed: Vec<bool> = []
     for i in 0..out.instances.len() {
@@ -315,8 +344,7 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
             let .Some(fi) = id_to_idx.lookup(mt.fixed_instance) else { continue }
             let .Some(ti) = id_to_idx.lookup(mt.moving_instance) else { continue }
             if !placed[fi] { continue }
-            if out.instances[ti].fixed || conflicts.contains(mt.moving_instance) { continue }
-            if mt.clearance_mm < 0.0 || !std.f64.is_finite(mt.clearance_mm) { continue }
+            if out.instances[ti].fixed { continue }
             let .Some(rot) = mate_rotation(mt, out.instances[fi].pose.rot, out.instances[ti].pose.rot) else { continue }
             let fixed_pose = out.instances[fi].pose
             let target_local = add3(mt.fixed_anchor, vec3(0.0, 0.0, mt.standoff_mm))
