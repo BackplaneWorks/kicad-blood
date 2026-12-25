@@ -95,17 +95,40 @@ fn aliases_are_found_in_a_sheet() {
     assert_eq!(found[0].get("members").unwrap().arg(0), "A");
 }
 
+/// Split a KiCad bus group (`PREFIX{MEMBERS}` or `{MEMBERS}`) into its prefix and member list,
+/// ignoring markup braces (`~{...}`, `^{...}`, `_{...}`, `${...}`) in the prefix or at the end.
+pub(super) fn bus_group(bus: &str) -> Option<(&str, &str)> {
+    let trimmed = bus.trim();
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in trimmed.char_indices().rev() {
+        match c {
+            '}' => depth += 1,
+            '{' => {
+                depth -= 1;
+                if depth == 0 {
+                    let prefix = &trimmed[..i];
+                    if prefix.ends_with(['~', '^', '_', '$']) {
+                        return None;
+                    }
+                    let inside = &trimmed[i + 1..trimmed.len() - 1];
+                    if inside.trim().is_empty() {
+                        return None;
+                    }
+                    return Some((prefix.trim().trim_end_matches([':', '.']), inside));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The nets in a bus: `D[0..3]`, `{SCL SDA}`, `USB{DP DM}` (its nets are `USB.DP` and `USB.DM`) or
 /// a group with an alias in it. Any other name has none.
 pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<String> {
-    fn group(bus: &str) -> Option<(&str, &str)> {
-        let (prefix, inside) = bus.trim().split_once('{')?;
-        if prefix.ends_with(['~', '^', '_']) {
-            return None;
-        }
-        Some((prefix.trim().trim_end_matches([':', '.']), inside.strip_suffix('}')?))
-    }
-
     // A member of a bus alias can itself be a vector or another group.
     // Bound both nesting and total work, including empty or cyclic groups.
     fn expand(bus: &str, aliases: &HashMap<String, Vec<String>>, depth: usize, budget: &mut usize) -> Option<Vec<String>> {
@@ -113,7 +136,7 @@ pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<
             return None;
         }
         *budget = budget.checked_sub(1)?;
-        let Some((prefix, inside)) = group(bus) else {
+        let Some((prefix, inside)) = bus_group(bus) else {
             let names = vector(bus).unwrap_or_else(|| vec![bus.to_owned()]);
             *budget = budget.checked_sub(names.len())?;
             return Some(names);
@@ -135,7 +158,7 @@ pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<
         }
         Some(out)
     }
-    if group(bus).is_none() {
+    if bus_group(bus).is_none() {
         return vector(bus).unwrap_or_default();
     }
     expand(bus, aliases, 0, &mut 65536).unwrap_or_default()
@@ -163,15 +186,20 @@ fn vector(name: &str) -> Option<Vec<String>> {
 
 /// The pattern for all the nets of a bus.
 fn of_bus(name: &str) -> String {
-    match name.find(['[', '{']) {
-        Some(i) if name[i..].starts_with('[') => format!("{}*", &name[..i]),
-        Some(i) => format!("{}.*", name[..i].trim_end_matches(['.', ':'])),
+    if let Some((prefix, _)) = bus_group(name) {
+        return format!("{prefix}.*");
+    }
+    match name.find('[') {
+        Some(i) => format!("{}*", &name[..i]),
         None => name.to_owned(),
     }
 }
 #[test]
 fn a_bus_has_one_pattern() {
-    assert_eq!(["/D[0..7]", "/a/USB{DP DM}", "/X"].map(of_bus), ["/D*", "/a/USB.*", "/X"]);
+    assert_eq!(
+        ["/D[0..7]", "/a/USB{DP DM}", "/M.2/PCIe_{C1x1}{PCIe}", "/M.2/PCIe_{C1x1}.~{CLKREQ}", "/X"].map(of_bus),
+        ["/D*", "/a/USB.*", "/M.2/PCIe_{C1x1}.*", "/M.2/PCIe_{C1x1}.~{CLKREQ}", "/X"]
+    );
 }
 
 /// What the project calls its nets, and the name of this copy of the sheet as it stands in them.
