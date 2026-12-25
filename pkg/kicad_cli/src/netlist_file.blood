@@ -52,6 +52,12 @@ fn Sheetfile.plain(f: Sheetfile, t: str) -> str { if t == "~" && f.version < 202
 
 priv struct CopyPin { number: str, name: str, etype: str, unit: u64, style: u64, x: i64, y: i64 }
 
+/// Files before 2021-06-06 mark overbars by a pair of `~`.
+fn Sheetfile.marked(f: Sheetfile, t: str) -> str {
+    let shown = f.plain(t)
+    if f.version < 20210606 { eeschema.erc.new_overbars(shown) } else { shown }
+}
+
 /// The library copy of a symbol.
 priv struct LibCopy {
     fields: Vec<(str, str)> = []
@@ -106,16 +112,14 @@ priv struct Group { name: str, id: str, lib_id: str, members: Vec<str> }
 /// A sheet symbol's flags. They hold for everything on the sheets below it.
 priv struct SheetFlags { file: str, flags: Placed }
 
-/// Nets that a chain joins and the class it gives them.
-priv struct Chain { name: str, class: str, nets: Vec<str>, ends: Vec<(str, str)> }
-
 /// A rule area with the directives on its border. Their component classes are for the
 /// parts inside, their net classes for the nets.
 priv struct ClassArea { corners: Vec<(i64, i64)>, classes: Vec<str>, directives: Vec<str> }
 
 priv struct FileFacts {
     sheets: Map<str, SheetFlags> = Map.new()
-    chains: Vec<Chain> = []
+    /// Net chains with a colour, as `#RRGGBBAA`.
+    chain_colors: Map<str, str> = Map.new()
     areas: Vec<ClassArea> = []
     /// Corners of the rule areas and the flags they set, in the order of `FLAGS`.
     zones: Vec<(Vec<(i64, i64)>, [bool; 5])> = []
@@ -147,6 +151,7 @@ priv fn read_copy(f: Sheetfile, list: u64) -> LibCopy {
     for i in f.args(list) {
         if f.is(i, "property") {
             let (name, text) = read_property(f, i)
+            if name == "Value" && f.version < 20210606 { text = eeschema.erc.new_overbars(text) }
             if name == "ki_keywords" { c.keywords = text }
             else if name == "ki_fp_filters" { c.filters = filter_words(text) }
             else if name == "ki_description" { old = text }
@@ -179,7 +184,7 @@ priv fn read_copy(f: Sheetfile, list: u64) -> LibCopy {
                     y = eeschema.schematic.parse_mm_to_nm(f.arg(at, 1))
                 }
                 c.pins.push(CopyPin {
-                    number: f.plain(f.value(k, "number")), name: f.plain(f.value(k, "name")), etype: pin_word(f.arg(k, 0)), unit, style, x, y,
+                    number: f.marked(f.value(k, "number")), name: f.marked(f.value(k, "name")), etype: pin_word(f.arg(k, 0)), unit, style, x, y,
                 })
             }
         }
@@ -250,6 +255,11 @@ priv fn read_placed(f: Sheetfile, list: u64) -> Placed {
     p
 }
 
+priv fn hex_byte(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    "${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}"
+}
+
 priv fn read_facts(src: str) -> FileFacts {
     let out = FileFacts {}
     let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return out } }
@@ -277,12 +287,14 @@ priv fn read_facts(src: str) -> FileFacts {
             }
             out.sheets.insert(f.value(i, "uuid"), SheetFlags { file, flags: read_placed(f, i) })
         } else if f.is(i, "net_chain") {
-            let c = Chain { name: f.arg(i, 0), class: f.value(i, "net_class"), nets: [], ends: [] }
-            for end in ["from", "to"] {
-                if kicad_sexpr.child(f.src, f.nodes, i, end) is .Some(e) { c.ends.push((f.arg(e, 0), f.arg(e, 1))) }
+            if kicad_sexpr.child(f.src, f.nodes, i, "color") is .Some(k) {
+                let parts: [f64; 4] = [0.0; 4]
+                for n in 0..4 { parts[n] = std.num.parse_f64(f.arg(k, n)) ?? 0.0 }
+                parts[3] *= 255.0
+                let text = "#"
+                for v in parts { text.push(hex_byte(std.f64.round(v).clamp(0.0, 255.0).to_u64())) }
+                if text != "#00000000" { out.chain_colors.insert(f.arg(i, 0), text) }
             }
-            if kicad_sexpr.child(f.src, f.nodes, i, "nets") is .Some(n) { for k in f.args(n) { c.nets.push(f.word(k)) } }
-            out.chains.push(c)
         } else if f.is(i, "rule_area") {
             for k in f.args(i) {
                 if !f.is(k, "polyline") { continue }

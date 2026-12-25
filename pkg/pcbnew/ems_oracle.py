@@ -1,10 +1,11 @@
 """KiCad's field simulator against ours: the same boards, the same random requests to its api-server.
 
-  ems_oracle.py PROBE BOARD.kicad_pcb ... [--seed N] [--rounds N] [--runs N] [--jobs N] [--steps N] [--budget SECONDS] [--sabotage]
+  ems_oracle.py PROBE BOARD.kicad_pcb ... [--seed N] [--rounds N] [--runs N] [--jobs N] [--steps N] [--budget SECONDS] [--card] [--sabotage]
 
 PROBE is `blood build drc_probe.check.main`. Boards are copied, never written. Drawings, settings,
 ports, refusals and the file beside the board have to be equal; solved numbers may differ by
-rounding, and the worst difference is printed. All runs are on the processor (backend cpu).
+rounding before they are written to Touchstone, and the worst difference is printed. Runs are on the processor (backend cpu); with --card
+they are on a graphics card if both programs find one, the processor otherwise.
 --sabotage spoils our answers and counts how many of them are noticed."""
 import argparse, json, math, os, random, re, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -81,10 +82,11 @@ def ours(a):
             "zin": [[x["real_ohm"], x["imag_ohm"], float(x["singular"])] for x in r["zin"]]}
 
 
-def request(r, solve, steps):
+def request(r, solve, steps, card=False):
     """A random patch. Now and then something in it is refused."""
     p = {"backend": "cpu", "cpu_threads": r.choice([1, 2, 3])}
     some = lambda q: r.random() < q
+    if card: p.update(backend=r.choice(["auto", "gpu", "gpu"]), **r.choice([{}] * 9 + [{"gpu_index": 7}]))
     if some(.5): p["start_ghz"] = r.choice([0, .1, 1, 2.4, round(r.uniform(0, 8), 3)])
     if some(.5): p["stop_ghz"] = r.choice([10, 6, 20, round(r.uniform(.5, 40), 3)])
     if some(.3): p["cell_mm"] = r.choice([.25, .5, round(r.uniform(.1, 3), 3)])
@@ -123,7 +125,7 @@ def asks(r, a):
         op = "run" if solve else r.choice(["export", "export", "export", "set", "get"])
         # Touchstone needs a run too.
         lines = solve or op == "export" and a.runs > 0 and r.random() < .1
-        q = {"op": op, "patch": request(r, lines, a.steps)}
+        q = {"op": op, "patch": request(r, lines, a.steps, a.card)}
         if q["op"] == "get": q.pop("patch")
         if q["op"] in ("run", "export"):
             q["xml"] = r.choice(["m.xml"] * 40 + ["m.txt", ".xml", ""])
@@ -144,7 +146,11 @@ def side_file(r, text):
     for _ in range(r.random() < .3):
         at = r.choice([v, v["solver"]] + [q for q in v.get("ports", []) if isinstance(q, dict)])
         at[r.choice(list(at))] = r.choice([None, "x", [], {}, True, 1.5])
-    return json.dumps(v)
+    s = json.dumps(v, indent=r.choice([None, 4]), ensure_ascii=False)
+    if r.random() < .3:
+        i = r.randrange(len(s))
+        s = s[:i] + r.choice(["", "", ",", "}", "\\x", "tru", "\n", "1e999"]) + s[i + r.randint(0, 2):]
+    return s
 
 
 def close(a, b):
@@ -168,7 +174,7 @@ def spoil(r, a):
     return k
 
 
-reasons = {}
+reasons, devices = {}, {}
 
 
 def board(path, a):
@@ -176,8 +182,6 @@ def board(path, a):
     todo, answers, sides = asks(r, a), [], []
     with session(ORACLE, path) as (c, doc, copy):
         root, side = os.path.dirname(copy), os.path.splitext(copy)[0] + ".kicad_ems"
-        listed = c.send(N + "ListOpenEmsDevices", ld(1, doc))
-        gpus = [{"name": d["name"], "vendor": d["vendor"], "units": d["compute_units"], "memory": d["memory_bytes"]} for d in theirs(listed[3])["devices"][1:]]
         text = open(copy).read()
         for q in todo:
             if r.random() < .15: open(side, "w").write(side_file(r, text))
@@ -198,7 +202,7 @@ def board(path, a):
             got["sidecar"] = open(side).read() if q["op"] == "set" and st == "AS_OK" else ""
             got["took"] = took
             answers.append(got)
-            q.update(files, path=copy, sidecar=sides[-1], cores=os.cpu_count(), gpus=gpus)
+            q.update(files, path=copy, sidecar=sides[-1], cores=os.cpu_count())
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
             f.write("".join(json.dumps(q) + "\n" for q in todo))
             f.flush()
@@ -227,21 +231,23 @@ def board(path, a):
                     x, y = o[k].split("\n"), t[k].split("\n")
                     at = next((j for j, (u, v) in enumerate(zip(x, y)) if u != v), min(len(x), len(y)))
                     wrong.append("%s line %d %.200r, KiCad %.200r" % (k, at + 1, x[at:at + 1], y[at:at + 1]))
-            nums = lambda s: [float(v) for l in s.split("\n") if l[:1] not in "!#" for v in l.split()]
-            heads = lambda s: [l for l in s.split("\n") if l[:1] in "!#"]
-            u, v = nums(o["touchstone"]), nums(t["touchstone"])
-            if heads(o["touchstone"]) != heads(t["touchstone"]) or len(u) != len(v) or [l for l in map(len, o["touchstone"].split("\n"))] != [l for l in map(len, t["touchstone"].split("\n"))] or any(abs(x - y) > 2e-4 and abs(abs(x - y) - 360) > 2e-4 for x, y in zip(u, v)):
-                wrong.append("touchstone differs")
+            if o["touchstone"] != t["touchstone"]:
+                x, y = o["touchstone"].split("\n"), t["touchstone"].split("\n")
+                at = next((j for j, (u, v) in enumerate(zip(x, y)) if u != v), min(len(x), len(y)))
+                wrong.append("touchstone line %d %.200r, KiCad %.200r" % (at + 1, x[at:at + 1], y[at:at + 1]))
             if len(o["s"]) != len(t["s"]) or len(o["zin"]) != len(t["zin"]): wrong.append("%d samples, KiCad %d" % (len(o["s"]), len(t["s"])))
             else:
                 solved += bool(o["s"])
+                devices[(o["head"]["device_name"] or "") if o["s"] else ""] = devices.get(o["head"]["device_name"] if o["s"] else "", 0) + 1
                 if o["s"]: spent = [spent[0] + m["ms"] / 1000, spent[1] + t["took"]]
                 d = close(o["s"], t["s"])
                 if what == "": worst = max(worst, d)
                 if d > a.slack: wrong.append("samples differ by %g" % d)
                 for x, y in zip(o["zin"], t["zin"]):
                     if x[2] != y[2] or abs(x[0] - y[0]) + abs(x[1] - y[1]) > 1e-4 * (1 + abs(y[0]) + abs(y[1])) ** 2: wrong.append("impedance %s, KiCad %s" % (x, y)); break
-        if a.sabotage: caught += bool(wrong)
+        if a.sabotage:
+            caught += bool(wrong)
+            if not wrong: bad.append("#%d %s: spoiled %s went unnoticed" % (i, q["op"], what))
         elif wrong: bad.append("#%d %s %s: %s" % (i, q["op"], json.dumps(q.get("patch", {}))[:400], "; ".join(wrong)[:900]))
     return path, len(todo), refused, solved, bad, worst, caught, spent
 
@@ -251,6 +257,7 @@ if __name__ == "__main__":
     ap.add_argument("probe"); ap.add_argument("boards", nargs="+")
     for k, v in (("seed", 1), ("rounds", 20), ("runs", 4), ("jobs", 2), ("steps", 700), ("budget", 3600)): ap.add_argument("--" + k, type=int, default=v)
     ap.add_argument("--slack", type=float, default=1e-6)
+    ap.add_argument("--card", action="store_true")
     ap.add_argument("--sabotage", action="store_true")
     a = ap.parse_args()
     total, refused, solved, failed, worst, caught = 0, 0, 0, 0, 0.0, 0
@@ -271,5 +278,6 @@ if __name__ == "__main__":
     print("%d boards, %d answers (%d refused alike or not, %d solved), %d differ, samples at most %.2g apart" % (len(a.boards) - late, total, refused, solved, failed, worst)
           + (", %d of %d spoiled answers noticed" % (caught, total) if a.sabotage else ""))
     print("solves took %.1f s, KiCad's %.1f s" % (mine, kicad) + ("; %d boards left out for time" % late if late else ""))
+    print("solved on:", ", ".join("%d %s" % (n, w) for w, n in sorted(devices.items()) if w))
     print("runs refused:", ", ".join("%d %s" % (n, w) for w, n in sorted(reasons.items(), key=lambda x: -x[1]) if n))
     sys.exit(bool(failed) or (a.sabotage and caught != total))

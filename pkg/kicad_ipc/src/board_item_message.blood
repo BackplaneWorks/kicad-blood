@@ -1,0 +1,550 @@
+/// The other items of a board as KiCad's server writes them: dimensions, text boxes, tables, groups, points, images,
+/// barcodes, constraints and length tuning patterns. What a file leaves out gets the value KiCad's reader gives it.
+namespace kicad_ipc
+
+priv const BOARD_MESSAGES: str = "kiapi.board.types."
+
+/// A number that is written even when it is zero.
+priv fn put_told_double(mut o: std.bytes.Bytes, num: u64, v: f64) {
+    if v != 0.0 {
+        put_double(mut o, num, v)
+        return
+    }
+    let m = std.bytes.Bytes.new()
+    put_double(mut m, num, 1.0)
+    // The tag, then eight zeroes.
+    let b = m.view_of()
+    for i in 0..b.len() { o.push_byte(if i + 8 < b.len() { b[i] } else { 0 }) }
+}
+
+priv fn put_lock(mut o: std.bytes.Bytes, num: u64, locked: bool) { put_uint(mut o, num, if locked { 2 } else { 1 }) }
+
+/// Whether `(name yes)`, `(name)` or the bare word is among the parts.
+priv fn word_said(t: kicad_sexpr.Tree, name: str) -> bool {
+    for x in t.parts() {
+        if x.is(name) { return tree_yes(x) }
+        if x.head().is_empty() && x.raw() == name { return true }
+    }
+    false
+}
+
+priv fn lock_said(t: kicad_sexpr.Tree) -> bool { word_said(t, "locked") }
+
+/// The angle of a text along `v`, by the steps KiCad takes, each of which rounds.
+priv fn text_along(v: Pos) -> f64 {
+    let turned = norm360(360.0 - kicad_plot.bearing(v.x.to_f64(), v.y.to_f64()))
+    if turned > 90.0 && turned <= 270.0 { turned - 180.0 } else { turned }
+}
+
+priv fn whole_number(s: str, usual: i64) -> i64 { std.num.parse_i64(s) ?? usual }
+
+priv fn length_of(t: kicad_sexpr.Tree, name: str, usual: i64) -> i64 { if t.find(name) is .Some(x) { length_at(x, 0) } else { usual } }
+
+// ---- dimensions ----
+
+/// A `(dimension ...)` with everything in it that KiCad would have filled in.
+priv struct Measured { full: kicad_sexpr.Tree, auto: bool }
+
+priv fn first_spot(t: kicad_sexpr.Tree, name: str, nth: u64) -> Pos {
+    let .Some(f) = t.find(name) else { return Pos { x: 0, y: 0 } }
+    let .Some(p) = f.find("pts") else { return Pos { x: 0, y: 0 } }
+    let n: u64 = 0
+    for x in p.parts() {
+        if !x.is("xy") { continue }
+        if n == nth { return pair_at(x) }
+        n += 1
+    }
+    Pos { x: 0, y: 0 }
+}
+
+/// The unit a text of an old dimension ends in, or none.
+priv fn unit_said(s: str) -> Option<u64> {
+    let b = s.trim().clone()
+    let i: u64 = 0
+    while i < b.len() && ((b.byte(i) >= '0' && b.byte(i) <= '9') || b.byte(i) == '.' || b.byte(i) == ',' || b.byte(i) == '-' || b.byte(i) == '+') { i += 1 }
+    let unit = b[i..b.len()].trim().lower()
+    if unit.starts_with("mm") { return .Some(2) }
+    if unit.starts_with("mi") || unit.starts_with("th") { return .Some(1) }
+    if unit.starts_with("in") || unit.starts_with("\"") { return .Some(0) }
+    .None
+}
+
+priv fn mm_text(nm: i64) -> str { kicad_sexpr.unfixed(nm, 6) }
+
+priv fn style_word(style: kicad_sexpr.Tree, name: str, usual: str) -> str { if style.find(name) is .Some(x) { x.arg(0) } else { usual.clone() } }
+
+priv fn measured_of(t: kicad_sexpr.Tree) -> Measured fails { Unsupported } {
+    let empty = item_tree("(none)")?
+    let kind = t.value("type", 0)
+    let a = Pos { x: 0, y: 0 }
+    let b = Pos { x: 0, y: 0 }
+    let height: i64 = 0
+    let width: i64 = 200000
+    let units = "0"
+    let auto = false
+    if kind.is_empty() {
+        // Before KiCad 6 a dimension was the lines it draws.
+        kind = "aligned"
+        width = length_of(t, "width", width)
+        a = first_spot(t, "feature1", 0)
+        b = first_spot(t, "feature2", 0)
+        let p = first_spot(t, "crossbar", 0)
+        let q = first_spot(t, "crossbar", 1)
+        let up = (q.x - a.x).to_f64()
+        let vp = (q.y - a.y).to_f64()
+        height = std.f64.hypot(up, vp).to_i64()
+        if up * (p.y - q.y).to_f64() - vp * (p.x - q.x).to_f64() > 0.0 { height = -height }
+        let said = unit_said(if t.find("gr_text") is .Some(w) { w.arg(0) } else { "" })
+        auto = said is .None
+        units = "${said ?? 2}"
+    } else {
+        if t.find("pts") is .Some(p) {
+            let n: u64 = 0
+            for x in p.parts() {
+                if !x.is("xy") { continue }
+                if n == 0 { a = pair_at(x) } else if n == 1 { b = pair_at(x) }
+                n += 1
+            }
+        }
+        height = length_of(t, "height", 0)
+    }
+    let how = t.find("format") ?? empty.clone()
+    let style = t.find("style") ?? empty.clone()
+    let bare = kind == "leader" || kind == "radial" || kind == "center"
+    let mode = whole_number(style_word(how, "units", units), 0)
+    if mode >= 3 { auto = true }
+    let arrow = length_of(style, "arrow_length", 1270000)
+    let words = ""
+    words.push("(dimension (type $kind) (pts (xy ${mm_text(a.x)} ${mm_text(a.y)}) (xy ${mm_text(b.x)} ${mm_text(b.y)})) (height ${mm_text(height)})")
+    words.push(" (orientation ${if whole_number(t.value("orientation", 0), 0) > 0 { "1" } else { "0" }}) (leader_length ${mm_text(length_of(t, "leader_length", 3810000))})")
+    words.push(" (format (units ${if auto { 2i64 } else { std.num.max(mode, 0) }}) (units_format ${std.num.min(std.num.max(whole_number(style_word(how, "units_format", if bare { "0" } else { "1" }), 0), 0), 3)})")
+    words.push(" (precision ${whole_number(style_word(how, "precision", "4"), 4)})")
+    if word_said(how, "suppress_zeroes") { words.push(" (suppress_zeroes yes)") }
+    words.push(") (style (thickness ${mm_text(length_of(style, "thickness", width))}) (arrow_length ${mm_text(arrow)})")
+    words.push(" (text_position_mode ${std.num.min(std.num.max(whole_number(style_word(style, "text_position_mode", "0"), 0), 0), 3)})")
+    words.push(" (arrow_direction ${if style.value("arrow_direction", 0) == "inward" { "inward" } else { "outward" }})")
+    words.push(" (extension_height ${mm_text(length_of(style, "extension_height", 586420))}) (extension_offset ${mm_text(length_of(style, "extension_offset", 0))})")
+    words.push(" (text_frame ${std.num.min(std.num.max(whole_number(style.value("text_frame", 0), 0), 0), 3)})")
+    let keep = kind != "leader"
+    if t.find("style").is_some() {
+        keep = false
+        keep = word_said(style, "keep_text_aligned")
+    }
+    if keep { words.push(" (keep_text_aligned yes)") }
+    words.push("))")
+    Measured { full: item_tree(words)?, auto }
+}
+
+/// What KiCad would write as the measured length.
+priv fn length_said(full: kicad_sexpr.Tree, kind: str) -> str {
+    if kind != "leader" && kind != "center" { return pcbnew.dimension.measure(full) }
+    let .Some(how) = full.find("format") else { return "" }
+    let digits = whole_number(how.value("precision", 0), 4)
+    let units = how.value("units", 0)
+    if digits >= 6 { digits = if units == "0" { digits - 4 } else if units == "1" { std.num.max(0i64, digits - 7) } else { digits - 5 } }
+    if how.find("suppress_zeroes").is_some() { "0" } else { pcbnew.dimension.exactly(0.0, std.num.max(0i64, digits).to_u64()) }
+}
+
+priv fn dimension_message(t: kicad_sexpr.Tree, id: str, parent: str, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    let m = measured_of(t)?
+    let full = m.full
+    let kind = full.value("type", 0)
+    let how = full.find("format") ?? item_tree("(none)")?
+    let style = full.find("style") ?? item_tree("(none)")?
+    let l = Lettering { layer: layer_number("Dwgs.User") }
+    if t.find("layer") is .Some(x) { l.layer = bg_layer_num(x.arg(0)) }
+    let locked = lock_said(t)
+    if t.find("gr_text") is .Some(w) {
+        l.text = w.arg(0)
+        let _ = take_words(mut l, w, 2, .None, a)
+        if l.locked { locked = true }
+    } else {
+        l.wide = 1270000
+        l.high = 1270000
+    }
+    let ends: Vec<Pos> = []
+    if full.find("pts") is .Some(p) { for x in p.parts() { if x.is("xy") { ends.push(pair_at(x)) } } }
+    if kind == "center" { l.at = ends[0] } else {
+        let pen = kicad_plot.text_pen(l.pen, l.wide, l.high, l.bold && (l.pen <= 1 || l.face.is_empty() || l.face == "KiCad Font"), 0)
+        let (at, deg) = pcbnew.dimension.settled(full, l.high, pen, as_point(l.at), l.angle)
+        l.at = as_pos(at)
+        l.angle = if kind == "aligned" && word_said(style, "keep_text_aligned") {
+            text_along(Pos { x: pcbnew.geom.round((ends[1].x - ends[0].x).to_f64() / 2.0), y: pcbnew.geom.round((ends[1].y - ends[0].y).to_f64() / 2.0) })
+        } else { deg }
+    }
+    let o = std.bytes.Bytes.with_capacity(384)
+    put_id(mut o, 1, id)
+    put_lock(mut o, 2, locked)
+    put_uint(mut o, 3, l.layer)
+    let words = std.bytes.Bytes.new()
+    put_pos(mut words, 2, l.at)
+    put_message(mut words, 3, looks_message(l))
+    put_text(mut words, 5, length_said(full, kind))
+    put_message(mut o, 4, words)
+    let own = std.bytes.Bytes.new()
+    put_pos(mut own, 1, ends[0])
+    put_pos(mut own, 2, ends[1])
+    if kind == "aligned" || kind == "orthogonal" {
+        put_distance(mut own, 3, length_of(full, "height", 0))
+        put_distance(mut own, 4, length_of(style, "extension_height", 0))
+        if kind == "orthogonal" { put_uint(mut own, 5, if full.value("orientation", 0) == "1" { 2 } else { 1 }) }
+    } else if kind == "radial" { put_distance(mut own, 3, length_of(full, "leader_length", 0)) } else if kind == "leader" {
+        put_int(mut own, 3, whole_number(style.value("text_frame", 0), 0) + 1)
+    }
+    put_message(mut o, match kind { "aligned" => 5, "orthogonal" => 6, "radial" => 7, "leader" => 8, _ => 9 }, own)
+    let said = t.find("format") ?? item_tree("(none)")?
+    let over = said.find("override_value")
+    put_bool(mut o, 10, kind == "leader" || kind == "center" || over.is_some())
+    put_text(mut o, 11, if over is .Some(x) { x.arg(0) } else if kind == "leader" { "Leader" } else { "" })
+    put_text(mut o, 12, style_word(said, "prefix", if kind == "radial" { "R " } else { "" }))
+    put_text(mut o, 13, said.value("suffix", 0))
+    put_int(mut o, 14, if m.auto { 4 } else { whole_number(how.value("units", 0), 0) + 1 })
+    put_int(mut o, 15, whole_number(how.value("units_format", 0), 0) + 1)
+    put_uint(mut o, 16, if style.value("arrow_direction", 0) == "inward" { 1 } else { 2 })
+    put_int(mut o, 17, whole_number(how.value("precision", 0), 0) + 1)
+    put_bool(mut o, 18, how.find("suppress_zeroes").is_some())
+    put_distance(mut o, 19, length_of(style, "thickness", 0))
+    put_distance(mut o, 20, length_of(style, "arrow_length", 0))
+    put_distance(mut o, 21, length_of(style, "extension_offset", 0))
+    let mode = whole_number(style.value("text_position_mode", 0), 0)
+    put_int(mut o, 22, if mode == 3 { 0 } else { mode + 1 })
+    put_bool(mut o, 23, style.find("keep_text_aligned").is_some())
+    put_id(mut o, 24, parent)
+    put_customs(mut o, 25, t)
+    o
+}
+
+// ---- text boxes and tables ----
+
+/// `home` is where the footprint stands that has it.
+priv fn text_box_message(t: kicad_sexpr.Tree, parent: str, a: Around, home: Option<Standing> = .None) -> std.bytes.Bytes {
+    let l = Lettering { layer: layer_number("F.SilkS"), across: 1 }
+    let from: u64 = 1
+    let parts = t.parts()
+    if parts.len() > 2 && parts[1].raw() == "locked" && parts[2].head().is_empty() {
+        l.locked = true
+        from = 2
+    }
+    l.text = t.arg(from - 1)
+    let _ = take_words(mut l, t, from + 1, .None, a)
+    if t.find("angle") is .Some(x) { l.angle = norm360(number_at(x, 0)) }
+    let line = t.find("stroke")
+    let width: i64 = -1
+    let looks = "solid"
+    if line is .Some(s) {
+        width = std.num.max(length_of(s, "width", -1), if s.find("width") is .Some(_) { 0 } else { -1 })
+        if s.find("type") is .Some(k) { looks = k.arg(0) }
+    }
+    let gap = pcbnew.geom.round(width.to_f64() / 2.0) + pcbnew.geom.round(l.high.to_f64() * 0.75)
+    let gaps: [i64; 4] = [gap, gap, gap, gap]
+    if t.find("margins") is .Some(m) { for i in 0..4 { gaps[i] = length_at(m, i) } }
+    let edged = true
+    if t.find("border") is .Some(x) { edged = x.arg(0) == "yes" }
+    if a.version < 20230825 { edged = width >= 0 }
+    if t.find("knockout") is .Some(x) { l.knockout = x.arg(0) == "yes" }
+    let first = spot_of(t, "start")
+    let last = spot_of(t, "end")
+    if t.find("pts") is .Some(p) {
+        let ring = outline_of(p, .None)
+        if !ring.is_empty() { first = ring[0].a }
+        // KiCad knows no far corner of a turned cell.
+        if t.is("table_cell") { last = Pos { x: 1073741823, y: 1073741823 } }
+    }
+    if home is .Some(h) {
+        first = on_board(h, first)
+        if last.x != 1073741823 { last = on_board(h, last) }
+        l.angle = norm360(l.angle + h.deg)
+    }
+    let o = std.bytes.Bytes.with_capacity(256)
+    put_id(mut o, 1, l.id)
+    let m = std.bytes.Bytes.new()
+    put_pos(mut m, 2, first)
+    put_pos(mut m, 3, last)
+    put_message(mut m, 4, looks_message(l, false))
+    put_text(mut m, 6, l.text)
+    put_bool(mut m, 8, edged)
+    for i in 0..4 { put_distance(mut m, i + 9, gaps[i]) }
+    put_message(mut o, 2, m)
+    put_uint(mut o, 3, l.layer)
+    put_lock(mut o, 4, l.locked)
+    put_id(mut o, 5, parent)
+    put_bool(mut o, 6, l.knockout)
+    put_customs(mut o, 7, t)
+    // A cell has no line of its own.
+    put_message(mut o, 8, stroke_message(line, if t.is("table_cell") && width < 0 { 0 } else { width }, looks))
+    o
+}
+
+priv fn put_lengths(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, name: str, count: u64) {
+    if count == 0 { return }
+    let m = std.bytes.Bytes.new()
+    for i in 0..count { push_varint(mut m, unsigned(if t.find(name) is .Some(x) { length_at(x, i) } else { 0 })) }
+    put_message(mut o, num, m)
+}
+
+priv fn table_message(t: kicad_sexpr.Tree, id: str, parent: str, a: Around, home: Option<Standing> = .None) -> std.bytes.Bytes {
+    let columns = std.num.max(whole_number(t.value("column_count", 0), 0), 0).to_u64()
+    let cells: Vec<std.bytes.Bytes> = []
+    if t.find("cells") is .Some(all) {
+        for c in all.parts() {
+            if !c.is("table_cell") { continue }
+            let m = std.bytes.Bytes.new()
+            put_message(mut m, 1, text_box_message(c, parent, a, home))
+            put_int(mut m, 2, if c.find("span") is .Some(s) { whole_number(s.arg(0), 1) } else { 1 })
+            put_int(mut m, 3, if c.find("span") is .Some(s) { whole_number(s.arg(1), 1) } else { 1 })
+            put_customs(mut m, 4, c)
+            cells.push(m)
+        }
+    }
+    let o = std.bytes.Bytes.with_capacity(4096)
+    put_id(mut o, 1, id)
+    put_uint(mut o, 2, columns)
+    put_lengths(mut o, 3, t, "column_widths", columns)
+    put_lengths(mut o, 4, t, "row_heights", if columns == 0 { 0 } else { cells.len() / columns })
+    put_uint(mut o, 5, if t.find("layer") is .Some(x) { bg_layer_num(x.arg(0)) } else { 0 })
+    put_lock(mut o, 6, lock_said(t))
+    for m in cells { put_message(mut o, 7, m) }
+    let num: u64 = 8
+    for (name, one, two) in [("border", "external", "header"), ("separators", "rows", "cols")] {
+        let line: Option<kicad_sexpr.Tree> = .None
+        let on = [true, true]
+        if t.find(name) is .Some(b) {
+            line = b.find("stroke")
+            if b.find(one) is .Some(x) { on[0] = x.arg(0) == "yes" }
+            if b.find(two) is .Some(x) { on[1] = x.arg(0) == "yes" }
+        }
+        put_uint(mut o, num, if on[0] { 2 } else { 1 })
+        put_uint(mut o, num + 1, if on[1] { 2 } else { 1 })
+        let width: i64 = -1
+        let looks = "default"
+        if line is .Some(s) {
+            width = length_of(s, "width", -1)
+            looks = if s.find("type") is .Some(k) { k.arg(0) } else { "solid" }
+        }
+        put_message(mut o, num + 2, stroke_message(line, width, looks))
+        num += 3
+    }
+    put_id(mut o, 14, parent)
+    put_customs(mut o, 15, t)
+    o
+}
+
+// ---- groups, images, barcodes, constraints ----
+
+/// `known` holds the ids of the items that stand on the board itself: a group has no others.
+priv fn group_message(t: kicad_sexpr.Tree, id: str, parent: str, known: Set<str>) -> std.bytes.Bytes {
+    let name = ""
+    let locked = false
+    let parts = t.parts()
+    for i in 1..parts.len() {
+        if !parts[i].head().is_empty() { break }
+        if parts[i].raw() == "locked" { locked = true } else { name = parts[i].text() }
+    }
+    if t.find("locked") is .Some(x) { locked = x.arg(0) == "yes" }
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, id)
+    put_text(mut o, 2, name)
+    put_members(mut o, 3, t, known)
+    put_id(mut o, 4, parent)
+    put_lock(mut o, 5, locked)
+    if t.find("lib_id") is .Some(x) {
+        let whole = x.arg(0).replace("{slash}", "/")
+        if last_at(whole, ":") is .Some(i) { put_lib_id(mut o, 6, whole[0..i], whole[i + 1..whole.len()]) } else if !whole.is_empty() { put_lib_id(mut o, 6, "", whole) }
+    }
+    put_customs(mut o, 7, t)
+    o
+}
+
+priv fn put_members(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, known: Set<str>) {
+    let .Some(all) = t.find("members") else { return }
+    let seen: Set<str> = Set.new()
+    let parts = all.parts()
+    for i in 1..parts.len() {
+        let id = parts[i].text().lower()
+        if (known.contains(id) || known.contains(full_id(id))) && seen.insert(id.clone()) { put_id(mut o, num, full_id(id)) }
+    }
+}
+
+priv fn image_message(t: kicad_sexpr.Tree, id: str, parent: str, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    let packed = ""
+    if t.find("data") is .Some(d) {
+        let parts = d.parts()
+        for i in 1..parts.len() { packed.push(parts[i].text()) }
+    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(packed).view_of(), std.enc.Base64.Standard) catch { _ => fail Unsupported { what: "a picture that cannot be read" } }
+    let scale = std.num.parse_f64(t.value("scale", 0)) ?? 1.0
+    if scale == 0.0 { scale = 1.0 }
+    if a.version < 20260623 {
+        if kicad_plot.png_facts(raw.view_of()) is .Some(f) { if f.3 > 0 && f.2 != f.3 { scale = scale * f.2.to_f64() / f.3.to_f64() } }
+    }
+    let o = std.bytes.Bytes.with_capacity(raw.len() + 256)
+    put_id(mut o, 1, id)
+    put_uint(mut o, 2, if t.find("layer") is .Some(x) { bg_layer_num(x.arg(0)) } else { layer_number("Dwgs.User") })
+    put_pos(mut o, 3, spot_of(t, "at"))
+    put_pos(mut o, 4, Pos { x: 0, y: 0 })
+    let ratio = std.bytes.Bytes.new()
+    put_double(mut ratio, 1, scale)
+    put_message(mut o, 5, ratio)
+    if !raw.is_empty() { put_part(mut o, 6, raw.view_of()) }
+    put_lock(mut o, 7, lock_said(t))
+    put_id(mut o, 8, parent)
+    put_customs(mut o, 9, t)
+    put_angle(mut o, 10, std.num.parse_f64(t.value("rotate", 0)) ?? 0.0)
+    put_told_double(mut o, 11, std.num.parse_f64(t.value("opacity", 0)) ?? 1.0)
+    o
+}
+
+priv fn barcode_message(t: kicad_sexpr.Tree, id: str, parent: str) -> std.bytes.Bytes {
+    let kind: u64 = match t.value("type", 0) { "code39" => 1, "code128" => 2, "datamatrix" | "data_matrix" => 3, "microqr" | "micro_qr" => 5, _ => 4 }
+    let level: u64 = match t.value("ecc_level", 0) { "M" | "m" => 2, "Q" | "q" => 3, "H" | "h" => 4, _ => 1 }
+    if kind == 5 && level == 4 { level = 3 }
+    let o = std.bytes.Bytes.with_capacity(256)
+    put_id(mut o, 1, id)
+    put_text(mut o, 2, t.value("text", 0))
+    put_uint(mut o, 3, kind)
+    put_uint(mut o, 4, level)
+    put_pos(mut o, 5, spot_of(t, "at"))
+    put_angle(mut o, 6, if t.find("at") is .Some(x) { number_at(x, 2) } else { 0.0 })
+    put_uint(mut o, 7, if t.find("layer") is .Some(x) { bg_layer_num(x.arg(0)) } else { layer_number("Dwgs.User") })
+    put_distance(mut o, 8, if t.find("size") is .Some(x) { length_at(x, 0) } else { 40000000 })
+    put_distance(mut o, 9, if t.find("size") is .Some(x) { length_at(x, 1) } else { 40000000 })
+    put_bool(mut o, 10, t.value("hide", 0) != "yes")
+    put_distance(mut o, 11, std.num.max(length_of(t, "text_height", 1524000), 1))
+    put_bool(mut o, 12, t.value("knockout", 0) == "yes")
+    put_pos(mut o, 13, spot_of(t, "margins"))
+    put_lock(mut o, 14, lock_said(t))
+    put_id(mut o, 15, parent)
+    put_customs(mut o, 16, t)
+    o
+}
+
+priv fn constraint_message(t: kicad_sexpr.Tree, id: str) -> std.bytes.Bytes {
+    let kind = t.value("type", 0)
+    let kinds = ["coincident", "horizontal", "vertical", "parallel", "perpendicular", "collinear", "symmetric", "equal_length", "equal_radius", "point_on_line", "midpoint", "fixed_position", "fixed_length", "concentric", "fixed_radius", "angular_dimension", "tangent", "arc_angle"]
+    let anchors = ["whole", "start", "end", "mid", "center", "radius", "vertex"]
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, id)
+    for i in 0..kinds.len() { if kinds[i] == kind { put_uint(mut o, 2, i + 1) } }
+    if t.find("members") is .Some(all) {
+        for x in all.parts() {
+            if !x.is("member") { continue }
+            let m = std.bytes.Bytes.new()
+            put_id(mut m, 1, full_id(x.arg(0)))
+            let anchor: u64 = 1
+            for i in 0..anchors.len() { if anchors[i] == x.arg(1) { anchor = i + 1 } }
+            put_uint(mut m, 2, anchor)
+            if anchor == 7 {
+                let n = whole_number(x.arg(2), -1)
+                if n == 0 { put_told(mut m, 3, 0) } else { put_int(mut m, 3, n) }
+            }
+            put_message(mut o, 3, m)
+        }
+    }
+    if t.find("value") is .Some(x) {
+        let v = number_at(x, 0)
+        put_told_double(mut o, 4, if kind == "fixed_length" || kind == "fixed_radius" { v * 1000000.0 } else { v })
+    }
+    put_bool(mut o, 5, t.value("driving", 0) != "no")
+    put_customs(mut o, 6, t)
+    o
+}
+
+// ---- length tuning ----
+
+/// The low half of a number, as KiCad casts a length to 32 bits.
+priv fn half_word(v: i64) -> i64 {
+    let n = v % 4294967296
+    if n < 0 { n += 4294967296 }
+    if n >= 2147483648 { n - 4294967296 } else { n }
+}
+
+priv fn put_range(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, name: str, narrow: bool) {
+    let m = std.bytes.Bytes.new()
+    let k: u64 = 1
+    for tail in ["_min", "", "_max"] {
+        let v = pcbnew.geom.round((std.num.parse_f64(t.value("$name$tail", 0)) ?? 0.0) * 1000000.0)
+        if narrow { v = half_word(v) }
+        if v == 0 { put_told(mut m, k, 0) } else { put_int(mut m, k, v) }
+        k += 1
+    }
+    put_message(mut o, num, m)
+}
+
+/// `layer` is the one its tracks are on.
+priv fn tuning_message(t: kicad_sexpr.Tree, id: str, parent: str, layer: u64, known: Set<str>) -> std.bytes.Bytes fails { Unsupported } {
+    let mode: u64 = match t.value("tuning_mode", 0) { "diff_pair" => 2, "diff_pair_skew" => 3, _ => 1 }
+    let timed = t.value("is_time_domain", 0) == "yes"
+    need(!(timed && mode == 3), "a length tuning pattern for the skew in time")?
+    let range = if mode == 3 { "target_skew" } else if timed { "target_delay" } else { "target_length" }
+    for tail in ["_min", "", "_max"] { need(t.find("$range$tail").is_some(), "a length tuning pattern without $range$tail")? }
+    let o = std.bytes.Bytes.with_capacity(1024)
+    put_id(mut o, 1, id)
+    put_uint(mut o, 2, layer)
+    for (num, name) in [(3u64, "origin"), (4u64, "end")] { put_pos(mut o, num, if t.find(name) is .Some(x) { spot_of(x, "xy") } else { Pos { x: if num == 4 { 10000000 } else { 0 }, y: 0 } }) }
+    put_uint(mut o, 5, mode)
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, match t.value("initial_side", 0) { "left" => 2, "right" => 3, _ => 1 })
+    put_uint(mut m, 2, if t.value("rounded", 0) == "yes" { 2 } else { 1 })
+    put_int(mut m, 3, whole_number(t.value("corner_radius_percent", 0), 80))
+    put_bool(mut m, 4, t.value("single_sided", 0) == "yes")
+    put_distance(mut m, 5, length_of(t, "max_amplitude", 1000000))
+    put_distance(mut m, 6, length_of(t, "min_amplitude", 200000))
+    put_distance(mut m, 7, length_of(t, "min_spacing", 600000))
+    put_message(mut o, 6, m)
+    put_uint(mut o, 7, if timed { 2 } else { 1 })
+    put_range(mut o, if mode == 3 { 10 } else if timed { 9 } else { 8 }, t, range, !timed)
+    put_bool(mut o, 12, t.value("override_custom_rules", 0) == "yes")
+    let state = std.bytes.Bytes.new()
+    put_uint(mut state, 1, match t.value("last_status", 0) { "too_short" => 1, "too_long" => 2, _ => 3 })
+    put_int(mut state, 2, length_of(t, "last_tuning_length", 0))
+    put_message(mut o, 13, state)
+    put_lock(mut o, 14, t.value("locked", 0) == "yes")
+    put_id(mut o, 15, parent)
+    put_members(mut o, 16, t, known)
+    put_customs(mut o, 17, t)
+    o
+}
+
+/// The layer of the tracks of a generated item, or the one it names itself.
+priv fn members_layer(d: Open, actor: str, t: kicad_sexpr.Tree) -> u64 {
+    if t.find("members") is .Some(all) {
+        let parts = all.parts()
+        for i in 1..parts.len() {
+            let .Some(item) = seen_by(d, actor, parts[i].text().lower()) else { continue }
+            if kind_of(item) == 0 { continue }
+            let said = (kicad_sexpr.tree(item) catch { _ => continue }).value("layer", 0)
+            if !said.is_empty() { return bg_layer_num(said) }
+        }
+    }
+    if t.find("layer") is .Some(x) { bg_layer_num(x.arg(0)) } else { bg_layer_num("F.Cu") }
+}
+
+// ---- all of them ----
+
+/// The object types of items this file answers for, and what they are called in a board.
+priv fn other_kind(word: str) -> u64 {
+    match word { "image" => 4, "generated" => 6, "gr_text_box" => 8, "table" => 9, "dimension" => 15, "group" => 17, "barcode" => 52, "constraint" => 53, "point" => 56, _ => 0 }
+}
+
+priv fn other_message(d: Open, actor: str, text: str, id: str, a: Around) -> Option<(str, std.bytes.Bytes)> fails { Unsupported } {
+    let t = item_tree(text)?
+    let (name, m) = match t.head() {
+        "dimension" => ("Dimension", dimension_message(t, id, d.id, a)?)
+        "gr_text_box" => ("BoardTextBox", text_box_message(t, d.id, a))
+        "table" => ("Table", table_message(t, id, d.id, a))
+        "group" => ("Group", group_message(t, id, d.id, d.known))
+        "point" => ("ReferencePoint", point_message(t, d.id, .None, a))
+        "image" => ("ReferenceImage", image_message(t, id, d.id, a)?)
+        "barcode" => ("Barcode", barcode_message(t, id, d.id))
+        "constraint" => ("Constraint", constraint_message(t, id))
+        "generated" => {
+            let kind = t.value("type", 0)
+            // KiCad drops patterns that hold nothing.
+            if kind == "tuning_pattern" && (t.find("members") is .None || t.value("members", 0).is_empty()) { return .None }
+            need(kind == "tuning_pattern", "a generated $kind")?
+            ("TuningPattern", tuning_message(t, id, d.id, members_layer(d, actor, t), d.known)?)
+        }
+        _ => return .None
+    }
+    .Some(("$BOARD_MESSAGES$name", m))
+}

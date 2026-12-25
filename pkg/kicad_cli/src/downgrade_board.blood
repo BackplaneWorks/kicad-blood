@@ -4,7 +4,7 @@
 /// what the target lacks is counted for the report, then left out or replaced.
 namespace kicad_cli.downgrade;
 
-pub enum Fate { Lower, Drop, Block }
+pub enum Fate { Lower, Drop, Block, Keep, Skip }
 
 /// One line of the report.
 pub struct Loss { pub fate: Fate, pub what: str, pub note: str, pub count: u64 }
@@ -593,16 +593,28 @@ priv fn Work.group(w: Work, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> {
     .Some(.List(move out))
 }
 
+/// What a tuning pattern says of its length, as KiCad 9 keeps it.
+priv fn last_reading(t: kicad_sexpr.Tree) -> str fails { kicad_cli.upgrade.NoUpgrade } {
+    let length = nm(t.value("last_tuning_length", 0))
+    if length == 0 { return "" }
+    if length < 0 || t.value("is_time_domain", 0) == "yes" { fail refuse("a tuning pattern measured in time") }
+    let state = match t.value("last_status", 0) { "too_long" => "too long", "too_short" => "too short", "tuned" => "tuned", _ => "unknown" }
+    if length < 50 { return if length < 10 { "$length.000e-06 mm ($state)" } else { "${length / 10}.${length % 10}00e-05 mm ($state)" } }
+    let tenth = (length + 50) / 100
+    let rest = "${tenth % 10000}"
+    "${tenth / 10000}.${"0".repeat(4 - rest.len())}$rest mm ($state)"
+}
+
 priv fn Work.generated(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let whole = w.plain(t).without(["templates"])
+    let reading = if w.v9 { last_reading(t)? } else { "" }
     if whole.find("members") is .Some(m) { whole = whole.with("members", w.members(m)) }
     if !w.v9 { return whole }
     let out: Vec<kicad_sexpr.Tree> = []
     let put = false
     for x in whole.parts() {
         if x is .List(_) && has(TUNING_NEW, x.head()) { continue }
-        // KiCad keeps the reading of its last tuning only while it runs.
-        if !put && x is .List(_) && !has(["uuid", "type", "name", "layer", "locked"], x.head()) && (x.head() == "members" || x.head() > "last_tuning") { put = true; out.push(kicad_sexpr.strings("last_tuning", [""])) }
+        if !put && x is .List(_) && !has(["uuid", "type", "name", "layer", "locked"], x.head()) && (x.head() == "members" || x.head() > "last_tuning") { put = true; out.push(kicad_sexpr.strings("last_tuning", [reading.clone()])) }
         out.push(x.clone())
     }
     .List(move out)
@@ -796,7 +808,15 @@ priv fn new_words(s: str, v9: bool) -> bool {
 pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.board < "20260101"
     if new_words(src, v9) || new_words(project, v9) { fail kicad_cli.upgrade.NoUpgrade { what: "text the older version reads differently" } }
-    let now = kicad_cli.upgrade.upgraded_board(src, true)?
+    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? src, true)?
+    if v9 && src.contains("(embedded_files") {
+        // KiCad 9 cannot read a file without contents, so KiCad stops there.
+        let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
+        let held: Map<str, bool> = Map.new()
+        note_held(whole, mut held)
+        for x in whole.parts() { if x.is("footprint") { note_held(x, mut held) } }
+        for sum in held.keys() { if !(held.lookup(sum) ?? false) { fail refuse("an embedded file without contents") } }
+    }
     let n: Map<str, u64> = Map.new()
     tally(now.tree, "", mut n)
     let losses: Vec<Loss> = []
@@ -844,6 +864,7 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
             "via" => out.push(w.via(x)),
             "zone" => out.push(w.zone(x, .None)),
             "group" => if w.group(x) is .Some(g) { out.push(move g) },
+            "segment" | "arc" => out.push(if x.find("layers") is .Some(_) { first(w.plain(x), ["start", "mid", "end", "width", "locked", "layers", "solder_mask_margin"]) } else { w.plain(x) }),
             "generated" => out.push(w.generated(x)?),
             _ => out.push(w.plain(x)),
         }
@@ -851,6 +872,17 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     if v9 { out = by_id(out) }
     let done: kicad_sexpr.Tree = .List(move out)
     Lowered { text: done.pretty(), losses: move losses }
+}
+
+/// Whether the files `t` lists itself have their contents somewhere, by checksum.
+priv fn note_held(t: kicad_sexpr.Tree, mut held: Map<str, bool>) {
+    let .Some(all) = t.find("embedded_files") else { return }
+    for x in all.parts() {
+        if !x.is("file") { continue }
+        let full = if x.find("data") is .Some(d) { d.parts().len() > 1 } else { false }
+        let sum = x.value("checksum", 0)
+        held.insert(sum.clone(), full || (held.lookup(sum) ?? false))
+    }
 }
 
 /// The checksums of the embedded files as KiCad 10 and before made them, by today's.

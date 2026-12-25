@@ -72,6 +72,7 @@ priv struct Open {
     /// The whole document as drawn at `scene_seq`, once a query needed it.
     scene: Vec<kicad_scene.Scene>
     scene_seq: u64
+    measured: Vec<Surveyed> = []
     txs: Vec<Tx>
     grants: Vec<Grant>
     people: Vec<Person>
@@ -202,11 +203,43 @@ priv fn tick(mut d: Open, now: u64) {
     if kicad_doc.pending_count(d.src.doc) > 0 { kicad_doc.release_at(mut d.src.doc, now) }
 }
 
+/// Use the same declaration order on open and after undoing or redoing an ECO.
+priv fn document_nets(kind: u64, body: str, nodes: [kicad_sexpr.Node]) -> (Vec<str>, Set<str>, Map<str, str>) {
+    let nets: Vec<str> = [""]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert("")
+    let numbered: Map<str, str> = Map.new()
+    let nets_listed: Vec<u64> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let n = nodes[i]
+        let h = head(body, nodes, i)
+        if h == "net" && i + 3 < n.after { nets_listed.push(i + 3); numbered.insert(atom(body, nodes, i + 2), atom(body, nodes, i + 3)) }
+        i = n.after
+    }
+    if kind == DOC_PCB {
+        // A board that lists its nets has them in that order, used or not.
+        for i in nets_listed { let name = atom(body, nodes, i); if seen.insert(name.clone()) { nets.push(name) } }
+        for k in 0..nodes.len() {
+            if head(body, nodes, k) != "net" || k + 2 >= nodes[k].after || nodes[k + 2].list { continue }
+            let last = if k + 3 < nodes[k].after { k + 3 } else { k + 2 }
+            let quoted_name = body.byte(nodes[last].start) == '"'
+            let name = atom(body, nodes, last)
+            if !quoted_name { name = numbered.lookup(name) ?? "" }
+            if seen.insert(name.clone()) { nets.push(name) }
+        }
+    }
+    (move nets, move seen, move numbered)
+}
+
 /// Copy a document's new changes to the journal, and note new items and nets.
 priv fn journal(mut s: Server, i: u64) {
     if kicad_doc.sequence(s.docs[i].src.doc) == s.docs[i].synced { return }
     let kind = s.docs[i].kind
+    let eco = kicad_doc.section_id("eco_nets")
+    let refresh = false
     for c in kicad_doc.changes(s.docs[i].src.doc, s.docs[i].synced) {
+        if kind == DOC_PCB && (c.created.contains(eco) || c.modified.contains(eco) || c.deleted.contains(eco)) { refresh = true }
         s.total += 1
         let m = std.bytes.Bytes.new()
         put_uint(mut m, 1, s.total)
@@ -227,6 +260,14 @@ priv fn journal(mut s: Server, i: u64) {
         for name in c.touched_nets { note_net(mut s.docs[i], name) }
     }
     s.docs[i].synced = kicad_doc.sequence(s.docs[i].src.doc)
+    if refresh {
+        let raw = kicad_doc.render(s.docs[i].src) ?? return
+        let nodes = kicad_sexpr.parse(raw) ?? return
+        let (nets, seen, numbered) = document_nets(kind, raw, nodes)
+        s.docs[i].nets = move nets
+        s.docs[i].net_seen = move seen
+        s.docs[i].numbered = move numbered
+    }
     if s.journal.len() > 2 * JOURNAL {
         let from = s.journal.len() - JOURNAL
         let keep = s.journal.view_of()[from..].to_vec()
@@ -319,13 +360,100 @@ priv fn has_drop_hint(raw: str) -> bool {
     raw[(at + suffix.len())..raw.len()].contains("teardrop")
 }
 
+/// The board with its arc tracks that have no bend as straight ones, which KiCad makes of them on loading. None without any.
+priv fn with_straight_arcs(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let i: u64 = 2
+    while i < nodes.len() {
+        let n = nodes[i]
+        let at = i
+        i = n.after
+        if !n.list || head(text, nodes, at) != "arc" { continue }
+        let spots: Vec<pcbnew.geom.P> = []
+        let mid: u64 = 0
+        for name in ["start", "mid", "end"] {
+            let .Some(k) = kicad_sexpr.child(text, nodes, at, name) else { continue }
+            if k + 3 >= nodes[k].after { continue }
+            if name == "mid" { mid = k }
+            spots.push(pcbnew.geom.pt(kicad_sexpr.fixed(atom(text, nodes, k + 2), 6) ?? 0, kicad_sexpr.fixed(atom(text, nodes, k + 3), 6) ?? 0))
+        }
+        if spots.len() != 3 || !pcbnew.geom.straight(spots[0], spots[1], spots[2]) { continue }
+        o.push_str(text[done..nodes[at + 1].start])
+        o.push_str("segment")
+        o.push_str(text[nodes[at + 1].end..nodes[mid].start].trim_end())
+        done = nodes[mid].end
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
+/// The board with an id for each item that has none, as KiCad gives them on loading. Here they stay the same from one loading
+/// to the next. None when nothing is missing.
+priv fn with_ids(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
+    let word = "uuid"
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(v) { if (std.num.parse_i64(atom(text, nodes, v + 2)) ?? 0) < 20231014 { word = "tstamp" } }
+    let o = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let used: Set<str> = Set.new()
+    let i: u64 = 2
+    while i < nodes.len() {
+        let n = nodes[i]
+        let at = i
+        i = n.after
+        if !n.list { continue }
+        let h = head(text, nodes, at)
+        if !(h.starts_with("gr_") || ["segment", "arc", "via", "image", "footprint", "module", "dimension", "zone", "table", "target", "point", "barcode"].any({ w => w == h })) { continue }
+        let known = false
+        let j = at + 2
+        while j < n.after {
+            if nodes[j].list { let w = head(text, nodes, j); if w == "uuid" || w == "tstamp" { known = true; break } }
+            j = nodes[j].after
+        }
+        if known { continue }
+        let item = text[n.start..n.end].clone()
+        // Teardrops get theirs from where they are, see `placed_zones`.
+        if h == "zone" && item.contains("(teardrop") { continue }
+        let id = endpoint_uuid(item)
+        while !used.insert(id.clone()) { id = next_id(id) }
+        o.push_str(text[done..n.end - 1])
+        o.push_str(" ($word \"$id\")")
+        done = n.end - 1
+    }
+    if done == 0 { return .None }
+    o.push_str(text[done..text.len()])
+    (try o.to_str()).ok()
+}
+
 priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Open needs { std.sys.Random } fails { Failed } {
     let may_have_drops = kind == DOC_PCB && has_drop_hint(body)
     let (dir, file) = cut(path)
+    // KiCad reads no further than the end of a board, whatever comes after it.
+    if kind == DOC_PCB { let _ = kicad_plot.board_nodes(mut body) catch { _ => [] } }
     let nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    if kind == DOC_PCB && with_straight_arcs(body, nodes) is .Some(whole) {
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
+    if kind == DOC_PCB && with_ids(body, nodes) is .Some(whole) {
+        body = move whole
+        nodes = kicad_sexpr.parse(body) catch { kicad_sexpr.Bad { at } => fail Failed { why: "could not read $path: malformed at byte $at" } }
+    }
     let root = if kind == DOC_PCB { "kicad_pcb" } else { "kicad_sch" }
     if head(body, nodes, 0) != root { fail Failed { why: "could not read $path: not a $root file" } }
     let original: Option<kicad_doc.Source> = .None
+    // The board's own names of its layers.
+    let called: Vec<str> = []
+    for i in 0..nodes.len() {
+        if !nodes[i].list || head(body, nodes, i) != "layers" { continue }
+        let j = i + 2
+        while j < nodes[i].after {
+            if nodes[j].list && j + 2 < nodes[j].after { called.push(atom(body, nodes, j + 2)) }
+            j = nodes[j].after
+        }
+        break
+    }
     if kicad_cli.plot.renamed_board(body, nodes) is .Some(view) {
         original = .Some(kicad_doc.open_parsed(move body, nodes) catch { _ => fail Failed { why: "could not read layers of $path" } })
         body = move view
@@ -336,10 +464,6 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     let layers: Vec<u64> = []
     let meta = metadata()
     let sheet = Sheet { copper: 0, tent_front: true, tent_back: true }
-    let nets: Vec<str> = [""]
-    let seen: Set<str> = Set.new()
-    let _ = seen.insert("")
-    let numbered: Map<str, str> = Map.new()
     let version: i64 = 0
     let i: u64 = 2
     while i < nodes.len() {
@@ -356,8 +480,10 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
                     let name = atom(body, nodes, j + 2)
                     if name.ends_with(".Cu") { sheet.copper += 1 }
                     let id = layer_number(name)
+                    if version < 20200922 && layers.len() < called.len() { name = called[layers.len()].clone() }
                     layers.push(id)
-                    if id != 0 && j + 4 < nodes[j].after { meta.aliases.push((id, atom(body, nodes, j + 4))) }
+                    // Before KiCad 6 the canonical names of the layers were other ones, which a board keeps as its own names.
+                    if id != 0 && version < 20200922 { meta.aliases.push((id, name.clone())) } else if id != 0 && j + 4 < nodes[j].after { meta.aliases.push((id, atom(body, nodes, j + 4))) }
                 }
                 j = nodes[j].after
             }
@@ -373,20 +499,10 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
                 sheet.tent_back = b == 1
             }
         }
-        if h == "net" && i + 3 < n.after { numbered.insert(atom(body, nodes, i + 2), atom(body, nodes, i + 3)) }
         i = n.after
     }
     frame.push(")")
-    if kind == DOC_PCB {
-        for k in 0..nodes.len() {
-            if head(body, nodes, k) != "net" || k + 2 >= nodes[k].after || nodes[k + 2].list { continue }
-            let last = if k + 3 < nodes[k].after { k + 3 } else { k + 2 }
-            let quoted_name = body.byte(nodes[last].start) == '"'
-            let name = atom(body, nodes, last)
-            if !quoted_name { name = numbered.lookup(name) ?? "" }
-            if seen.insert(name.clone()) { nets.push(name) }
-        }
-    }
+    let (nets, seen, numbered) = document_nets(kind, body, nodes)
     layers.sort_by { a, b => pcbnew.board.layer_id(layer_text(a)).cmp(pcbnew.board.layer_id(layer_text(b))) }
     let measure: Vec<kicad_scene.Scene> = []
     let one = kicad_scene.build(move frame) catch { _ => fail Failed { why: "could not read the layers of $path" } }

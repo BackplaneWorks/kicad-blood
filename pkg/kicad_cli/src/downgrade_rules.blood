@@ -1,0 +1,319 @@
+/// Custom design rules for an older KiCad. Its reader drops the whole file over one word it does not know, so the
+/// rules it cannot read become comments.
+namespace kicad_cli.downgrade;
+
+priv enum Kind { Open, Close, Text, Digits, Word, Comment }
+
+priv struct Token { kind: Kind, text: str, at: u64 }
+
+/// A list at the top of the file, as bytes and as tokens; both ends count.
+priv struct RuleBlock { from: u64, to: u64, first: u64, last: u64, head: str, name: str }
+
+priv struct Unread { name: str, why: str, checks: str }
+
+struct Rules { text: str, gone: Vec<Unread>, bad: str }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\0' }
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn in_word(c: u8) -> bool { letter(c) || is_digit(c) || c == '_' }
+
+priv fn listed(words: str, word: str) -> bool {
+    for w in words.split(" ") { if w == word { return true } }
+    false
+}
+
+/// Whether KiCad's lexer takes a word for a number.
+priv fn numeric(s: [u8]) -> bool {
+    let i: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let seen = false
+    while i < s.len() && is_digit(s[i]) { i += 1; seen = true }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && is_digit(s[i]) { i += 1; seen = true }
+    }
+    if seen && i < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+        seen = false
+        while i < s.len() && is_digit(s[i]) { i += 1; seen = true }
+    }
+    seen && i == s.len()
+}
+
+priv fn cut(s: [u8], from: u64, to: u64) -> str { s[from..to].to_str() ?? "" }
+
+/// The tokens of a rules file, or what is wrong with it.
+priv fn rule_tokens(s: [u8], mut bad: str) -> Vec<Token> fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let fresh = true
+    while i < s.len() {
+        let c = s[i]
+        if blank(c) { if c == '\n' { fresh = true }; i += 1; continue }
+        if fresh && c == '#' {
+            let from = i
+            while i < s.len() && s[i] != '\n' { i += 1 }
+            out.push(Token { kind: .Comment, text: cut(s, from, i), at: from })
+            continue
+        }
+        fresh = false
+        if c == '(' || c == ')' {
+            out.push(Token { kind: if c == '(' { .Open } else { .Close }, text: if c == '(' { "(" } else { ")" }, at: i })
+            i += 1
+            continue
+        }
+        let from = i
+        if c == '"' {
+            let text: Vec<u8> = []
+            i += 1
+            while i < s.len() && s[i] != '"' && s[i] != '\n' {
+                if s[i] != '\\' || i + 1 >= s.len() { text.push(s[i]); i += 1; continue }
+                match s[i + 1] {
+                    '"' | '\\' => text.push(s[i + 1]),
+                    'n' => text.push('\n'),
+                    'r' => text.push('\r'),
+                    't' => text.push('\t'),
+                    _ => fail refuse("a rare escape in the design rules"),
+                }
+                i += 2
+            }
+            if i >= s.len() || s[i] != '"' { bad = "Unterminated delimited string"; return out }
+            i += 1
+            out.push(Token { kind: .Text, text: text.to_str() ?? "", at: from })
+            continue
+        }
+        while i < s.len() && !blank(s[i]) && s[i] != '(' && s[i] != ')' { i += 1 }
+        out.push(Token { kind: if numeric(s[from..i]) { .Digits } else { .Word }, text: cut(s, from, i), at: from })
+    }
+    out
+}
+
+/// The lists at the top of a rules file, or what is wrong with it.
+priv fn rule_blocks(tokens: [Token], mut bad: str) -> Vec<RuleBlock> {
+    let out: Vec<RuleBlock> = []
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind is .Word && t.text.starts_with("#") { bad = "Design rule comments must start on a separate line."; return out }
+        if t.kind is .Comment { continue }
+        if depth == 0 {
+            if t.kind is .Open {} else { bad = "Design rules contain text outside a rule."; return out }
+            let b = RuleBlock { from: t.at, to: 0, first: i, last: 0, head: "", name: "" }
+            let k = i + 1
+            while k < tokens.len() && tokens[k].kind is .Comment { k += 1 }
+            if k < tokens.len() && tokens[k].kind is .Word { b.head = tokens[k].text.clone() }
+            k += 1
+            while k < tokens.len() && tokens[k].kind is .Comment { k += 1 }
+            if b.head == "rule" && k < tokens.len() && !(tokens[k].kind is .Open) && !(tokens[k].kind is .Close) { b.name = tokens[k].text.clone() }
+            out.push(b)
+        }
+        if t.kind is .Open { depth += 1 }
+        if t.kind is .Close {
+            depth -= 1
+            if depth == 0 { let at = out.len() - 1; out[at].to = t.at + 1; out[at].last = i }
+        }
+    }
+    if depth != 0 { bad = "Unbalanced parentheses in design rules." }
+    out
+}
+
+/// What the older version calls a kind of constraint.
+priv fn old_constraint(kind: str, words: str) -> str { if kind == "line_width" && !listed(words, kind) { "text_thickness" } else { kind.clone() } }
+
+/// An expression without what its quotes hold.
+priv fn unquoted(s: [u8], mut out: Vec<u8>) {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < s.len() { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            out.push(' ')
+        } else { out.push(c) }
+        i += 1
+    }
+    out.push('\n')
+}
+
+/// Why the older version cannot read a rule, or nothing. `renamed` are the tokens it knows by another name.
+priv fn unread(tokens: [Token], b: RuleBlock, v9: bool, mut renamed: Vec<u64>) -> str {
+    let grammar = if v9 { NINE_TOKENS } else { TEN_TOKENS }
+    let nodes: Vec<str> = []
+    let words: Vec<str> = []
+    let spoken: Vec<u8> = []
+    let values: Vec<u8> = []
+    let head = false
+    let kind = false
+    let name = false
+    for i in b.first..b.last + 1 {
+        let t = tokens[i]
+        if t.kind is .Comment { continue }
+        if t.kind is .Open { nodes.push(""); head = true; continue }
+        if t.kind is .Close {
+            if head { return "a node with no name" }
+            let _ = try nodes.pop()
+            continue
+        }
+        if t.text.contains("$${") {
+            if v9 { return "a $${...} text variable, which it cannot read" }
+            if t.text.lower().contains("$${class:") { return "a $${class:...} component class selector, which it reads as a reference" }
+        }
+        let at = nodes.len() - 1
+        if head {
+            head = false
+            if t.kind is .Word {} else { return "a node with no name" }
+            nodes[at] = t.text.clone()
+            words.push(t.text.clone())
+            kind = t.text == "constraint"
+            name = t.text == "rule"
+            continue
+        }
+        let node = nodes[at].clone()
+        if name { name = false } else if kind {
+            kind = false
+            let now = old_constraint(t.text, grammar)
+            if now != t.text { renamed.push(i) }
+            words.push(now)
+            if t.text == "assertion" || t.text == "disallow" || t.text == "zone_connection" { nodes[at] = t.text.clone() }
+        } else if node == "condition" || node == "assertion" { unquoted(bytes_of(t.text), mut spoken) }
+        else if node == "min" || node == "max" || node == "opt" { for c in bytes_of(t.text) { values.push(c) }; values.push(' ') }
+        else if node == "layer" {}
+        else if node == "disallow" || node == "zone_connection" || t.kind is .Word { words.push(t.text.clone()) }
+    }
+    for w in words { if !w.contains(".") && !listed(grammar, w) { return "'$w', which it does not know" } }
+    let s: Vec<u8> = []
+    for c in spoken { s.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    let functions = if v9 { NINE_FUNCTIONS } else { TEN_FUNCTIONS }
+    let properties = if v9 { NINE_PROPERTIES } else { TEN_PROPERTIES }
+    let i: u64 = 0
+    while i < s.len() {
+        if (!letter(s[i]) && s[i] != '_') || (i > 0 && in_word(s[i - 1])) { i += 1; continue }
+        let end = i
+        while end < s.len() && in_word(s[end]) { end += 1 }
+        let word = cut(s, i, end)
+        let next = end
+        while next < s.len() && blank(s[next]) { next += 1 }
+        let before = i
+        while before > 0 && blank(s[before - 1]) { before -= 1 }
+        if next < s.len() && s[next] == '(' {
+            // KiCad 9 asks whether the zone's fill is in the area, not its outline.
+            if v9 && word == "intersectsarea" { return "$word(), which it evaluates differently" }
+            if !listed(functions, word) { return "$word(), which it does not have" }
+        } else if before > 0 && s[before - 1] == '.' {
+            if word == "parent" && next < s.len() && s[next] == '.' { return "Parent.<property> navigation, which it does not have" }
+            if !listed(properties, word) { return "the property '$word', which it does not have" }
+        }
+        i = end + 1
+    }
+    values.push('\n')
+    for c in spoken { values.push(c) }
+    let units = if v9 { NINE_UNITS } else { TEN_UNITS }
+    let n = values.clone()
+    i = 0
+    while i < n.len() {
+        if !letter(n[i]) || (i > 0 && (letter(n[i - 1]) || n[i - 1] == '_')) { i += 1; continue }
+        let before = i
+        while before > 0 && blank(n[before - 1]) { before -= 1 }
+        let end = i
+        while end < n.len() && in_word(n[end]) { end += 1 }
+        if before > 0 && is_digit(n[before - 1]) && !listed(units, cut(n, i, end)) { return "the unit '${cut(n, i, end)}', which it does not know" }
+        i = end + 1
+    }
+    ""
+}
+
+/// What a rule checks, for the report.
+priv fn rule_checks(tokens: [Token], b: RuleBlock) -> str {
+    let kinds = ""
+    let condition = ""
+    let head = ""
+    for i in b.first..b.last + 1 {
+        let t = tokens[i]
+        if t.kind is .Open { head = "?"; continue }
+        if head == "?" { head = t.text.clone(); continue }
+        if head == "constraint" {
+            if !kinds.is_empty() { kinds.push(", ") }
+            kinds.push(t.text)
+        } else if head == "condition" && condition.is_empty() { condition = t.text.clone() }
+        head = ""
+    }
+    if kinds.is_empty() { kinds = "no constraint" }
+    if condition.is_empty() { kinds } else { "$kinds where $condition" }
+}
+
+priv fn on_fresh_line(s: str) -> bool {
+    let lines = s.split("\n")
+    let last = ""
+    for l in lines { last = l.clone() }
+    last.trim().is_empty()
+}
+
+/// The rules of `src` for `target`.
+fn lower_rules(src: str, target: Target) -> Rules fails { kicad_cli.upgrade.NoUpgrade } {
+    let v9 = target.id == "9.0"
+    let out = Rules { text: "", gone: [], bad: "" }
+    let s = bytes_of(src)
+    let bad = ""
+    let tokens = rule_tokens(s, mut bad)?
+    let blocks: Vec<RuleBlock> = if bad.is_empty() { rule_blocks(tokens, mut bad) } else { [] }
+    if !bad.is_empty() { out.bad = bad; return out }
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" }
+    let done: u64 = 0
+    let headed = false
+    let noted = false
+    for b in blocks {
+        let prefix = cut(s, done, b.from)
+        let body = cut(s, b.from, b.to)
+        done = b.to
+        if b.head == "version" {
+            out.text.push(prefix)
+            if !headed { out.text.push("(version 1)") }
+            headed = true
+            continue
+        }
+        if !headed { out.text.push("(version 1)$eol"); headed = true }
+        let renamed: Vec<u64> = []
+        let why = if b.head == "rule" { unread(tokens, b, v9, mut renamed) } else { "not a rule" }
+        out.text.push(prefix)
+        if (!why.is_empty() || noted) && !on_fresh_line(out.text) { out.text.push(eol) }
+        noted = !why.is_empty()
+        if noted {
+            out.gone.push(Unread { name: b.name.clone(), why: why, checks: rule_checks(tokens, b) })
+            out.text.push("# Not supported by ${target.name}:$eol# ${body.replace("\n", "\n# ")}")
+            continue
+        }
+        let from = b.from
+        for r in renamed {
+            let word = tokens[r].text.clone()
+            let at = tokens[r].at + (cut(s, tokens[r].at, b.to).find(word) ?? 0)
+            out.text.push(cut(s, from, at))
+            out.text.push(old_constraint(word, if v9 { NINE_TOKENS } else { TEN_TOKENS }))
+            from = at + word.len()
+        }
+        out.text.push(cut(s, from, b.to))
+    }
+    if !headed { out.text.push("(version 1)$eol") }
+    out.text.push(cut(s, done, s.len()))
+    if !out.text.ends_with("\n") { out.text.push(eol) }
+    out
+}
+
+test "rules an older version cannot read become comments" {
+    let .Some(nine) = find_target("9.0") else { assert false; return }
+    let .Some(ten) = find_target("10.0") else { assert false; return }
+    let src = "(version 2)\n# wide\n(rule wide (constraint line_width (min 0.2mm)))\n# area\n(rule \"in area\"\n  (constraint clearance (min 1 mm))\n  (condition \"A.intersectsArea('U1 fan')\"))\n(rule slow (constraint length (max 5ps)))"
+    let old = lower_rules(src, nine) catch { _ => Rules { text: "", gone: [], bad: "x" } }
+    assert old.bad.is_empty() && old.gone.len() == 2
+    assert old.gone[0].name == "in area" && old.gone[0].why == "intersectsarea(), which it evaluates differently"
+    assert old.gone[0].checks == "clearance where A.intersectsArea('U1 fan')"
+    assert old.gone[1].why == "the unit 'ps', which it does not know"
+    assert old.text.starts_with("(version 1)\n# wide\n(rule wide (constraint text_thickness (min 0.2mm)))\n# area\n# Not supported by KiCad 9.0:\n# (rule \"in area\"\n#   (constraint")
+    let new = lower_rules(src, ten) catch { _ => Rules { text: "", gone: [], bad: "x" } }
+    assert new.gone.is_empty() && new.text.ends_with("(max 5ps)))\n")
+    let odd = lower_rules("(rule a", ten) catch { _ => Rules { text: "", gone: [], bad: "x" } }
+    assert odd.bad == "Unbalanced parentheses in design rules."
+}

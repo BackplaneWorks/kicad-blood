@@ -20,6 +20,7 @@ priv struct Gap {
     k1: u64
     ohm: f32
     area: f32
+    height: f32
     share: f32
 }
 
@@ -47,6 +48,54 @@ priv struct Grid {
     wave: Vec<f32> = []
 }
 
+/// A grid as a graphics card takes it.
+pub struct Load {
+    /// nx, ny, nz, steps, 1 if the edges let waves out, the plane to watch, the number of ports.
+    pub shape: Vec<i32>
+    pub mur: Vec<f32>
+    /// Inverse cells x, y, z, inverse cells between middles x, y, z, and the cell heights.
+    pub lines: Vec<f32>
+    /// Of each port: its first and last cells x, y, z, the plane its current is taken in, 1 if driven.
+    pub gaps: Vec<i32>
+    /// Of each port: ohms, area, height, share of one column.
+    pub loads: Vec<f32>
+}
+
+/// A graphics card that can do the steps. A run is one drive; its parts are read back when it has ended.
+pub service Card {
+    fn devices() -> Vec<Gpu>
+    /// `ca`, `cb`, `da`, `db` and `wave` as in the grid.
+    fn open(device: i64, l: Load, ca: [f32], cb: [f32], da: [f32], db: [f32], wave: [f32]) -> i64 fails { Bad }
+    /// Does steps from number `from` on and gives parts of the field's energy.
+    fn steps(run: i64, from: u64, count: u64, watch: bool) -> Vec<f32> fails { Bad }
+    /// 0 port voltages, 1 port currents, both by step then port, 2 the strongest field.
+    fn read(run: i64, what: i64, count: u64) -> Vec<f32> fails { Bad }
+    fn close(run: i64)
+}
+
+pub layer Card.None: Card {
+    fn devices() -> Vec<Gpu> { [] }
+    fn open(device: i64, l: Load, ca: [f32], cb: [f32], da: [f32], db: [f32], wave: [f32]) -> i64 fails { Bad } { fail Bad { why: "No OpenCL GPU compute devices were detected." } }
+    fn steps(run: i64, from: u64, count: u64, watch: bool) -> Vec<f32> fails { Bad } { [] }
+    fn read(run: i64, what: i64, count: u64) -> Vec<f32> fails { Bad } { [] }
+    fn close(run: i64) {}
+}
+
+/// Follows a solve and may end it.
+pub service Watch {
+    /// Asked before every step, on a card before every 200.
+    fn wanted() -> bool
+    /// Every 200 steps: how many of all ports' steps are done, and the energy left in the field.
+    fn reached(step: u64, of: u64, energy_db: f64)
+}
+
+pub layer Watch.Quiet: Watch {
+    fn wanted() -> bool { true }
+    fn reached(step: u64, of: u64, energy_db: f64) {}
+}
+
+const CANCELLED: str = "Simulation cancelled by user."
+
 /// One sample of a run's matrix and what comes out of it.
 pub struct Result {
     pub nx: u64
@@ -58,6 +107,11 @@ pub struct Result {
     pub energy_db: f64 = 0.0
     pub ports: u64 = 0
     pub ohm: f64 = 50.0
+    /// Whether the last port was driven on the card, and whether a card was to do it and could not.
+    pub on_card: bool = false
+    pub fallback: bool = false
+    /// Threads that drove the first port; 0 if a card did.
+    pub threads: u64 = 0
     pub ghz: Vec<f64> = []
     /// By frequency, receiving port, driven port.
     pub s: Vec<(f64, f64)> = []
@@ -294,7 +348,7 @@ priv fn put_port(mut g: Grid, mut p: Metal, mut sig: Vec<f32>, m: Model, q: Port
             p.stamp(i, j, k1)
         }
     }
-    g.ports.push(Gap { i0, i1, j0, j1, k0, k1, ohm: f(ohm), area: f(area), share: 1.0f32 / f(((i1 - i0 + 1) * (j1 - j0 + 1)).to_f64()) })
+    g.ports.push(Gap { i0, i1, j0, j1, k0, k1, ohm: f(ohm), area: f(area), height: f(height), share: 1.0f32 / f(((i1 - i0 + 1) * (j1 - j0 + 1)).to_f64()) })
     if q.active { g.slice = std.num.max(k0, if at == 0 { 0 } else { at - 1 }) }
 }
 
@@ -583,7 +637,7 @@ priv fn energy(e: [f32], plane: u64) -> f64 {
     sum
 }
 
-priv fn run(g: Grid, s: Solver, threads: u64, driven: u64, with_field: bool) -> Drive needs { std.tasks.Tasks } {
+priv fn run(g: Grid, s: Solver, threads: u64, driven: u64, with_field: bool) -> Drive needs { std.tasks.Tasks, Watch } fails { Bad } {
     let plane = g.nx * g.ny
     let n = 3 * plane * g.nz
     let e: Vec<f32> = Vec.filled(n, 0.0f32)
@@ -597,6 +651,7 @@ priv fn run(g: Grid, s: Solver, threads: u64, driven: u64, with_field: bool) -> 
     let piece = 3 * plane * deep
     let peak = 0.0
     for step in 0..steps {
+        if !Watch.wanted() { fail Bad { why: CANCELLED } }
         if threads <= 1 { step_h(mut h, 0, g, e) } else { std.tasks.par_for_chunks_mut(mut h, piece, |c: u64, mut part: [f32]| { step_h(mut part, c * deep, g, e) }) }
         for i in 0..r.at.len() { r.kept[i] = e[r.inner[i]] }
         if threads <= 1 { step_e(mut e, 0, g, h) } else { std.tasks.par_for_chunks_mut(mut e, piece, |c: u64, mut part: [f32]| { step_e(mut part, c * deep, g, h) }) }
@@ -616,9 +671,54 @@ priv fn run(g: Grid, s: Solver, threads: u64, driven: u64, with_field: bool) -> 
             peak = std.f64.max(peak, now)
             let db = if peak > 1.0e-30 && now > 1.0e-30 { 10.0 * std.f64.log10(now / peak) } else { 0.0 }
             out.energies.push((out.steps, d(f(db))))
+            Watch.reached(driven * steps + out.steps, g.ports.len() * steps, db)
             if out.steps >= std.num.min(600, steps / 2) && peak > 1.0e-20 && db <= s.end_db { break }
         }
     }
+    out
+}
+
+priv fn load(g: Grid, s: Solver, driven: u64) -> Load {
+    let lines: Vec<f32> = []
+    for l in [g.ix.clone(), g.iy.clone(), g.iz.clone(), g.dual_x.clone(), g.dual_y.clone(), g.dual_z.clone(), g.dz.clone()] { for v in l { lines.push(v) } }
+    let (gaps, loads): (Vec<i32>, Vec<f32>) = ([], [])
+    for p in 0..g.ports.len() {
+        let q = g.ports[p]
+        for v in [q.i0, q.i1, q.j0, q.j1, q.k0, q.k1, (q.k0 + q.k1) / 2, if p == driven { 1 } else { 0 }] { gaps.push(v.to_i32()) }
+        for v in [q.ohm, q.area, q.height, q.share] { loads.push(v) }
+    }
+    let open: i32 = if s.boundary == 0 || s.boundary == 1 { 1 } else { 0 }
+    let mur: Vec<f32> = []
+    for v in g.mur { mur.push(v) }
+    Load {
+        shape: [g.nx.to_i32(), g.ny.to_i32(), g.nz.to_i32(), s.steps.to_i32(), open, g.slice.to_i32(), g.ports.len().to_i32()]
+        mur, lines, gaps, loads
+    }
+}
+
+/// `run` on a card.
+priv fn run_card(g: Grid, s: Solver, driven: u64, with_field: bool) -> Drive needs { Card, Watch } fails { Bad } {
+    let r = Card.open(s.gpu_index, load(g, s, driven), g.ca, g.cb, g.da, g.db, g.wave)?
+    defer Card.close(r)
+    let out = Drive {}
+    let steps = s.steps.to_u64()
+    let peak = 0.0
+    while out.steps < steps {
+        if !Watch.wanted() { fail Bad { why: CANCELLED } }
+        let more = std.num.min(200, steps - out.steps)
+        let now = 0.0
+        for v in Card.steps(r, out.steps, more, with_field)? { now += d(v) }
+        out.steps += more
+        if !std.f64.is_finite(now) { fail Bad { why: "Non-finite OpenCL field energy at timestep ${out.steps}" } }
+        peak = std.f64.max(peak, now)
+        let db = if peak > 1.0e-30 && now > 1.0e-30 { 10.0 * std.f64.log10(now / peak) } else { 0.0 }
+        out.energies.push((out.steps, d(f(db))))
+        Watch.reached(driven * steps + out.steps, g.ports.len() * steps, db)
+        if out.steps >= std.num.min(600, steps / 2) && peak > 1.0e-20 && db <= d(f(s.end_db)) { break }
+    }
+    out.volts = Card.read(r, 0, out.steps * g.ports.len())?
+    out.amps = Card.read(r, 1, out.steps * g.ports.len())?
+    if with_field { out.field = Card.read(r, 2, g.nx * g.ny)? }
     out
 }
 
@@ -681,19 +781,36 @@ priv fn column(g: Grid, o: Drive, driven: u64, ghz: f64) -> Vec<(f64, f64)> {
     out
 }
 
-/// Solves a model on `threads` threads: every port driven once.
-pub fn solve(m: Model, s: Solver, threads: u64) -> Result needs { std.tasks.Tasks } fails { Bad } {
+/// Solves a model, every port driven once, on the card the settings name or else on `threads` threads.
+pub fn solve(m: Model, s: Solver, threads: u64) -> Result needs { std.tasks.Tasks, Card, Watch } fails { Bad } {
     let wrong = s.wrong()
     if !wrong.is_empty() { fail Bad { why: "Invalid solver settings: $wrong" } }
     if m.ports.is_empty() { fail Bad { why: "No simulation ports defined. Add or auto-detect at least one port." } }
     let .Some(g) = build(m, s) else { fail Bad { why: "Failed to construct FDTD Yee mesh from board geometry." } }
     let ports = g.ports.len()
-    let r = Result { nx: g.nx, ny: g.ny, nz: g.nz, dt: d(g.dt), ports, ohm: d(g.ports[0].ohm), field_z: m.zs[g.slice] }
+    let r = Result { nx: g.nx, ny: g.ny, nz: g.nz, dt: d(g.dt), ports, ohm: d(g.ports[0].ohm), field_z: m.zs[g.slice], on_card: s.backend_used() == GPU }
     let count = s.points.to_u64()
     for i in 0..count { r.ghz.push(s.start_ghz + (i.to_f64() / (count - 1).to_f64()) * (s.stop_ghz - s.start_ghz)) }
     r.s = Vec.filled(count * ports * ports, (0.0, 0.0))
     for driven in 0..ports {
-        let o = run(g, s, threads, driven, driven == 0 && s.write_field)
+        let with_field = driven == 0 && s.write_field
+        let done: Option<Drive> = .None
+        if r.on_card {
+            done = try { .Some(run_card(g, s, driven, with_field)?) } catch { Bad { why } => {
+                if why == CANCELLED { fail Bad { why } }
+                if !s.gpu_fallback { fail Bad { why: "GPU execution failed: $why" } }
+                r.on_card = false
+                r.fallback = true
+                .None
+            } }
+        }
+        let o = match done {
+            .Some(x) => x
+            .None => {
+                if driven == 0 { r.threads = threads }
+                run(g, s, threads, driven, with_field)?
+            }
+        }
         r.steps += o.steps
         let columns = if threads <= 1 { alone(r.ghz, g, o, driven) } else { std.tasks.par_map(r.ghz, |ghz: f64| { column(g, o, driven, ghz) }) }
         for i in 0..count { for p in 0..ports { r.s[(i * ports + p) * ports + driven] = columns[i][p] } }

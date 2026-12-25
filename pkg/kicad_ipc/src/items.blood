@@ -44,6 +44,12 @@ pub struct Drill { pub size: i64, pub top: u64, pub bottom: u64 }
 
 pub const NO_DRILL: Drill = Drill { size: 0, top: 0, bottom: 0 }
 
+/// What is milled around the mouth of a hole. `mode` as in the API: 0 nothing said, 2 counterbore, 3 countersink.
+@derive(Copy)
+pub struct Mill { pub mode: u64, pub size: i64, pub depth: i64, pub angle: f64 }
+
+const NO_MILL: Mill = Mill { mode: 0, size: 0, depth: 0, angle: 0.0 }
+
 pub struct Copper {
     pub kind: u64
     pub id: str = ""
@@ -61,6 +67,12 @@ pub struct Copper {
     pub drill_shape: u64 = 1
     /// API shape of the unused custom pad anchor: files always mean 2, a square.
     pub anchor: u64 = 2
+    /// API PadStackType of a via: 1 one size, 2 its own inside and on the back, 3 its own on every layer.
+    pub stack: u64 = 1
+    /// The sizes on layers other than the front, for those.
+    pub sizes: Vec<(u64, i64)> = []
+    pub front_mill: Mill = NO_MILL
+    pub back_mill: Mill = NO_MILL
     pub second: Drill = NO_DRILL
     pub third: Drill = NO_DRILL
     pub bottom: u64 = 0
@@ -183,6 +195,7 @@ priv fn teardrop(r: Reader, list: u64) -> Teardrop fails { Unsupported } {
         match w {
             "enabled" => { t.enabled = truth(r, j)? }
             "curved_edges" => { t.curved = truth(r, j)? }
+            "curve_points" => { t.curved = number(word(r, j, 0))? > 0.0 }
             "allow_two_segments" => { t.two = truth(r, j)? }
             "prefer_zone_connections" => { t.prefer_zone = truth(r, j)? }
             "max_length" => { t.max_length = mm(r, j, 0) }
@@ -273,12 +286,60 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
             "capping" => { c.cap = tri(r, j)? }
             "filling" => { c.fill = tri(r, j)? }
             "teardrops" => { c.teardrop = teardrop(r, j)? }
+            "front_post_machining" => { c.front_mill = milled(r, j)? }
+            "back_post_machining" => { c.back_mill = milled(r, j)? }
+            "padstack" => {
+                let k = j + 2
+                while k < n.after {
+                    let at = r.nodes[k + 1]
+                    match r.text[at.start..at.end].clone() {
+                        "mode" => { c.stack = match word(r, k, 0) { "front_inner_back" => 2, "custom" => 3, other => fail Unsupported { what: "padstack mode $other" } } }
+                        "layer" => {
+                            let layer = if word(r, k, 0) == "Inner" { F_CU + 1 } else { named(word(r, k, 0))? }
+                            for q in k + 2..r.nodes[k].after { if r.nodes[q].list { c.sizes.push((layer, mm(r, q, 0))) } }
+                        }
+                        other => fail Unsupported { what: "padstack $other" }
+                    }
+                    k = r.nodes[k].after
+                }
+                // In the order KiCad numbers its layers, the back before those inside.
+                c.sizes.sort_by { a, b => (if a.0 == B_CU { 0u64 } else { a.0 }).cmp(if b.0 == B_CU { 0u64 } else { b.0 }) }
+                if c.stack == 2 { c.sizes.sort_by { a, b => a.0.cmp(b.0) } }
+            }
             _ => fail Unsupported { what: w }
         }
         j = n.after
     }
     if c.rings == 2 && keep_ends { c.rings = 3 }
     c
+}
+
+priv fn milled(r: Reader, list: u64) -> Mill fails { Unsupported } {
+    let m = NO_MILL
+    m.mode = if word(r, list, 0) == "counterbore" { 2 } else { 3 }
+    let j = list + 2
+    while j < r.nodes[list].after {
+        if r.nodes[j].list {
+            let h = r.nodes[j + 1]
+            match r.text[h.start..h.end].clone() {
+                "size" => { m.size = mm(r, j, 0) }
+                "depth" => { m.depth = mm(r, j, 0) }
+                "angle" => { m.angle = std.f64.round((std.num.parse_f64(word(r, j, 0)) ?? 0.0) * 10.0) / 10.0 }
+                w => fail Unsupported { what: "post machining $w" }
+            }
+        }
+        j = r.nodes[j].after
+    }
+    m
+}
+
+priv fn mill_text(mut o: str, name: str, m: Mill) {
+    if m.mode < 2 { return }
+    o.push("\n\t\t($name ${if m.mode == 2 { "counterbore" } else { "countersink" }}")
+    if m.size > 0 { o.push("\n\t\t\t(size ${kicad_scene.millimetres(m.size)})") }
+    if m.depth > 0 { o.push("\n\t\t\t(depth ${kicad_scene.millimetres(m.depth)})") }
+    if m.angle > 0.0 { o.push("\n\t\t\t(angle ${ratio(m.angle)})") }
+    o.push("\n\t\t)")
 }
 
 priv fn partial(r: Reader, list: u64) -> Drill fails { Unsupported } {
@@ -355,6 +416,8 @@ priv fn to_text_net(c: Copper, net_token: str) -> str {
         o.push("$at(at ${pair(c.start)})$at(size ${kicad_scene.millimetres(c.width)})$at(drill ${kicad_scene.millimetres(c.drill)})")
         drill_text(mut o, "backdrill", c.second)
         drill_text(mut o, "tertiary_drill", c.third)
+        mill_text(mut o, "front_post_machining", c.front_mill)
+        mill_text(mut o, "back_post_machining", c.back_mill)
         o.push("$at(layers ${quoted(layer_text(c.layer))} ${quoted(layer_text(c.bottom))})")
         if c.rings == 2 || c.rings == 3 {
             o.push("$at(remove_unused_layers yes)$at(keep_end_layers ${yes(c.rings == 3)})")
@@ -374,6 +437,18 @@ priv fn to_text_net(c: Copper, net_token: str) -> str {
         sides_text(mut o, "covering", c.front.cover, c.back.cover)
         sides_text(mut o, "plugging", c.front.plug, c.back.plug)
         if c.fill != 0 { o.push("$at(filling ${tri_word(c.fill)})") }
+        if c.stack != 1 {
+            o.push("$at(padstack\n\t\t\t(mode ${if c.stack == 2 { "front_inner_back" } else { "custom" }})")
+            // Files have the back last.
+            for back in [false, true] {
+                for x in c.sizes {
+                    if (x.0 == B_CU) != back { continue }
+                    let name = if c.stack == 2 && !back { "Inner" } else { layer_text(x.0) }
+                    o.push("\n\t\t\t(layer ${quoted(name)}\n\t\t\t\t(size ${kicad_scene.millimetres(x.1)})\n\t\t\t)")
+                }
+            }
+            o.push("$at)")
+        }
         if c.teardrop != TEARDROP {
             let t = c.teardrop
             let sub = "\n\t\t\t"

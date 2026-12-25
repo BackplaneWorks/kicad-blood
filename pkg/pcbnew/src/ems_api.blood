@@ -143,15 +143,16 @@ priv fn ending(path: str) -> str {
 
 /// Answers a run or an export: `setup` with the request's changes, which are not kept in any file.
 /// The rest is as for `simulate`.
-pub fn perform(b: pcbnew.board.Board, name: str, mut setup: Setup, change: Patch, gpus: [Gpu], run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks } fails { Bad } {
+pub fn perform(b: pcbnew.board.Board, name: str, mut setup: Setup, change: Patch, gpus: [Gpu], run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks, Card, Watch } fails { Bad } {
     if !run && xml.is_empty() && touchstone.is_empty() { fail Bad { why: "Specify an XML or Touchstone path" } }
     setup.apply(change, gpus, cores)?
-    simulate(b, name, setup, run, xml, touchstone, cores)?
+    simulate(b, name, setup, gpus, run, xml, touchstone, cores)?
 }
 
 /// Runs a setup on a board, or only draws it. `xml` and `touchstone` are the paths the files are
-/// wanted at, empty for none; Touchstone always needs a run. `cores` are the machine's processors.
-pub fn simulate(b: pcbnew.board.Board, name: str, setup: Setup, run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks } fails { Bad } {
+/// wanted at, empty for none; Touchstone always needs a run. `cores` are the machine's processors,
+/// `gpus` what `Card.devices()` gives.
+pub fn simulate(b: pcbnew.board.Board, name: str, setup: Setup, gpus: [Gpu], run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks, Card, Watch } fails { Bad } {
     let g = setup.solver.clone()
     let m = extract(b, name, setup, [])
     let out = Outcome {}
@@ -166,16 +167,19 @@ pub fn simulate(b: pcbnew.board.Board, name: str, setup: Setup, run: bool, xml: 
         if n == 0 || n > 64 || (n * n).to_i64() * g.points > 1000000 || n.to_i64() * g.steps > 8000000 { fail Bad { why: "Missing ports or excessive port/sweep dimensions" } }
         if g.backend_used() == EXTERNAL { fail Bad { why: "Select a native backend (auto, cpu or gpu)" } }
         if m.cells() > 16000000 { fail Bad { why: "FDTD grid too large. Select a coarser mesh." } }
-        if g.backend_used() == GPU {
-            if !g.gpu_fallback { fail Bad { why: "GPU execution failed: No OpenCL GPU compute devices were detected." } }
-            out.fallback = true
-        }
         let threads = if g.backend_used() == CPU_SINGLE { 1 } else { g.threads(cores) }
         let r = solve(m, g, threads.to_u64())?
         out.ran = true
-        out.backend = "cpu"
-        out.device_name = if threads == 1 { "Host CPU (1 thread)" } else { "Host CPU ($threads threads)" }
-        out.threads_used = threads
+        out.backend = if r.on_card { "gpu" } else { "cpu" }
+        out.fallback = r.fallback
+        if r.threads == 0 {
+            let card = gpus[g.gpu_index.to_u64()]
+            out.device_name = "${card.name} (${std.text.fmt_f64_fixed_ties_even(card.memory.to_f64() / 1073741824.0, 1)} GB VRAM, ${card.units} CUs)"
+            out.threads_used = card.units.to_i64()
+        } else {
+            out.device_name = if threads == 1 { "Host CPU (1 thread)" } else { "Host CPU ($threads threads)" }
+            out.threads_used = threads
+        }
         out.cell_count = r.nx * r.ny * r.nz
         out.timesteps = r.steps
         out.nx = r.nx

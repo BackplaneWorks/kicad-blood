@@ -299,7 +299,11 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
     let at = h.leaves.len()
     for i in 0..h.leaves.len() { if h.leaves[i].path == path { at = i } }
     if at == h.leaves.len() {
-        if !(std.sys.Fs.exists(path) ?? false) { h.lost.push("Unable to open $path for reading."); return }
+        if !(std.sys.Fs.exists(path) ?? false) {
+            let said = "Unable to open $path for reading."
+            if !h.lost.contains(said) { h.lost.push(said) }
+            return
+        }
         let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
         if new_words(src, v9) { fail refuse("text the older version reads differently") }
         if src.contains("(net_chain") {
@@ -378,6 +382,7 @@ priv fn sorted_json(v: std.json.Value, depth: u64) -> str {
             }
             "$out$gap]"
         }
+        .Number { value } => json_number(value.text),
         _ => std.json.encode(v),
     }
 }
@@ -479,8 +484,13 @@ priv fn sheet_aliases(src: str, mut aliases: Map<str, Vec<str>>, mut names: Vec<
     }
 }
 
-/// The schematic `input` and all sheets below it, written into the folder `output`.
-priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+/// The files of a schematic for an older version, by their names in its folder, or a code and why there are none.
+/// `counted` once `losses` are complete. `aliases` are those KiCad reads, `project` what it would write.
+priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<str> = [], sheets: Vec<(str, str)> = [], realiased: bool = false }
+
+/// The schematic `input` and all sheets below it.
+priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) -> Sheets needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let out = Sheets {}
     let v9 = target.sheet < "20260101"
     let path = from_root(input)
     if !path.ends_with(".kicad_sch") { fail refuse("a schematic by another name") }
@@ -495,9 +505,11 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
     for t in project.tops {
         let file = kicad_cli.paths.normalize(kicad_cli.paths.join(folder, t.2))
         if t.2.is_empty() || !(std.sys.Fs.exists(file) ?? false) {
-            std.sys.Stdio.eprintln("Cannot export: top-level schematic '$file' is missing.")
-            return BAD_INPUT
+            out.said.push("Cannot export: top-level schematic '$file' is missing.")
+            out.code = BAD_INPUT
+            return out
         }
+        out.roots.push(file.clone())
         let id = if t.0.starts_with("00000000-0000-0000-0000-") { "" } else { "/${t.0}" }
         if file == path { own = id; listed = true } else { others.push((file, id)) }
     }
@@ -516,6 +528,7 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
         if seen.contains(file) { continue }
         seen.insert(file.clone(), true)
         if !(std.sys.Fs.exists(file) ?? false) { continue }
+        check_companion(file)?
         let src = std.sys.Fs.read_text(file) catch { _ => fail refuse("a sheet file that cannot be read") }
         if !project.defined { sheet_aliases(src, mut aliases, mut names)? }
         let below: Vec<str> = []
@@ -542,12 +555,13 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
         roots.push(h.spots[at].ids.clone())
     }
     if !h.lost.is_empty() {
-        std.sys.Stdio.eprintln("Cannot export: the schematic did not load completely.")
-        for l in h.lost { std.sys.Stdio.eprintln(l) }
-        return BAD_INPUT
+        out.said.push("Cannot export: the schematic did not load completely.")
+        for l in h.lost { out.said.push(l.clone()) }
+        out.code = BAD_INPUT
+        return out
     }
     if !a.variant.is_empty() {
-        if !v9 { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
+        if !v9 { out.said.push(NO_FLAT.clone()); out.code = BAD_ARGS; return out }
         fail refuse("option --variant")
     }
     let variants = project.variants.clone()
@@ -581,20 +595,18 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
     } }
     if (std.sys.Fs.read_text(path) ?? "").contains("(net_chain") { losses.push(Loss { fate: .Drop, what: "Net chains", note: "No equivalent in the target. Net chain grouping is removed.", count: 1 }) }
     for b in bus_rules() { count_loss(mut losses, b.clone(), odd.lookup(b.what) ?? 0) }
-    let blocked = false
-    for l in losses {
-        if l.fate is .Block { blocked = true }
-        say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
+    out.counted = true
+    for s in h.spots {
+        let up = ""
+        for t in h.spots { if s.ids.len() == t.ids.len() + 37 && s.ids.starts_with(t.ids) { up = h.leaves[t.leaf].path.clone() } }
+        out.sheets.push((h.leaves[s.leaf].path.clone(), up))
     }
-    if a.dry { return 0 }
-    if blocked { std.sys.Stdio.eprintln("Cannot export: the schematic uses features the target cannot represent."); return REFUSED }
-    if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
-    for l in h.leaves { if l.rel.is_empty() { std.sys.Stdio.eprintln("Cannot export: sheet '${l.path}' lies outside the project folder."); return REFUSED } }
+    if a.dry || fated(losses, "block") || (lossy(losses) && !a.force) { return out }
+    for l in h.leaves { if l.rel.is_empty() { out.said.push("Cannot export: sheet '${l.path}' lies outside the project folder."); out.code = REFUSED; return out } }
     let known: Map<str, bool> = Map.new()
     let order: Vec<str> = []
     for i in 0..h.spots.len() { known.insert(h.spots[i].ids.clone(), true); order.push(page_key(h.spots[i].page, i)) }
     order.sort()
-    let files: Vec<(str, str)> = []
     for i in 0..h.leaves.len() {
         let here = ""
         for k in order {
@@ -602,9 +614,39 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
             if here.is_empty() && spot.leaf == i { here = spot.ids.clone() }
         }
         let w = Lower { v9: v9, omit: a.omit, roots: roots.clone(), project: stem.clone(), here: move here, known: known.clone() }
-        files.push((h.leaves[i].rel.clone(), w.sheet_file(h.leaves[i].tree, target, aliases, names, i == 0)?))
+        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(h.leaves[i].tree, target, aliases, names, i == 0)?))
     }
-    if !v9 { files.push(("$stem.kicad_pro", project.text(aliases))) }
+    if !v9 {
+        out.project = project.text(aliases)
+        out.realiased = !same_aliases(project.aliases, aliases)
+    }
+    out
+}
+
+priv fn same_aliases(a: Map<str, Vec<str>>, b: Map<str, Vec<str>>) -> bool {
+    if a.len() != b.len() { return false }
+    for name in a.keys() {
+        let .Some(x) = a.lookup(name) else { return false }
+        let .Some(y) = b.lookup(name) else { return false }
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() { if x[i] != y[i] { return false } }
+    }
+    true
+}
+
+/// The schematic `input` and all sheets below it, written into the folder `output`.
+priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let done = lower_sheets(a, input, target, mut losses)?
+    if done.counted { say_losses(losses) }
+    for s in done.said { std.sys.Stdio.eprintln(s) }
+    if done.code != 0 || a.dry { return done.code }
+    if fated(losses, "block") { std.sys.Stdio.eprintln("Cannot export: the schematic uses features the target cannot represent."); return REFUSED }
+    if lossy(losses) && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
+    let files = done.files.clone()
+    if !done.project.is_empty() {
+        let leaf = kicad_cli.paths.leaf(input)
+        files.push(("${leaf[0..leaf.len() - 10]}.kicad_pro", done.project.clone()))
+    }
     for f in files {
         let to = kicad_cli.paths.join(output, f.0)
         if !kicad_cli.paths.ensure_parent(to) { std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
@@ -622,5 +664,5 @@ test "pages are listed by number" {
 
 test "a project file is written with sorted names" {
     let v = std.json.Value.parse("{\"b\": [], \"a\": {\"d\": 1.50, \"c\": [true, \"x\"]}}")?
-    assert sorted_json(v, 0) == "{\n  \"a\": {\n    \"c\": [\n      true,\n      \"x\"\n    ],\n    \"d\": 1.50\n  },\n  \"b\": []\n}"
+    assert sorted_json(v, 0) == "{\n  \"a\": {\n    \"c\": [\n      true,\n      \"x\"\n    ],\n    \"d\": 1.5\n  },\n  \"b\": []\n}"
 }

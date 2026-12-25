@@ -1,0 +1,403 @@
+/// The areas of single items of a board, and what a point of it hits, as KiCad reckons them.
+namespace kicad_plot
+
+/// An item of a board: its place in the file, and the part it belongs to.
+@derive(Copy)
+pub struct ItemSpot { node: u64, part: u64 }
+
+priv fn BoardPlot.id_of(b: BoardPlot, i: u64) -> str {
+    let id = b.d.string(i, "uuid")
+    if id.is_empty() { b.d.string(i, "tstamp") } else { id }
+}
+
+/// Every item with an id, those within parts and tables too. `full` spells out the ids of old files.
+pub fn BoardPlot.spots(b: BoardPlot, full: str -> str) -> Map<str, ItemSpot> {
+    let out: Map<str, ItemSpot> = Map.new()
+    let parts: Map<u64, u64> = Map.new()
+    for k in 0..b.parts.len() { parts.insert(b.parts[k].node, k) }
+    let i: u64 = 2
+    while i < b.d.n[0].after {
+        let now = i
+        i = b.d.n[i].after
+        if !b.d.n[now].list { continue }
+        let kind = b.d.name(now).to_owned()
+        if kind == "layers" || kind == "setup" || kind == "net" { continue }
+        let within = kind == "footprint" || kind == "module"
+        let part = if within { parts.lookup(now) ?? NOWHERE_AT_ALL } else { NOWHERE_AT_ALL }
+        let id = b.id_of(now)
+        if !id.is_empty() { out.insert(full(id), ItemSpot { node: now, part }) }
+        if kind == "table" { for c in b.table_cells(now) { let id = b.id_of(c); if !id.is_empty() { out.insert(full(id), ItemSpot { node: c, part: NOWHERE_AT_ALL }) } } }
+        if !within { continue }
+        let j = now + 2
+        while j < b.d.n[now].after {
+            // A model is no item, nor is the field that repeated a part's name until KiCad 9.
+            let label = b.d.name(j)
+            if b.d.n[j].list && label != "model" && !(label == "property" && b.d.word(j, 0) == "Footprint") {
+                let id = b.id_of(j)
+                if !id.is_empty() { out.insert(full(id), ItemSpot { node: j, part }) }
+            }
+            j = b.d.n[j].after
+        }
+    }
+    out
+}
+
+fn BoardPlot.point_box(b: BoardPlot, i: u64, part: u64) -> Box {
+    let p = b.d.spot(i, "at")
+    if part != NOWHERE_AT_ALL { p = if b.version < 20260616 { b.parts[part].world(b.parts[part].local(p)) } else { b.parts[part].world(p) } }
+    let size = b.d.length(i, "size")
+    Box { x: p.x - size / 2, y: p.y - size / 2, w: size, h: size }
+}
+
+priv fn BoardPlot.ring_of(b: BoardPlot, i: u64, part: u64) -> Vec<P> {
+    let line = b.d.outline(b.d.kid(i, "polygon"))
+    if part == NOWHERE_AT_ALL { return line }
+    for k in 0..line.len() { line[k] = b.parts[part].world(if b.version < 20260616 { b.parts[part].local(line[k]) } else { line[k] }) }
+    line
+}
+
+/// GetBoundingBox of an item, a footprint's with its texts or without. A group has the area of its members, found in `all`.
+pub fn BoardPlot.item_box(mut b: BoardPlot, s: ItemSpot, words: bool, all: Map<str, ItemSpot>, full: str -> str) -> Box fails { Unsupported } {
+    let nothing = Box { x: 0, y: 0, w: 0, h: 0 }
+    let kind = b.d.name(s.node).to_owned()
+    match kind {
+        "footprint" | "module" => b.part_box(s.part, words)?,
+        "property" | "fp_text" | "gr_text" => b.words_box(s.node, s.part)?,
+        "pad" => b.pad_box(s.node, s.part, 0.0)?,
+        "segment" | "arc" => b.track_box(s.node),
+        "via" => b.via_box(s.node),
+        "zone" => {
+            let line = b.ring_of(s.node, s.part)
+            if line.is_empty() { nothing } else { box_around(line) }
+        }
+        "point" | "gr_point" | "fp_point" | "target" => b.point_box(s.node, s.part),
+        "image" => {
+            need_area(s.part == NOWHERE_AT_ALL, "an image in a part")?
+            b.image_box(s.node)?
+        }
+        "drill_map" => b.map_box(s.node)? ?? nothing,
+        "table_cell" => box_around(b.frame_of(s.node, s.part)?.corners),
+        "generated" if b.d.string(s.node, "type") == "via_stitch" => {
+            let line = b.d.outline(b.d.kid(s.node, "outline"))
+            if line.is_empty() { nothing } else { box_around(line) }
+        }
+        "generated" | "group" => {
+            let out: Option<Box> = .None
+            let names = b.d.kid(s.node, "members")
+            let k: u64 = 0
+            while names != NOWHERE_AT_ALL && b.d.arg(names, k) != NOWHERE_AT_ALL {
+                if all.lookup(full(b.d.word(names, k))) is .Some(m) {
+                    // An item is the member of one group at most, so this ends.
+                    if m.node != s.node {
+                        let one = b.item_box(m, true, all, full)?
+                        out = .Some(if out is .Some(r) { r.join(one) } else { one })
+                    }
+                }
+                k += 1
+            }
+            if kind == "group" { return (out ?? nothing).grown(250000) }
+            // A tuning pattern has its outline as well.
+            let area: Option<Box> = .None
+            if out is .Some(r) { area = .Some(r.grown(250000)) }
+            for q in b.tuning_quads(s.node) { let one = box_around(q); area = .Some(if area is .Some(r) { r.join(one) } else { one }) }
+            for t in b.tuning_turns(s.node) { let one = box_around(t.1); area = .Some(if area is .Some(r) { r.join(one) } else { one }) }
+            area ?? nothing
+        }
+        _ => b.shape_box(s.node, s.part)?,
+    }
+}
+
+/// How far a tuning pattern reaches on both sides of each of its lines, and those lines.
+priv fn BoardPlot.tuning_reach(b: BoardPlot, i: u64) -> (i64, i64, Vec<Vec<P>>) {
+    let width = b.d.length(i, "last_track_width")
+    let gap = b.d.length(i, "last_diff_pair_gap")
+    let paired = b.d.string(i, "tuning_mode") == "diff_pair"
+    let least = if paired { (gap + width) / 2 } else { 0 }
+    // KiCad has this odd factor for chamfered corners.
+    least += if b.d.flag(i, "rounded") { width } else { std.f64.trunc(width.to_f64() * 0.6634) .to_i64() }
+    let most = high(b.d.length(i, "max_amplitude"), least)
+    let half = near(width.to_f64() / 2.0)
+    let single = b.d.flag(i, "single_sided")
+    let reach = if !paired { most + half } else if single { most + width + near(gap.to_f64() / 2.0) } else { most + gap / 2 + width }
+    let lines: Vec<Vec<P>> = []
+    for name in ["base_line", "base_line_coupled"] {
+        if name != "base_line" && !paired { continue }
+        let line = b.d.outline(b.d.kid(i, name))
+        if line.len() > 1 { lines.push(line) }
+    }
+    if !single { return (reach, reach, lines) }
+    let other = if paired { half } else { 0 }
+    if b.d.string(i, "initial_side") == "left" { (reach, other, lines) } else { (other, reach, lines) }
+}
+
+/// The four corners about every line of a tuning pattern.
+priv fn BoardPlot.tuning_quads(b: BoardPlot, i: u64) -> Vec<Vec<P>> {
+    let (left, right, lines) = b.tuning_reach(i)
+    let out: Vec<Vec<P>> = []
+    for l in lines {
+        for k in 1..l.len() {
+            let (a, e) = (l[k - 1], l[k])
+            let far = distance(a, e)
+            if far == 0.0 { continue }
+            // The way to the left of the line, y pointing down.
+            let (x, y) = ((e.y - a.y).to_f64() / far, (a.x - e.x).to_f64() / far)
+            out.push([aside(a, x, y, left), aside(e, x, y, left), aside(e, x, y, -right), aside(a, x, y, -right)])
+        }
+    }
+    out
+}
+
+/// The corners between them, each with the outermost points of its round.
+priv fn BoardPlot.tuning_turns(b: BoardPlot, i: u64) -> Vec<(P, Vec<P>, i64)> {
+    let (left, right, lines) = b.tuning_reach(i)
+    let out: Vec<(P, Vec<P>, i64)> = []
+    for l in lines {
+        for k in 1..l.len() - 1 {
+            let (from, at, to) = (l[k - 1], l[k], l[k + 1])
+            let bend = (at.x - from.x).to_f64() * (to.y - at.y).to_f64() - (at.y - from.y).to_f64() * (to.x - at.x).to_f64()
+            let r = if bend > 0.0 { left } else { right }
+            let ends: Vec<P> = [at]
+            for w in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                if w.0 * (at.x - from.x) + w.1 * (at.y - from.y) >= 0 && w.0 * (to.x - at.x) + w.1 * (to.y - at.y) <= 0 { ends.push(P { x: at.x + w.0 * r, y: at.y + w.1 * r }) }
+            }
+            out.push((at, ends, r))
+        }
+    }
+    out
+}
+
+fn aside(p: P, x: f64, y: f64, by: i64) -> P { P { x: p.x + near(x * by.to_f64()), y: p.y + near(y * by.to_f64()) } }
+
+priv fn need_area(c: bool, what: str) fails { Unsupported } { if !c { fail Unsupported { what: "the area of $what" } } }
+
+/// BOARD::ComputeBoundingBox: everything that is seen, only what gets made of it, or only the board's edges.
+pub fn BoardPlot.whole_area(mut b: BoardPlot, made: bool, edges: bool) -> Box fails { Unsupported } {
+    if !edges { return if made { b.area_on(physical_layers())? } else { b.area()? } }
+    let out: Option<Box> = .None
+    let all: Vec<(u64, u64)> = []
+    for t in b.drawings { if t.on.has(EDGE_CUTS) { all.push((t.node, NOWHERE_AT_ALL)) } }
+    for k in 0..b.parts.len() { for t in b.parts[k].shapes { if t.on.has(EDGE_CUTS) { all.push((t.node, k)) } } }
+    for t in all {
+        let kind = b.d.name(t.0).to_owned()
+        if !(kind.starts_with("gr_") || kind.starts_with("fp_")) || kind.ends_with("_text") || is_text_box(kind) { continue }
+        let one = b.shape_box(t.0, t.1)?
+        out = .Some(if out is .Some(r) { r.join(one) } else { one })
+    }
+    out ?? Box { x: 0, y: 0, w: 0, h: 0 }
+}
+
+/// Copper, adhesive, paste, silkscreen, mask.
+priv fn physical_layers() -> Mask {
+    let m = Mask { lo: 0x5555555555555555, hi: 0x5555555555555555 }
+    for name in ["F.Adhes", "B.Adhes", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask"] { m = m.with(only(layer_number(name))) }
+    m
+}
+
+pub fn BoardPlot.is_pad(b: BoardPlot, s: ItemSpot) -> bool { b.d.name(s.node) == "pad" }
+
+fn Box.holds(b: Box, p: P) -> bool { p.x >= b.x && p.y >= b.y && p.x <= b.right() && p.y <= b.bottom() }
+
+/// The point of a line nearest to `p`, as SEG has it, and the square of how far it is.
+fn line_gap(p: P, a: P, e: P) -> f64 {
+    let q = pcbnew.geom.point_seg(pcbnew.geom.pt(p.x, p.y), pcbnew.geom.pt(a.x, a.y), pcbnew.geom.pt(e.x, e.y))
+    q.d
+}
+
+/// TestSegmentHit.
+fn strikes_line(p: P, a: P, e: P, most: i64) -> bool {
+    if low(a.y, e.y) - p.y > most || p.y - high(a.y, e.y) > most || low(a.x, e.x) - p.x > most || p.x - high(a.x, e.x) > most { return false }
+    if a.x == e.x && p.y > low(a.y, e.y) && p.y < high(a.y, e.y) { return (a.x - p.x).abs() <= most }
+    if a.y == e.y && p.x > low(a.x, e.x) && p.x < high(a.x, e.x) { return (a.y - p.y).abs() <= most }
+    let r = (most + 1).to_f64()
+    line_gap(p, a, e) < r * r
+}
+
+/// SHAPE_LINE_CHAIN::PointInside: of the edge, only the upper and the left side are inside.
+pub fn lies_inside(p: P, ring: [P]) -> bool {
+    let inside = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let e = ring[(i + 1) % ring.len()]
+        if (a.y >= p.y) == (e.y >= p.y) { continue }
+        if p.x - a.x < near((e.x - a.x).to_f64() * (p.y - a.y).to_f64() / (e.y - a.y).to_f64()) { inside = !inside }
+    }
+    inside
+}
+
+/// SHAPE_POLY_SET::Collide: in the ring, on its edge, or nearer to it than `most`.
+fn strikes_area(p: P, ring: [P], most: i64) -> bool {
+    if lies_inside(p, ring) { return true }
+    for i in 0..ring.len() {
+        let gap = line_gap(p, ring[i], ring[(i + 1) % ring.len()])
+        if gap == 0.0 || gap < (most * most).to_f64() { return true }
+    }
+    false
+}
+
+/// Whether `p` lies in the ring, or no farther than `most` from it.
+fn strikes_ring(p: P, ring: [P], most: f64, filled: bool) -> bool {
+    let inside = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let e = ring[(i + 1) % ring.len()]
+        if line_gap(p, a, e) <= most * most { return true }
+        if (a.y > p.y) != (e.y > p.y) && (p.x - a.x).to_f64() < (e.x - a.x).to_f64() * (p.y - a.y).to_f64() / (e.y - a.y).to_f64() { inside = !inside }
+    }
+    filled && inside
+}
+
+/// Between the ends of an arc about `o` that goes through `m`.
+fn within_sweep(p: P, a: P, m: P, z: P, o: P) -> bool {
+    let first = bearing_of(o, a)
+    let last = bearing_of(o, z)
+    let way = bearing_of(o, p)
+    if turn(bearing_of(o, m) - first) <= turn(last - first) { turn(way - first) <= turn(last - first) } else { turn(way - last) <= turn(first - last) }
+}
+
+/// HitTest of an item other than a pad: does it have `p`, or come as near as `slack`?
+pub fn BoardPlot.hit(mut b: BoardPlot, s: ItemSpot, p: P, slack: i64, all: Map<str, ItemSpot>, full: str -> str) -> bool fails { Unsupported } {
+    let kind = b.d.name(s.node).to_owned()
+    let i = s.node
+    match kind {
+        "footprint" | "module" => return b.part_box(s.part, false)?.grown(slack).holds(p),
+        "property" | "fp_text" | "gr_text" => {
+            let (area, at, angle) = b.words_level(i, s.part)?
+            return area.grown(slack).holds(spin_about(p, at, -angle))
+        }
+        "segment" => return strikes_line(p, b.d.spot(i, "start"), b.d.spot(i, "end"), slack + b.d.length(i, "width") / 2),
+        "arc" => {
+            let most = slack.to_f64() + b.d.length(i, "width").to_f64() / 2.0
+            let (a, m, z, o) = b.arc_of(i, NOWHERE_AT_ALL)
+            if distance(a, p) <= most || distance(z, p) <= most { return true }
+            return std.f64.abs(std.f64.trunc(distance(o, p)) - distance(o, a)) <= most && within_sweep(p, a, m, z, o)
+        }
+        "via" => {
+            let most = (slack + b.via_most(i) / 2).to_f64()
+            return distance(b.d.spot(i, "at"), p) <= most
+        }
+        "zone" => {
+            let most = high(slack, 100000)
+            let line = b.ring_of(i, s.part)
+            for q in line { if distance(p, q) <= (2 * most).to_f64() { return true } }
+            return strikes_ring(p, line, most.to_f64(), false)
+        }
+        "group" => return false,
+        "generated" => {
+            if b.d.string(i, "type") == "via_stitch" { return strikes_ring(p, b.d.outline(b.d.kid(i, "outline")), slack.to_f64(), true) }
+            for q in b.tuning_quads(i) { if strikes_ring(p, q, slack.to_f64(), true) { return true } }
+            for t in b.tuning_turns(i) { if distance(p, t.0) <= (t.2 + slack).to_f64() { return true } }
+            // Its members are never picked on their own.
+            let names = b.d.kid(i, "members")
+            let k: u64 = 0
+            while names != NOWHERE_AT_ALL && b.d.arg(names, k) != NOWHERE_AT_ALL {
+                if all.lookup(full(b.d.word(names, k))) is .Some(m) { if m.node != i && b.hit(m, p, slack, all, full)? { return true } }
+                k += 1
+            }
+            return false
+        }
+        "point" | "gr_point" | "fp_point" => {
+            let q = b.point_box(i, s.part).center()
+            let r = b.d.length(i, "size") / 2
+            let most = slack.to_f64()
+            return line_gap(p, P { x: q.x - r, y: q.y - r }, P { x: q.x + r, y: q.y + r }) <= most * most
+                || line_gap(p, P { x: q.x - r, y: q.y + r }, P { x: q.x + r, y: q.y - r }) <= most * most
+                || distance(p, q) <= (r / 2).to_f64() + most
+        }
+        "target" | "image" | "table" | "drill_chart" => return b.item_box(s, false, Map.new(), |x: str| x.clone())?.grown(slack).holds(p),
+        "table_cell" => return box_around(b.frame_of(i, s.part)?.corners).grown(slack).holds(p),
+        "dimension" => {
+            let (art, words) = b.dimension_art(i)?
+            let q = spin_about(p, spot_of(words.at), -words.deg)
+            if q.x >= words.q.x0 && q.x <= words.q.x1 && q.y >= words.q.y0 && q.y <= words.q.y1 { return true }
+            let most = (slack + b.d.length(b.d.kid(i, "style"), "thickness") / 2).to_f64()
+            for l in art.lines { if line_gap(p, spot_of(l.a), spot_of(l.b)) <= most * most { return true } }
+            if art.ring is .Some(r) { return std.f64.abs(distance(p, spot_of(r.0)) - r.1.to_f64()) <= most }
+            return false
+        }
+        "barcode" | "drill_map" => fail Unsupported { what: "a hit on a $kind" },
+        _ => {}
+    }
+    if is_text_box(kind) { return b.shape_box(i, s.part)?.grown(slack).holds(p) }
+    b.shape_hit(i, s.part, p, slack)?
+}
+
+/// EDA_SHAPE::hitTest.
+priv fn BoardPlot.shape_hit(mut b: BoardPlot, i: u64, part: u64, p: P, slack: i64) -> bool fails { Unsupported } {
+    let kind = b.d.name(i).to_owned()
+    if kind.len() <= 3 || !(kind.starts_with("fp_") || kind.starts_with("gr_")) { fail Unsupported { what: "a hit on a $kind" } }
+    if b.has_endings(i) { fail Unsupported { what: "a hit on a line with endings" } }
+    let form: str = kind[3..kind.len()].clone()
+    let stroke = b.d.kid(i, "stroke")
+    let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
+    let filled = b.is_filled(i, form, width, b.d.layers(i, b.copper).has(EDGE_CUTS))
+    let fill = b.d.kid(i, "fill")
+    let word = if b.d.kid(fill, "type") != NOWHERE_AT_ALL { b.d.string(fill, "type") } else { b.d.word(fill, 0) }
+    if word.contains("hatch") { fail Unsupported { what: "a hit on a hatched drawing" } }
+    if width <= 0 && !filled { width = 100000 }
+    let most = slack.to_f64() + (if width > 0 { width.to_f64() / 2.0 } else { 0.0 })
+    let whole = std.f64.trunc(most).to_i64()
+    let a = b.placed(part, b.d.spot(i, "start"))
+    let e = b.placed(part, b.d.spot(i, "end"))
+    if form == "line" { return strikes_line(p, a, e, whole) }
+    if form == "circle" {
+        let o = b.placed(part, b.d.spot(i, "center"))
+        let r = high(1, near(distance(o, e))).to_f64()
+        return if filled { distance(o, p) <= r + most } else { std.f64.abs(r - distance(o, p)) <= most }
+    }
+    if form == "arc" {
+        let (a, m, z, o) = b.arc_of(i, part)
+        if distance(p, a) <= most || distance(p, z) <= most { return true }
+        let r = distance(o, a)
+        if if filled { distance(o, p) > r + most } else { std.f64.abs(r - distance(o, p)) > most } { return false }
+        return within_sweep(p, a, m, z, o)
+    }
+    if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { fail Unsupported { what: "a hit on a $kind" } }
+        let pts: Vec<P> = []
+        for v in curve_points(q.0, q.1, q.2, q.3, b.error) { pts.push(P { x: near(v.x), y: near(v.y) }) }
+        for k in 1..pts.len() { if strikes_line(p, pts[k - 1], pts[k], whole) { return true } }
+        return false
+    }
+    if form == "rect" {
+        if b.d.length(i, "radius") > 0 && !filled { fail Unsupported { what: "a hit on a rounded rectangle" } }
+        let s = b.d.spot(i, "start")
+        let t = b.d.spot(i, "end")
+        let ring = [a, b.placed(part, P { x: t.x, y: s.y }), e, b.placed(part, P { x: s.x, y: t.y })]
+        if filled { return strikes_area(p, ring, whole) }
+        for k in 0..4 { if strikes_line(p, ring[k], ring[(k + 1) % 4], whole) { return true } }
+        return false
+    }
+    if form == "poly" {
+        let ring = b.d.outline(i)
+        for k in 0..ring.len() { ring[k] = b.placed(part, ring[k]) }
+        return if filled { strikes_area(p, ring, whole) } else { strikes_ring(p, ring, whole.to_f64(), false) }
+    }
+    fail Unsupported { what: "a hit on a $kind" }
+}
+
+test "a line is hit as far as its pen goes" {
+    let a = P { x: 0, y: 0 }
+    let e = P { x: 1000, y: 0 }
+    assert strikes_line(P { x: 500, y: 100 }, a, e, 100) && !strikes_line(P { x: 500, y: 101 }, a, e, 100)
+    assert strikes_line(P { x: 1070, y: 70 }, a, e, 100) && !strikes_line(P { x: 1090, y: 90 }, a, e, 100)
+}
+
+test "an arc is hit between its ends" {
+    let o = P { x: 0, y: 0 }
+    let (a, m, z) = (P { x: 1000, y: 0 }, P { x: 707, y: 707 }, P { x: 0, y: 1000 })
+    assert within_sweep(P { x: 900, y: 100 }, a, m, z, o) && !within_sweep(P { x: 900, y: -100 }, a, m, z, o)
+    assert within_sweep(P { x: 900, y: 100 }, z, m, a, o) && !within_sweep(P { x: -900, y: 100 }, z, m, a, o)
+}
+
+test "only the upper and left edges of a ring are inside" {
+    let r = [P { x: 0, y: 0 }, P { x: 100, y: 0 }, P { x: 100, y: 100 }, P { x: 0, y: 100 }]
+    assert lies_inside(P { x: 50, y: 50 }, r) && !lies_inside(P { x: 100, y: 50 }, r) && !lies_inside(P { x: 150, y: 50 }, r)
+    assert lies_inside(P { x: 0, y: 50 }, r) && lies_inside(P { x: 50, y: 100 }, r) != lies_inside(P { x: 50, y: 0 }, r)
+    assert strikes_area(P { x: 100, y: 50 }, r, 0) && strikes_area(P { x: 109, y: 50 }, r, 10) && !strikes_area(P { x: 110, y: 50 }, r, 10)
+}
+
+test "a ring is hit on its edge, and within when it is filled" {
+    let r = [P { x: 0, y: 0 }, P { x: 100, y: 0 }, P { x: 100, y: 100 }, P { x: 0, y: 100 }]
+    assert strikes_ring(P { x: 50, y: 50 }, r, 10.0, true) && !strikes_ring(P { x: 50, y: 50 }, r, 10.0, false)
+    assert strikes_ring(P { x: 105, y: 50 }, r, 10.0, false) && !strikes_ring(P { x: 115, y: 50 }, r, 10.0, true)
+}

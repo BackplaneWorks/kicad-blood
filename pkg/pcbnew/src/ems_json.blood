@@ -1,0 +1,250 @@
+/// Says what is wrong with a file of settings in the words of the JSON library KiCad reads it with
+/// (nlohmann 3.x). As there, what follows the first value does not matter.
+namespace pcbnew.ems
+
+priv enum Sign { Text, Number, Word, OpenList, CloseList, OpenObject, CloseObject, Colon, Comma, End, Wrong }
+
+priv fn Sign.told(s: Sign, word: str) -> str {
+    match s {
+        .Text => "string literal"
+        .Number => "number literal"
+        .Word => "$word literal"
+        .OpenList => "'['"
+        .CloseList => "']'"
+        .OpenObject => "'{'"
+        .CloseObject => "'}'"
+        .Colon => "':'"
+        .Comma => "','"
+        .End => "end of input"
+        .Wrong => "<parse error>"
+    }
+}
+
+/// How far the reading is: `at` bytes are read, the end counting as one, `from` is where the last
+/// string or number began and `why` says what is wrong with the last sign.
+priv struct Reading { at: u64 = 0, from: u64 = 0, why: str = "", word: str = "" }
+
+/// The next byte, 256 at the end.
+priv fn Reading.next(mut r: Reading, b: [u8]) -> u32 {
+    r.at += 1
+    if r.at <= b.len() { b[r.at - 1].to_u32() } else { 256 }
+}
+
+priv fn Reading.wrong(mut r: Reading, why: str) -> Sign {
+    r.why = why.clone()
+    .Wrong
+}
+
+priv fn digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+/// Four hexadecimal digits.
+priv fn Reading.unit(mut r: Reading, b: [u8]) -> Option<u32> {
+    let v: u32 = 0
+    for _ in 0..4 {
+        let c = r.next(b)
+        let one = if digit(c) { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }
+        v = v * 16 + one
+    }
+    .Some(v)
+}
+
+const CONTROLS: [str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI"
+    "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US"
+]
+const HEX: str = "0123456789ABCDEF"
+
+/// Four hexadecimal digits of a control character.
+priv fn code(c: u32) -> str {
+    let (hi, lo) = ((c / 16).to_u64(), (c % 16).to_u64())
+    "00${HEX[hi..hi + 1]}${HEX[lo..lo + 1]}"
+}
+
+priv fn Reading.text(mut r: Reading, b: [u8]) -> Sign {
+    r.from = r.at - 1
+    loop {
+        let c = r.next(b)
+        if c == 256 { return r.wrong("invalid string: missing closing quote") }
+        if c == 34 { return .Text }
+        if c < 32 {
+            let short = if c == 8 { " or \\b" } else if c == 9 { " or \\t" } else if c == 10 { " or \\n" } else if c == 12 { " or \\f" } else if c == 13 { " or \\r" } else { "" }
+            return r.wrong("invalid string: control character U+${code(c)} (${CONTROLS[c.to_u64()]}) must be escaped to \\u${code(c)}$short")
+        }
+        if c == 92 {
+            let e = r.next(b)
+            if e == 117 {
+                let hex = "invalid string: '\\u' must be followed by 4 hex digits"
+                let .Some(u) = r.unit(b) else { return r.wrong(hex) }
+                if u >= 0xD800 && u <= 0xDBFF {
+                    let low = false
+                    if r.next(b) == 92 && r.next(b) == 117 {
+                        let .Some(v) = r.unit(b) else { return r.wrong(hex) }
+                        low = v >= 0xDC00 && v <= 0xDFFF
+                    }
+                    if !low { return r.wrong("invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF") }
+                } else if u >= 0xDC00 && u <= 0xDFFF { return r.wrong("invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF") }
+            } else if !(e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116) {
+                return r.wrong("invalid string: forbidden character after backslash")
+            }
+            continue
+        }
+        if c < 128 { continue }
+        // The first byte says how many follow and what the second may be.
+        let more: u64 = if c < 0xC2 || c > 0xF4 { 0 } else if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+        let lo: u32 = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+        let hi: u32 = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+        let good = more > 0
+        for i in 0..more {
+            let n = r.next(b)
+            good = if i == 0 { n >= lo && n <= hi } else { n >= 0x80 && n <= 0xBF }
+            if !good { break }
+        }
+        if !good { return r.wrong("invalid string: ill-formed UTF-8 byte") }
+    }
+}
+
+/// Reads digits as long as there are any and gives what comes after them.
+priv fn Reading.digits(mut r: Reading, b: [u8]) -> u32 {
+    loop {
+        let c = r.next(b)
+        if !digit(c) { return c }
+    }
+}
+
+priv fn Reading.number(mut r: Reading, b: [u8], first: u32) -> Sign {
+    r.from = r.at - 1
+    let c = first
+    if c == 45 {
+        c = r.next(b)
+        if !digit(c) { return r.wrong("invalid number; expected digit after '-'") }
+    }
+    c = if c == 48 { r.next(b) } else { r.digits(b) }
+    if c == 46 {
+        if !digit(r.next(b)) { return r.wrong("invalid number; expected digit after '.'") }
+        c = r.digits(b)
+    }
+    if c == 101 || c == 69 {
+        c = r.next(b)
+        if c == 43 || c == 45 {
+            if !digit(r.next(b)) { return r.wrong("invalid number; expected digit after exponent sign") }
+        } else if !digit(c) { return r.wrong("invalid number; expected '+', '-', or digit after exponent") }
+        let _ = r.digits(b)
+    }
+    // What came after the number is read again.
+    r.at -= 1
+    .Number
+}
+
+priv fn Reading.sign(mut r: Reading, b: [u8]) -> Sign {
+    if r.at == 0 && !b.is_empty() && b[0] == 0xEF {
+        r.at = 1
+        if r.next(b) != 0xBB || r.next(b) != 0xBF { return r.wrong("invalid BOM; must be 0xEF 0xBB 0xBF if given") }
+    }
+    let c = r.next(b)
+    while c == 32 || c == 9 || c == 10 || c == 13 { c = r.next(b) }
+    match c {
+        91 => .OpenList
+        93 => .CloseList
+        123 => .OpenObject
+        125 => .CloseObject
+        58 => .Colon
+        44 => .Comma
+        34 => r.text(b)
+        0 | 256 => .End
+        _ => {
+            if c == 45 || digit(c) { return r.number(b, c) }
+            r.word = if c == 116 { "true" } else if c == 102 { "false" } else if c == 110 { "null" } else { "" }
+            if r.word.is_empty() { return r.wrong("invalid literal") }
+            for i in 1..r.word.len() { if r.next(b) != r.word.byte(i).to_u32() { return r.wrong("invalid literal") } }
+            .Word
+        }
+    }
+}
+
+/// What was read from the last string or number on, control characters spelled out.
+priv fn Reading.seen(r: Reading, b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in r.from..std.num.min(r.at, b.len()) {
+        if b[i] < 32 { out.push_str("<U+${code(b[i].to_u32())}>") } else { out.push_byte(b[i]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Reading.bad(r: Reading, b: [u8], s: Sign, what: str) -> Bad {
+    let (line, column) = (1u64, 0u64)
+    for i in 0..r.at {
+        column += 1
+        if i < b.len() && b[i] == 10 {
+            line += 1
+            column = 0
+        }
+    }
+    // A line's end read to know that a number is over loses the column when it is put back.
+    if s is .Number && r.at < b.len() && b[r.at] == 10 { column = 0 }
+    Bad { why: "[json.exception.parse_error.101] parse error at line $line, column $column: $what" }
+}
+
+priv fn Reading.unexpected(r: Reading, b: [u8], s: Sign, place: str, wanted: str) -> Bad {
+    let what = if s is .Wrong { "${r.why}; last read: '${r.seen(b)}'" } else { "unexpected ${s.told(r.word)}" }
+    r.bad(b, s, if wanted.is_empty() { "syntax error while parsing $place - $what" } else { "syntax error while parsing $place - $what; expected $wanted" })
+}
+
+/// Checks a text and gives how many of its bytes the first value takes, with what is before it.
+fn json_end(b: [u8]) -> u64 fails { Bad } {
+    let r = Reading {}
+    // Whether each list or object that is open is a list.
+    let open: Vec<bool> = []
+    let s = r.sign(b)
+    loop {
+        // `s` begins a value.
+        let whole = true
+        if s is .OpenObject {
+            s = r.sign(b)
+            if !(s is .CloseObject) {
+                key(mut r, b, s)?
+                open.push(false)
+                s = r.sign(b)
+                continue
+            }
+        } else if s is .OpenList {
+            s = r.sign(b)
+            if !(s is .CloseList) {
+                open.push(true)
+                continue
+            }
+        } else if s is .Number {
+            let text = r.seen(b)
+            if !std.f64.is_finite(std.num.parse_f64(text) ?? 0.0) { fail Bad { why: "[json.exception.out_of_range.406] number overflow parsing '$text'" } }
+        } else if s is .Wrong {
+            fail r.unexpected(b, s, "value", "")
+        } else if s is .End && r.at == 1 {
+            fail r.bad(b, s, "attempting to parse an empty input; check that your input string or stream contains the expected JSON")
+        } else if !(s is .Text) && !(s is .Word) {
+            fail r.unexpected(b, s, "value", "'[', '{', or a literal")
+        }
+        // A value has ended, and with it perhaps what it is in.
+        while whole {
+            if open.is_empty() { return r.at }
+            let list = open[open.len() - 1]
+            s = r.sign(b)
+            if s is .Comma {
+                s = r.sign(b)
+                if !list {
+                    key(mut r, b, s)?
+                    s = r.sign(b)
+                }
+                whole = false
+            } else if if list { s is .CloseList } else { s is .CloseObject } {
+                open.truncate(open.len() - 1)
+            } else {
+                fail r.unexpected(b, s, if list { "array" } else { "object" }, if list { "']'" } else { "'}'" })
+            }
+        }
+    }
+}
+
+priv fn key(mut r: Reading, b: [u8], s: Sign) fails { Bad } {
+    if !(s is .Text) { fail r.unexpected(b, s, "object key", "string literal") }
+    let colon = r.sign(b)
+    if !(colon is .Colon) { fail r.unexpected(b, colon, "object separator", "':'") }
+}
