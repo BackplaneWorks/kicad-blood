@@ -33,7 +33,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "font" => "face size thickness bold color italic",
         "stroke" => "width type color",
         "fill" => "type color",
-        "arc" => "start mid end stroke start_shape end_shape fill uuid",
+        "arc" => "start mid end radius stroke start_shape end_shape fill uuid",
         "bezier" => "pts stroke fill uuid",
         "circle" => "center radius stroke fill uuid locked",
         "rectangle" => "start end stroke fill uuid locked",
@@ -147,7 +147,9 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         if name == "offset" && head == "pin_names" && number(x.arg(0)) == 0.508 { continue }
         if name == "pin_names" && x.items().len() == 2 && number(x.value("offset", 0)) == 0.508 { continue }
         if name == "radius" && head == "arc" {
-            if t.find("mid") is .None { fail NoUpgrade { what: "an arc given by its radius" } }
+            if t.find("mid") is .Some(_) { continue }
+            if parent != "symbol" { fail NoUpgrade { what: "an arc given by its radius" } }
+            children.push(x.clone())
             continue
         }
         if name == "effects" && x.items().len() == 1 { continue }
@@ -313,22 +315,13 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
         "polyline" | "bezier" => {
             if t.find("pts") is .Some(p) { if p.items().len() > 1 { let q = p.items()[1].clone(); at = (number(q.arg(0)), number(q.arg(1))) } }
         }
-        "arc" => {
-            let ax = number(t.value("start", 0)); let ay = number(t.value("start", 1))
-            let bx = number(t.value("mid", 0)) - ax; let by = number(t.value("mid", 1)) - ay
-            let cx = number(t.value("end", 0)) - ax; let cy = number(t.value("end", 1)) - ay
-            let d = 2.0 * (bx * cy - by * cx)
-            if d == 0.0 { fail NoUpgrade { what: "an arc without a bend" } }
-            let b = bx * bx + by * by
-            let c = cx * cx + cy * cy
-            at = (ax + (cy * b - by * c) / d, ay + (bx * c - cx * b) / d)
-        }
         _ => at = (number(t.value("start", 0)), number(t.value("start", 1))),
     }
-    let right = (at.0 * 10000.0 + 1000000000000.5).to_i64()
-    let down = (1000000000000.5 - at.1 * 10000.0).to_i64()
-    "${wide(right.to_u64(), 14)}${wide(down.to_u64(), 14)}"
+    step_key((at.0 * 10000.0 + 1000000000000.5).to_i64() - 1000000000000, (1000000000000.5 - at.1 * 10000.0).to_i64() - 1000000000000)
 }
+
+/// A place in whole steps, with down as positive.
+priv fn step_key(x: i64, y: i64) -> str { "${wide((x + 1000000000000).to_u64(), 14)}${wide((y + 1000000000000).to_u64(), 14)}" }
 
 /// The drawings of one unit in KiCad's order: shapes, texts, then pins by number.
 priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
@@ -342,12 +335,19 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree>
             let number = x.value("number", 0)
             key = "3${natural(number)}"
         } else if is_list(x, "text") {
-            if x.find("hide") is .Some(_) { fail NoUpgrade { what: "a hidden text in a library symbol, which KiCad loses" } }
+            if x.find("hide") is .Some(_) && x.items()[1].raw() == "private" { fail NoUpgrade { what: "a private hidden text in a library symbol" } }
             key = "2${drawing_key(x)?}"
         } else {
-            if is_list(x, "arc") { x = library_arc(x, mend) }
+            let place = ""
+            if is_list(x, "arc") {
+                let a = if x.find("mid") is .None { radius_arc(x)? } else { library_arc(x, mend) }
+                let c = a.center ?? fail NoUpgrade { what: "an arc without a bend" }
+                place = step_key(c.x, c.y)
+                x = a.tree
+            }
             if is_list(x, "polyline") { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
-            key = "1${drawing_key(x)?}${shape_rest(x)}"
+            if place.is_empty() { place = drawing_key(x)? }
+            key = "1$place${shape_rest(x)}"
         }
         keys.push("$key ${wide(i, 7)}")
         made.push(move x)
@@ -499,20 +499,34 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool) 
     let fixed: Map<str, kicad_sexpr.Tree> = Map.new()
     let more: Vec<kicad_sexpr.Tree> = []
     let seen: Map<str, bool> = Map.new()
+    let lost: u64 = 0
     for x in items {
+        if part && is_list(x, "symbol") {
+            let kept: Vec<kicad_sexpr.Tree> = []
+            for y in x.items() { if is_list(y, "text") && y.find("hide") is .Some(_) { lost += 1 } else { kept.push(y.clone()) } }
+            out.push(.List(move kept))
+            continue
+        }
         if !is_list(x, "property") { out.push(x.clone()); continue }
         let own = ""
-        for n in names { if x.arg(0).lower() == n.lower() { own = n.clone() } }
+        // A field may say that it is private before its name.
+        let at: u64 = if x.items()[1].raw() == "private" { 1 } else { 0 }
+        for n in names { if x.arg(at).lower() == n.lower() { own = n.clone() } }
         if !own.is_empty() && !fixed.contains(own) {
-            fixed.insert(own.clone(), named(x, own, x.arg(1).trim()))
+            fixed.insert(own.clone(), named(x, own, x.arg(at + 1).trim()))
             continue
         }
         if !own.is_empty() && part { fail NoUpgrade { what: "a library symbol with two $own fields" } }
-        let name = x.arg(0)
+        let name = x.arg(at)
         let n: u64 = 0
-        while seen.contains(name) || (!own.is_empty() && n == 0) { n += 1; name = "${x.arg(0)}_$n" }
+        while seen.contains(name) || (!own.is_empty() && n == 0) { n += 1; name = "${x.arg(at)}_$n" }
         seen.insert(name.clone(), true)
-        more.push(if n == 0 { x.clone() } else { named(x, name, x.arg(1)) })
+        more.push(if n == 0 { x.clone() } else { named(x, name, x.arg(at + 1)) })
+    }
+    // KiCad turns a hidden text into a field, which keeps neither its words nor its place.
+    for _ in 0..lost {
+        out.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted("Field42"), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+            node("show_name", "no"), node("do_not_autoplace", "no"), plain_effects()]))
     }
     for i in 0..names.len() {
         if fixed.contains(names[i]) { out.push(fixed.get(names[i]) catch { _ => continue }); continue }
@@ -531,9 +545,12 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool) 
 
 /// The field `t` under another name and text.
 priv fn named(t: kicad_sexpr.Tree, name: str, text: str) -> kicad_sexpr.Tree {
-    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(text)]
     let items = t.items()
-    for i in 3..items.len() { out.push(items[i].clone()) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property")]
+    let at: u64 = if items[1].raw() == "private" { out.push(items[1].clone()); 4 } else { 3 }
+    out.push(kicad_sexpr.quoted(name))
+    out.push(kicad_sexpr.quoted(text))
+    for i in at..items.len() { out.push(items[i].clone()) }
     .List(move out)
 }
 
@@ -586,7 +603,7 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
         "polyline" => if corners == 2 && t.find("fill") is .None { 16 } else { 10 },
         "text" => 11, "text_box" => 12, "junction" => 13, "no_connect" => 14, "bus_entry" => 15, "wire" | "bus" => 16,
         "image" => 17, "table" => 18, "label" => 19, "global_label" => 20, "hierarchical_label" => 21, "rule_area" => 22, "netclass_flag" => 23,
-        "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, _ => 99,
+        "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, "embedded_files" => 28, _ => 99,
     }
     if kind < 10 { "0$kind" } else { "$kind$id" }
 }
@@ -648,6 +665,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
                 if version >= PAGES_READ { rows.push(sheet_item(x, "kicad_sch", on)?) }
             }
             "symbol_instances" => if rename && !references_known(x, whole) { fail NoUpgrade { what: "a list of references that KiCad would lose" } },
+            "embedded_files" => if rename { fail NoUpgrade { what: "embedded files, which KiCad would lose" } } else { rows.push(x.clone()) },
             "embedded_fonts" => if x.arg(0) == "yes" { fail NoUpgrade { what: "embedded fonts" } },
             "lib_symbols" => rows.push(library(sheet_item(x, "kicad_sch", on)?)),
             _ => rows.push(sheet_item(x, "kicad_sch", on)?),
@@ -658,8 +676,8 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     if whole.find("uuid") is .None { rows.push(made_id("sheet")) }
     for i in 0..rows.len() {
         let head = rows[i].head()
-        if version < SCHEMATIC_FORMAT && head == "image" && resized_picture(rows[i]) { fail NoUpgrade { what: "a picture whose resolution KiCad now reads differently" } }
-        if whole_number(sheet_place(rows[i])[0..2]) < 10 || head == "rule_area" || head == "sheet_instances" || rows[i].find("uuid") is .Some(_) { continue }
+        if head == "image" { rows[i] = picture(rows[i], version, false, !rename) }
+        if whole_number(sheet_place(rows[i])[0..2]) < 10 || head == "rule_area" || head == "sheet_instances" || head == "embedded_files" || rows[i].find("uuid") is .Some(_) { continue }
         let last: [str] = match head { "table" => ["cells"], "image" => ["data"], "global_label" | "label" | "hierarchical_label" | "netclass_flag" | "symbol" | "sheet" => ["property", "pin", "instances", "custom_property"], _ => ["custom_property"] }
         let old = rows[i].items().clone()
         old.push(made_id("$head/$i"))

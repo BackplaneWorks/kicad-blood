@@ -524,34 +524,10 @@ priv fn with_ids(t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
         "footprint" => ["layer"],
         "zone" => ["net", "layer", "layers"],
         "property" | "gr_text" | "fp_text" => ["at", "unlocked", "layer", "hide"],
+        "image" => ["at", "layer", "scale", "data"],
         _ => ["at", "start", "mid", "center", "end", "pts", "angle", "margins", "size", "width", "stroke", "fill", "rect_delta", "drill", "layer", "layers", "solder_mask_margin", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer", "net", "pinfunction", "pintype", "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "clearance", "solder_paste_margin", "teardrops", "options", "primitives", "locked", "free", "capping", "covering", "plugging", "filling", "tenting"],
     }
     after(whole, before, [id])
-}
-
-/// A PNG's dots per metre, where it says so.
-priv fn density(png: [u8]) -> u64 {
-    for i in 8..png.len() {
-        if i + 9 >= png.len() { break }
-        if png[i] == 'p' && png[i + 1] == 'H' && png[i + 2] == 'Y' && png[i + 3] == 's' {
-            return (png[i + 4].to_u64() << 24) | (png[i + 5].to_u64() << 16) | (png[i + 6].to_u64() << 8) | png[i + 7].to_u64()
-        }
-    }
-    0
-}
-
-/// Whether KiCad 10 and before took this picture for another size than KiCad does now: they cut the dots per centimetre to a whole number.
-priv fn resized_picture(t: kicad_sexpr.Tree) -> bool {
-    let .Some(d) = t.find("data") else { return false }
-    let text = std.bytes.Bytes.new()
-    let rows = d.items()
-    for i in 1..rows.len() {
-        let part: [u8] = kicad_sexpr.unquote(rows[i].raw())
-        for c in part { if c > ' ' && c != '|' { text.push_byte(c) } }
-    }
-    let png = std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard) catch { _ => return true }
-    let dots = density(png)
-    ((dots / 100) * 254 + 50) / 100 != (dots * 254 + 5000) / 10000
 }
 
 /// The checksums of the embedded files as KiCad 10.99 makes them, by the one in the file.
@@ -745,6 +721,15 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     if in_footprint { "0$layer$rank$start$end$rest" } else { "0$layer$start$end$rank$rest" }
 }
 
+/// What KiCad sorts tables by before it looks at their cells.
+priv fn table_size(t: kicad_sexpr.Tree) -> str {
+    let cells: u64 = 0
+    if t.find("cells") is .Some(c) { cells = c.items().len() - 1 }
+    let out = "${layer_place(t)}${wide(cells, 9)}${wide(whole_number(t.value("column_count", 0)), 9)}"
+    for name in ["column_widths", "row_heights"] { if t.find(name) is .Some(sizes) { let n = sizes.items().len(); if name == "row_heights" { out.push(wide(n, 9)) }; for i in 1..n { out.push(place(sizes.arg(i - 1))) } } }
+    out
+}
+
 priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     let head = t.head()
     if head == "footprint" { return "${layer_place(t)}${t.value("uuid", 0)}" }
@@ -760,7 +745,8 @@ priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         return out
     }
     if head == "image" { return "0~" }
-    if head == "table" || head == "barcode" || head == "target" || head == "point" { return "3" }
+    if head == "table" { return "3${table_size(t)}" }
+    if head == "barcode" || head == "target" || head == "point" { return "3" }
     if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}" }
     drawing_place(t, head.starts_with("fp_"))
 }
@@ -1060,7 +1046,8 @@ pub fn whole_stack(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 /// A board in the current format, and its nets by KiCad's own numbers.
 pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
 
-pub fn upgraded_board(src: str) -> Upgraded fails { NoUpgrade } {
+/// With `lower` the pictures have the scale that KiCad 10 and before need.
+pub fn upgraded_board(src: str, lower: bool = false) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.value("version", 0) < TRANSFORMED {
         let rows: Vec<kicad_sexpr.Tree> = []
@@ -1072,7 +1059,16 @@ pub fn upgraded_board(src: str) -> Upgraded fails { NoUpgrade } {
     if version.len() != 8 || version < OLDEST || version > BOARD_FORMAT { fail NoUpgrade { what: "board format $version" } }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { read }, version < STROKE_KEPT)
     if version < KICAD_9 && src.contains("(padstack") { fail NoUpgrade { what: "pads with a shape per layer from before KiCad 9" } }
+    if whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
+    let tables: Map<str, bool> = Map.new()
+    for x in whole.items() {
+        if !is_list(x, "table") { continue }
+        let size = table_size(x)
+        if tables.contains(size) { fail NoUpgrade { what: "two tables of one size" } }
+        tables.insert(size, true)
+    }
     if version < BOARD_FORMAT && turned_table(whole) { fail NoUpgrade { what: "a turned table" } }
+    if src.contains("(image") { whole = pictures(whole, version, lower) }
     let nets = Nets { names: Map.new() }
     for x in whole.items() { if is_list(x, "net") { nets.names.insert(x.arg(0), x.arg(1)) } }
     let copper: Vec<str> = []
@@ -1097,10 +1093,6 @@ pub fn upgraded_board(src: str) -> Upgraded fails { NoUpgrade } {
                 out.push(layers(x))
             }
             "footprint" => out.push(zones_on_layers(footprint(x, nets, version < ZONES_LOCAL)?, copper)),
-            "image" => {
-                if version < BOARD_FORMAT && resized_picture(x) { fail NoUpgrade { what: "a picture whose resolution KiCad now reads differently" } }
-                out.push(x.clone())
-            }
             "segment" | "arc" => out.push(nets.on_track(x)?),
             "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" => out.push(nets.on(x)?),
             "via" => out.push(nets.on_track(if version < VIAS_FOLLOW { via(x) } else { x.clone() })?),
@@ -1243,13 +1235,6 @@ test "a damaged stackup and a turned table are refused" {
     let _ = upgrade_board("$head (setup (stackup (layer \"F.Cu\") (layer \"F.Cu\"))))") catch { _ => { refused += 1; "" } }
     let _ = upgrade_board("$head (table (cells (table_cell \"A\" (start 1 1) (end 2 2) (angle 30)))))") catch { _ => { refused += 1; "" } }
     assert refused == 2
-}
-
-test "a picture's dots per metre are read from its header" {
-    let png: [u8] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 9, 112, 72, 89, 115, 0, 0, 14, 195, 0, 0, 14, 195, 1]
-    assert density(png) == 3779
-    let none: [u8] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 9]
-    assert density(none) == 0
 }
 
 test "arcs run one way and flat arcs are lines" {
