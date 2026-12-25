@@ -157,6 +157,7 @@ fn extended(a: Seg, b: Seg) -> Option<[Seg; 2]> {
 /// One line being worked on. `was` is none for a side of a rectangle or an outline.
 struct Line {
     node: Sexpr,
+    id: u64,
     was: Option<u64>,
     seg: Option<Seg>,
     changed: bool,
@@ -263,13 +264,13 @@ impl Doc {
                         continue;
                     }
                     let (Some(a), Some(b)) = (n.xy("start"), n.xy("end")) else { continue };
-                    lines.push(Line { node: n, was: Some(id), seg: Some([nm(a), nm(b)]), changed: false, track });
+                    lines.push(Line { node: n, id, was: Some(id), seg: Some([nm(a), nm(b)]), changed: false, track });
                 }
                 "gr_rect" | "gr_poly" => {
                     let v = drawn(&n)?.unwrap_or_default();
                     apart.push(id);
                     for i in 0..v.len() {
-                        lines.push(Line { node: n.clone(), was: None, seg: Some([v[i], v[(i + 1) % v.len()]]), changed: true, track: false });
+                        lines.push(Line { node: n.clone(), id, was: None, seg: Some([v[i], v[(i + 1) % v.len()]]), changed: true, track: false });
                     }
                 }
                 _ => {}
@@ -282,7 +283,7 @@ impl Doc {
         if lines.len() < 2 {
             return Err("Select lines or tracks that meet, or a rectangle or outline".into());
         }
-        let (mut tally, mut new) = (Tally::default(), vec![]);
+        let (mut tally, mut new, mut born) = (Tally::default(), vec![], vec![]);
         // Only lines with an end in the same place come together. Each corner is met once.
         let mut ends: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
         for (i, l) in lines.iter().enumerate() {
@@ -334,8 +335,10 @@ impl Doc {
             tally.made += 1;
             tally.slots += usize::from(!done.slots.is_empty());
             let like = &lines[i].node;
+            let old = new.len();
             new.push(piece(like, done.piece.0, done.piece.1, done.piece.2));
             new.extend(done.slots.iter().map(|s| piece(like, s[0], None, s[1])));
+            born.extend(new[old..].iter().filter_map(board_edits::identity).map(|u| u.arg(0)).zip(std::iter::repeat(lines[i].id)));
             for (k, seg, end) in [(i, a, done.ends[0]), (j, b, done.ends[1])] {
                 let now = if seg[0] == c { [end, seg[1]] } else { [seg[0], end] };
                 lines[k].seg = Some(now).filter(|s| s[0] != s[1]);
@@ -354,7 +357,11 @@ impl Doc {
         let mut gone = apart;
         for l in lines {
             match (l.seg, l.was) {
-                (Some([a, b]), None) => batch.put.push(piece(&l.node, a, None, b)),
+                (Some([a, b]), None) => {
+                    let n = piece(&l.node, a, None, b);
+                    batch.born.extend(board_edits::identity(&n).map(|u| (u.arg(0), l.id)));
+                    batch.put.push(n);
+                }
                 (Some(seg), Some(_)) if l.changed => {
                     let mut n = l.node;
                     set_ends(&mut n, seg);
@@ -365,6 +372,7 @@ impl Doc {
             }
         }
         batch.put.extend(new);
+        batch.born.extend(born);
         for id in self.groups.deletion(&gone) {
             batch.gone.push(self.get(id)?);
         }
@@ -451,7 +459,8 @@ impl Doc {
             }
         }
         placement::renew(&mut two[1]);
-        Ok(Batch { put: two.into(), ..Batch::default() })
+        let born = board_edits::identity(&two[1]).map(|u| (u.arg(0), id)).into_iter().collect();
+        Ok(Batch { put: two.into(), born, ..Batch::default() })
     }
 
     /// Drawn outlines, rectangles and circles as one: together, the largest without the others, or

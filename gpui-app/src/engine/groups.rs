@@ -2,6 +2,8 @@
 //! selectable by its own id, and resolve inherited locks to the group that
 //! owns them so Unlock doesn't rewrite an unrelated member property.
 use super::*;
+use super::board_edits::{Batch, identity};
+use crate::editors::sexpr::{Sexpr, list, quote};
 
 #[derive(Default)]
 pub(super) struct Groups {
@@ -140,6 +142,60 @@ impl Groups {
 }
 
 impl Doc {
+    /// Every group lists what a batch leaves of it: without what goes, and with the new pieces of
+    /// what was in it. One that has nothing left goes as well.
+    pub(super) fn settle_groups(&self, batch: &mut Batch) -> R<()> {
+        // One that was to go with all that it had stays for the pieces of it.
+        let kept: BTreeSet<u64> = batch.born.iter().filter_map(|b| self.groups.parent.get(&b.1).copied()).collect();
+        batch.gone.retain(|t| self.stable.get(&(t.uuid_hi, t.uuid_lo)).is_none_or(|id| !kept.contains(id)));
+        let mut told: BTreeMap<u64, (Vec<(u64, u64)>, Vec<&str>)> = BTreeMap::new();
+        for t in &batch.gone {
+            let key = (t.uuid_hi, t.uuid_lo);
+            if let Some(group) = self.stable.get(&key).and_then(|id| self.groups.parent.get(id)) {
+                told.entry(*group).or_default().0.push(key);
+            }
+        }
+        for (uuid, from) in &batch.born {
+            if let Some(group) = self.groups.parent.get(from) {
+                told.entry(*group).or_default().1.push(uuid);
+            }
+        }
+        for (group, (less, more)) in told {
+            let raw = self.get(group)?;
+            let same = |n: &Sexpr| identity(n).and_then(|u| uuid_words(&u.arg(0))) == Some((raw.uuid_hi, raw.uuid_lo));
+            let at = batch.put.iter().position(same);
+            let mut n = match at {
+                Some(i) => batch.put[i].clone(),
+                None => self.expression(raw)?,
+            };
+            let members = n.get("members").ok_or("A group without members")?;
+            let mut all: Vec<String> = (1..members.items().len()).map(|j| members.arg(j - 1)).filter(|m| uuid_words(m).is_none_or(|k| !less.contains(&k))).collect();
+            all.extend(more.into_iter().map(str::to_owned));
+            // As KiCad files them.
+            all.sort();
+            all.dedup();
+            let going = batch.gone.iter().any(|t| (t.uuid_hi, t.uuid_lo) == (raw.uuid_hi, raw.uuid_lo));
+            if going || all.is_empty() {
+                if !going {
+                    batch.gone.push(raw);
+                }
+                continue;
+            }
+            n.set(list("members", all.iter().map(|m| quote(m))));
+            match at {
+                Some(i) => batch.put[i] = n,
+                None => {
+                    // The person holds what was made, not the group.
+                    if batch.made.is_empty() {
+                        batch.made = (0..batch.put.len()).collect();
+                    }
+                    batch.put.push(n);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn inherited_lock(&self, id: u64) -> Option<u64> {
         self.groups.locked_parent(id, |owner| {
             self.get(owner).is_ok_and(|t| t.flags & KB_FLAG_LOCKED != 0)

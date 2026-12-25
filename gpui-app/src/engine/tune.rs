@@ -388,7 +388,9 @@ impl Doc {
             return Err("The new course runs into something".into());
         }
         let mut batch = self.recourse(ids[0], &points[0], false)?;
-        batch.put.extend(self.recourse(ids[1], &points[1], false)?.put);
+        let second = self.recourse(ids[1], &points[1], false)?;
+        batch.put.extend(second.put);
+        batch.born.extend(second.born);
         Ok(batch)
     }
     fn recourse(&mut self, id: u64, points: &[XY], check: bool) -> R<Batch> {
@@ -422,6 +424,7 @@ impl Doc {
             }
             if i > 0 {
                 super::placement::renew(&mut part);
+                batch.born.extend(super::board_edits::identity(&part).map(|u| (u.arg(0), id)));
             }
             batch.put.push(part);
         }

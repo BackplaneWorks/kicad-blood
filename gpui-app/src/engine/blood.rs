@@ -2113,7 +2113,14 @@ impl Session for Doc {
             Edit::Rotate { center, degrees, .. } => self.stacks_moved(ids, &board_edits::rotate_ccw(*center, *degrees)),
             _ => Ok(vec![]),
         };
-        let held = held.and_then(|all| all.iter().try_for_each(|n| self.stage_node(tx, n)));
+        let held = held.and_then(|mut all| {
+            if matches!(edit, Edit::Delete { .. }) && self.kind == KB_DOC_BOARD {
+                let mut batch = board_edits::Batch { gone: ids.iter().map(|id| self.get(*id)).collect::<R<_>>()?, ..Default::default() };
+                self.settle_groups(&mut batch)?;
+                all.extend(batch.put);
+            }
+            all.iter().try_for_each(|n| self.stage_node(tx, n))
+        });
         if let Err(e) = held.and_then(|()| self.stage_drops(tx)) {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
             return Err(e);

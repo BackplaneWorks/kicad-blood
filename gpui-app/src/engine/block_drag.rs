@@ -627,10 +627,8 @@ impl Doc {
             batch.put.push(n);
         }
         batch.put.extend(self.stacks_moved(&block.moved, &|p| [p[0] + delta[0], p[1] + delta[1]])?);
-        let (mut put, mut gone) = (vec![], vec![]);
-        self.write_runs(&held, &lead, ids, &mut put, &mut gone)?;
-        batch.put.extend(put);
-        batch.gone.extend(gone);
+        // Even when nothing of it is held afterwards, the tracks that follow are not either.
+        self.write_runs(&held, &lead, ids, &mut batch)?;
         Ok(Some(batch))
     }
 }

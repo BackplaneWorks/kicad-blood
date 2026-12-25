@@ -117,6 +117,91 @@ fn a_block_of_vias_and_tracks() {
     assert!(doc.hold_block(&[edge, ids[0]], [0., 0.]).unwrap().is_none());
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn pieces_of_grouped_tracks_stay_in_the_group() {
+    let items = [
+        track(1, "A", [17., 20.], [10., 20.]), track(4, "B", [19., 20.], [19., 30.]),
+        track(8, "D", [30., 5.], [40., 5.]), track(9, "D", [40., 5.], [40., 12.]),
+        format!(r#"(group "inner" (uuid "{}") (members "{}" "{}"))"#, id(20), id(8), id(9)),
+        format!(r#"(group "outer" (uuid "{}") (members "{}" "{}"))"#, id(21), id(1), id(20)),
+    ].concat();
+    let mut doc = open("grouped", &items);
+    let was = doc.text().unwrap();
+    // The members of a group by its name; each of them has to be there.
+    let members = |doc: &mut Document, name: &str| -> Vec<String> {
+        let text = doc.text().unwrap();
+        let tree = sexpr::parse(&text).unwrap();
+        let Some(group) = tree.all("group").find(|g| g.arg(0) == name) else { return vec![] };
+        let all = group.get("members").unwrap();
+        let all: Vec<String> = (1..all.items().len()).map(|j| all.arg(j - 1)).collect();
+        assert!(all.iter().all(|m| tree.items().iter().any(|n| n.get("uuid").is_some_and(|u| u.arg(0) == *m))), "{all:?}");
+        all
+    };
+    let part = doc.find(&id(50)).unwrap();
+    assert_eq!(doc.apply(&Edit::Drag { ids: vec![part], delta: [1., 3.] }).unwrap(), [part]);
+    // Net A is all in the outer group, net B is in none.
+    let a: Vec<String> = tracks(&mut doc, "A").into_iter().map(|t| t.0).collect();
+    let mut want = [a.clone(), vec![id(20)]].concat();
+    want.sort();
+    assert!(a.len() > 1 && tracks(&mut doc, "B").len() > 1);
+    assert_eq!(members(&mut doc, "outer"), want);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
+    // The two halves of one that is broken.
+    let one = doc.find(&id(8)).unwrap();
+    doc.apply(&Edit::BreakTrack { id: one, at: [34., 5.], grid: None }).unwrap();
+    assert_eq!(members(&mut doc, "inner").len(), 3);
+    doc.undo().unwrap();
+    // A rounded corner.
+    let two = [8, 9].map(|n| doc.find(&id(n)).unwrap()).to_vec();
+    doc.apply(&Edit::CutCorners { ids: two.clone(), how: crate::editors::tools::Corner::Fillet { radius: 1. } }).unwrap();
+    assert_eq!(members(&mut doc, "inner").len(), 3);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
+    // One of them deleted, then the other: the group goes with its last.
+    doc.apply(&Edit::Delete { ids: vec![one] }).unwrap();
+    assert_eq!(members(&mut doc, "inner"), [id(9)]);
+    let last = doc.find(&id(9)).unwrap();
+    assert!(doc.parent_group(&[last], false).unwrap().is_some());
+    doc.apply(&Edit::Delete { ids: vec![last] }).unwrap();
+    assert_eq!((members(&mut doc, "inner").len(), members(&mut doc, "outer")), (0, vec![id(1)]));
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
+}
+
+/// Grouped tracks of a real board broken and deleted; KiCad has to find the same groups in what is saved.
+#[test]
+#[ignore = "requires KICAD_TEST_GROUP_BOARD, KICAD_TEST_OUT and the real Blood library"]
+fn grouped_tracks_on_a_real_board() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_GROUP_BOARD").unwrap())).unwrap();
+    let was = doc.text().unwrap();
+    let tree = sexpr::parse(&was).unwrap();
+    let all: HashSet<String> = tree.all("group").flat_map(|g| { let m = g.get("members").unwrap().clone(); (1..m.items().len()).map(move |j| m.arg(j - 1)) }).collect();
+    let some: Vec<(String, [XY; 2])> = tree.all("segment").filter_map(|n| Some((n.get("uuid")?.arg(0), [n.xy("start")?, n.xy("end")?])))
+        .filter(|t| all.contains(&t.0) && away(t.1[0], t.1[1]) > 1.).step_by(7).take(60).collect();
+    let (mut broken, mut gone) = (0, 0);
+    for (i, (uuid, [a, b])) in some.iter().enumerate() {
+        let id = doc.find(uuid).unwrap();
+        if i % 3 == 2 {
+            doc.apply(&Edit::Delete { ids: vec![id] }).unwrap();
+            gone += 1;
+        } else {
+            doc.apply(&Edit::BreakTrack { id, at: [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.], grid: None }).unwrap();
+            broken += 1;
+        }
+    }
+    let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let count = |t: &Sexpr| t.all("group").map(|g| g.get("members").unwrap().items().len() - 1).sum::<usize>();
+    println!("note: {broken} broken, {gone} deleted; {} members, then {}", count(&tree), count(&after));
+    assert_eq!(count(&after), count(&tree) + broken - gone);
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("groups.kicad_pcb");
+    doc.save_as(&out).unwrap();
+    for _ in 0..broken + gone { doc.undo().unwrap(); }
+    assert!(doc.text().unwrap() == was);
+}
+
 /// Parts of a real board, each a little aside where it has room.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]

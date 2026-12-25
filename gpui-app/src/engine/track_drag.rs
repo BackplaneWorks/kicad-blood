@@ -1057,7 +1057,8 @@ impl Doc {
     }
 
     /// Write a curved track with another radius, and what it runs on into.
-    fn bend_track(&mut self, bend: &Bend, id: u64, on: &[Option<u64>; 2], bent: Bent, put: &mut Vec<Sexpr>, gone: &mut Vec<Raw>) -> R<()> {
+    fn bend_track(&mut self, bend: &Bend, id: u64, on: &[Option<u64>; 2], bent: Bent, batch: &mut Batch) -> R<()> {
+        let Batch { put, gone, born, .. } = batch;
         let raw = self.get(id)?;
         let arc = self.expression(raw)?;
         let ends = match bent {
@@ -1084,6 +1085,7 @@ impl Doc {
                     n.set(place("start", fixed));
                     n.set(place("end", ends[k]));
                     super::placement::renew(&mut n);
+                    born.extend(board_edits::identity(&n).map(|u| (u.arg(0), id)));
                     put.push(n);
                 }
                 None => {}
@@ -1103,7 +1105,8 @@ impl Doc {
     }
 
     /// The tracks of what is held, as they lie then.
-    fn write_runs(&self, held: &Held, lead: &Dragged, ids: &[u64], put: &mut Vec<Sexpr>, gone: &mut Vec<Raw>) -> R<()> {
+    fn write_runs(&self, held: &Held, lead: &Dragged, ids: &[u64], batch: &mut Batch) -> R<()> {
+        let Batch { put, gone, born, .. } = batch;
         for (run, line) in held.runs.iter().zip(&lead.runs) {
             let Some(id) = run.along() else { continue };
             let mut n = self.expression(self.get(id)?)?;
@@ -1145,9 +1148,10 @@ impl Doc {
             });
             // Which of them the solder mask leaves open, a new piece has from the one that ran nearest.
             let finish: Vec<Sexpr> = old.iter().map(|o| o.1.clone()).collect();
-            let like = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
-                (Some(o), _) => o.1.clone(),
-                (None, Some(id)) => straight(self.expression(self.get(id)?)?),
+            let named: Vec<(String, u64)> = old.iter().filter_map(|o| Some((board_edits::identity(&o.1)?.arg(0), o.0))).collect();
+            let (like, source) = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
+                (Some(o), _) => (o.1.clone(), o.0),
+                (None, Some(id)) => (straight(self.expression(self.get(id)?)?), id),
                 (None, None) => continue,
             };
             // The piece under the cursor stays the track that the person has hold of.
@@ -1160,10 +1164,20 @@ impl Doc {
             wanted.sort_by(|a, b| if (far(a) - far(b)).abs() > 1e-5 { far(a).total_cmp(&far(b)) } else { unlike(a).total_cmp(&unlike(b)) });
             let mut old = old.into_iter();
             for [a, b] in wanted {
-                let mut n = old.next().map_or_else(|| { let mut n = like.clone(); super::placement::renew(&mut n); n }, |o| o.1);
+                let nearest = exposed::nearest([a, b], &finish);
+                let mut n = match old.next() {
+                    Some(o) => o.1,
+                    None => {
+                        let mut n = like.clone();
+                        super::placement::renew(&mut n);
+                        let near = nearest.and_then(board_edits::identity).map(|u| u.arg(0));
+                        born.extend(board_edits::identity(&n).map(|u| (u.arg(0), named.iter().find(|o| near.as_ref() == Some(&o.0)).map_or(source, |o| o.1))));
+                        n
+                    }
+                };
                 n.set(place("start", a));
                 n.set(place("end", b));
-                if let Some(was) = exposed::nearest([a, b], &finish) {
+                if let Some(was) = nearest {
                     exposed::wear(&mut n, was);
                 }
                 put.push(n);
@@ -1185,11 +1199,12 @@ impl Doc {
             self.router_drag(actor, &held, lead.to, way == Way::Shove)?;
             return Ok(ids.to_vec());
         }
-        let (mut put, mut gone) = (vec![], vec![]);
+        let mut own_part = Batch::default();
         if let Grip::Arc { bend, id, on } = &held.grip {
-            self.bend_track(bend, *id, on, bend.through(lead.to), &mut put, &mut gone)?;
+            self.bend_track(bend, *id, on, bend.through(lead.to), &mut own_part)?;
         }
-        self.write_runs(&held, &lead, ids, &mut put, &mut gone)?;
+        self.write_runs(&held, &lead, ids, &mut own_part)?;
+        let Batch { mut put, gone, born, .. } = own_part;
         if let Grip::Via { id, .. } = &held.grip {
             let mut n = self.expression(self.get(*id)?)?;
             n.set(place("at", lead.to));
@@ -1209,6 +1224,7 @@ impl Doc {
         }
         batch.made = (0..batch.put.len()).filter(|k| board_edits::identity(&batch.put[*k]).is_some_and(|u| own.contains(&u.arg(0)))).collect();
         batch.gone.extend(gone);
+        batch.born.extend(born);
         // Where the one that was taken hold of lies as it did, it is still the one.
         let same = batch.made.is_empty();
         let made = self.commit_batch(actor, "Drag", batch)?;
