@@ -28,9 +28,15 @@ def opened(side, reference, payload):
         time.sleep(0.025)
 
 
+def unique_caps(names):
+    caps = set(names)
+    assert len(caps) == len(names), sorted(name for name in caps if names.count(name) > 1)
+    return caps
+
+
 def check_locks(server, board):
     manifest = json.loads(subprocess.check_output([server, "--describe"]))
-    caps = set(manifest["capabilities"])
+    caps = unique_caps(manifest["capabilities"])
     reference = json.loads(subprocess.check_output([RUNTIME + "/bin/kicad-cli", "api-server", "--describe"]))
     # The standalone server has no editor frames.
     unavailable = {
@@ -38,11 +44,13 @@ def check_locks(server, board):
         "sim-frame", "em-sim-frame", "plan-select",
     }
     assert not (caps & unavailable), sorted(caps & unavailable)
-    # Symbol creation from a library ID needs a separate placement check.
     ref_caps = set(reference["capabilities"])
     required = ref_caps - unavailable
     assert required <= caps, sorted(required - caps)
-    print(f"All {len(required)} required reference capabilities advertised")
+    print(f"All {len(required)} required reference capabilities advertised "
+          f"({len(caps & ref_caps)}/{len(ref_caps)} shared, {len(caps - ref_caps)} additional, "
+          f"{len(caps)} total)")
+    print("Editor-only capabilities omitted:", ", ".join(sorted(ref_caps - caps)))
     owner = b'{"username":"Alex","hostname":"workstation","token":"private"}'
     for kind, suffix, content, held in [
         (3, ".kicad_pcb", owner, True), (6, ".kicad_pro", owner, False),
@@ -63,7 +71,7 @@ def check_locks(server, board):
                 handle = None
                 try:
                     wire = side.ask(BP + "GetCapabilities", b"")[3]
-                    advertised = {v.decode() for n, _, v in fields(wire) if n == 5}
+                    advertised = unique_caps([v.decode() for n, _, v in fields(wire) if n == 5])
                     expected = ref_caps if tag == "ref" else caps
                     assert advertised == expected, (tag, sorted(advertised ^ expected))
                     if content is not None:
