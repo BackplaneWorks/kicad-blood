@@ -516,12 +516,10 @@ impl Manager {
         let Some((i, text)) = &mut self.editing else {
             return false;
         };
-        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() && range_utf16.is_none() {
+        if !apply_ime_commit(text, range_utf16, raw) {
             return false;
         }
         self.reload.cancel(&mut self.message);
-        text.replace_utf16_range(range_utf16, &clean);
         put(&mut self.table.root.items_mut()[index], *i, &text.text);
         self.message = None;
         true
@@ -827,6 +825,19 @@ impl Render for Manager {
     }
 }
 
+fn apply_ime_commit(
+    field: &mut TextBox,
+    range_utf16: Option<std::ops::Range<usize>>,
+    raw: &str,
+) -> bool {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if (!raw.is_empty() && clean.is_empty()) || (clean.is_empty() && range_utf16.is_none()) {
+        return false;
+    }
+    field.replace_utf16_range(range_utf16, &clean);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +923,16 @@ mod tests {
             );
         }
         assert_eq!(resolve("${UNKNOWN}/a", None, None, true, &get), None);
+    }
+
+    #[test]
+    fn ime_commit_rejects_control_only_input_even_with_explicit_range() {
+        let mut field = TextBox::line("A😀B".into());
+        assert!(!apply_ime_commit(&mut field, Some(1..3), "\r"));
+        assert_eq!(field.text, "A😀B");
+        assert!(!apply_ime_commit(&mut field, None, ""));
+        assert_eq!(field.text, "A😀B");
+        assert!(apply_ime_commit(&mut field, Some(1..3), ""));
+        assert_eq!(field.text, "AB");
     }
 }

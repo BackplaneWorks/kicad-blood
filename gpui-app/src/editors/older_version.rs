@@ -576,15 +576,17 @@ impl gpui::EntityInputHandler for OlderVersion {
             }
             return;
         }
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() && range_utf16.is_none() {
+        if !apply_ime_commit(
+            if self.editing_variant { &mut self.variant } else { &mut self.folder },
+            range_utf16,
+            text,
+        ) {
             if had_mark {
                 cx.notify();
             }
             return;
         }
-        let field = if self.editing_variant { &mut self.variant } else { &mut self.folder };
-        field.replace_utf16_range(range_utf16, &clean);
+        let field = if self.editing_variant { &self.variant } else { &self.folder };
         if !self.editing_variant
             && self.picked_folder.as_ref().is_some_and(|p| p.to_string_lossy() != field.text)
         {
@@ -693,6 +695,19 @@ fn write_report(path: &Path, text: &str) -> Result<(), String> {
     file.write_all(text.as_bytes()).map_err(|e| format!("Cannot write {shown}: {e}"))
 }
 
+fn apply_ime_commit(
+    field: &mut TextBox,
+    range_utf16: Option<std::ops::Range<usize>>,
+    raw: &str,
+) -> bool {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if (!raw.is_empty() && clean.is_empty()) || (clean.is_empty() && range_utf16.is_none()) {
+        return false;
+    }
+    field.replace_utf16_range(range_utf16, &clean);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +792,16 @@ mod tests {
         write_report(&new, "report").unwrap();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "report");
         assert!(write_report(&new, "again").is_err());
+    }
+
+    #[test]
+    fn ime_commit_rejects_control_only_input_even_with_explicit_range() {
+        let mut field = TextBox::line("A😀B".into());
+        assert!(!apply_ime_commit(&mut field, Some(1..3), "\r"));
+        assert_eq!(field.text, "A😀B");
+        assert!(!apply_ime_commit(&mut field, None, ""));
+        assert_eq!(field.text, "A😀B");
+        assert!(apply_ime_commit(&mut field, Some(1..3), ""));
+        assert_eq!(field.text, "AB");
     }
 }
