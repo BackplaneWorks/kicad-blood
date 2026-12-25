@@ -1,0 +1,489 @@
+/// Native IPC library table & search management (`api_handler_libraries.cpp`):
+/// `AddLibraryTableEntry`, `UpdateLibraryTableEntry`, `DeleteLibraryTableEntry`,
+/// `ReloadLibrary`, `LoadAllLibraries`, and `SearchLibraries`.
+namespace kicad_ipc
+
+priv const LCS_OK: u64 = 1
+priv const LCS_NOT_FOUND: u64 = 2
+priv const LCS_ALREADY_EXISTS: u64 = 4
+priv const LCS_ERROR: u64 = 5
+
+priv fn lib_cmd_status(code: u64, msg: str = "") -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, code)
+    if !msg.is_empty() { put_text(mut o, 2, msg) }
+    good("kiapi.common.types.LibraryCommandStatus", move o)
+}
+
+priv fn lib_table_filename(typ: u64) -> str {
+    if typ == 1 { "sym-lib-table" } else if typ == 2 { "fp-lib-table" } else { "design-block-lib-table" }
+}
+
+priv fn lib_table_head(typ: u64) -> str {
+    if typ == 1 { "sym_lib_table" } else if typ == 2 { "fp_lib_table" } else { "design_block_lib_table" }
+}
+
+priv fn lib_manage_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
+    let home = kicad_cli.erc.library_home()
+    if std.sys.Env.var("KICAD_CONFIG_HOME") is .Some(config) {
+        home.config = kicad_cli.paths.join(config, "10.99")
+    }
+    let bundled = kicad_cli.paths.join(home.stock, "backplane-library")
+    if std.sys.Fs.exists(bundled) ?? false {
+        home.vars.insert("BACKPLANE_KICAD_LIBRARY", bundled)
+    }
+    let settings = kicad_cli.paths.join(home.config, "kicad_common.json")
+    let own = kicad_plot.own_vars(std.sys.Fs.read_text(settings) ?? "")
+    for key in own.keys() { home.vars.insert(key.clone(), own.lookup(key.clone()) ?? "") }
+    if std.sys.Env.var("BACKPLANE_KICAD_LIBRARY") is .Some(path) {
+        home.vars.insert("BACKPLANE_KICAD_LIBRARY", path.clone())
+    }
+    home
+}
+
+priv fn lib_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn lib_format_table(typ: u64, rows: [RpcLibRow]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("(${lib_table_head(typ)}\n  (version 7)\n")
+    for r in rows {
+        let plugin = if r.plugin.is_empty() { "KiCad" } else { r.plugin.clone() }
+        out.push_str("  (lib (name ${lib_quote(r.name)})(type ${lib_quote(plugin)})(uri ${lib_quote(r.uri)})(options \"\")(descr ${lib_quote(r.descr)})")
+        if r.disabled { out.push_str("(disabled)") }
+        if r.hidden { out.push_str("(hidden)") }
+        out.push_str(")\n")
+    }
+    out.push_str(")\n")
+    out.into_str_lossy()
+}
+
+priv fn lib_read_direct_rows(path: str, scope: u64) -> Option<Vec<RpcLibRow>> needs { std.sys.Fs } {
+    let rows: Vec<RpcLibRow> = []
+    if !(std.sys.Fs.exists(path) ?? false) { return .Some(move rows) }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let j = i
+        i = nodes[i].after
+        if !nodes[j].list || head(raw, nodes, j) != "lib" { continue }
+        let row = RpcLibRow { scope }
+        let k = j + 2
+        while k < i {
+            if nodes[k].list {
+                let v = if k + 2 < nodes[k].after { atom(raw, nodes, k + 2) } else { "" }
+                match head(raw, nodes, k) {
+                    "name" => row.name = v,
+                    "uri" => row.uri = v,
+                    "type" => row.plugin = v,
+                    "descr" => row.descr = v,
+                    "disabled" => row.disabled = true,
+                    "hidden" => row.hidden = true,
+                    _ => (),
+                }
+            }
+            k = nodes[k].after
+        }
+        rows.push(move row)
+    }
+    .Some(move rows)
+}
+
+priv fn lib_normalize_proj_uri(uri: str, scope: u64) -> str {
+    if scope != 2 || uri.contains(r"${") || kicad_cli.paths.absolute(uri) { return uri.clone() }
+    let rel = uri.clone()
+    while rel.starts_with("./") || rel.starts_with(".\\") {
+        rel = rel[2..rel.len()].clone()
+    }
+    let out = r"${KIPRJMOD}/".clone()
+    out.push(rel)
+    out
+}
+
+priv fn lib_glob_match(pat: str, text: str) -> bool {
+    let pl = pat.lower()
+    let tl = text.lower()
+    if pl.is_empty() { return true }
+    if !pl.contains("*") && !pl.contains("?") { return tl.contains(pl) }
+    let (pi, ti) = (0u64, 0u64)
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while ti < tl.len() {
+        if pi < pl.len() && (pl.byte(pi) == '?' || pl.byte(pi) == tl.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pl.len() && pl.byte(pi) == '*' {
+            star_p = .Some(pi)
+            pi += 1
+            star_t = ti
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pl.len() && pl.byte(pi) == '*' { pi += 1 }
+    pi == pl.len()
+}
+
+priv fn lib_scan_symbols(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return out }
+    if nodes.is_empty() || !nodes[0].list { return out }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let j = i
+        i = nodes[i].after
+        if nodes[j].list && head(raw, nodes, j) == "symbol" && j + 2 < nodes[j].after {
+            let name = atom(raw, nodes, j + 2)
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn lib_add_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if !has(body, 1) { return refuse(BAD, "entry is required for AddLibraryTableEntry") }
+    let entry = part(body, 1)
+    let nickname = text(entry, 1)
+    if nickname.is_empty() { return refuse(BAD, "library nickname is required") }
+    let raw_uri = text(entry, 2)
+    if raw_uri.is_empty() { return refuse(BAD, "library URI is required") }
+    let typ = uint(entry, 3)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
+    let req_scope = uint(body, 2)
+    let scope = if req_scope != 0 { req_scope } else { uint(entry, 4) }
+    if scope != 1 && scope != 2 {
+        return refuse(BAD, "LTS_BOTH is invalid for AddLibraryTableEntry; choose one table")
+    }
+    if scope == 2 && dir.is_empty() {
+        return lib_cmd_status(LCS_NOT_FOUND, "No project is currently loaded")
+    }
+    let tbl_path = if scope == 1 {
+        kicad_cli.paths.join(home.config, lib_table_filename(typ))
+    } else {
+        kicad_cli.paths.join(dir, lib_table_filename(typ))
+    }
+    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+        return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
+    }
+    for r in rows {
+        if r.name == nickname {
+            return lib_cmd_status(LCS_ALREADY_EXISTS, "Library '$nickname' already exists in table")
+        }
+    }
+    let uri = lib_normalize_proj_uri(raw_uri, scope)
+    let expanded = home.path(uri, dir)
+    if typ == 2 || typ == 3 {
+        if !(std.sys.Fs.exists(expanded) ?? false) {
+            std.sys.Fs.make_dir_all(expanded) catch { _ => return lib_cmd_status(LCS_ERROR, "Failed to create library directory '$expanded'") }
+        }
+    } else if typ == 1 {
+        let pdir = std.path.parent(expanded) catch { _ => "" }
+        if !pdir.is_empty() && !(std.sys.Fs.exists(pdir) ?? false) {
+            std.sys.Fs.make_dir_all(pdir) catch { _ => return lib_cmd_status(LCS_ERROR, "Failed to create directory '$pdir'") }
+        }
+    }
+    let plugin = text(entry, 100)
+    if plugin.is_empty() { plugin = "KiCad" }
+    rows.push(RpcLibRow {
+        name: nickname,
+        plugin,
+        uri,
+        descr: text(entry, 5),
+        scope,
+        disabled: uint(entry, 7) != 0,
+        hidden: uint(entry, 8) != 0,
+    })
+    let tparent = std.path.parent(tbl_path) catch { _ => "" }
+    if !tparent.is_empty() { let _ = try std.sys.Fs.make_dir_all(tparent) }
+    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, rows.view_of()))) catch {
+        _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
+    }
+    lib_cmd_status(LCS_OK)
+}
+
+priv fn lib_update_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let entry = part(body, 1)
+    let nickname = text(entry, 1)
+    if !has(body, 1) || nickname.is_empty() {
+        return refuse(BAD, "UpdateLibraryTableEntry needs entry.nickname (the row to change)")
+    }
+    let typ = uint(entry, 3)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
+    let req_scope = uint(body, 2)
+    let scope = if req_scope != 0 { req_scope } else { uint(entry, 4) }
+    if scope != 1 && scope != 2 {
+        return refuse(BAD, "LTS_BOTH is invalid for UpdateLibraryTableEntry; choose one table")
+    }
+    if scope == 2 && dir.is_empty() {
+        return lib_cmd_status(LCS_NOT_FOUND, "No project is currently loaded")
+    }
+    let tbl_path = if scope == 1 {
+        kicad_cli.paths.join(home.config, lib_table_filename(typ))
+    } else {
+        kicad_cli.paths.join(dir, lib_table_filename(typ))
+    }
+    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+        return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
+    }
+    let found = false
+    for i in 0..rows.len() {
+        if rows[i].name == nickname {
+            let new_uri = text(entry, 2)
+            if !new_uri.is_empty() { rows[i].uri = lib_normalize_proj_uri(new_uri, scope) }
+            if has(entry, 5) { rows[i].descr = text(entry, 5) }
+            if has(entry, 7) { rows[i].disabled = uint(entry, 7) != 0 }
+            if has(entry, 8) { rows[i].hidden = uint(entry, 8) != 0 }
+            let new_plug = text(entry, 100)
+            if !new_plug.is_empty() { rows[i].plugin = new_plug }
+            found = true
+            break
+        }
+    }
+    if !found { return lib_cmd_status(LCS_NOT_FOUND, "Library '$nickname' not found") }
+    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, rows.view_of()))) catch {
+        _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
+    }
+    lib_cmd_status(LCS_OK)
+}
+
+priv fn lib_delete_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let typ = uint(body, 1)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
+    let nickname = text(body, 2)
+    if nickname.is_empty() { return refuse(BAD, "library nickname is required") }
+    let scope = uint(body, 3)
+    if scope != 1 && scope != 2 {
+        return refuse(BAD, "LTS_BOTH is invalid for DeleteLibraryTableEntry; choose one table")
+    }
+    if scope == 2 && dir.is_empty() {
+        return lib_cmd_status(LCS_NOT_FOUND, "No project is currently loaded")
+    }
+    let tbl_path = if scope == 1 {
+        kicad_cli.paths.join(home.config, lib_table_filename(typ))
+    } else {
+        kicad_cli.paths.join(dir, lib_table_filename(typ))
+    }
+    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+        return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
+    }
+    let kept: Vec<RpcLibRow> = []
+    let removed = false
+    for r in rows {
+        if r.name == nickname && !removed { removed = true } else { kept.push(r.clone()) }
+    }
+    if !removed { return lib_cmd_status(LCS_NOT_FOUND, "Library '$nickname' not found") }
+    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, kept.view_of()))) catch {
+        _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
+    }
+    lib_cmd_status(LCS_OK)
+}
+
+priv fn lib_reload_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let typ = uint(body, 1)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
+    let scope = uint(body, 2)
+    if scope != 1 && scope != 2 {
+        return refuse(BAD, "LTS_BOTH is invalid for ReloadLibrary; choose one table")
+    }
+    let rows: Vec<RpcLibRow> = []
+    let index: Map<str, u64> = Map.new()
+    let fname = lib_table_filename(typ)
+    let tpath = if scope == 1 { kicad_cli.erc.global_table(home, fname) } else if !dir.is_empty() { kicad_cli.paths.join(dir, fname) } else { "" }
+    if !tpath.is_empty() {
+        let _ = rpc_lib_rows(mut rows, mut index, home, dir, tpath, scope, false, 0)
+    }
+    let names = every(body, 3)
+    if !names.is_empty() {
+        for f in names {
+            let nick = std.bytes.to_str(body[f.from..f.to]) ?? ""
+            let .Some(pos) = index.lookup(nick) else {
+                return lib_cmd_status(LCS_NOT_FOUND, "Library '$nick' not found")
+            }
+            if rows[pos].disabled {
+                return lib_cmd_status(LCS_NOT_FOUND, "Library '$nick' not enabled")
+            }
+        }
+        return lib_cmd_status(LCS_OK)
+    }
+    let enabled: u64 = 0
+    for r in rows { if !r.disabled { enabled += 1 } }
+    if enabled == 0 { return lib_cmd_status(LCS_NOT_FOUND, "No libraries found to reload") }
+    lib_cmd_status(LCS_OK)
+}
+
+priv fn lib_load_all_in(body: [u8]) -> Reply {
+    for typ in uints(body, 1) {
+        if typ < 1 || typ > 3 { return refuse(BAD, "invalid library type $typ") }
+    }
+    lib_cmd_status(LCS_OK)
+}
+
+priv fn lib_search_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let typ = uint(body, 1)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
+    let query = text(body, 2)
+    let fname = lib_table_filename(typ)
+    let rows: Vec<RpcLibRow> = []
+    let index: Map<str, u64> = Map.new()
+    let global = kicad_cli.erc.global_table(home, fname)
+    let _ = rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0)
+    if !dir.is_empty() {
+        let _ = rpc_lib_rows(mut rows, mut index, home, dir, kicad_cli.paths.join(dir, fname), 2, false, 0)
+    }
+    let out = std.bytes.Bytes.new()
+    for r in rows {
+        if r.disabled { continue }
+        let expanded = home.path(r.uri, dir)
+        if typ == 2 {
+            let entries = std.sys.Fs.list(expanded) catch { _ => [] }
+            let names: Vec<str> = []
+            for de in entries { names.push(de.name.clone()) }
+            names.sort()
+            for e in names {
+                if !e.ends_with(".kicad_mod") { continue }
+                let item = e[0..e.len() - 10].clone()
+                if lib_glob_match(query, item) {
+                    let lid = std.bytes.Bytes.new()
+                    put_text(mut lid, 1, r.name)
+                    put_text(mut lid, 2, item)
+                    put_message(mut out, 1, lid)
+                }
+            }
+        } else if typ == 1 {
+            let raw = std.sys.Fs.read_text(expanded) catch { _ => continue }
+            for item in lib_scan_symbols(raw) {
+                if lib_glob_match(query, item) {
+                    let lid = std.bytes.Bytes.new()
+                    put_text(mut lid, 1, r.name)
+                    put_text(mut lid, 2, item)
+                    put_message(mut out, 1, lid)
+                }
+            }
+        } else if typ == 3 {
+            let entries = std.sys.Fs.list(expanded) catch { _ => [] }
+            let names: Vec<str> = []
+            for de in entries { names.push(de.name.clone()) }
+            names.sort()
+            for e in names {
+                if !e.ends_with(".kicad_block") { continue }
+                let item = e[0..e.len() - 12].clone()
+                if lib_glob_match(query, item) {
+                    let lid = std.bytes.Bytes.new()
+                    put_text(mut lid, 1, r.name)
+                    put_text(mut lid, 2, item)
+                    put_message(mut out, 1, lid)
+                }
+            }
+        }
+    }
+    good("kiapi.common.commands.SearchLibrariesResponse", move out)
+}
+
+priv fn dispatch_lib_manage(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
+    let dir = if s.docs.is_empty() { "" } else { trim_trailing_slash(s.docs[0].dir) }
+    match c.kind {
+        "kiapi.common.commands.AddLibraryTableEntry" => .Some(lib_add_entry_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.UpdateLibraryTableEntry" => .Some(lib_update_entry_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.DeleteLibraryTableEntry" => .Some(lib_delete_entry_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.ReloadLibrary" => .Some(lib_reload_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.LoadAllLibraries" => .Some(lib_load_all_in(body)),
+        "kiapi.common.commands.SearchLibraries" => .Some(lib_search_in(lib_manage_home(), dir, body)),
+        _ => .None,
+    }
+}
+
+test "lib_manage Add/Update/Delete, Reload, LoadAll, and SearchLibraries match KiCad 17.4 rules" {
+    provide { std.sys.MemFs() } {
+        let home = eeschema.erc.LibraryHome.new("/cfg", "/stock")
+        std.sys.Fs.make_dir_all("/cfg") ?? ()
+        std.sys.Fs.make_dir_all("/prj") ?? ()
+
+        // Empty-request validation matches 17.4
+        let empty: Vec<u8> = []
+        assert lib_add_entry_in(home, "/prj", empty.view_of()).code == BAD
+        assert lib_update_entry_in(home, "/prj", empty.view_of()).code == BAD
+        assert lib_delete_entry_in(home, "/prj", empty.view_of()).code == BAD
+        assert lib_reload_in(home, "/prj", empty.view_of()).code == BAD
+        assert lib_search_in(home, "/prj", empty.view_of()).code == BAD
+        let la = lib_load_all_in(empty.view_of())
+        assert la.code == OK && uint(la.body.view_of(), 1) == LCS_OK
+
+        // Add project footprint library -> normalizes relative URI and creates dir
+        let entry = std.bytes.Bytes.new()
+        put_text(mut entry, 1, "MyLib")
+        put_text(mut entry, 2, "my.pretty")
+        put_uint(mut entry, 3, 2)
+        put_uint(mut entry, 4, 2)
+        put_text(mut entry, 5, "first")
+        let add_req = std.bytes.Bytes.new()
+        put_message(mut add_req, 1, entry)
+        put_uint(mut add_req, 2, 2)
+        let r_add = lib_add_entry_in(home, "/prj", add_req.view_of())
+        assert r_add.code == OK && uint(r_add.body.view_of(), 1) == LCS_OK
+        assert std.sys.Fs.exists("/prj/my.pretty") ?? false
+        // Duplicate add -> LCS_ALREADY_EXISTS
+        let r_dup = lib_add_entry_in(home, "/prj", add_req.view_of())
+        assert r_dup.code == OK && uint(r_dup.body.view_of(), 1) == LCS_ALREADY_EXISTS
+
+        // Update description
+        let entry2 = std.bytes.Bytes.new()
+        put_text(mut entry2, 1, "MyLib")
+        put_uint(mut entry2, 3, 2)
+        put_text(mut entry2, 5, "updated")
+        let upd_req = std.bytes.Bytes.new()
+        put_message(mut upd_req, 1, entry2)
+        put_uint(mut upd_req, 2, 2)
+        let r_upd = lib_update_entry_in(home, "/prj", upd_req.view_of())
+        assert r_upd.code == OK && uint(r_upd.body.view_of(), 1) == LCS_OK
+        let tbl_txt = std.sys.Fs.read_text("/prj/fp-lib-table") ?? ""
+        assert tbl_txt.contains("updated") && tbl_txt.contains(r"${KIPRJMOD}/my.pretty")
+
+        // Reload existing vs missing
+        let rel_ok = std.bytes.Bytes.new()
+        put_uint(mut rel_ok, 1, 2)
+        put_uint(mut rel_ok, 2, 2)
+        put_text(mut rel_ok, 3, "MyLib")
+        assert uint(lib_reload_in(home, "/prj", rel_ok.view_of()).body.view_of(), 1) == LCS_OK
+        let rel_miss = std.bytes.Bytes.new()
+        put_uint(mut rel_miss, 1, 2)
+        put_uint(mut rel_miss, 2, 2)
+        put_text(mut rel_miss, 3, "Missing")
+        assert uint(lib_reload_in(home, "/prj", rel_miss.view_of()).body.view_of(), 1) == LCS_NOT_FOUND
+
+        // SearchLibraries on footprints (glob + substring)
+        std.sys.write_text("/prj/my.pretty/R_0603.kicad_mod", "(footprint \"R_0603\")") ?? ()
+        std.sys.write_text("/prj/my.pretty/C_0402.kicad_mod", "(footprint \"C_0402\")") ?? ()
+        let sq = std.bytes.Bytes.new()
+        put_uint(mut sq, 1, 2)
+        put_text(mut sq, 2, "r_*")
+        let sr = lib_search_in(home, "/prj", sq.view_of())
+        assert sr.code == OK
+        let hits = every(sr.body.view_of(), 1)
+        assert hits.len() == 1
+        let h0 = sr.body.view_of()[hits[0].from..hits[0].to]
+        assert text(h0, 1) == "MyLib" && text(h0, 2) == "R_0603"
+
+        // Delete entry -> LCS_OK, second delete -> LCS_NOT_FOUND
+        let del_req = std.bytes.Bytes.new()
+        put_uint(mut del_req, 1, 2)
+        put_text(mut del_req, 2, "MyLib")
+        put_uint(mut del_req, 3, 2)
+        assert uint(lib_delete_entry_in(home, "/prj", del_req.view_of()).body.view_of(), 1) == LCS_OK
+        assert uint(lib_delete_entry_in(home, "/prj", del_req.view_of()).body.view_of(), 1) == LCS_NOT_FOUND
+    }
+}
