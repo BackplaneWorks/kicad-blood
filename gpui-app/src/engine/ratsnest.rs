@@ -216,7 +216,12 @@ impl Doc {
     }
     /// All of what `hit_seen` takes the first of, so that a caller can pass over some.
     pub(super) fn hits_seen(&self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
-        let mut found = self.hits_matching(at, t, scene, |_| true)?;
+        let mut found = vec![];
+        for (i, id) in self.places_matching(at, t, scene, |_| true)? {
+            // What can be picked by itself comes before what it belongs to.
+            found.extend(self.pieces.of.get(i as usize).copied().filter(|p| *p != 0));
+            found.push(id);
+        }
         if found.is_empty() && self.kind == KB_DOC_SCHEMATIC {
             found.extend(self.body_at(at, scene));
         }
@@ -241,11 +246,15 @@ impl Doc {
         Ok(self.hits_matching(at, t, scene, accept)?.first().copied())
     }
     fn hits_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<u64>> {
+        Ok(self.places_matching(at, t, scene, accept)?.into_iter().map(|h| h.1).collect())
+    }
+    /// What was hit: its place among the items, and its number or that of the part it is in.
+    fn places_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<(u32, u64)>> {
         let mut hits = self.hits(at, t)?;
         self.vias_first(at, &mut hits)?;
         hits.retain(|&i| self.ids.get(i as usize).is_some_and(|&id| accept(id)));
         if self.owners.len() != scene.items().len() || hits.is_empty() {
-            return Ok(hits.iter().map(|&i| self.ids[i as usize]).collect());
+            return Ok(hits.iter().map(|&i| (i, self.ids[i as usize])).collect());
         }
         let ids: Vec<u64> = hits.iter().map(|&i| self.ids.get(i as usize).copied().unwrap_or_default()).collect();
         // A piece of a footprint must itself be visible, the footprint only some of it.
@@ -265,7 +274,7 @@ impl Doc {
             }
         }
         // What has no shape of its own cannot be hidden.
-        Ok((0..hits.len()).filter(|&k| seen[k] || !drawn[k]).map(|k| ids[k]).collect())
+        Ok((0..hits.len()).filter(|&k| seen[k] || !drawn[k]).map(|k| (hits[k], ids[k])).collect())
     }
     /// Orders the vias and tracks among `hits` as KiCad does: what is under `at` itself before what
     /// is only near, and a via before the tracks that end on it, which can be had anywhere along

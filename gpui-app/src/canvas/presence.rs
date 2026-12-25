@@ -232,7 +232,7 @@ mod tests {
             tools.moved([-2., 3.], 0.1);
             assert!(tools.busy());
             scene.selected = tools.selection.iter().copied().collect();
-            scene.overlay = tools.preview(scene.items(), 32., &|_| 0);
+            scene.overlay = tools.preview(&scene, 32., &|_| 0);
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
             let window = cx
                 .open_window(

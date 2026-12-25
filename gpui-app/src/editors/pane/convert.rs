@@ -17,7 +17,7 @@ pub(super) struct Converts {
     usual: f64,
     /// The settings of a new zone.
     zone: ZoneSpec,
-    /// Letters of footprints, which stay.
+    /// Letters of footprints.
     inside: usize,
 }
 
@@ -65,7 +65,7 @@ impl Form {
             said += if c.ids.len() - c.inside == 1 { ". The original goes" } else { ". The originals go" };
         }
         if gone && c.inside > 0 {
-            said += ". Texts of footprints stay";
+            said += ". Texts of footprints go too, but their reference and value are only hidden";
         }
         Ok((Edit::Convert { ids: c.ids.clone(), to, layer: c.layer.clone(), keep: !gone, around }, said))
     }
@@ -101,10 +101,17 @@ impl KicadBloodPane {
         self.bulk = Some(form);
         Ok(())
     }
+    /// Whether what was made went into a footprint, which is selected then.
+    pub(in crate::editors) fn holds_a_part(&mut self) -> bool {
+        let Ok(sheet) = self.sheet() else { return false };
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        matches!(ids[..], [id] if sheet.doc.kind(id).is_ok_and(|k| k.0 == "footprint"))
+    }
     /// How it reads once it is done. The settings come back the next time.
     pub(super) fn convert_done(&mut self, said: &str) -> String {
         self.convert_kept = self.bulk.as_ref().map(Form::settings).unwrap_or_default();
-        said.replace("The originals go", "The originals are gone").replace("The original goes", "The original is gone")
+        let said = if self.holds_a_part() { said.replacen(" from ", ", in the footprint, from ", 1) } else { said.to_owned() };
+        said.replace("Texts of footprints go too", "Texts of footprints went too").replace("The originals go", "The originals are gone").replace("The original goes", "The original is gone")
     }
 }
 

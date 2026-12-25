@@ -12,7 +12,8 @@ from solid_layers import HERE, paired, solids
 COPPER = {"export_tracks": True, "export_pads": True, "export_zones": True}
 CASES = [{}, COPPER, {**COPPER, "export_inner_copper": True}, {**COPPER, "fuse_shapes": True}, {**COPPER, "fill_all_vias": True}, {**COPPER, "extra_pad_thickness": False},
          {**COPPER, "net_filter": "GND"}, {**COPPER, "net_filter": "*VCC*,GND", "use_drill_origin": True}, {"export_silkscreen": True, "export_soldermask": True, "export_pads": True},
-         {"cut_vias_in_body": True, "model_report": "models.json"}, {**COPPER, "export_board_body": False, "export_components": False}, {**COPPER, "format": "brep"}, {"export_board_body": False}]
+         {"cut_vias_in_body": True, "model_report": "models.json"}, {**COPPER, "export_board_body": False, "export_components": False}, {**COPPER, "format": "brep"}, {"export_board_body": False},
+         {"format": "brep", "board_only": False}, {"format": "xao", "board_only": False, **COPPER}, {"format": "brep", "board_only": False, "export_board_body": False}, {"format": "xao", "board_only": False, "component_filter": "R*"}]
 
 
 def run(cli, board, k, case, root, who):

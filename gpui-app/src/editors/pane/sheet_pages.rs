@@ -38,9 +38,11 @@ pub(super) fn place(tree: &HierarchyTree, instance: &str) -> Option<Place> {
     Some(Place {
         page: page(node),
         count: tree.count().to_string(),
-        name: node.name.clone(),
+        name: node.variable_name.clone(),
+        file: node.variable_file.clone(),
+        projectless: tree.projectless,
         path: tree.name_path(instance),
-        inner: tree.children_of(instance).into_iter().map(|n| (n.sheet_uuid.clone(), page(n), n.name.clone())).collect(),
+        inner: tree.children_of(instance).into_iter().map(|n| (n.sheet_uuid.clone(), page(n), n.variable_name.clone(), n.variable_file.clone())).collect(),
     })
 }
 
@@ -160,7 +162,11 @@ mod tests {
         assert!(allowed(&tree, "/a", "").is_err() && allowed(&tree, "/a", "1").is_err());
         let there = place(&tree, "/b").unwrap();
         assert_eq!([there.page, there.count, there.name, there.path], ["A3", "3", "Nb", "/Nb/"]);
-        assert_eq!(place(&tree, "/").unwrap().inner.len(), 2);
+        let root = place(&tree, "/").unwrap();
+        assert!(root.projectless);
+        assert_eq!(root.name, "Root");
+        assert!(root.file.ends_with("t.kicad_sch"));
+        assert_eq!(root.inner.len(), 2);
     }
 
     #[test]

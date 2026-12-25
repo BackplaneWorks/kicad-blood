@@ -30,6 +30,9 @@ pub struct SheetNode {
     pub sheet_uuid: String,
     /// Display name (Sheetname property, or file stem for root).
     pub name: String,
+    /// Text variables can differ from navigation names and resolved paths.
+    pub variable_name: String,
+    pub variable_file: String,
     /// Absolute or project-relative path to the `.kicad_sch` file.
     pub file: PathBuf,
     /// Canonicalized file path cached at tree construction for alias-safe matching.
@@ -69,6 +72,7 @@ impl SheetNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HierarchyTree {
     pub root_file: PathBuf,
+    pub projectless: bool,
     pub root_uuid: String,
     pub nodes: Vec<SheetNode>,
 }
@@ -82,6 +86,17 @@ pub struct SymbolInstanceLocation {
     pub instance_path: String,
     pub sheet_name: String,
     pub unit: u32,
+}
+
+fn projectless_path(file: &Path) -> PathBuf {
+    if file.is_absolute() && let Ok(here) = std::env::current_dir() {
+        for (levels, base) in here.ancestors().enumerate() {
+            if let Ok(rest) = file.strip_prefix(base) {
+                return PathBuf::from("../".repeat(levels)).join(rest);
+            }
+        }
+    }
+    file.to_owned()
 }
 
 fn stem(path: &Path) -> String {
@@ -233,7 +248,8 @@ impl Walk<'_> {
         let parent_full = format!("/{}{parent_path}", self.root_uuid);
         for (idx, sheet) in children.into_iter().enumerate() {
             let name = Some(sheet_prop(sheet, "Sheetname", "Sheet name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Sheet {}", idx + 1));
-            let child_file = dir.join(sheet_prop(sheet, "Sheetfile", "Sheet file"));
+            let variable_file = sheet_prop(sheet, "Sheetfile", "Sheet file");
+            let child_file = dir.join(&variable_file);
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
@@ -245,6 +261,8 @@ impl Walk<'_> {
             self.out.push(SheetNode {
                 instance_path: instance_path.clone(),
                 sheet_uuid: uuid,
+                variable_name: name.clone(),
+                variable_file,
                 name,
                 file: child_file.clone(),
                 canonical_file,
@@ -274,15 +292,18 @@ impl HierarchyTree {
     /// The tree of files as `read` has them, which can be newer than on disk.
     pub(crate) fn read(root_sch: &Path, read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
         let root = Rc::new(read(root_sch)?);
-        let settings: serde_json::Value = std::fs::read(root_sch.with_extension("kicad_pro")).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let tops = settings["schematic"]["top_level_sheets"].as_array().map(Vec::as_slice).unwrap_or_default();
-        Self::read_tops(root_sch, root, tops, read)
+        let bytes = std::fs::read(root_sch.with_extension("kicad_pro")).ok();
+        let settings = bytes.map(|bytes| serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        Self::read_tops(root_sch, root, settings.as_ref(), read)
     }
 
-    fn read_tops(root_sch: &Path, root: Rc<Sexpr>, tops: &[serde_json::Value],
+    fn read_tops(root_sch: &Path, root: Rc<Sexpr>, project: Option<&serde_json::Value>,
         read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
         let dir = root_sch.parent().unwrap_or(Path::new("."));
+        let settings = project.unwrap_or(&serde_json::Value::Null);
+        let tops = settings["schematic"]["top_level_sheets"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let fallback = (settings.is_null() || settings.get("meta").is_some()) && project.is_some()
+            && (tops.is_empty() || tops.iter().any(|t| t["filename"].as_str().is_some_and(|f| !dir.join(f).exists())));
         // Keep the open file's spelling (and its unsaved contents) when a top
         // sheet entry reaches it through a symlink or a relative directory alias.
         let primary = root_sch.canonicalize().ok();
@@ -312,6 +333,18 @@ impl HierarchyTree {
             let first = walk.out.is_empty();
             let name = entry["name"].as_str().filter(|s| !s.is_empty() && tops.len() > 1)
                 .map(str::to_owned).unwrap_or_else(|| stem(&file));
+            // Match eeschema.root_sheet without changing the breadcrumb or sheet paths.
+            let variable_name = match entry["name"].as_str().filter(|s| !s.is_empty()) {
+                Some(n) => crate::engine::net_shown(n),
+                None if !entry.is_null() && tops.len() > 1 => String::new(),
+                None if entry.is_null() && fallback => stem(&file),
+                None => "Root".into(),
+            };
+            let variable_file = if project.is_none() {
+                projectless_path(&file).to_string_lossy().into_owned()
+            } else {
+                file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            };
             walk.root_uuid = uuid.clone();
             walk.old.clear();
             if let Some(all) = root.as_ref().and_then(|r| r.get("sheet_instances")) {
@@ -322,7 +355,7 @@ impl HierarchyTree {
             let start = walk.out.len();
             let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
             walk.out.push(SheetNode {
-                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, file: file.clone(), canonical_file, page, depth: 0,
+                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, variable_name, variable_file, file: file.clone(), canonical_file, page, depth: 0,
                 symbol_count, wire_count, pins: vec![], missing: root.is_none(), looped: false,
             });
             walk.children(&file, "/", 1, &mut vec![file.clone()]);
@@ -335,7 +368,7 @@ impl HierarchyTree {
             }
         }
         repair_pages(&mut walk.out);
-        Ok(Self { root_file: root_sch.to_path_buf(), root_uuid: walk.out[0].sheet_uuid.clone(), nodes: by_page(walk.out) })
+        Ok(Self { projectless: project.is_none(), root_file: root_sch.to_path_buf(), root_uuid: walk.out[0].sheet_uuid.clone(), nodes: by_page(walk.out) })
     }
 
     /// How many sheets the schematic has, each copy counted.
@@ -1133,7 +1166,22 @@ mod tests {
             serde_json::json!({"filename":"second", "uuid":"b", "name":"Two"}),
         ];
         let screen = sexpr::parse("(kicad_sch (uuid screen) (sheet_instances (path \"/\" (page 1))))").unwrap();
-        let tree = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), &tops, &mut |f| {
+        for (project, expected) in [
+            (serde_json::json!({"meta":{"version":1}}), "first"),
+            (serde_json::json!({}), "Root"),
+            (serde_json::json!({"schematic":{"top_level_sheets":[{"filename":"first","name":"A{slash}B"}]}}), "A/B"),
+        ] {
+            let tree = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), Some(&project), &mut |_| unreachable!()).unwrap();
+            assert_eq!(tree.nodes[0].variable_name, expected);
+            assert_eq!(tree.name_path("/"), "/");
+        }
+        let single = serde_json::json!({"schematic":{"top_level_sheets":[tops[0]]}});
+        let one = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), Some(&single), &mut |_| unreachable!()).unwrap();
+        assert_eq!(one.nodes[0].name, "first");
+        assert_eq!(one.nodes[0].variable_name, "One");
+        assert_eq!(one.nodes[0].variable_file, "first");
+        let project = serde_json::json!({"schematic":{"top_level_sheets":tops}});
+        let tree = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), Some(&project), &mut |f| {
             assert_eq!(f, second);
             Ok(screen.clone())
         }).unwrap();

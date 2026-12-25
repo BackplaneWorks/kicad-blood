@@ -202,6 +202,49 @@ fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
     }
 }
 
+/// Turn a text that lies on the board about a point, against the clock.
+pub(super) fn turn_text(n: &mut Sexpr, center: XY, by: f64) -> R<()> {
+    units(by)?;
+    move_to(n, &rotate_ccw(center, by));
+    map_angle(n, |a| a + by);
+    if let Some(rc) = n.get_mut("render_cache") {
+        update_render_cache_angle(rc, |a| a + by);
+    }
+    Ok(())
+}
+impl Doc {
+    /// Texts of footprints on the other side. As in KiCad they are mirrored in the footprint, which may be turned.
+    fn flipped_pieces(&self, pieces: &[u64], center: XY, down: bool, copper: usize) -> R<Vec<Sexpr>> {
+        let mut out: Vec<Sexpr> = vec![];
+        for id in pieces {
+            let owner = self.expression(self.get(self.owner(*id)?)?)?;
+            let at = out.iter().position(|n| identity(n).map(Sexpr::compact) == identity(&owner).map(Sexpr::compact)).unwrap_or_else(|| {
+                out.push(owner);
+                out.len() - 1
+            });
+            let place = pads::Place::of(&out[at])?;
+            let turn = place.turn;
+            self.change_piece(&mut out[at], *id, &mut |n| {
+                let c = pads::Place::into(&place, center);
+                let over = |p: XY| {
+                    let q = pads::Place::into(&place, p);
+                    place.out(if down { [q[0], 2. * c[1] - q[1]] } else { [2. * c[0] - q[0], q[1]] })
+                };
+                move_to(n, &over);
+                let by = 2. * turn + if down { 180. } else { 0. };
+                map_angle(n, |a| by - a);
+                if let Some(rc) = n.get_mut("render_cache") {
+                    update_render_cache_angle(rc, |a| by - a);
+                }
+                flip_layers(n, copper);
+                flip_text(n);
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
 /// The layer on the other side. Inner copper mirrors within the stack.
 pub(super) fn other_side(name: &str, copper: usize) -> String {
     if let Some(rest) = name.strip_prefix("F.") {
@@ -742,8 +785,9 @@ impl Doc {
         match edit {
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
-                let ids = &if board { self.drawn_items(ids)? } else { ids.clone() };
-                for t in self.owners(ids)? {
+                let (pieces, whole) = self.split_pieces(ids)?;
+                let ids = &if board { self.drawn_items(&whole)? } else { ids.clone() };
+                for t in if ids.is_empty() && !pieces.is_empty() { vec![] } else { self.owners(ids)? } {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
                         (true, true) => flip_footprint(&mut n, center[0], copper)?,
@@ -765,6 +809,7 @@ impl Doc {
                     batch.turn = down.then_some((*center, 180.));
                     let over = |p: XY| if down { [p[0], 2. * center[1] - p[1]] } else { [2. * center[0] - p[0], p[1]] };
                     batch.put.extend(self.stacks_flipped(ids, &over, copper)?);
+                    batch.put.extend(self.flipped_pieces(&pieces, *center, down, copper)?);
                 }
             }
             Edit::Duplicate { ids, delta, numbers } => {
@@ -799,10 +844,19 @@ impl Doc {
                     self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
-            Edit::Drag { ids, delta } => batch = match self.drag_block(ids, *delta)? {
-                Some(block) => block,
-                None => self.drag(ids, *delta)?,
-            },
+            Edit::Drag { ids, delta } => {
+                let (pieces, whole) = self.split_pieces(ids)?;
+                if !whole.is_empty() || pieces.is_empty() {
+                    batch = match self.drag_block(&whole, *delta)? {
+                        Some(block) => block,
+                        None => self.drag(&whole, *delta)?,
+                    };
+                }
+                for n in self.staged_pieces(&pieces, edit)? {
+                    batch.made.push(batch.put.len());
+                    batch.put.push(n);
+                }
+            }
             Edit::Zone { points, spec, .. } if self.kind == KB_DOC_SCHEMATIC && spec.keepout.is_some() => {
                 batch.put.push(sheet_rule_area::make(points)?);
             }
@@ -887,6 +941,9 @@ impl Doc {
                     fresh(),
                 ],
             )),
+            Edit::SetProperty { id, key, value } if board && pieces::is_piece(*id) => {
+                batch.put = self.with_pieces(&[*id], &mut |n| self.set_board_property(n, key, value))?;
+            }
             Edit::SetProperty { id, key, value } if board => {
                 let t = self.get(property_owner(*id, key, value))?;
                 let mut n = self.expression(t)?;
@@ -896,7 +953,7 @@ impl Doc {
             Edit::SetProperties { changes } if board => {
                 let mut place: HashMap<u64, usize> = HashMap::new();
                 for (id, key, value) in changes {
-                    let owner = property_owner(*id, key, value);
+                    let owner = if pieces::is_piece(*id) { self.owner(*id)? } else { property_owner(*id, key, value) };
                     let at = match place.get(&owner) {
                         Some(&at) => at,
                         None => {
@@ -904,7 +961,11 @@ impl Doc {
                             *place.entry(owner).or_insert(batch.put.len() - 1)
                         }
                     };
-                    self.set_board_property(&mut batch.put[at], key, value)?;
+                    if pieces::is_piece(*id) {
+                        self.change_piece(&mut batch.put[at], *id, &mut |n| self.set_board_property(n, key, value))?;
+                    } else {
+                        self.set_board_property(&mut batch.put[at], key, value)?;
+                    }
                 }
                 if batch.put.is_empty() {
                     return Err("No items selected".into());
@@ -1330,7 +1391,7 @@ impl Doc {
 
     /// What could be edited of an item after these changes, tried on a copy.
     pub(super) fn try_properties(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
-        let mut n = self.expression(self.get(id)?)?;
+        let mut n = self.node_of(id)?;
         let mut locked = self.inherited_lock(id).map(|_| "yes");
         for (key, value) in changes {
             if let Some(lock) = locked.as_mut().filter(|_| key == "Locked") {

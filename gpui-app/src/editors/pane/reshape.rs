@@ -127,7 +127,9 @@ impl KicadBloodPane {
         let net = tools.zone.net.clone();
         let n = self.apply(&[Edit::Convert { ids, to: form, layer: layer.clone(), keep, around: None }])?.len();
         let s = if n == 1 { "" } else { "s" };
+        let inside = matches!(to, To::Polygon | To::Outline) && self.holds_a_part();
         self.message = Some(match to {
+            _ if inside => format!("Polygons on {layer}, in the footprint"),
             To::Polygon | To::Outline => format!("{n} polygon{s} on {layer}"),
             To::Zone if net.is_empty() => format!("{n} zone{s} without a net on {layer}. Choose the net in the properties, then B fills"),
             To::Zone => format!("{n} zone{s} of {net} on {layer}. B fills"),

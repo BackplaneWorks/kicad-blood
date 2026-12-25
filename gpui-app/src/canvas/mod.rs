@@ -170,6 +170,18 @@ fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
     })
 }
 
+/// See `Scene::held`.
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    whole: HashSet<u64>,
+    places: HashSet<u32>,
+}
+impl Held {
+    pub fn has(&self, i: usize, item: &Item) -> bool {
+        self.whole.contains(&item.id) || !self.places.is_empty() && self.places.contains(&(i as u32))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     worksheet: Arc<[Item]>,
@@ -201,6 +213,8 @@ pub struct Scene {
     pub airwires: Arc<[[XY; 2]]>,
     /// Where a route or a carried part is heading.
     pub guides: Vec<[XY; 2]>,
+    /// Shapes of what can be picked by itself though it is drawn as a part of something: by place, its own number.
+    pub(crate) pieces: Arc<[(u32, u64)]>,
     pub selected: HashSet<u64>,
     pub highlighted: HashSet<u64>,
     /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
@@ -319,6 +333,7 @@ impl Scene {
             !Arc::ptr_eq(&classes, &next.classes) && classes.get(old) != next.classes.get(now)
         };
         self.nets = next.nets.clone();
+        self.pieces = next.pieces.clone();
         let last = std::mem::replace(&mut self.state, next.state);
         if next.base != 0 && next.base == last {
             let mut revisions = self.revisions.to_vec();
@@ -493,17 +508,22 @@ impl Scene {
     pub fn lit_bounds(&self) -> Option<Rect> {
         (0..self.items.len()).filter(|&i| self.stands_out(i)).filter_map(|i| self.boxes.get(i).copied()).reduce(union)
     }
+    /// Which shapes belong to these: all of an item, or only what is drawn of a piece.
+    pub fn held(&self, ids: &HashSet<u64>) -> Held {
+        let whole: HashSet<u64> = ids.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
+        let places = if whole.len() == ids.len() { HashSet::new() } else { self.pieces.iter().filter(|p| ids.contains(&p.1)).map(|p| p.0).collect() };
+        Held { whole, places }
+    }
+    /// The shapes of these, each with its place.
+    pub fn among(&self, ids: &HashSet<u64>) -> impl Iterator<Item = (usize, &Item)> {
+        let held = self.held(ids);
+        self.items.iter().enumerate().filter(move |(i, item)| held.has(*i, item))
+    }
     pub fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
-        let on: std::collections::HashSet<u64> = ids.iter().copied().collect();
-        self.items.iter().zip(self.boxes.iter()).filter(|(i, _)| on.contains(&i.id)).map(|(_, b)| *b).reduce(union)
+        self.among(&ids.iter().copied().collect()).map(|(i, _)| self.boxes[i]).reduce(union)
     }
     pub fn selection_bounds(&self) -> Option<Rect> {
-        self.items
-            .iter()
-            .zip(self.boxes.iter())
-            .filter(|(i, _)| self.selected.contains(&i.id))
-            .map(|(_, b)| *b)
-            .reduce(union)
+        self.among(&self.selected).map(|(i, _)| self.boxes[i]).reduce(union)
     }
 }
 
