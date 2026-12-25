@@ -44,6 +44,13 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             n.xy("end")?,
             n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
         ),
+        "gr_text_box" => {
+            let angle = n.get("angle").and_then(|a| a.num(0)).unwrap_or(0.).rem_euclid(90.);
+            if angle >= 1e-6 && (90. - angle) >= 1e-6 {
+                return None;
+            }
+            Figure::Rect(n.xy("start")?, n.xy("end")?)
+        }
         "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
         "table" => Figure::Table(Box::new(plates::table_box(n)?)),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
@@ -73,6 +80,11 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
         ("gr_line", Figure::Line(a, b)) | ("gr_rect", Figure::Rect(a, b)) => {
             set("start", a);
             set("end", b);
+        }
+        ("gr_text_box", Figure::Rect(a, b)) => {
+            set("start", &[a[0].min(b[0]), a[1].min(b[1])]);
+            set("end", &[a[0].max(b[0]), a[1].max(b[1])]);
+            n.items_mut().retain(|c| c.key() != "render_cache");
         }
         ("gr_rect", Figure::RoundedRect(a, b, r)) => {
             set("start", a);
@@ -200,6 +212,7 @@ mod tests {
         for text in [
             r#"(gr_line (start 0 0) (end 4 0) (stroke (width 0.1)) (layer "Edge.Cuts"))"#,
             r#"(gr_rect (start 0 0) (end 4 3) (radius 1) (layer "F.SilkS"))"#,
+            r#"(gr_text_box "notes" (start 0 0) (end 10 6) (layer "F.SilkS"))"#,
             "(gr_circle (center 1 1) (end 3 1) (fill no))",
             "(gr_arc (start 1 0) (mid 0 1) (end -1 0))",
             "(gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)))",
@@ -221,10 +234,25 @@ mod tests {
         for text in [
             "(gr_poly (pts (arc (start 0 0) (mid 1 1) (end 2 0)) (xy 1 -3)))",
             "(gr_text \"x\" (at 0 0))",
+            r#"(gr_text_box "tilted" (start 0 0) (end 10 6) (angle 45) (layer "F.SilkS"))"#,
+            r#"(gr_text_box "pts" (pts (xy 0 0) (xy 10 0) (xy 10 6) (xy 0 6)) (layer "F.SilkS"))"#,
             "(zone (attr (teardrop (type padvia))) (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))",
         ] {
             assert_eq!(figure(&sexpr::parse(text).unwrap()), None);
         }
+        // Board text box handles normalize start/end, keep 90-degree angles, and drop stale render_cache.
+        let mut tbox = sexpr::parse(
+            r#"(gr_text_box "notes" (start 10 20) (end 30 35) (angle 90) (layer "F.SilkS") (render_cache "KiCad Font" 0 (polygon (pts (xy 0 0)))))"#,
+        )
+        .unwrap();
+        let tf = figure(&tbox).unwrap();
+        assert_eq!(tf, Figure::Rect([10., 20.], [30., 35.]));
+        let resized = tf.moved(Grip::Corner(0, 0), [35., 40.]);
+        put(&mut tbox, &resized).unwrap();
+        assert_eq!(tbox.xy("start"), Some([30., 35.]));
+        assert_eq!(tbox.xy("end"), Some([35., 40.]));
+        assert_eq!(tbox.get("angle").and_then(|a| a.num(0)), Some(90.));
+        assert!(tbox.get("render_cache").is_none());
         assert!(put(&mut sexpr::parse("(gr_line (start 0 0) (end 1 1))").unwrap(), &Figure::Rect([0.; 2], [1.; 2])).is_err());
 
         // Corner radius handle updates and removes (radius …) on gr_rect.
