@@ -2608,24 +2608,14 @@ impl KicadBloodPane {
                 sheet.doc.path().to_owned()
             };
             if mode == EditorMode::Schematic {
-                let target_set: std::collections::HashSet<PathBuf> = if hierarchy_files.is_empty() {
-                    std::iter::once(path.clone())
-                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-                        .collect()
-                } else {
-                    hierarchy_files
-                        .into_iter()
-                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-                        .collect()
-                };
-                let has_dirty_sheet = crate::engine::unsaved_files().into_iter().any(|p| {
-                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
-                    target_set.contains(&canon)
-                });
+                let target_set = schematic_export_target_set(&path, &hierarchy_files);
+                let has_dirty_sheet =
+                    has_dirty_schematic_in_target(&target_set, &crate::engine::unsaved_files());
                 if has_dirty_sheet {
                     return Err("Save all open schematic sheets before exporting".to_string());
                 }
                 let has_subsheets = tree_has_subsheets
+                    || target_set.len() > 1
                     || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
@@ -5004,6 +4994,33 @@ fn export_output_target(
     }
 }
 
+fn schematic_export_target_set(
+    root_path: &Path,
+    cached_files: &[PathBuf],
+) -> std::collections::HashSet<PathBuf> {
+    let files: Vec<PathBuf> = if !cached_files.is_empty() {
+        cached_files.to_vec()
+    } else if let Ok(tree) = super::schematic_hierarchy::HierarchyTree::from_root(root_path) {
+        tree.unique_files()
+    } else {
+        vec![root_path.to_path_buf()]
+    };
+    files
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect()
+}
+
+fn has_dirty_schematic_in_target(
+    target_set: &std::collections::HashSet<PathBuf>,
+    unsaved: &[PathBuf],
+) -> bool {
+    unsaved.iter().any(|p| {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        target_set.contains(&canon)
+    })
+}
+
 fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&'a str> {
     match (domain, verb) {
         // Left to itself gerbers writes outer copper only.
@@ -6618,6 +6635,31 @@ mod tests {
         assert_eq!(export_format("stats"), Some(ui::ExportFormat::Stats));
         assert_eq!(export_format("stackup"), Some(ui::ExportFormat::Stackup));
         assert_eq!(export_format("netlist"), Some(ui::ExportFormat::SchNetlist));
+
+        let sch_dir = tempfile::Builder::new().prefix("kb-sch-dirty-").tempdir().unwrap();
+        let root_sch = sch_dir.path().join("root.kicad_sch");
+        let sub_sch = sch_dir.path().join("sub.kicad_sch");
+        let leaf_sch = sch_dir.path().join("leaf.kicad_sch");
+        let other_sch = sch_dir.path().join("other.kicad_sch");
+        std::fs::write(
+            &root_sch,
+            "(kicad_sch (version 20250114) (sheet (at 0 0) (size 10 10) (uuid \"11111111-1111-1111-1111-111111111111\") (property \"Sheetname\" \"Sub\" (at 0 0 0)) (property \"Sheetfile\" \"sub.kicad_sch\" (at 0 0 0))))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &sub_sch,
+            "(kicad_sch (version 20250114) (sheet (at 0 0) (size 10 10) (uuid \"22222222-2222-2222-2222-222222222222\") (property \"Sheetname\" \"Leaf\" (at 0 0 0)) (property \"Sheetfile\" \"leaf.kicad_sch\" (at 0 0 0))))\n",
+        )
+        .unwrap();
+        std::fs::write(&leaf_sch, "(kicad_sch (version 20250114))\n").unwrap();
+        std::fs::write(&other_sch, "(kicad_sch (version 20250114))\n").unwrap();
+
+        // With hierarchy.tree not yet loaded (empty cached_files), target set still walks root -> sub -> leaf.
+        let targets = schematic_export_target_set(&root_sch, &[]);
+        assert_eq!(targets.len(), 3);
+        assert!(has_dirty_schematic_in_target(&targets, &[sub_sch.clone()]));
+        assert!(has_dirty_schematic_in_target(&targets, &[leaf_sch.clone()]));
+        assert!(!has_dirty_schematic_in_target(&targets, &[other_sch.clone()]));
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
         let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
