@@ -228,6 +228,34 @@ priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
     abs_i64(x1 - x2) <= 25000 && abs_i64(y1 - y2) <= 25000
 }
 
+priv fn sample_curve_segs(mut segs: Vec<Seg2>, pts: [kicad_cli.model.Pt], steps: u64) {
+    if pts.len() < 4 { return }
+    let n = std.num.max(steps, 8)
+    let p0x = pts[0].x.to_f64(); let p0y = (-pts[0].y).to_f64()
+    let p1x = pts[1].x.to_f64(); let p1y = (-pts[1].y).to_f64()
+    let p2x = pts[2].x.to_f64(); let p2y = (-pts[2].y).to_f64()
+    let p3x = pts[3].x.to_f64(); let p3y = (-pts[3].y).to_f64()
+    let prev_x = pts[0].x
+    let prev_y = -pts[0].y
+    let end_x = pts[3].x
+    let end_y = -pts[3].y
+    for i in 1..=n {
+        let t = i.to_f64() / n.to_f64()
+        let u = 1.0 - t
+        let u2 = u * u
+        let t2 = t * t
+        let cx = if i == n { end_x } else { std.f64.round(u2 * u * p0x + 3.0 * u2 * t * p1x + 3.0 * u * t2 * p2x + t2 * t * p3x).to_i64() }
+        let cy = if i == n { end_y } else { std.f64.round(u2 * u * p0y + 3.0 * u2 * t * p1y + 3.0 * u * t2 * p2y + t2 * t * p3y).to_i64() }
+        if i == n || !pts_near(prev_x, prev_y, cx, cy) {
+            if prev_x != cx || prev_y != cy {
+                segs.push(Seg2 { x1: prev_x, y1: prev_y, x2: cx, y2: cy })
+                prev_x = cx
+                prev_y = cy
+            }
+        }
+    }
+}
+
 priv fn sample_arc_segs(
     mut segs: Vec<Seg2>,
     x1: i64, y1: i64,
@@ -351,6 +379,11 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
         for p in g.pts { pts.push(Pt2 { x:p.x, y:-p.y }) }
         add_loop(mut segs,pts)
     }
+    for g in board.gr_curves {
+        if g.layer == "Edge.Cuts" {
+            sample_curve_segs(mut segs, g.pts, arc_steps)
+        }
+    }
     for g in board.gr_circles {
         if g.layer != "Edge.Cuts" { continue }
         let dx = (g.cx-g.ex).to_f64()
@@ -403,6 +436,11 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
             for p in g.pts { pts.push(Pt2 { x: p.x, y: -p.y }) }
             add_loop(mut segs, pts)
         }
+        for g in fp.curves {
+            if g.layer == "Edge.Cuts" {
+                sample_curve_segs(mut segs, g.pts, arc_steps)
+            }
+        }
         for g in fp.circles {
             if g.layer != "Edge.Cuts" { continue }
             let dx = (g.cx - g.ex).to_f64()
@@ -440,7 +478,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
             }
             if !found { closed = false; break }
         }
-        if !closed { continue }
+        if !closed { return [] }
         let area = std.f64.abs(polygon_signed_area2(poly))
         if area == 0.0 { continue }
         if area > size { largest = loops.len(); size = area }
@@ -1010,4 +1048,23 @@ test "STEP keeps small-radius rounded slot cutout and skips off-board drills" {
     // Off-board round drill must not emit a floating cylindrical bore
     assert !step.contains("CYLINDRICAL_SURFACE")
     assert step.contains("FACE_BOUND(")
+}
+
+test "STEP samples gr_curve Edge.Cuts cutout and rejects unclosed Edge.Cuts in profiles" {
+    let curved = r#"(kicad_pcb
+        (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+        (gr_line (start 10 5) (end 20 5) (layer "Edge.Cuts"))
+        (gr_curve (pts (xy 20 5) (xy 25 5) (xy 25 15) (xy 20 15)) (layer "Edge.Cuts"))
+        (gr_line (start 20 15) (end 10 15) (layer "Edge.Cuts"))
+        (gr_line (start 10 15) (end 10 5) (layer "Edge.Cuts")))"#
+    let b1 = kicad_cli.model.checked_board(curved, "curved_cutout")?
+    let rings = profiles(b1, 16)
+    assert rings.len() == 2
+    assert polygon_signed_area2(rings[1]) < 0.0
+    let malformed = r#"(kicad_pcb
+        (gr_circle (center 5 5) (end 6.5 5) (layer "Edge.Cuts"))
+        (gr_line (start 0 0) (end 30 0) (layer "Edge.Cuts")))"#
+    let b2 = kicad_cli.model.checked_board(malformed, "malformed_open")?
+    assert profiles(b2, 16).is_empty()
+    assert inferred_profiles(b2, 16).len() == 1
 }
