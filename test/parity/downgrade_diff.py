@@ -115,7 +115,7 @@ def main():
             return job, "timeout", []
         finally:
             shutil.rmtree(ours_dir, ignore_errors=True)
-        known = set(ID.findall(old))
+        known = set(re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", old))
         same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else '"NEW"', t).splitlines()
         rows, bad = [], []
         for name, x, y in zip(("code", "messages", "report", "file"), theirs, mine):

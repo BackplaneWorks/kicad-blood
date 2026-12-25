@@ -383,6 +383,14 @@ pub(super) struct Copper {
     shape: Shape,
     area: Rect,
 }
+
+fn arc_ends(center: XY, radius: f64, start: f64, sweep: f64) -> [XY; 2] {
+    [start, start + sweep].map(|a| {
+        let (sin, cos) = (-a).to_radians().sin_cos();
+        [center[0] + radius * cos, center[1] + radius * sin]
+    })
+}
+
 impl Copper {
     pub(super) fn new(item: &Item, owner: u32, kind: u32) -> Self {
         Self { owner, layer: item.layer, kind, shape: item.shape.clone(), area: item.bounds() }
@@ -392,12 +400,7 @@ impl Copper {
         match &self.shape {
             Shape::Line(a, b, _) => vec![*a, *b],
             Shape::Circle(p, ..) | Shape::Rect(p, ..) | Shape::Text(p, ..) => vec![*p],
-            Shape::Arc(p, r, from, sweep, _) => [*from, from + sweep]
-                .map(|a| {
-                    let (s, c) = (-a).to_radians().sin_cos();
-                    [p[0] + r * c, p[1] + r * s]
-                })
-                .to_vec(),
+            Shape::Arc(p, r, from, sweep, _) => arc_ends(*p, *r, *from, *sweep).to_vec(),
             Shape::Strokes(..) => vec![],
             Shape::Polygon(v, _) if self.kind == KB_ITEM_ZONE => v.to_vec(),
             Shape::Polygon(..) => vec![[(self.area[0] + self.area[2]) * 0.5, (self.area[1] + self.area[3]) * 0.5]],
@@ -418,7 +421,18 @@ impl Copper {
                 apart(p, *a, *b) <= w * 0.5 + near
             }
             Shape::Circle(c, r, w) => far(p, *c) <= r + w * 0.5 + near,
-            Shape::Arc(c, r, _, _, w) => (far(p, *c) - r).abs() <= w * 0.5 + near,
+            Shape::Arc(c, r, start, sweep, w) => {
+                let reach = w * 0.5 + near;
+                if (far(p, *c) - r).abs() > reach {
+                    return false;
+                }
+                // The nearest point on the circle must lie on the drawn sweep.
+                // Outside it, only the rounded ends can reach the other copper.
+                let angle = (c[1] - p[1]).atan2(p[0] - c[0]).to_degrees();
+                let along = if *sweep < 0. { start - angle } else { angle - start };
+                along.rem_euclid(360.) <= sweep.abs()
+                    || arc_ends(*c, *r, *start, *sweep).into_iter().any(|end| far(p, end) <= reach)
+            }
             Shape::Rect(c, size, angle, _) => {
                 let (s, k) = angle.to_radians().sin_cos();
                 let [u, v] = [p[0] - c[0], p[1] - c[1]];
@@ -768,6 +782,23 @@ mod tests {
     }
 
     #[test]
+    fn arc_contacts_stop_at_the_round_caps() {
+        let arc = |start, sweep| piece(0, KB_ITEM_TRACK, 0, Shape::Arc([0., 0.], 2., start, sweep, 0.2));
+        let track = |x| piece(1, KB_ITEM_TRACK, 0, Shape::Line([x, 0.], [x * 2., 0.], 0.2));
+        for (start, sweep) in [(315., 90.), (45., -90.), (225., 270.), (135., -270.)] {
+            assert!(unrouted(&[arc(start, sweep), track(2.)]).is_empty());
+            assert_eq!(unrouted(&[arc(start, sweep), track(-2.)]).len(), 1);
+        }
+        let quarter = arc(0., 90.);
+        for point in [[2., 0.15], [-0.15, -2.]] {
+            assert!(!quarter.holds(point, 0., None));
+            assert!(quarter.holds(point, 0.1, None));
+        }
+        assert!(!quarter.holds([2., 0.21], 0.1, None));
+        assert!(arc(0., -360.).holds([-2., 0.], 0., None));
+    }
+
+    #[test]
     fn pieces_join_by_touch_through_vias_and_pours() {
         let pad = |o, x: f64| piece(o, KB_ITEM_PAD, 0, Shape::Rect([x, 0.], [1., 1.], 0., 0.));
         let track = |o, a: f64, b: f64, l| piece(o, KB_ITEM_TRACK, l, Shape::Line([a, 0.], [b, 0.], 0.2));
@@ -797,6 +828,15 @@ mod tests {
         assert_eq!(ask("USB_*").0, ["/USB_DP", "/USB_DN"]);
         assert!(ask("VBUS").0.is_empty() && ask("VBUS").1[0].contains("several nets"));
         assert_eq!(ask("NOPE").1, ["NOPE"]);
+    }
+
+    #[test]
+    #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+    fn cached_airwires_match_the_first_read() {
+        let mut doc = Document::open(std::path::Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+        let first = doc.unrouted().unwrap();
+        eprintln!("{} airwires", first.iter().map(|net| net.lines.len()).sum::<usize>());
+        assert_eq!(doc.unrouted().unwrap(), first);
     }
 
     /// KiCad finds nothing unconnected on a finished board, so neither may this, on any net.
