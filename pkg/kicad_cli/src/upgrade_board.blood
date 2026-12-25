@@ -421,6 +421,8 @@ priv fn length(v: f64) -> str {
 priv fn generated(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let most = t.value("target_length_max", 0)
     if t.value("type", 0) != "tuning_pattern" { return t.clone() }
+    // A pattern has no name of its own.
+    if t.find("name") is .Some(_) && kicad_sexpr.unquote(t.value("name", 0)) != "Tuning Pattern" { return generated(t.with("name", .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted("Tuning Pattern")]))) }
     if t.find("min_amplitude") is .None { return generated(after(t, ["max_amplitude"], [node("min_amplitude", "0.2")])) }
     if t.find("is_time_domain") is .Some(_) {
         let same: Vec<kicad_sexpr.Tree> = []
@@ -947,6 +949,25 @@ priv fn quoted_members(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+/// A rectangle from its upper left corner to its lower right one. Those of parts stay as they were drawn.
+priv fn upright(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.head() != "gr_rect" { return t.clone() }
+    let a = t.find("start") ?? return t.clone()
+    let b = t.find("end") ?? return t.clone()
+    let across = number(a.arg(0)) > number(b.arg(0))
+    let up = number(a.arg(1)) > number(b.arg(1))
+    if !across && !up { return t.clone() }
+    let (left, right) = if across { (b.arg(0), a.arg(0)) } else { (a.arg(0), b.arg(0)) }
+    let (top, bottom) = if up { (b.arg(1), a.arg(1)) } else { (a.arg(1), b.arg(1)) }
+    t.with("start", kicad_sexpr.atoms("start", [left, top])).with("end", kicad_sexpr.atoms("end", [right, bottom]))
+}
+
+/// A length no longer than KiCad's numbers go.
+priv fn within_reach(s: str) -> str {
+    let v = number(s)
+    if v > 2147.483637 { "2147.483637" } else if v < -2147.483637 { "-2147.483637" } else { s.clone() }
+}
+
 /// KiCad keeps arcs in one direction; three points in a row are a line.
 priv fn one_way(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if !t.head().ends_with("_arc") { return t.clone() }
@@ -987,7 +1008,7 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     if (head.starts_with("gr_") || head.starts_with("fp_")) && !head.contains("text") {
         let rows = arranged(out, ["start", "mid", "center", "end", "radius", "pts", "stroke", "width", "fill", "start_shape", "end_shape", "locked", "layer", "layers", "solder_mask_margin", "net", "uuid", "tstamp"], [])
         // A line without a width gets KiCad's own, a filled shape needs none.
-        let shape: kicad_sexpr.Tree = one_way(.List(move rows))
+        let shape: kicad_sexpr.Tree = upright(one_way(.List(move rows)))
         for end in ["start_shape", "end_shape"] { if shape.value(end, 0) == "none" { shape = shape.without([end.clone()]) } }
         if shape.find("stroke") is .Some(s) {
             if number(s.value("width", 0)) <= 0.0 { shape = shape.with("stroke", s.with("width", node("width", if shape.value("fill", 0) == "yes" { "0" } else { "0.1" }))) }
@@ -995,6 +1016,7 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
         return if head.ends_with("_rect") || head.ends_with("_circle") || head.ends_with("_poly") { missing(shape, ["start", "center", "end", "pts", "stroke", "width"], [node("fill", "no")]) } else { shape }
     }
     if head == "members" { return quoted_members(t) }
+    if (head == "solder_mask_margin" || head == "solder_paste_margin" || head == "clearance") && out.len() == 2 { return node(head, within_reach(out[1].raw())) }
     if head == "stroke" && out.len() > 1 && number(t.value("width", 0)) < 0.0 { return kicad_sexpr.Tree.List(move out).with("width", node("width", "0")) }
     if head == "table" { out = arranged(out, ["uuid", "layer", "column_count"], []) }
     if head == "table_cell" || head == "gr_text_box" || head == "fp_text_box" { return missing(.List(move out), ["start", "end", "pts", "angle", "margins", "span", "layer", "uuid", "effects", "border", "stroke"], [node("knockout", "no")]) }
@@ -1281,4 +1303,12 @@ test "shapes 2 nm apart go by the next coordinate" {
         let out = upgrade_board(src) catch { NoUpgrade { what } => what }
         assert out.contains("00000001-") && ((out.find("00000001-") ?? 0) < (out.find("00000002-") ?? 0)) == (gap == 2)
     }
+}
+
+test "rectangles, margins and names are saved as KiCad saves them" {
+    let r = upright(kicad_sexpr.tree("(gr_rect (start 2 5) (end 1 3))")?)
+    assert r.value("start", 0) == "1" && r.value("start", 1) == "3" && r.value("end", 0) == "2" && r.value("end", 1) == "5"
+    assert within_reach("-2147.48364") == "-2147.483637" && within_reach("0.05") == "0.05"
+    let g = generated(kicad_sexpr.tree("(generated (type tuning_pattern) (name \"Mine\") (min_amplitude 0.1) (is_time_domain no))")?)
+    assert kicad_sexpr.unquote(g.value("name", 0)) == "Tuning Pattern"
 }

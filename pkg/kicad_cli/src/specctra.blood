@@ -918,15 +918,16 @@ pub fn export_dsn(b: pcbnew.board.Board, raw: str, dsn_path: str, rules: DesignR
 
     // Resolve netclasses through pcbnew (exact KiCad NET_SETTINGS: patterns, assignments, inheritance, composite names).
     let ns = pcbnew.board.net_classes(b, rules.pro_root)
+    if !b.setup.legacy_classes.is_empty() { for x in legacy_vias(raw) { ns.give(x.0, 2, x.1) } }
     let def_of: Vec<u64> = [ns.base]
     let def_clr = pcbnew.geom.round((ns.value(def_of, 0) ?? 0.2) * 1_000_000.0)
     let def_tw = pcbnew.geom.round((ns.value(def_of, 1) ?? 0.2) * 1_000_000.0)
     let def_vd = pcbnew.geom.round((ns.value(def_of, 2) ?? 0.6) * 1_000_000.0)
     let def_vdr = pcbnew.geom.round((ns.value(def_of, 3) ?? 0.3) * 1_000_000.0)
 
-    if !b.setup.legacy_classes.is_empty() { for x in legacy_vias(raw) { ns.give(x.0, 2, x.1) } }
     // Nets the board lists count without any copper on them. KiCad goes through them by name.
-    let codes = net_table(raw)
+    let codes: Map<str, u64> = Map.new()
+    for x in net_table(raw).entries() { codes.insert(if b.version < 20210606 { eeschema.erc.new_overbars(x.0) } else { x.0.clone() }, x.1) }
     let every: Vec<str> = []
     for ni in 1..b.nets.len() { every.push(b.nets[ni].name.clone()) }
     for name in codes.keys() { if b.net_ids.lookup(name) is .None { every.push(name.clone()) } }
@@ -1459,12 +1460,26 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
     let rules = read_rules(input_path)
     b.setup.max_error = rules.max_error_nm
+    // Names from before KiCad 6 have their bars written anew.
+    if b.version < 20210606 {
+        for i in 0..b.nets.len() {
+            let name = eeschema.erc.new_overbars(b.nets[i].name)
+            b.net_ids.insert(name.clone(), i)
+            b.nets[i].name = name
+        }
+        for k in 0..b.setup.legacy_classes.len() {
+            let c = b.setup.legacy_classes[k].clone()
+            for i in 0..c.members.len() { c.members[i] = eeschema.erc.new_overbars(c.members[i]) }
+            b.setup.legacy_classes[k] = c
+        }
+    }
     let loose = false
     for it in b.items { if it.kind == .Track || it.kind == .Arc || it.kind == .Via { loose = true; break } }
     // Copper takes the net of what it touches.
     if loose { let _ = pcbnew.drc.settle_nets(mut b, "", "") }
-    let area = kicad_plot.board_area(b)
+    let (area, holes) = kicad_plot.board_and_cutouts(b)
     if area.polys.is_empty() { area = stand_in(raw, input_path) }
+    area = area.cut_by(holes)
     let text = export_dsn(b, raw, dest, rules, area, drawn_pads(b, raw, input_path))
     if !kicad_cli.paths.write_export(dest, text) { return 1 }
     0
