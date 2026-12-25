@@ -241,8 +241,12 @@ impl Cache {
     fn retire(self, scene: &Scene) -> Option<Mesh> {
         match self.stream {
             _ if !self.same_document(scene) => None,
-            None => Some(self.mesh),
             Some(_) => self.previous,
+            // Part of a picture.
+            None if self.failed => self.previous,
+            // One not on the GPU yet holds up the frame that shows it.
+            None if self.previous.is_some() && !self.unsent.is_empty() => self.previous,
+            None => Some(self.mesh),
         }
     }
 
@@ -1393,36 +1397,65 @@ fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
     );
 }
 
-#[test]
-fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
-    let dot = |i: usize| super::Item { id: i as u64, layer: 1, color: 0xffffffff, shape: Shape::Line([0., 0.], [10., 5.], 0.01) };
-    let scene = Scene::new((0..CHUNK * 2 + 1).map(dot).collect());
+/// A picture of `scene`, and the cache after a zoom step from it: the next one is whole and none of it sent.
+#[cfg(all(test, target_os = "linux"))]
+fn zoomed(scene: &Scene) -> (Arc<Batch>, Cache) {
     let frame = [44., 32., 1208., 894.];
     let mut view = Viewport::default();
-    view.adopt(prepare(&scene, frame));
+    view.adopt(prepare(scene, frame));
     let last = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
     view.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
-    ensure_mesh(None, &view, &view.cache, &scene, frame);
-    let mut slot = view.cache.borrow_mut();
-    let cache = slot.as_mut().unwrap();
-    assert!(cache.stream.is_none());
-    if Window::KEPT_VERTICES > 0 {
-        assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().chunks[0]));
-        let mut sent = vec![];
-        while !cache.unsent.is_empty() {
-            let turn = cache.next();
-            assert!(turn.len() == 1 || turn.iter().map(|b| b.vertices()).sum::<usize>() <= AHEAD);
-            sent.extend(turn);
-        }
-        assert!(sent.len() == 3 && cache.mesh.chunks.iter().all(|c| sent.iter().any(|s| Arc::ptr_eq(s, c))));
-        // A picture that was never finished does not take its place.
-        cache.failed = true;
+    ensure_mesh(None, &view, &view.cache, scene, frame);
+    let cache = view.cache.take().unwrap();
+    assert!(cache.stream.is_none() && cache.unsent.len() == 3);
+    (last, cache)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn dots() -> Scene {
+    let dot = |i: usize| super::Item { id: i as u64, layer: 1, color: 0xffffffff, shape: Shape::Line([0., 0.], [10., 5.], 0.01) };
+    Scene::new((0..CHUNK * 2 + 1).map(dot).collect())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
+    let (last, mut cache) = zoomed(&dots());
+    assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().chunks[0]));
+    let mut sent = vec![];
+    while !cache.unsent.is_empty() {
         cache.receive();
         assert!(cache.previous.is_some());
-        cache.failed = false;
-        cache.receive();
+        let turn = cache.next();
+        assert!(turn.len() == 1 || turn.iter().map(|b| b.vertices()).sum::<usize>() <= AHEAD);
+        sent.extend(turn);
     }
+    assert!(sent.len() == 3 && cache.mesh.chunks.iter().all(|c| sent.iter().any(|s| Arc::ptr_eq(s, c))));
+    // One that was never finished does not take its place.
+    cache.failed = true;
+    cache.receive();
+    assert!(cache.previous.is_some());
+    cache.failed = false;
+    cache.receive();
     assert!(cache.previous.is_none() && cache.settling == 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_change_goes_on_from_the_last_picture_that_was_ready() {
+    let scene = dots();
+    for (sent, failed, stays) in [(false, false, true), (true, false, false), (false, true, true), (true, true, true)] {
+        let (last, mut cache) = zoomed(&scene);
+        cache.failed = failed;
+        if sent {
+            cache.unsent.clear();
+        }
+        let shown = cache.retire(&scene).unwrap();
+        assert_eq!(Arc::ptr_eq(&last, &shown.chunks[0]), stays, "sent {sent}, failed {failed}");
+    }
+    // The first picture has none before it.
+    let cache = prepare(&scene, [44., 32., 1208., 894.]).cache;
+    assert!(!cache.unsent.is_empty() && cache.retire(&scene).is_some());
 }
 
 #[test]
@@ -1508,6 +1541,8 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
         },
         previous: None,
         stream: None,
+        unsent: vec![],
+        settling: 0,
         failed: false,
     };
     let mut next = scene.items().to_vec();

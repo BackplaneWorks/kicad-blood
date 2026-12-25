@@ -174,8 +174,9 @@ impl KeptVertices {
             }
             false
         });
-        // Mostly holes: start again, the next frame sends what is still drawn.
-        let size: u64 = pages.iter().flatten().map(|page| page.used as u64).sum();
+        // Mostly holes: start again, the next frame sends what is still drawn. A page with nothing left goes in any
+        // case: the last picture's, when the next one has taken its place, say nothing of how the others are filled.
+        let size: u64 = pages.iter().flatten().filter(|page| page.live > 0).map(|page| page.used as u64).sum();
         let live: u64 = pages.iter().flatten().map(|page| page.live as u64).sum();
         let again = size > 2 * live && size > 4 * PAGE as u64;
         if again {
