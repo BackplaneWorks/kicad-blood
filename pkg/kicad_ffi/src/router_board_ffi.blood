@@ -175,6 +175,8 @@ priv fn new_seg_for_splice(id: str, text: str, b: pcbnew.board.Board) -> Option<
     let end: Option<pcbnew.geom.P> = .None
     let width: Option<i64> = .None
     let layer_mask: u64 = 0
+    let mask_layers: u64 = 0
+    let mask_margin: Option<i64> = .None
     let net_name = ""
     let uuid = id.clone()
     let i: u64 = 2
@@ -188,22 +190,31 @@ priv fn new_seg_for_splice(id: str, text: str, b: pcbnew.board.Board) -> Option<
         } else if word == "width" && nodes[i].after == i + 3 {
             let w_mm = std.num.parse_f64(text[nodes[i + 2].start..nodes[i + 2].end]) ?? return .None
             width = .Some(pcbnew.geom.round(w_mm * 1000000.0))
-        } else if word == "layer" && nodes[i].after == i + 3 {
-            let lname = kicad_scene.unquote(text[nodes[i + 2].start..nodes[i + 2].end].clone())
-            let lid = pcbnew.board.layer_id(lname)
-            if lid >= 64 || !pcbnew.board.is_copper(lid) { return .None }
-            layer_mask = 1u64 << lid
+        } else if word == "layer" || word == "layers" {
+            if layer_mask != 0 || (word == "layer" && nodes[i].after != i + 3) { return .None }
+            for k in i + 2..nodes[i].after {
+                if nodes[k].list { return .None }
+                let lid = pcbnew.board.layer_id(kicad_scene.unquote(text[nodes[k].start..nodes[k].end].clone()))
+                if pcbnew.board.is_copper(lid) && layer_mask == 0 {
+                    layer_mask = pcbnew.board.bit(lid)
+                } else if (lid == pcbnew.board.F_MASK || lid == pcbnew.board.B_MASK) && mask_layers == 0 {
+                    mask_layers = pcbnew.board.bit(lid)
+                } else { return .None }
+            }
+            if layer_mask == 0 { return .None }
+        } else if word == "solder_mask_margin" && nodes[i].after == i + 3 {
+            if mask_margin.is_some() || nodes[i+2].list { return .None }
+            let raw = text[nodes[i+2].start..nodes[i+2].end].clone()
+            let margin = std.num.parse_f64(raw) ?? return .None
+            if !(margin >= -2147.483647 && margin <= 2147.483647) { return .None }
+            mask_margin = .Some(pcbnew.board.nm(raw))
         } else if word == "net" && nodes[i].after == i + 3 {
             let raw = text[nodes[i + 2].start..nodes[i + 2].end].clone()
             let unq = kicad_scene.unquote(raw.clone())
-            if !raw.starts_with("\"") {
-                let code_opt: Option<u64> = try { .Some(std.num.parse_u64(unq)?) } catch { _ => .None }
-                if code_opt is .Some(code) {
-                    if code < b.nets.len() { net_name = b.nets[code].name.clone() } else { return .None }
-                } else { net_name = unq }
-            } else {
-                net_name = unq
-            }
+            if !raw.starts_with("\"") && (try std.num.parse_u64(unq)).ok().is_some() {
+                if unq == "0" { return .None }
+                net_name = b.net_codes.lookup(unq) ?? return .None
+            } else { net_name = unq }
         } else if word == "uuid" && nodes[i].after == i + 3 {
             uuid = kicad_scene.unquote(text[nodes[i + 2].start..nodes[i + 2].end].clone())
         } else {
@@ -216,7 +227,7 @@ priv fn new_seg_for_splice(id: str, text: str, b: pcbnew.board.Board) -> Option<
     let .Some(en) = end else { return .None }
     let .Some(wd) = width else { return .None }
     if layer_mask == 0 || net_name.is_empty() || uuid != id { return .None }
-    .Some(pcbnew.router.NewTrack { uuid, net: net_name, layers: layer_mask, start: st, end: en, width: wd })
+    .Some(pcbnew.router.NewTrack { uuid, net: net_name, layers: layer_mask, mask_layers, mask_margin, start: st, end: en, width: wd })
 }
 
 priv fn clear_zone_cache(mut r: RouteSnapshot) {
@@ -408,7 +419,7 @@ test "keep_up_commit preserves routing snapshot across multi-track reshape, dele
     let s2_old = r#"(segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000002"))"#
     let s2_new = r#"(segment (start 12 2) (end 20 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000002"))"#
     let s3_old = r#"(segment (start 20 0) (end 30 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000003"))"#
-    let s4_new = r#"(segment (start 20 0) (end 25 5) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000004"))"#
+    let s4_new = r#"(segment (start 20 0) (end 25 5) (width 0.25) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.015) (net 1) (uuid "00000000-0000-4000-8000-000000000004"))"#
     let edits: Vec<kicad_doc.Edit> = [
         kicad_doc.raw(id1.clone(), s1_new.clone()),
         kicad_doc.raw(id2.clone(), s2_new.clone()),
@@ -430,6 +441,8 @@ test "keep_up_commit preserves routing snapshot across multi-track reshape, dele
     assert b.items[0].uuid == id1 && b.items[0].end.x == 12000000 && b.items[0].end.y == 2000000 && b.items[0].width == 300000
     assert b.items[1].uuid == id2 && b.items[1].at.x == 12000000 && b.items[1].at.y == 2000000
     assert b.items[2].uuid == id4 && b.items[2].end.x == 25000000 && b.items[2].end.y == 5000000
+    assert b.items[2].layers == 3 && b.items[2].shapes[0].mask == 1
+    assert b.items[2].mask_margin == .Some(15000)
 }
 
 test "keep_up_commit preserves routing snapshot across mixed via translation and attached track reshape" {
@@ -475,4 +488,34 @@ test "keep_up_commit preserves routing snapshot across mixed via translation and
     let b = pcbnew.router.board_view(s.routing[0].snapshot)
     assert b.items[0].uuid == vid && b.items[0].at.x == 12000000 && b.items[0].at.y == 3000000
     assert b.items[1].uuid == sid && b.items[1].end.x == 12000000 && b.items[1].end.y == 3000000
+}
+
+test "exposed track splices match fresh board masks and reject mismatched sides" {
+    let base = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user)) (net 0 "") (net 1 "SIG") (net 2 "OTHER")
+        (segment (start 0 0) (end 1 0) (width 0.25) (layer "F.Cu") (net 2))
+        (segment (start 0 1) (end 1 1) (width 0.25) (layer "F.Cu") (net 1)) "#
+    let id = "00000000-0000-4000-8000-000000000004"
+    for attrs in [
+        r#"(layers "F.Cu" "F.Mask")"#,
+        r#"(layers "B.Mask" "B.Cu") (solder_mask_margin -0.0125)"#,
+        r#"(layer "F.Cu") (solder_mask_margin 0)"#,
+        r#"(layers "F.Cu" "B.Mask")"#
+    ] {
+        let seg = "(segment (start 1 1) (end 2 2) (width 0.25) $attrs (net 1) (uuid $id))"
+        let snap = pcbnew.router.snapshot(pcbnew.board.parse("$base)")?)
+        let .Some(track) = new_seg_for_splice(id, seg, pcbnew.router.board_view(snap)) else { assert false; return }
+        assert track.net == "SIG"
+        let ok = pcbnew.router.splice_tracks(mut snap, [], [track])
+        let b = pcbnew.router.board_view(snap)
+        if attrs.contains("F.Cu") && attrs.contains("B.Mask") {
+            assert !ok && b.items.len() == 2
+            continue
+        }
+        assert ok && b.items.len() == 3
+        let fresh = pcbnew.board.parse("$base$seg)")?
+        assert b.items[2].net == fresh.items[2].net
+        assert b.items[2].layers == fresh.items[2].layers
+        assert b.items[2].mask_margin == fresh.items[2].mask_margin
+        assert b.items[2].shapes[0].mask == fresh.items[2].shapes[0].mask
+    }
 }

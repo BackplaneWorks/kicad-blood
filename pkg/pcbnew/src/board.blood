@@ -470,6 +470,8 @@ pub struct Board {
     pub chain_ends: Map<str, Vec<str>> = Map.new()
     pub nets: Vec<Net>
     pub net_ids: Map<str, u64>
+    /// Legacy file codes are independent of the internal ids assigned by first use.
+    pub net_codes: Map<str, str> = Map.new()
     pub groups: Vec<Group>
     /// The group each member is directly in, by its uuid. Groups can be members too.
     pub group_of: Map<str, u64> = Map.new()
@@ -1142,7 +1144,19 @@ pub fn stack_layer(b: Board, order: u64) -> u64 {
     2 * order + 2
 }
 
-priv fn pad_shape(name: str) -> PadShape {
+/// Named corners make a pad a chamfered one whatever it says it is, and so does a ratio above nothing.
+priv fn chamfers(d: Doc, node: u64) -> bool {
+    let corner = kid(d, node, "chamfer")
+    if corner != NONE {
+        for name in ["top_left", "top_right", "bottom_left", "bottom_right"] { if flag(d, corner, name) { return true } }
+    }
+    let ratio = kid_arg(d, node, "chamfer_ratio")
+    ratio != NONE && num_at(d, ratio) > 0.0
+}
+
+priv fn pad_shape(d: Doc, node: u64, name: str) -> PadShape {
+    // One with cut corners counts as a rounded one at first.
+    if chamfers(d, node) { return .RoundRect }
     if name == "circle" { return .Circle }
     if name == "oval" { return .Oval }
     if name == "trapezoid" { return .Trapezoid }
@@ -1244,7 +1258,7 @@ pub fn drilled_away(p: Pad) -> bool {
 
 /// The KiCad loader pins both axes of an invalid pad to one micrometre.
 priv fn pad_size(d: Doc, node: u64) -> pcbnew.geom.P {
-    let size = point(d, kid(d, node, "size"))
+    let size = point(d, kin(d, node, "size"))
     if size.x <= 0 || size.y <= 0 { pcbnew.geom.pt(1000, 1000) } else { size }
 }
 
@@ -1252,16 +1266,70 @@ priv fn pad_box(d: Doc, node: u64, form: PadShape, g: Growth) -> pcbnew.geom.P {
     if form == .Circle { g.even(pad_size(d, node)) } else { g.of(pad_size(d, node)) }
 }
 
+priv fn list_around(d: Doc, node: u64) -> u64 {
+    let k = node
+    while k > 0 {
+        k -= 1
+        if d.n[k].list && d.n[k].after > node { return k }
+    }
+    NONE
+}
+
+/// What a layer of a pad stack starts out as (PADSTACK::CopperLayer): the inner layers where those come first, or else the pad.
+priv fn stack_base(d: Doc, node: u64) -> u64 {
+    if head(d, node) != "layer" { return NONE }
+    let stack = list_around(d, node)
+    if stack == NONE || head(d, stack) != "padstack" { return NONE }
+    if string(d, stack, "mode") == "front_inner_back" && word(d, node, 0) != "Inner" {
+        let j = stack + 2
+        while j < node {
+            if d.n[j].list && head(d, j) == "layer" && word(d, j, 0) == "Inner" { return j }
+            j = d.n[j].after
+        }
+    }
+    list_around(d, stack)
+}
+
+/// `kid`, or that of what the layer starts out as.
+priv fn kin(d: Doc, node: u64, name: str) -> u64 {
+    let at = node
+    while at != NONE {
+        let k = kid(d, at, name)
+        if k != NONE { return k }
+        at = stack_base(d, at)
+    }
+    NONE
+}
+
+priv fn layer_shape(d: Doc, node: u64) -> PadShape {
+    if kid(d, node, "shape") != NONE || chamfers(d, node) { return pad_shape(d, node, string(d, node, "shape")) }
+    let from = stack_base(d, node)
+    if from == NONE { return pad_shape(d, node, "") }
+    if head(d, from) == "layer" { layer_shape(d, from) } else { pad_shape(d, from, word(d, from, 2)) }
+}
+
+/// Is a pad or a layer of it cut at the corners, by itself or by what it starts out as?
+priv fn is_cut(d: Doc, node: u64) -> bool {
+    if chamfers(d, node) { return true }
+    if kid(d, node, "shape") != NONE { return false }
+    let from = stack_base(d, node)
+    from != NONE && is_cut(d, from)
+}
+
 priv fn ratio_or(d: Doc, node: u64, key: str, fallback: f64) -> f64 {
-    let a = kid_arg(d, node, key)
+    let k = kin(d, node, key)
+    let a = if k == NONE { NONE } else { arg(d, k, 0) }
     if a == NONE { fallback } else { num_at(d, a) }
 }
 
+priv fn round_ratio(d: Doc, node: u64) -> f64 { ratio_or(d, node, "roundrect_rratio", 0.25) }
+priv fn cut_ratio(d: Doc, node: u64) -> f64 { ratio_or(d, node, "chamfer_ratio", 0.20) }
+
 /// Corners are rounded for the size in the library, whatever the footprint grows to.
 priv fn corner_radius(d: Doc, node: u64, form: PadShape) -> i64 {
-    if form != .RoundRect || (kid(d, node, "chamfer") != NONE && ratio_or(d, node, "chamfer_ratio", 0.20) > 0.0) { return -1 }
+    if form != .RoundRect || is_cut(d, node) { return -1 }
     let small = pad_size(d, node)
-    pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * ratio_or(d, node, "roundrect_rratio", 0.25))
+    pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * round_ratio(d, node))
 }
 
 priv fn pad_offset(d: Doc, node: u64) -> pcbnew.geom.P {
@@ -1274,18 +1342,18 @@ priv fn pad_offset(d: Doc, node: u64) -> pcbnew.geom.P {
 
 /// Which corners of a pad are cut, the radius of the others and how much is cut.
 priv fn corner_cuts(d: Doc, node: u64, size: pcbnew.geom.P) -> ([bool; 4], i64, i64) {
-    let corner = kid(d, node, "chamfer")
+    let corner = kin(d, node, "chamfer")
     let small = pad_size(d, node)
     let side = std.num.min(size.x, size.y).to_f64()
     let round = std.num.min(small.x, small.y).to_f64()
-    let rr = ratio_or(d, node, "roundrect_rratio", 0.25)
+    let rr = round_ratio(d, node)
     let flags: [bool; 4] = [
         flag(d, corner_node(corner), "top_left") && corner != NONE
         flag(d, corner_node(corner), "top_right") && corner != NONE
         flag(d, corner_node(corner), "bottom_right") && corner != NONE
         flag(d, corner_node(corner), "bottom_left") && corner != NONE
     ]
-    (flags, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * ratio_or(d, node, "chamfer_ratio", 0.20)))
+    (flags, pcbnew.geom.round(round * rr), pcbnew.geom.round(side * cut_ratio(d, node)))
 }
 
 priv fn cut_corners(q: LayerShape, d: Doc, node: u64, g: Growth) -> LayerShape {
@@ -1310,13 +1378,11 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     let hy = size.y / 2
     let kind = form
     if form == .Custom {
-        let o = kid(d, node, "options")
+        let o = kin(d, node, "options")
         let anchor = if o == NONE { "" } else { string(d, o, "anchor") }
         kind = if anchor == "rect" { PadShape.Rect } else { PadShape.Circle }
     }
-    let ratio = ratio_or(d, node, "chamfer_ratio", 0.20)
-    let corner = kid(d, node, "chamfer")
-    if kind == .RoundRect && corner != NONE && ratio > 0.0 { kind = .Chamfered }
+    if kind == .RoundRect && is_cut(d, node) { kind = .Chamfered }
     if kind == .Circle {
         let _ = b.geo.seg(c, c, hx)
     } else if kind == .Oval {
@@ -1335,7 +1401,7 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     } else if kind == .Rect {
         let _ = b.geo.rect(c, hx, hy, deg, 0)
     } else if kind == .RoundRect {
-        let rr = ratio_or(d, node, "roundrect_rratio", 0.25)
+        let rr = round_ratio(d, node)
         let r = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * rr)
         // A lopsided scale can leave a side shorter than its corners; then KiCad's inner box turns inside out.
         let _ = if hx - r < 100 && hy - r < 100 && r > 0 { b.geo.seg(c, c, r) } else { b.geo.rect(c, abs(hx - r), abs(hy - r), deg, r) }
@@ -1360,7 +1426,7 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
         let _ = b.geo.seal(start, 0, true, true)
     }
     if form == .Custom {
-        let p = kid(d, node, "primitives")
+        let p = kin(d, node, "primitives")
         if p != NONE {
             let fr = Frame { at: c, deg, sx: g.x, sy: g.y, fp: 0, pad: true }
             let j = p + 2
@@ -1401,7 +1467,7 @@ priv fn kid_arg(d: Doc, i: u64, name: str) -> u64 {
 // standard pad shapes. Each entry of a custom stack has its own dimensions.
 priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: Growth, deg: f64) -> i64 {
     if !(form is .Circle | .Oval | .Rect | .RoundRect | .Chamfered) { return -1 }
-    if ratio_or(d,node,"chamfer_ratio",0.20) > 0.30 { return -1 }
+    if cut_ratio(d,node) > 0.30 { return -1 }
     let hole = kid(d,node,"drill")
     if hole != NONE && kid(d,hole,"offset") != NONE { return -1 }
     if kid(d,node,"offset") != NONE { return -1 }
@@ -1456,7 +1522,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     if type_name == "thru_hole" { kind = .Plated }
     if type_name == "np_thru_hole" { kind = .Unplated }
     if type_name == "connect" { kind = .Edge }
-    let form = pad_shape(word(d, i, 2))
+    let form = pad_shape(d, i, word(d, i, 2))
     let copper = copper_mask(b.copper)
     it.layers = mask_of(d, i, copper)
     // KiCad takes the number off pads that are on no copper by themselves.
@@ -1497,18 +1563,18 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
     if form == .RoundRect {
         let small = pad_size(d, i)
-        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * ratio_or(d, i, "roundrect_rratio", 0.25))
+        p.corner = pcbnew.geom.round(std.num.min(small.x, small.y).to_f64() * round_ratio(d, i))
     }
     if form == .Trapezoid {
         let t = point(d, kid(d, i, "rect_delta"))
         p.lean = pcbnew.geom.pt(t.x / 2, t.y / 2)
     }
-    let cut = kid(d, i, "chamfer")
-    if cut != NONE {
+    if chamfers(d, i) {
+        let cut = kid(d, i, "chamfer")
         p.shape = .Chamfered
-        p.cut_whole = std.num.min(size.x, size.y).to_f64() * ratio_or(d, i, "chamfer_ratio", 0.20)
+        p.cut_whole = std.num.min(size.x, size.y).to_f64() * cut_ratio(d, i)
         p.cut = pcbnew.geom.round(p.cut_whole)
-        p.cuts = [flag(d, cut, "top_left"), flag(d, cut, "top_right"), flag(d, cut, "bottom_right"), flag(d, cut, "bottom_left")]
+        if cut != NONE { p.cuts = [flag(d, cut, "top_left"), flag(d, cut, "top_right"), flag(d, cut, "bottom_right"), flag(d, cut, "bottom_left")] }
     }
     p.die_length = length(d, i, "die_length")
     p.die_delay = length(d, i, "die_delay")
@@ -1567,7 +1633,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
                 if name == "Inner" { p.one_inner = true }
                 let m = rest & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(doc_layer_id(d, name)) })
                 if m != 0 {
-                    let lf = pad_shape(string(d, j, "shape"))
+                    let lf = layer_shape(d, j)
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
                     let unturned = custom_copper(mut b, d, j, lf, it.deg, g)
                     it.shapes.push(cut_corners(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g, it.deg), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), form: lf, unturned }, d, j, g))
@@ -3238,7 +3304,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
         b.mask_bridges_in_fp = string(d, su, "allow_soldermask_bridges_in_footprints") == "yes"
     }
     // Declarations may appear after their first use. Keep code lookup
-    // private to parsing so the public net map contains names only.
+    // separate from net_ids, which contains names only.
     let declarations: Vec<u64> = []
     let entry: u64 = 2
     while entry < d.n[0].after {
@@ -3415,6 +3481,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             c = d.n[c].after
         }
     }
+    if !d.codes.is_empty() { b.net_codes = d.codes.clone() }
     let Doc { src: text, n: tree, codes, layer_aliases: aliases, .. } = move d
     Built { board: move b, src: move text, nodes: move tree, codes: move codes, aliases: move aliases }
 }

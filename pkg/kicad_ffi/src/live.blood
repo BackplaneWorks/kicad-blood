@@ -30,6 +30,7 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     let wires = name == "QueryRatsnest" && v.get_view("docs").is_none()
     let key = if wires && v.get_view("nets").is_none() { "QueryRatsnest" } else { "$name\n$input" }
     if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { return .Some(check(doc, name, key, v, mut out, mut needed)) }
+    if name == "SchRunErc" || name == "StreamIncrementalErc" { return .Some(check_erc(doc, name, key, v, mut out, mut needed)) }
     let snap = match snapshot(doc, key, wires) {
         .Ok(t) => move t,
         .Err(code) => return .Some(code),
@@ -51,8 +52,7 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
         else if name == "SchExportNetlist" { netlist(v, path, texts)? }
         else if name == "SchAnnotate" { annotate(v, path, texts)? }
         else if name == "PcbUpdateFromSchematic" { update_board(snap.text, v, path, texts)? }
-        else if name == "CrossProbe" { cross_probe(snap.text, snap.kind, v, path, texts)? }
-        else { erc(name, v, path, texts)? }
+        else { cross_probe(snap.text, snap.kind, v, path, texts)? }
     } catch {
         Refusal { why } => "{\"ok\":false,\"error\":${std.json.encode(why)}}"
     }
@@ -155,6 +155,66 @@ priv fn check(doc: u64, name: str, key: str, v: std.json.Value, mut out: [u8], m
     deliver(doc, key, revision, "{\"revision\":$revision,$inner", mut out, mut needed)
 }
 
+/// A cached schematic ERC state for one open handle, reusing parsed screens,
+/// project settings and full runs across edits.
+priv struct ErcChecked { revision: u64, cache: eeschema.erc.ErcCache }
+
+priv fn restore_erc_cache(doc: u64, revision: u64, mut kept: Vec<ErcChecked>) {
+    if std.hot.try_box_lease<Session>(doc, KEY) is .Claimed(p) {
+        let (again, open) = move p
+        if open.erc_checked.is_empty() || open.erc_checked[0].revision <= revision {
+            open.erc_checked.clear()
+            if (try kept.pop()).ok() is .Some(c) { open.erc_checked.push(move c) }
+        }
+        std.hot.box_restore(move again, move open)
+    }
+}
+
+/// Runs SchRunErc or StreamIncrementalErc on the handle's retained `ErcCache`,
+/// with the document free meanwhile so edits and concurrent calls never block.
+priv fn check_erc(doc: u64, name: str, key: str, v: std.json.Value, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs } {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let revision = kicad_doc.sequence(s.source.doc)
+    let kind = s.scene.kind
+    let ready: Option<str> = .None
+    for a in s.answers { if a.revision == revision && a.key == key { ready = .Some(a.text.clone()) } }
+    let kept: Vec<ErcChecked> = []
+    if kind == kicad_scene.SCHEMATIC && ready.is_none() {
+        while (try s.erc_checked.pop()).ok() is .Some(c) { kept.push(move c) }
+    }
+    let text = if ready.is_some() || kind != kicad_scene.SCHEMATIC { Option.Some("") } else { text_of(s) }
+    std.hot.box_restore(move lease, move s)
+    if kind != kicad_scene.SCHEMATIC { return E_FORMAT }
+    if ready is .Some(r) { return deliver(doc, key, revision, r, mut out, mut needed) }
+    let .Some(body) = move text else {
+        if !kept.is_empty() { restore_erc_cache(doc, revision, mut kept) }
+        return E_PARSE
+    }
+    let texts: Map<str, str> = Map.new()
+    let code = gather(v, doc, mut texts)
+    if code != OK {
+        if !kept.is_empty() { restore_erc_cache(doc, revision, mut kept) }
+        return code
+    }
+    let path = jtext(v, "path")
+    if !path.is_empty() { texts.insert(path.clone(), move body) }
+    if kept.is_empty() { kept.push(ErcChecked { revision, cache: eeschema.erc.ErcCache.new() }) }
+    let reply = try {
+        erc_cached(mut kept[0].cache, name, v, path, texts)?
+    } catch {
+        Refusal { why } => "{\"ok\":false,\"error\":${std.json.encode(why)}}"
+    }
+    kept[0].revision = revision
+    restore_erc_cache(doc, revision, mut kept)
+    let inner: view str = reply[1..reply.len()]
+    deliver(doc, key, revision, "{\"revision\":$revision,$inner", mut out, mut needed)
+}
+
 /// Hands the reply over. One that did not fit is kept for the next call, so
 /// asking for the size does not run the operation twice.
 priv fn deliver(doc: u64, key: str, revision: u64, reply: str, mut out: [u8], mut needed: u64) -> i32 {
@@ -203,7 +263,7 @@ priv fn drc(name: str, text: str, input: str, v: std.json.Value) -> str needs { 
     r ?? "{\"ok\":false}"
 }
 
-priv fn erc(name: str, v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
+priv fn erc_cached(mut cache: eeschema.erc.ErcCache, name: str, v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
     if path.is_empty() { fail Refusal { why: "$name needs path" } }
     let root = jtext(v, "root")
     let o = std.bytes.Bytes.new()
@@ -217,7 +277,7 @@ priv fn erc(name: str, v: std.json.Value, path: str, texts: Map<str, str>) -> st
         std.json.push_str(mut o, texts.lookup(k) ?? "")
     }
     o.push_str("}")
-    for k in ["libraries", "sheet_path", "known"] {
+    for k in ["libraries", "sheet_path", "known", "format"] {
         if v.get_view(k) is .Some(x) {
             o.push_str(",\"$k\":")
             o.push_str(x.encode())
@@ -225,7 +285,7 @@ priv fn erc(name: str, v: std.json.Value, path: str, texts: Map<str, str>) -> st
     }
     o.push_str("}")
     let full = o.to_str() ?? ""
-    let r = eeschema.erc.dispatch(name, full) catch { std.json.Bad { .. } => fail Refusal { why: "malformed input" } }
+    let r = eeschema.erc.dispatch_cached(mut cache, name, full) catch { std.json.Bad { .. } => fail Refusal { why: "malformed input" } }
     r ?? "{\"ok\":false}"
 }
 
@@ -387,4 +447,86 @@ test "routable ratsnest follows commit and undo and never caches pending tracks"
         assert jint(report, "unrouted_count", -1) == (if i == 2 { 0 } else { 1 })
     }
     assert c_close(doc) == OK
+}
+
+test "live SchRunErc and StreamIncrementalErc retain ErcCache across revisions" {
+    let root_sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "10000000-0000-4000-8000-000000000001")
+  (paper "A4")
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "10000000-0000-4000-8000-000000000002"))
+  (sheet (at 40 20) (size 20 20) (uuid "10000000-0000-4000-8000-000000000003")
+    (property "Sheetname" "Sub" (at 40 19 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "sub.kicad_sch" (at 40 41 0) (effects (font (size 1.27 1.27))))
+  )
+)"#
+    let sub_sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "20000000-0000-4000-8000-000000000001")
+  (paper "A4")
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "20000000-0000-4000-8000-000000000002"))
+)"#
+    let root_doc: u64 = 0
+    let sub_doc: u64 = 0
+    assert c_open_bytes(root_sch, mut root_doc) == OK
+    assert c_open_bytes(sub_sch, mut sub_doc) == OK
+    let buf = [0u8; 16384]
+    let size: u64 = 0
+    let req0 = "{\"path\":\"/mem/root.kicad_sch\",\"docs\":{\"/mem/sub.kicad_sch\":$sub_doc}}"
+    let op_run: [u8] = "SchRunErc"
+    let op_stream: [u8] = "StreamIncrementalErc"
+    assert c_doc_engine_dispatch(root_doc, op_run, req0, mut buf, mut size) == OK
+    let r0 = std.json.Value.parse(utf8(buf[0..size]) ?? "")?
+    assert jint(r0, "revision", -1) == 0
+    assert jflag(r0, "ok", false)
+    // Verify cache was retained on Session with 2 screen misses (root + sub) and 0 hits.
+    if std.hot.try_box_lease<Session>(root_doc, KEY) is .Claimed(p) {
+        let (lease, s) = move p
+        assert s.erc_checked.len() == 1
+        assert s.erc_checked[0].cache.screen_misses == 2
+        assert s.erc_checked[0].cache.screen_hits == 0
+        assert s.erc_checked[0].cache.run_hits == 0
+        std.hot.box_restore(move lease, move s)
+    } else {
+        assert false
+    }
+    // Same revision via StreamIncrementalErc: hits both screens and full ErcRun cache.
+    let req_stream = "{\"path\":\"/mem/root.kicad_sch\",\"docs\":{\"/mem/sub.kicad_sch\":$sub_doc},\"known\":{}}"
+    assert c_doc_engine_dispatch(root_doc, op_stream, req_stream, mut buf, mut size) == OK
+    let r1 = std.json.Value.parse(utf8(buf[0..size]) ?? "")?
+    assert jint(r1, "revision", -1) == 0
+    assert jflag(r1, "ok", false)
+    if std.hot.try_box_lease<Session>(root_doc, KEY) is .Claimed(p) {
+        let (lease, s) = move p
+        assert s.erc_checked.len() == 1
+        assert s.erc_checked[0].cache.run_hits == 1
+        assert s.erc_checked[0].cache.screen_hits == 2
+        assert s.erc_checked[0].cache.screen_misses == 2
+        std.hot.box_restore(move lease, move s)
+    } else {
+        assert false
+    }
+    // Move the wire in the root sheet; subsheet stays unchanged and hits screen cache.
+    let actor: [u8] = "test"
+    let label: [u8] = "move wire"
+    let tx: u64 = 0
+    let rev: u64 = 0
+    assert c_begin(root_doc, actor, label, mut tx) == OK
+    assert c_move(root_doc, tx, 0x1000000000004000, 0x8000000000000002, 5000000, 0) == OK
+    assert c_commit(root_doc, tx, mut rev) == OK
+    assert c_doc_engine_dispatch(root_doc, op_stream, req_stream, mut buf, mut size) == OK
+    let r2 = std.json.Value.parse(utf8(buf[0..size]) ?? "")?
+    assert jint(r2, "revision", -1) == 1
+    assert jflag(r2, "ok", false)
+    if std.hot.try_box_lease<Session>(root_doc, KEY) is .Claimed(p) {
+        let (lease, s) = move p
+        assert s.erc_checked.len() == 1
+        assert s.erc_checked[0].revision == 1
+        assert s.erc_checked[0].cache.screen_hits == 3
+        assert s.erc_checked[0].cache.screen_misses == 3
+        assert s.erc_checked[0].cache.run_hits == 1
+        std.hot.box_restore(move lease, move s)
+    } else {
+        assert false
+    }
+    assert c_close(sub_doc) == OK
+    assert c_close(root_doc) == OK
 }

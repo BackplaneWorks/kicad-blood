@@ -865,6 +865,36 @@ fn segments(r: f64) -> usize {
     // Keep chord sagitta below about a quarter pixel at ordinary zoom.
     ((PI * (2. * r).sqrt()).ceil() as usize).clamp(12, 2048)
 }
+/// How far `p` is from the line from `a` to `b`.
+fn off(p: XY, a: XY, b: XY) -> f64 {
+    let ([u, v], [x, y]) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let len = u * u + v * v;
+    let k = if len > 0. { ((x * u + y * v) / len).clamp(0., 1.) } else { 0. };
+    (x - k * u).hypot(y - k * v)
+}
+fn disk([x, y]: XY, r: f64) -> Vec<XY> {
+    // Few corners for a dot, as large as the circle: one with less in it looks fainter. Off by 0.11 pixels at most.
+    let (n, r) = match r {
+        _ if r < 0.75 => (6, r * 1.0996),
+        _ if r < 2. => (8, r * 1.0539),
+        _ => (segments(r), r),
+    };
+    let corner = |i| {
+        let (s, c) = (TAU * i as f64 / n as f64).sin_cos();
+        [x + c * r, y + s * r]
+    };
+    (0..n).map(corner).collect()
+}
+/// A line with round ends as one outline: half a circle round each end.
+fn capsule(a: XY, b: XY, r: f64) -> Vec<XY> {
+    let half = if r < 1.5 { 4 } else { segments(r).div_ceil(2) };
+    let from = (b[1] - a[1]).atan2(b[0] - a[0]) - PI * 0.5;
+    let corner = |[x, y]: XY, from: f64, i: usize| {
+        let (s, c) = (from + PI * i as f64 / half as f64).sin_cos();
+        [x + c * r, y + s * r]
+    };
+    (0..=half).map(|i| corner(b, from, i)).chain((0..=half).map(|i| corner(a, from + PI, i))).collect()
+}
 impl Batch {
     /// Fills any contour, even-odd.
     pub(super) fn area(&mut self, color: u32, pts: &[XY]) {
@@ -885,28 +915,36 @@ impl Batch {
             self.join(path, color);
         }
     }
-    pub(super) fn disk(&mut self, color: u32, [x, y]: XY, r: f64) {
-        let n = segments(r);
-        let mut a = [x + r, y];
-        for i in 1..=n {
-            let (s, c) = (TAU * i as f64 / n as f64).sin_cos();
-            let b = [x + c * r, y + s * r];
-            self.convex(color, &[[x, y], a, b]);
-            a = b;
-        }
+    pub(super) fn disk(&mut self, color: u32, p: XY, r: f64) {
+        self.convex(color, &disk(p, r));
     }
     fn stroke(&mut self, color: u32, a: XY, b: XY, width: f64) {
         let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if width <= 1.5 && len > 1e-8 && len < 2. * width {
+        if len <= 1e-8 {
+            return self.disk(color, a, width * 0.5);
+        }
+        if width <= 1.5 {
             // Too thin for round ends, but a dot would not be seen without any.
-            let [u, v] = [0, 1].map(|i| (b[i] - a[i]) * 0.5 * width / len);
+            let [u, v] = if len < 2. * width { [0, 1].map(|i| (b[i] - a[i]) * 0.5 * width / len) } else { [0., 0.] };
             return self.line(color, [a[0] - u, a[1] - v], [b[0] + u, b[1] + v], width);
         }
-        self.line(color, a, b, width);
-        if width > 1.5 {
-            self.disk(color, a, width * 0.5);
-            self.disk(color, b, width * 0.5);
+        self.convex(color, &capsule(a, b, width * 0.5));
+    }
+    /// Lines through `points`, without those that are less than a tenth of a pixel off the line past them.
+    fn strokes(&mut self, color: u32, mut points: impl Iterator<Item = XY>, width: f64) {
+        let Some(mut last) = points.next() else { return };
+        let Some(mut end) = points.next() else { return self.stroke(color, last, last, width) };
+        let mut passed = Vec::new();
+        for q in points {
+            passed.push(end);
+            if passed.len() > 16 || passed.iter().any(|&p| off(p, last, q) > 0.1) {
+                self.stroke(color, last, end, width);
+                last = end;
+                passed.clear();
+            }
+            end = q;
         }
+        self.stroke(color, last, end, width);
     }
     pub(super) fn arc(&mut self, color: u32, [x, y]: XY, r: f64, start: f64, sweep: f64, width: f64) {
         let n = ((segments(r) as f64 * sweep.abs() / 360.).ceil() as usize).clamp(1, 2048);
@@ -1038,11 +1076,7 @@ fn geometry<'a>(
             Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
             Shape::Strokes(lines, w, ..) => {
                 for line in lines.iter() {
-                    let mut last = None;
-                    for q in line.iter().map(|&p| t.project(p)) {
-                        batch.stroke(color, last.unwrap_or(q), q, width(*w));
-                        last = Some(q);
-                    }
+                    batch.strokes(color, line.iter().map(|&p| t.project(p)), width(*w));
                 }
             }
             Shape::Polygon(v, w) => {
@@ -1050,12 +1084,7 @@ fn geometry<'a>(
                     continue;
                 }
                 if *w > 0. {
-                    let mut prev = t.project(*v.last().unwrap());
-                    for &pt in v.iter() {
-                        let q = t.project(pt);
-                        batch.stroke(color, prev, q, width(*w));
-                        prev = q;
-                    }
+                    batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), width(*w));
                 } else {
                     let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                     batch.area(color, &pts);
@@ -1665,4 +1694,85 @@ fn areas_of_one_colour_share_a_path_and_lose_nothing() {
     }
     batch.flush();
     assert_eq!(batch.paths.len(), 2);
+}
+
+#[test]
+fn dots_and_round_ends_keep_their_size() {
+    // Twice the area of each corner's triangle, all turning the same way or the outline is not convex.
+    let area = |v: &[XY]| {
+        let turn = |a: XY, b: XY, c: XY| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!((0..v.len()).all(|i| turn(v[i], v[(i + 1) % v.len()], v[(i + 2) % v.len()]) > -1e-9));
+        v[1..].windows(2).map(|w| turn(v[0], w[0], w[1])).sum::<f64>() * 0.5
+    };
+    for r in [0.2, 0.74, 0.76, 1.4, 1.99] {
+        let dot = disk([50., 50.], r);
+        assert!((area(&dot) / (PI * r * r) - 1.).abs() < 1e-3 && dot.len() <= 8, "{r}");
+        assert!(dot.iter().all(|p| (p[0] - 50.).hypot(p[1] - 50.) < r + 0.11));
+    }
+    for (r, len) in [(0.8, 0.1), (1.4, 9.), (1.6, 4.), (10., 7.), (200., 1000.)] {
+        for (s, c) in [0.3, 1.9, 3.1, 5.5_f64].map(f64::sin_cos) {
+            let whole = len * 2. * r + PI * r * r;
+            let got = area(&capsule([50., 50.], [50. + len * c, 50. + len * s], r));
+            assert!(got <= whole && whole - got < (PI * r * r * 0.1).min(PI * 2. * r * 0.25), "{r} {len}: {got} of {whole}");
+        }
+    }
+    // A single point is a dot, thin or not. Turns too small to see go, the ends stay.
+    let drawn = |points: Vec<XY>, width| {
+        let mut batch = Batch::default();
+        batch.strokes(1, points.into_iter(), width);
+        batch.flush();
+        batch.vertices()
+    };
+    assert_eq!((drawn(vec![[5., 5.]], 1.), drawn(vec![[5., 5.]], 2.), drawn(vec![], 2.)), (12, 18, 0));
+    assert_eq!(drawn(vec![[0., 0.], [0.05, 0.], [3., 0.]], 1.), 6);
+    assert_eq!(drawn(vec![[0., 0.], [3., 0.], [1., 0.]], 1.), 12, "a line back over itself");
+    assert_eq!(drawn(vec![[0., 0.], [3., 0.], [3., 3.], [0., 0.]], 1.), 18);
+    // Half a circle of 60 points stays round.
+    let few = drawn((0..60).map(|i| (PI * i as f64 / 59.).sin_cos()).map(|(s, c)| [4. * c, 4. * s]).collect(), 1.) / 6;
+    assert!((6..=10).contains(&few), "{few}");
+}
+
+#[test]
+#[ignore = "real Blood library and KB_TEST_BOARD: prints what a picture's vertices are for"]
+fn where_the_vertices_go() {
+    let path = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let scene = crate::engine::Document::open(&path).unwrap().scene().unwrap();
+    let [l, u, r, d] = scene.bounds.unwrap();
+    let size = [716., 660.];
+    let fit = (size[0] / (r - l)).min(size[1] / (d - u)) * 0.9;
+    std::thread::scope(|threads| {
+        for zoom in [1., 1.25, 2., 3., 5., 7.45] {
+            let scene = &scene;
+            threads.spawn(move || {
+                let scale = fit * zoom;
+                let t = Transform { scale, offset: [size[0] * 0.5 - (l + r) * 0.5 * scale, size[1] * 0.5 - (u + d) * 0.5 * scale] };
+                let mut all = std::collections::BTreeMap::<String, (usize, usize)>::new();
+                for (i, item) in scene.items.iter().enumerate() {
+                    let mut batch = Batch::default();
+                    let frame = [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN];
+                    geometry(&mut batch, scene, t, frame, false, std::iter::once((item, scene.boxes[i])));
+                    batch.flush();
+                    let wide = |w: f64| if w * scale > 1.5 { "wide" } else { "thin" };
+                    let kind = match &item.shape {
+                        Shape::Line(_, _, w) => format!("line {}", wide(*w)),
+                        Shape::Circle(_, r, w) if *w <= 0. => format!("disk {}", if r * scale < 1.5 { "small" } else { "large" }),
+                        Shape::Circle(..) => "ring".into(),
+                        Shape::Arc(..) => "arc".into(),
+                        Shape::Rect(_, _, _, r) => format!("pad {}", if *r > 0. { "round" } else { "square" }),
+                        Shape::Text(..) => "text".into(),
+                        Shape::Strokes(_, w, ..) => format!("letters {}", wide(*w)),
+                        Shape::Polygon(_, w) if *w > 0. => format!("outline {}", wide(*w)),
+                        Shape::Polygon(..) => "area".into(),
+                    };
+                    let n = batch.vertices();
+                    if n > 0 {
+                        let sum = all.entry(kind).or_default();
+                        *sum = (sum.0 + 1, sum.1 + n);
+                    }
+                }
+                let total: usize = all.values().map(|v| v.1).sum();
+                eprintln!("zoom {zoom}: {total} vertices {all:?}");
+            });
+        }
+    });
 }
