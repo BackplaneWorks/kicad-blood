@@ -1,0 +1,69 @@
+namespace kicad_cli.pcb_render
+
+const MINI_PCB: str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (color "Blue") (thickness 0.01))
+    (layer "F.SilkS" (type "Top Silk Screen") (color "White"))
+  ))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 2 2) (end 18 8) (width 0.5) (layer "F.Cu") (net 0))
+  (gr_line (start 3 3) (end 17 3) (stroke (width 0.15)) (layer "F.SilkS"))
+)"#
+
+priv fn png_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+test "pcb_render parses CLI options and rejects invalid dimensions or sides" {
+    let ok = parse_args(["--width", "640", "--height", "480", "--side", "top", "--rotate", "-45,0,45", "--perspective", "--background", "opaque", "--use-board-stackup-colors", "-o", "/out.png", "/b.kicad_pcb"])
+    assert ok is .Ok(o) && o.width == 640 && o.height == 480 && o.side == "top" && o.perspective && o.background == "opaque" && o.use_stackup_colors && o.rotate.x == -45.0 && o.rotate.z == 45.0
+
+    assert parse_args(["--width", "0", "/b.kicad_pcb"]) is .Err(_)
+    assert parse_args(["--side", "invalid", "/b.kicad_pcb"]) is .Err(_)
+    assert parse_args(["--zoom", "-1", "/b.kicad_pcb"]) is .Err(_)
+    assert parse_args(["--light-side-elevation", "95", "/b.kicad_pcb"]) is .Err(_)
+}
+
+test "pcb_render renders valid RGBA PNG for top, iso perspective, and stackup colors" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/mini.kicad_pcb", std.bytes.of_str(MINI_PCB))?
+
+        // Top transparent render
+        let rc = run(["--width", "120", "--height", "80", "--side", "top", "-o", "/p/top.png", "/p/mini.kicad_pcb"])
+        assert rc == 0
+        let raw = std.sys.Fs.read("/p/top.png")?
+        let b = raw.view_of()
+        assert b.len() > 64
+        // PNG signature + IHDR 120x80 RGBA (color type 6)
+        assert b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71
+        assert png_be32(b, 16) == 120 && png_be32(b, 20) == 80 && b[24] == 8 && b[25] == 6
+
+        // Isometric perspective opaque render with stackup colors
+        let rc2 = run(["--width", "160", "--height", "120", "--side", "top", "--rotate", "-45,0,45", "--perspective", "--background", "opaque", "--use-board-stackup-colors", "-o", "/p/iso.png", "/p/mini.kicad_pcb"])
+        assert rc2 == 0
+        let raw2 = std.sys.Fs.read("/p/iso.png")?
+        let b2 = raw2.view_of()
+        assert png_be32(b2, 16) == 160 && png_be32(b2, 20) == 120 && b2[25] == 6
+
+        // JPEG output requests bridge (254)
+        let rc_jpg = run(["--width", "64", "--height", "64", "-o", "/p/out.jpg", "/p/mini.kicad_pcb"])
+        assert rc_jpg == BRIDGE
+    }
+}
+
+test "pcb_render jobset plans PNG natively and bridges JPEG" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/mini.kicad_pcb", std.bytes.of_str(MINI_PCB))?
+        let js_png = r#"{"jobs":[{"id":"r1","type":"pcb_render","settings":{"format":"png","width":320,"height":240,"side":"top","bg_style":"opaque","perspective":true,"rotation_x":-45,"rotation_z":45}}],"outputs":[{"id":"o1","type":"folder","settings":{"output_path":"out"}}]}"#
+        let plan = kicad_cli.jobset.parse_and_plan(js_png, "/p/mini.kicad_pro", "")
+        assert plan is .Ready { jobs } && jobs.len() == 1 && jobs[0].kind == "pcb_render"
+
+        let js_jpg = r#"{"jobs":[{"id":"r2","type":"pcb_render","settings":{"format":"jpeg","width":320,"height":240}}],"outputs":[{"id":"o1","type":"folder","settings":{"output_path":"out"}}]}"#
+        let plan_jpg = kicad_cli.jobset.parse_and_plan(js_jpg, "/p/mini.kicad_pro", "")
+        assert plan_jpg is .NeedBridge
+    }
+}
