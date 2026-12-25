@@ -319,7 +319,16 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let uses = if s.docs[i].kind == DOC_SCH { sheet_uses(s.docs[root], s.docs[i].path, s.docs.view_of()) } else { [] }
             let project = s.docs[root].project.clone()
             let pending: Vec<Open> = []
-            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending)
+            let context: Vec<PlacementContext> = []
+            if s.docs[i].kind == DOC_SCH {
+                for f in every(body, 2) {
+                    if sch_type_kind(text(body[f.from..f.to], 1)) == KOT_SCH_SYMBOL {
+                        context.push(placement_context(s, root, api_library_home(home)) catch { Failed { why } => return refuse(INTERNAL, why) })
+                        break
+                    }
+                }
+            }
+            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending, move context)
             if reply.code == OK { attach_children(mut s, move pending) }
             move reply
         }
@@ -327,7 +336,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             let project = s.docs[root].project.clone()
             let pending: Vec<Open> = []
-            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending)
+            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending, [])
         }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
@@ -413,10 +422,10 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 49] = [
+pub const CAPABILITIES: [str; 50] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
     "api-field-fixes", "api-handler-order", "task-gate-reads", "drc-zone-guard", "export-v10", "global-tables-seeded",
-    "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
+    "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "routing-plan", "plan-keys", "plan-view-api", "replicate-layout",
     "footprint-library", "library-authoring", "sch-workflow",
@@ -1075,7 +1084,7 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>) -> Reply needs { std.sys.Random, std.sys.Fs } {
+priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>, move context: Vec<PlacementContext>) -> Reply needs { std.sys.Random, std.sys.Fs } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
@@ -1108,7 +1117,11 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
                 row.code = 4
                 row.words = "an item with UUID $id does not exist"
             } else {
-                let res = if creating { sch_create_proto(url, sent, id, sheet_path, project, uses) } else { sch_apply_proto(old ?? "", url, sent, sheet_path, project) }
+                let res = if !creating { sch_apply_proto(old ?? "", url, sent, sheet_path, project) }
+                else if sch_type_kind(url) == KOT_SCH_SYMBOL && (!has(part(sent, 6), 9) || !has(sent, 22) ||
+                    seen_by(d, c.actor, kicad_doc.definition_id("${text(part(sent, 22), 1)}:${text(part(sent, 22), 2)}")).is_none()) {
+                    create_from_library(d, c.actor, sent, id, sheet_path, project, mut context[0], mut known, mut edits)
+                } else { sch_create_proto(url, sent, id, sheet_path, project, uses) }
                 match move res {
                     .Ok(updated) => {
                         let _ = batch.insert(id.clone())
