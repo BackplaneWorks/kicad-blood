@@ -30,6 +30,26 @@ pub struct ZoneLine {
     pub filled: bool,
 }
 
+/// Whether a board `gr_text_box` has a quarter-turn angle: `Some(true)` for 90°/270° (swapped
+/// axes about the centre), `Some(false)` for 0°/180°, `None` for non-orthogonal angles.
+fn textbox_quarter(n: &Sexpr) -> Option<bool> {
+    let angle = n.get("angle").and_then(|a| a.num(0)).unwrap_or(0.).rem_euclid(360.);
+    let quarter = (angle / 90.).round();
+    if (angle - quarter * 90.).abs() >= 1e-6 {
+        return None;
+    }
+    Some((quarter as i64).rem_euclid(2) == 1)
+}
+fn box_bounds(a: XY, b: XY, swap: bool) -> [XY; 2] {
+    let min = [a[0].min(b[0]), a[1].min(b[1])];
+    let max = [a[0].max(b[0]), a[1].max(b[1])];
+    if !swap {
+        return [min, max];
+    }
+    let c = [(min[0] + max[0]) / 2., (min[1] + max[1]) / 2.];
+    let h = [(max[0] - min[0]) / 2., (max[1] - min[1]) / 2.];
+    [[c[0] - h[1], c[1] - h[0]], [c[0] + h[1], c[1] + h[0]]]
+}
 /// The corners of `(pts …)`. None when there are arcs among them.
 fn corners(n: &Sexpr) -> Option<Vec<XY>> {
     let points = &n.get("pts")?.items()[1..];
@@ -44,6 +64,11 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             n.xy("end")?,
             n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
         ),
+        "gr_text_box" => {
+            let swap = textbox_quarter(n)?;
+            let [a, b] = box_bounds(n.xy("start")?, n.xy("end")?, swap);
+            Figure::Rect(a, b)
+        }
         "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
         "table" => Figure::Table(Box::new(plates::table_box(n)?)),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
@@ -73,6 +98,13 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
         ("gr_line", Figure::Line(a, b)) | ("gr_rect", Figure::Rect(a, b)) => {
             set("start", a);
             set("end", b);
+        }
+        ("gr_text_box", Figure::Rect(a, b)) => {
+            let swap = textbox_quarter(n).ok_or("That text box is turned to a non-orthogonal angle")?;
+            let [start, end] = box_bounds(*a, *b, swap);
+            n.set(list("start", start.map(num)));
+            n.set(list("end", end.map(num)));
+            n.items_mut().retain(|c| c.key() != "render_cache");
         }
         ("gr_rect", Figure::RoundedRect(a, b, r)) => {
             set("start", a);
@@ -200,6 +232,7 @@ mod tests {
         for text in [
             r#"(gr_line (start 0 0) (end 4 0) (stroke (width 0.1)) (layer "Edge.Cuts"))"#,
             r#"(gr_rect (start 0 0) (end 4 3) (radius 1) (layer "F.SilkS"))"#,
+            r#"(gr_text_box "notes" (start 0 0) (end 10 6) (layer "F.SilkS"))"#,
             "(gr_circle (center 1 1) (end 3 1) (fill no))",
             "(gr_arc (start 1 0) (mid 0 1) (end -1 0))",
             "(gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)))",
@@ -221,10 +254,30 @@ mod tests {
         for text in [
             "(gr_poly (pts (arc (start 0 0) (mid 1 1) (end 2 0)) (xy 1 -3)))",
             "(gr_text \"x\" (at 0 0))",
+            r#"(gr_text_box "tilted" (start 0 0) (end 10 6) (angle 45) (layer "F.SilkS"))"#,
+            r#"(gr_text_box "pts" (pts (xy 0 0) (xy 10 0) (xy 10 6) (xy 0 6)) (layer "F.SilkS"))"#,
             "(zone (attr (teardrop (type padvia))) (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))",
         ] {
             assert_eq!(figure(&sexpr::parse(text).unwrap()), None);
         }
+        // Board text box handles use displayed rotated bounds at 90°/270°, swap back on write,
+        // normalize start/end, and drop stale render_cache.
+        let mut tbox = sexpr::parse(
+            r#"(gr_text_box "notes" (start 0 0) (end 20 10) (angle 90) (layer "F.SilkS") (render_cache "KiCad Font" 0 (polygon (pts (xy 0 0)))))"#,
+        )
+        .unwrap();
+        let tf = figure(&tbox).unwrap();
+        assert_eq!(tf, Figure::Rect([5., -5.], [15., 15.]));
+        let resized = tf.moved(Grip::Side(0, 1), [19., 5.]);
+        assert_eq!(resized, Figure::Rect([5., -5.], [19., 15.]));
+        put(&mut tbox, &resized).unwrap();
+        assert_eq!(tbox.xy("start"), Some([2., -2.]));
+        assert_eq!(tbox.xy("end"), Some([22., 12.]));
+        assert_eq!(tbox.get("angle").and_then(|a| a.num(0)), Some(90.));
+        assert!(tbox.get("render_cache").is_none());
+
+        let small90 = sexpr::parse(r#"(gr_text_box "s" (start 0 0) (end 10 4) (angle 270) (layer "F.SilkS"))"#).unwrap();
+        assert_eq!(figure(&small90), Some(Figure::Rect([3., -3.], [7., 7.])));
         assert!(put(&mut sexpr::parse("(gr_line (start 0 0) (end 1 1))").unwrap(), &Figure::Rect([0.; 2], [1.; 2])).is_err());
 
         // Corner radius handle updates and removes (radius …) on gr_rect.

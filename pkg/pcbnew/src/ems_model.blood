@@ -1,0 +1,675 @@
+/// What the field simulator sees of a board: the sheets it is made of, its copper in millimetres
+/// with y upwards, the ports, and the grid laid over them. As KiCad's `openems_board_extractor.cpp`.
+namespace pcbnew.ems
+
+pub struct Sheet {
+    pub copper: bool = false
+    /// Copper layer, or 64.
+    pub layer: u64 = 64
+    pub material: str = ""
+    pub thickness: f64 = 0.035
+    pub epsilon: f64 = 4.5
+    pub loss: f64 = 0.02
+    /// From the bottom of the board up.
+    pub bottom: f64 = 0.0
+    pub top: f64 = 0.0
+}
+
+pub struct Track {
+    pub layer: u64
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub width: f64
+    pub net: str
+    pub uuid: str
+}
+
+pub struct Barrel {
+    pub x: f64
+    pub y: f64
+    pub diameter: f64
+    pub top: u64
+    pub bottom: u64
+    pub net: str
+    pub uuid: str
+}
+
+pub struct Land {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub round: bool
+    pub through: bool
+    pub layer: u64
+    pub reference: str
+    pub number: str
+    pub net: str
+    pub uuid: str
+}
+
+pub struct Pour {
+    pub layer: u64
+    pub ring: Vec<(f64, f64)>
+    pub net: str
+    pub uuid: str
+}
+
+pub struct Model {
+    pub name: str
+    pub x0: f64 = 0.0
+    pub x1: f64 = 10.0
+    pub y0: f64 = 0.0
+    pub y1: f64 = 10.0
+    pub z0: f64 = 0.0
+    pub z1: f64 = 1.6
+    /// Bottom to top.
+    pub sheets: Vec<Sheet> = []
+    pub tracks: Vec<Track> = []
+    pub barrels: Vec<Barrel> = []
+    pub lands: Vec<Land> = []
+    pub pours: Vec<Pour> = []
+    pub ports: Vec<Port> = []
+    /// Grid lines.
+    pub xs: Vec<f64> = []
+    pub ys: Vec<f64> = []
+    pub zs: Vec<f64> = []
+}
+
+pub fn Model.cells(m: Model) -> u64 { m.xs.len() * m.ys.len() * m.zs.len() }
+
+/// Height of the middle of a copper layer.
+pub fn Model.height(m: Model, layer: u64) -> f64 {
+    for s in m.sheets { if s.copper && s.layer == layer { return 0.5 * (s.bottom + s.top) } }
+    if layer == 2 { m.z0 } else { m.z1 }
+}
+
+/// Of a layer number that may be none at all.
+pub fn layer_of(n: i64) -> u64 { if n < 0 || n > 63 { 64 } else { n.to_u64() } }
+
+priv fn mm(v: i64) -> f64 { v.to_f64() / 1000000.0 }
+priv fn up(v: i64) -> f64 { -mm(v) }
+
+/// The text of the board's stackup list, or none. Only its head is looked at.
+priv fn stackup_text(src: str) -> Option<view str> from { src } {
+    let depth: u64 = 0
+    let setup = false
+    let from: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src.byte(i)
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true } else if c == '(' {
+            depth += 1
+            if depth == 2 { setup = src[i..].starts_with("(setup") }
+            if depth == 3 && setup && src[i..].starts_with("(stackup") { from = i + 1 }
+        } else if c == ')' {
+            if depth == 3 && from > 0 { return .Some(src[from - 1..i + 1]) }
+            depth = if depth == 0 { 0 } else { depth - 1 }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv struct Ply { thickness: i64 = 0, material: str = "", epsilon: f64 = 1.0, loss: f64 = 0.0 }
+
+priv fn plies(row: kicad_sexpr.Tree, copper: bool) -> Vec<Ply> {
+    let out: Vec<Ply> = [if copper { Ply { thickness: 35000 } } else { Ply { material: "FR4", epsilon: 4.5, loss: 0.02 } }]
+    for p in row.items() {
+        let at = out.len() - 1
+        match p {
+            .Atom(a) => { if a == "addsublayer" { out.push(Ply {}) } }
+            .List(_) => {
+                let v = p.arg(0)
+                match p.head() {
+                    "thickness" => { out[at].thickness = pcbnew.board.nm(v) }
+                    "material" => { out[at].material = v }
+                    "epsilon_r" => { out[at].epsilon = std.num.parse_f64(v) ?? 0.0 }
+                    "loss_tangent" => { out[at].loss = std.num.parse_f64(v) ?? 0.0 }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+// Top to bottom as the file has them. A layer that comes again ends the list, as old files could hold it twice.
+priv fn sheets_written(b: pcbnew.board.Board) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    let .Some(text) = stackup_text(b.source) else { return usual_sheets(b) }
+    let tree = kicad_sexpr.tree(text.to_owned()) catch { kicad_sexpr.Bad { .. } => { return out } }
+    let seen: Set<str> = Set.new()
+    let kept: u64 = 0
+    for row in tree.items() {
+        if row.head() != "layer" { continue }
+        let name = row.arg(0)
+        let id = pcbnew.board.layer_id(name)
+        let plain = id == pcbnew.board.NO_LAYER
+        if !plain {
+            if seen.contains(name) { break }
+            let _ = seen.insert(name.clone())
+        }
+        if kept >= 128 { break }
+        kept += 1
+        if plain {
+            for p in plies(row, false) {
+                out.push(Sheet {
+                    material: if p.material.is_empty() { "FR4" } else { p.material.clone() }
+                    thickness: std.f64.max(0.02, mm(p.thickness))
+                    epsilon: if p.epsilon > 1.0 { p.epsilon } else { 4.5 }
+                    loss: std.f64.clamp(p.loss, 0.0, 0.5)
+                })
+            }
+        } else if pcbnew.board.is_copper(id) {
+            out.push(Sheet { copper: true, layer: id, material: "Copper", thickness: std.f64.max(0.009, mm(plies(row, true)[0].thickness)), epsilon: 1.0, loss: 0.0 })
+        }
+    }
+    out
+}
+
+// A board without a stackup: foil of 35 µm, and FR4 for what the solder mask leaves.
+priv fn usual_sheets(b: pcbnew.board.Board) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    let n = std.num.max(1, b.copper)
+    let masks = (if pcbnew.board.has(b.enabled, pcbnew.board.F_MASK) { 1i64 } else { 0 }) + (if pcbnew.board.has(b.enabled, pcbnew.board.B_MASK) { 1i64 } else { 0 })
+    let each = (b.thickness - 35000 * n.to_i64() - 10000 * masks) / std.num.max(1, n.to_i64() - 1)
+    for i in 0..n {
+        out.push(Sheet { copper: true, layer: pcbnew.board.stack_layer(b, i), material: "Copper", thickness: 0.035, epsilon: 1.0, loss: 0.0 })
+        if i + 1 < n { out.push(Sheet { material: "FR4", thickness: std.f64.max(0.02, mm(each)) }) }
+    }
+    out
+}
+
+priv fn stand(mut m: Model, b: pcbnew.board.Board) {
+    let list = sheets_written(b)
+    let top = list.find_index({ s => s.copper && s.layer == 0 }) is .Some(_)
+    let bottom = list.find_index({ s => s.copper && s.layer == 2 }) is .Some(_)
+    if !top || !bottom {
+        list = []
+        let whole = mm(b.thickness)
+        if whole < 0.1 || whole > 20.0 { whole = 1.6 }
+        let n = std.num.max(2, b.copper)
+        let foil = 0.035
+        let each = std.f64.max(0.1, whole - n.to_f64() * foil) / (n - 1).to_f64()
+        for i in 0..n {
+            // KiCad counts inner layers one by one here, though their numbers go by twos.
+            let layer = if i == 0 { 0u64 } else if i + 1 == n { 2 } else { 3 + i }
+            list.push(Sheet { copper: true, layer, material: "Copper", thickness: foil, epsilon: 1.0, loss: 0.0 })
+            if i + 1 < n { list.push(Sheet { material: "FR4", thickness: each }) }
+        }
+    }
+    let z = 0.0
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let s = list[i].clone()
+        s.bottom = z
+        z += s.thickness
+        s.top = z
+        m.sheets.push(move s)
+    }
+    m.z0 = 0.0
+    m.z1 = z
+}
+
+priv struct Reach { x0: f64 = 1.0e300, x1: f64 = -1.0e300, y0: f64 = 1.0e300, y1: f64 = -1.0e300 }
+
+priv fn Reach.add(mut r: Reach, x: f64, y: f64, pad: f64) {
+    r.x0 = std.f64.min(r.x0, x - pad)
+    r.x1 = std.f64.max(r.x1, x + pad)
+    r.y0 = std.f64.min(r.y0, y - pad)
+    r.y1 = std.f64.max(r.y1, y + pad)
+}
+
+priv fn net_name(b: pcbnew.board.Board, i: u64) -> str { b.nets[b.items[i].net].name.clone() }
+
+priv fn first_layer(mask: u64) -> u64 {
+    for i in 0..64 { if pcbnew.board.has(mask, i) { return i } }
+    64
+}
+
+priv fn add_track(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64) {
+    let layer = first_layer(b.items[i].layers)
+    if !pcbnew.board.is_copper(layer) { return }
+    let (at, end, mid) = (b.items[i].at, b.items[i].end, b.items[i].mid)
+    let width = std.f64.max(0.05, mm(b.items[i].width))
+    let net = net_name(b, i)
+    let (x0, y0, x1, y1) = (mm(at.x), up(at.y), mm(end.x), up(end.y))
+    if b.items[i].kind == .Track {
+        m.tracks.push(Track { layer, x0, y0, x1, y1, width, net, uuid: b.items[i].uuid.clone() })
+        r.add(x0, y0, width * 0.5)
+        r.add(x1, y1, width * 0.5)
+        return
+    }
+    let (xm, ym) = (mm(mid.x), up(mid.y))
+    let (px, py) = (x0, y0)
+    for s in 1..9 {
+        let t = s.to_f64() / 8.0
+        let qx = (1.0 - t) * (1.0 - t) * x0 + 2.0 * (1.0 - t) * t * (2.0 * xm - 0.5 * (x0 + x1)) + t * t * x1
+        let qy = (1.0 - t) * (1.0 - t) * y0 + 2.0 * (1.0 - t) * t * (2.0 * ym - 0.5 * (y0 + y1)) + t * t * y1
+        m.tracks.push(Track { layer, x0: px, y0: py, x1: qx, y1: qy, width, net: net.clone(), uuid: b.items[i].uuid.clone() })
+        r.add(px, py, width * 0.5)
+        r.add(qx, qy, width * 0.5)
+        px = qx
+        py = qy
+    }
+}
+
+priv fn add_via(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64) {
+    let mask = b.items[i].layers & pcbnew.board.ALL_CU
+    if mask == 0 { return }
+    // In the order of the stack: front, inner ones, back.
+    let inner = mask & ~5u64
+    let bottom: u64 = 2
+    if mask & 4 == 0 {
+        bottom = 0
+        for l in 0..64 { if pcbnew.board.has(inner, l) { bottom = l } }
+    }
+    let top: u64 = if mask & 1 != 0 { 0 } else if inner != 0 { first_layer(inner) } else { 2 }
+    let size = b.items[i].width
+    for s in b.items[i].shapes { if pcbnew.board.has(s.mask, top) { size = s.size } }
+    let v = Barrel { x: mm(b.items[i].at.x), y: up(b.items[i].at.y), diameter: std.f64.max(0.15, mm(size)), top, bottom, net: net_name(b, i), uuid: b.items[i].uuid.clone() }
+    r.add(v.x, v.y, v.diameter * 0.5)
+    m.barrels.push(move v)
+}
+
+priv fn add_pad(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64) {
+    let mask = b.items[i].layers & pcbnew.board.ALL_CU
+    if mask == 0 { return }
+    let layer: u64 = if mask & 1 != 0 { 0 } else if mask & 4 != 0 { 2 } else { first_layer(mask) }
+    let k = b.items[i].sub
+    let (size, form, drill) = (b.pads[k].size, b.pads[k].shape, b.pads[k].drill)
+    for s in b.items[i].shapes {
+        if pcbnew.board.has(s.mask, layer) {
+            if s.box.x != 0 || s.box.y != 0 { size = s.box }
+            form = s.form
+            break
+        }
+    }
+    let fp = b.items[i].fp
+    let p = Land {
+        x: mm(b.items[i].at.x)
+        y: up(b.items[i].at.y)
+        w: std.f64.max(0.1, mm(size.x))
+        h: std.f64.max(0.1, mm(size.y))
+        round: form == .Circle
+        through: drill.x > 0 && drill.y > 0 && mask & 5 == 5
+        layer
+        reference: if fp == pcbnew.board.NONE { "" } else { b.fps[fp].reference.clone() }
+        number: b.pads[k].number.clone()
+        net: net_name(b, i)
+        uuid: b.items[i].uuid.clone()
+    }
+    r.add(p.x, p.y, 0.5 * std.f64.hypot(p.w, p.h))
+    m.lands.push(move p)
+}
+
+priv fn add_zone(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64, widen: bool) {
+    let k = b.items[i].sub
+    if b.zones[k].rule_area { return }
+    let mask = b.items[i].layers & pcbnew.board.ALL_CU
+    let net = net_name(b, i)
+    for order in 0..33 {
+        // Front to back.
+        let layer: u64 = if order == 0 { 0 } else if order == 32 { 2 } else { 2 * order + 2 }
+        if !pcbnew.board.has(mask, layer) { continue }
+        let rings: Vec<Vec<(f64, f64)>> = []
+        for s in b.items[i].shapes {
+            if !pcbnew.board.has(s.mask, layer) { continue }
+            for j in s.span.first..s.span.first + s.span.len {
+                let ring: Vec<(f64, f64)> = []
+                let from = b.geo.prims[j].first
+                for q in from..from + b.geo.prims[j].len { ring.push((mm(b.geo.pts[q].x), up(b.geo.pts[q].y))) }
+                rings.push(move ring)
+            }
+        }
+        if rings.is_empty() && !b.zones[k].outline.is_empty() {
+            let ring: Vec<(f64, f64)> = []
+            for q in b.zones[k].outline[0] { ring.push((mm(q.x), up(q.y))) }
+            rings.push(move ring)
+        }
+        for ring in rings {
+            if ring.len() < 3 { continue }
+            if widen { for q in ring { r.add(q.0, q.1, 0.0) } }
+            m.pours.push(Pour { layer, ring: ring.clone(), net: net.clone(), uuid: b.items[i].uuid.clone() })
+        }
+    }
+}
+
+priv fn add_item(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64) {
+    match b.items[i].kind {
+        .Track | .Arc => add_track(mut m, mut r, b, i)
+        .Via => add_via(mut m, mut r, b, i)
+        .Pad => add_pad(mut m, mut r, b, i)
+        .Zone => add_zone(mut m, mut r, b, i, true)
+        .Footprint => { for j in 0..b.items.len() { if b.items[j].kind == .Pad && b.items[j].fp == b.items[i].sub { add_pad(mut m, mut r, b, j) } } }
+        _ => {}
+    }
+}
+
+pub fn ground_like(net: str) -> bool {
+    let u = std.text.ascii_upper_str(net)
+    u.contains("GND") || u.contains("VSS") || u == "0"
+}
+
+priv fn best_reference(m: Model, signal: u64) -> u64 {
+    for p in m.pours { if p.layer != signal && ground_like(p.net) { return p.layer } }
+    let z = m.height(signal)
+    let least = 1.0e300
+    let best: u64 = if signal == 2 { 0 } else { 2 }
+    for s in m.sheets {
+        if !s.copper || s.layer == signal { continue }
+        let dz = std.f64.abs(0.5 * (s.bottom + s.top) - z)
+        if dz < least {
+            least = dz
+            best = s.layer
+        }
+    }
+    best
+}
+
+/// Ports for a board that has none: the ends of the longest track's net, else two pads.
+pub fn find_ports(m: Model) -> Vec<Port> {
+    let best: Option<u64> = .None
+    let longest = -1.0
+    for i in 0..m.tracks.len() {
+        let len = std.f64.hypot(m.tracks[i].x1 - m.tracks[i].x0, m.tracks[i].y1 - m.tracks[i].y0)
+        let score = if ground_like(m.tracks[i].net) { len * 0.2 } else { len }
+        if score > longest {
+            longest = score
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { return track_ports(m, m.tracks[i].clone()) }
+
+    let of: Vec<u64> = []
+    for i in 0..m.lands.len() { if !ground_like(m.lands[i].net) { of.push(i) } }
+    if of.is_empty() { for i in 0..m.lands.len() { of.push(i) } }
+    if of.is_empty() { return [] }
+    let a = m.lands[of[0]].clone()
+    let ports: Vec<Port> = [Port {
+        id: 1
+        name: "P1 (${a.reference}:${a.number})"
+        x: a.x
+        y: a.y
+        width: std.f64.clamp(a.w, 0.2, 3.0)
+        length: std.f64.clamp(a.h, 0.2, 3.0)
+        signal: a.layer.to_i64()
+        reference: best_reference(m, a.layer).to_i64()
+        net: a.net.clone()
+        uuid: a.uuid.clone()
+    }]
+    if of.len() > 1 {
+        let z = m.lands[of[of.len() - 1]].clone()
+        let q = ports[0].clone()
+        q.id = 2
+        q.name = "P2 (${z.reference}:${z.number})"
+        q.x = z.x
+        q.y = z.y
+        q.active = false
+        q.uuid = z.uuid.clone()
+        ports.push(move q)
+    }
+    ports
+}
+
+priv fn track_ports(m: Model, s: Track) -> Vec<Port> {
+    let pts: Vec<(f64, f64)> = []
+    let total = s.width
+    let n: i64 = 1
+    for t in m.tracks {
+        if t.layer != s.layer || !(s.net.is_empty() || t.net == s.net) { continue }
+        pts.push((t.x0, t.y0))
+        pts.push((t.x1, t.y1))
+        total += t.width
+        n += 1
+    }
+    let (a, c, far) = farthest(pts, (s.x0, s.y0), (s.x1, s.y1))
+    if c.0 < a.0 - 1.0e-4 || (std.f64.abs(c.0 - a.0) <= 1.0e-4 && c.1 < a.1) { std.mem.swap(mut a, mut c) }
+    let side = std.f64.clamp(total / n.to_f64(), 0.2, 3.5)
+    let named = !s.net.is_empty()
+    let p = Port {
+        id: 1
+        name: if named { "P1 (${s.net})" } else { "Port 1" }
+        x: a.0
+        y: a.1
+        width: side
+        length: std.f64.min(side, std.f64.max(0.25, far * 0.1))
+        signal: s.layer.to_i64()
+        reference: best_reference(m, s.layer).to_i64()
+        net: s.net.clone()
+        uuid: s.uuid.clone()
+    }
+    let q = p.clone()
+    let ports: Vec<Port> = [p]
+    if far > 0.3 {
+        q.id = 2
+        q.name = if named { "P2 (${s.net})" } else { "Port 2" }
+        q.x = c.0
+        q.y = c.1
+        q.active = false
+        ports.push(move q)
+    }
+    ports
+}
+
+/// The two points farthest apart, the first such pair as they are written, and how far.
+priv fn farthest(pts: [(f64, f64)], or_a: (f64, f64), or_b: (f64, f64)) -> ((f64, f64), (f64, f64), f64) {
+    let (a, b, far) = (or_a, or_b, -1.0f64)
+    // Below this a square cannot reach a longer root, whatever rounding does.
+    let floor = -1.0
+    for i in 0..pts.len() {
+        for j in i + 1..pts.len() {
+            let (dx, dy) = (pts[j].0 - pts[i].0, pts[j].1 - pts[i].1)
+            if dx * dx + dy * dy < floor { continue }
+            let d = std.f64.hypot(dx, dy)
+            if d > far {
+                far = d
+                floor = d * d * 0.999999
+                a = pts[i]
+                b = pts[j]
+            }
+        }
+    }
+    (a, b, far)
+}
+
+// ---- the grid ----
+
+priv fn fill(mut lines: Vec<f64>, start: f64, end: f64, start_step: f64, end_step: f64, most: f64, ratio: f64) {
+    if end - start <= 1.0e-6 { return }
+    let left: Vec<f64> = [start]
+    let right: Vec<f64> = [end]
+    let (l, r) = (start, end)
+    let (ls, rs) = (std.f64.min(start_step, most), std.f64.min(end_step, most))
+    while r - l > ls + rs {
+        if ls <= rs {
+            l += ls
+            left.push(l)
+            ls = std.f64.min(ls * ratio, most)
+        } else {
+            r -= rs
+            right.push(r)
+            rs = std.f64.min(rs * ratio, most)
+        }
+    }
+    let gap = r - l
+    let allowed = std.f64.max(std.f64.max(ls, rs), 1.0e-4)
+    let n = std.num.max(1, std.f64.ceil(gap / std.f64.min(allowed, most)).to_i64())
+    for k in 1..n { left.push(l + gap * (k.to_f64() / n.to_f64())) }
+    let i = right.len()
+    while i > 0 {
+        i -= 1
+        left.push(right[i])
+    }
+    for v in left { if lines.is_empty() || v > lines[lines.len() - 1] + 1.0e-5 { lines.push(v) } }
+}
+
+priv fn axis(move at: Vec<f64>, fine: f64, coarse: f64, pad: f64, guard: i64, ratio: f64, most: i64) -> Vec<f64> {
+    at.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let gap = std.f64.max(0.04, fine * 0.35)
+    let kept: Vec<f64> = []
+    for v in at { if kept.is_empty() || v - kept[kept.len() - 1] >= gap { kept.push(v) } }
+    if kept.len() < 2 {
+        let c = if kept.is_empty() { 0.0 } else { kept[0] }
+        kept = [c - 2.0, c + 2.0]
+    }
+    let last = kept.len() - 1
+    let (lo, hi) = (kept[0] - pad, kept[last] + pad)
+    let span = hi - lo
+    let wide = std.f64.max(coarse, span / std.f64.max(24.0, (most - 2 * guard).to_f64()))
+    let thin = std.f64.min(wide, std.f64.max(fine, span / std.f64.max(36.0, most.to_f64())))
+    let lines: Vec<f64> = []
+    let p = guard
+    while p >= 1 {
+        lines.push(lo - p.to_f64() * wide)
+        p -= 1
+    }
+    fill(mut lines, lo, kept[0], wide, thin, wide, ratio)
+    for i in 0..last { fill(mut lines, kept[i], kept[i + 1], thin, thin, wide, ratio) }
+    fill(mut lines, kept[last], hi, thin, wide, wide, ratio)
+    for k in 1..guard + 1 { lines.push(hi + k.to_f64() * wide) }
+    lines
+}
+
+pub fn lay_grid(mut m: Model, g: Solver) {
+    let eps = 1.0
+    for s in m.sheets { if !s.copper { eps = std.f64.max(eps, s.epsilon) } }
+    let wave = 299.792458 / (std.f64.max(0.5, g.stop_ghz) * std.f64.sqrt(eps))
+    let density = g.density_used()
+    let coarse = if density == CUSTOM { g.cell_mm } else { wave / (if density == COARSE { 12.0 } else if density == FINE { 30.0 } else { 20.0 }) }
+    coarse = std.f64.clamp(coarse, 0.15, 2.5)
+    let least = 1.5
+    for t in m.tracks { least = std.f64.min(least, t.width) }
+    for p in m.ports { least = std.f64.min(least, p.width) }
+    let fine = std.f64.clamp(std.f64.min(coarse * 0.5, least / 3.0), 0.12, coarse)
+    let ratio = std.f64.clamp(g.graded_ratio, 1.1, 2.0)
+    let pad = std.f64.clamp(g.padding_mm, 0.5, 25.0)
+    let guard: i64 = if g.boundary_used() == 0 { 8 } else { 2 }
+
+    let xs: Vec<f64> = [m.x0, m.x1]
+    let ys: Vec<f64> = [m.y0, m.y1]
+    for p in m.ports {
+        xs.push(p.x - p.width * 0.5)
+        xs.push(p.x + p.width * 0.5)
+        ys.push(p.y - p.length * 0.5)
+        ys.push(p.y + p.length * 0.5)
+    }
+    for i in 0..std.num.min(m.tracks.len(), 16) {
+        let (x0, y0, x1, y1, half) = (m.tracks[i].x0, m.tracks[i].y0, m.tracks[i].x1, m.tracks[i].y1, m.tracks[i].width * 0.5)
+        xs.push(std.f64.min(x0, x1) - half)
+        xs.push(std.f64.max(x0, x1) + half)
+        ys.push(std.f64.min(y0, y1) - half)
+        ys.push(std.f64.max(y0, y1) + half)
+    }
+    let most: i64 = if density == FINE { 140 } else if density == COARSE { 72 } else { 108 }
+    m.xs = axis(move xs, fine, coarse, pad, guard, ratio, most)
+    m.ys = axis(move ys, fine, coarse, pad, guard, ratio, most)
+
+    // Copper counts as a sheet without thickness, so that its cells do not crush the time step.
+    let zs: Vec<f64> = []
+    let air = std.f64.max(pad, std.f64.max(2.0, m.z1 * 2.0))
+    let big = std.f64.clamp(coarse, 0.25, 1.5)
+    let small = std.f64.clamp(m.z1 / 5.0, 0.12, 0.45)
+    let p = guard
+    while p >= 1 {
+        zs.push(-air - p.to_f64() * big)
+        p -= 1
+    }
+    fill(mut zs, -air, m.z0, big, small, big, ratio)
+    let planes: Vec<f64> = [m.z0]
+    for s in m.sheets {
+        let z = 0.5 * (s.bottom + s.top)
+        if s.copper && z > planes[planes.len() - 1] + 0.05 { planes.push(z) }
+    }
+    if m.z1 > planes[planes.len() - 1] + 0.05 { planes.push(m.z1) }
+    for i in 0..planes.len() - 1 {
+        let (a, b) = (planes[i], planes[i + 1])
+        let n = std.num.min(12, std.num.max(4, std.f64.ceil((b - a) / small).to_i64()))
+        for k in 1..n + 1 { zs.push(a + (b - a) * (k.to_f64() / n.to_f64())) }
+    }
+    let high = planes[planes.len() - 1]
+    fill(mut zs, high, high + air, small, big, big, ratio)
+    for k in 1..guard + 1 { zs.push(high + air + k.to_f64() * big) }
+    m.zs = zs
+}
+
+// An arc reaches as far as its whole centre and radius say, not as its corners do.
+priv fn drawn_box(b: pcbnew.board.Board, it: pcbnew.board.Item) -> pcbnew.geom.Box2 {
+    if b.shapes[it.sub].form != .Arc || b.shapes[it.sub].oval != pcbnew.board.NONE { return it.bb }
+    let a = pcbnew.geom.arc_box(it.at, b.shapes[it.sub].stored_mid ?? it.mid, it.end)
+    let half = std.num.max(0, it.width) / 2
+    pcbnew.geom.box_add(pcbnew.geom.box_add(a, pcbnew.geom.pt(a.x0, a.y0), half), pcbnew.geom.pt(a.x1, a.y1), half)
+}
+
+/// Reads a board for a run. `live` are items chosen in an editor, for a setup that wants chosen ones.
+pub fn extract(b: pcbnew.board.Board, name: str, setup: Setup, live: [u64]) -> Model {
+    let m = Model { name: if name.is_empty() { "Untitled Board" } else { name.clone() } }
+    stand(mut m, b)
+    let r = Reach {}
+    let (tracks, parts, zones): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in 0..b.items.len() {
+        match b.items[i].kind {
+            .Track | .Arc | .Via => { tracks.push(i) }
+            .Pad => { parts.push(i) }
+            .Zone => { if b.items[i].fp == pcbnew.board.NONE { zones.push(i) } }
+            _ => {}
+        }
+    }
+    let wanted: Set<str> = Set.new()
+    for u in (if setup.scope == .Nets { setup.nets.view_of() } else { setup.items.view_of() }) { let _ = wanted.insert(u.clone()) }
+    if setup.scope == .Items && !live.is_empty() {
+        for i in live { add_item(mut m, mut r, b, i) }
+        for i in zones { if ground_like(net_name(b, i)) { add_zone(mut m, mut r, b, i, false) } }
+    } else if setup.scope != .Board && !wanted.is_empty() {
+        let nets = setup.scope == .Nets
+        for i in tracks { if wanted.contains(if nets { net_name(b, i) } else { b.items[i].uuid.clone() }) { add_item(mut m, mut r, b, i) } }
+        for i in parts {
+            let fp = b.items[i].fp
+            let of_part = !nets && fp != pcbnew.board.NONE && wanted.contains(b.items[b.fps[fp].item].uuid)
+            if of_part || wanted.contains(if nets { net_name(b, i) } else { b.items[i].uuid.clone() }) { add_pad(mut m, mut r, b, i) }
+        }
+        for i in zones {
+            let net = net_name(b, i)
+            if wanted.contains(if nets { net.clone() } else { b.items[i].uuid.clone() }) { add_zone(mut m, mut r, b, i, true) } else if ground_like(net) { add_zone(mut m, mut r, b, i, false) }
+        }
+    } else {
+        for i in tracks { add_item(mut m, mut r, b, i) }
+        for i in parts { add_pad(mut m, mut r, b, i) }
+        for i in zones { add_zone(mut m, mut r, b, i, true) }
+    }
+    if r.x0 > r.x1 || r.y0 > r.y1 {
+        let e = pcbnew.geom.box_empty()
+        for it in b.items { if it.kind == .Shape && pcbnew.board.has(it.layers, pcbnew.board.EDGE) { e = pcbnew.geom.box_union(e, drawn_box(b, it)) } }
+        r = if e.x1 > e.x0 && e.y1 > e.y0 { Reach { x0: mm(e.x0), x1: mm(e.x1), y0: up(e.y1), y1: up(e.y0) } } else { Reach { x0: 0.0, x1: 20.0, y0: 0.0, y1: 10.0 } }
+    }
+    if r.x1 - r.x0 < 4.0 {
+        let c = 0.5 * (r.x0 + r.x1)
+        r.x0 = c - 2.0
+        r.x1 = c + 2.0
+    }
+    if r.y1 - r.y0 < 4.0 {
+        let c = 0.5 * (r.y0 + r.y1)
+        r.y0 = c - 2.0
+        r.y1 = c + 2.0
+    }
+    m.ports = if setup.ports.is_empty() { find_ports(m) } else { setup.ports.clone() }
+    for p in m.ports {
+        r.x0 = std.f64.min(r.x0, p.x - p.width)
+        r.x1 = std.f64.max(r.x1, p.x + p.width)
+        r.y0 = std.f64.min(r.y0, p.y - p.length)
+        r.y1 = std.f64.max(r.y1, p.y + p.length)
+    }
+    m.x0 = r.x0
+    m.x1 = r.x1
+    m.y0 = r.y0
+    m.y1 = r.y1
+    lay_grid(mut m, setup.solver)
+    m
+}

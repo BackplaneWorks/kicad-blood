@@ -759,7 +759,15 @@ pub struct SpiceSimState {
     pub deck: String,
     pub result: Option<SpiceRunResult>,
     pub error: Option<String>,
-    pub ngspice_available: bool,
+    probe: SpiceProbe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpiceProbe {
+    Idle,
+    Checking,
+    Ready,
+    Unavailable,
 }
 
 fn ngspice_command() -> Command {
@@ -781,10 +789,7 @@ impl Default for SpiceSimState {
             deck: default_rc_demo_deck(),
             result: None,
             error: None,
-            ngspice_available: ngspice_command()
-                .arg("--version")
-                .output()
-                .is_ok(),
+            probe: SpiceProbe::Idle,
         }
     }
 }
@@ -832,6 +837,24 @@ pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
 }
 
 impl SpiceSimState {
+    /// Request one background check on first use. Reopening during it shares the result.
+    pub(super) fn open(&mut self) -> bool {
+        self.is_open = true;
+        if self.probe != SpiceProbe::Idle {
+            return false;
+        }
+        self.probe = SpiceProbe::Checking;
+        true
+    }
+
+    pub(super) fn check_ngspice() -> bool {
+        ngspice_command().arg("--version").output().is_ok_and(|out| out.status.success())
+    }
+
+    pub(super) fn checked(&mut self, ready: bool) {
+        self.probe = if ready { SpiceProbe::Ready } else { SpiceProbe::Unavailable };
+    }
+
     pub fn set_analysis(&mut self, analysis: SpiceAnalysis) {
         self.analysis = analysis;
         self.deck = apply_analysis_to_deck(&self.deck, analysis);
@@ -1315,15 +1338,15 @@ pub fn render_spice_sim_dialog(
                         .child(
                             div()
                                 .text_size(px(10.0))
-                                .text_color(if state.ngspice_available {
-                                    theme.ok()
-                                } else {
-                                    theme.warn()
+                                .text_color(match state.probe {
+                                    SpiceProbe::Ready => theme.ok(),
+                                    SpiceProbe::Unavailable => theme.warn(),
+                                    _ => theme.dim(),
                                 })
-                                .child(if state.ngspice_available {
-                                    "ngspice ready"
-                                } else {
-                                    "ngspice not found on PATH"
+                                .child(match state.probe {
+                                    SpiceProbe::Ready => "ngspice ready",
+                                    SpiceProbe::Unavailable => "ngspice unavailable on PATH",
+                                    _ => "Checking ngspice…",
                                 }),
                         )
                         .child(
@@ -1363,6 +1386,23 @@ mod tests {
         assert_eq!(d.numbering(page()), Numbering { sheet: page(), by_y: true, reset: true, by_page: true, start: 1 });
         d.elsewhere = vec!["power.kicad_sch".into()];
         assert!(d.summary().contains("Undo does not cover: power.kicad_sch"));
+    }
+
+    #[test]
+    fn ngspice_check_starts_only_on_first_open() {
+        for ready in [true, false] {
+            let mut sim = SpiceSimState::default();
+            assert_eq!(sim.probe, SpiceProbe::Idle);
+            assert!(sim.open());
+            assert_eq!(sim.probe, SpiceProbe::Checking);
+            sim.is_open = false;
+            assert!(!sim.open());
+            sim.is_open = false;
+            sim.checked(ready);
+            assert!(!sim.is_open);
+            assert!(!sim.open());
+            assert_eq!(sim.probe, if ready { SpiceProbe::Ready } else { SpiceProbe::Unavailable });
+        }
     }
 
     #[test]

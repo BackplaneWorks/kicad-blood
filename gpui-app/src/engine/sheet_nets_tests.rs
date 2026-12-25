@@ -28,14 +28,22 @@ fn a_label_that_leads_to_no_part_has_the_projects_name() {
 
 #[test]
 fn a_bus_has_its_nets() {
-    let aliases = HashMap::from([("I2C".to_owned(), vec!["SCL".to_owned(), "SDA".to_owned()])]);
+    let aliases = HashMap::from([
+        ("I2C".to_owned(), vec!["SCL".to_owned(), "SDA".to_owned()]),
+        ("PCIe".to_owned(), vec!["TX0+".to_owned(), "~{RST}".to_owned(), "~{CLKREQ}".to_owned()]),
+    ]);
     let of = |bus: &str| members(bus, &aliases).join(" ");
     assert_eq!(of("D1_[0..2]"), "D1_0 D1_1 D1_2");
     assert_eq!(of("D[2..1]"), "D1 D2");
     assert_eq!(of("{CK D[0..1]}"), "CK D0 D1");
     assert_eq!(of("USB{DP DM}"), "USB.DP USB.DM");
     assert_eq!(of("{I2C INT}"), "SCL SDA INT");
+    assert_eq!(of("PCIe_{C1x1}{PCIe}"), "PCIe_{C1x1}.TX0+ PCIe_{C1x1}.~{RST} PCIe_{C1x1}.~{CLKREQ}");
+    assert_eq!(of("I2C_{SYS}{I2C}"), "I2C_{SYS}.SCL I2C_{SYS}.SDA");
+    assert_eq!(of("{SCL ~{RST}}"), "SCL ~{RST}");
+    assert_eq!(of("PCIe_{C1x1}.~{CLKREQ}"), "");
     assert_eq!(of("~{RESET}"), "");
+    assert_eq!(of("${NET}"), "");
     assert_eq!(of("D[0..4000000000]"), "");
 }
 

@@ -1,0 +1,502 @@
+/// The field simulator KiCad calls openEMS: what a run is told to do. Settings, ports and the
+/// `<board>.kicad_ems` file beside a board, as KiCad's `openems_settings.cpp` and the request
+/// side of `api_pcb_openems.cpp` have them.
+namespace pcbnew.ems
+
+pub struct Bad { pub why: str }
+
+pub const CPU_SINGLE: i64 = 0
+pub const CPU_MULTI: i64 = 1
+pub const GPU: i64 = 2
+pub const EXTERNAL: i64 = 3
+
+pub const COARSE: i64 = 0
+pub const MEDIUM: i64 = 1
+pub const FINE: i64 = 2
+pub const CUSTOM: i64 = 3
+
+const BOUNDARIES: [str; 4] = ["pml_8", "mur", "pec", "pmc"]
+const EXCITATIONS: [str; 3] = ["gaussian", "sinusoidal", "dirac"]
+const DENSITIES: [str; 4] = ["coarse", "medium", "fine", "custom"]
+
+/// How to solve. Numbers out of range are kept as they are and read as the default.
+@derive(Eq)
+pub struct Solver {
+    pub backend: i64 = 2
+    /// None for as many as the machine has.
+    pub cpu_threads: i64 = 0
+    pub gpu_index: i64 = 0
+    pub gpu_fallback: bool = true
+    pub binary: str = ""
+    pub start_ghz: f64 = 0.1
+    pub stop_ghz: f64 = 10.0
+    pub points: i64 = 201
+    pub excitation: i64 = 0
+    pub density: i64 = 1
+    pub cell_mm: f64 = 0.25
+    pub graded_ratio: f64 = 1.4
+    pub padding_mm: f64 = 3.0
+    pub boundary: i64 = 0
+    pub end_db: f64 = -40.0
+    pub steps: i64 = 4000
+    pub write_s: bool = true
+    pub write_touchstone: bool = true
+    pub write_field: bool = true
+    pub write_xml: bool = true
+}
+
+/// A lumped resistor between two copper layers, where power goes in or is measured.
+@derive(Eq)
+pub struct Port {
+    pub id: i64 = 1
+    pub name: str = "Port 1"
+    pub microstrip: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.5
+    pub length: f64 = 0.5
+    pub signal: i64 = 0
+    pub reference: i64 = 2
+    pub ohm: f64 = 50.0
+    pub active: bool = true
+    pub net: str = ""
+    pub uuid: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Scope { Board, Items, Nets }
+
+/// What the file beside a board holds.
+pub struct Setup {
+    pub version: i64 = 1
+    pub scope: Scope = .Board
+    pub items: Vec<str> = []
+    pub nets: Vec<str> = []
+    pub ports: Vec<Port> = []
+    /// The solver is the one of the program's own settings, not of this file.
+    pub shared: bool = true
+    pub solver: Solver = Solver {}
+    pub touchstone: str = ""
+    pub xml: str = ""
+}
+
+@derive(std.Json)
+pub struct Gpu {
+    pub name: str
+    pub vendor: str = ""
+    pub units: u64 = 0
+    pub memory: u64 = 0
+}
+
+/// A port as a request gives it.
+@derive(std.Json)
+pub struct PortPatch {
+    pub name: str = ""
+    pub x_mm: f64 = 0.0
+    pub y_mm: f64 = 0.0
+    pub width_mm: Option<f64> = .None
+    pub length_mm: Option<f64> = .None
+    pub signal_layer: Option<i64> = .None
+    pub reference_layer: Option<i64> = .None
+    pub z0_ohm: Option<f64> = .None
+    pub active: Option<bool> = .None
+    pub microstrip: bool = false
+    pub net: str = ""
+    pub source_uuid: str = ""
+}
+
+/// The settings of a request. What is left out stays as it was; ports replace the whole list.
+@derive(std.Json)
+pub struct Patch {
+    /// auto, cpu or gpu
+    pub backend: Option<str> = .None
+    pub gpu_index: Option<i64> = .None
+    pub gpu_name: Option<str> = .None
+    pub cpu_threads: Option<i64> = .None
+    pub start_ghz: Option<f64> = .None
+    pub stop_ghz: Option<f64> = .None
+    pub points: Option<i64> = .None
+    pub cell_mm: Option<f64> = .None
+    pub padding_mm: Option<f64> = .None
+    pub graded_ratio: Option<f64> = .None
+    pub max_timesteps: Option<i64> = .None
+    pub end_criteria_db: Option<f64> = .None
+    pub boundary: Option<str> = .None
+    pub excitation: Option<str> = .None
+    pub density: Option<str> = .None
+    pub auto_ports: Option<bool> = .None
+    pub ports: Vec<PortPatch> = []
+}
+
+fn within(v: i64, count: i64, or: i64) -> i64 { if v < 0 || v >= count { or } else { v } }
+
+pub fn Solver.backend_used(s: Solver) -> i64 { within(s.backend, 4, CPU_MULTI) }
+pub fn Solver.boundary_used(s: Solver) -> i64 { within(s.boundary, 4, 0) }
+pub fn Solver.excitation_used(s: Solver) -> i64 { within(s.excitation, 3, 0) }
+pub fn Solver.density_used(s: Solver) -> i64 { within(s.density, 4, MEDIUM) }
+pub fn Solver.boundary_name(s: Solver) -> str { BOUNDARIES[s.boundary_used().to_u64()].clone() }
+pub fn Solver.excitation_name(s: Solver) -> str { EXCITATIONS[s.excitation_used().to_u64()].clone() }
+pub fn Solver.density_name(s: Solver) -> str { DENSITIES[s.density_used().to_u64()].clone() }
+
+/// Threads for a machine with `cores` of them.
+pub fn Solver.threads(s: Solver, cores: i64) -> i64 {
+    let have = if cores <= 0 { 4 } else { cores }
+    if s.cpu_threads <= 0 { have } else { std.num.clamp(s.cpu_threads, 1, std.num.max(have, 64)) }
+}
+
+/// Why these settings cannot be used, or nothing.
+pub fn Solver.wrong(s: Solver) -> str {
+    if s.start_ghz < 0.0 { return "Start frequency must be >= 0 GHz." }
+    if s.stop_ghz <= s.start_ghz { return "Stop frequency must be strictly greater than start frequency." }
+    if s.stop_ghz > 300.0 { return "Stop frequency exceeds supported 300 GHz ceiling." }
+    if s.points < 5 || s.points > 4001 { return "Frequency sweep points must be between 5 and 4001." }
+    if s.graded_ratio < 1.05 || s.graded_ratio > 3.0 { return "Graded mesh ratio must be between 1.05 and 3.0." }
+    if s.cell_mm <= 0.005 || s.cell_mm > 20.0 { return "Custom mesh cell size must be between 0.005 mm and 20 mm." }
+    if s.padding_mm < 0.2 || s.padding_mm > 100.0 { return "Airbox padding must be between 0.2 mm and 100 mm." }
+    if s.end_db >= -5.0 || s.end_db < -120.0 { return "Energy decay end criteria must be between -120 dB and -5 dB." }
+    if s.steps < 100 || s.steps > 500000 { return "Maximum timesteps must be between 100 and 500000." }
+    ""
+}
+
+priv fn option(choices: [str], value: str) -> i64 fails { Bad } {
+    for i in 0..choices.len() { if value == choices[i] { return i.to_i64() } }
+    fail Bad { why: "Unknown openEMS option: $value" }
+}
+
+fn copper(layer: i64) -> bool { layer >= 0 && layer < 128 && layer % 2 == 0 }
+
+/// Changes a setup as a request asks, or says why not. `gpus` are the machine's, `cores` its processors.
+pub fn Setup.apply(mut setup: Setup, p: Patch, gpus: [Gpu], cores: i64) fails { Bad } {
+    let g = setup.solver.clone()
+    if p.backend is .Some(b) {
+        let _ = option(["auto", "cpu", "gpu"], b)?
+        g.backend = if b == "cpu" { CPU_MULTI } else { GPU }
+        g.gpu_fallback = b == "auto"
+    }
+    if p.gpu_index is .Some(i) { g.gpu_index = i }
+    if p.gpu_name is .Some(name) {
+        let at = gpus.find_index({ d => d.name == name }) ?? fail Bad { why: "Unknown OpenCL device" }
+        if p.gpu_index is .None { g.gpu_index = at.to_i64() }
+    }
+    let named = !(p.gpu_name is .None) || !(p.gpu_index is .None)
+    let known = g.gpu_index >= 0 && g.gpu_index < gpus.len().to_i64()
+    let same = if p.gpu_name is .Some(name) { known && gpus[g.gpu_index.to_u64()].name == name } else { true }
+    if g.gpu_index < 0 || (named && (!known || !same)) { fail Bad { why: "Invalid OpenCL device selection" } }
+    if p.cpu_threads is .Some(n) { g.cpu_threads = n } else if g.backend_used() == CPU_SINGLE { g.cpu_threads = 1 }
+    if g.backend_used() < GPU { g.backend = if g.cpu_threads == 1 { CPU_SINGLE } else { CPU_MULTI } }
+    if p.start_ghz is .Some(v) { g.start_ghz = v }
+    if p.stop_ghz is .Some(v) { g.stop_ghz = v }
+    if p.points is .Some(v) { g.points = v }
+    if p.cell_mm is .Some(v) {
+        g.cell_mm = v
+        g.density = CUSTOM
+    }
+    if p.padding_mm is .Some(v) { g.padding_mm = v }
+    if p.graded_ratio is .Some(v) { g.graded_ratio = v }
+    if p.max_timesteps is .Some(v) { g.steps = v }
+    if p.end_criteria_db is .Some(v) { g.end_db = v }
+    if p.boundary is .Some(v) { g.boundary = option(BOUNDARIES, v)? }
+    if p.excitation is .Some(v) { g.excitation = option(EXCITATIONS, v)? }
+    if p.density is .Some(v) { g.density = option(DENSITIES, v)? }
+    for v in [g.start_ghz, g.stop_ghz, g.cell_mm, g.padding_mm, g.graded_ratio, g.end_db] {
+        if !std.f64.is_finite(v) { fail Bad { why: "Non-finite solver setting" } }
+    }
+    let wrong = g.wrong()
+    if !wrong.is_empty() { fail Bad { why: wrong } }
+    if g.cpu_threads < 0 || g.cpu_threads > std.num.max(64, cores) { fail Bad { why: "Invalid CPU thread count" } }
+    setup.solver = g
+
+    let find = p.auto_ports ?? false
+    if find && !p.ports.is_empty() { fail Bad { why: "Choose automatic or explicit ports" } }
+    if find || !p.ports.is_empty() { setup.ports = [] }
+    for q in p.ports {
+        let id = setup.ports.len().to_i64() + 1
+        setup.ports.push(Port {
+            id
+            name: if q.name.is_empty() { "Port $id" } else { q.name.clone() }
+            microstrip: q.microstrip
+            x: q.x_mm
+            y: q.y_mm
+            width: q.width_mm ?? 0.5
+            length: q.length_mm ?? 0.5
+            signal: q.signal_layer ?? 0
+            reference: q.reference_layer ?? 2
+            ohm: q.z0_ohm ?? 50.0
+            active: q.active ?? (id == 1)
+            net: q.net.clone()
+            uuid: q.source_uuid.clone()
+        })
+    }
+    if p.auto_ports is .Some(auto) {
+        if !auto && setup.ports.is_empty() { fail Bad { why: "Manual mode requires ports" } }
+    }
+    if setup.ports.len() > 64 { fail Bad { why: "Maximum of 64 ports" } }
+    for q in setup.ports {
+        let fits = std.f64.abs(q.x) <= 2200.0 && std.f64.abs(q.y) <= 2200.0 && q.width > 0.0 && q.width <= 2200.0 && q.length > 0.0 && q.length <= 2200.0 && q.ohm > 0.0 && q.ohm <= 1.0e9
+        if !fits || q.signal == q.reference || !copper(q.signal) || !copper(q.reference) {
+            fail Bad { why: "Invalid port coordinates, dimensions, impedance or copper layers" }
+        }
+    }
+}
+
+// ---- the file beside the board ----
+
+/// The file beside a board. None for a board that has no file yet.
+pub fn sidecar(board: str) -> str {
+    if board.is_empty() { return "" }
+    let from: u64 = 0
+    for i in 0..board.len() { if board.byte(i) == '/' || board.byte(i) == '\\' { from = i + 1 } }
+    let name: view str = board[from..board.len()]
+    let dot = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    if name == ".." { dot = 2 }
+    "${board[0..from + dot]}.kicad_ems"
+}
+
+priv struct Lines { out: std.bytes.Bytes, first: bool = true, indent: str }
+
+priv fn Lines.key(mut l: Lines, name: str) {
+    if !l.first { l.out.push_str(",") }
+    l.first = false
+    l.out.push_str("\n${l.indent}\"$name\": ")
+}
+
+priv fn Lines.int(mut l: Lines, name: str, v: i64) {
+    l.key(name)
+    l.out.push_str("$v")
+}
+
+priv fn Lines.num(mut l: Lines, name: str, v: f64) {
+    l.key(name)
+    kicad_doc.json_number.push(mut l.out, v)
+}
+
+priv fn Lines.yes(mut l: Lines, name: str, v: bool) {
+    l.key(name)
+    l.out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn Lines.text(mut l: Lines, name: str, v: str) {
+    l.key(name)
+    l.out.push_str(std.json.encode(v))
+}
+
+priv fn Lines.names(mut l: Lines, name: str, all: [str]) {
+    l.key(name)
+    if all.is_empty() {
+        l.out.push_str("[]")
+        return
+    }
+    l.out.push_str("[")
+    for i in 0..all.len() {
+        if i > 0 { l.out.push_str(",") }
+        l.out.push_str("\n${l.indent}  ${std.json.encode(all[i])}")
+    }
+    l.out.push_str("\n${l.indent}]")
+}
+
+priv fn number(s: Scope) -> i64 { match s { .Board => 0, .Items => 1, .Nets => 2 } }
+
+/// The file's text, keys in order as KiCad's library keeps them.
+pub fn Setup.text(s: Setup) -> str {
+    let l = Lines { out: std.bytes.Bytes.new(), indent: "  " }
+    l.out.push_str("{")
+    l.text("last_csxcad_xml_path", s.xml)
+    l.text("last_touchstone_path", s.touchstone)
+    l.key("ports")
+    if s.ports.is_empty() { l.out.push_str("[]") } else {
+        l.out.push_str("[")
+        l.indent = "      "
+        for i in 0..s.ports.len() {
+            let p = s.ports[i].clone()
+            l.out.push_str(if i > 0 { ",\n    {" } else { "\n    {" })
+            l.first = true
+            l.yes("active", p.active)
+            l.int("id", p.id)
+            l.num("impedance_ohm", p.ohm)
+            l.num("length_mm", p.length)
+            l.text("name", p.name)
+            l.text("net_name", p.net)
+            l.int("reference_layer", p.reference)
+            l.int("signal_layer", p.signal)
+            l.text("source_uuid", p.uuid)
+            l.int("type", if p.microstrip { 1 } else { 0 })
+            l.num("width_mm", p.width)
+            l.num("x_mm", p.x)
+            l.num("y_mm", p.y)
+            l.out.push_str("\n    }")
+        }
+        l.out.push_str("\n  ]")
+        l.indent = "  "
+        l.first = false
+    }
+    l.int("schema_version", s.version)
+    l.int("scope", number(s.scope))
+    l.names("selected_item_uuids", s.items)
+    l.names("selected_net_names", s.nets)
+    l.key("solver")
+    l.out.push_str("{")
+    l.indent = "    "
+    l.first = true
+    let g = s.solver.clone()
+    l.num("airbox_padding_mm", g.padding_mm)
+    l.int("backend", g.backend)
+    l.int("boundary_type", g.boundary)
+    l.int("cpu_threads", g.cpu_threads)
+    l.num("custom_cell_mm", g.cell_mm)
+    l.num("end_criteria_db", g.end_db)
+    l.int("excitation_type", g.excitation)
+    l.num("f_start_ghz", g.start_ghz)
+    l.num("f_stop_ghz", g.stop_ghz)
+    l.int("freq_points", g.points)
+    l.yes("gpu_auto_fallback", g.gpu_fallback)
+    l.int("gpu_device_index", g.gpu_index)
+    l.num("graded_mesh_ratio", g.graded_ratio)
+    l.int("max_timesteps", g.steps)
+    l.int("mesh_density", g.density)
+    l.text("openems_binary_path", g.binary)
+    l.yes("output_csxcad_xml", g.write_xml)
+    l.yes("output_field_dump", g.write_field)
+    l.yes("output_sparameters", g.write_s)
+    l.yes("output_touchstone", g.write_touchstone)
+    l.out.push_str("\n  }")
+    l.indent = "  "
+    l.yes("use_global_solver_settings", s.shared)
+    l.out.push_str("\n}\n")
+    l.out.to_str() ?? ""
+}
+
+priv fn kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number", .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object"
+    }
+}
+
+priv fn wanted(what: str, v: std.json.Value) -> Bad {
+    Bad { why: "[json.exception.type_error.302] type must be $what, but is ${kind(v)}" }
+}
+
+// Whole numbers may also be written with a point, or as true and false.
+priv fn int_of(v: std.json.Value, name: str, or: i64) -> i64 fails { Bad } {
+    let .Some(x) = v.get_view(name) else { return or }
+    if x.as_bool() is .Some(b) { return if b { 1 } else { 0 } }
+    if x.as_i64() is .Some(n) { return ((n + 2147483648) & 0xFFFFFFFF) - 2147483648 }
+    if x.as_f64() is .Some(d) { return std.f64.trunc(std.f64.clamp(d, -2147483648.0, 2147483647.0)).to_i64() }
+    fail wanted("number", x)
+}
+
+priv fn num_of(v: std.json.Value, name: str, or: f64) -> f64 fails { Bad } {
+    let .Some(x) = v.get_view(name) else { return or }
+    x.as_f64() ?? fail wanted("number", x)
+}
+
+priv fn yes_of(v: std.json.Value, name: str, or: bool) -> bool fails { Bad } {
+    let .Some(x) = v.get_view(name) else { return or }
+    x.as_bool() ?? fail wanted("boolean", x)
+}
+
+priv fn text_of(v: std.json.Value, name: str, or: str) -> str fails { Bad } {
+    let .Some(x) = v.get_view(name) else { return or.clone() }
+    x.as_str() ?? fail wanted("string", x)
+}
+
+priv fn names_of(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(name) is .Some(all) {
+        for i in 0..(if all.is_array() { all.len() } else { 0 }) {
+            if all.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } }
+        }
+    }
+    out
+}
+
+priv fn read_solver(mut s: Solver, v: std.json.Value) fails { Bad } {
+    if !v.is_object() { return }
+    s.backend = int_of(v, "backend", s.backend)?
+    s.cpu_threads = int_of(v, "cpu_threads", s.cpu_threads)?
+    s.gpu_index = int_of(v, "gpu_device_index", s.gpu_index)?
+    s.gpu_fallback = yes_of(v, "gpu_auto_fallback", s.gpu_fallback)?
+    s.binary = text_of(v, "openems_binary_path", s.binary)?
+    s.start_ghz = num_of(v, "f_start_ghz", s.start_ghz)?
+    s.stop_ghz = num_of(v, "f_stop_ghz", s.stop_ghz)?
+    s.points = int_of(v, "freq_points", s.points)?
+    s.excitation = int_of(v, "excitation_type", s.excitation)?
+    s.density = int_of(v, "mesh_density", s.density)?
+    s.cell_mm = num_of(v, "custom_cell_mm", s.cell_mm)?
+    s.graded_ratio = num_of(v, "graded_mesh_ratio", s.graded_ratio)?
+    s.padding_mm = num_of(v, "airbox_padding_mm", s.padding_mm)?
+    s.boundary = int_of(v, "boundary_type", s.boundary)?
+    s.end_db = num_of(v, "end_criteria_db", s.end_db)?
+    s.steps = int_of(v, "max_timesteps", s.steps)?
+    s.write_s = yes_of(v, "output_sparameters", s.write_s)?
+    s.write_touchstone = yes_of(v, "output_touchstone", s.write_touchstone)?
+    s.write_field = yes_of(v, "output_field_dump", s.write_field)?
+    s.write_xml = yes_of(v, "output_csxcad_xml", s.write_xml)?
+}
+
+/// Reads the file beside a board.
+pub fn read_setup(text: str) -> Setup fails { Bad } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { fail Bad { why: "[json.exception.parse_error.101] parse error" } } }
+    if !v.is_object() { fail Bad { why: "[json.exception.type_error.306] cannot use value() with ${kind(v)}" } }
+    let s = Setup { version: int_of(v, "schema_version", 1)? }
+    let scope = int_of(v, "scope", 0)?
+    s.scope = if scope == 1 { .Items } else if scope == 2 { .Nets } else { .Board }
+    s.items = names_of(v, "selected_item_uuids")
+    s.nets = names_of(v, "selected_net_names")
+    if v.get_view("ports") is .Some(all) {
+        for i in 0..(if all.is_array() { all.len() } else { 0 }) {
+            let .Some(q) = all.at_view(i) else { continue }
+            if !q.is_object() { continue }
+            let id = int_of(q, "id", s.ports.len().to_i64() + 1)?
+            s.ports.push(Port {
+                id
+                name: text_of(q, "name", "Port $id")?
+                microstrip: int_of(q, "type", 0)? == 1
+                x: num_of(q, "x_mm", 0.0)?
+                y: num_of(q, "y_mm", 0.0)?
+                width: num_of(q, "width_mm", 0.5)?
+                length: num_of(q, "length_mm", 0.5)?
+                signal: int_of(q, "signal_layer", 0)?
+                reference: int_of(q, "reference_layer", 2)?
+                ohm: num_of(q, "impedance_ohm", 50.0)?
+                active: yes_of(q, "active", false)?
+                net: text_of(q, "net_name", "")?
+                uuid: text_of(q, "source_uuid", "")?
+            })
+        }
+    }
+    s.shared = yes_of(v, "use_global_solver_settings", true)?
+    if v.get_view("solver") is .Some(x) { read_solver(mut s.solver, x)? }
+    s.touchstone = text_of(v, "last_touchstone_path", "")?
+    s.xml = text_of(v, "last_csxcad_xml_path", "")?
+    s
+}
+
+/// The solver settings of the program itself, from the text of its `pcbnew.json`.
+/// An entry of the wrong sort is passed over there.
+pub fn program_solver(config: str) -> Solver {
+    let s = Solver {}
+    let v = std.json.Value.parse(config) catch { std.json.Bad { .. } => { return s } }
+    let .Some(o) = v.get_view("openems") else { return s }
+    s.backend = int_of(o, "backend", s.backend) ?? s.backend
+    s.cpu_threads = int_of(o, "cpu_threads", 0) ?? 0
+    s.gpu_index = int_of(o, "gpu_device_index", 0) ?? 0
+    s.gpu_fallback = yes_of(o, "gpu_auto_fallback", true) ?? true
+    s.binary = text_of(o, "binary_path", "") ?? ""
+    s.start_ghz = num_of(o, "f_start_ghz", s.start_ghz) ?? s.start_ghz
+    s.stop_ghz = num_of(o, "f_stop_ghz", s.stop_ghz) ?? s.stop_ghz
+    s.points = int_of(o, "freq_points", s.points) ?? s.points
+    s.excitation = int_of(o, "excitation_type", 0) ?? 0
+    s.density = int_of(o, "mesh_density", s.density) ?? s.density
+    s.cell_mm = num_of(o, "custom_cell_mm", s.cell_mm) ?? s.cell_mm
+    s.graded_ratio = num_of(o, "graded_mesh_ratio", s.graded_ratio) ?? s.graded_ratio
+    s.padding_mm = num_of(o, "airbox_padding_mm", s.padding_mm) ?? s.padding_mm
+    s.boundary = int_of(o, "boundary_type", 0) ?? 0
+    s.end_db = num_of(o, "end_criteria_db", s.end_db) ?? s.end_db
+    s.steps = int_of(o, "max_timesteps", s.steps) ?? s.steps
+    s.write_s = yes_of(o, "output_sparameters", true) ?? true
+    s.write_touchstone = yes_of(o, "output_touchstone", true) ?? true
+    s.write_field = yes_of(o, "output_field_dump", true) ?? true
+    s.write_xml = yes_of(o, "output_csxcad_xml", true) ?? true
+    s
+}
