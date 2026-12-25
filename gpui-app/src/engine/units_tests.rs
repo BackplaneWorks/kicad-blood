@@ -46,6 +46,21 @@ fn a_part_placed_unit_by_unit() {
     let whole = sexpr::parse(&text).unwrap();
     assert_eq!(placed_units([&whole].into_iter(), &doc.unit_of(id).unwrap()), [1, 2, 3].into());
     assert_eq!(text.matches("SOIC-8_3.9x4.9mm").count(), 3);
+    // A copy of the part hangs on the cursor with the number it gets, all units with the same one.
+    let ids: Vec<u64> = whole.all("symbol").map(|s| doc.find(&s.get("uuid").unwrap().arg(0)).unwrap()).collect();
+    let clip = doc.copy_out(&ids, [0.; 2]).unwrap();
+    let numbers = crate::editors::tools::Numbers { copies: vec![("/11111111-1111-4111-8111-111111111111".into(), 0)], ..Default::default() };
+    let paste = Edit::Paste { text: clip, from: [0.; 2], to: [0., 50.8], numbers: Some(numbers) };
+    let names = |items: &[crate::canvas::Item]| {
+        let mut all: Vec<String> = items.iter().filter_map(|i| match &i.shape { crate::canvas::Shape::Strokes(.., t) if t.starts_with('U') => Some(t.clone()), _ => None }).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(names(&doc.ghost(&paste).unwrap()), ["U2A", "U2B", "U2C"]);
+    assert!(doc.text().unwrap() == text, "looking changes nothing");
+    let id = doc.apply(&paste).unwrap()[0];
+    assert_eq!(doc.unit_of(id).unwrap().reference, "U2");
+    doc.undo().unwrap();
     for _ in 0..3 {
         doc.undo().unwrap();
     }

@@ -507,6 +507,13 @@ impl Doc {
     /// What an edit would add, as it looks.
     pub(super) fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
         let board = self.kind == KB_DOC_BOARD;
+        if let (Edit::Paste { text, numbers: Some(numbers), .. }, false) = (edit, board) {
+            // As it is on the clipboard, with the numbers its parts will have.
+            let mut clip = Clip::parse(text)?;
+            let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+            self.renumber(&mut clip.items, numbers, &sheet)?;
+            return Ok(Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("This cannot be drawn")?.items().to_vec());
+        }
         let mut clip = Clip { board, ..Clip::default() };
         match self.rewrite(edit)? {
             Some(batch) => clip.items = batch.put,
