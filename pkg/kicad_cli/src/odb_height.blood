@@ -5,6 +5,7 @@ namespace kicad_cli.models3d_glb
 // a footprint-local height, including the model's rotation, scale and offset.
 fn projected_height(prims: [GlbPrim], m: [f64], sign: f64, mm: f32 = 1000.0) -> f64 {
     let highest = -1.0e20
+    let rough = -1.0e20
     for prim in prims {
         if prim.lines { continue }
         let pos = prim.positions.view_of()
@@ -13,10 +14,36 @@ fn projected_height(prims: [GlbPrim], m: [f64], sign: f64, mm: f32 = 1000.0) -> 
             // KiCad transforms single-precision vertices in millimetres.
             // Round before adding offsets, which can nearly cancel Z.
             let z = sign * (m[8]*(pos[i]*mm).to_f64() - m[9]*(pos[i+2]*mm).to_f64() + m[10]*(pos[i+1]*mm).to_f64())
-            if z > highest { highest = z }
+            if z > rough { rough = z }
+        }
+    }
+    for prim in prims {
+        if prim.lines { continue }
+        let pos = prim.positions.view_of()
+        for j in 0..(pos.len()/3) {
+            let i = j*3
+            let z = sign * (m[8]*(pos[i]*mm).to_f64() - m[9]*(pos[i+2]*mm).to_f64() + m[10]*(pos[i+1]*mm).to_f64())
+            if z < rough - 0.0001 { continue }
+            let exact = sign * (m[8]*millimetres(pos[i],mm) - m[9]*millimetres(pos[i+2],mm) + m[10]*millimetres(pos[i+1],mm))
+            if exact > highest { highest = exact }
         }
     }
     highest
+}
+
+// The mesh is stored in metres, which rounds once more than KiCad does. The shortest
+// number that is stored the same way stands for what it was before.
+priv fn millimetres(v: f32, mm: f32) -> f64 {
+    if mm == 1.0 { return v.to_f64() }
+    let x = v.to_f64()
+    // From six digits on, for what is never larger than some metres.
+    let unit: f64 = 1000000.0
+    while unit <= 100000000.0 {
+        let told = std.f64.round(x * unit) / unit
+        if std.f64.abs(told - x) <= std.f64.abs(x) * 0.00000013 { return (told * mm.to_f64()).to_f32().to_f64() }
+        unit *= 10.0
+    }
+    (v * mm).to_f64()
 }
 
 enum MeshStatus { Unstarted, Failed, Ready, RetryLegacy }
@@ -70,10 +97,17 @@ priv fn step_key(path: str, stem: str) -> str {
     "$folder/$stem"
 }
 
-priv fn project_steps(dir: str) -> ProjectSteps needs { std.sys.Fs } {
+priv fn project_steps(dir: str, stock: str = "") -> ProjectSteps needs { std.sys.Fs } {
     let index = ProjectSteps { by_folder: Map.new(), by_name: Map.new() }
+    note_steps(dir, mut index)
+    // The project's own come before those KiCad ships.
+    if !stock.is_empty() { note_steps(stock, mut index) }
+    move index
+}
+
+priv fn note_steps(dir: str, mut index: ProjectSteps) needs { std.sys.Fs } {
     let root = kicad_cli.paths.normalize(if dir.is_empty() { "." } else { dir.clone() })
-    if kicad_cli.paths.parent(root) == root { return index }
+    if kicad_cli.paths.parent(root) == root { return }
     let dirs: Vec<str> = [root]
     let i: u64 = 0
     while i < dirs.len() {
@@ -97,7 +131,6 @@ priv fn project_steps(dir: str) -> ProjectSteps needs { std.sys.Fs } {
             if !index.by_name.contains(stem) { index.by_name.insert(stem, path) }
         }
     }
-    move index
 }
 
 priv fn replacement(index: ProjectSteps, missing: str, companion: str) -> str {
@@ -117,6 +150,7 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
         if std.sys.Env.var(key) is .Some(value) { env.insert(key.clone(), value) }
         else if env.lookup("KICAD10_3DMODEL_DIR") is .Some(current) { env.insert(key.clone(), current) }
     }
+    let stock = env.lookup("KICAD10_3DMODEL_DIR") ?? ""
     let asm = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
         pcb: src.clone(), board_dir: dir.clone(), env, libraries, outside, include_dnp: true, anonymous_keys: true,
         include_hidden: false, substitute_step: !idf
@@ -132,7 +166,7 @@ pub fn odb_heights(src: str, dir: str, idf: bool = false) -> Map<str,i64> needs 
             let path = asm.placements[i].step_path.clone()
             let raw_name = asm.placements[i].raw_path.lower()
             if !idf && !asm.placements[i].embedded && (raw_name.ends_with(".wrl") || raw_name.ends_with(".wrz")) {
-                if local_steps is .None { local_steps = .Some(project_steps(dir)) }
+                if local_steps is .None { local_steps = .Some(project_steps(dir, stock)) }
                 if local_steps is .Some(catalog) { path = replacement(catalog, raw_name, path) }
             }
             if path.is_empty() && !kicad_cli.paths.absolute(dir) {
