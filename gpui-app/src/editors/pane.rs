@@ -1255,6 +1255,7 @@ impl KicadBloodPane {
     ) -> Self {
         let project = cx.new(ProjectManager::new);
         cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
+        cx.subscribe(&project, |this, _, _: &project::Typing, cx| this.enter(EditorMode::Project, cx)).detach();
         cx.subscribe(&project, |this, _, _: &project::ExportOlder, cx| {
             let opened = this.open_older(cx);
             this.say(opened);
@@ -2890,7 +2891,7 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::SaveAs => {
-                let result = self.save_as(self.mode(), PathBuf::from(value));
+                let result = self.save_under(PathBuf::from(value));
                 return self.say(result);
             }
             Ask::Property { id, fields, index } => {
@@ -2905,13 +2906,47 @@ impl KicadBloodPane {
         }
         let _ = (window, cx);
     }
+    /// Asks for the new name in the system's dialog. Without one it is typed in.
+    fn ask_save_as(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let mode = self.mode();
+        let old = self.sheet()?.doc.path().to_owned();
+        let answer = cx.prompt_for_new_path(old.parent().unwrap_or(Path::new(".")), old.file_name().and_then(|n| n.to_str()));
+        cx.spawn(async move |this, cx| {
+            let chosen = project::chosen(answer.await.map(|r| r.map(|p| p.map(|p| vec![p]))));
+            let _ = this.update(cx, |this, cx| {
+                // Another document may have come up meanwhile.
+                let same = this.mode() == mode && this.sheet().is_ok_and(|s| s.doc.path() == old);
+                match chosen {
+                    Ok(None) => return,
+                    _ if !same => this.message = Some(format!("{} is no longer shown, so it was not saved under another name", old.display())),
+                    Ok(Some(path)) => {
+                        let result = this.save_under(path);
+                        this.say(result);
+                        this.sync();
+                    }
+                    Err(e) => {
+                        this.ask(Ask::SaveAs, old.to_string_lossy());
+                        this.message = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+    /// Saves the shown document under the name a person gave, which may leave out its ending.
+    fn save_under(&mut self, path: PathBuf) -> Result<(), String> {
+        let path = with_ending_of(path, self.sheet()?.doc.path());
+        self.save_as(self.mode(), path)
+    }
     fn save_as(&mut self, mode: EditorMode, path: PathBuf) -> Result<(), String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         // By the name it has now, which another view may have changed.
         let _turn = sheet.doc.turn()?;
         let path = sheet.doc.path().parent().unwrap_or(Path::new(".")).join(path);
         if path.exists() && path != sheet.doc.path() {
-            return Err(format!("{} exists; choose another name", path.display()));
+            return Err(format!("{} exists, and Save As does not replace files. Choose another name", path.display()));
         }
         let plan = sheet.doc.path().with_extension("kicad_plan");
         sheet.doc.save_as(&path)?;
@@ -3297,11 +3332,9 @@ impl KicadBloodPane {
             }
             Undo => self.history(false)?,
             Redo => self.history(true)?,
+            Open => self.project.update(cx, |p, cx| p.ask_file(cx)),
             Save => self.save()?,
-            SaveAs => {
-                let path = self.sheet()?.doc.path().to_string_lossy().into_owned();
-                self.ask(Ask::SaveAs, path);
-            }
+            SaveAs => self.ask_save_as(cx)?,
             Cut | Copy => {
                 self.copy(command == Cut, cx)?;
             }
@@ -4586,6 +4619,15 @@ impl KicadBloodPane {
     }
 }
 
+/// `path` with the ending of `old`, unless it has that already.
+fn with_ending_of(mut path: PathBuf, old: &Path) -> PathBuf {
+    if let Some(ending) = old.extension().filter(|e| path.extension() != Some(e)) {
+        path.as_mut_os_string().push(".");
+        path.as_mut_os_string().push(ending);
+    }
+    path
+}
+
 fn tool_command(tool: ToolKind) -> Command {
     match tool {
         ToolKind::Select => Command::Cancel,
@@ -4644,6 +4686,7 @@ fn palette(id: &str) -> Option<Entry> {
     let mode = |m| Some(Act(UiAction::SwitchMode(m)));
     let export = |f| Some(Act(UiAction::Export(f)));
     Some(Run(match id {
+        "file.open" => Command::Open,
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
@@ -6194,6 +6237,14 @@ mod tests {
     use crate::canvas::{Item, Shape};
     // gpui exports a `test` macro of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_new_name_gets_the_ending_of_the_document() {
+        let named = |new: &str| with_ending_of(new.into(), Path::new("/a/old.kicad_pcb"));
+        assert_eq!(named("/a/new"), Path::new("/a/new.kicad_pcb"));
+        assert_eq!(named("/a/rev1.2"), Path::new("/a/rev1.2.kicad_pcb"));
+        assert_eq!(named("new.kicad_pcb"), Path::new("new.kicad_pcb"));
+    }
 
     #[test]
     #[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch"]

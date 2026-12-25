@@ -93,6 +93,8 @@ pub enum Command {
     SelectAll,
     Undo,
     Redo,
+    /// A file from the system's dialog, on every page.
+    Open,
     Save,
     SaveAs,
     Fit,
@@ -171,7 +173,7 @@ impl Command {
     /// These work on every page.
     pub fn of_panes(self) -> bool {
         use Command::*;
-        matches!(self, SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
+        matches!(self, Open | SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
     }
 }
 
@@ -239,6 +241,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "z") => Undo,
         (true, false, false, "y") => Redo,
         (true, true, false, "z") => Redo,
+        (true, false, false, "o") => Open,
         (true, false, false, "s") => Save,
         (true, true, false, "s") => SaveAs,
         (false, false, false, "home") | (true, false, false, "0") => Fit,

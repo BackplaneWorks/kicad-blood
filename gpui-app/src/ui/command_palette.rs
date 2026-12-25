@@ -77,6 +77,7 @@ impl CommandPaletteState {
 /// Default KiCad command catalog.
 pub fn default_commands() -> Vec<CommandEntry> {
     vec![
+        CommandEntry::new("file.open", "Open Project, Schematic, Board or Library...", "File", "Ctrl+O"),
         CommandEntry::new("file.save", "Save Document", "File", "Ctrl+S"),
         CommandEntry::new("file.save_as", "Save Document As...", "File", "Ctrl+Shift+S"),
         CommandEntry::new(
@@ -374,6 +375,7 @@ pub fn filter_commands<'a>(query: &str, commands: &'a [CommandEntry]) -> Vec<&'a
 
 fn command_icon(id: &str) -> Icon {
     match id {
+        "file.open" => Icon::Open,
         "file.save" => Icon::Save,
         "file.save_as" => Icon::SaveAs,
         "file.print" => Icon::Print,

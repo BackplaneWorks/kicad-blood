@@ -471,6 +471,8 @@ fn blank_board() -> Sexpr {
 pub struct Open(pub PathBuf);
 /// The project is wanted as a copy for an older KiCad.
 pub struct ExportOlder;
+/// There is no file dialog, so a path is typed on this page.
+pub struct Typing;
 
 #[derive(Clone, Copy, PartialEq)]
 enum New {
@@ -504,6 +506,7 @@ pub struct ProjectManager {
 
 impl EventEmitter<Open> for ProjectManager {}
 impl EventEmitter<ExportOlder> for ProjectManager {}
+impl EventEmitter<Typing> for ProjectManager {}
 
 impl Focusable for ProjectManager {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -694,7 +697,7 @@ impl ProjectManager {
     }
 
     /// Asks for a file that is there already.
-    fn ask_file(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ask_file(&mut self, cx: &mut Context<Self>) {
         if self.asking {
             return;
         }
@@ -727,7 +730,10 @@ impl ProjectManager {
                     Ok(Some(path)) if what == New::Open => cx.emit(Open(path)),
                     Ok(Some(path)) => this.named(what, &path.to_string_lossy(), cx),
                     Ok(None) => {}
-                    Err(e) => (this.naming, this.message) = (Some((what, typed)), Some(e)),
+                    Err(e) => {
+                        (this.naming, this.message) = (Some((what, typed)), Some(e));
+                        cx.emit(Typing);
+                    }
                 }
                 cx.notify();
             });
