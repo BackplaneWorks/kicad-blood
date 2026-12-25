@@ -37,6 +37,8 @@ pub struct Renewed {
     pub items: Vec<Sexpr>,
     /// The parts that change, and in what.
     pub parts: Vec<(String, BTreeSet<&'static str>)>,
+    /// The names of definitions that nothing on the sheet uses once the items are written.
+    pub spare: Vec<String>,
     /// Why others stay as they are.
     pub left: BTreeMap<String, BTreeSet<String>>,
 }
@@ -435,7 +437,35 @@ pub fn renew(tree: &Sexpr, meant: &dyn Fn(&Sexpr) -> bool, to: Option<&str>, lib
         }
     }
     done.items.extend(new.into_values());
+    if !done.items.is_empty() {
+        done.spare = spare(tree, &done.items);
+    }
     done
+}
+/// The definitions of `tree` that nothing needs with `items` written. What is named anywhere on the sheet,
+/// or is what another one derives from, is needed.
+fn spare(tree: &Sexpr, items: &[Sexpr]) -> Vec<String> {
+    fn words(n: &Sexpr, all: &mut HashSet<String>) {
+        match n {
+            Sexpr::Atom(_) => drop(all.insert(n.text())),
+            Sexpr::List(l) => l.iter().for_each(|n| words(n, all)),
+        }
+    }
+    let placed = |s: &&Sexpr| s.key() != "symbol" || s.get("lib_id").is_some();
+    let written: HashSet<String> = items.iter().filter(placed).map(|s| word(s, "uuid")).collect();
+    let mut named = HashSet::new();
+    let stay = tree.items().iter().filter(|n| n.key() != "lib_symbols" && !written.contains(&word(n, "uuid")));
+    stay.chain(items.iter().filter(placed)).for_each(|n| words(n, &mut named));
+    let now: Vec<&Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).collect();
+    let defs: BTreeMap<String, &Sexpr> = now.iter().copied().chain(items.iter().filter(|n| !placed(n))).map(|d| (d.arg(0), d)).collect();
+    let mut kept: Vec<&str> = defs.keys().filter(|d| named.contains(*d)).map(String::as_str).collect();
+    let mut needed = HashSet::new();
+    while let Some(name) = kept.pop() {
+        if needed.insert(name) && let Some((base, _)) = defs.get(name).and_then(|d| defs.get_key_value(&word(d, "extends"))) {
+            kept.push(base);
+        }
+    }
+    now.iter().map(|d| d.arg(0)).filter(|d| !needed.contains(d.as_str())).collect()
 }
 
 #[cfg(test)]

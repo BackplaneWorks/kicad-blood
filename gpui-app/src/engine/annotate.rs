@@ -129,10 +129,14 @@ fn rewritten(old: &str, new: &str) -> Result<Vec<Sexpr>, String> {
 impl Document {
     /// Write these items over the ones with the same UUIDs, as one step of the person's.
     pub fn rewrite(&mut self, label: &str, items: &[Sexpr]) -> Result<(), String> {
+        self.rewrite_without(label, items, &[])
+    }
+    /// The same, and the symbol definitions called `spare` go.
+    pub fn rewrite_without(&mut self, label: &str, items: &[Sexpr], spare: &[String]) -> Result<(), String> {
         self.mutate(Actor::Person, Step::Edit, |engine, id| {
             let mut items = items.to_vec();
             text_cache::prepare(&mut items, engine)?;
-            engine.put_items(id, label, items)
+            engine.put_items(id, label, items, spare)
         })?;
         Ok(())
     }
@@ -162,7 +166,7 @@ impl Document {
         let mut stepped = false;
         if let Some((_, new)) = here.first() {
             let items = rewritten(&before, new)?;
-            self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_items(id, "Annotate schematic", items.clone()))?;
+            self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_items(id, "Annotate schematic", items.clone(), &[]))?;
             stepped = true;
         }
         let mut done: Vec<(&Path, Vec<u8>)> = vec![];

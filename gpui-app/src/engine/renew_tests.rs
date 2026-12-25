@@ -155,6 +155,21 @@ fn any_symbol_can_take_the_place_of_another() {
     }
 }
 
+/// A definition goes with its last user, but not one that another derives from or that a variant names.
+#[test]
+fn definitions_without_a_use_go() {
+    let defs = r#"(symbol "A:R") (symbol "A:Old") (symbol "Base") (symbol "A:Kid" (extends "Base")) (symbol "A:Alt") (symbol "R_1")"#;
+    let part = |uuid: &str, more: &str| format!(r#"(symbol {more} (uuid "{uuid}"))"#);
+    let tree = sheet(defs, &[part("1", r#"(lib_id "A:Old")"#), part("2", r#"(lib_id "A:Kid")"#), part("3", r#"(lib_name "R_1") (lib_id "A:R") (instances (variant (symbol "A:Alt")))"#)]);
+    assert!(spare(&tree, &[]).is_empty());
+    let new = |t: &str| parse(t).unwrap();
+    assert_eq!(spare(&tree, &[new(&part("1", r#"(lib_id "A:R")"#))]), ["A:Old"]);
+    assert_eq!(spare(&tree, &[new(&part("2", r#"(lib_id "A:Old")"#))]), ["Base", "A:Kid"]);
+    assert_eq!(spare(&tree, &[new(&part("3", r#"(lib_id "A:R")"#))]), ["A:Alt", "R_1"]);
+    // What derives from it may be written in the same step.
+    assert_eq!(spare(&tree, &[new(&part("2", r#"(lib_id "A:R")"#)), new(r#"(symbol "A:R" (extends "Base"))"#)]), ["A:Kid"]);
+}
+
 /// The sheets in KICAD_TEST_SHEETS (with commas), as an update starts and with everything ticked. The results
 /// are saved beside each sheet, as `NAME.start` and `NAME.all`, for KiCad to read. With KICAD_TEST_CHANGE, as
 /// `A:R>B:R`, or for numbers that begin so `R>B:R`, those symbols are changed instead, as Change Symbols starts, and saved as `NAME.change`.
@@ -187,7 +202,7 @@ fn real_sheets_are_renewed_and_put_back() {
             if done.items.is_empty() {
                 continue;
             }
-            doc.rewrite("Update symbols", &done.items).unwrap();
+            doc.rewrite_without("Update symbols", &done.items, &done.spare).unwrap();
             let now = doc.text().unwrap();
             fs::write(path.with_extension(name), &now).unwrap();
             // Nothing is left to do.
@@ -196,6 +211,16 @@ fn real_sheets_are_renewed_and_put_back() {
             assert!(again.items.is_empty(), "{:?}", again.parts);
             doc.undo().unwrap();
             assert!(doc.text().unwrap() == was);
+            doc.redo().unwrap();
+            assert!(doc.text().unwrap() == now);
+            // It opens again, and holds no definition that nothing uses.
+            let copy = path.with_extension("copy.kicad_sch");
+            fs::write(&copy, &now).unwrap();
+            let same = crate::engine::Document::open(&copy).and_then(|mut d| d.text()).map(|t| t == now);
+            fs::remove_file(&copy).unwrap();
+            assert_eq!(same, Ok(true));
+            assert!(spare(&tree, &[]).is_empty());
+            doc.undo().unwrap();
         }
     }
 }

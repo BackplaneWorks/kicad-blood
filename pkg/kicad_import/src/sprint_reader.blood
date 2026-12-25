@@ -1,0 +1,241 @@
+namespace kicad_import
+
+// The binary files of Sprint Layout, versions 1 to 6. Newer ones have real numbers of 32 bits, older ones whole numbers.
+// This follows KiCad's reader (pcbnew/pcb_io/sprint_layout/sprint_layout_parser.cpp).
+
+const S_LINE: u64 = 1
+const S_PIN: u64 = 2
+const S_OUTLINE_TEXT: u64 = 3
+const S_POLY: u64 = 4
+const S_ROUND: u64 = 5
+const S_PATH: u64 = 6
+const S_TEXT: u64 = 7
+const S_LAND: u64 = 8
+
+/// What the name of a part says of the whole part.
+struct SprintPart { angle: f64 = 0.0, package: str = "", noted: bool = false, note: str = "" }
+
+/// One thing of a board. `outer` and `inner` are radii, half sizes or the far end of a line, whichever the kind needs, `width` a pen or an end angle.
+/// `across` and `down` mirror a text; `across` gives a pad its spokes. The middle of the strokes a text is drawn with is `middle`.
+/// `said` and `marked` tell that a text was there, though perhaps in letters nobody can read.
+struct SprintThing {
+    kind: u64, x: f64 = 0.0, y: f64 = 0.0, outer: f64 = 0.0, inner: f64 = 0.0, width: i64 = 0, layer: u64 = 0, shape: u64 = 0, owner: u64 = 0, start: i64 = 0
+    shown: bool = false, clear: i64 = 0, across: bool = false, down: bool = false, keepout: bool = false, turn: i64 = 0, plated: bool = false, open: bool = false
+    said: bool = false, text: str = "", marked: bool = false, mark: str = "", groups: Vec<u64> = [], points: Vec<(f64, f64)> = []
+    drawn: bool = false, middle: Option<(f64, f64)> = .None, part: Option<SprintPart> = .None
+}
+
+struct SprintSheet { wide: u64 = 0, high: u64 = 0, planes: [bool; 7], inside: bool = false, things: Vec<SprintThing> = [] }
+
+struct Sprint { d: Vec<u8>, at: u64 = 0, version: u64 = 0 }
+
+/// Whether the file starts as Sprint Layout's do.
+pub fn is_sprint(d: [u8]) -> bool { d.len() >= 8 && d[0] <= 6 && d[1] == 0x33 && d[2] == 0xaa && d[3] == 0xff }
+
+fn Sprint.skip(mut s: Sprint, n: u64) fails { Broken } {
+    if n > s.d.len() - s.at { fail broken("Unexpected end of Sprint Layout file") }
+    s.at += n
+}
+fn Sprint.byte(mut s: Sprint) -> u64 fails { Broken } { s.skip(1)?; s.d[s.at - 1].to_u64() }
+fn Sprint.two(mut s: Sprint) -> u64 fails { Broken } { s.skip(2)?; s.d[s.at - 2].to_u64() | s.d[s.at - 1].to_u64() << 8 }
+fn Sprint.four(mut s: Sprint) -> u64 fails { Broken } { s.skip(4)?; let i = s.at - 4; s.d[i].to_u64() | s.d[i + 1].to_u64() << 8 | s.d[i + 2].to_u64() << 16 | s.d[i + 3].to_u64() << 24 }
+fn Sprint.short(mut s: Sprint) -> i64 fails { Broken } { let v = s.two()?.to_i64(); if v >= 0x8000 { v - 0x10000 } else { v } }
+fn Sprint.whole(mut s: Sprint) -> i64 fails { Broken } { signed(s.four()?) }
+fn Sprint.count(mut s: Sprint) -> u64 fails { Broken } { if s.version >= 3 { s.four()? } else { s.two()? } }
+fn Sprint.number(mut s: Sprint) -> i64 fails { Broken } { if s.version >= 3 { s.whole()? } else { s.short()? } }
+fn Sprint.real(mut s: Sprint) -> f64 fails { Broken } { let low = s.four()?; std.f64.from_bits(low | s.four()? << 32) }
+
+/// A number of 32 bits, .None for one without end and what is no number.
+fn small_real(b: u64) -> Option<f64> {
+    let power = (b >> 23) & 0xff
+    if power == 255 { return .None }
+    let v = if power == 0 { (b & 0x7fffff).to_f64() * 0.0000000000000000000000000000000000000000000014012984643248171 } else { std.f64.from_bits((power + 896) << 52 | (b & 0x7fffff) << 29) }
+    .Some(if b >> 31 == 1 { -v } else { v })
+}
+
+/// The nearest number of 32 bits.
+fn to_small(v: f64) -> f64 {
+    if std.f64.abs(v) < 0.00000000000000000000000000000000001 { return v }
+    let b = std.f64.to_bits(v)
+    let (rest, cut) = (b & 0x1fffffff, b >> 29)
+    if rest > 0x10000000 || (rest == 0x10000000 && cut & 1 == 1) { cut += 1 }
+    std.f64.from_bits(cut << 29)
+}
+
+/// A coordinate; those that are no usual number are KiCad's to judge.
+fn Sprint.coord(mut s: Sprint) -> f64 fails { Broken } {
+    if s.version >= 5 { return small_real(s.four()?) ?? fail broken("") }
+    if s.version >= 3 { to_small(s.whole()?.to_f64()) } else { s.short()?.to_f64() }
+}
+
+const CYRILLIC: [u64; 64] = [
+    0x402, 0x403, 0x201a, 0x453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030, 0x409, 0x2039, 0x40a, 0x40c, 0x40b, 0x40f, 0x452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0, 0x2122, 0x459, 0x203a, 0x45a, 0x45c, 0x45b, 0x45f
+    0xa0, 0x40e, 0x45e, 0x408, 0xa4, 0x490, 0xa6, 0xa7, 0x401, 0xa9, 0x404, 0xab, 0xac, 0xad, 0xae, 0x407, 0xb0, 0xb1, 0x406, 0x456, 0x491, 0xb5, 0xb6, 0xb7, 0x451, 0x2116, 0x454, 0xbb, 0x458, 0x405, 0x455, 0x457
+]
+
+/// Letters: UTF-8, or else Windows' Cyrillic ones, or its Western ones when only German letters are among them.
+fn sprint_words(d: [u8]) -> str fails { Broken } {
+    if d.any({ c => c == 0 }) { fail broken("") }
+    if (try std.text.from_utf8_slice(d)).ok() is .Some(s) { return s.clone() }
+    let german = true
+    for c in d { if c >= 0x80 && !(c == 0xc4 || c == 0xd6 || c == 0xdc || c == 0xe4 || c == 0xf6 || c == 0xfc || c == 0xdf) { german = false } }
+    let out = std.bytes.Bytes.new()
+    for c in d {
+        let v = c.to_u64()
+        // One byte is no letter, and a text with it none.
+        if !german && v == 0x98 { return "" }
+        put_letter(mut out, if german || v < 0x80 { v } else if v >= 0xc0 { v - 0xc0 + 0x410 } else { CYRILLIC[v - 0x80] })
+    }
+    out.into_str_lossy()
+}
+
+/// The bytes of a text in a field of `room` bytes.
+fn Sprint.field(mut s: Sprint, room: u64) -> Vec<u8> fails { Broken } {
+    let n = std.num.min(s.byte()?, room)
+    s.skip(room)?
+    s.d[s.at - room..s.at - room + n].to_vec()
+}
+
+fn Sprint.words(mut s: Sprint) -> Vec<u8> fails { Broken } {
+    let n = s.four()?
+    if n > 100000 { fail broken("Invalid string length in Sprint Layout file") }
+    s.skip(n)?
+    s.d[s.at - n..s.at].to_vec()
+}
+
+fn SprintThing.say(mut t: SprintThing, d: [u8]) fails { Broken } { t.said = !d.is_empty(); t.text = sprint_words(d)? }
+
+fn Sprint.points(mut s: Sprint, mut t: SprintThing) fails { Broken } {
+    let n = s.count()?
+    if n > 1000000 { fail broken("Too many points in Sprint Layout object") }
+    for _ in 0..n {
+        if s.version >= 5 {
+            let (a, b) = (s.four()?, s.four()?)
+            // KiCad steps back over a corner without a usual X, and so meets it again until it has counted them all.
+            let power = (a >> 23) & 0xff
+            if power == 255 || (power == 0 && a & 0x7fffffff != 0) { s.at -= 8; return }
+            t.points.push((small_real(a) ?? 0.0, small_real(b) ?? fail broken("")))
+        } else { let x = s.coord()?; t.points.push((x, s.coord()?)) }
+    }
+}
+
+fn Sprint.thing(mut s: Sprint, depth: u64) -> SprintThing fails { Broken } {
+    if depth > 200 { fail broken("") }
+    let kid = depth > 0
+    let t = SprintThing { kind: s.byte()? }
+    if t.kind == 0 || t.kind > 8 { fail broken("Unknown object type ${t.kind} in Sprint Layout file") }
+    t.x = s.coord()?; t.y = s.coord()?; t.outer = s.coord()?; t.inner = s.coord()?
+    t.width = s.number()?
+    s.skip(1)?
+    t.layer = s.byte()?; t.shape = s.byte()?
+    if s.version >= 5 {
+        s.skip(4)?
+        t.owner = s.two()?
+        s.skip(1)?
+        t.start = s.whole()?
+        s.skip(5)?
+        t.shown = s.byte()? != 0
+        t.clear = s.whole()?
+        s.skip(5)?
+        t.across = s.byte()? != 0; t.down = s.byte()? != 0; t.keepout = s.byte()? != 0
+        t.turn = s.whole()?
+        t.plated = s.byte()? != 0; t.open = s.byte()? != 0
+        s.skip(18)?
+        if !kid {
+            t.say(s.words()?)?
+            let mark = s.words()?
+            t.marked = !mark.is_empty()
+            t.mark = sprint_words(mark)?
+        }
+    } else if s.version == 4 {
+        s.skip(7)?
+        t.start = s.whole()?
+        s.skip(5)?
+        t.shown = s.byte()? != 0
+        t.clear = s.whole()?
+        s.skip(9)?
+        t.across = s.byte()? != 0; t.down = s.byte()? != 0; t.keepout = s.byte()? != 0
+        s.skip(18)?
+        if !kid { t.say(s.words()?)? }
+    } else if t.kind == S_OUTLINE_TEXT {
+        t.say(s.field(15)?)?
+        s.skip(7)?
+        t.turn = s.short()?
+        s.skip(if s.version == 3 { 25 } else { 10 })?
+    } else if s.version == 3 {
+        s.skip(23)?
+        t.start = s.whole()?
+        s.skip(3)?
+        t.across = s.byte()? != 0; t.down = s.byte()? != 0
+        s.skip(1)?
+        t.clear = s.whole()?
+        s.skip(13)?
+    } else { s.skip(35)? }
+    if s.version >= 2 && !kid {
+        let n = s.count()?
+        if n > 100000 { fail broken("Too many groups in Sprint Layout object") }
+        for _ in 0..n { t.groups.push(s.count()?) }
+    }
+    match t.kind {
+        4 | 6 => s.points(mut t)?,
+        2 => { if s.version >= 5 { s.points(mut t)? } else if s.version >= 3 { s.skip(4)? } }
+        8 => { if s.version >= 5 { s.points(mut t)? } }
+        7 => s.strokes(mut t, depth)?,
+        _ => {}
+    }
+    t
+}
+
+/// The strokes a text was drawn with, of which only the middle counts, and what the text says of its part.
+fn Sprint.strokes(mut s: Sprint, mut t: SprintThing, depth: u64) fails { Broken } {
+    let n = s.four()?
+    if n > 10000 { fail broken("Too many text children in Sprint Layout object") }
+    let (x, y, many): (f64, f64, u64) = (0.0, 0.0, 0)
+    for _ in 0..n {
+        let k = s.thing(depth + 1)?
+        if k.kind == S_PATH { for p in k.points { x += p.0; y += p.1; many += 1 } }
+        else if k.kind == S_LINE { x += k.x; y += k.y; x += k.outer; y += k.inner; many += 2 }
+    }
+    t.drawn = n > 0
+    if many > 0 { t.middle = .Some((to_small(x / many.to_f64()), to_small(y / many.to_f64()))) }
+    if s.version < 6 || t.shape != 1 { return }
+    s.skip(9)?
+    let p = SprintPart { angle: s.real()? }
+    // Angles too small or too large for a usual number are KiCad's to write.
+    let size = std.f64.abs(p.angle)
+    if size != 0.0 && !(size > 0.0000000000000000000000000000001 && size < 1000000000000.0) { fail broken("") }
+    p.package = sprint_words(s.words()?)?
+    let note = s.words()?
+    p.noted = !note.is_empty()
+    p.note = sprint_words(note)?
+    s.skip(1)?
+    t.part = .Some(p)
+}
+
+fn Sprint.sheet(mut s: Sprint) -> SprintSheet fails { Broken } {
+    let out = SprintSheet { planes: [false, false, false, false, false, false, false] }
+    if s.version >= 3 { s.skip(35)? }
+    out.wide = s.four()?; out.high = s.four()?
+    if s.version >= 3 {
+        for i in 0..7u64 { out.planes[i] = s.byte()? != 0 }
+        if s.version >= 5 { s.skip(479)?; out.inside = s.byte()? != 0 } else { s.skip(if s.version == 4 { 471 } else { 463 })? }
+    }
+    let n = s.count()?
+    if n > 1000000 { fail broken("Too many objects in Sprint Layout board") }
+    for _ in 0..n { out.things.push(s.thing(0)?) }
+    if s.version >= 3 { for t in out.things { if t.kind == S_PIN || t.kind == S_LAND { let k = s.four()?; s.skip(4 * k)? } } }
+    out
+}
+
+/// The first board of a file, all of which must be sound.
+fn read_sprint_file(move d: Vec<u8>) -> (u64, SprintSheet) fails { Broken } {
+    let s = Sprint { d: move d }
+    s.version = s.d[0].to_u64()
+    s.at = 4
+    let n: u64 = 1
+    if s.version >= 3 { n = s.four()?; if n == 0 || n > 100 { fail broken("Invalid board count in Sprint Layout file") } }
+    let first = s.sheet()?
+    for _ in 1..n { let _ = s.sheet()? }
+    if s.version >= 4 { s.skip(4 + 3 * 101)?; let _ = s.words()? }
+    (s.version, first)
+}

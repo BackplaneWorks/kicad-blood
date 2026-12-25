@@ -604,14 +604,15 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
                 }
             }
         }
-        let span: i64 = if line_idxs.len() > 1 && max_y >= min_y { std.num.max(max_y - min_y + 1, 1) } else { 1 }
+        let span: i64 = if line_idxs.len() > 1 && max_y > min_y { max_y - min_y } else { 1 }
+        let last_row = (line_idxs.len() - 1).to_i64()
         for ri in 0..t.outlines.len() {
             let ring = t.outlines[ri]
             if ring.len() < 3 { continue }
             let sidx = if line_idxs.len() == 1 {
                 line_idxs[0]
             } else {
-                let band = ((ring_ys[ri] - min_y) * line_idxs.len().to_i64()) / span
+                let band = ((ring_ys[ri] - min_y) * last_row + span / 2) / span
                 let bi = std.num.min(std.num.max(band, 0).to_u64(), line_idxs.len() - 1)
                 line_idxs[bi]
             }
@@ -2517,6 +2518,11 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
     for l in fp.lines {
         let a = fp_local_pt(fp,l.x1,l.y1)
         let z = fp_local_pt(fp,l.x2,l.y2)
+        if a.x > z.x || (a.x == z.x && a.y > z.y) {
+            let tmp = a
+            a = z
+            z = tmp
+        }
         art.push("L ${l.width_nm} ${a.x} ${a.y} ${z.x} ${z.y}")
     }
     for r in fp.rects {
@@ -2890,8 +2896,9 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
                         extra.push(kicad_cli.model.Pt { x:end.x+kicad_plot.near(far*std.f64.cos(theta)),
                                                        y:end.y+kicad_plot.near(far*std.f64.sin(theta)) })
                     }
-                    min_x = std.num.min(min_x,end.x); max_x = std.num.max(max_x,end.x)
-                    min_y = std.num.min(min_y,end.y); max_y = std.num.max(max_y,end.y)
+                    let hw = art.width / 2
+                    min_x = std.num.min(min_x, end.x - hw); max_x = std.num.max(max_x, end.x + hw)
+                    min_y = std.num.min(min_y, end.y - hw); max_y = std.num.max(max_y, end.y + hw)
                 }
             }
         }
@@ -5161,4 +5168,36 @@ test "odb hidden footprint text resolves per component and paste retains anchor 
     let join = false
     for pt in paths[0] { if pt.x == -330000 && pt.y == 115000 { join = true } }
     assert join
+}
+
+test "odb package_key canonicalizes fp_line endpoints and multiline outline text uses pitch rounding" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb (version 20240101)
+        (footprint "R_0402" (layer "B.Cu") (at 10 10 90)
+          (fp_line (start -0.15 -0.38) (end 0.15 -0.38) (stroke (width 0.12)) (layer "B.SilkS"))
+          (pad "1" smd rect (at -0.5 0 90) (size 0.5 0.6) (layers "B.Cu")))
+        (footprint "R_0402" (layer "B.Cu") (at 20 20 90)
+          (fp_line (start 0.15 -0.38) (end -0.15 -0.38) (stroke (width 0.12)) (layer "B.SilkS"))
+          (pad "1" smd rect (at -0.5 0 90) (size 0.5 0.6) (layers "B.Cu"))))"#, "test")
+    assert package_key(board.footprints[0]) == package_key(board.footprints[1])
+
+    let t = kicad_cli.model.GrText {
+        text: "ROW0\nROW1\nROW2\nROW3", layer: "F.SilkS",
+        x: 0, y: 0, angle_mdeg: 0, stored_angle_mdeg: 0, part_angle: 0.0,
+        size_x_nm: 1000000, size_y_nm: 1000000, thickness_nm: 150000,
+        flags: 0, is_field: false, unlocked: false, knockout: false,
+        outlines: [
+            [kicad_cli.model.Pt { x: 0, y: 0 }, kicad_cli.model.Pt { x: 100, y: 0 }, kicad_cli.model.Pt { x: 100, y: 100 }],
+            [kicad_cli.model.Pt { x: 0, y: 2500000 }, kicad_cli.model.Pt { x: 100, y: 2500000 }, kicad_cli.model.Pt { x: 100, y: 2500100 }],
+            [kicad_cli.model.Pt { x: 0, y: 4550000 }, kicad_cli.model.Pt { x: 100, y: 4550000 }, kicad_cli.model.Pt { x: 100, y: 4550100 }],
+            [kicad_cli.model.Pt { x: 0, y: 7500000 }, kicad_cli.model.Pt { x: 100, y: 7500000 }, kicad_cli.model.Pt { x: 100, y: 7500100 }],
+        ],
+    }
+    let body = std.bytes.Bytes.new()
+    let syms = sym_new()
+    let strings = sym_new()
+    let fc: u64 = 0
+    emit_text_lines(mut body, mut syms, mut strings, mut fc, "", "", t, 0, "", 5000)
+    let out = body.to_str() ?? ""
+    // Row 2 dot at y=4.55mm (above 5.0mm center, below 3.75mm midpoint) must map to ROW2 (index 2)
+    assert out.contains(";0=2\n")
 }

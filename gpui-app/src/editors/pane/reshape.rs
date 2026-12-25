@@ -116,8 +116,8 @@ impl KicadBloodPane {
         let tools = &mut self.sheet()?.tools;
         let (layer, ids) = (tools.layer.clone(), tools.selection.iter().copied().collect());
         let form = match to {
-            To::Polygon => Form::Polygon { line: false },
-            To::Outline => Form::Polygon { line: true },
+            To::Polygon => Form::Polygon { line: false, width: None },
+            To::Outline => Form::Polygon { line: true, width: None },
             To::Zone => Form::Zone { spec: ZoneSpec { keepout: None, ..tools.zone.clone() } },
             To::RuleArea => Form::Zone { spec: ZoneSpec { keepout: Some(tools.zone.keepout.clone().unwrap_or_else(Keepout::default)), ..tools.zone.clone() } },
             To::Lines => Form::Lines,
@@ -125,7 +125,7 @@ impl KicadBloodPane {
             To::Arc => Form::Arc,
         };
         let net = tools.zone.net.clone();
-        let n = self.apply(&[Edit::Convert { ids, to: form, layer: layer.clone(), keep }])?.len();
+        let n = self.apply(&[Edit::Convert { ids, to: form, layer: layer.clone(), keep, around: None }])?.len();
         let s = if n == 1 { "" } else { "s" };
         self.message = Some(match to {
             To::Polygon | To::Outline => format!("{n} polygon{s} on {layer}"),
@@ -224,10 +224,11 @@ impl KicadBloodPane {
             return Err("Select a wire, or point at it where it is to come apart".into());
         }
         let wires = sheet.doc.wires(&ids)?;
+        let labels = sheet.doc.wire_labels(&ids)?;
         let [a, b] = wires[0];
         let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
         let at = sheet.view.cursor.map_or(middle, |c| sheet.view.snap(c));
-        sheet.tools.part(ids, wires, at, slice);
+        sheet.tools.part(ids, wires, labels, at, slice);
         self.message = Some(if slice { "Click where the loose end is to go. Esc leaves the wire whole" } else { "Click for each corner. A double click ends it, Esc keeps the corners made so far" }.into());
         Ok(())
     }

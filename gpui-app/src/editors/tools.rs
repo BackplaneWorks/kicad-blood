@@ -158,6 +158,9 @@ pub enum Form {
     Polygon {
         #[serde(default)]
         line: bool,
+        /// Drawn this wide instead, in mm.
+        #[serde(default)]
+        width: Option<f64>,
     },
     Zone {
         #[serde(default)]
@@ -365,6 +368,9 @@ pub enum Edit {
         layer: String,
         #[serde(default)]
         keep: bool,
+        /// Polygons and zones only: around all of it and its line widths, with this gap in mm.
+        #[serde(default)]
+        around: Option<f64>,
     },
     /// Outlines with fewer corners, lines whose ends meet, or outlines around. Boards only.
     Mend { ids: Vec<u64>, how: Mend },
@@ -482,6 +488,14 @@ pub enum GraphicKind {
     Ellipse,
     EllipseArc,
     Poly,
+}
+
+/// What a click on the free end of something on a sheet begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starts {
+    Wire,
+    Bus,
+    Line,
 }
 
 /// What a label or text on a sheet can be changed to.
@@ -658,6 +672,10 @@ pub trait Picker {
     fn stack_fits(&mut self, _net: &str, _stack: &Stack, _steps: usize) -> bool {
         true
     }
+    /// The free end of `item` at `at`, or that close to `raw`, and what a click there begins.
+    fn loose_end(&mut self, _item: u64, _raw: XY, _at: XY) -> Option<(XY, Starts)> {
+        None
+    }
     /// These with what is only selected together with them.
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
@@ -713,7 +731,8 @@ enum Phase {
     /// What is on the clipboard follows the cursor, held by `from`.
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
     /// Where wires come apart follows the cursor. `bends` are the corners made before it.
-    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, bends: Vec<XY>, slice: bool },
+    /// `labels` are on them: which, on which wire, where.
+    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, labels: Vec<(u64, usize, XY)>, at: XY, bends: Vec<XY>, slice: bool },
     /// The selection turns with the pointer, or to the angle that is typed.
     Turning(Box<Rotation>),
     /// Vertices fixed so far; the free end follows the cursor.
@@ -740,6 +759,12 @@ pub struct Tools {
     phase: Phase,
     /// The mouse drags with wires joined, as KiCad does on sheets, instead of moving.
     pub keeps_wires: bool,
+    /// A click on a free end starts a wire there.
+    pub self_starting: bool,
+    /// The tool in hand came with such a click and goes once the wire is drawn.
+    once: bool,
+    /// The free end under the pointer.
+    pub start: Option<(XY, Starts)>,
     /// How what is carried or pasted is held, once `R` or `F` changed that.
     twist: Option<Twist>,
     /// What is in the hand on a sheet as the engine draws it with this twist.
@@ -821,6 +846,9 @@ impl Default for Tools {
             mode: Mode::Select,
             phase: Phase::Idle,
             keeps_wires: false,
+            self_starting: false,
+            once: false,
+            start: None,
             pulled: None,
             held: None,
             free: false,
@@ -916,6 +944,29 @@ pub fn parted(lines: &[[XY; 2]], at: XY, to: &[XY], slice: bool) -> Vec<(XY, Vec
             (was, parts)
         })
         .collect()
+}
+
+/// Where a label on a wire is when that comes apart at `place` and has corners at `to`: it stays while its part
+/// of the wire goes through there, else it is at the closest point of it. At the ends of the whole it stays.
+pub fn label_after(label: XY, [a, b]: [XY; 2], place: XY, to: &[XY]) -> XY {
+    let far = |p: XY, q: XY| (p[0] - q[0]).hypot(p[1] - q[1]);
+    let near = |p: XY, a: XY, b: XY| {
+        let (v, w) = (sub(b, a), sub(p, a));
+        let long = v[0] * v[0] + v[1] * v[1];
+        let t = if long > 0. { ((v[0] * w[0] + v[1] * w[1]) / long).clamp(0., 1.) } else { 0. };
+        // To what a sheet holds. Closer than that it is on the wire.
+        let q = [0, 1].map(|i| ((a[i] + v[i] * t) * 1e4).round() / 1e4);
+        if far(p, q) < 1.5e-4 { p } else { q }
+    };
+    let Some(first) = to.first().filter(|_| far(label, a) > 1e-4 && far(label, b) > 1e-4) else { return label };
+    if far(label, a) <= far(place, a) + 1e-4 {
+        return near(label, a, *first);
+    }
+    match to.get(1) {
+        // A second corner is made in the piece it was on, which moved by as much as the first.
+        Some(second) => near([0, 1].map(|i| label[i] + first[i] - place[i]), *first, *second),
+        None => near(label, *first, b),
+    }
 }
 
 /// `text` with its last number one higher, as many digits wide, as KiCad counts labels on.
@@ -1045,6 +1096,8 @@ impl Tools {
     }
     pub fn set_mode(&mut self, mode: Mode) {
         self.each = None;
+        self.once = false;
+        self.start = None;
         self.phase = Phase::Idle;
         self.lead = None;
         self.pair_lead = None;
@@ -1072,6 +1125,7 @@ impl Tools {
         if self.busy() {
             self.leave_steps();
             self.phase = Phase::Idle;
+            self.leave_once();
         } else if self.mode != Mode::Select {
             self.mode = Mode::Select;
         } else {
@@ -1083,6 +1137,12 @@ impl Tools {
     fn leave_steps(&mut self) {
         if matches!(self.phase, Phase::Stepping { routed: true, .. }) {
             self.mode = Mode::Route;
+        }
+    }
+    /// The wire that a click on a free end began is done, and its tool with it.
+    fn leave_once(&mut self) {
+        if std::mem::take(&mut self.once) {
+            self.mode = Mode::Select;
         }
     }
     fn ids(&self) -> Vec<u64> {
@@ -1174,10 +1234,10 @@ impl Tools {
         matches!(&self.phase, Phase::Part { bends, .. } if !bends.is_empty())
     }
     /// These wires come apart; the place follows the cursor until a click.
-    pub fn part(&mut self, ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool) {
+    pub fn part(&mut self, ids: Vec<u64>, wires: Vec<[XY; 2]>, labels: Vec<(u64, usize, XY)>, at: XY, slice: bool) {
         self.set_mode(Mode::Select);
         self.selection = ids.iter().copied().collect();
-        self.phase = Phase::Part { ids, wires, at, bends: vec![], slice };
+        self.phase = Phase::Part { ids, wires, labels, at, bends: vec![], slice };
     }
     pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
@@ -2141,8 +2201,19 @@ impl Tools {
     pub fn up(&mut self, at: XY, doc: &mut dyn Picker) -> Vec<Edit> {
         self.cursor = at;
         match self.phase.clone() {
-            Phase::Pressed { with, mods, .. } => {
+            Phase::Pressed { hit, with, mods, .. } => {
                 self.phase = Phase::Idle;
+                let ready = self.self_starting && self.mode == Mode::Select && mods == Mods::default();
+                if let Some((from, starts)) = hit.filter(|_| ready).and_then(|id| doc.loose_end(id, self.grabbed, at)) {
+                    self.selection.clear();
+                    self.set_mode(match starts {
+                        Starts::Line => Mode::Graphic(GraphicKind::Line),
+                        other => Mode::Wire { bus: other == Starts::Bus },
+                    });
+                    self.once = true;
+                    self.phase = Phase::Path { points: vec![from] };
+                    return vec![];
+                }
                 self.select(with, mods);
                 vec![]
             }
@@ -2184,6 +2255,9 @@ impl Tools {
             _ => true,
         };
         all.iter().filter(|g| wide(g)).copied().collect()
+    }
+    pub fn on_grip(&self, at: XY, reach: f64) -> bool {
+        self.grip_at(at, reach).is_some()
     }
     fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
         let shown = self.grips(reach);
@@ -2261,6 +2335,11 @@ impl Tools {
 
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
+        let done = self.finished();
+        self.leave_once();
+        done
+    }
+    fn finished(&mut self) -> Vec<Edit> {
         if self.each.is_some() {
             self.cancel();
             return vec![];
@@ -2406,6 +2485,14 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
+            Phase::Idle if self.start.is_some() && self.mode == Mode::Select => self.start.iter().map(|&(at, starts)| {
+                let name = match starts {
+                    Starts::Wire => "Wires",
+                    Starts::Bus => "Buses",
+                    Starts::Line => "Notes",
+                };
+                item(color(name), Shape::Circle(at, 7. * hair, 1.5 * hair))
+            }).collect(),
             Phase::Idle | Phase::Path { .. } if self.seen && matches!(self.mode, Mode::Unfold { .. }) => {
                 let Mode::Unfold { at, label, .. } = &self.mode else { return vec![] };
                 let (mut path, label) = match (&self.phase, label) {
@@ -2511,12 +2598,20 @@ impl Tools {
             Phase::Paste { shapes, from, .. } => {
                 self.held_shapes(shapes.iter(), sub(self.cursor, *from)).collect()
             }
-            Phase::Part { wires, at, bends, slice, .. } => {
+            Phase::Part { wires, labels, at, bends, slice, .. } => {
                 let corners: Vec<XY> = bends.iter().copied().chain([self.cursor]).collect();
                 let halves = parted(wires, *at, &corners, *slice);
                 let mut out: Vec<Item> = halves.iter().flat_map(|p| &p.1).flat_map(|half| run(half, 1.5 * hair, 0xffe14dff)).collect();
                 // The wire is still drawn whole under this, so its new ends are marked.
                 out.extend(halves.iter().flat_map(|p| p.1.windows(2).flat_map(|w| [w[0][1], w[1][0]])).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
+                for (label, wire, was) in labels.iter().filter(|_| !*slice) {
+                    let (place, parts) = &halves[*wire];
+                    let to: Vec<XY> = parts[1..].iter().map(|p| p[0]).collect();
+                    let by = sub(label_after(*was, wires[*wire], *place, &to), *was);
+                    if by != [0.; 2] {
+                        out.extend(items.iter().filter(|i| i.id == *label).map(|i| Item { id: 0, shape: shifted(&i.shape, by), color: (i.color & !0xff) | 0xb0, ..*i }));
+                    }
+                }
                 out
             }
             Phase::Pairing { legs, drawn, vias, spans, .. } => {
@@ -2742,6 +2837,24 @@ mod tests {
         // Several come apart in the middle and move alike.
         let two = [one[0], [[0., 5.], [20., 5.]]];
         assert_eq!(parted(&two, [9., 9.], &[[5., 1.]], false)[1], ([10., 5.], vec![[[0., 5.], [10., 6.]], [[10., 6.], [20., 5.]]]));
+        // A label keeps its place on its own part of the wire, and is held at the end of it or beside.
+        let label = |x: f64, to: &[XY]| label_after([x, 0.], one[0], [4., 0.], to);
+        assert_eq!([label(3., &[[6., 0.]]), label(3., &[[2., 0.]]), label(3., &[[4., 4.]])], [[3., 0.], [2., 0.], [1.5, 1.5]]);
+        assert_eq!([label(6., &[[8., 0.]]), label(6., &[[8., 0.], [5., 0.]]), label(6., &[[5., 0.]])], [[8., 0.], [8., 0.], [6., 0.]]);
+        // What KiCad 17.4 saved, in mil: one corner, two and three.
+        let mil = |x: f64, to: &[XY]| {
+            let of = |p: XY| p.map(|v| v * 0.0254);
+            label_after(of([x, 4000.]), [of([2000., 4000.]), of([8000., 4000.])], of([5000., 4000.]), &to.iter().copied().map(of).collect::<Vec<_>>()).map(|v| (v / 0.00254).round() / 10.)
+        };
+        for (to, left, right) in [
+            (&[[3500., 4000.]][..], [3500., 4000.], [6000., 4000.]),
+            (&[[5000., 5000.]], [3800., 4600.], [6200., 4600.]),
+            (&[[5000., 5000.], [7000., 4500.]], [3800., 4600.], [5941.2, 4764.7]),
+            (&[[4700., 4650.], [5850., 4400.], [6850., 5000.]], [3890.4, 4455.1], [5654.9, 4442.4]),
+        ] {
+            assert_eq!([mil(4000., to), mil(6000., to)], [left, right], "{to:?}");
+        }
+        assert_eq!([label(0., &[[2., 2.]]), label(10., &[[2., 2.]])], [[0., 0.], [10., 0.]], "at the ends that stay");
         for (was, now) in [("D0", "D1"), ("BUS09_N", "BUS10_N"), ("A099", "A100"), ("9", "10"), ("CLK", "CLK"), ("µ7é", "µ8é")] {
             assert_eq!(counted_on(was), now);
         }
@@ -2933,6 +3046,61 @@ mod tests {
         assert!(click(&mut t, [0., 0.], 1, NONE).is_empty());
         let made = click(&mut t, [20., 5.], 1, NONE);
         assert_eq!(made, [Edit::Wire { points: vec![[0., 0.], [20., 0.], [20., 5.]], bus: false }]);
+        assert_eq!(t.mode(), &Mode::Wire { bus: false });
+    }
+
+    /// An item at the origin with a free end at (0.5, 0).
+    struct Open;
+    impl Picker for Open {
+        fn loose_end(&mut self, item: u64, _: XY, at: XY) -> Option<(XY, Starts)> {
+            (item == 1 && at == [0.5, 0.]).then_some((at, Starts::Wire))
+        }
+        fn hit(&mut self, at: XY) -> Option<u64> {
+            Fake.hit(at)
+        }
+        fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
+            Fake.within(area, touching)
+        }
+        fn connects(&mut self, at: XY) -> bool {
+            Fake.connects(at)
+        }
+    }
+    #[test]
+    fn a_click_on_a_free_end_draws_one_wire() {
+        let ready = || Tools { self_starting: true, ..Tools::default() };
+        let click = |t: &mut Tools, at: XY, clicks: usize, mods: Mods| {
+            t.moved(at, 0.1);
+            let mut out = t.down(at, at, clicks, mods, &mut Open);
+            out.extend(t.up(at, &mut Open));
+            out
+        };
+        let free = [0.5, 0.];
+        let mut t = ready();
+        click(&mut t, free, 1, NONE);
+        assert_eq!((t.mode(), t.selection.len()), (&Mode::Wire { bus: false }, 0));
+        assert_eq!(click(&mut t, [20., 0.], 1, NONE), [Edit::Wire { points: vec![free, [20., 0.]], bus: false }]);
+        assert_eq!(t.mode(), &Mode::Select, "the tool goes with the wire");
+        // Given up, and clicked twice in the same place.
+        click(&mut t, free, 1, NONE);
+        t.cancel();
+        assert_eq!((t.mode(), t.busy()), (&Mode::Select, false));
+        click(&mut t, free, 1, NONE);
+        assert!(click(&mut t, free, 2, NONE).is_empty() && t.mode() == &Mode::Select);
+        // Beside the end, with a key held or switched off it selects; pulled, the item is dragged.
+        for (at, mods, on) in [([0., 0.], NONE, true), (free, Mods { shift: true, ctrl: false }, true), (free, NONE, false)] {
+            let mut t = Tools { self_starting: on, ..Tools::default() };
+            click(&mut t, at, 1, mods);
+            assert_eq!((t.mode(), t.selection.len()), (&Mode::Select, 1));
+        }
+        let mut t = ready();
+        t.moved(free, 0.1);
+        t.down(free, free, 1, NONE, &mut Open);
+        t.moved([5., 0.], 0.1);
+        assert!(matches!(t.up([5., 0.], &mut Open)[..], [Edit::Move { .. }]));
+        // The tool taken by hand stays.
+        t.set_mode(Mode::Wire { bus: false });
+        click(&mut t, free, 1, NONE);
+        click(&mut t, [20., 0.], 1, NONE);
         assert_eq!(t.mode(), &Mode::Wire { bus: false });
     }
 
@@ -3290,7 +3458,7 @@ mod tests {
     fn a_wire_goes_on_bending_until_a_double_click() {
         let part = |slice| {
             let mut t = Tools::default();
-            t.part(vec![1], vec![[[0., 0.], [20., 0.]]], [5., 0.], slice);
+            t.part(vec![1], vec![[[0., 0.], [20., 0.]]], vec![], [5., 0.], slice);
             t
         };
         let made = |more: &[XY]| vec![Edit::BreakWires { ids: vec![1], at: [5., 0.], to: [5., 3.], more: more.to_vec(), slice: false }];

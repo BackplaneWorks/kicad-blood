@@ -1,0 +1,141 @@
+namespace kicad_import
+
+// The text of a gEDA / Lepton PCB board: words, brackets and numbers.
+
+/// A line KiCad would find too long.
+const LONGEST_LINE: u64 = 900000
+
+/// The file, its lines and the one that is being read. The words are KiCad's own way of cutting up a line, with all it leaves out.
+struct GedaText { data: Vec<u8>, at: u64 = 0, end: u64 = 0, next: u64 = 0 }
+
+/// Whether the file is one of gEDA's: it says so in one of its first lines.
+pub fn is_geda(d: [u8]) -> bool {
+    let (line, i): (u64, u64) = (0, 0)
+    while i < d.len() && line < 20 {
+        let c = d[i]
+        if c == '\n' || (c == '\r' && !(i + 1 < d.len() && d[i + 1] == '\n')) { line += 1 }
+        if c == 'P' && i + 3 < d.len() && d[i + 1] == 'C' && d[i + 2] == 'B' && (d[i + 3] == '[' || d[i + 3] == '(') { return true }
+        i += 1
+    }
+    false
+}
+
+/// Goes on to the next line, if there is one.
+fn GedaText.line(mut t: GedaText) -> bool fails { Broken } {
+    if t.next >= t.data.len() { return false }
+    t.at = t.next
+    let i = t.at
+    while i < t.data.len() && t.data[i] != '\n' { i += 1 }
+    t.next = if i < t.data.len() { i + 1 } else { i }
+    t.end = t.next
+    if t.end - t.at > LONGEST_LINE { fail broken("") }
+    // KiCad stops at a zero.
+    for k in t.at..t.end { if t.data[k] == 0 { t.end = k; break } }
+    true
+}
+
+/// A word so far. KiCad shows letters beyond ASCII as question marks.
+struct GedaWord { b: std.bytes.Bytes }
+
+fn GedaWord.put(mut w: GedaWord, c: u8) { w.b.push_byte(if c < 128 { c } else { '?' }) }
+fn GedaWord.take(mut w: GedaWord) -> str { let out = w.b.clone().into_str_lossy(); w.b = std.bytes.Bytes.new(); out }
+
+/// The words from the start of the line up to a closing bracket, over as many lines as that takes. An opening one that comes first stands alone.
+fn GedaText.words(mut t: GedaText) -> Vec<str> fails { Broken } {
+    let out: Vec<str> = []
+    let word = GedaWord { b: std.bytes.Bytes.new() }
+    let i = t.at
+    while i < t.end {
+        let c = t.data[i]
+        i += 1
+        if c == '[' || c == '(' {
+            if word.b.len() > 0 { out.push(word.take()) }
+            out.push(if c == '[' { "[" } else { "(" })
+            if out.len() == 1 { return out }
+        } else if c == ']' || c == ')' {
+            if word.b.len() > 0 { out.push(word.take()) }
+            out.push(if c == ']' { "]" } else { ")" })
+            return out
+        } else if c == '\n' || c == '\r' || c == ' ' || c == '\t' {
+            if c == '\n' || c == '\r' { if !t.line()? { return out }; i = t.at }
+            if word.b.len() > 0 { out.push(word.take()) }
+        } else if c == '"' {
+            if i < t.end && t.data[i] == '"' { i += 1; let _ = word.take(); out.push(""); continue }
+            while i < t.end {
+                let q = t.data[i]
+                i += 1
+                if q == '"' { out.push(word.take()); break }
+                word.put(q)
+            }
+        } else if c == '#' {
+            if !t.line()? { return out }
+            i = t.at
+        } else { word.put(c) }
+    }
+    out
+}
+
+/// Whether two words are the same but for capitals.
+fn called(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if small(a.byte(i)) != small(b.byte(i)) { return false } }
+    true
+}
+fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+fn all_small(s: str) -> str { let out = std.bytes.Bytes.new(); for i in 0..s.len() { out.push_byte(small(s.byte(i))) }; out.into_str_lossy() }
+
+/// A length in KiCad's units. Words without a number are an error; those only C reads as one are left to KiCad.
+fn geda_int(word: str, scale: f64) -> i64 fails { Broken } {
+    let by = scale
+    if word.ends_with("mm") { by *= 100000.0 / 25.4 } else if word.ends_with("mil") { by *= 100.0 }
+    let bare = if word.starts_with("-") || word.starts_with("+") { word[1..word.len()].clone() } else { word.clone() }
+    let low = all_small(bare)
+    if low.starts_with("inf") || low.starts_with("nan") || low.starts_with("0x") || (!word.is_empty() && word.byte(0) <= 32) { fail broken("") }
+    let (v, n) = number_at(word)
+    if n == 0 { fail broken("Cannot convert '$word' to an integer.") }
+    if v != 0.0 && (std.f64.abs(v) > 1e200 || std.f64.abs(v) < 1e-200) { fail broken("") }
+    let r = v * by
+    // KiCad stops at the ends of its numbers.
+    if r >= 2147483647.0 { 2147483647 } else if r <= -2147483648.0 { -2147483648 } else { nearest(r) }
+}
+
+/// A flag of a pad: a bit of a number, or a name.
+fn has_flag(flags: str, bit: i64, name: str) -> bool {
+    if !flags.starts_with("0x") && !flags.starts_with("0X") { return flags.contains(name) }
+    let v: i64 = 0
+    if flags.len() < 3 || flags.len() > 17 { return false }
+    for i in 2..flags.len() {
+        let c = small(flags.byte(i))
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return false }
+        v = v * 16 + d.to_i64()
+    }
+    v & bit != 0
+}
+
+test "words, brackets and remarks" {
+    let data: Vec<u8> = []
+    for c in std.bytes.of_str("# x\nVia[1 2mil\n\n \"a b\" \"\" c\"d\"]rest\n(\n  )\nlast") { data.push(c) }
+    let t = GedaText { data }
+    assert (try t.line()).ok() ?? false
+    let w = (try t.words()).ok() ?? []
+    assert w.len() == 8 && w[0] == "Via" && w[1] == "[" && w[3] == "2mil" && w[4] == "a b" && w[5] == "" && w[6] == "cd" && w[7] == "]"
+    let _ = (try t.line()).ok()
+    let one = (try t.words()).ok() ?? []
+    assert one.len() == 1 && one[0] == "("
+    let _ = (try t.line()).ok()
+    let two = (try t.words()).ok() ?? []
+    assert two.len() == 1 && two[0] == ")"
+    let _ = (try t.line()).ok()
+    let three = (try t.words()).ok() ?? ["x"]
+    assert three.is_empty()
+    assert !((try t.line()).ok() ?? true)
+}
+
+test "lengths and flags" {
+    assert ((try geda_int("100", 254.0)).ok() ?? 0) == 25400
+    assert ((try geda_int("1mm", 254.0)).ok() ?? 0) == 1000000
+    assert ((try geda_int("-2.5mil", 254.0)).ok() ?? 0) == -63500
+    assert ((try geda_int("9e9", 254.0)).ok() ?? 0) == 2147483647
+    assert (try geda_int("mil", 254.0)).ok().is_none()
+    assert has_flag("0x0180", 0x100, "square") && !has_flag("0x01", 0x100, "square") && has_flag("square,x", 0x100, "square") && !has_flag("0x1g", 1, "")
+}

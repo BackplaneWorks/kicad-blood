@@ -127,6 +127,34 @@ fn wires_break_in_two_or_come_loose() {
     assert_eq!(lines(&mut doc), 3);
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn labels_stay_on_a_wire_that_breaks() {
+    let label = |id: u8, x: f64, more: &str| format!(r#"(label "L{id}" (at {x} 50 0) {more} (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "22222222-2222-4222-8222-2222222222{id:02}"))"#);
+    let mut doc = sheet("labels", &(wire(1, [50., 50.], [70., 50.]) + &label(2, 50., "") + &label(3, 56., "") + &label(4, 64., "") + &label(5, 64., "(locked yes)")));
+    let ids = vec![id(&mut doc, 1)];
+    assert_eq!(doc.wire_labels(&ids).unwrap().iter().map(|l| l.2[0]).collect::<Vec<_>>(), [50., 56., 64.]);
+    let was = doc.text().unwrap();
+    let mut after = |to: &[XY], slice: bool| {
+        doc.apply(&Edit::BreakWires { ids: ids.clone(), at: [60., 50.], to: to[0], more: to[1..].to_vec(), slice }).unwrap();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "one step takes back all");
+        tree.all("label").map(|l| l.xy("at").unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(after(&[[62., 50.]], false), [[50., 50.], [56., 50.], [64., 50.], [64., 50.]]);
+    assert_eq!(after(&[[54., 50.]], false), [[50., 50.], [54., 50.], [64., 50.], [64., 50.]]);
+    assert_eq!(after(&[[60., 60.]], false), [[50., 50.], [53., 53.], [67., 53.], [64., 50.]]);
+    assert_eq!(after(&[[54., 50.]], true), [[50., 50.], [56., 50.], [64., 50.], [64., 50.]], "slicing moves none");
+
+    // On a slanted piece a label is up to a step of the sheet beside it, and goes along with the next break.
+    let mut doc = sheet("labels-again", &(wire(1, [100., 50.], [110., 50.]) + &label(2, 102., "")));
+    let ids = vec![id(&mut doc, 1)];
+    let halves = doc.apply(&Edit::BreakWires { ids: ids.clone(), at: [105., 50.], to: [103., 52.], more: vec![], slice: false }).unwrap();
+    let on: Vec<_> = ids.iter().chain(&halves).filter_map(|id| Some(doc.wire_labels(&[*id]).ok()?.first()?.2)).collect();
+    assert!(on.contains(&[101.3846, 50.9231]), "{on:?}");
+}
+
 /// All of a sheet moved keeps its dots; each wire deleted, or put a grid step aside, comes back.
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
@@ -165,5 +193,17 @@ fn edits_of_real_sheets_come_back() {
             }
         }
         println!("note: {} items, {count} dots, {moved} after moving all in {took} ms, slowest wire {slowest} ms | {path}", all.len());
+    }
+}
+
+/// How long it takes to find the free ends of real sheets, which happens once after each edit.
+#[test]
+#[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
+fn free_ends_of_real_sheets() {
+    for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+        let Ok(mut doc) = Document::open(path.as_ref()) else { continue };
+        let clock = std::time::Instant::now();
+        let found = doc.free_ends().unwrap();
+        println!("note: {} free ends in {} ms | {path}", found.len(), clock.elapsed().as_millis());
     }
 }

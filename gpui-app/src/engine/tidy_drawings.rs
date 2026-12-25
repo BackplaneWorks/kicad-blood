@@ -7,6 +7,8 @@ use super::corner_cuts::{mm_of, nm};
 use super::mend::brought_together;
 use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num};
+// The footprint editor converts with the same rules.
+pub(crate) use super::convert::{filled, lines, solid::covered_by};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -75,6 +77,10 @@ fn look(n: &Sexpr) -> String {
 }
 
 impl Drawings {
+    /// These, each by a number of its own, in the order of the file.
+    pub fn of(all: Vec<(u64, Sexpr)>) -> Self {
+        Self(all)
+    }
     pub fn clean(&self, how: Tidying) -> Tidied {
         let mut out = Tidied::default();
         let at: Vec<Option<Vec<XY>>> = self.0.iter().map(|(_, n)| points(n)).collect();

@@ -1,4 +1,4 @@
-//! How the person likes the board editor to work, kept beside their choice of colours: KiCad's
+//! How the person likes the editors to work, kept beside their choice of colours: KiCad's
 //! `editing.rotation_angle` and `editing.flip_left_right`.
 use super::tools::Mirror;
 use serde::{Deserialize, Serialize};
@@ -11,10 +11,12 @@ pub struct Editing {
     pub step: f64,
     /// Which way `F` turns things over.
     pub flip: Mirror,
+    /// A click on a free end on a sheet starts a wire: KiCad's `drawing.auto_start_wires`.
+    pub start_wires: bool,
 }
 impl Default for Editing {
     fn default() -> Self {
-        Self { step: 90., flip: Mirror::Horizontal }
+        Self { step: 90., flip: Mirror::Horizontal, start_wires: true }
     }
 }
 
@@ -69,10 +71,10 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("blood-editing-{}", std::process::id()));
         let file = folder.join("deep/editing.json");
         assert_eq!(Editing::read(&file), None);
-        let own = Editing { step: 22.5, flip: Mirror::Vertical };
+        let own = Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false };
         own.write(&file).unwrap();
         assert_eq!(Editing::read(&file), Some(own));
-        for (text, is) in [(r#"{"flip":"vertical"}"#, Some(Editing { step: 90., flip: Mirror::Vertical })), (r#"{"step":0}"#, Some(Editing::default())), ("{", None)] {
+        for (text, is) in [(r#"{"flip":"vertical"}"#, Some(Editing { flip: Mirror::Vertical, ..Editing::default() })), (r#"{"step":0}"#, Some(Editing::default())), ("{", None)] {
             std::fs::write(&file, text).unwrap();
             assert_eq!(Editing::read(&file), is, "{text}");
         }

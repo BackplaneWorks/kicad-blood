@@ -1,0 +1,267 @@
+namespace kicad_import
+
+// Makes KiCad's board of a binary PADS file, where that differs from one in text.
+
+/// Reads a board from a binary PADS file. `asked` when a report or a map of layers is wanted.
+pub fn read_binary_pads(move data: Vec<u8>, map: Vec<(str, str)> = [], asked: bool = false) -> Board fails { Broken } {
+    let v = Vault.new(data)
+    v.open()?
+    v.read_parts()?
+    v.read_clusters()?
+    v.read_stacks()?
+    v.read_decals()?
+    v.read_kinds()?
+    v.read_pins()?
+    v.read_runs()?
+    v.read_drawings()?
+    v.read_nets()?
+    v.read_pairs()?
+    v.link_parts()
+    v.read_tiers()?
+    v.read_texts()?
+    v.read_routes()?
+    v.read_keepouts()?
+    v.read_copper()?
+    v.read_pours()?
+    v.read_dimensions()?
+    let owners = v.settle_pins()?
+    let o = PadsBoard { p: v.p.clone(), b: Board.new(), rows: [], to: Map.new(), nets: Map.new(), pins: Map.new() }
+    for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
+    o.b.thick = 1600000
+    o.by_name = true
+    o.set_layers(v.tiers, asked)
+    o.set_stack(v.tiers)
+    if o.p.x0 == 0.0 && o.p.y0 == 0.0 { o.set_origin() }
+    if !o.fits() { fail broken("") }
+    for n in v.nets { o.add_net(n) }
+    for k in owners.keys() { if owners.lookup(k) is .Some(n) { o.pins.insert("${k.0}.${k.1}", v.nets[n].clone()) } }
+    let clusters = o.b.bundles.len()
+    for c in o.p.clusters { o.b.bundles.push(Bundle { name: c.1.clone() }) }
+    // Parts without a name go, but the clusters still count them.
+    for i in 0..o.p.parts.len() {
+        let part = o.p.parts[i].clone()
+        if part.name.is_empty() { continue }
+        let n = o.b.foots.len()
+        o.add_vault_part(v, part, v.parts[i].value)
+        let own = v.parts[n].cluster
+        if own > 0 && own <= o.p.clusters.len().to_i64() { o.b.bundles[clusters + own.to_u64() - 1].foots.push(n) }
+    }
+    for e in o.p.edges.clone() { o.sides(e, EDGE) }
+    for d in o.p.drawings.clone() {
+        let layer = o.layer(d.layer)
+        if layer < 0 { continue }
+        if d.points.len() == 1 && d.points[0].arc {
+            let q = d.points[0]
+            let at = o.spot(q.cx, q.cy)
+            o.b.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x + std.num.max(o.size(q.radius), LEAST), at.y), width: o.size(d.width), pen: 1 })
+        } else { o.sides(d, layer) }
+    }
+    o.add_vault_routes(v)
+    for t in o.p.texts.clone() { o.add_text(t) }
+    for c in o.p.copper.clone() {
+        let layer = o.layer(c.layer)
+        if layer < 0 { o.b.tell(1, "COPPER item on unmapped layer ${c.layer}"); continue }
+        let way = shut(o.way(c.points))
+        if is_copper(layer) { o.b.zones.push(Zone { layers: layers_of([layer]), rings: [ring_of(way)] }) } else { o.b.drawn.push(filled_shape(way, layer)) }
+    }
+    for q in o.p.pours.clone() {
+        if q.points.len() < 3 { continue }
+        let layer = o.layer(q.layer)
+        if layer < 0 { o.b.tell(1, "Skipping pour on unmapped layer ${q.layer}"); continue }
+        if !is_copper(layer) { o.b.drawn.push(filled_shape(shut(o.way(q.points)), layer)); continue }
+        o.b.zones.push(Zone { layers: layers_of([layer]), net: o.net(q.net) ?? 0, rings: [ring_of(o.way(q.points))], priority: 1, thin: o.size(q.width), gap: o.size(o.p.relief), spoke: o.size(o.p.spoke), join: 1 })
+    }
+    let n: i64 = 0
+    for k in o.p.keepouts.clone() { o.add_keepout(k, mut n) }
+    for d in o.p.dimensions.clone() { o.add_dimension(d) }
+    o.write_rules()
+    o.unmet(map)
+    o.b.clone()
+}
+
+fn filled_shape(way: [kicad_plot.P], layer: i64) -> Drawn { Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: 100000, filled: true, pen: 1, rings: [ring_of(way)] } }
+
+/// The sides of an outline.
+fn PadsBoard.sides(mut o: PadsBoard, d: PadsShape, layer: i64) {
+    let width = o.size(d.width)
+    for i in 1..d.points.len() {
+        let (p, q) = (d.points[i - 1], d.points[i])
+        if std.f64.abs(p.x - q.x) < 0.001 && std.f64.abs(p.y - q.y) < 0.001 { continue }
+        let (a, b) = (o.spot(p.x, p.y), o.spot(q.x, q.y))
+        let s = line(a, b, width, layer)
+        if q.arc {
+            let mid = (std.f64.atan2(p.y - q.cy, p.x - q.cx) * 180.0 / PI + q.sweep / 2.0) * PI / 180.0
+            let m = o.spot(q.cx + q.radius * std.f64.cos(mid), q.cy + q.radius * std.f64.sin(mid))
+            s = Drawn { layer, form: Form.Arc, a, m, b, width }
+            s.set_arc(a, m, b)
+        }
+        s.pen = 1
+        o.b.drawn.push(s)
+    }
+}
+
+fn PadsBoard.add_vault_routes(mut o: PadsBoard, v: Vault) {
+    let names: Vec<str> = []
+    for k in v.routes.keys() { names.push(k.clone()) }
+    names.sort()
+    for name in names {
+        let r = v.routes.lookup(name) ?? continue
+        let net = o.net(name) ?? continue
+        for t in r.runs {
+            let layer = o.layer(t.layer)
+            if !is_copper(layer) { o.b.tell(1, "Skipped a route on non-copper or unmapped PADS layer ${t.layer}."); continue }
+            let width = o.size(t.width)
+            if width <= 0 { o.b.tell(1, "Skipped a non-positive-width route on PADS layer ${t.layer}."); continue }
+            for i in 1..t.points.len() {
+                let (a, b) = (o.spot(t.points[i - 1].x, t.points[i - 1].y), o.spot(t.points[i].x, t.points[i].y))
+                // Ends that should meet can be a hair apart.
+                if (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) < 250000 { continue }
+                o.b.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net })
+            }
+        }
+        let order: Vec<(i64, i64, u64)> = []
+        for i in 0..r.vias.len() { order.push((r.vias[i].x, r.vias[i].y, i)) }
+        order.sort()
+        for q in order { o.add_vault_via(v, r.vias[q.2], net) }
+    }
+}
+
+fn PadsBoard.add_vault_via(mut o: PadsBoard, v: Vault, one: VaultVia, net: u64) {
+    let (front, inner, back): (i64, Option<i64>, Option<i64>) = (1524000, .None, .None)
+    for r in v.stacks[one.stack] {
+        if r.a <= 0.0 || r.thermal() || r.anti() { continue }
+        if r.layer == -2 { front = o.size(r.a) } else if r.layer == 0 { inner = .Some(o.size(r.a)) } else if r.layer == -1 { back = .Some(o.size(r.a)) }
+    }
+    let (from, to) = (o.layer(one.from), o.layer(one.to))
+    if !is_copper(from) || !is_copper(to) || from == to { o.b.tell(1, "Skipped a via on net '${one.net}' with an unusable PADS layer span ${one.from},${one.to}."); return }
+    if from == B_CU || (to != B_CU && to < from) { let was = from; from = to; to = was }
+    let outer = from == F_CU || to == B_CU
+    let kind: u64 = if from == F_CU && to == B_CU { 0 } else if one.to - one.from == 1 && outer { 3 } else if outer { 1 } else { 2 }
+    o.b.vias.push(Via {
+        at: o.spot(one.x.to_f64(), one.y.to_f64()), size: front, drill: o.size(v.stacks[one.stack][0].drill), from, to, kind, net, locked: false, tent_front: false, tent_back: false
+        mode: 1, sizes: [(F_CU, front), (IN1_CU, inner ?? front), (B_CU, back ?? front)], usual_tents: true
+    })
+}
+
+fn PadsBoard.add_vault_part(mut o: PadsBoard, v: Vault, part: PadsPart, value: str) {
+    let f = blank_foot("", o.spot(part.x, part.y), F_FAB)
+    f.angle = to_half(part.turn)
+    f.name = if part.decal.is_empty() { part.name.clone() } else { part.decal.clone() }
+    f.path = "/${id_of_part(part.name)}"
+    f.reference = hidden_field(part.name, F_FAB, f.angle)
+    f.value = hidden_field(if value.is_empty() { part.decal } else { value }, F_FAB, f.angle)
+    for k in ["Datasheet", "Description"] { f.more.push((k.clone(), hidden_field("", F_FAB, f.angle))) }
+    if v.decals.lookup(part.decal) is .Some(d) {
+        for i in 0..d.pins.len() {
+            let rows: Vec<PadsRow> = []
+            let stack = d.stacks.lookup(i.to_i64() + 1)
+            if stack.is_none() { stack = d.stacks.lookup(0) }
+            if stack is .Some(n) { rows = v.stacks[n].clone() }
+            f.pads.push(o.vault_pad(rows, d.pins[i].clone(), f, part.name, v.version))
+        }
+    } else { o.b.tell(1, "Part '${part.name}': decal '${part.decal}' not found, no pads created") }
+    for l in part.labels {
+        let w = if l.name == "Ref.Des." { f.reference.clone() } else { f.value.clone() }
+        l.set(mut w, f, o.p.scale())
+        if l.name == "Ref.Des." { f.reference = w } else { f.value = w }
+    }
+    if part.back {
+        f.flip(o.b.copper)
+        for i in 0..f.pads.len() {
+            if f.pads[i].mount != Mount.Plated || f.pads[i].mode != 0 { continue }
+            f.pads[i].layers = f.pads[i].layers.both(layers_of([F_PASTE, B_PASTE])).either(ALL_COPPER).either(layers_of([F_MASK, B_MASK]))
+        }
+    }
+    o.b.foots.push(f)
+}
+
+/// Gives a land a row's shape; here only long shapes have a second size.
+fn PadsRow.shape_vault(r: PadsRow, mut l: Land, k: f64) {
+    let q = r.clone()
+    if q.shape != "OF" && q.shape != "RF" { q.b = q.a }
+    if q.corner > 0.0 { q.corner = std.num.max(q.corner, LEAST.to_f64() / k) }
+    q.shape_land(mut l, k)
+}
+
+fn PadsBoard.vault_pad(o: PadsBoard, rows: [PadsRow], pin: PadsPin, f: Foot, part: str, version: u64) -> Pad {
+    let k = o.p.scale()
+    let at = f.seen_from(plus(f.at, kicad_plot.spin_about(pt(nearest(pin.x * k), -nearest(pin.y * k)), pt(0, 0), f.angle)))
+    let l = Trio { front: first_land() }
+    let out = Pad { name: pin.name.clone(), net: 0, at, angle: f.angle, mount: Mount.Plated, drill: pt(762000, 762000), slot: false, layers: ALL_COPPER, mode: 0, lands: [] }
+    out.layers.put(F_MASK)
+    out.layers.put(B_MASK)
+    if rows.is_empty() { let size = nearest(60.0 * 25400.0); l.front.size = pt(size, size) } else {
+        let usual = rows[0].clone()
+        // A layer that is told twice makes the others count for nothing.
+        let twice = false
+        let met: Set<i64> = Set.new()
+        for i in 1..rows.len() { if !rows[i].thermal() && !rows[i].anti() && !met.insert(rows[i].layer) { twice = true } }
+        let nothing = usual.drill == 0.0 && usual.a <= 0.0
+        let (paste, plain) = (nothing && version == 0x2024, nothing && version == 0x2022)
+        let own = rows.len() > 1 && (usual.drill > 0.0 || paste || plain) && !twice
+        let on = NO_LAYERS
+        if own {
+            l.sides = true
+            let (done, like): (bool, Option<u64>) = (false, .None)
+            if plain { for i in 0..rows.len() { if rows[i].layer == 0 && rows[i].a > 0.0 { like = .Some(i); break } } }
+            for r in rows {
+                if r.a <= 0.0 { continue }
+                if r.thermal() { for side in [F_CU, IN1_CU, B_CU] { let land = l.get(side); land.join = .Some(1); l.set(side, land) }; continue }
+                if r.anti() || (paste && r.layer == 0) || (plain && r.layer <= 0) { continue }
+                let to = LOST
+                if paste && r.layer == -1 { to = B_PASTE; on.put(to) } else if r.layer == -2 { to = F_CU; on.put(to) } else if r.layer == -1 { to = B_CU; on.put(to) } else if r.layer == 0 {
+                    if o.b.copper > 2 {
+                        to = IN1_CU
+                        for n in 2..o.p.layers { let inner = o.layer(n); if is_copper(inner) { on.put(inner) } }
+                    }
+                } else { to = o.layer(r.layer); if to >= 0 { on.put(to) } }
+                if to < 0 { continue }
+                let q = r.clone()
+                if paste { q.a *= 1.5; q.b *= 1.5; q.corner *= 1.5 } else if like is .Some(i) { q.shape = rows[i].shape.clone(); q.a = rows[i].a * 1.5; q.b = rows[i].b * 1.5 }
+                let side = if to == F_CU || is_front(to) { F_CU } else if to == B_CU || is_rear(to) { B_CU } else { IN1_CU }
+                let land = l.get(side)
+                q.shape_vault(mut land, k)
+                l.set(side, land)
+                done = true
+            }
+            if nothing && !done { let land = l.get(F_CU); usual.shape_vault(mut land, k); l.set(F_CU, land); on = layers_of([F_CU, F_MASK, F_PASTE]) }
+        } else { usual.shape_vault(mut l.front, k) }
+        out.angle = turned(f.angle + usual.turn)
+        let hole = nearest(usual.drill * k)
+        if hole == 0 {
+            out.mount = Mount.Smd
+            out.drill = pt(0, 0)
+            if own {
+                if !nothing {
+                    if on.has(F_CU) { on.put(F_MASK); on.put(F_PASTE) }
+                    if on.has(B_CU) { on.put(B_MASK); on.put(B_PASTE) }
+                }
+                out.layers = on
+            } else { out.layers = layers_of([F_CU, F_MASK, F_PASTE]) }
+        } else {
+            out.drill = pt(hole, hole)
+            if usual.slot > 0.0 && usual.slot != usual.drill {
+                out.slot = true
+                let long = nearest(usual.slot * k)
+                let by = (usual.slot_turn - usual.turn) % 360.0
+                if by < 0.0 { by += 360.0 }
+                out.drill = if (by > 45.0 && by < 135.0) || (by > 225.0 && by < 315.0) { pt(hole, long) } else { pt(long, hole) }
+            }
+            l.sides = false
+            usual.shape_vault(mut l.front, k)
+            on = on.both(layers_of([F_MASK, B_MASK, F_PASTE, B_PASTE])).either(layers_of([F_MASK, B_MASK]))
+            out.layers = on.either(if usual.plated { ALL_COPPER } else { layers_of([F_CU, B_CU]) })
+            // A bare hole is no pin.
+            if !usual.plated { out.mount = Mount.Bare; out.name = "" }
+        }
+    }
+    if out.mount != Mount.Bare { if o.pins.lookup("$part.${pin.name}") is .Some(n) { out.net = o.net(n) ?? 0 } }
+    if l.sides {
+        out.mode = 1
+        for side in [F_CU, IN1_CU, B_CU] { let land = l.get(side); land.layer = side; if land.join.is_none() { land.join = .Some(-1) }; out.lands.push(land) }
+    } else { out.lands.push(l.front.clone()) }
+    out
+}
+
+fn is_front(k: i64) -> bool { k == F_MASK || k == F_SILK || k == F_ADHES || k == F_PASTE || k == F_YARD || k == F_FAB }
+fn is_rear(k: i64) -> bool { k == B_MASK || k == B_SILK || k == B_ADHES || k == B_PASTE || k == B_YARD || k == B_FAB }

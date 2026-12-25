@@ -1,0 +1,251 @@
+namespace kicad_import
+
+// The tracks and vias of a binary PADS file. A track's net is that of the junctions its node is linked to.
+
+fn hex8(n: u64) -> str {
+    let (out, digits) = ("", "0123456789ABCDEF")
+    for i in 0..8u64 { let k = (n >> (28 - 4 * i)) & 15; out.push(digits[k..k + 1]) }
+    out
+}
+
+/// The net of each junction that the file links to its tracks.
+fn Vault.junction_nets(v: Vault) -> Map<u64, u64> fails { Broken } {
+    let (s, junctions, nets, chains) = (v.shelf(49)?, v.shelf(60)?, v.shelf(23)?, v.shelf(24)?)
+    let (at, end, signal) = (s.at, s.at + s.room, 0u64)
+    let some: Vec<(u64, u64)> = []
+    while at < end {
+        if signal >= nets.rows { fail spoilt("Invalid PADS route-relationship signal count") }
+        for back in [false, true] {
+            let (tag, most, other, other_most): (u64, u64, u64, u64) = if back { (0x18, chains.rows, 0x3c, junctions.rows) } else { (0x3c, junctions.rows, 0x18, chains.rows) }
+            if end - at < 4 { fail spoilt("Invalid PADS route-relationship extent") }
+            let n = v.u32(at)?
+            at += 4
+            for _ in 0..n {
+                if end - at < 8 { fail spoilt("Invalid PADS route-relationship extent") }
+                let (id, count) = (v.u32(at)?, v.u32(at + 4)?)
+                at += 8
+                if count > (end - at) / 4 { fail spoilt("Invalid PADS route-relationship value count") }
+                if id >> 24 != tag || id & 0xffffff >= most { fail spoilt("Invalid PADS route-relationship object identifier") }
+                if !back { some.push((id & 0xffffff, signal)) }
+                for _ in 0..count {
+                    let one = v.u32(at)?
+                    at += 4
+                    if one >> 24 != other || one & 0xffffff >= other_most { fail spoilt("Invalid PADS route-relationship member identifier") }
+                }
+            }
+        }
+        signal += 1
+    }
+    if at != end || (signal != v.nets.len() && signal != nets.rows) { fail spoilt("Invalid PADS route-relationship framing") }
+    let out: Map<u64, u64> = Map.new()
+    for q in some {
+        let net = if signal == nets.rows { v.by_row.lookup(q.1) ?? continue } else { q.1 }
+        if (out.lookup(q.0) ?? net) != net { fail spoilt("Conflicting PADS route-junction relationship") }
+        out.insert(q.0, net)
+    }
+    out
+}
+
+/// The vias, each once. Those in the same place are one via that several tracks touch.
+fn Vault.read_vias(mut v: Vault) -> Vec<VaultVia> fails { Broken } {
+    let s = v.shelf(60)?
+    if s.stride == 0 { fail spoilt("Invalid PADS via-controller stride") }
+    if s.stride < 31 { fail spoilt("Invalid PADS via-controller framing") }
+    if s.at < s.stride - 31 || !v.holds(s.at, s.bytes) { fail spoilt("Invalid PADS via-controller extent") }
+    // Everything is told from the byte with the kind.
+    let first = s.at + 27
+    let nets = v.junction_nets()?
+    for i in 0..s.rows {
+        let net = nets.lookup(i) ?? continue
+        if net >= v.nets.len() { fail spoilt("Invalid PADS route-junction net mapping") }
+        let id = v.u32(first + i * s.stride - 19)?
+        if id == 0 { continue }
+        let some = v.reached.lookup(id) ?? []
+        if !some.contains(net) { some.push(net) }
+        v.reached.insert(id, some)
+    }
+    let out: Vec<VaultVia> = []
+    let met: Map<(i64, i64), u64> = Map.new()
+    for i in 0..s.rows {
+        let at = first + i * s.stride
+        if v.u8(at)? != 0x0e { continue }
+        if v.u8(at + 4)? != 0x17 || v.u8(at + 5)? & 2 == 0 { continue }
+        let (x, y) = (v.i32(at - 27)?, v.i32(at - 23)?)
+        let linked = nets.lookup(i)
+        let owner = linked
+        if owner.is_none() { owner = v.by_row.lookup(v.u16(at + 1)?) }
+        let one = VaultVia { x, y, net: if owner is .Some(n) { v.nets[n].clone() } else { "" }, kind: v.u8(at - 3)?, linked: linked.is_some() }
+        if met.lookup((x, y)) is .Some(k) {
+            if out[k].kind != one.kind { fail spoilt("Conflicting co-located PADS via definitions") }
+            if one.linked {
+                if out[k].linked && out[k].net != one.net { fail spoilt("Conflicting co-located PADS via relationships") }
+                out[k].net = one.net.clone()
+                out[k].linked = true
+            } else if !out[k].linked && !one.net.is_empty() {
+                if !out[k].net.is_empty() && out[k].net != one.net { fail spoilt("Conflicting co-located PADS via net state") }
+                out[k].net = one.net.clone()
+            }
+            continue
+        }
+        met.insert((x, y), out.len())
+        out.push(one)
+    }
+    out
+}
+
+fn Vault.read_routes(mut v: Vault) fails { Broken } {
+    if v.shelf(60)?.rows == 0 { return }
+    for one in v.read_vias()? {
+        let via = one.clone()
+        via.to = v.p.layers
+        let (name, found) = ("<out-of-range>", false)
+        if via.kind < v.names.len() {
+            name = v.names[via.kind].clone()
+            if v.decals.lookup(name) is .Some(d) {
+                let stack = d.stacks.lookup(1)
+                if stack.is_none() { stack = d.stacks.lookup(0) }
+                if stack is .Some(n) {
+                    found = true
+                    via.stack = n
+                    let (a, b) = v.spans[n]
+                    if a > 0 && b > 0 && std.num.max(a, b) <= v.p.layers { via.from = std.num.min(a, b); via.to = std.num.max(a, b) }
+                }
+            }
+        }
+        if !found { fail spoilt("Invalid PADS via padstack reference ${via.kind} ($name)") }
+        let r = v.routes.lookup(via.net) ?? VaultRoute {}
+        r.vias.push(via.clone())
+        v.routes.insert(via.net.clone(), r)
+    }
+    v.read_tracks()?
+}
+
+/// A track as the file counts it: its layer and the node that stands for it.
+struct VaultNode { layer: i64, handle: u64 }
+
+fn Vault.read_tracks(mut v: Vault) fails { Broken } {
+    let (s, layers, cells) = (v.shelf(62)?, v.shelf(63)?, v.shelf(64)?)
+    if layers.rows == 0 || layers.rows * 2 != layers.bytes { fail spoilt("Invalid PADS route-layer controller extent") }
+    if cells.rows * 12 != cells.bytes { fail spoilt("Invalid PADS route-cell controller extent") }
+    if s.rows == 0 {
+        if s.bytes != 0 || cells.rows != 0 { fail spoilt("Invalid empty PADS route-object controller") }
+        return
+    }
+    if (s.stride != 36 && s.stride != 48) || s.rows * s.stride != s.bytes { fail spoilt("Invalid PADS route-object controller extent") }
+    let order: Vec<i64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..layers.rows {
+        let n = v.u16(layers.at + i * 2)?
+        if n >= layers.rows || !seen.insert(n) { fail spoilt("Invalid PADS route-layer permutation") }
+        order.push(n.to_i64())
+    }
+    let nets: Map<u64, Vec<u64>> = Map.new()
+    let nodes = v.track_nodes(order, s.rows, mut nets)?
+    // The list starts with its last track.
+    let (cell, old) = (0u64, s.stride == 36)
+    let drawn: Vec<(str, PadsRun)> = []
+    let chunks: Vec<(u64, i64, u64, u64)> = []
+    for k in 0..s.rows {
+        let i = (k + s.rows - 1) % s.rows
+        let (wide, looks, count) = (v.ring_i32(s, 32, s.stride, i, if old { 8 } else { 20 })? * 4, v.ring_u32(s, 32, s.stride, i, if old { 20 } else { 32 })?, v.ring_u32(s, 32, s.stride, i, if old { 24 } else { 36 })?)
+        if cell + count > cells.rows { fail spoilt("Invalid PADS route-cell partition") }
+        // Jumpers and what belongs to vias are no tracks.
+        if wide > 0 && looks & 0x1100 == 0 { chunks.push((i, wide, cell, count)) }
+        cell += count
+    }
+    if cell != cells.rows { fail spoilt("Invalid PADS route-cell extent") }
+    for c in chunks {
+        let (i, wide, first, count) = c
+        let node = nodes[i].clone()
+        if node.layer <= 0 || node.layer >= v.ways.len().to_i64() { fail spoilt("Invalid PADS route-object layer") }
+        let way = v.ways[node.layer.to_u64()]
+        if way < 0 || way > 4 { fail spoilt("Invalid PADS routing direction") }
+        let r = PadsRun { layer: node.layer, width: wide.to_f64(), points: [] }
+        for k in first..first + count {
+            let at = cells.at + k * 12
+            let (a, across, b) = (v.i32(at)?.to_f64(), v.i32(at + 4)?.to_f64(), v.i32(at + 8)?.to_f64())
+            let (p, q) = if way == 1 { (PadsPoint { x: a, y: across }, PadsPoint { x: b, y: across }) } else { (PadsPoint { x: across, y: a }, PadsPoint { x: across, y: b }) }
+            let fresh = r.points.is_empty()
+            if !fresh { let last = r.points[r.points.len() - 1]; fresh = last.x != p.x || last.y != p.y }
+            if fresh { r.points.push(p) }
+            if a != b { r.points.push(q) }
+        }
+        if r.points.len() < 2 { continue }
+        let own = nets.lookup(node.handle) ?? fail spoilt("Missing PADS route-object node relationship")
+        if own.len() > 1 { fail spoilt("Conflicting PADS route-object handle nets (object $i, handle 0x${hex8(node.handle)}, nets ${own.len()})") }
+        if own.is_empty() || own[0] >= v.nets.len() {
+            let (p, q) = (r.points[0], r.points[r.points.len() - 1])
+            fail spoilt("Missing PADS route-object net relationship (object $i, handle 0x${hex8(node.handle)}, layer ${node.layer}, cells $count, first ${p.x.to_i64()},${p.y.to_i64()}, last ${q.x.to_i64()},${q.y.to_i64()})")
+        }
+        drawn.push((v.nets[own[0]].clone(), r))
+    }
+    for d in drawn {
+        let r = v.routes.lookup(d.0) ?? VaultRoute {}
+        r.runs.push(d.1.clone())
+        v.routes.insert(d.0.clone(), r)
+    }
+}
+
+/// Finds the node of each track, by the addresses the nodes had in PADS' memory, and the nets that are nearest to each node.
+fn Vault.track_nodes(v: Vault, order: [i64], count: u64, mut nets: Map<u64, Vec<u64>>) -> Vec<VaultNode> fails { Broken } {
+    let (head, pages, counts, list, nodes) = (v.shelf(25)?, v.shelf(26)?, v.shelf(27)?, v.shelf(29)?, v.shelf(61)?)
+    if !v.holds(head.at + 180, 8) || counts.rows != order.len() { fail spoilt("Invalid PADS route allocator controllers") }
+    let skip = v.u16(head.at + 180)? + v.u16(head.at + 182)? + v.u16(head.at + 184)?
+    let own = v.u16(head.at + 186)?
+    if own == 0 || skip + own > pages.rows { fail spoilt("Invalid PADS route node page group") }
+    let handles: Vec<u64> = []
+    for i in 0..own {
+        let at = pages.at + (skip + i) * 12
+        if i + 1 == own && handles.len() > nodes.rows { fail spoilt("Invalid PADS route node page counts") }
+        let live = if i + 1 < own { v.u32(at + 20)? } else { nodes.rows - handles.len() }
+        if live > nodes.rows { fail spoilt("Invalid PADS route node extent") }
+        let base = v.u32(at)?
+        for k in 0..live { handles.push((base + k * 56) & 0xffffffff) }
+    }
+    if handles.len() != nodes.rows { fail spoilt("Invalid PADS route node extent") }
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..handles.len() { if !place.contains(handles[i]) { place.insert(handles[i], i) } }
+    let links: Vec<Vec<u64>> = []
+    for _ in handles { links.push([]) }
+    for i in 0..handles.len() { for k in 0..2u64 { if place.lookup(v.u32(nodes.at + i * 12 + 4 * k)?) is .Some(to) { links[to].push(i) } } }
+    // Only the junctions nearest to a node count; one further off may be of another net.
+    let seen: Vec<u64> = []
+    for _ in handles { seen.push(0) }
+    for root in 0..handles.len() {
+        let found: Vec<u64> = []
+        let (edge, next): (Vec<u64>, Vec<u64>) = ([root], [])
+        seen[root] = root + 1
+        while !edge.is_empty() && found.is_empty() {
+            next.clear()
+            for i in edge {
+                if v.reached.lookup(handles[i]) is .Some(some) { for n in some { if !found.contains(n) { found.push(n) } } }
+                for to in links[i] { if seen[to] != root + 1 { seen[to] = root + 1; next.push(to) } }
+            }
+            edge = next.clone()
+        }
+        if !nets.contains(handles[root]) { nets.insert(handles[root], found) }
+    }
+    let met: Map<u64, i64> = Map.new()
+    let some: Vec<VaultNode> = []
+    let at: u64 = 0
+    for i in 0..counts.rows {
+        let n = v.u32(counts.at + i * 4)?
+        if at + n > list.rows { fail spoilt("Invalid PADS per-layer route handle counts") }
+        let layer = order[i] + 1
+        for k in at..at + n {
+            let handle = v.u32(list.at + k * 4)?
+            if handle == 0 { continue }
+            if (met.lookup(handle) ?? layer) != layer { fail spoilt("Conflicting PADS route-handle layers") }
+            met.insert(handle, layer)
+            let node = place.lookup(handle) ?? fail spoilt("Invalid PADS route node handle")
+            if v.u32(nodes.at + node * 12 + 8)? & 0x800000 != 0 { some.push(VaultNode { layer, handle }) }
+        }
+        at += n
+    }
+    if at != list.rows || some.len() != count { fail spoilt("Invalid PADS route object-node mapping") }
+    let out: Vec<VaultNode> = []
+    for i in 0..count { out.push(some[(i + 1) % count].clone()) }
+    out
+}
+
+test "a handle in hexadecimal" { assert hex8(0xABCD) == "0000ABCD" }

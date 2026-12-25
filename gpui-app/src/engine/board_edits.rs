@@ -854,7 +854,7 @@ impl Doc {
             Edit::BreakWires { ids, at, to, more, slice } if !board => batch = self.break_wires(ids, *at, &[&[*to], &more[..]].concat(), *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
-            Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
+            Edit::Convert { ids, to, layer, keep, around } if board => batch = self.convert(ids, to, layer, *keep, *around)?,
             Edit::Mend { ids, how } if board => batch = self.mend(ids, *how)?.0,
             Edit::Outset { made, gone, .. } if board => batch = self.draw_outset(made, gone)?,
             Edit::Stack { stack, net, was, .. } if board => batch = self.put_stack(stack, net, was.as_deref())?,
@@ -929,9 +929,10 @@ impl Doc {
         self.owners(ids)?.into_iter().map(one).collect()
     }
     fn break_wires(&self, ids: &[u64], at: XY, to: &[XY], slice: bool) -> R<Batch> {
+        let labels = if slice { vec![] } else { self.labels_on(ids)? };
         let (nodes, lines): (Vec<_>, Vec<_>) = self.lines_of(ids)?.into_iter().unzip();
         let mut batch = Batch::default();
-        for (n, (whole, (place, parts))) in nodes.into_iter().zip(lines.iter().zip(crate::editors::tools::parted(&lines, at, to, slice))) {
+        for (line, (n, (whole, (place, parts)))) in nodes.into_iter().zip(lines.iter().zip(crate::editors::tools::parted(&lines, at, to, slice))).enumerate() {
             if same(place, whole[0]) || same(place, whole[1]) {
                 return Err("Point at the wire between its ends".into());
             }
@@ -945,6 +946,15 @@ impl Doc {
                 }
                 n.set(points(ends)?);
                 batch.put.push(n);
+            }
+            let to: Vec<XY> = parts[1..].iter().map(|p| p[0]).collect();
+            for (id, _, was) in labels.iter().filter(|l| l.1 == line) {
+                let now = crate::editors::tools::label_after(*was, *whole, place, &to);
+                if now != *was {
+                    let mut n = self.expression(self.get(*id)?)?;
+                    shift(&mut n, [now[0] - was[0], now[1] - was[1]]);
+                    batch.put.push(n);
+                }
             }
         }
         Ok(batch)

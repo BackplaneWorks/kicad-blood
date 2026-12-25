@@ -1,0 +1,254 @@
+namespace kicad_import
+
+// The parts of a binary PADS file, their pads and which decal they have.
+
+fn vault_angle(v: i64) -> f64 { v.to_f64() / 1800000.0 }
+
+fn Vault.read_parts(mut v: Vault) fails { Broken } {
+    let s = v.shelf(22)?
+    if s.rows == 0 { return }
+    if s.at < 44 || (s.stride != 96 && s.stride != 112) { fail spoilt("Invalid PADS placement-controller framing") }
+    let base = s.at - 44
+    if !v.holds(base, s.bytes + 44) { fail spoilt("Invalid PADS placement-controller extent") }
+    for i in 0..s.rows {
+        let (at, next) = (base + i * s.stride, base + (i + 1) * s.stride)
+        let part = PadsPart { name: v.text(at + 44, 16), decal: "", others: [], explicit: true, x: v.i32(at + 60)?.to_f64(), y: v.i32(at + 64)?.to_f64(), turn: vault_angle(v.i32(at + 68)?), labels: [] }
+        part.back = v.u8(at + 72)? & 1 != 0
+        let more = VaultPart {}
+        if s.stride == 96 { more.decal = .Some(v.u32(next + 24)?) } else {
+            more.first_text = v.i32(at + 96)?
+            more.kind = .Some(v.u32(next + 4)?)
+            more.other = v.u8(next + 17)?
+            // The part has a decal its kind does not list.
+            if v.u8(next + 16)? & 0x10 != 0 { more.decal = .Some(v.u32(next + 8)?) }
+            more.cluster = v.i32(at + 108)?
+        }
+        v.p.parts.push(part)
+        v.parts.push(more)
+    }
+}
+
+/// Where the list of layers starts, 0 for nowhere.
+fn Vault.tiers_at(v: Vault) -> u64 fails { Broken } {
+    let s = v.shelf(69)?
+    if s.live == 0 || s.at + 12 + s.live * s.stride > v.d.len() { 0 } else { s.at + 12 }
+}
+
+fn Vault.read_clusters(mut v: Vault) fails { Broken } {
+    if v.version <= 0x2022 { return }
+    let s = v.shelf(68)?
+    if s.rows == 0 { return }
+    if s.stride != 60 { fail spoilt("Invalid PADS cluster-controller stride") }
+    let end = v.tiers_at()?
+    if end == 0 { fail spoilt("Missing PADS layer-stackup framing") }
+    if s.rows > (end - 12) / 60 { fail spoilt("Invalid PADS cluster-controller extent") }
+    let base = end - 12 - s.rows * 60
+    for i in 0..s.rows {
+        let name = v.text(base + i * 60 + 4, 16)
+        if v.u32(base + i * 60)? != i + 1 || name.is_empty() { fail spoilt("Invalid PADS cluster record") }
+        v.p.clusters.push((i.to_i64() + 1, name, []))
+    }
+}
+
+fn pad_shape(code: u64) -> str { match code { 0 => "OF", 1 => "RF", 2 => "R", 3 => "S", 6 => "RT", 7 => "ST", 8 => "RA", 9 => "SA", _ => "" } }
+
+/// Where a pad's row keeps its width, its bore, its length, its corners, its angle, its first layer, and its mark with the shape and the layers after it.
+fn Vault.pad_fields(v: Vault) -> [u64; 7] {
+    if v.version <= 0x2021 { [24, 28, 32, 36, 40, 44, 48] } else if v.version == 0x2022 { [20, 24, 28, 32, 40, 44, 48] } else { [28, 32, 36, 44, 48, 52, 56] }
+}
+
+fn Vault.first_row(v: Vault, at: u64) -> PadsRow fails { Broken } {
+    let f = v.pad_fields()
+    let shape = pad_shape(v.u8(at + f[6] + 1)?)
+    let (wide, bore, long) = (v.i32(at + f[0])?, v.i32(at + f[1])?, v.i32(at + f[2])?)
+    let r = PadsRow { layer: -2, shape: if shape.is_empty() { "R" } else { shape }, a: wide.to_f64(), b: wide.to_f64(), drill: bore.to_f64(), corner: std.num.max(v.i32(at + f[3])?, 0).to_f64() }
+    r.plated = bore > 0 && (if v.version <= 0x2022 { wide - bore > 4 * 38100 } else { bore < wide })
+    if r.shape == "RF" || r.shape == "OF" {
+        r.turn = vault_angle(v.i32(at + f[4])?)
+        if long > 0 { r.b = long.to_f64() }
+    }
+    r
+}
+
+fn Vault.read_stacks(mut v: Vault) fails { Broken } {
+    let (s, rows) = (v.shelf(4)?, v.shelf(5)?)
+    let (old, ring) = (v.version <= 0x2021, v.version == 0x2022)
+    let size: u64 = if old { 52 } else if ring { 56 } else { 64 }
+    if s.rows * size != s.bytes { fail spoilt("Invalid PADS padstack-controller framing") }
+    if s.rows == 0 { return }
+    let turn: u64 = if ring { 20 } else if old { 24 } else { 28 }
+    if s.at < turn { fail spoilt("Invalid PADS padstack-controller rotation") }
+    let base = s.at - turn
+    if !v.holds(base, s.rows * size) { fail spoilt("Invalid PADS padstack-pool extent") }
+    let step: u64 = if old { 20 } else { 24 }
+    let table = base + s.rows * size + (if ring { 64u64 } else { step })
+    if rows.rows * step != rows.bytes || !v.holds(table, rows.bytes) { fail spoilt("Invalid PADS pad-layer-controller framing") }
+    let f = v.pad_fields()
+    for i in 0..s.rows {
+        let at = base + i * size
+        v.stacks.push([])
+        v.spans.push((0, 0))
+        if v.u8(at + f[6])? != 0xfe { continue }
+        let usual = v.first_row(at)?
+        // The next row has the length of this one's slot.
+        if v.version >= 0x2024 && usual.drill > 0.0 && i + 1 < s.rows && v.u32(at + size)? & 8 != 0 {
+            usual.slot = v.i32(at + size + 8)?.to_f64()
+            usual.slot_turn = vault_angle(v.i32(at + size + 12)?)
+        }
+        let all: Vec<PadsRow> = [usual.clone()]
+        if !old { v.spans[i] = (v.u8(at + f[6] + 3)?.to_i64(), v.u8(at + f[6] + 4)?.to_i64()) }
+        let (first, count, own) = (v.u32(at + f[5])?, v.u8(at + f[6] + 2)?, rows.rows)
+        if count > 0 && (own == 0 || count > own || (if ring { first > own } else { first >= own || count > own - first })) { fail spoilt("Invalid PADS pad-layer range") }
+        let lagged = ring || v.version == 0x2027
+        for k in 0..count {
+            let n = if ring { (first + own - 2 % own + k) % own } else { first + k }
+            // Which layer it is and its shape stand one row further on.
+            let m = if ring { (n + 1) % own } else if lagged { n + 1 } else { n }
+            if m >= own && !v.holds(table + m * step, step) { m = n }
+            let (here, there) = (table + n * step, table + m * step)
+            let (on, shape) = (v.u8(there)?, pad_shape(v.u8(there + 1)?))
+            let (a, b) = (v.i32(here + 4)?, v.i32(here + 8)?)
+            if shape.is_empty() { continue }
+            let r = usual.clone()
+            r.layer = if on == 0 { 0 } else if on == 0xff { -1 } else { on.to_i64() + (if lagged { 0 } else { 1 }) }
+            r.shape = shape
+            r.a = a.to_f64()
+            r.b = if b > 0 && !r.thermal() { b.to_f64() } else { r.a }
+            all.push(r)
+        }
+        v.stacks[i] = all
+    }
+}
+
+/// The names of the decals, and where each has its pins and their stacks.
+fn Vault.read_decals(mut v: Vault) fails { Broken } {
+    let s = v.shelf(14)?
+    let old = v.version <= 0x2022
+    let (stride, word) = (if old { s.stride } else { 112 }, if old { "legacy " } else { "" })
+    if old && stride == 0 { fail spoilt("Invalid PADS legacy decal controller") }
+    if s.rows == 0 { return }
+    if !old && v.text(s.at, 12) != "JMPVIA_AAAAA" { fail spoilt("Invalid PADS decal-controller framing") }
+    if !v.holds(s.at, s.rows * stride) { fail spoilt(if old { "Invalid PADS legacy decal-controller extent" } else { "Invalid PADS decal-name table extent" }) }
+    for i in 0..s.rows {
+        let at = s.at + i * stride
+        if v.u16(at + 64)? != 0xfffe { v.names.push(""); continue }
+        let name = v.text(at, if old { 40 } else { 41 })
+        v.names.push(name.clone())
+        let (first, count, stacks, first_stack) = (v.i32(at + 68)?, v.i32(at + 72)?, v.i32(at + 88)?, v.i32(at + 44)?)
+        if name.is_empty() { continue }
+        let d = v.decals.lookup(name) ?? VaultDecal { stacks: Map.new() }
+        if count > 0 && count <= 1000 {
+            if d.count == 0 { d.count = count.to_u64() }
+            // The oldest files count from one here.
+            if d.first.is_none() && first >= 0 { d.first = .Some(if v.version <= 0x2019 && first > 0 { first - 1 } else { first }.to_u64()) }
+            if stacks > 0 && stacks <= 1000 {
+                if d.stack_count == 0 { d.stack_count = stacks.to_u64() }
+                if d.first_stack.is_none() && first_stack >= 0 { d.first_stack = .Some(first_stack.to_u64()) }
+            }
+        }
+        v.decals.insert(name, d)
+    }
+    if old && v.names[0] != "JMPVIA_AAAAA" { fail spoilt("Invalid PADS ${word}decal-controller framing") }
+}
+
+/// The kinds of parts, and the decals each may have.
+fn Vault.read_kinds(mut v: Vault) fails { Broken } {
+    if v.version == 0x2021 { return }
+    let s = v.shelf(17)?
+    if s.rows == 0 { return }
+    if s.bytes % s.rows != 0 { fail spoilt("Invalid PADS parttype-controller record extent") }
+    let size = s.bytes / s.rows
+    if size != 208 && size != 224 { fail spoilt("Unsupported PADS parttype-controller record stride") }
+    if s.at < 44 { fail spoilt("Invalid PADS parttype-controller framing") }
+    if !v.holds(s.at - 44, s.bytes) { fail spoilt("Invalid PADS parttype-controller extent") }
+    for i in 0..s.rows {
+        let at = s.at - 44 + i * size
+        let some: Vec<u64> = []
+        if size == 208 { let n = v.i32(at + 112)?; if n >= 0 { some.push(n.to_u64()) } } else {
+            for k in 0..16u64 {
+                let n = v.i32(at + 96 + 8 * k)?
+                if n < 0 || v.i32(at + 100 + 8 * k)? != n { break }
+                some.push(n.to_u64())
+            }
+        }
+        v.kinds.push((v.text(at + 44, 36), some))
+    }
+}
+
+/// The pins of the decals and the pads they have.
+fn Vault.read_pins(mut v: Vault) fails { Broken } {
+    let s = v.shelf(15)?
+    if s.rows == 0 { return }
+    let old = v.version <= 0x2019
+    let (stride, base): (u64, u64) = if old { (20, s.at + 16) } else { (36, s.at) }
+    if !v.holds(base, s.rows * stride) { fail spoilt("Invalid PADS terminal-controller extent") }
+    let names: Vec<str> = []
+    for k in v.decals.keys() { names.push(k.clone()) }
+    names.sort()
+    let pairs: u64 = 0
+    for name in names {
+        let d = v.decals.lookup(name) ?? continue
+        if d.first is .Some(first) {
+            if first > s.rows || d.count > s.rows - first { fail spoilt("Invalid PADS decal terminal range") }
+            for i in 0..d.count {
+                let at = base + (first + i) * stride
+                let own = if old { "" } else { v.text(at + 20, 4) }
+                let (x, y) = if old { (v.i32(at + 4)?, v.i32(at + 8)?) } else { (v.i32(at)?, v.i32(at + 4)?) }
+                d.pins.push(PadsPin { x: x.to_f64(), y: y.to_f64(), name: if own.is_empty() { "${i + 1}" } else { own } })
+            }
+        }
+        if !d.pins.is_empty() && !v.stacks.is_empty() { if !v.stacks[0].is_empty() { d.stacks.insert(0, 0) } }
+        if d.first_stack is .Some(n) { pairs = std.num.max(pairs, n + d.stack_count) }
+        v.decals.insert(name.clone(), d)
+    }
+    if pairs == 0 { return }
+    let at = base + s.rows * stride - (if old { 16u64 } else { 0 })
+    if !v.holds(at, pairs * 8) { fail spoilt("Invalid PADS per-pin padstack extent") }
+    for name in names {
+        let d = v.decals.lookup(name) ?? continue
+        let first = d.first_stack ?? continue
+        for i in first..first + d.stack_count {
+            let (pin, stack) = (v.i32(at + i * 8)?, v.u32(at + i * 8 + 4)?)
+            if pin < 0 || stack >= v.stacks.len() { fail spoilt("Invalid PADS per-pin padstack reference") }
+            if v.stacks[stack].is_empty() { fail spoilt("Invalid PADS per-pin padstack reference") }
+            if pin > d.pins.len().to_i64() { fail spoilt("Invalid PADS per-pin terminal ordinal") }
+            d.stacks.insert(pin, stack)
+        }
+        v.decals.insert(name.clone(), d)
+    }
+}
+
+/// Gives each part its decal, and the name of its kind for a value.
+fn Vault.link_parts(mut v: Vault) {
+    if v.names.is_empty() { return }
+    for i in 0..v.parts.len() {
+        let more = v.parts[i].clone()
+        if v.version <= 0x2022 {
+            if more.decal is .Some(n) { if n < v.names.len() { v.p.parts[i].decal = v.names[n].clone() } }
+            continue
+        }
+        let k = more.kind ?? continue
+        if k >= v.kinds.len() { continue }
+        let kind = v.kinds[k].clone()
+        let pick: Option<u64> = .None
+        if !kind.1.is_empty() { pick = .Some(kind.1[if more.other < kind.1.len() { more.other } else { 0 }]) }
+        if more.decal is .Some(n) { if n < v.names.len() { if !v.names[n].is_empty() { pick = .Some(n) } } }
+        let n = pick ?? continue
+        if n >= v.names.len() { continue }
+        v.p.parts[i].decal = v.names[n].clone()
+        if kind.0 != v.names[n] { v.parts[i].value = kind.0 }
+    }
+}
+
+test "a decal of its own comes before those of the part's kind" {
+    let v = Vault.new([])
+    v.version = 0x2027
+    v.names = ["JMPVIA_AAAAA", "A", "B", "C"]
+    v.kinds = [("KIND", [1, 2])]
+    for more in [VaultPart { kind: .Some(0), other: 1 }, VaultPart { kind: .Some(0), other: 9 }, VaultPart { kind: .Some(0), decal: .Some(3) }, VaultPart { kind: .Some(4) }] {
+        v.parts.push(more.clone())
+        v.p.parts.push(PadsPart { name: "U", decal: "", others: [], explicit: true, x: 0.0, y: 0.0, turn: 0.0, labels: [] })
+    }
+    v.link_parts()
+    assert v.p.parts[0].decal == "B" && v.p.parts[1].decal == "A" && v.p.parts[2].decal == "C" && v.p.parts[3].decal == "" && v.parts[0].value == "KIND" && v.parts[3].value == ""
+}
