@@ -840,8 +840,139 @@ priv fn resolve_footprint_file(fpid: str, libs: Map<str, str>) -> Option<str> ne
     .None
 }
 
+priv struct OldProp {
+    name: str
+    raw: str
+    value_raw: str
+    at: str = ""
+    layer: str = ""
+    effects: str = ""
+    uuid: str = ""
+    hide: str = ""
+    unlocked: str = ""
+}
+
+priv fn is_clearance_tag(h: str) -> bool {
+    h is "clearance" | "solder_mask_margin" | "solder_paste_margin" | "solder_paste_ratio"
+       | "solder_paste_margin_ratio" | "zone_connect" | "thermal_width" | "thermal_gap"
+       | "thermal_bridge_width" | "thermal_bridge_angle"
+}
+
+priv fn parse_old_prop(src: str, nodes: Vec<kicad_sexpr.Node>, idx: u64) -> OldProp {
+    let name = node_atom(src, nodes, idx + 2)
+    let value_raw = src[nodes[idx + 3].start..nodes[idx + 3].end].clone()
+    let p = OldProp { name: move name, raw: src[nodes[idx].start..nodes[idx].end].clone(), value_raw: move value_raw }
+    let c = idx + 4
+    while c < nodes[idx].after {
+        if nodes[c].list {
+            let ch = node_head(src, nodes, c)
+            let s = src[nodes[c].start..nodes[c].end].clone()
+            if ch == "at" { p.at = move s }
+            else if ch == "layer" { p.layer = move s }
+            else if ch == "effects" { p.effects = move s }
+            else if ch == "uuid" { p.uuid = move s }
+            else if ch == "hide" { p.hide = move s }
+            else if ch == "unlocked" { p.unlocked = move s }
+        }
+        c = nodes[c].after
+    }
+    p
+}
+
+priv fn merge_property(mod_text: str, mod_nodes: Vec<kicad_sexpr.Node>, mk: u64, old: OldProp, req: UpdateFootprintsRequest) -> str {
+    let out = std.bytes.Bytes.new()
+    let name_tok = mod_text[mod_nodes[mk + 2].start..mod_nodes[mk + 2].end]
+    let val_tok = if !req.reset_text_content && !old.value_raw.is_empty() {
+        old.value_raw.clone()
+    } else {
+        mod_text[mod_nodes[mk + 3].start..mod_nodes[mk + 3].end].clone()
+    }
+    out.push_str("(property ${name_tok} ${val_tok}")
+    let wrote_at = false
+    let wrote_layer = false
+    let wrote_hide = false
+    let wrote_uuid = false
+    let wrote_effects = false
+    let wrote_unlocked = false
+    let c = mk + 4
+    while c < mod_nodes[mk].after {
+        if mod_nodes[c].list {
+            let ch = node_head(mod_text, mod_nodes, c)
+            let lib_s = mod_text[mod_nodes[c].start..mod_nodes[c].end]
+            if ch == "at" {
+                wrote_at = true
+                out.push_str("\n\t\t\t")
+                if !req.reset_text_positions && !old.at.is_empty() { out.push_str(old.at) } else { out.push_str(lib_s) }
+            } else if ch == "layer" {
+                wrote_layer = true
+                out.push_str("\n\t\t\t")
+                if !req.reset_text_layers && !old.layer.is_empty() { out.push_str(old.layer) } else { out.push_str(lib_s) }
+            } else if ch == "hide" {
+                wrote_hide = true
+                if !req.reset_text_effects {
+                    if !old.hide.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.hide) }
+                } else {
+                    out.push_str("\n\t\t\t"); out.push_str(lib_s)
+                }
+            } else if ch == "uuid" {
+                wrote_uuid = true
+                out.push_str("\n\t\t\t")
+                if !old.uuid.is_empty() { out.push_str(old.uuid) } else { out.push_str(lib_s) }
+            } else if ch == "effects" {
+                wrote_effects = true
+                out.push_str("\n\t\t\t")
+                if !req.reset_text_effects && !old.effects.is_empty() { out.push_str(old.effects) } else { out.push_str(lib_s) }
+            } else if ch == "unlocked" {
+                wrote_unlocked = true
+                if !req.reset_text_positions {
+                    if !old.unlocked.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.unlocked) }
+                } else {
+                    out.push_str("\n\t\t\t"); out.push_str(lib_s)
+                }
+            } else {
+                out.push_str("\n\t\t\t"); out.push_str(lib_s)
+            }
+        }
+        c = mod_nodes[c].after
+    }
+    if !wrote_at && !req.reset_text_positions && !old.at.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.at) }
+    if !wrote_layer && !req.reset_text_layers && !old.layer.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.layer) }
+    if !wrote_hide && !req.reset_text_effects && !old.hide.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.hide) }
+    if !wrote_uuid && !old.uuid.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.uuid) }
+    if !wrote_effects && !req.reset_text_effects && !old.effects.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.effects) }
+    if !wrote_unlocked && !req.reset_text_positions && !old.unlocked.is_empty() { out.push_str("\n\t\t\t"); out.push_str(old.unlocked) }
+    out.push_str("\n\t\t)")
+    out.to_str() ?? ""
+}
+
+priv fn reset_transform_scale(place: str) -> str {
+    let nodes = kicad_sexpr.parse(place) catch { _ => return place.clone() }
+    if nodes.is_empty() || !nodes[0].list || node_head(place, nodes, 0) != "transform" { return place.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("(transform")
+    let c: u64 = 2
+    let saw_scale = false
+    while c < nodes[0].after {
+        if nodes[c].list {
+            let ch = node_head(place, nodes, c)
+            if ch == "scale" {
+                saw_scale = true
+                out.push_str(" (scale 1 1)")
+            } else {
+                out.push_str(" ")
+                out.push_str(place[nodes[c].start..nodes[c].end])
+            }
+        }
+        c = nodes[c].after
+    }
+    if !saw_scale { out.push_str(" (scale 1 1)") }
+    out.push_byte(')')
+    out.to_str() ?? place.clone()
+}
+
 /// Update or exchange matched footprints from `.pretty` libraries while preserving
-/// placement, UUID, Reference/Value (unless reset_text_content), and pad nets/UUIDs.
+/// placement, UUID, Reference/Value/properties (per reset flags), fabrication attrs,
+/// clearance overrides, extra texts, 3D models, and pad nets/UUIDs.
 pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFootprintsResponse needs { std.sys.Fs } {
     let resp = UpdateFootprintsResponse { pcb: req.pcb.clone() }
     let nodes = kicad_sexpr.parse(req.pcb) catch { _ => return resp }
@@ -876,7 +1007,7 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
             resp.results.push(FootprintUpdateResult {
                 footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
                 old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
-                status: "FUS_SKIPPED_LOCKED", message: "Footprint is locked",
+                status: "FUS_SKIPPED_LOCKED", message: "footprint is locked (set override_locks=true to update)",
             })
             continue
         }
@@ -902,10 +1033,15 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
             continue
         } }
 
-        // Extract preserved board-side metadata from the existing footprint:
-        // layer, at/transform, uuid, pad nets & pad uuids, and Reference/Value values
+        // Extract preserved board-side metadata from the existing footprint
         let old_layer = ""
         let old_place = ""
+        let old_attr = ""
+        let old_links: Vec<str> = []
+        let old_clearances: Vec<str> = []
+        let old_props: Map<str, OldProp> = Map.new()
+        let old_prop_order: Vec<str> = []
+        let old_extra_texts: Vec<str> = []
         let pad_nets: Map<str, str> = Map.new()
         let pad_uuids: Map<str, str> = Map.new()
         let k = fp.node_idx + 3
@@ -914,6 +1050,22 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                 let kh = node_head(req.pcb, nodes, k)
                 if kh == "layer" { old_layer = req.pcb[nodes[k].start..nodes[k].end].clone() }
                 else if kh == "at" || kh == "transform" { old_place = req.pcb[nodes[k].start..nodes[k].end].clone() }
+                else if kh == "attr" { old_attr = req.pcb[nodes[k].start..nodes[k].end].clone() }
+                else if kh is "path" | "sheetname" | "sheetfile" {
+                    old_links.push(req.pcb[nodes[k].start..nodes[k].end].clone())
+                }
+                else if is_clearance_tag(kh) {
+                    old_clearances.push(req.pcb[nodes[k].start..nodes[k].end].clone())
+                }
+                else if kh == "property" && k + 3 < nodes[k].after {
+                    let op = parse_old_prop(req.pcb, nodes, k)
+                    let nm = op.name.clone()
+                    if !old_props.contains(nm) { old_prop_order.push(nm.clone()) }
+                    old_props.insert(move nm, move op)
+                }
+                else if kh is "fp_text" | "fp_text_box" {
+                    old_extra_texts.push(req.pcb[nodes[k].start..nodes[k].end].clone())
+                }
                 else if kh == "pad" && k + 2 < nodes[k].after {
                     let pnum = node_atom(req.pcb, nodes, k + 2)
                     let p = k + 3
@@ -930,20 +1082,27 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
             k = nodes[k].after
         }
 
-        // Build updated footprint from library template, restoring board placement, UUID, Reference/Value, and pad nets/UUIDs
+        // Build updated footprint from library template, honoring all reset flags
         let rebuilt = std.bytes.Bytes.new()
         rebuilt.push_str("(footprint ${quote(target_fpid)}")
+        if fp.locked { rebuilt.push_str("\n\t\t(locked yes)") }
         if !old_layer.is_empty() { rebuilt.push_str("\n\t\t${old_layer}") }
         if !fp.uuid.is_empty() { rebuilt.push_str("\n\t\t(uuid ${quote(fp.uuid)})") }
-        if !old_place.is_empty() { rebuilt.push_str("\n\t\t${old_place}") }
-        if fp.locked { rebuilt.push_str("\n\t\t(locked yes)") }
+        if !old_place.is_empty() {
+            let place = if req.reset_transform { reset_transform_scale(old_place) } else { old_place.clone() }
+            rebuilt.push_str("\n\t\t${place}")
+        }
+        for lk in old_links { rebuilt.push_str("\n\t\t${lk}") }
 
+        let emitted_props: Set<str> = Set.new()
+        let wrote_attr = false
+        let wrote_clearances = false
         if !mod_nodes.is_empty() && mod_nodes[0].list {
             let mk: u64 = 3
             while mk < mod_nodes[0].after {
                 if mod_nodes[mk].list {
                     let mh = node_head(mod_text, mod_nodes, mk)
-                    if mh == "version" || mh == "generator" || mh == "generator_version" || mh == "layer" || mh == "at" || mh == "transform" || mh == "uuid" {
+                    if mh == "version" || mh == "generator" || mh == "generator_version" || mh == "layer" || mh == "at" || mh == "transform" || mh == "uuid" || mh == "locked" {
                         mk = mod_nodes[mk].after
                         continue
                     }
@@ -951,20 +1110,28 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                         mk = mod_nodes[mk].after
                         continue
                     }
-                    if mh == "property" && mk + 3 < mod_nodes[mk].after && !req.reset_text_content {
+                    if mh == "attr" && !req.reset_fabrication_attrs {
+                        if !wrote_attr && !old_attr.is_empty() {
+                            rebuilt.push_str("\n\t\t${old_attr}")
+                            wrote_attr = true
+                        }
+                        mk = mod_nodes[mk].after
+                        continue
+                    }
+                    if is_clearance_tag(mh) && !req.reset_clearance_overrides {
+                        if !wrote_clearances {
+                            for cl in old_clearances { rebuilt.push_str("\n\t\t${cl}") }
+                            wrote_clearances = true
+                        }
+                        mk = mod_nodes[mk].after
+                        continue
+                    }
+                    if mh == "property" && mk + 3 < mod_nodes[mk].after {
                         let pn = node_atom(mod_text, mod_nodes, mk + 2)
-                        if pn == "Reference" && !fp.reference.is_empty() {
-                            let raw_prop = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].clone()
-                            let old_v = mod_text[mod_nodes[mk + 3].start..mod_nodes[mk + 3].end].clone()
+                        let _ = emitted_props.insert(pn.clone())
+                        if (try old_props.get(pn)) is .Ok(op) {
                             rebuilt.push_str("\n\t\t")
-                            rebuilt.push_str(raw_prop.replace(old_v, quote(fp.reference)))
-                            mk = mod_nodes[mk].after
-                            continue
-                        } else if pn == "Value" && !fp.value.is_empty() {
-                            let raw_prop = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].clone()
-                            let old_v = mod_text[mod_nodes[mk + 3].start..mod_nodes[mk + 3].end].clone()
-                            rebuilt.push_str("\n\t\t")
-                            rebuilt.push_str(raw_prop.replace(old_v, quote(fp.value)))
+                            rebuilt.push_str(merge_property(mod_text, mod_nodes, mk, op, req))
                             mk = mod_nodes[mk].after
                             continue
                         }
@@ -992,6 +1159,23 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                 mk = mod_nodes[mk].after
             }
         }
+        if !req.reset_fabrication_attrs && !wrote_attr && !old_attr.is_empty() {
+            rebuilt.push_str("\n\t\t${old_attr}")
+        }
+        if !req.reset_clearance_overrides && !wrote_clearances {
+            for cl in old_clearances { rebuilt.push_str("\n\t\t${cl}") }
+        }
+        if !req.delete_extra_texts {
+            for pn in old_prop_order {
+                if emitted_props.contains(pn) { continue }
+                if (try old_props.get(pn)) is .Ok(op) {
+                    rebuilt.push_str("\n\t\t${op.raw}")
+                }
+            }
+            for tx in old_extra_texts {
+                rebuilt.push_str("\n\t\t${tx}")
+            }
+        }
         if !req.reset_3d_models {
             for m in fp.models { rebuilt.push_str(format_model_sexpr(m)) }
         }
@@ -1006,6 +1190,9 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                 status: "FUS_UNCHANGED",
             })
         } else {
+            let msg = if req.dry_run { "would update from library" }
+                      else if fp.fpid != target_fpid { "exchanged footprint" }
+                      else { "updated from library" }
             resp.updated_count += 1
             if !req.dry_run {
                 replacements.push((fp.start, fp.end, move new_fp_text))
@@ -1013,7 +1200,7 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
             resp.results.push(FootprintUpdateResult {
                 footprint_id: fp.uuid.clone(), reference: fp.reference.clone(),
                 old_fpid: fp.fpid.clone(), new_fpid: move target_fpid,
-                status: "FUS_UPDATED",
+                status: "FUS_UPDATED", message: move msg,
             })
         }
     }
