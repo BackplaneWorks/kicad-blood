@@ -1518,6 +1518,8 @@ impl Render for PcbCalculatorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let active_field = self.active_field;
+        let ime_focus_base = self.focus.clone();
+        let ime_entity_base = cx.entity();
 
         let input_row = |id_tag: &'static str,
                          field: FieldId,
@@ -1527,6 +1529,8 @@ impl Render for PcbCalculatorView {
                          cx: &mut Context<Self>| {
             let editing = active_field == Some(field);
             let shown = if editing { format!("{val}|") } else { val.to_owned() };
+            let ime_focus = ime_focus_base.clone();
+            let ime_entity = ime_entity_base.clone();
             div()
                 .flex()
                 .items_center()
@@ -1541,6 +1545,7 @@ impl Render for PcbCalculatorView {
                         .child(
                             div()
                                 .id(id_tag)
+                                .relative()
                                 .w(px(110.))
                                 .px_2()
                                 .py(px(3.))
@@ -1551,6 +1556,22 @@ impl Render for PcbCalculatorView {
                                 .text_size(px(11.))
                                 .text_color(t.text())
                                 .child(SharedString::from(shown))
+                                .when(editing, |d| {
+                                    d.child(
+                                        gpui::canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, cx| {
+                                                window.handle_input(
+                                                    &ime_focus,
+                                                    ElementInputHandler::new(bounds, ime_entity.clone()),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.focus.focus(window);
                                     this.active_field = Some(field);
@@ -2265,31 +2286,14 @@ impl Render for PcbCalculatorView {
             }
         };
 
-        let ime_focus = self.focus.clone();
-        let ime_entity = cx.entity();
-        let ime_hook = gpui::canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                window.handle_input(
-                    &ime_focus,
-                    ElementInputHandler::new(bounds, ime_entity.clone()),
-                    cx,
-                );
-            },
-        )
-        .absolute()
-        .size_full();
-
         div()
             .size_full()
-            .relative()
             .flex()
             .flex_col()
             .bg(t.panel())
             .text_color(t.text())
             .text_size(px(12.))
             .track_focus(&self.focus)
-            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()
