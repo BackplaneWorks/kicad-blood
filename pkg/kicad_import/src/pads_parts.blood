@@ -1,0 +1,377 @@
+namespace kicad_import
+
+// Makes footprints of the parts of a PADS file.
+
+const LEAST: i64 = 1000
+const TEXT_SHIFT: i64 = 350000
+
+fn Pads.scale(p: Pads) -> f64 { if p.basic { 25400.0 / 38100.0 } else { p.unit } }
+fn PadsBoard.size(o: PadsBoard, v: f64) -> i64 { held(-2147483648, nearest(v * o.p.scale()), 2147483647) }
+
+/// A place on the board.
+fn PadsBoard.spot(o: PadsBoard, x: f64, y: f64) -> kicad_plot.P {
+    let k = o.p.scale()
+    pt(held(-2147483648, nearest(x * k) - nearest(o.p.x0 * k), 2147483647), held(-2147483648, nearest(o.p.y0 * k) - nearest(y * k), 2147483647))
+}
+
+/// A net's name, with the line above it that PADS writes as a slash.
+fn net_shown(name: str) -> str { if name.starts_with("/") { "~{${name[1..name.len()]}}" } else { name.clone() } }
+
+/// The number of a net, if the board has it.
+fn PadsBoard.net(o: PadsBoard, name: str) -> Option<u64> { if name.is_empty() { .Some(0) } else { o.nets.lookup(net_shown(name)) } }
+
+/// The id KiCad's schematic and board importers both give a part.
+fn id_of_part(name: str) -> str {
+    let sums: [u64; 2] = [0, 0]
+    for i in 0..2u64 {
+        let (h, all): (u64, str) = (0xcbf29ce484222325, "PADS${i + 1}:$name")
+        for k in 0..all.len() { h = (h ^ all.byte(k).to_u64()).wrapping_mul(0x100000001b3) }
+        sums[i] = h
+    }
+    kicad_scene.uuid_text((sums[0] & 0xffffffffffff0fff) | 0x4000, (sums[1] & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+fn sized(v: i64, by: f64) -> i64 { held(1000, (v.to_f64() * by).to_i64(), 250000000) }
+
+/// The nanometres in one of a decal's units.
+fn Pads.decal_scale(p: Pads, units: str) -> f64 {
+    if p.basic { return p.scale() }
+    match units { "I" | "MIL" | "MILS" => 25400.0, "M" | "MM" | "METRIC" => 1000000.0, "INCH" | "INCHES" => 25400000.0, _ => p.scale() }
+}
+
+/// Sets a text the way its label has it; `k` are the nanometres in its units.
+fn PadsLabel.set(l: PadsLabel, mut w: Words, f: Foot, k: f64) {
+    let high = nearest(l.high * k)
+    w.high = sized(high, 0.69)
+    w.wide = sized(high, 0.64)
+    if l.pen > 0.0 { w.pen = nearest(l.pen * k) }
+    let angle = l.turn + f.angle
+    let off = plus(kicad_plot.spin_about(pt(nearest(l.x * k), -nearest(l.y * k)), pt(0, 0), f.angle), kicad_plot.spin_about(pt(-TEXT_SHIFT, 0), pt(0, 0), angle))
+    w.at = f.seen_from(plus(f.at, off))
+    w.angle = turned(angle)
+    w.free = true
+    w.hidden = !l.shown
+    w.across = match l.across { "LEFT" => -1, "RIGHT" => 1, _ => 0 }
+    w.down = match l.down { "UP" => 1, "DOWN" => -1, _ => 0 }
+}
+
+fn hidden_field(text: str, layer: i64, angle: f64) -> Words {
+    let w = plain_words(text, layer, pt(0, 0), FIELD_SIZE, 0)
+    w.hidden = true
+    w.angle = angle
+    w
+}
+
+/// Puts the part's texts where they belong, and makes fields of what the part says of itself.
+fn PadsBoard.label(o: PadsBoard, mut f: Foot, part: PadsPart, labels: [PadsLabel], k: f64) {
+    for l in labels {
+        if l.name == "Ref.Des." { let w = f.reference.clone(); l.set(mut w, f, k); f.reference = w; continue }
+        if l.name == "Part Type" || l.name == "VALUE" { let w = f.value.clone(); l.set(mut w, f, k); f.value = w; continue }
+        let says = ""
+        if o.p.words.lookup(part.name) is .Some(own) { says = own.lookup(l.name) ?? "" }
+        if says.is_empty() { if o.p.kinds.lookup(part.decal) is .Some(kind) { says = kind.words.lookup(l.name) ?? "" } }
+        if says.is_empty() { continue }
+        let layer = o.layer(l.layer)
+        if layer < 0 { layer = CMTS } else if is_copper(layer) { layer = if layer == B_CU { B_SILK } else { F_SILK } }
+        let w = plain_words(says, layer, pt(0, 0), FIELD_SIZE, 0)
+        l.set(mut w, f, k)
+        f.more.push((l.name.clone(), w))
+    }
+}
+
+/// The decal the part has, by its kind and which of the others it asks for.
+fn Pads.decal_of(p: Pads, part: PadsPart) -> str {
+    let name = part.decal.clone()
+    if !part.explicit { if p.kinds.lookup(name) is .Some(k) { name = k.decal.clone() } }
+    let all = name.split(":")
+    if part.choice >= 0 && part.choice < all.len().to_i64() { let one = all[part.choice.to_u64()].clone(); if p.decals.contains(one) { return one } }
+    for one in all { if p.decals.contains(one) { return one.clone() } }
+    name
+}
+
+fn PadsBoard.add_part(mut o: PadsBoard, part: PadsPart, blocks: Map<str, str>) {
+    let f = blank_foot("", o.spot(part.x, part.y), F_FAB)
+    f.angle = to_half(part.turn)
+    let name = o.p.decal_of(part)
+    f.name = name.clone()
+    f.path = "/${id_of_part(part.name)}"
+    f.reference.text = part.name.clone()
+    f.value.text = part.decal.clone()
+    f.reference.angle = f.angle
+    f.value.angle = f.angle
+    for k in ["Datasheet", "Description"] { f.more.push((k.clone(), hidden_field("", F_FAB, f.angle))) }
+    if !part.others.is_empty() {
+        let all = part.others[0].clone()
+        for i in 1..part.others.len() { all.push(", ${part.others[i]}") }
+        f.more.push(("PADS_Alternate_Decals", hidden_field(all, CMTS, f.angle)))
+    }
+    let decal = o.p.decals.lookup(name)
+    if decal is .Some(d) { o.label(mut f, part, d.labels, o.p.decal_scale(d.units)) } else { o.b.tell(1, "Footprint '$name' not found in decal list, part skipped") }
+    o.label(mut f, part, part.labels, o.p.scale())
+    f.value.hidden = true
+    if blocks.lookup(part.name) is .Some(block) { f.more.push(("PADS_Reuse_Block", hidden_field(block, CMTS, f.angle))) }
+    if decal is .Some(d) {
+        let k = o.p.decal_scale(d.units)
+        for i in 0..d.pins.len() { f.pads.push(o.pad(d, i, f, part.name, k)) }
+        for q in d.pieces { o.piece(q, mut f, k) }
+    }
+    if part.back { f.flip(o.b.copper) }
+    o.b.foots.push(f)
+}
+
+/// Turns the part over, in its own frame; the angles are the board's.
+fn Foot.flip(mut f: Foot, copper: i64) {
+    let before = f.angle
+    f.angle = to_half(180.0 - f.angle)
+    f.back = true
+    for i in 0..f.drawn.len() { let layer = other_side(f.drawn[i].layer, copper); f.drawn[i] = f.drawn[i].over(); f.drawn[i].layer = layer }
+    for i in 0..f.pads.len() {
+        let p = f.pads[i].clone()
+        p.at.y = -p.at.y
+        p.angle = turned(f.angle - (p.angle - before))
+        for j in 0..p.lands.len() { p.lands[j].offset.y = -p.lands[j].offset.y }
+        p.layers = p.layers.on(copper).over(copper)
+        if p.mode == 1 {
+            let front = p.lands[0].clone()
+            p.lands[0] = p.lands[2].clone()
+            p.lands[2] = front
+            p.lands[0].layer = F_CU
+            p.lands[2].layer = B_CU
+        }
+        f.pads[i] = p
+    }
+    f.reference.flip(copper)
+    f.value.flip(copper)
+    for i in 0..f.more.len() { f.more[i].1.flip(copper) }
+}
+
+/// Turns a text over; KiCad then keeps one that was never placed upright.
+fn Words.flip(mut w: Words, copper: i64) {
+    w.turn_over(copper)
+    w.angle = turned(-w.angle)
+    if !w.free && w.angle >= 180.0 { w.angle -= 180.0 }
+}
+
+/// One layer of a pad, as KiCad has it before anything is said.
+fn first_land() -> Land { Land { layer: F_CU, look: Look.Circle, size: pt(1524000, 1524000), offset: pt(0, 0), spoke: .Some(45.0) } }
+
+/// The lands in front, inside and at the back. One that is not there yet starts as what KiCad reads in its place.
+struct Trio { sides: bool = false, front: Land, inner: Option<Land> = .None, back: Option<Land> = .None }
+
+fn Trio.get(l: Trio, layer: i64) -> Land {
+    if !l.sides || layer == F_CU { return l.front.clone() }
+    if layer == B_CU { if l.back is .Some(b) { return b.clone() } }
+    if l.inner is .Some(i) { i.clone() } else { l.front.clone() }
+}
+
+fn Trio.set(mut l: Trio, layer: i64, land: Land) { if !l.sides || layer == F_CU { l.front = land.clone() } else if layer == B_CU { l.back = .Some(land.clone()) } else { l.inner = .Some(land.clone()) } }
+
+/// A side of a round corner's share of the pad's shorter side.
+fn PadsRow.corners(r: PadsRow, mut l: Land, k: f64, soft: bool) {
+    let least = std.num.min(l.size.x, l.size.y)
+    if r.corner > 0.0 {
+        let ratio = if least > 0 { std.num.min(nearest(r.corner * k).to_f64() / least.to_f64(), 0.5) } else { 0.25 }
+        if r.cut { l.look = Look.Cut; l.ratio = 0.0; l.chamfer = ratio } else { l.look = Look.Soft; l.ratio = ratio }
+    } else if soft { l.look = Look.Soft; l.ratio = 0.25 } else { l.look = Look.Box }
+}
+
+/// Gives a land the shape of a row. PADS has the height first.
+fn PadsRow.shape_land(r: PadsRow, mut l: Land, k: f64) {
+    let size = pt(std.num.max(nearest(r.b * k), LEAST), std.num.max(nearest(r.a * k), LEAST))
+    l.look = Look.Circle
+    l.size = pt(size.x, size.x)
+    match r.shape {
+        "S" | "ST" => { let side = if r.b > 0.0 { size.x } else { size.y }; l.size = pt(side, side); r.corners(mut l, k, false) }
+        "O" | "OT" | "OF" => { l.look = Look.Oval; l.size = size }
+        "RF" => { l.size = size; r.corners(mut l, k, false) }
+        "RC" | "OC" => { l.size = size; r.corners(mut l, k, true) }
+        _ => {},
+    }
+    if r.shift != 0.0 { l.offset = pt(nearest(r.shift * k), 0) }
+}
+
+/// KiCad's copper layer for one of a pad's rows.
+fn row_copper(n: i64, layers: i64) -> i64 {
+    if n == -2 || n == 1 { return F_CU }
+    if n == -1 || n == layers { return B_CU }
+    if n > 1 && n < layers && n - 2 < 30 { IN1_CU + 2 * (n - 2) } else { LOST }
+}
+
+fn PadsRow.key(r: PadsRow) -> str { "${r.shape}|${kicad_plot.fixed_text(r.corner, 6)}|${r.cut}" }
+
+fn is_window(k: i64) -> bool { k == F_MASK || k == B_MASK || k == F_PASTE || k == B_PASTE }
+
+fn PadsBoard.pad(o: PadsBoard, d: PadsDecal, i: u64, f: Foot, part: str, k: f64) -> Pad {
+    let pin = d.pins[i].clone()
+    let at = f.seen_from(plus(f.at, kicad_plot.spin_about(pt(nearest(pin.x * k), -nearest(pin.y * k)), pt(0, 0), f.angle)))
+    let l = Trio { front: first_land() }
+    let own = o.p.layers
+    let out = Pad { name: pin.name.clone(), net: 0, at, angle: f.angle, mount: Mount.Plated, drill: pt(762000, 762000), slot: false, layers: ALL_COPPER, mode: 0, lands: [] }
+    out.layers.put(F_MASK)
+    out.layers.put(B_MASK)
+    let rows = d.stacks.lookup(i.to_i64() + 1) ?? d.stacks.lookup(0) ?? []
+    if rows.is_empty() {
+        let size = std.num.max(nearest(1.5 * k), LEAST)
+        l.front.size = pt(size, size)
+    } else {
+        let bore = PadsRow { layer: 0, shape: "", a: 0.0 }
+        for r in rows { if r.drill > 0.0 { bore = r.clone(); break } }
+        let on = NO_LAYERS
+        let whole = rows.any({ r => r.layer == -2 || r.layer == -1 || r.layer == 1 || r.layer == own })
+        let seen = NO_LAYERS
+        for r in rows { if r.layer > 0 { let to = o.layer(r.layer); if is_window(to) { seen.put(to) } } }
+        if whole {
+            let (front, back) = ("", "")
+            for r in rows {
+                if r.a <= 0.0 || r.thermal() || r.anti() { continue }
+                let to = row_copper(r.layer, own)
+                if to == F_CU && front.is_empty() { front = r.key() } else if to == B_CU && back.is_empty() { back = r.key() }
+            }
+            l.sides = !front.is_empty() && !back.is_empty() && front != back
+        }
+        let turn: Option<f64> = .None
+        let done = false
+        for r in rows {
+            if r.layer == 0 {
+                if whole { continue }
+                on = if bore.drill > 0.0 { ALL_COPPER } else { layers_of([F_CU, B_CU]) }
+                r.shape_land(mut l.front, k)
+                if turn.is_none() { turn = .Some(r.turn) }
+                continue
+            }
+            if r.a <= 0.0 { continue }
+            // KiCad drops the angle of the spokes.
+            if r.thermal() {
+                for side in [F_CU, IN1_CU, B_CU] {
+                    if side != F_CU && !l.sides { break }
+                    let land = l.get(side)
+                    land.join = .Some(1)
+                    if r.spoke > 0.0 { land.bridge = .Some(nearest(r.spoke * k)) }
+                    if r.relief > r.a { let gap = nearest((r.relief - r.a) / 2.0 * k); if gap > 0 { land.gap = .Some(gap) } }
+                    l.set(side, land)
+                }
+                continue
+            }
+            if r.anti() { continue }
+            let to = row_copper(r.layer, own)
+            if to == LOST { if r.layer > 0 { let w = o.layer(r.layer); if is_window(w) { on.put(w) } }; continue }
+            on.put(to)
+            if done && !l.sides { continue }
+            let land = l.get(to)
+            r.shape_land(mut land, k)
+            l.set(to, land)
+            if turn.is_none() { turn = .Some(r.turn) }
+            done = true
+        }
+        if on.count() == 0 { on.put(F_CU); rows[0].shape_land(mut l.front, k); if turn.is_none() { turn = .Some(rows[0].turn) } }
+        out.angle = turned(f.angle + (turn ?? 0.0))
+        if bore.drill == 0.0 {
+            for w in [(F_CU, F_MASK), (F_CU, F_PASTE), (B_CU, B_MASK), (B_CU, B_PASTE)] { if on.has(w.0) && !seen.has(w.1) { on.put(w.1) } }
+            out.mount = Mount.Smd
+            out.drill = pt(0, 0)
+        } else {
+            let hole = nearest(bore.drill * k)
+            out.drill = pt(hole, hole)
+            if bore.slot > 0.0 && bore.slot != bore.drill {
+                out.slot = true
+                let long = nearest(bore.slot * k)
+                let by = (bore.slot_turn - bore.turn) % 360.0
+                if by < 0.0 { by += 360.0 }
+                let upright = (by > 45.0 && by < 135.0) || (by > 225.0 && by < 315.0)
+                out.drill = if upright { pt(hole, long) } else { pt(long, hole) }
+            }
+            for w in on.list() { if !is_window(w) { on.cut(w) } }
+            on = on.either(if bore.plated { ALL_COPPER } else { layers_of([F_CU, B_CU]) }).either(layers_of([F_MASK, B_MASK]))
+            // A bare hole is no pin.
+            if !bore.plated { out.mount = Mount.Bare; out.name = "" }
+        }
+        out.layers = on
+    }
+    if out.mount != Mount.Bare { if o.pins.lookup("$part.${pin.name}") is .Some(n) { out.net = o.net(n) ?? 0 } }
+    if l.sides {
+        out.mode = 1
+        for side in [F_CU, IN1_CU, B_CU] { let land = l.get(side); land.layer = side; if land.join.is_none() { land.join = .Some(-1) }; out.lands.push(land) }
+    } else { out.lands.push(l.front.clone()) }
+    out
+}
+
+/// An arc by its centre and its ends; KiCad's goes the other way round on its page.
+fn arc_by(c: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P, sweep: f64, width: i64, layer: i64) -> Drawn {
+    let (from, to) = if sweep > 0.0 { (b, a) } else { (a, b) }
+    Drawn { layer, form: Form.Arc, a: from, m: kicad_plot.spin_about(from, c, -sweep_of(from, to, c) / 2.0), b: to, c: .Some(c), width }
+}
+
+fn Foot.on_board(f: Foot, x: f64, y: f64, k: f64) -> kicad_plot.P { plus(f.at, kicad_plot.spin_about(pt(nearest(x * k), -nearest(y * k)), pt(0, 0), f.angle)) }
+fn Foot.decal_spot(f: Foot, x: f64, y: f64, k: f64) -> kicad_plot.P { f.seen_from(f.on_board(x, y, k)) }
+
+fn PadsBoard.piece(mut o: PadsBoard, q: PadsPiece, mut f: Foot, k: f64) {
+    if q.points.is_empty() { return }
+    let layer = if q.layer == 0 { F_SILK } else { o.layer(q.layer) }
+    // Copper here means the outline of the part.
+    if is_copper(layer) { layer = if layer == B_CU { B_SILK } else { F_SILK } }
+    if layer < 0 { o.b.tell(1, "Skipping decal item on unmapped layer ${q.layer}"); return }
+    let (n, width) = (q.points.len(), nearest(q.width * k))
+    if n < 2 { return }
+    if q.kind == "CIRCLE" {
+        let (a, b) = (q.points[0], q.points[1])
+        let radius = std.num.max(nearest(span(b.x - a.x, b.y - a.y) / 2.0 * k), LEAST)
+        let c = pt(nearest((a.x + b.x) / 2.0 * k), -nearest((a.y + b.y) / 2.0 * k))
+        let (middle, rim) = (kicad_plot.spin_about(c, pt(0, 0), f.angle), kicad_plot.spin_about(pt(c.x + radius, c.y), pt(0, 0), f.angle))
+        let at = f.seen_from(plus(f.at, middle))
+        f.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: f.seen_from(plus(f.at, rim)), width })
+        return
+    }
+    for i in 0..(if q.kind == "CLOSED" && n > 2 { n } else { n - 1 }) {
+        let (p, r) = (q.points[i], q.points[(i + 1) % n])
+        let (a, b) = (f.decal_spot(p.x, p.y, k), f.decal_spot(r.x, r.y, k))
+        if !r.arc { f.drawn.push(line(a, b, width, layer)); continue }
+        // The middle is found on the board and then brought into the part.
+        let arc = arc_by(f.decal_spot(r.cx, r.cy, k), a, b, r.sweep, width, layer)
+        arc.m = f.seen_from(arc_by(f.on_board(r.cx, r.cy, k), f.on_board(p.x, p.y, k), f.on_board(r.x, r.y, k), r.sweep, width, layer).m)
+        f.drawn.push(arc)
+    }
+}
+
+/// Whether a test point is an ordinary via, with copper on both sides.
+fn Pads.plain_via(p: Pads, t: PadsTestPoint) -> bool {
+    if t.kind != "VIA" { return false }
+    let v = p.vias.lookup(t.symbol) ?? return false
+    let (top, bottom) = (false, false)
+    for r in v.stack {
+        if r.a <= 0.0 || r.thermal() || r.anti() { continue }
+        if r.layer == -2 || r.layer == 1 { top = true }
+        if r.layer == -1 || r.layer == p.layers { bottom = true }
+    }
+    top && bottom
+}
+
+fn PadsBoard.add_test_point(mut o: PadsBoard, t: PadsTestPoint) {
+    if o.p.plain_via(t) { return }
+    let f = blank_foot("", o.spot(t.x, t.y), F_FAB)
+    f.reference.text = "TP${o.tested}"
+    o.tested += 1
+    f.value.text = t.symbol.clone()
+    f.back = t.side == 2
+    let size = std.num.max(o.size(50.0), LEAST)
+    if o.p.vias.lookup(t.symbol) is .Some(v) {
+        let (most, top, bottom, open_top, open_bottom) = (v.size, false, false, false, false)
+        for r in v.stack {
+            if v.size <= 0.0 && r.a > most { most = r.a }
+            if r.layer == -2 { if r.a > 0.0 { top = true } } else if r.layer == -1 { if r.a > 0.0 { bottom = true } } else if r.layer == 25 { open_top = true } else if r.layer == 28 { open_bottom = true }
+        }
+        if most > 0.0 { size = std.num.max(o.size(most), LEAST) }
+        if top != bottom { f.back = bottom } else if open_top != open_bottom { f.back = open_bottom }
+    }
+    let land = first_land()
+    land.size = pt(size, size)
+    f.pads.push(Pad { name: "1", net: o.net(t.net) ?? 0, at: pt(0, 0), angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([if f.back { B_CU } else { F_CU }]), mode: 0, lands: [land] })
+    f.board_only = true
+    f.listed = true
+    for k in ["Datasheet", "Description"] { f.more.push((k.clone(), hidden_field("", F_FAB, 0.0))) }
+    f.more.push(("Test_Point", hidden_field(t.kind, CMTS, 0.0)))
+    o.b.foots.push(f)
+}
+
+test "the id of a part and the net of a name" {
+    assert id_of_part("R1").len() == 36 && id_of_part("R1").byte(14) == '4' && net_shown("/RST") == "~{RST}"
+}

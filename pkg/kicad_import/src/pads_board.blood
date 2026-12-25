@@ -1,0 +1,434 @@
+namespace kicad_import
+
+// Reads a board from PADS' text files.
+
+/// Whether the file's first line is that of a PADS file in text.
+pub fn is_pads(data: [u8]) -> bool {
+    let end: u64 = 0
+    while end < data.len() && data[end] != '\n' { end += 1 }
+    let sign: [u8] = "!PADS-"
+    if end < sign.len() { return false }
+    for i in 0..end - sign.len() + 1 { if data[i..i + sign.len()] == sign { return true } }
+    false
+}
+
+/// A board from a PADS file. `asked` when a report or a map of layers is wanted. A failure without words is something only KiCad reads.
+pub fn read_pads(data: [u8], map: Vec<(str, str)> = [], asked: bool = false) -> Board fails { Broken } {
+    let o = PadsBoard { p: Pads.new(data), b: Board.new(), rows: [], to: Map.new(), nets: Map.new(), pins: Map.new() }
+    o.p.read()?
+    for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
+    o.b.thick = 1600000
+    let tiers = o.p.all_tiers()
+    o.set_layers(tiers, asked)
+    if o.p.mask is .Some(v) { o.b.mask = o.size(v) }
+    o.set_origin()
+    if !o.fits() { fail broken("") }
+    o.set_stack(tiers)
+    o.name_nets()
+    let blocks: Map<str, str> = Map.new()
+    let names: Vec<str> = []
+    for k in o.p.blocks.keys() { names.push(k.clone()) }
+    names.sort()
+    for k in names { for part in o.p.blocks.lookup(k) ?? [] { blocks.insert(part.clone(), k.clone()) } }
+    for part in o.p.parts.clone() { o.add_part(part, blocks) }
+    for k in names {
+        let g = Bundle { name: k.clone() }
+        for i in 0..o.b.foots.len() { if blocks.lookup(o.b.foots[i].reference.text) is .Some(own) { if own == k { g.foots.push(i) } } }
+        o.b.bundles.push(g)
+    }
+    for t in o.p.points.clone() { o.add_test_point(t) }
+    for t in o.p.texts.clone() { o.add_text(t) }
+    o.add_tracks()
+    o.add_copper()
+    o.add_clusters()
+    o.add_pours()
+    for e in o.p.edges.clone() { o.draw(e, EDGE) }
+    for d in o.p.dimensions.clone() { o.add_dimension(d) }
+    let n: i64 = 0
+    for k in o.p.keepouts.clone() { o.add_keepout(k, mut n) }
+    for d in o.p.drawings.clone() {
+        let layer = o.layer(d.layer)
+        if layer < 0 { continue }
+        if d.points.len() == 1 && d.points[0].arc && std.f64.abs(d.points[0].sweep - 360.0) < 0.1 {
+            let q = d.points[0]
+            let at = o.spot(q.cx, q.cy)
+            o.b.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x + std.num.max(o.size(q.radius), LEAST), at.y), width: o.size(d.width), pen: 1 })
+        } else { o.draw(d, layer) }
+    }
+    o.write_rules()
+    let out = o.b.clone()
+    let met: Set<str> = Set.new()
+    for l in out.layer_names { met.insert(l.0.clone()) }
+    for m in map { if !met.contains(m.0) { out.late.push("Layer map entry '${m.0}' does not match any source layer in the imported file; it will be ignored") } }
+    out
+}
+
+/// The middle of the board's outline is KiCad's zero, or what the file calls its origin.
+fn PadsBoard.set_origin(mut o: PadsBoard) {
+    let (x0, y0, x1, y1, any): (f64, f64, f64, f64, bool) = (0.0, 0.0, 0.0, 0.0, false)
+    for e in o.p.edges { for q in e.points {
+        if !any { x0 = q.x; x1 = q.x; y0 = q.y; y1 = q.y; any = true }
+        x0 = std.num.min(x0, q.x); x1 = std.num.max(x1, q.x); y0 = std.num.min(y0, q.y); y1 = std.num.max(y1, q.y)
+    } }
+    if any && x0 < x1 && y0 < y1 { o.p.x0 = (x0 + x1) / 2.0; o.p.y0 = (y0 + y1) / 2.0 }
+}
+
+fn PadsBoard.near(o: PadsBoard, x: f64, y: f64) -> bool {
+    let most = 2000000000.0 / o.p.scale()
+    std.f64.abs(x) < most && std.f64.abs(y) < most && std.f64.abs(x - o.p.x0) < most && std.f64.abs(y - o.p.y0) < most
+}
+
+fn PadsBoard.holds(o: PadsBoard, d: PadsShape) -> bool { d.points.all({ q => o.near(q.x, q.y) }) }
+
+/// Whether the board is small enough for KiCad's coordinates; what it does with others depends on the way they overflow.
+fn PadsBoard.fits(o: PadsBoard) -> bool {
+    if o.p.parts.any({ q => !o.near(q.x, q.y) }) || o.p.texts.any({ q => !o.near(q.x, q.y) }) || o.p.points.any({ q => !o.near(q.x, q.y) }) { return false }
+    for r in o.p.routes { for t in r.runs { if t.points.any({ q => !o.near(q.x, q.y) }) { return false } } }
+    if o.p.edges.any({ d => !o.holds(d) }) || o.p.drawings.any({ d => !o.holds(d) }) || o.p.copper.any({ d => !o.holds(d) }) { return false }
+    for q in o.p.pours { if q.points.any({ c => !o.near(c.x, c.y) }) { return false } }
+    true
+}
+
+/// The tracks and vias of a cluster's nets, together. The last cluster of a net or of a number counts.
+fn PadsBoard.add_clusters(mut o: PadsBoard) {
+    let owner: Map<str, i64> = Map.new()
+    let place: Map<i64, u64> = Map.new()
+    let first = o.b.bundles.len()
+    for c in o.p.clusters {
+        for n in c.2 { owner.insert(net_shown(n), c.0) }
+        place.insert(c.0, o.b.bundles.len())
+        o.b.bundles.push(Bundle { name: if c.1.is_empty() { "Cluster_${c.0}" } else { c.1.clone() } })
+    }
+    if o.b.bundles.len() == first { return }
+    for i in 0..o.b.tracks.len() { if owner.lookup(o.b.nets[o.b.tracks[i].net]) is .Some(k) { if place.lookup(k) is .Some(n) { o.b.bundles[n].tracks.push(i) } } }
+    for i in 0..o.b.vias.len() { if owner.lookup(o.b.nets[o.b.vias[i].net]) is .Some(k) { if place.lookup(k) is .Some(n) { o.b.bundles[n].vias.push(i) } } }
+}
+
+fn PadsBoard.add_net(mut o: PadsBoard, name: str) {
+    if name.is_empty() { return }
+    let shown = net_shown(name)
+    if o.nets.contains(shown) { return }
+    o.nets.insert(shown.clone(), o.b.nets.len())
+    o.b.nets.push(shown)
+}
+
+fn PadsBoard.name_nets(mut o: PadsBoard) {
+    let names: Vec<str> = []
+    for n in o.p.nets { names.push(n.0.clone()); for q in n.1 { o.pins.insert("${q.0}.${q.1}", n.0.clone()) } }
+    for r in o.p.routes { names.push(r.net.clone()); for q in r.pins { let key = "${q.0}.${q.1}"; if !o.pins.contains(key) { o.pins.insert(key, r.net.clone()) } } }
+    for q in o.p.pours { names.push(q.net.clone()) }
+    for c in o.p.copper { if !c.net.is_empty() && is_copper(o.layer(c.layer)) { names.push(c.net.clone()) } }
+    for n in names { o.add_net(n) }
+}
+
+fn PadsBoard.add_text(mut o: PadsBoard, t: PadsText) {
+    let layer = o.layer(t.layer)
+    if layer < 0 { o.b.tell(1, "Text on unmapped layer ${t.layer} assigned to Comments layer"); layer = CMTS }
+    let high = o.size(t.high)
+    let w = plain_words(t.text, layer, plus(o.spot(t.x, t.y), kicad_plot.spin_about(pt(-TEXT_SHIFT, 0), pt(0, 0), t.turn)), sized(high, 0.69), if t.pen > 0.0 { o.size(t.pen) } else { 0 })
+    w.wide = sized(high, 0.64)
+    w.angle = turned(t.turn)
+    w.mirror = t.mirror
+    w.across = match t.across { "LEFT" => -1, "RIGHT" => 1, _ => 0 }
+    w.down = match t.down { "UP" => -1, "DOWN" => 1, _ => 0 }
+    o.b.words.push(w)
+}
+
+/// The middle of an arc between two corners; without a centre it is half a circle.
+fn PadsBoard.halfway(o: PadsBoard, a: PadsPoint, b: PadsPoint) -> kicad_plot.P {
+    if b.radius == 0.0 {
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let (x, y) = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+        return if b.sweep < 0.0 { o.spot(x - dy / 2.0, y + dx / 2.0) } else { o.spot(x + dy / 2.0, y - dx / 2.0) }
+    }
+    let mid = std.f64.atan2(a.y - b.cy, a.x - b.cx) + b.sweep * PI / 180.0 / 2.0
+    o.spot(b.cx + b.radius * std.f64.cos(mid), b.cy + b.radius * std.f64.sin(mid))
+}
+
+/// The corners of an outline, its arcs as short lines.
+fn PadsBoard.way(o: PadsBoard, points: [PadsPoint]) -> Vec<kicad_plot.P> {
+    if points.is_empty() { return [] }
+    let r = Ring.new()
+    if points.len() == 1 && points[0].arc && std.f64.abs(points[0].sweep) >= 359.0 {
+        let (c, size) = (o.spot(points[0].cx, points[0].cy), o.size(points[0].radius).to_f64())
+        for i in 0..36i64 { let a = 2.0 * PI * i.to_f64() / 36.0; r.point(pt(c.x + nearest(size * std.f64.cos(a)), c.y + nearest(size * std.f64.sin(a)))) }
+    } else {
+        r.point(o.spot(points[0].x, points[0].y))
+        for i in 1..points.len() {
+            let (a, b) = (points[i - 1], points[i])
+            let to = o.spot(b.x, b.y)
+            if !b.arc { r.point(to); continue }
+            let some: Vec<kicad_plot.P> = []
+            kicad_plot.arc_points(mut some, o.spot(a.x, a.y), o.halfway(a, b), to, FINE.to_f64())
+            for q in some { r.point(q) }
+        }
+    }
+    let out: Vec<kicad_plot.P> = []
+    for n in r.nodes { out.push(n.p) }
+    out
+}
+
+/// A way whose end is not its start again.
+fn shut(move way: Vec<kicad_plot.P>) -> Vec<kicad_plot.P> {
+    if way.len() > 1 && alike(way[0], way[way.len() - 1]) { let _ = way.pop() catch { _ => pt(0, 0) } }
+    way
+}
+
+fn PadsBoard.round_track(o: PadsBoard, a: PadsPoint, b: PadsPoint, width: i64, layer: i64, net: u64) -> Track {
+    Track { a: o.spot(a.x, a.y), m: o.halfway(a, b), b: o.spot(b.x, b.y), center: o.spot(b.cx, b.cy), round: true, width, layer, net }
+}
+
+fn PadsBoard.add_tracks(mut o: PadsBoard) {
+    let tested: Set<(i64, i64)> = Set.new()
+    for t in o.p.points { if t.kind == "VIA" && !o.p.plain_via(t) { let at = o.spot(t.x, t.y); tested.insert((at.x, at.y)) } }
+    let placed: Set<(i64, i64)> = Set.new()
+    let drawn: Set<((u64, i64, i64), (i64, i64), (i64, i64))> = Set.new()
+    for r in o.p.routes.clone() {
+        let net = o.net(r.net) ?? continue
+        for t in r.runs {
+            if t.points.len() < 2 { continue }
+            let layer = o.layer(t.layer)
+            if !is_copper(layer) { o.b.tell(1, "Skipping track on non-copper layer ${t.layer}"); continue }
+            let width = std.num.max(o.size(t.width), LEAST)
+            for i in 1..t.points.len() {
+                let (p, q) = (t.points[i - 1], t.points[i])
+                let (a, b) = (o.spot(p.x, p.y), o.spot(q.x, q.y))
+                if nearest(apart(a, b)) < 1000 { continue }
+                if q.arc { o.b.tracks.push(o.round_track(p, q, width, layer, net)); continue }
+                let (one, two) = ((a.x, a.y), (b.x, b.y))
+                if two < one { let s = one; one = two; two = s }
+                if !drawn.insert(((net, layer, width), one, two)) { continue }
+                o.b.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net })
+            }
+        }
+        for v in r.vias { o.add_via(v, net, tested, mut placed) }
+    }
+}
+
+fn PadsBoard.add_via(mut o: PadsBoard, v: (str, f64, f64), net: u64, tested: Set<(i64, i64)>, mut placed: Set<(i64, i64)>) {
+    let at = o.spot(v.1, v.2)
+    if tested.contains((at.x, at.y)) { return }
+    let kind = o.p.vias.lookup(v.0)
+    let way: u64 = 0
+    if kind is .Some(k) { way = k.kind }
+    if way == 0 && !placed.insert((at.x, at.y)) { return }
+    let out = Via { at, size: std.num.max(o.size(20.0), LEAST), drill: std.num.max(o.size(10.0), LEAST), from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true }
+    if kind is .Some(k) {
+        out.size = std.num.max(o.size(k.size), LEAST)
+        out.drill = std.num.max(o.size(k.drill), LEAST)
+        // KiCad sets the layers while the via still goes all the way through, so it always does.
+        if k.from > 0 && k.to > 0 && o.layer(k.from) != LOST && o.layer(k.to) != LOST { out.kind = way }
+        if !k.open_front || !k.open_back { out.tents = "(front ${if k.open_front { "none" } else { "yes" }}) (back ${if k.open_back { "none" } else { "yes" }})" }
+    }
+    o.b.vias.push(out)
+}
+
+/// The box four straight lines in a row make, where they do.
+fn PadsBoard.box_at(o: PadsBoard, i: u64) -> Option<(kicad_plot.P, kicad_plot.P)> {
+    if i + 3 >= o.p.copper.len() { return .None }
+    let ends: Vec<kicad_plot.P> = []
+    for k in i..i + 4 {
+        let c = o.p.copper[k].clone()
+        if c.points.len() != 2 || c.points[1].arc || c.filled || c.cutout || c.net != o.p.copper[i].net || c.layer != o.p.copper[i].layer { return .None }
+        let (a, b) = (o.spot(c.points[0].x, c.points[0].y), o.spot(c.points[1].x, c.points[1].y))
+        if a.x != b.x && a.y != b.y { return .None }
+        if !ends.is_empty() && !alike(ends[ends.len() - 1], a) { return .None }
+        ends.push(a)
+        ends.push(b)
+    }
+    if !alike(ends[7], ends[0]) { return .None }
+    let (low, high) = (ends[0], ends[0])
+    for e in ends { low = pt(std.num.min(low.x, e.x), std.num.min(low.y, e.y)); high = pt(std.num.max(high.x, e.x), std.num.max(high.y, e.y)) }
+    .Some((low, high))
+}
+
+fn PadsBoard.add_copper(mut o: PadsBoard) {
+    let skip: u64 = 0
+    for i in 0..o.p.copper.len() {
+        if skip > 0 { skip -= 1; continue }
+        let c = o.p.copper[i].clone()
+        if c.points.len() < 2 || c.cutout { continue }
+        let layer = o.layer(c.layer)
+        if layer < 0 { o.b.tell(1, "COPPER item on unmapped layer ${c.layer} defaulting to F.Cu"); layer = F_CU }
+        let width = std.num.max(o.size(c.width), LEAST)
+        if !is_copper(layer) { if o.box_at(i) is .Some(r) {
+            o.b.drawn.push(Drawn { layer, form: Form.Box, a: r.0, m: r.0, b: r.1, width })
+            skip = 3
+            continue
+        } }
+        let net: u64 = 0
+        if is_copper(layer) { net = o.net(c.net) ?? 0 }
+        if is_copper(layer) && c.filled {
+            if c.points.len() < 3 { continue }
+            o.b.zones.push(Zone { layers: layers_of([layer]), net, rings: [ring_of(shut(o.way(c.points)))] })
+            continue
+        }
+        for j in 1..c.points.len() {
+            let (p, q) = (c.points[j - 1], c.points[j])
+            let (a, b) = (o.spot(p.x, p.y), o.spot(q.x, q.y))
+            if nearest(apart(a, b)) < 1000 { continue }
+            if !is_copper(layer) { o.b.drawn.push(if q.arc { arc_by(o.spot(q.cx, q.cy), a, b, q.sweep, width, layer) } else { line(a, b, width, layer) }) }
+            else if q.arc { o.b.tracks.push(o.round_track(p, q, width, layer, net)) }
+            else { o.b.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net }) }
+        }
+    }
+}
+
+fn PadsPour.closed(q: PadsPour) -> bool { q.points.len() >= 3 || (q.points.len() == 1 && q.points[0].arc && std.f64.abs(q.points[0].sweep) >= 359.0) }
+
+/// Whether two sides of an outline that are no neighbours meet.
+fn crosses_itself(way: [kicad_plot.P]) -> bool {
+    let n = way.len()
+    let order: Vec<(i64, i64, u64)> = []
+    for i in 0..n { let (a, b) = (way[i], way[(i + 1) % n]); order.push((std.num.min(a.x, b.x), std.num.min(a.y, b.y), i)) }
+    order.sort()
+    for i in 0..n {
+        let k = order[i].2
+        let (a, b) = (way[k], way[(k + 1) % n])
+        let (right, low, high) = (std.num.max(a.x, b.x), std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+        for j in i + 1..n {
+            if order[j].0 > right { break }
+            let m = order[j].2
+            let step = if m > k { m - k } else { k - m }
+            if step == 1 || step == n - 1 { continue }
+            let (c, d) = (way[m], way[(m + 1) % n])
+            if std.num.max(c.y, d.y) < low || std.num.min(c.y, d.y) > high { continue }
+            if meet_at(a, b, c, d) { return true }
+        }
+    }
+    false
+}
+
+/// The side of a line a point is on.
+fn lean_of(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> i64 {
+    let v = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+/// Whether two lines whose boxes meet have a point in common.
+fn meet_at(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> bool {
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) { return false }
+    lean_of(a, b, c) * lean_of(a, b, d) <= 0 && lean_of(c, d, a) * lean_of(c, d, b) <= 0
+}
+
+fn PadsBoard.add_pours(mut o: PadsBoard) {
+    let (most, made, parent): (i64, Map<str, u64>, Map<str, str>) = (0, Map.new(), Map.new())
+    for q in o.p.pours { most = std.num.max(most, q.priority) }
+    for q in o.p.pours.clone() {
+        if q.style == 1 { parent.insert(q.name.clone(), q.owner.clone()); continue }
+        if q.style == 2 || q.thermal || !q.closed() { continue }
+        let layer = o.layer(q.layer)
+        if layer < 0 { o.b.tell(1, "Skipping pour on unmapped layer ${q.layer}"); continue }
+        let z = Zone { layers: layers_of([layer]), rings: [ring_of(o.way(q.points))] }
+        if q.cutout { z.rule = true; z.no_pour = true; z.clear = 0; z.name = "Cutout_${q.owner}" } else {
+            z.net = o.net(q.net) ?? 0
+            z.priority = most - q.priority + 1
+            z.thin = o.size(q.width)
+            z.gap = o.size(o.p.relief)
+            z.spoke = o.size(o.p.spoke)
+            z.join = 1
+        }
+        made.insert(q.name.clone(), o.b.zones.len())
+        o.b.zones.push(z)
+    }
+    let holes: Map<str, kicad_plot.PolySet> = Map.new()
+    for q in o.p.pours {
+        if q.style != 2 || !q.closed() { continue }
+        let owner = parent.lookup(q.owner) ?? continue
+        let area = kicad_plot.PolySet.new()
+        area.add(o.way(q.points))
+        let all = holes.lookup(owner) ?? kicad_plot.PolySet.new()
+        all.append(area.grown(o.size(q.width) / 2, kicad_plot.Corners.Round, FINE))
+        holes.insert(owner, all)
+    }
+    for q in o.p.pours {
+        if q.style != 1 || !q.closed() { continue }
+        let n = made.lookup(q.owner) ?? continue
+        let way = o.way(q.points)
+        let area = kicad_plot.PolySet.new()
+        area.add(way)
+        if way.len() >= 3 && crosses_itself(way) { area = area.simplified() }
+        area = area.grown(o.size(q.width) / 2, kicad_plot.Corners.Round, FINE)
+        if holes.lookup(q.owner) is .Some(h) { area = area.with(kicad_plot.Joining.Subtract, h) }
+        o.b.zones[n].filled = true
+        o.b.zones[n].fills = [(o.b.zones[n].layers.list()[0], area)]
+    }
+}
+
+/// The sides of an outline or a drawing.
+fn PadsBoard.draw(mut o: PadsBoard, d: PadsShape, layer: i64) {
+    let n = d.points.len()
+    if n < 2 { return }
+    let width = o.size(d.width)
+    for i in 0..(if d.closed && n > 2 { n } else { n - 1 }) {
+        let (p, q) = (d.points[i], d.points[(i + 1) % n])
+        if std.f64.abs(p.x - q.x) <= 0.001 && std.f64.abs(p.y - q.y) <= 0.001 { continue }
+        let (a, b) = (o.spot(p.x, p.y), o.spot(q.x, q.y))
+        let s = if q.arc { arc_by(o.spot(q.cx, q.cy), a, b, q.sweep, width, layer) } else { line(a, b, width, layer) }
+        s.pen = 1
+        o.b.drawn.push(s)
+    }
+}
+
+fn PadsBoard.add_dimension(mut o: PadsBoard, d: PadsDimension) {
+    let (a, b) = (o.spot(d.a.0, d.a.1), o.spot(d.b.0, d.b.1))
+    if d.flat { b.y = a.y } else { b.x = a.x }
+    let layer = o.layer(d.layer)
+    if layer < 0 || is_copper(layer) { layer = CMTS }
+    let w = plain_words("", layer, a, FIELD_SIZE, 0)
+    if d.high > 0.0 {
+        let high = o.size(d.high)
+        w.high = sized(high, 0.69)
+        w.wide = sized(high, 0.64)
+        if d.pen > 0.0 { w.pen = o.size(d.pen) }
+    }
+    let out = Dimension { kind: 0, layer, a, b, height: if d.flat { -o.size(d.bar - d.a.1) } else { o.size(d.bar - d.a.0) }, unit: 0, unit_text: 1, precision: 4, line: 127000, words: w }
+    out.settle()
+    if !d.text.is_empty() { out.says = .Some(d.text.clone()); out.words.text = "${d.text} in" }
+    o.b.dimensions.push(out)
+}
+
+fn PadsBoard.add_keepout(mut o: PadsBoard, k: PadsKeepout, mut n: i64) {
+    if k.points.len() < 3 { return }
+    let on = if k.layers.is_empty() { ALL_COPPER } else { NO_LAYERS }
+    for l in k.layers { let to = o.layer(l); if to >= 0 { on.put(to) } }
+    if on.count() == 0 {
+        o.b.tell(1, if k.layers.len() == 1 { "Skipping keepout on unmapped layer ${k.layers[0]}" } else { "Skipping keepout with no valid layers" })
+        return
+    }
+    n += 1
+    o.b.zones.push(Zone {
+        layers: on, rings: [ring_of(shut(o.way(k.points)))], rule: true, no_tracks: k.no_tracks, no_vias: k.no_vias, no_pour: k.no_copper, no_parts: k.no_parts, clear: 0, name: "${k.name}_$n"
+    })
+}
+
+fn rule_word(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n") }
+
+/// Rules for the gaps of differential pairs.
+fn PadsBoard.write_rules(mut o: PadsBoard) {
+    let out = "(version 2)\n"
+    let any = false
+    for d in o.p.pairs.clone() {
+        if d.name.is_empty() || d.gap <= 0.0 || d.plus.is_empty() || d.minus.is_empty() { continue }
+        let (a, b) = (net_shown(d.plus), net_shown(d.minus))
+        if a.ends_with("\\") || b.ends_with("\\") { o.b.tell(1, "Skipped design rule for differential pair 'DiffPair_${d.name}'; a net name ends with a backslash."); continue }
+        any = true
+        out.push("\n(rule \"${rule_word("DiffPair_${d.name}")}_gap\"\n  (condition \"A.NetName == '${rule_word(a.replace("'", "\\'"))}' && B.NetName == '${rule_word(b.replace("'", "\\'"))}'\")\n  (constraint clearance (min ${real_text(d.gap * o.p.scale() / 1000000.0)}mm)))\n")
+    }
+    if any { o.b.dru = out }
+}
+
+test "an outline that touches itself" {
+    assert !crosses_itself([pt(0, 0), pt(10, 0), pt(10, 10), pt(0, 10)])
+    assert crosses_itself([pt(0, 0), pt(10, 0), pt(10, 10), pt(0, 10), pt(0, 0)])
+    assert crosses_itself([pt(0, 0), pt(10, 10), pt(10, 0), pt(0, 10)])
+}
+
+test "a small PADS board" {
+    let text = "!PADS-POWERPCB-V9.5-MILS! DESIGN\n*PCB*\nMAXIMUMLAYER 2\n*PARTDECAL*\nD1 M 0 0 1 2 1 0 0\nOPEN 2 10 26\n-10 0\n10 0\nT-50 0 -50 0 1\nT50 0 50 0 2\nPAD 0 2 P 30\n-2 60 R\n-1 60 S\n*PART*\nR1 D1 100 100 90 U N 0 -1 0 -1 0\n*NET*\n*SIGNAL* A\nR1.1\n*ROUTE*\n*SIGNAL* A\nR1.1 R1.2\n100 50 1 10 0\n100 150 65 10 0\n*LINES*\nB BOARD 0 0 1 0\nCLOSED 5 0 0 0\n0 0\n200 0\n200 200\n0 200\n0 0\n*END*\n"
+    assert is_pads(std.bytes.of_str(text)) && !is_pads(std.bytes.of_str("!PAD\n!PADS-"))
+    let b = read_pads(std.bytes.of_str(text))?
+    let f = b.foots[0].clone()
+    assert f.name == "D1" && f.at.x == 0 && f.at.y == 0 && f.pads.len() == 2 && f.pads[0].mode == 1 && f.pads[0].lands[2].look == Look.Box && f.pads[0].at.x == -50000000
+    assert b.drawn.len() == 4 && b.tracks.len() == 1 && b.tracks[0].net == 1 && b.drawn[0].layer == EDGE
+}

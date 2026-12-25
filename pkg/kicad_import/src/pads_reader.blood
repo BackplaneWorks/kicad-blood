@@ -1,0 +1,405 @@
+namespace kicad_import
+
+// Reads the sections of a PADS file.
+
+/// The names a short form with numbers in braces stands for.
+fn spread_name(word: str) -> Vec<str> {
+    let (from, to) = ((try word.find("{")).ok() ?? return [word.clone()], (try word.find("}")).ok() ?? return [word.clone()])
+    if to <= from { return [word.clone()] }
+    let range = word[from + 1..to].clone()
+    let dash = (try range.find("-")).ok() ?? return [word.clone()]
+    let (a, b) = (int_or(range[0..dash], NO_NUMBER), int_or(range[dash + 1..range.len()], NO_NUMBER))
+    if a == NO_NUMBER || b == NO_NUMBER || size_of(b - a) > 10000 { return [word.clone()] }
+    let out: Vec<str> = []
+    for i in a..b + 1 { out.push("${word[0..from]}$i${word[to + 1..word.len()]}") }
+    out
+}
+
+const NO_NUMBER: i64 = -2147483648
+
+/// The same for a pin, which can have several such ranges, up or down.
+fn spread_pin(word: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let rest = word.clone()
+    while (try rest.find("{")).ok() is .Some(from) {
+        let to = (try rest[from..rest.len()].find("}")).ok() ?? return [word.clone()]
+        let range = rest[from + 1..from + to].clone()
+        let next: Vec<str> = []
+        if (try range.find("-")).ok() is .Some(dash) {
+            let (a, b) = (int_or(range[0..dash], NO_NUMBER), int_or(range[dash + 1..range.len()], NO_NUMBER))
+            if a == NO_NUMBER || b == NO_NUMBER { return [word.clone()] }
+            for o in out { for k in 0..size_of(b - a) + 1 { next.push("$o${rest[0..from]}${if a <= b { a + k } else { a - k }}") } }
+        } else { for o in out { next.push("$o${rest[0..from]}$range") } }
+        out = move next
+        rest = rest[from + to + 1..rest.len()].clone()
+    }
+    for i in 0..out.len() { out[i].push(rest) }
+    out
+}
+
+/// The part and the pin in one word.
+fn pin_of(word: str) -> Option<(str, str)> {
+    let at = (try word.find(".")).ok() ?? return .None
+    .Some((word[0..at].clone(), word[at + 1..word.len()].clone()))
+}
+
+fn real_net(name: str) -> str { if name == "-1" || name == "0" { "" } else { name.clone() } }
+
+/// Reads the file.
+fn Pads.read(mut p: Pads) fails { Broken } {
+    let first = p.lines.next() ?? fail broken("Error parsing PADS file: Empty file")
+    p.header(first)
+    while p.lines.next() is .Some(l) {
+        if l.starts_with("*PCB*") { p.read_setup() }
+        else if l.starts_with("*PART*") { p.read_parts()? }
+        else if l.starts_with("*NET*") { p.read_nets() }
+        else if l.starts_with("*ROUTE*") { p.read_routes() }
+        else if l.starts_with("*TEXT*") { p.read_texts() }
+        else if l.starts_with("*BOARD*") { p.read_edges() }
+        else if l.starts_with("*LINES*") { p.read_lines() }
+        else if l.starts_with("*VIA*") { p.read_vias() }
+        else if l.starts_with("*POUR*") { p.read_pours() }
+        else if l.starts_with("*PARTDECAL*") { p.read_decals() }
+        else if l.starts_with("*PARTTYPE*") { p.read_kinds() }
+        else if l.starts_with("*REUSE*") { p.read_blocks() }
+        else if l.starts_with("*CLUSTER*") { p.read_clusters() }
+        else if l.starts_with("*JUMPER*") || l.starts_with("*NETCLASS*") || l.starts_with("*NETDEF*") { p.lines.skip() }
+        else if l.starts_with("*TESTPOINT*") { p.read_test_points() }
+        else if l.starts_with("*DIFFPAIR*") || l.starts_with("*DIFFPAIRS*") { p.read_pairs() }
+        else if l.starts_with("LAYER MILS") || l.starts_with("LAYER METRIC") { p.read_tiers() }
+        else if l.starts_with("*MISC*") { p.read_rest() }
+    }
+}
+
+fn Pads.header(mut p: Pads, line: str) {
+    let version = ""
+    if line.len() > 2 && line.byte(0) == '*' && line.byte(line.len() - 1) == '*' {
+        if (try line.rfind("-V")).ok() is .Some(at) { version = line[at + 1..line.len() - 1].clone() }
+    } else if line.len() > 2 && line.byte(0) == '!' {
+        let end = 1u64
+        while end < line.len() && line.byte(end) != '!' { end += 1 }
+        let words: Vec<str> = []
+        let inside = line[1..end].clone()
+        for w in inside.split("-") { words.push(w.clone()) }
+        let units = ""
+        if words.len() >= 4 {
+            version = words[2].clone()
+            units = words[3].clone()
+            p.easy = words.len() > 4 && words[4] == "250L"
+        } else if words.len() > 1 { version = words[1].clone(); if words.len() > 2 { units = words[2].clone() } }
+        match units {
+            "BASIC" => { p.basic = true }
+            "MM" | "METRIC" => { p.unit = 1000000.0 }
+            "INCH" | "INCHES" => { p.unit = 25400000.0 }
+            _ => {},
+        }
+    } else if line.contains("BASIC") { p.basic = true }
+    if version.starts_with("V") || version.starts_with("v") { version = version[1..version.len()].clone() }
+    let major = int_or(version, 0)
+    p.font_lines = major == 0 || major >= 9
+}
+
+fn Pads.read_setup(mut p: Pads) {
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        match s.word() {
+            "UNITS" => match s.word() { "0" => { p.unit = 25400.0 }, "1" => { p.unit = 1000000.0 }, "2" => { p.unit = 25400000.0 }, _ => {} },
+            "MAXIMUMLAYER" => { p.layers = s.int(p.layers) }
+            "ORIGIN" => { p.x0 = s.real(p.x0); p.y0 = s.real(p.y0) }
+            "THERLINEWID" => { p.spoke = s.real(p.spoke) }
+            "STMINCLEAR" => { p.relief = s.real(p.relief) }
+            "VIAPSHVIA" => { let w = s.word(); if !w.is_empty() { p.signal_via = w } }
+            "MASKCLEAR" => { p.mask = .Some(s.real(p.mask ?? 3.0)) }
+            _ => {},
+        }
+    }
+}
+
+/// The ten words of a text's look, `first` telling whether it is shown.
+fn label_of(first: str, mut s: Scan) -> PadsLabel {
+    let l = PadsLabel {}
+    l.x = s.real(); l.y = s.real(); l.turn = s.real(); l.layer = s.int(); l.high = s.real(); l.pen = s.real()
+    let _ = s.word()
+    l.across = s.word()
+    l.down = s.word()
+    if !s.bad { l.shown = ["VALUE", "FULL_NAME", "NAME", "FULL_BOTH", "BOTH"].any({ w => w == first }) }
+    l
+}
+
+fn Pads.read_parts(mut p: Pads) fails { Broken } {
+    while p.lines.row() is .Some(l) {
+        if l.byte(0) == '{' || l.byte(0) == '}' { continue }
+        // KiCad loses names in other letters.
+        if p.lines.odd.contains(p.lines.at - 1) { fail broken("") }
+        let s = scan(l)
+        let (named, kind) = (s.word(), s.word())
+        let part = PadsPart { name: "", decal: kind.clone(), others: [], explicit: false, x: s.real(), y: s.real(), turn: s.real(), labels: [] }
+        if s.bad { continue }
+        if (try kind.find("@")).ok() is .Some(at) { part.decal = kind[at + 1..kind.len()].clone(); part.explicit = true }
+        else {
+            let all = kind.split(":")
+            part.decal = all[0].clone()
+            for i in 1..all.len() { part.others.push(all[i].clone()) }
+        }
+        let words: Vec<str> = []
+        while s.more() { words.push(s.word()) }
+        let labels: i64 = 0
+        for i in 0..words.len() {
+            if words[i] == "M" { part.back = true }
+            if i == 2 { let v = int_or(words[i], -1); if v >= 0 { part.choice = v } }
+            if i + 1 == words.len() { let v = scan(words[i]); labels = v.int(); if v.bad || v.at != words[i].len() { labels = 0 } }
+        }
+        if p.lines.next() is .Some(r) { if !r.starts_with(".REUSE.") { p.lines.back() } }
+        for _ in 0..std.num.max(labels, 0) {
+            let row = scan(p.lines.next() ?? break)
+            let first = row.word()
+            let label = label_of(first, mut row)
+            if p.font_lines { if p.lines.next().is_none() { break } }
+            label.name = p.lines.next() ?? break
+            part.labels.push(label)
+        }
+        for name in spread_name(named) { let one = part.clone(); one.name = name.clone(); p.parts.push(one) }
+    }
+}
+
+fn Pads.read_nets(mut p: Pads) {
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        let first = s.word()
+        if first == "SIGNAL" { p.nets.push((s.word(), [])); first = s.word() }
+        if p.nets.is_empty() { continue }
+        while !first.is_empty() {
+            if first == ".REUSE." { let _ = s.word(); let _ = s.word() }
+            else { for w in spread_pin(first) { if pin_of(w) is .Some(pin) { p.nets[p.nets.len() - 1].1.push(pin) } } }
+            first = s.word()
+        }
+    }
+}
+
+/// The rest of a pad's row, after its layer, size and shape. `of_part` for those of a part's pin.
+fn PadsRow.look(mut r: PadsRow, mut s: Scan, of_part: bool) {
+    match r.shape.clone() {
+        "S" => { let c = s.real(); if !s.bad { r.round(c) } }
+        "A" => { let _ = s.real() }
+        "OF" | "RF" | "RC" => {
+            let (turn, long, shift) = (s.real(), s.real(), s.real())
+            if s.bad { return }
+            r.turn = turn; r.b = long; r.shift = shift
+            if r.shape == "RC" || (r.shape == "RF" && of_part) { let c = s.real(); if !s.bad { r.round(c) } }
+        }
+        "RT" | "ST" => {
+            let (turn, relief, spoke) = (s.real(), s.real(), s.real())
+            let _ = s.int()
+            if s.bad { return }
+            r.spoke_turn = turn; r.relief = relief; r.spoke = spoke
+        }
+        _ => {},
+    }
+}
+
+fn PadsRow.round(mut r: PadsRow, c: f64) { if c < 0.0 { r.corner = -c; r.cut = true } else { r.corner = c } }
+
+fn Pads.read_vias(mut p: Pads) {
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        let (name, drill, rows) = (s.word(), s.real(), s.int())
+        if s.bad { continue }
+        let v = PadsViaKind { drill, stack: [] }
+        let (first, last) = (s.int(), s.int())
+        if s.bad { first = 0; last = 0 }
+        let (low, high): (i64, i64) = (1 << 40, -1)
+        for _ in 0..std.num.max(rows, 0) {
+            let t = scan(p.lines.next() ?? break)
+            let r = PadsRow { layer: t.int(), a: t.real(), shape: t.word() }
+            if t.bad { continue }
+            r.look(mut t, false)
+            let on = if r.layer == -2 { 1 } else if r.layer == -1 { p.layers } else { r.layer }
+            if on >= 1 && on <= p.layers { v.size = std.num.max(v.size, r.a); low = std.num.min(low, on); high = std.num.max(high, on) }
+            if r.layer == 25 { v.open_front = true }
+            if r.layer == 28 { v.open_back = true }
+            v.stack.push(r)
+        }
+        if first > 0 && last > 0 { low = std.num.min(first, last); high = std.num.max(first, last) }
+        if low <= high {
+            v.from = low; v.to = high
+            let ends = low == 1 || high == p.layers
+            v.kind = if low == 1 && high == p.layers { 0 } else if high - low == 1 && ends { 3 } else if ends { 1 } else { 2 }
+        }
+        p.vias.insert(name, v)
+    }
+    if p.signal_via.is_empty() { let all = p.via_names(); if !all.is_empty() { p.signal_via = all[0].clone() } }
+}
+
+fn Pads.via_names(p: Pads) -> Vec<str> { let out: Vec<str> = []; for k in p.vias.keys() { out.push(k.clone()) }; out.sort(); out }
+
+fn Pads.read_pours(mut p: Pads) {
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        let (name, kind, x, y, pieces, _) = (s.word(), s.word(), s.real(), s.real(), s.int(), s.int())
+        if s.bad { continue }
+        let (owner, net) = (s.word(), s.word())
+        let priority: i64 = 0
+        if !s.bad { let _ = s.real(); let _ = s.real(); priority = s.int() }
+        for _ in 0..std.num.max(pieces, 0) {
+            let t = scan(p.lines.next() ?? break)
+            let (form, corners, arcs, width, layer) = (t.word(), t.int(), t.int(), t.real(), t.int())
+            if t.bad { continue }
+            let q = PadsPour { name: name.clone(), net: real_net(net), layer, priority, width, points: [], cutout: ["POCUT", "CUTOUT", "CIRCUT"].any({ w => w == form }), owner: owner.clone() }
+            match kind { "HATOUT" => { q.style = 1 }, "VOIDOUT" => { q.style = 2; q.cutout = true }, "PADTHERM" | "VIATHERM" => { q.thermal = true }, _ => {} }
+            if form == "CIRCLE" || form == "CIRCUT" {
+                let ends: Vec<(f64, f64)> = []
+                for _ in 0..std.num.max(corners, 0) { let c = scan(p.lines.next() ?? break); let (a, b) = (c.real(), c.real()); if !c.bad { ends.push((a, b)) } }
+                if ends.len() == 2 {
+                    let (cx, cy) = ((ends[0].0 + ends[1].0) / 2.0, (ends[0].1 + ends[1].1) / 2.0)
+                    q.points.push(whole_circle(x + cx, y + cy, std.f64.hypot(ends[1].0 - ends[0].0, ends[1].1 - ends[0].1) / 2.0))
+                }
+            } else {
+                let turn: Option<PadsPoint> = .None
+                for _ in 0..std.num.max(if form == "SEG" { corners } else { corners + arcs }, 0) {
+                    let c = scan(p.lines.next() ?? break)
+                    let (a, b) = (x + c.real(), y + c.real())
+                    if c.bad { continue }
+                    if form == "SEG" { q.points.push(PadsPoint { x: a, y: b }); continue }
+                    let (_, sweep) = (c.int(), c.int())
+                    if !c.bad {
+                        let m = PadsPoint { x: 0.0, y: 0.0, arc: true, cx: a, cy: b, sweep: sweep.to_f64() / 10.0 }
+                        if !q.points.is_empty() { let last = q.points[q.points.len() - 1]; m.radius = span(last.x - a, last.y - b) }
+                        turn = .Some(m)
+                    } else if turn is .Some(m) {
+                        if m.radius == 0.0 { m.radius = span(a - m.cx, b - m.cy) }
+                        m.x = a; m.y = b
+                        q.points.push(m)
+                        turn = .None
+                    } else { q.points.push(PadsPoint { x: a, y: b }) }
+                }
+            }
+            p.pours.push(q)
+        }
+    }
+}
+
+fn span(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+
+/// A corner of a line, or the two of an arc, whose centre is that of the box it is given by.
+fn corner_of(mut s: Scan, x: f64, y: f64, mut out: Vec<PadsPoint>) {
+    let (a, b) = (s.real(), s.real())
+    let (start, sweep, x1, y1, x2, y2) = (s.int(), s.int(), s.real(), s.real(), s.real(), s.real())
+    if s.bad { out.push(PadsPoint { x: x + a, y: y + b }); return }
+    let (cx, cy, r) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x2 - x1) / 2.0)
+    let (from, turn) = (start.to_f64() / 10.0, sweep.to_f64() / 10.0)
+    let (u, v) = (from * PI / 180.0, (from + turn) * PI / 180.0)
+    out.push(PadsPoint { x: x + (cx + r * std.f64.cos(u)), y: y + (cy + r * std.f64.sin(u)) })
+    out.push(PadsPoint { x: x + (cx + r * std.f64.cos(v)), y: y + (cy + r * std.f64.sin(v)), arc: true, cx: x + cx, cy: y + cy, radius: r, sweep: turn })
+}
+
+const PI: f64 = 3.14159265358979323846
+
+/// A circle given by the two ends of a diameter.
+fn Pads.circle(mut p: Pads, corners: i64, x: f64, y: f64) -> PadsPoint {
+    let (a, b): ((f64, f64), (f64, f64)) = ((0.0, 0.0), (0.0, 0.0))
+    if p.lines.next() is .Some(l) { let s = scan(l); a = (s.real(), s.real()) }
+    if corners >= 2 { if p.lines.next() is .Some(l) { let s = scan(l); b = (s.real(), s.real()) } }
+    whole_circle(x + (a.0 + b.0) / 2.0, y + (a.1 + b.1) / 2.0, span(b.0 - a.0, b.1 - a.1) / 2.0)
+}
+
+/// `corners` lines of points; .None when a section starts among them.
+fn Pads.corners(mut p: Pads, corners: i64, x: f64, y: f64) -> (Vec<PadsPoint>, bool) {
+    let out: Vec<PadsPoint> = []
+    for _ in 0..std.num.max(corners, 0) {
+        if p.lines.at >= p.lines.all.len() { break }
+        let s = scan(p.lines.row() ?? return (out, false))
+        corner_of(mut s, x, y, mut out)
+    }
+    (out, true)
+}
+
+fn Pads.label(mut p: Pads) -> Option<PadsLabel> {
+    let s = scan(p.lines.next() ?? return .None)
+    if p.font_lines { if p.lines.next().is_none() { return .None } }
+    let name = p.lines.next() ?? return .None
+    let first = s.word()
+    let l = label_of(first, mut s)
+    l.name = name
+    .Some(l)
+}
+
+fn Pads.read_decals(mut p: Pads) {
+    while p.lines.row() is .Some(l) {
+        let s = scan(l)
+        let (name, units, _, _) = (s.word(), s.word(), s.real(), s.real())
+        let (pieces, pins, stacks, texts, labels) = (s.int(), s.int(), s.int(), s.int(), s.int())
+        if s.bad { continue }
+        let d = PadsDecal { units, pieces: [], labels: [], pins: [], stacks: Map.new() }
+        for _ in 0..std.num.max(pieces, 0) {
+            let t = scan(p.lines.next() ?? break)
+            let (kind, corners, width) = (t.word(), t.int(), t.real())
+            if t.bad { continue }
+            let layer = t.int()
+            if !t.bad { let other = t.int(); if !t.bad { layer = other } }
+            if kind == "TAG" { continue }
+            let q = PadsPiece { kind, layer, width, points: [] }
+            for _ in 0..std.num.max(corners, 0) {
+                let c = scan(p.lines.next() ?? break)
+                let own = c.clone()
+                let _ = own.real()
+                let _ = own.real()
+                if !own.bad { corner_of(mut c, 0.0, 0.0, mut q.points) }
+            }
+            d.pieces.push(q)
+        }
+        for _ in 0..std.num.max(texts + labels, 0) { d.labels.push(p.label() ?? break) }
+        for i in 0..std.num.max(pins, 0) {
+            let row = p.lines.next() ?? break
+            if (try row.find("T")).ok() is .Some(at) { row = "${row[0..at]} ${row[at + 1..row.len()]}" }
+            let t = scan(row)
+            let (x, y, _, _) = (t.real(), t.real(), t.real(), t.real())
+            if t.bad { continue }
+            let called = t.word()
+            d.pins.push(PadsPin { x, y, name: if called.is_empty() { "${i + 1}" } else { called } })
+        }
+        for _ in 0..std.num.max(stacks, 0) {
+            let t = scan(p.lines.next() ?? break)
+            if t.word() != "PAD" { continue }
+            let (pin, rows) = (t.int(), t.int())
+            let usual = PadsRow { layer: 0, shape: "", a: 0.0 }
+            let w = t.word()
+            if w == "N" { usual.plated = false } else if w != "P" && !w.is_empty() { usual.drill = start_real(w, 0.0) }
+            usual.slot_turn = t.real(); usual.slot = t.real()
+            let _ = t.real()
+            let stack: Vec<PadsRow> = []
+            for _ in 0..std.num.max(rows, 0) {
+                let q = scan(p.lines.next() ?? break)
+                let r = usual.clone()
+                r.layer = q.int(); r.a = q.real(); r.shape = q.word()
+                if q.bad { continue }
+                r.b = r.a
+                r.look(mut q, true)
+                r.bore(mut q)
+                stack.push(r)
+            }
+            d.stacks.insert(pin, stack)
+        }
+        p.decals.insert(name, d)
+    }
+}
+
+/// The hole, in what is left of a pad's row.
+fn PadsRow.bore(mut r: PadsRow, mut s: Scan) {
+    let words: Vec<str> = []
+    while s.more() { words.push(s.word()) }
+    if words.is_empty() { return }
+    let i: u64 = 0
+    let drill = start_real(words[0], -1.0)
+    if drill >= 0.0 { r.drill = drill; i = 1 }
+    if i < words.len() {
+        if words[i] == "P" || words[i] == "Y" { r.plated = true; i += 1 } else if words[i] == "N" { r.plated = false; i += 1 }
+    }
+    if i + 2 < words.len() { r.slot_turn = start_real(words[i], 0.0); r.slot = start_real(words[i + 1], 0.0) }
+}
+
+test "short forms of names and pins" {
+    assert spread_name("C{2-4}").len() == 3 && spread_name("C{2-4}")[2] == "C4" && spread_name("C{x-4}")[0] == "C{x-4}" && spread_name("C{4-2}").is_empty()
+    let pins = spread_pin("U{4-5}.{8-7}")
+    assert pins.len() == 4 && pins[0] == "U4.8" && pins[1] == "U4.7" && pins[3] == "U5.7"
+    assert spread_pin("R1.2").len() == 1 && spread_pin("R{7}.2")[0] == "R7.2"
+}

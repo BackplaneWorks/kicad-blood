@@ -734,7 +734,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let project = if normalized_pcb { pro_text.clone() } else { std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "" }
             .Some(move project)
         } else { .None }
-        let keep_nodes = fmt == "gerbers" || fmt == "ipcd356"
+        let keep_nodes = fmt == "gerbers" || fmt == "ipcd356" || fmt == "pos" && format_arg == "gerber"
         // KiCad reads no further than the end of the board, whatever comes after it.
         let loaded = (try kicad_cli.model.checked_export_board(src, stem, ipc_anonymous, settle_project, keep_nodes)).ok()
         if loaded is .None { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
@@ -787,7 +787,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     if !common.contains(name) { common.push(name.clone()) }
                 }
             }
-            let files = match kicad_cli.gerber.layer_files(board, layers, opts.protel_ext) {
+            layers = kicad_cli.gerber.job_order(layers, board.copper_layers)
+            let files = match kicad_cli.gerber.layer_files(board, layers, opts.protel_ext, std.os.windows() || std.os.macos()) {
                 .Ok(names) => move names
                 .Err(why) => { std.sys.Stdio.eprintln("error: $why"); return 2 }
             }
@@ -802,6 +803,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]); plot.show_texts(gerber_refs, gerber_values) }
                     if opts.netlist { plot.settle_nets(project) }
                     board.revision = plot.revision()?
+                    board.created = kicad_cli.drill.creation_date()
                     for lay in layers { drawn.push(kicad_cli.gerber.plotted_layer(mut plot, board, lay, opts, common, subtract)?) }
                     for n in plot.notes { std.sys.Stdio.eprintln("warning: $n") }
                 } catch { kicad_plot.Unsupported { what } => { trouble = what } }
@@ -810,7 +812,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let li: u64 = 0
             while li < layers.len() {
                 let lay = layers[li]
-                let full = kicad_cli.paths.join(dir, files[li])
+                let full = if out_path.is_empty() { files[li].clone() } else { kicad_cli.paths.join(dir, files[li]) }
                 if pdf.is_empty() {
                     if !kicad_cli.paths.write_export(full, drawn[li]) { return 1 }
                 } else {
@@ -818,20 +820,21 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     for name in common { if name != lay { selection = "$selection,$name" } }
                     let request = pdf.clone()
                     if check_zones { request.push("--check-zones") }
-                    for item in ["-l",selection,"-o",full,input_path.clone()] { request.push(item.clone()) }
+                    for item in ["-l",selection,"-o",full.clone(),input_path.clone()] { request.push(item.clone()) }
                     let rc = kicad_cli.plot.board_pdf_for_gerber(request)
                     if rc == kicad_cli.plot.BRIDGE { return bridge_reason(args, "saved PDF plot options") }
                     if rc != 0 { return rc }
                 }
+                let _ = try std.sys.Stdio.write_out("Plotted to '$full'.\n")
                 li = li + 1
             }
-            let job = kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project)
-            let .Some(complete) = kicad_cli.gerber.construction(board,src,input_path,dir,pos_origin,job) else {
+            let .Some(built) = kicad_cli.gerber.construction(board, src, input_path, dir, pos_origin) else {
                 std.sys.Stdio.eprintln("error: could not export board construction layers")
                 return 1
             }
+            if !built.is_empty() { let _ = try std.sys.Stdio.write_out(kicad_cli.gerber.constructed(built.len())) }
             let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
-            if gerber_job && !kicad_cli.paths.write_export(job_path, complete) { return 1 }
+            if gerber_job && !kicad_cli.paths.write_export(job_path, kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project, built)) { return 1 }
             return 0
         }
 
@@ -874,8 +877,15 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     return 1
                 }
                 let dest = if out_path.is_empty() { "$stem.gbr" } else { out_path.clone() }
-                let content = kicad_cli.pos_gerber.export_positions(src, board, side_arg == "back", exclude_dnp, exclude_bom, pos_edge)
-                if content.is_empty() { return bridge(args) }
+                board.created = kicad_cli.drill.creation_date()
+                let content = ""
+                let trouble = ""
+                try {
+                    let plot = kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, pro_text, defined, "", "")?
+                    board.revision = plot.revision()?
+                    content = kicad_cli.pos_gerber.export_positions(mut plot, board, side_arg == "back", exclude_dnp, exclude_bom, pos_edge)?
+                } catch { kicad_plot.Unsupported { what } => { trouble = what } }
+                if !trouble.is_empty() { return bridge_reason(args, "$trouble in a placement file") }
                 if !write_or_err(dest, content) { return 1 }
                 return 0
             }
